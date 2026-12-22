@@ -288,6 +288,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         session.apply_opening_remainders(plan);
     }
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
+        crate::art::Art::bind_damage_fires(&mut session, lib, &hud_rules, ini);
         let animations = |field: &'static str| rera21_match::rules::general_animations(
             field, hud_rules.get("General", field).unwrap_or_default(),
         );
@@ -314,8 +315,20 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
             let (frames, step, _) = smudges::power_art(lib, ini, name);
             (delay, frames, step)
         });
-        session.configure_impact_timing(|name| smudges::animation_ticks(lib, ini, name));
+        session.configure_impact_clocks(|name| smudges::animation_clock(lib, ini, name));
         session.configure_death_gas(|combat| gas::bind(lib, &hud_rules, ini, combat));
+        // Mutations have their own replacement clock. Other named deaths
+        // keep their place in the same animation order as weapon impacts.
+        for code in [3, 4, 5, 6, 7, 8, 10] {
+            if let Some(name) = crate::art::death_name(&hud_rules, code) {
+                let (frames, step, _) = smudges::power_art(lib, ini, name.trim());
+                if frames != 0 {
+                    session.configure_death_sequence(
+                        code, smudges::death_sequence(ini, name.trim(), frames, step),
+                    );
+                }
+            }
+        }
         let mutation = crate::art::death_name(&hud_rules, 9).and_then(|name| {
             let slot = ini.get(name, "MakeInfantry")?.trim().parse::<usize>().ok()?;
             let ticks = smudges::animation_ticks(lib, ini, name);

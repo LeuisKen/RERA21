@@ -49,12 +49,7 @@ impl Battle {
                 flight.collision = ImpactCollision::None;
             }
             let index = self.projectiles.impacts.len();
-            self.detonate_flight(flight);
-            if flight.inviso {
-                let direction = self.scenario_rng.next_u32() as u8;
-                let position = self.radial_point(point, 32, direction);
-                self.projectiles.impacts[index].effect.projectile_position = Some(position);
-            }
+            self.detonate_at(flight, flight.inviso.then_some(point));
             self.admit_impact(index);
             if flight.cluster.is_some() {
                 // The loop rolls the next coordinate after every detonation,

@@ -2,6 +2,7 @@
 //! Integer grid only; no JSON, clocks, or floating point.
 
 mod abilities;
+pub mod damage_fire;
 pub mod smoke;
 pub mod houses;
 mod alert;
@@ -93,6 +94,7 @@ pub use detection::{PsychicLine, RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
+    DeathSequence,
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
     FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, WallMaterial,
     PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
@@ -159,6 +161,7 @@ pub const TARGETS_ALL: u8 = 3;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CombatVisualKind {
     InfantryDeath(u8),
+    InfantryDeathClip { code: u8, animation: u64, position: [i32; 3], sequence: DeathSequence },
     /// The victim and the animation's future infantry can have different owners.
     InfantryMutation { owner: u8, animation: u64, position: [i32; 3] },
     AirborneInfantryDeath(InfantryFall),
@@ -900,6 +903,7 @@ pub struct Battle {
     entries: entry::Entries,
     /// Map field: radiation, crates, bridges, overlays (see [`field`]).
     field: field::Field,
+    damage_fires: damage_fire::DamageFires,
     damage_smoke: smoke::DamageSmoke,
     /// Queued player / script orders (see [`orders`]).
     order_bank: orders::OrderBank,
@@ -1011,6 +1015,7 @@ impl Battle {
             detection: detection::Detection::default(),
             entries: entry::Entries::default(),
             field: field::Field::default(),
+            damage_fires: damage_fire::DamageFires::default(),
             damage_smoke: smoke::DamageSmoke::default(),
             order_bank: orders::OrderBank::default(),
             events: events::new_hub(),
@@ -1416,7 +1421,7 @@ impl Battle {
                 // boundary. Freeze the contact point while the walker exists.
                 let (position, deck) = self.surface_position_at(ui);
                 let grounded = !deck && self.agents[ui].motion.bridge_fall < 30;
-                self.emit_death_effect(infantry_code, position, grounded);
+                let clip = self.emit_death_effect(infantry_code, position, grounded);
                 let kind = if infantry_code == 9 {
                     // The animation owns the replacement. Keep its house and
                     // the ground slot even after the dead row is compacted.
@@ -1428,6 +1433,8 @@ impl Battle {
                         self.tick, u.id, animation, source, u.x, u.y, slot, deck, true,
                     );
                     CombatVisualKind::InfantryMutation { owner: source, animation, position }
+                } else if let Some((animation, sequence)) = clip {
+                    CombatVisualKind::InfantryDeathClip { code: infantry_code, animation, position, sequence }
                 } else {
                     CombatVisualKind::InfantryDeath(infantry_code)
                 };
@@ -2017,6 +2024,9 @@ impl Battle {
     }
 
     fn tick_agent_clock(&mut self, ui: usize) {
+        if self.units[ui].kind == KIND_BASE {
+            self.observe_building_fire(ui);
+        }
         self.agents[ui].walk_visited = false;
         self.visit_foot_attack_mission(ui);
         // Stride age depends on move_cooldown. Sample before spending it.
@@ -2950,6 +2960,7 @@ impl Battle {
     }
 
     fn cull_dead(&mut self) {
+        self.prune_building_fires();
         self.release_lost_hosts();
         if self.occ_dirty {
             // Dirty grid: compact first, then one full paint (indices may be stale).

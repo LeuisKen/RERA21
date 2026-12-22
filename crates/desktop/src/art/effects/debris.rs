@@ -266,10 +266,16 @@ impl Art {
                     wood: wh.wood,
                 })
             });
+            let stationary = !voxel && !flag_yes(table.get(&name, "Bouncer"));
             profile.materials.push(Material {
+                stationary,
                 blast,
                 elasticity: quantity(table, &name, "Elasticity", 0.8).clamp(0, SCALE),
-                duration: number(table, &name, "Duration", 0.) as u32,
+                duration: if stationary {
+                    ticks(&name).max(1)
+                } else {
+                    number(table, &name, "Duration", 0.) as u32
+                },
                 interval: (number(table, &name, "TrailerSeperation", 1.) as u32).max(1),
                 trailer: timed(table.get(&name, "TrailerAnim"), &mut ticks),
                 expire: timed(table.get(&name, "ExpireAnim"), &mut ticks),
@@ -444,7 +450,7 @@ impl Art {
             let Some(sample) = piece.sample else { continue };
             let mut position = sample.position;
             // The initial SHP image is ten leptons below the bounce origin.
-            if sample.age == 0 && matches!(piece.part.body, Body::Frames(..)) {
+            if !sample.stationary && sample.age == 0 && matches!(piece.part.body, Body::Frames(..)) {
                 position[2] -= 10;
             }
             let pos = project(position);
@@ -461,7 +467,9 @@ impl Art {
                     {
                         continue;
                     }
-                    if let Some(cel) = clip.frames[i].get_or_init(|| clip.decode(i)) {
+                    if !sample.stationary
+                        && let Some(cel) = clip.frames[i].get_or_init(|| clip.decode(i))
+                    {
                         let shadow = shadows[i].get_or_init(|| {
                             let mut pixels = vec![0; cel.image.pixels.len()];
                             for (dst, src) in pixels
@@ -650,6 +658,7 @@ mod tests {
         assert_eq!(art.effects.debris.flying.len(), 1);
         for age in [0, 1, 1, 5] {
             let sample = FragmentSample {
+                stationary: false,
                 age,
                 position: [2048, 2048, 30],
                 floor: 0,
@@ -822,6 +831,9 @@ mod tests {
         ];
         assert_eq!(debris_names(&art.rules, "MTNK"), slots);
         assert_eq!(profile.materials.len(), slots.len());
+        for (material, piece) in profile.materials.iter().zip(&plan.pieces) {
+            assert_eq!(material.stationary, piece.is_none());
+        }
         assert_eq!(profile.explosions_ticks.len(), 5);
         assert_eq!(plan.explosions.len(), 5);
         assert_eq!(plan.pieces.len(), slots.len());
@@ -866,6 +878,7 @@ mod tests {
                 samples.insert(
                     loss.first_piece_id + slot as u64,
                     FragmentSample {
+                        stationary: false,
                         age: 1,
                         delay: f.delay,
                         angle: f.angle,

@@ -43,6 +43,8 @@ pub struct Blast {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Material {
+    /// A non-bouncing animation still has a place in the visit order.
+    pub stationary: bool,
     pub blast: Option<Blast>,
     pub elasticity: i32,
     pub duration: u32,
@@ -169,6 +171,22 @@ pub fn voxel_count(maximum: u32, remaining: u32, next: &mut impl FnMut() -> u32)
     (value % maximum.saturating_add(1)).min(remaining)
 }
 
+/// The launch site supplies the lift, independently of the selected art.
+#[derive(Clone, Copy)]
+enum LaunchSite {
+    Blast,
+    Surface,
+}
+
+impl LaunchSite {
+    fn sprite_lift(self) -> i32 {
+        match self {
+            Self::Blast => 20 * SCALE,
+            Self::Surface => 0,
+        }
+    }
+}
+
 impl Profile {
     pub fn roll(&self, next: &mut impl FnMut() -> u32) -> Loss {
         let mut loss = self.roll_pieces(next);
@@ -177,17 +195,36 @@ impl Profile {
     }
 
     pub(crate) fn roll_pieces(&self, next: &mut impl FnMut() -> u32) -> Loss {
-        self.roll_budget(count(self.min, self.max, next), next)
+        self.roll_budget(count(self.min, self.max, next), LaunchSite::Blast, next)
     }
 
-    pub(crate) fn roll_budget(&self, mut remaining: u32, next: &mut impl FnMut() -> u32) -> Loss {
+    pub(crate) fn roll_surface(&self, count: u32, next: &mut impl FnMut() -> u32) -> Loss {
+        self.roll_budget(count, LaunchSite::Surface, next)
+    }
+
+    fn roll_budget(
+        &self,
+        mut remaining: u32,
+        site: LaunchSite,
+        next: &mut impl FnMut() -> u32,
+    ) -> Loss {
         let mut pieces = Vec::new();
         if self.voxel_maximums.is_empty() {
             while remaining > 0 {
                 let Some(index) = pick_piece(self.pieces.len(), next) else {
                     break;
                 };
-                pieces.push((index, self.pieces[index].start(next)));
+                let launch = self.pieces[index];
+                let motion = if self.materials.get(index).is_some_and(|m| m.stationary) {
+                    Motion {
+                        z: site.sprite_lift(),
+                        delay: range(launch.delay.0, launch.delay.1, next).max(1),
+                        ..Motion::default()
+                    }
+                } else {
+                    launch.start_at(site, next)
+                };
+                pieces.push((index, motion));
                 remaining -= 1;
             }
         } else {
@@ -198,7 +235,7 @@ impl Profile {
                     for (index, (&launch, &limit)) in entries.clone().enumerate() {
                         let n = voxel_count(limit, remaining, next);
                         for _ in 0..n {
-                            pieces.push((index, launch.start(next)));
+                            pieces.push((index, launch.start_at(site, next)));
                         }
                         remaining -= n;
                         if remaining == 0 {
@@ -241,6 +278,14 @@ impl Launch {
     }
 
     pub fn start(self, next: &mut impl FnMut() -> u32) -> Motion {
+        self.start_at(LaunchSite::Blast, next)
+    }
+
+    fn start_at(self, site: LaunchSite, next: &mut impl FnMut() -> u32) -> Motion {
+        // All bouncing objects clear the ground. Only sheet fragments from
+        // a wreck or weapon detonation start above that contact plane.
+        const GROUND_CLEARANCE: i32 = 10 * SCALE;
+        let lift = if self.voxel { 0 } else { site.sprite_lift() };
         let delay = range(self.delay.0, self.delay.1, next).max(1);
         let spin = if self.voxel {
             // Angular bounds are authored in degrees but sampled in whole radians.
@@ -259,7 +304,7 @@ impl Launch {
         let mut axis = || range(0, 131_070, next) as i32 - 65_535;
         let [z, y, x] = [axis(), axis(), axis()];
         Motion {
-            z: (if self.voxel { 10 } else { 30 }) * SCALE,
+            z: GROUND_CLEARANCE + lift,
             vx,
             vy,
             vz,
@@ -336,6 +381,40 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_site_changes_landing_time_without_rerolling_motion() {
+        let mut launch = Launch::shp(25 * SCALE, 29 * SCALE, 900, None);
+        launch.vertical.1 = launch.vertical.0;
+        let run = |site| {
+            let mut draws = 0;
+            let motion = launch.start_at(site, &mut || {
+                draws += 1;
+                draws
+            });
+            let mut f = Flight::new(motion, 0, 0, 208);
+            let mut z = [0; 3];
+            for height in &mut z {
+                *height = f.position().2;
+                f.step();
+            }
+            let mut age = z.len();
+            while !f.below(208) && age < 100 {
+                f.step();
+                age += 1;
+            }
+            (motion, draws, z, age)
+        };
+        let (surface, a, z, contact) = run(LaunchSite::Surface);
+        let (blast, b, raised, later) = run(LaunchSite::Blast);
+        assert_eq!(a, b);
+        assert_eq!(Motion { z: blast.z, ..surface }, blast);
+        assert_eq!((z, contact), ([218, 245, 271], 41));
+        assert_eq!((raised, later), ([238, 265, 291], 42));
+        launch.voxel = true;
+        let voxel = launch.start(&mut || 1);
+        assert_eq!(voxel.z, surface.z);
+    }
 
     #[test]
     fn measured_three_piece_launch_keeps_the_body_and_shadow_together() {

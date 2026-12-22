@@ -108,7 +108,7 @@ struct ImpactArt {
 }
 
 impl ImpactArt {
-    fn selector(&self) -> ImpactTiming {
+    fn selector<T: Default>(&self) -> ImpactTiming<T> {
         ImpactTiming {
             conventional: self.conventional,
             demolition: self.demolition,
@@ -217,7 +217,7 @@ impl WeaponIndex {
 
     /// Profile IDs start at one. Keep duplicate and unavailable animation entries
     /// in their original damage bands, but only read each asset once per scenario.
-    pub fn impact_timing(&self, mut lifetime: impl FnMut(&str) -> u32) -> Vec<ImpactTiming> {
+    pub fn impact_timing<T: Default + Copy>(&self, mut lifetime: impl FnMut(&str) -> T) -> Vec<ImpactTiming<T>> {
         let mut seen = BTreeMap::new();
         let mut ticks = |stem: &[u8; 16]| {
             let mut key = *stem;
@@ -227,11 +227,11 @@ impl WeaponIndex {
                     .ok()
                     .map(|name| name.trim_end_matches('\0'))
                     .filter(|name| !name.is_empty())
-                    .map_or(0, &mut lifetime)
+                    .map_or_else(T::default, &mut lifetime)
             })
         };
         self.impact_art.iter().map(|art| {
-            let mut timing = art.selector();
+            let mut timing = art.selector::<T>();
             timing.land = art.frames.iter().map(&mut ticks).collect();
             if timing.conventional {
                 timing.water = self.splash.iter().map(&mut ticks).collect();
@@ -258,7 +258,7 @@ impl WeaponIndex {
         };
         let water = art.conventional && effect.contact == ShotContact::Water;
         let frames = if water { &self.splash } else { &art.frames };
-        let anim = art.selector().index(shot, frames.len()).map_or([0; 16], |i| frames[i]);
+        let anim = art.selector::<u32>().index(shot, frames.len()).map_or([0; 16], |i| frames[i]);
         (anim, flash)
     }
 
@@ -1141,6 +1141,16 @@ mod tests {
         assert!(profile("pulse").electromagnetic);
         assert!(profile("light").land.is_empty());
         assert!(profile("light").water.is_empty());
+
+        let clocks = WeaponIndex::build(&lookup).impact_timing(|name| match name {
+            "Puff" => (12, 2),
+            "Big" => (14, 1),
+            "Foam" => (4, 4),
+            _ => (0, 0),
+        });
+        let splash = &clocks[lookup.impact_ids["splash"] as usize - 1];
+        assert_eq!(splash.land, [(12, 2), (0, 0), (14, 1)]);
+        assert_eq!(splash.water, [(4, 4), (14, 1)]);
     }
 
     #[test]

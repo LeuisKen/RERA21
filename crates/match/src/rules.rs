@@ -2483,7 +2483,7 @@ fn parse_dock_allows(
 pub fn general_animations<'a>(field: &str, raw: &'a str) -> impl Iterator<Item = &'a str> + Clone {
     const PAYLOAD: usize = 128 - 1;
     let mut end = raw.len();
-    if end > PAYLOAD && ["MetallicDebris", "BridgeExplosions", "WeatherConClouds", "WeatherConBolts"]
+    if end > PAYLOAD && ["MetallicDebris", "BridgeExplosions", "WeatherConClouds", "WeatherConBolts", "DamageFireTypes"]
         .iter().any(|name| field.eq_ignore_ascii_case(name))
     {
         end = PAYLOAD;

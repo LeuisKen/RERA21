@@ -50,6 +50,14 @@ impl Battle {
         }
     }
 
+    pub fn set_death_sequence(&mut self, code: u8, sequence: super::DeathSequence) {
+        let i = usize::from(code);
+        if self.field.death_sequences.len() <= i {
+            self.field.death_sequences.resize(i + 1, Default::default());
+        }
+        self.field.death_sequences[i] = sequence;
+    }
+
     pub fn set_death_marks(&mut self, marks: Vec<Option<GroundEffect>>) {
         self.field.death_marks = marks;
     }
@@ -61,15 +69,20 @@ impl Battle {
         code: u8,
         [x, y, z]: [i32; 3],
         grounded: bool,
-    ) {
+    ) -> Option<(u64, super::DeathSequence)> {
         let slot = usize::from(code);
+        let sequence = self.field.death_sequences.get(slot).copied().unwrap_or_default();
+        let animation = self.admit_timed_animation(sequence.duration(), sequence.step);
+        let clock = (animation != 0).then_some((animation, sequence));
         let source = self.field.gas_emitters.get(slot).copied().flatten();
         let mark = self.field.death_marks.get(slot).copied().flatten().filter(|_| grounded);
         let Some(delay) = source.map(|e| e.delay).or_else(|| mark.map(|m| m.delay)) else {
-            return;
+            return clock;
         };
         // The first animation frame follows the death step.
         self.field.gas_pending.push(GasPending {
+            animation,
+            contact_age: delay,
             tick: self.tick.saturating_add(delay).saturating_add(1),
             count: source.map_or(0, |e| e.count),
             profile: source.map(|e| e.profile),
@@ -82,6 +95,7 @@ impl Battle {
             y_lep: y + LEPTONS / 2,
             z_lep: z,
         });
+        clock
     }
 
     /// Presentation reads current positions, even after a batch of steps.
@@ -126,6 +140,14 @@ impl Battle {
                 self.field.gas_pending[pending] = e;
                 pending += 1;
                 continue;
+            }
+            if e.animation != 0 {
+                let Some(age) = self.impact_logic_age(e.animation) else { continue };
+                if age < e.contact_age {
+                    self.field.gas_pending[pending] = e;
+                    pending += 1;
+                    continue;
+                }
             }
             self.field.gas.reserve(usize::from(e.count));
             for _ in 0..e.count {

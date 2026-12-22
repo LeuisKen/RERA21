@@ -85,6 +85,13 @@ impl Battle {
         if !rules.player_scatter && !trained && !self.computer_controlled(i) {
             return;
         }
+        // Opportunity fire keeps the navigation order idle. A sentry with
+        // a live firing contact still holds its ground between shots.
+        if let Order::Guard { target } = self.weapon_order(i)
+            && self.maneuver_target_valid(i, target)
+        {
+            return;
+        }
         // An available counter takes priority over evasion. Existing fire
         // admission decides whether to hold position or pursue the attacker.
         if self.has_weapon(i)
@@ -285,6 +292,126 @@ mod tests {
         b.scatter_on_wound(0, 2, SIDE_PLAYER);
         assert_eq!(b.agents[0].order, Order::Move { x: 5, y: 5 });
         assert_eq!(b.scenario_rng, before);
+    }
+
+    fn drive_sentry() -> Battle {
+        let mut b = sentry(SIDE_ENEMY);
+        b.set_campaign(true);
+        b.set_ground_move_ticks(9);
+        b.set_infantry_attack_ticks(14);
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        b.visit_mobile_mission(0);
+        b.tick += 1;
+        b
+    }
+
+    fn hit_sentry(b: &mut Battle) {
+        let hp = b.units[0].hp;
+        let index = b.shot_buf.len();
+        b.collect_shot(1, 1, 4, 4);
+        assert!(b.fire_shot(index, 1, 0));
+        assert!(b.units[0].hp < hp && b.units[0].hp > 0);
+    }
+
+    #[test]
+    fn drive_reply_inherits_guard_then_visits_attack_independently_of_reloading() {
+        let mut b = drive_sentry();
+        let mut due = b.agents[0].scan.visit;
+        assert!(due > b.tick);
+        b.agents[0].cooldown = 80;
+        for _ in 0..2 {
+            hit_sentry(&mut b);
+            assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+            let mut expected = b.scenario_rng.clone();
+            b.visit_mobile_mission(0);
+            assert_eq!(b.agents[0].scan.visit, due);
+            assert_eq!(b.scenario_rng, expected);
+            b.tick = due;
+            b.visit_mobile_mission(0);
+            due += 14 + expected.range(0..=2);
+            b.visit_mobile_mission(0);
+            assert_eq!(b.agents[0].scan.visit, due);
+            assert_eq!(b.scenario_rng, expected);
+            b.tick += 1;
+        }
+    }
+
+    #[test]
+    fn held_reply_keeps_guard_and_an_explicit_route_replaces_the_reply_clock() {
+        let mut b = drive_sentry();
+        b.agents[0].maneuver = Maneuver::Hold;
+        hit_sentry(&mut b);
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        b.agents[0].cooldown = 19;
+        b.tick = b.agents[0].scan.visit;
+        let before = b.scenario_rng.clone();
+        b.visit_mobile_mission(0);
+        assert_eq!(b.agents[0].scan.visit, b.tick + 19);
+        assert_eq!(b.scenario_rng, before);
+
+        let mut b = drive_sentry();
+        hit_sentry(&mut b);
+        assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+        b.agents[0].order = Order::Move { x: 6, y: 4 };
+        let mut expected = b.scenario_rng.clone();
+        b.visit_mobile_mission(0);
+        assert_eq!(b.agents[0].scan.visit, b.tick + 9 + expected.range(0..=2));
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
+    fn friendly_hit_scatters_an_idle_miner_only_without_a_live_firing_contact() {
+        let tank = |id, side, x| Unit {
+            id,
+            side,
+            kind: KIND_TANK,
+            x,
+            y: 4,
+            hp: 100,
+        };
+        for (acquire, alive, scatter) in [
+            (false, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut b = Battle::new(
+                8,
+                8,
+                vec![
+                    tank(1, SIDE_ENEMY, 4),
+                    tank(2, SIDE_ENEMY, 2),
+                    tank(3, SIDE_PLAYER, 3),
+                ],
+                vec![false; 64],
+            );
+            b.set_worker(1, true);
+            b.scenario_ground_guard(1, 26);
+            b.set_passive_search(27, None);
+            assert!(b.configure_abilities(
+                1,
+                UnitAbilityBind {
+                    opportunity_fire: true,
+                    ..Default::default()
+                }
+            ));
+            b.tick = 94;
+            if acquire {
+                b.visit_opportunity(0);
+                assert_eq!(b.weapon_order(0), Order::Guard { target: 3 });
+            }
+            if !alive {
+                // Damage can invalidate a target before the next search.
+                b.units[2].hp = 0;
+            }
+            b.agents[0].cooldown = 12;
+            assert_eq!(b.agents[0].order, Order::Idle);
+            let before = b.scenario_rng.clone();
+            b.scatter_on_wound(0, 2, SIDE_ENEMY);
+            assert_eq!(b.agents[0].maneuver == Maneuver::GuardMove, scatter);
+            assert_eq!(matches!(b.agents[0].order, Order::Move { .. }), scatter);
+            assert_eq!(b.scenario_rng, before);
+        }
     }
 
     #[test]

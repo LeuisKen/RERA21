@@ -16,28 +16,46 @@ pub(super) fn power_art(lib: &Library, art: &Ini, name: &str) -> (u32, u32, u16)
     let stem = art.get(name, "Image").unwrap_or(name).trim();
     let Ok(bytes) = lib.read(&format!("{}.shp", stem.to_ascii_lowercase())) else { return (0, 0, 0) };
     let Ok(shp) = Shp::parse(&bytes) else { return (0, 0, 0) };
-    let rate = art.get(name, "Rate").and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&v| v > 0).unwrap_or(900);
-    let step = (900 / rate).max(1);
-    (sequence_ticks(art, name, shp.frame_count()) / step, step, shp.height as u16)
+    let (duration, step) = sequence_clock(art, name, shp.frame_count());
+    (duration / step, step, shp.height as u16)
+}
+
+pub(super) fn death_sequence(
+    art: &Ini,
+    name: &str,
+    frames: u32,
+    step: u32,
+) -> rera21_match::battle::DeathSequence {
+    let value = |key| art.get(name, key).and_then(|v| v.trim().parse::<u32>().ok());
+    let first = value("Start").unwrap_or(0);
+    let relative = |key, default| value(key).map_or(default, |i| i.saturating_sub(first));
+    rera21_match::battle::DeathSequence::new(
+        frames, step, relative("LoopStart", 0), relative("LoopEnd", frames),
+        value("LoopCount").unwrap_or(1),
+    )
 }
 
 pub(super) fn animation_ticks(lib: &Library, art: &Ini, name: &str) -> u32 {
-    let image = art.get(name, "Image").unwrap_or(name).trim();
-    let file = format!("{}.shp", image.to_ascii_lowercase());
-    let Ok(bytes) = lib.read(&file) else { return 0 };
-    let Ok(shp) = Shp::parse(&bytes) else { return 0 };
-    sequence_ticks(art, name, shp.frame_count())
+    animation_clock(lib, art, name).0
 }
 
-fn sequence_ticks(art: &Ini, name: &str, frame_count: usize) -> u32 {
+/// Total playable ticks and the time between frame changes.
+pub(super) fn animation_clock(lib: &Library, art: &Ini, name: &str) -> (u32, u32) {
+    let image = art.get(name, "Image").unwrap_or(name).trim();
+    let file = format!("{}.shp", image.to_ascii_lowercase());
+    let Ok(bytes) = lib.read(&file) else { return (0, 0) };
+    let Ok(shp) = Shp::parse(&bytes) else { return (0, 0) };
+    sequence_clock(art, name, shp.frame_count())
+}
+
+fn sequence_clock(art: &Ini, name: &str, frame_count: usize) -> (u32, u32) {
     let field = |key: &str| art.get(name, key).and_then(|v| v.trim().parse::<usize>().ok());
     let first = field("Start").unwrap_or(0);
     let end = field("End").filter(|&end| end > first).unwrap_or(frame_count).min(frame_count);
     // Each cel reloads a whole-step timer, matching the desktop impact clip.
     let rate = field("Rate").filter(|&rate| rate > 0).unwrap_or(900);
     let visits = (900 / rate).max(1);
-    (end.saturating_sub(first) * visits) as u32
+    ((end.saturating_sub(first) * visits) as u32, visits as u32)
 }
 
 fn template(rules: &Ini, id: usize, name: &str) -> Option<FieldSmudge> {
@@ -200,13 +218,13 @@ mod tests {
               [Unset]\nEnd=0\nRate=0\n[Fast]\nRate=1800\n",
         )
         .unwrap();
-        assert_eq!(sequence_ticks(&art, "Puff", 12), 12);
-        assert_eq!(sequence_ticks(&art, "Flash", 12), 10);
-        assert_eq!(sequence_ticks(&art, "Short", 6), 8);
-        assert_eq!(sequence_ticks(&art, "Empty", 12), 0);
-        assert_eq!(sequence_ticks(&art, "Unset", 7), 7);
-        assert_eq!(sequence_ticks(&art, "Fast", 4), 4);
-        assert_eq!(sequence_ticks(&art, "NoSection", 14), 14);
+        assert_eq!(sequence_clock(&art, "Puff", 12), (12, 1));
+        assert_eq!(sequence_clock(&art, "Flash", 12), (10, 2));
+        assert_eq!(sequence_clock(&art, "Short", 6), (8, 4));
+        assert_eq!(sequence_clock(&art, "Empty", 12), (0, 1));
+        assert_eq!(sequence_clock(&art, "Unset", 7), (7, 1));
+        assert_eq!(sequence_clock(&art, "Fast", 4), (4, 1));
+        assert_eq!(sequence_clock(&art, "NoSection", 14), (14, 1));
     }
 
     #[test]
@@ -218,5 +236,26 @@ mod tests {
             authored(&map, &rules, 10, 10),
             vec![(4, 4, 2, 2, 2, true, false), (1, 2, 3, 1, 1, false, true)]
         );
+    }
+}
+
+#[cfg(test)]
+mod death_clock_tests {
+    use super::*;
+
+    #[test]
+    fn repeats_the_authored_interval_then_plays_the_remaining_frames_once() {
+        let ini = Ini::parse(
+            b"[Charge]\nLoopEnd=3\nLoopCount=5\n[Slow]\nStart=2\nLoopStart=3\nLoopEnd=5\nLoopCount=2\n",
+        ).unwrap();
+        let charge = death_sequence(&ini, "Charge", 15, 1);
+        assert_eq!(charge.duration(), 27);
+        let played: Vec<_> = (0..27).map(|t| charge.image_age(t)).collect();
+        assert_eq!(&played[..15], &[0, 1, 2].repeat(5));
+        assert!(played[15..].iter().copied().eq(3..15));
+        assert_eq!(charge.image_age(27), 15);
+        let slow = death_sequence(&ini, "Slow", 4, 2);
+        assert_eq!(slow.duration(), 12);
+        assert!((0..12).map(|t| slow.image_age(t) / 2).eq([0,0,1,1,2,2,1,1,2,2,3,3]));
     }
 }

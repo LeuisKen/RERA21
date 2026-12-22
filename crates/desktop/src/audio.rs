@@ -78,7 +78,7 @@ impl Settings {
 pub(crate) enum AnimationKey {
     Placement(u32),
     Attachment(u32, u8),
-    Fire(u32, u32),
+    Fire(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1613,6 +1613,61 @@ mod tests {
     }
 
     #[test]
+    fn reactor_release_reserves_the_walk_on_exit_and_visits_guard_after_landing() {
+        let mut b = busy_reactor();
+        b.set_unload_ticks(14);
+        for _ in 0..300 {
+            if b.cargo_count(3) == 2 { break; }
+            b.tick();
+        }
+        assert_eq!(b.cargo_count(3), 2);
+        assert!(b.exit_building(3));
+        let mut release_at = b.tick + 1;
+        let mut landings = Vec::new();
+        for id in [2, 1] {
+            while b.tick < release_at {
+                assert!(b.is_carried(id));
+                b.tick();
+            }
+            let i = b.index_of(id).unwrap();
+            let u = b.units[i];
+            assert_eq!((u.x, u.y), (4, 8));
+            assert_eq!(b.agents[i].maneuver, Maneuver::WalkMove);
+            assert_eq!(b.agents[i].order, Order::Move { x: u.x, y: u.y });
+            let ([x, y, _], _) = b.surface_position(id).unwrap();
+            assert_eq!(((x + 128) / 256, (y + 128) / 256), (5, 7));
+            let spot = b.unit_sub_cell(id).unwrap();
+            assert_eq!(b.occ_subs.sub_slots(u.x, u.y).unwrap().get(spot), Some(id));
+            let duration = b.stride_ticks(id);
+            assert!(duration > 1);
+            assert_eq!(b.stride_age(id), 0);
+            let arrival = release_at + u32::from(duration);
+            assert_eq!(b.agents[i].motion.walk_arrival, arrival);
+            landings.push((arrival, id, spot));
+            b.scenario_ground_guard(id, 26);
+            if id == 2 {
+                release_at = b.entries.unloading[0].next;
+                assert!(release_at < arrival);
+            }
+            let next = b.walk_samples(i)[1];
+            b.tick();
+            assert_eq!(b.stride_age(id), 1);
+            assert_eq!(b.walk_samples(b.index_of(id).unwrap())[0], next);
+        }
+        assert_ne!(landings[0].2, landings[1].2);
+        landings.sort_unstable();
+        for (arrival, id, spot) in landings {
+            while b.tick < arrival { b.tick(); }
+            let i = b.index_of(id).unwrap();
+            assert_eq!(b.unit_sub_cell(id), Some(spot));
+            assert_eq!(b.agents[i].order, Order::Idle);
+            assert_eq!(b.agents[i].scan.visit, arrival + 1);
+            b.tick();
+            assert!((26..=28).contains(&(b.agents[i].scan.visit - b.tick)));
+        }
+    }
+
+    #[test]
     fn reactor_unloads_only_the_head_then_walks_outward_and_sounds_once_per_transfer() {
         use crate::battle::CombatVisualKind;
         let mut b = Battle::new(

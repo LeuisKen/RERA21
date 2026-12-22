@@ -7,6 +7,8 @@ pub use plan::{PlanBlock, PlannedOrder};
 pub use rera21_sim::battle::{GrapplePose, MemberAction};
 mod bindings;
 mod construction;
+mod damage_fire;
+pub use rera21_sim::battle::damage_fire::{DamageFireClip, DamageFireSample};
 mod sale;
 pub use sale::SaleCue;
 mod camouflage;
@@ -26,7 +28,7 @@ mod radial;
 pub use radial::RadialIndicator;
 pub use smudges::{GroundMarks, GroundEffect};
 pub use rera21_sim::battle::{FragmentEffect, FragmentSample, GasEmitter, GasProfile, GasSample};
-pub use rera21_sim::battle::FieldSmudge;
+pub use rera21_sim::battle::{DeathSequence, FieldSmudge};
 pub use rera21_sim::combat::debris;
 pub use environment::SceneLight;
 mod harvest;
@@ -3275,9 +3277,14 @@ impl BattleSession {
         self.visuals.drain(..)
     }
 
-    pub fn configure_impact_timing(&mut self, lifetime: impl FnMut(&str) -> u32) {
+    pub fn configure_impact_timing(&mut self, mut lifetime: impl FnMut(&str) -> u32) {
+        self.configure_impact_clocks(|name| (lifetime(name), 1));
+    }
+
+    /// Bind total duration and the per-frame timer for each impact image.
+    pub fn configure_impact_clocks(&mut self, clock: impl FnMut(&str) -> (u32, u32)) {
         if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
-            battle.set_impact_timing(rules.weapons.impact_timing(lifetime));
+            battle.set_impact_clocks(rules.weapons.impact_timing(clock));
         }
     }
 
@@ -3292,6 +3299,12 @@ impl BattleSession {
         if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
             battle.set_ion_ticks(ion_ticks);
             self.bindings.abilities_mut().bind_mutation(battle, rules, animation);
+        }
+    }
+
+    pub fn configure_death_sequence(&mut self, code: u8, sequence: DeathSequence) {
+        if let Some(battle) = &mut self.battle {
+            battle.set_death_sequence(code, sequence);
         }
     }
 

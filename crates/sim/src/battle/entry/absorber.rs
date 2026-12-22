@@ -134,15 +134,18 @@ impl Battle {
                 self.try_absorber_exit(ti, rider.id);
             }
             let interval = self.next_mission_interval(self.unload_ticks);
-            // The released walker is appended after the building. Move
-            // dispatches now, with physical travel starting on its next step.
+            // The normal movement pass has already run. The released walker
+            // still owns a turn after the building: reserve the next spot now
+            // and leave the first physical advance to the next clock update.
             if let Some(ui) = self.index_of(rider.id)
                 && matches!(self.agents[ui].order, Order::Move { .. })
             {
                 self.start_move_maneuver(ui, true);
                 if self.agents[ui].maneuver == super::Maneuver::WalkMove {
+                    self.agents[ui].walk_visited = false;
                     self.agents[ui].scan.visit = self.tick;
-                    self.visit_walk_move(ui);
+                    self.ensure_occupancy();
+                    self.resolve_movers(ui..ui + 1, false);
                 }
             }
             if self.cargo_count(job.building) == 0 {
@@ -154,19 +157,12 @@ impl Battle {
         }
     }
 
-    fn absorber_step_open(&mut self, side: u8, x: i32, y: i32) -> bool {
+    fn absorber_step_open(&self, id: u32, side: u8, x: i32, y: i32) -> bool {
         let Some(cell) = self.cell_index(x, y) else { return false };
-        if !self.cell_playable(x, y) || !self.terrain_passable(x, y, MOBILITY_LAND) {
-            return false;
-        }
-        let mark = self.layer_mark(cell, MOBILITY_LAND);
-        if mark != 0
-            && (!self.mark_is_living_infantry(mark)
-                || !self.orders_allied(self.units[mark as usize - 1].side, side))
-        {
-            return false;
-        }
-        self.infantry_sub_free_at(x, y)
+        // Both the door and the outbound stride need a real walking spot.
+        // The center reserved for map placement is not an extra exit slot.
+        self.cell_playable(x, y) && self.terrain_passable(x, y, MOBILITY_LAND)
+            && self.walk_cell_open(cell, false, id, side)
     }
 
     fn try_absorber_exit(&mut self, ti: usize, passenger: u32) {
@@ -183,8 +179,9 @@ impl Battle {
             let (dx, dy) = scatter_delta(start, offset);
             let (x, y) = (host.x + dx, host.y + dy);
             let beyond = (x + dx, y + dy);
-            if (strict && !self.absorber_step_open(host.side, beyond.0, beyond.1))
-                || !self.absorber_step_open(host.side, x, y)
+            if (strict && !self.absorber_step_open(passenger, host.side, beyond.0, beyond.1))
+                || !self.absorber_step_open(passenger, host.side, x, y)
+                || self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|cell| cell.has_bridge())
             {
                 if strict && offset == 7 {
                     strict = false;
@@ -192,10 +189,6 @@ impl Battle {
                 } else {
                     offset += 1;
                 }
-                continue;
-            }
-            if self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|cell| cell.has_bridge()) {
-                offset += 1;
                 continue;
             }
             let Some(sub) = self.choose_infantry_slot(passenger, (x, y), false, 0, false) else {
@@ -222,6 +215,39 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn occupied_walking_spots_reroute_the_exit_without_random_probes() {
+        let unit = |id, side, kind, x, y| Unit { id, side, kind, x, y, hp: default_hp(kind) };
+        // The first direction has a full door or a full destination. The
+        // next direction is open, with the same random budget in both cases.
+        for (x, y) in [(2, 4), (1, 5)] {
+            let mut b = Battle::new(7, 7, vec![
+                unit(1, SIDE_PLAYER, KIND_BASE, 3, 3),
+                unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
+                unit(3, SIDE_ENEMY, KIND_BASE, 6, 6),
+                unit(4, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                unit(5, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                unit(6, SIDE_PLAYER, KIND_INFANTRY, x, y),
+            ], vec![false; 49]);
+            b.set_campaign(true);
+            assert!(b.reserve_structure(1, 2, 2));
+            assert!(b.configure_quarters(1, Quarters { infantry_absorb: true, ..Default::default() }));
+            assert!(b.configure_lift(1, 5, 1, 1));
+            b.seed_infantry_spots(&[(4, 2), (5, 3), (6, 4)]);
+            assert!(b.enter(&[2], 1, BuildingUse::BioReactor));
+            assert!(b.exit_building(1));
+            let mut expected = b.scenario_rng.clone();
+            expected.range(0..=3); // One actual doorway spot.
+            expected.range(0..=2); // Unload interval.
+            b.tick_entries();
+            assert_eq!(b.scenario_rng, expected);
+            let i = b.index_of(2).unwrap();
+            assert_eq!((b.units[i].x, b.units[i].y), (2, 3));
+            assert_eq!(b.agents[i].order, Order::Move { x: 1, y: 3 });
+            assert_eq!(b.occ_subs.sub_slots(x, y).unwrap().occupied_count(), 3);
+        }
+    }
+
+    #[test]
     fn blocked_unload_keeps_its_seat_and_retries_the_single_cell_exit() {
         let unit = |id, side, kind, x, y| Unit { id, side, kind, x, y, hp: default_hp(kind) };
         let mut battle = Battle::new(7, 7, vec![
@@ -238,7 +264,14 @@ mod tests {
         assert!(battle.is_carried(2));
         assert_eq!(battle.combat_visuals().len(), 1);
         battle.blocked[3 * 7 + 2] = false;
-        battle.tick = battle.entries.unloading[0].next;
+        let due = battle.entries.unloading[0].next;
+        let before = battle.scenario_rng.clone();
+        battle.tick = due - 1;
+        battle.tick_entries();
+        assert!(battle.is_carried(2));
+        assert_eq!(battle.scenario_rng, before);
+        assert_eq!(battle.combat_visuals().len(), 1);
+        battle.tick = due;
         battle.tick_entries();
         let i = battle.index_of(2).unwrap();
         assert_eq!((battle.units[i].x, battle.units[i].y), (2, 3));

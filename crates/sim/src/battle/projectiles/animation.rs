@@ -5,15 +5,15 @@ use crate::battle::GroundEffect;
 use alloc::vec::Vec;
 
 #[derive(Debug, Default)]
-pub struct ImpactTiming {
+pub struct ImpactTiming<T = u32> {
     pub conventional: bool,
     pub demolition: bool,
     pub electromagnetic: bool,
-    pub land: Vec<u32>,
-    pub water: Vec<u32>,
+    pub land: Vec<T>,
+    pub water: Vec<T>,
 }
 
-impl ImpactTiming {
+impl<T> ImpactTiming<T> {
     /// Select the same slot for the simulation timer and presentation.
     pub fn index(&self, shot: &Shot, len: usize) -> Option<usize> {
         let effect = shot.effect;
@@ -37,13 +37,13 @@ impl ImpactTiming {
         )
     }
 
-    fn duration(&self, shot: &Shot) -> u32 {
+    fn clip(&self, shot: &Shot) -> Option<&T> {
         let frames = if self.conventional && shot.effect.contact == ShotContact::Water {
             &self.water
         } else {
             &self.land
         };
-        self.index(shot, frames.len()).map_or(0, |i| frames[i])
+        self.index(shot, frames.len()).map(|i| &frames[i])
     }
 }
 
@@ -53,18 +53,28 @@ pub(super) struct Animation {
     pub before: usize,
     pub(super) id: u64,
     duration: u32,
-    visits: u32,
+    elapsed: u32,
+    frame_ticks: u32,
 }
 
 impl Animation {
     fn logical_age(&self) -> u32 {
-        self.visits.saturating_sub(1)
+        self.elapsed.saturating_sub(1)
     }
 
-    pub fn finished(&mut self) -> bool {
-        // The first visit initializes the clock without advancing the image.
-        self.visits = self.visits.saturating_add(1);
-        self.visits > self.duration.max(1)
+    pub(super) fn finished(&mut self, held: bool) -> bool {
+        // The timer starts at birth, including a skipped first visit for
+        // multi-tick frames. Only the actual frame change needs a visit.
+        // A missed deadline waits, then reloads from that visit, without
+        // catching up multiple images. Single-tick clips count visits.
+        if held
+            && (self.frame_ticks <= 1
+                || (self.elapsed != 0 && self.elapsed % self.frame_ticks == 0))
+        {
+            return false;
+        }
+        self.elapsed = self.elapsed.saturating_add(1);
+        self.elapsed > self.duration.max(1)
     }
 }
 
@@ -86,7 +96,13 @@ pub(super) struct GroundPass {
 }
 
 impl GroundPass {
-    pub(super) fn visit(&mut self, battle: &mut Battle, animation: Animation, done: bool) {
+    pub(super) fn visit(
+        &mut self,
+        battle: &mut Battle,
+        animation: Animation,
+        done: bool,
+        held: bool,
+    ) {
         while let Some(&mark) = battle.projectiles.ground_contacts.get(self.read) {
             if mark.id > animation.id {
                 break;
@@ -96,7 +112,10 @@ impl GroundPass {
             if mark.id < animation.id || done {
                 continue;
             }
-            if battle.tick_count() >= mark.due && animation.logical_age() >= mark.effect.delay {
+            if !held
+                && battle.tick_count() >= mark.due
+                && animation.logical_age() >= mark.effect.delay
+            {
                 battle.field_apply_ground_effect(mark.x, mark.y, mark.effect);
             } else {
                 battle.projectiles.ground_contacts[self.write] = mark;
@@ -149,6 +168,22 @@ impl Battle {
     }
 
     pub fn set_impact_timing(&mut self, timings: Vec<ImpactTiming>) {
+        self.set_impact_clocks(
+            timings
+                .into_iter()
+                .map(|timing| ImpactTiming {
+                    conventional: timing.conventional,
+                    demolition: timing.demolition,
+                    electromagnetic: timing.electromagnetic,
+                    land: timing.land.into_iter().map(|ticks| (ticks, 1)).collect(),
+                    water: timing.water.into_iter().map(|ticks| (ticks, 1)).collect(),
+                })
+                .collect(),
+        );
+    }
+
+    /// Per damage band: total playable ticks and ticks per image.
+    pub fn set_impact_clocks(&mut self, timings: Vec<ImpactTiming<(u32, u32)>>) {
         self.projectiles.timings = timings;
     }
 
@@ -174,7 +209,7 @@ impl Battle {
     pub fn note_player_move_flash(&mut self) {
         let ticks = self.projectiles.local_move_flash_ticks;
         if ticks != 0 {
-            self.insert_animation(ticks, 1);
+            self.insert_animation(ticks, 1, 1);
         }
     }
 
@@ -194,25 +229,34 @@ impl Battle {
     /// Timed objects share the ordered visit pass with in-flight projectiles.
     /// Expiration can defer the next object's visit even when no image is drawn.
     pub(in crate::battle) fn admit_animation(&mut self, duration: u32) -> u64 {
+        self.admit_timed_animation(duration, 1)
+    }
+
+    pub(in crate::battle) fn admit_timed_animation(
+        &mut self,
+        duration: u32,
+        frame_ticks: u32,
+    ) -> u64 {
         if duration == 0 {
             return 0;
         }
-        self.queue_animation(duration)
+        self.insert_animation(duration, 0, frame_ticks)
     }
 
     /// A named effect with no image still has an initial logical visit.
     pub(super) fn queue_animation(&mut self, duration: u32) -> u64 {
-        self.insert_animation(duration, 0)
+        self.insert_animation(duration, 0, 1)
     }
 
-    fn insert_animation(&mut self, duration: u32, visits: u32) -> u64 {
+    fn insert_animation(&mut self, duration: u32, elapsed: u32, frame_ticks: u32) -> u64 {
         let p = &mut self.projectiles;
         p.animation_id += 1;
         p.animations.push(Animation {
             before: p.flights.len(),
             id: p.animation_id,
             duration,
-            visits,
+            elapsed,
+            frame_ticks: frame_ticks.max(1),
         });
         p.animation_id
     }
@@ -254,8 +298,8 @@ impl Battle {
         else {
             return;
         };
-        let duration = timing.duration(shot);
-        let id = self.admit_animation(duration);
+        let (duration, frame_ticks) = timing.clip(shot).copied().unwrap_or_default();
+        let id = self.admit_timed_animation(duration, frame_ticks);
         self.projectiles.impacts[index].effect.animation_id = id;
     }
 }
@@ -264,6 +308,53 @@ impl Battle {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn impact_timer_starts_even_when_its_first_visit_is_skipped() {
+        let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
+        b.queue_animation(1);
+        b.visit_projectiles(0);
+        // Removing the previous object skips the new impact at birth.
+        // When the impact expires, the following timer in turn misses a visit.
+        let impact = b.admit_timed_animation(4, 2);
+        let tail = b.admit_animation(7);
+        for ages in [
+            [Some(0), Some(0)],
+            [Some(1), Some(1)],
+            [Some(2), Some(2)],
+            [Some(3), Some(3)],
+            [None, Some(3)],
+        ] {
+            b.tick += 1;
+            b.visit_projectiles(0);
+            assert_eq!([impact, tail].map(|id| b.impact_age(id)), ages);
+        }
+    }
+
+    #[test]
+    fn only_a_due_frame_waits_for_a_visit_and_restarts_its_timer_once() {
+        let mut fx = Animation {
+            before: 0,
+            id: 1,
+            duration: 6,
+            elapsed: 0,
+            frame_ticks: 2,
+        };
+        for (held, age) in [
+            (false, Some(0)),
+            (true, Some(1)), // The timer runs between frames.
+            (true, Some(1)), // The next image is due but cannot advance.
+            (true, Some(1)),
+            (false, Some(2)),
+            (false, Some(3)),
+            (false, Some(4)),
+            (true, Some(5)),
+            (true, Some(5)), // Completion also needs a visit.
+            (false, None),
+        ] {
+            assert_eq!((!fx.finished(held)).then(|| fx.logical_age()), age);
+        }
+    }
 
     #[test]
     fn ground_contact_waits_for_an_actual_visit_and_drops_when_clip_ends_early() {

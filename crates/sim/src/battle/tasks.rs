@@ -38,6 +38,7 @@ impl Battle {
         // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
         self.tick_charges();
         self.tick_cooldowns();
+        self.ignite_buildings();
         self.tick_control();
         self.tick_abilities();
 

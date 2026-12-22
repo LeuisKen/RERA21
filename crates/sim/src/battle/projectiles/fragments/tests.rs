@@ -55,7 +55,11 @@ fn lightning_throws_metal_only_for_disturbed_ground_or_exposed_material() {
         if let Some((_, source, burst)) = burst {
             assert_eq!(source, Source::Metallic);
             assert!((2..=4).contains(&burst.pieces.len()));
-            assert!(b.fragment_sample(burst.first_piece_id).is_some());
+            for (slot, (_, motion)) in burst.pieces.iter().enumerate() {
+                let sample = b.fragment_sample(burst.first_piece_id + slot as u64).unwrap();
+                assert_eq!(motion.z, 10 * SCALE);
+                assert_eq!(sample.position[2], burst.origin[2] + 10);
+            }
         }
     }
     let mut b = flat(4, 4, vec![]);
@@ -90,7 +94,8 @@ fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
     for (event, id, burst) in bursts {
         assert_eq!((event.kind, id), (CombatVisualKind::ImpactDebris, crate::combat::debris::Source::Weapon(1)));
         assert!((1..3).contains(&burst.pieces.len()));
-        assert!(b.fragment_sample(burst.first_piece_id).is_some());
+        let first = b.fragment_sample(burst.first_piece_id).unwrap();
+        assert_eq!(first.position[2], burst.origin[2] + 30);
     }
     assert_eq!(b.units[0].hp, 100);
     assert!(b.combat_loss(2).is_none());
@@ -492,4 +497,32 @@ fn contact_damage_uses_physical_distance_armor_and_warhead_spread_without_an_ext
         assert!(b.hits().is_empty());
         assert!(b.fragment_effects().is_empty());
     }
+}
+
+#[test]
+fn stationary_debris_uses_an_animation_slot_without_a_ballistic_draw() {
+    let material = Material {
+        stationary: true,
+        duration: 1,
+        ..Material::default()
+    };
+    let profile = Profile {
+        min: 1,
+        max: 2,
+        pieces: vec![Launch::shp(15_000, 3_500, 900, None)],
+        materials: vec![material],
+        ..Profile::default()
+    };
+    let mut unexpected = || panic!("one fixed-rate, non-bouncing animation");
+    let motion = profile.roll_pieces(&mut unexpected).pieces[0].1;
+    assert_eq!(motion.z, 20 * SCALE);
+    assert_eq!(profile.roll_surface(1, &mut unexpected).pieces[0].1.z, 0);
+    let mut b = flat(8, 8, vec![]);
+    let id = b.launch_fragment(0, SIDE_PLAYER, [512, 512, 208], motion, material);
+    visit(&mut b, 1);
+    let sample = b.fragment_sample(id).unwrap();
+    assert!(sample.stationary);
+    assert_eq!(sample.position, [512, 512, 228]);
+    visit(&mut b, 2);
+    assert_eq!(b.fragment_sample(id), None);
 }

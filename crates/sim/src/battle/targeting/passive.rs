@@ -43,6 +43,8 @@ pub(in crate::battle) struct PassiveScan {
     opportunity: u32,
     /// A committed foot Attack owns the visit timer even after losing its target.
     foot_attack: FootAttack,
+    /// A sentry answering a hit inherits Guard's pending mission visit.
+    drive_response: bool,
     pub(in crate::battle) fire_at: u32,
     pub(in crate::battle) firing_at_id: u32,
     /// Bound only for an ordinary ground infantry firing action.
@@ -62,6 +64,7 @@ impl PassiveScan {
             pending: 0,
             opportunity: 0,
             foot_attack: FootAttack::Inactive,
+            drive_response: false,
             fire_at: 0,
             firing_at_id: 0,
             discharge_slot: None,
@@ -85,6 +88,7 @@ impl PassiveScan {
     pub(in crate::battle) fn ordered(&mut self) {
         self.pending = 0;
         self.opportunity = 0;
+        self.drive_response = false;
         self.fire_at = 0;
         self.firing_at_id = 0;
         self.discharge_slot = None;
@@ -225,6 +229,15 @@ impl Battle {
         self.infantry_attack_ticks = Some(ticks);
     }
 
+    /// A direct reply changes the mission immediately without rescheduling
+    /// its first visit. Hold and passive contacts stay on Guard instead.
+    pub(in crate::battle) fn begin_counterattack(&mut self, ui: usize, target: u32) {
+        let drive = self.is_ground_drive(ui);
+        let a = &mut self.agents[ui];
+        a.scan.drive_response = drive && !a.worker && a.ground_guard.is_some();
+        a.order = Order::Attack { target };
+    }
+
     pub fn configure_close_range(&mut self, id: u32, enabled: bool) -> bool {
         let Some(i) = self.index_of(id) else { return false };
         self.agents[i].close_range = enabled;
@@ -344,6 +357,22 @@ impl Battle {
             return;
         }
         let rate = guard.rate;
+        // A sentry answering incoming fire retains the outstanding mission
+        // deadline. Subsequent Attack visits are independent of rearming.
+        // Check this before assigning a new Move or scripted drive deadline.
+        let attacking = matches!(a.order, Order::Attack { .. });
+        a.scan.drive_response &= drive && attacking;
+        if (a.scan.drive_response || (attacking
+            && self.units[i].kind == super::super::KIND_INFANTRY
+            && a.motion.jet != 0 && a.mobility == super::super::MOBILITY_FLY))
+            && let Some(attack) = self.infantry_attack_ticks
+        {
+            if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
+                let delay = attack.saturating_add(self.scenario_rng.range(0..=2)).max(1);
+                a.scan.visit = self.tick.saturating_add(delay);
+            }
+            return;
+        }
         if drive && let Some(period) = self.ground_move_ticks {
             // A drive reserves its final cell before the last stride ends.
             // Clearing an obstruction is part of Guard, even while driving.
@@ -368,19 +397,6 @@ impl Battle {
         } else if guard.duty != Duty::Guard {
             guard.duty = Duty::Guard;
             a.scan.visit = self.tick;
-        }
-        // A sentry answering incoming fire retains the outstanding mission
-        // deadline. Subsequent Attack visits are independent of rearming.
-        if matches!(a.order, Order::Attack { .. })
-            && self.units[i].kind == super::super::KIND_INFANTRY
-            && a.motion.jet != 0 && a.mobility == super::super::MOBILITY_FLY
-            && let Some(attack) = self.infantry_attack_ticks
-        {
-            if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
-                let delay = attack.saturating_add(self.scenario_rng.range(0..=2)).max(1);
-                a.scan.visit = self.tick.saturating_add(delay);
-            }
-            return;
         }
         if !matches!(a.order, Order::Idle | Order::Guard { .. })
             && a.maneuver != Maneuver::GuardMove

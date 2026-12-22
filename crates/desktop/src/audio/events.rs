@@ -53,6 +53,7 @@ struct AnimationVoice {
 pub(super) struct Cues {
     pub general: HashMap<String, Id>,
     thunder: Vec<Option<Id>>,
+    death_reports: [Option<Id>; 11],
     credit_ticks: [Option<Id>; 2],
     pub side: usize,
     units: HashMap<String, UnitSounds>,
@@ -96,6 +97,10 @@ impl Cues {
         me
     }
     fn general(&mut self, c: &Catalog, rules: &Ini) {
+        for (code, report) in self.death_reports.iter_mut().enumerate() {
+            *report = crate::art::death_name(rules, code as u8)
+                .and_then(|name| get(&self.art, name.trim()).copied());
+        }
         self.thunder = rules.get("AudioVisual", "LightningSounds").into_iter()
             .flat_map(|v| v.split(',')).map(str::trim).filter(|v| !v.is_empty())
             .map(|name| c.sound(name)).collect();
@@ -610,14 +615,17 @@ impl Audio {
             }
             _ => {}
         }
-        let report = match event.kind {
-            CombatVisualKind::InfantryDeath(8) => Some("infantryvirus"),
-            CombatVisualKind::InfantryMutation { .. } => Some("infantrymutate"),
+        let death = match event.kind {
+            CombatVisualKind::InfantryDeath(code)
+            | CombatVisualKind::InfantryDeathClip { code, .. } => Some(code),
+            CombatVisualKind::InfantryMutation { .. } => Some(9),
             _ => None,
         };
-        if let Some(cue) = report {
-            self.at(self.cues.general.get(cue).copied(),
-                Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
+        if let Some(report) = death
+            .and_then(|code| self.cues.death_reports.get(usize::from(code)))
+            .copied().flatten()
+        {
+            self.at(Some(report), Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
         }
         let kind = ty
             .and_then(|key| get(&self.cues.units, key))

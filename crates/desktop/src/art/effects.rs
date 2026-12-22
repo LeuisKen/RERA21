@@ -23,7 +23,7 @@ use crate::library::Library;
 use crate::lighting::FrameLight;
 use crate::terrain::Terrain;
 use rera21_assets::{ini::Ini, pal::Palette, shp::Shp};
-use rera21_match::battle::{CombatVisual, CombatVisualKind};
+use rera21_match::battle::{BattleSession, CombatVisual, CombatVisualKind, DamageFireClip, UnitDto};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 struct Cel {
@@ -204,7 +204,11 @@ impl Playing {
             elapsed = elapsed.checked_sub(1)?;
         }
         let visits = if self.animation_id == 0 { elapsed } else { self.animation_age };
-        visits.checked_sub(self.delay)
+        let age = visits.checked_sub(self.delay)?;
+        Some(match self.event.kind {
+            CombatVisualKind::InfantryDeathClip { sequence, .. } => sequence.image_age(age),
+            _ => age,
+        })
     }
 
     fn paint(
@@ -413,8 +417,7 @@ pub(super) struct Effects {
     active: Vec<Playing>,
     top: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
-    fire_points: HashMap<String, Vec<(i32, i32)>>,
-    fires: Option<Vec<Rc<Clip>>>,
+    fires: Option<Vec<Option<Rc<Clip>>>>,
     bomb: Option<Option<Rc<Clip>>>,
     attached: [Option<Option<Rc<Clip>>>; 3],
     link_frames: Option<u32>,
@@ -477,6 +480,31 @@ fn fire_offsets(ini: &Ini, name: &str) -> Vec<(i32, i32)> {
         points.push((i32::from(x), i32::from(y)));
     }
     points
+}
+
+fn fire_clip(ini: &Ini, name: &str, count: u32) -> DamageFireClip {
+    let number = |key| ini.get(name, key).and_then(|s| s.trim().parse::<u32>().ok());
+    let visible = if flag_yes(ini.get(name, "Shadow")) { count / 2 } else { count };
+    let end = number("End").unwrap_or(visible).min(visible);
+    let start = number("Start").unwrap_or(0);
+    let frames = end.saturating_sub(start);
+    DamageFireClip {
+        frames,
+        ticks_per_frame: steps_per_frame(number("Rate").filter(|&n| n > 0).unwrap_or(900)),
+        loop_start: number("LoopStart").unwrap_or(start).saturating_sub(start),
+        loop_end: number("LoopEnd").unwrap_or(end).saturating_sub(start).min(frames),
+        loops: ini.get(name, "LoopCount").and_then(|s| s.trim().parse().ok()).unwrap_or(1),
+    }
+}
+
+/// The screen offset is converted to a world displacement before projection.
+/// Truncating the absolute position preserves the cell seam on either side.
+fn fire_position((x, y): (i32, i32), (dx, dy): (i32, i32)) -> (i32, i32) {
+    let u = (2 * dy + dx) * 256 / 60;
+    let v = (2 * dy - dx) * 256 / 60;
+    let sx = (x - y) * 30;
+    let sy = (x + y) * 15;
+    ((sx * 256 + (u - v) * 30) / 256 - sx, ((sy - 15) * 256 + (u + v) * 15) / 256 - sy)
 }
 
 fn center(w: i32, h: i32) -> (i32, i32) {
@@ -782,7 +810,8 @@ impl Art {
                     l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER);
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code, wet))
             }
-            CombatVisualKind::InfantryDeath(code) => {
+            CombatVisualKind::InfantryDeath(code)
+            | CombatVisualKind::InfantryDeathClip { code, .. } => {
                 let Some(name) = death_name(&self.rules, code).map(str::to_owned) else {
                     return;
                 };
@@ -795,12 +824,14 @@ impl Art {
                 clip,
                 origin: match event.kind {
                     CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
+                    | CombatVisualKind::InfantryDeathClip { position, .. }
                     | CombatVisualKind::InfantryMutation { position, .. }
                     | CombatVisualKind::WarpArrival { position, .. } => Some(position),
                     _ => loss.map(|l| l.origin),
                 },
                 animation_id: match event.kind {
-                    CombatVisualKind::InfantryMutation { animation, .. }
+                    CombatVisualKind::InfantryDeathClip { animation, .. }
+                    | CombatVisualKind::InfantryMutation { animation, .. }
                     | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormCloud { animation, .. })
                     | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormBolt { animation, .. })
                     | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormImpact { animation })
@@ -963,24 +994,48 @@ impl Art {
         }
     }
 
+    pub(crate) fn bind_damage_fires(
+        session: &mut BattleSession,
+        lib: &Library,
+        rules: &Ini,
+        art: &Ini,
+    ) {
+        session.configure_damage_fires(
+            |section, key| rules.get(section, key),
+            |name| {
+                let image = art.get(name, "Image").unwrap_or(name).trim().to_ascii_lowercase();
+                let frames = lib.read(&format!("{image}.shp")).ok()
+                    .and_then(|bytes| Shp::parse(&bytes).ok().map(|shp| shp.frame_count() as u32))
+                    .unwrap_or(0);
+                fire_clip(art, name, frames)
+            },
+            |tid| {
+                let name = resolve_art_section(art, &resolve_rules_image(rules, tid), tid);
+                fire_offsets(art, &name)
+            },
+        );
+    }
+
     pub(crate) fn paint_damage_fires(
         &mut self,
         c: &mut Canvas,
         lib: &Library,
-        tid: &str,
-        id: u32,
-        tick: u32,
+        unit: &UnitDto,
+        session: &BattleSession,
         pos: (i32, i32),
     ) {
+        let mut flames = session.damage_fires(unit.id).peekable();
+        if flames.peek().is_none() {
+            return;
+        }
         if self.effects.fires.is_none() {
             let names = self
                 .rules
                 .get("General", "DamageFireTypes")
                 .unwrap_or("")
                 .to_owned();
-            let sprites = names
-                .split(',')
-                .filter_map(|name| self.clip(lib, name))
+            let sprites = rera21_match::rules::general_animations("DamageFireTypes", &names)
+                .map(|name| self.clip(lib, name))
                 .collect();
             self.effects.fires = Some(sprites);
         }
@@ -988,20 +1043,12 @@ impl Art {
         let Some(fires) = fx.fires.as_ref().filter(|v| !v.is_empty()) else {
             return;
         };
-        if !fx.fire_points.contains_key(tid) {
-            let image = resolve_rules_image(&self.rules, tid);
-            let name = resolve_art_section(&self.art_ini, &image, tid);
-            fx.fire_points
-                .insert(tid.to_owned(), fire_offsets(&self.art_ini, &name));
-        }
-        for (i, &(dx, dy)) in fx.fire_points[tid].iter().enumerate() {
-            // A stable visual choice does not consume simulation randomness.
-            let clip = &fires[(id as usize + i) % fires.len()];
-            if let Some(frame) = clip.index(tick, true) {
-                let at = (pos.0 + dx, pos.1 - 15 + dy);
-                fx.sounds.push((AnimationKey::Fire(id, i as u32), Rc::clone(clip), at));
-                paint(c, &mut fx.drawn, clip, id, frame, at.0, at.1);
-            }
+        for flame in flames {
+            let Some(Some(clip)) = fires.get(flame.style) else { continue };
+            let (dx, dy) = fire_position((unit.x, unit.y), flame.offset);
+            let at = (pos.0 + dx, pos.1 + dy);
+            fx.sounds.push((AnimationKey::Fire(flame.animation), Rc::clone(clip), at));
+            paint(c, &mut fx.drawn, clip, unit.id, flame.frame as usize, at.0, at.1);
         }
     }
 }
@@ -1009,6 +1056,15 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_fire_art_excludes_shadow_bank_and_projects_each_socket_in_world_space() {
+        let ini = Ini::parse(b"[F]\nRate=450\nShadow=yes\nLoopCount=-1\n").unwrap();
+        let clip = fire_clip(&ini, "F", 60);
+        assert_eq!((clip.frames, clip.ticks_per_frame, clip.loops), (30, 2, -1));
+        assert_eq!(fire_position((53, 68), (-20, 32)), (-20, 16));
+        assert_eq!(fire_position((53, 68), (3, 12)), (4, -4));
+    }
 
     #[test]
     #[ignore = "requires a local game data directory in RERA21_ASSETS"]

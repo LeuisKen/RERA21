@@ -158,8 +158,45 @@ pub struct GasParticleView {
     pub expired: bool,
 }
 
+/// Timing for a finite death sequence. All offsets are in simulation ticks.
+/// Only the interval between the authored loop boundaries is repeated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeathSequence {
+    frames: u32,
+    step: u32,
+    start: u32,
+    span: u32,
+    extra: u32,
+}
+
+impl DeathSequence {
+    pub fn new(frames: u32, step: u32, start: u32, end: u32, passes: u32) -> Self {
+        let step = step.max(1);
+        let start = start.min(frames);
+        let span = end.min(frames).saturating_sub(start).saturating_mul(step);
+        let extra = span.saturating_mul(passes.saturating_sub(1));
+        Self { frames, step, start: start.saturating_mul(step), span, extra }
+    }
+
+    pub fn duration(self) -> u32 {
+        self.frames.saturating_mul(self.step).saturating_add(self.extra)
+    }
+
+    pub fn image_age(self, elapsed: u32) -> u32 {
+        if elapsed < self.start || self.extra == 0 {
+            elapsed
+        } else if elapsed - self.start < self.extra {
+            self.start + (elapsed - self.start) % self.span
+        } else {
+            elapsed - self.extra
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GasPending {
+    animation: u64,
+    contact_age: u32,
     tick: u32,
     count: u16,
     profile: Option<u16>,
@@ -210,6 +247,7 @@ pub(super) struct Field {
     gas_profiles: Vec<GasProfile>,
     gas_emitters: Vec<Option<GasEmitter>>,
     death_marks: Vec<Option<GroundEffect>>,
+    death_sequences: Vec<DeathSequence>,
     /// Reused ground-occupant ids for one cell (radiation / gas / crates / debris).
     pub(super) cell_scratch: Vec<u32>,
     /// Reused accumulator when walking a small cell radius.
@@ -831,6 +869,8 @@ impl Battle {
         }
         let tick = self.tick.saturating_add(u32::from(delay));
         self.field.gas_pending.push(GasPending {
+            animation: 0,
+            contact_age: 0,
             tick,
             count: u16::from(count),
             mark: None,
@@ -1253,6 +1293,8 @@ mod tests {
             lifetime: 1, period: 60, start_frame: 23, ..Default::default()
         }], vec![]);
         b.field.gas_pending.push(GasPending {
+            animation: 0,
+            contact_age: 0,
             tick: 1, count: 1, profile: Some(0), mark: None, x_lep: LEPTONS - 1,
             y_lep: LEPTONS / 2, z_lep: 5, damage: 5, period: 1, lifetime: 1,
         });

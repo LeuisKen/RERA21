@@ -7,6 +7,7 @@ use crate::combat::debris::{Effect, Flight, Material};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragmentSample {
+    pub stationary: bool,
     pub position: [i32; 3],
     pub floor: i32,
     pub age: u32,
@@ -42,6 +43,7 @@ impl Fragment {
             position: [x, y, z],
             floor: self.floor,
             age: self.age,
+            stationary: self.material.stationary,
             angle: self.flight.angle,
             delay: self.flight.delay,
         }
@@ -67,6 +69,9 @@ impl Fragment {
         let config = self.material;
         self.age = self.age.saturating_add(1);
         let expired = config.duration != 0 && self.age > config.duration;
+        if config.stationary {
+            return self.age > config.duration.max(1);
+        }
         let previous = self.flight.position().2;
         if !expired {
             self.flight.step();
@@ -222,7 +227,7 @@ impl Battle {
             return;
         }
         let count = self.scenario_rng.range(2..=4);
-        let mut burst = metallic.roll_budget(count, &mut || self.scenario_rng.next_u32());
+        let mut burst = metallic.roll_surface(count, &mut || self.scenario_rng.next_u32());
         let origin = self.missile_target(None, x, y);
         burst.origin = origin;
         let event = CombatVisual {

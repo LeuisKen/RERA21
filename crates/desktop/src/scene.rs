@@ -670,10 +670,11 @@ fn draw_units<'a>(
             }
         }
 
-        if drew && unit.kind == KIND_BASE && art.building_damaged(unit.hp, unit_hp_max(unit))
+        if drew && unit.kind == KIND_BASE
+            && let Some(game) = session
             && unit_buildup(session, unit).is_none()
         {
-            art.paint_damage_fires(c, lib, type_id, unit.id, snap.tick, (pose.x, pose.y));
+            art.paint_damage_fires(c, lib, unit, game, (pose.x, pose.y));
         }
 
         if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
