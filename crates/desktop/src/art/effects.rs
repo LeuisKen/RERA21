@@ -1,6 +1,7 @@
 //! World animations from the mounted SHP files. Only a visible frame is
 //! decoded, and identical effects share the same cropped RGBA images.
 mod debris;
+pub(crate) use debris::LossArt;
 mod detail;
 pub(super) mod hidden;
 mod falling;
@@ -174,6 +175,7 @@ struct Playing {
     origin: Option<[i32; 3]>,
     animation_id: u64,
     animation_age: u32,
+    delay: u32,
 }
 
 impl Playing {
@@ -182,7 +184,8 @@ impl Playing {
         if matches!(self.event.kind, CombatVisualKind::WarpArrival { defer_ring: true, .. }) {
             elapsed = elapsed.checked_sub(1)?;
         }
-        Some(if self.animation_id == 0 { elapsed } else { self.animation_age })
+        let visits = if self.animation_id == 0 { elapsed } else { self.animation_age };
+        visits.checked_sub(self.delay)
     }
 
     fn paint(
@@ -206,7 +209,7 @@ impl Playing {
             None => land.world_lifted(e.x, e.y, e.deck),
         };
         let (dx, dy) = if e.kind == CombatVisualKind::BuildingDeath && self.origin.is_some() {
-            // Simulated fragments and the blast already start at foundation center.
+            // Each blast has its own simulated world position.
             (0, 0)
         } else {
             center(e.footprint.0, e.footprint.1)
@@ -475,19 +478,18 @@ impl Art {
         clip
     }
 
-    fn infantry_end(&mut self, lib: &Library, tid: &str, side: u8, code: u8) -> Option<Rc<Clip>> {
+    fn infantry_end(&mut self, lib: &Library, tid: &str, side: u8, code: u8, wet: bool) -> Option<Rc<Clip>> {
         let team = self.paint(side);
-        let key = format!("{tid}:Die{code}:{}", team.0);
+        let key = format!("{tid}:Die{code}:{wet}:{}", team.0);
         if let Some(cached) = self.effects.clips.get(&key) {
             return cached.clone();
         }
         let art_name =
             resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
         let seq_section = self.art_ini.get(&art_name, "Sequence")?;
-        let seq = parse_seq(
-            self.art_ini
-                .get(seq_section, if code == 1 { "Die1" } else { "Die2" })?,
-        );
+        let (dry, water) = if code == 1 { ("Die1", "WetDie1") } else { ("Die2", "WetDie2") };
+        let seq = parse_seq(wet.then(|| self.art_ini.get(seq_section, water)).flatten()
+            .or_else(|| self.art_ini.get(seq_section, dry))?);
         let stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, tid);
         let file = resolve_shp(lib, &stem, false, &self.theater)?;
         let clip = Clip::load(
@@ -575,6 +577,7 @@ impl Art {
             // at both endpoints. Audio distinguishes arrival from departure.
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => self.chrono_clip(lib, "WarpOut"),
             CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
+            CombatVisualKind::RotaryReport { .. } | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
             CombatVisualKind::ChronoBlast { destination } =>
                 self.chrono_clip(lib, if destination { "ChronoBlastDest" } else { "ChronoBlast" }),
@@ -592,7 +595,9 @@ impl Art {
                 self.combat_loss_prepared(lib, event, id, plan)
             }),
             CombatVisualKind::InfantryDeath(code @ (1 | 2)) => {
-                tid.and_then(|id| self.infantry_end(lib, id, event.side, code))
+                let wet = event.deck == 0 && land.is_some_and(|l|
+                    l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER);
+                tid.and_then(|id| self.infantry_end(lib, id, event.side, code, wet))
             }
             CombatVisualKind::InfantryDeath(code) => {
                 let Some(name) = death_name(&self.rules, code).map(str::to_owned) else {
@@ -612,6 +617,7 @@ impl Art {
                 },
                 animation_id: loss.map_or(0, |l| l.explosion_id),
                 animation_age: 0,
+                delay: 0,
             };
             match event.kind {
                 CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {

@@ -830,6 +830,10 @@ impl Factory {
         Ok(())
     }
 
+    pub(super) fn structure_refund(&self, rules: &Rules, techno: &Techno) -> u32 {
+        self.prices.structure_refund(rules, techno)
+    }
+
     pub(super) fn sell(
         &mut self,
         b: &mut Battle,
@@ -856,18 +860,7 @@ impl Factory {
         if techno.unsellable {
             return Err("invalid_target");
         }
-        // Baseline SellTrait: Soylent/Cost × RefundPercent; walls always pay 0.
-        let purchase = rules.soylent_or_cost(techno);
-        let refund = if techno.wall {
-            0
-        } else {
-            let pct = u32::from(rules.general.refund_percent_1000);
-            if pct == 0 {
-                purchase / 2
-            } else {
-                ((u64::from(purchase) * u64::from(pct)) / 1000) as u32
-            }
-        };
+        let refund = self.structure_refund(rules, techno);
         // Evacuate bio / bunker / hospital cargo onto the perimeter before the
         // hull is removed — remove_structure alone clears pending approaches
         // but does not run the facility unload path.

@@ -233,10 +233,38 @@ impl Battle {
         self.transport.bunker_range_bonus = cells.max(0);
     }
 
-    pub(super) fn register_bunker_berth(&mut self, id: u32) {
-        if let Err(i) = self.transport.open_topped.binary_search(&id) {
-            self.transport.open_topped.insert(i, id);
+    pub(super) fn bunker_vehicle_link(&self, ui: usize) -> Option<u32> {
+        if !self.has_berth_tracks() { return None; }
+        let q = self.agents[ui].quarters.as_ref()?;
+        if q.bunker { None } else { q.berth_partner }
+    }
+
+    pub fn bunker_host(&self, unit: u32) -> Option<u32> {
+        if !self.has_berth_tracks() { return None; }
+        self.bunker_vehicle_link(self.index_of(unit)?)
+    }
+
+    pub(super) fn bunker_range(&self, ui: usize) -> i32 {
+        if self.bunker_vehicle_link(ui).is_some() {
+            self.transport.bunker_range_bonus.saturating_mul(256)
+        } else {
+            0
         }
+    }
+
+    pub(super) fn bunker_weapon(&self, ui: usize, weapon: &mut super::WeaponRef<'_>) -> bool {
+        let Some(host) = self.bunker_vehicle_link(ui) else { return true; };
+        if self.bunker_lowering(host).is_some()
+            || self.agents[ui].quarters.as_ref().and_then(|q| q.facility_start)
+                .is_some_and(|at| self.tick.saturating_sub(at) < super::TICKS_PER_SECOND)
+        {
+            return false;
+        }
+        weapon.range_256 = weapon.range_256.saturating_add(self.bunker_range(ui));
+        weapon.rof = (u32::from(weapon.rof) * 1000 / u32::from(self.transport.bunker_rof_1000))
+            .clamp(1, u32::from(u16::MAX)) as u16;
+        weapon.damage = super::mul_millipercent(weapon.damage, i32::from(self.transport.bunker_damage_1000));
+        true
     }
 
     /// Bind Gunner=yes IFV weapon modes for a living kind-1 carrier.
@@ -717,12 +745,37 @@ impl Battle {
         self.transport.cargo.iter().filter(|e| !e.depot).map(|e| (e.carrier_id, &e.unit))
     }
 
-    /// The hull retains its entry heading. Its mount continues tracking from the berth.
+    pub fn vehicle_between_walls(&self, unit: u32) -> bool {
+        if !self.has_berth_tracks() { return false; }
+        self.index_of(unit).and_then(|i| self.agents[i].quarters.as_ref())
+            .is_some_and(|q| !q.bunker && (q.raising_with.is_some() || q.berth_partner.is_some()
+                || self.leaving_berth(unit).is_some()))
+    }
+
     pub fn bunker_vehicle(&self, carrier: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
-        let e = self.transport.cargo.iter().find(|e| e.carrier_id == carrier
-            && e.unit.kind == super::KIND_TANK && e.unit.hp > 0)?;
-        let yaw = e.agent.turret.map_or(super::turret::YAW_CIRCLE / 2, |t| t.body_yaw32);
-        Some((e.unit.id, yaw, e.agent.turret.map(|t| (t.yaw32, t.model))))
+        let q = self.agents[self.index_of(carrier)?].quarters.as_ref()?;
+        self.bunker_pose(carrier, q.berth_partner?)
+    }
+
+    /// Draw the hull between the two walls even before admission commits.
+    pub fn bunker_wall_pose(&self, carrier: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+        let q = self.agents[self.index_of(carrier)?].quarters.as_ref()?;
+        self.bunker_pose(carrier, q.berth_partner.or(q.raising_with)?)
+    }
+
+    fn bunker_pose(&self, carrier: u32, id: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+        let ui = self.index_of(id)?;
+        let q = self.agents[ui].quarters.as_ref()?;
+        if q.bunker || self.units[ui].hp <= 0 || q.berth_partner.or(q.raising_with) != Some(carrier) {
+            return None;
+        }
+        self.berth_hull(id)
+    }
+
+    pub(super) fn berth_hull(&self, id: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+        let ui = self.index_of(id)?;
+        let yaw = self.body_yaw32(id).unwrap_or(super::turret::YAW_CIRCLE / 2);
+        Some((id, yaw, self.agents[ui].turret.map(|t| (t.yaw32, t.model))))
     }
 
     /// Number of units currently carried in limbo.
@@ -1244,7 +1297,7 @@ impl Battle {
         {
             return false;
         }
-        if self.is_carried(id) || self.transport_pending_passenger(id) {
+        if self.bunker_vehicle_link(ui).is_some() || self.is_carried(id) || self.transport_pending_passenger(id) {
             return false;
         }
         if self.transport_is_active_carrier(id) {

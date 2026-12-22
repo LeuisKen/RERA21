@@ -107,6 +107,7 @@ pub struct Game {
     bar: Option<crate::bottom::Bar>,
     clock: LocalPace,
     match_time: MatchTime,
+    range_clock: scene::RangeClock,
     results: Option<crate::menu::results::Results>,
     host_available: bool,
     show_clock: bool,
@@ -280,6 +281,7 @@ impl Game {
             bar: None,
             clock,
             match_time: MatchTime::default(),
+            range_clock: scene::RangeClock::default(),
             results: None,
             host_available: true,
             show_clock: std::env::var_os("RERA21_SHOW_CLOCK").is_some_and(|v| v == "1"),
@@ -1567,7 +1569,7 @@ impl Game {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let sound = self.audio.receipt(&request, self.state.as_ref());
+        let sound = self.audio.receipt(&request, self.state.as_ref(), session);
         self.saves.record(tick, &request, self.cfg.campaign, session);
         let announcing = session.skirmish_announcement().is_some();
         let resp = session.dispatch(request);
@@ -1581,7 +1583,10 @@ impl Game {
                     self.audio.accepted(sound, &session.drain_feedback());
                 }
                 if let Some(land) = &self.land {
-                    self.audio.updates(&resp,self.state.as_ref(),land,self.cam);
+                    for cue in session.drain_sale_cues() {
+                        self.audio.sale(cue, land, self.cam);
+                    }
+                    self.audio.updates(&resp, self.state.as_ref(), session, land, self.cam);
                     for cue in session.drain_bridge_repairs() {
                         let announce = self.hud.bridge_repair_alert(cue);
                         self.audio.bridge_repaired(cue.hut, announce, land, self.cam);
@@ -1615,6 +1620,9 @@ impl Game {
                         art.note_wake(&self.lib, wake);
                     }
                     for (event, tid, loss) in session.drain_combat_effects() {
+                        if let rera21_match::battle::CombatVisualKind::BunkerWalls { raised: true, vehicle } = event.kind {
+                            self.input.park_vehicle(vehicle);
+                        }
                         self.audio.loss(event, tid.as_deref(), land, self.cam);
                         art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
                     }
@@ -1715,7 +1723,10 @@ impl Game {
                     land.pick_surface(wx, wy, session)
                         .is_some_and(|(cx, cy)| land.in_playable(cx, cy) && session.can_sell_wall(cx, cy))
                 });
-                return Icon::Sell(building || wall);
+                let sellable = building && hovered.is_some_and(|id| {
+                    self.session.as_ref().is_some_and(|session| session.can_sell_structure(id))
+                });
+                return Icon::Sell(sellable || wall);
             }
             crate::input::Mode::AttackMove=>return Icon::AttackMove,
             Mode::ChronoTarget { .. } => return Icon::Chrono,
@@ -1740,6 +1751,9 @@ impl Game {
                 Icon::Attack => Icon::attack(session.attack_in_reach(&self.input.selected, t.id)),
                 other => other,
             };
+        }
+        if let [id] = self.input.selected.as_slice() && session.in_tank_berth(*id) {
+            return Icon::Blocked;
         }
         if !scene::selection_has_mobile(&self.input.selected,units) {
             let [id] = self.input.selected.as_slice() else { return Icon::Arrow };
@@ -1831,6 +1845,7 @@ impl Game {
             self.decor.as_ref().unwrap(),
             &mut self.fog,
             self.session.as_ref(),
+            self.range_clock.frame(self.hud.ui_now(), self.show_action_lines),
         );
         Some(BattleView { tick: self.tick(), camera: cam, poses, hovered })
     }
@@ -1929,6 +1944,12 @@ impl Game {
             SidebarReadout::for_seat(observer, self.show_clock, elapsed),
             self.session.as_ref().zip(self.art.as_ref()),
         );
+        if !self.hud.menu
+            && let Some(rising) = self.session.as_mut().and_then(BattleSession::take_credit_tick)
+            && !observer
+        {
+            self.audio.credit_tick(rising);
+        }
         if let Some(online) = radar_change {
             self.audio.radar_change(online);
         }
@@ -3099,6 +3120,7 @@ mod tests {
                 source_lift: 0,
                 impact_light: None,
                 animation_id: 0,
+                rotary_pair: None,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,
@@ -3124,6 +3146,7 @@ mod tests {
                 source_lift: 0,
                 impact_light: None,
                 animation_id: 0,
+                rotary_pair: None,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,

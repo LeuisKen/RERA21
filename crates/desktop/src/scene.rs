@@ -5,6 +5,8 @@
 mod beams;
 mod door;
 mod groups;
+mod ranges;
+pub(crate) use ranges::RangeClock;
 mod hazards;
 
 use std::borrow::Cow;
@@ -155,6 +157,7 @@ pub fn draw(
     decor: &Decor,
     fog: &mut Fog,
     session: Option<&BattleSession>,
+    range_frame: ranges::Frame<'_>,
 ) -> Option<u32> {
     art.reset_effect_report();
     fog.prepare_projected(land, cam, state, session.and_then(BattleSession::projected_shroud));
@@ -213,9 +216,10 @@ pub fn draw(
     if let Some(session) = session {
         art.paint_refinery_smoke(c, lib, land, cam, session);
     }
+    // At takeoff the exhaust covers the foot of the emerging rocket.
+    art.paint_rockets(c, lib, land, cam, snap.tick);
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
-    art.paint_rockets(c, lib, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
     art.paint_debris(c, lib, cam);
     let placement = match &input.mode {
@@ -236,6 +240,7 @@ pub fn draw(
     art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
     finish_world(c, fog, &markers, art, cargo, session);
     if let Some(session) = session {
+        ranges::draw(c, land, state, input, cam, &snap, art, session, range_frame);
         let armed = match &input.mode {
             Mode::Support(key) => session.chrono_preview(key, false),
             Mode::ChronoTarget { key, .. } => session.chrono_preview(key, true),
@@ -497,6 +502,17 @@ fn draw_units<'a>(
             continue;
         }
 
+        // A parked tank is composited between the rear and front walls.
+        // Keep its own picking and selection; never stamp a second hull above the wall.
+        if unit.kind == KIND_VEHICLE && session.is_some_and(|s| s.vehicle_between_walls(unit.id)) {
+            if let Some((x, y)) = hover.point
+                && let Some(score) = crate::input::body_hit(drawn.anchor(pose, cam), x, y)
+            {
+                hover.rank_ground(index, order, score);
+            }
+            continue;
+        }
+
         let mask = session.filter(|_| unit.kind == KIND_VEHICLE)
             .and_then(|s| s.camouflage(unit.id));
         if let Some(rera21_match::battle::Camouflage { terrain: Some(type_id), opacity }) = mask {
@@ -551,7 +567,7 @@ fn draw_units<'a>(
             let designation = session.filter(|s| s.designated_targets().any(|(_,target)| target == unit.id))
                 .and_then(|_| art.designation_color());
             if let Some((img, ox, oy)) =
-                unit_sprite(lib, art, unit, pose, snap.tick, session, type_id)
+                unit_sprite(lib, art, unit, pose, poses, snap.tick, session, type_id)
             {
                 let mut shade = false;
                 let mut visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
@@ -668,7 +684,7 @@ fn draw_units<'a>(
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
             && !is_synthetic(tid)
-            && unit_sprite(lib, art, unit, pose, snap.tick, session, tid)
+            && unit_sprite(lib, art, unit, pose, poses, snap.tick, session, tid)
                 .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
     });
     markers
@@ -781,8 +797,13 @@ impl HoverPick {
     /// occlusion. Flying bodies and factory doors still use their own depth.
     fn ground_from(&mut self, index: usize, order: &[(&Pose, &UnitDto)], size: (i32, i32), anchor: (i32, i32)) {
         let Some((x, y)) = self.point else { return };
-        let (pose, unit) = order[index];
+        let pose = order[index].0;
         let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size, self.surface) else { return };
+        self.rank_ground(index, order, score);
+    }
+
+    fn rank_ground(&mut self, index: usize, order: &[(&Pose, &UnitDto)], score: u32) {
+        let unit = order[index].1;
         if !hoverable_body(unit) {
             return;
         }
@@ -1026,6 +1047,7 @@ fn unit_sprite<'a>(
     art: &'a mut Art,
     unit: &UnitDto,
     pose: &Pose,
+    poses: &[Pose],
     tick: u32,
     session: Option<&BattleSession>,
     type_id: &str,
@@ -1051,7 +1073,19 @@ fn unit_sprite<'a>(
             lib, type_id, owner, tick, buildup, damaged, delivery, pose.occupied,
             session.and_then(|s| s.turret_pose(unit.id)).map(|(yaw, age)| (unit.id, yaw, age)),
             session.and_then(|s| s.prism_head(unit.id)),
-            session.and_then(|s| s.facility_pose(unit.id)),
+            session.and_then(|s| {
+                let facility = s.facility_pose(unit.id)?;
+                let delta = match facility {
+                    rera21_match::battle::FacilityPose::Berth { departing: Some(id), .. } => {
+                        let vehicle = crate::input::pose_by_id(poses, id)?;
+                        let (w, h) = s.structure_size(unit.id)?;
+                        let (cx, cy) = crate::input::building_art_center(pose, w, h);
+                        (vehicle.x - cx, vehicle.y - cy)
+                    }
+                    _ => (0, 0),
+                };
+                Some((facility, delta))
+            }),
         );
     }
     let windup = infantry_windup(lib, art, session, unit, pose.facing);
@@ -1106,7 +1140,10 @@ fn unit_sprite<'a>(
         session.and_then(|s| s.worker_animation(unit.id))
             .and_then(|action| art.worker_frame(lib, type_id, facing, pose.frame, action))
     } else { None };
-    let body_frame = windup.or(work).or_else(|| art.sentry_idle_frame(lib, type_id, facing, sentry?));
+    let swimming = unit.kind == KIND_INFANTRY && session.is_some_and(|s| s.swimming(unit.id));
+    let body_frame = windup.or(work).or_else(|| {
+        if swimming { None } else { art.sentry_idle_frame(lib, type_id, facing, sentry?) }
+    });
     let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
     let empty = (unit.kind == KIND_VEHICLE && !unloading && session.is_some_and(|s| s.empty_launcher(unit.id)))
         .then(|| art.empty_hull(lib, type_id)).flatten();
@@ -1135,6 +1172,7 @@ fn unit_sprite<'a>(
         tick,
         body,
         body_frame,
+        swimming.then_some((sentry, pose.idle_ticks)),
         animation,
     )
 }
@@ -2616,6 +2654,7 @@ mod tests {
             source_lift: 0,
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             source_air_height: 0,
             target_air_height: 0,
             arc: None,
@@ -2723,6 +2762,7 @@ mod tests {
                 source_lift: 0,
                 impact_light: None,
                 animation_id: 0,
+                rotary_pair: None,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,
@@ -2751,6 +2791,7 @@ mod tests {
                 source_lift: 0,
                 impact_light: None,
                 animation_id: 0,
+                rotary_pair: None,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,
@@ -2815,6 +2856,7 @@ mod tests {
             source_lift: 0,
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             source_air_height: 0,
             target_air_height: 0,
             arc: None,
@@ -2840,6 +2882,7 @@ mod tests {
             source_lift: 0,
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             source_air_height: 0,
             target_air_height: 0,
             arc: None,

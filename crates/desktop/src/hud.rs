@@ -1,6 +1,7 @@
 //! Native right-side battlefield HUD: sidebar chrome, production, radar, menu.
 
 mod cameo;
+mod counter;
 mod indicators;
 mod panel;
 pub(crate) use panel::{PanelCommand, PanelPage};
@@ -254,6 +255,7 @@ struct ShpArt {
 }
 
 struct HudAssets {
+    numbers: Option<counter::Numbers>,
     cameo_pal: Option<Palette>,
     unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
@@ -286,6 +288,9 @@ impl Hud {
             self.radar_cover = RadarCover::default();
             self.power_meter = PowerMeter::default();
             self.side = side;
+            if let Some(numbers) = self.assets.as_mut().and_then(|a| a.numbers.as_mut()) {
+                numbers.tint(sidebar_ink(side));
+            }
         }
     }
 
@@ -406,7 +411,8 @@ impl Hud {
         self.blit_sheet(c, "side3.shp", 0, sx, sidebar_end_y);
         self.blit_sheet(c, "addon.shp", 0, sx, sidebar_end_y + side3_h);
 
-        self.draw_credits_clock(c, credits_h, *credits, readout);
+        let shown = owners.map_or(*credits, |(session, _)| session.displayed_credits());
+        self.draw_credits_clock(c, credits_h, shown, readout);
 
         let radar_w = self.art_w(radar_name, SIDEBAR_W);
         let mini = layout_minimap(sx, radar_y, radar_w, radar_h);
@@ -1266,6 +1272,8 @@ impl Hud {
             sheets.insert("grfxtxt.shp".into(), art);
         }
         self.assets = Some(HudAssets {
+            numbers: lib.read("game.fnt").ok()
+                .and_then(|font| counter::Numbers::decode(&font, sidebar_ink(self.side))),
             cameo_pal,
             unavailable: load_slot_mask(lib),
             sheets,
@@ -1431,6 +1439,11 @@ impl Hud {
         readout: SidebarReadout,
     ) {
         let y = height / 2 - 3;
+        let numbers = self.assets.as_ref().and_then(|a| a.numbers.as_ref());
+        if let (SidebarReadout::Funds, Some(numbers)) = (readout, numbers) {
+            numbers.draw(c, credits, SIDEBAR_X + SIDEBAR_W / 2, true);
+            return;
+        }
         let text = match readout {
             SidebarReadout::Funds => credits.to_string(),
             SidebarReadout::Elapsed(seconds) => {
@@ -1442,7 +1455,11 @@ impl Hud {
             SidebarReadout::Both(seconds) => {
                 let clock = compact_time(seconds);
                 let x = SIDEBAR_X + SIDEBAR_W - CLOCK_TEXT_RIGHT - text_width(&clock, 12);
-                c.text(&credits.to_string(), SIDEBAR_X + CREDITS_TEXT_LEFT, y, 12, COLOR_GOLD);
+                if let Some(numbers) = numbers {
+                    numbers.draw(c, credits, SIDEBAR_X + CREDITS_TEXT_LEFT, false);
+                } else {
+                    c.text(&credits.to_string(), SIDEBAR_X + CREDITS_TEXT_LEFT, y, 12, COLOR_GOLD);
+                }
                 c.text(&clock, x, y, 12, COLOR_GOLD);
                 return;
             }

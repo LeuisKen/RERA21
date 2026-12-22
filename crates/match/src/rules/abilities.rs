@@ -189,6 +189,10 @@ pub struct AbilityProfile {
     pub gap_generator: bool,
     pub gap_radius_cells: u16,
     pub psychic_detection_radius: u16,
+    pub cloak_field_radius: Option<u16>,
+    /// An explicit opt-out overrides the default for armed defenses.
+    pub radial_indicator: bool,
+    pub concentric_indicator: bool,
     pub cloning: bool,
     pub grinding: bool,
     pub ore_purifier: bool,
@@ -385,6 +389,9 @@ impl Default for AbilityProfile {
             gap_generator: false,
             gap_radius_cells: 0,
             psychic_detection_radius: 0,
+            cloak_field_radius: None,
+            radial_indicator: false,
+            concentric_indicator: false,
             cloning: false,
             grinding: false,
             ore_purifier: false,
@@ -653,6 +660,18 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "GapRadiusInCells").unwrap_or(""),
         )
         .unwrap_or(0),
+        cloak_field_radius: (parse_bool(lookup.value(section, "CloakGenerator").unwrap_or(""), false)
+            || parse_bool(lookup.value(section, "SensorArray").unwrap_or(""), false))
+            .then(|| parse_u16_clamped(lookup.value(section, "CloakRadiusInCells").unwrap_or("")).unwrap_or(0)),
+        radial_indicator: parse_bool(
+            lookup.value(section, "HasRadialIndicator").unwrap_or(""),
+            kind == 2 && (techno.primary.is_some() || techno.secondary.is_some())
+                && (techno.build_cat.eq_ignore_ascii_case("Combat")
+                    || parse_bool(lookup.value(section, "IsBaseDefense").unwrap_or(""), false)),
+        ),
+        concentric_indicator: parse_bool(
+            lookup.value(section, "ConcentricRadialIndicator").unwrap_or(""), false,
+        ),
         psychic_detection_radius: parse_u16_clamped(
             lookup
                 .value(section, "PsychicDetectionRadius")

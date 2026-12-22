@@ -25,6 +25,9 @@ pub(super) struct Sheet {
     secondary: Option<Strip>,
     braced: Option<Strip>,
     wet: Option<Strip>,
+    tread: Option<Strip>,
+    swim: Option<Strip>,
+    wet_idle: [Option<Strip>; 2],
     airborne: Option<Strip>,
     jumpjet: bool,
     fly: Option<Strip>,
@@ -66,6 +69,9 @@ impl Sheet {
             secondary: read("SecondaryFire"),
             braced: read("DeployedFire").or_else(|| read("DeployFire")),
             wet: read("WetAttack"),
+            tread: read("Tread"),
+            swim: read("Swim"),
+            wet_idle: [read("WetIdle1"), read("WetIdle2")],
             airborne: read("FireFly"),
             jumpjet: flag_yes(rules.get(tid, "JumpJet"))
                 || rules
@@ -96,6 +102,26 @@ impl Sheet {
         let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
         let seq = strip.seq;
         Some(sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame as usize, 0))
+    }
+
+    fn water_frame(&self, facing: u8, walk: u32, sentry: Option<(u8, u32)>, still: u32) -> Option<usize> {
+        let sample = |strip: Strip, frame: usize| {
+            let s = strip.seq;
+            let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+            sequence_frame(s.start, s.frames, s.facing_mult, face, frame, 0)
+        };
+        if walk > 0 {
+            return Some(sample(self.swim.or(self.tread)?, (walk - 1) as usize));
+        }
+        if let Some((slot @ 1..=2, age)) = sentry
+            && let Some(idle) = self.wet_idle[usize::from(slot - 1)]
+        {
+            let stage = (age / super::SENTRY_STAGE_TICKS) as usize;
+            if stage < idle.seq.frames {
+                return Some(sample(idle, stage));
+            }
+        }
+        Some(sample(self.tread?, (still / TICKS_PER_FRAME) as usize))
     }
 
     fn released(self: &Rc<Self>, shot: &ShotDto, deployed: bool, wet: bool) -> Option<Playback> {
@@ -310,6 +336,7 @@ impl Art {
         now: u32,
         pose: SpritePose,
         windup: Option<usize>,
+        water: Option<(Option<(u8, u32)>, u32)>,
         animation: rera21_match::battle::VehicleAnimation,
     ) -> Option<(&Image, i32, i32)> {
         if pose.kind == KIND_INFANTRY {
@@ -317,6 +344,9 @@ impl Art {
                 self.infantry_fire.0.get(&id)
                     .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
                     .and_then(|play| play.body(now, pose.stance))
+            }).or_else(|| {
+                let (sentry, still) = water?;
+                self.infantry_fire_sheet(lib, tid)?.water_frame(pose.facing, pose.frame, sentry, still)
             }) {
                 // Different actors and repeated draws share the same SHP frame.
                 self.key_buf.clear();
@@ -333,6 +363,18 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swimming_uses_distinct_directional_and_stationary_actions() {
+        let art = Ini::parse(b"[Unit]\nSequence=Body\n[Body]\nTread=8,4,4\nSwim=40,6,6\nWetIdle2=88,3,0,E\n").unwrap();
+        let sheet = Sheet::read(&Ini::default(), &art, "Unit", "Unit", 91,
+            super::super::infantry_sequence(&art, "Unit", 91));
+        assert_eq!(sheet.water_frame(0, 0, None, 2), Some(37));
+        assert_eq!(sheet.water_frame(2, 3, None, 0), Some(72));
+        assert_eq!(sheet.water_frame(0, 0, Some((2, 4)), 0), Some(89));
+        assert_eq!(sheet.water_frame(0, 0, Some((2, 12)), 0), Some(36));
+        assert_eq!(Sheet::default().water_frame(0, 0, None, 0), None);
+    }
 
     fn fixture() -> Rc<Sheet> {
         let art = Ini::parse(
@@ -367,6 +409,7 @@ mod tests {
             anim: String::new(),
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             beam: None,
             slot: 0,
             yaw32: 45 * 32,

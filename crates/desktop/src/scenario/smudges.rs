@@ -83,6 +83,7 @@ pub(super) fn configure(
     lib: &Library,
     rules: &Ini,
     art: &Sections,
+    bindings: &crate::art::LossArt,
     land: &Terrain,
     width: i32,
     height: i32,
@@ -163,7 +164,9 @@ pub(super) fn configure(
                 continue;
             }
             if let Some(names) = rules.get(id, "Explosion") {
-                marks.vehicle(id, names.split(',').map(str::trim).filter(|s| valid(s)));
+                let choices = names.split(',').map(str::trim).filter(|s| valid(s))
+                    .map(|s| if bindings.bound(s) { s } else { "" });
+                marks.vehicle(id, choices);
             }
         }
     }

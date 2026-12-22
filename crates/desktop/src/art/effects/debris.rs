@@ -8,6 +8,7 @@ use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct Debris {
+    bindings: LossArt,
     plans: HashMap<String, Rc<Plan>>,
     parts: HashMap<String, Option<Rc<Part>>>,
     flying: Vec<Fragment>,
@@ -158,13 +159,42 @@ fn debris_names(rules: &Ini, tid: &str) -> Vec<String> {
     Vec::new()
 }
 
+/// A named explosion retains its random slot even if its image was never
+/// bound. The expansion reads the animation registry before the unit types,
+/// so late names cannot open an arbitrary SHP with the same file stem.
+#[derive(Default)]
+pub(crate) struct LossArt(Option<std::collections::HashSet<String>>);
+
+impl LossArt {
+    pub(crate) fn new(profile: &str, rules: &Ini, art: &Ini) -> Self {
+        if !profile.eq_ignore_ascii_case("yuri") {
+            return Self::default();
+        }
+        let names = rules.section("Animations").unwrap_or_default().iter()
+            .map(|(_, s)| s.trim())
+            .filter(|s| valid(s) && art.section(s).is_some())
+            .map(str::to_ascii_uppercase)
+            .collect();
+        Self(Some(names))
+    }
+
+    pub(crate) fn bound(&self, name: &str) -> bool {
+        self.0.as_ref().is_none_or(|names| names.contains(&name.to_ascii_uppercase()))
+    }
+}
+
 impl Art {
+    pub(in crate::art) fn bind_loss_art(&mut self, profile: &str) {
+        self.effects.debris.bindings = LossArt::new(profile, &self.rules, &self.art_ini);
+    }
+
     /// Build the simulation table without loading or filtering any artwork.
     pub(crate) fn combat_loss_profile(
         rules: &Ini,
         art_ini: &Ini,
         tid: &str,
         combat: Option<&rera21_match::rules::Rules>,
+        bindings: &LossArt,
         mut ticks: impl FnMut(&str) -> u32,
     ) -> Profile {
         let min = number(rules, tid, "MinDebris", 0.) as u32;
@@ -173,7 +203,9 @@ impl Art {
             min,
             max,
             explosions: names(rules.get(tid, "Explosion")).count(),
-            explosions_ticks: names(rules.get(tid, "Explosion")).map(&mut ticks).collect(),
+            explosions_ticks: names(rules.get(tid, "Explosion"))
+                .map(|name| if bindings.bound(name) { ticks(name) } else { 0 })
+                .collect(),
             force_last: flag_yes(rules.get(tid, "Explodes"))
                 && number(rules, tid, "Ammo", -1.) != 0.,
             ..Profile::default()
@@ -274,7 +306,13 @@ impl Art {
         }
         let explosions = list(&self.rules, tid, "Explosion")
             .iter()
-            .map(|name| self.clip(lib, name))
+            .map(|name| {
+                if self.effects.debris.bindings.bound(name) {
+                    self.clip(lib, name)
+                } else {
+                    None
+                }
+            })
             .collect();
         let pieces = if number(&self.rules, tid, "MaxDebris", 0.) == 0.
             && number(&self.rules, tid, "MinDebris", 0.) == 0.
@@ -323,6 +361,22 @@ impl Art {
                 id: loss.first_piece_id + slot as u64,
                 sample: None,
             });
+        }
+        if !loss.bursts.is_empty() {
+            for burst in &loss.bursts {
+                let Some(Some(clip)) = plan.explosions.get(burst.index) else {
+                    continue;
+                };
+                self.effects.vehicle_blasts.push(super::Playing {
+                    event,
+                    clip: Rc::clone(clip),
+                    origin: Some(burst.position),
+                    animation_id: burst.animation_id,
+                    animation_age: 0,
+                    delay: burst.delay,
+                });
+            }
+            return None;
         }
         loss.explosion.and_then(|i| plan.explosions.get(i)?.clone())
     }
@@ -486,7 +540,7 @@ mod tests {
         )
         .unwrap();
         let art = Ini::parse(b"[Plate]\nMinZVel=25\nMaxXYVel=25\nRandomRate=220,600\n").unwrap();
-        let profile = |id| Art::combat_loss_profile(&rules, &art, id, None, |_| 0);
+        let profile = |id| Art::combat_loss_profile(&rules, &art, id, None, &LossArt::default(), |_| 0);
         let hull = profile("Hull");
         assert_eq!(hull.explosions, 2);
         assert!(hull.force_last);
@@ -500,6 +554,50 @@ mod tests {
         assert_eq!(scout.pieces[1].vertical, (25_000, 3_500));
         assert_eq!(scout.pieces[1].delay, (1, 1));
         assert_eq!(profile("Missing").pieces.len(), 0);
+    }
+
+    #[test]
+    fn loss_registry_and_art_bind_before_rolls_without_renumbering() {
+        let rules = Ini::parse(
+            b"[Animations]\n1=Spark\n2=Smoke\n[Plant]\nExplosion=Late,SPARK,Smoke\n"
+        ).unwrap();
+        let art = Ini::parse(b"[Late]\nRate=60\n[Spark]\nRate=60\n").unwrap();
+        let ticks = |profile| {
+            let bindings = LossArt::new(profile, &rules, &art);
+            let loss = Art::combat_loss_profile(&rules, &art, "Plant", None, &bindings, |_| 8);
+            assert_eq!(loss.explosions, 3);
+            loss.explosions_ticks
+        };
+        assert_eq!(ticks("yuri"), [0, 8, 0]);
+        assert_eq!(ticks("ra2"), [8, 8, 8]);
+    }
+
+    #[test]
+    fn structure_bursts_keep_delays_positions_and_simulation_clocks() {
+        use rera21_match::battle::debris::BuildingBurst;
+        let mut art = Art::bare_beams_host();
+        let plan = Plan {
+            explosions: vec![None, Some(marker("Blast"))],
+            pieces: vec![],
+        };
+        let burst = BuildingBurst { index: 1, position: [91, 22, 0], animation_id: 12, delay: 3 };
+        let loss = Loss {
+            explosion: Some(1),
+            bursts: vec![BuildingBurst { index: 0, animation_id: 11, ..burst }, burst],
+            ..Loss::default()
+        };
+        let e = event();
+        assert!(art.queue_combat_loss(&plan, e, &loss).is_none());
+        assert_eq!(art.effects.vehicle_blasts.len(), 1);
+        for (age, visible) in [(0, None), (2, None), (3, Some(0)), (3, Some(0))] {
+            art.sync_impact_clocks(|id| (id == 12).then_some(age));
+            art.expire_combat_effects(e.tick + 12);
+            let shown = &art.effects.vehicle_blasts[0];
+            assert_eq!(shown.origin, Some(burst.position));
+            assert_eq!(shown.age(e.tick + 12), visible);
+        }
+        art.sync_impact_clocks(|_| None);
+        assert!(art.effects.vehicle_blasts.is_empty());
     }
 
     #[test]
@@ -561,6 +659,7 @@ mod tests {
             origin: Some([9 * 256, 8 * 256 + 128, 0]),
             animation_id: 8,
             animation_age: 0,
+            delay: 0,
         });
         for _ in 0..2 {
             art.reset_effect_report();
@@ -591,6 +690,7 @@ mod tests {
             origin: Some([13418, 17408, 208]),
             animation_id: 8,
             animation_age: 0,
+            delay: 0,
         });
         art.note_debris_animation(
             e.target,
@@ -685,7 +785,7 @@ mod tests {
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
         art.art_ini = crate::art::load_ini_chain(&lib, lib.art_ini_names());
         let plan = art.loss_plan(&lib, "MTNK");
-        let profile = Art::combat_loss_profile(&art.rules, &art.art_ini, "MTNK", None, |_| 1);
+        let profile = Art::combat_loss_profile(&art.rules, &art.art_ini, "MTNK", None, &LossArt::default(), |_| 1);
         assert_eq!(profile.max, 2);
         assert_eq!(profile.materials.len(), 20);
         assert_eq!(profile.explosions_ticks.len(), 5);

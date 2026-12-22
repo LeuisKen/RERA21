@@ -43,6 +43,8 @@ pub struct NavalProfile {
     pub dive_cd: u16,
     /// Surfacing transition ticks (fire blocked while > 0).
     pub surfacing: u16,
+    /// Remaining ticks of the dive. A partially faded hull is still targetable.
+    pub diving: u16,
     /// bit0 = surfaced_for_weapon (hold surface until weapons rearm).
     pub dive_bits: u8,
 
@@ -173,6 +175,7 @@ impl Battle {
             return false;
         }
         let n = &mut self.agents[i].naval;
+        n.diving = 0;
         n.cloaking_speed = cloaking_speed;
         n.cloaking_stages = stages;
         n.cloak_delay = cloak_delay;
@@ -190,13 +193,26 @@ impl Battle {
             .is_some_and(|i| self.agents[i].naval.underwater)
     }
 
+    /// Used for sound edges. Once a transition starts the next draw and
+    /// the mixer must agree about its direction.
+    pub fn diving(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            let n = &self.agents[i].naval;
+            n.underwater || n.diving > 0
+        })
+    }
+
     /// Submerged hulls fade back in over the authored surface transition.
     pub fn underwater_opacity(&self, id: u32) -> u8 {
         let Some(i) = self.index_of(id) else { return 255 };
         let n = &self.agents[i].naval;
-        if n.underwater { 128 } else if n.surfacing != 0 {
-            255 - (127 * u32::from(n.surfacing) / u32::from(n.surfacing_ticks())).min(127) as u8
-        } else { 255 }
+        if n.underwater { return 128; }
+        if n.surfacing == 0 && n.diving == 0 { return 255; }
+        let step = u16::from(n.cloaking_speed.max(1));
+        let ticks = n.surfacing_ticks();
+        let depth = if n.diving != 0 { ticks.saturating_sub(n.diving) } else { n.surfacing };
+        let stage = depth.div_ceil(step).min(ticks / step);
+        255 - (127 * u32::from(stage) / u32::from((ticks / step).max(1))) as u8
     }
 
     /// Force surface: clear underwater, optional cloak re-submerge delay.
@@ -213,6 +229,7 @@ impl Battle {
         }
         n.underwater = false;
         n.surfacing = 0;
+        n.diving = 0;
         n.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
         if n.dive_enabled() {
             n.dive_cd = n.cloak_delay;
@@ -238,10 +255,11 @@ impl Battle {
         if n.surfacing > 0 {
             return true;
         }
-        if !n.underwater {
+        if !n.underwater && n.diving == 0 {
+            n.dive_bits |= DIVE_SURFACED_FOR_WEAPON;
             return false;
         }
-        // gamemd CLOAKED until surfacing transition ends.
+        n.diving = 0;
         n.dive_bits |= DIVE_SURFACED_FOR_WEAPON;
         n.surfacing = n.surfacing_ticks();
         n.underwater = false;
@@ -295,6 +313,12 @@ impl Battle {
             if self.agents[i].naval.underwater {
                 continue;
             }
+            if self.agents[i].naval.diving > 0 {
+                let n = &mut self.agents[i].naval;
+                n.diving -= 1;
+                n.underwater = n.diving == 0;
+                continue;
+            }
 
             // Surface dwell: countdown cloak delay. When the last tick elapses,
             // fall through so re-submerge can run on the same clock (baseline
@@ -330,7 +354,9 @@ impl Battle {
                 continue;
             }
 
-            self.agents[i].naval.underwater = true;
+            let n = &mut self.agents[i].naval;
+            n.diving = n.surfacing_ticks().saturating_sub(1);
+            n.underwater = n.diving == 0;
         }
     }
 }
@@ -877,6 +903,26 @@ mod tests {
         assert!(!b.in_attack_range(ai, ti, 3));
         assert_eq!(b.hit_damage(ai, ti), 0);
         assert!(b.nearest_living_in_weapon_range(ai, SIDE_ENEMY).is_none());
+    }
+
+    #[test]
+    fn dive_fades_in_authored_steps_and_wounds_cancel_it() {
+        let mut b = Battle::new(4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open(4, 1));
+        assert!(b.configure_dive(1, 2, 5, 3));
+        for opacity in [224, 224, 192, 192, 160, 160, 128, 128] {
+            b.tick_dives();
+            assert_eq!(b.underwater_opacity(1), opacity);
+        }
+        assert!(b.is_submerged(1));
+        assert!(b.prepare_dive_fire(1));
+        for _ in 0..8 { b.tick_dives(); }
+        assert_eq!(b.underwater_opacity(1), 255);
+        for _ in 0..4 { b.tick_dives(); }
+        assert!(b.diving(1));
+        assert!(!b.is_submerged(1));
+        assert!(b.emerge(1));
+        assert!(!b.diving(1));
+        assert_eq!(b.underwater_opacity(1), 255);
     }
 
     #[test]

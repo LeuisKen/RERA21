@@ -1174,7 +1174,9 @@ impl Battle {
             }
             if row.paralyzes && (row.cooldown == row.period && row.roll == 0 || row.cooldown == 0) {
                 if row.cooldown == 0 { self.disturb_water(hi, true); }
-                let next = if self.scenario_rng.range(0..=1) == 0 { -1 } else { 1 };
+                // Zero selects the positive roll and third bank. Draw exactly
+                // once when the entrance ends or the preceding impact completes.
+                let next = if self.scenario_rng.range(0..=1) == 0 { 1 } else { -1 };
                 let link = &mut self.control.status.parasites[i];
                 link.last_roll = link.roll;
                 link.roll = next;

@@ -1551,7 +1551,6 @@ impl Battle {
         Some(())
     }
 
-    #[inline]
     pub fn unit_on_bridge(&self, id: u32) -> bool {
         self.index_of(id).is_some_and(|ui| {
             self.units[ui].hp > 0 && self.agents[ui].motion.flags & super::FLAG_ON_BRIDGE != 0

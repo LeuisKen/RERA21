@@ -1296,6 +1296,25 @@ mod tests {
     }
 
     #[test]
+    fn water_pose_follows_the_current_foot_contact_in_both_directions() {
+        let mut b = foot_at_center();
+        b.move_to(&[1], 2, 0);
+        b.tick();
+        assert_eq!(b.units[0].x, 5);
+        let mut water = vec![false; 8];
+        water[5] = true;
+        b.set_surfaces(water, vec![false; 8]);
+        assert!(!b.swimming(1));
+        for _ in 0..19 { b.tick(); }
+        assert!(b.swimming(1));
+        b.tick();
+        assert_eq!(b.units[0].x, 4);
+        assert!(b.swimming(1));
+        for _ in 0..25 { b.tick(); }
+        assert!(!b.swimming(1));
+    }
+
+    #[test]
     fn variable_foot_stride_finishes_before_starting_the_next_step() {
         let mut b = foot_at_center();
         b.move_to(&[1], 2, 0);

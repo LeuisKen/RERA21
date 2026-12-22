@@ -12,7 +12,7 @@ type World = (f64, f64, f64);
 
 #[derive(Default)]
 pub(super) struct Rounds {
-    plans: HashMap<String, [Option<Rc<Plan>>; 4]>,
+    plans: HashMap<String, Vec<Option<Rc<Plan>>>>,
     palette: OnceCell<Option<Palette>>,
     flashes: Vec<Flash>,
     flying: Vec<Round>,
@@ -35,8 +35,7 @@ struct Plan {
 
 struct RocketArt {
     model: String,
-    ignition: u32,
-    raise_at: Option<u32>,
+    rising: bool,
     shadow: bool,
 }
 
@@ -55,8 +54,7 @@ impl RocketArt {
         (read("Altitude") != 0).then(|| Self {
             model: model.to_owned(),
             shadow: !flag_yes(rules.get(model, "NoShadow")),
-            ignition: read("PauseFrames") + read("TiltFrames"),
-            raise_at: (family == "CMisl").then(|| read("PauseFrames")),
+            rising: family == "CMisl",
         })
     }
 }
@@ -164,10 +162,18 @@ fn weapon_parts<'a>(
     tid: &str,
     secondary: bool,
     rider: bool,
+    rotary_pair: Option<(u8, bool)>,
 ) -> (&'a str, Option<&'a str>, bool) {
-    let slot = if secondary { "Secondary" } else { "Primary" };
-    let indexed = if secondary { "Weapon2" } else { "Weapon1" };
-    let Some(weapon) = rules.get(tid, slot).or_else(|| rules.get(tid, indexed)).and_then(stem) else {
+    let selected = if let Some((pair, elite)) = rotary_pair {
+        let index = usize::from(pair) * 2 + 1 + usize::from(secondary);
+        elite.then(|| rules.get(tid, &format!("EliteWeapon{index}"))).flatten()
+            .or_else(|| rules.get(tid, &format!("Weapon{index}")))
+    } else {
+        let slot = if secondary { "Secondary" } else { "Primary" };
+        let indexed = if secondary { "Weapon2" } else { "Weapon1" };
+        rules.get(tid, slot).or_else(|| rules.get(tid, indexed))
+    };
+    let Some(weapon) = selected.and_then(stem) else {
         return ("", None, false);
     };
     let flashes = if flag_yes(rules.get(weapon, "LimboLaunch")) {
@@ -270,18 +276,22 @@ impl Art {
         clip
     }
 
-    fn round_plan(&mut self, lib: &Library, tid: &str, secondary: bool, rider: bool) -> Rc<Plan> {
-        let slot = usize::from(secondary) + usize::from(rider) * 2;
+    fn round_plan(
+        &mut self, lib: &Library, tid: &str, secondary: bool, rider: bool,
+        rotary_pair: Option<(u8, bool)>,
+    ) -> Rc<Plan> {
+        let pair = rotary_pair.map_or(0, |(stage, elite)| 1 + 2 * usize::from(stage) + usize::from(elite));
+        let slot = usize::from(secondary) + usize::from(rider) * 2 + pair * 4;
         if let Some(plan) = self
             .effects
             .rounds
             .plans
             .get(tid)
-            .and_then(|p| p[slot].as_ref())
+            .and_then(|p| p.get(slot)?.as_ref())
         {
             return Rc::clone(plan);
         }
-        let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary, rider);
+        let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary, rider, rotary_pair);
         let image = image.map(str::to_owned);
         let names = anim.to_owned();
         let mut plan = Plan {
@@ -307,7 +317,11 @@ impl Art {
             }
         }
         let plan = Rc::new(plan);
-        self.effects.rounds.plans.entry(tid.to_owned()).or_default()[slot] = Some(Rc::clone(&plan));
+        let slots = self.effects.rounds.plans.entry(tid.to_owned()).or_default();
+        if slots.len() <= slot {
+            slots.resize_with(slot + 1, || None);
+        }
+        slots[slot] = Some(Rc::clone(&plan));
         plan
     }
 
@@ -326,7 +340,7 @@ impl Art {
         let Some(tid) = rider.or_else(|| unit(units, shot.from).and_then(|u| u.type_id.as_deref())) else {
             return;
         };
-        let plan = self.round_plan(lib, tid.trim(), shot.slot != 0, rider.is_some());
+        let plan = self.round_plan(lib, tid.trim(), shot.slot != 0, rider.is_some(), shot.rotary_pair);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
         } else {
@@ -581,12 +595,14 @@ impl Round {
                 line.connect(previous, self.at, s.tick, now, &mut emit);
             }
             if let Some(rocket) = &self.plan.rocket {
-                if age == rocket.ignition || rocket.raise_at.is_some_and(|start| {
-                    age == 0 || (start..rocket.ignition).contains(&age) && (age - start).is_multiple_of(24)
-                }) {
+                // The pause and the lift share one exhaust cadence. Moving
+                // trailers and takeoff audio follow the same motor sample.
+                if (rocket.rising && s.motor_age.is_none() && age.is_multiple_of(24))
+                    || (!rocket.rising && s.motor_age == Some(0))
+                {
                     emit(Trail::Smoke("V3TAKOFF", project(self.at), s.tick, self.id));
                 }
-                if age >= rocket.ignition && (age - rocket.ignition) % 3 == 0 {
+                if s.motor_age.is_some_and(|t| t.is_multiple_of(3)) {
                     emit(Trail::Smoke("V3TRAIL", project(self.at), s.tick, self.id));
                 }
             }
@@ -812,6 +828,7 @@ mod tests {
             color: [255; 3], decrement: 16,
         });
         let first = MissileSample {
+            motor_age: None,
             from: missile.id, slot: 0, launched: missile.tick, tick: missile.tick,
             position: [13028, 17249, 327], velocity: [0, 0, 0],
         };
@@ -839,6 +856,7 @@ mod tests {
                 color: [255; 3], decrement: 16,
             });
             let start = MissileSample {
+                motor_age: None,
                 from: missile.id, slot: missile.slot, launched: missile.tick, tick: missile.tick,
                 position: [13028, 17249, 327], velocity: [0; 3],
             };
@@ -875,14 +893,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            weapon_parts(&rules, "Unit", false, false),
+            weapon_parts(&rules, "Unit", false, false, None),
             ("Flash", Some("Body"), true)
         );
         assert_eq!(
-            weapon_parts(&rules, "Unit", true, false),
+            weapon_parts(&rules, "Unit", true, false, None),
             ("N,NE,E,SE,S,SW,W,NW", None, false)
         );
-        assert_eq!(weapon_parts(&rules, "Missing", false, false), ("", None, false));
+        assert_eq!(weapon_parts(&rules, "Missing", false, false, None), ("", None, false));
+    }
+
+    #[test]
+    fn rotary_flash_uses_the_launch_pair_and_rank() {
+        let rules = Ini::parse(
+            b"[Unit]\nPrimary=A\nWeapon3=B\nWeapon4=C\nEliteWeapon4=D\n[A]\nAnim=Spin1\n[B]\nAnim=Spin2\n[C]\nAnim=Air2\n[D]\nAnim=EliteAir2",
+        ).unwrap();
+        assert_eq!(weapon_parts(&rules, "Unit", false, false, Some((1,false))).0, "Spin2");
+        assert_eq!(weapon_parts(&rules, "Unit", true, false, Some((1,false))).0, "Air2");
+        assert_eq!(weapon_parts(&rules, "Unit", true, false, Some((1,true))).0, "EliteAir2");
     }
 
     #[test]
@@ -930,6 +958,7 @@ mod tests {
             ..Plan::default()
         });
         let launch = MissileSample {
+            motor_age: None,
             from: shell.id, slot: shell.slot, launched: shell.tick, tick: shell.tick,
             position: [1000, 2000, 300], velocity: [61, -41, 36].map(|v| v * 4096),
         };
@@ -957,6 +986,7 @@ mod tests {
     fn physical_samples_are_scoped_to_one_launch_and_slot() {
         let mut shell = flight(6.0);
         let other = MissileSample {
+            motor_age: None,
             from: shell.id, slot: 1, launched: shell.tick, tick: shell.tick,
             position: [1, 2, 3], velocity: [4096, 0, 0],
         };

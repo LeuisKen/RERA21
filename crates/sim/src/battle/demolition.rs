@@ -208,6 +208,7 @@ impl Battle {
             // A foot landing counts as the first update of the fuse.
             let remaining = delay.saturating_sub(u32::from(walks));
             self.agents[ti].charge_until = Some(self.tick.saturating_add(remaining));
+            self.agents[ti].charge_flash_until = self.tick.saturating_add(delay / 2);
             self.agents[ti].charge_attacker = Some(self.units[ui].id);
             self.agents[ti].charge_owner = Some(self.units[ui].side);
             self.charge_insert(target);
@@ -413,6 +414,17 @@ impl Battle {
         self.charges.truncate(w);
     }
 
+    /// The flash has its own half-length countdown and survives neither a
+    /// defuse nor the loss of the target. No client wall clock is involved.
+    pub fn flashing_charges(&self) -> impl Iterator<Item = u32> + '_ {
+        self.charges.iter().copied().filter(|&id| {
+            self.index_of(id).is_some_and(|i| {
+                let left = self.agents[i].charge_flash_until.saturating_sub(self.tick);
+                left & 2 != 0 && self.units[i].hp > 0
+            })
+        })
+    }
+
     fn clear_charge_at(&mut self, ti: usize) {
         let id = self.units[ti].id;
         self.clear_charge_fields(ti);
@@ -421,6 +433,7 @@ impl Battle {
 
     fn clear_charge_fields(&mut self, ti: usize) {
         self.agents[ti].charge_until = None;
+        self.agents[ti].charge_flash_until = 0;
         self.agents[ti].charge_attacker = None;
         self.agents[ti].charge_owner = None;
     }
@@ -519,6 +532,21 @@ mod tests {
         assert!(b.configure_c4(2, None, true));
         b.attack(&[1], 2);
         b
+    }
+
+    #[test]
+    fn planted_charge_flashes_on_its_own_clock_and_defuse_clears_it() {
+        let mut b = walking_planter(27);
+        for frame in 1..=79 {
+            b.tick();
+            let expected = (54..67).contains(&frame) && (67 - frame) & 2 != 0;
+            assert_eq!(b.flashing_charges().next(), expected.then_some(2), "tick {frame}");
+        }
+        let mut b = walking_planter(27);
+        for _ in 0..56 { b.tick(); }
+        assert_eq!(b.flashing_charges().next(), Some(2));
+        assert!(b.clear_charge(2));
+        assert_eq!(b.flashing_charges().next(), None);
     }
 
     #[test]
@@ -799,6 +827,15 @@ mod tests {
         let loss = b.combat_loss(2).unwrap();
         assert_eq!(&loss.origin[..2], &[4 * 256, 2 * 256 + 128]);
         assert_eq!(loss.explosion, Some(0));
+        assert_eq!(loss.bursts.len(), 6);
+        for (i, burst) in loss.bursts.iter().enumerate() {
+            let x = (3 + i as i32 % 3) * 256;
+            let y = (2 + i as i32 / 3) * 256;
+            assert!(burst.position[0].abs_diff(x) <= 64);
+            assert!(burst.position[1].abs_diff(y) <= 64);
+            assert!(burst.delay <= 3);
+            assert!(b.impact_age(burst.animation_id).is_some());
+        }
         assert_eq!(loss.pieces.len(), 1);
         assert!(b.fragment_sample(loss.first_piece_id).is_some());
         assert!(b.impact_age(loss.explosion_id).is_some());

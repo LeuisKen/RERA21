@@ -205,6 +205,12 @@ impl Battle {
         );
         if spec.kind == OrderKind::ForceAttack && let OrderFocus::Cell { x, y } = spec.focus {
             selected.retain(|&id| self.ground_attack_reach(&[id], x, y).is_some());
+        } else if self.has_berth_tracks()
+            && (spec.kind == OrderKind::ForceAttack || (spec.kind == OrderKind::Attack && spec.queued))
+            && let Some(ti) = spec.focus.unit().and_then(|target| self.index_of(target))
+        {
+            // Filter before queue cancellation. Other members may still drive into range.
+            selected.retain(|&id| self.index_of(id).is_some_and(|ui| self.berth_allows_attack(ui, ti)));
         }
         if !(spec.queued && spec.kind == OrderKind::Move) {
             selected.sort_unstable();
@@ -1055,6 +1061,12 @@ impl Battle {
             return false;
         };
         if self.units[ti].hp <= 0 || target == id {
+            return false;
+        }
+        // A queued target may have left the installed gun's reach.
+        if self.has_berth_tracks()
+            && !self.index_of(id).is_some_and(|ui| self.berth_allows_attack(ui, ti))
+        {
             return false;
         }
         if !force {

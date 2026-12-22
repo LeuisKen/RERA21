@@ -280,7 +280,24 @@ impl Battle {
         (-128..128).contains(&dx) && (-128..128).contains(&dy)
     }
 
-    fn ground_contact(&self, i: usize, offset: Offset) -> (i32, bool, u8) {
+    /// Reservations move at the start of a stride. The water pose and
+    /// transition sounds follow the feet across the tile boundary instead.
+    pub fn swimming(&self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let u = &self.units[i];
+        let a = &self.agents[i];
+        if !self.surfaces || u.kind != super::KIND_INFANTRY || a.motion.air_height != 0 {
+            return false;
+        }
+        if a.move_cooldown == 0 || a.motion.walk.is_none() {
+            return a.motion.flags & super::FLAG_ON_BRIDGE == 0 && self.cell_is_water(u.x, u.y);
+        }
+        let (x, y, deck) = self.contact_cell(i, self.walk_samples(i)[0]);
+        !deck && self.cell_is_water(x, y)
+    }
+
+    #[inline]
+    fn contact_cell(&self, i: usize, offset: Offset) -> (i32, i32, bool) {
         let u = self.units[i];
         let m = &self.agents[i].motion;
         let (dx, dy) = (i32::from(offset.0), i32::from(offset.1));
@@ -291,6 +308,13 @@ impl Battle {
         } else {
             m.flags & super::FLAG_ON_BRIDGE != 0
         };
+        (x, y, upper)
+    }
+
+    fn ground_contact(&self, i: usize, offset: Offset) -> (i32, bool, u8) {
+        let (x, y, upper) = self.contact_cell(i, offset);
+        let (dx, dy) = (i32::from(offset.0), i32::from(offset.1));
+        let (cx, cy) = (x - self.units[i].x, y - self.units[i].y);
         let Some(cell) = self.terrain_grid().and_then(|g| g.get(x, y)) else {
             return (0, false, 0);
         };
@@ -455,6 +479,9 @@ impl Battle {
         let m = &a.motion;
         if m.sail.underway() {
             return self.ship_samples(i).map(|pair| pair.map(TravelSample::at));
+        }
+        if u.kind == super::KIND_TANK && let Some(pair) = self.berth_samples(id) {
+            return Some(pair.map(TravelSample::at));
         }
         if !m.track_clock
             || m.track.speed == 0

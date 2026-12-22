@@ -83,6 +83,7 @@ pub(crate) enum TargetAction {
     Command(Request),
     Group(crate::cursor::Icon),
     Attack,
+    Rescue,
     Sabotage,
     Garrison,
     Boarding,
@@ -96,7 +97,7 @@ impl TargetAction {
     pub(crate) fn icon(&self) -> crate::cursor::Icon {
         use crate::cursor::Icon;
         match self {
-            Self::Attack => Icon::Attack,
+            Self::Attack | Self::Rescue => Icon::Attack,
             Self::Command(Request::PlantCharge { .. }) => Icon::Dynamite,
             Self::Command(Request::DisarmCharge { .. }) => Icon::Disarm,
             Self::Sabotage | Self::Command(Request::Demolish { .. }) => Icon::Demolish,
@@ -127,6 +128,7 @@ pub(crate) enum PointerOverride {
     Move(i32, i32),
     Advance(i32, i32),
     NoEnter,
+    NoAction,
     Blocked,
 }
 
@@ -138,12 +140,13 @@ impl PointerOverride {
             Self::Move(..) => Icon::Move,
             Self::Advance(..) => Icon::AttackMove,
             Self::NoEnter => Icon::NoEnter,
+            Self::NoAction => Icon::Arrow,
             Self::Blocked => Icon::Blocked,
         }
     }
 
     fn request(self, selected: &[u32]) -> Option<Request> {
-        if matches!(self, Self::Blocked | Self::NoEnter) { return None; }
+        if matches!(self, Self::Blocked | Self::NoEnter | Self::NoAction) { return None; }
         let ids = selected.to_vec();
         Some(match self {
             Self::Fire(target, _) => Request::ForceAttack { ids, target },
@@ -151,7 +154,7 @@ impl PointerOverride {
             Self::Terrain(x, y, _) => Request::AttackTerrain { ids, x, y, force: true },
             Self::Advance(x, y) => Request::AttackMove { ids, x, y },
             Self::Move(x, y) => Request::Move { ids, x, y },
-            Self::Blocked | Self::NoEnter => return None,
+            Self::Blocked | Self::NoEnter | Self::NoAction => return None,
         })
     }
 }
@@ -395,14 +398,14 @@ impl Input {
         // A captured band can finish over chrome. The clamped endpoint is
         // only a selection boundary, never a synthetic click on an edge cell.
         let end = crate::game::field_endpoint((x, y));
-        if self.mode == Mode::Normal
-            && let Some(press) = press.filter(|p| p.is_drag(x, y))
-            && (self.box_select(press.origin, end, shift, &world) || shift)
-        {
-            if !self.selected.is_empty() {
-                self.inspected = None;
+        let drag = press.filter(|p| self.mode == Mode::Normal && p.is_drag(x, y));
+        if let Some(press) = &drag {
+            if self.box_select(press.origin, end, shift, &world) || shift {
+                if !self.selected.is_empty() {
+                    self.inspected = None;
+                }
+                return None;
             }
-            return None;
         }
         if end != (x, y) {
             return None;
@@ -480,7 +483,18 @@ impl Input {
         }
 
         self.prune_selection(world.units, world.cargo);
-        let intent = self.handle_click(pick(), shift, ctrl, &world, cell);
+        let target = pick();
+        // The band can end on a visible hull without crossing its center.
+        // A click-only vehicle consumes that release just like its anchor.
+        // Building decks and empty terrain keep their normal release action.
+        if drag.is_some() && target.is_some_and(|u| {
+            u.kind == KIND_VEHICLE && world.marquee_candidate(u) == Some(false)
+        }) {
+            self.selected.clear();
+            self.last_select = None;
+            return None;
+        }
+        let intent = self.handle_click(target, shift, ctrl, &world, cell);
         // A miss, including painted terrain, leaves the current inspection
         // intact. Clear it only on a new selection, cancellation or loss of sight.
         if !self.selected.is_empty() {
@@ -543,9 +557,9 @@ impl Input {
                 });
             }
             if t.kind == KIND_VEHICLE && !self.is_hostile(t.side)
-                && let Some(order) = session.sonic_rescue(ids, t.id)
+                && session.can_sonic_rescue(ids, t.id)
             {
-                return TargetAction::Command(order);
+                return TargetAction::Rescue;
             }
             if let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
@@ -610,6 +624,9 @@ impl Input {
                 }
                 return TargetAction::Attack;
             }
+            if let [id] = ids && self.is_hostile(t.side) && session.in_tank_berth(*id) {
+                return TargetAction::Blocked(crate::cursor::Icon::Arrow);
+            }
             if self.is_hostile(t.side) && session.repair_only_selection(ids) {
                 return TargetAction::Blocked(crate::cursor::Icon::Blocked);
             }
@@ -652,18 +669,28 @@ impl Input {
         let PointerModifiers { shift, ctrl, alt } = self.modifiers;
         if ctrl && !shift {
             if let Some(t) = target {
-                return Some(if session.can_force_attack(ids, t.id) {
-                    Fire(t.id, session.attack_in_reach(ids, t.id))
-                } else {
-                    Blocked
-                });
+                if session.can_force_attack(ids, t.id) {
+                    return Some(Fire(t.id, session.attack_in_reach(ids, t.id)));
+                }
+                // A parked gun cannot drive to close the gap. An own object
+                // outside its reach still takes the ordinary selection path.
+                if let [id] = ids.as_slice() && session.in_tank_berth(*id) {
+                    return (t.side != SIDE_PLAYER).then_some(NoAction);
+                }
+                return Some(Blocked);
             }
             let Some((x, y)) = cell else { return Some(Blocked) };
             if session.can_attack_terrain(ids, x, y, true) {
                 return Some(Terrain(x, y, session.ground_attack_reach(ids, x, y).unwrap_or(false)));
             }
-            return Some(session.ground_attack_reach(ids, x, y)
-                .map_or(Blocked, |near| Ground(x, y, near)));
+            return Some(match session.ground_attack_reach(ids, x, y) {
+                Some(near) => Ground(x, y, near),
+                None if matches!(ids.as_slice(), [id] if session.in_tank_berth(*id)) => NoAction,
+                None => Blocked,
+            });
+        }
+        if let [id] = ids.as_slice() && session.in_tank_berth(*id) {
+            return Some(Blocked);
         }
         if alt && !ctrl {
             if !self.selection_has_mobile(units) { return Some(Blocked); }
@@ -716,6 +743,7 @@ impl Input {
                 if (!shift && !ctrl) || directed {
                     match self.target_action(t, session, world.cargo) {
                         TargetAction::Command(req) => return Some(req),
+                        TargetAction::Rescue => return session.sonic_rescue(&self.selected, t.id),
                         TargetAction::Group(_) => return Some(Request::GroupTarget {
                             ids: self.selected.clone(), target: t.id,
                         }),
@@ -872,11 +900,7 @@ impl Input {
             if !xs.contains(&x) || !ys.contains(&y) {
                 continue;
             }
-            let selectable = match world.session {
-                Some(session) => session.marquee_candidate(unit.id),
-                None => Some(!building),
-            };
-            let Some(selectable) = selectable else { continue };
+            let Some(selectable) = world.marquee_candidate(unit) else { continue };
             if !caught {
                 caught = true;
                 self.last_select = None;
@@ -943,6 +967,11 @@ impl Input {
         &self, cell: Option<(i32, i32)>, attack_move: bool, world: &WorldView<'_>,
     ) -> Option<Request> {
         let (x, y) = cell?;
+        if let Some(session) = world.session && let [id] = self.selected.as_slice()
+            && session.in_tank_berth(*id)
+        {
+            return None;
+        }
         if let Some(session) = world.session && !self.selection_has_mobile(world.units) {
             let [id] = self.selected.as_slice() else { return None };
             if attack_move { return None; }
@@ -978,6 +1007,16 @@ impl Input {
                 i < SKIRMISH_SIDE_SLOTS && table.allied[i]
             }
             None => false,
+        }
+    }
+
+    pub(crate) fn park_vehicle(&mut self, vehicle: u32) {
+        self.selected.retain(|&id| id != vehicle);
+        for group in &mut self.groups {
+            group.retain(|&id| id != vehicle);
+        }
+        if self.last_select == Some(vehicle) {
+            self.last_select = None;
         }
     }
 
@@ -1168,6 +1207,13 @@ struct WorldView<'a> {
 }
 
 impl<'a> WorldView<'a> {
+    fn marquee_candidate(&self, unit: &UnitDto) -> Option<bool> {
+        match self.session {
+            Some(session) => session.marquee_candidate(unit.id),
+            None => Some(unit.kind != KIND_BASE),
+        }
+    }
+
     fn pick(&self, x: i32, y: i32, rendered: Option<PaintedPick>, surface: Option<SurfaceCell>) -> Option<&'a UnitDto> {
         match rendered {
             Some(PaintedPick(id)) => id
@@ -1263,6 +1309,12 @@ fn anchor_score((x, y): (i32, i32), px: i32, py: i32) -> Option<u32> {
     Some(dx * dx + dy * dy / 2)
 }
 
+/// A hull sharing a foundation only owns its projected body. Its underlying
+/// cell belongs to the structure even if the hull was created first.
+pub(crate) fn body_hit(anchor: (i32, i32), px: i32, py: i32) -> Option<u32> {
+    anchor_score(anchor, px, py).filter(|&score| score < PICK_SCORE)
+}
+
 /// All body hits outrank all ground hits. The foot can be a long way
 /// from the opposite edge of its occupied cell, especially during a walk.
 #[cfg(test)]
@@ -1285,7 +1337,7 @@ pub(crate) fn ground_hit_from(
     (w, h): (i32, i32),
     surface: Option<SurfaceCell>,
 ) -> Option<u32> {
-    if let Some(score) = anchor_score(anchor, px, py).filter(|&s| s < PICK_SCORE) {
+    if let Some(score) = body_hit(anchor, px, py) {
         return Some(score);
     }
     if let (Some(origin), Some(point)) = (pose.surface, surface) {
@@ -1313,6 +1365,11 @@ fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>, surface: Option<Surface
         let Some(score) = ground_hit_from(pose, (pose.x, pose.y), px, py, size, surface) else {
             continue;
         };
+        if score == PICK_SCORE && unit.kind == KIND_VEHICLE
+            && world.session.is_some_and(|s| s.vehicle_between_walls(unit.id))
+        {
+            continue;
+        }
         let candidate = (score, unit.id, idx);
         if best.is_none_or(|prior| candidate < prior) && !unit_is_passenger(world.cargo, unit.id) {
             best = Some(candidate);
@@ -2004,6 +2061,50 @@ mod tests {
             vec![4, 1, 3],
             "shift keeps prior order and appends remaining hits stably"
         );
+    }
+
+    #[test]
+    fn marquee_ending_on_parked_hull_does_not_deploy_it() {
+        let mut session = BattleSession::new();
+        let start = serde_json::json!({
+            "op":"start", "profileId":"ra2", "width":12, "height":10, "blocked":[],
+            "rules":{
+                "BuildingTypes":[["0","PAD"]], "VehicleTypes":[["0","CAR"]],
+                "PAD":[["Strength","800"],["Bunker","yes"],["NumberImpassableRows","0"]],
+                "CAR":[["Strength","300"],["Speed","6"],["Sight","6"],["Turret","yes"],["Primary","105mm"]]
+            },
+            "types":{"1":"CAR","2":"PAD","3":"CAR"}, "foundations":{"2":[2,2]},
+            "units":[
+                {"id":1,"side":0,"kind":1,"x":2,"y":3,"hp":240},
+                {"id":2,"side":0,"kind":2,"x":3,"y":3,"hp":800},
+                {"id":3,"side":1,"kind":1,"x":10,"y":8,"hp":240}
+            ]
+        });
+        let mut st = session.handle(&serde_json::to_vec(&start).unwrap());
+        let enter = session.contextual_order(&[1], 2).unwrap();
+        session.dispatch(enter);
+        for _ in 0..160 {
+            st = session.dispatch(Request::Step { ticks: 1, selected: vec![] });
+            if session.in_tank_berth(1) { break; }
+        }
+        assert!(session.in_tank_berth(1));
+        let mut input = Input { selected: vec![1], ..Default::default() };
+        let poses = [pose(1, 400, 400), pose(2, 400, 385)];
+        let release = |i: &mut Input, y| i.release_gated(
+            400, y, false, false, &st, &poses, Some((3, 3)), Some(&session), &|_, _| true,
+        );
+        input.down(354, 358);
+        input.motion(400, 396);
+        assert!(release(&mut input, 396).is_none());
+        assert!(input.selected.is_empty());
+        input.down(400, 381);
+        assert!(release(&mut input, 381).is_none());
+        assert_eq!(input.selected, [2]);
+        input.down(400, 396);
+        assert!(release(&mut input, 396).is_none());
+        assert_eq!(input.selected, [1]);
+        input.down(400, 396);
+        assert!(matches!(release(&mut input, 396), Some(Request::Deploy { id: 1 })));
     }
 
     #[test]

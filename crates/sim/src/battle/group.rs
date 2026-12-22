@@ -116,7 +116,7 @@ impl Battle {
             }
         }
         if self.hostile(SIDE_PLAYER, tgt.side) || self.neutral_structure(ti) {
-            if self.can_engage_target(ui, ti) || self.c4_pair(ui, ti) {
+            if self.accepts_player_attack(ui, ti) {
                 return Some(Fire);
             }
             if self.unit_mobile(ui) {
@@ -124,6 +124,14 @@ impl Battle {
             }
         }
         None
+    }
+
+    pub fn attack_slot(&self, id: u32, target: u32) -> Option<u8> {
+        self.select_engage_weapon(self.index_of(id)?, self.index_of(target)?).map(|(slot, _)| slot)
+    }
+
+    pub fn ground_attack_slot(&self, id: u32, x: i32, y: i32) -> Option<u8> {
+        self.ground_weapon(self.index_of(id)?, x, y).map(|(slot, _)| slot)
     }
 
     /// An attack reticle only promises immediate reach for a single attacker.

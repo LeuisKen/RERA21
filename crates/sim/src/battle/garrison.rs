@@ -55,12 +55,16 @@ pub struct Quarters {
     pub hospital: bool,
     /// Grinder / recycle plant (`Grinding=yes`).
     pub grinding: bool,
-    /// Tick of the last successful recycling or vehicle admission.
+    /// Start tick of the recycling, wall lift or wall retraction animation.
     pub facility_start: Option<u32>,
     /// Cloning vat recycle of infantry (`Cloning=yes`).
     pub cloning: bool,
     /// Tank bunker building (`Bunker=yes`).
     pub bunker: bool,
+    /// The installed vehicle and its building stay on the active roster.
+    pub berth_partner: Option<u32>,
+    /// Presentation partner during the wall lift. No combat or order privileges yet.
+    pub raising_with: Option<u32>,
     /// Bio reactor / absorb building accepts infantry (`InfantryAbsorb=yes`).
     pub infantry_absorb: bool,
     /// Absorb building accepts vehicles (`UnitAbsorb=yes`).
@@ -94,6 +98,8 @@ impl Default for Quarters {
             facility_start: None,
             cloning: false,
             bunker: false,
+            berth_partner: None,
+            raising_with: None,
             infantry_absorb: false,
             unit_absorb: false,
             infiltrate: false,
@@ -116,6 +122,8 @@ impl Battle {
         if let Some(old) = self.agents[i].quarters.as_ref() {
             if old.grinding == quarters.grinding && old.bunker == quarters.bunker {
                 quarters.facility_start = old.facility_start;
+                quarters.berth_partner = old.berth_partner;
+                quarters.raising_with = old.raising_with;
             }
             if old.claim_side != CLAIM_UNSET {
                 quarters.claim_side = old.claim_side;

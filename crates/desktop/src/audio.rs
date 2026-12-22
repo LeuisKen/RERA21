@@ -78,6 +78,7 @@ enum Origin {
     Actor(u32),
     Cell(i32, i32),
     Ambient(u32),
+    Rotary(u32),
     Charge(u32),
 }
 #[derive(Clone, Copy)]

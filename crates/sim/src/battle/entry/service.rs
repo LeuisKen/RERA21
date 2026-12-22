@@ -29,6 +29,7 @@ impl Battle {
 
     pub(super) fn release_entry(&mut self, index: usize) -> super::PendingEnter {
         let pending = self.entries.pending.remove(index);
+        if pending.landed.is_some() { self.clear_berth_track(pending.unit); }
         if pending.kind == BuildingUse::Service
             && pending.next_service.is_some()
             && let Some(i) = self.index_of(pending.building)
@@ -55,8 +56,8 @@ impl Battle {
         if self.cell_xy(cell).0 - target.x < i32::from(west) {
             return false;
         }
-        let empty_bunker = self.agents[ti].quarters.as_ref().is_some_and(|q| q.bunker)
-            && self.cargo_count(target.id) == 0;
+        let empty_bunker = self.agents[ti].quarters.as_ref()
+            .is_some_and(|q| q.bunker && q.berth_partner.is_none());
         (dock.enabled || empty_bunker)
             && self
                 .index_of(mover)

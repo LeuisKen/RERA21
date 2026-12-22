@@ -530,8 +530,10 @@ impl Battle {
 
     /// Yaw and elapsed simulation steps since the mount was installed.
     pub fn turret_pose(&self, id: u32) -> Option<(u16, u32)> {
-        let turret = self.agents.get(self.index_of(id)?)?.turret?;
-        Some((turret.yaw32, self.tick.saturating_sub(turret.installed_at)))
+        let i = self.index_of(id)?;
+        let turret = self.agents.get(i)?.turret?;
+        let age = self.rotary_frame_at(i).unwrap_or_else(|| self.tick.saturating_sub(turret.installed_at));
+        Some((turret.yaw32, age))
     }
 
     /// Absolute hull facing in yaw32 when a body-turn binding is present.

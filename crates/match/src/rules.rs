@@ -595,10 +595,12 @@ impl Rules {
 
     /// Soylent when set and non-zero; otherwise the techno Cost (purchase value).
     pub fn soylent_or_cost(&self, techno: &Techno) -> u32 {
-        match self.soylents.get(&techno.index).copied() {
-            Some(v) if v > 0 => v,
-            _ => techno.cost,
-        }
+        self.soylent(techno).unwrap_or(techno.cost)
+    }
+
+    /// An explicit nonzero return value, including one equal to the cost.
+    pub(crate) fn soylent(&self, techno: &Techno) -> Option<u32> {
+        self.soylents.get(&techno.index).copied()
     }
 
     /// Ability / facility overlay for `Techno.index`, when any sim-facing field is set.
@@ -908,6 +910,7 @@ pub struct StrikeTeam {
 #[derive(Debug, Clone)]
 pub struct SpinRules {
     pub stages: Vec<(u32, Weapon, Weapon)>,
+    pub elite: Vec<(u32, Weapon, Weapon)>,
     pub up: u16,
     pub down: u16,
 }
@@ -1100,7 +1103,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     // A spin stage replaces both live weapon slots. Keep the building's
     // sockets and tracking requirements when the rate of fire changes.
     if let (Some(spin), Some(ground), Some(air)) = (&mut spin, &primary, &secondary) {
-        for (_, first, second) in &mut spin.stages {
+        for (_, first, second) in spin.stages.iter_mut().chain(&mut spin.elite) {
             first.ballistics.mount = ground.ballistics.mount;
             second.ballistics.mount = air.ballistics.mount;
         }
@@ -1452,9 +1455,10 @@ fn parse_naval(
         profile.cloaking_speed = speed;
         profile.cloaking_stages = stages;
         profile.cloak_delay = cloak_delay;
-        // Start surfaced; tick_dives submerges after cloak_delay (baseline isActive=false).
+        // The delay is a re-cloak lock after exposure. A new hull starts
+        // fading on its first eligible step.
         profile.underwater = false;
-        profile.dive_cd = cloak_delay;
+        profile.dive_cd = 0;
     }
     profile
 }
@@ -1635,7 +1639,19 @@ fn parse_spin(
 
     let up = parse_u16_clamped(lookup.value(section, "RateUp").unwrap_or("")).unwrap_or(0);
     let down = parse_u16_clamped(lookup.value(section, "RateDown").unwrap_or("")).unwrap_or(0);
-    Some(SpinRules { stages, up, down })
+    let mut elite = Vec::with_capacity(n);
+    for (i, (limit, ground, air)) in stages.iter().enumerate() {
+        let key = format!("EliteStage{}", i + 1);
+        let threshold = lookup.value(section, &key).and_then(parse_u32_clamped).unwrap_or(*limit);
+        let promoted = |index, original: &Weapon| {
+            let name = format!("EliteWeapon{index}");
+            lookup.value(section, &name)
+                .and_then(|id| resolve_weapon(lookup, id, burst_delays, Some(section)))
+                .unwrap_or_else(|| original.clone())
+        };
+        elite.push((threshold, promoted(2*i+1, ground), promoted(2*i+2, air)));
+    }
+    Some(SpinRules { stages, elite, up, down })
 }
 
 /// The four numbered unit settings override individual entries of the
@@ -5876,7 +5892,7 @@ mod tests {
         ]);
         let rules = Rules::new(&ini);
         let u = rules.get("SWIM").unwrap();
-        assert_eq!(u.naval.dive_cd, 18);
+        assert_eq!(u.naval.dive_cd, 0);
         assert_eq!(rules.general.cloak_delay, 18);
         let gun = u.primary.as_ref().unwrap().ballistics;
         assert_eq!(gun.sonic_damage, 10);

@@ -14,6 +14,7 @@ pub struct GroundEffect {
 
 #[derive(Clone, Copy)]
 struct Pending {
+    foundation: bool,
     due: u32,
     animation_id: u64,
     x: i32,
@@ -24,6 +25,7 @@ struct Pending {
 impl Pending {
     fn new(tick: u32, x: i32, y: i32, effect: GroundEffect, animation_id: u64) -> Option<Self> {
         (effect.crater || effect.scorch).then_some(Self {
+            foundation: false,
             due: tick.saturating_add(effect.delay),
             animation_id,
             x,
@@ -141,7 +143,7 @@ impl GroundMarks {
             if !clear(x, y) {
                 return false;
             }
-            let force = !burn && effect.big;
+            let force = mark.foundation || (!burn && effect.big);
             let mut preferred = false;
             eligible.clear();
             for &row in types.iter() {
@@ -224,12 +226,32 @@ impl BattleSession {
             if e.deck != 0 || !matches!(e.kind, CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath) {
                 return None;
             }
-            let id = self.unit_meta.get(&e.target)?.type_id.as_deref()?;
-            let choices = marks.losses.get(id)?;
             let loss = battle.combat_loss(e.target)?;
-            let effect = choices.get(loss.explosion?)?;
-            let [x, y, _] = loss.origin;
-            Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256), *effect, loss.explosion_id)
+            let choices = self.unit_meta.get(&e.target)
+                .and_then(|meta| meta.type_id.as_deref())
+                .and_then(|id| marks.losses.get(id))
+                .map_or(&[][..], Vec::as_slice);
+            Some((e, loss, choices))
+        }).flat_map(|(e, loss, choices)| {
+            let primary = match e.kind {
+                CombatVisualKind::BuildingDeath => loss.foundation_burn.map(|burn| Pending {
+                    foundation: true, due: e.tick, animation_id: 0, x: e.x, y: e.y,
+                    effect: GroundEffect { scorch: burn, crater: !burn, ..Default::default() },
+                }),
+                _ => loss.explosion.and_then(|i| {
+                    let [x, y, _] = loss.origin;
+                    Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256),
+                        *choices.get(i)?, loss.explosion_id)
+                }),
+            };
+            let cells = loss.bursts.iter().filter_map(move |burst| {
+                let [x, y, _] = burst.position;
+                let mut effect = *choices.get(burst.index)?;
+                effect.delay = effect.delay.saturating_add(burst.delay);
+                Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256),
+                    effect, burst.animation_id)
+            });
+            primary.into_iter().chain(cells)
         });
         let fragments = battle.fragment_effects().iter().filter_map(|emission| {
             if !emission.on_ground {

@@ -12,10 +12,20 @@ use super::{Ballistics, Battle, Order, SIDE_ALLY, SIDE_PLAYER, WeaponSpec, cheby
 #[derive(Clone, Debug)]
 pub(super) struct Spin {
     profile: SpinProfile,
+    elite: Vec<SpinStage>,
+    promoted: bool,
+    audible: bool,
+    rotor_frame: u32,
     /// Zero-based active stage index.
     stage: u8,
-    /// Accumulated spin ticks; capped at the last stage threshold.
+    /// Accumulated spin ticks. The cap is tested before each addition.
     progress: u32,
+}
+
+impl Spin {
+    pub(super) fn firing_pair(&self) -> (u8, bool) {
+        (self.stage, self.promoted)
+    }
 }
 
 /// Immutable stage ladder + rate pair bound via [`Battle::configure_spin`].
@@ -39,7 +49,13 @@ impl Battle {
     /// Rejects invalid profiles without mutating. Applies stage 0 weapons/ballistics;
     /// does not change HP, id, side, or fire cooldown.
     pub fn configure_spin(&mut self, id: u32, profile: SpinProfile) -> bool {
-        if !profile_ok(&profile) {
+        self.configure_spin_with_elite(id, profile, Vec::new())
+    }
+
+    pub fn configure_spin_with_elite(
+        &mut self, id: u32, profile: SpinProfile, elite: Vec<SpinStage>,
+    ) -> bool {
+        if !profile_ok(&profile) || (!elite.is_empty() && elite.len() != profile.stages.len()) {
             return false;
         }
         let Some(i) = self.index_of(id) else {
@@ -54,6 +70,10 @@ impl Battle {
         apply_stage(&mut self.agents[i], &profile.stages[0]);
         self.agents[i].spin = Some(Box::new(Spin {
             profile,
+            elite,
+            promoted: false,
+            audible: false,
+            rotor_frame: 0,
             stage: 0,
             progress: 0,
         }));
@@ -71,49 +91,52 @@ impl Battle {
                 continue;
             }
             let tracking = self.spin_tracking(ui);
-            let hold_stage = self.bursting(ui);
-
-            let apply_idx = match self.agents[ui].spin.as_mut() {
-                Some(spin) => {
-                    let limit = spin.profile.stages.last().map(|s| s.threshold).unwrap_or(0);
-                    if tracking {
-                        spin.progress = spin
-                            .progress
-                            .saturating_add(u32::from(spin.profile.up))
-                            .min(limit);
-                    } else if spin.profile.down > 0 {
-                        spin.progress = spin.progress.saturating_sub(u32::from(spin.profile.down));
-                    } else {
-                        // rateDown 0 → snap to idle (matches GattlingTrait).
-                        spin.progress = 0;
-                    }
-
-                    let n = spin.profile.stages.len();
-                    let mut next: u8 = 0;
-                    while usize::from(next) + 1 < n
-                        && spin.progress >= spin.profile.stages[usize::from(next)].threshold
-                    {
-                        next = next.saturating_add(1);
-                    }
-
-                    if next != spin.stage && !hold_stage {
-                        spin.stage = next;
-                        Some(usize::from(next))
-                    } else {
-                        None
-                    }
-                }
-                None => None,
+            let elite = self.abilities.rows.get(ui).is_some_and(|r| r.veteran.is_elite());
+            let agent = &mut self.agents[ui];
+            let spin = agent.spin.as_mut().unwrap();
+            let ladder = if elite && !spin.elite.is_empty() {
+                &spin.elite
+            } else {
+                &spin.profile.stages
             };
-
-            if let Some(idx) = apply_idx {
-                let stage = self.agents[ui]
-                    .spin
-                    .as_ref()
-                    .and_then(|s| s.profile.stages.get(idx).cloned());
-                if let Some(stage) = stage {
-                    apply_stage(&mut self.agents[ui], &stage);
+            let before = spin.progress;
+            let old = usize::from(spin.stage);
+            if tracking {
+                // Admission uses the value at entry. A single update can switch
+                // at most one pair, even when the rate crosses two thresholds.
+                if before < ladder.last().unwrap().threshold {
+                    spin.progress = before.saturating_add(u32::from(spin.profile.up));
                 }
+                if old + 1 < ladder.len() && before >= ladder[old].threshold {
+                    spin.stage += 1;
+                }
+            } else {
+                spin.progress = if spin.profile.down == 0 {
+                    0
+                } else {
+                    before.saturating_sub(u32::from(spin.profile.down))
+                };
+                if old > 0 && spin.progress < ladder[old - 1].threshold {
+                    spin.stage -= 1;
+                }
+            }
+            if spin.progress != 0 {
+                spin.rotor_frame = spin.rotor_frame.wrapping_add(1);
+            }
+            let changed = old != usize::from(spin.stage) || elite != spin.promoted;
+            let notify = spin.audible != tracking || (tracking && changed);
+            spin.audible = tracking;
+            spin.promoted = elite;
+            let stage = spin.stage;
+            if changed {
+                let next = ladder[usize::from(stage)].clone();
+                apply_stage(agent, &next);
+            }
+            if notify {
+                self.emit_visual(ui, super::CombatVisualKind::RotaryReport {
+                    stage: tracking.then_some(stage),
+                    elite,
+                });
             }
         }
     }
@@ -122,6 +145,11 @@ impl Battle {
     pub fn spin_stage(&self, id: u32) -> Option<u8> {
         let i = self.index_of(id)?;
         self.agents.get(i)?.spin.as_ref().map(|s| s.stage)
+    }
+
+    /// Voxel barrel phase follows paid spin ticks, including coast-down.
+    pub fn rotary_frame_at(&self, index: usize) -> Option<u32> {
+        Some(self.agents.get(index)?.spin.as_ref()?.rotor_frame)
     }
 
     /// Aimed Attack/Guard on a living, engageable, in-range target (cooldown ignored).
@@ -133,10 +161,11 @@ impl Battle {
             return false;
         }
         // Warped-out / temporal victims do not keep spinning up.
-        if self.is_warped(self.units[ui].id) {
+        if self.is_warped(self.units[ui].id) || self.grip_blocks_action(ui) || !self.weapon_powered(ui) {
             return false;
         }
         let target = match self.agents[ui].order {
+            Order::AttackGround { x, y } => return self.in_ground_range(ui, x, y),
             Order::Attack { target } | Order::Guard { target } => target,
             _ => return false,
         };
@@ -433,6 +462,8 @@ mod tests {
         ));
 
         b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
+        b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(1));
         assert_eq!(primary_damage(&b, 1), 20);
         assert_eq!(primary_anim0(&b, 1), b'B');
@@ -465,6 +496,8 @@ mod tests {
         let i = b.index_of(1).unwrap();
         b.agents[i].cooldown = 99;
         b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
+        b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(1));
         assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, 99);
     }
@@ -484,13 +517,15 @@ mod tests {
         assert!(b.configure_spin(1, ladder3(10, 5)));
         b.attack(&[1], 9);
         b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
+        b.tick_spin();
         b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(2));
 
         let i = b.index_of(1).unwrap();
         b.agents[i].order = Order::Idle;
-        // progress 20, down 5 → four ticks to 0.
-        for _ in 0..4 {
+        // Three increments of ten, six decrements of five.
+        for _ in 0..6 {
             b.tick_spin();
         }
         assert_eq!(b.spin_stage(1), Some(0));
@@ -512,6 +547,8 @@ mod tests {
         assert!(b.configure(1, tank_spec()));
         assert!(b.configure_spin(1, ladder3(10, 0)));
         b.attack(&[1], 9);
+        b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
         b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(1));
         let i = b.index_of(1).unwrap();
@@ -544,6 +581,8 @@ mod tests {
         b.set_control_power(true);
         b.attack(&[1], 9);
         b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
+        b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(1));
 
         b.set_control_power(false);
@@ -575,6 +614,8 @@ mod tests {
 
         b.attack(&[1], 8);
         b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
+        b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(1));
 
         // Switch to air target still in AA range — keep spinning up.
@@ -588,7 +629,11 @@ mod tests {
         let air_i = b.index_of(9).unwrap();
         b.units[air_i].x = 9;
         b.tick_spin();
-        // progress was 20, down 5 → still stage 1 (threshold 10).
+        assert_eq!(b.spin_stage(1), Some(2));
+        b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(2));
+        b.tick_spin();
+        // Progress is now 15, below the final threshold.
         assert_eq!(b.spin_stage(1), Some(1));
     }
 
@@ -610,6 +655,32 @@ mod tests {
         b.agents[i].order = Order::Attack { target: 9 };
         b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(0));
+    }
+
+    #[test]
+    fn a_held_trigger_starts_one_report_per_stage_and_releases_once() {
+        let mut b = Battle::new(8, 4, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+            u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+        ], open_map(8, 4));
+        assert!(b.configure(1, tank_spec()));
+        assert!(b.configure_spin(1, ladder3(40, 50)));
+        b.attack(&[1], 9);
+        for expected in [0, 1, 2, 2] {
+            b.tick_spin();
+            assert_eq!(b.spin_stage(1), Some(expected));
+        }
+        b.agents[0].order = Order::Idle;
+        b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(1));
+        b.tick_spin();
+        assert_eq!(b.spin_stage(1), Some(0));
+        assert_eq!(b.rotary_frame_at(0), Some(4));
+        let reports: Vec<_> = b.combat_visuals().iter().filter_map(|event| match event.kind {
+            super::super::CombatVisualKind::RotaryReport { stage, .. } => Some(stage),
+            _ => None,
+        }).collect();
+        assert_eq!(reports, [Some(0), Some(1), Some(2), None]);
     }
 
     #[test]

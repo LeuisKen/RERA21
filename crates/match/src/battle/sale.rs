@@ -1,0 +1,231 @@
+//! A sale keeps its building and footprint alive during reverse construction.
+//! The second mission visit evacuates the building. Only the final visit pays.
+
+use super::{
+    BattleResponse, BattleSession, CampaignEvent, KIND_BASE, SIDE_PLAYER, Techno, techno_for,
+    unit_by_sorted_id,
+};
+
+const REVERSE_VISIT: u32 = 2;
+
+#[derive(Clone, Copy)]
+pub(super) struct Sale {
+    pub(super) id: u32,
+    type_index: u16,
+    reverse_at: u32,
+    finish_at: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaleCue {
+    Started { tick: u32, id: u32, x: i32, y: i32 },
+    Completed { tick: u32 },
+}
+
+impl BattleSession {
+    pub fn drain_sale_cues(&mut self) -> impl Iterator<Item = SaleCue> + '_ {
+        self.sale_cues.drain(..)
+    }
+
+    pub fn can_sell_structure(&self, id: u32) -> bool {
+        self.sale_target(id).is_ok()
+    }
+
+    fn sale_target(&self, id: u32) -> Result<&Techno, &'static str> {
+        let b = self.battle.as_ref().ok_or("no_session")?;
+        let rules = self.rules.as_ref().ok_or("invalid_request")?;
+        if !unit_by_sorted_id(b.units(), id)
+            .is_some_and(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE && u.hp > 0)
+        {
+            return Err("invalid_target");
+        }
+        let t = techno_for(&self.unit_meta, rules, id).ok_or("invalid_target")?;
+        if t.unsellable
+            || b.is_controlled(id)
+            || b.is_shelter(id)
+            || b.charged(id)
+            || b.buildup(id).is_some()
+            || self.sales.iter().any(|order| order.id == id)
+        {
+            return Err("invalid_request");
+        }
+        Ok(t)
+    }
+
+    pub(super) fn sell_structure(&mut self, id: u32) -> BattleResponse {
+        let t = match self.sale_target(id) {
+            Ok(t) => t,
+            Err(code) => return BattleResponse::error(code),
+        };
+        let type_index = t.index;
+        let sequence = t.construction;
+        let battle = self.battle.as_mut().unwrap();
+        if let Some(control) = sequence {
+            let duration = REVERSE_VISIT.saturating_add(control.active_ticks());
+            if !battle.begin_buildup_for(id, duration) {
+                return BattleResponse::error("invalid_target");
+            }
+            let now = battle.tick_count();
+            self.sales.push(Sale {
+                id,
+                type_index,
+                reverse_at: now.saturating_add(REVERSE_VISIT),
+                finish_at: now.saturating_add(duration),
+            });
+            self.factory
+                .refresh_morph(battle, self.rules.as_ref().unwrap(), &self.unit_meta);
+        } else {
+            // Rules-only hosts without a bound body sequence have no reverse frames.
+            self.evacuate_sale(id);
+            if let Err(code) = self.complete_sale(id) {
+                return BattleResponse::error(code);
+            }
+        }
+        self.refresh_session_vision();
+        self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
+    pub(super) fn sale_animation(&self, id: u32) -> Option<bool> {
+        let order = self.sales.iter().find(|order| order.id == id)?;
+        Some(self.battle.as_ref()?.tick_count() >= order.reverse_at)
+    }
+
+    pub(super) fn advance_sales(&mut self) {
+        // Stable acceptance order for simultaneous survivor allocation and refunds.
+        let mut i = 0;
+        while i < self.sales.len() {
+            let order = self.sales[i];
+            let id = order.id;
+            let b = self.battle.as_mut().unwrap();
+            let tick = b.tick_count();
+            if !unit_by_sorted_id(b.units(), id)
+                .is_some_and(|u| u.hp > 0 && u.side == SIDE_PLAYER && u.kind == KIND_BASE)
+                || b.is_controlled(id)
+                || !techno_for(&self.unit_meta, self.rules.as_ref().unwrap(), id)
+                    .is_some_and(|t| t.index == order.type_index)
+            {
+                if b.buildup(id).is_some() {
+                    b.begin_buildup_for(id, 0);
+                }
+                self.sales.remove(i);
+                continue;
+            }
+            if tick <= order.reverse_at
+                && b.quarters(id).is_some_and(|q| q.bunker)
+                && b.bunker_vehicle(id).is_some()
+            {
+                // The first visit sends the vehicle away. Keep its berth alive
+                // while the walls lower or the exit is blocked.
+                if b.bunker_lowering(id).is_none() {
+                    let _ = b.exit_building(id);
+                }
+                if tick == order.reverse_at {
+                    let pending = &mut self.sales[i];
+                    pending.reverse_at = pending.reverse_at.saturating_add(1);
+                    pending.finish_at = pending.finish_at.saturating_add(1);
+                    b.begin_buildup_for(id, pending.finish_at.saturating_sub(tick));
+                }
+                i += 1;
+                continue;
+            }
+            if tick == order.reverse_at {
+                self.evacuate_sale(id);
+            }
+            if tick >= order.finish_at {
+                self.sales.remove(i);
+                let result = self.complete_sale(id);
+                debug_assert!(result.is_ok(), "accepted sale failed at final visit");
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn evacuate_sale(&mut self, id: u32) {
+        let b = self.battle.as_mut().unwrap();
+        let rules = self.rules.as_ref().unwrap();
+        let t = techno_for(&self.unit_meta, rules, id).unwrap();
+        let u = *unit_by_sorted_id(b.units(), id).unwrap();
+        self.harvest.release_sold(b, id);
+        let _ = b.exit_building(id);
+        let side = self.bindings.abilities().house_side_for(rules, SIDE_PLAYER);
+        b.abilities_on_crewed_destroy(
+            id,
+            self.factory.structure_refund(rules, t),
+            side,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        if t.undeploys_into.is_empty() || t.foundation != Some((1, 1)) {
+            self.sale_cues.push(SaleCue::Started {
+                tick: b.tick_count(),
+                id,
+                x: u.x,
+                y: u.y,
+            });
+        }
+    }
+
+    pub(super) fn spawn_sale_crew(
+        &mut self,
+        source: u32,
+        side: u8,
+        type_id: &str,
+        mobility: u8,
+        hp: i32,
+        sight: u16,
+    ) -> Option<u32> {
+        let b = self.battle.as_mut()?;
+        if !super::advance_next_id(b, &self.unit_meta, &mut self.next_id) {
+            return None;
+        }
+        let id = self.next_id;
+        let crew = super::Unit {
+            id,
+            side,
+            x: 0,
+            y: 0,
+            hp,
+            kind: 0,
+        };
+        if !b.spawn_sale_crew(crew, mobility, source) {
+            return None;
+        }
+        self.next_id += 1;
+        self.unit_meta.insert(
+            id,
+            super::UnitMeta {
+                type_id: Some(type_id.to_owned()),
+                max_hp: Some(hp),
+                sight: Some(sight),
+            },
+        );
+        self.finish_spawn_bind(id, type_id, false);
+        self.battle.as_mut()?.scatter_sale_crew(id, source);
+        Some(id)
+    }
+
+    fn complete_sale(&mut self, id: u32) -> Result<(), &'static str> {
+        let b = self.battle.as_mut().unwrap();
+        let rules = self.rules.as_ref().unwrap();
+        let t = techno_for(&self.unit_meta, rules, id).ok_or("invalid_target")?;
+        let (wall, insignificant, announce) =
+            (t.wall, t.insignificant, t.undeploys_into.is_empty());
+        self.factory.sell(b, rules, &mut self.unit_meta, id)?;
+        b.record_campaign_event(CampaignEvent::Sold { id });
+        if let Some(m) = self.mission.as_mut() {
+            m.forget_sale(id);
+        }
+        self.settlement
+            .note_destroy_building(false, false, wall, insignificant, false);
+        if announce {
+            self.sale_cues.push(SaleCue::Completed {
+                tick: b.tick_count(),
+            });
+        }
+        Ok(())
+    }
+}

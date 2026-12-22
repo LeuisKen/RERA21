@@ -680,7 +680,7 @@ pub struct General {
     pub harvester_units: Vec<String>,
     pub return_structures: bool,
     pub units_unsellable: bool,
-    /// RefundPercent millipercent clamped 0..=1000; missing → 0.
+    /// RefundPercent in thousandths. An omitted rate defaults to half cost.
     pub refund_percent_1000: u16,
     pub flight_level: u16,
     /// Height per ten percent increase to normal sight. Zero disables the bonus.
@@ -767,7 +767,7 @@ impl Default for General {
             harvester_units: Vec::new(),
             return_structures: false,
             units_unsellable: false,
-            refund_percent_1000: 0,
+            refund_percent_1000: 500,
             flight_level: 0,
             leptons_per_sight_increase: 0,
             cloak_delay: 0,
@@ -912,7 +912,7 @@ impl General {
             parse_bool(lookup.value("General", "UnitsUnsellable").unwrap_or(""), false);
         g.refund_percent_1000 = parse_millipercent_u16(
             lookup.value("General", "RefundPercent").unwrap_or(""),
-            0,
+            g.refund_percent_1000,
             1000,
         );
         g.leptons_per_sight_increase = lookup.value("General", "LeptonsPerSightIncrease")

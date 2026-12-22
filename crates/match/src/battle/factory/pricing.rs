@@ -46,6 +46,24 @@ impl PriceBook {
         (i128::from(base) * i128::from(country) * i128::from(plant) / 1_000_000) as i64
     }
 
+    /// Selling and survivor allocation must quote the same return value.
+    /// An explicit Soylent is the refund itself. Only the country multiplier
+    /// applies to it. A separately retained free unit is not sold with its host.
+    pub(super) fn structure_refund(&self, rules: &Rules, item: &Techno) -> u32 {
+        if item.wall {
+            return 0;
+        }
+        let value = if let Some(amount) = rules.soylent(item) {
+            let country = self.rate(item, &self.country);
+            i64::from(amount) * i64::from(country) / 1000
+        } else {
+            let gift = rules.free_unit_of(&item.id).map_or(0, |u| u.cost);
+            let base = self.adjusted(item, i64::from(item.cost.saturating_sub(gift)));
+            base * i64::from(rules.general.refund_percent_1000) / 1000
+        };
+        value.clamp(0, i64::from(u32::MAX)) as u32
+    }
+
     pub(in crate::battle) fn price(&self, rules: &Rules, item: &Techno) -> u32 {
         let gift = (item.kind == KIND_BUILDING)
             .then(|| rules.free_unit_of(&item.id))
@@ -73,5 +91,46 @@ impl PriceBook {
         if let Some(plant) = rules.abilities(building.index).filter(|a| a.factory_plant) {
             self.add_plant(plant.cost_bonus);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Sections;
+
+    #[test]
+    fn structure_refund_uses_explicit_value_once_and_retains_free_units() {
+        let mut sections = Sections::new();
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "PLANT".into())]);
+        sections.insert("VehicleTypes".into(), vec![("0".into(), "TRUCK".into())]);
+        sections.insert("TRUCK".into(), vec![("Cost".into(), "1400".into())]);
+        let quote = |explicit: u32, rate: &str, book: PriceBook| {
+            let mut scenario = sections.clone();
+            scenario.insert(
+                "General".into(),
+                vec![("RefundPercent".into(), rate.into())],
+            );
+            scenario.insert(
+                "PLANT".into(),
+                vec![
+                    ("Cost".into(), "2000".into()),
+                    ("FreeUnit".into(), "TRUCK".into()),
+                    ("Soylent".into(), explicit.to_string()),
+                ],
+            );
+            let rules = Rules::new(&scenario);
+            book.structure_refund(&rules, rules.get("PLANT").unwrap())
+        };
+        let standard = PriceBook::default();
+        assert_eq!(quote(300, "50%", standard), 300);
+        assert_eq!(quote(2000, "50%", standard), 2000);
+        assert_eq!(quote(0, "50%", standard), 300);
+        assert_eq!(quote(0, "0%", standard), 0);
+        let mut reduced = standard;
+        reduced.country.buildings_1000 = 800;
+        reduced.plants.buildings_1000 = 500;
+        assert_eq!(quote(300, "50%", reduced), 240);
+        assert_eq!(quote(0, "50%", reduced), 120);
     }
 }

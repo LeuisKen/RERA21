@@ -40,7 +40,11 @@ impl BattleSession {
             .and_then(|rules| techno_for(&self.unit_meta, rules, id))
             .and_then(|building| building.construction);
         let (elapsed, cycle) = control.map_or(progress, |c| c.animation(progress.0, progress.1));
-        if self.packing.iter().any(|order| order.id == id) {
+        let selling = self.sale_animation(id);
+        if selling == Some(false) {
+            return None;
+        }
+        if selling == Some(true) || self.packing.iter().any(|order| order.id == id) {
             return Some((cycle.saturating_sub(1).saturating_sub(elapsed), cycle));
         }
         Some((elapsed, cycle))

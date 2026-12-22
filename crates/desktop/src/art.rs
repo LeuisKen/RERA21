@@ -3,6 +3,7 @@
 mod building;
 pub(crate) use building::depth::Profile as StructureDepth;
 mod effects;
+pub(crate) use effects::LossArt;
 pub(crate) use effects::hidden::Cover;
 mod flight;
 mod house_ramp;
@@ -467,6 +468,7 @@ impl Art {
             cache_bytes: 0,
             key_buf: String::new(),
         };
+        art.bind_loss_art(profile);
         art.set_player_color(0);
         for id in PRIORITY_TYPES {
             let _ = art.resolve_type(lib, id, kind_hint_for_priority(id));
@@ -676,6 +678,9 @@ impl Art {
                     let body = sheet.sample(face, pose.frame != 0, tick, release, animation.frame);
                     let _ = write!(self.key_buf, "|sheet|{}|{body}", pose.owner.sprite_key());
                     return self.cached_pose(lib, tid, pose, Some(body));
+                }
+                if let Some(frame) = animation.rotary_frame {
+                    pose.frame = frame.saturating_add(1);
                 }
             }
             let resident = match self.types.get(&self.key_buf) {
@@ -2314,14 +2319,15 @@ fn infantry_idle_cache_tag(
     Some((tag, anim, face))
 }
 
+const SENTRY_STAGE_TICKS: u32 = 4;
+
 fn sentry_frame(seqs: InfantrySeqs, slot: u8, age: u32, facing: u8) -> Option<usize> {
-    const STAGE_TICKS: u32 = 4;
     let (seq, lock) = match slot {
         IDLE_TAG_1 => (seqs.idle1, seqs.idle1_facing),
         IDLE_TAG_2 => (seqs.idle2, seqs.idle2_facing),
         _ => return None,
     };
-    let stage = (age / STAGE_TICKS) as usize;
+    let stage = (age / SENTRY_STAGE_TICKS) as usize;
     if stage >= seq.frames {
         return None;
     }

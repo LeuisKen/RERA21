@@ -18,6 +18,12 @@ const REPAIR_HEAL: i32 = 100;
 const ENEMY_REINFORCE_INTERVAL: u32 = 300;
 const STALEMATE_LIMIT: u32 = 90;
 
+#[derive(Clone, Copy)]
+enum Interior {
+    Barracks(u32),
+    Selling(u32),
+}
+
 /// Per-battle production / economy state. Absent until [`Battle::enable_production`].
 pub(super) struct Production {
     stock_mode: bool,
@@ -315,10 +321,38 @@ impl Battle {
     /// A freshly trained infantryman may take the doorway cell of its own producer.
     /// The first ordinary movement step restores the structure's occupancy.
     pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32) -> bool {
-        self.reinforce_at(unit, mode, Some(producer), None)
+        self.reinforce_at(unit, mode, Some(Interior::Barracks(producer)), None)
     }
 
-    fn reinforce_at(&mut self, unit: Unit, mode: u8, producer: Option<u32>, report: Option<u16>) -> bool {
+    /// Crew leave from a cell inside the sold structure. They occupy a real
+    /// infantry slot and walk out, leaving the building's reservation intact.
+    pub fn spawn_sale_crew(&mut self, mut unit: Unit, mode: u8, source: u32) -> bool {
+        let Some(site) = self.index_of(source) else { return false };
+        if !self.building_up(site) || self.units[site].side != unit.side {
+            return false;
+        }
+        let (w, h) = self.structure_size(source).unwrap_or((1, 1));
+        let berth = self.has_refinery_dock(source);
+        let cells = (w * h) as u32 - u32::from(berth);
+        if cells == 0 { return false; }
+        let mut chosen = self.scenario_rng.range(0..=cells - 1) as i32;
+        if berth && chosen >= (h / 2) * w + w - 1 {
+            chosen += 1;
+        }
+        unit.x = self.units[site].x + chosen % w;
+        unit.y = self.units[site].y + chosen / w;
+        self.reinforce_at(unit, mode, Some(Interior::Selling(source)), None)
+    }
+
+    pub fn scatter_sale_crew(&mut self, id: u32, source: u32) {
+        use super::infantry_scatter::Scatter;
+        let (Some(ui), Some(site)) = (self.index_of(id), self.index_of(source)) else { return };
+        if let Some(Scatter::Nearby(x, y) | Scatter::Move(x, y)) = self.undirected_scatter(ui, Some(site)) {
+            self.agents[ui].order = Order::Move { x, y };
+        }
+    }
+
+    fn reinforce_at(&mut self, unit: Unit, mode: u8, producer: Option<Interior>, report: Option<u16>) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
@@ -342,17 +376,34 @@ impl Battle {
             return false;
         }
         self.ensure_occupancy();
-        if let Some(factory) = producer {
+        let mut stack_over_building = false;
+        if let Some(origin) = producer {
+            let factory = match origin {
+                Interior::Barracks(id) | Interior::Selling(id) => id,
+            };
             let Some(pi) = self.index_of(factory) else { return false };
             let Some(c) = self.cell_index(unit.x, unit.y) else { return false };
             let base = self.units[pi];
             if unit.kind != KIND_INFANTRY || mode == super::MOBILITY_FLY
                 || base.side != unit.side || base.hp <= 0 || base.kind != KIND_BASE
-                || self.building_up(pi) || self.layer_mark(c, mode) != (pi + 1) as u32
-                || self.occ_covered.contains_key(&c)
+                || self.building_up(pi) != matches!(origin, Interior::Selling(_))
             {
                 return false;
             }
+            let foundation = (pi + 1) as u32;
+            let top = self.layer_mark(c, mode);
+            if top == foundation && !self.occ_covered.contains_key(&c) {
+                stack_over_building = true;
+            } else if !matches!(origin, Interior::Selling(_))
+                || self.occ_covered.get(&c).copied() != Some(foundation)
+                || !self.mark_is_living_infantry(top)
+                || self.units[(top - 1) as usize].side != unit.side
+                || !self.infantry_sub_free_at(unit.x, unit.y)
+            {
+                return false;
+            }
+            // Multiple survivors may pick this cell. Only the first covers
+            // the building. The others share the ordinary infantry slots.
         } else if !self.spawn_cell_open_ready(unit.x, unit.y, mode) {
             return false;
         }
@@ -363,7 +414,7 @@ impl Battle {
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent_with_mobility(mode));
         self.note_spawned_id(id);
-        if producer.is_some() {
+        if stack_over_building {
             self.occ_note_insert_stacked(pos, x, y);
         } else {
             self.occ_note_insert(pos, x, y);
@@ -765,6 +816,26 @@ mod tests {
         );
         b.enable_production(false);
         b
+    }
+
+    #[test]
+    fn sale_crew_share_the_site_and_scatter_without_replacing_the_foundation() {
+        let mut b = duel_bases();
+        let mode = super::super::MOBILITY_LAND;
+        let crew = |id| u(id, SIDE_PLAYER, KIND_INFANTRY, 0, 0);
+        assert!(!b.spawn_sale_crew(crew(3), mode, 1));
+        assert!(b.begin_buildup_for(1, 48));
+        let cell = b.cell_index(1, 1).unwrap();
+        for id in 3..=4 {
+            assert!(b.spawn_sale_crew(crew(id), mode, 1));
+            let u = b.units[b.index_of(id).unwrap()];
+            assert_eq!((u.x, u.y), (1, 1));
+            assert_eq!(b.occ_covered.get(&cell), Some(&1));
+        }
+        assert_ne!(b.unit_sub_cell(3), b.unit_sub_cell(4));
+        b.scatter_sale_crew(3, 1);
+        assert!(!b.order_idle(3));
+        assert!(!b.spawn_cell_open(1, 1, mode));
     }
 
     #[test]

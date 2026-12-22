@@ -252,6 +252,15 @@ pub(super) fn overlay_spawned_missile(
         let pitch = |key| (number(key).clamp(-1.0, 1.0) * 2048.0).round() as i16;
         ballistics.rocket = Some(rera21_sim::battle::RocketRules {
             count: cap, pause, tilt, altitude,
+            // Both naval pools use the naval launcher release timer. Cruise
+            // missiles continue rising independently after leaving the slot.
+            release: if family == Family::CMisl {
+                let frames = |key| lookup.value("General", key).and_then(parse_u16_clamped);
+                u32::from(frames("DMislPauseFrames").unwrap_or(pause))
+                    + u32::from(frames("DMislTiltFrames").unwrap_or(tilt))
+            } else { u32::from(pause) + u32::from(tilt) },
+            second_offset: lookup.value(host, "SecondSpawnOffset")
+                .and_then(super::weapons::parse_mount_flh).unwrap_or_default(),
             initial: pitch("PitchInitial"), final_pitch: pitch("PitchFinal"),
             turn: (number("TurnRate") * 8192.0 / core::f64::consts::TAU).round() as u16,
             body: number("BodyLength") as u16,

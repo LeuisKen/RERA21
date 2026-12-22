@@ -117,6 +117,7 @@ enum TurretArt {
 
 #[derive(Debug)]
 struct TurretLayer {
+    rotary: bool,
     recoil: [Stroke; 2],
     x: i32,
     y: i32,
@@ -170,6 +171,7 @@ pub(super) struct RecoilTracks(HashMap<u32, (u32, u32)>);
 
 #[derive(Clone, Copy)]
 struct TurretPose {
+    hva: usize,
     frame: usize,
     pitch: i8,
     travel: [u32; 2],
@@ -200,6 +202,7 @@ pub(super) struct BuildingPlan {
     special: Option<OverlayLayer>,
     working: Option<OverlayLayer>,
     retract: Option<OverlayLayer>,
+    retract_rear: Option<OverlayLayer>,
     /// Ground DeployingAnim + UnderDoorAnim; both must resolve or `None`.
     door: Option<FactoryDoorLayers>,
     roof: Option<FactoryDoorLayers>,
@@ -296,7 +299,7 @@ impl Art {
         occupied: bool,
         mount: Option<(u32, u16, u32)>,
         head: Option<PrismHead>,
-        facility: Option<FacilityPose<'_>>,
+        facility: Option<(FacilityPose<'_>, (i32, i32))>,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
@@ -311,7 +314,8 @@ impl Art {
             buildup.is_none()
                 && (!matches!(phase, PrismHead::Charging(_)) || plan.special.is_some())
         });
-        let facility = facility.filter(|_| buildup.is_none());
+        let (facility, delta) = facility.filter(|_| buildup.is_none())
+            .map_or((None, (0, 0)), |(pose, delta)| (Some(pose), delta));
         let arm = match facility {
             Some(FacilityPose::Repair(active, age)) => service_layer(&plan, (active, age), damaged),
             _ => None,
@@ -326,18 +330,28 @@ impl Art {
         let mut berth = None;
         let mut front = None;
         match facility {
-            Some(FacilityPose::Berth { vehicle, hull, mount, elapsed }) => {
+            Some(FacilityPose::Berth { vehicle, hull, mount, elapsed, departing }) => {
+                let lowering = vehicle.is_none() || departing.is_some();
                 use std::fmt::Write;
                 // Two independent authored layers, one on each side of the hull.
                 let choose = |layer: &'_ OverlayLayer| {
                     let mut timing = timing_of(overlay_variant(layer, damaged));
                     timing.loop_count = 1;
-                    anim_frame(timing, elapsed)
+                    if lowering {
+                        production_frame(timing, elapsed)
+                    } else {
+                        Some(anim_frame(timing, elapsed))
+                    }
                 };
-                let rear = plan.working.as_ref().map(choose);
-                let face = plan.special.as_ref().map(choose);
-                let _ = write!(key, "|berth:{vehicle}:{hull}:{mount:?}:{rear:?}:{face:?}");
-                berth = Some((vehicle, super::SpritePose {
+                let (back, front_layer) = if lowering {
+                    (&plan.retract_rear, &plan.retract)
+                } else {
+                    (&plan.working, &plan.special)
+                };
+                let rear = back.as_ref().and_then(choose);
+                let face = front_layer.as_ref().and_then(choose);
+                let _ = write!(key, "|berth:{lowering}:{delta:?}:{vehicle:?}:{hull}:{mount:?}:{rear:?}:{face:?}");
+                berth = Some((vehicle, delta, super::SpritePose {
                     kind: super::KIND_VEHICLE,
                     owner,
                     facing: crate::motion::map_facing_from_yaw32(hull),
@@ -349,8 +363,8 @@ impl Art {
                     panicked: false,
                     stance: None,
                     idle: None,
-                }, rear));
-                front = plan.special.as_ref().zip(face).map(|(layer, frame)| {
+                }, back.as_ref().zip(rear)));
+                front = front_layer.as_ref().zip(face).map(|(layer, frame)| {
                     (layer, overlay_variant(layer, damaged), frame)
                 });
             }
@@ -387,7 +401,7 @@ impl Art {
                 }
             }
             let pose = layer.pose(yaw, age, travel);
-            let _ = write!(key, "|t{}:{}:{}:{}", pose.frame, pose.pitch, travel[0], travel[1]);
+            let _ = write!(key, "|t{}:{}:{}:{}:{}", pose.frame, pose.pitch, travel[0], travel[1], pose.hva);
             (layer, pose)
         });
         if !self.cache.contains_key(&key) {
@@ -605,7 +619,7 @@ fn render_building(
     occupied: bool,
     turret: Option<(&TurretLayer, TurretPose)>,
     special: Option<(&OverlayLayer, &AnimVariant, usize)>,
-    berth: Option<(&str, super::SpritePose, Option<usize>)>,
+    berth: Option<(Option<&str>, (i32, i32), super::SpritePose, Option<(&OverlayLayer, usize)>)>,
 ) -> Option<CachedSprite> {
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = buildup {
@@ -713,8 +727,8 @@ fn render_building(
     if let Some(blit) = prod_pending {
         parts.insert(1.min(parts.len()), blit);
     }
-    if let Some((vehicle, pose, rear)) = berth {
-        if let Some((layer, frame)) = plan.working.as_ref().zip(rear) {
+    if let Some((vehicle, (dx, dy), pose, rear)) = berth {
+        if let Some((layer, frame)) = rear {
             let v = overlay_variant(layer, damaged);
             if let Some(blit) = cached_layer_blit(
                 art, lib, &v.shp, frame, v.shadow_start, side, team, layer.x, layer.y, v.normal_light,
@@ -722,8 +736,8 @@ fn render_building(
                 parts.push(blit);
             }
         }
-        if let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, pose) {
-            parts.push(LayerBlit { image: image.clone(), ox, oy: oy + BUILDING_TOP_DY, normal_light: false });
+        if let Some(vehicle) = vehicle && let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, pose) {
+            parts.push(LayerBlit { image: image.clone(), ox: ox + dx, oy: oy + BUILDING_TOP_DY + dy, normal_light: false });
         }
     }
     if let Some((layer, v, frame)) = special {
@@ -1070,6 +1084,7 @@ fn load_building_plan(
         special: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnim"),
         working: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimTwo"),
         retract: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimThree"),
+        retract_rear: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimFour"),
         door,
         roof,
         turret: load_turret(lib, rules, art_ini, theater, raw, &art_name),
@@ -1118,6 +1133,7 @@ fn load_turret(
         [Stroke::default(); 2]
     };
     Some(TurretLayer {
+        rotary: flag_yes(rules.get(type_id, "IsGattling")),
         recoil,
         x: bounded_i32(rules.get(type_id, "TurretAnimX"), 0),
         y: bounded_i32(rules.get(type_id, "TurretAnimY"), 0),
@@ -1149,7 +1165,12 @@ impl TurretLayer {
             TurretArt::Voxel { gun, .. } => gun.sample(frame, age, travel != [0, 0]),
             TurretArt::Sheet { .. } => 0,
         };
-        TurretPose { frame, pitch, travel }
+        let hva = match &self.art {
+            TurretArt::Voxel { kit, .. } if self.rotary => kit.borrow().as_ref()
+                .map_or(age as usize, |kit| kit.animation_frame(age as usize)),
+            _ => 0,
+        };
+        TurretPose { frame, pitch, travel, hva }
     }
 
     fn blit(
@@ -1160,7 +1181,7 @@ impl TurretLayer {
         team: super::Paint,
         pose: TurretPose,
     ) -> Option<LayerBlit> {
-        let TurretPose { frame, pitch, travel } = pose;
+        let TurretPose { frame, pitch, travel, hva } = pose;
         match &self.art {
             TurretArt::Sheet { shp, shadow, normal_light, .. } => cached_layer_blit(
                 art, lib, shp, frame, *shadow, side, team, self.x, self.y, *normal_light,
@@ -1168,7 +1189,7 @@ impl TurretLayer {
             TurretArt::Voxel { gun, no_hva, kit } => {
                 let transform = gun.transform(pitch, travel);
                 let key = format!(
-                    "bt|{:?}|{:?}|{no_hva}|{}|{frame}|{transform:?}", gun.turret, gun.barrel, team.0,
+                    "bt|{:?}|{:?}|{no_hva}|{}|{frame}|{hva}|{transform:?}", gun.turret, gun.barrel, team.0,
                 );
                 if !art.cache.contains_key(&key) {
                     let temporary = if kit.borrow().is_none() {
@@ -1184,7 +1205,7 @@ impl TurretLayer {
                     let plane = super::rasterize_voxel_parts(
                         &model.parts,
                         super::VoxelPalette { colors: art.house_palettes.get(team.0)?, pages: art.voxel_pages.as_ref() },
-                        super::yaw32_to_rad(frame as u16), None, 0, super::VoxelPass::Mount(transform),
+                        super::yaw32_to_rad(frame as u16), None, hva, super::VoxelPass::Mount(transform),
                     )?;
                     art.insert_cache(key.clone(), plane.sprite());
                 }
@@ -1750,7 +1771,12 @@ fn resolve_anim_frame_range(cfg: &AnimArtConfig, body_count: usize) -> AnimTimin
     let mut start = 0usize;
     let mut last = limit - 1;
 
-    if cfg.loop_start.is_some() || cfg.loop_end.is_some() {
+    if cfg.reverse && let (Some(first), Some(end)) = (cfg.start, cfg.loop_end) {
+        // A reversed sequence counts back from a relative final frame. The
+        // shared sheet's forward hold frame is not a new loop start.
+        start = first.max(0) as usize;
+        last = start.saturating_add(end.max(0) as usize);
+    } else if cfg.loop_start.is_some() || cfg.loop_end.is_some() {
         start = cfg.loop_start.or(cfg.start).unwrap_or(0).max(0) as usize;
         if let Some(le) = cfg.loop_end {
             last = (le - 1).max(0) as usize;
@@ -2051,6 +2077,17 @@ mod tests {
     ) -> String {
         let clock = OverlayClock { tick, speed: 3, head: None, servicing: false };
         composite_key(type_id, side, clock, buildup, damaged, delivery, occupied, plan)
+    }
+
+    #[test]
+    fn reverse_wall_plays_the_whole_sheet_interval_before_disappearing() {
+        let ini = Ini::parse(b"[UP]\nStart=0\nLoopStart=9\nLoopEnd=10\n[DOWN]\nImage=UP\nReverse=yes\nStart=10\nLoopEnd=9\nRate=440\n").unwrap();
+        let cfg = resolve_anim_art_config(&ini, "DOWN", false);
+        let mut timing = resolve_anim_frame_range(&cfg, 20);
+        timing.loop_count = 1;
+        assert_eq!(production_frame(timing, 0), Some(19));
+        assert_eq!(production_frame(timing, 12), Some(14));
+        assert_eq!(production_frame(timing, 21), None);
     }
 
     #[test]
@@ -2638,6 +2675,7 @@ ActiveAnim=GLOW\n\
             special: None,
             working: None,
             retract: None,
+            retract_rear: None,
             door: None,
             roof: None,
             overlays: vec![OverlayLayer {

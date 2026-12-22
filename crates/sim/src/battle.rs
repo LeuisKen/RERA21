@@ -163,6 +163,9 @@ pub enum CombatVisualKind {
     BuildingDeath,
     ChargeBlast,
     BridgeBlast,
+    /// Loop changes belong to simulation steps, including steps between draws.
+    RotaryReport { stage: Option<u8>, elite: bool },
+    BunkerWalls { raised: bool, vehicle: u32 },
     WarpOut([i32; 3]),
     /// Position takes effect immediately. A direct sphere placement
     /// reaches the arrival-ring phase on the next visit.
@@ -385,6 +388,8 @@ impl ShotContact {
 pub struct ShotEffect {
     /// Local clock handle for this contact animation. Zero means no timer.
     pub animation_id: u64,
+    /// Zero-based weapon pair and rank captured at release, not at draw time.
+    pub rotary_pair: Option<(u8, bool)>,
     /// Per-tick lepton displacement before gravity, and gravity per tick.
     pub arc: Option<[i32; 4]>,
     /// Guided launch or physical contact point relative to the centre of cell (0,0).
@@ -557,6 +562,7 @@ struct Agent {
     /// Absolute tick when a planted charge detonates (`None` = uncharged).
     /// `Some(0)` still counts as armed (unlike Timer `activeTicks > 0` only).
     pub(super) charge_until: Option<u32>,
+    pub(super) charge_flash_until: u32,
     /// First successful planter id while `charge_until` is set.
     pub(super) charge_attacker: Option<u32>,
     /// First successful planter side while `charge_until` is set.
@@ -657,6 +663,7 @@ fn idle_agent() -> Agent {
         close_range: false,
         can_c4: false,
         charge_until: None,
+        charge_flash_until: 0,
         charge_attacker: None,
         charge_owner: None,
         quarters: None,
@@ -1561,7 +1568,7 @@ impl Battle {
             && ids.iter().any(|&id| self.index_of(id).is_some_and(|i| {
                 self.units[i].side == SIDE_PLAYER && self.units[i].hp > 0
                     && self.agents[i].motion.bridge_fall == 0
-                    && (self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+                    && self.accepts_player_attack(i, ti)
             }))
     }
 
@@ -1592,7 +1599,7 @@ impl Battle {
         let mut engaged = core::mem::take(&mut self.order_ids);
         engaged.retain(|&id| {
             self.index_of(id)
-                .is_some_and(|i| self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+                .is_some_and(|i| self.accepts_player_attack(i, ti))
         });
         self.order_ids = engaged;
         if self.order_ids.is_empty() {
@@ -3335,7 +3342,8 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        if self.grip_blocks_action(attacker) || self.agents[attacker].motion.bridge_fall != 0
+        if self.bunker_vehicle_link(target).is_some()
+            || self.grip_blocks_action(attacker) || self.agents[attacker].motion.bridge_fall != 0
             || self.carried_by_magnet(self.units[attacker].id)
             || self.agents[target].motion.bridge_fall != 0 || self.factory_delivering(attacker)
         {
@@ -3368,12 +3376,26 @@ impl Battle {
                 || (a.motion.jet == 0 && self.airfield.yaw(self.units[ui].id).is_none()))
     }
 
+    /// The current weapon of a placed defense. Read the live profile because
+    /// promotion and spin stages can replace it after construction.
+    pub fn current_weapon_range_256(&self, id: u32) -> Option<i32> {
+        let i = self.index_of(id)?;
+        let agent = &self.agents[i];
+        if let Order::Guard { target } | Order::Attack { target } = agent.order
+            && let Some(t) = self.index_of(target)
+            && let Some((_, weapon, _)) = self.select_base_weapon(i, t)
+        {
+            return Some(weapon.range_256);
+        }
+        Some(agent.spec.as_ref()?.range_256)
+    }
+
     /// Unified weapon pick: `(slot, weapon)` with air / land / naval gates.
     /// Air keeps the legacy AA primary→secondary path; land/sea prefs otherwise.
     fn select_engage_weapon(&self, ai: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
         let (slot, mut weapon, air) = self.select_base_weapon(ai, ti)?;
         weapon.range_256 = self.agents[ai].target_range(weapon.range_256, air);
-        Some((slot, weapon))
+        self.bunker_weapon(ai, &mut weapon).then_some((slot, weapon))
     }
 
     // Projectile dispersion uses the authored range even when the shooter
@@ -3564,7 +3586,9 @@ impl Battle {
     }
 
     fn unit_mobile(&self, ui: usize) -> bool {
-        if self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0 {
+        if self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0
+            || self.bunker_vehicle_link(ui).is_some()
+        {
             return false;
         }
         if self.agents[ui].motion.jet != 0 {

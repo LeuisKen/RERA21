@@ -46,6 +46,7 @@ enum Scale {
     Storage,
     Ammo { wrap: u16 },
     Passengers(u8),
+    Absorbed(u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +73,7 @@ impl Mobile {
             let mut scale = "";
             let mut wrap = 0;
             let mut spawner = false;
+            let mut absorber = false;
             for (key, value) in entries {
                 if key.eq_ignore_ascii_case("PipScale") {
                     scale = value.trim();
@@ -79,6 +81,9 @@ impl Mobile {
                     wrap = value.trim().parse::<u16>().unwrap_or(0);
                 } else if key.eq_ignore_ascii_case("Spawns") {
                     spawner = !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none");
+                } else if key.eq_ignore_ascii_case("UnitAbsorb") || key.eq_ignore_ascii_case("InfantryAbsorb") {
+                    let value = value.trim();
+                    absorber |= value == "1" || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true");
                 } else if key.eq_ignore_ascii_case("Passengers") {
                     capacity = value.trim().parse::<u8>().unwrap_or(0);
                 } else if key.eq_ignore_ascii_case("OccupyPip") {
@@ -95,7 +100,7 @@ impl Mobile {
             } else if scale.eq_ignore_ascii_case("Ammo") {
                 Scale::Ammo { wrap }
             } else if scale.eq_ignore_ascii_case("Passengers") && capacity > 0 {
-                Scale::Passengers(capacity)
+                if absorber { Scale::Absorbed(capacity) } else { Scale::Passengers(capacity) }
             } else {
                 Scale::None
             };
@@ -126,6 +131,17 @@ impl Mobile {
                 occupant: PERSON_GREEN,
                 hide_occupants: false,
             })
+    }
+
+    // Absorb facilities walk the cargo head first and use one slot per
+    // admitted object. Size affects admission only; a vehicle uses frame 4.
+    fn absorbed<'a>(
+        &'a self,
+        people: impl DoubleEndedIterator<Item = (&'a str, u8, bool)> + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        people.rev().map(move |(id, _, vehicle)| {
+            if vehicle { 4 } else { self.style(id).passenger }
+        })
     }
 
     fn seats<'a>(
@@ -176,10 +192,21 @@ impl Pips {
         cargo: &[CargoDto],
         session: &BattleSession,
     ) {
+        let style = self.mobile.style(unit.type_id.as_deref().unwrap_or_default());
+        if let Scale::Absorbed(capacity) = style.scale {
+            if session.can_view_capacity(unit.side) {
+                let left = super::roof_corners(at, shape.0, shape.1, 0).3;
+                let row = cargo.binary_search_by_key(&unit.id, |row| row.carrier)
+                    .ok().map(|i| &cargo[i]);
+                let people = row.into_iter().flat_map(|row| session.boarded_types(row));
+                let slots = self.mobile.absorbed(people).chain(std::iter::repeat(EMPTY));
+                self.building_slots(canvas, left, slots.take(usize::from(capacity)));
+            }
+            return;
+        }
         let Some((capacity, occupants)) = session.shelter_occupants(unit.id, cargo) else {
             return;
         };
-        let style = self.mobile.style(unit.type_id.as_deref().unwrap_or_default());
         if style.hide_occupants || style.scale == Scale::Storage {
             return;
         }
@@ -196,12 +223,21 @@ impl Pips {
     ) {
         // One silhouette per real occupant. Vehicle passenger size does not
         // affect a building's row along the left edge of the foundation.
-        for seat in 0..i32::from(capacity) {
-            let frame = match occupants.next() {
-                Some(Some(id)) => self.mobile.style(id).occupant,
-                Some(None) => PERSON_GREEN,
-                None => VACANT,
-            };
+        self.building_slots(canvas, left, (0..capacity).map(|_| match occupants.next() {
+            Some(Some(id)) => self.mobile.style(id).occupant,
+            Some(None) => PERSON_GREEN,
+            None => VACANT,
+        }));
+    }
+
+    fn building_slots(
+        &self,
+        canvas: &mut Canvas,
+        left: (i32, i32),
+        frames: impl Iterator<Item = usize>,
+    ) {
+        for (seat, frame) in frames.enumerate() {
+            let seat = seat as i32;
             if let Some(pip) = self.building_sheet.get(frame) {
                 let anchor = (left.0 + 6 + seat * 4, left.1 - 2 + seat * 2);
                 super::blit_centered_crop(canvas, pip, anchor, self.sheet_w, self.sheet_h);
@@ -230,7 +266,7 @@ impl Pips {
             }
         }
         match style.scale {
-            Scale::None => {}
+            Scale::None | Scale::Absorbed(_) => {}
             Scale::Ammo { wrap } => {
                 if let Some((loaded, capacity)) = session.aircraft_ammo(unit.id) {
                     self.draw_ammo(canvas, at, loaded, capacity, wrap);
@@ -255,6 +291,9 @@ impl Pips {
                     .binary_search_by_key(&unit.id, |row| row.carrier)
                     .ok()
                     .map(|i| &cargo[i]);
+                if row.is_some_and(|r| r.used > u16::from(capacity)) {
+                    return;
+                }
                 let people = row.into_iter().flat_map(|r| session.boarded_types(r));
                 self.draw_row(canvas, at, usize::from(capacity), self.mobile.seats(people));
             }
@@ -506,6 +545,18 @@ mod tests {
         assert!(styles.style("host").spawner);
         assert_eq!(styles.style("host").scale, Scale::None);
         assert!(!styles.style("empty").spawner);
+    }
+
+    #[test]
+    fn absorbed_cargo_uses_passenger_colors_not_garrison_silhouettes() {
+        let ini = Ini::parse(
+            b"[Reactor]\nPassengers=5\nPipScale=Passengers\nInfantryAbsorb=yes\nUnitAbsorb=no\n[Rifle]\nPip=white\nOccupyPip=PersonBlue\n[Medic]\nPip=blue\n[Hero]\nPip=red\n",
+        ).unwrap();
+        let mobile = Mobile::load(&ini);
+        assert_eq!(mobile.style("Reactor").scale, Scale::Absorbed(5));
+        let people = [("Rifle", 1, false), ("Medic", 1, false), ("Hero", 1, false), ("Tank", 3, true)];
+        assert!(mobile.absorbed(people.into_iter()).eq([4, 4, BLUE, WHITE]));
+        assert!(mobile.seats(people.into_iter()).eq([WHITE, BLUE, 4, BLUE, WHITE, WHITE]));
     }
 
     #[test]

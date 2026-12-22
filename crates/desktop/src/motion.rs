@@ -258,6 +258,11 @@ impl Motion {
             |id, x, y| session.deck_elevation(id, x, y),
             |id| session.drive_samples(id),
         );
+        for id in session.visible_charge_flashes() {
+            if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
+                poses[i].flash_q8 = FLASH_Q8_ON;
+            }
+        }
         // Keep depth, pointer cell and shadow on the travel surface.
         for (id, clearance) in session.visible_hover_clearances() {
             if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {

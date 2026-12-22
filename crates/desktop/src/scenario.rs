@@ -298,14 +298,15 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         if let Some(name) = hud_rules.get("General", "MoveFlash") {
             session.set_local_move_flash_ticks(smudges::animation_ticks(lib, ini, name));
         }
+        let bindings = crate::art::LossArt::new(&cfg.profile, &hud_rules, ini);
         let mut durations = HashMap::new();
         session.configure_combat_losses(|id, rules| {
-            crate::art::Art::combat_loss_profile(&hud_rules, ini, id, Some(rules), |name| {
+            crate::art::Art::combat_loss_profile(&hud_rules, ini, id, Some(rules), &bindings, |name| {
                 *durations.entry(name.to_ascii_uppercase())
                     .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
             })
         });
-        session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &land, width, height));
+        session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &bindings, &land, width, height));
     }
     if !session.set_map_resources(&ore, &gems) {
         return Err("map ore rejected".into());
@@ -1355,7 +1356,7 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
                 entries.push((name.to_owned(), value.clone()));
             }
         }
-        for name in ["PrimaryFireFLH","SecondaryFireFLH","Weapon1FLH","Weapon2FLH","TurretOffset"] {
+        for name in ["PrimaryFireFLH","SecondaryFireFLH","Weapon1FLH","Weapon2FLH","TurretOffset","SecondSpawnOffset"] {
             if !entries.iter().any(|(k,_)| k.eq_ignore_ascii_case(name))
                 && let Some((_,value)) = fields.iter().find(|(k,_)| k.eq_ignore_ascii_case(name)) {
                 entries.push((name.to_owned(),value.clone()));

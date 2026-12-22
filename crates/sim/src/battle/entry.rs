@@ -3,6 +3,7 @@
 //! garrison hand-off. Progress, admission, ownership, and destruction clearing.
 //!
 
+mod bunker;
 mod service;
 
 use alloc::vec::Vec;
@@ -69,6 +70,7 @@ struct PendingEnter {
     /// Player reservations; script approaches keep path_outside.
     player: bool,
     next_service: Option<u32>,
+    landed: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,12 +86,18 @@ struct HospitalJob {
 #[derive(Default)]
 pub(super) struct Entries {
     pending: Vec<PendingEnter>,
+    departures: Vec<bunker::Departure>,
+    tracks: Vec<bunker::Track>,
     hospital: Vec<HospitalJob>,
     pulses: Vec<BuildingPulse>,
     scratch: Vec<u32>,
 }
 
 impl Battle {
+    pub(super) fn has_berth_tracks(&self) -> bool {
+        !self.entries.tracks.is_empty()
+    }
+
     pub(super) fn facility_contact(&self, id: u32) -> bool {
         self.entries.pending.iter().any(|entry| entry.unit == id)
     }
@@ -130,8 +138,7 @@ impl Battle {
     }
 
     pub fn can_exit_facility(&self, target: u32) -> bool {
-        matches!(self.facility_kind(target), Some(BuildingUse::TankBunker | BuildingUse::BioReactor))
-            && self.cargo_count(target) != 0
+        self.facility_kind(target) == Some(BuildingUse::BioReactor) && self.cargo_count(target) != 0
     }
 
     /// Pick the eligible members of a mixed selection without making reservations.
@@ -285,6 +292,7 @@ impl Battle {
     /// Advance pending facility approaches and hospital heal timers.
     pub(super) fn tick_entries(&mut self) {
         self.prune_entry_state();
+        self.tick_departures();
         self.tick_pending_enters();
         self.tick_hospital_jobs();
     }
@@ -414,6 +422,9 @@ impl Battle {
             return false;
         }
         let uq = self.agents[ui].quarters.as_ref();
+        if uq.is_some_and(|q| q.berth_partner.is_some()) {
+            return false;
+        }
         let bq = self.agents[ti].quarters.as_ref();
         match kind {
             BuildingUse::Service => self.service_vehicle(ui, ti),
@@ -484,6 +495,12 @@ impl Battle {
             return None;
         }
         let building = self.units[ti].id;
+        if kind == BuildingUse::TankBunker
+            && (self.agents[ti].quarters.as_ref()?.berth_partner.is_some()
+                || self.bunker_lowering(building).is_some())
+        {
+            return Some(0);
+        }
         let mut n = self.transport_occupied_size(building);
         for p in &self.entries.pending {
             if p.building != building {
@@ -522,7 +539,12 @@ impl Battle {
             let Some(ti) = self.index_of(target) else {
                 return false;
             };
-            if kind == BuildingUse::Service {
+            if kind == BuildingUse::TankBunker {
+                let (x,y) = self.bunker_goal(ui,ti);
+                if !self.cell_index(x,y).is_some_and(|c|self.vehicle_lane(ti,c,id)) {
+                    return false;
+                }
+            } else if kind == BuildingUse::Service {
                 if self.service_goal(ui, ti).is_none() {
                     return false;
                 }
@@ -558,13 +580,19 @@ impl Battle {
                     continue;
                 }
                 self.entries.pending.push(PendingEnter {
-                    unit: id, building: target, kind, side, player, next_service: None,
+                    unit: id, building: target, kind, side, player, next_service: None, landed: None,
                 });
                 self.dispatch_service(ui, ti, self.entries.pending.len() - 1);
+            } else if kind == BuildingUse::TankBunker {
+                let (x, y) = self.bunker_goal(ui, ti);
+                self.entries.pending.push(PendingEnter {
+                    unit: id, building: target, kind, side, player, next_service: None, landed: None,
+                });
+                self.agents[ui].order = Order::Move { x, y };
             } else if self.adjacent_to_capture_target(ui, ti) {
                 self.agents[ui].order = Order::Idle;
                 if kind == BuildingUse::Hospital && self.hospital_waiting(target, self.entries.pending.len()) {
-                    self.entries.pending.push(PendingEnter { unit: id, building: target, kind, side, player, next_service: None });
+                    self.entries.pending.push(PendingEnter { unit: id, building: target, kind, side, player, next_service: None, landed: None });
                     continue;
                 }
                 // Resolve immediately when already at the door.
@@ -579,7 +607,7 @@ impl Battle {
                     kind,
                     side,
                     player,
-                    next_service: None,
+                    next_service: None, landed: None,
                 });
             }
         }
@@ -622,7 +650,12 @@ impl Battle {
                 }
                 continue;
             }
-            if !self.adjacent_to_capture_target(ui, ti) {
+            if pending.kind == BuildingUse::TankBunker {
+                if !self.tick_berth(ui, ti, i) {
+                    i += 1;
+                    continue;
+                }
+            } else if !self.adjacent_to_capture_target(ui, ti) {
                 self.ensure_occupancy();
                 if self.capture_move_still_valid(ui, ti) {
                     i = i.saturating_add(1);
@@ -647,9 +680,17 @@ impl Battle {
                 i += 1;
                 continue;
             }
+            // Keep a parked vehicle's physical track until the walls have lowered.
+            if pending.kind == BuildingUse::TankBunker {
+                self.entries.pending[i].landed = None;
+            }
             // Arrive: remove pending first so capacity math excludes this seat.
             self.release_entry(i);
-            let _ = self.apply_enter_arrival(ui, ti, pending.kind, pending.side);
+            if !self.apply_enter_arrival(ui, ti, pending.kind, pending.side)
+                && pending.kind == BuildingUse::TankBunker
+            {
+                self.clear_berth_track(pending.unit);
+            }
             // Roster may have shrunk (grind / embark); do not advance i.
         }
     }
@@ -726,11 +767,20 @@ impl Battle {
                 };
                 self.agents[ui].path_outside = false;
                 if kind == BuildingUse::TankBunker {
-                    if let Some(quarters) = self.agents[ti].quarters.as_mut() {
-                        quarters.facility_start = Some(self.tick);
+                    self.agents[ui].order = Order::Idle;
+                    self.agents[ui].retaliate = false;
+                    for (i, peer) in [(ui, building_id), (ti, unit_id)] {
+                        if let Some(q) = self.agents[i].quarters.as_mut() {
+                            q.raising_with = None;
+                            q.berth_partner = Some(peer);
+                        }
                     }
-                    self.register_bunker_berth(building_id);
-                    self.set_rolling_heading(ui, super::turret::YAW_CIRCLE / 2);
+                    self.record_campaign_event(super::CampaignEvent::Enter {
+                        target: building_id,
+                        actor: unit_id,
+                    });
+                    self.emit_visual(ti, super::CombatVisualKind::BunkerWalls { raised: true, vehicle: unit_id });
+                    return true;
                 }
                 self.embark_at(ui, size, building_id, true);
                 if hospital {
@@ -809,6 +859,12 @@ impl Battle {
     }
 
     fn exit_building_cargo(&mut self, carrier: u32) -> bool {
+        if let Some(ti) = self.index_of(carrier)
+            && let Some(unit) = self.agents[ti].quarters.as_ref().filter(|q| q.bunker).and_then(|q| q.berth_partner)
+        {
+            self.ensure_occupancy();
+            return self.request_departure(ti, unit);
+        }
         let had_transport = self.passengers().any(|(c, _)| c == carrier);
         let had_shelter = self.is_shelter(carrier) && self.shelter_cargo_count(carrier) > 0;
         if !had_transport && !had_shelter {
@@ -1013,8 +1069,7 @@ mod tests {
         assert_eq!(unit.hp, default_hp(KIND_TANK) - 13);
     }
 
-    #[test]
-    fn tank_bunker_enter_embarks_and_exit_releases() {
+    fn tank_starting_lift() -> Battle {
         let mut b = Battle::new(
             8,
             4,
@@ -1041,13 +1096,63 @@ mod tests {
         ));
         assert!(b.configure_lift(1, 1, 1, 1));
         assert!(b.configure_lift(2, 0, 1, 1));
+        b.configure_driveway(1, Some(0), None, 0);
         assert!(b.can_enter(&[2], 1, BuildingUse::TankBunker));
         assert!(b.enter(&[2], 1, BuildingUse::TankBunker));
-        b.tick_entries();
-        assert!(b.is_carried(2));
+        assert!(!b.is_carried(2));
+        for _ in 0..100 {
+            b.tick();
+            if b.vehicle_between_walls(2) { break; }
+        }
+        assert_eq!(b.bunker_wall_pose(1).unwrap().0, 2);
+        assert_eq!(b.bunker_vehicle(1), None);
+        assert_eq!(b.bunker_host(2), None);
+        assert!(b.unit_mobile(b.index_of(2).unwrap()));
+        assert!(!b.can_exit_facility(1));
         assert_eq!(b.quarters(1).unwrap().facility_start, Some(b.tick_count()));
+        b
+    }
+
+    #[test]
+    fn move_during_lift_cancels_both_sides_of_the_pending_berth() {
+        let mut b = tank_starting_lift();
+        b.move_to(&[2], 7, 1);
+        assert!(!b.vehicle_between_walls(2));
+        assert_eq!(b.bunker_wall_pose(1), None);
+        assert_eq!(b.quarters(1).unwrap().facility_start, None);
+        for _ in 0..=TICKS_PER_SECOND { b.tick(); }
+        assert_eq!(b.bunker_host(2), None);
+    }
+
+    #[test]
+    fn tank_bunker_parks_a_live_vehicle_and_releases_it_after_lowering() {
+        let mut b = tank_starting_lift();
+        let lift = b.tick_count();
+        for _ in 1..TICKS_PER_SECOND {
+            b.tick();
+            assert_eq!(b.bunker_host(2), None);
+            assert!(b.vehicle_between_walls(2));
+        }
+        b.tick();
+        assert_eq!(b.bunker_host(2), Some(1));
+        assert!(!b.is_carried(2));
+        assert!(!b.can_exit_facility(1));
+        assert!(!b.unit_mobile(b.index_of(2).unwrap()));
+        b.move_to(&[2], 7, 1);
+        assert!(matches!(b.agents[b.index_of(2).unwrap()].order, Order::Idle));
+        assert!(b.tick_count() >= 4 * TICKS_PER_SECOND);
+        assert_eq!(b.quarters(1).unwrap().facility_start, Some(lift));
         assert_eq!(b.bunker_vehicle(1).unwrap().0, 2);
         assert!(b.exit_building(1));
+        assert!(!b.exit_building(1));
+        b.tick();
+        assert_eq!(b.bunker_lowering(1), Some(0));
+        assert_eq!(b.bunker_host(2), None);
+        assert!(b.vehicle_between_walls(2));
+        assert_eq!(b.departing_vehicle(1).unwrap().0, 2);
+        for _ in 0..TICKS_PER_SECOND { b.tick(); }
+        assert!(!b.vehicle_between_walls(2));
+        assert!(b.departing_vehicle(1).is_none());
         assert!(b.bunker_vehicle(1).is_none());
         assert!(!b.is_carried(2));
     }

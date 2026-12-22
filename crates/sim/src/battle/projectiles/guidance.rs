@@ -33,6 +33,9 @@ fn grid_cell(v: i32) -> i32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissileSample {
+    /// Zero on the simulation step the motor starts, absent for ordinary rounds
+    /// and a rocket still on the launcher.
+    pub motor_age: Option<u32>,
     pub from: u32,
     pub launched: u32,
     pub tick: u32,
@@ -478,12 +481,13 @@ impl Battle {
 
     pub fn missile_samples(&self) -> impl Iterator<Item = MissileSample> + '_ {
         self.projectiles.flights.iter().filter_map(|flight| {
-            if flight.rail != 0 {
-                return self.rocket_sample(flight, flight.rail);
+            if flight.rocket != 0 {
+                return self.rocket_sample(flight);
             }
             if let Some(shell) = flight.shell && let Some(travel) = shell.lead {
                 let [x, y, z, _] = shell.step;
                 return Some(MissileSample {
+                    motor_age: None,
                     from: flight.from_id,
                     launched: travel.launched,
                     slot: flight.slot,
@@ -494,6 +498,7 @@ impl Battle {
             }
             let m = flight.missile?;
             Some(MissileSample {
+                motor_age: None,
                 from: flight.from_id,
                 launched: m.launched,
                 slot: flight.slot,

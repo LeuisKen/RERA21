@@ -57,6 +57,18 @@ pub struct Loss {
     pub origin: [i32; 3],
     pub first_piece_id: u64,
     pub explosion_id: u64,
+    /// Structures use one independently timed blast per foundation cell.
+    pub bursts: Vec<BuildingBurst>,
+    /// A large foundation rolls a ground mark independently of its blast clips.
+    pub foundation_burn: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildingBurst {
+    pub position: [i32; 3],
+    pub index: usize,
+    pub delay: u32,
+    pub animation_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +157,12 @@ pub fn voxel_count(maximum: u32, remaining: u32, next: &mut impl FnMut() -> u32)
 
 impl Profile {
     pub fn roll(&self, next: &mut impl FnMut() -> u32) -> Loss {
+        let mut loss = self.roll_pieces(next);
+        loss.explosion = pick_explosion(self.explosions, self.force_last, next);
+        loss
+    }
+
+    pub(crate) fn roll_pieces(&self, next: &mut impl FnMut() -> u32) -> Loss {
         let mut remaining = count(self.min, self.max, next);
         let mut pieces = Vec::new();
         if self.voxel_maximums.is_empty() {
@@ -173,11 +191,9 @@ impl Profile {
                 }
             }
         }
-        let explosion = pick_explosion(self.explosions, self.force_last, next);
         // The caller assigns the world origin and IDs when enqueuing the loss.
         Loss {
             pieces,
-            explosion,
             ..Loss::default()
         }
     }

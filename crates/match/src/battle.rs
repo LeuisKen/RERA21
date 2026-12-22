@@ -7,6 +7,8 @@ pub use plan::{PlanBlock, PlannedOrder};
 pub use rera21_sim::battle::{GrapplePose, MemberAction};
 mod bindings;
 mod construction;
+mod sale;
+pub use sale::SaleCue;
 mod camouflage;
 pub use camouflage::{Camouflage, TerrainImage};
 mod deploy;
@@ -19,6 +21,9 @@ mod feedback;
 mod field;
 mod environment;
 mod smudges;
+mod sidebar_balance;
+mod radial;
+pub use radial::RadialIndicator;
 pub use smudges::{GroundMarks, GroundEffect};
 pub use rera21_sim::battle::{FragmentEffect, FragmentSample};
 pub use rera21_sim::battle::FieldSmudge;
@@ -272,6 +277,8 @@ pub struct ShotDto {
     /// Match-local animation timer, kept off the network and replay formats.
     #[serde(skip)]
     pub animation_id: u64,
+    #[serde(skip)]
+    pub rotary_pair: Option<(u8, bool)>,
     /// Laser metadata distinguishes straight optical pulses from radiation waves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub laser: Option<LaserDto>,
@@ -730,6 +737,7 @@ pub struct VehicleAttitude {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VehicleAnimation {
+    pub rotary_frame: Option<u32>,
     pub reentry_age: Option<u32>,
     pub frame: Option<u32>,
 }
@@ -737,7 +745,10 @@ pub struct VehicleAnimation {
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
+    sidebar_balance: sidebar_balance::Balance,
     packing: Vec<producer_orders::Packing>,
+    sales: Vec<sale::Sale>,
+    sale_cues: Vec<SaleCue>,
     visuals: Vec<(CombatVisual, Option<String>, Option<debris::Loss>)>,
     missile_samples: Vec<MissileSample>,
     obscured_rounds: Vec<(u32, u32, u8)>,
@@ -818,7 +829,10 @@ impl Default for BattleSession {
     fn default() -> Self {
         Self {
             battle: None,
+            sidebar_balance: Default::default(),
             packing: Vec::new(),
+            sales: Vec::new(),
+            sale_cues: Vec::new(),
             visuals: Vec::new(),
             missile_samples: Vec::new(),
             obscured_rounds: Vec::new(),
@@ -875,7 +889,7 @@ impl Default for BattleSession {
 pub enum FacilityPose<'a> {
     Repair(bool, u32),
     Recycle(u32),
-    Berth { vehicle: &'a str, hull: u16, mount: Option<(u16, u16)>, elapsed: u32 },
+    Berth { vehicle: Option<&'a str>, hull: u16, mount: Option<(u16, u16)>, elapsed: u32, departing: Option<u32> },
 }
 
 impl BattleSession {
@@ -1189,6 +1203,7 @@ impl BattleSession {
             pitch_mrad: battle.vehicle_pitch_mrad_at(i),
             roll_mrad: battle.grapple_pose(id).map_or(0, |grip| grip.roll_mrad),
             animation: VehicleAnimation {
+                rotary_frame: battle.rotary_frame_at(i),
                 reentry_age: battle.reentry_age_at(i),
                 frame: battle.body_frame(id),
             },
@@ -1238,6 +1253,31 @@ impl BattleSession {
         self.battle.iter().flat_map(|b| b.sonic_waves())
     }
 
+    pub fn attack_slot(&self, id: u32, request: &Request) -> Option<u8> {
+        let battle = self.battle.as_ref()?;
+        match *request {
+            Request::Attack { target, .. } | Request::ForceAttack { target, .. }
+            | Request::GroupTarget { target, .. } => battle.attack_slot(id, target),
+            Request::AttackGround { x, y, .. } | Request::AttackTerrain { x, y, .. } =>
+                battle.ground_attack_slot(id, x, y),
+            _ => None,
+        }
+    }
+
+    pub fn diving(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.diving(id))
+    }
+
+    pub fn swimming(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.swimming(id))
+    }
+
+    pub fn can_sonic_rescue(&self, ids: &[u32], target: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| {
+            b.is_infested(target) && ids.iter().any(|&id| b.sonic_rescue(id, target))
+        })
+    }
+
     pub fn sonic_rescue(&self, ids: &[u32], target: u32) -> Option<Request> {
         let b = self.battle.as_ref()?;
         if !b.is_infested(target) { return None; }
@@ -1284,7 +1324,7 @@ impl BattleSession {
     pub fn boarded_types<'a>(
         &'a self,
         row: &'a CargoDto,
-    ) -> impl Iterator<Item = (&'a str, u8, bool)> + 'a {
+    ) -> impl DoubleEndedIterator<Item = (&'a str, u8, bool)> + 'a {
         let rules = self.rules.as_ref().filter(|_| self.visible_capacity_owner(row.carrier).is_some());
         let meta = &self.unit_meta;
         row.passengers.iter().filter_map(move |&id| {
@@ -1366,6 +1406,11 @@ impl BattleSession {
                 unit_visible(u, self.vision.as_ref(), battle).then_some((id, battle.bridge_fall_height(id)?))
             })
         })
+    }
+
+    pub fn visible_charge_flashes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.battle.iter().flat_map(Battle::flashing_charges)
+            .filter(|&id| self.visible_body(id).is_some())
     }
 
     /// Surface hover never changes which weapons can target this vehicle.
@@ -1535,11 +1580,23 @@ impl BattleSession {
             return Some(FacilityPose::Recycle(elapsed));
         }
         if q.bunker {
-            let (passenger, hull, mount) = battle.bunker_vehicle(id)?;
+            let parked = battle.bunker_wall_pose(id);
+            let departing = parked.is_none().then(|| battle.departing_vehicle(id)).flatten();
+            let Some((passenger, hull, mount)) = parked.or(departing) else {
+                return Some(FacilityPose::Berth { vehicle: None, hull: 0, mount: None, elapsed, departing: None });
+            };
             let vehicle = self.unit_meta.get(&passenger)?.type_id.as_deref()?;
-            return Some(FacilityPose::Berth { vehicle, hull, mount, elapsed });
+            return Some(FacilityPose::Berth { vehicle: Some(vehicle), hull, mount, elapsed, departing: departing.map(|p| p.0) });
         }
         None
+    }
+
+    pub fn vehicle_between_walls(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.vehicle_between_walls(id))
+    }
+
+    pub fn in_tank_berth(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|battle| battle.bunker_host(id).is_some())
     }
 
     pub fn service_arm(&self, id: u32) -> Option<(bool, u32)> {
@@ -1900,7 +1957,8 @@ impl BattleSession {
             if self.occupied_shelter(target) || battle.can_exit_facility(target) {
                 return Some(Request::Unload { id: target });
             }
-            return battle.can_toggle_stance(target).then_some(Request::Deploy { id: target });
+            return (battle.bunker_host(target).is_some() || battle.can_toggle_stance(target))
+                .then_some(Request::Deploy { id: target });
         }
         if let [id] = ids {
             if battle.can_plant_charge(*id, target) {
@@ -2124,6 +2182,11 @@ impl BattleSession {
             return None;
         }
         let building = unit.kind == KIND_BASE;
+        // Both visible anchors consume a marquee. Neither can join it.
+        // A miss would reinterpret release over the hull as a deploy click.
+        if battle.bunker_host(id).is_some() || (building && battle.bunker_vehicle(id).is_some()) {
+            return Some(false);
+        }
         let Some(techno) = self.rules.as_ref().and_then(|r| techno_for(&self.unit_meta, r, id)) else {
             return Some(!building);
         };
@@ -2731,8 +2794,12 @@ impl BattleSession {
         // Local pause only when the profile allows and this is not a campaign.
         let allow_pause = profile.module.opening.allow_pause && !req.campaign;
 
+        // A new counter rolls up from zero. The treasury is already spendable.
+        self.sidebar_balance = sidebar_balance::Balance::default();
         self.battle = Some(prepared);
         self.packing.clear();
+        self.sales.clear();
+        self.sale_cues.clear();
         self.ground_marks = GroundMarks::default();
         self.visuals.clear();
         self.missile_samples.clear();
@@ -2850,6 +2917,7 @@ impl BattleSession {
         };
         self.advance_batch(ticks, selected, || true, false);
         drop(self.drain_bridge_repairs());
+        drop(self.drain_sale_cues());
         self.finish_feedback_frame();
         self.battle.as_ref().is_some_and(|b| b.tick_count() == end)
     }
@@ -2883,6 +2951,7 @@ impl BattleSession {
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
         drop(self.drain_bridge_repairs());
+        drop(self.drain_sale_cues());
         self.visuals.clear();
         self.missile_samples.clear();
         self.obscured_rounds.clear();
@@ -2902,6 +2971,9 @@ impl BattleSession {
             // Already ended: stop the batch; keep the terminal frame (no re-tick / shot replay).
             if self.campaign_ended() {
                 break;
+            }
+            if let Some(battle) = &self.battle {
+                self.sidebar_balance.advance(battle.credits());
             }
             // Flush queued native actions before settlement / sim (baseline processActions).
             self.flush_session_actions();
@@ -3035,6 +3107,7 @@ impl BattleSession {
             }
             // Order effects once — produced by the single tick_order_queues inside Battle::tick.
             self.finish_packing();
+            self.advance_sales();
             self.apply_session_order_effects();
             {
                 let battle = self.battle.as_mut().unwrap();
@@ -3663,7 +3736,7 @@ impl BattleSession {
         if !player_owned(battle, &[id]) {
             return BattleResponse::error("invalid_request");
         }
-        if battle.is_shelter(id) {
+        if battle.is_shelter(id) || self.sales.iter().any(|order| order.id == id) {
             return BattleResponse::error("invalid_request");
         }
         if let Err(code) = battle.repair(id) {
@@ -4129,68 +4202,6 @@ impl BattleSession {
         true
     }
 
-    fn sell_structure(&mut self, id: u32) -> BattleResponse {
-        let Some(battle) = self.battle.as_mut() else {
-            return BattleResponse::error("no_session");
-        };
-        let Some(rules) = self.rules.as_ref() else {
-            return BattleResponse::error("invalid_request");
-        };
-        if battle.is_controlled(id) || battle.is_shelter(id) {
-            return BattleResponse::error("invalid_request");
-        }
-        // Player sell only; scripted scenario_sell ignores unsellable.
-        if self
-            .unit_meta
-            .get(&id)
-            .and_then(|m| m.type_id.as_deref())
-            .and_then(|tid| rules.get(tid))
-            .is_some_and(|t| t.unsellable)
-        {
-            return BattleResponse::error("invalid_request");
-        }
-        // Charged buildings cannot be sold; timer still detonates.
-        if battle.charged(id) {
-            return BattleResponse::error("invalid_request");
-        }
-        let wall = self
-            .unit_meta
-            .get(&id)
-            .and_then(|m| m.type_id.as_deref())
-            .and_then(|tid| rules.get(tid))
-            .is_some_and(|t| t.wall);
-        let insignificant = self
-            .unit_meta
-            .get(&id)
-            .and_then(|m| m.type_id.as_deref())
-            .and_then(|tid| rules.get(tid))
-            .is_some_and(|t| t.insignificant);
-        // NotifySell before removal: undock pad miners + FreeSlaves (DockTrait / SlaveMiner).
-        self.harvest.release_sold(battle, id);
-        let result = self.factory.sell(battle, rules, &mut self.unit_meta, id);
-        match result {
-            Ok(()) => {
-                // Player sell success only — never from remove_structure / build rollback.
-                battle.record_campaign_event(CampaignEvent::Sold { id });
-                if let Some(mission) = self.mission.as_mut() {
-                    mission.forget_sale(id);
-                }
-                drop(battle);
-                drop(rules);
-                self.settlement.note_destroy_building(
-                    false,
-                    false,
-                    wall,
-                    insignificant,
-                    false,
-                );
-                self.refresh_session_vision();
-                self.snapshot_shots(Vec::new(), Vec::new())
-            }
-            Err(code) => BattleResponse::error(code),
-        }
-    }
-
     fn pause_build(&mut self, type_id: &str) -> BattleResponse {
         if self.battle.is_none() {
             return BattleResponse::error("no_session");
@@ -4249,6 +4260,9 @@ impl BattleSession {
         if battle.is_controlled(id) {
             return Err("invalid_request");
         }
+        if let Some(host) = battle.bunker_host(id) {
+            return battle.exit_building(host).then_some(true).ok_or("invalid_request");
+        }
         // Brace-capable infantry toggles stance first; MCV morph only when that fails.
         if battle.toggle_stance(id) {
             return Ok(false);
@@ -4264,7 +4278,9 @@ impl BattleSession {
         if !player_owned(battle, &[id]) {
             return Err("invalid_transport");
         }
-        let ok = if battle.is_shelter(id) {
+        let ok = if let Some(host) = battle.bunker_host(id) {
+            battle.exit_building(host)
+        } else if battle.is_shelter(id) {
             battle.begin_shelter_exit(id)
         } else if battle.can_exit_facility(id) {
             battle.exit_building(id)
@@ -4311,7 +4327,7 @@ impl BattleSession {
                 if unit.side != 0 || unit.hp <= 0 || battle.sortie_home(id).is_some() {
                     continue;
                 }
-                if battle.can_toggle_stance(id) {
+                if battle.bunker_host(id).is_some() || battle.can_toggle_stance(id) {
                     classified.push((id, deploy::DeploySelectedAction::Toggle));
                     continue;
                 }
@@ -5254,6 +5270,7 @@ impl BattleSession {
         if count == 0 {
             return;
         }
+        let sale = plan.from_building && self.sales.iter().any(|order| order.id == plan.source);
         let house = {
             let Some(rules) = self.rules.as_ref() else {
                 return;
@@ -5287,23 +5304,19 @@ impl BattleSession {
             let Some((type_id, mobility, hp, sight)) = resolved else {
                 continue;
             };
-            let id = self.spawn_infantry_near(
-                plan.side,
-                plan.x,
-                plan.y,
-                &type_id,
-                mobility,
-                hp,
-                sight,
-                false,
-            );
+            let id = if sale {
+                self.spawn_sale_crew(plan.source, plan.side, &type_id, mobility, hp, sight)
+            } else {
+                self.spawn_infantry_near(
+                    plan.side, plan.x, plan.y, &type_id, mobility, hp, sight, false,
+                )
+            };
             if plan.veteran {
                 if let (Some(id), Some(battle)) = (id, self.battle.as_mut()) {
                     let _ = self.bindings.abilities().promote(battle, id, 1);
                 }
             }
         }
-        let _ = (plan.from_building, plan.source);
     }
 
     /// Delayed child birth (air regen / launch pause / generic).
@@ -6115,6 +6128,7 @@ fn shot_dto(shot: &Shot, rules: Option<&Rules>) -> ShotDto {
         anim: anim_name(&anim),
         impact_light,
         animation_id: shot.effect.animation_id,
+        rotary_pair: shot.effect.rotary_pair,
         laser: shot.effect.laser.map(|s| LaserDto {
             duration: s.duration,
             house: s.house,
@@ -7036,7 +7050,9 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     }
     // Spin after stance so stage-0 weapons replace the active pair without clearing brace.
     let spun = match &techno.spin {
-        Some(rules) => battle.configure_spin(id, spin_rules_to_profile(rules)),
+        Some(rules) => battle.configure_spin_with_elite(
+            id, spin_rules_to_profile(rules), spin_stages(&rules.elite),
+        ),
         None => true,
     };
     if !spun {
@@ -7119,18 +7135,18 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
 /// Convert rules spin ladder into sim profile: each stage → two WeaponSpec + Ballistics.
 fn spin_rules_to_profile(rules: &crate::rules::SpinRules) -> SpinProfile {
     SpinProfile {
-        stages: rules
-            .stages
-            .iter()
-            .map(|(threshold, ground, air)| SpinStage {
-                threshold: *threshold,
-                weapons: [weapon_to_spec(ground), weapon_to_spec(air)],
-                ballistics: [ground.ballistics, air.ballistics],
-            })
-            .collect(),
+        stages: spin_stages(&rules.stages),
         up: rules.up,
         down: rules.down,
     }
+}
+
+fn spin_stages(stages: &[(u32, crate::rules::Weapon, crate::rules::Weapon)]) -> Vec<SpinStage> {
+    stages.iter().map(|(threshold, ground, air)| SpinStage {
+        threshold: *threshold,
+        weapons: [weapon_to_spec(ground), weapon_to_spec(air)],
+        ballistics: [ground.ballistics, air.ballistics],
+    }).collect()
 }
 
 /// Promote lone secondary into the primary slot; never duplicate it as secondary.
@@ -9903,6 +9919,7 @@ mod tests {
             laser: None,
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             from: 1,
             to: 2,
             x: 0,
@@ -9937,6 +9954,7 @@ mod tests {
             laser: None,
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             from: 1,
             to: 2,
             x: 0,
@@ -10297,6 +10315,7 @@ mod tests {
             laser: None,
             impact_light: None,
             animation_id: 0,
+            rotary_pair: None,
             from,
             to,
             x,
@@ -10795,16 +10814,27 @@ mod tests {
 
     #[test]
     fn contextual_entry_bunker_is_one_berth_without_passenger_rules() {
-        let mut session = contextual_fixture(0, json!([["Strength", "400"], ["Bunker", "yes"]]));
+        let mut session = contextual_fixture(0, json!([["Strength", "400"], ["Bunker", "yes"], ["NumberImpassableRows", "0"]]));
         let order = session.contextual_order(&[1, 4, 4], 3).unwrap();
         assert!(matches!(&order, Request::EnterFacility { ids, target: 3 } if ids == &[4]));
         assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
-        assert!(session.battle.as_ref().unwrap().is_carried(4));
-        let exit = session.contextual_order(&[3], 3).unwrap();
-        assert!(matches!(exit, Request::Unload { id: 3 }));
-        assert!(matches!(session.dispatch(exit), BattleResponse::State { .. }));
         assert!(!session.battle.as_ref().unwrap().is_carried(4));
-        assert_eq!(session.body_yaw32(4), Some(180 * 32));
+        for _ in 0..160 {
+            session.step(1, &[]);
+            if session.in_tank_berth(4) { break; }
+        }
+        assert!(session.in_tank_berth(4));
+        assert!(!session.battle.as_ref().unwrap().is_carried(4));
+        assert!(session.contextual_order(&[3], 3).is_none());
+        assert_eq!(session.marquee_candidate(4), Some(false));
+        assert_eq!(session.marquee_candidate(3), Some(false));
+        let exit = session.contextual_order(&[4], 4).unwrap();
+        assert!(matches!(exit, Request::Deploy { id: 4 }));
+        assert!(matches!(session.dispatch(exit), BattleResponse::State { .. }));
+        assert!(session.in_tank_berth(4));
+        for _ in 0..16 { session.step(1, &[]); }
+        assert!(!session.in_tank_berth(4));
+        assert_eq!(session.body_yaw32(4), Some(90 * 32));
     }
 
     #[test]
@@ -15094,6 +15124,62 @@ mod tests {
         assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
         check(&session, 16, true);
         check(&session, 22, false);
+    }
+
+    fn animated_sale() -> BattleSession {
+        let mut session = BattleSession::new();
+        let mut body = delivery_place_start();
+        body["rules"]["General"] = json!([["BuildupTime","0.01"],["RefundPercent","50%"]]);
+        body["rules"]["GAPOWR"][1] = json!(["Cost","800"]);
+        body["rules"]["GAPOWR"].as_array_mut().unwrap().push(json!(["BuildupFrames","4"]));
+        body["types"]["3"] = json!("GAPOWR");
+        body["units"].as_array_mut().unwrap().push(json!(
+            {"id":3,"side":0,"kind":2,"x":6,"y":2,"hp":750}
+        ));
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        session.battle.as_mut().unwrap().set_economy(1000);
+        let sell = json!({"op":"sell","id":3});
+        assert!(session.can_sell_structure(3));
+        assert!(matches!(handle(&mut session, &sell), BattleResponse::State { .. }));
+        assert!(!session.can_sell_structure(3));
+        assert_eq!(handle(&mut session, &sell), BattleResponse::error("invalid_request"));
+        session
+    }
+
+    #[test]
+    fn sale_visits_hold_the_site_and_pay_once_at_the_last_reverse_frame() {
+        let mut session = animated_sale();
+        for tick in 0..=9 {
+            if tick != 0 {
+                handle(&mut session, &json!({"op":"step","ticks":1}));
+            }
+            let b = session.battle.as_ref().unwrap();
+            assert_eq!(b.tick_count(), tick);
+            assert_eq!(b.credits(), if tick < 8 { 1000 } else { 1400 });
+            assert_eq!(unit_by_sorted_id(b.units(), 3).is_some(), tick < 8);
+            let age = (2..8).contains(&tick).then(|| (9 - tick, 8));
+            assert_eq!(session.buildup_animation(3), age);
+            let mut cues = session.drain_sale_cues();
+            let expected = match tick {
+                2 => Some(SaleCue::Started { tick, id: 3, x: 6, y: 2 }),
+                8 => Some(SaleCue::Completed { tick }),
+                _ => None,
+            };
+            assert_eq!(cues.next(), expected);
+            assert_eq!(cues.next(), None);
+        }
+    }
+
+    #[test]
+    fn sale_loss_before_completion_cancels_the_refund_and_announcement() {
+        let mut session = animated_sale();
+        handle(&mut session, &json!({"op":"step","ticks":3}));
+        assert_eq!(session.drain_sale_cues().count(), 1);
+        assert!(session.battle.as_mut().unwrap().power_damage(3, 2000, 2, 1, true) > 0);
+        handle(&mut session, &json!({"op":"step","ticks":6}));
+        assert_eq!(session.battle.as_ref().unwrap().credits(), 1000);
+        assert_eq!(session.drain_sale_cues().count(), 0);
+        assert!(session.sales.is_empty());
     }
 
     #[test]

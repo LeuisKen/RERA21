@@ -340,7 +340,7 @@ impl Battle {
                     // Search both classes. Floor only after combining fractional
                     // cells. The selected slot and actual height decide the hit.
                     let air = self.agents[ui].target_range(max_range, true);
-                    u16::try_from(max_range.max(air) / 256).ok()
+                    u16::try_from(max_range.max(air).saturating_add(self.bunker_range(ui)) / 256).ok()
                 }
             }
             None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),

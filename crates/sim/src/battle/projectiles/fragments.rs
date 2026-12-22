@@ -160,20 +160,52 @@ impl Battle {
         let Some(profile) = self.loss_profiles.get(&key) else {
             return;
         };
-        let mut loss = profile.roll(&mut || self.scenario_rng.next_u32());
-        let explosion = loss
-            .explosion
-            .and_then(|i| profile.explosions_ticks.get(i))
-            .copied();
         let target = self.units[ui].id;
         let (mut origin, _) = self.surface_position_at(ui);
-        // Projectiles and ground effects share the same origin in leptons.
-        // Even dimensions have their center between two cell centers.
-        if self.units[ui].kind == crate::battle::KIND_BASE
-            && let Some(fp) = self.footprint(target)
-        {
-            origin[0] += (fp.w - 1) * 128;
-            origin[1] += (fp.h - 1) * 128;
+        let structure = self.units[ui].kind == crate::battle::KIND_BASE;
+        let mut next = || self.scenario_rng.next_u32();
+        let mut loss = if structure {
+            profile.roll_pieces(&mut next)
+        } else {
+            profile.roll(&mut next)
+        };
+        let explosion = loss.explosion.and_then(|i| profile.explosions_ticks.get(i)).copied();
+        if structure {
+            let (w, h) = self.footprint(target).map_or((1, 1), |fp| (fp.w, fp.h));
+            if w >= 2 && h >= 2 {
+                // The location cell anchors the mark. Both dimensions still
+                // advance the shared stream before the burn/crater choice.
+                self.scenario_rng.range(0..=(w as u32 - 2));
+                self.scenario_rng.range(0..=(h as u32 - 2));
+                loss.foundation_burn = Some(self.scenario_rng.range(0..=99) < 50);
+            }
+            if profile.explosions > 0 {
+                // Resolve all draws in foundation order before any art lookup.
+                // The open refinery berth has no foundation, even under a bib.
+                let berth = self.has_refinery_dock(target);
+                let variants = profile.explosions;
+                loss.bursts.reserve((w * h) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        if berth && x == w - 1 && y == h / 2 {
+                            continue;
+                        }
+                        let byte = self.scenario_rng.next_u32() as u8;
+                        let yaw = u16::from(byte) * 45 + 270 * 32;
+                        let (dx, dy) = crate::battle::turret::flight_vector(yaw, 64);
+                        let delay = self.scenario_rng.range(0..=3);
+                        let index = self.scenario_rng.next_u32() as usize % variants;
+                        let position = [origin[0] + x * 256 + dx, origin[1] + y * 256 + dy, origin[2]];
+                        loss.bursts.push(crate::combat::debris::BuildingBurst {
+                            position, index, delay, animation_id: 0,
+                        });
+                    }
+                }
+            }
+            // Debris is thrown from the common center, between cell centers
+            // on even-sized foundations.
+            origin[0] += (w - 1) * 128;
+            origin[1] += (h - 1) * 128;
         }
         loss.origin = origin;
         let [x, y, z] = origin;
@@ -199,6 +231,15 @@ impl Battle {
         }
         if let Some(duration) = explosion {
             loss.explosion_id = self.queue_animation(duration);
+        }
+        for burst in &mut loss.bursts {
+            if let Some(&duration) = self.loss_profiles[&key].explosions_ticks.get(burst.index) {
+                burst.animation_id = self.queue_animation(duration.saturating_add(burst.delay));
+            }
+        }
+        if let Some(first) = loss.bursts.first() {
+            loss.explosion = Some(first.index);
+            loss.explosion_id = first.animation_id;
         }
         self.losses.insert(target, loss);
     }

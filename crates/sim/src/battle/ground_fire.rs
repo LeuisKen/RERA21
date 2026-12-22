@@ -6,6 +6,22 @@ use super::{
 };
 
 impl Battle {
+    /// Only a vehicle free to drive can close the distance after the click.
+    /// Test a parked gun with its live weapon and firing position; reload
+    /// and facing are execution details, not reasons to refuse an order.
+    pub(super) fn berth_allows_attack(&self, ui: usize, ti: usize) -> bool {
+        if self.bunker_vehicle_link(ui).is_none() {
+            return true;
+        }
+        let (u, t) = (self.units[ui], self.units[ti]);
+        self.in_attack_range(ui, ti, super::chebyshev(u.x, u.y, t.x, t.y))
+    }
+
+    pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
+        (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
+            && self.berth_allows_attack(ui, ti)
+    }
+
     pub fn can_force_attack(&self, ids: &[u32], target: u32) -> bool {
         let Some(ti) = self.index_of(target) else {
             return false;
@@ -19,6 +35,7 @@ impl Battle {
                             && self.units[ui].hp > 0
                             && !self.is_berserk(id)
                             && self.can_engage_target(ui, ti)
+                            && self.berth_allows_attack(ui, ti)
                             && self.tracked_target_visible(ui, ti)
                             && self.hit_damage(ui, ti) > 0
                             && self.agents[ui].special.capacity == 0
@@ -43,7 +60,7 @@ impl Battle {
         {
             return None;
         }
-        let (slot, weapon) = if let Some(spec) = &a.spec {
+        let (slot, mut weapon) = if let Some(spec) = &a.spec {
             let pref = if self.cell_is_water(x, y) {
                 naval::sea_slot(&a.naval, &naval::NavalProfile::default(), false)
             } else {
@@ -71,7 +88,7 @@ impl Battle {
         if self.is_drain_weapon(u.id, slot) || self.warhead_effects(u.id, slot).ivan_bomb {
             return None;
         }
-        Some((slot, weapon))
+        self.bunker_weapon(ui, &mut weapon).then_some((slot, weapon))
     }
 
     /// None means the command cannot be issued. Some(false) means move
@@ -82,8 +99,13 @@ impl Battle {
         }
         ids.iter().find_map(|&id| {
             let ui = self.index_of(id)?;
-            self.ground_weapon(ui, x, y)?;
-            Some(ids.len() == 1 && self.in_ground_range(ui, x, y))
+            let (slot, weapon) = self.ground_weapon(ui, x, y)?;
+            let parked = self.bunker_vehicle_link(ui).is_some();
+            if ids.len() > 1 && !parked {
+                return Some(false);
+            }
+            let near = self.ground_weapon_reaches(ui, x, y, slot, weapon.range_256);
+            (!parked || near).then_some(ids.len() == 1 && near)
         })
     }
 
@@ -91,11 +113,15 @@ impl Battle {
         let Some((slot, w)) = self.ground_weapon(ui, x, y) else {
             return false;
         };
+        self.ground_weapon_reaches(ui, x, y, slot, w.range_256)
+    }
+
+    fn ground_weapon_reaches(&self, ui: usize, x: i32, y: i32, slot: u8, reach: i32) -> bool {
         let a = &self.agents[ui];
         let gun = a.ballistics[usize::from(slot)];
         let origin = self.surface_position_at(ui).0;
         let dest = self.ground_aim_point(x, y);
-        let range = a.target_range(w.range_256, false);
+        let range = a.target_range(reach, false);
         if !Self::cell_reach_from(origin, dest).allows(range, gun.minimum_256, gun.style == 1) {
             return false;
         }
@@ -157,6 +183,12 @@ impl Battle {
             && self.turret_slot_ready(ui, slot)
             && (self.agents[ui].ballistics[usize::from(slot)].omni_fire || self.body_facing_cell(ui, x, y))
         {
+            if self.agents[ui].naval.dive_enabled()
+                && !self.agents[ui].ballistics[usize::from(slot)].silent_fire
+                && self.prepare_dive_fire(self.units[ui].id)
+            {
+                return;
+            }
             self.collect_shot(ui, 0, x, y);
         }
     }
@@ -192,6 +224,53 @@ mod tests {
         gun.affects_allies = true;
         assert!(b.configure_ballistics(1, gun, Ballistics::default()));
         b
+    }
+
+    #[test]
+    fn installed_gun_only_accepts_reachable_orders_without_blocking_other_members() {
+        use crate::battle::{BuildingUse, MemberAction, Quarters, UnitSpec};
+        let unit = |id, side, kind, x| Unit { id, side, kind, x, y: 2, hp: 5000 };
+        let mut b = Battle::new(32, 5, vec![
+            unit(1, SIDE_PLAYER, KIND_BASE, 3),
+            unit(2, SIDE_PLAYER, KIND_TANK, 2),
+            unit(3, SIDE_PLAYER, KIND_TANK, 8),
+            unit(4, SIDE_ENEMY, KIND_BASE, 24),
+            unit(5, SIDE_PLAYER, KIND_BASE, 19),
+        ], vec![false; 160]);
+        assert!(b.configure_quarters(1, Quarters { bunker: true, ..Quarters::default() }));
+        assert!(b.configure_quarters(2, Quarters { bunkerable: true, ..Quarters::default() }));
+        b.configure_driveway(1, Some(0), None, 0);
+        assert!(b.configure_lift(1, 1, 1, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.enter(&[2], 1, BuildingUse::TankBunker));
+        for _ in 0..130 {
+            b.tick();
+        }
+        assert_eq!(b.bunker_host(2), Some(1));
+        assert!(b.configure(2, UnitSpec {
+            max_hp: 5000, targets: TARGETS_ALL, range_256: 3 * 256, damage: 40,
+            rof: 20, speed: 6, armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        b.set_bunker_combat(1000, 1000, 2);
+        assert_eq!(b.ground_attack_reach(&[2], 8, 2), Some(true));
+        assert_eq!(b.ground_attack_reach(&[2], 9, 2), None);
+        assert_eq!(b.ground_attack_reach(&[2, 3], 15, 2), Some(false));
+        assert!(b.can_force_attack(&[2], 3));
+        assert!(!b.can_force_attack(&[2], 5));
+        assert!(!b.can_player_attack(&[2], 4));
+        assert!(!b.can_force_attack(&[2], 4));
+        assert_eq!(b.group_pointer(&[2], 4), None);
+        assert_eq!(b.group_pointer(&[2, 3], 4), Some(MemberAction::Fire));
+        let cell = |x| OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x, y: 2 });
+        assert_eq!(b.issue_player_orders(&[2], cell(8)), 1);
+        assert_eq!(b.order_attack(&[2], 4, true), 0);
+        assert_eq!(b.order_force_attack(&[2], 5, true), 0);
+        assert_eq!(b.issue_player_orders(&[2, 3], cell(15)), 1);
+        assert_eq!(b.order_force_attack(&[2, 3], 5, false), 1);
+        assert_eq!(b.order_attack_now(&[2, 3], 4), &[3]);
+        assert_eq!(b.player_order_target(2), Some(OrderTarget::AttackGround { x: 8, y: 2 }));
+        assert_eq!(b.unit_order_depth(2), 0);
+        assert_eq!(b.order_force_attack(&[2], 3, false), 1);
     }
 
     #[test]

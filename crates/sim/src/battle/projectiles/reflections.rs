@@ -137,7 +137,7 @@ impl Battle {
             launch_row: None,
             inviso: split.inviso,
             cluster: split.cluster,
-            rail: 0,
+            rocket: 0,
             missile: None,
             shell: None,
             contact_point: None,

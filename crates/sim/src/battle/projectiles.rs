@@ -179,6 +179,7 @@ pub(super) struct Projectiles {
     flights: Vec<Flight>,
     waves: Vec<sonic::Wave>,
     racks: BTreeMap<u32, rocket::Rack>,
+    rockets: rocket::Rockets,
     holds: Vec<RoundHold>,
     timings: Vec<ImpactTiming>,
     muzzle_ticks: Vec<alloc::boxed::Box<[Option<u32>]>>,
@@ -229,8 +230,8 @@ struct BoundDrain {
 struct Flight {
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
-    /// One-based rail on the launcher. Zero identifies conventional ordnance.
-    rail: u8,
+    /// One-based index into the active rocket pool.
+    rocket: u32,
     inviso: bool,
     cluster: Option<u32>,
     missile: Option<guidance::Missile>,
@@ -292,6 +293,7 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
+        self.bind_rails(id, primary.rocket.or(secondary.rocket));
         self.agents[i].ballistics = [primary, secondary];
         if !self.projectiles.burst_tails.is_empty() {
             self.set_burst_tail(i, &[]);
@@ -562,7 +564,7 @@ impl Battle {
                 flight.due_tick = flight.due_tick.saturating_add(1);
                 guidance::Course::Flying
             } else {
-                if flight.rail != 0 { self.fly_rocket(&mut flight) } else { self.guide_missile(&mut flight) }
+                if flight.rocket != 0 { self.fly_rocket(&mut flight) } else { self.guide_missile(&mut flight) }
             };
             let removed = !matches!(course, guidance::Course::Flying);
             skipped += usize::from(removed);
@@ -715,9 +717,12 @@ impl Battle {
         if rider.is_some() {
             yaw32 = super::turret::yaw32_from_delta(cell.0 - from_x, cell.1 - from_y);
         }
+        let rotary_pair = passenger.map_or(&self.agents[ai], |(_, a)| a)
+            .spin.as_deref().map(super::gattling::Spin::firing_pair);
         let laser = self.focus_laser(ai, ballistics.laser_id, slot, &mut damage);
         let effect = ShotEffect {
             animation_id: 0,
+            rotary_pair,
             arc: None,
             projectile_position: None,
             laser,
@@ -889,8 +894,16 @@ impl Battle {
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
             self.shot_buf[index].effect.projectile_position = Some(position);
         }
-        if let Some(kind) = ballistics.rocket {
-            let mut origin = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
+        let rocket = if let Some(kind) = ballistics.rocket {
+            // Spawn sockets are attached to the hull. The second socket is
+            // selected by the physical rack slot, including partial reloads.
+            let mut mount = ballistics.mount;
+            if rail % 2 == 0 && ballistics.burst > 1 {
+                for (component, delta) in mount.flh.iter_mut().zip(kind.second_offset) {
+                    *component = component.saturating_add(delta);
+                }
+            }
+            let mut origin = self.shell_origin(ai, mount, hull_yaw32, hull_yaw32);
             origin[2] = origin[2].saturating_add(10);
             if kind.raise != 0 {
                 origin[0] = origin[0].saturating_sub(40);
@@ -908,10 +921,10 @@ impl Battle {
                 target[2] = self.missile_target(ti, flight_aim_x, flight_aim_y)[2];
             }
             self.shot_buf[index].effect.projectile_position = Some(origin);
-            self.launch_rocket(from_id, usize::from(rail - 1), kind, ballistics, origin, target, hull_yaw32, floor);
-        }
+            self.launch_rocket(from_id, usize::from(rail - 1), kind, ballistics, origin, target, hull_yaw32, floor)
+        } else { 0 };
         let record = Flight {
-            rail,
+            rocket,
             launch_row: missile.map(|_| output),
             inviso: ballistics.inviso,
             cluster: ballistics.cluster,
@@ -1377,6 +1390,7 @@ impl Battle {
             anim: flight.anim,
             effect: ShotEffect {
                 animation_id: 0,
+                rotary_pair: None,
                 arc: None,
                 projectile_position: position,
                 laser: None,
@@ -2018,7 +2032,7 @@ impl Battle {
                 launch_row: None,
                 inviso: false,
                 cluster: None,
-                rail: 0,
+                rocket: 0,
                 missile: None,
                 shell: None,
                 contact_point: None,
@@ -2091,7 +2105,7 @@ impl Battle {
                 launch_row: None,
                 inviso: false,
                 cluster: None,
-                rail: 0,
+                rocket: 0,
                 missile: None,
                 shell: None,
                 contact_point: None,
@@ -2965,7 +2979,7 @@ mod tests {
     }
 
     #[test]
-    fn launched_rail_samples_tilt_then_boost_and_cannot_reload_before_impact() {
+    fn launcher_regenerates_independently_of_live_ordnance() {
         let mut b = Battle::new(14, 4, vec![
             u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
             u(2, SIDE_ENEMY, KIND_BASE, 10, 1),
@@ -2977,11 +2991,16 @@ mod tests {
         assert!(b.configure(2, unarmed()));
         let rules = super::RocketRules {
             count: 1, pause: 0, tilt: 60, initial: 430, final_pitch: 1024, turn: 65,
-            altitude: 768, body: 256, lazy: true, regen: 40, alternate: true, raise: 0,
+            altitude: 768, body: 256, lazy: true, regen: 40, alternate: true, raise: 0, release: 60, second_offset: [0; 3],
         };
         let shot = Ballistics { style:1, speed_256:38, acceleration_q8:102,
             spread_256: 256, edge_1000: 250, launch_ticks:60, rocket:Some(rules), ..Default::default() };
+        assert!(b.configure_ballistics(1, Ballistics::default(), shot));
+        assert_eq!(b.rocket_rack(1), Some((0, 1, true)));
+        for _ in 0..40 { b.tick(); }
+        assert_eq!(b.rocket_rack(1), Some((1, 1, true)));
         assert!(b.configure_ballistics(1,shot, Ballistics::default()));
+        assert_eq!(b.rocket_rack(1), Some((1, 1, true)));
         b.attack(&[1],2);
         b.tick();
         let start = b.missile_samples().next().unwrap();
@@ -2991,19 +3010,22 @@ mod tests {
         let tilt = b.missile_samples().next().unwrap();
         assert_eq!(start.position, tilt.position);
         assert!(start.velocity[2] < tilt.velocity[2]);
+        b.order_stop(&[1]);
         let mut high = 0;
-        for _ in 0..300 {
+        for age in 31..=330 {
             b.tick();
+            assert_eq!(b.rocket_rack(1), Some((usize::from(age >= 100), 1, true)));
             if !b.impacts().is_empty() {break;}
             assert!(b.shots().is_empty());
-            high = high.max(b.missile_samples().next().unwrap().position[2]);
+            let sample = b.missile_samples().next().unwrap();
+            assert_eq!(sample.motor_age, (age as u32).checked_sub(60));
+            high = high.max(sample.position[2]);
         }
         assert!(high >= 768);
         assert_eq!(b.impacts().len(), 1);
         assert_eq!(hp(&b,2), health - 20);
-        b.order_stop(&[1]);
-        for _ in 0..39 { b.tick(); }
-        assert_eq!(b.rocket_rack(1), Some((0,1,true)));
+        assert_eq!(b.rocket_rack(1), Some((1,1,true)));
+        assert!(b.missile_samples().next().is_none());
     }
 
     #[test]
@@ -4727,7 +4749,7 @@ mod tests {
             launch_row: None,
             inviso: false,
             cluster: None,
-            rail: 0,
+            rocket: 0,
             missile: None,
             shell: None,
             contact_point: None,
