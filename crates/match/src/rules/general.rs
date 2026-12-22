@@ -69,6 +69,8 @@ pub struct RepairGlobals {
     pub repair_percent_1000: u16,
     /// RepairStep HP; missing → 0.
     pub repair_step: u16,
+    /// RepairRate drives building repair and the global self-healing pulse.
+    pub repair_ticks: u32,
     /// URepairRate minutes → ticks via ×900 floor; missing → 0.
     pub u_repair_ticks: u32,
     /// IRepairRate minutes → ticks; missing → 0.
@@ -85,6 +87,8 @@ impl Default for RepairGlobals {
             self_heal_unit_amount: 1,
             repair_percent_1000: 0,
             repair_step: 0,
+            // The rules default is .016 minutes at 900 ticks per minute.
+            repair_ticks: 16 * 900 / 1000,
             u_repair_ticks: 0,
             i_repair_ticks: 0,
             i_repair_step: 0,
@@ -1132,6 +1136,9 @@ fn parse_repair(lookup: &SectionIndex<'_>) -> RepairGlobals {
     );
     r.repair_step =
         parse_u16_clamped(lookup.value("General", "RepairStep").unwrap_or("")).unwrap_or(0);
+    if let Some(ticks) = lookup.value("General", "RepairRate").and_then(super::mission_rate_ticks) {
+        r.repair_ticks = ticks;
+    }
     r.u_repair_ticks =
         parse_nonneg_minutes_ticks_900(lookup.value("General", "URepairRate").unwrap_or(""))
             .unwrap_or(0);
@@ -1919,6 +1926,7 @@ mod tests {
         assert_eq!(empty.queue_capacity, 30);
         assert_eq!(empty.harvester_too_far, 5);
         assert_eq!(empty.repair.self_heal_infantry_frames, 1000);
+        assert_eq!(empty.repair.repair_ticks, 14);
         assert_eq!(empty.veteran.cap, 2);
         assert_eq!(empty.combat.occupy_weapon_range_cells, 5);
         assert_eq!(empty.engineer.capture_level_1000, 250);
@@ -1938,6 +1946,9 @@ mod tests {
                     ("RefundPercent", "50%"),
                     ("SelfHealInfantryFrames", "200"),
                     ("SelfHealInfantryAmount", "3"),
+                    ("RepairRate", ".030"),
+                    ("URepairRate", ".125"),
+                    ("IRepairRate", ".25"),
                     ("PrerequisitePower", "GAPOWR,NAPOWR"),
                     ("EngineerCaptureLevel", "0.5"),
                     ("PurifierBonus", "0.3"),
@@ -1978,6 +1989,9 @@ mod tests {
         );
         assert_eq!(g.repair.self_heal_infantry_frames, 200);
         assert_eq!(g.repair.self_heal_infantry_amount, 3);
+        assert_eq!(g.repair.repair_ticks, 26);
+        assert_eq!(g.repair.u_repair_ticks, 112);
+        assert_eq!(g.repair.i_repair_ticks, 225);
         assert_eq!(g.prereq_list(PrereqCategory::Power), &["GAPOWR", "NAPOWR"]);
         assert_eq!(g.engineer.capture_level_1000, 500);
         assert_eq!(g.purifier_bonus_1000, 300);

@@ -150,15 +150,33 @@ impl Battle {
             + 5
     }
 
+    #[cfg(test)]
     pub(super) fn tick_gas(&mut self) {
-        if self.field.gas_pending.is_empty() && self.field.gas.is_empty() {
-            return;
-        }
+        self.visit_live_gas();
+        self.admit_field_gas();
+    }
+
+    /// Existing particles predate the projectiles just fired. They steer
+    /// and dose their cells after weapon release but before impact.
+    pub(in crate::battle) fn visit_live_gas(&mut self) {
+        self.advance_gas_since(0);
+    }
+
+    pub(super) fn admit_field_gas(&mut self) {
+        if self.field.gas_pending.is_empty() { return; }
+        let first = self.field.gas.len();
         self.admit_gas(false);
+        self.advance_gas_since(first);
+        // Animation births are visible now, but their first AI pass is next step.
+        self.admit_gas(true);
+    }
+
+    fn advance_gas_since(&mut self, first: usize) {
         let count = self.field.gas.len();
+        if first == count { return; }
         let steer = self.tick.saturating_sub(1).is_multiple_of(2);
         // Newest first. Damage samples the old cell before any movement.
-        for i in (0..count).rev() {
+        for i in (first..count).rev() {
             let mut p = self.field.gas[i];
             if steer {
                 let mut draw = || (self.scenario_rng.next_u32() as i32).unsigned_abs();
@@ -210,7 +228,7 @@ impl Battle {
             self.field.gas[i] = p;
         }
         let mut expired = false;
-        for i in (0..count).rev() {
+        for i in (first..count).rev() {
             let mut p = self.field.gas[i];
             if !steer {
                 let floor = self.gas_floor(&p);
@@ -245,8 +263,6 @@ impl Battle {
         if expired {
             self.field.gas.retain(|p| p.remaining != 0);
         }
-        // Animation births are visible now, but the first AI pass is next step.
-        self.admit_gas(true);
     }
 
     fn gas_receiver_cell(&self, i: usize) -> (i32, i32) {

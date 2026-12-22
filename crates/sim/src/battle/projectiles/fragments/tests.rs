@@ -29,6 +29,47 @@ fn visit(b: &mut Battle, tick: u32) {
 }
 
 #[test]
+fn lightning_throws_metal_only_for_disturbed_ground_or_exposed_material() {
+    use crate::battle::KIND_INFANTRY;
+    use crate::combat::debris::Source;
+
+    let profile = Profile {
+        pieces: vec![Launch::shp(15_000, 3_500, 900, None)],
+        ..Default::default()
+    };
+    for (kind, damage, expect) in [
+        (KIND_TANK, 100, false),
+        (KIND_TANK, 300, true),
+        (KIND_INFANTRY, 300, false),
+    ] {
+        let mut b = flat(8, 8, vec![Unit {
+            id: 2, side: SIDE_ENEMY, kind, x: 3, y: 4, hp: 300,
+        }]);
+        b.set_campaign(true);
+        let site = b.strike_site(3, 4);
+        assert_eq!(site.occupant, Some(2));
+        b.scenario_damage(3, 4, damage);
+        b.finish_lightning(SIDE_PLAYER, 3, 4, site, &profile);
+        let burst = b.drain_impact_debris().next();
+        assert_eq!(burst.is_some(), expect);
+        if let Some((_, source, burst)) = burst {
+            assert_eq!(source, Source::Metallic);
+            assert!((2..=4).contains(&burst.pieces.len()));
+            assert!(b.fragment_sample(burst.first_piece_id).is_some());
+        }
+    }
+    let mut b = flat(4, 4, vec![]);
+    let mut surface = [1; 16];
+    surface[1] = 11;
+    assert!(b.bind_terrain(Grid::from_surface(4, 4, &surface, &[0; 16]).unwrap()));
+    for x in [0, 1] {
+        let site = b.strike_site(x, 0);
+        b.finish_lightning(SIDE_PLAYER, x, 0, site, &profile);
+        assert_eq!(b.drain_impact_debris().count(), x as usize);
+    }
+}
+
+#[test]
 fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
     let mut b = flat(8, 8, vec![Unit {
         id: 2, side: SIDE_ENEMY, kind: KIND_TANK, x: 3, y: 4, hp: 300,
@@ -47,7 +88,7 @@ fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
     let bursts: Vec<_> = b.drain_impact_debris().collect();
     assert_eq!(bursts.len(), 2);
     for (event, id, burst) in bursts {
-        assert_eq!((event.kind, id), (CombatVisualKind::ImpactDebris, 1));
+        assert_eq!((event.kind, id), (CombatVisualKind::ImpactDebris, crate::combat::debris::Source::Weapon(1)));
         assert!((1..3).contains(&burst.pieces.len()));
         assert!(b.fragment_sample(burst.first_piece_id).is_some());
     }

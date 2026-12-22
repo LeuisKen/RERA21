@@ -349,6 +349,16 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
             })
         });
         session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &bindings, &land, width, height));
+        let bolt_ticks = animations("WeatherConBolts")
+            .map(|name| smudges::animation_ticks(lib, ini, name)).collect();
+        let explosion = animations("WeatherConBoltExplosion").next().unwrap_or_default();
+        let duration = if explosion.is_empty() { 0 } else { smudges::animation_ticks(lib, ini, explosion) };
+        session.configure_lightning(bolt_ticks, explosion, duration, |rules| {
+            crate::art::Art::metallic_profile(&hud_rules, ini, rules, |name| {
+                *durations.entry(name.to_ascii_uppercase())
+                    .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
+            })
+        });
     }
     if !session.set_map_resources(&ore, &gems) {
         return Err("map ore rejected".into());

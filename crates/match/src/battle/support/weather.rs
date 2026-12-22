@@ -27,6 +27,10 @@ pub(super) struct WeatherGlobals {
     pub cloud_ticks: Vec<u32>,
     pub strike_ticks: Vec<u32>,
     pub bolt_count: usize,
+    pub bolt_ticks: Vec<u32>,
+    pub sound_count: usize,
+    pub explosion_ticks: u32,
+    pub metallic: rera21_sim::combat::debris::Profile,
     pub cloud_lift: u16,
 }
 
@@ -53,6 +57,10 @@ impl WeatherGlobals {
             cloud_ticks: Vec::new(),
             strike_ticks: Vec::new(),
             bolt_count: 0,
+            bolt_ticks: Vec::new(),
+            sound_count: 0,
+            explosion_ticks: 0,
+            metallic: Default::default(),
             cloud_lift: 0,
         }
     }
@@ -104,7 +112,7 @@ impl LightningEffect {
     pub(super) fn tick(
         &mut self,
         battle: &mut Battle,
-        rules: &Rules,
+        _rules: &Rules,
         globals: &PowerGlobals,
         _powers: &mut Powers,
     ) -> bool {
@@ -121,26 +129,7 @@ impl LightningEffect {
             battle.power_visual(self.side, self.x, self.y, PowerPhase::StormStart);
         }
 
-        // Newest clouds discharge first. Only the active storm produces new
-        // clouds. Existing ones finish their animation after the weather clears.
-        for cloud in self.clouds.iter_mut().rev() {
-            let Some(age) = battle.impact_logic_age(cloud.animation) else {
-                cloud.animation = 0;
-                continue;
-            };
-            if !cloud.strike_at.is_some_and(|strike| age >= strike) { continue; }
-            cloud.strike_at = None;
-            let (x, y) = (cloud.x, cloud.y);
-            if g.bolt_count != 0 {
-                let variant = battle.power_variant(g.bolt_count) as u16;
-                battle.power_visual(self.side, x, y, PowerPhase::StormBolt(variant));
-            }
-            battle.power_visual(self.side, x, y, PowerPhase::StormImpact);
-            if let Some(wh) = rules.warhead(&g.warhead) {
-                super::strikes::power_blast(battle, self.side, 0, x, y, g.damage, wh);
-            }
-        }
-        self.clouds.retain(|cloud| cloud.animation != 0);
+        self.clouds.retain(|cloud| battle.impact_logic_age(cloud.animation).is_some());
         if self.end_left == 0 { return self.clouds.is_empty(); }
         self.end_left -= 1;
         let frame = battle.tick_count();
@@ -154,6 +143,32 @@ impl LightningEffect {
         self.end_left == 0 && self.clouds.is_empty()
     }
 
+    /// The weather pass precedes the world object pass. A cloud which
+    /// crossed its middle during the last visit discharges exactly once.
+    pub(super) fn discharge(&mut self, battle: &mut Battle, rules: &Rules, g: &WeatherGlobals) {
+        for cloud in self.clouds.iter_mut().rev() {
+            let Some(strike) = cloud.strike_at else { continue };
+            if !battle.impact_logic_age(cloud.animation).is_some_and(|age| age >= strike) {
+                continue;
+            }
+            cloud.strike_at = None;
+            let (x, y) = (cloud.x, cloud.y);
+            let variant = (g.bolt_count > 0).then(|| battle.power_variant(g.bolt_count) as u16);
+            let ticks = variant.and_then(|i| g.bolt_ticks.get(usize::from(i))).copied().unwrap_or(0);
+            let animation = battle.admit_power_animation(ticks);
+            // Selection is part of the world stream, even when audio is muted.
+            let sound = (g.sound_count > 0).then(|| battle.power_variant(g.sound_count) as u16);
+            battle.power_visual(self.side, x, y, PowerPhase::StormBolt { variant, sound, animation });
+            let animation = battle.admit_power_animation(g.explosion_ticks);
+            battle.power_visual(self.side, x, y, PowerPhase::StormImpact { animation });
+            if let Some(wh) = rules.warhead(&g.warhead) {
+                let before = battle.strike_site(x, y);
+                super::strikes::power_blast(battle, self.side, 0, x, y, g.damage, wh);
+                battle.finish_lightning(self.side, x, y, before, &g.metallic);
+            }
+        }
+    }
+
     fn spawn_cloud(&mut self, x: i32, y: i32, g: &WeatherGlobals, battle: &mut Battle) {
         let (index, duration) = if g.cloud_ticks.is_empty() {
             (0, DEFAULT_CLOUD_TICKS)
@@ -163,7 +178,7 @@ impl LightningEffect {
         };
         if duration == 0 { return; }
         let strike_at = g.strike_ticks.get(index).copied().unwrap_or(duration / 2 + 1);
-        let animation = battle.admit_weather_cloud(duration);
+        let animation = battle.admit_power_animation(duration);
         self.clouds.push(Cloud { x, y, animation, strike_at: Some(strike_at) });
         battle.power_visual(self.side, x, y, PowerPhase::StormCloud {
             variant: index as u16, lift: g.cloud_lift, animation,
@@ -191,6 +206,42 @@ mod tests {
     use crate::rules::Rules;
     use rera21_sim::battle::Battle;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn strike_is_consumed_once_before_object_visits_and_dispatches_sound_with_the_bolt() {
+        use rera21_sim::battle::CombatVisualKind;
+        let g = WeatherGlobals {
+            cloud_ticks: vec![6],
+            strike_ticks: vec![2],
+            bolt_count: 1,
+            bolt_ticks: vec![4],
+            sound_count: 1,
+            explosion_ticks: 6,
+            ..Default::default()
+        };
+        let rules = Rules::new(&BTreeMap::new());
+        let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
+        battle.set_campaign(true);
+        let mut fx = LightningEffect::new(0, 2, 2, &g);
+        fx.spawn_cloud(2, 2, &g, &mut battle);
+        for step in 1..=6 {
+            battle.tick_with_environment(|b| fx.discharge(b, &rules, &g));
+            let phases: Vec<_> = battle.combat_visuals().iter().filter_map(|event| {
+                if let CombatVisualKind::Power(phase) = event.kind { Some(phase) } else { None }
+            }).collect();
+            if step == 4 {
+                let [PowerPhase::StormBolt { variant: Some(0), sound: Some(0), animation: bolt },
+                     PowerPhase::StormImpact { animation: hit }] = phases[..] else {
+                    panic!("unexpected strike events {phases:?}");
+                };
+                assert!(bolt > 0 && hit > bolt);
+                assert_eq!(battle.impact_age(bolt), Some(0));
+                assert_eq!(battle.impact_age(hit), Some(0));
+            } else {
+                assert!(phases.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn lighting_waits_for_manifest_not_deferment() {
@@ -225,13 +276,13 @@ mod tests {
         battle.set_campaign(true);
         let cloud = fx.clouds[0].animation;
         for _ in 0..DEFAULT_CLOUD_TICKS {
-            battle.tick();
+            battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
             assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         }
         assert!(battle.impact_age(cloud).is_some());
         assert!(fx.visible());
         assert!((0..16).any(|_| {
-            battle.tick();
+            battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
             fx.tick(&mut battle, &rules, &globals, &mut powers)
         }));
         assert_eq!(battle.impact_age(cloud), None);
@@ -268,12 +319,12 @@ mod tests {
         let animation = fx.clouds[0].animation;
         assert_eq!(fx.end_left, 0);
         for age in 0..4 {
-            battle.tick();
+            battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
             assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
             assert_eq!(battle.impact_age(animation), Some(age));
-            assert_eq!(fx.clouds[0].strike_at.is_none(), age == 3);
+            assert!(fx.clouds[0].strike_at.is_some());
         }
-        battle.tick();
+        battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
         assert!(fx.tick(&mut battle, &rules, &globals, &mut powers));
         assert_eq!(battle.impact_age(animation), None);
         assert!(fx.clouds.is_empty());

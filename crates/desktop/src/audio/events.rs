@@ -52,6 +52,7 @@ struct AnimationVoice {
 #[derive(Default)]
 pub(super) struct Cues {
     pub general: HashMap<String, Id>,
+    thunder: Vec<Option<Id>>,
     credit_ticks: [Option<Id>; 2],
     pub side: usize,
     units: HashMap<String, UnitSounds>,
@@ -95,6 +96,9 @@ impl Cues {
         me
     }
     fn general(&mut self, c: &Catalog, rules: &Ini) {
+        self.thunder = rules.get("AudioVisual", "LightningSounds").into_iter()
+            .flat_map(|v| v.split(',')).map(str::trim).filter(|v| !v.is_empty())
+            .map(|name| c.sound(name)).collect();
         if let Some(list) = rules.get("AudioVisual", "CreditTicks") {
             let mut cues = tokens(list);
             self.credit_ticks = match (cues.next(), cues.next()) {
@@ -559,8 +563,12 @@ impl Audio {
                     IonBlast(_) => return,
                     DominatorRise => "psychicdominatoractivatesound",
                     DominatorStrike => "dominatorsecondanim",
-                    StormBolt(_) => "lightningsounds",
-                    StormImpact => "weatherconboltexplosion",
+                    StormBolt { sound, .. } => {
+                        let cue = sound.and_then(|i| self.cues.thunder.get(usize::from(i)).copied().flatten());
+                        self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
+                        return;
+                    }
+                    StormImpact { .. } => "weatherconboltexplosion",
                     MissileLaunch => "nuketakeoff",
                     StormStart => "stormsound",
                     SpyCamera => "spyplanecamera",

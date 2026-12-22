@@ -91,6 +91,8 @@ pub(super) struct Entries {
     tracks: Vec<bunker::Track>,
     hospital: Vec<HospitalJob>,
     unloading: Vec<absorber::Unload>,
+    /// Stable IDs displaced by a preceding arrival during this visit.
+    displaced: Vec<u32>,
     pulses: Vec<BuildingPulse>,
     scratch: Vec<u32>,
 }
@@ -622,6 +624,74 @@ impl Battle {
         true
     }
 
+    fn valid_entry_contact(&self, pending: PendingEnter, ui: usize, ti: usize) -> bool {
+        self.units[ui].hp > 0
+            && self.units[ui].side == pending.side
+            && self.facility_structure_ok(ti, pending.kind)
+            && (self.units[ti].side == pending.side
+                || (pending.kind == BuildingUse::Service && self.service_owner(ti, pending.side))
+                || (pending.kind == BuildingUse::Garrison && self.units[ti].side == SIDE_NEUTRAL))
+            && self.facility_unit_ok(ui, ti, pending.kind, false)
+    }
+
+    pub(super) fn missed_contact_visit(&self, id: u32) -> bool {
+        !self.entries.displaced.is_empty() && self.entries.displaced.binary_search(&id).is_ok()
+    }
+
+    /// Finishing the last walking stride can remove its owner. The next
+    /// object then occupies the slot just visited, so its clocks and motion
+    /// resume on the following visit. Pending seats alone never stop a peer.
+    pub(super) fn visit_contact_clocks(&mut self) -> bool {
+        self.entries.displaced.clear();
+        if self.order_bank.next_activation == 0 || !self.entries.pending.iter().any(|p| {
+            p.kind == BuildingUse::BioReactor && self.index_of(p.unit).is_some_and(|ui| {
+                self.agents[ui].absorber_target == Some(p.building)
+                    && self.agents[ui].move_cooldown == 1
+                    && self.index_of(p.building).is_some_and(|ti| self.on_shelter_footprint(ui, ti))
+            })
+        }) {
+            return false;
+        }
+        let mut active = self.take_active_visits();
+        let mut cursor = active.iter();
+        while let Some(&(_, id)) = cursor.next() {
+            let Some(ui) = self.index_of(id) else { continue };
+            self.tick_agent_clock(ui);
+            let Some(target) = self.agents[ui].absorber_target else { continue };
+            if self.agents[ui].move_cooldown != 0 || self.chrono_frozen(ui) { continue; }
+            let Some(ti) = self.index_of(target) else { continue };
+            if !self.on_shelter_footprint(ui, ti) { continue; }
+            let Some(i) = self.entries.pending.iter().position(|p| p.unit == id && p.building == target)
+                else { continue };
+            let pending = self.entries.pending[i];
+            if !self.valid_entry_contact(pending, ui, ti) || !self.visit_ingress(ui) {
+                continue;
+            }
+            if self.finish_absorber_walk(i, ui, ti)
+                && let Some(&(_, next)) = cursor.next()
+                && let Some(peer) = self.index_of(next)
+            {
+                self.entries.displaced.push(next);
+                let a = &mut self.agents[peer];
+                if a.move_cooldown != 0 && a.motion.walk.is_some() {
+                    a.motion.walk_arrival = a.motion.walk_arrival.saturating_add(1);
+                }
+            }
+        }
+        active.clear();
+        self.order_bank.visit_order = active;
+        self.entries.displaced.sort_unstable();
+        true
+    }
+
+    fn finish_absorber_walk(&mut self, i: usize, ui: usize, ti: usize) -> bool {
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].absorber_target = None;
+        self.agents[ui].ingress_visit = 0;
+        let pending = self.release_entry(i);
+        self.apply_enter_arrival(ui, ti, pending.kind, pending.side)
+    }
+
     fn tick_pending_enters(&mut self) {
         let mut i = 0;
         while i < self.entries.pending.len() {
@@ -634,20 +704,12 @@ impl Battle {
                 self.clear_pending_at(i);
                 continue;
             };
-            if self.units[ui].hp <= 0
-                || self.units[ui].side != pending.side
-                || !self.facility_structure_ok(ti, pending.kind)
-                || self.units[ti].side != pending.side
-                    && !(pending.kind == BuildingUse::Service && self.service_owner(ti, pending.side))
-                    && !(pending.kind == BuildingUse::Garrison
-                        && self.units[ti].side == SIDE_NEUTRAL)
-            {
+            if !self.valid_entry_contact(pending, ui, ti) {
                 self.clear_pending_at(i);
                 continue;
             }
-            // Keep remote approaches: do not treat this unit's own pending row as cancel.
-            if !self.facility_unit_ok(ui, ti, pending.kind, false) {
-                self.clear_pending_at(i);
+            if self.missed_contact_visit(pending.unit) {
+                i += 1;
                 continue;
             }
             if pending.kind == BuildingUse::Service {
@@ -712,8 +774,8 @@ impl Battle {
                     i += 1;
                     continue;
                 }
-                self.agents[ui].absorber_target = None;
-                self.agents[ui].ingress_visit = 0;
+                self.finish_absorber_walk(i, ui, ti);
+                continue;
             }
             if pending.kind == BuildingUse::Hospital && self.hospital_waiting(pending.building, i) {
                 self.agents[ui].order = Order::Idle;
@@ -1420,6 +1482,10 @@ mod tests {
     }
 
     fn busy_reactor() -> Battle {
+        reactor_visits(&[])
+    }
+
+    fn reactor_visits(placements: &[(u32, u8)]) -> Battle {
         use crate::battle::{LocomotorKind, UnitSpec};
         let mut b = Battle::new(
             12, 12, vec![
@@ -1445,6 +1511,9 @@ mod tests {
         assert!(b.reserve_structure(3, 2, 2));
         assert!(b.configure_quarters(3, Quarters { infantry_absorb: true, ..Default::default() }));
         assert!(b.configure_lift(3, 2, 1, 1));
+        if !placements.is_empty() {
+            b.start_object_visits(placements);
+        }
         b.tick = 32;
         assert!(b.enter(&[1], 3, BuildingUse::BioReactor));
         for _ in 0..30 { b.tick(); }
@@ -1452,6 +1521,39 @@ mod tests {
         assert!(b.enter(&[2], 3, BuildingUse::BioReactor));
         assert_eq!(b.scenario_rng, before);
         b
+    }
+
+    #[test]
+    fn transfer_advances_past_the_shifted_slot_only_when_the_walker_leaves_play() {
+        for (order, cancelled, displaced) in [
+            ([1, 2, 5], false, Some(2)),
+            ([2, 1, 5], false, Some(5)),
+            ([1, 2, 5], true, None),
+        ] {
+            let mut b = reactor_visits(&order.map(|id| (id, 0)));
+            for _ in 0..250 {
+                let ui = b.index_of(1).unwrap();
+                if b.agents[ui].move_cooldown == 1 && b.on_shelter_footprint(ui, b.index_of(3).unwrap()) {
+                    break;
+                }
+                b.tick();
+            }
+            let ui = b.index_of(1).unwrap();
+            assert_eq!(b.agents[ui].move_cooldown, 1);
+            if cancelled { b.cancel_entry(&[1]); }
+            let before = [2, 5].map(|id| b.agents[b.index_of(id).unwrap()].move_cooldown);
+            b.tick();
+            assert_eq!(b.is_carried(1), !cancelled);
+            for (id, remaining) in [2, 5].into_iter().zip(before) {
+                assert_eq!(b.missed_contact_visit(id), Some(id) == displaced);
+                if remaining > 1 {
+                    let a = &b.agents[b.index_of(id).unwrap()];
+                    assert_eq!(a.move_cooldown, remaining - u16::from(Some(id) != displaced));
+                }
+            }
+            b.tick();
+            assert!(b.entries.displaced.is_empty());
+        }
     }
 
     #[test]

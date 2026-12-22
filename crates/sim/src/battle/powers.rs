@@ -384,7 +384,7 @@ impl Battle {
     }
 
     /// The simulation and the renderer read the same object visit count.
-    pub fn admit_weather_cloud(&mut self, duration: u32) -> u64 {
+    pub fn admit_power_animation(&mut self, duration: u32) -> u64 {
         self.admit_animation(duration)
     }
 

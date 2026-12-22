@@ -77,6 +77,7 @@ pub struct GroundMarks {
     types: Vec<FieldSmudge>,
     animations: HashMap<[u8; 16], GroundEffect>,
     losses: HashMap<String, Vec<GroundEffect>>,
+    lightning: Option<GroundEffect>,
     pending: Vec<Pending>,
     eligible: Vec<FieldSmudge>,
 }
@@ -97,6 +98,10 @@ impl GroundMarks {
             types,
             ..Self::default()
         }
+    }
+
+    pub(super) fn lightning(&mut self, name: &str) {
+        self.lightning = self.animations.get(&key(name)).copied();
     }
 
     pub fn animation(&mut self, name: &str, effect: GroundEffect) {
@@ -267,9 +272,19 @@ impl BattleSession {
                 emission.animation_id,
             )
         });
-        marks
-            .pending
-            .extend(visit_order(impacts, losses, fragments));
+        // Lightning is admitted before projectiles, losses and their secondary
+        // effects. Its clock remains valid even when the camera cannot see it.
+        if let Some(effect) = marks.lightning {
+            for event in battle.combat_visuals() {
+                if event.deck == 0
+                    && let CombatVisualKind::Power(super::PowerPhase::StormImpact { animation }) = event.kind
+                    && let Some(mark) = Pending::new(event.tick, event.x, event.y, effect, animation)
+                {
+                    marks.pending.push(mark);
+                }
+            }
+        }
+        marks.pending.extend(visit_order(impacts, losses, fragments));
         let now = battle.tick_count();
         marks.settle(battle, now);
     }

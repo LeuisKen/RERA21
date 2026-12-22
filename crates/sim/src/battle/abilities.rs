@@ -455,8 +455,7 @@ impl Battle {
         } else {
             bind.purchase
         };
-        let self_heal = bind.self_healing || row.veteran.has_ability(AbilityBits::SELF_HEAL);
-        row.self_heal.bind(self_heal, g.repair.self_heal_period);
+        row.self_heal.enabled = bind.self_healing || row.veteran.has_ability(AbilityBits::SELF_HEAL);
         let cloakable = bind.cloakable || row.veteran.has_ability(AbilityBits::CLOAK);
         row.cloak.bind(cloakable, g.cloak_delay_ticks, bind.needs_submerge);
         row.disguise.bind(
@@ -469,9 +468,9 @@ impl Battle {
         let kind = self.units[ui].kind;
         // Auto-repair: buildings use repair_step; infantry use i_repair_*; vehicles u_*.
         let (period, step) = match kind {
-            KIND_INFANTRY => (g.repair.i_repair_period, g.repair.i_repair_step),
+            KIND_INFANTRY => (u32::from(g.repair.i_repair_period), g.repair.i_repair_step),
             KIND_BASE => (g.repair.self_heal_period, g.repair.repair_step),
-            _ => (g.repair.u_repair_period, g.repair.repair_step),
+            _ => (u32::from(g.repair.u_repair_period), g.repair.repair_step),
         };
         // Baseline AutoRepairTrait(freeRepair = !isBuilding()): mobiles heal free.
         row.auto_repair.bind(
@@ -1187,8 +1186,7 @@ impl Battle {
             return;
         }
         if fresh & AbilityBits::SELF_HEAL != 0 {
-            let period = globals.repair.self_heal_period;
-            row.self_heal.bind(true, period);
+            row.self_heal.enabled = true;
         }
         if fresh & AbilityBits::CLOAK != 0 {
             let delay = globals.cloak_delay_ticks;
@@ -1344,16 +1342,16 @@ impl Battle {
     }
 
     fn tick_self_heal(&mut self) {
-        let n = self.units.len().min(self.abilities.rows.len());
-        for ui in 0..n {
-            if self.units[ui].hp <= 0 {
+        if !self.abilities.globals.repair.self_heal_due(self.tick) {
+            return;
+        }
+        for (ui, row) in self.abilities.rows.iter().enumerate().take(self.units.len()) {
+            if !row.self_heal.enabled {
                 continue;
             }
-            let max = self.unit_max_hp(ui);
-            let damaged = self.units[ui].hp < max;
-            let amount = self.abilities.rows[ui].self_heal.tick(damaged);
-            if amount > 0 {
-                let _ = self.heal_hitpoints(self.units[ui].id, amount);
+            let hp = self.units[ui].hp;
+            if hp > 0 && hp < self.unit_max_hp(ui) {
+                self.units[ui].hp += 1;
             }
         }
     }
@@ -1583,6 +1581,57 @@ mod tests {
             armor: 0,
             verses: [1000; 11],
             secondary: None,
+        }
+    }
+
+    #[test]
+    fn innate_and_promoted_self_healers_share_one_scenario_clock() {
+        let hp = default_hp(KIND_TANK);
+        let units = (1..=5)
+            .map(|id| Unit {
+                id,
+                side: if id == 2 { SIDE_ENEMY } else { SIDE_PLAYER },
+                x: id as i32 - 1,
+                y: 0,
+                hp,
+                kind: KIND_TANK,
+            })
+            .collect();
+        let mut b = Battle::new(6, 1, units, open_map(6, 1));
+        let mut globals = AbilityGlobals::default();
+        globals.repair.self_heal_period = 14;
+        globals.repair.u_repair_period = 3;
+        b.set_ability_globals(globals);
+        for id in 1..=5 {
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                self_healing: id <= 2 || id == 5,
+                trainable: true,
+                veteran_bits: AbilityBits::SELF_HEAL,
+                ..UnitAbilityBind::default()
+            }));
+        }
+        for tick in 30..=57 {
+            b.tick = tick;
+            match tick {
+                30 => b.units[0].hp -= 3,
+                39 => b.units[1].hp -= 1,
+                42 => {
+                    b.units[2].hp -= 3;
+                    b.units[3].hp -= 3;
+                    b.units[4].hp = 0;
+                    assert!(b.abilities_promote(3, 1));
+                }
+                _ => {}
+            }
+            b.tick_self_heal();
+            let pulses = i32::from(tick >= 43) + i32::from(tick >= 57);
+            assert_eq!(b.units[0].hp, hp - 3 + pulses);
+            assert_eq!(b.units[1].hp, hp - i32::from((39..43).contains(&tick)));
+            if tick >= 42 {
+                assert_eq!(b.units[2].hp, hp - 3 + pulses);
+                assert_eq!(b.units[3].hp, hp - 3);
+                assert_eq!(b.units[4].hp, 0);
+            }
         }
     }
 

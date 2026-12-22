@@ -6,6 +6,22 @@ use alloc::vec::Vec;
 /// thousandths of a degree. In-flight coordinates use absolute leptons.
 pub const SCALE: i32 = 1_000;
 
+/// Snapshot of a lightning contact before area damage is resolved.
+#[derive(Clone, Copy)]
+pub struct StrikeSite {
+    pub(crate) occupant: Option<u32>,
+    pub(crate) height: u8,
+    pub(crate) infantry: bool,
+    pub(crate) loose_material: bool,
+}
+
+/// Selects a material catalogue, independent of which unit was struck.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    Weapon(u32),
+    Metallic,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Effect {
     pub name: [u8; 16],
@@ -163,7 +179,10 @@ impl Profile {
     }
 
     pub(crate) fn roll_pieces(&self, next: &mut impl FnMut() -> u32) -> Loss {
-        let mut remaining = count(self.min, self.max, next);
+        self.roll_budget(count(self.min, self.max, next), next)
+    }
+
+    pub(crate) fn roll_budget(&self, mut remaining: u32, next: &mut impl FnMut() -> u32) -> Loss {
         let mut pieces = Vec::new();
         if self.voxel_maximums.is_empty() {
             while remaining > 0 {

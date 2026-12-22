@@ -214,15 +214,17 @@ impl SessionAbilities {
         if techno.turret.is_some() {
             battle.configure_turret_dwell(id, rules.general.guard_area_targeting_delay);
         }
+        if techno.kind == KIND_BASE {
+            battle.configure_building_guard(
+                id, profile.simple_guard, profile.unit_repair, rules.general.guard_ground_ticks,
+            );
+        }
         if techno.kind == KIND_BASE && (profile.unit_repair || profile.bunker) {
             battle.configure_driveway(id, profile.impassable_rows,
                 profile.docking_offsets.first().copied().flatten(), rules.general.repair_visit_ticks);
         }
         if techno.kind == KIND_BASE && profile.helipad {
             battle.configure_airfield(id, techno.index, profile.unit_reload, &profile.docking_offsets);
-            if (profile.unit_reload || profile.unit_repair) && techno.primary.is_none() {
-                battle.set_airport_inspection(id, rules.general.guard_ground_ticks, profile.unit_repair);
-            }
         } else if techno.mobility == rera21_sim::battle::MOBILITY_FLY && techno.jumpjet.is_none()
             && (profile.airport_bound || rules.is_pad_aircraft(type_id))
         {
@@ -792,9 +794,9 @@ fn veteran_from(v: VeteranGlobals) -> VeteranRules {
 
 fn repair_from(r: RepairGlobals) -> SimRepairGlobals {
     SimRepairGlobals {
-        // Building / SelfHealing uses RepairRate; rules parse only U/I rates today.
-        // Fall back to u_repair_ticks for self-heal cadence when repair_rate absent.
-        self_heal_period: clamp_u32_u16(r.u_repair_ticks),
+        // An explicitly configured sub-frame period fires every frame.
+        // The simulation reserves zero for an unbound repair clock.
+        self_heal_period: r.repair_ticks.max(1),
         repair_step: r.repair_step,
         repair_percent_1000: r.repair_percent_1000,
         u_repair_period: clamp_u32_u16(r.u_repair_ticks),
@@ -956,6 +958,29 @@ mod tests {
             armor: 0,
             verses: [1000; 11],
             secondary: None,
+        }
+    }
+
+    #[test]
+    fn self_healing_uses_the_global_rate_independently_of_repair_services() {
+        for (rate, expected) in [
+            (".016", 14),
+            (".030", 26),
+            ("0", 1),
+            (".001", 1),
+            ("100", 90_000),
+        ] {
+            let rules = Rules::new(&sections(&[("General", &[
+                ("RepairRate", rate),
+                ("URepairRate", ".125"),
+                ("IRepairRate", ".25"),
+                ("SelfHealUnitFrames", "60"),
+            ])]));
+            let repair = repair_from(rules.general.repair);
+            assert_eq!(repair.self_heal_period, expected);
+            assert_eq!(repair.u_repair_period, 112);
+            assert_eq!(repair.i_repair_period, 225);
+            assert_eq!(rules.general.repair.self_heal_unit_frames, 60);
         }
     }
 

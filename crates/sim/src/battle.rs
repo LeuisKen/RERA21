@@ -187,7 +187,10 @@ pub enum CombatVisualKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerPhase {
     Curtain, Shield, ShieldFading, Reveal, SpyCamera, Mutate, IonBlast(u64), DominatorRise, DominatorStrike,
-    StormStart, StormCloud { variant: u16, lift: u16, animation: u64 }, StormBolt(u16), StormImpact,
+    StormStart,
+    StormCloud { variant: u16, lift: u16, animation: u64 },
+    StormBolt { variant: Option<u16>, sound: Option<u16>, animation: u64 },
+    StormImpact { animation: u64 },
     MissileLaunch, WarheadIntro, Warhead,
 }
 
@@ -530,6 +533,7 @@ struct Agent {
     area_pending: bool,
     report_variant: u16,
     ground_guard: Option<targeting::GroundGuard>,
+    building_guard: Option<bindings::BuildingGuard>,
     /// Shared by stationary infantry and grounded jumpjet infantry on Guard.
     sentry_idle: Option<idle::Clock>,
     order: Order,
@@ -654,6 +658,7 @@ fn idle_agent() -> Agent {
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
         ground_guard: None,
+        building_guard: None,
         area_slot: None,
         area_pending: false,
         sentry_idle: None,
@@ -1978,39 +1983,45 @@ impl Battle {
 
     /// Advance one deterministic simulation tick.
     pub fn tick(&mut self) {
-        if self.winner.is_some() {
-            return;
+        self.tick_with_environment(|_| {});
+    }
+
+    /// Run scheduled world effects after opening this step's event buffers.
+    /// A unit destroyed in this phase cannot move or fire later in the step.
+    pub fn tick_with_environment(&mut self, apply: impl FnOnce(&mut Self)) {
+        if self.winner.is_none() {
+            self.run_tick_tasks(apply);
         }
-        self.run_tick_tasks();
     }
 
     fn tick_cooldowns(&mut self) {
+        if self.visit_contact_clocks() {
+            return;
+        }
         for ui in 0..self.agents.len() {
-            if let Order::Attack { target } = self.agents[ui].order
-                && self.tick >= self.agents[ui].scan.visit
-                && self.units[ui].hp > 0
-                && self.is_walking_infantry(ui)
-            {
-                self.visit_walking_attack(ui, target);
-            }
-            // Stride age depends on move_cooldown. Sample before spending it.
-            self.remember_drive_target(ui);
-            if self.agents[ui].move_cooldown > 0 || self.agents[ui].motion.ramp_history.is_some() {
-                self.remember_drive_surface(ui);
-            }
-            let a = &mut self.agents[ui];
-            // Spend last step's impulse before a new contact can be committed.
-            a.motion.rock.advance();
-            a.ground_handoff = false;
-            if a.cooldown > 0 {
-                a.cooldown -= 1;
-            }
-            if a.move_cooldown > 0 {
-                a.move_cooldown -= 1;
-                if let Some(walk) = &mut a.motion.walk { walk.advance(); }
-                if a.motion.wall_crossing {
-                    self.check_wall_crossing(ui);
-                }
+            self.tick_agent_clock(ui);
+        }
+    }
+
+    fn tick_agent_clock(&mut self, ui: usize) {
+        self.visit_foot_attack_mission(ui);
+        // Stride age depends on move_cooldown. Sample before spending it.
+        self.remember_drive_target(ui);
+        if self.agents[ui].move_cooldown > 0 || self.agents[ui].motion.ramp_history.is_some() {
+            self.remember_drive_surface(ui);
+        }
+        let a = &mut self.agents[ui];
+        // Spend last step's impulse before a new contact can be committed.
+        a.motion.rock.advance();
+        a.ground_handoff = false;
+        if a.cooldown > 0 {
+            a.cooldown -= 1;
+        }
+        if a.move_cooldown > 0 {
+            a.move_cooldown -= 1;
+            if let Some(walk) = &mut a.motion.walk { walk.advance(); }
+            if a.motion.wall_crossing {
+                self.check_wall_crossing(ui);
             }
         }
     }
@@ -2023,6 +2034,13 @@ impl Battle {
     fn base_defense(&mut self) {
         let full_base_ai = self.base_ai && !self.campaign;
         for ui in 0..self.units.len() {
+            // Noncombat service missions run even without autonomous targeting.
+            if self.agents[ui].building_guard.is_some() && !self.has_weapon(ui) {
+                if self.tick >= self.agents[ui].scan.visit {
+                    self.building_visits.push(self.units[ui].id);
+                }
+                continue;
+            }
             let side = self.units[ui].side;
             if !self.is_combatant(side) {
                 continue;
@@ -2240,7 +2258,9 @@ impl Battle {
     // bridge membership, occupation, route advancement and stride timing.
     fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
         for ui in movers {
-            if self.units[ui].hp <= 0 || self.chrono_frozen(ui) {
+            if self.units[ui].hp <= 0 || self.chrono_frozen(ui)
+                || self.missed_contact_visit(self.units[ui].id)
+            {
                 continue;
             }
             if self.agents[ui].mobility == MOBILITY_FLY && self.advance_fixed_wing(ui) {

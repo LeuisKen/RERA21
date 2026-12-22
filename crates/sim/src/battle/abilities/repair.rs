@@ -1,7 +1,6 @@
 //! Self-heal, dock repair, auto-repair, powered-unit, and overpower chargers.
-//! Baseline: `SelfHealingTrait`, `UnitRepairTrait`, `AutoRepairTrait`,
-//! `PoweredUnitTrait`, `OverpoweredTrait`. House self-heal stays in match
-//! `facilities` (economy stacking); this module owns per-unit clocks.
+//! House self-heal remains in match facilities. Innate and veteran healing
+//! use the scenario clock, while repair orders and docks run independently.
 
 /// Dock / wrench repair status.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -12,40 +11,10 @@ pub enum RepairStatus {
     Repairing = 1,
 }
 
-/// Per-unit self-heal clock (techno SelfHealing=yes or veteran SELF_HEAL).
+/// SelfHealing=yes or a rank with SELF_HEAL grants eligibility.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SelfHealState {
     pub enabled: bool,
-    pub cooldown: u16,
-    /// Cadence in ticks (RepairRate minutes × 900).
-    pub period: u16,
-}
-
-impl SelfHealState {
-    pub fn bind(&mut self, enabled: bool, period: u16) {
-        self.enabled = enabled;
-        self.period = period;
-        if !enabled {
-            self.cooldown = 0;
-        }
-    }
-
-    /// Returns heal step amount (1 HP) when a tick fires; else 0.
-    /// Period 0 pauses healing (rules missing RepairRate).
-    /// Baseline `SelfHealingTrait`: on fire, add full `period` then heal; each
-    /// later tick decrements. period=2 → fire, wait, wait, fire.
-    pub fn tick(&mut self, damaged: bool) -> i32 {
-        if !self.enabled || !damaged || self.period == 0 {
-            return 0;
-        }
-        if self.cooldown == 0 {
-            // Full cooldown after fire (baseline `cooldownTicks += period`).
-            self.cooldown = self.period;
-            return 1;
-        }
-        self.cooldown = self.cooldown.saturating_sub(1);
-        0
-    }
 }
 
 /// Building auto-repair / wrench (starts disabled until player enables).
@@ -53,17 +22,17 @@ impl SelfHealState {
 pub struct AutoRepairState {
     pub free: bool,
     pub disabled: bool,
-    pub cooldown: u16,
+    pub cooldown: u32,
     /// Fractional leftover ×1000 from percent-cost heals.
     pub leftover_1000: u16,
-    pub period: u16,
+    pub period: u32,
     pub step: u16,
     /// RepairPercent millipercent; 0 = free / flat step.
     pub percent_1000: u16,
 }
 
 impl AutoRepairState {
-    pub fn bind(&mut self, free: bool, period: u16, step: u16, percent_1000: u16) {
+    pub fn bind(&mut self, free: bool, period: u32, step: u16, percent_1000: u16) {
         self.free = free;
         self.period = period;
         self.step = step;
@@ -356,7 +325,7 @@ impl OverpowerState {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RepairGlobals {
     /// SelfHealing / building RepairRate ticks.
-    pub self_heal_period: u16,
+    pub self_heal_period: u32,
     pub repair_step: u16,
     pub repair_percent_1000: u16,
     pub u_repair_period: u16,
@@ -365,26 +334,30 @@ pub struct RepairGlobals {
     pub reload_period: u16,
 }
 
+impl RepairGlobals {
+    /// The simulation increments its tick before visiting frame zero.
+    /// Being damaged, promoted or unloaded never restarts this cadence.
+    pub(super) fn self_heal_due(&self, tick: u32) -> bool {
+        self.self_heal_period != 0 && tick != 0 && (tick - 1).is_multiple_of(self.self_heal_period)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn self_heal_fires_on_period() {
-        let mut s = SelfHealState::default();
-        s.bind(true, 2);
-        // Fire immediately, then wait the full period before the next fire.
-        assert_eq!(s.tick(true), 1);
-        assert_eq!(s.cooldown, 2);
-        assert_eq!(s.tick(true), 0);
-        assert_eq!(s.cooldown, 1);
-        assert_eq!(s.tick(true), 0);
-        assert_eq!(s.cooldown, 0);
-        assert_eq!(s.tick(true), 1);
-        assert_eq!(s.cooldown, 2);
-        // Full health freezes the clock (baseline short-circuits when health==100).
-        assert_eq!(s.tick(false), 0);
-        assert_eq!(s.cooldown, 2);
+        let mut rules = RepairGlobals::default();
+        assert!(!rules.self_heal_due(1));
+        rules.self_heal_period = 2;
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|tick| rules.self_heal_due(tick)),
+            [false, true, false, true, false, true]
+        );
+        rules.self_heal_period = 90_000;
+        assert!(!rules.self_heal_due(65_536));
+        assert!(rules.self_heal_due(90_001));
     }
 
     #[test]

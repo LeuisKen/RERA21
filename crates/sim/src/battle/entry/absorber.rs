@@ -134,6 +134,17 @@ impl Battle {
                 self.try_absorber_exit(ti, rider.id);
             }
             let interval = self.next_mission_interval(self.unload_ticks);
+            // The released walker is appended after the building. Move
+            // dispatches now, with physical travel starting on its next step.
+            if let Some(ui) = self.index_of(rider.id)
+                && matches!(self.agents[ui].order, Order::Move { .. })
+            {
+                self.start_move_maneuver(ui, true);
+                if self.agents[ui].maneuver == super::Maneuver::WalkMove {
+                    self.agents[ui].scan.visit = self.tick;
+                    self.visit_walk_move(ui);
+                }
+            }
             if self.cargo_count(job.building) == 0 {
                 self.entries.unloading.remove(i);
             } else {

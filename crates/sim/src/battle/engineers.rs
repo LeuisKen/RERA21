@@ -279,7 +279,12 @@ impl Battle {
         }
         let a = &mut self.agents[ui];
         a.hunting = false;
-        if !hunt {
+        if hunt {
+            // An autonomous Hunt commits Capture during this object's
+            // current mission visit. A player order waits for the next one.
+            a.ingress_visit = self.tick;
+            self.visit_ingress(ui);
+        } else {
             a.scan.guard_approach = true;
             a.ingress_visit = 0;
             a.maneuver = Maneuver::GuardMove;
@@ -968,6 +973,7 @@ mod tests {
         b.agents[0].scan.visit = b.tick + 1;
         b.tick();
         assert_eq!(b.agents[0].motion.walk_arrival, arrival);
+        assert!((14..=16).contains(&(b.agents[0].ingress_visit - b.tick)));
         assert!(!b.agents[0].scan.guard_approach);
         assert_eq!(b.agents[0].engineer_target, Some(2));
         assert_eq!(b.mission_house(2), Some(10));
@@ -983,6 +989,10 @@ mod tests {
         let mut b = guarded_engineer(14);
         b.agents[0].hunting = true;
         b.tick();
+        let due = b.agents[0].ingress_visit;
+        assert!((14..=16).contains(&(due - b.tick)));
+        b.tick();
+        assert_eq!(b.agents[0].ingress_visit, due);
         assert_eq!(b.agents[0].engineer_target, Some(2));
         assert!(!b.agents[0].scan.guard_approach);
         assert!(!b.agents[0].hunting);

@@ -238,6 +238,14 @@ impl Powers {
         }
     }
 
+    pub(super) fn discharge_clouds(&mut self, battle: &mut Battle, rules: &Rules, weather: &WeatherGlobals) {
+        for effect in &mut self.active {
+            if let Active::Storm(storm) = effect {
+                storm.discharge(battle, rules, weather);
+            }
+        }
+    }
+
     pub(super) fn storm_owner(&self) -> Option<u8> {
         self.storm_owner
     }

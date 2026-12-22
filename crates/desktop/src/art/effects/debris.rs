@@ -10,6 +10,7 @@ use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 pub(super) struct Debris {
     bindings: LossArt,
     plans: HashMap<String, Rc<Plan>>,
+    metallic: Option<Rc<Plan>>,
     parts: HashMap<String, Option<Rc<Part>>>,
     flying: Vec<Fragment>,
 }
@@ -214,9 +215,32 @@ impl Art {
             return profile;
         }
         let voxel = names(rules.get(tid, "DebrisTypes")).next().is_some();
+        Self::bind_materials(rules, art_ini, combat, debris_names(rules, tid), voxel, &mut profile, ticks);
+        if voxel {
+            let mut limits = rules.get(tid, "DebrisMaximums").unwrap_or_default().split(',');
+            profile.voxel_maximums = (0..profile.pieces.len())
+                .map(|_| limits.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+                .collect();
+        }
+        profile
+    }
+
+    pub(crate) fn metallic_profile(
+        rules: &Ini, art_ini: &Ini, combat: &rera21_match::rules::Rules, ticks: impl FnMut(&str) -> u32,
+    ) -> Profile {
+        let mut profile = Profile::default();
+        Self::bind_materials(rules, art_ini, Some(combat), list(rules, "General", "MetallicDebris"),
+            false, &mut profile, ticks);
+        profile
+    }
+
+    fn bind_materials(
+        rules: &Ini, art_ini: &Ini, combat: Option<&rera21_match::rules::Rules>, materials: Vec<String>,
+        voxel: bool, profile: &mut Profile, mut ticks: impl FnMut(&str) -> u32,
+    ) {
         let table = if voxel { rules } else { art_ini };
         let splash = timed(rules.get("CombatDamage", "SplashList"), &mut ticks);
-        for name in debris_names(rules, tid) {
+        for name in materials {
             profile.pieces.push(launch(table, &name, voxel));
             let damage = number(table, &name, "Damage", 0.) as i32;
             let blast = combat.and_then(|rules| {
@@ -247,21 +271,17 @@ impl Art {
                 splash,
             });
         }
-        if voxel {
-            let mut limits = rules
-                .get(tid, "DebrisMaximums")
-                .unwrap_or_default()
-                .split(',');
-            profile.voxel_maximums = (0..profile.pieces.len())
-                .map(|_| {
-                    limits
-                        .next()
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0)
-                })
-                .collect();
+    }
+
+    pub(super) fn note_metallic(&mut self, lib: &Library, event: CombatVisual, loss: &Loss) {
+        if self.effects.debris.metallic.is_none() {
+            let pieces = list(&self.rules, "General", "MetallicDebris").iter()
+                .map(|name| self.fragment_art(lib, name)).collect();
+            self.effects.debris.metallic = Some(Rc::new(Plan { explosions: Vec::new(), pieces }));
         }
-        profile
+        if let Some(plan) = self.effects.debris.metallic.clone() {
+            self.queue_combat_loss(&plan, event, loss);
+        }
     }
 
     fn fragment_art(&mut self, lib: &Library, name: &str) -> Option<Rc<Part>> {

@@ -43,15 +43,15 @@ pub(super) struct Turret {
     pub omni: [bool; 2],
     travel: DriveTurn,
     mount_heading: u16,
-    parked: Option<ParkedAim>,
+    aim: Option<VehicleAim>,
     guard_delay: u16,
     last_fire: u32,
 }
 
-/// A stopped vehicle commits to a turn before tracking a new bearing. Keep
-/// both directions in the full movement circle, even across a half turn.
+/// A vehicle aiming at a contact commits to a turn before tracking a new
+/// bearing, even while the hull is travelling. Navigation alone has no lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ParkedAim {
+struct VehicleAim {
     destination: u16,
     sight: Option<u16>,
     rotating: bool,
@@ -73,12 +73,12 @@ impl Turret {
         }
     }
 
-    fn track_from_rest(&mut self, sight: Option<u16>) {
-        if let Some(aim) = &mut self.parked {
+    fn track_contact(&mut self, sight: Option<u16>) {
+        if let Some(aim) = &mut self.aim {
             aim.sight = sight;
         } else {
             self.travel = DriveTurn::default();
-            self.parked = Some(ParkedAim {
+            self.aim = Some(VehicleAim {
                 destination: DriveTurn::heading(self.yaw32),
                 sight,
                 rotating: false,
@@ -86,8 +86,8 @@ impl Turret {
         }
     }
 
-    fn advance_parked(&mut self, tick: u32, idle: bool) {
-        let Some(aim) = &mut self.parked else { return };
+    fn advance_contact(&mut self, tick: u32, idle: bool) {
+        let Some(aim) = &mut self.aim else { return };
         let returning = idle && self.travel.remaining == 0
             && tick.saturating_sub(self.last_fire) >= u32::from(self.guard_delay) + 5;
         let next = if returning {
@@ -236,7 +236,7 @@ impl Battle {
                     omni,
                     travel: DriveTurn::default(),
                     mount_heading: DriveTurn::heading(hull),
-                    parked: None,
+                    aim: None,
                     guard_delay: 36,
                     last_fire: 0,
                 });
@@ -512,7 +512,7 @@ impl Battle {
         tur.desired_yaw32 = yaw;
         tur.travel = DriveTurn::default();
         tur.mount_heading = DriveTurn::heading(yaw);
-        tur.parked = None;
+        tur.aim = None;
         true
     }
 
@@ -715,15 +715,21 @@ impl Battle {
         stationary_bearing(center, offset, mount.aim_offset())
     }
 
-    fn parked_bearing(&self, ui: usize, ti: usize) -> Option<u16> {
-        if self.is_ground_drive(ti) {
-            let [tx, ty, _] = self.fire_target_position(ui, ti);
-            let [x, y, _] = self.surface_position_at(ui).0;
-            let (dx, dy) = (i64::from(tx) - i64::from(x), i64::from(ty) - i64::from(y));
-            return (dx != 0 || dy != 0)
-                .then(|| super::projectiles::mount_bearing(-dy, dx) as u16);
+    /// A rolling hull may already have reserved the next cell. Use the
+    /// physical firing position and keep the full angle through the slew.
+    fn vehicle_bearing(&self, ui: usize, tx: i32, ty: i32) -> Option<u16> {
+        let [x, y, _] = self.surface_position_at(ui).0;
+        let (dx, dy) = (i64::from(tx) - i64::from(x), i64::from(ty) - i64::from(y));
+        (dx != 0 || dy != 0).then(|| super::projectiles::mount_bearing(-dy, dx) as u16)
+    }
+
+    fn contact_bearing(&self, ui: usize, ti: usize) -> Option<u16> {
+        let [mut x, mut y, _] = self.fire_target_position(ui, ti);
+        if self.units[ti].kind == KIND_BASE && let Some(f) = self.footprint(self.units[ti].id) {
+            x += (f.w - 1) * 128;
+            y += (f.h - 1) * 128;
         }
-        self.target_bearing_from(ui, ti, (0, 0))
+        self.vehicle_bearing(ui, x, y)
     }
 
     fn target_bearing_from(&self, ui: usize, ti: usize, offset: (i16, i16)) -> Option<u16> {
@@ -751,7 +757,8 @@ impl Battle {
                 continue;
             }
             if let Some(turret) = self.agents[ui].turret {
-                let parked = self.is_ground_drive(ui) && self.agents[ui].move_cooldown == 0
+                let drive = self.is_ground_drive(ui);
+                let parked = drive && self.agents[ui].move_cooldown == 0
                     && !matches!(self.agents[ui].order, Order::Move { .. });
                 // A stationary mount keeps its last aim when the order ends.
                 // Only mobile turrets have a chassis to realign to.
@@ -779,13 +786,13 @@ impl Battle {
                                     tur.track_mount(raw);
                                 }
                                 continue;
-                            } else if parked {
+                            } else if drive {
                                 let omni = turret.omni;
                                 let free = omni.contains(&true) && self.tracked_weapon(ui, ti)
                                     .is_some_and(|(slot, _)| omni[usize::from(slot.min(1))]);
-                                let sight = if free { None } else { self.parked_bearing(ui, ti) };
+                                let sight = if free { None } else { self.contact_bearing(ui, ti) };
                                 if let Some(tur) = &mut self.agents[ui].turret {
-                                    tur.track_from_rest(sight);
+                                    tur.track_contact(sight);
                                 }
                                 continue;
                             } else {
@@ -810,19 +817,18 @@ impl Battle {
                             }
                             continue;
                         }
-                        if parked {
+                        if drive {
                             let sight = self.ground_weapon(ui, x, y)
                                 .filter(|(slot, _)| !turret.omni[usize::from(*slot)])
-                                .filter(|_| dx != 0 || dy != 0)
-                                .map(|_| super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx)) as u16);
+                                .and_then(|_| self.vehicle_bearing(ui, x * 256, y * 256));
                             if let Some(tur) = &mut self.agents[ui].turret {
-                                tur.track_from_rest(sight);
+                                tur.track_contact(sight);
                             }
                             continue;
                         }
                         (dx != 0 || dy != 0).then(|| yaw32_from_delta(dx, dy))
                     }
-                    Order::Move { x, y } if self.is_ground_drive(ui) => {
+                    Order::Move { x, y } if drive => {
                         // The turret follows a new move target immediately, even
                         // while the chassis must finish the committed track.
                         let unit = &self.units[ui];
@@ -836,12 +842,12 @@ impl Battle {
                     Order::Idle | Order::Move { .. } | Order::Unfold { .. } => rest,
                 };
                 if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
-                    if tur.parked.is_some() {
+                    if tur.aim.is_some() {
                         if parked {
-                            tur.track_from_rest(None);
+                            tur.track_contact(None);
                             continue;
                         }
-                        tur.parked = None;
+                        tur.aim = None;
                         tur.travel = DriveTurn::default();
                     }
                     if tur.desired_yaw32 != yaw {
@@ -957,10 +963,10 @@ impl Battle {
             }
             let travel = matches!(self.agents[ui].order, Order::Move { .. }) && self.is_ground_drive(ui);
             let stationary = self.units[ui].kind == KIND_BASE;
-            let idle = matches!(self.agents[ui].order, Order::Idle);
+            let idle = matches!(self.weapon_order(ui), Order::Idle);
             if let Some(tur) = self.agents[ui].turret.as_mut() {
-                if tur.parked.is_some() {
-                    tur.advance_parked(self.tick, idle);
+                if tur.aim.is_some() {
+                    tur.advance_contact(self.tick, idle);
                 } else if stationary {
                     tur.travel.advance();
                     tur.yaw32 = DriveTurn::yaw_from_raw(tur.travel.sample(tur.mount_heading));
@@ -1060,7 +1066,7 @@ impl Battle {
     pub(super) fn turret_slot_ready(&self, ui: usize, slot: u8) -> bool {
         let Some(tur) = self.agents[ui].turret else { return true };
         let slot = usize::from(slot.min(1));
-        if let Some(aim) = tur.parked {
+        if let Some(aim) = tur.aim {
             let guided = tur.guided[slot];
             if aim.rotating && !guided && !self.bursting(ui) {
                 return false;
@@ -1080,13 +1086,6 @@ impl Battle {
             let mount = self.agents[ui].ballistics[slot].mount;
             let tolerance = if mount.voxel { 0 } else { GATE_NORMAL };
             return stationary_error(tur.desired_yaw32, tur.yaw32) <= tolerance;
-        }
-        let gun = self.agents[ui].ballistics[slot];
-        if self.is_ground_drive(ui) && gun.style == 1 && gun.gravity != 0 {
-            // A shell leaves the displayed barrel. Do not consume the shot
-            // while it still points at the adjacent voxel orientation.
-            let frame = |yaw: u16| ((yaw + 180) / 360) % 32;
-            return frame(tur.yaw32) == frame(tur.desired_yaw32);
         }
         let gate = if tur.guided[slot] {
             GATE_GUIDED
@@ -1613,7 +1612,7 @@ mod tests {
             for step in 1..=25 {
                 b.tick();
                 let tur = b.agents[0].turret.unwrap();
-                let aim = tur.parked.unwrap();
+                let aim = tur.aim.unwrap();
                 // Rounding east to the nearest degree would reverse this turn.
                 assert_eq!(aim.destination, 16_383);
                 assert_eq!(tur.travel.remaining, 25 - step);
@@ -1624,7 +1623,7 @@ mod tests {
             assert_eq!(b.turret_yaw32(1), Some(8_640));
             b.tick();
             assert_eq!(b.tick_count(), 71);
-            assert!(!b.agents[0].turret.unwrap().parked.unwrap().rotating);
+            assert!(!b.agents[0].turret.unwrap().aim.unwrap().rotating);
             assert!(b.shots().is_empty());
             b.tick();
             let shot = b.shots().first().unwrap();
@@ -1641,6 +1640,53 @@ mod tests {
     }
 
     #[test]
+    fn opportunity_fire_tracks_the_contact_while_the_hull_keeps_driving() {
+        let mut b = Battle::new(
+            32, 5,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 5, 2), u(2, SIDE_ENEMY, KIND_TANK, 2, 2)],
+            open_map(32, 5),
+        );
+        assert!(b.configure(1, armed(30, 15, 20)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_turret(1, 5 * 45, [false, true], [false; 2]));
+        assert!(b.seed_turret(1, 64));
+        b.set_worker(1, true);
+        b.agents[0].opportunity_fire = true;
+        b.set_passive_search(27, None);
+        for _ in 0..30 {
+            b.tick();
+        }
+        b.move_to(&[1], 30, 2);
+        for step in 31..=71 {
+            b.tick();
+            assert!(b.shots().is_empty());
+            if step < 46 {
+                continue;
+            }
+            let tur = b.agents[0].turret.unwrap();
+            let aim = tur.aim.unwrap();
+            assert_eq!(aim.destination, 49_153);
+            assert_eq!(aim.rotating, step < 71);
+            if step == 46 {
+                // An east-facing gun aiming due west turns through north.
+                assert!(tur.yaw32 > 8_640);
+            }
+            if step == 70 {
+                // Inside the aim cone. Only the guided slot can fire now.
+                assert!(!b.turret_slot_ready(0, 0));
+                assert!(b.turret_slot_ready(0, 1));
+            }
+        }
+        b.tick();
+        let shot = b.shots().first().unwrap();
+        assert_eq!((shot.tick, shot.from, shot.to, shot.yaw32), (72, 1, 2, 2_880));
+        assert_eq!(b.agents[0].order, Order::Move { x: 30, y: 2 });
+        assert!(b.surface_position_at(0).0[0] > 5 * 256);
+    }
+
+    #[test]
     fn parked_guided_weapon_uses_its_own_cone_and_configured_dwell() {
         let mut b = parked_vehicle(5, true);
         assert!(b.configure_turret_dwell(1, 2));
@@ -1651,7 +1697,7 @@ mod tests {
         }
         b.tick();
         assert_eq!(b.shots()[0].tick, 23);
-        assert!(b.agents[0].turret.unwrap().parked.unwrap().rotating);
+        assert!(b.agents[0].turret.unwrap().aim.unwrap().rotating);
         b.stop(&[1]);
         for _ in 0..6 {
             b.tick();
@@ -1670,14 +1716,14 @@ mod tests {
         for _ in 0..25 {
             b.tick();
             assert!(b.shots().is_empty());
-            assert_eq!(b.agents[0].turret.unwrap().parked.unwrap().destination, 16_383);
+            assert_eq!(b.agents[0].turret.unwrap().aim.unwrap().destination, 16_383);
         }
         b.tick();
         assert!(b.shots().is_empty());
-        assert_eq!(b.agents[0].turret.unwrap().parked.unwrap().destination, 0);
+        assert_eq!(b.agents[0].turret.unwrap().aim.unwrap().destination, 0);
         b.move_to(&[1], 1, 5);
         b.tick();
-        assert!(b.agents[0].turret.unwrap().parked.is_none());
+        assert!(b.agents[0].turret.unwrap().aim.is_none());
     }
 
     #[test]

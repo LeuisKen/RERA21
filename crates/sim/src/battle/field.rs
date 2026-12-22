@@ -1,36 +1,9 @@
 //! Global map field simulation: radiation, crates, bridges, overlays, lighting,
 //! smudges, debris, and gas clouds.
 //!
-//! Baseline call chains (read-only):
-//! - `MapRadiationTrait` / warhead `createRadSite`
-//! - `CrateGeneratorTrait` / `CreateCrateExecutor`
-//! - `Bridges` / `BridgeTrait` / `CabHutTrait`
-//! - `MapLightingTrait` / ambient change executors
-//! - `Overlay` / `Smudge` / `AnimTerrainEffect`
-//! - `Debris` / `GasCloudSystem`
-//!
-//! # Integrator wiring (outside this card's write set)
-//!
-//! In `crates/sim/src/battle.rs`:
-//! - `mod field;`
-//! - `pub use field::{
-//!       BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant,
-//!       CrateRules, FieldCrate, FieldOverlay, FieldSmudge, GasParticleView,
-//!       LightingState, PowerupKind, PowerupWeight, RadiationRules,
-//!   };`
-//! - field `field: field::Field`
-//! - `field: field::Field::default()` in `Battle::new`
-//! - each tick (after projectiles / status): `self.tick_field();`
-//! - on unit cull: `self.field_forget(id);`
-//! - warhead radiation: `self.create_rad_site(x, y, level, radius);`
-//!
-//! In `crates/match/src/battle.rs`:
-//! - `mod field;`
-//! - own `field: field::FieldHost`
-//! - open: `field.bind_rules(...)` + seed map overlays / smudges / bridges
-//! - each step tick: `field.tick(battle, ...)`
-//! - mission `CreateCrate` / `ClearSmudges`: `field.spawn_crate` / `field.clear_smudges`
-//! - cab hut repair order: `battle.field_repair_bridge(x, y, hp)`
+//! Active gas particles take their turn between weapon dispatch and
+//! projectile impact. The field pass then admits new particles. Standalone
+//! callers can run both passes with [`Battle::tick_field`].
 //!
 //! # Main-loop bind points
 //!
@@ -227,12 +200,17 @@ impl Field {
 impl Battle {
     /// Advance all field subsystems one tick. Empty tables are O(1).
     pub fn tick_field(&mut self) {
+        self.visit_live_gas();
+        self.settle_field();
+    }
+
+    pub(super) fn settle_field(&mut self) {
         self.tick_radiation();
         self.tick_crates();
         self.tick_bridges();
         self.tick_lighting();
         self.tick_debris();
-        self.tick_gas();
+        self.admit_field_gas();
     }
 
     /// Living ground-layer occupants at `(x, y)`, including the covered under-stack
@@ -877,6 +855,23 @@ mod tests {
         assert_eq!(b.field.debris.len(), 300);
         b.tick_debris();
         assert!(b.field.debris.is_empty());
+    }
+
+    #[test]
+    fn particles_alive_during_fire_are_not_advanced_again_on_field_settlement() {
+        let mut b = Battle::new(4, 4, vec![], vec![false; 16]);
+        b.set_campaign(true);
+        assert!(b.field_spawn_gas(0, 0, 0, 1, 0, 0, 2, 8));
+        b.tick();
+        let old = b.field.gas[0].remaining;
+        assert!(b.field_spawn_gas(1, 1, 0, 1, 0, 0, 2, 8));
+        b.tick();
+        assert_eq!(b.field.gas.len(), 2);
+        let mut events = Vec::new();
+        b.field_drain_gas_events(&mut events);
+        assert_eq!(events.len(), 3);
+        assert_eq!(b.field.gas[0].remaining, old - 1);
+        assert_eq!(b.field.gas[1].damage_left, 1);
     }
 
     #[test]

@@ -193,7 +193,7 @@ pub(super) struct Projectiles {
     fragments: Vec<fragments::Fragment>,
     fragment_effects: Vec<FragmentEffect>,
     debris_profiles: BTreeMap<u32, crate::combat::debris::Profile>,
-    debris_bursts: Vec<(super::CombatVisual, u32, crate::combat::debris::Loss)>,
+    pub(super) debris_bursts: Vec<(super::CombatVisual, crate::combat::debris::Source, crate::combat::debris::Loss)>,
     impacts: Vec<Shot>,
     hits: Vec<Shot>,
     /// Ordered damage records shared by combat observers and AI.
@@ -481,7 +481,6 @@ impl Battle {
         self.projectiles.impacts.clear();
         self.projectiles.holds.clear();
         self.projectiles.fragment_effects.clear();
-        self.projectiles.debris_bursts.clear();
         self.projectiles.hits.clear();
         self.projectiles.combat_start = self.projectiles.wounds.len();
         // Same-tick cleanup as hits: drop prior readable campaign HP events, then

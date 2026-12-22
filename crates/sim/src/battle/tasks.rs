@@ -17,7 +17,7 @@ use super::Battle;
 
 impl Battle {
     /// Full simulation step used by [`Battle::tick`] after the ended-gate.
-    pub(super) fn run_tick_tasks(&mut self) {
+    pub(super) fn run_tick_tasks(&mut self, apply: impl FnOnce(&mut Self)) {
         self.tick_body_frames();
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
@@ -28,8 +28,11 @@ impl Battle {
         self.losses.clear();
         self.launches.clear();
         self.demolitions.clear();
+        self.projectiles.debris_bursts.clear();
         // Pad ability rows for any append-only spawn that skipped insert hooks.
         self.sync_binding_rows();
+
+        apply(self);
 
         // --- clocks / status (control ends with tick_status = 状态过期) ------
         // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
@@ -55,9 +58,6 @@ impl Battle {
         self.sync_binding_rows();
         self.resolve_movement();
         self.tick_hovercraft();
-        // Aircraft visit their approach mission before airports poll the
-        // occupied berths, including ticks on which both timers expire.
-        self.inspect_airports();
         self.reposition_obscured_vehicles();
         // Test the actual locomotor after a move or turn commits, not its order.
         self.visit_disguises();
@@ -78,15 +78,17 @@ impl Battle {
         // Units commit their shots before the ordered projectile visit.
         self.aim_turrets();
         self.resolve_combat();
+        // Aircraft finish their approach before the depot's Guard visit.
         self.visit_building_guards();
         self.finish_drive_aim();
         self.target_watch_ready = false;
+        self.visit_live_gas();
         self.visit_projectiles(0);
         self.abilities_on_combat_wounds();
         // Turret step then body TurnTask step in one pass (see turn_turrets).
         self.turn_turrets();
         self.target_watch_ready = false;
-        self.tick_field();
+        self.settle_field();
         self.tick_order_queues();
 
         // --- cleanup / production / settlement ------------------------------

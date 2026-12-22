@@ -26,12 +26,22 @@ impl GroundGuard {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FootAttack {
+    Inactive,
+    Committed,
+    /// Guard takes over after this visit's passive acquisition phase.
+    GuardQueued,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::battle) struct PassiveScan {
     next: u32,
     pub(in crate::battle) visit: u32,
     pending: u32,
     /// A weapon contact never takes the place of a navigation order.
     opportunity: u32,
+    /// A committed foot Attack owns the visit timer even after losing its target.
+    foot_attack: FootAttack,
     pub(in crate::battle) fire_at: u32,
     pub(in crate::battle) firing_at_id: u32,
     /// Bound only for an ordinary ground infantry firing action.
@@ -48,6 +58,7 @@ impl PassiveScan {
             visit: first,
             pending: 0,
             opportunity: 0,
+            foot_attack: FootAttack::Inactive,
             fire_at: 0,
             firing_at_id: 0,
             discharge_slot: None,
@@ -58,6 +69,7 @@ impl PassiveScan {
     /// Losing allegiance replaces both the current and any pending contact.
     pub(in crate::battle) fn retarget(&mut self, now: u32) {
         self.ordered();
+        self.foot_attack = FootAttack::Inactive;
         self.next = now;
         self.visit = now;
     }
@@ -171,9 +183,41 @@ impl Battle {
         true
     }
 
-    // Mission timing runs before the next sub-cell reservation, including
-    // while a stride is in progress. Weapon cooldown is a separate clock.
-    pub(in crate::battle) fn visit_walking_attack(&mut self, ui: usize, target: u32) {
+    /// Attack runs before the next spot reservation. Stop and target loss
+    /// interrupt the weapon immediately, but the mission exits at its deadline.
+    #[inline]
+    pub(in crate::battle) fn visit_foot_attack_mission(&mut self, ui: usize) {
+        let a = &self.agents[ui];
+        if let Order::Attack { target } = a.order {
+            if self.tick >= a.scan.visit && self.units[ui].hp > 0 && self.is_walking_infantry(ui) {
+                self.visit_walking_attack(ui, target);
+            }
+        } else if a.scan.foot_attack == FootAttack::Committed {
+            // A new mission owns its own clock. Only an empty Attack goes
+            // through the ordinary exit before a sentry can resume Guard.
+            let empty = a.order == Order::Idle && !a.sleeping && !a.hunting
+                && self.units[ui].hp > 0 && self.is_walking_infantry(ui);
+            if empty && self.tick < a.scan.visit {
+                return;
+            }
+            if empty && let Some(period) = self.infantry_attack_ticks {
+                // The outgoing mission still owns this step. Preserve even
+                // an overdue search until the first Guard visit.
+                let _ = self.next_mission_interval(period);
+                let scan = &mut self.agents[ui].scan;
+                scan.foot_attack = FootAttack::GuardQueued;
+                scan.visit = self.tick.saturating_add(1);
+            } else {
+                self.agents[ui].scan.foot_attack = FootAttack::Inactive;
+            }
+        } else if a.scan.foot_attack == FootAttack::GuardQueued
+            && (self.tick >= a.scan.visit || a.order != Order::Idle)
+        {
+            self.agents[ui].scan.foot_attack = FootAttack::Inactive;
+        }
+    }
+
+    fn visit_walking_attack(&mut self, ui: usize, target: u32) {
         let Some(ti) = self.index_of(target) else { return };
         if self.units[ti].hp <= 0 {
             return;
@@ -203,6 +247,11 @@ impl Battle {
                 delay /= 2;
             }
         }
+        self.agents[ui].scan.foot_attack = if sabotage || self.is_braced(ui) || self.changing_deployment(ui) {
+            FootAttack::Inactive
+        } else {
+            FootAttack::Committed
+        };
         self.agents[ui].scan.visit = self.tick.saturating_add(delay.max(1));
     }
 
@@ -218,7 +267,16 @@ impl Battle {
             && self.is_ground_drive(i)
     }
 
+    /// Reserving the last cell clears the navigation order before the
+    /// body arrives. The entry mission still owns the walker during that
+    /// stride, just as Attack owns it until Guard actually takes over.
+    fn guard_unavailable(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        a.ingress_visit != 0 || a.scan.foot_attack != FootAttack::Inactive
+    }
+
     pub(in crate::battle) fn visit_ground_guard(&mut self, i: usize) {
+        if self.guard_unavailable(i) { return; }
         use super::super::maneuvers::Maneuver;
         let drive = self.is_ground_drive(i);
         let finishing = self.finishing_drive(i);
@@ -327,6 +385,10 @@ impl Battle {
             if unit.hp <= 0 || agent.sleeping || !matches!(agent.order, Order::Idle) {
                 continue;
             }
+            if !self.has_weapon(ui) {
+                self.visit_unarmed_building_guard(ui);
+                continue;
+            }
             if !indexed && self.tick >= agent.scan.next {
                 self.prepare_targeting_index();
                 indexed = true;
@@ -413,6 +475,9 @@ impl Battle {
     /// An active building attack, a direct order or a flight mission owns
     /// its own target and does not refresh the passive guard clock.
     pub(in crate::battle) fn visit_mobile_search(&mut self, ui: usize) {
+        if self.guard_unavailable(ui) {
+            return;
+        }
         if self.agents[ui].special.engineer {
             self.visit_engineer_search(ui);
             return;
@@ -494,7 +559,7 @@ impl Battle {
 
     pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
         let tick = self.tick;
-        if self.finishing_drive(ui) {
+        if self.guard_unavailable(ui) || self.finishing_drive(ui) {
             return None;
         }
         if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
@@ -575,6 +640,121 @@ mod tests {
         );
         b.set_passive_search(27, guard);
         b
+    }
+
+    fn foot_attack(guard: bool) -> Battle {
+        use crate::battle::{KIND_INFANTRY, LocomotorKind, TARGETS_GROUND, UnitSpec};
+        let mut b = Battle::new(8, 4, vec![
+            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 1, y: 1, hp: 100 },
+            Unit { id: 2, side: SIDE_ENEMY, kind: KIND_TANK, x: 3, y: 1, hp: 100 },
+        ], vec![false; 32]);
+        b.seed_scenario(3);
+        b.set_infantry_attack_ticks(14);
+        b.set_passive_search(9, None);
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 100, targets: TARGETS_GROUND, range_256: 4 * 256, damage: 10,
+            rof: 100, speed: 4, armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        if guard {
+            b.scenario_ground_guard(1, 26);
+        }
+        b.attack(&[1], 2);
+        b.tick = 1;
+        b.tick_cooldowns();
+        assert_eq!(b.agents[0].scan.foot_attack, FootAttack::Committed);
+        b
+    }
+
+    #[test]
+    fn a_reserved_doorway_does_not_restore_guard_before_the_body_arrives() {
+        let mut b = foot_attack(true);
+        let a = &mut b.agents[0];
+        a.order = Order::Idle;
+        a.scan = PassiveScan::new(0);
+        a.scan.next = 0;
+        a.scan.visit = 0;
+        a.move_cooldown = 3;
+        b.begin_ingress(0);
+        assert_ne!(b.agents[0].ingress_visit, 0);
+        let rng = b.scenario_rng.clone();
+        b.prepare_targeting_index();
+        b.visit_ground_guard(0);
+        b.visit_mobile_search(0);
+        assert_eq!(b.passive_target(0), None);
+        assert_eq!(b.scenario_rng, rng);
+        assert_eq!(b.agents[0].scan.next, 0);
+        assert_eq!(b.agents[0].scan.visit, 0);
+    }
+
+    #[test]
+    fn stop_and_loss_leave_one_attack_visit_before_guard_resumes() {
+        for stop in [true, false] {
+            let mut b = foot_attack(true);
+            let due = b.agents[0].scan.visit;
+            b.agents[0].scan.next = 2;
+            if stop {
+                b.order_stop(&[1]);
+            } else {
+                b.units[1].hp = 0;
+                b.expire_combat_target(2);
+            }
+            assert_eq!(b.agents[0].order, Order::Idle);
+            let mut rng = b.scenario_rng.clone();
+            b.tick = due - 1;
+            b.tick_cooldowns();
+            b.visit_ground_guard(0);
+            b.visit_mobile_search(0);
+            assert_eq!(b.passive_target(0), None);
+            assert_eq!(b.agents[0].scan.visit, due);
+            assert_eq!(b.scenario_rng, rng);
+            b.tick = due;
+            b.tick_cooldowns();
+            b.visit_ground_guard(0);
+            b.visit_mobile_search(0);
+            assert_eq!(b.passive_target(0), None);
+            assert_eq!(b.agents[0].scan.foot_attack, FootAttack::GuardQueued);
+            rng.range(0..=2);
+            assert_eq!(b.scenario_rng, rng);
+            assert_eq!(b.agents[0].scan.visit, due + 1);
+            assert_eq!(b.agents[0].scan.next, 2);
+            b.tick += 1;
+            b.tick_cooldowns();
+            assert_eq!(b.agents[0].scan.foot_attack, FootAttack::Inactive);
+            b.visit_ground_guard(0);
+            assert_eq!(b.agents[0].scan.visit, b.tick + 26 + rng.range(0..=2));
+            assert_eq!(b.scenario_rng, rng);
+            b.prepare_targeting_index();
+            b.visit_mobile_search(0);
+            assert_eq!(b.agents[0].scan.next, b.tick + 9 + rng.range(0..=2));
+            assert_eq!(b.scenario_rng, rng);
+            if stop {
+                assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+            }
+        }
+    }
+
+    #[test]
+    fn foot_attack_exit_is_independent_of_initial_guard_and_yields_to_new_orders() {
+        for retask in [true, false] {
+            let mut b = foot_attack(false);
+            let due = b.agents[0].scan.visit;
+            b.order_stop(&[1]);
+            if retask {
+                b.order_move(&[1], 5, 2, false);
+                assert!(matches!(b.agents[0].order, Order::Move { .. }));
+            }
+            let mut rng = b.scenario_rng.clone();
+            b.tick = due;
+            b.tick_cooldowns();
+            if !retask {
+                rng.range(0..=2);
+            }
+            let phase = if retask { FootAttack::Inactive } else { FootAttack::GuardQueued };
+            assert_eq!(b.agents[0].scan.foot_attack, phase);
+            assert_eq!(b.scenario_rng, rng);
+        }
     }
 
     #[test]

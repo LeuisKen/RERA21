@@ -581,8 +581,8 @@ impl Art {
             DominatorRise => ("DominatorFirstAnim", 0),
             DominatorStrike => ("DominatorSecondAnim", 0),
             StormCloud { variant, .. } => ("WeatherConClouds", variant),
-            StormBolt(i) => ("WeatherConBolts", i),
-            StormImpact => ("WeatherConBoltExplosion", 0),
+            StormBolt { variant, .. } => ("WeatherConBolts", variant?),
+            StormImpact { .. } => ("WeatherConBoltExplosion", 0),
             MissileLaunch => ("NukeTakeOff", 0),
             WarheadIntro => return self.clip(lib, "NUKEBALL"),
             Warhead => {
@@ -767,6 +767,10 @@ impl Art {
                 return;
             }
             CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::ImpactDebris if tid.is_none() => {
+                if let Some(loss) = loss { self.note_metallic(lib, event, loss); }
+                return;
+            }
             CombatVisualKind::ImpactDebris | CombatVisualKind::VehicleDeath
             | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
                 self.combat_loss_prepared(lib, event, id, plan)
@@ -797,6 +801,8 @@ impl Art {
                 animation_id: match event.kind {
                     CombatVisualKind::InfantryMutation { animation, .. }
                     | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormCloud { animation, .. })
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormBolt { animation, .. })
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormImpact { animation })
                     | CombatVisualKind::Power(rera21_match::battle::PowerPhase::IonBlast(animation)) => animation,
                     _ => loss.map_or(0, |l| l.explosion_id),
                 },

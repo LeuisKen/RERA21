@@ -2,7 +2,7 @@
 //! Keep the large flight state out of the much more numerous animation clocks.
 use super::Battle;
 use crate::battle::{CombatVisual, CombatVisualKind};
-use crate::combat::debris::{Loss, Profile};
+use crate::combat::debris::{Loss, Profile, Source};
 use crate::combat::debris::{Effect, Flight, Material};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,7 +159,7 @@ impl Battle {
         self.projectiles.debris_profiles = profiles;
     }
 
-    pub fn drain_impact_debris(&mut self) -> impl Iterator<Item = (CombatVisual, u32, Loss)> + '_ {
+    pub fn drain_impact_debris(&mut self) -> impl Iterator<Item = (CombatVisual, Source, Loss)> + '_ {
         self.projectiles.debris_bursts.drain(..)
     }
 
@@ -189,7 +189,54 @@ impl Battle {
                 burst.first_piece_id = id;
             }
         }
-        self.projectiles.debris_bursts.push((event, shell.impact_id, burst));
+        self.projectiles.debris_bursts.push((event, Source::Weapon(shell.impact_id), burst));
+    }
+
+    pub fn strike_site(&mut self, x: i32, y: i32) -> crate::combat::debris::StrikeSite {
+        use crate::map::terrain::LandKind;
+        self.ensure_occupancy();
+        let unit = self.cell_index(x, y)
+            .and_then(|cell| self.layer_mark(cell, crate::battle::MOBILITY_LAND).checked_sub(1))
+            .and_then(|index| self.units.get(index as usize))
+            .filter(|unit| unit.hp > 0);
+        let cell = self.terrain_grid().and_then(|grid| grid.get(x, y));
+        crate::combat::debris::StrikeSite {
+            occupant: unit.map(|u| u.id),
+            height: cell.map_or(0, |c| c.z),
+            infantry: unit.is_some_and(|u| u.kind == crate::battle::KIND_INFANTRY),
+            loose_material: cell.is_some_and(|c| matches!(c.land,
+                LandKind::Road | LandKind::Rock | LandKind::Wall | LandKind::Weeds)),
+        }
+    }
+
+    pub fn finish_lightning(
+        &mut self, side: u8, x: i32, y: i32, before: crate::combat::debris::StrikeSite,
+        metallic: &Profile,
+    ) {
+        if before.infantry || metallic.pieces.is_empty() {
+            return;
+        }
+        let after = self.strike_site(x, y);
+        let changed = before.height != after.height || before.occupant != after.occupant;
+        if !changed && (before.occupant.is_some() || !before.loose_material) {
+            return;
+        }
+        let count = self.scenario_rng.range(2..=4);
+        let mut burst = metallic.roll_budget(count, &mut || self.scenario_rng.next_u32());
+        let origin = self.missile_target(None, x, y);
+        burst.origin = origin;
+        let event = CombatVisual {
+            tick: self.tick, target: 0, x, y, deck: 0, side,
+            footprint: (1, 1), kind: CombatVisualKind::ImpactDebris,
+        };
+        for &(index, motion) in &burst.pieces {
+            let material = metallic.materials.get(index).copied().unwrap_or_default();
+            let id = self.launch_fragment(0, side, origin, motion, material);
+            if burst.first_piece_id == 0 {
+                burst.first_piece_id = id;
+            }
+        }
+        self.projectiles.debris_bursts.push((event, Source::Metallic, burst));
     }
 
     fn launch_fragment(

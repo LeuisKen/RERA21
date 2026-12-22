@@ -9,6 +9,12 @@ use super::control::{Special, WarheadEffects};
 use super::motion::loco::{LocomotorKind, MoveZone};
 use super::{Ballistics, Battle, NavalProfile, UnitSpec, KIND_BASE, KIND_INFANTRY, KIND_TANK};
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BuildingGuard {
+    Simple,
+    Service(u32),
+}
+
 /// Optional sensor / gap / radar / psychic bind for one living unit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SensorBind {
@@ -108,6 +114,32 @@ pub struct UnitAssembly {
 }
 
 impl Battle {
+    /// Keep the current mission deadline across roster rebinds. Only unarmed
+    /// buildings use this profile. Turrets keep their own acquisition clock.
+    pub fn configure_building_guard(&mut self, id: u32, simple: bool, repair: bool, rate: u32) {
+        let Some(ui) = self.index_of(id) else { return };
+        if self.units[ui].kind != KIND_BASE {
+            return;
+        }
+        self.agents[ui].building_guard = Some(if simple {
+            BuildingGuard::Simple
+        } else {
+            BuildingGuard::Service(if repair { rate } else { rate.saturating_mul(3) })
+        });
+    }
+
+    pub(super) fn visit_unarmed_building_guard(&mut self, ui: usize) {
+        let delay = match self.agents[ui].building_guard {
+            Some(BuildingGuard::Simple) => 100,
+            Some(BuildingGuard::Service(period)) => {
+                self.inspect_airport(ui);
+                self.next_mission_interval(period)
+            }
+            None => return,
+        };
+        self.agents[ui].scan.visit = self.tick.saturating_add(delay);
+    }
+
     /// Bind every supplied subsystem on a living unit. Returns false if missing / dead.
     /// Each present field is applied through the real configure entry for that module.
     pub fn assemble_unit(&mut self, id: u32, pack: UnitAssembly) -> bool {
@@ -367,5 +399,36 @@ impl Battle {
     /// Ensure parallel tables match `units.len()` after construction.
     pub(super) fn sync_binding_rows(&mut self) {
         self.abilities.ensure_len(self.units.len());
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::battle::{SIDE_PLAYER, Unit};
+
+    #[test]
+    fn unarmed_guard_spends_jitter_only_when_service_is_due() {
+        let mut b = Battle::new(3, 3, alloc::vec![Unit {
+            id: 1, kind: KIND_BASE, side: SIDE_PLAYER, hp: 100, x: 1, y: 1,
+        }], alloc::vec![false; 9]);
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 100, damage: 0, targets: 0, range_256: 0, rof: 0, speed: 0,
+            armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        let mut rng = b.scenario_rng.clone();
+        for (simple, repair, base) in [(true, false, 100), (false, true, 26), (false, false, 78)] {
+            b.configure_building_guard(1, simple, repair, 26);
+            b.tick = b.agents[0].scan.visit;
+            b.base_defense();
+            b.visit_building_guards();
+            let jitter = if simple { 0 } else { rng.range(0..=2) };
+            assert_eq!(b.agents[0].scan.visit, b.tick + base + jitter);
+            b.configure_building_guard(1, simple, repair, 26);
+            b.tick += 1;
+            b.base_defense();
+            b.visit_building_guards();
+            assert_eq!(b.scenario_rng, rng);
+        }
     }
 }

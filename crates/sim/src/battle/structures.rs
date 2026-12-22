@@ -556,11 +556,7 @@ impl Battle {
         } else {
             // Build the complete visit order only on concurrent mission
             // boundaries. No extra roster walk on ordinary movement ticks.
-            let mut active = core::mem::take(&mut self.order_bank.visit_order);
-            active.extend(self.units.iter().zip(&self.agents)
-                .filter(|(u, _)| u.hp > 0)
-                .map(|(u, a)| (a.activation, u.id)));
-            active.sort_unstable();
+            let mut active = self.take_active_visits();
             ready.sort_unstable();
             let mut cursor = active.iter();
             while let Some(&(_, id)) = cursor.next() {

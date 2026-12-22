@@ -202,6 +202,7 @@ pub struct AbilityProfile {
     pub ore_purifier: bool,
     pub bunker: bool,
     pub bunkerable: bool,
+    pub simple_guard: bool,
     pub unit_repair: bool,
     pub impassable_rows: Option<u16>,
     pub unit_reload: bool,
@@ -404,6 +405,7 @@ impl Default for AbilityProfile {
             ore_purifier: false,
             bunker: false,
             bunkerable: false,
+            simple_guard: true,
             unit_repair: false,
             impassable_rows: None,
             unit_reload: false,
@@ -706,6 +708,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "Bunkerable").unwrap_or(""),
             bunkerable_default,
         ),
+        simple_guard: parse_bool(lookup.value(section, "HasStupidGuardMode").unwrap_or(""), true),
         unit_repair: parse_bool(lookup.value(section, "UnitRepair").unwrap_or(""), false),
         impassable_rows: lookup.value(section, "NumberImpassableRows")
             .and_then(parse_i32_floor).and_then(|v| u16::try_from(v).ok()),
@@ -1190,6 +1193,19 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn unarmed_building_guard_defaults_to_simple_even_for_repair_facilities() {
+        let ini = sections(&[
+            ("BuildingTypes", &[("0", "A"), ("1", "B")]),
+            ("A", &[("Strength", "100"), ("UnitRepair", "yes")]),
+            ("B", &[("Strength", "100"), ("HasStupidGuardMode", "false")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let simple = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().simple_guard;
+        assert!(simple("A"));
+        assert!(!simple("B"));
     }
 
     #[test]

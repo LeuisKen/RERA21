@@ -1356,6 +1356,17 @@ impl Battle {
         }
     }
 
+    /// Snapshot serials only on visits which can compact the active roster.
+    /// The caller returns the cleared buffer to the order bank.
+    pub(super) fn take_active_visits(&mut self) -> Vec<(u64, u32)> {
+        let mut active = core::mem::take(&mut self.order_bank.visit_order);
+        active.extend(self.units.iter().zip(&self.agents)
+            .filter(|(u, _)| u.hp > 0)
+            .map(|(u, a)| (a.activation, u.id)));
+        active.sort_unstable();
+        active
+    }
+
     /// A mission visit schedules one simulation deadline. Draw only when
     /// arming a visit, so presentation never advances the scenario stream.
     pub fn next_mission_interval(&mut self, base: u32) -> u32 {

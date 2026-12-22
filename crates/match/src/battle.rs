@@ -3087,9 +3087,12 @@ impl BattleSession {
                 if let Some(rules) = &self.rules {
                     self.harvest.dispatch_harvest_routes(battle, rules, &self.unit_meta);
                 }
-                // One sim pass: clocks → abilities → combat → field → order queues.
-                // Do not call tick_order_queues / tick_field / tick_abilities again.
-                battle.tick();
+                let rules = self.rules.as_ref();
+                battle.tick_with_environment(|world| {
+                    if let Some(rules) = rules {
+                        self.support.discharge_clouds(world, rules);
+                    }
+                });
                 self.destroy_notes.clear();
                 self.owner_notes.clear();
                 // Linear merge: building_snap and units() are both id-sorted.
@@ -3381,12 +3384,19 @@ impl BattleSession {
 
     fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
         let battle = self.battle.as_mut().expect("session present");
-        for (event, index, burst) in battle.drain_impact_debris() {
-            if self.vision.as_ref().is_none_or(|v| v.is_explored(event.x, event.y))
-                && let Some(id) = self.rules.as_ref().and_then(|r| r.weapons.impact_debris_name(index))
-            {
-                self.visuals.push((event, Some(id.to_owned()), Some(burst)));
+        for (event, source, burst) in battle.drain_impact_debris() {
+            if self.vision.as_ref().is_some_and(|v| !v.is_explored(event.x, event.y)) {
+                continue;
             }
+            let name = match source {
+                debris::Source::Weapon(index) => {
+                    let Some(id) = self.rules.as_ref().and_then(|r| r.weapons.impact_debris_name(index))
+                    else { continue };
+                    Some(id.to_owned())
+                }
+                debris::Source::Metallic => None,
+            };
+            self.visuals.push((event, name, Some(burst)));
         }
         let mut losses = battle.take_combat_losses();
         let battle = self.battle.as_ref().expect("session present");
@@ -3425,7 +3435,7 @@ impl BattleSession {
             // Weather is global. Do not trim an overhead cloud to the
             // explored footprint or expose any units beneath it.
             let overhead = matches!(event.kind, CombatVisualKind::Power(
-                PowerPhase::StormCloud { .. } | PowerPhase::StormStart | PowerPhase::StormBolt(_)
+                PowerPhase::StormCloud { .. } | PowerPhase::StormStart | PowerPhase::StormBolt { .. }
             ));
             // The shutter belongs to the visible aircraft. Its ground cell
             // can still be shrouded because the scan is projected at altitude.

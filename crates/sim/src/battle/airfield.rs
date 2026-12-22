@@ -62,8 +62,6 @@ struct Berth {
 struct Airport {
     /// Primary facing, in the same clockwise circle used for flight.
     heading: u16,
-    inspection: Option<u32>,
-    next_inspection: u32,
     kind: u16,
     reload: bool,
     slots: Vec<Berth>,
@@ -243,8 +241,6 @@ impl Battle {
             id,
             Airport {
                 heading: previous.map_or(0, |pad| pad.heading),
-                inspection: previous.and_then(|pad| pad.inspection),
-                next_inspection: previous.map_or(0, |pad| pad.next_inspection),
                 kind,
                 reload,
                 slots,
@@ -252,67 +248,53 @@ impl Battle {
         );
     }
 
-    /// The depot mission and the service timer are independent. A repair
-    /// depot revisits at Guard.Rate, a reload facility at three times that rate.
-    pub fn set_airport_inspection(&mut self, id: u32, rate: u32, repair: bool) {
-        if let Some(pad) = self.airfield.airports.get_mut(&id) {
-            pad.inspection = Some(if repair { rate } else { rate.saturating_mul(3) });
+    /// A Guard visit starts service. The aircraft owns its subsequent reload timer.
+    pub(super) fn inspect_airport(&mut self, ui: usize) {
+        let depot = self.units[ui];
+        let id = depot.id;
+        let traffic = &mut self.airfield;
+        let Some(pad) = traffic.airports.get(&id) else { return };
+        if !pad.reload {
+            return;
+        }
+        for berth in &pad.slots {
+            let Some(i) = self
+                .air_occ
+                .get(&berth.cell)
+                .and_then(|mark| mark.checked_sub(1))
+            else {
+                continue;
+            };
+            let Some(unit) = self.units.get(i as usize) else {
+                continue;
+            };
+            if unit.side != depot.side || unit.hp <= 0 {
+                continue;
+            }
+            let Some(craft) = traffic.aircraft.get_mut(&unit.id) else {
+                continue;
+            };
+            if craft.state.leg != Leg::Parked
+                || craft.state.ammo >= craft.rule.ammo
+                || craft.state.home.is_some_and(|h| h.pad != id)
+                || craft
+                    .allowed
+                    .as_ref()
+                    .is_some_and(|v| !v.contains(&pad.kind))
+            {
+                continue;
+            }
+            craft.state.reload.get_or_insert(0);
         }
     }
 
-    pub(super) fn inspect_airports(&mut self) {
-        if self.airfield.airports.is_empty() {
-            return;
-        }
-        let traffic = &mut self.airfield;
-        for (&id, pad) in &mut traffic.airports {
-            let Some(period) = pad.inspection else {
-                continue;
-            };
-            if self.tick < pad.next_inspection {
-                continue;
-            }
-            let Ok(index) = self.units.binary_search_by_key(&id, |u| u.id) else {
-                continue;
-            };
-            let depot = self.units[index];
-            if depot.hp <= 0 {
-                continue;
-            }
-            if pad.reload {
-                for berth in &pad.slots {
-                    let Some(i) = self
-                        .air_occ
-                        .get(&berth.cell)
-                        .and_then(|mark| mark.checked_sub(1))
-                    else {
-                        continue;
-                    };
-                    let Some(unit) = self.units.get(i as usize) else {
-                        continue;
-                    };
-                    if unit.side != depot.side || unit.hp <= 0 {
-                        continue;
-                    }
-                    let Some(craft) = traffic.aircraft.get_mut(&unit.id) else {
-                        continue;
-                    };
-                    if craft.state.leg != Leg::Parked
-                        || craft.state.ammo >= craft.rule.ammo
-                        || craft.state.home.is_some_and(|h| h.pad != id)
-                        || craft
-                            .allowed
-                            .as_ref()
-                            .is_some_and(|v| !v.contains(&pad.kind))
-                    {
-                        continue;
-                    }
-                    craft.state.reload.get_or_insert(0);
-                }
-            }
-            let delay = period.saturating_add(self.scenario_rng.range(0..=2));
-            pad.next_inspection = self.tick.saturating_add(delay.max(1));
-        }
+    fn needs_service_visit(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|ui| {
+            matches!(
+                self.agents[ui].building_guard,
+                Some(super::bindings::BuildingGuard::Service(_))
+            ) && !self.has_weapon(ui)
+        })
     }
 
     pub fn set_aircraft_pose_dir(&mut self, pose_dir: u8) {
@@ -679,7 +661,7 @@ impl Battle {
                 let pad = &self.airfield.airports[&home.pad];
                 if f.ammo < rule.ammo
                     && pad.reload
-                    && (pad.inspection.is_none() || f.reload.is_some())
+                    && (f.reload.is_some() || !self.needs_service_visit(home.pad))
                 {
                     let elapsed = f.reload.unwrap_or(0).saturating_add(1);
                     if elapsed >= rule.reload_ticks.max(1) {
@@ -1096,10 +1078,10 @@ mod tests {
     #[test]
     fn parked_fighters_wait_for_a_friendly_service_visit() {
         let mut b = battle(6);
-        b.set_airport_inspection(1, 3, false);
+        b.configure_building_guard(1, false, false, 3);
         b.airfield.aircraft.get_mut(&2).unwrap().state.ammo = 0;
-        let airport = b.airfield.airports.get_mut(&1).unwrap();
-        airport.next_inspection = 9;
+        let depot = b.index_of(1).unwrap();
+        b.agents[depot].scan.visit = 9;
         for _ in 1..=8 {
             b.tick();
             assert_eq!(b.airfield.aircraft[&2].state.reload, None);

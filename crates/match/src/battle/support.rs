@@ -161,6 +161,19 @@ pub(crate) struct Support {
 }
 
 impl super::BattleSession {
+    /// Bind weather artwork, impact materials and animation lifetimes at scenario load.
+    pub fn configure_lightning(
+        &mut self, bolts: Vec<u32>, explosion: &str, duration: u32,
+        debris: impl FnOnce(&Rules) -> rera21_sim::combat::debris::Profile,
+    ) {
+        let weather = &mut self.support.globals.weather;
+        weather.bolt_count = bolts.len();
+        weather.bolt_ticks = bolts;
+        weather.explosion_ticks = duration;
+        if let Some(rules) = self.rules.as_ref() { weather.metallic = debris(rules); }
+        self.ground_marks.lightning(explosion);
+    }
+
     /// Only buildings with an active power animation need a sound visit.
     pub fn visible_super_structures(&self) -> impl Iterator<Item = u32> + '_ {
         self.support.housings.keys().copied().filter(|&id| {
@@ -207,6 +220,12 @@ impl Support {
                     self.squad_faction.insert(u.side, f);
                 }
             }
+        }
+    }
+
+    pub(super) fn discharge_clouds(&mut self, battle: &mut Battle, rules: &Rules) {
+        if self.powers.storm_owner().is_some() {
+            self.powers.discharge_clouds(battle, rules, &self.globals.weather);
         }
     }
 
@@ -1211,6 +1230,8 @@ impl Support {
             .map(|v| v as u32)
             .unwrap_or(75);
         let audiovisual = index.get("audiovisual").copied().unwrap_or(&[]);
+        self.globals.weather.sound_count = entry_value(audiovisual, "LightningSounds")
+            .map_or(0, |v| v.split(',').filter(|s| !s.trim().is_empty()).count());
         if let Some(step) = entry_value(audiovisual, "AmbientChangeStep").and_then(parse_number) {
             if step.is_finite() && step > 0.0 {
                 strike.ambient_step_1000 = (step * 1000.0).round() as i32;
@@ -2174,6 +2195,19 @@ mod tests {
 
         support.apply_charge_action(133, 1, 0, SIDE_PLAYER);
         assert_eq!(support.view().unwrap()[0].total, 9000);
+    }
+
+    #[test]
+    fn lightning_uses_the_audio_visual_list_without_empty_entries() {
+        let general = [("LightningSounds".into(), "Other".into())];
+        let sounds = [("LightningSounds".into(), " A, ,B,".into())];
+        let mut support = Support::default();
+        let mut index = HashMap::from([("general".into(), general.as_slice())]);
+        support.ingest_globals(&index);
+        assert_eq!(support.globals.weather.sound_count, 0);
+        index.insert("audiovisual".into(), sounds.as_slice());
+        support.ingest_globals(&index);
+        assert_eq!(support.globals.weather.sound_count, 2);
     }
 
     #[test]
