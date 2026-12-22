@@ -67,7 +67,7 @@ impl Battle {
             && agent.engineer_target.is_none()
             && matches!(agent.order, Order::Idle)
             && agent.maneuver == Maneuver::None
-            && !self.factory_delivering(i)
+            && !self.in_factory_exit(i)
             && self.unit_mobile(i)
             && self.has_weapon(i)
             && !agent.no_passive

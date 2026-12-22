@@ -394,6 +394,32 @@ impl Battle {
         self.reinforce_at(unit, mode, Some(Interior::Barracks(producer)), None)
     }
 
+    /// A recruit counts toward its task force as soon as it is produced.
+    /// The team can take command only after the factory releases it.
+    pub fn awaiting_factory_exit(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| self.in_factory_exit(i))
+    }
+
+    pub(super) fn in_factory_exit(&self, i: usize) -> bool {
+        let u = self.units[i];
+        let a = &self.agents[i];
+        if u.kind != KIND_INFANTRY || a.mobility == super::MOBILITY_FLY {
+            return self.factory_delivering(i);
+        }
+        // Walking reserves the exterior spot at the start of the stride.
+        // Its origin remains the doorway until the body reaches that spot.
+        let leaving = a.move_cooldown != 0 && self.is_walking_infantry(i);
+        let (x, y) = if leaving {
+            (i32::from(a.motion.from_x), i32::from(a.motion.from_y))
+        } else {
+            (u.x, u.y)
+        };
+        let Some(cell) = self.cell_index(x, y) else { return false };
+        let mark = self.occ_covered.get(&cell).copied().unwrap_or_else(|| self.layer_mark(cell, a.mobility));
+        mark.checked_sub(1).and_then(|n| self.units.get(n as usize))
+            .is_some_and(|base| base.kind == KIND_BASE && base.hp > 0 && base.side == u.side)
+    }
+
     /// Crew leave from a cell inside the sold structure. They occupy a real
     /// infantry slot and walk out, leaving the building's reservation intact.
     pub fn spawn_sale_crew(&mut self, mut unit: Unit, mode: u8, source: u32) -> bool {

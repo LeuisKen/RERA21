@@ -151,7 +151,7 @@ impl Opponent {
         // Team clocks and roster repairs run even while a factory is busy.
         self.recruit(b, rules, meta, share);
         self.try_reclaim_lost(b, rules, meta);
-        if self.triggers.launch_ready(rules, b.tick_count()) {
+        if self.triggers.launch_ready(rules, b) {
             self.produced_inf = 0;
             self.produced_veh = 0;
             self.refresh_recruit_needs();

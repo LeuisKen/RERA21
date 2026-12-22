@@ -235,15 +235,21 @@ impl TriggerEngine {
         });
     }
 
-    pub(in crate::battle::opponent) fn launch_ready(&mut self, rules: &Rules, tick: u32) -> bool {
+    pub(in crate::battle::opponent) fn launch_ready(&mut self, rules: &Rules, b: &Battle) -> bool {
         let Some(plan) = rules.ai_plan.as_ref() else {
             return false;
         };
         let p = &plan.programs;
+        let tick = b.tick_count();
+        // Keep each completed roster intact while its last recruits walk out.
+        // The first script action may stop a member already in gathering range.
+        let released = |roster: &[(u32, usize)]| {
+            roster.iter().all(|&(id, _)| !b.awaiting_factory_exit(id))
+        };
         let expired = |at: u32| p.dissolve_delay > 0 && tick.saturating_sub(at) >= p.dissolve_delay;
         let mut changed = false;
         if let Some(active) = &self.active {
-            if active.produced >= active.desired {
+            if active.produced >= active.desired && released(&self.assigned) {
                 let slot = active.trigger_slot;
                 let team = self.triggers[slot].team;
                 let defending = active.base_defense;
@@ -258,7 +264,7 @@ impl TriggerEngine {
             }
         }
         if let Some(wing) = &self.support {
-            if wing.force.iter().all(|m| m.count == 0) {
+            if wing.force.iter().all(|m| m.count == 0) && released(&wing.assigned) {
                 let mut wing = self.support.take().unwrap();
                 self.launch(p, wing.team, None, wing.defending, &mut wing.assigned);
                 changed = true;

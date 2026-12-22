@@ -132,7 +132,7 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     engine.accept_delivery("Guard", false, 7);
     engine.accept_delivery("Scout", false, 6);
     engine.accept_delivery("Scout", false, 5);
-    assert!(engine.launch_ready(&rules, 101));
+    assert!(engine.launch_ready(&rules, &b));
     assert_eq!(engine.deployed[0].ids, [5, 6]);
     assert_eq!(engine.deployed[1].ids, [7]);
     engine.run_scripts(
@@ -193,6 +193,53 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     assert_eq!(engine.total_team_count(), 1);
     assert_eq!(engine.deployed[0].team, 1);
     assert_eq!(engine.defense_team_count(), 1);
+}
+
+#[test]
+fn a_recruit_walks_clear_before_its_team_takes_command() {
+    use rera21_sim::battle::{KIND_INFANTRY, LocomotorKind, MOBILITY_LAND, UnitSpec};
+
+    let rules = rules();
+    for support in [false, true] {
+        let (mut b, _) = arena();
+        let mut teams = TriggerEngine::default();
+        teams.bind_teams(&rules, Some("Americans"), 1);
+        let pick = teams.tick(100, 1, Default::default(), true, 1).unwrap();
+        teams.request_support(pick.trigger_slot, 100, &rules, Some("Americans"), 0, 1, 10, |_, _| true);
+
+        let base = Unit { id: 9, side: 4, kind: KIND_BASE, x: 11, y: 3, hp: 500 };
+        assert!(b.reinforce_exact(base, MOBILITY_LAND));
+        assert!(b.reserve_structure(9, 3, 2));
+        let foot = Unit { id: 10, kind: KIND_INFANTRY, x: 12, y: 4, hp: 100, ..base };
+        assert!(b.spawn_barracks_infantry(foot, MOBILITY_LAND, 9));
+        assert!(b.configure(10, UnitSpec {
+            max_hp: 100, speed: 4, targets: 1, damage: 1, range_256: 256, rof: 10,
+            armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        assert!(b.configure_locomotor(10, LocomotorKind::Foot));
+        assert!(b.configure_motion(10, 100));
+        b.ai_move_for(4, &[10], 13, 5);
+        teams.accept_delivery("Scout", false, 5);
+        teams.accept_delivery("Scout", false, if support { 6 } else { 10 });
+        teams.accept_delivery("Guard", false, if support { 10 } else { 7 });
+
+        // Only the independent team can start on the delivery tick.
+        assert!(teams.launch_ready(&rules, &b));
+        assert_eq!(teams.deployed.len(), 1);
+        assert!(!teams.deployed[0].ids.contains(&10));
+        assert!(!b.order_idle(10));
+        b.tick();
+        assert!(b.stride_ticks(10) > 0);
+        assert!(!teams.launch_ready(&rules, &b));
+        assert!(!b.can_ai_attack_move(4, 10));
+        for _ in 0..b.stride_ticks(10) {
+            b.tick();
+        }
+        assert!(teams.launch_ready(&rules, &b));
+        assert!(teams.deployed[1].ids.contains(&10));
+        assert!(!teams.launch_ready(&rules, &b));
+        assert!(b.spawn_barracks_infantry(Unit { id: 11, ..foot }, MOBILITY_LAND, 9));
+    }
 }
 
 #[test]

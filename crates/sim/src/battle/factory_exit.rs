@@ -966,7 +966,9 @@ mod tests {
             },
         ));
         assert!(b.configure_motion(2, 65));
+        assert!(b.awaiting_factory_exit(2));
         b.tick(); // step 4→5, starts stride
+        assert!(b.awaiting_factory_exit(2));
         assert_eq!(b.units[b.index_of(2).unwrap()].x, 5);
         assert!(
             b.factory_delivery(1).is_some(),
@@ -979,6 +981,7 @@ mod tests {
             b.tick();
         }
         assert!(b.factory_delivery(1).is_none());
+        assert!(!b.awaiting_factory_exit(2));
     }
 
     #[test]
