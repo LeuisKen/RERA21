@@ -365,20 +365,60 @@ pub(super) struct Abilities {
     /// One-pass dock cargo index: `(carrier_id, passenger_id)`.
     scratch_pairs: Vec<(u32, u32)>,
     scratch_mutations: Vec<MutationJob>,
-    destroyed_sites: Vec<CrewSite>,
-    scratch_survivors: Vec<SurvivorPlan>,
+    crew_houses: Vec<CrewHouse>,
+    mission_crew: alloc::collections::BTreeMap<u32, CrewHouse>,
+    crew_types: Vec<Option<CrewType>>,
+    crew_arrivals: alloc::collections::VecDeque<CrewArrival>,
     scratch_delayed: Vec<DelayedSpawn>,
     /// Victim ids already credited for kill XP this cull window (sorted, unique).
     kill_awarded: Vec<u32>,
 }
 
-struct CrewSite {
-    unit: super::Unit,
-    width: i32,
-    height: i32,
-    captured: bool,
-    demolition: bool,
-    yard: bool,
+#[derive(Default)]
+struct CrewHouse {
+    faction: u8,
+    // Indexed by the same packed type key as UnitAbility.
+    quotes: Vec<Option<CrewQuote>>,
+}
+
+impl CrewHouse {
+    fn replace(&mut self, faction: u8, quotes: impl IntoIterator<Item = (u16, u32, bool)>) {
+        self.faction = faction;
+        self.quotes.clear();
+        for (key, refund, armed) in quotes {
+            let k = usize::from(key);
+            if self.quotes.len() <= k { self.quotes.resize(k + 1, None); }
+            self.quotes[k] = Some(CrewQuote { refund, armed });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CrewQuote {
+    refund: u32,
+    armed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CrewType {
+    strength: i32,
+    mobility: u8,
+}
+
+/// All choices belong to the loss, before any later blast or fragment.
+/// Actual insertion waits for the boundary of the damage pass. This keeps
+/// the active damage iterator from striking its own newly created units.
+struct CrewArrival {
+    side: u8,
+    owner: Option<u32>,
+    kind: u16,
+    cell: (i32, i32),
+    foundation: (i32, i32, i32, i32),
+    slot: u8,
+    report: u16,
+    hp: i32,
+    mobility: u8,
+    scatter: u8,
 }
 
 impl Abilities {
@@ -848,11 +888,12 @@ impl Battle {
 
     /// Effective weapon ROF delay after veteran ROF and berserk (/2).
     pub fn effective_rof_delay(&self, id: u32, base: u16) -> u16 {
-        let mut rof = Self::scale_u16_q16(base, self.veteran_rof_q16(id));
-        if self.is_berserk(id) {
-            rof /= 2;
-        }
-        rof
+        self.status_weapon_delay(id, Self::scale_u16_q16(base, self.veteran_rof_q16(id)))
+    }
+
+    /// Frenzy affects the final weapon delay, including gaps within a volley.
+    pub(super) fn status_weapon_delay(&self, id: u32, delay: u16) -> u16 {
+        if self.is_berserk(id) { delay / 2 } else { delay }
     }
 
     /// Whether `attacker` may fire at `target` under alliance / berserk / AttackFriendlies.
@@ -1056,49 +1097,139 @@ impl Battle {
         )
     }
 
-    /// Preserve the foundation before culling. A sale has its own evacuation
-    /// path. Combat losses do not depend on visibility or on rendering a wreck.
+    /// Bind only crew-capable infantry. Keys here are rules indices plus one,
+    /// as in CrewTables, independent of the packed building type keys.
+    pub fn set_crew_types(&mut self, types: impl IntoIterator<Item = (u16, i32, u8)>) {
+        let rows = &mut self.abilities.crew_types;
+        rows.clear();
+        for (key, strength, mobility) in types {
+            if key == 0 || strength <= 0 { continue; }
+            let i = usize::from(key);
+            if rows.len() <= i { rows.resize(i + 1, None); }
+            rows[i] = Some(CrewType { strength, mobility });
+        }
+    }
+
+    /// Refresh one house when its country or production discounts change.
+    pub fn set_crew_quotes(
+        &mut self, side: u8, faction: u8, quotes: impl IntoIterator<Item = (u16, u32, bool)>,
+    ) {
+        let houses = &mut self.abilities.crew_houses;
+        let i = usize::from(side);
+        if houses.len() <= i { houses.resize_with(i + 1, CrewHouse::default); }
+        houses[i].replace(faction, quotes);
+    }
+
+    /// Several distinct campaign houses can share one tactical side.
+    pub fn set_mission_crew_quotes(
+        &mut self, slot: u32, faction: u8, quotes: impl IntoIterator<Item = (u16, u32, bool)>,
+    ) {
+        self.abilities.mission_crew.entry(slot).or_default().replace(faction, quotes);
+    }
+
+    /// The destruction pass visits the actual foundation in order. A zero
+    /// initial budget skips it; exhausting it on a successful exit does not
+    /// suppress the remaining ground damage. Sales have their own exit path.
     pub(super) fn record_crew_site(&mut self, index: usize, demolition: bool) {
         let Some(row) = self.abilities.rows.get(index).filter(|r| r.crewed) else { return };
         let unit = self.units[index];
-        let (width, height) = self.structure_size(unit.id).unwrap_or((1, 1));
-        self.abilities.destroyed_sites.push(CrewSite {
-            unit, width, height, captured: row.captured, demolition, yard: row.construction_yard,
-        });
-    }
-
-    /// Resolve house pricing at the loss, before a production tick can change
-    /// the price. Roll once per eligible foundation cell in map order.
-    pub fn resolve_crew_sites(&mut self, mut terms: impl FnMut(u32, u8) -> Option<(u32, u8, bool)>) {
+        let owner = self.mission_house(unit.id);
+        let Some(house) = owner.and_then(|slot| self.abilities.mission_crew.get(&slot))
+            .or_else(|| self.abilities.crew_houses.get(usize::from(unit.side))) else { return };
+        let Some(&Some(quote)) = house.quotes.get(usize::from(row.type_key)) else { return };
+        let faction = house.faction;
+        let captured = row.captured;
+        let yard = row.construction_yard;
         let crew = self.abilities.globals.crew;
-        for site in self.abilities.destroyed_sites.drain(..) {
-            let u = site.unit;
-            let Some((refund, house, armed)) = terms(u.id, u.side) else { continue };
-            let divisor = u32::from(crew.divisor_for_side(house)) << u32::from(site.captured);
-            let Some(credit) = refund.checked_div(divisor) else { continue };
-            let mut remaining = credit.clamp(1, 5);
-            let bound = if site.demolition { 1 } else { 2 } + if site.captured { 6 } else { 0 };
-            'foundation: for y in u.y..u.y + site.height {
-                for x in u.x..u.x + site.width {
-                    if self.scenario_rng.range(0..=bound) != 1 { continue; }
-                    // The engineer draw precedes the yard check, even on a non-yard.
-                    let key = if !site.captured && self.scenario_rng.range(0..=99) < 25 && site.yard {
+        let divisor = u32::from(crew.divisor_for_side(faction)) << u32::from(captured);
+        let Some(credit) = quote.refund.checked_div(divisor) else { return };
+        // Defeat cancels evacuation, but damage still visits every cell.
+        let mut remaining = if self.skirmish_eliminated(unit.side) { 0 } else { credit.clamp(1, 5) };
+        let bound = if demolition { 1 } else { 2 } + if captured { 6 } else { 0 };
+        let (w, h) = self.structure_size(unit.id).unwrap_or((1, 1));
+        let berth = self.has_refinery_dock(unit.id);
+        self.ensure_occupancy();
+        self.occ_clear_unit_cells(index);
+        for dy in 0..h {
+            for dx in 0..w {
+                if berth && dx == w - 1 && dy == h / 2 { continue; }
+                let (x, y) = (unit.x + dx, unit.y + dy);
+                if remaining > 0 && self.scenario_rng.range(0..=bound) == 1 {
+                    // The engineer choice precedes testing the yard flag.
+                    let kind = if !captured && self.scenario_rng.range(0..=99) < 25 && yard {
                         crew.engineer
-                    } else if armed && self.scenario_rng.range(0..=99) < 15 {
+                    } else if quote.armed && self.scenario_rng.range(0..=99) < 15 {
                         crew.technician
                     } else {
-                        crew.crew_type_for_side(house)
+                        crew.crew_type_for_side(faction)
                     };
-                    if key == 0 { continue; }
-                    self.abilities.mutation.enqueue_survivors(SurvivorPlan {
-                        x, y, side: u.side, crew_count: 1, survivor_type: Some(key),
-                        last_is_engineer: false, veteran: false, from_building: true, source: u.id,
-                    });
-                    remaining -= 1;
-                    if remaining == 0 { break 'foundation; }
+                    if self.admit_crew(unit.side, owner, kind, (x, y), (unit.x, unit.y, w, h)) {
+                        remaining -= 1;
+                    }
+                }
+                if self.terrain_passable(x, y, super::MOBILITY_LAND) {
+                    let burn = self.scenario_rng.range(0..=99) < 50;
+                    let heading = self.scenario_rng.next_u32() as u8;
+                    let [mx, my, _] = self.radial_point([x * 256, y * 256, 0], 128, heading);
+                    self.field_resolve_mark((mx + 128) >> 8, (my + 128) >> 8, burn, false, true);
                 }
             }
         }
+    }
+
+    fn admit_crew(
+        &mut self, side: u8, owner: Option<u32>, kind: u16, cell: (i32, i32),
+        foundation: (i32, i32, i32, i32),
+    ) -> bool {
+        let Some(&Some(profile)) = self.abilities.crew_types.get(usize::from(kind)) else { return false };
+        let report = self.allocate_unit_report();
+        let Some(c) = self.cell_index(cell.0, cell.1) else { return false };
+        let mark = self.layer_mark(c, profile.mobility);
+        if !self.terrain_passable_at(c, profile.mobility) || (mark != 0 && !self.mark_is_living_infantry(mark)) {
+            return false;
+        }
+        // Centre requests choose an open quadrant in this cell only. No
+        // spiral to an adjacent cell, and no health/heading roll on failure.
+        let Some(slot) = self.choose_infantry_slot(0, cell, false, 0, false) else { return false };
+        let hp = self.scenario_rng.range(5.min(profile.strength as u32)..=profile.strength as u32) as i32;
+        let scatter = self.scenario_rng.range(0..=4) as u8;
+        self.abilities.crew_arrivals.push_back(CrewArrival {
+            side, owner, kind, cell, foundation, slot, report, hp, mobility: profile.mobility, scatter,
+        });
+        true
+    }
+
+    pub fn has_crew_arrivals(&self) -> bool {
+        !self.abilities.crew_arrivals.is_empty()
+    }
+
+    /// Materialize one accepted survivor at a safe insertion boundary.
+    /// A failed placement never substitutes a different foundation or slot.
+    pub fn place_next_crew(&mut self, id: u32) -> Option<(u16, u8)> {
+        let a = self.abilities.crew_arrivals.pop_front()?;
+        let (x, y) = a.cell;
+        let unit = super::Unit { id, side: a.side, x, y, kind: KIND_INFANTRY, hp: a.hp };
+        if !self.spawn_foot_at(unit, a.mobility, a.slot, false, Some(a.report)) {
+            return None;
+        }
+        if let Some(slot) = a.owner {
+            self.assign_mission_house(id, slot);
+        }
+        let ui = self.index_of(id)?;
+        self.scatter_survivor(ui, a.scatter, a.foundation);
+        Some((a.kind, a.side))
+    }
+
+    /// The arriving infantry already has an escape order when its locomotor
+    /// is bound. Its first Move visit belongs to the next object pass, even
+    /// when that pass is still ahead of us in this simulation step.
+    pub fn activate_survivor(&mut self, id: u32, guard_ticks: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        self.scenario_ground_guard(id, guard_ticks);
+        if matches!(self.agents[i].order, super::Order::Move { .. }) {
+            self.start_move_maneuver(i, true);
+        }
+        self.agents[i].scan.visit = self.tick;
     }
 
     /// Crewed destroy / sell → queue survivor plan when gates pass.

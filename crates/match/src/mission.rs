@@ -1231,6 +1231,13 @@ impl Mission {
         self.house_pop_index.get(&normalize(name)).map(|&slot| slot as u32)
     }
 
+    /// A surviving crew inherits the controller at the instant of destruction.
+    pub(crate) fn register_crew_owner(&mut self, id: u32, slot: u32) {
+        if (slot as usize) < self.house_pops.len() {
+            self.owner_by_unit.insert(id, slot as usize);
+        }
+    }
+
     /// Whether a permanent house change should raise `OwnerChanged`.
     ///
     /// True only when `id` already has a registered House and `new_owner` resolves

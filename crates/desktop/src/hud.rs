@@ -3,6 +3,7 @@
 mod cameo;
 mod counter;
 mod indicators;
+mod notices;
 mod panel;
 pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
@@ -146,6 +147,7 @@ pub struct Hud {
     pub menu: bool,
     panel: panel::Panel,
     defeat_notices: Vec<(u8, String)>,
+    notices: Vec<notices::Notice>,
     pub return_to_menu: bool,
     pub(crate) active_tab: u8,
     page_offset: usize,
@@ -1469,6 +1471,17 @@ impl Hud {
             numbers.draw(c, credits, SIDEBAR_X + SIDEBAR_W / 2, true);
             return;
         }
+        let ink = sidebar_ink(self.side);
+        let label = |canvas: &mut Canvas, text: &str, right: Option<i32>| {
+            let left = |width| right.map_or(SIDEBAR_X + (SIDEBAR_W - width) / 2, |x| x - width);
+            if let Some(font) = numbers {
+                if let Some(width) = font.width(text) {
+                    font.line(canvas, text, left(width), 2, ink);
+                    return;
+                }
+            }
+            canvas.text(text, left(text_width(text, 12)), y, 12, ink);
+        };
         let text = match readout {
             SidebarReadout::Funds => credits.to_string(),
             SidebarReadout::Elapsed(seconds) => {
@@ -1479,18 +1492,17 @@ impl Hud {
             }
             SidebarReadout::Both(seconds) => {
                 let clock = compact_time(seconds);
-                let x = SIDEBAR_X + SIDEBAR_W - CLOCK_TEXT_RIGHT - text_width(&clock, 12);
+                let right = SIDEBAR_X + SIDEBAR_W - CLOCK_TEXT_RIGHT;
                 if let Some(numbers) = numbers {
                     numbers.draw(c, credits, SIDEBAR_X + CREDITS_TEXT_LEFT, false);
                 } else {
-                    c.text(&credits.to_string(), SIDEBAR_X + CREDITS_TEXT_LEFT, y, 12, COLOR_GOLD);
+                    c.text(&credits.to_string(), SIDEBAR_X + CREDITS_TEXT_LEFT, y, 12, ink);
                 }
-                c.text(&clock, x, y, 12, COLOR_GOLD);
+                label(c, &clock, Some(right));
                 return;
             }
         };
-        let x = SIDEBAR_X + (SIDEBAR_W - text_width(&text, 12)) / 2;
-        c.text(&text, x, y, 12, COLOR_GOLD);
+        label(c, &text, None);
     }
 
     /// The selected building's readout stays attached to its projected footprint
@@ -2802,29 +2814,31 @@ mod tests {
 
     #[test]
     fn funds_and_observer_time_each_occupy_the_center_unless_both_are_requested() {
-        let hud = Hud::default();
-        let mut canvas = Canvas::new();
-        let mut ink = |readout, credits| {
-            canvas.rect(SIDEBAR_X, 0, SIDEBAR_W, CREDITS_FALLBACK_H, [0, 0, 0, 255]);
-            hud.draw_credits_clock(&mut canvas, CREDITS_FALLBACK_H, credits, readout);
-            let mut span = (SIDEBAR_W, 0);
-            for y in 0..CREDITS_FALLBACK_H {
-                for x in 0..SIDEBAR_W {
-                    let offset = (y * CANVAS_W + SIDEBAR_X + x) as usize * 4;
-                    if canvas.pixels[offset] == COLOR_GOLD[0] {
-                        span = (span.0.min(x), span.1.max(x));
+        for side in [0, 1, 2] {
+            let hud = Hud { side, ..Hud::default() };
+            let mut canvas = Canvas::new();
+            let mut ink = |readout, credits| {
+                canvas.rect(SIDEBAR_X, 0, SIDEBAR_W, CREDITS_FALLBACK_H, [0, 0, 0, 255]);
+                hud.draw_credits_clock(&mut canvas, CREDITS_FALLBACK_H, credits, readout);
+                let mut span = (SIDEBAR_W, 0);
+                for y in 0..CREDITS_FALLBACK_H {
+                    for x in 0..SIDEBAR_W {
+                        let offset = (y * CANVAS_W + SIDEBAR_X + x) as usize * 4;
+                        if canvas.pixels[offset..offset + 4] == sidebar_ink(side) {
+                            span = (span.0.min(x), span.1.max(x));
+                        }
                     }
                 }
-            }
-            span
-        };
-        let (x, right) = ink(SidebarReadout::Funds, 1000);
-        assert!(x > 40 && x < SIDEBAR_W / 2 && right > SIDEBAR_W / 2 && right < 128);
-        let observer = ink(SidebarReadout::Elapsed(65), 1000);
-        assert_eq!(observer, ink(SidebarReadout::Elapsed(65), 0));
-        assert!(observer.0 < x && observer.1 > right);
-        let (left, end) = ink(SidebarReadout::Both(65), 1000);
-        assert!(left < 32 && end > SIDEBAR_W - 32);
+                span
+            };
+            let (x, right) = ink(SidebarReadout::Funds, 1000);
+            assert!(x > 40 && x < SIDEBAR_W / 2 && right > SIDEBAR_W / 2 && right < 128);
+            let observer = ink(SidebarReadout::Elapsed(65), 1000);
+            assert_eq!(observer, ink(SidebarReadout::Elapsed(65), 0));
+            assert!(observer.0 < x && observer.1 > right);
+            let (left, end) = ink(SidebarReadout::Both(65), 1000);
+            assert!(left < 32 && end > SIDEBAR_W - 32);
+        }
     }
 
     #[test]

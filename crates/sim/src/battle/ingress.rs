@@ -186,6 +186,38 @@ mod tests {
     }
 
     #[test]
+    fn capture_and_guard_deadlines_follow_the_placed_object_order() {
+        for order in [[1, 3], [3, 1]] {
+            let mut b = pending(Action::Capture, 2, 0);
+            assert!(b.reinforce(Unit {
+                id: 3, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 6, y: 3, hp: 100,
+            }));
+            assert!(b.configure(3, b.agents[0].spec.unwrap()));
+            assert!(b.configure_locomotor(3, LocomotorKind::Foot));
+            assert!(b.configure_motion(3, 100));
+            b.scenario_ground_guard(3, 26);
+            b.configure_ground_hunt(14, 1, &order.map(|id| (id, 0)));
+            b.set_ingress_ticks(14, 14);
+            b.agents[0].move_cooldown = 3;
+            b.agents[2].scan.visit = 1;
+
+            b.seed_scenario(3);
+            let mut expected = b.scenario_rng.clone();
+            let first = expected.range(0..=2);
+            let second = expected.range(0..=2);
+            assert_ne!(first, second);
+            b.tick = 1;
+            b.tick_hunters();
+            b.update_maneuvers();
+            b.resolve_movement();
+            let (capture, guard) = if order[0] == 1 { (first, second) } else { (second, first) };
+            assert_eq!(b.agents[0].ingress_visit, 1 + 14 + capture);
+            assert_eq!(b.agents[2].scan.visit, 1 + 26 + guard);
+            assert_eq!(b.scenario_rng, expected);
+        }
+    }
+
+    #[test]
     fn boarding_the_neighbor_keeps_the_departure_offset_until_embarkation() {
         for spot in [0, 2, 3, 4] {
             let mut b = pending_from(Action::Board, spot, 466, 2);

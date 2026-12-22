@@ -37,6 +37,14 @@ impl Owner {
     }
 }
 
+/// Map-defined colours need not have a matching multiplayer slot.
+#[derive(Clone, Copy)]
+pub(super) struct LocalHouse {
+    pub(super) paint: Paint,
+    pub(super) light: [u8; 3],
+    text: [u8; 3],
+}
+
 /// Resolved once per profile or battle. Seat numbers are also used in saves.
 #[derive(Clone, Copy)]
 pub(crate) struct SeatPalette(pub(crate) [[u8; 4]; HOUSE_COLORS.len()]);
@@ -66,7 +74,7 @@ const OTHER: usize = NEUTRAL + 1;
 impl Art {
     pub(crate) fn bind_campaign_colors(&mut self, map: &Ini, session: &BattleSession) -> Option<[u8; 4]> {
         self.bind_house_palettes(map, |name| session.campaign_house_slot(name));
-        let (paint, _) = self.local_house?;
+        let paint = self.local_house?.paint;
         let [r, g, b] = self.house_palettes[paint.0].colors[16];
         Some([r, g, b, 255])
     }
@@ -98,7 +106,9 @@ impl Art {
                     self.house_palettes.len() - 1
                 });
             if local {
-                self.local_house = super::house_light(hsv).map(|light| (Paint(idx), light));
+                if let (Some(light), Some(text)) = (super::house_light(hsv), message_rgb(hsv)) {
+                    self.local_house = Some(LocalHouse { paint: Paint(idx), light, text });
+                }
             }
             let Some(slot) = slot else { continue };
             if self.campaign_paints.len() <= slot {
@@ -121,6 +131,19 @@ impl Art {
         self.owner_for_slot(unit.side, slot)
     }
 
+    /// A global message is addressed to the local viewer, regardless of
+    /// who launched the strike. Its ink is the unshaded colour from the rules.
+    pub(crate) fn message_color(&self) -> [u8; 3] {
+        if self.seat_colors[0].is_none() && let Some(house) = self.local_house {
+            return house.text;
+        }
+        let seat = usize::from(self.seat_colors[0].unwrap_or(self.player_color));
+        HOUSE_COLORS.get(seat)
+            .and_then(|key| self.rules.get("Colors", key))
+            .and_then(message_rgb)
+            .unwrap_or_else(|| PLAYER_COLORS[seat % PLAYER_COLORS.len()])
+    }
+
     /// Selection labels use the same unlit highlight as the owning house.
     pub(crate) fn group_color(&self, session: Option<&BattleSession>, unit: &UnitDto) -> Option<[u8; 4]> {
         let paint = self.unit_owner(session, unit).paint(self);
@@ -136,8 +159,8 @@ impl Art {
 
     pub(super) fn paint(&self, side: u8) -> Paint {
         let seat = self.seat_colors.get(usize::from(side)).copied().flatten();
-        if side == 0 && seat.is_none() && let Some((paint, _)) = self.local_house {
-            return paint;
+        if side == 0 && seat.is_none() && let Some(house) = self.local_house {
+            return house.paint;
         }
         Paint(match seat {
             Some(color) => usize::from(color) % HOUSE_COLORS.len(),
@@ -235,16 +258,21 @@ fn rgb(hue: u8, saturation: u8, value: u8) -> [u8; 3] {
     }
 }
 
+fn components(hsv: &str) -> Option<[u8; 3]> {
+    let mut fields = hsv.split(';').next()?.split(',').map(str::trim);
+    let triple = [fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?];
+    fields.next().is_none().then_some(triple)
+}
+
+fn message_rgb(hsv: &str) -> Option<[u8; 3]> {
+    let [h, s, v] = components(hsv)?;
+    Some(rgb(h, s, v))
+}
+
 /// Parse one INI `[Colors]` HSV triple. The returned array replaces
 /// palette indices 16 through 31, in order from highlight to black.
 pub(super) fn ramp(hsv: &str) -> Option<[[u8; 3]; 16]> {
-    let mut fields = hsv.split(';').next()?.split(',').map(str::trim);
-    let hue = fields.next()?.parse().ok()?;
-    let saturation = fields.next()?.parse().ok()?;
-    let value = fields.next()?.parse().ok()?;
-    if fields.next().is_some() {
-        return None;
-    }
+    let [hue, saturation, value] = components(hsv)?;
     Some(std::array::from_fn(|shade| {
         // Saturation follows 50° to 90°. Value follows 70° to 0°,
         // with a brighter first entry at 7/32 of a turn.
@@ -326,6 +354,10 @@ mod tests {
         let explicit = art.house_palettes[art.paint(0).0].colors[16];
         assert_eq!(explicit, ramp("104,241,195").unwrap()[0]);
         assert_ne!(explicit, seats.0[2][..3]);
+        assert_eq!(art.message_color(), rgb(104, 241, 195));
+        assert_ne!(explicit, art.message_color());
+        art.seat_colors[0] = Some(2);
+        assert_eq!(art.message_color(), rgb(81, 200, 210));
         let custom = Ini::parse(b"[Colors]\nDarkGreen=0,0,100\n").unwrap();
         assert_eq!(SeatPalette::resolve(&custom).0[2][..3], ramp("0,0,100").unwrap()[0]);
     }

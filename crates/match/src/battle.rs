@@ -2459,7 +2459,13 @@ impl BattleSession {
         };
         let mut harvest = Harvest::new(&req.ore).with_gems(&req.gem_cells);
         harvest.read_minerals(req.scenario.as_ref(), req.rules.as_ref(), req.campaign);
-        harvest.read_refinery_smoke(req.scenario.as_ref(), req.rules.as_ref());
+        let vehicle_smoke = harvest.read_smoke(
+            req.scenario.as_ref(),
+            req.rules.as_ref(),
+            rules.iter().flat_map(|r| r.iter())
+                .filter(|unit| unit.kind == rera21_sim::battle::KIND_TANK)
+                .map(|unit| unit.id.as_str()),
+        );
 
         let player_house = if req.campaign {
             campaign_player_house(req.scenario.as_ref())
@@ -2649,6 +2655,9 @@ impl BattleSession {
             field_open,
             bind_ctx,
         );
+        for (name, vent) in vehicle_smoke {
+            prepared.bind_damage_smoke(session_bindings.abilities.type_key_of(name), vent);
+        }
         prepared.field_set_lighting(environment.map.state());
         if let Some(m) = mission.as_mut() {
             m.set_map_lighting_profiles(environment.map.state(), environment.storm.state());
@@ -2736,6 +2745,11 @@ impl BattleSession {
                 &mut registered_owners,
             );
             mission.seed_battle_houses(&mut prepared);
+            if let Some(rules) = rules.as_ref() {
+                session_bindings.abilities.bind_campaign_crew(
+                    &mut prepared, rules, mission, player_house.as_deref(),
+                );
+            }
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
             mission.observe_population(prepared.units(), prepared.credits());
@@ -3088,9 +3102,15 @@ impl BattleSession {
                     self.harvest.dispatch_harvest_routes(battle, rules, &self.unit_meta);
                 }
                 let rules = self.rules.as_ref();
+                if let Some(rules) = rules {
+                    self.bindings.abilities.sync_crew_prices(battle, rules, &self.factory, &self.opponents);
+                }
                 battle.tick_with_environment(|world| {
                     if let Some(rules) = rules {
                         self.support.discharge_clouds(world, rules);
+                        // Crew escaping before the object pass can already walk this step.
+                        Self::bind_crew_arrivals(world, rules, &mut self.bindings, &mut self.unit_meta,
+                            &mut self.next_id, &self.settlement, self.mission.as_mut(), &mut self.registered_owners);
                     }
                 });
                 self.destroy_notes.clear();
@@ -3435,7 +3455,8 @@ impl BattleSession {
             // Weather is global. Do not trim an overhead cloud to the
             // explored footprint or expose any units beneath it.
             let overhead = matches!(event.kind, CombatVisualKind::Power(
-                PowerPhase::StormCloud { .. } | PowerPhase::StormStart | PowerPhase::StormBolt { .. }
+                PowerPhase::StormCloud { .. } | PowerPhase::StormBolt { .. }
+                | PowerPhase::StormApproaching | PowerPhase::StormStart
             ));
             // The shutter belongs to the visible aircraft. Its ground cell
             // can still be shrouded because the scan is projected at altitude.
@@ -5309,6 +5330,37 @@ impl BattleSession {
         self.drain_ability_spawns();
     }
 
+    fn bind_crew_arrivals(
+        battle: &mut Battle,
+        rules: &Rules,
+        bindings: &mut bindings::SessionBindings,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        settlement: &settlement::Settlement,
+        mut mission: Option<&mut Mission>,
+        registered: &mut HashSet<u32>,
+    ) {
+        while battle.has_crew_arrivals() && advance_next_id(battle, meta, next_id) {
+            let id = *next_id;
+            let Some((key, side)) = battle.place_next_crew(id) else { continue };
+            let Some(t) = bindings.abilities.techno_for_type_key(rules, key) else { continue };
+            *next_id += 1;
+            if let (Some(mission), Some(slot)) = (mission.as_deref_mut(), battle.mission_house(id)) {
+                mission.register_crew_owner(id, slot);
+                registered.insert(id);
+            }
+            meta.insert(id, UnitMeta {
+                type_id: Some(t.id.clone()), max_hp: Some(t.strength.max(1)), sight: Some(t.sight),
+            });
+            let _ = configure_techno(battle, id, t);
+            if settlement.players().seat(side).is_ai() {
+                let _ = battle.power_set_hunt(id, true);
+            }
+            let _ = bindings.bind_unit(battle, Some(rules), meta, id);
+            battle.activate_survivor(id, rules.general.guard_ground_ticks);
+        }
+    }
+
     fn drain_ability_spawns(&mut self) {
         if self.battle.is_none() || !self.bindings.is_live() {
             return;
@@ -5323,18 +5375,8 @@ impl BattleSession {
         let survivors: Vec<_> = {
             let battle = self.battle.as_mut().unwrap();
             if let Some(rules) = &self.rules {
-                battle.resolve_crew_sites(|id, side| {
-                    let t = rules.get(self.unit_meta.get(&id)?.type_id.as_deref()?)?;
-                    let refund = if side == SIDE_PLAYER {
-                        self.factory.structure_refund(rules, t)
-                    } else if let Some(opp) = self.opponents.iter().find(|o| o.side() == side) {
-                        opp.structure_refund(rules, t)
-                    } else {
-                        factory::PriceBook::for_country(rules, None).structure_refund(rules, t)
-                    };
-                    let house = self.bindings.abilities().house_side_for(rules, side);
-                    Some((refund, house, t.primary.is_some() || t.secondary.is_some()))
-                });
+                Self::bind_crew_arrivals(battle, rules, &mut self.bindings, &mut self.unit_meta,
+                    &mut self.next_id, &self.settlement, self.mission.as_mut(), &mut self.registered_owners);
             }
             self.bindings
                 .abilities_mut()
@@ -5446,9 +5488,6 @@ impl BattleSession {
                     plan.side, plan.x, plan.y, &type_id, mobility, hp, sight, false,
                 )
             };
-            if plan.survivor_type.is_some() && let (Some(id), Some(battle)) = (id, self.battle.as_mut()) {
-                battle.scatter_survivor(id);
-            }
             if plan.veteran {
                 if let (Some(id), Some(battle)) = (id, self.battle.as_mut()) {
                     let _ = self.bindings.abilities().promote(battle, id, 1);

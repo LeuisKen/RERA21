@@ -75,8 +75,6 @@ pub struct Loss {
     pub explosion_id: u64,
     /// Structures use one independently timed blast per foundation cell.
     pub bursts: Vec<BuildingBurst>,
-    /// A large foundation rolls a ground mark independently of its blast clips.
-    pub foundation_burn: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

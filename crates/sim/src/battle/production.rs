@@ -310,6 +310,12 @@ impl Battle {
     /// deck and its current infantry slots again. A blocked animation must
     /// never spiral to an unrelated cell or displace a new occupant.
     pub fn spawn_mutant(&mut self, unit: Unit, mode: u8, slot: u8, bridge: bool) -> bool {
+        self.spawn_foot_at(unit, mode, slot, bridge, None)
+    }
+
+    pub(super) fn spawn_foot_at(
+        &mut self, unit: Unit, mode: u8, slot: u8, bridge: bool, report: Option<u16>,
+    ) -> bool {
         let Unit { id, x, y, .. } = unit;
         if id == 0 || unit.hp <= 0 || unit.kind != KIND_INFANTRY
             || !matches!(mode, super::MOBILITY_LAND | super::MOBILITY_AMPHIBIOUS)
@@ -353,7 +359,7 @@ impl Battle {
         }
         self.write_bridge_flag(pos, bridge);
         self.infantry_claim_at(id, x, y, Some(slot));
-        self.register_arrival(id, None)
+        self.register_arrival(id, report)
     }
 
     /// Transfer a descending passenger to a real walkable ground slot.
@@ -394,10 +400,15 @@ impl Battle {
         self.reinforce_at(unit, mode, Some(Interior::Selling(source)), None)
     }
 
-    pub fn scatter_survivor(&mut self, id: u32) {
+    /// Exclude the collapsing foundation even if culling already freed it.
+    pub(super) fn scatter_survivor(
+        &mut self, ui: usize, draw: u8, (left, top, w, h): (i32, i32, i32, i32),
+    ) {
         use super::infantry_scatter::Scatter;
-        let Some(ui) = self.index_of(id) else { return };
-        if let Some(Scatter::Nearby(x, y) | Scatter::Move(x, y)) = self.undirected_scatter(ui, None) {
+        let order = self.scatter_with_roll(ui, draw, |_, x, y| {
+            x >= left && x < left + w && y >= top && y < top + h
+        });
+        if let Some(Scatter::Nearby(x, y) | Scatter::Move(x, y)) = order {
             self.agents[ui].order = Order::Move { x, y };
         }
     }

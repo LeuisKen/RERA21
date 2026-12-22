@@ -169,9 +169,9 @@ impl Battle {
             .map_or(0, |v| usize::from(v.armor.min(10)));
         let amount = mul_millipercent(weapon.damage.saturating_neg(), weapon.verses[armor]);
         let dose = Self::scale_q16(amount, self.veteran_damage_q16(self.units[ui].id));
-        let delay = self.effective_rof_delay(self.units[ui].id, weapon.rof);
+        let rof = weapon.rof;
         if self.heal_hitpoints(target, dose) {
-            self.agents[ui].cooldown = self.full_rearm(delay);
+            self.agents[ui].cooldown = self.full_rearm(self.units[ui].id, None, rof);
         }
         if dose <= 0 || self.units[ti].hp >= self.unit_max_hp(ti) {
             self.agents[ui].order = Order::Idle;

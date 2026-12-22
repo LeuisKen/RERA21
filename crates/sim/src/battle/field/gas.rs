@@ -1,6 +1,6 @@
 //! Gas released by an animation. Each puff has an independent damage clock.
 //! Particles hit the occupants of their current cell, without an extra splash.
-use super::{Battle, GasParticle, GasPending, LEPTONS};
+use super::{Battle, GasParticle, GasPending, GroundEffect, LEPTONS};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,30 +39,45 @@ pub struct GasSample {
 impl Battle {
     pub fn set_death_gas(&mut self, profiles: Vec<GasProfile>, emitters: Vec<GasEmitter>) {
         self.field.gas_profiles = profiles;
-        self.field.gas_emitters = emitters;
+        let slots = &mut self.field.gas_emitters;
+        slots.clear();
+        for source in emitters {
+            let i = usize::from(source.infantry_death);
+            if i >= slots.len() {
+                slots.resize(i + 1, None);
+            }
+            slots[i] = Some(source);
+        }
     }
 
-    pub(in crate::battle) fn emit_death_gas(&mut self, ui: usize, code: u8) {
-        let Some(&source) = self
-            .field
-            .gas_emitters
-            .iter()
-            .find(|e| e.infantry_death == code)
-        else {
+    pub fn set_death_marks(&mut self, marks: Vec<Option<GroundEffect>>) {
+        self.field.death_marks = marks;
+    }
+
+    /// The same animation visit releases particles and then resolves its
+    /// ground mark. Keep that ordering even for simultaneous casualties.
+    pub(in crate::battle) fn emit_death_effect(
+        &mut self,
+        code: u8,
+        [x, y, z]: [i32; 3],
+        grounded: bool,
+    ) {
+        let slot = usize::from(code);
+        let source = self.field.gas_emitters.get(slot).copied().flatten();
+        let mark = self.field.death_marks.get(slot).copied().flatten().filter(|_| grounded);
+        let Some(delay) = source.map(|e| e.delay).or_else(|| mark.map(|m| m.delay)) else {
             return;
         };
-        let Some(profile) = self.field.gas_profiles.get(usize::from(source.profile)) else {
-            return;
-        };
-        let ([x, y, z], _) = self.surface_position_at(ui);
         // The first animation frame follows the death step.
         self.field.gas_pending.push(GasPending {
-            tick: self.tick.saturating_add(source.delay).saturating_add(1),
-            count: source.count,
-            profile: Some(source.profile),
-            damage: profile.damage,
-            period: profile.period.max(1),
-            lifetime: profile.lifetime.max(1),
+            tick: self.tick.saturating_add(delay).saturating_add(1),
+            count: source.map_or(0, |e| e.count),
+            profile: source.map(|e| e.profile),
+            mark,
+            // The particle profile supplies damage and lifetime at birth.
+            damage: 0,
+            period: 0,
+            lifetime: 0,
             x_lep: x + LEPTONS / 2,
             y_lep: y + LEPTONS / 2,
             z_lep: z,
@@ -107,7 +122,7 @@ impl Battle {
         let mut pending = 0;
         for i in 0..self.field.gas_pending.len() {
             let e = self.field.gas_pending[i];
-            if e.tick > self.tick || e.profile.is_some() != animated {
+            if e.tick > self.tick || (e.profile.is_some() || e.mark.is_some()) != animated {
                 self.field.gas_pending[pending] = e;
                 pending += 1;
                 continue;
@@ -130,6 +145,13 @@ impl Battle {
                     damage_period: e.period,
                     damage_left: e.period,
                 });
+            }
+            if let Some(effect) = e.mark {
+                self.field_apply_ground_effect(
+                    e.x_lep.div_euclid(LEPTONS),
+                    e.y_lep.div_euclid(LEPTONS),
+                    effect,
+                );
             }
         }
         self.field.gas_pending.truncate(pending);

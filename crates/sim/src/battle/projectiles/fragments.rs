@@ -270,19 +270,25 @@ impl Battle {
         };
         let explosion = loss.explosion.and_then(|i| profile.explosions_ticks.get(i)).copied();
         if structure {
+            let variants = profile.explosions;
             let (w, h) = self.footprint(target).map_or((1, 1), |fp| (fp.w, fp.h));
             if w >= 2 && h >= 2 {
                 // The location cell anchors the mark. Both dimensions still
                 // advance the shared stream before the burn/crater choice.
                 self.scenario_rng.range(0..=(w as u32 - 2));
                 self.scenario_rng.range(0..=(h as u32 - 2));
-                loss.foundation_burn = Some(self.scenario_rng.range(0..=99) < 50);
+                let burn = self.scenario_rng.range(0..=99) < 50;
+                // The foundation claims its cells and selects the variant
+                // before any of the per-cell blast positions are rolled.
+                let unit = self.units[ui];
+                if !self.unit_on_bridge(target) {
+                    self.field_resolve_mark(unit.x, unit.y, burn, true, true);
+                }
             }
-            if profile.explosions > 0 {
+            if variants > 0 {
                 // Resolve all draws in foundation order before any art lookup.
                 // The open refinery berth has no foundation, even under a bib.
                 let berth = self.has_refinery_dock(target);
-                let variants = profile.explosions;
                 loss.bursts.reserve((w * h) as usize);
                 for y in 0..h {
                     for x in 0..w {
@@ -290,11 +296,10 @@ impl Battle {
                             continue;
                         }
                         let byte = self.scenario_rng.next_u32() as u8;
-                        let yaw = u16::from(byte) * 45 + 270 * 32;
-                        let (dx, dy) = crate::battle::turret::flight_vector(yaw, 64);
+                        let center = [origin[0] + x * 256, origin[1] + y * 256, origin[2]];
+                        let position = self.radial_point(center, 64, byte);
                         let delay = self.scenario_rng.range(0..=3);
                         let index = self.scenario_rng.next_u32() as usize % variants;
-                        let position = [origin[0] + x * 256 + dx, origin[1] + y * 256 + dy, origin[2]];
                         loss.bursts.push(crate::combat::debris::BuildingBurst {
                             position, index, delay, animation_id: 0,
                         });

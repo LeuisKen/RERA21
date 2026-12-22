@@ -73,6 +73,17 @@ pub struct FieldOverlay {
     pub wall_hp: u16,
 }
 
+/// Terrain effect resolved at the middle of an animation. Dimensions and
+/// timing come from the animation's art, the available marks from the map.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GroundEffect {
+    pub crater: bool,
+    pub scorch: bool,
+    pub big: bool,
+    pub wide: bool,
+    pub delay: u32,
+}
+
 /// Ground smudge (crater / burn).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FieldSmudge {
@@ -84,6 +95,21 @@ pub struct FieldSmudge {
     pub height: u8,
     pub crater: bool,
     pub burn: bool,
+}
+
+#[derive(Default)]
+struct MarkCatalog {
+    width: usize,
+    allowed: Vec<bool>,
+    rows: Vec<FieldSmudge>,
+    candidates: Vec<FieldSmudge>,
+}
+
+impl MarkCatalog {
+    fn accepts(&self, x: usize, y: usize) -> bool {
+        x < self.width
+            && self.allowed.get(y.saturating_mul(self.width).saturating_add(x)) == Some(&true)
+    }
 }
 
 /// Flying debris shard (integer leptons / tick).
@@ -137,6 +163,7 @@ struct GasPending {
     tick: u32,
     count: u16,
     profile: Option<u16>,
+    mark: Option<GroundEffect>,
     x_lep: i32,
     y_lep: i32,
     z_lep: i32,
@@ -167,6 +194,7 @@ pub(super) struct Field {
     live_walls: usize,
     smudge_at: BTreeMap<(i16, i16), usize>,
     smudges: Vec<FieldSmudge>,
+    mark_catalog: MarkCatalog,
     debris: Vec<Debris>,
     gas: Vec<GasParticle>,
     gas_pending: Vec<GasPending>,
@@ -180,7 +208,8 @@ pub(super) struct Field {
     ambient_wait: Option<u16>,
     globals: FieldGlobals,
     gas_profiles: Vec<GasProfile>,
-    gas_emitters: Vec<GasEmitter>,
+    gas_emitters: Vec<Option<GasEmitter>>,
+    death_marks: Vec<Option<GroundEffect>>,
     /// Reused ground-occupant ids for one cell (radiation / gas / crates / debris).
     pub(super) cell_scratch: Vec<u32>,
     /// Reused accumulator when walking a small cell radius.
@@ -457,11 +486,92 @@ impl Battle {
 
     // --- Smudges ------------------------------------------------------------
 
+    /// Install the scenario's terrain mask and ordered mark types without
+    /// disturbing marks already placed by the map or restored from a save.
+    pub fn field_configure_marks(
+        &mut self,
+        width: usize,
+        allowed: Vec<bool>,
+        rows: Vec<FieldSmudge>,
+    ) {
+        self.field.mark_catalog = MarkCatalog {
+            width,
+            allowed,
+            candidates: Vec::with_capacity(rows.len()),
+            rows,
+        };
+    }
+
+    /// Resolve a mark when its source reaches the ground. A large mark can
+    /// lie under a structure. A wide impact accepts all sizes. In either
+    /// case, size is a preference among legal footprints of the same family.
+    pub fn field_resolve_mark(
+        &mut self,
+        x: i32,
+        y: i32,
+        burn: bool,
+        large: bool,
+        wide: bool,
+    ) -> bool {
+        let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) else {
+            return false;
+        };
+        if !self.field.mark_catalog.accepts(x as usize, y as usize) {
+            return false;
+        }
+        let mut candidates = core::mem::take(&mut self.field.mark_catalog.candidates);
+        candidates.clear();
+        let mut preferred = false;
+        let mut previous = None;
+        for index in 0..self.field.mark_catalog.rows.len() {
+            let row = self.field.mark_catalog.rows[index];
+            if !(if burn { row.burn } else { row.crater }) {
+                continue;
+            }
+            let fits = if large {
+                row.width > 1 && row.height > 1
+            } else {
+                wide || (row.width == 1 && row.height == 1)
+            };
+            if preferred && !fits {
+                continue;
+            }
+            let mark = FieldSmudge { x, y, ..row };
+            // Adjacent variants normally share a footprint. Check it once
+            // while preserving catalog order, including custom mixed sizes.
+            let size = (row.width, row.height);
+            let clear = match previous {
+                Some((last, clear)) if last == size => clear,
+                _ => self.mark_footprint_clear(mark, large),
+            };
+            previous = Some((size, clear));
+            if !clear {
+                continue;
+            }
+            if fits && !preferred {
+                preferred = true;
+                candidates.clear();
+            }
+            candidates.push(mark);
+        }
+        let pick = self.field_choose_mark(&candidates);
+        self.field.mark_catalog.candidates = candidates;
+        pick.is_some_and(|mark| self.field_add_smudge(mark))
+    }
+
     /// Resolve a mixed scorch/crater animation once, before looking at the
     /// ground or at the number of usable art variants.
     pub fn field_mark_is_burn(&mut self, scorch: bool, crater: bool) -> bool {
         const HIGHEST: u32 = i32::MAX as u32 - 1;
         scorch && (!crater || self.scenario_rng.range(0..=HIGHEST) <= HIGHEST / 2)
+    }
+
+    pub fn field_apply_ground_effect(&mut self, x: i32, y: i32, effect: GroundEffect) -> bool {
+        if !effect.scorch && !effect.crater {
+            return false;
+        }
+        let burn = self.field_mark_is_burn(effect.scorch, effect.crater);
+        self.field_resolve_mark(x, y, burn, !burn && effect.big, effect.wide)
     }
 
     /// Only the filtered, placeable list participates in the scenario draw.
@@ -509,19 +619,30 @@ impl Battle {
     /// A contact may add a mark only to bare ground. An existing mark and
     /// any multi-cell extension have equal priority over a later explosion.
     pub fn field_can_place_mark(&mut self, mark: FieldSmudge) -> bool {
+        self.mark_footprint_clear(mark, false)
+    }
+
+    fn mark_footprint_clear(&mut self, mark: FieldSmudge, under_structure: bool) -> bool {
         if !(mark.crater || mark.burn) || mark.width == 0 || mark.height == 0 {
             return false;
         }
-        self.ensure_occupancy();
+        if !under_structure {
+            self.ensure_occupancy();
+        }
         for dy in 0..mark.height {
             for dx in 0..mark.width {
                 let x = i32::from(mark.x) + i32::from(dx);
                 let y = i32::from(mark.y) + i32::from(dy);
                 if !self.in_bounds(x, y)
+                    || (self.field.mark_catalog.width != 0
+                        && !self.field.mark_catalog.accepts(x as usize, y as usize))
                     || self.field.overlay_blocks_crate(x, y)
                     || self.field.smudge_at.contains_key(&(x as i16, y as i16))
                 {
                     return false;
+                }
+                if under_structure {
+                    continue;
                 }
                 let mut ids = core::mem::take(&mut self.field.cell_scratch);
                 self.collect_ground_at_cell(x, y, &mut ids);
@@ -712,6 +833,7 @@ impl Battle {
         self.field.gas_pending.push(GasPending {
             tick,
             count: u16::from(count),
+            mark: None,
             damage,
             period: damage_period.max(1),
             lifetime: lifetime.max(1),
@@ -788,6 +910,72 @@ mod tests {
     use super::*;
     use crate::battle::{KIND_INFANTRY, SIDE_PLAYER, Unit, default_hp};
     use alloc::vec;
+
+    #[test]
+    fn foundation_chooses_its_footprint_before_the_first_blast() {
+        use crate::battle::{KIND_BASE, UnitAbilityBind};
+        use crate::combat::debris::Profile;
+        let base = Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 100, kind: KIND_BASE };
+        let mut battle = Battle::new(5, 5, vec![base], vec![false; 25]);
+        assert!(battle.reserve_structure(1, 2, 2));
+        assert!(battle.configure_abilities(1, UnitAbilityBind {
+            type_key: 3, ..Default::default()
+        }));
+        battle.set_loss_profiles(BTreeMap::from([(
+            3,
+            Profile { explosions: 4, ..Default::default() },
+        )]));
+        let mark = |kind, burn: bool| FieldSmudge {
+            x: 0, y: 0, kind, width: 2, height: 2, crater: !burn, burn,
+        };
+        battle.field_configure_marks(5, vec![true; 25], vec![
+            mark(1, true),
+            mark(2, false),
+            FieldSmudge { width: 1, height: 1, ..mark(5, false) },
+            mark(3, true),
+            mark(4, false),
+        ]);
+        // Normal impacts cannot put a mark beneath a standing building.
+        assert!(!battle.field_resolve_mark(1, 1, false, false, true));
+        battle.seed_scenario(3);
+        let mut expected = battle.scenario_rng.clone();
+        let burn = expected.range(0..=99) < 50;
+        let first = if burn { 1 } else { 2 };
+        let kind = first + 2 * expected.range(0..=1) as u16;
+        battle.admit_combat_loss(0);
+        assert_eq!(battle.field_smudges(), &[FieldSmudge { x: 1, y: 1, ..mark(kind, burn) }]);
+        let bursts = &battle.combat_loss(1).unwrap().bursts;
+        assert_eq!(bursts.len(), 4);
+        for burst in bursts {
+            expected.next_u32(); // heading
+            assert_eq!(burst.delay, expected.range(0..=3));
+            assert_eq!(burst.index, expected.next_u32() as usize % 4);
+        }
+        // The mark is already present when the next cell effect is visited.
+        assert!(!battle.field_resolve_mark(2, 2, burn, true, true));
+        assert_eq!(battle.scenario_rng, expected);
+    }
+
+    #[test]
+    fn catalog_install_respects_authored_cells_and_rejects_blocked_extensions() {
+        let mut b = Battle::new(4, 4, vec![], vec![false; 16]);
+        let small = FieldSmudge {
+            x: 0, y: 0, kind: 1, width: 1, height: 1, crater: false, burn: true,
+        };
+        let existing = FieldSmudge { x: 2, y: 2, ..small };
+        assert!(b.field_add_smudge(existing));
+        let pair = FieldSmudge { width: 2, height: 2, kind: 2, ..small };
+        let mut allowed = vec![true; 16];
+        allowed[5] = false;
+        b.field_configure_marks(4, allowed, vec![pair, small, FieldSmudge { kind: 3, ..pair }]);
+        let expected = b.scenario_rng.clone();
+        assert!(!b.field_resolve_mark(2, 2, true, true, true));
+        assert!(!b.field_resolve_mark(1, 1, true, true, true));
+        assert!(!b.field_resolve_mark(0, 0, false, true, true));
+        assert!(b.field_resolve_mark(0, 0, true, true, true));
+        assert_eq!(b.field_smudges(), &[existing, small]);
+        assert_eq!(b.scenario_rng, expected);
+    }
 
     #[test]
     fn marks_share_the_scenario_stream_and_only_draw_for_real_choices() {
@@ -931,6 +1119,73 @@ mod tests {
     }
 
     #[test]
+    fn each_death_releases_its_particles_before_choosing_its_ground_mark() {
+        let mut b = Battle::new(4, 2, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+        ], vec![false; 8]);
+        b.seed_scenario(3);
+        b.field_configure_marks(4, vec![true; 8], (1..=6).map(|kind| FieldSmudge {
+            x: 0, y: 0, kind, width: 1, height: 1, crater: false, burn: true,
+        }).collect());
+        b.set_death_gas(vec![GasProfile { lifetime: 1000, ..Default::default() }],
+            vec![GasEmitter { infantry_death: 8, profile: 0, count: 3, delay: 2 }]);
+        let mut marks = vec![None; 9];
+        let effect = GroundEffect { delay: 2, scorch: true, ..Default::default() };
+        marks[7] = Some(effect);
+        marks[8] = Some(effect);
+        b.set_death_marks(marks);
+        let mut expected = b.scenario_rng.clone();
+        for (i, code) in [8, 8, 7].into_iter().enumerate() {
+            b.units[i].hp = 0;
+            b.combat_fell(i, code);
+        }
+        b.tick = 2;
+        b.tick_gas();
+        assert!(b.field_smudges().is_empty() && b.field.gas.is_empty());
+        assert_eq!(b.scenario_rng, expected);
+        b.tick = 3;
+        b.tick_gas();
+        assert_eq!((b.field.gas.len(), b.field_smudges().len()), (6, 3));
+        for i in 0..3 {
+            if i < 2 {
+                for p in &b.field.gas[i * 3..i * 3 + 3] {
+                    let roll = (expected.next_u32() as i32).unsigned_abs();
+                    assert_eq!(p.remaining, 1000 + (roll % 1000) as u16);
+                }
+            }
+            let mark = b.field_smudges()[i];
+            assert_eq!((mark.x, mark.y), (i as i16, 0));
+            assert_eq!(mark.kind, expected.range(1..=6) as u16);
+        }
+        assert_eq!(b.scenario_rng, expected);
+        assert!(b.field.gas_pending.is_empty());
+    }
+
+    #[test]
+    fn elevated_death_retains_particles_without_a_ground_mark_draw() {
+        let mut b = Battle::new(2, 2, vec![], vec![false; 4]);
+        b.field_configure_marks(2, vec![true; 4], (1..=2).map(|kind| FieldSmudge {
+            x: 0, y: 0, kind, width: 1, height: 1, crater: true, burn: false,
+        }).collect());
+        b.set_death_gas(vec![GasProfile { lifetime: 3, ..Default::default() }],
+            vec![GasEmitter { infantry_death: 3, profile: 0, count: 1, delay: 0 }]);
+        let mut marks = vec![None; 4];
+        marks[3] = Some(GroundEffect { crater: true, ..Default::default() });
+        b.set_death_marks(marks);
+        let mut expected = b.scenario_rng.clone();
+        expected.next_u32();
+        b.emit_death_effect(3, [0, 0, 512], false);
+        b.tick = 1;
+        b.tick_gas();
+        assert_eq!(b.field.gas.len(), 1);
+        assert_eq!(b.field.gas[0].z_lep, 512);
+        assert!(b.field_smudges().is_empty());
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
     fn death_gas_waits_for_animation_then_doses_every_occupant_and_chains_once() {
         let mut b = Battle::new(6, 2, vec![
             u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
@@ -998,7 +1253,7 @@ mod tests {
             lifetime: 1, period: 60, start_frame: 23, ..Default::default()
         }], vec![]);
         b.field.gas_pending.push(GasPending {
-            tick: 1, count: 1, profile: Some(0), x_lep: LEPTONS - 1,
+            tick: 1, count: 1, profile: Some(0), mark: None, x_lep: LEPTONS - 1,
             y_lep: LEPTONS / 2, z_lep: 5, damage: 5, period: 1, lifetime: 1,
         });
         let hp = b.units[0].hp;

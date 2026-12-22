@@ -459,7 +459,7 @@ impl Art {
         source
     }
 
-    fn damage_plan(&mut self, lib: &Library, tid: &str) -> Option<DamagePlan> {
+    fn damage_plan(&mut self, lib: &Library, tid: &str, unit_kind: u8) -> Option<DamagePlan> {
         let systems = self.rules.get(tid, "DamageParticleSystems")?.to_owned();
         let (x, y, z) =
             parse_fire_flh(self.rules.get(tid, "DamageSmokeOffset")).unwrap_or_default();
@@ -478,7 +478,8 @@ impl Art {
                 if let Some(style) = SparkStyle::read(&self.rules, system, kind) {
                     plan.sparks.push(Rc::new(style));
                 }
-            } else if behavior.eq_ignore_ascii_case("Smoke")
+            } else if unit_kind == KIND_BUILDING
+                && behavior.eq_ignore_ascii_case("Smoke")
                 && flag_yes(self.rules.get(system, "Spawns"))
             {
                 if let Some(source) = self.particle_source(lib, system) {
@@ -508,7 +509,7 @@ impl Art {
                 continue;
             };
             if !self.effects.particles.plans.contains_key(tid) {
-                let plan = self.damage_plan(lib, tid);
+                let plan = self.damage_plan(lib, tid, unit.kind);
                 self.effects.particles.plans.insert(tid.to_owned(), plan);
             }
             self.effects.particles.observe(unit, tid, now);
@@ -568,24 +569,26 @@ impl Art {
         cam: (i32, i32),
         session: &rera21_match::battle::BattleSession,
     ) {
-        for particle in session.refinery_smoke() {
-            if !self.effects.detail.admits(particle.damaging) {
-                continue;
-            }
+        let refinery = session.refinery_smoke().filter_map(|particle| {
             let (cx, cy) = smoke_cell(particle.cell, particle.offset);
             if !session.explored_cell(cx, cy) {
-                continue;
+                return None;
             }
             let (x, y) = particle.cell;
             let [dx, dy, dz] = particle.offset;
             let floor = i32::from(land.z_at(x, y)) * 104 + land.rise(x, y, 0, 0);
-            let (wx, wy) = crate::motion::project_leptons(
-                f64::from(x * 256) + f64::from(dx),
-                f64::from(y * 256) + f64::from(dy),
-                f64::from(floor) + f64::from(dz),
-            );
-            let opacity = super::opacity_for_percent(particle.translucency);
-            let name = particle.image;
+            let position = [(x * 256).saturating_add(dx), (y * 256).saturating_add(dy), floor.saturating_add(dz)];
+            Some((particle.owner, particle.image, particle.damaging, position, particle.frame, particle.translucency))
+        });
+        let vehicles = session.vehicle_smoke().map(|p| {
+            (p.owner, p.image, p.damaging, p.position, p.frame, p.translucency)
+        });
+        for (owner, name, damaging, [x, y, z], frame, translucency) in refinery.chain(vehicles) {
+            if !self.effects.detail.admits(damaging) {
+                continue;
+            }
+            let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
+            let opacity = super::opacity_for_percent(translucency);
             let index = self.effects.particles.refinery.iter()
                 .position(|s| s.opacity == opacity && s.name == name)
                 .unwrap_or_else(|| {
@@ -596,7 +599,7 @@ impl Art {
                 });
             let fx = &mut self.effects;
             if let Some(clip) = &fx.particles.refinery[index].clip {
-                paint(c, &mut fx.drawn, clip, particle.owner, usize::from(particle.frame),
+                paint(c, &mut fx.drawn, clip, owner, usize::from(frame),
                     556 + wx - cam.0, 480 + wy - cam.1);
             }
         }

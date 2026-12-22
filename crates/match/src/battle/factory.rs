@@ -828,6 +828,10 @@ impl Factory {
         Ok(())
     }
 
+    pub(super) fn crew_prices(&self) -> PriceBook {
+        self.prices
+    }
+
     pub(super) fn structure_refund(&self, rules: &Rules, techno: &Techno) -> u32 {
         self.prices.structure_refund(rules, techno)
     }

@@ -146,6 +146,12 @@ impl Bend {
 }
 
 impl Track {
+    /// The current leg keeps its own payment even when the final cell has
+    /// already been reserved and the next leg's momentum was cleared.
+    pub(super) fn speed(&self) -> u16 {
+        self.speed
+    }
+
     pub(super) fn start_leg(&mut self, carry: i16, pace: u16, diagonal: bool) -> (u16, i16) {
         self.start = carry;
         self.speed = pace;

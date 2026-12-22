@@ -17,10 +17,7 @@ use alloc::vec::Vec;
 
 use crate::spatial::{Point, SpatialIndex};
 
-use super::{Battle, chebyshev, kind_stats};
-
-#[cfg(test)]
-use super::Unit;
+use super::{Battle, Unit, chebyshev, kind_stats};
 
 /// Stable traversal across index buckets: air first, then expanding ground
 /// rings. Each row pair is interleaved north/south, then west/east columns.
@@ -48,6 +45,8 @@ pub(super) struct TargetingState {
     contacts: Vec<Contact>,
     /// True only after a successful rebuild in the current auto-target phase.
     ready: bool,
+    /// Maximum reservation change since the current point table was built.
+    walk_margin: u16,
     /// Largest offset from a building's indexed anchor to its far side.
     structure_span: u16,
 }
@@ -62,6 +61,7 @@ impl TargetingState {
             points: Vec::new(),
             contacts: Vec::new(),
             ready: false,
+            walk_margin: 0,
             structure_span: 0,
         })
     }
@@ -79,6 +79,7 @@ impl Battle {
             return;
         };
         state.ready = false;
+        state.walk_margin = 0;
         state.points.clear();
         state.structure_span = self.structures.iter()
             .map(|f| f.w.max(f.h).clamp(0, i32::from(u16::MAX)) as u16)
@@ -107,6 +108,23 @@ impl Battle {
     pub(super) fn invalidate_targeting_index(&mut self) {
         if let Some(state) = self.targeting.as_mut() {
             state.invalidate();
+        }
+    }
+
+    /// A walker reserves at most one adjacent cell in its turn. Keep the
+    /// existing buckets conservative for subsequent searches instead of
+    /// rebuilding or rescanning the entire roster after each reservation.
+    pub(super) fn note_walker_reservation(&mut self, ui: usize, before: Unit) {
+        let after = self.units[ui];
+        if (before.x, before.y) == (after.x, after.y) {
+            return;
+        }
+        if let Some(state) = self.targeting.as_mut() {
+            if before.id == after.id && chebyshev(before.x, before.y, after.x, after.y) == 1 {
+                state.walk_margin = 1;
+            } else {
+                state.invalidate();
+            }
         }
     }
 
@@ -240,14 +258,17 @@ impl Battle {
             if origin.x < 0 || origin.y < 0 || origin.x >= self.width || origin.y >= self.height {
                 return None;
             }
-            let mut bound = radius?;
+            let mut bound = radius?.saturating_add(state.walk_margin);
             if self.is_ground_drive(attacker) {
                 bound = bound.saturating_add(1).saturating_add(state.structure_span.max(1));
             }
             for p in state.grid.candidates(origin.x as u16, origin.y as u16, bound) {
                 let i = p.id as usize;
                 let u = self.units.get(i)?;
-                if u.x != i32::from(p.x) || u.y != i32::from(p.y) {
+                if (u.x != i32::from(p.x) || u.y != i32::from(p.y))
+                    && (!self.agents[i].walk_visited || state.walk_margin == 0
+                        || chebyshev(u.x, u.y, i32::from(p.x), i32::from(p.y)) > 1)
+                {
                     return None;
                 }
                 collect(i);
@@ -339,7 +360,8 @@ impl Battle {
         if let Some(state) = self.targeting.as_ref().filter(|s| s.ready)
             && let Ok(r) = u16::try_from(radius)
         {
-            let r = r.saturating_add(1).saturating_add(state.structure_span.max(1));
+            let r = r.saturating_add(1).saturating_add(state.structure_span.max(1))
+                .saturating_add(state.walk_margin);
             for p in state.grid.candidates(origin.x as u16, origin.y as u16, r) {
                 visit(p.id as usize);
             }
@@ -786,6 +808,32 @@ mod tests {
             b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER),
             Some(2)
         );
+    }
+
+    #[test]
+    fn guard_index_includes_a_walk_reservation_but_rejects_a_jump() {
+        let mut b = Battle::new(
+            40, 4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(40, 4),
+        );
+        assert!(b.configure(2, range_spec(4)));
+        b.prepare_targeting_index();
+        let before = b.units[0];
+        b.test_set_unit_xy(1, 1, 0);
+        b.agents[0].walk_visited = true;
+        b.note_walker_reservation(0, before);
+        let scan = b.nearest_living_in_weapon_range_scan(1, SIDE_PLAYER);
+        assert_eq!(scan, Some(1));
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(1, SIDE_PLAYER), Some(scan));
+
+        let prior = b.units[0];
+        b.test_set_unit_xy(1, 10, 0);
+        b.note_walker_reservation(0, prior);
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(1, SIDE_PLAYER), None);
     }
 
     #[test]

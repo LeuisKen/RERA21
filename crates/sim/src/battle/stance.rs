@@ -139,6 +139,9 @@ impl Battle {
         if let Some(i) = self.index_of(id) {
             self.agents[i].area_slot = slot.filter(|s| *s < 2);
             self.agents[i].area_pending = false;
+            if self.agents[i].area_slot.is_none() && self.agents[i].order == Order::AreaUnload {
+                self.agents[i].order = Order::Idle;
+            }
         }
     }
 
@@ -146,8 +149,29 @@ impl Battle {
         let u = self.units[i];
         let a = &self.agents[i];
         u.hp > 0 && u.side == side && a.area_slot.is_some() && a.cooldown == 0
-            && !a.area_pending && !self.is_controlled(u.id) && !self.is_berserk(u.id)
+            && !a.area_pending && a.order != Order::AreaUnload
+            && !self.is_controlled(u.id) && !self.is_berserk(u.id)
             && !self.is_warped(u.id) && !self.factory_delivering(i)
+    }
+
+    /// Deployment holds a self-cell target. Once acquired, the weapon can
+    /// rearm and fire between mission visits. On a shared turn the weapon
+    /// takes its reload draw before the mission schedules its next visit.
+    pub(super) fn visit_area_unload(&mut self, ui: usize) {
+        if self.chrono_frozen(ui) || self.missed_contact_visit(self.units[ui].id) {
+            return;
+        }
+        if self.agents[ui].cooldown == 0 {
+            self.agents[ui].area_pending = true;
+            self.visit_weapon_release(ui);
+            self.agents[ui].area_pending = false;
+        }
+        if self.tick >= self.agents[ui].scan.visit {
+            // DeployFire vehicles have a separate cadence from passenger unloading.
+            const DEPLOY_FIRE_INTERVAL: u32 = 14;
+            let interval = self.next_mission_interval(DEPLOY_FIRE_INTERVAL);
+            self.agents[ui].scan.visit = self.tick.saturating_add(interval);
+        }
     }
 
     /// Shared side-aware toggle: brace weapon swap or area-fire rad deploy.
@@ -163,16 +187,12 @@ impl Battle {
             return self.toggle_rad_deploy_for(side, id);
         }
         if self.area_ready(side, i) {
-            let u = self.units[i];
-            // A vehicle deploying its area weapon holds the firing mission.
-            // Reuse the ordinary fixed-cell order so movement, stop and a
-            // new target all supersede it without a second persistent clock.
-            if u.kind == super::KIND_TANK
-                && self.agents[i].area_slot.is_some_and(|slot| self.warhead_effects(id, slot).psychedelic)
-            {
-                self.assign_attack_order(i, Order::AttackGround { x: u.x, y: u.y });
+            if self.units[i].kind == super::KIND_TANK {
+                self.assign_attack_order(i, Order::AreaUnload);
+                self.agents[i].scan.visit = self.tick.saturating_add(1);
+            } else {
+                self.agents[i].area_pending = true;
             }
-            self.agents[i].area_pending = true;
             return true;
         }
         if !self.toggle_stance_eligible_for(side, i) {

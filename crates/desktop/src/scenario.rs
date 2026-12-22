@@ -288,8 +288,9 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         session.apply_opening_remainders(plan);
     }
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
-        let animations = |field: &str| hud_rules.get("General", field).unwrap_or("")
-            .split(',').map(str::trim).filter(|name| !name.is_empty());
+        let animations = |field: &'static str| rera21_match::rules::general_animations(
+            field, hud_rules.get("General", field).unwrap_or_default(),
+        );
         let clouds: Vec<_> = animations("WeatherConClouds").map(|name| {
             let (count, step, _) = smudges::power_art(lib, ini, name);
             (count, step)

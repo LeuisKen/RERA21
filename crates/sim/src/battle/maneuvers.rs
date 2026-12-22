@@ -508,6 +508,42 @@ impl Battle {
         }
     }
 
+    /// Dispatch the mission before the next object starts its turn. A walker
+    /// can reserve a sub-cell during that visit, immediately after its timer.
+    pub(super) fn visit_mobile_mission(&mut self, ui: usize) {
+        if self.agents[ui].order == Order::AreaUnload {
+            self.visit_area_unload(ui);
+            return;
+        }
+        self.visit_infantry_discharge(ui);
+        let a = &self.agents[ui];
+        if a.ingress_visit != 0 || a.maneuver == Maneuver::WalkMove {
+            self.ensure_occupancy();
+            let before = self.units[ui];
+            self.resolve_movers(ui..ui + 1, false);
+            self.agents[ui].walk_visited = true;
+            self.note_walker_reservation(ui, before);
+            return;
+        }
+        let hunting = self.timed_ground_hunter(ui);
+        if hunting {
+            self.visit_ground_hunt(ui);
+        } else if a.motion.parked_guard {
+            self.poll_jumpjet_guard(ui);
+        } else if a.ground_guard.is_some() {
+            self.visit_ground_guard(ui);
+        }
+        self.visit_mobile_search(ui);
+        // A hunter with a firing position checks its weapon after its mission,
+        // before the next object's search. Units still closing distance need
+        // the post-movement pass to evaluate their new position.
+        if hunting && self.agents[ui].firing_goal.is_none()
+            && matches!(self.agents[ui].order, Order::Attack { .. })
+        {
+            self.visit_weapon_release(ui);
+        }
+    }
+
     /// Drive Advance / Hold against the current targeting index (read-only queries).
     /// Called after [`Battle::prepare_targeting_index`] and before [`Battle::base_defense`].
     /// Armed workers are owned by the shared harvest return / slave path — Hold/Advance
@@ -526,18 +562,17 @@ impl Battle {
             if self.agents[ui].opportunity_fire {
                 self.visit_opportunity(ui);
             }
+            let pending = !self.campaign
+                || !self.ground_hunt.as_ref().is_some_and(|h| h.dispatched.get(ui) == Some(&true));
             if self.agents[ui].worker {
+                if pending {
+                    self.visit_placed_miner_guard(ui);
+                }
                 continue;
             }
-            // Guard visits precede this object's passive target search.
-            if self.timed_ground_hunter(ui) {
-                self.visit_ground_hunt(ui);
-            } else if self.agents[ui].motion.parked_guard {
-                self.poll_jumpjet_guard(ui);
-            } else if self.agents[ui].ground_guard.is_some() {
-                self.visit_ground_guard(ui);
+            if pending {
+                self.visit_mobile_mission(ui);
             }
-            self.visit_mobile_search(ui);
             match self.agents[ui].maneuver {
                 Maneuver::None => {}
                 Maneuver::ChargeApproach { target }
@@ -625,7 +660,8 @@ impl Battle {
                     self.agents[ui].retaliate = false;
                 }
             }
-            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. } | Order::Unfold { .. } => {
+            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. }
+            | Order::AreaUnload | Order::Unfold { .. } => {
                 // Explicit orders supersede advance. Their issuers clear the maneuver.
             }
         }
@@ -654,7 +690,8 @@ impl Battle {
                     self.agents[ui].order = Order::Guard { target };
                 }
             }
-            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. } | Order::Unfold { .. } => {}
+            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. }
+            | Order::AreaUnload | Order::Unfold { .. } => {}
         }
     }
 

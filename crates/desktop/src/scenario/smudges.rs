@@ -158,6 +158,11 @@ pub(super) fn configure(
         }
         marks.animation(name, e);
     }
+    for code in 3..=10 {
+        if let Some(name) = crate::art::death_name(rules, code) {
+            marks.infantry(code, name.trim());
+        }
+    }
     for list in ["VehicleTypes", "AircraftTypes", "BuildingTypes"] {
         for (_, id) in rules.section(list).unwrap_or_default() {
             let id = id.trim();

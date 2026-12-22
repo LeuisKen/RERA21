@@ -752,8 +752,12 @@ impl Battle {
     /// Runs once per tick before combat so the fire gate sees pre-turn facing.
     /// Hull-only (no turret) units in range also start a body turn toward the target.
     pub(super) fn aim_turrets(&mut self) {
-        for ui in 0..self.units.len() {
-            if self.units[ui].hp <= 0 {
+        self.aim_weapons_in(0..self.units.len());
+    }
+
+    pub(super) fn aim_weapons_in(&mut self, actors: core::ops::Range<usize>) {
+        for ui in actors {
+            if self.units[ui].hp <= 0 || self.agents[ui].scan.visited_release {
                 continue;
             }
             if let Some(turret) = self.agents[ui].turret {
@@ -839,7 +843,7 @@ impl Battle {
                             Some(yaw32_from_delta(delta.0, delta.1))
                         }
                     }
-                    Order::Idle | Order::Move { .. } | Order::Unfold { .. } => rest,
+                    Order::Idle | Order::AreaUnload | Order::Move { .. } | Order::Unfold { .. } => rest,
                 };
                 if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
                     if tur.aim.is_some() {

@@ -1,20 +1,11 @@
 //! Persistent, cosmetic ground changes. Resolve the animation before shroud
 //! filtering so the result is independent of the camera and presentation rate.
 use super::{BattleSession, CombatVisualKind, FieldSmudge};
+pub use rera21_sim::battle::GroundEffect;
 use std::collections::HashMap;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct GroundEffect {
-    pub crater: bool,
-    pub scorch: bool,
-    pub big: bool,
-    pub wide: bool,
-    pub delay: u32,
-}
 
 #[derive(Clone, Copy)]
 struct Pending {
-    foundation: bool,
     due: u32,
     animation_id: u64,
     x: i32,
@@ -25,7 +16,6 @@ struct Pending {
 impl Pending {
     fn new(tick: u32, x: i32, y: i32, effect: GroundEffect, animation_id: u64) -> Option<Self> {
         (effect.crater || effect.scorch).then_some(Self {
-            foundation: false,
             due: tick.saturating_add(effect.delay),
             animation_id,
             x,
@@ -76,10 +66,10 @@ pub struct GroundMarks {
     allowed: Vec<bool>,
     types: Vec<FieldSmudge>,
     animations: HashMap<[u8; 16], GroundEffect>,
+    infantry: Vec<Option<GroundEffect>>,
     losses: HashMap<String, Vec<GroundEffect>>,
     lightning: Option<GroundEffect>,
     pending: Vec<Pending>,
-    eligible: Vec<FieldSmudge>,
 }
 
 fn key(name: &str) -> [u8; 16] {
@@ -109,6 +99,18 @@ impl GroundMarks {
             self.animations.insert(key(name), effect);
         }
     }
+
+    /// A death code names the same clip used for the sprite and particles.
+    /// Only clips with a declared ground effect need a simulation slot.
+    pub fn infantry(&mut self, code: u8, animation: &str) {
+        let Some(&effect) = self.animations.get(&key(animation)) else { return };
+        let i = usize::from(code);
+        if i >= self.infantry.len() {
+            self.infantry.resize(i + 1, None);
+        }
+        self.infantry[i] = Some(effect);
+    }
+
     pub fn vehicle<'a>(&mut self, name: &str, animations: impl Iterator<Item = &'a str>) {
         let choices: Vec<_> = animations
             .map(|s| self.animations.get(&key(s)).copied().unwrap_or_default())
@@ -118,25 +120,30 @@ impl GroundMarks {
         }
     }
 
+    /// Move the terrain mask and ordered catalog once. Structure losses need
+    /// them during damage resolution, before the animation pass takes place.
+    fn bind(&mut self, battle: &mut rera21_sim::battle::Battle) {
+        battle.set_death_marks(std::mem::take(&mut self.infantry));
+        battle.field_configure_marks(
+            self.width,
+            std::mem::take(&mut self.allowed),
+            std::mem::take(&mut self.types),
+        );
+    }
+
     fn settle(&mut self, battle: &mut rera21_sim::battle::Battle, tick: u32) {
-        let Self {
-            pending,
-            types,
-            allowed,
-            width,
-            eligible,
-            ..
-        } = self;
-        let clear = |x: i32, y: i32| {
-            let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
-                return false;
-            };
-            x < *width && allowed.get(y.saturating_mul(*width).saturating_add(x)) == Some(&true)
-        };
         // Stable iteration lets the first animation reaching its middle
         // claim the footprint. Later effects cannot overwrite the mark.
-        pending.retain(|mark| {
+        self.pending.retain(|mark| {
             match mark.ready(tick, |id| battle.impact_logic_age(id)) {
+                Some(false) if mark.animation_id != 0 && mark.effect.delay != 0 => {
+                    // The clip is known now. Resolve its later middle in the
+                    // same ordered pass as debris and smoke, even offscreen.
+                    battle.schedule_ground_contact(
+                        mark.animation_id, mark.due, mark.x, mark.y, mark.effect,
+                    );
+                    return false;
+                }
                 Some(false) => return true,
                 None => return false,
                 Some(true) => {}
@@ -144,54 +151,17 @@ impl GroundMarks {
             let Pending { x, y, effect, .. } = *mark;
             // The animation resolves its family even on ground that rejects
             // all marks. The subsequent variant draw needs a placeable list.
-            let burn = battle.field_mark_is_burn(effect.scorch, effect.crater);
-            if !clear(x, y) {
-                return false;
-            }
-            let force = mark.foundation || (!burn && effect.big);
-            let mut preferred = false;
-            eligible.clear();
-            for &row in types.iter() {
-                if !(if burn { row.burn } else { row.crater }) {
-                    continue;
-                }
-                // Size ranks the placeable candidates, it does not veto
-                // the only fitting footprint of the chosen family.
-                let fits_size = if force {
-                    row.width > 1 && row.height > 1
-                } else {
-                    effect.wide || (row.width == 1 && row.height == 1)
-                };
-                if preferred && !fits_size {
-                    continue;
-                }
-                let mark = FieldSmudge {
-                    x: x as i16,
-                    y: y as i16,
-                    ..row
-                };
-                if !(0..row.height)
-                    .all(|dy| (0..row.width).all(|dx| clear(x + i32::from(dx), y + i32::from(dy))))
-                    || !battle.field_can_place_mark(mark)
-                {
-                    continue;
-                }
-                if fits_size && !preferred {
-                    preferred = true;
-                    eligible.clear();
-                }
-                eligible.push(mark);
-            }
-            if let Some(pick) = battle.field_choose_mark(eligible) {
-                battle.field_add_smudge(pick);
-            }
+            battle.field_apply_ground_effect(x, y, effect);
             false
         });
     }
 }
 
 impl BattleSession {
-    pub fn configure_ground_marks(&mut self, marks: GroundMarks) {
+    pub fn configure_ground_marks(&mut self, mut marks: GroundMarks) {
+        if let Some(battle) = self.battle.as_mut() {
+            marks.bind(battle);
+        }
         self.ground_marks = marks;
     }
 
@@ -201,7 +171,7 @@ impl BattleSession {
 
     pub(super) fn settle_ground_marks(&mut self) {
         let marks = &mut self.ground_marks;
-        if marks.types.is_empty() {
+        if marks.animations.is_empty() {
             return;
         }
         let Some(battle) = self.battle.as_mut() else {
@@ -238,16 +208,16 @@ impl BattleSession {
                 .map_or(&[][..], Vec::as_slice);
             Some((e, loss, choices))
         }).flat_map(|(e, loss, choices)| {
-            let primary = match e.kind {
-                CombatVisualKind::BuildingDeath => loss.foundation_burn.map(|burn| Pending {
-                    foundation: true, due: e.tick, animation_id: 0, x: e.x, y: e.y,
-                    effect: GroundEffect { scorch: burn, crater: !burn, ..Default::default() },
-                }),
-                _ => loss.explosion.and_then(|i| {
+            // Structures place their foundation mark at destruction. Their
+            // individual blast clips still resolve on their animation clocks.
+            let primary = if matches!(e.kind, CombatVisualKind::VehicleDeath) {
+                loss.explosion.and_then(|i| {
                     let [x, y, _] = loss.origin;
                     Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256),
                         *choices.get(i)?, loss.explosion_id)
-                }),
+                })
+            } else {
+                None
             };
             let cells = loss.bursts.iter().filter_map(move |burst| {
                 let [x, y, _] = burst.position;
@@ -313,6 +283,19 @@ mod tests {
     }
 
     #[test]
+    fn death_codes_bind_by_animation_name_without_consuming_other_loss_slots() {
+        let mut marks = GroundMarks::default();
+        let effect = GroundEffect { scorch: true, delay: 17, ..Default::default() };
+        marks.animation("Burst", effect);
+        marks.infantry(3, "Missing");
+        marks.infantry(7, "BURST");
+        marks.infantry(8, "burst");
+        assert_eq!(marks.infantry[3], None);
+        assert_eq!(marks.infantry[7..], [Some(effect), Some(effect)]);
+        assert_eq!(marks.animations.get(&key("Burst")), Some(&effect));
+    }
+
+    #[test]
     fn shared_cell_and_family_draws_follow_animation_creation_order() {
         let mut marks = GroundMarks::new(
             4,
@@ -320,6 +303,7 @@ mod tests {
             vec![template(1, 1, false), template(2, 1, true)],
         );
         let mut battle = rera21_sim::battle::Battle::new(4, 1, vec![], vec![false; 4]);
+        marks.bind(&mut battle);
         battle.seed_scenario(2);
         let crater = GroundEffect {
             crater: true,
@@ -400,6 +384,7 @@ mod tests {
             ],
         );
         let mut b = rera21_sim::battle::Battle::new(4, 3, vec![], vec![false; 12]);
+        marks.bind(&mut b);
         let big = GroundEffect {
             crater: true,
             big: true,
@@ -438,6 +423,7 @@ mod tests {
             vec![template(1, 1, false), template(2, 2, true)],
         );
         let mut b = rera21_sim::battle::Battle::new(4, 3, vec![], vec![false; 12]);
+        marks.bind(&mut b);
         let e = GroundEffect {
             crater: true,
             scorch: true,
@@ -464,6 +450,7 @@ mod tests {
             vec![template(1, 1, false), template(2, 1, true)],
         );
         let mut battle = rera21_sim::battle::Battle::new(2, 1, vec![], vec![false; 2]);
+        marks.bind(&mut battle);
         battle.seed_scenario(2);
         let mixed = GroundEffect {
             crater: true,
@@ -503,6 +490,7 @@ mod tests {
             rows.push(template(3, 2, true));
             let mut marks = GroundMarks::new(3, vec![true; 9], rows);
             let mut battle = rera21_sim::battle::Battle::new(3, 3, vec![], vec![false; 9]);
+            marks.bind(&mut battle);
             marks.request(0, 0, 0, effect, 0);
             marks.settle(&mut battle, 0);
             assert_eq!(battle.field_smudges(), &[template(1, 1, true)]);

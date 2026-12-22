@@ -8,6 +8,7 @@ const INITIAL_DELAY: u32 = 45;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Duty {
     Guard,
+    PlacedMiner,
     Move,
     Assigned,
 }
@@ -48,6 +49,8 @@ pub(in crate::battle) struct PassiveScan {
     pub(in crate::battle) discharge_slot: Option<u8>,
     /// An engineer may approach a building on Guard without a Capture order.
     pub(in crate::battle) guard_approach: bool,
+    /// The current action stage already had its eligibility check this tick.
+    pub(in crate::battle) visited_release: bool,
 }
 
 impl PassiveScan {
@@ -63,6 +66,7 @@ impl PassiveScan {
             firing_at_id: 0,
             discharge_slot: None,
             guard_approach: false,
+            visited_release: false,
         }
     }
 
@@ -163,12 +167,56 @@ impl Battle {
         }
     }
 
+    /// Acquiring a target or moving aside after a hit is still part of Guard.
+    /// An explicit route, even to the very same cell, belongs to Move.
+    fn worker_guard_order(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        matches!(a.order, Order::Idle | Order::Guard { .. })
+            || (matches!(a.order, Order::Move { .. })
+                && a.maneuver == super::super::maneuvers::Maneuver::GuardMove)
+    }
+
     /// A stationary miner keeps its placed guard clock until a field mission
     /// takes over. Workers never use a passive target scan to drive that clock.
     pub fn visit_worker_guard(&mut self, id: u32) {
         let Some(i) = self.index_of(id) else { return };
         let agent = &self.agents[i];
-        if agent.worker && self.units[i].hp > 0 && matches!(agent.order, Order::Idle) {
+        if agent.worker && self.units[i].hp > 0 && self.worker_guard_order(i) {
+            self.visit_ground_guard(i);
+        }
+    }
+
+    /// A placed ore truck is a sentry until its own Guard visit can hand
+    /// control to Harvest. Check the dock roster only on a due computer visit.
+    /// No random choice belongs to the economic preparation pass.
+    pub fn prepare_placed_miner_guard(
+        &mut self, id: u32, owns_dock: impl FnOnce(&Self) -> bool,
+    ) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let a = &self.agents[i];
+        if !a.worker || self.units[i].hp <= 0 || !self.worker_guard_order(i)
+            || a.sleeping || a.hunting || a.ground_guard.is_none()
+            || a.scan.visit > self.tick.saturating_add(1) || self.guard_unavailable(i)
+        {
+            return false;
+        }
+        if self.computer_controlled(i) && owns_dock(self) {
+            return true;
+        }
+        if let Some(guard) = self.agents[i].ground_guard.as_mut() {
+            guard.duty = Duty::PlacedMiner;
+        }
+        false
+    }
+
+    /// The object pass preserves the map order relative to other guards.
+    /// All other worker missions remain owned by the economy dispatcher.
+    pub(in crate::battle) fn visit_placed_miner_guard(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        let Some(guard) = &mut a.ground_guard else { return };
+        if guard.duty != Duty::PlacedMiner { return; }
+        guard.duty = Duty::Guard;
+        if self.worker_guard_order(i) {
             self.visit_ground_guard(i);
         }
     }
@@ -188,6 +236,12 @@ impl Battle {
     #[inline]
     pub(in crate::battle) fn visit_foot_attack_mission(&mut self, ui: usize) {
         let a = &self.agents[ui];
+        // Hunt can hold an Attack target. Its search and mission interval
+        // belong together at the hunter's turn, even for a walking firer.
+        if a.hunting && self.timed_ground_hunter(ui) {
+            self.agents[ui].scan.foot_attack = FootAttack::Inactive;
+            return;
+        }
         if let Order::Attack { target } = a.order {
             if self.tick >= a.scan.visit && self.units[ui].hp > 0 && self.is_walking_infantry(ui) {
                 self.visit_walking_attack(ui, target);
@@ -668,6 +722,29 @@ mod tests {
     }
 
     #[test]
+    fn berserk_foot_hunter_keeps_the_search_and_mission_deadline_together() {
+        let mut b = foot_attack(true);
+        b.set_campaign(true);
+        b.configure_ground_hunt(21, 1, &[]);
+        assert!(b.status_berserk_start(0, 600));
+        b.tick = 2;
+        b.visit_ground_hunt(0);
+        assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+
+        b.tick = b.agents[0].scan.visit;
+        b.agents[0].cooldown = 10;
+        let mut expected = b.scenario_rng.clone();
+        b.tick_cooldowns();
+        assert_eq!(b.agents[0].scan.foot_attack, FootAttack::Inactive);
+        assert_eq!(b.agents[0].scan.visit, b.tick);
+        assert_eq!(b.scenario_rng, expected);
+        b.visit_mobile_mission(0);
+        assert_eq!(b.agents[0].scan.next, b.tick + 9 + expected.range(0..=2));
+        assert_eq!(b.agents[0].scan.visit, b.tick + 21 + expected.range(0..=2));
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
     fn a_reserved_doorway_does_not_restore_guard_before_the_body_arrives() {
         let mut b = foot_attack(true);
         let a = &mut b.agents[0];
@@ -785,6 +862,68 @@ mod tests {
             b.visit_opportunity(1);
             assert_eq!(b.weapon_order(1), route);
         }
+    }
+
+    #[test]
+    fn placed_miner_keeps_the_guard_deadline_until_a_dock_is_found() {
+        let mut b = scene(None);
+        b.set_campaign(true);
+        b.seed_scenario(3);
+        b.scenario_ground_guard(2, 26);
+        b.set_worker(2, true);
+        let mut expected = b.scenario_rng.clone();
+        let due = 1 + 26 + expected.range(0..=2);
+        assert!(!b.prepare_placed_miner_guard(2, |_| false));
+        b.tick = 1;
+        b.update_maneuvers();
+        assert_eq!(b.agents[1].scan.visit, due);
+        assert_eq!(b.scenario_rng, expected);
+        // A newly placed dock does not wake an outstanding Guard early.
+        b.tick = due - 2;
+        assert!(!b.prepare_placed_miner_guard(2, |_| panic!("premature dock check")));
+        b.tick += 1;
+        b.update_maneuvers();
+        assert_eq!(b.scenario_rng, expected);
+        // Harvest supersedes the next Guard visit, with no Guard rearm.
+        assert!(b.prepare_placed_miner_guard(2, |_| true));
+        b.tick += 1;
+        b.update_maneuvers();
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
+    fn placed_miner_keeps_guard_during_evasion_and_weapon_reload() {
+        use crate::battle::{LocomotorKind, maneuvers::Maneuver};
+        let mut b = scene(None);
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, LocomotorKind::Drive));
+        b.set_ground_move_ticks(14);
+        b.scenario_ground_guard(2, 26);
+        b.set_worker(2, true);
+        b.tick = 52;
+        b.agents[1].scan.visit = 53;
+        let mut expected = b.scenario_rng.clone();
+        let route = Order::Move { x: 3, y: 1 };
+        b.agents[1].order = route;
+        assert!(!b.prepare_placed_miner_guard(2, |_| panic!("player route")));
+        b.agents[1].maneuver = Maneuver::GuardMove;
+        assert!(!b.prepare_placed_miner_guard(2, |_| false));
+        b.tick += 1;
+        b.update_maneuvers();
+        let due = b.tick + 26 + expected.range(0..=2);
+        assert_eq!(b.agents[1].scan.visit, due);
+        assert_eq!(b.agents[1].order, route);
+        assert_eq!(b.scenario_rng, expected);
+        b.agents[1].maneuver = Maneuver::None;
+        b.agents[1].order = Order::Guard { target: 1 };
+        b.agents[1].cooldown = 11;
+        b.tick = due - 1;
+        assert!(!b.prepare_placed_miner_guard(2, |_| false));
+        b.tick = due;
+        b.update_maneuvers();
+        assert_eq!(b.agents[1].scan.visit, due + 11);
+        assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
+        assert_eq!(b.scenario_rng, expected);
     }
 
     #[test]

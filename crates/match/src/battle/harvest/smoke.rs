@@ -1,8 +1,11 @@
-//! The refinery opens physical emitters, once per nonempty chimney offset.
+//! Shared physical smoke rules for refinery vents and damaged vehicles.
 //! A smoke tick does not depend on the camera or on a renderer being present.
 use super::super::{BattleSession, MissionSections, RefinerySmoke, section_entry};
 use super::{Battle, Harvest};
-use rera21_sim::battle::smoke::{ONE, SmokeEmitter, SmokeProfile};
+use rera21_sim::battle::smoke::{
+    DamageSample, DamageSource, DamageVent, ONE, SmokeEmitter, SmokeProfile,
+};
+use std::sync::Arc;
 
 #[derive(Debug)]
 struct Vent {
@@ -77,20 +80,33 @@ impl BattleSession {
     pub fn refinery_smoke(&self) -> impl Iterator<Item = RefinerySmoke<'_>> {
         self.harvest.smoke.particles()
     }
+
+    pub fn vehicle_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
+        self.battle
+            .iter()
+            .flat_map(Battle::damage_smoke)
+            .filter(|sample| {
+                let [x, y, _] = sample.position;
+                self.explored_cell(
+                    x.saturating_add(128).div_euclid(256),
+                    y.saturating_add(128).div_euclid(256),
+                )
+            })
+    }
 }
 
 fn offset(value: &str) -> Option<[i32; 3]> {
     let mut parts = value.split(',').map(|n| n.trim().parse::<i32>().ok());
-    let xyz = [parts.next()??, parts.next()??, parts.next()??];
-    (!matches!(xyz, [0, 0, 0] | [128, 128, 0])).then_some(xyz)
+    Some([parts.next()??, parts.next()??, parts.next()??])
 }
 
 impl Harvest {
-    pub(crate) fn read_refinery_smoke(
+    pub(crate) fn read_smoke<'a>(
         &mut self,
         map: Option<&MissionSections>,
         rules: Option<&MissionSections>,
-    ) {
+        vehicles: impl Iterator<Item = &'a str>,
+    ) -> Vec<(&'a str, DamageVent)> {
         let get = |section: &str, key: &str| {
             map.and_then(|m| section_entry(m, section, key))
                 .or_else(|| rules.and_then(|r| section_entry(r, section, key)))
@@ -122,6 +138,35 @@ impl Harvest {
             .get(number("General", "WindDirection", -1) as usize)
             .copied()
             .unwrap_or((0_i32, 0_i32));
+        let smoke =
+            |id: &str| get(id, "BehavesLike").is_some_and(|s| s.eq_ignore_ascii_case("Smoke"));
+        let profile = |system: &str, particle: &str, lifetime: u32| {
+            let wind = number(particle, "WindEffect", 0);
+            let interval = number(system, "SpawnFrames", 0);
+            let max_ec = number(particle, "MaxEC", 0);
+            if interval <= 0 || max_ec <= 0 || lifetime == 0 {
+                return None;
+            }
+            let scalar = |key: &str| number(particle, key, 0).clamp(0, i32::from(u16::MAX)) as u16;
+            Some(SmokeProfile {
+                lifetime,
+                interval: interval as u32,
+                radius: number(system, "SpawnRadius", 0).clamp(0, i32::from(u16::MAX)) as u16,
+                slowdown: fixed(system, "Slowdown", 0),
+                cutoff: fixed(system, "SpawnCutoff", i64::MAX),
+                fade: fixed(system, "SpawnTranslucencyCutoff", i64::MAX),
+                max_ec: scalar("MaxEC"),
+                translucency: scalar("Translucency").min(100) as u8,
+                velocity: fixed(particle, "Velocity", 0),
+                deceleration: fixed(particle, "Deacc", 0),
+                wind: [wx.saturating_mul(wind), wy.saturating_mul(wind)],
+                start: scalar("StartStateAI"),
+                end: scalar("EndStateAI"),
+                advance: scalar("StateAIAdvance"),
+                delete_at_end: get(particle, "DeleteOnStateLimit")
+                    .is_some_and(|s| crate::rules::parse_bool(s, false)),
+            })
+        };
         for (name, entries) in map
             .into_iter()
             .chain(rules)
@@ -144,8 +189,6 @@ impl Harvest {
             let Some(particle) = get(system, "HoldsWhat") else {
                 continue;
             };
-            let smoke =
-                |id: &str| get(id, "BehavesLike").is_some_and(|s| s.eq_ignore_ascii_case("Smoke"));
             if !smoke(system) || !smoke(particle) {
                 continue;
             }
@@ -157,35 +200,14 @@ impl Harvest {
             ]
             .into_iter()
             .filter_map(|key| offset(get(name, key)?))
+            .filter(|xyz| !matches!(*xyz, [0, 0, 0] | [128, 128, 0]))
             .collect();
             if offsets.is_empty() {
                 continue;
             }
-            let wind = number(particle, "WindEffect", 0);
-            let interval = number(system, "SpawnFrames", 0);
-            let max_ec = number(particle, "MaxEC", 0);
-            let lifetime = number(name, "RefinerySmokeFrames", 25);
-            if interval <= 0 || max_ec <= 0 || lifetime <= 0 {
+            let lifetime = number(name, "RefinerySmokeFrames", 25).max(0) as u32;
+            let Some(profile) = profile(system, particle, lifetime) else {
                 continue;
-            }
-            let scalar = |key: &str| number(particle, key, 0).clamp(0, i32::from(u16::MAX)) as u16;
-            let profile = SmokeProfile {
-                lifetime: lifetime as u32,
-                interval: interval as u32,
-                radius: number(system, "SpawnRadius", 0).clamp(0, i32::from(u16::MAX)) as u16,
-                slowdown: fixed(system, "Slowdown", 0),
-                cutoff: fixed(system, "SpawnCutoff", i64::MAX),
-                fade: fixed(system, "SpawnTranslucencyCutoff", i64::MAX),
-                max_ec: scalar("MaxEC"),
-                translucency: scalar("Translucency").min(100) as u8,
-                velocity: fixed(particle, "Velocity", 0),
-                deceleration: fixed(particle, "Deacc", 0),
-                wind: [wx.saturating_mul(wind), wy.saturating_mul(wind)],
-                start: scalar("StartStateAI"),
-                end: scalar("EndStateAI"),
-                advance: scalar("StateAIAdvance"),
-                delete_at_end: get(particle, "DeleteOnStateLimit")
-                    .is_some_and(|s| crate::rules::parse_bool(s, false)),
             };
             self.smoke.vents.push(Vent {
                 building: name.clone(),
@@ -195,6 +217,64 @@ impl Harvest {
                 profile,
             });
         }
+
+        let threshold = |name: &str, default| {
+            get("AudioVisual", name)
+                .and_then(crate::rules::parse_millipercent)
+                .filter(|v| (0..=1000).contains(v))
+                .map(|v| v as u16)
+                .unwrap_or(default)
+        };
+        let yellow = threshold("ConditionYellow", 500);
+        let red = threshold("ConditionRed", 250);
+        let source = |system: &str| {
+            if !smoke(system)
+                || !get(system, "Spawns").is_some_and(|s| crate::rules::parse_bool(s, false))
+            {
+                return None;
+            }
+            let particle = get(system, "HoldsWhat")?;
+            if !smoke(particle) {
+                return None;
+            }
+            let lifetime = u32::try_from(number(system, "Lifetime", -1)).unwrap_or(u32::MAX);
+            Some(Arc::new(DamageSource {
+                image: get(particle, "Image").unwrap_or(particle).into(),
+                damaging: number(particle, "Damage", 0) != 0,
+                profile: profile(system, particle, lifetime)?,
+            }))
+        };
+        let mut cache = std::collections::BTreeMap::new();
+        let mut vents = Vec::new();
+        for name in vehicles {
+            let Some(systems) = get(name, "DamageParticleSystems") else {
+                continue;
+            };
+            // Candidates are collected from the end of the authored list.
+            // Preserve duplicates as weights and never include spark systems.
+            let sources: Vec<_> = systems
+                .split(',')
+                .rev()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .filter_map(|id| cache.entry(id).or_insert_with(|| source(id)).clone())
+                .collect();
+            if !sources.is_empty() {
+                let offset = get(name, "DamageSmokeOffset")
+                    .and_then(offset)
+                    .unwrap_or_default();
+                vents.push((
+                    name,
+                    DamageVent {
+                        offset,
+                        sources,
+                        yellow,
+                        red,
+                    },
+                ));
+            }
+        }
+        vents
     }
 }
 
@@ -202,6 +282,104 @@ impl Harvest {
 mod tests {
     use super::*;
     use rera21_sim::battle::{KIND_BASE, SIDE_PLAYER, Unit};
+
+    #[test]
+    fn vehicle_rules_filter_sparks_and_share_smoke_profiles_with_map_overrides() {
+        let sections = |rows: &[(&str, &[(&str, &str)])]| -> MissionSections {
+            rows.iter()
+                .map(|(id, keys)| {
+                    (
+                        (*id).into(),
+                        keys.iter()
+                            .map(|(k, v)| ((*k).into(), (*v).into()))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let rules = sections(&[
+            (
+                "AudioVisual",
+                &[("ConditionYellow", "45%"), ("ConditionRed", ".2")],
+            ),
+            (
+                "Tank",
+                &[("DamageParticleSystems", "SparkSys,SmallGreySSys")],
+            ),
+            (
+                "Scout",
+                &[("DamageParticleSystems", "SmallGreySSys,Second")],
+            ),
+            ("Gun", &[("DamageParticleSystems", "SparkSys")]),
+            ("SparkSys", &[("BehavesLike", "Spark"), ("Spawns", "yes")]),
+            (
+                "SmallGreySSys",
+                &[
+                    ("BehavesLike", "Smoke"),
+                    ("Spawns", "yes"),
+                    ("HoldsWhat", "SmallGreySmoke"),
+                    ("SpawnFrames", "10"),
+                    ("SpawnRadius", "5"),
+                    ("Slowdown", ".0025"),
+                    ("SpawnCutoff", "13"),
+                    ("SpawnTranslucencyCutoff", "12.5"),
+                ],
+            ),
+            (
+                "Second",
+                &[
+                    ("BehavesLike", "Smoke"),
+                    ("Spawns", "yes"),
+                    ("HoldsWhat", "SmallGreySmoke"),
+                    ("SpawnFrames", "1"),
+                    ("Lifetime", "5"),
+                ],
+            ),
+            (
+                "SmallGreySmoke",
+                &[
+                    ("BehavesLike", "Smoke"),
+                    ("Image", "SGRYSMK1"),
+                    ("MaxEC", "80"),
+                    ("Velocity", "9"),
+                    ("Deacc", ".05"),
+                    ("Translucency", "50"),
+                    ("EndStateAI", "20"),
+                    ("StateAIAdvance", "4"),
+                    ("DeleteOnStateLimit", "yes"),
+                ],
+            ),
+        ]);
+        let map = sections(&[("Tank", &[("DamageSmokeOffset", "128,128,0")])]);
+        let mut session = BattleSession::new();
+        let vents = session.harvest.read_smoke(
+            Some(&map),
+            Some(&rules),
+            ["Tank", "Scout", "Gun"].into_iter(),
+        );
+        assert_eq!(vents.len(), 2);
+        let tank = &vents[0].1;
+        assert_eq!(
+            (tank.yellow, tank.red, tank.offset),
+            (450, 200, [128, 128, 0])
+        );
+        assert_eq!(tank.sources.len(), 1);
+        assert_eq!(&*tank.sources[0].image, "SGRYSMK1");
+        let p = tank.sources[0].profile;
+        assert_eq!((p.interval, p.radius, p.lifetime), (10, 5, u32::MAX));
+        assert_eq!(
+            (p.slowdown, p.cutoff, p.fade),
+            (2500, 13 * ONE, 12 * ONE + ONE / 2)
+        );
+        assert_eq!(
+            (p.max_ec, p.velocity, p.deceleration),
+            (80, 9 * ONE, ONE / 20)
+        );
+        assert_eq!((p.end, p.advance, p.delete_at_end), (20, 4, true));
+        let scout = &vents[1].1;
+        assert_eq!(scout.sources[0].profile.lifetime, 5);
+        assert!(Arc::ptr_eq(&scout.sources[1], &tank.sources[0]));
+    }
 
     #[test]
     fn completed_empty_dump_opens_vents_once_and_smoke_survives_the_berth() {
@@ -265,7 +443,11 @@ mod tests {
         rules.general.unload_ticks = 7;
         rules.general.harvester_dump_ticks = 3;
         let mut s = BattleSession::new();
-        s.harvest.read_refinery_smoke(None, Some(&art));
+        assert!(
+            s.harvest
+                .read_smoke(None, Some(&art), std::iter::empty())
+                .is_empty()
+        );
         let mut b = Battle::new(
             16,
             16,

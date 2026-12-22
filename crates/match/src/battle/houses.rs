@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 struct House {
     name: String,
+    country: String,
     state: CampaignHouse,
     plan: Option<usize>,
     needs: [Vec<Need>; 3],
@@ -84,6 +85,7 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
         });
         houses.rows.push(House {
             name: name.to_ascii_uppercase(),
+            country: country.to_owned(),
             state,
             plan: None,
             needs: Default::default(),
@@ -139,6 +141,10 @@ pub(super) fn advance(battle: &mut Battle, mission: &mut Mission, rules: Option<
 }
 
 impl Houses {
+    pub(super) fn countries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.rows.iter().map(|h| (h.name.as_str(), h.country.as_str()))
+    }
+
     fn update(
         &mut self,
         battle: &mut Battle,

@@ -1,6 +1,7 @@
 //! Logical lifetime of a contact effect. Graphics may be hidden, skipped or
 //! rendered repeatedly without changing the order of the combat objects.
 use super::{Battle, Shot, ShotContact};
+use crate::battle::GroundEffect;
 use alloc::vec::Vec;
 
 #[derive(Debug, Default)]
@@ -67,13 +68,86 @@ impl Animation {
     }
 }
 
+/// Only animations with a delayed terrain effect reserve a contact.
+/// Their activation must interleave with moving debris and smoke systems.
+#[derive(Clone, Copy)]
+pub(super) struct GroundContact {
+    id: u64,
+    due: u32,
+    x: i32,
+    y: i32,
+    effect: GroundEffect,
+}
+
+#[derive(Default)]
+pub(super) struct GroundPass {
+    read: usize,
+    write: usize,
+}
+
+impl GroundPass {
+    pub(super) fn visit(&mut self, battle: &mut Battle, animation: Animation, done: bool) {
+        while let Some(&mark) = battle.projectiles.ground_contacts.get(self.read) {
+            if mark.id > animation.id {
+                break;
+            }
+            self.read += 1;
+            // A detached or expired animation cannot reach its middle.
+            if mark.id < animation.id || done {
+                continue;
+            }
+            if battle.tick_count() >= mark.due && animation.logical_age() >= mark.effect.delay {
+                battle.field_apply_ground_effect(mark.x, mark.y, mark.effect);
+            } else {
+                battle.projectiles.ground_contacts[self.write] = mark;
+                self.write += 1;
+            }
+        }
+    }
+
+    pub(super) fn finish(self, battle: &mut Battle) {
+        battle.projectiles.ground_contacts.truncate(self.write);
+    }
+}
+
 impl super::Projectiles {
     pub(in crate::battle) fn has_animation(&self, id: u64) -> bool {
-        self.animations.binary_search_by_key(&id, |row| row.id).is_ok()
+        self.animations
+            .binary_search_by_key(&id, |row| row.id)
+            .is_ok()
     }
 }
 
 impl Battle {
+    /// Bind the ground effect after its clip has been resolved. A clip that
+    /// was held during its first tick still starts at logical age zero.
+    pub fn schedule_ground_contact(
+        &mut self,
+        id: u64,
+        due: u32,
+        x: i32,
+        y: i32,
+        effect: GroundEffect,
+    ) {
+        if id == 0 || effect.delay == 0 || !self.projectiles.has_animation(id) {
+            return;
+        }
+        let contacts = &mut self.projectiles.ground_contacts;
+        let mark = GroundContact {
+            id,
+            due,
+            x,
+            y,
+            effect,
+        };
+        if contacts.last().is_none_or(|last| last.id <= id) {
+            contacts.push(mark);
+        } else {
+            let i = contacts.partition_point(|old| old.id <= id);
+            contacts.insert(i, mark);
+        }
+    }
+
     pub fn set_impact_timing(&mut self, timings: Vec<ImpactTiming>) {
         self.projectiles.timings = timings;
     }
@@ -190,6 +264,38 @@ impl Battle {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn ground_contact_waits_for_an_actual_visit_and_drops_when_clip_ends_early() {
+        let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
+        let mark = GroundEffect {
+            delay: 1,
+            scorch: true,
+            crater: true,
+            ..Default::default()
+        };
+        let early = b.queue_animation(1);
+        let held = b.queue_animation(5);
+        b.tick = 1;
+        b.visit_projectiles(0);
+        let mut rng = b.scenario_rng.clone();
+        // Arrival order can differ from creation order across sources.
+        b.schedule_ground_contact(held, 2, 0, 0, mark);
+        b.schedule_ground_contact(early, 2, 1, 0, mark);
+        b.tick = 2;
+        b.visit_projectiles(0);
+        assert_eq!(b.scenario_rng, rng);
+        assert_eq!(b.projectiles.ground_contacts.len(), 1);
+        assert_eq!(b.projectiles.ground_contacts[0].id, held);
+        b.tick = 3;
+        b.visit_projectiles(0);
+        rng.range(0..=i32::MAX as u32 - 1);
+        assert_eq!(b.scenario_rng, rng);
+        assert!(b.projectiles.ground_contacts.is_empty());
+        b.tick = 4;
+        b.visit_projectiles(0);
+        assert_eq!(b.scenario_rng, rng);
+    }
 
     #[test]
     fn expiry_defers_one_successor_without_retaining_an_extra_image() {

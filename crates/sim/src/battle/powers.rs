@@ -850,6 +850,148 @@ mod tests {
     }
 
     #[test]
+    fn building_burst_and_scorch_follow_the_same_clockwise_byte_heading() {
+        let battle = open(Vec::new());
+        let origin = [1024, 1280, 208];
+        for (heading, dx, dy) in [(0, 0, -1), (64, 1, 0), (128, 0, 1), (192, -1, 0)] {
+            for radius in [64, 128] {
+                let target = battle.radial_point(origin, radius.into(), heading);
+                assert_eq!(target, [1024 + radius * dx, 1280 + radius * dy, 208]);
+            }
+        }
+        let cell = |heading| {
+            let [x, y, _] = battle.radial_point(origin, 128, heading);
+            ((x + 128) >> 8, (y + 128) >> 8)
+        };
+        assert_eq!(cell(64), (5, 5));
+        assert_eq!(cell(128), (4, 6));
+        assert_eq!(cell(127), (4, 5));
+        assert_eq!(cell(129), (4, 5));
+    }
+
+    #[test]
+    fn lost_building_interleaves_quarters_and_marks_before_releasing_the_survivor() {
+        use crate::battle::field::FieldSmudge;
+        let mut b = open(vec![Unit { id: 1, side: SIDE_PLAYER, x: 4, y: 4, hp: 500, kind: KIND_BASE }]);
+        assert!(b.reserve_structure(1, 2, 2));
+        let mut globals = crate::battle::AbilityGlobals::default();
+        globals.crew.allied_divisor = 100;
+        globals.crew.allied_crew = 7;
+        b.set_ability_globals(globals);
+        b.configure_abilities(1, crate::battle::UnitAbilityBind {
+            crewed: true, type_key: 8, ..Default::default()
+        });
+        b.set_crew_types([(7, 125, MOBILITY_LAND)]);
+        b.set_crew_quotes(SIDE_PLAYER, 0, [(8, 125, false)]);
+        let mark = |kind, burn: bool| FieldSmudge {
+            x: 0, y: 0, kind, width: 1, height: 1, crater: !burn, burn,
+        };
+        b.field_configure_marks(12, vec![true; 144], vec![mark(1, true), mark(2, false)]);
+        let mut rng = b.scenario_rng.clone();
+        assert_ne!(rng.range(0..=2), 1);
+        let first = rng.range(0..=99) < 50;
+        rng.next_u32();
+        assert_eq!(rng.range(0..=2), 1);
+        rng.range(0..=99);
+        let report = rng.next_u32() as u16;
+        assert_eq!(rng.range(0..=3), 1);
+        let hp = rng.range(5..=125) as i32;
+        rng.range(0..=4);
+        let mut marks = vec![first];
+        for _ in 0..3 {
+            marks.push(rng.range(0..=99) < 50);
+            rng.next_u32();
+        }
+        assert!(b.power_destroy(1, 0));
+        assert_eq!(b.scenario_rng, rng);
+        assert_eq!(b.field_smudges().iter().map(|m| m.burn).collect::<Vec<_>>(), marks);
+        // On this frame the fourth open spot around (5,4) is (6,5).
+        // The three cells on the fallen building are still excluded.
+        b.tick = 4;
+        assert_eq!(b.place_next_crew(2), Some((7, SIDE_PLAYER)));
+        assert_eq!(b.agents[1].order, Order::Move { x: 6, y: 5 });
+        assert!(!b.has_crew_arrivals());
+        assert_eq!(b.scenario_rng, rng);
+        assert_eq!(b.unit_sub_cell(2), Some(2));
+        assert_eq!(b.units()[1], Unit { id: 2, side: SIDE_PLAYER, x: 5, y: 4, hp, kind: KIND_INFANTRY });
+        assert_eq!(b.agents[1].report_variant, report);
+        assert!(hp < 125);
+        b.set_ground_move_ticks(14);
+        assert!(b.configure(2, UnitSpec {
+            max_hp: 125, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 4, armor: 0,
+            verses: [1000; 11], secondary: None,
+        }));
+        assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Foot));
+        assert!(b.configure_motion(2, 100));
+        b.activate_survivor(2, 26);
+        assert_eq!(b.agents[1].maneuver, crate::battle::maneuvers::Maneuver::WalkMove);
+        assert_eq!(b.scenario_rng, rng);
+        b.visit_walk_move(1);
+        let due = b.tick + 14 + rng.range(0..=2);
+        assert_eq!(b.agents[1].scan.visit, due);
+        b.visit_walk_move(1);
+        assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn survivor_inherits_the_specific_mission_house_on_a_shared_side() {
+        let mut b = open(vec![Unit { id: 1, side: SIDE_ENEMY, x: 1, y: 2, hp: 500, kind: KIND_BASE }]);
+        assert!(b.reserve_structure(1, 6, 5));
+        b.assign_mission_house(1, 17);
+        let mut globals = crate::battle::AbilityGlobals::default();
+        globals.crew.soviet_divisor = 100;
+        globals.crew.soviet_crew = 13;
+        b.set_ability_globals(globals);
+        assert!(b.configure_abilities(1, crate::battle::UnitAbilityBind {
+            crewed: true, type_key: 8, ..Default::default()
+        }));
+        b.set_crew_types([(13, 125, MOBILITY_LAND)]);
+        b.set_crew_quotes(SIDE_ENEMY, 0, [(8, 250, false)]);
+        b.set_mission_crew_quotes(17, 1, [(8, 100, false)]);
+        assert!(b.power_destroy(1, 0));
+        assert_eq!(b.place_next_crew(2), Some((13, SIDE_ENEMY)));
+        assert_eq!(b.mission_house(2), Some(17));
+        assert!(!b.has_crew_arrivals());
+    }
+
+    #[test]
+    fn defeated_crew_leaves_ground_damage_without_exit_attempts() {
+        use crate::battle::field::FieldSmudge;
+        // Seat registration checks for a winner. Both sides must still be
+        // present when the losing house begins to remove its buildings.
+        let mut b = Battle::new(12, 12, vec![
+            Unit { id: 1, side: SIDE_ENEMY, x: 4, y: 4, hp: 500, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_PLAYER, x: 9, y: 9, hp: 500, kind: KIND_BASE },
+        ], vec![false; 144]);
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        assert!(b.reserve_structure(1, 2, 2));
+        let mut globals = crate::battle::AbilityGlobals::default();
+        globals.crew.allied_divisor = 100;
+        globals.crew.allied_crew = 7;
+        b.set_ability_globals(globals);
+        assert!(b.configure_abilities(1, crate::battle::UnitAbilityBind {
+            crewed: true, type_key: 8, ..Default::default()
+        }));
+        b.set_crew_types([(7, 125, MOBILITY_LAND)]);
+        b.set_crew_quotes(SIDE_ENEMY, 0, [(8, 125, false)]);
+        b.field_configure_marks(12, vec![true; 144], [false, true].into_iter().map(|burn| FieldSmudge {
+            x: 0, y: 0, kind: 1 + u16::from(burn), width: 1, height: 1, crater: !burn, burn,
+        }).collect());
+        b.mark_skirmish_eliminated(SIDE_ENEMY);
+        assert_eq!(b.winner, None);
+        assert!(b.skirmish_eliminated(SIDE_ENEMY));
+        let mut rng = b.scenario_rng.clone();
+        for _ in 0..4 {
+            rng.range(0..=99);
+            rng.next_u32();
+        }
+        assert!(b.power_destroy(1, 0));
+        assert_eq!(b.scenario_rng, rng);
+        assert!(!b.has_crew_arrivals());
+        assert!(!b.field_smudges().is_empty());
+    }
+
+    #[test]
     fn combat_crew_rolls_use_the_lost_foundation_once_without_presentation() {
         let roll = |crewed| {
             let mut b = open(vec![Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 2, hp: 500, kind: KIND_BASE }]);
@@ -861,19 +1003,26 @@ mod tests {
             let mut bind = crate::battle::UnitAbilityBind::default();
             bind.crewed = crewed;
             assert!(b.configure_abilities(1, bind));
+            b.set_crew_types([(7, 125, MOBILITY_LAND)]);
+            b.set_crew_quotes(SIDE_PLAYER, 0, [(0, 250, false)]);
             assert!(b.power_destroy(1, 0));
             assert!(!b.power_destroy(1, 0));
-            b.resolve_crew_sites(|_, _| Some((250, 0, false)));
-            b.resolve_crew_sites(|_, _| panic!("duplicate loss"));
             let mut out = Vec::new();
-            b.drain_survivors(&mut out);
+            while b.has_crew_arrivals() {
+                let id = out.len() as u32 + 2;
+                assert_eq!(b.place_next_crew(id), Some((7, SIDE_PLAYER)));
+                let u = *b.units().last().unwrap();
+                assert!((5..=125).contains(&u.hp));
+                assert!(matches!(b.unit_sub_cell(id), Some(2..=4)));
+                out.push(u);
+            }
             out
         };
         let plans = roll(true);
         assert_eq!(plans.len(), 2);
         assert_eq!(plans, roll(true));
         assert!(plans.iter().all(|p| (1..7).contains(&p.x) && (2..7).contains(&p.y)
-            && p.survivor_type == Some(7) && p.source == 1));
+            && p.kind == KIND_INFANTRY && p.side == SIDE_PLAYER));
         assert!(roll(false).is_empty());
     }
 

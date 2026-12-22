@@ -466,6 +466,9 @@ impl Game {
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
+        if self.hud.advance_notices() {
+            self.audio.general("messagechartyped");
+        }
         self.audio.advance(dt_ms);
         self.timing_ms = (0.0, 0.0);
         let dt_ms = if self.skip_frame_dt {
@@ -1635,6 +1638,9 @@ impl Game {
                         if let rera21_match::battle::CombatVisualKind::BunkerWalls { raised: true, vehicle } = event.kind {
                             self.input.park_vehicle(vehicle);
                         }
+                        if let rera21_match::battle::CombatVisualKind::Power(phase) = event.kind {
+                            self.hud.power_notice(phase, art);
+                        }
                         self.audio.loss(event, tid.as_deref(), land, self.cam);
                         art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
                     }
@@ -1989,6 +1995,7 @@ impl Game {
                 c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
             );
         }
+        self.hud.draw_notices(c);
         if let Some(result) = self.session.as_ref().and_then(BattleSession::skirmish_announcement) {
             self.hud.draw_skirmish_outcome(c, result, BATTLE_W, BAR_Y0);
         }

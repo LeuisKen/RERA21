@@ -550,7 +550,7 @@ impl Audio {
                     MissileLaunch => Some("eva_nuclearmissilelaunched"),
                     Mutate => Some("eva_geneticmutatoractivated"),
                     DominatorRise => Some("eva_psychicdominatoractivated"),
-                    StormStart => Some("eva_lightningstormcreated"),
+                    StormApproaching => Some("eva_lightningstormcreated"),
                     _ => None,
                 };
                 if let Some(key) = announcement { self.eva(key); }
@@ -570,7 +570,11 @@ impl Audio {
                     }
                     StormImpact { .. } => "weatherconboltexplosion",
                     MissileLaunch => "nuketakeoff",
-                    StormStart => "stormsound",
+                    StormApproaching => return,
+                    StormStart => {
+                        self.general("stormsound");
+                        return;
+                    }
                     SpyCamera => "spyplanecamera",
                     Warhead => "nukedetonation",
                     WarheadIntro => {

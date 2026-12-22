@@ -13,10 +13,13 @@ const DEFAULT_SCATTER_DELAY: u32 = 20;
 const DEFAULT_CELL_SPREAD: i32 = 8;
 const DEFAULT_SEPARATION: i32 = 3;
 const DEFAULT_CLOUD_TICKS: u32 = 60;
+/// Announcements repeat every fifteen game seconds of the countdown.
+const WARNING_INTERVAL: u32 = 15 * 15;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WeatherGlobals {
     pub deferment: u32,
+    pub print_text: bool,
     pub duration: u32,
     pub damage: i32,
     pub hit_delay: u32,
@@ -47,6 +50,7 @@ impl WeatherGlobals {
     ) -> Self {
         Self {
             deferment: deferment.unwrap_or(DEFAULT_DEFERMENT),
+            print_text: true,
             duration: duration.unwrap_or(DEFAULT_DURATION).max(1),
             damage: damage.unwrap_or(DEFAULT_DAMAGE).max(0),
             hit_delay: hit_delay.unwrap_or(DEFAULT_HIT_DELAY).max(1),
@@ -119,6 +123,13 @@ impl LightningEffect {
         let g = &globals.weather;
         if !self.visible() {
             if self.start_left > 0 {
+                // Only countdown transitions issue warnings. The initial value
+                // has not yet been reached by a transition, even for exact multiples.
+                if g.print_text && self.start_left < g.deferment
+                    && self.start_left.is_multiple_of(WARNING_INTERVAL)
+                {
+                    battle.power_visual(self.side, self.x, self.y, PowerPhase::StormApproaching);
+                }
                 self.start_left -= 1;
                 return false;
             }
@@ -126,20 +137,12 @@ impl LightningEffect {
             if g.deferment > 0 {
                 battle.begin_storm_outage(self.side, self.end_left);
             }
-            battle.power_visual(self.side, self.x, self.y, PowerPhase::StormStart);
+            if g.print_text {
+                battle.power_visual(self.side, self.x, self.y, PowerPhase::StormStart);
+            }
         }
 
         self.clouds.retain(|cloud| battle.impact_logic_age(cloud.animation).is_some());
-        if self.end_left == 0 { return self.clouds.is_empty(); }
-        self.end_left -= 1;
-        let frame = battle.tick_count();
-        if frame.is_multiple_of(g.hit_delay.max(1)) {
-            self.spawn_cloud(self.x, self.y, g, battle);
-        }
-        if g.scatter_delay != 0 && g.cell_spread > 0 && frame.is_multiple_of(g.scatter_delay)
-            && let Some((x, y)) = self.pick_scatter(battle, g) {
-            self.spawn_cloud(x, y, g, battle);
-        }
         self.end_left == 0 && self.clouds.is_empty()
     }
 
@@ -166,6 +169,21 @@ impl LightningEffect {
                 super::strikes::power_blast(battle, self.side, 0, x, y, g.damage, wh);
                 battle.finish_lightning(self.side, x, y, before, &g.metallic);
             }
+        }
+        // The environment visits the outgoing world frame before actors.
+        // Resolve all mature bolts before consuming the next cloud's draws.
+        // Inserting it here also gives it its first animation visit this step.
+        if !self.visible() || self.end_left == 0 {
+            return;
+        }
+        self.end_left -= 1;
+        let frame = battle.tick_count().saturating_sub(1);
+        if frame.is_multiple_of(g.hit_delay.max(1)) {
+            self.spawn_cloud(self.x, self.y, g, battle);
+        }
+        if g.scatter_delay != 0 && g.cell_spread > 0 && frame.is_multiple_of(g.scatter_delay)
+            && let Some((x, y)) = self.pick_scatter(battle, g) {
+            self.spawn_cloud(x, y, g, battle);
         }
     }
 
@@ -244,6 +262,43 @@ mod tests {
     }
 
     #[test]
+    fn warning_edges_follow_countdown_without_affecting_the_storm() {
+        use rera21_sim::battle::CombatVisualKind;
+        fn phases(delay: u32, print_text: bool) -> Vec<(u32, PowerPhase)> {
+            let rules = Rules::new(&BTreeMap::new());
+            let weather = WeatherGlobals {
+                deferment: delay,
+                print_text,
+                duration: 10,
+                hit_delay: u32::MAX,
+                ..Default::default()
+            };
+            let mut fx = LightningEffect::new(0, 2, 2, &weather);
+            let globals = PowerGlobals { weather, ..Default::default() };
+            let mut powers = Powers::default();
+            let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
+            let mut seen = Vec::new();
+            for step in 1..=delay + 2 {
+                battle.tick();
+                fx.tick(&mut battle, &rules, &globals, &mut powers);
+                assert_eq!(fx.visible(), step > delay);
+                for event in battle.combat_visuals() {
+                    if let CombatVisualKind::Power(phase) = event.kind {
+                        seen.push((event.tick, phase));
+                    }
+                }
+            }
+            seen
+        }
+        use PowerPhase::{StormApproaching, StormStart};
+        assert_eq!(phases(250, true), [(26, StormApproaching), (251, StormStart)]);
+        assert_eq!(phases(451, true), [(2, StormApproaching), (227, StormApproaching), (452, StormStart)]);
+        assert_eq!(phases(225, true), [(226, StormStart)]);
+        assert_eq!(phases(0, true), [(1, StormStart)]);
+        assert!(phases(250, false).is_empty());
+    }
+
+    #[test]
     fn lighting_waits_for_manifest_not_deferment() {
         let g = WeatherGlobals::parse(
             Some(3),
@@ -274,8 +329,12 @@ mod tests {
         assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers)); // → manifest
         assert!(fx.visible(), "manifest starts ion sky profile");
         battle.set_campaign(true);
+        assert!(fx.clouds.is_empty());
+        battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
+        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         let cloud = fx.clouds[0].animation;
-        for _ in 0..DEFAULT_CLOUD_TICKS {
+        assert_eq!(battle.impact_age(cloud), Some(0));
+        for _ in 1..DEFAULT_CLOUD_TICKS {
             battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
             assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         }
@@ -315,10 +374,16 @@ mod tests {
         battle.set_campaign(true);
         assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         assert!(fx.visible());
+        assert!(fx.clouds.is_empty());
+        assert_eq!(fx.end_left, 1);
+        battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
+        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         assert_eq!(fx.clouds.len(), 1);
         let animation = fx.clouds[0].animation;
         assert_eq!(fx.end_left, 0);
-        for age in 0..4 {
+        assert_eq!(battle.impact_age(animation), Some(0));
+        assert!(fx.clouds[0].strike_at.is_some());
+        for age in 1..4 {
             battle.tick_with_environment(|b| fx.discharge(b, &rules, &globals.weather));
             assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
             assert_eq!(battle.impact_age(animation), Some(age));

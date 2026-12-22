@@ -94,7 +94,7 @@ pub use entry::{BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
-    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, LightingState, WallMaterial,
+    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, WallMaterial,
     PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
 };
 pub use garrison::Quarters;
@@ -187,7 +187,7 @@ pub enum CombatVisualKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerPhase {
     Curtain, Shield, ShieldFading, Reveal, SpyCamera, Mutate, IonBlast(u64), DominatorRise, DominatorStrike,
-    StormStart,
+    StormApproaching, StormStart,
     StormCloud { variant: u16, lift: u16, animation: u64 },
     StormBolt { variant: Option<u16>, sound: Option<u16>, animation: u64 },
     StormImpact { animation: u64 },
@@ -492,6 +492,8 @@ enum Order {
     Idle,
     /// The vehicle still owns its cell. Team scripts poll the action themselves.
     Unfold { side: u8, facing: u8, scripted: bool },
+    /// Repeated deployment visits, independent of the weapon's reload.
+    AreaUnload,
     Move {
         x: i32,
         y: i32,
@@ -539,6 +541,8 @@ struct Agent {
     order: Order,
     cooldown: u16,
     move_cooldown: u16,
+    /// The walking mission may reserve its spot during the active object pass.
+    walk_visited: bool,
     /// Exclusive simulation deadline. Movement resets must not shorten a warp.
     warp_until: u32,
     sphere_recovery: u32,
@@ -665,6 +669,7 @@ fn idle_agent() -> Agent {
         order: Order::Idle,
         cooldown: 0,
         move_cooldown: 0,
+        walk_visited: false,
         warp_until: 0,
         sphere_recovery: 0,
         gripped: false,
@@ -895,6 +900,7 @@ pub struct Battle {
     entries: entry::Entries,
     /// Map field: radiation, crates, bridges, overlays (see [`field`]).
     field: field::Field,
+    damage_smoke: smoke::DamageSmoke,
     /// Queued player / script orders (see [`orders`]).
     order_bank: orders::OrderBank,
     /// Typed pulse subscription log (see [`events`]).
@@ -1005,6 +1011,7 @@ impl Battle {
             detection: detection::Detection::default(),
             entries: entry::Entries::default(),
             field: field::Field::default(),
+            damage_smoke: smoke::DamageSmoke::default(),
             order_bank: orders::OrderBank::default(),
             events: events::new_hub(),
         };
@@ -1405,14 +1412,17 @@ impl Battle {
                 } else {
                     infantry_code
                 };
-                self.emit_death_gas(ui, infantry_code);
+                // A stride reserves its destination before crossing the cell
+                // boundary. Freeze the contact point while the walker exists.
+                let (position, deck) = self.surface_position_at(ui);
+                let grounded = !deck && self.agents[ui].motion.bridge_fall < 30;
+                self.emit_death_effect(infantry_code, position, grounded);
                 let kind = if infantry_code == 9 {
                     // The animation owns the replacement. Keep its house and
                     // the ground slot even after the dead row is compacted.
                     let u = self.units[ui];
                     let slot = self.unit_sub_cell(u.id).unwrap_or(0);
                     let deck = self.unit_on_bridge(u.id);
-                    let position = self.surface_position_at(ui).0;
                     let animation = self.admit_animation(self.abilities.mutation.anim_duration.saturating_sub(1));
                     self.abilities.mutation.enqueue_mutation(
                         self.tick, u.id, animation, source, u.x, u.y, slot, deck, true,
@@ -1421,14 +1431,15 @@ impl Battle {
                 } else {
                     CombatVisualKind::InfantryDeath(infantry_code)
                 };
-                self.emit_visual(ui, kind);
+                self.emit_surface_loss(ui, kind, position, deck);
             }
             KIND_TANK if !matches!(self.agents[ui].mobility, MOBILITY_FLY | MOBILITY_WATER) => {
                 // Resolve the whole loss before visibility filtering. Drawing the
                 // wreck, skipping a frame or observing another house cannot
                 // change the next combat roll.
                 self.admit_combat_loss(ui);
-                self.emit_visual(ui, CombatVisualKind::VehicleDeath);
+                let (position, deck) = self.surface_position_at(ui);
+                self.emit_surface_loss(ui, CombatVisualKind::VehicleDeath, position, deck);
             }
             KIND_BASE => {
                 // The foundation and type row still exist here. Selling,
@@ -1441,23 +1452,24 @@ impl Battle {
         }
     }
 
-    fn emit_visual(&mut self, ui: usize, mut kind: CombatVisualKind) {
+    fn emit_surface_loss(&mut self, ui: usize, kind: CombatVisualKind, [x, y, _]: [i32; 3], deck: bool) {
         let mut unit = self.units[ui];
-        // Occupancy can already belong to the next cell during a drive.
-        // Shroud, lighting and ground marks use the actual loss position.
-        let on_deck = if let CombatVisualKind::WarpOut([x, y, _])
+        unit.x = (x + 128).div_euclid(256);
+        unit.y = (y + 128).div_euclid(256);
+        self.emit_visual_at(unit, deck, kind);
+    }
+
+    fn emit_visual(&mut self, ui: usize, kind: CombatVisualKind) {
+        let mut unit = self.units[ui];
+        if let CombatVisualKind::WarpOut([x, y, _])
             | CombatVisualKind::WarpArrival { position: [x, y, _], .. } = kind {
             unit.x = (x + 128).div_euclid(256);
             unit.y = (y + 128).div_euclid(256);
-            self.unit_on_bridge(unit.id)
-        } else if kind == CombatVisualKind::VehicleDeath {
-            let ([x, y, _], deck) = self.surface_position_at(ui);
-            unit.x = (x + 128).div_euclid(256);
-            unit.y = (y + 128).div_euclid(256);
-            deck
-        } else {
-            self.unit_on_bridge(unit.id)
-        };
+        }
+        self.emit_visual_at(unit, self.unit_on_bridge(unit.id), kind);
+    }
+
+    fn emit_visual_at(&mut self, unit: Unit, on_deck: bool, mut kind: CombatVisualKind) {
         let deck = self.terrain_grid()
             .and_then(|grid| grid.get(unit.x, unit.y))
             .filter(|cell| {
@@ -1555,6 +1567,7 @@ impl Battle {
                 Order::Attack { target } => [4, target, 0],
                 Order::Repair { target } => [5, target, 0],
                 Order::Guard { target } => [6, target, 0],
+                Order::AreaUnload => [7, a.scan.visit, 0],
             };
             for word in words {
                 mix(word);
@@ -1963,7 +1976,7 @@ impl Battle {
                 }
                 Some(OrderTarget::Attack { target })
             }
-            Order::Idle | Order::Unfold { .. } | Order::Guard { .. } => None,
+            Order::Idle | Order::AreaUnload | Order::Unfold { .. } | Order::Guard { .. } => None,
         }
     }
 
@@ -2004,6 +2017,7 @@ impl Battle {
     }
 
     fn tick_agent_clock(&mut self, ui: usize) {
+        self.agents[ui].walk_visited = false;
         self.visit_foot_attack_mission(ui);
         // Stride age depends on move_cooldown. Sample before spending it.
         self.remember_drive_target(ui);
@@ -2258,7 +2272,8 @@ impl Battle {
     // bridge membership, occupation, route advancement and stride timing.
     fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
         for ui in movers {
-            if self.units[ui].hp <= 0 || self.chrono_frozen(ui)
+            if core::mem::take(&mut self.agents[ui].walk_visited)
+                || self.units[ui].hp <= 0 || self.chrono_frozen(ui)
                 || self.missed_contact_visit(self.units[ui].id)
             {
                 continue;
@@ -2279,8 +2294,8 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
-            // Mission visits also run during a stride, before the first
-            // empty spot in the next cell can be reserved.
+            // Keep the mission interval and destination sub-cell choices
+            // adjacent in the object visit, even when orders overlap.
             if self.agents[ui].maneuver == maneuvers::Maneuver::WalkMove {
                 self.visit_walk_move(ui);
             }
@@ -2408,7 +2423,7 @@ impl Battle {
                     }
                     continue;
                 }
-                Order::Idle => None,
+                Order::Idle | Order::AreaUnload => None,
             };
             let Some((gx, gy)) = goal else {
                 continue;
@@ -2656,179 +2671,204 @@ impl Battle {
         });
     }
 
-    fn resolve_combat(&mut self) {
-        // A prior delayed impact may already have emitted reflected rays.
-        let prior = self.shot_buf.len();
-        // Units stay sorted by id; iterate in place. Move cadence never blocks fire.
-        for ui in 0..self.units.len() {
-            // A lost target, disabled unit or failed aim check interrupts the action.
-            let (previous_action, previous_slot) = if self.units[ui].kind == KIND_INFANTRY {
-                let scan = &mut self.agents[ui].scan;
-                let action = (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at));
-                (action, scan.discharge_slot.take())
-            } else {
-                ((0, 0), None)
-            };
-            if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
-                continue;
-            }
-            if self.chrono_frozen(ui) || self.grip_blocks_action(ui) {
-                continue;
-            }
-            if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
-                continue;
-            }
-            // Frenzy overrides passive house orders for its duration.
-            if matches!(self.units[ui].side, SIDE_ALLY | SIDE_NEUTRAL)
-                && !self.is_berserk(self.units[ui].id)
-            {
-                continue;
-            }
-            // Delivering factory products skip opportunity / ordered fire.
-            if self.factory_delivering(ui) {
-                continue;
-            }
-            let flight_infantry = self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
-            if core::mem::take(&mut self.agents[ui].area_pending) {
-                if self.agents[ui].cooldown == 0 && self.agents[ui].area_slot.is_some() {
-                    let u = self.units[ui];
-                    self.collect_shot(ui, u.id, u.x, u.y);
-                }
-                continue;
-            }
-            let target = match self.weapon_order(ui) {
-                Order::AttackGround { x, y } => {
-                    self.collect_ground_shot(ui, x, y);
-                    continue;
-                }
-                Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
-                _ => continue,
-            };
-            let Some(ti) = self.index_of(target) else {
-                self.release_weapon_contact(ui);
-                continue;
-            };
-            if self.units[ti].hp <= 0 {
-                self.release_weapon_contact(ui);
-                continue;
-            }
-            // Sustained actions own one live channel. Re-firing creates duplicate
-            // effects and a second projectile while the first is still tracking.
-            if self.holding_magnet(self.units[ui].id, target)
-                || self.drain_links().any(|link| link == (self.units[ui].id, target)) {
-                continue;
-            }
-            // Restorative fire has an independent relation and ammunition gate.
-            if matches!(self.agents[ui].order, Order::Repair { .. }) {
-                self.resolve_repair_fire(ui, ti);
-                continue;
-            }
-            // Explicit Attack C4: plant before the neutral / hostile fire gate; Guard never plants.
-            // Legal empty-neutral shelters plant here; other neutrals still idle below.
-            if matches!(self.agents[ui].order, Order::Attack { .. }) && self.c4_pair(ui, ti) {
-                self.plant_c4(ui, ti);
-                continue;
-            }
-            // A contact charge is an explicit utility order. It has no flight
-            // time and does not deal the weapon's nominal impact damage.
-            if matches!(self.agents[ui].order, Order::Attack { .. }) && self.charge_weapon_vs(ui, ti) {
-                if !self.charge_action_ready(ui, ti) {
-                    self.clear_maneuver(ui);
-                    self.release_weapon_contact(ui);
-                } else if self.agents[ui].cooldown == 0 && self.ivan_in_range(ui, ti)
-                    && self.turret_may_fire(ui, ti) && self.body_may_fire(ui, ti)
-                {
-                    if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
-                        let rof = weapon.rof;
-                        if self.units[ui].kind == KIND_INFANTRY {
-                            let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
-                            if !self.infantry_release_ready(ui, target, previous_action, delay) {
-                                continue;
-                            }
-                        }
-                        self.warhead_hit(ui, ti, 0, slot, None);
-                        if self.agents[ui].special.engineer {
-                            self.release_weapon_contact(ui);
-                            self.clear_maneuver(ui);
-                        }
-                        self.agents[ui].cooldown = rof;
-                    }
-                }
-                continue;
-            }
-            // Explicit orders against a neutral structure do not make its
-            // owner a combatant. Stop as soon as the building joins our side.
-            if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
-                self.release_weapon_contact(ui);
-                continue;
-            }
-            // Timed charge: refuse a second plant on an already-armed target.
-            if self.ivan_weapon_vs(ui, ti) && self.has_ivan_charge(self.units[ti].id) {
-                self.release_weapon_contact(ui);
-                continue;
-            }
-            if !self.has_weapon(ui) {
-                continue;
-            }
-            if self.units[ui].kind == KIND_BASE && !self.visit_mount(ui, target) {
-                continue;
-            }
-            if self.agents[ui].cooldown > 0 {
-                continue;
-            }
-            if !self.can_engage_target(ui, ti) {
-                self.release_weapon_contact(ui);
-                continue;
-            }
-            let in_range = if self.ivan_weapon_vs(ui, ti) {
-                self.ivan_in_range(ui, ti)
-            } else {
-                let dist = chebyshev(
-                    self.units[ui].x,
-                    self.units[ui].y,
-                    self.units[ti].x,
-                    self.units[ti].y,
-                );
-                self.in_attack_range(ui, ti, dist)
-            };
-            if !in_range || self.entering_firing_position(ui, ti) {
-                continue;
-            }
-            // Aim gates before turn: turret barrel, or hull when no turret is bound.
-            if !self.turret_may_fire(ui, ti) || !self.body_may_fire(ui, ti) {
-                continue;
-            }
-            // Mind-control primary: ownership transfer only — no damage / shot tracer.
-            if self.agents[ui].special.capacity > 0 {
-                let _ = self.control_fire(ui, ti);
-                continue;
-            }
-            // A designator requests aircraft. Its marker damage rounds to zero
-            // and never participates in HP resolution.
-            if self.agents[ui].wing_slots == 0 {
-                let (slot, damage) = self.slot_damage(ui, ti);
-                if damage <= 0 {
-                    continue;
-                }
-                if self.units[ui].kind == KIND_INFANTRY && !flight_infantry
-                    && self.agents[ui].mobility != MOBILITY_FLY
-                    && !self.ground_infantry_ready(ui, target, slot, previous_action, previous_slot)
-                {
-                    continue;
-                }
-            }
-            if self.units[ui].kind == KIND_BASE && !self.prepare_prism(ui, ti) {
-                continue;
-            }
-            if self.agents[ui].mobility == MOBILITY_FLY && !self.fixed_wing_can_fire(ui) {
-                continue;
-            }
-            if flight_infantry && !self.flight_infantry_ready(ui, target, previous_action) {
-                continue;
-            }
-            self.collect_shot(ui, self.units[ti].id, self.units[ti].x, self.units[ti].y);
+    /// Complete one weapon visit in scenario order. The pending projectile
+    /// remains in the normal impact queue. The main pass handles other actors.
+    fn visit_weapon_release(&mut self, ui: usize) {
+        if self.agents[ui].scan.visited_release || self.missed_contact_visit(self.units[ui].id) {
+            return;
         }
-        // Apply after collect so simultaneous fire is stable by attacker id order.
+        self.check_bursts_in(ui..ui + 1);
+        self.advance_spin_in(ui..ui + 1);
+        self.aim_weapons_in(ui..ui + 1);
+        let prior = self.shot_buf.len();
+        self.collect_actor_shot(ui);
+        self.fire_collected_shots(prior);
+        self.agents[ui].scan.visited_release = true;
+    }
+
+    fn resolve_combat(&mut self) {
+        // Collect remaining requests in id order without dispatching twice.
+        let prior = self.shot_buf.len();
+        for ui in 0..self.units.len() {
+            if core::mem::take(&mut self.agents[ui].scan.visited_release) {
+                continue;
+            }
+            self.collect_actor_shot(ui);
+        }
+        self.fire_collected_shots(prior);
+        self.expire_prism_charges();
+    }
+
+    fn collect_actor_shot(&mut self, ui: usize) {
+        // A lost target, disabled unit or failed aim check interrupts the action.
+        let (previous_action, previous_slot) = if self.units[ui].kind == KIND_INFANTRY {
+            let scan = &mut self.agents[ui].scan;
+            let action = (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at));
+            (action, scan.discharge_slot.take())
+        } else {
+            ((0, 0), None)
+        };
+        if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
+            return;
+        }
+        if self.chrono_frozen(ui) || self.grip_blocks_action(ui) {
+            return;
+        }
+        if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
+            return;
+        }
+        // Frenzy overrides passive house orders for its duration.
+        if matches!(self.units[ui].side, SIDE_ALLY | SIDE_NEUTRAL)
+            && !self.is_berserk(self.units[ui].id)
+        {
+            return;
+        }
+        // Delivering factory products skip opportunity / ordered fire.
+        if self.factory_delivering(ui) {
+            return;
+        }
+        let flight_infantry = self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
+        if core::mem::take(&mut self.agents[ui].area_pending) {
+            if self.agents[ui].cooldown == 0 && self.agents[ui].area_slot.is_some() {
+                let u = self.units[ui];
+                self.collect_shot(ui, u.id, u.x, u.y);
+            }
+            return;
+        }
+        let target = match self.weapon_order(ui) {
+            Order::AttackGround { x, y } => {
+                self.collect_ground_shot(ui, x, y);
+                return;
+            }
+            Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
+            _ => return,
+        };
+        let Some(ti) = self.index_of(target) else {
+            self.release_weapon_contact(ui);
+            return;
+        };
+        if self.units[ti].hp <= 0 {
+            self.release_weapon_contact(ui);
+            return;
+        }
+        // Sustained actions own one live channel. Re-firing creates duplicate
+        // effects and a second projectile while the first is still tracking.
+        if self.holding_magnet(self.units[ui].id, target)
+            || self.drain_links().any(|link| link == (self.units[ui].id, target)) {
+            return;
+        }
+        // Restorative fire has an independent relation and ammunition gate.
+        if matches!(self.agents[ui].order, Order::Repair { .. }) {
+            self.resolve_repair_fire(ui, ti);
+            return;
+        }
+        // Explicit Attack C4: plant before the neutral / hostile fire gate; Guard never plants.
+        // Legal empty-neutral shelters plant here; other neutrals still idle below.
+        if matches!(self.agents[ui].order, Order::Attack { .. }) && self.c4_pair(ui, ti) {
+            self.plant_c4(ui, ti);
+            return;
+        }
+        // A contact charge is an explicit utility order. It has no flight
+        // time and does not deal the weapon's nominal impact damage.
+        if matches!(self.agents[ui].order, Order::Attack { .. }) && self.charge_weapon_vs(ui, ti) {
+            if !self.charge_action_ready(ui, ti) {
+                self.clear_maneuver(ui);
+                self.release_weapon_contact(ui);
+            } else if self.agents[ui].cooldown == 0 && self.ivan_in_range(ui, ti)
+                && self.turret_may_fire(ui, ti) && self.body_may_fire(ui, ti)
+            {
+                if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
+                    let rof = weapon.rof;
+                    if self.units[ui].kind == KIND_INFANTRY {
+                        let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
+                        if !self.infantry_release_ready(ui, target, previous_action, delay) {
+                            return;
+                        }
+                    }
+                    self.warhead_hit(ui, ti, 0, slot, None);
+                    if self.agents[ui].special.engineer {
+                        self.release_weapon_contact(ui);
+                        self.clear_maneuver(ui);
+                    }
+                    self.agents[ui].cooldown = rof;
+                }
+            }
+            return;
+        }
+        // Explicit orders against a neutral structure do not make its
+        // owner a combatant. Stop as soon as the building joins our side.
+        if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
+            self.release_weapon_contact(ui);
+            return;
+        }
+        // Timed charge: refuse a second plant on an already-armed target.
+        if self.ivan_weapon_vs(ui, ti) && self.has_ivan_charge(self.units[ti].id) {
+            self.release_weapon_contact(ui);
+            return;
+        }
+        if !self.has_weapon(ui) {
+            return;
+        }
+        if self.units[ui].kind == KIND_BASE && !self.visit_mount(ui, target) {
+            return;
+        }
+        if self.agents[ui].cooldown > 0 {
+            return;
+        }
+        if !self.can_engage_target(ui, ti) {
+            self.release_weapon_contact(ui);
+            return;
+        }
+        let in_range = if self.ivan_weapon_vs(ui, ti) {
+            self.ivan_in_range(ui, ti)
+        } else {
+            let dist = chebyshev(
+                self.units[ui].x,
+                self.units[ui].y,
+                self.units[ti].x,
+                self.units[ti].y,
+            );
+            self.in_attack_range(ui, ti, dist)
+        };
+        if !in_range || self.entering_firing_position(ui, ti) {
+            return;
+        }
+        // Aim gates before turn: turret barrel, or hull when no turret is bound.
+        if !self.turret_may_fire(ui, ti) || !self.body_may_fire(ui, ti) {
+            return;
+        }
+        // Mind-control primary: ownership transfer only — no damage / shot tracer.
+        if self.agents[ui].special.capacity > 0 {
+            let _ = self.control_fire(ui, ti);
+            return;
+        }
+        // A designator requests aircraft. Its marker damage rounds to zero
+        // and never participates in HP resolution.
+        if self.agents[ui].wing_slots == 0 {
+            let (slot, damage) = self.slot_damage(ui, ti);
+            if damage <= 0 {
+                return;
+            }
+            if self.units[ui].kind == KIND_INFANTRY && !flight_infantry
+                && self.agents[ui].mobility != MOBILITY_FLY
+                && !self.ground_infantry_ready(ui, target, slot, previous_action, previous_slot)
+            {
+                return;
+            }
+        }
+        if self.units[ui].kind == KIND_BASE && !self.prepare_prism(ui, ti) {
+            return;
+        }
+        if self.agents[ui].mobility == MOBILITY_FLY && !self.fixed_wing_can_fire(ui) {
+            return;
+        }
+        if flight_infantry && !self.flight_infantry_ready(ui, target, previous_action) {
+            return;
+        }
+        self.collect_shot(ui, self.units[ti].id, self.units[ti].x, self.units[ti].y);
+    }
+
+    fn fire_collected_shots(&mut self, prior: usize) {
         // fire_shot owns cooldown, damage, and retaliation / counter-fire.
         // Compact in place: keep only shots that actually fired (w <= s).
         let n = self.shot_buf.len();
@@ -2907,7 +2947,6 @@ impl Battle {
             self.shot_buf.copy_within(n.., w);
             self.shot_buf.truncate(w + extra);
         }
-        self.expire_prism_charges();
     }
 
     fn cull_dead(&mut self) {

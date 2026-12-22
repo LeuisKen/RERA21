@@ -1413,7 +1413,7 @@ impl Battle {
                     }
                 }
                 Order::Move { x, y } | Order::AttackGround { x, y } => (x, y),
-                Order::Idle | Order::Unfold { .. } => continue,
+                Order::Idle | Order::AreaUnload | Order::Unfold { .. } => continue,
             };
             let Some(key) = SensorField::cell_key(tx, ty) else {
                 continue;

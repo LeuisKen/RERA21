@@ -1,7 +1,10 @@
 //! Drifting smoke. The emitter runs on the scenario frame grid and its
 //! particles continue moving after the source has stopped producing smoke.
-use super::Battle;
+use super::{Battle, KIND_TANK};
 use crate::time::scenario::ScenarioRng;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Fixed-point scale for rates and velocities.
@@ -127,7 +130,16 @@ impl SmokeEmitter {
     /// house decisions. A birth does not visit its own motion until next frame.
     pub fn step(&mut self, b: &mut Battle, p: &SmokeProfile, serial: &mut u32) -> bool {
         let frame = b.tick_count().saturating_sub(1);
-        let rng = &mut b.scenario_rng;
+        self.advance(frame, &mut b.scenario_rng, p, serial)
+    }
+
+    fn advance(
+        &mut self,
+        frame: u32,
+        rng: &mut ScenarioRng,
+        p: &SmokeProfile,
+        serial: &mut u32,
+    ) -> bool {
         self.puffs.retain_mut(|puff| puff.update(frame, rng, p));
         if self.remaining > 0 {
             let interval = (self.timer / ONE).max(1) as u32;
@@ -147,17 +159,192 @@ impl SmokeEmitter {
     }
 }
 
+/// Shared by vehicle types using the same particle system.
+pub struct DamageSource {
+    pub image: Box<str>,
+    pub damaging: bool,
+    pub profile: SmokeProfile,
+}
+
+pub struct DamageVent {
+    pub offset: [i32; 3],
+    pub sources: Vec<Arc<DamageSource>>,
+    /// Damage transitions, in thousandths of maximum health.
+    pub yellow: u16,
+    pub red: u16,
+}
+
+pub struct DamageSample<'a> {
+    pub owner: u32,
+    pub image: &'a str,
+    pub damaging: bool,
+    pub position: [i32; 3],
+    pub frame: u16,
+    pub translucency: u8,
+}
+
+struct Outlet {
+    slot: u64,
+    owner: u32,
+    kind: u16,
+    source: Arc<DamageSource>,
+    emitter: SmokeEmitter,
+}
+
+#[derive(Default)]
+pub(super) struct DamageSmoke {
+    vents: BTreeMap<u16, DamageVent>,
+    active: Vec<Outlet>,
+    attached: BTreeSet<u32>,
+    serial: u32,
+}
+
+/// Sparse subset of animation slots, kept in creation order. Both vectors
+/// can grow during projectile resolution, so keep indices across visits.
+#[derive(Default)]
+pub(super) struct SmokePass {
+    read: usize,
+    write: usize,
+}
+
+impl SmokePass {
+    pub(super) fn owns(&self, smoke: &DamageSmoke, slot: u64) -> bool {
+        smoke.active.get(self.read).is_some_and(|o| o.slot == slot)
+    }
+
+    pub(super) fn visit(&mut self, battle: &mut Battle, held: bool) -> bool {
+        let done = !held && battle.visit_damage_smoke(self.read);
+        if !done {
+            if self.read != self.write {
+                battle.damage_smoke.active.swap(self.read, self.write);
+            }
+            self.write += 1;
+        }
+        self.read += 1;
+        done
+    }
+
+    pub(super) fn finish(self, smoke: &mut DamageSmoke) {
+        debug_assert_eq!(self.read, smoke.active.len());
+        smoke.active.truncate(self.write);
+    }
+}
+
+impl Battle {
+    pub fn bind_damage_smoke(&mut self, key: u16, vent: DamageVent) {
+        if key != 0 && !vent.sources.is_empty() {
+            self.damage_smoke.vents.insert(key, vent);
+        }
+    }
+
+    /// A hit may cross both thresholds, but a vehicle has one smoke slot.
+    /// Spark bursts have their own independent trigger.
+    pub(super) fn observe_damage_smoke(&mut self, ui: usize, before: i32, after: i32) {
+        if after <= 0 || after >= before || self.damage_smoke.vents.is_empty() {
+            return;
+        }
+        let unit = self.units[ui];
+        if unit.kind != KIND_TANK || self.damage_smoke.attached.contains(&unit.id) {
+            return;
+        }
+        let Some(kind) = self.abilities.rows.get(ui).map(|r| r.type_key) else {
+            return;
+        };
+        let Some(vent) = self.damage_smoke.vents.get(&kind) else {
+            return;
+        };
+        let max = i64::from(self.unit_max_hp(ui));
+        let crosses = |level: u16| {
+            let limit = i64::from(level) * max;
+            i64::from(before) * 1000 > limit && i64::from(after) * 1000 <= limit
+        };
+        if !(crosses(vent.yellow) || crosses(vent.red)) || self.is_submerged(unit.id) {
+            return;
+        }
+        let index = self.scenario_rng.range(0..=(vent.sources.len() - 1) as u32);
+        let source = Arc::clone(&vent.sources[index as usize]);
+        let emitter = SmokeEmitter::new(self.smoke_origin(ui, vent.offset), &source.profile);
+        let slot = self.admit_animation(u32::MAX);
+        self.damage_smoke.attached.insert(unit.id);
+        self.damage_smoke.active.push(Outlet {
+            slot,
+            owner: unit.id,
+            kind,
+            source,
+            emitter,
+        });
+    }
+
+    fn smoke_origin(&self, ui: usize, offset: [i32; 3]) -> [i32; 3] {
+        let (mut pos, _) = self.surface_position_at(ui);
+        pos[2] = pos[2].saturating_add_unsigned(self.agents[ui].motion.air_height);
+        core::array::from_fn(|i| pos[i].saturating_add(offset[i]))
+    }
+
+    /// An emitter occupies a real visit slot. A preceding object's removal
+    /// can postpone the visit, including drift, lifetime and emission.
+    fn visit_damage_smoke(&mut self, index: usize) -> bool {
+        let frame = self.tick_count().saturating_sub(1);
+        let outlet = &self.damage_smoke.active[index];
+        if outlet.emitter.remaining != 0 {
+            let vent = &self.damage_smoke.vents[&outlet.kind];
+            let owner = self.index_of(outlet.owner).filter(|&ui| {
+                let unit = self.units[ui];
+                unit.hp > 0
+                    && unit.kind == KIND_TANK
+                    && i64::from(unit.hp) * 1000
+                        <= i64::from(vent.yellow) * i64::from(self.unit_max_hp(ui))
+                    && self
+                        .abilities
+                        .rows
+                        .get(ui)
+                        .is_some_and(|r| r.type_key == outlet.kind)
+                    && !self.is_submerged(unit.id)
+            });
+            if let Some(ui) = owner {
+                let origin = self.smoke_origin(ui, vent.offset);
+                self.damage_smoke.active[index].emitter.origin = origin;
+            } else {
+                self.damage_smoke.active[index].emitter.remaining = 0;
+            }
+        }
+        let smoke = &mut self.damage_smoke;
+        let outlet = &mut smoke.active[index];
+        let alive = outlet.emitter.advance(
+            frame,
+            &mut self.scenario_rng,
+            &outlet.source.profile,
+            &mut smoke.serial,
+        );
+        if !alive {
+            smoke.attached.remove(&outlet.owner);
+        }
+        !alive
+    }
+
+    pub fn damage_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
+        self.damage_smoke.active.iter().flat_map(|o| {
+            o.emitter.particles().iter().map(move |p| DamageSample {
+                owner: o.owner,
+                image: &o.source.image,
+                damaging: o.source.damaging,
+                position: p.offset,
+                frame: p.frame,
+                translucency: p.translucency,
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::{SIDE_ENEMY, SIDE_PLAYER, Unit, UnitAbilityBind, default_hp};
     use alloc::vec;
 
-    #[test]
-    fn two_vents_consume_position_velocity_lifetime_then_drift_in_order() {
-        let mut b = Battle::new(8, 8, vec![], vec![false; 64]);
-        b.seed_scenario(3);
-        let p = SmokeProfile {
-            lifetime: 1,
+    fn profile(lifetime: u32) -> SmokeProfile {
+        SmokeProfile {
+            lifetime,
             interval: 10,
             radius: 5,
             slowdown: 2500,
@@ -172,7 +359,189 @@ mod tests {
             end: 20,
             advance: 4,
             delete_at_end: true,
+        }
+    }
+
+    fn vehicle() -> Battle {
+        let unit = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x: 1,
+            y: 2,
+            hp: default_hp(KIND_TANK),
         };
+        let opponent = Unit {
+            id: 2,
+            side: SIDE_ENEMY,
+            x: 3,
+            ..unit
+        };
+        let mut battle = Battle::new(4, 4, vec![unit, opponent], vec![false; 16]);
+        assert!(battle.winner.is_none());
+        battle.seed_scenario(3);
+        assert!(battle.configure_abilities(
+            1,
+            UnitAbilityBind {
+                type_key: 1,
+                ..Default::default()
+            }
+        ));
+        battle.bind_damage_smoke(
+            1,
+            DamageVent {
+                offset: [0, 0, 20],
+                sources: vec![Arc::new(DamageSource {
+                    image: "Cloud".into(),
+                    damaging: false,
+                    profile: profile(u32::MAX),
+                })],
+                yellow: 500,
+                red: 250,
+            },
+        );
+        battle
+    }
+
+    #[test]
+    fn power_hit_starts_one_system_on_the_scenario_grid_and_smoke_outlives_owner() {
+        let mut b = vehicle();
+        let mut rng = b.scenario_rng.clone();
+        b.tick = 359;
+        let max = default_hp(KIND_TANK);
+        assert_eq!(
+            b.power_damage(1, max / 2 - 1, 0, SIDE_ENEMY, true),
+            max / 2 - 1
+        );
+        assert!(b.damage_smoke.active.is_empty());
+        assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
+        assert_eq!(b.damage_smoke.active.len(), 1);
+        for tick in 359..=360 {
+            b.tick = tick;
+            b.visit_projectiles(0);
+            assert!(b.damage_smoke().next().is_none());
+            assert_eq!(b.scenario_rng, rng);
+        }
+        b.tick = 361;
+        b.visit_projectiles(0);
+        for _ in 0..4 {
+            rng.next_u32();
+        }
+        assert_eq!(b.scenario_rng, rng);
+        let sample = b.damage_smoke().next().unwrap();
+        assert_eq!(sample.position, [253, 512, 30]);
+        assert_eq!(
+            (sample.image, sample.frame, sample.translucency),
+            ("Cloud", 0, 50)
+        );
+        b.tick = 362;
+        assert_eq!(b.power_damage(1, max / 4, 0, SIDE_ENEMY, true), max / 4);
+        b.visit_projectiles(0);
+        assert_eq!(b.damage_smoke.active.len(), 1);
+        if rng.next_u32() & 3 == 0 {
+            rng.next_u32();
+            rng.next_u32();
+        }
+        assert_eq!(b.scenario_rng, rng);
+        assert_eq!(b.damage_smoke().next().unwrap().position[2], 37);
+        assert_eq!(b.power_damage(1, max, 0, SIDE_ENEMY, true), max / 4);
+        for tick in 363..=371 {
+            b.tick = tick;
+            b.visit_projectiles(0);
+            assert_eq!(b.damage_smoke().count(), 1);
+        }
+        for tick in 372..=522 {
+            b.tick = tick;
+            b.visit_projectiles(0);
+        }
+        assert!(b.damage_smoke.active.is_empty());
+        assert!(b.damage_smoke.attached.is_empty());
+    }
+
+    #[test]
+    fn adjacent_expirations_defer_smoke_age_and_drift_together() {
+        let mut b = vehicle();
+        b.tick = 359;
+        // The newest animation ends first. Each expiration advances the
+        // next older animation to the slot immediately before the emitter.
+        for ticks in [59, 48, 28, 22] {
+            b.admit_animation(ticks);
+        }
+        let max = default_hp(KIND_TANK);
+        assert_eq!(b.power_damage(1, max / 2, 0, SIDE_ENEMY, true), max / 2);
+        let mut held = Vec::new();
+        for tick in 359..=442 {
+            b.tick = tick;
+            if tick == 364 {
+                assert_eq!(b.power_damage(1, max, 0, SIDE_ENEMY, true), max / 2);
+            }
+            let rng = b.scenario_rng.clone();
+            let before = b.damage_smoke().next().map(|p| p.position);
+            b.visit_projectiles(0);
+            let after = b.damage_smoke().next().map(|p| p.position);
+            assert_eq!(after.is_some(), (361..442).contains(&tick), "tick {tick}");
+            if before.is_some() && before == after {
+                assert_eq!(rng, b.scenario_rng);
+                held.push(tick);
+            }
+        }
+        assert_eq!(held, [381, 387, 407, 418]);
+        assert!(b.damage_smoke.attached.is_empty());
+    }
+
+    #[test]
+    fn earlier_animation_chooses_its_ground_effect_before_a_same_step_emission() {
+        let mut b = vehicle();
+        b.tick = 359;
+        let earlier = b.admit_animation(6);
+        let half = default_hp(KIND_TANK) / 2;
+        assert_eq!(b.power_damage(1, half, 0, SIDE_ENEMY, true), half);
+        b.visit_projectiles(0);
+        let effect = crate::battle::GroundEffect {
+            delay: 2,
+            scorch: true,
+            crater: true,
+            ..Default::default()
+        };
+        b.schedule_ground_contact(earlier, 361, 1, 2, effect);
+        let mut rng = b.scenario_rng.clone();
+        b.tick = 360;
+        b.visit_projectiles(0);
+        assert_eq!(b.scenario_rng, rng);
+        b.tick = 361;
+        b.visit_projectiles(0);
+        rng.range(0..=i32::MAX as u32 - 1);
+        let expected = Puff::spawn(&mut rng, 0, [256, 512, 20], &profile(u32::MAX), 10 * ONE);
+        assert_eq!(b.damage_smoke().next().unwrap().position, expected.offset);
+        assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn repaired_before_first_emission_stops_without_a_particle_or_draw() {
+        let mut b = vehicle();
+        let rng = b.scenario_rng.clone();
+        b.tick = 9;
+        let max = default_hp(KIND_TANK);
+        assert_eq!(
+            b.power_damage(1, max * 3 / 4, 0, SIDE_ENEMY, true),
+            max * 3 / 4
+        );
+        b.visit_projectiles(0);
+        assert_eq!(b.damage_smoke.active.len(), 1);
+        b.units[0].hp = max;
+        for tick in 10..=11 {
+            b.tick = tick;
+            b.visit_projectiles(0);
+        }
+        assert!(b.damage_smoke.active.is_empty());
+        assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn two_vents_consume_position_velocity_lifetime_then_drift_in_order() {
+        let mut b = Battle::new(8, 8, vec![], vec![false; 64]);
+        b.seed_scenario(3);
+        let p = profile(1);
         let mut serial = 0;
         let mut a = SmokeEmitter::new([-92, -208, 312], &p);
         let mut c = SmokeEmitter::new([-92, 208, 312], &p);

@@ -11,6 +11,9 @@ pub(super) struct GroundHunt {
     rate: u32,
     /// Usually empty. Some maps assign ids in a different order from placement.
     placement: Vec<u32>,
+    /// Current roster slots dispatched by the ordered pass. Only reordered
+    /// maps need this scratch space. A new unit can reuse a vacated slot.
+    pub(super) dispatched: Vec<bool>,
 }
 
 /// Idle hunt retries are spaced 15 ticks apart, dispersed by unit id.
@@ -35,7 +38,7 @@ impl Battle {
         });
         let placement = if ground.clone().is_sorted() { Vec::new() } else { ground.collect() };
         self.set_approach_reset(reset);
-        self.ground_hunt = Some(GroundHunt { rate, placement });
+        self.ground_hunt = Some(GroundHunt { rate, placement, dispatched: Vec::new() });
     }
 
     pub(super) fn timed_ground_hunter(&self, i: usize) -> bool {
@@ -47,26 +50,29 @@ impl Battle {
                 || (self.ground_hunt.is_some() && a.spec.is_some() && self.is_ground_drive(i)))
     }
 
-    /// A guard and a hunter scheduled on the same frame share the scenario
-    /// sequence. On reordered maps, service the ground units in map order.
-    /// Their new deadlines prevent a second visit in the mobile pass.
+    /// The active mission owns the object's turn in the scenario sequence.
+    /// Changing from Guard to Capture must not move it behind the other guards.
     fn visit_placed_ground(&mut self) {
         let Some(config) = &mut self.ground_hunt else { return };
+        config.dispatched.clear();
         if config.placement.is_empty() { return; }
         let mut ids = core::mem::take(&mut config.placement);
+        let mut dispatched = core::mem::take(&mut config.dispatched);
+        dispatched.resize(self.units.len(), false);
         ids.retain(|&id| {
             let Some(i) = self.index_of(id) else { return false };
-            if self.units[i].hp <= 0 { return false; }
-            if self.timed_ground_hunter(i) {
-                self.visit_ground_hunt(i);
-            } else if self.agents[i].ground_guard.is_some() && !self.agents[i].worker {
-                self.visit_ground_guard(i);
-                self.visit_mobile_search(i);
+            if self.units[i].hp <= 0 || dispatched[i] { return false; }
+            if self.agents[i].worker {
+                self.visit_placed_miner_guard(i);
+            } else {
+                self.visit_mobile_mission(i);
             }
+            dispatched[i] = true;
             true
         });
         if let Some(config) = &mut self.ground_hunt {
             config.placement = ids;
+            config.dispatched = dispatched;
         }
     }
 
@@ -335,6 +341,30 @@ mod tests {
             verses: [1000; 11],
             secondary: None,
         }
+    }
+
+    #[test]
+    fn a_hunter_rearms_after_its_search_and_before_the_next_object() {
+        use crate::battle::KIND_TANK;
+        let mut b = Battle::new(9, 9, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 2, 4),
+        ], open_map(9, 9));
+        b.seed_scenario(3);
+        assert!(b.configure(1, gun(4, 10)));
+        b.agents[0].hunting = true;
+        b.tick = 1;
+        b.prepare_targeting_index();
+        let mut stream = b.scenario_rng.clone();
+        stream.range(0..=2); // Target search
+        stream.range(0..=2); // Mission interval
+        let reload = 8 + stream.range(0..=2) as u16;
+        b.visit_mobile_mission(0);
+        assert_eq!(b.agents[0].cooldown, reload);
+        assert_eq!(b.shots().len(), 1);
+        assert_eq!(b.scenario_rng, stream);
+        b.resolve_combat();
+        assert_eq!(b.shots().len(), 1);
     }
 
     #[test]

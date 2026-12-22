@@ -109,7 +109,12 @@ fn names(raw: Option<&str>) -> impl Iterator<Item = &str> {
 }
 
 fn list(rules: &Ini, id: &str, key: &str) -> Vec<String> {
-    names(rules.get(id, key)).map(str::to_owned).collect()
+    let raw = rules.get(id, key);
+    if id.eq_ignore_ascii_case("General") {
+        return rera21_match::rules::general_animations(key, raw.unwrap_or_default())
+            .filter(|name| valid(name)).map(str::to_owned).collect();
+    }
+    names(raw).map(str::to_owned).collect()
 }
 
 fn number(ini: &Ini, name: &str, key: &str, default: f64) -> f64 {
@@ -808,10 +813,28 @@ mod tests {
         let plan = art.loss_plan(&lib, "MTNK");
         let profile = Art::combat_loss_profile(&art.rules, &art.art_ini, "MTNK", None, &LossArt::default(), |_| 1);
         assert_eq!(profile.max, 2);
-        assert_eq!(profile.materials.len(), 20);
+        // The stock list fills the General field. Its final partial name keeps a
+        // simulation slot, even though there is no corresponding image.
+        let slots = [
+            "DBRIS1LG", "DBRIS2LG", "DBRIS3LG", "DBRIS4LG", "DBRIS5LG",
+            "DBRIS6LG", "DBRIS7LG", "DBRIS8LG", "DBRIS9LG", "DBRS10LG",
+            "DBRIS1SM", "DBRIS2SM", "DBRIS3SM", "DBRIS4SM", "D",
+        ];
+        assert_eq!(debris_names(&art.rules, "MTNK"), slots);
+        assert_eq!(profile.materials.len(), slots.len());
         assert_eq!(profile.explosions_ticks.len(), 5);
         assert_eq!(plan.explosions.len(), 5);
-        assert_eq!(plan.pieces.len(), 20);
+        assert_eq!(plan.pieces.len(), slots.len());
+        for (piece, name) in plan.pieces.iter().zip(slots) {
+            if name == "D" {
+                assert!(piece.is_none());
+            } else {
+                let Body::Frames(clip, ..) = &piece.as_ref().unwrap().body else {
+                    panic!("expected sheet for {name}");
+                };
+                assert!(clip.name.eq_ignore_ascii_case(name));
+            }
+        }
         assert!(matches!(
             art.fragment_art(&lib, "TIRE").unwrap().body,
             Body::Voxel(_)
@@ -822,6 +845,7 @@ mod tests {
         let now = e.tick + 2;
         let mut expected = Vec::new();
         let mut samples = HashMap::new();
+        let mut visible = 0;
         for target in 1..=16 {
             let mut rng = Random::from_seed(target);
             let mut loss = profile.roll(&mut || rng.next_u32());
@@ -849,6 +873,7 @@ mod tests {
                         floor: 0,
                     },
                 );
+                visible += usize::from(slots[index] != "D");
                 let m = profile.materials[index];
                 if m.trailer.name[0] != 0 && now % m.interval == 0 {
                     art.note_fragment_effect(
@@ -870,7 +895,7 @@ mod tests {
         art.sync_fragments(|id| samples.get(&id).copied());
         let n = art.effects.debris.flying.len();
         assert!((1..=16).contains(&n));
-        assert_eq!(samples.len(), n);
+        assert_eq!(visible, n);
         art.paint_combat(&mut canvas, &land, (0, 0), now, Default::default());
         let report = art.effect_report();
         let (blasts, trails) = report.split_at(16);

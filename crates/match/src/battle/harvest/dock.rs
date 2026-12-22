@@ -226,6 +226,21 @@ impl DockBook {
         }
     }
 
+    /// A placed Guard checks ownership, not the distance to a free berth.
+    /// Campaign houses can share a tactical side without sharing refineries.
+    pub(super) fn owns_mining_dock(
+        &self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, id: u32, side: u8,
+    ) -> bool {
+        let allowed = miner_dock_allow(rules, meta, id);
+        let owner = b.mission_house(id);
+        self.ready.iter().any(|pad| {
+            pad.side == side && allowed.is_none_or(|types| types.contains(&pad.techno_index))
+                && b.mission_house(pad.id) == owner
+                && super::super::unit_by_sorted_id(b.units(), pad.id)
+                    .is_some_and(|unit| unit.side == side && unit.hp > 0)
+        })
+    }
+
     /// Cached nearest ready pad (same semantics as [`find_refinery`]).
     pub(super) fn find_pad(
         &self,

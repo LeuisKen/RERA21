@@ -92,6 +92,20 @@ impl Battle {
         raw
     }
 
+    /// A scheduled fire frame consumes ammunition and starts rearm during
+    /// this actor's turn, before the next actor rolls its mission interval.
+    /// The projectile still participates in the ordinary impact pass.
+    pub(super) fn visit_infantry_discharge(&mut self, ui: usize) {
+        let scan = &self.agents[ui].scan;
+        if self.units[ui].kind != super::KIND_INFANTRY
+            || scan.discharge_slot.is_none()
+            || scan.fire_at != self.tick
+        {
+            return;
+        }
+        self.visit_weapon_release(ui);
+    }
+
     pub(super) fn ground_infantry_ready(
         &mut self,
         ui: usize,
@@ -225,6 +239,30 @@ mod tests {
         assert!(b.configure_motion(1, 100));
         b.scenario_ground_guard(1, 26);
         b
+    }
+
+    #[test]
+    fn discharge_precedes_the_next_mission_but_damage_waits_for_impact() {
+        let mut b = sentry();
+        b.seed_scenario(3);
+        b.attack(&[1], 2);
+        b.tick();
+        let due = b.agents[0].scan.fire_at;
+        assert!(due > b.tick);
+        b.tick = due;
+        let mut stream = b.scenario_rng.clone();
+        let reload = 10 + stream.range(0..=2) as u16;
+        b.visit_mobile_mission(0);
+        assert_eq!(b.agents[0].cooldown, reload);
+        assert_eq!(b.scenario_rng.next_u32(), stream.next_u32());
+        assert_eq!(b.shots().len(), 1);
+        assert_eq!(b.units[1].hp, 100);
+        b.visit_infantry_discharge(0);
+        b.resolve_combat();
+        assert_eq!(b.shots().len(), 1);
+        assert!(!b.agents[0].scan.visited_release);
+        b.visit_projectiles(0);
+        assert_eq!(b.units[1].hp, 90);
     }
 
     #[test]

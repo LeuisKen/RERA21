@@ -8,7 +8,7 @@ pub(super) struct DriveTarget {
     id: u32,
     position: [i32; 3],
     heading: u16,
-    pace: u16,
+    pace: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -35,12 +35,17 @@ impl Battle {
             Some(DriveTurn::heading(yaw))
         })?;
         let m = &a.motion;
-        let pace = if m.track_clock {
-            m.pace
+        // Read the same crossing as the position. The destination can be
+        // reserved long before arrival, when next-leg momentum is already zero.
+        let pace = if m.sail.underway() {
+            let base = (a.spec?.speed.min(100) * 256 / 100).min(255);
+            m.sail.ground_speed(Self::scale_u16_q16(base, self.veteran_speed_q16(self.units[i].id)))
+        } else if m.track_clock && a.move_cooldown != 0 {
+            Some(m.track.speed())
+        } else if m.pace != 0 {
+            Some(if m.track_clock { m.pace } else { (m.pace.min(100) * 256 / 100).min(255) })
         } else {
-            // Inertial movement stores the applied type speed, before
-            // conversion to leptons. A fixed track already stores leptons.
-            (m.pace.min(100) * 256 / 100).min(255)
+            None
         };
         Some(DriveTarget {
             id: self.units[i].id,
@@ -88,13 +93,13 @@ impl Battle {
             return None;
         }
         let target = self.visible_drive(ai, ti)?;
-        let speed = if target.pace == 0 {
+        let speed = if let Some(pace) = target.pace {
+            pace
+        } else {
             // Pivoting between strides resets the track budget, but does
             // not cancel the drive or change the vehicle's rated speed.
             let base = (self.agents[ti].spec?.speed.min(100) * 256 / 100).min(255);
             Self::scale_u16_q16(base, self.veteran_speed_q16(target.id))
-        } else {
-            target.pace
         };
         let centre = self.surface_position_at(ai).0;
         let origin = self.shell_origin(ai, gun.mount, yaw, hull);
@@ -218,6 +223,7 @@ mod tests {
         // turning in place; the second follows a bend. The straight tracks
         // differ only in target position, track speed and socket rotation.
         for (origin, target, heading, pace, first_step) in [
+            ([150, 0, 100], [392, 0, 0], 16_384, 3, [40, 0, -2]),
             ([138, -57, 100], [1024, -512, 0], 38_230, 15, [77, -27, 14]),
             ([138, 57, 100], [1000, 532, 0], 32_000, 15, [59, 45, 31]),
             ([-57, -138, 100], [-150, -768, 0], 16_384, 15, [8, -64, 13]),

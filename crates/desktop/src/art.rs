@@ -346,7 +346,7 @@ pub struct Art {
     house_palettes: Vec<Palette>,
     campaign_paints: Vec<Option<Paint>>,
     /// Mission paint and emitted light for previews without a unit id.
-    local_house: Option<(Paint, [u8; 3])>,
+    local_house: Option<house_ramp::LocalHouse>,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
     theater: TheaterInfo,
@@ -482,9 +482,9 @@ impl Art {
 
     pub(crate) fn beam_house_rgb(&mut self, side: u8) -> [u8; 3] {
         if side == 0 && self.seat_colors[0].is_none()
-            && let Some((_, light)) = self.local_house
+            && let Some(house) = self.local_house
         {
-            return light;
+            return house.light;
         }
         let index = self.seat_colors.get(side as usize).copied().flatten()
             .or_else(|| match side {

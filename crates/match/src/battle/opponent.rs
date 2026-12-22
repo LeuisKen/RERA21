@@ -185,8 +185,8 @@ impl Opponent {
         self.threat.apply_rules(&self.kit);
     }
 
-    pub(super) fn structure_refund(&self, rules: &Rules, item: &crate::rules::Techno) -> u32 {
-        self.prices.structure_refund(rules, item)
+    pub(super) fn crew_prices(&self) -> (super::factory::PriceBook, u8, Option<&str>) {
+        (self.prices, self.faction, self.country.as_deref())
     }
 
     pub(super) fn side(&self) -> u8 {

@@ -2476,7 +2476,25 @@ fn parse_dock_allows(
     out
 }
 
-fn split_list(raw: &str) -> impl Iterator<Item = &str> {
+/// These General vectors use a 128-byte INI field including the terminator.
+/// Decode the field *before* splitting. A partial last identifier retains its
+/// random slot, including when there is no corresponding art. Per-object
+/// animation lists and the underlying INI reader keep their own semantics.
+pub fn general_animations<'a>(field: &str, raw: &'a str) -> impl Iterator<Item = &'a str> + Clone {
+    const PAYLOAD: usize = 128 - 1;
+    let mut end = raw.len();
+    if end > PAYLOAD && ["MetallicDebris", "BridgeExplosions", "WeatherConClouds", "WeatherConBolts"]
+        .iter().any(|name| field.eq_ignore_ascii_case(name))
+    {
+        end = PAYLOAD;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    split_list(&raw[..end])
+}
+
+fn split_list(raw: &str) -> impl Iterator<Item = &str> + Clone {
     let trimmed = raw.trim().trim_end_matches(',');
     trimmed.split(',').filter_map(|part| {
         let p = part.trim();

@@ -57,6 +57,8 @@ fn cut_period(rate: u32) -> u32 {
 enum WorkClock {
     #[default]
     Ready,
+    /// A map Guard is visited in the placement order of all mobile units.
+    PlacedGuard,
     PlayerMove(u32),
     Search(u32),
     Cutting(u32),
@@ -711,6 +713,16 @@ impl Harvest {
             if b.in_chrono_transition(id) {
                 return None;
             }
+            if m.phase == Phase::Stationed && m.clock == WorkClock::PlacedGuard {
+                if b.prepare_placed_miner_guard(id, |world| {
+                    self.docks.owns_mining_dock(world, rules, meta, id, m.side)
+                }) {
+                    // Guard queues Harvest. Search starts on its next turn.
+                    m.phase = Phase::Idle;
+                    m.clock = WorkClock::Restart(tick.saturating_add(1));
+                }
+                return None;
+            }
             // Mission timers and movement finish in different passes. A timer
             // expiring on the last stride must observe the incoming drive.
             m.driving_at_visit = match (m.phase, m.clock) {
@@ -1035,10 +1047,10 @@ impl Harvest {
         self.roster.refresh(b, rules, meta);
         self.slaves.sync(b, rules, &self.roster);
         if pass != Pass::Opponents {
-            self.register_miners(b, rules, meta, tick, true);
+            self.register_miners(b, rules, meta, tick, |_, side| side == SIDE_PLAYER);
         }
         if pass != Pass::Player {
-            self.register_miners(b, rules, meta, tick, false);
+            self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
         }
         self.docks.rebuild_index(b, &self.roster);
         self.docks.reap_forced(b, rules, meta, |id| {
@@ -1054,14 +1066,14 @@ impl Harvest {
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         tick: u32,
-        player: bool,
+        include: impl Fn(u32, u8) -> bool,
     ) {
         for &(slot, role) in &self.roster.rows {
             if !role.miner {
                 continue;
             }
             let unit = b.units()[slot];
-            if player != (unit.side == SIDE_PLAYER) || (!player && !b.is_combatant(unit.side)) {
+            if !include(unit.id, unit.side) || !b.is_combatant(unit.side) {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = self.miners.entry(unit.id) {
@@ -1081,7 +1093,8 @@ impl Harvest {
         }
     }
 
-    /// Accept commands on the opening snapshot before the first economy tick.
+    /// Accept player commands immediately. Placed opposing sentries must
+    /// also be known before the first object pass, even with no Harvest order.
     pub(super) fn bind_player_miners(
         &mut self,
         b: &mut Battle,
@@ -1090,11 +1103,25 @@ impl Harvest {
         guarding: &[u32],
     ) {
         self.roster.refresh(b, rules, meta);
-        self.register_miners(b, rules, meta, b.tick_count(), true);
+        let mut sorted;
+        let guarding = if guarding.is_sorted() {
+            guarding
+        } else {
+            sorted = guarding.to_vec();
+            sorted.sort_unstable();
+            &sorted
+        };
+        self.register_miners(b, rules, meta, b.tick_count(), |id, side| {
+            side == SIDE_PLAYER || guarding.binary_search(&id).is_ok()
+        });
         for id in guarding {
             if let Some(miner) = self.miners.get_mut(id) {
                 miner.phase = Phase::Stationed;
+                miner.clock = WorkClock::PlacedGuard;
             }
+        }
+        if !guarding.is_empty() {
+            self.docks.rebuild_index(b, &self.roster);
         }
     }
 
@@ -1109,7 +1136,7 @@ impl Harvest {
         orders: &[u32],
     ) {
         let tick = b.tick_count();
-        self.register_miners(b, rules, meta, tick, false);
+        self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
         for id in orders {
             if let Some(miner) = self.miners.get_mut(id)
                 && miner.phase == Phase::Idle
@@ -1199,7 +1226,9 @@ impl Harvest {
                 continue;
             }
             if matches!(miner.phase, Phase::Stationed | Phase::Stopping) {
-                b.visit_worker_guard(step.id);
+                if miner.clock != WorkClock::PlacedGuard {
+                    b.visit_worker_guard(step.id);
+                }
                 if miner.phase == Phase::Stopping && !b.worker_in_transit(id) {
                     // The cell entered by this stride can start Harvest. Stop
                     // does not grant a search of neighbouring cells.
@@ -2914,6 +2943,37 @@ mod tests {
                 assert_eq!(field.scan((0, 0), 6, None, |_, _| true), Some(pos));
                 field.ore.remove(&pos);
             }
+        }
+    }
+
+    #[test]
+    fn placed_ai_miner_guards_until_its_own_house_can_receive_ore() {
+        let mut rules = map_ore_rules("8");
+        rules.general.mineral.long_scan = 6;
+        let meta = HashMap::from([meta_entry(1, "HARV"), meta_entry(2, "NAREFN")]);
+        for (pad_owner, harvest) in [(17, true), (18, false)] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_ENEMY, x: 1, y: 2, hp: 100, kind: KIND_TANK },
+                Unit { id: 2, side: SIDE_ENEMY, x: 8, y: 7, hp: 500, kind: KIND_BASE },
+            ]);
+            b.set_campaign(true);
+            b.configure_mission_houses(Some(0), []);
+            b.assign_mission_house(1, 17);
+            b.assign_mission_house(2, pad_owner);
+            b.scenario_ground_guard(1, 26);
+            let mut h = Harvest::default();
+            h.set_map_ore(&[[5, 2, 1, 25]]);
+            h.bind_player_miners(&mut b, &rules, &meta, &[1]);
+            assert_eq!(h.miners[&1].phase, Phase::Stationed);
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            b.tick();
+            h.visit_missions(&mut b, &rules, &meta);
+            h.tick_opponents(&mut b, &rules, &meta, &mut [0; 256]);
+            assert_eq!(h.miners[&1].target_ore, None);
+            assert_eq!(h.miners[&1].clock,
+                if harvest { WorkClock::Restart(2) } else { WorkClock::PlacedGuard });
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert_eq!(h.miners[&1].target_ore, harvest.then_some((5, 2)));
         }
     }
 

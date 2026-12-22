@@ -118,8 +118,16 @@ impl GameFont {
 
     /// A label uses a single face. Reject missing glyphs when measuring instead
     /// of mixing two sets of advances halfway through an already placed line.
-    pub(super) fn line(&self, c: &mut Canvas, text: &str, mut x: i32, y: i32, ink: [u8; 4]) {
-        for ch in text.chars() {
+    pub(super) fn line(&self, c: &mut Canvas, text: &str, x: i32, y: i32, ink: [u8; 4]) {
+        self.colored_line(c, text, x, y, |_| Some(ink));
+    }
+
+    pub(super) fn colored_line(
+        &self, c: &mut Canvas, text: &str, mut x: i32, y: i32,
+        mut color: impl FnMut(usize) -> Option<[u8; 4]>,
+    ) {
+        for (index, ch) in text.chars().enumerate() {
+            let Some(ink) = color(index) else { break };
             let Some(glyph) = self.face.glyph(ch) else {
                 return;
             };

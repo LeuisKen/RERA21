@@ -74,6 +74,12 @@ impl Sailing {
         self.phase == Phase::Crossing
     }
 
+    /// Return the speed of this crossing, including a zero-speed first
+    /// sample. Retained throttle at rest does not describe a moving target.
+    pub(super) fn ground_speed(self, top: u16) -> Option<u16> {
+        self.underway().then(|| drive_payment(self.throttle, top).clamp(0, i32::from(u16::MAX)) as u16)
+    }
+
     /// Reserving a track can precede the first positive movement payment.
     /// Once paid, even a repeated coordinate before a handoff is a drive visit.
     pub(super) fn animation_active(self) -> bool {
@@ -418,6 +424,25 @@ mod tests {
         assert!(b.is_ship_drive(0));
         assert!(!b.fixed_ground_drive(0));
         b
+    }
+
+    #[test]
+    fn the_last_crossing_retains_its_approach_speed_for_aim() {
+        let mut b = ground_worker();
+        b.move_to(&[1], 3, 2);
+        b.tick();
+        let mut samples = 0;
+        for _ in 0..140 {
+            let m = &b.agents[0].motion;
+            if m.sail.underway() {
+                assert_eq!(m.sail.ground_speed(10), Some(3));
+                assert!(!m.track_clock);
+                samples += 1;
+            }
+            b.tick();
+        }
+        assert!(samples > 1);
+        assert_eq!(b.agents[0].motion.sail.ground_speed(10), None);
     }
 
     #[test]

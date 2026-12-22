@@ -592,9 +592,10 @@ impl Art {
             }
             IonBlast(_) => ("IonBlast", 0),
             Mutate => return None,
-            Reveal | ShieldFading | StormStart | SpyCamera => return None,
+            Reveal | ShieldFading | StormApproaching | StormStart | SpyCamera => return None,
         };
-        let name = self.rules.get("General", field)?.split(',').nth(usize::from(variant))?.trim();
+        let name = rera21_match::rules::general_animations(field, self.rules.get("General", field)?)
+            .nth(usize::from(variant))?;
         if let Some(clip) = self.effects.clips.get(name) { return clip.clone(); }
         self.clip(lib, &name.to_owned())
     }

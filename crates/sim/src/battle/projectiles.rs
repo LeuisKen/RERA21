@@ -133,7 +133,7 @@ pub(super) struct BurstState {
     index: u8,
     /// Target id locked for this volley.
     target: u32,
-    /// Weapon ROF restored when the volley ends or is cancelled.
+    /// Base weapon ROF. Apply the firer's modifiers when rearming.
     rof: u16,
     /// Snapshot of inter-shot delays for this volley.
     delays: [u8; 7],
@@ -189,6 +189,7 @@ pub(super) struct Projectiles {
     local_move_flash_ticks: u32,
     pub(super) infantry_blast_ticks: u32,
     animations: Vec<animation::Animation>,
+    ground_contacts: Vec<animation::GroundContact>,
     animation_id: u64,
     fragments: Vec<fragments::Fragment>,
     fragment_effects: Vec<FragmentEffect>,
@@ -451,8 +452,12 @@ impl Battle {
     /// Drop invalid committed bursts and restore weapon ROF (no free skip of remaining reload).
     /// Called before `tick_spin` / `resolve_combat`. Stance clears burst without touching cooldown.
     pub(super) fn tick_bursts(&mut self) {
-        for ui in 0..self.units.len() {
-            if self.agents[ui].burst.left == 0 {
+        self.check_bursts_in(0..self.units.len());
+    }
+
+    pub(super) fn check_bursts_in(&mut self, actors: core::ops::Range<usize>) {
+        for ui in actors {
+            if self.agents[ui].burst.left == 0 || self.agents[ui].scan.visited_release {
                 continue;
             }
             if self.burst_still_valid(ui) {
@@ -460,7 +465,7 @@ impl Battle {
             }
             let rof = self.agents[ui].burst.rof;
             self.agents[ui].burst = BurstState::default();
-            self.agents[ui].cooldown = rof;
+            self.agents[ui].cooldown = self.effective_rof_delay(self.units[ui].id, rof);
         }
     }
 
@@ -508,6 +513,7 @@ impl Battle {
     pub(super) fn visit_projectiles(&mut self, start: usize) {
         self.advance_sonic();
         if start == self.projectiles.flights.len() && self.projectiles.animations.is_empty() {
+            self.projectiles.ground_contacts.clear();
             return;
         }
         self.ensure_occupancy();
@@ -516,6 +522,8 @@ impl Battle {
         let mut skipped = 0usize;
         let mut read_piece = 0;
         let mut write_piece = 0;
+        let mut smoke = super::smoke::SmokePass::default();
+        let mut ground = animation::GroundPass::default();
         let mut read_fx = 0;
         let mut write_fx = 0;
         while read < self.projectiles.flights.len() || read_fx < self.projectiles.animations.len() {
@@ -541,9 +549,12 @@ impl Battle {
                         write_piece += 1;
                     }
                     done
+                } else if smoke.owns(&self.damage_smoke, fx.id) {
+                    smoke.visit(self, held)
                 } else {
                     !held && fx.finished()
                 };
+                ground.visit(self, fx, done);
                 if done {
                     skipped += 1;
                 } else {
@@ -603,6 +614,8 @@ impl Battle {
         self.projectiles.animations.truncate(write_fx);
         debug_assert_eq!(read_piece, self.projectiles.fragments.len());
         self.projectiles.fragments.truncate(write_piece);
+        smoke.finish(&mut self.damage_smoke);
+        ground.finish(self);
     }
 
     #[cfg(test)]
@@ -721,10 +734,6 @@ impl Battle {
                 return false;
             }
         }
-        let rof = passenger.map_or_else(|| self.effective_rof_delay(from_id, rof), |(r, _)| {
-            Self::scale_u16_q16(rof, r.veteran.multiplier(super::AbilityBits::ROF, &self.abilities.globals.veteran))
-        });
-
         let (mut yaw32, hull_yaw32) = self.fire_bearings(ai, cell);
         if rider.is_some() {
             yaw32 = super::turret::yaw32_from_delta(cell.0 - from_x, cell.1 - from_y);
@@ -1094,7 +1103,7 @@ impl Battle {
     }
 
     /// Record one campaign HP drop. Combat → readable buffer; script → pending.
-    /// No-op when not campaign or HP did not decrease. Does not mutate unit HP.
+    /// Physical damage effects also run outside campaigns.
     pub(super) fn push_campaign_health_change(
         &mut self,
         id: u32,
@@ -1103,6 +1112,7 @@ impl Battle {
         after: i32,
         combat: bool,
     ) {
+        self.observe_damage_smoke(ui, before, after);
         if !self.campaign || after >= before {
             return;
         }
@@ -1125,7 +1135,7 @@ impl Battle {
     /// the readable buffer. Always stages into `health_pending` so the same-tick
     /// promote surfaces the event once; `combat` is preserved in the tuple
     /// (`true` = real combat / any health observe; pure script stays `false`).
-    /// No-op when not campaign or HP did not decrease. Does not mutate unit HP.
+    /// Physical damage effects also run outside campaigns.
     pub(super) fn push_campaign_health_change_pre_clear(
         &mut self,
         id: u32,
@@ -1134,6 +1144,7 @@ impl Battle {
         after: i32,
         combat: bool,
     ) {
+        self.observe_damage_smoke(ui, before, after);
         if !self.campaign || after >= before {
             return;
         }
@@ -1156,12 +1167,22 @@ impl Battle {
         }
     }
 
-    /// Full reloads and unspecified inter-shot gaps use distinct ranges.
-    pub(super) fn full_rearm(&mut self, rof: u16) -> u16 {
-        if self.projectiles.jitter_rearm {
+    /// A full reload varies the base delay before applying veteran and
+    /// status multipliers. Inter-shot gaps have their own timing.
+    pub(super) fn full_rearm(&mut self, id: u32, rider: Option<usize>, rof: u16) -> u16 {
+        let base = if self.projectiles.jitter_rearm {
             rof.saturating_add(self.scenario_rng.range(0..=2) as u16)
         } else {
             rof
+        };
+        if let Some(i) = rider {
+            let (row, _) = self.transport.rider_combat(i);
+            let delay = Self::scale_u16_q16(base, row.veteran.multiplier(
+                super::AbilityBits::ROF, &self.abilities.globals.veteran,
+            ));
+            self.status_weapon_delay(id, delay)
+        } else {
+            self.effective_rof_delay(id, base)
         }
     }
 
@@ -1191,7 +1212,7 @@ impl Battle {
             };
             self.burst_inter_delay(configured)
         } else {
-            self.full_rearm(secondary.rof)
+            self.full_rearm(self.units[ui].id, None, secondary.rof)
         };
         self.agents[ui].cooldown = delay;
     }
@@ -1205,7 +1226,7 @@ impl Battle {
             row.disguise.flash_until = self.tick.saturating_add(u32::from(ballistics.disguise_flash_ticks));
         }
         let mut burst = core::mem::take(&mut self.agents[ai].burst);
-        self.agents[ai].cooldown = self.advance_volley(&mut burst, self.units[ai].id, to_id, ballistics, rof);
+        self.agents[ai].cooldown = self.advance_volley(&mut burst, self.units[ai].id, None, to_id, ballistics, rof);
         self.agents[ai].burst = burst;
     }
 
@@ -1217,14 +1238,15 @@ impl Battle {
             return;
         };
         let mut burst = core::mem::take(&mut self.transport.rider_combat_mut(i).1.burst);
-        let delay = self.advance_volley(&mut burst, from_id, to_id, gun, rof);
+        let delay = self.advance_volley(&mut burst, from_id, Some(i), to_id, gun, rof);
         let (_, agent) = self.transport.rider_combat_mut(i);
         agent.cooldown = delay;
         agent.burst = burst;
     }
 
     fn advance_volley(
-        &mut self, burst: &mut BurstState, unit_id: u32, to_id: u32, ballistics: &Ballistics, rof: u16,
+        &mut self, burst: &mut BurstState, unit_id: u32, rider: Option<usize>, to_id: u32,
+        ballistics: &Ballistics, rof: u16,
     ) -> u16 {
         if burst.left > 0 && burst.target != to_id {
             *burst = BurstState::default();
@@ -1242,16 +1264,17 @@ impl Battle {
                         .and_then(|tail| tail.get(index - burst.delays.len()))
                         .copied().unwrap_or(0)
                 };
-                return self.burst_inter_delay(configured);
+                let delay = self.burst_inter_delay(configured);
+                return self.status_weapon_delay(unit_id, delay);
             }
-            let delay = self.full_rearm(burst.rof);
+            let delay = self.full_rearm(unit_id, rider, burst.rof);
             *burst = BurstState::default();
             return delay;
         }
         let count = ballistics.burst;
         if count <= 1 {
             *burst = BurstState::default();
-            return self.full_rearm(rof);
+            return self.full_rearm(unit_id, rider, rof);
         }
         *burst = BurstState {
             left: count - 1,
@@ -1265,7 +1288,8 @@ impl Battle {
                 row.committed.clone_from(&row.configured);
             }
         }
-        self.burst_inter_delay(ballistics.burst_delays[0])
+        let delay = self.burst_inter_delay(ballistics.burst_delays[0]);
+        self.status_weapon_delay(unit_id, delay)
     }
 
     fn burst_still_valid(&self, ui: usize) -> bool {
@@ -2709,6 +2733,26 @@ mod tests {
         assert_eq!(hp(&battle, 2), hp_before - 45);
         battle.tick();
         assert!(battle.impacts().is_empty());
+    }
+
+    #[test]
+    fn berserk_halves_burst_gaps_and_the_full_reload_including_jitter() {
+        let mut b = Battle::new(
+            4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 2, 0)],
+            open_map(4, 1),
+        );
+        b.seed_scenario(3);
+        assert!(b.status_berserk_start(0, 600));
+        let mut expected = b.scenario_rng.clone();
+        let burst = instant_burst(2, [5, 0, 0, 0, 0, 0, 0], [0; 16]);
+        for _ in 0..8 {
+            b.apply_burst_after_fire(0, 2, &burst, 60);
+            assert_eq!(b.agents[0].cooldown, 2);
+            assert_eq!(b.scenario_rng, expected);
+            b.apply_burst_after_fire(0, 2, &burst, 60);
+            assert_eq!(b.agents[0].cooldown, (60 + expected.range(0..=2) as u16) / 2);
+            assert_eq!(b.scenario_rng, expected);
+        }
     }
 
     #[test]
@@ -4623,6 +4667,49 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn vehicle_area_deploy_rearms_between_visits_and_stop_cancels_it() {
+        let mut b = Battle::new(
+            4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 3, 0)],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        b.seed_scenario(3);
+        b.set_unload_ticks(27);
+        assert!(b.configure(1, gunner(10, 20)));
+        assert!(b.configure(2, unarmed()));
+        b.configure_area_deploy(1, Some(0));
+        assert!(b.toggle_stance(1));
+        assert_eq!(b.agents[0].order, Order::AreaUnload);
+        let mut expected = b.scenario_rng.clone();
+        let mut visit = 1;
+        let mut rearmed = 1;
+        let mut fired = Vec::new();
+        for tick in 1..=22 {
+            if tick == rearmed {
+                rearmed = tick + 20 + expected.range(0..=2);
+                fired.push(tick);
+            }
+            if tick == visit {
+                visit = tick + 14 + expected.range(0..=2);
+            }
+            b.tick();
+            assert_eq!(b.shots().len(), usize::from(fired.last() == Some(&tick)));
+            for shot in b.shots() {
+                assert_eq!((shot.x, shot.y), (shot.tx, shot.ty));
+            }
+            assert_eq!(b.agents[0].scan.visit, visit);
+            assert_eq!(b.scenario_rng, expected);
+        }
+        // Reload completes on tick 22, between the second and third visits.
+        assert_eq!(fired, [1, 22]);
+        b.order_stop(&[1]);
+        for _ in 0..30 {
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
     }
 
     #[test]

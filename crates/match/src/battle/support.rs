@@ -1173,6 +1173,8 @@ impl Support {
             entry_value(general, "LightningSeparation").and_then(parse_i32_floor),
             entry_value(general, "LightningWarhead").unwrap_or(""),
         );
+        self.globals.weather.print_text = entry_value(general, "LightningPrintText")
+            .is_none_or(|value| parse_bool(value, true));
 
         if let Some(p) = entry_value(general, "AIMinorSuperReadyPercent")
             .and_then(|v| parse_number(v))
@@ -2208,6 +2210,12 @@ mod tests {
         index.insert("audiovisual".into(), sounds.as_slice());
         support.ingest_globals(&index);
         assert_eq!(support.globals.weather.sound_count, 2);
+        assert!(support.globals.weather.print_text);
+        let silent = [("LightningPrintText".into(), "no".into())];
+        index.insert("general".into(), silent.as_slice());
+        support.ingest_globals(&index);
+        assert!(!support.globals.weather.print_text);
+        assert_eq!(support.globals.weather.sound_count, 2);
     }
 
     #[test]
@@ -2236,7 +2244,7 @@ mod tests {
             support.tick(&mut battle, &rules, &mut meta, &mut next);
             assert!(!battle.radar_enabled(SIDE_PLAYER));
             assert!(matches!(support.sky_overlay(), SkyOverlay::Storm));
-            battle.tick();
+            battle.tick_with_environment(|b| support.discharge_clouds(b, &rules));
             support.tick(&mut battle, &rules, &mut meta, &mut next);
             assert!(battle.radar_enabled(SIDE_PLAYER));
             assert!(matches!(support.sky_overlay(), SkyOverlay::Storm));

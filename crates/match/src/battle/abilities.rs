@@ -51,6 +51,7 @@ pub(super) struct SessionAbilities {
     /// PowersUnit target name (lower) → type_key of the powered vehicle class.
     powers_lookup: HashMap<String, u16>,
     globals: AbilityGlobals,
+    crew_prices: Vec<Option<(super::factory::PriceBook, u8)>>,
     /// Reused center rebuild buffer.
     centers: Vec<PowerCenter>,
     /// Scratch drains.
@@ -103,6 +104,13 @@ impl SessionAbilities {
         };
         if let Some(rules) = rules {
             session.ingest_rules(rules);
+            let crew = session.globals.crew;
+            battle.set_crew_types([
+                crew.allied_crew, crew.soviet_crew, crew.third_crew, crew.engineer, crew.technician,
+            ].into_iter().filter_map(|key| {
+                let t = session.techno_for_type_key(rules, key)?;
+                (t.kind == KIND_INFANTRY).then_some((key, t.strength.max(1), t.mobility))
+            }));
             battle.set_rotor_hunt_ticks(rules.general.hunt_ticks);
             battle.set_infantry_attack_ticks(rules.general.attack_ticks);
             battle.set_sabotage_ticks(rules.general.sabotage_ticks);
@@ -134,6 +142,58 @@ impl SessionAbilities {
         session.rebind_roster(battle, meta, rules);
         session.sync_power_centers(battle, meta, rules);
         session
+    }
+
+    /// Use the sale quote for each owner. Only a changed price book or
+    /// faction requires revisiting the building catalog.
+    pub(super) fn sync_crew_prices(
+        &mut self, battle: &mut Battle, rules: &Rules, factory: &super::factory::Factory,
+        opponents: &[super::opponent::Opponent],
+    ) {
+        self.bind_crew_prices(
+            battle, rules, 0, self.house_side_for(rules, 0), factory.crew_prices(),
+        );
+        for opp in opponents {
+            let (book, faction, country) = opp.crew_prices();
+            let house = country_side_for_battle_side(rules, 0, faction, country);
+            self.bind_crew_prices(battle, rules, opp.side(), house, book);
+        }
+    }
+
+    fn bind_crew_prices(
+        &mut self, battle: &mut Battle, rules: &Rules, side: u8, house: u8,
+        prices: super::factory::PriceBook,
+    ) {
+        let seat = usize::from(side);
+        if self.crew_prices.len() <= seat {
+            self.crew_prices.resize(seat + 1, None);
+        }
+        if self.crew_prices[seat] == Some((prices, house)) { return; }
+        self.crew_prices[seat] = Some((prices, house));
+        battle.set_crew_quotes(side, house, self.crew_quotes(rules, prices));
+    }
+
+    pub(super) fn bind_campaign_crew(
+        &self, battle: &mut Battle, rules: &Rules, mission: &super::Mission, player: Option<&str>,
+    ) {
+        // The active player uses live factory quotes, including plant discounts.
+        let local = player.and_then(|name| mission.house_slot(name));
+        for (name, country) in mission.houses.countries() {
+            let Some(slot) = mission.house_slot(name).filter(|slot| Some(*slot) != local) else { continue };
+            let Some(profile) = rules.country(country) else { continue };
+            let book = super::factory::PriceBook::for_country(rules, Some(country));
+            battle.set_mission_crew_quotes(slot, profile.side as u8, self.crew_quotes(rules, book));
+        }
+    }
+
+    fn crew_quotes<'a>(
+        &'a self, rules: &'a Rules, prices: super::factory::PriceBook,
+    ) -> impl Iterator<Item = (u16, u32, bool)> + 'a {
+        rules.iter().filter_map(move |t| {
+            if t.kind != KIND_BASE || !rules.abilities(t.index)?.crewed { return None; }
+            let key = *self.type_keys.get(&t.index)?;
+            Some((key, prices.structure_refund(rules, t), t.primary.is_some() || t.secondary.is_some()))
+        })
     }
 
     /// Drop drains / centers on session clear (keeps capacity via Default).

@@ -39,11 +39,19 @@ impl Battle {
         building: Option<usize>,
         start: usize,
     ) -> Option<(i32, i32)> {
+        self.scatter_neighbor_outside(ui, start, |x, y| {
+            building.is_some_and(|ti| self.cell_on_shelter(ti, x, y))
+        })
+    }
+
+    fn scatter_neighbor_outside(
+        &self, ui: usize, start: usize, excluded: impl Fn(i32, i32) -> bool,
+    ) -> Option<(i32, i32)> {
         let u = self.units[ui];
         for offset in 0..8 {
             let (dx, dy) = scatter_delta(start, offset);
             let (x, y) = (u.x + dx, u.y + dy);
-            if building.is_some_and(|ti| self.cell_on_shelter(ti, x, y)) {
+            if excluded(x, y) {
                 continue;
             }
             if self.open_scatter_step(ui, x, y) {
@@ -65,15 +73,24 @@ impl Battle {
         ui: usize,
         building: Option<usize>,
     ) -> Option<Scatter> {
+        let draw = self.scenario_rng.range(0..=4) as u8;
+        self.scatter_with_roll(ui, draw, |world, x, y| {
+            building.is_some_and(|ti| world.cell_on_shelter(ti, x, y))
+        })
+    }
+
+    pub(super) fn scatter_with_roll(
+        &mut self, ui: usize, draw: u8, excluded: impl Fn(&Self, i32, i32) -> bool,
+    ) -> Option<Scatter> {
         self.ensure_occupancy();
         let yaw = match self.walk_spot_offset(ui) {
             (0, 0) => self.body_yaw32(self.units[ui].id).unwrap_or_default(),
             (ox, oy) => super::turret::yaw32_from_delta(ox, oy),
         };
-        let start = self.scatter_jitter(scatter_octant(yaw));
+        let start = (scatter_octant(yaw) + 6 + usize::from(draw)) % 8;
         let frame = self.tick.saturating_sub(1);
         let nearby = self.nearby_ground_destination(ui, frame, |x, y| {
-            !building.is_some_and(|ti| self.cell_on_shelter(ti, x, y))
+            !excluded(self, x, y)
                 && self.cell_index(x, y).is_some_and(|cell| {
                     self.layer_mark(cell, self.agents[ui].mobility) == 0
                 })
@@ -81,7 +98,8 @@ impl Battle {
         if let Some((x, y)) = nearby {
             Some(Scatter::Nearby(x, y))
         } else {
-            self.scatter_neighbor(ui, building, start).map(|(x, y)| Scatter::Move(x, y))
+            self.scatter_neighbor_outside(ui, start, |x, y| excluded(self, x, y))
+                .map(|(x, y)| Scatter::Move(x, y))
         }
     }
 }

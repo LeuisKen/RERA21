@@ -83,8 +83,12 @@ impl Battle {
     /// Advance spin progress / stage for every living spun unit.
     /// No heap allocation: only updates existing `Agent::spin` boxes.
     pub(super) fn tick_spin(&mut self) {
-        for ui in 0..self.units.len() {
-            if self.agents[ui].spin.is_none() {
+        self.advance_spin_in(0..self.units.len());
+    }
+
+    pub(super) fn advance_spin_in(&mut self, actors: core::ops::Range<usize>) {
+        for ui in actors {
+            if self.agents[ui].spin.is_none() || self.agents[ui].scan.visited_release {
                 continue;
             }
             if self.units[ui].hp <= 0 {

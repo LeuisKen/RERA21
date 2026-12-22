@@ -867,7 +867,9 @@ impl General {
         g.chrono.min_delay = lookup.value("General", "ChronoMinimumDelay")
             .and_then(parse_u16_clamped).unwrap_or(g.chrono.min_delay);
         g.base_units = parse_base_units(lookup);
-        g.bridge_explosions = parse_list(lookup.value("General", "BridgeExplosions").unwrap_or(""));
+        g.bridge_explosions = super::general_animations(
+            "BridgeExplosions", lookup.value("General", "BridgeExplosions").unwrap_or(""),
+        ).map(clamp_name).filter(|name| !name.is_empty()).collect();
         g.mirage_disguises = parse_list(lookup.value("General", "DefaultMirageDisguises").unwrap_or(""));
         g.infantry_blink_ticks = lookup.value("General", "InfantryBlinkDisguiseTime")
             .and_then(parse_u16_clamped).unwrap_or_default();
@@ -1861,6 +1863,21 @@ fn trunc_i32_clamped(raw: &str, default: i32, max: i32) -> i32 {
 mod tests {
     use super::super::{Rules, Sections};
     use super::{General, PrereqCategory};
+
+    #[test]
+    fn general_animation_slots_follow_encoded_size_not_object_count() {
+        use super::super::general_animations;
+        let raw = "Fragment,".repeat(14) + "Dust,Spare";
+        for key in ["MetallicDebris", "BridgeExplosions", "WeatherConClouds", "WeatherConBolts"] {
+            let ids: Vec<_> = general_animations(key, &raw).collect();
+            assert_eq!(ids.len(), 15);
+            assert_eq!(ids.last(), Some(&"D"));
+        }
+        assert_eq!(general_animations("WeatherConClouds", &"A,".repeat(50)).count(), 50);
+        assert_eq!(general_animations("Other", &raw).last(), Some("Spare"));
+        let utf = "A,".repeat(63) + "云";
+        assert_eq!(general_animations("WeatherConBolts", &utf).count(), 63);
+    }
 
     fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
         let mut map = Sections::new();
