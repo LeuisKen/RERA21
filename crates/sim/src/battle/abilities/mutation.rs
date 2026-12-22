@@ -13,12 +13,14 @@ pub struct MutationJob {
     /// Preferred sub-cell (0..=3); match places around it.
     pub sub_cell: u8,
     pub on_bridge: bool,
-    /// Owner side at death; civilian fallback is match's job when defeated.
+    /// House assigned to the mutation animation by the lethal hit.
     pub side: u8,
     /// Mutant infantry type index (from Anim→MakeInfantry / animToInfantry).
     pub infantry_type: u16,
     /// Original victim id (observability); 0 if unknown.
     pub victim: u32,
+    /// Nonzero when the shared animation visit order owns completion.
+    pub animation: u64,
 }
 
 /// Crew / survivor ejection plan produced on crewed destroy / sell.
@@ -29,6 +31,8 @@ pub struct SurvivorPlan {
     pub side: u8,
     /// Count of ordinary crew infantry to spawn (≤5 buildings, ≤1 vehicles).
     pub crew_count: u8,
+    /// A rolled survivor already has a resolved type. Sale crews use house defaults.
+    pub survivor_type: Option<u16>,
     /// When true, replace the last spawn with an engineer (construction yard).
     pub last_is_engineer: bool,
     /// Grant veteran rank to trainable survivors when house allows.
@@ -62,6 +66,7 @@ pub struct MutationQueue {
     pub anim_duration: u32,
     /// Infantry type index produced by the mutate animation.
     pub anim_infantry: u16,
+    pub ion_ticks: u32,
 }
 
 impl MutationQueue {
@@ -82,6 +87,7 @@ impl MutationQueue {
         &mut self,
         now: u32,
         victim: u32,
+        animation: u64,
         side: u8,
         x: i32,
         y: i32,
@@ -102,6 +108,7 @@ impl MutationQueue {
             side,
             infantry_type: self.anim_infantry,
             victim,
+            animation,
         });
         true
     }
@@ -120,16 +127,19 @@ impl MutationQueue {
     }
 
     /// Drain mutation jobs due at `now` into `out` (stable pending order).
-    pub fn drain_mutations(&mut self, now: u32, out: &mut Vec<MutationJob>) {
+    pub fn drain_mutations(
+        &mut self, now: u32, out: &mut Vec<MutationJob>, live: impl Fn(u64) -> bool,
+    ) {
         out.clear();
-        let mut i = 0;
-        while i < self.pending.len() {
-            if self.pending[i].ready_at <= now {
-                out.push(self.pending.swap_remove(i));
-            } else {
-                i += 1;
+        self.pending.retain(|job| {
+            if (job.animation == 0 && job.ready_at > now)
+                || (job.animation != 0 && live(job.animation))
+            {
+                return true;
             }
-        }
+            out.push(*job);
+            false
+        });
     }
 
     /// Drain all pending survivor plans.
@@ -211,6 +221,7 @@ pub struct CrewTables {
     pub soviet_crew: u16,
     pub third_crew: u16,
     pub engineer: u16,
+    pub technician: u16,
 }
 
 impl CrewTables {
@@ -261,11 +272,11 @@ mod tests {
     fn mutation_drains_by_ready_tick() {
         let mut q = MutationQueue::default();
         q.bind_animation(7, 10);
-        assert!(q.enqueue_mutation(5, 1, 0, 3, 4, 0, false, true));
+        assert!(q.enqueue_mutation(5, 1, 0, 0, 3, 4, 0, false, true));
         let mut out = Vec::new();
-        q.drain_mutations(14, &mut out);
+        q.drain_mutations(14, &mut out, |_| false);
         assert!(out.is_empty());
-        q.drain_mutations(15, &mut out);
+        q.drain_mutations(15, &mut out, |_| false);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].infantry_type, 7);
         assert_eq!(out[0].victim, 1);

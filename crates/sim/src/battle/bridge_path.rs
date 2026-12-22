@@ -373,6 +373,19 @@ mod tests {
     }
 
     #[test]
+    fn chrono_arrival_on_the_upper_deck_spares_the_ship_below() {
+        let mut b = crossing(
+            vec![unit(1, 0, KIND_TANK), unit(2, 1, KIND_TANK)],
+            BridgeDeck::High,
+        );
+        assert!(b.set_mobility(2, MOBILITY_WATER));
+        assert_eq!(b.settle_chrono(1, 1, 0, None), None);
+        assert!(b.units().iter().all(|u| u.x == 1 && u.hp > 0));
+        assert_eq!(b.deck_mark(1, true), 1);
+        assert_eq!(b.deck_mark(1, false), 2);
+    }
+
+    #[test]
     fn simultaneous_orders_cross_above_a_ship_without_overwriting_it() {
         let mut b = crossing(
             vec![unit(1, 0, KIND_TANK), unit(2, 2, KIND_TANK)],

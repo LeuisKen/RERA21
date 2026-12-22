@@ -4,6 +4,8 @@
 mod chrono;
 mod flights;
 mod powers;
+mod nuclear;
+pub use nuclear::NuclearSample;
 mod strikes;
 mod weather;
 
@@ -21,7 +23,6 @@ use self::strikes::{
 };
 use self::weather::{LightningEffect, WeatherGlobals};
 use super::UnitMeta;
-use crate::mission::SightEffect;
 use crate::rules::{
     Rules, Sections, clamp_name, eq_key, parse_bool, parse_i32_floor, parse_number,
 };
@@ -60,8 +61,7 @@ struct WeaponDef {
     rules_index: u32,
     is_powered: bool,
     kind: PowerKind,
-    /// MultiMissile `WeaponType` name (empty otherwise).
-    weapon_type: String,
+    missile: Option<std::sync::Arc<nuclear::MissileRules>>,
     /// Authored tactical display parameters only, never part of simulation damage.
     range: f32,
     line_multiplier: u32,
@@ -97,6 +97,24 @@ pub(crate) struct TeamSuperGate {
     pub nearly: bool,
 }
 
+struct Housing {
+    key: (u8, usize),
+    limit: u32,
+    open: bool,
+    transition: Option<u32>,
+    present: bool,
+}
+
+/// One exposure. Coordinates use the ground cell and height above that cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Scan {
+    pub side: u8,
+    pub x: i32,
+    pub y: i32,
+    pub radius: i32,
+    pub height: i32,
+}
+
 /// Per-session support powers. `sync` owns grants; `tick` charges + effects.
 #[derive(Default)]
 pub(crate) struct Support {
@@ -127,10 +145,9 @@ pub(crate) struct Support {
     nuke_silos: HashMap<String, bool>,
     /// Lowercased type id → MissileSpawn.
     missile_spawn: HashMap<String, bool>,
-    /// Lowercased weapon id → Damage (MultiMissile).
-    weapon_damage: HashMap<String, i32>,
-    /// Lowercased weapon id → Warhead name.
-    weapon_warhead: HashMap<String, String>,
+    warhead_intro_ticks: u32,
+    super_limits: HashMap<String, (usize, u32)>,
+    housings: BTreeMap<u32, Housing>,
     /// ChronoSphere source pending a ChronoWarp / second click: (catalog_idx, x, y, side).
     pending_chrono: Option<(usize, i32, i32, u8)>,
     /// Catalog index of ChronoWarp (post-click), if any.
@@ -141,6 +158,18 @@ pub(crate) struct Support {
     minor_super_ready_1000: u32,
     /// CombatDamage.IronCurtainDuration ticks for script fallback clocks.
     iron_frames: u32,
+}
+
+impl super::BattleSession {
+    /// Only buildings with an active power animation need a sound visit.
+    pub fn visible_super_structures(&self) -> impl Iterator<Item = u32> + '_ {
+        self.support.housings.keys().copied().filter(|&id| {
+            self.battle.as_ref().is_some_and(|battle| {
+                super::unit_by_sorted_id(battle.units(), id)
+                    .is_some_and(|u| super::unit_visible(u, self.vision.as_ref(), battle))
+            })
+        })
+    }
 }
 
 impl Support {
@@ -181,6 +210,24 @@ impl Support {
         }
     }
 
+    pub(super) fn bind_power_art(&mut self, clouds: &[(u32, u32)], bolts: usize, lift: u16, rise: (u32, u32), second: u32) {
+        let weather = &mut self.globals.weather;
+        weather.cloud_ticks.clear();
+        weather.strike_ticks.clear();
+        weather.bolt_count = bolts;
+        weather.cloud_lift = lift;
+        for &(frames, step) in clouds {
+            weather.cloud_ticks.push(frames.saturating_mul(step));
+            weather.strike_ticks.push((frames / 2 + 1).saturating_mul(step));
+        }
+        let strike = &mut self.globals.strike;
+        let (frames, step) = rise;
+        strike.dominator_rise_ticks = frames.saturating_mul(step);
+        strike.dominator_fire_tick = Some(frames.saturating_mul(strike.dominator_fire_pct)
+            .div_ceil(100).saturating_mul(step));
+        strike.dominator_second_ticks = second;
+    }
+
     pub(super) fn sky_overlay(&self) -> SkyOverlay {
         self.powers.sky_overlay()
     }
@@ -207,7 +254,6 @@ impl Support {
         support.ingest_flags(&index);
         support.ingest_globals(&index);
         support.squad_faction.insert(SIDE_PLAYER, faction);
-        support.powers.seed_rng(0xC1_50_E5_u32);
         support
     }
 
@@ -322,11 +368,13 @@ impl Support {
     }
 
     /// Refresh ownership from living non-mind-controlled buildings of every combatant,
-    /// plus scripted gifts. Grants / activation are not player-only. `powered` is the
-    /// local power-grid flag (Force Shield blackout targets the firing house via
-    /// `take_blackout`); other sides stay powered until per-seat grids exist.
+    /// plus scripted gifts. The caller supplies the current grid state per house.
     /// Does not advance charge timers.
     pub(super) fn sync(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>, powered: bool) {
+        self.sync_grid(battle, meta, |side| side != SIDE_PLAYER || powered);
+    }
+
+    pub(super) fn sync_grid(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>, powered: impl Fn(u8) -> bool) {
         if self.catalog.is_empty() {
             self.owned.clear();
             self.sync_granted.clear();
@@ -334,6 +382,9 @@ impl Support {
         }
 
         self.sync_granted.clear();
+        for shell in self.housings.values_mut() {
+            shell.present = false;
+        }
         let mut lower_buf = [0u8; GRANT_KEY_CAP];
         for unit in battle.units() {
             if unit.hp <= 0 || unit.kind != KIND_BASE {
@@ -356,7 +407,21 @@ impl Support {
                 continue;
             };
             self.sync_granted.extend(indices.iter().map(|&idx| (unit.side, idx)));
+            if let Some(&(idx, limit)) = lookup_type(&self.super_limits, type_id, &mut lower_buf) {
+                let key = (unit.side, idx);
+                let shell = self.housings.entry(unit.id).or_insert_with(|| Housing {
+                    key,
+                    limit,
+                    open: self.catalog[idx].total < 15,
+                    transition: None,
+                    present: true,
+                });
+                shell.key = key;
+                shell.limit = limit;
+                shell.present = true;
+            }
         }
+        self.housings.retain(|_, shell| shell.present);
         self.sync_granted.extend(self.gifts.keys().copied());
         self.sync_granted.sort_unstable();
         self.sync_granted.dedup();
@@ -364,7 +429,7 @@ impl Support {
         self.owned.retain(|key, _| granted.binary_search(key).is_ok());
 
         for &(side, idx) in granted {
-            let side_powered = side != SIDE_PLAYER || powered;
+            let side_powered = powered(side);
             if idx >= self.catalog.len() {
                 continue;
             }
@@ -420,27 +485,53 @@ impl Support {
                 charge.ready = true;
             }
         }
+        for shell in self.housings.values_mut() {
+            if let Some(charge) = self.owned.get(&shell.key) {
+                let open = charge.remaining <= shell.limit;
+                if open != shell.open {
+                    shell.open = open;
+                    shell.transition = Some(battle.tick_count());
+                }
+            }
+        }
         self.powers.tick(
             battle,
             rules,
             meta,
             next_id,
             &self.globals,
-            &self.nuke_silos,
             &self.missile_spawn,
+            &self.flights,
         );
     }
 
-    /// Queued shroud pulses from Psychic Reveal / Spy Plane.
-    /// Apply via `VisionState::apply_effect` after `tick`.
-    pub(super) fn drain_sight(&mut self) -> Vec<SightEffect> {
+    pub(super) fn housing(&self, id: u32, tick: u32) -> Option<(bool, Option<u32>)> {
+        let shell = self.housings.get(&id)?;
+        Some((shell.open, shell.transition.map(|start| tick.saturating_sub(start))))
+    }
+
+    pub(super) fn drain_sight(&mut self) -> impl Iterator<Item = Scan> + '_ {
         self.powers.drain_sight()
     }
 
-    /// Force Shield blackout `(side, frames)`. Session applies to that house's grid.
-    /// `None` when no pending blackout.
-    pub(super) fn take_blackout(&mut self) -> Option<(u8, u32)> {
-        self.powers.take_blackout()
+    pub(super) fn reconnaissance(&self, key: &str) -> bool {
+        self.catalog.iter().any(|w| {
+            matches!(w.kind, PowerKind::PsychicReveal | PowerKind::SpyPlane)
+                && w.key.eq_ignore_ascii_case(key)
+        })
+    }
+
+    pub(super) fn drain_captures(&mut self) -> impl Iterator<Item = (u8, u32)> + '_ {
+        self.powers.captures.drain(..)
+    }
+
+    pub(super) fn drain_blackouts(&mut self) -> impl Iterator<Item = (u8, u32)> + '_ {
+        self.powers.blackout_pending.drain(..)
+    }
+
+    pub(super) fn support_preview(&self, key: &str) -> Option<(f32, u32)> {
+        self.catalog.iter().find(|s| s.key.eq_ignore_ascii_case(key) && s.range > 0.0)
+            .map(|s| (s.range, s.line_multiplier))
     }
 
     /// Optional running-effect snapshot for HUD / debug.
@@ -639,14 +730,16 @@ impl Support {
             return false;
         }
 
-        if kind == PowerKind::PsychicDominator && self.powers.dominator_busy() {
+        if (kind == PowerKind::PsychicDominator && self.powers.dominator_busy())
+            || (kind == PowerKind::LightningStorm && self.powers.storm_owner().is_some())
+        {
             return false;
         }
 
         let launched = if kind.is_paradrop() {
             self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id, false)
         } else {
-            self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id)
+            self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id, false)
         };
         if !launched {
             return false;
@@ -694,10 +787,12 @@ impl Support {
         if kind.is_paradrop() {
             return self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id, true);
         }
-        if kind == PowerKind::PsychicDominator && self.powers.dominator_busy() {
+        if (kind == PowerKind::PsychicDominator && self.powers.dominator_busy())
+            || (kind == PowerKind::LightningStorm && self.powers.storm_owner().is_some())
+        {
             return false;
         }
-        self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id)
+        self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id, true)
     }
 
     /// Resolve catalog index by SuperWeaponType discriminant (campaign force).
@@ -775,24 +870,17 @@ impl Support {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
+        scripted: bool,
     ) -> bool {
-        let _ = (rules, meta, next_id, idx);
         match kind {
             PowerKind::MultiMissile => {
-                let weapon = self.catalog[idx].weapon_type.clone();
-                if weapon.is_empty() {
-                    return false;
-                }
-                let key = weapon.to_ascii_lowercase();
-                let damage = self.weapon_damage.get(&key).copied().unwrap_or(0);
-                let warhead = self
-                    .weapon_warhead
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
-                self.powers.add_nuke(NukeEffect::new(
-                    side, x, y, weapon, damage, warhead,
-                ));
+                let direct = scripted || self.gifts.get(&(side, idx)) == Some(&true);
+                let Some(missile) = self.catalog[idx].missile.as_ref() else { return false };
+                let Some(effect) = NukeEffect::new(
+                    side, (x, y), missile, direct, battle, rules, meta,
+                    &self.nuke_silos, self.warhead_intro_ticks,
+                ) else { return false };
+                self.powers.add_nuke(effect);
                 true
             }
             PowerKind::IronCurtain => {
@@ -805,7 +893,9 @@ impl Support {
                     LightningEffect::new(side, x, y, &self.globals.weather),
                     side,
                 );
-                battle.detection_set_storm(side, true);
+                if self.globals.weather.deferment == 0 {
+                    battle.detection_set_storm(side, true);
+                }
                 true
             }
             PowerKind::ForceShield => {
@@ -829,7 +919,10 @@ impl Support {
                 true
             }
             PowerKind::SpyPlane => {
-                self.powers.add_spy(SpyPlaneEffect::new(side, x, y));
+                let Some(plane) = SpyPlaneEffect::launch(
+                    side, (x, y), battle, rules, meta, next_id, &self.flights,
+                ) else { return false };
+                self.powers.add_spy(plane);
                 true
             }
             PowerKind::ParaDrop
@@ -981,9 +1074,8 @@ impl Support {
             let is_powered = entry_value(entries, "IsPowered")
                 .map(|v| parse_bool(v, true))
                 .unwrap_or(true);
-            let weapon_type = entry_value(entries, "WeaponType")
-                .map(|v| clamp_name(v.trim()))
-                .unwrap_or_default();
+            let missile = (kind == PowerKind::MultiMissile)
+                .then(|| nuclear::MissileRules::read(index, entries)).flatten();
             let pre_click = entry_value(entries, "PreClick")
                 .map(|v| parse_bool(v, false))
                 .unwrap_or(false);
@@ -1001,7 +1093,7 @@ impl Support {
                 rules_index: idx,
                 is_powered,
                 kind,
-                weapon_type,
+                missile,
                 range: entry_value(entries, "Range").and_then(|s| s.trim().parse::<f32>().ok())
                     .filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0),
                 line_multiplier: entry_value(entries, "LineMultiplier")
@@ -1027,17 +1119,6 @@ impl Support {
                 .unwrap_or(false);
             if missile {
                 self.missile_spawn.insert(name.clone(), true);
-            }
-            if let Some(dmg) = entry_value(entries, "Damage").and_then(parse_i32_floor) {
-                if dmg > 0 {
-                    self.weapon_damage.insert(name.clone(), dmg);
-                }
-            }
-            if let Some(wh) = entry_value(entries, "Warhead") {
-                let wh = clamp_name(wh.trim());
-                if !wh.is_empty() {
-                    self.weapon_warhead.insert(name.clone(), wh);
-                }
             }
         }
     }
@@ -1074,14 +1155,6 @@ impl Support {
             entry_value(general, "LightningWarhead").unwrap_or(""),
         );
 
-        let visual=index.get("audiovisual").copied().unwrap_or(&[]);
-        for name in split_csv(entry_value(visual,"WeatherConClouds").unwrap_or("")) {
-            let section=index.get(&name.to_ascii_lowercase()).copied().unwrap_or(&[]);
-            let rate=entry_value(section,"Rate").and_then(parse_i32_floor)
-                .filter(|&v|v>0).unwrap_or(900) as u32;
-            self.globals.weather.cloud_ticks.push((15 * 60 * 60 / rate).max(1));
-        }
-
         if let Some(p) = entry_value(general, "AIMinorSuperReadyPercent")
             .and_then(|v| parse_number(v))
         {
@@ -1106,8 +1179,7 @@ impl Support {
         } else {
             strike.iron_frames
         };
-        strike.force_frames = entry_value(combat, "ForceShieldDuration")
-            .or_else(|| entry_value(general, "ForceShieldDuration"))
+        strike.force_frames = entry_value(general, "ForceShieldDuration")
             .and_then(parse_i32_floor)
             .filter(|&v| v > 0)
             .map(|v| v as u32)
@@ -1116,10 +1188,9 @@ impl Support {
             .and_then(parse_i32_floor)
             .unwrap_or(0);
         strike.force_blackout = entry_value(general, "ForceShieldBlackoutDuration")
-            .and_then(parse_i32_floor)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(0);
+            .and_then(parse_i32_floor).unwrap_or(800).max(0) as u32;
+        strike.force_fade = entry_value(general, "ForceShieldPlayFadeSoundTime")
+            .and_then(parse_i32_floor).unwrap_or(50).max(0) as u32;
         strike.dominator_range = entry_value(general, "DominatorCaptureRange")
             .and_then(parse_i32_floor)
             .unwrap_or(2);
@@ -1159,7 +1230,6 @@ impl Support {
         }
         strike.psychic_reveal_radius = entry_value(combat, "PsychicRevealRadius")
             .or_else(|| entry_value(general, "PsychicRevealRadius"))
-            .or_else(|| entry_value(general, "RevealTriggerRadius"))
             .and_then(parse_i32_floor)
             .unwrap_or(0);
         strike.mutate_explosion = entry_value(general, "MutateExplosion")
@@ -1175,16 +1245,13 @@ impl Support {
         )
         .map(|v| clamp_name(v.trim()))
         .unwrap_or_default();
-        // AnimToInfantry[0] → brute type for genetic mutator replacement.
-        let anim = split_csv(entry_value(general, "AnimToInfantry").unwrap_or(""));
-        strike.mutate_infantry = anim
-            .first()
-            .map(|s| clamp_name(s))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "BRUTE".into());
-        strike.camera_range = entry_value(general, "CameraRange")
+        strike.camera_frames = entry_value(audiovisual, "SpyPlaneCameraFrames")
             .and_then(parse_i32_floor)
-            .unwrap_or(9);
+            .and_then(|frames| u32::try_from(frames).ok())
+            .unwrap_or_default();
+        strike.spy_flyby = index.get("spyp")
+            .and_then(|entries| entry_value(entries, "FlyBy"))
+            .is_some_and(|v| parse_bool(v, false));
         strike.apply_defaults();
         self.globals.strike = strike;
     }
@@ -1213,6 +1280,12 @@ impl Support {
                 let Some(idx) = weapon_name_index(&self.by_id, raw) else {
                     continue;
                 };
+                if field == "SuperWeapon"
+                    && let Some(limit) = entry_value(entries, "ChargedAnimTime").and_then(minutes_to_ticks)
+                    && limit <= 990 * TICKS_PER_MINUTE
+                {
+                    self.super_limits.insert(lower.clone(), (idx, limit));
+                }
                 if !granted.contains(&idx) {
                     granted.push(idx);
                 }
@@ -1231,18 +1304,26 @@ fn lookup_grants<'a>(
     type_id: &str,
     lower: &mut [u8; GRANT_KEY_CAP],
 ) -> Option<&'a [usize]> {
+    lookup_type(grants, type_id, lower).map(Vec::as_slice)
+}
+
+fn lookup_type<'a, T>(
+    grants: &'a HashMap<String, T>,
+    type_id: &str,
+    lower: &mut [u8; GRANT_KEY_CAP],
+) -> Option<&'a T> {
     if type_id.is_empty() {
         return None;
     }
     if let Some(found) = grants.get(type_id) {
-        return Some(found.as_slice());
+        return Some(found);
     }
     let bytes = type_id.as_bytes();
     if bytes.len() > GRANT_KEY_CAP {
         return grants
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(type_id))
-            .map(|(_, indices)| indices.as_slice());
+            .map(|(_, indices)| indices);
     }
     if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
         return None;
@@ -1251,7 +1332,7 @@ fn lookup_grants<'a>(
         lower[i] = b.to_ascii_lowercase();
     }
     let key = std::str::from_utf8(&lower[..bytes.len()]).ok()?;
-    grants.get(key).map(|indices| indices.as_slice())
+    grants.get(key).map(|indices| indices)
 }
 
 fn apply_power(charge: &mut Charge, is_powered: bool, powered: bool) {
@@ -1407,6 +1488,111 @@ mod tests {
         battle.set_campaign(true);
         battle.set_economy(1000);
         battle
+    }
+
+    fn reconnaissance_rules() -> Sections {
+        let mut sections = Sections::new();
+        let mut section = |name: &str, entries: &[(&str, &str)]| {
+            sections.insert(name.into(), entries.iter().map(|&(k, v)| (k.into(), v.into())).collect());
+        };
+        section("SuperWeaponTypes", &[("0", "Overflight"), ("1", "Eye")]);
+        section("Overflight", &[("Type", "SpyPlane")]);
+        section("Eye", &[("Type", "PsychicReveal")]);
+        section("General", &[("FlightLevel", "1500"), ("CameraRange", "1")]);
+        section("AudioVisual", &[("SpyPlaneCameraFrames", "4")]);
+        section("CombatDamage", &[("PsychicRevealRadius", "3")]);
+        section("AircraftTypes", &[("0", "SPYP")]);
+        section("SPYP", &[
+            ("Speed", "15"), ("Sight", "0"), ("Strength", "600"), ("FlyBy", "yes"),
+            ("Primary", "Photograph"), ("ROT", "2"),
+        ]);
+        section("Photograph", &[("Damage", "6"), ("Range", "20")]);
+        sections
+    }
+
+    #[test]
+    fn reconnaissance_is_granted_by_type_and_never_shares_hostile_scans() {
+        use super::super::{ScreenSight, VisionState, apply_scan, vision::VisionBank};
+        let sections = reconnaissance_rules();
+        let rules = Rules::new(&sections);
+        let mut support = Support::new(Some(&sections), 0);
+        assert!(support.reconnaissance("eYe") && support.reconnaissance("OVERFLIGHT"));
+        assert!(!support.reconnaissance("unknown"));
+        let mut b = open_battle(Vec::new());
+        let mut world = VisionState::new(12, 12);
+        let mut screen = ScreenSight::new(12, 12, false);
+        let mut bank = VisionBank::new(12, 12);
+        bank.ensure(SIDE_ENEMY);
+        bank.ensure(SIDE_PLAYER);
+        let mut meta = HashMap::new();
+        let mut next = 1;
+        for side in [SIDE_ENEMY, SIDE_PLAYER] {
+            assert!(support.force_activate(side, "Eye", 6, 6, &mut b, &rules, &mut meta, &mut next));
+            if side == SIDE_ENEMY {
+                assert!(support.powers.views().is_none());
+            }
+            support.tick(&mut b, &rules, &mut meta, &mut next);
+            let scans = support.drain_sight().collect::<Vec<_>>();
+            assert_eq!(scans, [Scan { side, x: 6, y: 6, radius: 3, height: 0 }]);
+            assert_eq!(support.drain_sight().count(), 0);
+            apply_scan(&b, scans[0], Default::default(), &mut world, Some(&mut screen), Some(&mut bank));
+            assert!(bank.get(side).unwrap().is_explored(6, 6));
+            assert_eq!(world.is_explored(6, 6), side == SIDE_PLAYER);
+            assert_eq!(screen.plane.is_explored(6, 6), side == SIDE_PLAYER);
+            assert_eq!(bank.get(SIDE_PLAYER).unwrap().is_explored(6, 6), side == SIDE_PLAYER);
+            assert_eq!(b.combat_visuals().len(), usize::from(side == SIDE_PLAYER));
+            assert!(!world.is_explored(11, 6));
+        }
+    }
+
+    #[test]
+    fn spy_plane_camera_uses_the_weapon_and_aircraft_clock_then_leaves_alive() {
+        use rera21_sim::battle::{CombatVisualKind, PowerPhase};
+        let sections = reconnaissance_rules();
+        let rules = Rules::new(&sections);
+        let mut support = Support::new(Some(&sections), 0);
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 0, y: 0, kind: KIND_BASE, hp: 1000 },
+            Unit { id: 2, side: SIDE_ENEMY, x: 11, y: 11, kind: KIND_BASE, hp: 1000 },
+        ]);
+        let mut meta = HashMap::new();
+        let mut next = 3;
+        assert!(support.force_activate(0, "Overflight", 5, 9, &mut b, &rules, &mut meta, &mut next));
+        assert_eq!(b.sortie_home(3), Some(3));
+        assert_eq!(meta.get(&3).unwrap().sight, Some(0));
+        let mut exposures = 0;
+        let mut outbound = 0;
+        for _ in 0..300 {
+            b.tick();
+            support.tick(&mut b, &rules, &mut meta, &mut next);
+            let camera = b.combat_visuals().iter().filter(|e| {
+                matches!(e.kind, CombatVisualKind::Power(PowerPhase::SpyCamera))
+            }).count();
+            let scans = support.drain_sight().collect::<Vec<_>>();
+            assert!(scans.len() <= 1 && camera <= scans.len());
+            if let Some(scan) = scans.first() {
+                assert_eq!(scan.side, SIDE_PLAYER);
+                assert_eq!(scan.radius, 6);
+                assert!(scan.height > 0);
+                if camera == 1 {
+                    assert_eq!(outbound, 0);
+                    assert_eq!(b.tick_count(), 1 + exposures * 4);
+                    exposures += 1;
+                } else {
+                    assert!(exposures > 0);
+                    assert_eq!(b.tick_count(), 2 + (exposures - 1) * 4 + outbound * 3);
+                    outbound += 1;
+                }
+            }
+            if support.powers.views().is_none() {
+                break;
+            }
+        }
+        assert!(exposures > 1 && outbound > 1);
+        assert!(support.powers.views().is_none());
+        assert!(!meta.contains_key(&3));
+        assert!(b.airlift_position(3, None).is_none());
+        assert_eq!(b.units().iter().filter(|u| u.hp > 0).count(), 2);
     }
 
     fn para_sections(recharge: &str, is_powered: &str) -> Sections {
@@ -1943,7 +2129,7 @@ mod tests {
         // Effect runs same tick drive.
         support.tick(&mut b, &rules, &mut meta, &mut next_id);
         assert!(
-            support.powers.is_shielded(2, b.tick_count()),
+            matches!(b.curtain_tint(2), Some((false, _))),
             "tank under iron curtain should be shielded"
         );
         assert!(
@@ -2004,7 +2190,7 @@ mod tests {
         let launch = |support: &mut Support, battle: &mut Battle, side| {
             assert!(support.launch_effect(
                 side, 0, PowerKind::LightningStorm, 6, 6,
-                battle, &rules, &mut HashMap::new(), &mut 3,
+                battle, &rules, &mut HashMap::new(), &mut 3, true,
             ));
         };
         launch(&mut support, &mut battle, SIDE_PLAYER);
@@ -2013,21 +2199,27 @@ mod tests {
         assert!(!battle.radar_enabled(SIDE_PLAYER));
         support.tick(&mut battle, &rules, &mut meta, &mut next);
         launch(&mut support, &mut battle, SIDE_ENEMY);
-        support.tick(&mut battle, &rules, &mut meta, &mut next);
-        assert!(!battle.radar_enabled(SIDE_PLAYER));
-        support.tick(&mut battle, &rules, &mut meta, &mut next);
+        for _ in 0..2 {
+            battle.tick();
+            support.tick(&mut battle, &rules, &mut meta, &mut next);
+            assert!(!battle.radar_enabled(SIDE_PLAYER));
+        }
+        // Each retiring cloud can defer the following object's visit.
+        for _ in 0..4 {
+            battle.tick();
+            support.tick(&mut battle, &rules, &mut meta, &mut next);
+            if battle.radar_enabled(SIDE_PLAYER) { break; }
+        }
+        assert!(support.powers.storm_owner().is_none());
         assert!(battle.radar_enabled(SIDE_PLAYER));
     }
 
     #[test]
-    fn weather_uses_authored_cloud_rates_in_simulation_ticks() {
-        let rules=Sections::from([
-            ("AudioVisual".into(),vec![("WeatherConClouds".into(),"A,B,C".into())]),
-            ("a".into(),vec![("rate".into(),"450".into())]),
-            ("B".into(),vec![("Rate".into(),"1800".into())]),
-        ]);
-        let support=Support::new(Some(&rules),0);
-        assert_eq!(support.globals.weather.cloud_ticks,[120,30,60]);
+    fn cloud_duration_and_discharge_share_the_animation_clock() {
+        let mut support = Support::default();
+        support.bind_power_art(&[(60, 2), (30, 1), (42, 1)], 3, 180, (0, 0), 0);
+        assert_eq!(support.globals.weather.cloud_ticks, [120, 30, 42]);
+        assert_eq!(support.globals.weather.strike_ticks, [62, 16, 22]);
     }
 
     #[test]

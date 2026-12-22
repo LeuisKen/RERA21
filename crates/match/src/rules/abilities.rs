@@ -157,6 +157,7 @@ pub struct AbilityProfile {
     pub infiltrate: bool,
     pub civilian: bool,
     pub fraidycat: bool,
+    pub not_human: bool,
     pub crewed: bool,
     pub explodes: bool,
     pub immune: bool,
@@ -167,6 +168,7 @@ pub struct AbilityProfile {
     pub attack_friendlies: bool,
     /// BerserkFriendly: immune to berserk auto / fire targeting.
     pub berserk_friendly: bool,
+    pub special_threat_q16: i32,
     /// DontScore: kill awards no organic XP.
     pub dont_score: bool,
     pub can_retaliate: bool,
@@ -360,6 +362,7 @@ impl Default for AbilityProfile {
             infiltrate: false,
             civilian: false,
             fraidycat: false,
+            not_human: false,
             crewed: false,
             explodes: false,
             immune: false,
@@ -369,6 +372,7 @@ impl Default for AbilityProfile {
             warpable: true,
             attack_friendlies: false,
             berserk_friendly: false,
+            special_threat_q16: 0,
             dont_score: false,
             can_retaliate: true,
             prevent_attack_move: false,
@@ -493,10 +497,18 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
     let elite_primary_name = clamp_name(lookup.primary_name(section, true));
     let elite_secondary_name =
         clamp_name(lookup.value(section, "EliteSecondary").unwrap_or("").trim());
-    let elite_primary_weapon =
+    let mut elite_primary_weapon =
         resolve_weapon(lookup, &elite_primary_name, &burst_delays, Some(section));
-    let elite_secondary_weapon =
+    let mut elite_secondary_weapon =
         resolve_weapon(lookup, &elite_secondary_name, &burst_delays, Some(section));
+    if kind == rera21_sim::battle::KIND_INFANTRY {
+        if let Some(weapon) = &mut elite_primary_weapon {
+            super::bind_infantry_action(lookup, section, false, weapon);
+        }
+        if let Some(weapon) = &mut elite_secondary_weapon {
+            super::bind_infantry_action(lookup, section, true, weapon);
+        }
+    }
 
     let gunner = parse_bool(lookup.value(section, "Gunner").unwrap_or(""), false);
     let is_gattling = parse_bool(lookup.value(section, "IsGattling").unwrap_or(""), false);
@@ -596,6 +608,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         infiltrate: parse_bool(lookup.value(section, "Infiltrate").unwrap_or(""), false),
         civilian: parse_bool(lookup.value(section, "Civilian").unwrap_or(""), false),
         fraidycat: parse_bool(lookup.value(section, "Fraidycat").unwrap_or(""), false),
+        not_human: parse_bool(lookup.value(section, "NotHuman").unwrap_or(""), false),
         crewed: parse_bool(lookup.value(section, "Crewed").unwrap_or(""), false),
         explodes: parse_bool(lookup.value(section, "Explodes").unwrap_or(""), false),
         immune: parse_bool(lookup.value(section, "Immune").unwrap_or(""), false),
@@ -613,6 +626,9 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "AttackFriendlies").unwrap_or(""),
             false,
         ),
+        special_threat_q16: lookup.value(section, "SpecialThreatValue")
+            .and_then(parse_number).filter(|v| v.is_finite())
+            .map_or(0, |v| (v * 65536.0) as i32),
         berserk_friendly: parse_bool(
             lookup.value(section, "BerserkFriendly").unwrap_or(""),
             false,

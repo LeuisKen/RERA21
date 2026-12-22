@@ -139,6 +139,17 @@ impl Battle {
         true
     }
 
+    /// A fly-by mission still schedules its departure waypoint, but keeps
+    /// flying straight through the target instead of turning for the runway.
+    pub fn depart_flyby(&mut self, id: u32, exit: (i32, i32)) {
+        if let Some(a) = self.airfield.aircraft.get_mut(&id)
+            && let Leg::Airlift(AirliftStage::Inbound) = a.state.leg
+        {
+            a.state.leg = Leg::Airlift(AirliftStage::FlyBy);
+            a.state.approach = Some((exit.0 * CELL, exit.1 * CELL));
+        }
+    }
+
     pub fn airstrike_exited(&self, id: u32) -> bool {
         self.airfield.aircraft.get(&id).is_some_and(|a| {
             a.state.leg == Leg::Airlift(AirliftStage::Departing) && a.state.approach.is_none()
@@ -260,8 +271,9 @@ impl Battle {
         let (nx, ny) = (px + dx, py + dy);
         let (x, y) = ((nx + 128).div_euclid(CELL), (ny + 128).div_euclid(CELL));
         let next = self.cell_index(x, y);
-        if stage == AirliftStage::Departing
-            && (distance < CELL || next.is_none() || !self.cell_playable(x, y))
+        if matches!(stage, AirliftStage::Departing | AirliftStage::FlyBy)
+            && ((stage == AirliftStage::Departing && distance < CELL)
+                || next.is_none() || !self.cell_playable(x, y))
         {
             f.approach = None;
         } else if let Some(cell) = next

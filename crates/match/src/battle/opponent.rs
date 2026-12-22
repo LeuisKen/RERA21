@@ -185,6 +185,10 @@ impl Opponent {
         self.threat.apply_rules(&self.kit);
     }
 
+    pub(super) fn structure_refund(&self, rules: &Rules, item: &crate::rules::Techno) -> u32 {
+        self.prices.structure_refund(rules, item)
+    }
+
     pub(super) fn side(&self) -> u8 {
         self.side
     }
@@ -203,9 +207,17 @@ impl Opponent {
         }
     }
 
-    /// Spy power-plant blackout: alternate-tick stall while frames remain.
+    /// House power is independent of whether a production job exists.
+    pub(super) fn grid_online(&self) -> bool {
+        self.blackout_remain == 0 && self.power_out >= self.power_drain
+    }
+
     pub(super) fn apply_power_blackout(&mut self, frames: u32) {
-        self.blackout_remain = self.blackout_remain.saturating_add(frames);
+        self.blackout_remain = self.blackout_remain.max(frames);
+    }
+
+    pub(super) fn decay_blackout(&mut self) {
+        self.blackout_remain = self.blackout_remain.saturating_sub(1);
     }
 
     /// Spy BuildTech lab unlock for this seat's planning side.
@@ -747,12 +759,7 @@ impl Opponent {
             Some(j) if j.ready => return,
             _ => {}
         }
-        // Age spy blackout before borrowing the job (disjoint field writes).
-        let blackout = self.blackout_remain > 0;
-        if blackout {
-            self.blackout_remain = self.blackout_remain.saturating_sub(1);
-        }
-        let underpowered = blackout || self.power_drain > self.power_out;
+        let underpowered = !self.grid_online();
         if underpowered {
             self.low_power_skip = !self.low_power_skip;
             if self.low_power_skip {
@@ -4861,6 +4868,20 @@ mod tests {
         ]);
         map.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
         Rules::new(&map)
+    }
+
+    #[test]
+    fn an_idle_house_recovers_power_and_a_recast_refreshes_the_timer() {
+        let mut ai = Opponent::new(1000);
+        assert!(ai.grid_online());
+        ai.apply_power_blackout(3);
+        ai.decay_blackout();
+        ai.apply_power_blackout(3);
+        for _ in 0..3 {
+            assert!(!ai.grid_online());
+            ai.decay_blackout();
+        }
+        assert!(ai.grid_online());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! garrison hand-off. Progress, admission, ownership, and destruction clearing.
 //!
 
+mod absorber;
 mod bunker;
 mod service;
 
@@ -89,6 +90,7 @@ pub(super) struct Entries {
     departures: Vec<bunker::Departure>,
     tracks: Vec<bunker::Track>,
     hospital: Vec<HospitalJob>,
+    unloading: Vec<absorber::Unload>,
     pulses: Vec<BuildingPulse>,
     scratch: Vec<u32>,
 }
@@ -269,6 +271,7 @@ impl Battle {
 
     /// Drop pending approaches and hospital jobs aimed at a destroyed / sold building.
     pub(super) fn clear_entries_for_building(&mut self, building: u32) {
+        self.entries.unloading.retain(|job| job.building != building);
         let mut i = 0;
         while i < self.entries.pending.len() {
             if self.entries.pending[i].building == building {
@@ -293,6 +296,7 @@ impl Battle {
     pub(super) fn tick_entries(&mut self) {
         self.prune_entry_state();
         self.tick_departures();
+        self.tick_absorber_exits();
         self.tick_pending_enters();
         self.tick_hospital_jobs();
     }
@@ -589,6 +593,19 @@ impl Battle {
                     unit: id, building: target, kind, side, player, next_service: None, landed: None,
                 });
                 self.agents[ui].order = Order::Move { x, y };
+            } else if kind == BuildingUse::BioReactor && self.is_walking_infantry(ui) {
+                let goal = if self.adjacent_to_capture_target(ui, ti) {
+                    Some(self.entry_goal(ti))
+                } else {
+                    self.ingress_approach_cell(ui, ti)
+                };
+                let Some((x, y)) = goal else { continue };
+                self.agents[ui].absorber_target = Some(target);
+                self.begin_ingress(ui);
+                self.agents[ui].order = Order::Move { x, y };
+                self.entries.pending.push(PendingEnter {
+                    unit: id, building: target, kind, side, player, next_service: None, landed: None,
+                });
             } else if self.adjacent_to_capture_target(ui, ti) {
                 self.agents[ui].order = Order::Idle;
                 if kind == BuildingUse::Hospital && self.hospital_waiting(target, self.entries.pending.len()) {
@@ -674,6 +691,22 @@ impl Battle {
                     self.clear_pending_at(i);
                 }
                 continue;
+            }
+            if pending.kind == BuildingUse::BioReactor && self.agents[ui].absorber_target.is_some() {
+                // The approach cell is only the last stop outside the building.
+                if !self.on_shelter_footprint(ui, ti) {
+                    let (x, y) = self.entry_goal(ti);
+                    self.agents[ui].order = Order::Move { x, y };
+                    i += 1;
+                    continue;
+                }
+                self.agents[ui].order = Order::Idle;
+                if self.agents[ui].move_cooldown != 0 {
+                    i += 1;
+                    continue;
+                }
+                self.agents[ui].absorber_target = None;
+                self.agents[ui].ingress_visit = 0;
             }
             if pending.kind == BuildingUse::Hospital && self.hospital_waiting(pending.building, i) {
                 self.agents[ui].order = Order::Idle;
@@ -864,6 +897,11 @@ impl Battle {
         {
             self.ensure_occupancy();
             return self.request_departure(ti, unit);
+        }
+        if let Some(ti) = self.index_of(carrier)
+            && self.agents[ti].quarters.as_ref().is_some_and(|q| q.infantry_absorb)
+        {
+            return self.begin_absorber_exit(ti);
         }
         let had_transport = self.passengers().any(|(c, _)| c == carrier);
         let had_shelter = self.is_shelter(carrier) && self.shelter_cargo_count(carrier) > 0;
@@ -1374,6 +1412,47 @@ mod tests {
         assert_eq!(b.entries.hospital.len(), 1, "job waits for a free cell");
     }
 
+    #[test]
+    fn reactor_unloads_only_the_head_then_walks_outward_and_sounds_once_per_transfer() {
+        use crate::battle::CombatVisualKind;
+        let mut b = Battle::new(
+            10, 10, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 4, 3),
+                u(3, SIDE_PLAYER, KIND_BASE, 4, 4),
+                u(4, SIDE_ENEMY, KIND_BASE, 9, 9),
+            ], open(10, 10),
+        );
+        assert!(b.reserve_structure(3, 2, 2));
+        assert!(b.configure_quarters(3, Quarters { infantry_absorb: true, ..Default::default() }));
+        assert!(b.configure_lift(3, 5, 1, 1));
+        b.set_unload_ticks(10);
+        assert!(b.enter(&[1, 2], 3, BuildingUse::BioReactor));
+        assert_eq!(b.cargo_count(3), 2);
+        assert!(b.exit_building(3));
+        assert!(b.exit_building(3));
+        b.tick_entries();
+        assert_eq!(b.cargo_count(3), 1);
+        assert!(b.is_carried(1));
+        let i = b.index_of(2).unwrap();
+        assert_eq!((b.units[i].x, b.units[i].y), (3, 5));
+        assert!(matches!(b.agents[i].order, Order::Move { x: 2, y: 6 }));
+        let next = b.entries.unloading[0].next;
+        assert!((10..=12).contains(&next));
+        b.tick = next - 1;
+        b.tick_entries();
+        assert_eq!(b.cargo_count(3), 1);
+        b.tick = next;
+        b.tick_entries();
+        assert_eq!(b.cargo_count(3), 0);
+        let transfers = b.combat_visuals().iter().filter_map(|event| match event.kind {
+            CombatVisualKind::ReactorTransfer { entering, .. } => Some(entering),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(transfers, [true, true, false, false]);
+        assert!(b.entries.unloading.is_empty());
+    }
+
     /// Bio-reactor exit unloads cargo and drops leftover hospital rows for that carrier.
     #[test]
     fn bio_reactor_exit_clears_cargo() {
@@ -1399,6 +1478,8 @@ mod tests {
         b.tick_entries();
         assert!(b.is_carried(2));
         assert!(b.exit_building(1));
+        assert!(b.is_carried(2), "the command queues an unload mission");
+        b.tick_entries();
         assert!(!b.is_carried(2), "exit clears bio cargo");
         assert!(b.entries.hospital.is_empty());
     }

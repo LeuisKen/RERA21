@@ -730,6 +730,7 @@ impl Battle {
         let prior_side = self.units[building_ui].side;
         // Flip ownership; keep hp / id / footprint.
         self.units[building_ui].side = SIDE_PLAYER;
+        if let Some(row) = self.abilities.rows.get_mut(building_ui) { row.captured = true; }
         self.agents[building_ui].order = Order::Idle;
         self.agents[building_ui].retaliate = false;
         self.agents[building_ui].engineer_target = None;

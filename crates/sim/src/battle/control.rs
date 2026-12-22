@@ -54,6 +54,9 @@ impl Default for Overload {
 #[derive(Default)]
 pub(super) struct Control {
     links: Vec<Link>,
+    /// Permanent ownership survives the loss of the caster. Only the ring
+    /// needs an animation clock, keyed by the victim's stable unit id.
+    pub(super) permanent: alloc::collections::BTreeMap<u32, u32>,
     overload: Vec<OverloadClock>,
     table: Overload,
     /// Player power grid; powered controllers release when this is false.
@@ -144,6 +147,10 @@ impl Battle {
     /// Active links as `(controller_id, target_id)` in sparse storage order.
     pub fn control_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.control.links.iter().map(|l| (l.owner, l.target))
+    }
+
+    pub fn permanent_control(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.control.permanent.iter().map(|(&id, &start)| (id, self.tick.saturating_sub(start)))
     }
 
     pub fn timed_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {

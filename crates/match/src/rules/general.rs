@@ -363,29 +363,7 @@ impl Default for CrewGlobals {
     }
 }
 
-/// Default threat-score coefficients (Q16).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThreatGlobals {
-    pub my_effectiveness_q16: i64,
-    pub target_effectiveness_q16: i64,
-    pub target_special_threat_q16: i64,
-    pub target_strength_q16: i64,
-    pub target_distance_q16: i64,
-    pub enemy_house_bonus_q16: i64,
-}
-
-impl Default for ThreatGlobals {
-    fn default() -> Self {
-        Self {
-            my_effectiveness_q16: 0,
-            target_effectiveness_q16: 0,
-            target_special_threat_q16: 0,
-            target_strength_q16: 0,
-            target_distance_q16: 0,
-            enemy_house_bonus_q16: 0,
-        }
-    }
-}
+pub use rera21_sim::battle::ThreatGlobals;
 
 /// Lightning storm superweapon globals.
 #[derive(Clone, Debug, PartialEq, Eq)]

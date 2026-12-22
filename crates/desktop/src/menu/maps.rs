@@ -38,7 +38,7 @@ const TITLE_SIZE: u32 = 18;
 const LINE: [u8; 4] = [140, 190, 230, 255];
 const SELECT: [u8; 4] = [180, 24, 24, 255];
 const HOVER: [u8; 4] = [120, 36, 36, 255];
-const YELLOW: [u8; 4] = [255, 214, 0, 255];
+use super::YELLOW;
 const SCROLL_BG: [u8; 4] = [40, 56, 72, 255];
 const SCROLL_EDGE: [u8; 4] = [190, 190, 200, 255];
 const SCROLL_RED: [u8; 4] = [200, 24, 24, 255];

@@ -65,6 +65,9 @@ pub struct Ballistics {
     pub cell_rangefinding: bool,
     /// Ground infantry action frames before a contact weapon is released.
     pub contact_fire_up: u16,
+    /// Image discharge stage for this weapon slot, standing and prone.
+    /// Animation strip selection is resolved at bind time.
+    pub infantry_discharge: [i16; 2],
     pub subject_to_cliffs: bool,
     pub subject_to_walls: bool,
     pub wall: bool,
@@ -189,6 +192,8 @@ pub(super) struct Projectiles {
     animation_id: u64,
     fragments: Vec<fragments::Fragment>,
     fragment_effects: Vec<FragmentEffect>,
+    debris_profiles: BTreeMap<u32, crate::combat::debris::Profile>,
+    debris_bursts: Vec<(super::CombatVisual, u32, crate::combat::debris::Loss)>,
     impacts: Vec<Shot>,
     hits: Vec<Shot>,
     /// Ordered damage records shared by combat observers and AI.
@@ -196,8 +201,9 @@ pub(super) struct Projectiles {
     wounds: Vec<(u32, u8, u8, u32, u8, i32)>,
     combat_start: usize,
     settled_end: usize,
-    /// Reused splash candidates: `(unit_id, dist_256)`.
-    candidates: Vec<(u32, u32)>,
+    /// One receiver per mobile unit or per occupied foundation cell.
+    /// (unit id, one-based foundation cell or zero for mobiles, distance)
+    candidates: Vec<(u32, u32, u32)>,
     /// Readable campaign HP drops for the current observe window (`is_combat` flag).
     /// Cleared with [`Battle::hits`] at the start of [`Battle::advance_projectiles`].
     health_changes: Vec<(u32, i32, i32, i32, bool)>,
@@ -475,6 +481,7 @@ impl Battle {
         self.projectiles.impacts.clear();
         self.projectiles.holds.clear();
         self.projectiles.fragment_effects.clear();
+        self.projectiles.debris_bursts.clear();
         self.projectiles.hits.clear();
         self.projectiles.combat_start = self.projectiles.wounds.len();
         // Same-tick cleanup as hits: drop prior readable campaign HP events, then
@@ -1406,6 +1413,10 @@ impl Battle {
             hull_yaw32: 0,
         });
 
+        if !self.projectiles.debris_profiles.is_empty() {
+            self.admit_impact_debris(&flight, position, impact_x, impact_y);
+        }
+
         // Splits inspect the occupied impact cell before a lethal hit or
         // terrain change can remove the target. Their rounds visit later.
         if let Some(optics) = flight.optics {
@@ -1469,7 +1480,61 @@ impl Battle {
         delay_kill_primary: bool,
         impact_index: Option<usize>,
     ) {
-        let effects = self.warhead_effects(flight.from_id, flight.slot);
+        self.resolve_blast_from(
+            flight,
+            (impact_x, impact_y),
+            homing_alive,
+            delay_kill_primary,
+            impact_index,
+            None,
+        );
+    }
+
+    /// Resolve an externally triggered warhead without inventing a primary
+    /// target, reading the launcher's gun, or creating another impact sprite.
+    pub fn detonate_power(
+        &mut self,
+        side: u8,
+        firer: u32,
+        cell: (i32, i32),
+        blast: crate::combat::debris::Blast,
+        effects: super::WarheadEffects,
+    ) {
+        self.ensure_occupancy();
+        let (x, y) = cell;
+        let flight = Flight {
+            from_id: firer,
+            firer_side: side,
+            from_x: x,
+            from_y: y,
+            aim_x: x,
+            aim_y: y,
+            contact_point: Some(self.missile_target(None, x, y)),
+            targets: TARGETS_ALL,
+            damage: blast.damage,
+            verses: blast.verses,
+            spread_256: blast.spread_256,
+            edge_1000: blast.edge_1000,
+            infantry_death: blast.infantry_death,
+            affects_allies: blast.affects_allies,
+            wall: blast.wall,
+            wall_absolute: blast.wall_absolute,
+            wood: blast.wood,
+            ..Flight::default()
+        };
+        self.resolve_blast_from(&flight, cell, false, false, None, Some(effects));
+    }
+
+    fn resolve_blast_from(
+        &mut self,
+        flight: &Flight,
+        (impact_x, impact_y): (i32, i32),
+        homing_alive: bool,
+        delay_kill_primary: bool,
+        impact_index: Option<usize>,
+        power: Option<super::WarheadEffects>,
+    ) {
+        let effects = power.unwrap_or_else(|| self.warhead_effects(flight.from_id, flight.slot));
         if !effects.psychedelic && (flight.wall || flight.wall_absolute || flight.wood) {
             let damage = if flight.wall_absolute { -1 } else { flight.damage };
             self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
@@ -1482,31 +1547,27 @@ impl Battle {
             if let Some((victim_id, dist)) =
                 self.direct_victim(flight, impact_x, impact_y, homing_alive)
             {
-                self.projectiles.candidates.push((victim_id, dist));
+                self.projectiles.candidates.push((victim_id, 0, dist));
             }
         } else {
             self.collect_spread_candidates(flight, impact_x, impact_y);
             // During a stride the reserved cell can be one cell ahead of the
             // target. A confirmed physical contact still receives full damage.
-            if homing_alive && (flight.missile.is_some() || flight.live_shell()) {
-                self.projectiles.candidates.push((flight.to_id, 0));
+            if homing_alive && (flight.missile.is_some() || flight.live_shell())
+                && self.index_of(flight.to_id).is_some_and(|i| self.units[i].kind != super::KIND_BASE)
+            {
+                self.projectiles.candidates.push((flight.to_id, 0, 0));
             }
-            // Multi-cell footprints can push the same id from several cells;
-            // keep shortest distance, then stable id order for damage.
-            self.projectiles
-                .candidates
-                .sort_unstable_by_key(|(id, dist)| (*id, *dist));
-            self.projectiles.candidates.dedup_by_key(|(id, _)| *id);
+            // A structure has a receiver on each part of its foundation.
+            // A moving actor can appear in a reservation and at physical
+            // contact. Only this latter pair should collapse to the nearest.
+            self.projectiles.candidates.sort_unstable();
+            self.projectiles.candidates.dedup_by_key(|(id, cell, _)| (*id, *cell));
         }
-
-        // Stable order by unit id (ids are unique after splash dedup).
-        self.projectiles
-            .candidates
-            .sort_unstable_by_key(|(id, _)| *id);
 
         let mut primary_hurt = false;
         for i in 0..self.projectiles.candidates.len() {
-            let (victim_id, dist_256) = self.projectiles.candidates[i];
+            let (victim_id, _, dist_256) = self.projectiles.candidates[i];
             let Some(vi) = self.index_of(victim_id) else {
                 continue;
             };
@@ -1531,16 +1592,12 @@ impl Battle {
             if applied == 0 {
                 continue;
             }
-            if effects.psychedelic || effects.psychic_damage {
-                if self.status_immune_psionics(victim_id) {
-                    continue;
-                }
-                if effects.psychedelic {
-                    if self.units[vi].kind != super::KIND_BASE && applied > 0 {
-                        self.status_berserk_start(vi, applied as u32);
-                    }
-                    continue;
-                }
+            if effects.psychedelic {
+                self.psychedelic_hit(flight.firer_side, vi, applied);
+                continue;
+            }
+            if effects.psychic_damage && self.status_immune_psionics(victim_id) {
+                continue;
             }
             // Veteran STRONGER divides received damage (baseline Warhead.computeDamage).
             applied = Self::apply_armor_q16(applied, self.veteran_armor_q16(victim_id));
@@ -1577,7 +1634,7 @@ impl Battle {
             // First living→dead combat kill only; attacker is flight firer (splash included).
             // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
             if before > 0 && after <= 0 {
-                self.combat_fell(vi, flight.infantry_death);
+                self.combat_fell_by(vi, flight.infantry_death, flight.firer_side);
                 self.record_combat_loss(victim_id, flight.from_id, Some(flight.firer_side));
                 let _ = self.abilities_note_kill(flight.from_id, victim_id, false);
             }
@@ -1716,19 +1773,24 @@ impl Battle {
                 let cx = impact_x.saturating_add(dx);
                 let cy = impact_y.saturating_add(dy);
                 if let Some(ci) = self.cell_index(cx, cy) {
-                    if !self.deck_traffic.is_empty() {
-                        self.push_spread_mark(flight,impact_x,impact_y,self.deck_mark(ci,true));
+                    if !self.deck_traffic.is_empty() && let Some(deck) = self.deck_traffic.get(&ci) {
+                        let slots = *deck.slots.slots();
+                        let top = self.deck_mark(ci, true);
+                        self.push_spread_stack(flight, impact_x, impact_y, (cx, cy), top, slots);
+                    }
+                    let top = self.layer_mark(ci, MOBILITY_LAND);
+                    if top != 0 {
+                        if let Some(slots) = self.occ_subs.sub_slots(cx, cy) {
+                            self.push_spread_stack(flight, impact_x, impact_y, (cx, cy), top, *slots.slots());
+                        } else {
+                            self.push_spread_mark(flight, impact_x, impact_y, (cx, cy), top);
+                        }
                     }
                     self.push_spread_mark(
                         flight,
                         impact_x,
                         impact_y,
-                        self.layer_mark(ci, MOBILITY_LAND),
-                    );
-                    self.push_spread_mark(
-                        flight,
-                        impact_x,
-                        impact_y,
+                        (cx, cy),
                         self.layer_mark(ci, MOBILITY_FLY),
                     );
                 }
@@ -1738,8 +1800,35 @@ impl Battle {
         }
     }
 
-    /// Push one occupancy mark into splash candidates when in range (id dedup later).
-    fn push_spread_mark(&mut self, flight: &Flight, impact_x: i32, impact_y: i32, mark: u32) {
+    /// A cell's top mark represents only one actor. Inspect the other
+    /// infantry in place without allocating or rescanning the roster.
+    fn push_spread_stack(
+        &mut self,
+        flight: &Flight,
+        x: i32,
+        y: i32,
+        cell: (i32, i32),
+        top: u32,
+        slots: [u32; 5],
+    ) {
+        self.push_spread_mark(flight, x, y, cell, top);
+        let top_id = top.checked_sub(1)
+            .and_then(|i| self.units.get(i as usize)).map_or(0, |u| u.id);
+        for id in slots {
+            if id != 0 && id != top_id && let Some(i) = self.index_of(id) {
+                self.push_spread_mark(flight, x, y, cell, i as u32 + 1);
+            }
+        }
+    }
+
+    fn push_spread_mark(
+        &mut self,
+        flight: &Flight,
+        impact_x: i32,
+        impact_y: i32,
+        cell: (i32, i32),
+        mark: u32,
+    ) {
         if mark == 0 {
             return;
         }
@@ -1748,17 +1837,25 @@ impl Battle {
             return;
         }
         let id = self.units[ui].id;
-        let dist = if let Some(position) = flight.missile.map(|m| m.position).or(flight.contact_point) {
-            let mut target = self.missile_target(Some(ui), impact_x, impact_y);
-            if self.units[ui].kind == super::KIND_BASE && let Some(fp) = self.footprint(id) {
-                // Only the part of the blast outside the foundation falls
-                // off. The origin cell is not the whole structure.
-                for (axis, cells) in [fp.w, fp.h].into_iter().enumerate() {
-                    let first = target[axis];
-                    let last = first.saturating_add((cells - 1).saturating_mul(256));
-                    target[axis] = position[axis].clamp(first, last);
+        let contact = flight.missile.map(|m| m.position).or(flight.contact_point);
+        let foundation = self.units[ui].kind == super::KIND_BASE;
+        let dist = if foundation {
+            let point = contact.unwrap_or_else(|| self.missile_target(None, impact_x, impact_y));
+            let ground = self.missile_target(None, cell.0, cell.1);
+            if cell == (impact_x, impact_y) {
+                // The centre receiver absorbs the first two levels of
+                // impact height. Adjacent cells keep the full 3D distance.
+                let allowance = 2 * super::LEVEL_HEIGHT;
+                if point[2] <= ground[2].saturating_add(allowance as i32) {
+                    0
+                } else {
+                    scatter::distance(point, ground).saturating_sub(allowance)
                 }
+            } else {
+                scatter::distance(point, ground)
             }
+        } else if let Some(position) = contact {
+            let target = self.missile_target(Some(ui), impact_x, impact_y);
             let physical = scatter::distance(position, target);
             if flight.contact_point.is_some()
                 && self.agents[ui].motion.air_height >= super::AIR_TARGET_HEIGHT
@@ -1785,7 +1882,12 @@ impl Battle {
             }
         };
         if dist <= u32::from(flight.spread_256) {
-            self.projectiles.candidates.push((id, dist));
+            let receiver = if foundation {
+                self.cell_index(cell.0, cell.1).map_or(0, |i| i as u32 + 1)
+            } else {
+                0
+            };
+            self.projectiles.candidates.push((id, receiver, dist));
         }
     }
 
@@ -2980,6 +3082,14 @@ mod tests {
 
     #[test]
     fn launcher_regenerates_independently_of_live_ordnance() {
+        // Both rounds deliver the same primary hit. The area round also
+        // clips neighboring cells of the 3x2 structure from its actual
+        // impact point. Neither receiver count nor spread affects reload.
+        check_launcher_regeneration(0, 0);
+        check_launcher_regeneration(256, 12);
+    }
+
+    fn check_launcher_regeneration(spread_256: u16, fringe_damage: i32) {
         let mut b = Battle::new(14, 4, vec![
             u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
             u(2, SIDE_ENEMY, KIND_BASE, 10, 1),
@@ -2994,7 +3104,7 @@ mod tests {
             altitude: 768, body: 256, lazy: true, regen: 40, alternate: true, raise: 0, release: 60, second_offset: [0; 3],
         };
         let shot = Ballistics { style:1, speed_256:38, acceleration_q8:102,
-            spread_256: 256, edge_1000: 250, launch_ticks:60, rocket:Some(rules), ..Default::default() };
+            spread_256, edge_1000: 250, launch_ticks:60, rocket:Some(rules), ..Default::default() };
         assert!(b.configure_ballistics(1, Ballistics::default(), shot));
         assert_eq!(b.rocket_rack(1), Some((0, 1, true)));
         for _ in 0..40 { b.tick(); }
@@ -3023,7 +3133,11 @@ mod tests {
         }
         assert!(high >= 768);
         assert_eq!(b.impacts().len(), 1);
-        assert_eq!(hp(&b,2), health - 20);
+        let wounds = b.combat_wounds();
+        assert!(wounds.iter().all(|w| w.0 == 2 && w.3 == 1));
+        assert_eq!(wounds.iter().filter(|w| w.5 == 20).count(), 1);
+        assert_eq!(wounds.iter().filter(|w| w.5 < 20).map(|w| w.5).sum::<i32>(), fringe_damage);
+        assert_eq!(hp(&b,2), health - 20 - fringe_damage);
         assert_eq!(b.rocket_rack(1), Some((1,1,true)));
         assert!(b.missile_samples().next().is_none());
     }
@@ -3287,6 +3401,91 @@ mod tests {
     }
 
     /// Stack enemy ground + flyer on one cell; dual-layer splash must hit both once.
+    #[test]
+    fn direct_fire_and_subcell_blasts_hit_a_large_building_only_once() {
+        for spread in [0, 77, 128] {
+            let mut b = Battle::new(
+                10,
+                8,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, SIDE_ENEMY, KIND_BASE, 3, 3),
+                ],
+                open_map(10, 8),
+            );
+            assert!(b.reserve_structure(2, 3, 3));
+            let before = hp(&b, 2);
+            b.detonate_flight(Flight {
+                from_id: 1,
+                firer_side: SIDE_PLAYER,
+                to_id: 2,
+                aim_x: 4,
+                aim_y: 4,
+                contact_point: Some([4 * 256, 4 * 256, 0]),
+                targets: TARGETS_GROUND,
+                damage: 30,
+                verses: [1000; 11],
+                spread_256: spread,
+                edge_1000: 500,
+                ..Flight::default()
+            });
+            assert_eq!(hp(&b, 2), before - 30);
+            assert_eq!(b.combat_wounds().len(), 1);
+        }
+    }
+
+    #[test]
+    fn blast_visits_each_occupied_foundation_cell_but_not_the_diagonal_outside_the_radius() {
+        let mut b = Battle::new(
+            10,
+            8,
+            vec![
+                u(1, SIDE_ENEMY, KIND_BASE, 2, 2),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 2),
+            ],
+            open_map(10, 8),
+        );
+        assert!(b.reserve_structure(1, 2, 2));
+        let building = hp(&b, 1);
+        let tank = hp(&b, 2);
+        b.detonate_power(
+            SIDE_PLAYER,
+            0,
+            (2, 2),
+            crate::combat::debris::Blast {
+                damage: 20, spread_256: 256, edge_1000: 500, verses: [1000; 11],
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        assert_eq!(hp(&b, 1), building - 20 - 10 - 10);
+        assert_eq!(hp(&b, 2), tank - 10);
+    }
+
+    #[test]
+    fn power_splash_crossing_multiple_cells_records_only_one_lethal_hit() {
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                Unit { hp: 750, ..u(1, SIDE_ENEMY, KIND_BASE, 8, 8) },
+                u(2, SIDE_PLAYER, KIND_TANK, 0, 0),
+            ],
+            open_map(16, 16),
+        );
+        assert!(b.reserve_structure(1, 2, 2));
+        b.detonate_power(
+            SIDE_PLAYER, 2, (5, 9),
+            crate::combat::debris::Blast {
+                damage: 600, spread_256: 2560, edge_1000: 20, verses: [600; 11],
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        assert!(hp(&b, 1) <= 0);
+        assert_eq!(b.combat_wounds().iter().filter(|w|w.0 == 1).count(), 4);
+    }
+
     #[test]
     fn splash_scans_both_layers_and_dedups_by_id() {
         let mut b = Battle::new(
@@ -4444,6 +4643,47 @@ mod tests {
                 let loss = if near && !confusion { 10 } else { 0 };
                 assert_eq!(b.units[ai(&b, unit.id)].hp, unit.hp - loss);
             }
+        }
+    }
+
+    #[test]
+    fn deployed_cloud_repeats_until_stopped_and_confused_guards_hit_their_own_side() {
+        use super::super::control::WarheadEffects;
+        let mut b = Battle::new(10, 5, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 4, 2),
+            u(3, SIDE_ENEMY, KIND_TANK, 4, 3),
+            u(4, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
+        ], open_map(10, 5));
+        b.configure(1, gunner(100, 8));
+        b.configure_guard(1, 0, true);
+        for id in 2..=3 { b.configure(id, gunner(4, 6)); }
+        b.configure(4, unarmed());
+        b.configure_warhead(1, 0, WarheadEffects { psychedelic: true, ..Default::default() });
+        b.configure_ballistics(1, Ballistics {
+            spread_256: 3 * 256, edge_1000: 1000, affects_allies: true, omni_fire: true,
+            ..Default::default()
+        }, Ballistics::default());
+        b.configure_area_deploy(1, Some(0));
+        assert!(b.toggle_stance(1));
+        let mut clouds = 0;
+        let mut friendly_fire = false;
+        for _ in 0..24 {
+            b.tick();
+            for shot in b.shots() {
+                if shot.from == 1 {
+                    assert_eq!((shot.tx, shot.ty), (2, 2));
+                    clouds += 1;
+                }
+                friendly_fire |= matches!((shot.from, shot.to), (2, 3) | (3, 2));
+            }
+            assert!(!b.is_berserk(4));
+        }
+        assert!(clouds > 1 && friendly_fire);
+        b.order_stop(&[1]);
+        for _ in 0..16 {
+            b.tick();
+            assert!(b.shots().iter().all(|s| s.from != 1));
         }
     }
 

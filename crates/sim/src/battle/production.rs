@@ -306,6 +306,56 @@ impl Battle {
         self.reinforce_at(unit, mode, None, None)
     }
 
+    /// Birth from a completed MakeInfantry animation. Resolve the original
+    /// deck and its current infantry slots again. A blocked animation must
+    /// never spiral to an unrelated cell or displace a new occupant.
+    pub fn spawn_mutant(&mut self, unit: Unit, mode: u8, slot: u8, bridge: bool) -> bool {
+        let Unit { id, x, y, .. } = unit;
+        if id == 0 || unit.hp <= 0 || unit.kind != KIND_INFANTRY
+            || !matches!(mode, super::MOBILITY_LAND | super::MOBILITY_AMPHIBIOUS)
+            || self.units.last().is_some_and(|last| last.id >= id)
+            || self.passengers().any(|(_, u)| u.id >= id)
+        {
+            return false;
+        }
+        let Some(cell) = self.cell_index(x, y) else { return false };
+        if bridge {
+            if !self.terrain_grid().is_some_and(|g| g.cells()[cell].has_bridge())
+                || !self.deck_allowed(cell, mode) {
+                return false;
+            }
+        } else if !self.terrain_passable_at(cell, mode) {
+            return false;
+        }
+        self.ensure_occupancy();
+        let upper = bridge && self.high_deck_at(cell);
+        let mark = self.deck_mark(cell, upper);
+        if mark != 0 && !self.mark_is_living_infantry(mark) {
+            return false;
+        }
+        if upper {
+            if self.deck_traffic.get(&cell)
+                .is_some_and(|d| d.slots.pick_ground(slot, None).is_none()) {
+                return false;
+            }
+        } else if self.occ_covered.contains_key(&cell) || !self.infantry_sub_free_at(x, y) {
+            return false;
+        }
+        let pos = self.units.len();
+        self.units.push(unit);
+        self.agents.push(agent_with_mobility(mode));
+        self.note_spawned_id(id);
+        if upper {
+            self.deck_traffic.entry(cell).or_default().id = id;
+            self.on_unit_row_insert(pos);
+        } else {
+            self.occ_note_insert(pos, x, y);
+        }
+        self.write_bridge_flag(pos, bridge);
+        self.infantry_claim_at(id, x, y, Some(slot));
+        self.register_arrival(id, None)
+    }
+
     /// Transfer a descending passenger to a real walkable ground slot.
     pub fn land_paratrooper(&mut self, unit: Unit, mode: u8, spot: u8, report: u16) -> bool {
         if unit.kind != KIND_INFANTRY || spot > 4 || !self.cell_playable(unit.x, unit.y)
@@ -342,6 +392,14 @@ impl Battle {
         unit.x = self.units[site].x + chosen % w;
         unit.y = self.units[site].y + chosen / w;
         self.reinforce_at(unit, mode, Some(Interior::Selling(source)), None)
+    }
+
+    pub fn scatter_survivor(&mut self, id: u32) {
+        use super::infantry_scatter::Scatter;
+        let Some(ui) = self.index_of(id) else { return };
+        if let Some(Scatter::Nearby(x, y) | Scatter::Move(x, y)) = self.undirected_scatter(ui, None) {
+            self.agents[ui].order = Order::Move { x, y };
+        }
     }
 
     pub fn scatter_sale_crew(&mut self, id: u32, source: u32) {

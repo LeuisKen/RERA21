@@ -31,6 +31,14 @@ pub enum Icon {
     AttackMove,
     Support,
     Chrono,
+    Nuke,
+    Curtain,
+    Storm,
+    Shield(bool),
+    Mutate,
+    Dominator,
+    Reveal,
+    SpyPlane,
 }
 
 impl Icon {
@@ -86,6 +94,14 @@ impl Icon {
             Self::AttackMove => (404, 9),
             Self::Support => (259, 10),
             Self::Chrono => (357, 1),
+            Self::Nuke => (319, 10),
+            Self::Curtain => (346, 1),
+            Self::Storm => (279, 20),
+            Self::Shield(ok) => (if ok { 450 } else { 460 }, 10),
+            Self::Mutate => (470, 10),
+            Self::Dominator => (488, 8),
+            Self::Reveal => (496, 8),
+            Self::SpyPlane => (504, 8),
         }
     }
 }
@@ -150,7 +166,12 @@ impl Pointer {
             self.age_ms += dt_ms;
         }
         let (base, count) = icon.frames();
-        let index = base + (self.age_ms * 0.0225) as usize % count;
+        let hz = match icon {
+            Icon::Storm | Icon::Nuke | Icon::Shield(_) | Icon::Mutate | Icon::Dominator
+            | Icon::Reveal | Icon::SpyPlane => 15.0,
+            _ => 22.5,
+        };
+        let index = base + (self.age_ms * hz / 1000.0) as usize % count;
         if let Some(img) = self
             .frames
             .get(index)

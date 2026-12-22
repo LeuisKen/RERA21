@@ -396,7 +396,7 @@ impl Battle {
             // No forged attacker when provenance is missing — Demolition still uses 0.
             let before = self.units[ti].hp;
             self.units[ti].hp = 0;
-            self.combat_fell(ti, 0);
+            self.record_fall(ti, 0, owner, true);
             self.demolitions.push(Demolition {
                 target: id,
                 attacker: attacker.unwrap_or(0),
@@ -532,6 +532,17 @@ mod tests {
         assert!(b.configure_c4(2, None, true));
         b.attack(&[1], 2);
         b
+    }
+
+    #[test]
+    fn protecting_a_charged_building_removes_the_fuse() {
+        let mut battle = walking_planter(27);
+        for _ in 0..56 { battle.tick(); }
+        assert!(battle.charged(2));
+        battle.apply_curtain(2, 3, true);
+        assert!(!battle.charged(2));
+        for _ in 0..25 { battle.tick(); }
+        assert!(battle.units().iter().any(|u| u.id == 2 && u.hp > 0));
     }
 
     #[test]

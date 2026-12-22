@@ -111,21 +111,27 @@ impl Battle {
     /// The rendered sequence includes recovery after release. This cannot
     /// delay rearming or extend the combat windup.
     pub fn infantry_fire_frame(&self, id: u32) -> Option<u16> {
+        self.infantry_fire_pose(id).map(|(stage, _, _)| stage)
+    }
+
+    /// Current firing action as (stage, weapon slot, prone). The flight
+    /// action has a single strip independent of the weapon's ground art.
+    pub fn infantry_fire_pose(&self, id: u32) -> Option<(u16, u8, bool)> {
         let i = self.index_of(id)?;
         let a = &self.agents[i];
         if a.motion.jet == 0 {
-            return self.infantry_fire_stage(id);
+            return self.infantry_windup_at(i);
         }
         if self.units[i].hp <= 0 {
             return None;
         }
         if let Some(frame) = a.motion.flight_action.fire_stage(self.tick) {
-            return Some(frame);
+            return Some((frame, 0, false));
         }
         if a.scan.fire_at == self.tick && a.motion.air_height > 0 && self.jet_profile(i).speed == 0 {
             return None;
         }
-        self.infantry_fire_stage(id)
+        self.infantry_windup_at(i)
     }
 
     /// The first hovering cel is already visible on accepting a destination

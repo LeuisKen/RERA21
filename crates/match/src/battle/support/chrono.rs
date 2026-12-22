@@ -20,6 +20,7 @@ pub(super) struct ChronoGlobals {
 struct Pending {
     id: u32,
     slot: usize,
+    destination: (i32, i32),
 }
 
 pub(super) struct ChronoEffect {
@@ -86,7 +87,11 @@ impl ChronoEffect {
                 battle.hold_chrono(u.id, until);
                 powers.set_warped(u.id, until);
                 battle.power_arm_invulnerable(u.id, until);
-                self.pending.push(Pending { id: u.id, slot });
+                self.pending.push(Pending {
+                    id: u.id,
+                    slot,
+                    destination: (self.x2 + u.x - self.x, self.y2 + u.y - self.y),
+                });
             }
             self.pending.sort_unstable_by_key(|p| (p.slot, p.id));
             return self.pending.is_empty();
@@ -95,13 +100,14 @@ impl ChronoEffect {
             return false;
         }
         let retry_delay = (tick > settle_at).then_some(self.recovery);
-        self.pending.retain(|p| {
+        self.pending.retain_mut(|p| {
             powers.clear_warped(p.id);
             battle.power_clear_invulnerable(p.id);
-            let (dx, dy) = CELL_3X3[p.slot];
-            if battle.settle_chrono(p.id, self.x2 + dx, self.y2 + dy, retry_delay) {
+            let (x, y) = p.destination;
+            let Some(next) = battle.settle_chrono(p.id, x, y, retry_delay) else {
                 return false;
-            }
+            };
+            p.destination = next;
             let until = tick.saturating_add(2);
             battle.hold_chrono(p.id, until);
             powers.set_warped(p.id, until);

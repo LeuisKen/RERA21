@@ -168,6 +168,15 @@ impl BodyLight {
         }
     }
 
+    pub(crate) fn curtain(&mut self, intensity: u16) {
+        let scale = i32::from(intensity);
+        let scaled = |v: i32| ((v * scale) >> 8).min(8192);
+        self.sprite = self.sprite.map(|v| scaled(v as i32) as u32);
+        self.emissive = self.emissive.map(|v| scaled(v as i32) as u32);
+        self.indirect = self.indirect.map(scaled);
+        self.direct = self.direct.map(scaled);
+    }
+
     #[inline]
     pub(crate) fn voxel(&self, normal: u8) -> [u32; 3] {
         // Codes 1..=253 carry the clamped cosine of the light direction.

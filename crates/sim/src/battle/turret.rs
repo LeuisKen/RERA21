@@ -767,7 +767,7 @@ impl Battle {
                                 && if matches!(self.agents[ui].order, Order::Repair { .. }) {
                                     self.repair_weapon(ui, ti).is_some()
                                 } else {
-                                    self.hostile(self.units[ui].side, self.units[ti].side)
+                                    self.combat_may_target(ui, ti)
                                         || self.directed_fire(ui, ti)
                                 } =>
                         {
@@ -884,7 +884,7 @@ impl Battle {
                     && self.charge_weapon_vs(ui, ti);
                 if self.units[ti].hp <= 0
                     || (!contact && !matches!(self.agents[ui].order, Order::Repair { .. })
-                        && !self.hostile(self.units[ui].side, self.units[ti].side) && !self.directed_fire(ui, ti))
+                        && !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti))
                 {
                     continue;
                 }
@@ -2616,6 +2616,39 @@ mod tests {
         }
         assert_eq!(b.units[0].x, 2);
         assert_eq!(b.infantry_body_yaw32(1), None);
+    }
+
+    #[test]
+    fn body_and_turret_can_turn_on_an_ally_only_with_fire_permission() {
+        for kind in [KIND_INFANTRY, KIND_TANK] {
+            let mut b = Battle::new(3, 8, vec![
+                u(1, SIDE_PLAYER, kind, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 1, 5),
+            ], open_map(3, 8));
+            b.set_campaign(true);
+            assert!(b.configure(1, armed(6, 10, 20)));
+            assert!(b.configure(2, unarmed()));
+            if kind == KIND_TANK {
+                assert!(b.configure_turret(1, STEP_ROT8, [false; 2], [false; 2]));
+                assert!(b.seed_turret(1, 0));
+            } else {
+                assert!(b.configure_body_turn(1, STEP_ROT8));
+                assert!(b.seed_body_yaw(1, 0));
+            }
+            // A stale target after a team change must not authorize friendly fire.
+            b.agents[0].order = Order::Attack { target: 2 };
+            let hp = b.units[1].hp;
+            b.tick();
+            assert!(b.shots().is_empty());
+            assert_eq!(b.units[1].hp, hp);
+            assert!(!b.combat_may_target(0, 1));
+            assert!(b.status_berserk_start(0, 80));
+            let fired = (0..48).any(|_| {
+                b.tick();
+                b.shots().iter().any(|s| s.from == 1 && s.to == 2)
+            });
+            assert!(fired, "an authorized attacker must turn before firing");
+        }
     }
 
     #[test]

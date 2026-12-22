@@ -1098,6 +1098,7 @@ mod tests {
             };
             Rc::new(Clip {
                 full_light: true,
+                above_fog: false,
                 name: name.to_owned(),
                 bounds: Vec::new(),
                 bytes: Vec::new(),

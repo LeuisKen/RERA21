@@ -20,7 +20,7 @@
 //! from combat collect; `warhead_hit` also routes `mind_control` there.
 
 use super::super::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_ALLY, SIDE_PLAYER,
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order,
 };
 
 /// Compact special-effect flags for one weapon slot (no string names on the hot path).
@@ -391,23 +391,7 @@ impl Battle {
         if effects.psychedelic {
             result.applied_special = true;
             result.detonate_normally = false;
-            if damage > 0
-                && self.units[ti].kind != KIND_BASE
-                && !self.status_immune_psionics(self.units[ti].id)
-            {
-                let as_side = self.units[ai].side;
-                let ts = self.units[ti].side;
-                let hostile = if self.skirmish_configured() {
-                    self.hostile(as_side, ts)
-                } else {
-                    as_side != ts
-                        && !(as_side == SIDE_PLAYER && ts == SIDE_ALLY)
-                        && !(as_side == SIDE_ALLY && ts == SIDE_PLAYER)
-                };
-                if hostile {
-                    let _ = self.status_berserk_start(ti, damage.max(0) as u32);
-                }
-            }
+            self.psychedelic_hit(self.units[ai].side, ti, damage);
             return result;
         }
 

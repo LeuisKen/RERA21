@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use cameo::{
     build_cameo_title, cameo_clock_frame, cameo_queue_overlay, cameo_status_word,
     clamp_cameo_page_offset, ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp,
-    hover_tip_box, hover_tip_text_max_w, normalize_type_id, quantity_label_offset,
+    normalize_type_id, quantity_label_offset,
     reconcile_catalog_items, resolve_cameo_shp_name, status_label_offset,
     same_type_id, show_cameo_quantity, sort_key_for_card, support_cameo_title, support_display_name, CameoRulesMeta,
     CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
@@ -92,9 +92,9 @@ const CLOCK_ALPHA_DEN: u16 = 2;
 const CAMEO_STATUS_SIZE: u32 = 16;
 const CAMEO_COUNT_SIZE: u32 = 12;
 const CAMEO_BADGE_LINE: i32 = 17;
-const TIP_FONT_SIZE: u32 = 12;
-const TIP_PAD_X: i32 = 6;
-const TIP_PAD_Y: i32 = 4;
+const TIP_FONT_SIZE: u32 = 15;
+const TIP_PAD_X: i32 = 4;
+const TIP_PAD_Y: i32 = 2;
 const TIP_SHOW_DELAY: Duration = Duration::from_secs(1);
 const TIP_HIDE_AFTER: Duration = Duration::from_secs(10);
 
@@ -255,7 +255,7 @@ struct ShpArt {
 }
 
 struct HudAssets {
-    numbers: Option<counter::Numbers>,
+    game_font: Option<counter::GameFont>,
     cameo_pal: Option<Palette>,
     unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
@@ -288,7 +288,7 @@ impl Hud {
             self.radar_cover = RadarCover::default();
             self.power_meter = PowerMeter::default();
             self.side = side;
-            if let Some(numbers) = self.assets.as_mut().and_then(|a| a.numbers.as_mut()) {
+            if let Some(numbers) = self.assets.as_mut().and_then(|a| a.game_font.as_mut()) {
                 numbers.tint(sidebar_ink(side));
             }
         }
@@ -675,12 +675,12 @@ impl Hud {
                 Some((h.x, h.y, h.w, h.h, edge))
             }
         });
-        if let Some((hx, hy, hw, hh, edge)) = tip_geom {
-            // Paint the rim over the clock, dim mask and count plates. Only the
-            // control that would receive this click should light up.
-            if let Some(ink) = edge {
-                c.outline(hx, hy, hw, hh, ink);
-            }
+        // The hover rim sits above the clock but below the status and count plates.
+        if let Some((x, y, w, h, Some(ink))) = tip_geom {
+            c.outline(x, y, w, h, ink);
+        }
+        self.draw_build_badges(c);
+        if let Some((hx, hy, hw, hh, _)) = tip_geom {
             if self.panel.tooltips {
                 self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
             }
@@ -1103,24 +1103,9 @@ impl Hud {
                 return;
             }
         }
-        use crate::menu::font;
-        const SIZE: u32 = 15;
-        const PAD: i32 = 4;
-        let (tw, th) = font::measure_wrap(&self.tip, BATTLE_W - 2 * PAD, SIZE);
-        let w = (tw + 2 * PAD).min(BATTLE_W);
-        let h = (th + 2).min(crate::game::BAR_Y0);
-        let x = hover.0.clamp(0, BATTLE_W - w);
-        let y = if hover.1 + 16 + h <= crate::game::BAR_Y0 {
-            hover.1 + 16
-        } else {
-            (hover.1 - 16 - h).max(0)
-        };
-        let ink = sidebar_ink(self.side);
-        c.labels.cover(x, y, w, h, c.w as i32);
-        c.rect(x, y, w, h, [0, 0, 0, 255]);
-        c.outline(x, y, w, h, ink);
-        font::label_wrap(c, &self.tip, x + PAD, y + 1, w - 2 * PAD, h - 2, SIZE, ink);
-        self.tip_bounds = Some((x, y, w, h));
+        let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+        let panel = TextPanel::new(&self.tip, face);
+        self.tip_bounds = Some(panel.pointer(c, hover, BATTLE_W, crate::game::BAR_Y0, sidebar_ink(self.side)));
     }
 
     fn tip_ready(&mut self, hover: (i32, i32), new_id: Option<TipHoverId>) -> bool {
@@ -1206,7 +1191,18 @@ impl Hud {
         if let Some(title) = title_update {
             self.tip = title;
         }
-        self.tip_bounds = Some(draw_hover_tip(c, &self.tip, hx, hy, hw, hh, sidebar_ink(self.side)));
+        let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+        let panel = TextPanel::new(&self.tip, face);
+        let ink = sidebar_ink(self.side);
+        self.tip_bounds = Some(match self.tip_hover_id {
+            TipHoverId::Build(_) | TipHoverId::Support(_) => {
+                // Card tips follow the slot even if the cursor moves within it.
+                let x = (hx + hw - 5).clamp(0, CANVAS_W - panel.w);
+                let y = (hy + hh - 5).clamp(0, CANVAS_H - panel.h);
+                panel.draw(c, x, y, ink)
+            }
+            _ => panel.pointer(c, hover, CANVAS_W, CANVAS_H, ink),
+        });
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<&HitRegion> {
@@ -1272,8 +1268,8 @@ impl Hud {
             sheets.insert("grfxtxt.shp".into(), art);
         }
         self.assets = Some(HudAssets {
-            numbers: lib.read("game.fnt").ok()
-                .and_then(|font| counter::Numbers::decode(&font, sidebar_ink(self.side))),
+            game_font: lib.read("game.fnt").ok()
+                .and_then(|font| counter::GameFont::decode(font, sidebar_ink(self.side))),
             cameo_pal,
             unavailable: load_slot_mask(lib),
             sheets,
@@ -1335,12 +1331,26 @@ impl Hud {
         self.assets.as_ref()?.sheets.get(name)
     }
 
-    /// TXT_READY / TXT_HOLD with English fallbacks (owned so draw can mutate hits afterward).
-    fn cameo_status_labels(&self) -> (String, String) {
-        self.assets
-            .as_ref()
-            .map(|a| (a.ready_label.clone(), a.hold_label.clone()))
-            .unwrap_or_else(|| ("READY".into(), "HOLD".into()))
+    fn cameo_status_labels(&self) -> (&str, &str) {
+        self.assets.as_ref().map_or(("READY", "HOLD"), |a| (&a.ready_label, &a.hold_label))
+    }
+
+    fn draw_build_badges(&self, c: &mut Canvas) {
+        let (ready_word, hold_word) = self.cameo_status_labels();
+        let font = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+        for hit in &self.hits {
+            let (ready, paused, count) = match hit.kind {
+                HitKind::Build { ready, paused, quantity, is_head, .. } =>
+                    (ready, paused, show_cameo_quantity(quantity, is_head).then_some(quantity)),
+                HitKind::Support { ready, paused, .. } => (ready, paused, None),
+                _ => continue,
+            };
+            let status = if ready { Some(ready_word) } else { paused.then_some(hold_word) };
+            if status.is_some() || count.is_some() {
+                let slot = CameoSlot { x: hit.x, y: hit.y, w: hit.w, h: hit.h, side: self.side };
+                slot.badges(c, status, count, font);
+            }
+        }
     }
 
     pub(crate) fn rules_ini(&self) -> Option<&Ini> {
@@ -1439,7 +1449,7 @@ impl Hud {
         readout: SidebarReadout,
     ) {
         let y = height / 2 - 3;
-        let numbers = self.assets.as_ref().and_then(|a| a.numbers.as_ref());
+        let numbers = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
         if let (SidebarReadout::Funds, Some(numbers)) = (readout, numbers) {
             numbers.draw(c, credits, SIDEBAR_X + SIDEBAR_W / 2, true);
             return;
@@ -1474,17 +1484,15 @@ impl Hud {
         &mut self,
         c: &mut Canvas,
         session: &rera21_match::battle::BattleSession,
-        selected: &[u32],
+        id: u32,
         poses: &[crate::motion::Pose],
         power: &Power,
+        ink: [u8; 4],
     ) {
-        use crate::menu::font;
         use rera21_match::battle::StructureReadout;
-        let &[id] = selected else { return };
         let Some(kind) = session.structure_readout(id) else { return };
-        let Some((fw, fh)) = session.structure_size(id) else { return };
+        let Some((fw, _)) = session.structure_size(id) else { return };
         let Some(pose) = crate::input::pose_by_id(poses, id) else { return };
-        let (cx, cy) = crate::input::building_art_center(pose, fw, fh);
         let Some(assets) = self.assets.as_ref() else { return };
         let title = match kind {
             StructureReadout::Primary => {
@@ -1501,17 +1509,14 @@ impl Hud {
                 title.as_str()
             }
         };
-        let width = font::line_width(title, TIP_FONT_SIZE) + TIP_PAD_X * 2;
-        let height = TIP_FONT_SIZE as i32 + TIP_PAD_Y * 2;
-        let x = cx - width / 2;
-        let y = cy - crate::terrain::HALF_H - height;
-        if x >= BATTLE_W || x + width <= 0 || y >= CANVAS_H || y + height <= 0 {
-            return;
+        let panel = TextPanel::new(title, assets.game_font.as_ref());
+        // The caption follows the projected object anchor. The artwork may
+        // have an asymmetric foundation without moving the readout.
+        let x = pose.x - panel.w / 2;
+        let y = pose.y - panel.h + TIP_PAD_Y * 2;
+        if x < BATTLE_W && x + panel.w > 0 && y < CANVAS_H && y + panel.h > 0 {
+            panel.draw(c, x, y, ink);
         }
-        let ink = [0, 255, 112, 255];
-        c.rect(x, y, width, height, [0, 0, 0, 255]);
-        c.outline(x, y, width, height, ink);
-        font::label(c, title, x, y + TIP_PAD_Y, width, TIP_FONT_SIZE, true, ink);
     }
 
     fn draw_power_column(
@@ -1599,8 +1604,6 @@ impl Hud {
         let total = support_items.len() + items.len();
         self.page_offset =
             clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
-        let (ready_word, hold_word) = self.cameo_status_labels();
-
         for slot in 0..slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
@@ -1642,13 +1645,6 @@ impl Hud {
             if let Some(h) = overlay.head.filter(|h| !h.ready) {
                 self.blit_cameo_clock(c, x, y, h.remaining, h.total);
             }
-            let status = if ready {
-                Some(ready_word.as_str())
-            } else {
-                paused.then_some(hold_word.as_str())
-            };
-            let count = show_cameo_quantity(queued_count, is_head).then_some(queued_count);
-            cell.badges(c, status, count);
             // Tip uses tech unlock, not queue-busy `enabled` (busy unlocked must not say 未解锁).
             let title = {
                 let localized = self
@@ -1658,7 +1654,7 @@ impl Hud {
                     .map(|m| m.name.as_str())
                     .filter(|n| !n.is_empty());
                 let label = localized.unwrap_or(type_id.as_str());
-                build_cameo_title(label, item.cost, item.unlocked, ready, &ready_word)
+                build_cameo_title(label, item.cost, item.unlocked, ready, self.cameo_status_labels().0)
             };
             self.push_hit(HitRegion {
                 x,
@@ -1694,19 +1690,13 @@ impl Hud {
             self.blit_cameo_clock(c, x, y, item.remaining, item.total);
         }
         let (ready_word, hold_word) = self.cameo_status_labels();
-        // READY / HOLD sit above the clock overlay (same rule as production).
-        if item.ready {
-            cell.badges(c, Some(&ready_word), None);
-        } else if item.paused {
-            cell.badges(c, Some(&hold_word), None);
-        }
         let title = {
             let (rules, csf) = self
                 .assets
                 .as_ref()
                 .map(|a| (&a.rules_ini, &a.csf))
                 .map_or((None, None), |(r, c)| (Some(r), Some(c)));
-            support_cameo_title(rules, csf, item, &ready_word, &hold_word)
+            support_cameo_title(rules, csf, item, ready_word, hold_word)
         };
         // Index + availability only — key lives in the support cache, not per hit.
         self.push_hit(HitRegion {
@@ -1968,47 +1958,64 @@ struct CameoSlot {
 }
 
 impl CameoSlot {
-    fn label_metrics(&self, label: &str, preferred: u32, count_x: Option<i32>) -> (i32, u32) {
+    fn label_metrics<'a>(
+        &self, label: &str, preferred: u32, count_x: Option<i32>, font: Option<&'a counter::GameFont>,
+    ) -> (i32, u32, Option<&'a counter::GameFont>) {
         let max_width = (self.w - 4).max(0);
         let limit = count_x.map_or(max_width, |x| x - 6);
+        if let Some(font) = font && let Some(width) = font.width(label)
+            && width <= max_width && font.height() <= self.h - 2
+        {
+            return (width, font.height() as u32, Some(font));
+        }
         let mut size = preferred;
         loop {
             let width = text_width(label, size);
             if width <= limit || size == 10 {
-                return (width.min(max_width), size);
+                return (width.min(max_width), size, None);
             }
             size -= 1;
         }
     }
 
-    fn badges(&self, c: &mut Canvas, status: Option<&str>, count: Option<usize>) {
+    fn badges(&self, c: &mut Canvas, status: Option<&str>, count: Option<usize>, font: Option<&counter::GameFont>) {
+        let line = font.map_or(CAMEO_BADGE_LINE, |f| f.height() + 1);
         let count_x = count.map(|n| {
             let mut digits = [0; usize::MAX.ilog10() as usize + 1];
             let label = queue_digits(n, &mut digits);
-            let (width, size) = self.label_metrics(label, CAMEO_COUNT_SIZE, None);
-            let (ox, oy) = quantity_label_offset(self.w, width);
-            self.badge(c, label, width, size, ox, oy);
-            ox
+            let metrics = self.label_metrics(label, CAMEO_COUNT_SIZE, None, font);
+            // Packed advances include the trailing blank column. A system
+            // font measures only its own advance, so reserve that column too.
+            let advance = metrics.0 + i32::from(metrics.2.is_none());
+            let pos = quantity_label_offset(self.w, advance);
+            self.badge(c, label, metrics, pos, line);
+            pos.0
         });
         if let Some(label) = status {
-            let (width, size) = self.label_metrics(label, CAMEO_STATUS_SIZE, count_x);
-            let (ox, oy) =
-                status_label_offset(self.w, self.h, width, CAMEO_BADGE_LINE, count_x);
-            let available = count_x.filter(|_| oy == 1).map_or(width, |x| x - ox - 4);
-            if available > 0 {
-                self.badge(c, label, width.min(available), size, ox, oy);
+            let metrics = self.label_metrics(label, CAMEO_STATUS_SIZE, count_x, font);
+            let (ox, oy) = status_label_offset(self.w, self.h, metrics.0, line, count_x);
+            if count_x.is_none_or(|x| oy > 1 || ox + metrics.0 + 4 <= x) {
+                self.badge(c, label, metrics, (ox, oy), line);
             }
         }
     }
 
-    fn badge(&self, c: &mut Canvas, label: &str, tw: i32, size: u32, ox: i32, oy: i32) {
+    fn badge(
+        &self, c: &mut Canvas, label: &str, (tw, size, font): (i32, u32, Option<&counter::GameFont>),
+        (ox, oy): (i32, i32), line: i32,
+    ) {
         let tx = self.x + ox;
-        let ty = self.y + oy + (CAMEO_BADGE_LINE - size as i32) / 2;
+        let ty = self.y + oy + (line - size as i32) / 2;
         let left = (ox - 2).max(0);
         let right = (ox + tw + 2).min(self.w);
-        let height = (CAMEO_BADGE_LINE + 2).min(self.h + 1 - oy);
+        let height = (line + 2).min(self.h + 1 - oy);
         c.rect(self.x + left, self.y + oy - 1, right - left, height, [0, 0, 0, 175]);
-        crate::menu::font::label(c, label, tx, ty, tw, size, false, sidebar_ink(self.side));
+        let ink = sidebar_ink(self.side);
+        if let Some(font) = font {
+            font.line(c, label, tx, ty, ink);
+        } else {
+            crate::menu::font::label(c, label, tx, ty, tw, size, false, ink);
+        }
     }
 }
 
@@ -2024,36 +2031,82 @@ fn queue_digits(mut count: usize, digits: &mut [u8; usize::MAX.ilog10() as usize
     }
 }
 
-/// CJK-capable tip beside the hovered control (battle side), never covering the card.
-/// Plate size follows measured wrap; returns painted bounds for debug snapshots.
-fn draw_hover_tip(
-    c: &mut Canvas,
-    tip: &str,
-    hit_x: i32,
-    hit_y: i32,
-    hit_w: i32,
-    hit_h: i32,
-    ink: [u8; 4],
-) -> (i32, i32, i32, i32) {
-    let max_text_w = hover_tip_text_max_w(hit_x, BATTLE_W);
-    let (cw, ch) = crate::menu::font::measure_wrap(tip, max_text_w, TIP_FONT_SIZE);
-    let (x, y, w, h) = hover_tip_box(hit_x, hit_y, hit_w, hit_h, cw, ch, BATTLE_W, CANVAS_H);
-    c.labels.cover(x, y, w, h, c.w as i32);
-    c.rect(x, y, w, h, [0, 0, 0, 255]);
-    c.outline(x, y, w, h, ink);
-    let text_w = (w - TIP_PAD_X * 2).max(1);
-    let text_h = (h - TIP_PAD_Y * 2).max(1);
-    crate::menu::font::label_wrap(
-        c,
-        tip,
-        x + TIP_PAD_X,
-        y + TIP_PAD_Y,
-        text_w,
-        text_h,
-        TIP_FONT_SIZE,
-        ink,
-    );
-    (x, y, w, h)
+/// The same framed text appears at the pointer, at a card corner or above a
+/// selected building. Keep measurement and drawing on the same font and spacing.
+struct TextPanel<'a> {
+    text: &'a str,
+    face: Option<&'a counter::GameFont>,
+    w: i32,
+    h: i32,
+}
+
+impl<'a> TextPanel<'a> {
+    fn new(text: &'a str, face: Option<&'a counter::GameFont>) -> Self {
+        const MAX_WIDTH: i32 = 280 - TIP_PAD_X * 2;
+        if let Some(face) = face
+            && let Some((w, h)) = text.lines().try_fold((0i32, 0i32), |(w, h), line| {
+                Some((w.max(face.width(line.trim())?), h + face.height() + 1))
+            })
+            && w <= MAX_WIDTH && h <= crate::game::BAR_Y0 - TIP_PAD_Y * 2
+        {
+            return Self {
+                text,
+                face: Some(face),
+                w: w + TIP_PAD_X * 2,
+                h: h + TIP_PAD_Y * 2,
+            };
+        }
+        // A mod may supply localized text outside the installed glyph table.
+        let (w, h) = crate::menu::font::measure_wrap(text, MAX_WIDTH, TIP_FONT_SIZE);
+        Self {
+            text,
+            face: None,
+            w: w.min(MAX_WIDTH) + TIP_PAD_X * 2,
+            h: (h + TIP_PAD_Y * 2).min(crate::game::BAR_Y0),
+        }
+    }
+
+    fn pointer(
+        &self,
+        c: &mut Canvas,
+        hover: (i32, i32),
+        right: i32,
+        bottom: i32,
+        ink: [u8; 4],
+    ) -> (i32, i32, i32, i32) {
+        let x = hover.0.clamp(0, right - self.w);
+        let y = if hover.1 + 16 + self.h <= bottom {
+            hover.1 + 16
+        } else {
+            (hover.1 - 16 - self.h).max(0)
+        };
+        self.draw(c, x, y, ink)
+    }
+
+    fn draw(&self, c: &mut Canvas, x: i32, y: i32, ink: [u8; 4]) -> (i32, i32, i32, i32) {
+        c.labels.cover(x, y, self.w, self.h, c.w as i32);
+        c.rect(x, y, self.w, self.h, [0, 0, 0, 255]);
+        c.outline(x, y, self.w, self.h, ink);
+        if let Some(face) = self.face {
+            let mut row = y + TIP_PAD_Y;
+            for line in self.text.lines() {
+                face.line(c, line.trim(), x + TIP_PAD_X, row, ink);
+                row += face.height() + 1;
+            }
+        } else {
+            crate::menu::font::label_wrap(
+                c,
+                self.text,
+                x + TIP_PAD_X,
+                y + TIP_PAD_Y,
+                self.w - TIP_PAD_X * 2,
+                self.h - TIP_PAD_Y * 2,
+                TIP_FONT_SIZE,
+                ink,
+            );
+        }
+        (x, y, self.w, self.h)
+    }
 }
 
 fn scale_image_alpha(img: &mut Image, num: u16, den: u16) {
@@ -2465,7 +2518,7 @@ fn icon_flash_active(flashes: &mut HashMap<String, u32>, type_id: &str, tick: u3
 #[cfg(test)]
 mod tests {
     use super::cameo::{
-        cameo_page_max_offset, hover_tip_right, sidebar_tab, type_in_tab_queues, TAB_AIRCRAFT,
+        cameo_page_max_offset, sidebar_tab, type_in_tab_queues, TAB_AIRCRAFT,
     };
     use super::*;
     use crate::input::Input;
@@ -4090,18 +4143,9 @@ mod tests {
         canvas = Canvas::new();
         settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert_eq!(hud.tip, tip_title);
-        let (bx, _by, bw, _bh) = hud.tip_bounds.expect("tip plate bounds");
-        assert!(
-            bx + bw <= tip_hit.0 - 6,
-            "hover tip must sit clear of the card"
-        );
-        assert_eq!(
-            bx + bw,
-            hover_tip_right(tip_hit.0, BATTLE_W),
-            "hover tip right edge follows card/sidebar clamp"
-        );
-        assert!(bx + bw <= BATTLE_W, "hover tip stays in the battle strip");
-
+        let (bx, by, bw, _) = hud.tip_bounds.expect("tip plate bounds");
+        assert_eq!(bx, (tip_hit.0 + tip_hit.2 - 5).min(CANVAS_W - bw));
+        assert_eq!(by, tip_hit.1 + tip_hit.3 - 5);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4131,7 +4175,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_column_hover_tips_share_sidebar_edge_and_short_width() {
+    fn dual_column_tips_follow_card_corners_and_fit_the_screen() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
         let catalog = vec![vehicle_card("MTNK", true), vehicle_card("HTNK", true)];
@@ -4157,38 +4201,15 @@ mod tests {
         assert!(left.x < right.x, "column 0 then column 1");
         assert_eq!(right.x - left.x, left.w + CAMEO_COLUMN_GAP);
 
-        // Left column tip.
-        input.hover = (left.x + 1, left.y + 1);
-        canvas = Canvas::new();
-        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
-        let left_bounds = hud.tip_bounds.expect("left tip");
-        let left_max = hover_tip_text_max_w(left.x, BATTLE_W);
-        let (lcw, lch) = crate::menu::font::measure_wrap(&hud.tip, left_max, TIP_FONT_SIZE);
-        let left_expect =
-            hover_tip_box(left.x, left.y, left.w, left.h, lcw, lch, BATTLE_W, CANVAS_H);
-        assert_eq!(left_bounds, left_expect);
-        assert_eq!(left_bounds.0 + left_bounds.2, BATTLE_W);
-        assert!(left_bounds.0 + left_bounds.2 <= left.x - 6);
-        assert_eq!(left_bounds.2, lcw + TIP_PAD_X * 2);
-        assert!(left_bounds.2 < 200);
-
-        // Right column tip — same seam, content-sized width.
-        input.hover = (right.x + 1, right.y + 1);
-        canvas = Canvas::new();
-        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
-        let right_bounds = hud.tip_bounds.expect("right tip");
-        let right_max = hover_tip_text_max_w(right.x, BATTLE_W);
-        let (rcw, rch) = crate::menu::font::measure_wrap(&hud.tip, right_max, TIP_FONT_SIZE);
-        let right_expect =
-            hover_tip_box(right.x, right.y, right.w, right.h, rcw, rch, BATTLE_W, CANVAS_H);
-        assert_eq!(right_bounds, right_expect);
-        assert_eq!(right_bounds.0 + right_bounds.2, BATTLE_W);
-        assert!(right_bounds.0 + right_bounds.2 <= right.x - 6);
-        assert_eq!(right_bounds.2, rcw + TIP_PAD_X * 2);
-        assert!(right_bounds.2 < 200);
-        assert_eq!(hover_tip_right(left.x, BATTLE_W), BATTLE_W);
-        assert_eq!(hover_tip_right(right.x, BATTLE_W), BATTLE_W);
-
+        for card in [left, right] {
+            input.hover = (card.x + 1, card.y + 1);
+            canvas = Canvas::new();
+            settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+            let (x, y, w, h) = hud.tip_bounds.expect("card tip");
+            assert_eq!(x, (card.x + card.w - 5).min(CANVAS_W - w));
+            assert_eq!(y, card.y + card.h - 5);
+            assert!(w < 200 && y + h <= CANVAS_H);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5002,13 +5023,13 @@ mod tests {
         canvas.rect(0, 0, 128, 100, white);
         let cell = CameoSlot { x: 10, y: 10, w: 60, h: 48, side: 0 };
         let (ox, oy) = status_label_offset(60, 48, 32, CAMEO_BADGE_LINE, None);
-        cell.badge(&mut canvas, "就绪", 32, CAMEO_STATUS_SIZE, ox, oy);
+        cell.badge(&mut canvas, "就绪", (32, CAMEO_STATUS_SIZE, None), (ox, oy), CAMEO_BADGE_LINE);
         for dx in 0..60 {
             let color = if (12..48).contains(&dx) { shaded } else { white };
             assert_eq!(sample_rgba(&canvas, 10 + dx, 10), color);
         }
         let cell = CameoSlot { y: 60, ..cell };
-        cell.badges(&mut canvas, Some("HOLD"), Some(12));
+        cell.badges(&mut canvas, Some("HOLD"), Some(12), None);
         for y in 60..79 {
             assert_eq!(sample_rgba(&canvas, 10, y), shaded);
         }
@@ -5022,7 +5043,7 @@ mod tests {
     }
 
     #[test]
-    fn hovered_queue_rim_survives_progress_dimming_and_badges() {
+    fn hovered_queue_rim_covers_the_clock_but_not_the_quantity_plate() {
         let (root, _) = test_lib();
         let pixels = [1u8; 60 * 48];
         write_bytes(&root.join("darken.shp"), &raw_shp(60, 48, &[&pixels]));
@@ -5063,13 +5084,19 @@ mod tests {
             hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
             assert!(hud.tip.is_empty());
             let ink = sidebar_ink(hud.side);
+            let dark = sample_rgba(&canvas, card.x + card.w - 1, card.y);
+            assert_eq!(dark, [51, 65, 80, 255]);
             for dx in 0..card.w {
-                assert_eq!(sample_rgba(&canvas, card.x + dx, card.y), ink);
                 assert_eq!(sample_rgba(&canvas, card.x + dx, card.y + card.h - 1), ink);
             }
             for dy in 0..card.h {
-                assert_eq!(sample_rgba(&canvas, card.x, card.y + dy), ink);
-                assert_eq!(sample_rgba(&canvas, card.x + card.w - 1, card.y + dy), ink);
+                let (left, right) = if dy < CAMEO_BADGE_LINE + 2 {
+                    (if card.x == head.x { dark } else { ink }, dark)
+                } else {
+                    (ink, ink)
+                };
+                assert_eq!(sample_rgba(&canvas, card.x, card.y + dy), left);
+                assert_eq!(sample_rgba(&canvas, card.x + card.w - 1, card.y + dy), right);
             }
         }
         let _ = fs::remove_dir_all(&root);
@@ -5682,32 +5709,9 @@ mod tests {
         assert!(hud.tip.contains("灰熊坦克"));
         assert!(hud.tip.contains('\n'));
         let (tx, ty, tip_w, tip_h) = hud.tip_bounds.expect("measured tip plate");
-        // Sidebar cameo: plate pins to battle/sidebar seam, not hit_x-6 (would cover chrome).
-        assert_eq!(
-            tx + tip_w,
-            BATTLE_W,
-            "short tip hugs sidebar outer edge"
-        );
-        assert!(tx + tip_w <= tip_hit.0 - 6, "tip never covers the icon");
-        assert_eq!(
-            hover_tip_right(tip_hit.0, BATTLE_W),
-            BATTLE_W,
-            "sidebar card clamps tip right to battle_w"
-        );
-        let max_text_w = hover_tip_text_max_w(tip_hit.0, BATTLE_W);
-        let (cw, ch) = crate::menu::font::measure_wrap(&hud.tip, max_text_w, TIP_FONT_SIZE);
-        let expected =
-            hover_tip_box(tip_hit.0, tip_hit.1, tip_hit.2, tip_hit.3, cw, ch, BATTLE_W, CANVAS_H);
-        assert_eq!(
-            (tx, ty, tip_w, tip_h),
-            expected,
-            "painted bounds match measured short-text plate"
-        );
-        assert!(tip_w < 200, "short tip must not use the max tip width");
-        assert_eq!(tip_w, cw + TIP_PAD_X * 2, "plate width = content + pad");
-        // Tip is no longer pinned to the invisible bottom-left ASCII strip.
-        assert!(ty < CANVAS_H - 40 || tx > 40);
-
+        assert_eq!(tx, (tip_hit.0 + tip_hit.2 - 5).min(CANVAS_W - tip_w));
+        assert_eq!(ty, tip_hit.1 + tip_hit.3 - 5);
+        assert!(tip_w < 200 && ty + tip_h <= CANVAS_H);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6024,8 +6028,8 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(hud.tip.contains("HOLD"));
         let bounds = hud.tip_bounds.expect("support tip plate");
-        assert!(bounds.0 + bounds.2 <= hold.x - 6);
-        assert!(bounds.0 + bounds.2 <= BATTLE_W);
+        assert_eq!(bounds.0, (hold.x + hold.w - 5).min(CANVAS_W - bounds.2));
+        assert_eq!(bounds.1, hold.y + hold.h - 5);
 
         let report = hud.report_controls();
         assert_eq!(report["tip"], hud.tip);

@@ -36,6 +36,10 @@ const LAYER_KEYS: &[&str] = &[
     "ActiveAnimTwo",
     "ActiveAnimThree",
     "ActiveAnimFour",
+    "SuperAnim",
+    "SuperAnimTwo",
+    "SuperAnimThree",
+    "SuperAnimFour",
 ];
 
 /// Active stack drawn with DeployingAnim on the factory-door front layer.
@@ -178,6 +182,27 @@ struct TurretPose {
 }
 
 impl BuildingPlan {
+    // A transition is single-shot. Use exactly the same timer for
+    // the visible layer and the start/stop of its associated sound.
+    fn super_layer(
+        &self,
+        open: bool,
+        elapsed: Option<u32>,
+        tick: u32,
+        damaged: bool,
+    ) -> (&'static str, u32) {
+        let (transition, steady) = if open {
+            ("SuperAnimTwo", "SuperAnimThree")
+        } else {
+            ("SuperAnimFour", "SuperAnim")
+        };
+        let Some(age) = elapsed else { return (steady, tick) };
+        let end = self.overlays.iter().find(|l| l.key == transition)
+            .map(|l| timing_of(overlay_draw_variant(l, damaged, false)))
+            .map_or(0, |v| v.count as u32 * (DEFAULT_RATE / v.rate.max(1)).max(1));
+        if age < end { (transition, age) } else { (steady, age - end) }
+    }
+
     pub(super) fn turret_kit(&self) -> Option<&TurretKit> {
         match &self.turret.as_ref()?.art {
             TurretArt::Voxel { kit, .. } => Some(kit),
@@ -227,11 +252,30 @@ struct OverlayClock {
     tick: u32,
     speed: u32,
     servicing: bool,
+    absorber: Option<(bool, Option<u32>)>,
+    housing: Option<(&'static str, u32)>,
     head: Option<PrismHead>,
 }
 
 impl OverlayClock {
     fn frame(self, layer: &OverlayLayer, powered: bool, v: &AnimVariant) -> Option<usize> {
+        if layer.key.starts_with("SuperAnim") {
+            let (key, age) = self.housing?;
+            return (key == layer.key).then(|| {
+                let timing = timing_of(v);
+                let visits = (DEFAULT_RATE / timing.rate.max(1)).max(1);
+                frame_at_step(timing, overlay_anim_tick(layer, powered, age) / visits)
+            });
+        }
+        if let Some((loaded, elapsed)) = self.absorber
+            && matches!(layer.key, "ActiveAnim" | "ActiveAnimTwo")
+        {
+            if loaded != (layer.key == "ActiveAnimTwo") {
+                return None;
+            }
+            let age = overlay_anim_tick(layer, powered, elapsed.unwrap_or(self.tick));
+            return Some(anim_frame(timing_of(v), age));
+        }
         if layer.key == "IdleAnim" && self.servicing {
             return None;
         }
@@ -320,7 +364,18 @@ impl Art {
             Some(FacilityPose::Repair(active, age)) => service_layer(&plan, (active, age), damaged),
             _ => None,
         };
-        let clock = OverlayClock { tick, speed: self.animation_speed, head, servicing: arm.is_some() };
+        let absorber = match facility {
+            Some(FacilityPose::Absorber { loaded, elapsed }) => Some((loaded, elapsed)),
+            _ => None,
+        };
+        let housing = match facility {
+            Some(FacilityPose::SuperWeapon { open, elapsed }) => {
+                Some(plan.super_layer(open, elapsed, tick, damaged))
+            }
+            _ => None,
+        };
+        let clock = OverlayClock { tick, speed: self.animation_speed, head,
+            servicing: arm.is_some(), absorber, housing };
         let mut key = composite_key(tid, side, clock, buildup, damaged, delivery, occupied, &plan);
         owner.tag_building(&mut key);
         if let Some((layer, _, frame)) = arm {
@@ -520,6 +575,32 @@ impl Art {
         let key = if front { &front_key } else { &under_key };
         let entry = self.cache.get(key)?;
         Some((&entry.image, entry.ox, entry.oy))
+    }
+
+    pub(crate) fn super_layer_key(
+        &mut self,
+        lib: &Library,
+        unit: &rera21_match::battle::UnitDto,
+        session: &rera21_match::battle::BattleSession,
+    ) -> Option<(&'static str, bool)> {
+        let FacilityPose::SuperWeapon { open, elapsed } = session.facility_pose(unit.id)? else {
+            return None;
+        };
+        if session.buildup(unit.id).is_some() { return None; }
+        let plan = self.building_plan(lib, unit.type_id.as_deref()?)?;
+        let damaged = self.building_damaged(unit.hp, unit.max_hp.unwrap_or(unit.hp));
+        let (key, _) = plan.super_layer(open, elapsed, 0, damaged);
+        let layer = plan.overlays.iter().find(|l| l.key == key)?;
+        Some((key, damaged && layer.damaged.is_some()))
+    }
+
+    pub(crate) fn super_layer_name(&self, id: &str, key: &str, damaged: bool) -> Option<&str> {
+        let name = resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, id), id);
+        if damaged {
+            self.art_ini.get(&name, &format!("{key}Damaged"))
+        } else {
+            self.art_ini.get(&name, key)
+        }
     }
 
     fn building_plan(&mut self, lib: &Library, type_id: &str) -> Option<Rc<BuildingPlan>> {
@@ -2075,7 +2156,7 @@ mod tests {
         occupied: bool,
         plan: &BuildingPlan,
     ) -> String {
-        let clock = OverlayClock { tick, speed: 3, head: None, servicing: false };
+        let clock = OverlayClock { tick, speed: 3, head: None, servicing: false, absorber: None, housing: None };
         composite_key(type_id, side, clock, buildup, damaged, delivery, occupied, plan)
     }
 
@@ -2291,6 +2372,62 @@ mod tests {
         for age in 0..=26 {
             assert_eq!(head_frame(charge, age), 10 + age as usize / 3);
         }
+    }
+
+    #[test]
+    fn super_transition_expires_into_one_steady_sheet_on_the_sound_clock() {
+        let lit = [1; 16];
+        let blank = [0; 16];
+        let (_root, lib) = bib_fixture_lib(&[
+            ("silo.shp", &raw_shp(4, 4, &[&blank])),
+            ("door.shp", &raw_shp(4, 4, &[&lit, &lit, &lit])),
+        ]);
+        let art_ini = Ini::parse(
+            b"[SILO]\nShadow=no\nSuperAnimTwo=DOOR\nSuperAnimFour=SHUT\n\
+              [DOOR]\nShadow=no\nRate=200\n\
+              [SHUT]\nImage=DOOR\nShadow=no\nRate=300\n",
+        ).unwrap();
+        let mut art = test_art_with_palette(Ini::parse(b"[SILO]\n").unwrap(), art_ini);
+        let plan = art.building_plan(&lib, "SILO").unwrap();
+        assert_eq!(plan.super_layer(false, None, 12, false), ("SuperAnim", 12));
+        assert_eq!(plan.super_layer(true, Some(11), 0, false), ("SuperAnimTwo", 11));
+        assert_eq!(plan.super_layer(true, Some(12), 0, false), ("SuperAnimThree", 0));
+        assert_eq!(plan.super_layer(false, Some(8), 0, false), ("SuperAnimFour", 8));
+        assert_eq!(plan.super_layer(false, Some(9), 0, false), ("SuperAnim", 0));
+    }
+
+    #[test]
+    fn absorber_switches_active_sheet_and_keeps_idle_lights_on_their_own_clock() {
+        let dots: Vec<_> = (0..7).map(|i| {
+            let mut frame = [0u8; 16];
+            frame[i] = 1;
+            frame
+        }).collect();
+        let (_root, lib) = bib_fixture_lib(&[
+            ("plant.shp", &raw_shp(4, 4, &[&dots[6]])),
+            ("empty.shp", &raw_shp(4, 4, &[&dots[0], &dots[1]])),
+            ("full.shp", &raw_shp(4, 4, &[&dots[2], &dots[3]])),
+            ("lamp.shp", &raw_shp(4, 4, &[&dots[4], &dots[5]])),
+        ]);
+        let art_ini = Ini::parse(
+            b"[PLANT]\nShadow=no\nActiveAnim=EMPTY\nActiveAnimTwo=FULL\nIdleAnim=LAMP\n\
+              [EMPTY]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [FULL]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [LAMP]\nShadow=no\nLoopCount=-1\nRate=900\n",
+        ).unwrap();
+        let mut art = test_art_with_palette(Ini::parse(b"[PLANT]\n").unwrap(), art_ini);
+        let mut draw = |tick, loaded, elapsed| {
+            let pose = FacilityPose::Absorber { loaded, elapsed };
+            let (image, _, _) = art.building_sprite(
+                &lib, "PLANT", 0, tick, None, false, None, false, None, None, Some((pose, (0, 0))),
+            ).unwrap();
+            image.pixels.chunks_exact(4).enumerate()
+                .filter_map(|(i, p)| (p[3] != 0).then_some(i)).collect::<Vec<_>>()
+        };
+        assert_eq!(draw(20, false, None), [0, 4, 6]);
+        assert_eq!(draw(21, true, Some(0)), [2, 5, 6]);
+        assert_eq!(draw(22, true, Some(1)), [3, 4, 6]);
+        assert_eq!(draw(25, false, Some(0)), [0, 5, 6]);
     }
 
     #[test]

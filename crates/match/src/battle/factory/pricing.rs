@@ -49,7 +49,7 @@ impl PriceBook {
     /// Selling and survivor allocation must quote the same return value.
     /// An explicit Soylent is the refund itself. Only the country multiplier
     /// applies to it. A separately retained free unit is not sold with its host.
-    pub(super) fn structure_refund(&self, rules: &Rules, item: &Techno) -> u32 {
+    pub(in crate::battle) fn structure_refund(&self, rules: &Rules, item: &Techno) -> u32 {
         if item.wall {
             return 0;
         }

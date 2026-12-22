@@ -245,7 +245,7 @@ impl Canvas {
 
             // Designation applies a packed colour mask only to body pixels.
             // The depth pass already removed all covered source runs.
-            if let Some(mask) = light.designation {
+            if let Some(mask) = light.designation && img.material.is_empty() {
                 for (s,d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
                     if s[3] == 0 {continue;}
                     if is_ground_shadow(s) {blend_over(d,s);continue;}
@@ -264,7 +264,8 @@ impl Canvas {
                         EMISSIVE => (lamps, sprite_bias),
                         _ => (light.voxel(m), bias),
                     };
-                    let rgb=|i:usize| ((u32::from(s[i])*g[i]+bias)>>12).min(255) as u8;
+                    let mask = light.designation.unwrap_or([0; 3]);
+                    let rgb=|i:usize| ((u32::from(s[i])*g[i]+bias)>>12).min(255) as u8 | mask[i];
                     let pixel=[rgb(0),rgb(1),rgb(2),alpha(s[3])];
                     if pixel[3]==255 { d.copy_from_slice(&pixel); } else { blend_over(d,&pixel); }
                 }

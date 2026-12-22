@@ -48,6 +48,8 @@
 mod bridges;
 mod crates;
 mod radiation;
+mod gas;
+pub use gas::{GasEmitter, GasProfile, GasSample};
 mod walls;
 
 pub use walls::WallMaterial;
@@ -141,10 +143,8 @@ struct GasParticle {
     damage_period: u16,
     damage: u16,
     state: u8,
-    end_state: u8,
-    state_advance: u8,
-    delete_on_limit: bool,
-    next_kind: u16,
+    lifetime: u16,
+    profile: Option<u16>,
 }
 
 /// Presentation pulse for gas (match / HUD).
@@ -161,8 +161,8 @@ pub struct GasParticleView {
 #[derive(Clone, Copy)]
 struct GasPending {
     tick: u32,
-    count: u8,
-    kind: u16,
+    count: u16,
+    profile: Option<u16>,
     x_lep: i32,
     y_lep: i32,
     z_lep: i32,
@@ -205,9 +205,10 @@ pub(super) struct Field {
     target_blue: Option<LightMilli>,
     ambient_wait: Option<u16>,
     globals: FieldGlobals,
-    gas_rng: u32,
+    gas_profiles: Vec<GasProfile>,
+    gas_emitters: Vec<GasEmitter>,
     /// Reused ground-occupant ids for one cell (radiation / gas / crates / debris).
-    cell_scratch: Vec<u32>,
+    pub(super) cell_scratch: Vec<u32>,
     /// Reused accumulator when walking a small cell radius.
     radius_scratch: Vec<u32>,
 }
@@ -718,7 +719,7 @@ impl Battle {
         &mut self,
         x: i32,
         y: i32,
-        kind: u16,
+        _kind: u16,
         count: u8,
         delay: u16,
         damage: u16,
@@ -731,173 +732,16 @@ impl Battle {
         let tick = self.tick.saturating_add(u32::from(delay));
         self.field.gas_pending.push(GasPending {
             tick,
-            count,
+            count: u16::from(count),
             damage,
             period: damage_period.max(1),
             lifetime: lifetime.max(1),
-            kind,
+            profile: None,
             x_lep: x.saturating_mul(LEPTONS) + LEPTONS / 2,
             y_lep: y.saturating_mul(LEPTONS) + LEPTONS / 2,
             z_lep: 8,
         });
-        self.field.gas_rng ^= u32::from(kind);
         true
-    }
-
-    fn tick_gas(&mut self) {
-        let tick = self.tick;
-        // Materialize pending.
-        let mut i = 0;
-        while i < self.field.gas_pending.len() {
-            if self.field.gas_pending[i].tick > tick {
-                i += 1;
-                continue;
-            }
-            let pending = self.field.gas_pending.swap_remove(i);
-            self.field.gas.reserve(usize::from(pending.count));
-            for _ in 0..pending.count {
-                self.spawn_gas_particle(
-                    pending.kind,
-                    pending.x_lep,
-                    pending.y_lep,
-                    pending.z_lep,
-                    pending.damage,
-                    pending.period,
-                    pending.lifetime,
-                    None,
-                );
-            }
-        }
-        // Advance live particles.
-        let mut i = 0;
-        while i < self.field.gas.len() {
-            // Damage pulse.
-            if self.field.gas[i].damage_period > 0 && self.field.gas[i].damage > 0 {
-                if self.field.gas[i].damage_left > 0 {
-                    self.field.gas[i].damage_left -= 1;
-                }
-                if self.field.gas[i].damage_left == 0 {
-                    self.field.gas[i].damage_left = self.field.gas[i].damage_period;
-                    let cx = self.field.gas[i].x_lep.div_euclid(LEPTONS);
-                    let cy = self.field.gas[i].y_lep.div_euclid(LEPTONS);
-                    let dmg = i32::from(self.field.gas[i].damage);
-                    self.gas_damage_cell(cx, cy, dmg);
-                }
-            }
-            // State advance: (id + age) % interval == 0.
-            let advance = u32::from(self.field.gas[i].state_advance)
-                + u32::from(self.field.gas[i].id & 1);
-            if advance > 0 {
-                let lived = self.field.gas[i]
-                    .id
-                    .wrapping_add(u32::from(self.field.gas[i].remaining));
-                if lived % advance == 0 {
-                    self.field.gas[i].state = self.field.gas[i].state.saturating_add(1);
-                }
-            }
-            let state_limit = self.field.gas[i].end_state > 0
-                && self.field.gas[i].state >= self.field.gas[i].end_state;
-            if self.field.gas[i].remaining > 0 {
-                self.field.gas[i].remaining -= 1;
-            }
-            let expired = self.field.gas[i].remaining == 0
-                || (state_limit && self.field.gas[i].delete_on_limit);
-            if expired {
-                let p = self.field.gas.swap_remove(i);
-                self.push_gas_event(&p, true);
-                continue;
-            }
-            if state_limit {
-                self.field.gas[i].state = 0;
-            }
-            // Drift every other tick.
-            if tick % 2 == 0 {
-                let mut rng = self.field.gas_rng;
-                if xorshift(&mut rng) % 8 == 0 {
-                    let axis = xorshift(&mut rng) % 2;
-                    let delta = (xorshift(&mut rng) % 3) as i8 - 1;
-                    if axis == 0 {
-                        self.field.gas[i].drift_x =
-                            (self.field.gas[i].drift_x + delta).clamp(-2, 2);
-                    } else {
-                        self.field.gas[i].drift_z =
-                            (self.field.gas[i].drift_z + delta).clamp(-2, 2);
-                    }
-                }
-                self.field.gas_rng = rng;
-            } else {
-                self.field.gas[i].x_lep = self.field.gas[i]
-                    .x_lep
-                    .saturating_add(i32::from(self.field.gas[i].drift_x));
-                self.field.gas[i].y_lep = self.field.gas[i]
-                    .y_lep
-                    .saturating_add(i32::from(self.field.gas[i].drift_z));
-                self.field.gas[i].z_lep = self.field.gas[i].z_lep.saturating_sub(2).max(1);
-            }
-            let p = self.field.gas[i];
-            self.push_gas_event(&p, false);
-            i += 1;
-        }
-    }
-
-    fn spawn_gas_particle(
-        &mut self,
-        kind: u16,
-        x: i32,
-        y: i32,
-        z: i32,
-        damage: u16,
-        period: u16,
-        life: u16,
-        prev: Option<&GasParticle>,
-    ) {
-        self.field.next_gas_id = self.field.next_gas_id.wrapping_add(1).max(1);
-        let id = self.field.next_gas_id;
-        self.field.gas.push(GasParticle {
-            id,
-            x_lep: x,
-            y_lep: y,
-            z_lep: z,
-            drift_x: prev.map(|p| p.drift_x).unwrap_or(0),
-            drift_z: prev.map(|p| p.drift_z).unwrap_or(0),
-            remaining: life,
-            damage_left: period.max(1),
-            damage_period: period.max(1),
-            damage,
-            state: 0,
-            end_state: 0,
-            state_advance: 1,
-            delete_on_limit: true,
-            next_kind: kind,
-        });
-    }
-
-    fn gas_damage_cell(&mut self, x: i32, y: i32, damage: i32) {
-        if damage <= 0 || !self.in_bounds(x, y) {
-            return;
-        }
-        // Baseline GasCloudSystem: getGroundObjectsOnTile — occupancy only.
-        let mut ids = core::mem::take(&mut self.field.cell_scratch);
-        self.collect_ground_at_cell(x, y, &mut ids);
-        for &id in &ids {
-            let Some(ui) = self.index_of(id) else {
-                continue;
-            };
-            let before = self.units[ui].hp;
-            let after = before.saturating_sub(damage);
-            if after == before {
-                continue;
-            }
-            self.units[ui].hp = after;
-            self.push_campaign_health_change(id, ui, before, after, true);
-            if before > 0 && after == 0 {
-                self.record_campaign_event(super::CampaignEvent::Destroyed {
-                    id,
-                    attacker: 0,
-                });
-            }
-        }
-        self.field.cell_scratch = ids;
     }
 
     fn push_gas_event(&mut self, p: &GasParticle, expired: bool) {
@@ -1066,6 +910,79 @@ mod tests {
     }
 
     #[test]
+    fn gas_scatter_honors_the_receivers_guard_and_human_settings() {
+        use crate::battle::{CombatDamage, Order, SIDE_ENEMY};
+        for (side, scatter, moves) in [
+            (SIDE_ENEMY, true, true),
+            (SIDE_ENEMY, false, false),
+            (SIDE_PLAYER, true, false),
+        ] {
+            let mut b = Battle::new(9, 9, vec![
+                u(1, side, KIND_INFANTRY, 4, 4),
+            ], vec![false; 81]);
+            b.set_campaign(true);
+            b.set_combat_damage(CombatDamage {
+                guard_scatter: scatter,
+                player_scatter: false,
+                ..Default::default()
+            });
+            b.scenario_ground_guard(1, 26);
+            assert!(b.field_spawn_gas(4, 4, 0, 3, 0, 5, 1, 1));
+            b.tick_gas();
+            assert_eq!(b.units[0].hp, 85);
+            assert_eq!(matches!(b.agents[0].order, Order::Move { .. }), moves);
+        }
+    }
+
+    #[test]
+    fn death_gas_waits_for_animation_then_doses_every_occupant_and_chains_once() {
+        let mut b = Battle::new(6, 2, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+            u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+        ], vec![false; 12]);
+        for unit in &mut b.units {
+            unit.x = if unit.id == 4 { 2 } else { 1 };
+            unit.hp = 75;
+        }
+        b.reseed_infantry_subs();
+        b.set_campaign(true);
+        b.set_death_gas(vec![GasProfile {
+            advance: 4, end_state: 20, lifetime: 31, damage: 5, period: 30,
+            verses: [1000; 11], poison: true, infantry_death: 8, next: Some(1),
+            ..Default::default()
+        }, GasProfile {
+            lifetime: 3, period: 60, start_frame: 23, ..Default::default()
+        }], vec![GasEmitter { infantry_death: 8, profile: 0, count: 3, delay: 18 }]);
+        b.tick = 34;
+        b.units[0].hp = 0;
+        b.combat_fell(0, 8);
+        b.units[2].hp = 15;
+        for tick in 35..=81 {
+            b.tick = tick;
+            b.tick_gas();
+            assert_eq!(b.units[1].hp, 75);
+            assert_eq!(b.active_gas().count(), if tick < 53 { 0 } else { 3 });
+        }
+        b.tick = 82;
+        b.tick_gas();
+        assert_eq!((b.units[1].hp, b.units[2].hp, b.units[3].hp), (60, 0, 75));
+        assert_eq!(b.field.gas_pending.len(), 1);
+        for tick in 83..=101 {
+            b.tick = tick;
+            b.tick_gas();
+            if tick == 83 {
+                assert!(b.active_gas().all(|p| p.frame == 23));
+            } else if tick == 86 {
+                assert_eq!(b.active_gas().count(), 0);
+            }
+        }
+        assert_eq!(b.active_gas().count(), 3);
+        assert!(b.field.gas_events.is_empty());
+    }
+
+    #[test]
     fn collect_ground_returns_all_sub_cell_infantry() {
         let mut b = Battle::new(
             4,
@@ -1077,6 +994,7 @@ mod tests {
             ],
             vec![false; 8],
         );
+        b.set_campaign(true);
         // Force three infantry onto one cell with distinct sub-cells.
         for u in &mut b.units {
             u.x = 1;
@@ -1087,7 +1005,8 @@ mod tests {
         b.collect_ground_at_cell(1, 0, &mut ids);
         assert_eq!(ids, [1, 2, 3], "spatial query must list every sub-cell holder");
         // Gas damage path uses the same collector — all three must be reachable.
-        b.gas_damage_cell(1, 0, 1);
+        assert!(b.field_spawn_gas(1, 0, 0, 1, 0, 1, 1, 1));
+        b.tick_gas();
         assert!(b.units.iter().all(|u| u.hp == default_hp(KIND_INFANTRY) - 1));
     }
 

@@ -146,7 +146,7 @@ pub(super) struct Facilities {
     /// Reused ExtraPower bonus buffer.
     energy_buf: Vec<EnergyBonus>,
     /// Reused carrier → cargo heads (one passenger pass per economy tick).
-    cargo_heads: BTreeMap<u32, CargoHeads>,
+    cargo_heads: HashMap<u32, CargoHeads>,
     /// Watermark into `battle.building_pulses()` for infiltrate / recycle settle.
     pulse_cursor: usize,
     spy: SpyGlobals,
@@ -174,7 +174,7 @@ impl Default for Facilities {
             resolved: BTreeMap::new(),
             heal_targets: Vec::new(),
             energy_buf: Vec::new(),
-            cargo_heads: BTreeMap::new(),
+            cargo_heads: HashMap::new(),
             pulse_cursor: 0,
             spy: SpyGlobals::default(),
             pending: InfiltrateEffects::default(),
@@ -295,15 +295,11 @@ impl Facilities {
     /// Apply pending player-side power blackouts and fold ExtraPower into the grid.
     pub(super) fn apply_power_to_factory(&mut self, factory: &mut super::factory::Factory) {
         factory.set_extra_output(self.extra_power(SIDE_PLAYER));
-        let mut keep = Vec::new();
-        for (side, frames) in self.pending.power_blackout.drain(..) {
-            if side == SIDE_PLAYER {
-                factory.apply_power_blackout(frames);
-            } else {
-                keep.push((side, frames));
-            }
-        }
-        self.pending.power_blackout = keep;
+        self.pending.power_blackout.retain(|&(side, frames)| {
+            if side != SIDE_PLAYER { return true; }
+            factory.apply_power_blackout(frames);
+            false
+        });
     }
 
     /// Full facility economy step: stolen tech, veteran unlocks, ExtraPower, blackout.
@@ -327,6 +323,14 @@ impl Facilities {
             .get(usize::from(side))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Share the settlement index. Only keyed lookups are used, so the
+    /// sequence of simulation changes stays in roster order.
+    pub(super) fn absorber_loaded(&self, id: u32, meta: &HashMap<u32, UnitMeta>) -> Option<bool> {
+        let marks = self.lookup_facility(meta.get(&id)?.type_id.as_deref()?)?;
+        (marks.infantry_absorb && marks.extra_power > 0)
+            .then(|| self.cargo_heads.contains_key(&id))
     }
 
     /// HP-scaled power for one absorb building: `(Power + ExtraPower×cargo) × hp/max`.
@@ -356,7 +360,11 @@ impl Facilities {
             .get(&building)
             .map(|h| h.total)
             .unwrap_or_else(|| battle.cargo_count(building) as u32);
-        let passenger = passenger_extra_power(marks.extra_power, passengers);
+        let passenger = if marks.infantry_absorb || marks.unit_absorb {
+            passenger_extra_power(marks.extra_power.max(0), passengers)
+        } else {
+            0
+        };
         let max_hp = meta
             .get(&building)
             .and_then(|m| m.max_hp)
@@ -497,11 +505,19 @@ impl Facilities {
         if self.facilities.is_empty() {
             return None;
         }
-        if let Some(m) = self.facilities.get(type_id) {
-            return Some(*m);
+        // Metadata normally keeps the authored casing. This lookup is made
+        // for every changing type in the active roster, every economy step.
+        if !type_id.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.facilities.get(type_id).copied();
         }
-        let key = type_id.to_ascii_lowercase();
-        self.facilities.get(&key).copied()
+        if type_id.len() > crate::rules::MAX_NAME {
+            return self.facilities.get(&type_id.to_ascii_lowercase()).copied();
+        }
+        let mut buf = [0; crate::rules::MAX_NAME];
+        let key = &mut buf[..type_id.len()];
+        key.copy_from_slice(type_id.as_bytes());
+        key.make_ascii_lowercase();
+        self.facilities.get(std::str::from_utf8(key).ok()?).copied()
     }
 
     /// Merge rules facility marks into live sim Quarters (preserves shelter / claim).
@@ -606,11 +622,18 @@ impl Facilities {
         // One passenger index for every absorb building — not once per side / building.
         index_cargo_heads(battle, &mut self.cargo_heads);
         self.energy_buf.clear();
+        if self.cargo_heads.is_empty() {
+            return;
+        }
         for unit in battle.units() {
             if unit.hp <= 0 || unit.kind != KIND_BASE {
                 continue;
             }
-            if !battle.is_combatant(unit.side) {
+            let Some(passengers) = self.cargo_heads.get(&unit.id).map(|heads| heads.total) else {
+                continue;
+            };
+            if !battle.is_combatant(unit.side) || !battle.is_building_turned_on(unit.id)
+            {
                 continue;
             }
             let Some(marks) = meta
@@ -620,14 +643,9 @@ impl Facilities {
             else {
                 continue;
             };
-            if marks.extra_power == 0 {
+            if marks.extra_power <= 0 || !(marks.infantry_absorb || marks.unit_absorb) {
                 continue;
             }
-            let passengers = self
-                .cargo_heads
-                .get(&unit.id)
-                .map(|h| h.total)
-                .unwrap_or(0);
             let passenger = passenger_extra_power(marks.extra_power, passengers);
             let max_hp = meta
                 .get(&unit.id)
@@ -673,7 +691,7 @@ impl Facilities {
             else {
                 continue;
             };
-            if marks.extra_power == 0 {
+            if marks.extra_power <= 0 || !(marks.infantry_absorb || marks.unit_absorb) {
                 continue;
             }
             let passengers = self

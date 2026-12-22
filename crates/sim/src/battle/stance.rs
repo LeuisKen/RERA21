@@ -163,6 +163,15 @@ impl Battle {
             return self.toggle_rad_deploy_for(side, id);
         }
         if self.area_ready(side, i) {
+            let u = self.units[i];
+            // A vehicle deploying its area weapon holds the firing mission.
+            // Reuse the ordinary fixed-cell order so movement, stop and a
+            // new target all supersede it without a second persistent clock.
+            if u.kind == super::KIND_TANK
+                && self.agents[i].area_slot.is_some_and(|slot| self.warhead_effects(id, slot).psychedelic)
+            {
+                self.assign_attack_order(i, Order::AttackGround { x: u.x, y: u.y });
+            }
             self.agents[i].area_pending = true;
             return true;
         }

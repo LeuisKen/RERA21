@@ -7,7 +7,7 @@
 //!
 //! Passenger headcounts are indexed once per pass — never rescanned per building.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use rera21_sim::battle::{Battle, KIND_BASE};
 
@@ -65,7 +65,7 @@ pub(super) fn grid_power_adjust(rated: i32, passenger: i32, hp: i32, max_hp: i32
 
 /// One passenger pass → per-carrier headcounts (reuses `out`).
 /// Carrier ownership / kind is resolved by id binary search once per rider.
-pub(super) fn index_cargo_heads(battle: &Battle, out: &mut BTreeMap<u32, CargoHeads>) {
+pub(super) fn index_cargo_heads(battle: &Battle, out: &mut HashMap<u32, CargoHeads>) {
     out.clear();
     let units = battle.units();
     for (carrier, passenger) in battle.passengers() {
@@ -96,7 +96,7 @@ pub(super) fn side_absorb_bonus(
     battle: &Battle,
     side: u8,
     extra_of: impl Fn(u32) -> i32,
-    cargo: &BTreeMap<u32, CargoHeads>,
+    cargo: &HashMap<u32, CargoHeads>,
     out: &mut Vec<EnergyBonus>,
 ) -> i32 {
     out.clear();
@@ -193,7 +193,7 @@ mod tests {
         ));
         assert!(b.configure_lift(1, 2, 1, 1));
         assert!(b.enter(&[2], 1, BuildingUse::BioReactor));
-        let mut cargo = BTreeMap::new();
+        let mut cargo = HashMap::new();
         index_cargo_heads(&b, &mut cargo);
         let mut buf = Vec::new();
         let total = side_absorb_bonus(&b, SIDE_PLAYER, |id| if id == 1 { 50 } else { 0 }, &cargo, &mut buf);
@@ -243,7 +243,7 @@ mod tests {
             b.is_carried(3),
             "tank@(0,1) must finish approach before index; dist=2 is not door-adjacent"
         );
-        let mut cargo = BTreeMap::new();
+        let mut cargo = HashMap::new();
         index_cargo_heads(&b, &mut cargo);
         let heads = cargo.get(&1).copied().unwrap_or_default();
         assert_eq!(heads.total, 2);

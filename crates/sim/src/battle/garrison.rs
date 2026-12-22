@@ -550,7 +550,7 @@ impl Battle {
         if a.motion.scale == 0 {
             return None;
         }
-        a.garrison_target.or(a.engineer_target).or_else(|| {
+        a.garrison_target.or(a.engineer_target).or(a.absorber_target).or_else(|| {
             let Order::Attack { target } = a.order else {
                 return None;
             };

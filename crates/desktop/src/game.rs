@@ -540,6 +540,9 @@ impl Game {
             }
         }
         if let (Some(state),Some(land))=(&self.state,&self.land) {
+            if let (Some(session), Some(art)) = (&self.session, &mut self.art) {
+                self.audio.super_layers(state, session, art, &self.lib, land, self.cam);
+            }
             self.audio.ambient(state,land,self.cam);
             if let Some(session) = self.session.as_ref() {
                 self.audio.charges(session, land, self.cam);
@@ -1730,9 +1733,25 @@ impl Game {
             }
             crate::input::Mode::AttackMove=>return Icon::AttackMove,
             Mode::ChronoTarget { .. } => return Icon::Chrono,
-            Mode::Support(key) => return if self.session.as_ref()
-                .is_some_and(|session| session.chrono_preview(key, false).is_some())
-            { Icon::Chrono } else { Icon::Support },
+            Mode::Support(key) => {
+                let Some(BattleResponse::State { support: Some(list), .. }) = self.state.as_ref() else { return Icon::Arrow };
+                return match list.iter().find(|power| power.key == *key).map(|power| power.kind) {
+                    Some("chrono") => Icon::Chrono,
+                    Some("nuke") => Icon::Nuke,
+                    Some("storm") => Icon::Storm,
+                    Some("shield") => {
+                        let (wx, wy) = screen_to_world(cam, x, y);
+                        Icon::Shield(self.session.as_ref().is_some_and(|s|
+                            land.pick_surface(wx, wy, s).is_some_and(|(cx, cy)| s.can_target_shield(cx, cy))))
+                    }
+                    Some("iron") => Icon::Curtain,
+                    Some("dominator") => Icon::Dominator,
+                    Some("mutate") => Icon::Mutate,
+                    Some("reveal") => Icon::Reveal,
+                    Some("spyplane") => Icon::SpyPlane,
+                    _ => Icon::Support,
+                };
+            }
             crate::input::Mode::Normal=>{}
         }
         let Some(session) = self.session.as_ref() else { return Icon::Arrow; };
@@ -1902,10 +1921,13 @@ impl Game {
         } else {
             false
         };
-        if let (Some(session), Some(BattleResponse::State { power, .. })) =
-            (self.session.as_ref(), self.state.as_ref())
+        if let [id] = self.input.selected.as_slice()
+            && let (Some(session), Some(BattleResponse::State { power, units, .. }), Some(art)) =
+                (self.session.as_ref(), self.state.as_ref(), self.art.as_ref())
+            && let Ok(index) = units.binary_search_by_key(id, |unit| unit.id)
+            && let Some(ink) = art.group_color(Some(session), &units[index])
         {
-            self.hud.draw_structure_readout(c, session, &self.input.selected, poses, power);
+            self.hud.draw_structure_readout(c, session, *id, poses, power, ink);
         }
         // Action 127 chrono screen: battlefield view only, before bar / sidebar HUD.
         let chrono_phase = self.session.as_ref().and_then(|s| s.chrono_screen_phase());

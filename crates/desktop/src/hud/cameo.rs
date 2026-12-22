@@ -498,56 +498,6 @@ pub(super) fn cameo_status_word(
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Tip plate right edge: hug the card with a small gap, but never enter the sidebar.
-pub(super) fn hover_tip_right(hit_x: i32, battle_w: i32) -> i32 {
-    const GAP: i32 = 6;
-    const MARGIN: i32 = 8;
-    (hit_x - GAP).min(battle_w).max(MARGIN)
-}
-
-/// Max text width available left of a cameo (battle strip only; excludes plate pad).
-pub(super) fn hover_tip_text_max_w(hit_x: i32, battle_w: i32) -> i32 {
-    const MARGIN: i32 = 8;
-    const PAD_X: i32 = 6;
-    const MAX_TIP_W: i32 = 280;
-    let right = hover_tip_right(hit_x, battle_w);
-    let plate_max = (right - MARGIN).clamp(40, MAX_TIP_W);
-    (plate_max - PAD_X * 2).max(1)
-}
-
-/// Tip plate immediately left of a hit from measured content size.
-///
-/// Short tips hug the card when it sits in the battle strip; sidebar cameos pin the
-/// plate to the sidebar's outer edge so icons stay uncovered. Never overlaps the card.
-/// Returns plate `(x, y, w, h)` including readable padding around the text.
-pub(super) fn hover_tip_box(
-    hit_x: i32,
-    hit_y: i32,
-    _hit_w: i32,
-    _hit_h: i32,
-    content_w: i32,
-    content_h: i32,
-    battle_w: i32,
-    canvas_h: i32,
-) -> (i32, i32, i32, i32) {
-    const MARGIN: i32 = 8;
-    const PAD_X: i32 = 6;
-    const PAD_Y: i32 = 4;
-    const MAX_TIP_W: i32 = 280;
-    const MAX_TIP_H: i32 = 72;
-    let right = hover_tip_right(hit_x, battle_w);
-    let want_w = (content_w.saturating_add(PAD_X * 2))
-        .clamp(1, MAX_TIP_W)
-        .min((right - MARGIN).max(1));
-    let x = (right - want_w).max(MARGIN);
-    let w = (right - x).min(want_w).max(1);
-    let want_h = (content_h.saturating_add(PAD_Y * 2)).clamp(1, MAX_TIP_H);
-    let max_h = want_h.min(canvas_h.saturating_sub(MARGIN * 2).max(1));
-    let y = hit_y.clamp(MARGIN, canvas_h.saturating_sub(max_h + MARGIN));
-    let h = max_h.min(canvas_h.saturating_sub(y + MARGIN).max(1));
-    (x, y, w, h)
-}
-
 /// Dual-column page cap: ceil-align so the last (odd) card stays reachable.
 pub(super) fn cameo_page_max_offset(total: usize, slots: usize, columns: usize) -> usize {
     if total <= slots || slots == 0 || columns == 0 {
@@ -1078,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn hold_offset_top_left_with_quantity_and_tip_stays_left_of_card() {
+    fn hold_offset_top_left_with_quantity() {
         let (ox, oy) = status_label_offset(60, 48, 32, 10, None);
         assert_eq!((ox, oy), ((60 - 32) / 2, 1));
         let count_x = quantity_label_offset(60, 12).0;
@@ -1091,48 +1041,6 @@ mod tests {
         assert_eq!(quantity_label_offset(60, 6), (54, 1));
         assert_eq!(quantity_label_offset(60, 12), (48, 1));
         assert_eq!(quantity_label_offset(10, 20), (0, 1));
-
-        // Dual-column cameos live in the sidebar (origin 1134 / 1197); tip pins to
-        // battle_w=1112 (sidebar outer edge), never 1128 which would cover chrome.
-        const BATTLE_W: i32 = 1112;
-        const LEFT_X: i32 = 1134;
-        const RIGHT_X: i32 = 1197; // LEFT_X + 60 + 3
-        const SHORT_CW: i32 = 72;
-        const SHORT_CH: i32 = 13;
-        const PAD_X: i32 = 6;
-        let short_plate_w = SHORT_CW + PAD_X * 2;
-
-        assert_eq!(hover_tip_right(LEFT_X, BATTLE_W), BATTLE_W);
-        assert_eq!(hover_tip_right(RIGHT_X, BATTLE_W), BATTLE_W);
-        assert_eq!(hover_tip_right(500, BATTLE_W), 500 - 6);
-
-        let (tx, ty, tw, th) =
-            hover_tip_box(LEFT_X, 400, 60, 48, SHORT_CW, SHORT_CH, BATTLE_W, 960);
-        assert_eq!(tx + tw, BATTLE_W, "left column hugs sidebar outer edge");
-        assert!(tx + tw <= LEFT_X - 6, "left column never covers the icon");
-        assert_eq!(tw, short_plate_w, "short tip width follows content + pad");
-        assert_eq!(tx, BATTLE_W - short_plate_w);
-        assert!(ty >= 8 && ty + th <= 960 - 8);
-        assert_eq!(th, SHORT_CH + 4 * 2);
-
-        let (rx, _ry, rw, _rh) =
-            hover_tip_box(RIGHT_X, 400, 60, 48, SHORT_CW, SHORT_CH, BATTLE_W, 960);
-        assert_eq!(rx + rw, BATTLE_W, "right column hugs the same outer edge");
-        assert!(rx + rw <= RIGHT_X - 6, "right column never covers the icon");
-        assert_eq!(rw, short_plate_w);
-        assert_eq!((rx, rw), (tx, tw), "same short text → identical plate");
-
-        let (lx, _ly, lw, _lh) =
-            hover_tip_box(LEFT_X, 400, 60, 48, 260, 40, BATTLE_W, 960);
-        assert_eq!(lx + lw, BATTLE_W);
-        assert!(lw > tw, "longer content grows leftward");
-        assert!(lw <= 280);
-
-        // Cameo already in the battle strip: hug the card, not the sidebar edge.
-        let (bx, _by, bw, _bh) =
-            hover_tip_box(500, 400, 60, 48, SHORT_CW, SHORT_CH, BATTLE_W, 960);
-        assert_eq!(bx + bw, 500 - 6);
-        assert_eq!(bw, short_plate_w);
     }
 
     #[test]

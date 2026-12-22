@@ -67,6 +67,12 @@ impl Animation {
     }
 }
 
+impl super::Projectiles {
+    pub(in crate::battle) fn has_animation(&self, id: u64) -> bool {
+        self.animations.binary_search_by_key(&id, |row| row.id).is_ok()
+    }
+}
+
 impl Battle {
     pub fn set_impact_timing(&mut self, timings: Vec<ImpactTiming>) {
         self.projectiles.timings = timings;

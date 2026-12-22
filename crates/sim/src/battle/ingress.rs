@@ -32,6 +32,10 @@ impl Battle {
                 self.pending_shelter(ui, target).is_some(),
                 self.capture_ticks,
             )
+        } else if let Some(target) = agent.absorber_target {
+            (self.index_of(target).is_some_and(|ti| {
+                self.units[ti].hp > 0 && self.units[ti].side == self.units[ui].side
+            }), self.enter_ticks)
         } else if let Some(valid) = self.pending_board_visit(ui) {
             (valid, self.enter_ticks)
         } else {

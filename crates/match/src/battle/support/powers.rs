@@ -13,15 +13,8 @@ use super::strikes::{
     PsychicRevealEffect, SpyPlaneEffect, StrikeGlobals,
 };
 use super::weather::{LightningEffect, WeatherGlobals};
-use crate::mission::SightEffect;
+use super::{Flights, Scan};
 use crate::rules::Rules;
-
-/// Invulnerability kind (Iron Curtain vs Force Shield).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ShieldKind {
-    IronCurtain,
-    ForceShield,
-}
 
 /// Superweapon type discriminant aligned with baseline `SuperWeaponType`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,13 +94,6 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Shield {
-    id: u32,
-    until: u32,
-    kind: ShieldKind,
-}
-
 /// Chrono warp-out hold until settle (or absolute `until` tick).
 #[derive(Clone, Copy, Debug)]
 struct WarpHold {
@@ -160,58 +146,30 @@ enum Active {
 #[derive(Default)]
 pub(super) struct Powers {
     active: Vec<Active>,
-    shields: Vec<Shield>,
-    reveals: Vec<SightEffect>,
+    fade: Vec<(u32, u8, i32, i32)>,
+    reveals: Vec<Scan>,
     /// Scratch victim ids reused by strikes / weather.
     scratch: Vec<u32>,
-    /// Deterministic stream for storm scatter / spy approach.
-    rng: u32,
+    pub(super) capture_order: Vec<(u16, u32)>,
+    pub(super) captures: Vec<(u8, u32)>,
     /// True while a Psychic Dominator is Rising/Struck (busy gate).
     dominator_busy: bool,
     /// Side of the active lightning storm owner (dominator warhead source house).
     storm_owner: Option<u8>,
     /// Force Shield blackout queued for the firing house: (side, frames).
-    blackout_pending: Option<(u8, u32)>,
+    pub(super) blackout_pending: Vec<(u8, u32)>,
     /// Units held in chrono warp-out (untargetable / unmovable until settle).
     warped: Vec<WarpHold>,
 }
 
 impl Powers {
-    pub(super) fn seed_rng(&mut self, seed: u32) {
-        self.rng = seed | 1;
-    }
-
-    pub(super) fn queue_blackout(&mut self, side: u8, frames: u32) {
-        if frames == 0 {
-            return;
+    pub(super) fn shield_timers(&mut self, now: u32, side: u8, x: i32, y: i32, g: &super::strikes::StrikeGlobals) {
+        if g.force_blackout > 0 {
+            self.blackout_pending.push((side, g.force_blackout));
         }
-        match self.blackout_pending {
-            Some((s, f)) if s == side && frames <= f => {}
-            Some((s, _)) if s == side => self.blackout_pending = Some((side, frames)),
-            None => self.blackout_pending = Some((side, frames)),
-            // Prefer the latest cast when sides differ (session applies one at a time).
-            Some(_) => self.blackout_pending = Some((side, frames)),
+        if g.force_fade > 0 && g.force_fade < g.force_frames {
+            self.fade.push((now.saturating_add(g.force_frames - g.force_fade), side, x, y));
         }
-    }
-
-    /// Drain Force Shield blackout `(side, frames)` for the session power path.
-    pub(super) fn take_blackout(&mut self) -> Option<(u8, u32)> {
-        core::mem::take(&mut self.blackout_pending)
-    }
-
-    pub(super) fn next_rand(&mut self, max_inclusive: u32) -> u32 {
-        // LCG; deterministic across platforms.
-        self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        if max_inclusive == 0 {
-            return 0;
-        }
-        self.rng % (max_inclusive.saturating_add(1))
-    }
-
-    pub(super) fn is_shielded(&self, id: u32, tick: u32) -> bool {
-        self.shields
-            .iter()
-            .any(|s| s.id == id && tick < s.until)
     }
 
     pub(super) fn is_warped(&self, id: u32, tick: u32) -> bool {
@@ -222,7 +180,7 @@ impl Powers {
 
     /// Match-side shield / chrono-warp gate (tick-relative).
     pub(super) fn allows_hit(&self, id: u32, tick: u32) -> bool {
-        !self.is_shielded(id, tick) && !self.is_warped(id, tick)
+        !self.is_warped(id, tick)
     }
 
     /// Unified protection gate: match shields / warp **and** sim invulnerability
@@ -244,40 +202,12 @@ impl Powers {
         self.warped.retain(|w| w.id != id);
     }
 
-    pub(super) fn set_shield(
-        &mut self,
-        id: u32,
-        duration: u32,
-        tick: u32,
-        kind: ShieldKind,
-    ) {
-        if duration == 0 {
-            return;
-        }
-        let until = tick.saturating_add(duration);
-        if let Some(s) = self.shields.iter_mut().find(|s| s.id == id) {
-            // Longer remaining wins; same-kind refresh extends.
-            if until > s.until {
-                s.until = until;
-                s.kind = kind;
-            }
-            return;
-        }
-        self.shields.push(Shield { id, until, kind });
+    pub(super) fn push_reveal(&mut self, side: u8, x: i32, y: i32, radius: i32, height: i32) {
+        self.reveals.push(Scan { side, x, y, radius, height });
     }
 
-    pub(super) fn clear_shield(&mut self, id: u32) {
-        self.shields.retain(|s| s.id != id);
-    }
-
-    pub(super) fn push_reveal(&mut self, x: i32, y: i32, radius: i32) {
-        self.reveals.push(SightEffect::Reveal { x, y, radius });
-    }
-
-    /// Drain queued shroud pulses for the session vision path.
-    /// Apply after `support.tick` via `VisionState::apply_effect`.
-    pub(super) fn drain_sight(&mut self) -> Vec<SightEffect> {
-        core::mem::take(&mut self.reveals)
+    pub(super) fn drain_sight(&mut self) -> impl Iterator<Item = Scan> + '_ {
+        self.reveals.drain(..)
     }
 
     pub(super) fn dominator_busy(&self) -> bool {
@@ -329,6 +259,13 @@ impl Powers {
         self.active.push(Active::Storm(effect));
     }
 
+    pub(super) fn nuclear_samples(&self) -> impl Iterator<Item = super::NuclearSample<'_>> {
+        self.active.iter().filter_map(|entry| match entry {
+            Active::Nuke(nuke) => nuke.sample(),
+            _ => None,
+        })
+    }
+
     pub(super) fn add_nuke(&mut self, effect: NukeEffect) {
         self.active.push(Active::Nuke(effect));
     }
@@ -367,51 +304,28 @@ impl Powers {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
         globals: &PowerGlobals,
-        nuke_silos: &HashMap<String, bool>,
         missile_spawn: &HashMap<String, bool>,
+        flights: &Flights,
     ) {
         let tick = battle.tick_count();
-        self.shields.retain(|s| tick < s.until);
         self.warped.retain(|w| tick < w.until);
+        self.fade.retain(|&(until, side, x, y)| {
+            if until > tick { return true; }
+            battle.power_visual(side, x, y, rera21_sim::battle::PowerPhase::ShieldFading);
+            false
+        });
 
-        let mut pending = core::mem::take(&mut self.active);
-        let mut keep = Vec::with_capacity(pending.len());
-        let mut still_dominator = false;
-        let mut still_storm = false;
-        let mut storm_side = self.storm_owner;
-
-        for effect in pending.drain(..) {
-            let done = match effect {
-                Active::Chrono(mut e) => {
-                    let finished = e.tick(battle, rules, meta, self, missile_spawn);
-                    if finished {
-                        true
-                    } else {
-                        keep.push(Active::Chrono(e));
-                        false
-                    }
+        // Keep allocation and insertion order across frames, including overlapping casts.
+        let mut active = core::mem::take(&mut self.active);
+        active.retain_mut(|effect| {
+            let ended = match effect {
+                Active::Chrono(e) => e.tick(battle, rules, meta, self, missile_spawn),
+                Active::Storm(e) => {
+                    let done = e.tick(battle, rules, globals, self);
+                    if done { battle.detection_set_storm(e.side, false); }
+                    done
                 }
-                Active::Storm(mut e) => {
-                    let finished = e.tick(battle, rules, globals, self);
-                    if finished {
-                        battle.detection_set_storm(e.side, false);
-                        true
-                    } else {
-                        still_storm = true;
-                        storm_side = Some(e.side);
-                        keep.push(Active::Storm(e));
-                        false
-                    }
-                }
-                Active::Nuke(mut e) => {
-                    let finished = e.tick(battle, rules, meta, globals, nuke_silos, self);
-                    if finished {
-                        true
-                    } else {
-                        keep.push(Active::Nuke(e));
-                        false
-                    }
-                }
+                Active::Nuke(e) => e.tick(battle, rules),
                 Active::Iron(e) => {
                     e.run(battle, rules, meta, globals, missile_spawn, self);
                     true
@@ -420,42 +334,26 @@ impl Powers {
                     e.run(battle, rules, meta, globals, self);
                     true
                 }
-                Active::Dominator(mut e) => {
-                    let finished = e.tick(battle, rules, meta, globals, self);
-                    if finished {
-                        true
-                    } else {
-                        still_dominator = true;
-                        keep.push(Active::Dominator(e));
-                        false
-                    }
-                }
+                Active::Dominator(e) => e.tick(battle, rules, meta, globals, self),
                 Active::Mutate(e) => {
                     e.run(battle, rules, meta, next_id, globals, self);
                     true
                 }
                 Active::Reveal(e) => {
-                    e.run(globals, self);
+                    e.run(battle, globals, self);
                     true
                 }
-                Active::Spy(mut e) => {
-                    let finished =
-                        e.tick(battle, rules, meta, next_id, globals, self);
-                    if finished {
-                        true
-                    } else {
-                        keep.push(Active::Spy(e));
-                        false
-                    }
-                }
+                Active::Spy(e) => e.tick(battle, meta, globals, self, flights),
             };
-            let _ = done;
-            let _ = next_id;
-        }
-
-        self.active = keep;
-        self.dominator_busy = still_dominator;
-        self.storm_owner = if still_storm { storm_side } else { None };
+            !ended
+        });
+        active.append(&mut self.active);
+        self.dominator_busy = active.iter().any(|e| matches!(e, Active::Dominator(_)));
+        self.storm_owner = active.iter().rev().find_map(|e| match e {
+            Active::Storm(storm) => Some(storm.side),
+            _ => None,
+        });
+        self.active = active;
     }
 
     pub(super) fn scratch(&mut self) -> &mut Vec<u32> {
@@ -476,12 +374,15 @@ impl Powers {
                 Active::Shield(s) => ("shield", s.x, s.y, s.side),
                 Active::Dominator(d) => ("dominator", d.x, d.y, d.side),
                 Active::Mutate(m) => ("mutate", m.x, m.y, m.side),
-                Active::Reveal(r) => ("reveal", r.x, r.y, r.side),
-                Active::Spy(s) => ("spyplane", s.x, s.y, s.side),
+                Active::Reveal(r) if r.side == rera21_sim::battle::SIDE_PLAYER =>
+                    ("reveal", r.x, r.y, r.side),
+                Active::Spy(s) if s.side == rera21_sim::battle::SIDE_PLAYER =>
+                    ("spyplane", s.x, s.y, s.side),
+                Active::Reveal(_) | Active::Spy(_) => continue,
             };
             out.push(EffectView { kind, x, y, side });
         }
-        Some(out.into_boxed_slice())
+        (!out.is_empty()).then(|| out.into_boxed_slice())
     }
 }
 
@@ -497,7 +398,6 @@ mod sky_tests {
     fn simultaneous_powers_and_protections_keep_early_and_late_targets() {
         let mut powers = Powers::default();
         for id in 1..=513 {
-            powers.set_shield(id, 90, 10, ShieldKind::IronCurtain);
             powers.set_warped(id, 120);
             powers.add_iron(IronCurtainEffect::new(1, id as i32, 0));
         }
@@ -505,16 +405,43 @@ mod sky_tests {
         assert_eq!(views.len(), 513);
         for id in 1..=513 {
             assert_eq!(views[id as usize - 1].x, id as i32);
-            assert!(powers.is_shielded(id, 99));
-            assert!(!powers.is_shielded(id, 100));
             assert!(powers.is_warped(id, 119));
             assert!(!powers.is_warped(id, 120));
         }
-        powers.set_shield(1, 1, 10, ShieldKind::ForceShield);
-        assert!(powers.is_shielded(1, 99));
         powers.clear_warped(1);
         assert!(powers.allows_hit(1, 100));
         assert!(!powers.allows_hit(2, 100));
+    }
+
+    #[test]
+    fn shields_notify_each_caster_at_the_authored_lead_time_once() {
+        use rera21_sim::battle::{CombatVisualKind, PowerPhase};
+        let mut powers = Powers::default();
+        let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
+        battle.set_campaign(true);
+        let rules = Rules::new(&BTreeMap::new());
+        let mut globals = PowerGlobals::default();
+        globals.strike.force_frames = 500;
+        globals.strike.force_fade = 75;
+        globals.strike.force_blackout = 1000;
+        for side in [0, 1] {
+            powers.shield_timers(0, side, 1, 1, &globals.strike);
+        }
+        assert_eq!(powers.blackout_pending, [(0, 1000), (1, 1000)]);
+        let mut meta = HashMap::new();
+        let mut next = 10;
+        for tick in 1..=426 {
+            battle.tick();
+            powers.tick(&mut battle, &rules, &mut meta, &mut next, &globals,
+                &HashMap::new(), &Flights::default());
+            let mut voices = battle.combat_visuals().iter().filter_map(|e|
+                (e.kind == CombatVisualKind::Power(PowerPhase::ShieldFading)).then_some(e.side));
+            if tick == 425 {
+                assert_eq!(voices.next(), Some(0));
+                assert_eq!(voices.next(), Some(1));
+            }
+            assert_eq!(voices.next(), None);
+        }
     }
 
     #[test]
@@ -537,7 +464,7 @@ mod sky_tests {
             &mut next_id,
             &globals,
             &HashMap::new(),
-            &HashMap::new(),
+            &Flights::default(),
         );
         assert!(matches!(powers.sky_overlay(), SkyOverlay::Storm));
         powers.add_dominator(PsychicDominatorEffect::new(0, 1, 1));
@@ -566,7 +493,25 @@ pub(super) const CAPTURE_BAND_COUNTS: [usize; 11] =
     [1, 9, 21, 37, 61, 89, 121, 161, 205, 253, 309];
 
 /// Native cell-spread offsets (first 309 entries; band 10).
-pub(super) static NATIVE_SPREAD: [(i32, i32); 309] = include_spread();
+const NATIVE_SPREAD: [(i32, i32); 309] = include_spread();
+
+/// Reverse lookup avoids rescanning the entire roster for every cell.
+pub(super) fn capture_rank(dx: i32, dy: i32) -> usize {
+    const RANK: [[u16; 21]; 21] = {
+        let mut rank = [[u16::MAX; 21]; 21];
+        let mut i = 0;
+        while i < NATIVE_SPREAD.len() {
+            let (x, y) = NATIVE_SPREAD[i];
+            rank[(y + 10) as usize][(x + 10) as usize] = i as u16;
+            i += 1;
+        }
+        rank
+    };
+    if dx.unsigned_abs() > 10 || dy.unsigned_abs() > 10 {
+        return usize::MAX;
+    }
+    usize::from(RANK[(dy + 10) as usize][(dx + 10) as usize])
+}
 
 const fn include_spread() -> [(i32, i32); 309] {
     // Compact embedding of baseline NativeCellSpread[0..309].

@@ -49,7 +49,7 @@ pub(crate) const SDBTM_REMAIN_H: i32 = 23;
 const TITLE_SIZE: u32 = 16;
 const BTN_TEXT_SIZE: u32 = 15;
 const HINT_SIZE: u32 = 15;
-const YELLOW: [u8; 4] = [255, 214, 0, 255];
+use super::YELLOW;
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 const FRAME_DISABLED: usize = 1;

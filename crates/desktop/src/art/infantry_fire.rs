@@ -23,6 +23,8 @@ pub(super) struct Sheet {
     shovel: Option<Strip>,
     carry: Option<Strip>,
     secondary: Option<Strip>,
+    prone: Option<Strip>,
+    secondary_prone: Option<Strip>,
     braced: Option<Strip>,
     wet: Option<Strip>,
     tread: Option<Strip>,
@@ -67,6 +69,8 @@ impl Sheet {
             shovel: read("Shovel"),
             carry: read("Carry"),
             secondary: read("SecondaryFire"),
+            prone: read("FireProne"),
+            secondary_prone: read("SecondaryProne"),
             braced: read("DeployedFire").or_else(|| read("DeployFire")),
             wet: read("WetAttack"),
             tread: read("Tread"),
@@ -124,6 +128,23 @@ impl Sheet {
         Some(sample(self.tread?, (still / TICKS_PER_FRAME) as usize))
     }
 
+    fn ground_strip(&self, slot: u8, prone: bool) -> Option<Strip> {
+        match (slot, prone) {
+            (1, true) => self.secondary_prone.or(self.prone),
+            (_, true) => self.prone,
+            (1, false) => self.secondary.or(self.standing),
+            _ => self.standing,
+        }
+    }
+
+    fn ground_frame(&self, facing: u8, (stage, slot, prone): (u16, u8, bool)) -> Option<usize> {
+        let strip = self.ground_strip(slot, prone)?;
+        let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+        let seq = strip.seq;
+        let frame = usize::from(stage);
+        (frame < seq.frames).then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
+    }
+
     fn released(self: &Rc<Self>, shot: &ShotDto, deployed: bool, wet: bool) -> Option<Playback> {
         let secondary = shot.slot == 1;
         let flying = !deployed && shot.source_air_height > 0;
@@ -150,8 +171,8 @@ impl Sheet {
         let first = sequence_frame(seq.start, seq.frames, seq.facing_mult, facing, 0, 0);
         let pace = if fire_fly { 1 } else { TICKS_PER_FRAME };
         let ticks = (seq.frames as u32).saturating_mul(pace);
-        let lead = if secondary {
-            self.secondary_lead.unwrap_or(self.lead)
+        let lead = if secondary && self.secondary.is_some() && !deployed && !wet && !fire_fly {
+            self.secondary_lead.unwrap_or_default()
         } else {
             self.lead
         };
@@ -215,7 +236,10 @@ impl Playback {
 pub(super) struct Tracks(HashMap<u32, Playback>);
 
 impl Tracks {
-    fn note(&mut self, sheet: &Rc<Sheet>, shot: &ShotDto, deployed: bool, wet: bool) {
+    fn note(
+        &mut self, sheet: &Rc<Sheet>, shot: &ShotDto, deployed: bool, wet: bool,
+        release: Option<(u16, u8, bool)>,
+    ) {
         if shot.from == 0
             || self
                 .0
@@ -224,7 +248,21 @@ impl Tracks {
         {
             return;
         }
-        if let Some(play) = sheet.released(shot, deployed, wet) {
+        if let Some(mut play) = sheet.released(shot, deployed, wet) {
+            // The action already played through its discharge frame. Resume
+            // from that exact stage even if the next draw is several ticks late.
+            if let Some((stage, slot, prone)) = release
+                && !play.flying && !deployed && !wet && !sheet.jumpjet
+                && let Some(strip) = sheet.ground_strip(slot, prone)
+            {
+                let facing = crate::motion::map_facing_from_yaw32(shot.yaw32);
+                let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+                let seq = strip.seq;
+                play.first = sequence_frame(seq.start, seq.frames, seq.facing_mult, face, 0, 0);
+                play.ticks = seq.frames as u32;
+                play.lead = u32::from(stage).min(play.ticks - 1);
+                play.pace = 1;
+            }
             self.0.insert(shot.from, play);
         } else {
             self.0.remove(&shot.from);
@@ -283,17 +321,13 @@ impl Art {
         lib: &Library,
         tid: &str,
         facing: u8,
-        stage: u16,
+        action: (u16, u8, bool),
     ) -> Option<usize> {
         let sheet = self.infantry_fire_sheet(lib, tid)?;
-        if sheet.jumpjet || sheet.airborne.is_some() {
-            return sheet.fire_fly_frame(facing, stage);
+        if sheet.jumpjet {
+            return sheet.fire_fly_frame(facing, action.0);
         }
-        let strip = sheet.standing?;
-        let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
-        let seq = strip.seq;
-        let frame = usize::from(stage) / TICKS_PER_FRAME as usize;
-        (frame < seq.frames).then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
+        sheet.ground_frame(facing, action)
     }
 
     pub(crate) fn infantry_flight_frame(
@@ -313,12 +347,13 @@ impl Art {
         shot: &ShotDto,
         deployed: bool,
         wet: bool,
+        release: Option<(u16, u8, bool)>,
     ) {
         let Some(tid) = unit.type_id.as_deref().map(str::trim) else {
             return;
         };
         if let Some(fire) = self.infantry_fire_sheet(lib, tid).cloned() {
-            self.infantry_fire.note(&fire, shot, deployed, wet);
+            self.infantry_fire.note(&fire, shot, deployed, wet, release);
         }
     }
 
@@ -446,7 +481,7 @@ mod tests {
     fn release_starts_on_the_authored_phase_and_repaint_is_read_only() {
         let mut tracks = Tracks::default();
         let fired = shot();
-        tracks.note(&fixture(), &fired, false, false);
+        tracks.note(&fixture(), &fired, false, false, None);
         let play = &tracks.0[&fired.from];
         assert_eq!(play.body(89_999, None), None);
         assert_eq!(play.body(90_000, None), Some(9));
@@ -477,7 +512,7 @@ mod tests {
                 assert_eq!(sheet.fire_fly_frame(facing, stage), frame);
             }
             let mut tracks = Tracks::default();
-            tracks.note(&sheet, &fired, false, false);
+            tracks.note(&sheet, &fired, false, false, None);
             let mut actor = unit();
             actor.air_height = height;
             for age in 0..4 {
@@ -503,12 +538,29 @@ mod tests {
         fired.beam = Some([0, 255, 0]);
         fired.yaw32 = 0;
         fired.tick += 2;
-        tracks.note(&sheet, &fired, false, false);
-        tracks.note(&sheet, &shot(), false, false);
+        tracks.note(&sheet, &fired, false, false, None);
+        tracks.note(&sheet, &shot(), false, false, None);
         assert_eq!(tracks.0[&3].body(fired.tick, None), Some(40 + 7 * 4 + 2));
         fired.from = 0;
-        tracks.note(&sheet, &fired, false, false);
+        tracks.note(&sheet, &fired, false, false, None);
         assert!(!tracks.0.contains_key(&0));
+    }
+
+    #[test]
+    fn ground_windup_and_recovery_share_the_same_secondary_action() {
+        let mut tracks = Tracks::default();
+        let sheet = fixture();
+        let mut fired = shot();
+        fired.slot = 1;
+        let facing = crate::motion::map_facing_from_yaw32(fired.yaw32);
+        assert_eq!(sheet.ground_frame(facing, (0, 1, false)), Some(40));
+        assert_eq!(sheet.ground_frame(facing, (1, 1, false)), Some(41));
+        let release = (2, 1, false);
+        tracks.note(&sheet, &fired, false, false, Some(release));
+        let play = &tracks.0[&fired.from];
+        assert_eq!(play.body(fired.tick, None), sheet.ground_frame(facing, release));
+        assert_eq!(play.body(fired.tick + 1, None), Some(43));
+        assert_eq!(play.body(fired.tick + 2, None), None);
     }
 
     #[test]
@@ -566,16 +618,16 @@ mod tests {
         let sheet = fixture();
         let fired = shot();
         let mut actor = unit();
-        tracks.note(&sheet, &fired, false, false);
+        tracks.note(&sheet, &fired, false, false, None);
         tracks.expire(fired.tick + 1, std::slice::from_ref(&actor));
         assert!(tracks.0.contains_key(&3));
         tracks.expire(fired.tick + 2, &[]);
         assert!(tracks.0.is_empty());
-        tracks.note(&sheet, &fired, false, false);
+        tracks.note(&sheet, &fired, false, false, None);
         actor.hp = 0;
         tracks.expire(fired.tick + 1, &[actor]);
         assert!(tracks.0.is_empty());
-        tracks.note(&sheet, &fired, false, false);
+        tracks.note(&sheet, &fired, false, false, None);
         tracks.expire(fired.tick + 20, &[unit()]);
         assert!(tracks.0.is_empty());
     }

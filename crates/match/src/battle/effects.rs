@@ -695,8 +695,13 @@ impl super::BattleSession {
 
     /// Visible attack sequence, including the recovery cels after release.
     pub fn infantry_fire_stage(&self, id: u32) -> Option<u16> {
+        self.infantry_fire_pose(id).map(|pose| pose.0)
+    }
+
+    /// Current stage, weapon slot and stance for a visible infantry attack.
+    pub fn infantry_fire_pose(&self, id: u32) -> Option<(u16, u8, bool)> {
         let battle = self.battle.as_ref()?;
-        let stage = battle.infantry_fire_frame(id)?;
+        let stage = battle.infantry_fire_pose(id)?;
         let unit = super::unit_by_sorted_id(battle.units(), id)?;
         (unit.kind == KIND_INFANTRY && unit.hp > 0
             && super::unit_visible(unit, self.vision.as_ref(), battle))

@@ -28,10 +28,6 @@ use crate::rules::{
 /// Initial reserve for the reusable gunner scratch vector.
 const GUNNER_RESERVE: usize = 16;
 
-/// Deterministic MakeInfantry stand-in when art frame counts are unavailable.
-/// Baseline derives duration from SHP + Rate; 15 ticks ≈ 1s at 15 Hz.
-const MUTATION_ANIM_TICKS: u32 = 15;
-
 impl super::BattleSession {
     /// A placed sentry's current idle sequence and simulation age. Slot zero
     /// means Ready; None leaves other infantry on their own animation path.
@@ -111,6 +107,7 @@ impl SessionAbilities {
             battle.set_infantry_attack_ticks(rules.general.attack_ticks);
             battle.set_sabotage_ticks(rules.general.sabotage_ticks);
             battle.set_ingress_ticks(rules.general.capture_ticks, rules.general.enter_ticks);
+            battle.set_unload_ticks(rules.general.unload_ticks);
             let cfg = &rules.general.prism;
             let support = rules.get(&cfg.type_id).and_then(|tower| {
                 let secondary = tower.secondary.as_ref()?;
@@ -130,7 +127,7 @@ impl SessionAbilities {
             });
             battle.set_laser_profiles(&rules.weapons.lasers, support);
             session.apply_combat_damage(battle, rules);
-            session.apply_mutation_animation(battle, rules);
+            session.bind_mutation(battle, rules, Some((0, rules.mutation_duration())));
             session.apply_open_topped_combat(battle, rules);
         }
         battle.set_ability_globals(session.globals);
@@ -546,6 +543,7 @@ impl SessionAbilities {
             unit_repair: profile.unit_repair,
             unit_reload: profile.unit_reload,
             crewed: profile.crewed,
+            not_human: profile.not_human,
             construction_yard: techno.construction_yard,
             overpower,
             sensors: profile.sensors || profile.sensor_array,
@@ -563,6 +561,7 @@ impl SessionAbilities {
                 || profile.veteran & veteran_bit::GUARD_AREA != 0,
             attack_friendlies: profile.attack_friendlies,
             berserk_friendly: profile.berserk_friendly,
+            special_threat_q16: profile.special_threat_q16,
             dont_score: profile.dont_score,
             insignificant: techno.insignificant,
             initial_level,
@@ -687,29 +686,20 @@ impl SessionAbilities {
         }
     }
 
-    /// Bind MakeInfantry type + duration so mutation births are not gated off.
-    /// Prefer AnimToInfantry[0] / BRUTE when present; duration uses a deterministic
-    /// stand-in until art frame counts are supplied by a later audio-visual bind.
-    fn apply_mutation_animation(&mut self, battle: &mut Battle, rules: &Rules) {
-        let type_id = mutation_infantry_id(rules);
-        let Some(techno) = type_id.and_then(|id| rules.get(id)) else {
-            self.mutation_type = 0;
-            self.mutation_duration = 0;
-            battle.set_mutation_animation(0, 0);
-            return;
-        };
-        if techno.kind != KIND_INFANTRY {
-            self.mutation_type = 0;
-            self.mutation_duration = 0;
-            battle.set_mutation_animation(0, 0);
-            return;
-        }
-        // Packed index + 1 so techno.index == 0 stays distinguishable from unset.
-        let packed = techno.index.saturating_add(1);
-        let duration = MUTATION_ANIM_TICKS;
-        self.mutation_type = packed;
-        self.mutation_duration = duration;
-        battle.set_mutation_animation(packed, duration);
+    pub(super) fn bind_mutation(
+        &mut self,
+        battle: &mut Battle,
+        rules: &Rules,
+        animation: Option<(usize, u32)>,
+    ) {
+        let bind = animation.and_then(|(slot, ticks)| {
+            let name = rules.general.mutation.anim_to_infantry.get(slot)?;
+            let techno = rules.get(name)?;
+            let packed = techno.index.checked_add(1)?;
+            (techno.kind == KIND_INFANTRY && ticks != 0).then_some((packed, ticks))
+        });
+        (self.mutation_type, self.mutation_duration) = bind.unwrap_or_default();
+        battle.set_mutation_animation(self.mutation_type, self.mutation_duration);
     }
 
     fn sync_power_centers(
@@ -762,29 +752,11 @@ impl SessionAbilities {
     }
 }
 
-/// Prefer BRUTE (AnimToInfantry[0] fallback); else first organic infantry with Mutate death.
-fn mutation_infantry_id(rules: &Rules) -> Option<&str> {
-    if rules.get("BRUTE").is_some_and(|t| t.kind == KIND_INFANTRY) {
-        return Some("BRUTE");
-    }
-    for techno in rules.iter() {
-        if techno.kind != KIND_INFANTRY {
-            continue;
-        }
-        let id = techno.id.as_str();
-        if id.eq_ignore_ascii_case("BRUTE")
-            || id.eq_ignore_ascii_case("YBRUTE")
-            || id.eq_ignore_ascii_case("SBRUTE")
-        {
-            return Some(id);
-        }
-    }
-    None
-}
-
 fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
     let mut ag = AbilityGlobals::default();
     ag.veteran = veteran_from(g.veteran);
+    ag.threat = g.threat;
+    ag.hunt_ticks = Some(g.hunt_ticks);
     ag.repair = repair_from(g.repair);
     ag.cloak_delay_ticks = g.cloak_delay;
     ag.condition_yellow_1000 = 500;
@@ -799,6 +771,7 @@ fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
         soviet_crew: type_index_of(rules, &g.crew.soviet_crew),
         third_crew: type_index_of(rules, &g.crew.third_crew),
         engineer: type_index_of(rules, &g.engineer_type),
+        technician: type_index_of(rules, &g.technician_type),
     };
     ag
 }
@@ -981,6 +954,26 @@ mod tests {
             armor: 0,
             verses: [1000; 11],
             secondary: None,
+        }
+    }
+
+    #[test]
+    fn mutation_binds_only_the_animation_requested_infantry() {
+        let rules = Rules::new(&sections(&[
+            ("General", &[("AnimToInfantry", "First,Second,Tank")]),
+            ("InfantryTypes", &[("0", "First"), ("1", "Second")]),
+            ("VehicleTypes", &[("0", "Tank")]),
+            ("First", &[("Strength", "70")]),
+            ("Second", &[("Strength", "90")]),
+            ("Tank", &[("Strength", "100")]),
+        ]));
+        let mut session = SessionAbilities::default();
+        let mut battle = Battle::new(4, 4, vec![], open_map(4, 4));
+        session.bind_mutation(&mut battle, &rules, Some((1, 61)));
+        assert_eq!(session.mutation_bind(), (rules.get("Second").unwrap().index + 1, 61));
+        for invalid in [Some((2, 61)), Some((3, 61)), Some((0, 0)), None] {
+            session.bind_mutation(&mut battle, &rules, invalid);
+            assert_eq!(session.mutation_bind(), (0, 0));
         }
     }
 

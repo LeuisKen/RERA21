@@ -29,6 +29,17 @@ impl Battle {
 
     pub(super) fn release_entry(&mut self, index: usize) -> super::PendingEnter {
         let pending = self.entries.pending.remove(index);
+        if pending.kind == BuildingUse::BioReactor
+            && let Some(ui) = self.index_of(pending.unit)
+            && self.agents[ui].absorber_target.take().is_some()
+        {
+            self.agents[ui].ingress_visit = 0;
+            if let Some(ti) = self.index_of(pending.building)
+                && self.on_shelter_footprint(ui, ti)
+            {
+                self.eject_ingress_to_door(ui, ti);
+            }
+        }
         if pending.landed.is_some() { self.clear_berth_track(pending.unit); }
         if pending.kind == BuildingUse::Service
             && pending.next_service.is_some()

@@ -31,6 +31,7 @@ fn with_opacity(clip: Rc<Clip>, opacity: u8) -> Rc<Clip> {
     }
     Rc::new(Clip {
         full_light: clip.full_light,
+        above_fog: clip.above_fog,
         name: clip.name.clone(),
         bounds: clip.bounds.clone(),
         bytes: clip.bytes.clone(),
@@ -543,6 +544,22 @@ impl Art {
 
     /// Unloading emits particles in the simulation. The image cache has no
     /// lifetime clock of its own, and selling the source does not erase smoke.
+    pub(crate) fn paint_gas(
+        &mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32),
+        session: &rera21_match::battle::BattleSession,
+    ) {
+        for sample in session.visible_gas() {
+            let Ok(name) = std::str::from_utf8(&sample.image) else { continue };
+            let name = name.trim_end_matches(char::from(0));
+            if name.is_empty() { continue; }
+            let Some(clip) = self.clip(lib, name) else { continue };
+            let [x, y, z] = sample.position;
+            let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
+            paint(c, &mut self.effects.drawn, &clip, 0, sample.frame,
+                556 + wx - cam.0, 480 + wy - cam.1);
+        }
+    }
+
     pub(crate) fn paint_refinery_smoke(
         &mut self,
         c: &mut Canvas,

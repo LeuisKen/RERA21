@@ -35,6 +35,7 @@ struct UnitSounds {
     on: Option<Id>,
     off: Option<Id>,
     ambient: Option<Id>,
+    housing: Option<(&'static str, bool)>,
     create: Option<Id>,
     reports: [Option<Id>; 2],
     rotary: Option<usize>,
@@ -87,6 +88,21 @@ impl Cues {
                 (Some(up), Some(down)) => [c.sound(up), c.sound(down)],
                 _ => [None, None],
             };
+        }
+        if let Some(name) = rules.get("SpecialWeapons", "NukeWarhead")
+            .and_then(|id| rules.get(id, "AnimList")).and_then(|v| tokens(v).next())
+            && let Some(&id) = get(&self.art, name) {
+            self.general.insert("nukedetonation".into(), id);
+        }
+        for (_, props) in rules.sections() {
+            if !value(props, "Type").is_some_and(|t| t.eq_ignore_ascii_case("ForceShield")) {
+                continue;
+            }
+            for (field, cue) in [("StartSound", "shieldstart"), ("SpecialSound", "shieldfade")] {
+                if let Some(id) = value(props, field).and_then(|name| c.sound(name)) {
+                    self.general.insert(cue.to_owned(), id);
+                }
+            }
         }
         for section in ["General", "AudioVisual"] {
             for (k, v) in rules.section(section).unwrap_or_default() {
@@ -481,6 +497,11 @@ impl Audio {
     }
     pub fn loss(&mut self, event: CombatVisual, ty: Option<&str>, land: &Terrain, cam: (i32, i32)) {
         match event.kind {
+            CombatVisualKind::ReactorTransfer { entering, x, y } => {
+                let key = if entering { "enterbioreactorsound" } else { "leavebioreactorsound" };
+                self.at(self.cues.general.get(key).copied(), Origin::Actor(event.target), x, y, land, cam);
+                return;
+            }
             CombatVisualKind::BunkerWalls { raised, .. } => {
                 let key = if raised { "bunkerwallsupsound" } else { "bunkerwallsdownsound" };
                 self.at(self.cues.general.get(key).copied(), Origin::Actor(event.target),
@@ -497,12 +518,50 @@ impl Audio {
                 self.at(cue, origin, event.x, event.y, land, cam);
                 return;
             }
+            CombatVisualKind::Power(phase) => {
+                use rera21_match::battle::PowerPhase::*;
+                let announcement = match phase {
+                    Curtain => Some("eva_ironcurtainactivated"),
+                    Shield => Some("eva_forceshieldactivated"),
+                    MissileLaunch => Some("eva_nuclearmissilelaunched"),
+                    Mutate => Some("eva_geneticmutatoractivated"),
+                    DominatorRise => Some("eva_psychicdominatoractivated"),
+                    StormStart => Some("eva_lightningstormcreated"),
+                    _ => None,
+                };
+                if let Some(key) = announcement { self.eva(key); }
+                let key = match phase {
+                    Shield => "shieldstart",
+                    ShieldFading => "shieldfade",
+                    Curtain => "ironcurtaininvokeanim",
+                    Reveal => "psychicrevealactivatesound",
+                    Mutate => "geneticmutatoractivatesound",
+                    IonBlast(_) => return,
+                    DominatorRise => "psychicdominatoractivatesound",
+                    DominatorStrike => "dominatorsecondanim",
+                    StormBolt(_) => "lightningsounds",
+                    StormImpact => "weatherconboltexplosion",
+                    MissileLaunch => "nuketakeoff",
+                    StormStart => "stormsound",
+                    SpyCamera => "spyplanecamera",
+                    Warhead => "nukedetonation",
+                    WarheadIntro => {
+                        self.at(self.cues.art.get("nukeball").copied(), Origin::Cell(event.x, event.y),
+                            event.x, event.y, land, cam);
+                        return;
+                    }
+                    StormCloud { .. } => return,
+                };
+                self.at(self.cues.general.get(key).copied(), Origin::Cell(event.x, event.y),
+                    event.x, event.y, land, cam);
+                return;
+            }
             CombatVisualKind::BridgeBlast => {
                 let cue = ty.and_then(|key| get(&self.cues.art, key)).copied();
                 self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
                 return;
             }
-            CombatVisualKind::ChronoSparkle(_) => return,
+            CombatVisualKind::ImpactDebris | CombatVisualKind::ChronoSparkle(_) => return,
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
             | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {
                 let actor = self.cues.actors.get(&event.target);
@@ -518,6 +577,15 @@ impl Audio {
                 return;
             }
             _ => {}
+        }
+        let report = match event.kind {
+            CombatVisualKind::InfantryDeath(8) => Some("infantryvirus"),
+            CombatVisualKind::InfantryMutation { .. } => Some("infantrymutate"),
+            _ => None,
+        };
+        if let Some(cue) = report {
+            self.at(self.cues.general.get(cue).copied(),
+                Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
         }
         let kind = ty
             .and_then(|key| get(&self.cues.units, key))
@@ -800,6 +868,39 @@ impl Audio {
             }
         }
         self.cues.charges = charges;
+    }
+
+    pub fn super_layers(
+        &mut self,
+        state: &BattleResponse,
+        session: &rera21_match::battle::BattleSession,
+        art: &mut crate::art::Art,
+        lib: &Library,
+        land: &Terrain,
+        cam: (i32, i32),
+    ) {
+        let BattleResponse::State { units, tick, .. } = state else { return };
+        if self.cues.last_pan.is_some_and(|(last, _)| last == *tick) {
+            return;
+        }
+        for id in session.visible_super_structures() {
+            let Some(u) = unit(units, id) else { continue };
+            let Some(actor) = self.cues.actors.get_mut(&id) else { continue };
+            let phase = art.super_layer_key(lib, u, session);
+            if actor.housing == phase { continue; }
+            actor.housing = phase;
+            let cue = phase.and_then(|(key, damaged)| {
+                let name = art.super_layer_name(u.type_id.as_deref()?, key, damaged)?;
+                get(&self.cues.art, name).copied()
+            });
+            // A loop follows the same spatial channel as other building
+            // ambience. A non-repeating cue plays once even if the camera
+            // leaves the source and later returns to it.
+            actor.ambient = cue.filter(|&sound| self.catalog.specs[sound].repeat);
+            if actor.ambient.is_none() {
+                self.at(cue, Origin::Actor(id), u.x, u.y, land, cam);
+            }
+        }
     }
 
     pub fn ambient(&mut self, state: &BattleResponse, land: &Terrain, cam: (i32, i32)) {

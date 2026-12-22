@@ -927,7 +927,7 @@ impl Battle {
         self.crush_occupants(ui, cell, upper).is_some()
     }
 
-    fn covered_crush_target(&self, cell: usize, upper: bool) -> Option<usize> {
+    pub(in crate::battle) fn covered_crush_target(&self, cell: usize, upper: bool) -> Option<usize> {
         if upper {
             self.index_of(self.deck_traffic.get(&cell)?.covered)
         } else {

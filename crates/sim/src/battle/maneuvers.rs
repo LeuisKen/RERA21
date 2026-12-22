@@ -677,8 +677,8 @@ impl Battle {
             return false;
         }
         let cpu = self.units[ui].side != SIDE_PLAYER;
-        let foe_ok = if self.skirmish_configured() || cpu {
-            self.hostile(self.units[ui].side, self.units[ti].side)
+        let foe_ok = if self.skirmish_configured() || cpu || self.is_berserk(self.units[ui].id) {
+            self.combat_may_target(ui, ti)
         } else {
             self.units[ti].side == SIDE_ENEMY
         };

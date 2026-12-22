@@ -32,6 +32,8 @@ pub(in crate::battle) struct PassiveScan {
     pending: u32,
     pub(in crate::battle) fire_at: u32,
     pub(in crate::battle) firing_at_id: u32,
+    /// Bound only for an ordinary ground infantry firing action.
+    pub(in crate::battle) discharge_slot: Option<u8>,
 }
 
 impl PassiveScan {
@@ -43,13 +45,22 @@ impl PassiveScan {
             pending: 0,
             fire_at: 0,
             firing_at_id: 0,
+            discharge_slot: None,
         }
+    }
+
+    /// Losing allegiance replaces both the current and any pending contact.
+    pub(in crate::battle) fn retarget(&mut self, now: u32) {
+        self.ordered();
+        self.next = now;
+        self.visit = now;
     }
 
     pub(in crate::battle) fn ordered(&mut self) {
         self.pending = 0;
         self.fire_at = 0;
         self.firing_at_id = 0;
+        self.discharge_slot = None;
     }
 
     pub(in crate::battle) fn lost(&mut self, now: u32, rng: &mut ScenarioRng) {
@@ -319,7 +330,7 @@ impl Battle {
         let Some(ti) = self.index_of(id) else { return false };
         let (a, t) = (self.units[ui], self.units[ti]);
         t.hp > 0
-            && self.hostile(a.side, t.side)
+            && self.combat_may_target(ui, ti)
             && self.tracked_target_visible(ui, ti)
             && self.can_engage_target(ui, ti)
             // Reloading masks a range failure on a guard's contact check.

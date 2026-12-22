@@ -75,6 +75,8 @@ pub enum AirliftStage {
     Releasing,
     Handoff,
     Departing,
+    /// Continue across the target on the existing heading until map exit.
+    FlyBy,
 }
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]

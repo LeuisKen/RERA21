@@ -4,6 +4,7 @@ use super::{Battle, KIND_BASE, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, maneuv
 use alloc::vec::Vec;
 
 mod approach;
+mod threat;
 
 #[derive(Clone, Debug)]
 pub(super) struct GroundHunt {
@@ -38,8 +39,9 @@ impl Battle {
     }
 
     pub(super) fn timed_ground_hunter(&self, i: usize) -> bool {
-        self.agents[i].hunting && self.ground_hunt.is_some()
-            && self.agents[i].spec.is_some() && self.is_ground_drive(i)
+        self.agents[i].hunting
+            && ((self.ground_hunt.is_some() && self.agents[i].spec.is_some() && self.is_ground_drive(i))
+                || (self.agents[i].mobility != super::MOBILITY_FLY && self.is_berserk(self.units[i].id)))
     }
 
     /// A guard and a hunter scheduled on the same frame share the scenario
@@ -177,7 +179,7 @@ impl Battle {
                 continue;
             }
             let side = self.units[ui].side;
-            if side != SIDE_PLAYER && side != SIDE_ENEMY {
+            if side != SIDE_PLAYER && side != SIDE_ENEMY && !self.is_berserk(self.units[ui].id) {
                 self.agents[ui].hunting = false;
                 continue;
             }
@@ -222,15 +224,16 @@ impl Battle {
         {
             return;
         }
-        let Some(config) = &self.ground_hunt else { return };
-        let (rate, reset) = (config.rate, self.approach_reset);
+        let rate = self.ground_hunt.as_ref().map(|config| config.rate)
+            .or(self.abilities.globals.hunt_ticks).unwrap_or(HUNT_RETRY_PERIOD);
+        let reset = self.approach_reset;
         // Refresh the search deadline even when retaining a live contact.
         // The next mission interval is drawn only after the approach visit.
         self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
         let held = match self.agents[ui].order {
             Order::Attack { target } => self.index_of(target).filter(|&ti| {
                 self.units[ti].hp > 0
-                    && self.hostile(self.units[ui].side, self.units[ti].side)
+                    && self.combat_may_target(ui, ti)
                     && self.can_engage_target(ui, ti)
                     && self.auto_target_visible(ui, ti)
             }),
@@ -252,7 +255,8 @@ impl Battle {
         self.agents[ui].scan.visit = self.tick.saturating_add(interval);
     }
 
-    /// Nearest engageable combatant foe (Chebyshev; equal distance → smaller id).
+    /// Ordinary missions pick their nearest combatant foe. A berserk mission
+    /// can also pursue its own side and rates eligible contacts by threat.
     /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules)
     /// or [`Battle::auto_target_visible`] (cloak / disguise), matching auto-acquire.
     pub(super) fn hunt_nearest_foe(&self, ui: usize) -> Option<u32> {
@@ -261,6 +265,9 @@ impl Battle {
         }
         if self.agents[ui].special.capacity > 0 && !self.control_can_auto_acquire(ui) {
             return None;
+        }
+        if self.is_berserk(self.units[ui].id) {
+            return self.berserk_hunt_target(ui);
         }
         let foe = match self.units[ui].side {
             SIDE_PLAYER => SIDE_ENEMY,
@@ -330,6 +337,42 @@ mod tests {
             verses: [1000; 11],
             secondary: None,
         }
+    }
+
+    #[test]
+    fn berserk_hunt_scores_both_weapons_and_keeps_only_an_eligible_contact() {
+        use crate::battle::{KIND_TANK, ThreatGlobals};
+        let mut b = Battle::new(9, 9, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 4, 4),
+            u(3, SIDE_ENEMY, KIND_TANK, 4, 5),
+            u(4, SIDE_ENEMY, KIND_TANK, 5, 4),
+        ], open_map(9, 9));
+        for id in 1..=4 {
+            let mut spec = gun(5, 6);
+            if id == 4 { spec.verses = [100; 11]; }
+            assert!(b.configure(id, spec));
+        }
+        b.abilities.globals.threat = ThreatGlobals {
+            target_effectiveness_q16: -200 * 65536,
+            target_distance_q16: -10 * 65536,
+            ..Default::default()
+        };
+        assert_eq!(b.hunt_nearest_foe(1), Some(1));
+        assert!(b.status_berserk_start(1, 100));
+        assert_eq!(b.hunt_nearest_foe(1), Some(4));
+        b.tick += 1;
+        b.update_maneuvers();
+        assert_eq!(b.agents[1].order, Order::Attack { target: 4 });
+        b.agents[2].order = Order::Attack { target: 2 };
+        assert_eq!(b.hunt_nearest_foe(1), Some(3));
+        b.tick = b.agents[1].scan.visit;
+        b.update_maneuvers();
+        assert_eq!(b.agents[1].order, Order::Attack { target: 4 });
+        b.abilities.rows[3].berserk_friendly = true;
+        b.tick = b.agents[1].scan.visit;
+        b.update_maneuvers();
+        assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
     }
 
     #[test]

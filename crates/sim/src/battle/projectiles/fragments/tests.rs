@@ -28,6 +28,33 @@ fn visit(b: &mut Battle, tick: u32) {
     b.visit_projectiles(0);
 }
 
+#[test]
+fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
+    let mut b = flat(8, 8, vec![Unit {
+        id: 2, side: SIDE_ENEMY, kind: KIND_TANK, x: 3, y: 4, hp: 300,
+    }]);
+    b.set_impact_debris(BTreeMap::from([(1, Profile {
+        min: 1, max: 3, pieces: vec![Launch::shp(15_000, 3_500, 900, None)],
+        ..Default::default()
+    })]));
+    for _ in 0..2 {
+        b.detonate_flight(super::super::Flight {
+            from_id: 1, firer_side: SIDE_PLAYER, to_id: 2, aim_x: 3, aim_y: 4,
+            targets: crate::battle::TARGETS_ALL, impact_id: 1,
+            damage: 100, verses: [1000; 11], ..Default::default()
+        });
+    }
+    let bursts: Vec<_> = b.drain_impact_debris().collect();
+    assert_eq!(bursts.len(), 2);
+    for (event, id, burst) in bursts {
+        assert_eq!((event.kind, id), (CombatVisualKind::ImpactDebris, 1));
+        assert!((1..3).contains(&burst.pieces.len()));
+        assert!(b.fragment_sample(burst.first_piece_id).is_some());
+    }
+    assert_eq!(b.units[0].hp, 100);
+    assert!(b.combat_loss(2).is_none());
+}
+
 fn lethal_hit() -> Battle {
     let tank = |id, side, x| Unit {
         id,

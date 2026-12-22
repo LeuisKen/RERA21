@@ -1602,6 +1602,7 @@ impl Battle {
         agent.maneuver = Maneuver::None;
         agent.engineer_target = None;
         agent.garrison_target = None;
+        agent.absorber_target = None;
         agent.ingress_visit = 0;
         agent.scan.ordered();
         agent.scan.visit = self.tick;
@@ -1640,6 +1641,9 @@ impl Battle {
                 actor,
             });
         }
+        if record_enter {
+            self.note_absorber_transfer(carrier_id, Some((unit.x, unit.y)));
+        }
         // First passenger (or mode change) drives Gunner IFV weapon swap.
         self.refresh_gunner(carrier_id);
     }
@@ -1647,16 +1651,19 @@ impl Battle {
     /// Restore one limbo passenger of `carrier` onto a caller-validated empty cell.
     /// LIFO (last boarded first), matching vehicle unload / building evacuate.
     pub(super) fn exit_passenger(&mut self, carrier: u32, x: i32, y: i32) -> bool {
-        let Some(ci) = self
-            .transport
-            .cargo
-            .iter()
-            .rposition(|e| e.carrier_id == carrier)
-        else {
+        self.exit_passenger_at(carrier, x, y, None)
+    }
+
+    pub(super) fn cargo_head(&self, carrier: u32) -> Option<Unit> {
+        self.transport.cargo.iter().rfind(|e| !e.depot && e.carrier_id == carrier).map(|e| e.unit)
+    }
+
+    pub(super) fn exit_passenger_at(&mut self, carrier: u32, x: i32, y: i32, sub: Option<u8>) -> bool {
+        let Some(ci) = self.transport.cargo.iter().rposition(|e| e.carrier_id == carrier) else {
             return false;
         };
         let entry = self.transport.cargo.remove(ci);
-        self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
+        self.restore_passenger_at(entry.unit, entry.agent, entry.ability, x, y, sub);
         self.refresh_gunner(carrier);
         true
     }
@@ -1691,13 +1698,18 @@ impl Battle {
         self.transport.cargo.insert(insert_at, entry);
     }
 
-    fn restore_passenger(
+    fn restore_passenger(&mut self, unit: Unit, agent: Agent, ability: UnitAbility, x: i32, y: i32) {
+        self.restore_passenger_at(unit, agent, ability, x, y, None);
+    }
+
+    fn restore_passenger_at(
         &mut self,
         mut unit: Unit,
         mut agent: Agent,
         ability: UnitAbility,
         x: i32,
         y: i32,
+        sub: Option<u8>,
     ) {
         unit.x = x;
         unit.y = y;
@@ -1722,7 +1734,7 @@ impl Battle {
         }
         // Unload: claim a free sub-cell; never overwrite a stayer on the exit tile.
         if kind == KIND_INFANTRY {
-            let _ = self.infantry_claim_at(id, x, y, None);
+            let _ = self.infantry_claim_at(id, x, y, sub);
         }
     }
 

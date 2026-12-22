@@ -99,6 +99,7 @@ enum FlashSize {
 
 #[derive(Debug)]
 struct ImpactArt {
+    fragments: Option<String>,
     frames: Box<[[u8; 16]]>,
     flash: FlashSize,
     conventional: bool,
@@ -126,6 +127,10 @@ impl ImpactArt {
             }
         };
         Self {
+            fragments: (lookup.value(id, "Verses").is_some()
+                && ["MinDebris", "MaxDebris"].iter().any(|key| {
+                    lookup.value(id, key).and_then(parse_number).is_some_and(|v| v > 0.0)
+                })).then(|| id.to_owned()),
             frames: super::anim_stems(lookup.value(id, "AnimList").unwrap_or("")).collect(),
             flash,
             conventional: parse_bool(lookup.value(id, "Conventional").unwrap_or(""), false),
@@ -152,6 +157,16 @@ pub struct WeaponIndex {
 }
 
 impl WeaponIndex {
+    pub(crate) fn impact_debris(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.impact_art.iter().enumerate().filter_map(|(i, art)| {
+            Some((i as u32 + 1, art.fragments.as_deref()?))
+        })
+    }
+
+    pub(crate) fn impact_debris_name(&self, id: u32) -> Option<&str> {
+        self.impact_art.get(id.checked_sub(1)? as usize)?.fragments.as_deref()
+    }
+
     pub(crate) fn water_impact_count(&self) -> usize {
         self.splash.len()
     }

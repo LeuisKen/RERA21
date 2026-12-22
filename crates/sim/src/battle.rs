@@ -36,6 +36,7 @@ mod gattling;
 mod bridge_path;
 mod ground_path;
 mod idle;
+mod infantry_fire;
 mod infantry_scatter;
 mod damage_response;
 mod ingress;
@@ -78,7 +79,7 @@ mod air_tests;
 
 pub use abilities::{
     LaserProfile, LaserSplit, LaserTrace, PrismSupport,
-    AbilityBits, AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
+    AbilityBits, AbilityGlobals, ThreatGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
     DisguiseKind, DisguiseState, HealthBand, MutationJob, OverpowerState, PowerCenter,
     PoweredUnitState, Q16, RepairGlobals, RepairStatus, SurvivorPlan, UnitAbilityBind, VeteranLevel,
     VeteranRules, VeteranState,
@@ -93,7 +94,7 @@ pub use entry::{BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
-    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasParticleView, LightingState, WallMaterial,
+    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, LightingState, WallMaterial,
     PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
 };
 pub use garrison::Quarters;
@@ -158,14 +159,19 @@ pub const TARGETS_ALL: u8 = 3;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CombatVisualKind {
     InfantryDeath(u8),
+    /// The victim and the animation's future infantry can have different owners.
+    InfantryMutation { owner: u8, animation: u64, position: [i32; 3] },
     AirborneInfantryDeath(InfantryFall),
     VehicleDeath,
+    /// A projectile can eject fragments without destroying its target.
+    ImpactDebris,
     BuildingDeath,
     ChargeBlast,
     BridgeBlast,
     /// Loop changes belong to simulation steps, including steps between draws.
     RotaryReport { stage: Option<u8>, elite: bool },
     BunkerWalls { raised: bool, vehicle: u32 },
+    ReactorTransfer { entering: bool, x: i32, y: i32 },
     WarpOut([i32; 3]),
     /// Position takes effect immediately. A direct sphere placement
     /// reaches the arrival-ring phase on the next visit.
@@ -173,6 +179,16 @@ pub enum CombatVisualKind {
     WarpAway,
     ChronoSparkle([i32; 3]),
     ChronoBlast { destination: bool },
+    Power(PowerPhase),
+}
+
+/// Presentation edge on the simulation clock. A delayed sound has its own
+/// edge so a batched step cannot skip it or play the start animation again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PowerPhase {
+    Curtain, Shield, ShieldFading, Reveal, SpyCamera, Mutate, IonBlast(u64), DominatorRise, DominatorStrike,
+    StormStart, StormCloud { variant: u16, lift: u16, animation: u64 }, StormBolt(u16), StormImpact,
+    MissileLaunch, WarheadIntro, Warhead,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -552,6 +568,8 @@ struct Agent {
     pub(super) special: Special,
     /// Active engineer capture target id, if any.
     pub(super) engineer_target: Option<u32>,
+    /// Only a reserved absorber may admit a final stride through its foundation.
+    absorber_target: Option<u32>,
     /// Next walking Capture or Enter visit. Zero outside an active approach.
     ingress_visit: u32,
     /// C4 fuse length in ticks (`None` = not a C4 infantry).
@@ -658,6 +676,7 @@ fn idle_agent() -> Agent {
         maneuver: maneuvers::Maneuver::None,
         special: Special::default(),
         engineer_target: None,
+        absorber_target: None,
         ingress_visit: 0,
         c4_delay: None,
         close_range: false,
@@ -795,6 +814,7 @@ pub struct Battle {
     sabotage_ticks: u32,
     capture_ticks: u32,
     enter_ticks: u32,
+    unload_ticks: u32,
     ground_move_ticks: Option<u32>,
     /// Ids with a building mission or passive search due after mobile actions.
     building_visits: Vec<u32>,
@@ -823,6 +843,7 @@ pub struct Battle {
     shot_buf: Vec<Shot>,
     // Presentation data only. Never consumed by targeting or random streams.
     combat_visuals: Vec<CombatVisual>,
+    flash_start: Option<u32>,
     loss_profiles: BTreeMap<u16, crate::combat::debris::Profile>,
     losses: BTreeMap<u32, crate::combat::debris::Loss>,
     site_death: u8,
@@ -933,6 +954,7 @@ impl Battle {
             sabotage_ticks: 14,
             capture_ticks: 14,
             enter_ticks: 14,
+            unload_ticks: 14,
             ground_move_ticks: None,
             building_visits: Vec::new(),
             targeting_delay: 0,
@@ -951,6 +973,7 @@ impl Battle {
             formation: Vec::new(),
             shot_buf: Vec::new(),
             combat_visuals: Vec::new(),
+            flash_start: None,
             loss_profiles: BTreeMap::new(),
             losses: BTreeMap::new(),
             site_death: 0,
@@ -1354,6 +1377,14 @@ impl Battle {
     /// Only a lethal damage transition calls this. Removing a unit for
     /// transport, deployment or a script must not create a wreck.
     fn combat_fell(&mut self, ui: usize, infantry_code: u8) {
+        self.combat_fell_by(ui, infantry_code, self.units[ui].side);
+    }
+
+    fn combat_fell_by(&mut self, ui: usize, infantry_code: u8, source: u8) {
+        self.record_fall(ui, infantry_code, source, false);
+    }
+
+    fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, demolition: bool) {
         self.expire_combat_target(self.units[ui].id);
         if let Some(fall) = self.begin_infantry_fall(ui) {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
@@ -1361,7 +1392,28 @@ impl Battle {
         }
         match self.units[ui].kind {
             KIND_INFANTRY if infantry_code != 0 => {
-                self.emit_visual(ui, CombatVisualKind::InfantryDeath(infantry_code));
+                let infantry_code = if infantry_code == 9 && !self.can_mutate_infantry(ui) {
+                    1
+                } else {
+                    infantry_code
+                };
+                self.emit_death_gas(ui, infantry_code);
+                let kind = if infantry_code == 9 {
+                    // The animation owns the replacement. Keep its house and
+                    // the ground slot even after the dead row is compacted.
+                    let u = self.units[ui];
+                    let slot = self.unit_sub_cell(u.id).unwrap_or(0);
+                    let deck = self.unit_on_bridge(u.id);
+                    let position = self.surface_position_at(ui).0;
+                    let animation = self.admit_animation(self.abilities.mutation.anim_duration.saturating_sub(1));
+                    self.abilities.mutation.enqueue_mutation(
+                        self.tick, u.id, animation, source, u.x, u.y, slot, deck, true,
+                    );
+                    CombatVisualKind::InfantryMutation { owner: source, animation, position }
+                } else {
+                    CombatVisualKind::InfantryDeath(infantry_code)
+                };
+                self.emit_visual(ui, kind);
             }
             KIND_TANK if !matches!(self.agents[ui].mobility, MOBILITY_FLY | MOBILITY_WATER) => {
                 // Resolve the whole loss before visibility filtering. Drawing the
@@ -1374,6 +1426,7 @@ impl Battle {
                 // The foundation and type row still exist here. Selling,
                 // capturing and packing up never enter the lethal-hit path.
                 self.admit_combat_loss(ui);
+                self.record_crew_site(ui, demolition);
                 self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }
             _ => {}
@@ -2274,7 +2327,7 @@ impl Battle {
                         }
                     } else {
                         // Mind-control / team flip: drop chase when the target is no longer hostile.
-                        if !self.hostile(self.units[ui].side, self.units[ti].side)
+                        if !self.combat_may_target(ui, ti)
                             && !self.directed_fire(ui, ti)
                         {
                             self.agents[ui].order = Order::Idle;
@@ -2585,6 +2638,14 @@ impl Battle {
         let prior = self.shot_buf.len();
         // Units stay sorted by id; iterate in place. Move cadence never blocks fire.
         for ui in 0..self.units.len() {
+            // A lost target, disabled unit or failed aim check interrupts the action.
+            let (previous_action, previous_slot) = if self.units[ui].kind == KIND_INFANTRY {
+                let scan = &mut self.agents[ui].scan;
+                let action = (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at));
+                (action, scan.discharge_slot.take())
+            } else {
+                ((0, 0), None)
+            };
             if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
                 continue;
             }
@@ -2603,12 +2664,6 @@ impl Battle {
                 continue;
             }
             let flight_infantry = self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
-            let previous_action = if self.units[ui].kind == KIND_INFANTRY {
-                let scan = &mut self.agents[ui].scan;
-                (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at))
-            } else {
-                (0, 0)
-            };
             if core::mem::take(&mut self.agents[ui].area_pending) {
                 if self.agents[ui].cooldown == 0 && self.agents[ui].area_slot.is_some() {
                     let u = self.units[ui];
@@ -2725,8 +2780,17 @@ impl Battle {
             }
             // A designator requests aircraft. Its marker damage rounds to zero
             // and never participates in HP resolution.
-            if self.agents[ui].wing_slots == 0 && self.hit_damage(ui, ti) <= 0 {
-                continue;
+            if self.agents[ui].wing_slots == 0 {
+                let (slot, damage) = self.slot_damage(ui, ti);
+                if damage <= 0 {
+                    continue;
+                }
+                if self.units[ui].kind == KIND_INFANTRY && !flight_infantry
+                    && self.agents[ui].mobility != MOBILITY_FLY
+                    && !self.ground_infantry_ready(ui, target, slot, previous_action, previous_slot)
+                {
+                    continue;
+                }
             }
             if self.units[ui].kind == KIND_BASE && !self.prepare_prism(ui, ti) {
                 continue;
@@ -3566,23 +3630,22 @@ impl Battle {
     }
 
     fn hit_damage(&self, ai: usize, ti: usize) -> i32 {
-        let raw = match self.agents[ai].spec.as_ref() {
-            Some(_) => {
-                let armor = self.agents[ti].spec.map(|s| s.armor.min(10)).unwrap_or(0);
-                match self.select_engage_weapon(ai, ti) {
-                    Some((_, weapon)) => {
-                        mul_millipercent(weapon.damage, weapon.verses[usize::from(armor)])
-                    }
-                    None => 0,
-                }
-            }
-            None => kind_stats(self.units[ai].kind).damage,
+        self.slot_damage(ai, ti).1
+    }
+
+    fn slot_damage(&self, ai: usize, ti: usize) -> (u8, i32) {
+        let (slot, raw) = if self.agents[ai].spec.is_some() {
+            let Some((slot, weapon)) = self.select_engage_weapon(ai, ti) else { return (0, 0) };
+            let armor = self.agents[ti].spec.as_ref().map_or(0, |s| usize::from(s.armor.min(10)));
+            (slot, mul_millipercent(weapon.damage, weapon.verses[armor]))
+        } else {
+            (0, kind_stats(self.units[ai].kind).damage)
         };
         if raw <= 0 {
-            return 0;
+            return (slot, 0);
         }
         // Fire gate uses firer FIREPOWER only; STRONGER applies at detonation.
-        Self::scale_q16(raw, self.veteran_damage_q16(self.units[ai].id))
+        (slot, Self::scale_q16(raw, self.veteran_damage_q16(self.units[ai].id)))
     }
 
     fn unit_mobile(&self, ui: usize) -> bool {

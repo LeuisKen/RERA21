@@ -262,6 +262,7 @@ impl Battle {
 
     /// Drop every per-id subsystem row before the unit leaves the living table.
     pub(super) fn forget_unit_systems(&mut self, id: u32) {
+        self.control.permanent.remove(&id);
         self.ground_path.discard_route(id);
         // Clear deck flag while the unit is still indexed (path tables + Motion).
         let _ = self.set_loco_bridge(id, false);

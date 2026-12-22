@@ -251,6 +251,50 @@ impl Default for UnitProfile {
 struct Invuln {
     id: u32,
     until: u32,
+    tint: Option<Curtain>,
+}
+
+#[derive(Clone, Copy)]
+struct Curtain {
+    force: bool,
+    stage: u8,
+    deadline: u32,
+}
+
+impl Curtain {
+    fn visit(&mut self, now: u32, remaining: u32, jitter: impl FnOnce() -> u32) {
+        if now < self.deadline { return; }
+        let (stage, length) = match self.stage {
+            1 => (2, 4),
+            2 => (3, 15 + jitter()),
+            3 => (4, 8),
+            4 => (5, 16),
+            5 if remaining >= 54 => (4, 8),
+            5 => (6, 0),
+            6 if remaining <= 30 => (7, 6),
+            7 => (8, 4),
+            8 => (9, 20),
+            9 => (10, 0),
+            _ => return,
+        };
+        self.stage = stage;
+        self.deadline = now.saturating_add(length);
+    }
+
+    fn intensity(&self, now: u32) -> u16 {
+        let left = self.deadline.saturating_sub(now);
+        (match self.stage {
+            1 => (12 - left) * 256 / 6,
+            2 | 8 => 512,
+            3 => 51 + left * 461 / 20,
+            4 => (1024 - left * 77) / 8,
+            5 => 51 + left * 77 / 16,
+            6 => 51,
+            7 => (3072 - left * 461) / 6,
+            9 => 256 + left * 256 / 20,
+            _ => 256,
+        }) as u16
+    }
 }
 
 impl Status {
@@ -330,9 +374,36 @@ impl Battle {
         }
         match self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
             Ok(i) => self.control.status.invuln[i].until = until,
-            Err(i) => self.control.status.invuln.insert(i, Invuln { id, until }),
+            Err(i) => self.control.status.invuln.insert(i, Invuln { id, until, tint: None }),
         }
         true
+    }
+
+    /// The protection timer owns both immunity and its visual envelope.
+    pub fn apply_curtain(&mut self, id: u32, duration: u32, force: bool) {
+        let Some(i) = self.index_of(id) else { return };
+        if duration == 0 || self.units[i].hp <= 0 { return; }
+        if self.units[i].kind == KIND_BASE {
+            self.clear_charge(id);
+        } else if let Ok(link) = self.control.status.parasites.binary_search_by_key(&id, |p| p.host) {
+            self.uninfest_at(link, false);
+        }
+        let next = Invuln {
+            id, until: self.tick.saturating_add(duration),
+            tint: Some(Curtain { force, stage: 1, deadline: self.tick.saturating_add(6) }),
+        };
+        let entries = &mut self.control.status.invuln;
+        match entries.binary_search_by_key(&id, |entry| entry.id) {
+            Ok(i) => entries[i] = next,
+            Err(i) => entries.insert(i, next),
+        }
+    }
+
+    pub fn curtain_tint(&self, id: u32) -> Option<(bool, u16)> {
+        let entries = &self.control.status.invuln;
+        let e = entries.get(entries.binary_search_by_key(&id, |e| e.id).ok()?)?;
+        let tint = e.tint?;
+        (self.tick < e.until).then(|| (tint.force, tint.intensity(self.tick)))
     }
 
     pub fn is_berserk(&self, id: u32) -> bool {
@@ -540,11 +611,20 @@ impl Battle {
             .any(|e| e.id == id && e.psionics)
     }
 
-    pub(super) fn status_immune_poison(&self, id: u32) -> bool {
+    pub(in crate::battle) fn status_immune_poison(&self, id: u32) -> bool {
         self.control.status
             .immunities
             .iter()
             .any(|e| e.id == id && e.poison)
+    }
+
+    pub(in crate::battle) fn psychedelic_hit(&mut self, side: u8, ti: usize, duration: i32) {
+        let unit = self.units[ti];
+        if duration > 0 && unit.kind != crate::battle::KIND_BASE
+            && !self.allied(side, unit.side) && !self.status_immune_psionics(unit.id)
+        {
+            self.status_berserk_start(ti, duration as u32);
+        }
     }
 
     /// Start / refresh berserk. Duration is warhead damage points (baseline).
@@ -565,11 +645,12 @@ impl Battle {
             ),
         }
         if !was {
-            // Baseline: clear orders/tasks and force guardMode=true.
+            // Start searching on the next visit. A pending guard contact
+            // belongs to the old allegiance and cannot survive the switch.
             clear_orders_at(self, ti);
-            if ti < self.agents.len() {
-                self.agents[ti].maneuver = crate::battle::maneuvers::Maneuver::Hold;
-            }
+            self.agents[ti].scan.retarget(self.tick.saturating_add(1));
+            self.agents[ti].firing_goal = None;
+            self.agents[ti].hunting = self.has_weapon(ti) && !self.agents[ti].worker;
         }
         true
     }
@@ -1085,7 +1166,8 @@ impl Battle {
             if row.ticks_left == 0 {
                 if let Some(ui) = self.index_of(row.id) {
                     clear_orders_at(self, ui);
-                    // Baseline: guardMode = !!owner.isAi after expiry.
+                    self.agents[ui].firing_goal = None;
+                    self.agents[ui].scan.retarget(self.tick);
                     if ui < self.agents.len() && self.units[ui].side != SIDE_PLAYER {
                         self.agents[ui].maneuver = crate::battle::maneuvers::Maneuver::Hold;
                     }
@@ -1863,7 +1945,14 @@ impl Battle {
             return;
         }
         let now = self.tick;
-        self.control.status.invuln.retain(|e| now < e.until);
+        let rng = &mut self.scenario_rng;
+        self.control.status.invuln.retain_mut(|e| {
+            if now >= e.until { return false; }
+            if let Some(tint) = &mut e.tint {
+                tint.visit(now, e.until - now, || rng.range(0..=10));
+            }
+            true
+        });
     }
 
     pub(in super::super) fn parasite_attached(&self, host: u32) -> bool {
@@ -2015,18 +2104,13 @@ mod tests {
         assert!(b.status_berserk_start(ti, 3));
         assert!(b.is_berserk(2));
         assert!(matches!(b.agents[ti].order, Order::Idle));
-        assert!(
-            matches!(
-                b.agents[ti].maneuver,
-                crate::battle::maneuvers::Maneuver::Hold
-            ),
-            "berserk forces guard/hold"
-        );
+        assert!(b.agents[ti].hunting, "a new berserk mission starts on the next visit");
         b.tick_status();
         b.tick_status();
         assert!(b.is_berserk(2));
         b.tick_status();
         assert!(!b.is_berserk(2));
+        assert!(!b.agents[ti].hunting);
         // AI seat keeps Hold after expiry (baseline guardMode = isAi).
         assert!(matches!(
             b.agents[ti].maneuver,

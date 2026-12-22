@@ -52,7 +52,7 @@ const PLATE_Y1: i32 = 240;
 const PLATE_W: i32 = skin::PLATE_W;
 
 const MAX_SPEED: u32 = 9;
-const YELLOW: [u8; 4] = [255, 214, 0, 255];
+const YELLOW: [u8; 4] = dialogs::INK;
 
 /// Independent shell UI clock: 30 animation frames per second.
 const UI_FPS: u128 = 30;

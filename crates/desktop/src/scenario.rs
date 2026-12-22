@@ -7,6 +7,7 @@
 mod opening;
 mod sites;
 mod smudges;
+mod gas;
 mod skirmish_ai;
 
 use crate::campaign;
@@ -128,7 +129,6 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         rules = merge_art_foundations(rules, art, |name, gate| {
             crate::art::Art::construction_frames(lib, ini, &land.map.theater, name, gate)
         });
-        merge_weather_rates(&mut rules, &art);
         merge_weapon_mounts(&mut rules, &art);
         merge_deployment_timing(&mut rules, |name| crate::art::Art::deployment_timing(lib, ini, name));
     }
@@ -281,7 +281,42 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         session.apply_opening_remainders(plan);
     }
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
+        let animations = |field: &str| hud_rules.get("General", field).unwrap_or("")
+            .split(',').map(str::trim).filter(|name| !name.is_empty());
+        let clouds: Vec<_> = animations("WeatherConClouds").map(|name| {
+            let (count, step, _) = smudges::power_art(lib, ini, name);
+            (count, step)
+        }).collect();
+        let bolts = animations("WeatherConBolts");
+        let lift = bolts.clone().next().map_or(0, |name| smudges::power_art(lib, ini, name).2 / 2);
+        let (frames, step, _) = animations("DominatorFirstAnim").next()
+            .map_or((0, 0, 0), |name| smudges::power_art(lib, ini, name));
+        let second = animations("DominatorSecondAnim").next()
+            .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
+        session.configure_power_art(&clouds, bolts.count(), lift, (frames, step), second);
+        let intro = smudges::animation_ticks(lib, ini, "NUKEBALL");
+        session.set_warhead_intro_ticks(if intro == 0 { 0 } else { intro + 1 });
+        let takeoff = animations("NukeTakeOff").next()
+            .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
+        session.configure_missile_trailers(takeoff, |image| {
+            let Some(name) = ini.get(image, "Trailer").map(str::trim).filter(|s| !s.is_empty()) else {
+                return (0, 0, 0);
+            };
+            let delay = ini.get(image, "SpawnDelay").and_then(|s| s.trim().parse().ok()).unwrap_or(3);
+            let (frames, step, _) = smudges::power_art(lib, ini, name);
+            (delay, frames, step)
+        });
         session.configure_impact_timing(|name| smudges::animation_ticks(lib, ini, name));
+        session.configure_death_gas(|combat| gas::bind(lib, &hud_rules, ini, combat));
+        let mutation = crate::art::death_name(&hud_rules, 9).and_then(|name| {
+            let slot = ini.get(name, "MakeInfantry")?.trim().parse::<usize>().ok()?;
+            let ticks = smudges::animation_ticks(lib, ini, name);
+            // One visit admits the animation before its first frame timer.
+            (ticks > 0).then_some((slot, ticks.saturating_add(1)))
+        });
+        let ion_ticks = animations("IonBlast").next()
+            .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
+        session.configure_mutation(mutation, ion_ticks);
         let requires_muzzle_art = cfg.profile.eq_ignore_ascii_case("yuri");
         session.configure_muzzle_timing(|name| {
             // The expansion loads an animation image only when its art
@@ -1327,16 +1362,22 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
                 .filter(|name| !matches!(name.as_str(), "" | "null" | "none"))
                 .and_then(|name| art.get(name.trim_end_matches(".shp").trim_end_matches(".vxl")))
                 .unwrap_or(fields);
-            if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("FireUp"))
-                && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("FireUp"))
-                && value.trim().parse::<u32>().is_ok()
-            {
-                entries.push(("FireUp".into(), value.clone()));
+            for action in ["FireUp", "FireProne", "SecondaryFire", "SecondaryProne"] {
+                if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(action))
+                    && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
+                    && value.trim().parse::<i16>().is_ok()
+                {
+                    entries.push((action.into(), value.clone()));
+                }
             }
             if let Some((_, name)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Sequence"))
                 && let Some(sequence) = art.get(&name.trim().to_ascii_lowercase())
             {
-                for (action, key) in [("FireFly", "FireFlyFrames"), ("Hover", "HoverFrames")] {
+                for (action, key) in [
+                    ("FireFly", "FireFlyFrames"), ("Hover", "HoverFrames"),
+                    ("SecondaryFire", "SecondaryFireFrames"),
+                    ("SecondaryProne", "SecondaryProneFrames"),
+                ] {
                     if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
                         && let Some((_, strip)) = sequence.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
                         && let Some(frames) = strip.split(',').nth(1).and_then(|n| n.trim().parse::<u16>().ok())
@@ -1379,19 +1420,6 @@ fn merge_deployment_timing(rules: &mut Sections, mut timing: impl FnMut(&str) ->
         let Some((frames, ticks)) = timing(name) else { continue };
         entries.push(("DeployFrames".into(), frames.to_string()));
         entries.push(("DeployFrameTicks".into(), ticks.to_string()));
-    }
-}
-
-/// Resolve cloud animation rates once, before the headless simulation is created.
-/// Explicit map or rules overrides take priority over the art defaults.
-fn merge_weather_rates(rules: &mut Sections, art: &Sections) {
-    let Some(names) = section_field(Some(rules), "AudioVisual", "WeatherConClouds").map(str::to_owned) else { return; };
-    for name in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if section_field(Some(rules),name,"Rate").is_some() { continue; }
-        if let Some(rate)=section_field(Some(art),name,"Rate") {
-            let key=find_section_key(rules,name).unwrap_or(name).to_owned();
-            rules.entry(key).or_default().push(("Rate".into(),rate.to_owned()));
-        }
     }
 }
 
@@ -2442,6 +2470,43 @@ mod tests {
     }
 
     #[test]
+    fn ground_fire_resolves_the_action_before_reading_its_release_stage() {
+        let mut rules = Sections::new();
+        rules.insert("InfantryTypes".into(), vec![("0".into(), "GUARD".into())]);
+        rules.insert("GUARD".into(), vec![
+            ("Primary".into(), "P".into()), ("Secondary".into(), "S".into()),
+            ("EliteSecondary".into(), "E".into()), ("Image".into(), "BODY".into()),
+        ]);
+        for id in ["P", "S", "E"] {
+            rules.insert(id.into(), vec![("Damage".into(), "20".into()), ("ROF".into(), "30".into())]);
+        }
+        let mut art = Sections::new();
+        art.insert("BODY".into(), vec![
+            ("Sequence".into(), "Actions".into()), ("FireUp".into(), "6".into()),
+            ("FireProne".into(), "3".into()), ("SecondaryFire".into(), "7".into()),
+        ]);
+        art.insert("Actions".into(), vec![
+            ("FireUp".into(), "116,10,10".into()), ("SecondaryFire".into(), "196,10,10".into()),
+            ("SecondaryProne".into(), "276,5,5".into()),
+        ]);
+        let resolve = |mut sections: Sections, art: &Sections| {
+            merge_weapon_mounts(&mut sections, art);
+            let data = rera21_match::rules::Rules::new(&sections);
+            let unit = data.get("GUARD").unwrap();
+            let elite = data.abilities(unit.index).unwrap().elite_secondary_weapon.as_ref().unwrap();
+            let primary = unit.primary.as_ref().unwrap().ballistics.infantry_discharge;
+            let secondary = unit.secondary.as_ref().unwrap().ballistics.infantry_discharge;
+            assert_eq!(secondary, elite.ballistics.infantry_discharge);
+            (primary, secondary)
+        };
+        assert_eq!(resolve(rules.clone(), &art), ([6, 3], [7, 0]));
+        rules.get_mut("GUARD").unwrap().push(("secondaryfire".into(), "2".into()));
+        assert_eq!(resolve(rules.clone(), &art), ([6, 3], [2, 0]));
+        art.get_mut("Actions").unwrap().truncate(1);
+        assert_eq!(resolve(rules, &art), ([6, 3], [6, 3]));
+    }
+
+    #[test]
     fn flight_infantry_use_body_fire_up_unless_overridden() {
         let mut rules = Sections::new();
         rules.insert("InfantryTypes".into(), vec![("0".into(), "TROOPER".into())]);
@@ -2575,21 +2640,6 @@ mod tests {
         assert_eq!(faction_kit(1).base, "NACNST");
         assert_eq!(faction_kit(2).infantry, "INIT");
         assert_eq!(clamp_faction(9), 0);
-    }
-
-    #[test]
-    fn cloud_rates_follow_art_unless_map_supplies_a_rate() {
-        let mut rules=Sections::from([
-            ("AudioVisual".into(),vec![("WeatherConClouds".into(),"A, B".into())]),
-            ("b".into(),vec![("Rate".into(),"300".into())]),
-        ]);
-        let art=Sections::from([
-            ("a".into(),vec![("rate".into(),"450".into())]),
-            ("B".into(),vec![("rate".into(),"900".into())]),
-        ]);
-        merge_weather_rates(&mut rules,&art);
-        assert_eq!(section_field(Some(&rules),"A","Rate"),Some("450"));
-        assert_eq!(section_field(Some(&rules),"B","Rate"),Some("300"));
     }
 
     #[test]

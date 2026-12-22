@@ -12,6 +12,16 @@ fn yes(value: &str) -> bool {
 
 /// Playback time for a single impact. The first object visit is handled by
 /// the simulation. Only the SHP frame directory is needed at scenario load.
+pub(super) fn power_art(lib: &Library, art: &Ini, name: &str) -> (u32, u32, u16) {
+    let stem = art.get(name, "Image").unwrap_or(name).trim();
+    let Ok(bytes) = lib.read(&format!("{}.shp", stem.to_ascii_lowercase())) else { return (0, 0, 0) };
+    let Ok(shp) = Shp::parse(&bytes) else { return (0, 0, 0) };
+    let rate = art.get(name, "Rate").and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0).unwrap_or(900);
+    let step = (900 / rate).max(1);
+    (sequence_ticks(art, name, shp.frame_count()) / step, step, shp.height as u16)
+}
+
 pub(super) fn animation_ticks(lib: &Library, art: &Ini, name: &str) -> u32 {
     let image = art.get(name, "Image").unwrap_or(name).trim();
     let file = format!("{}.shp", image.to_ascii_lowercase());

@@ -41,8 +41,41 @@ impl Battle {
         frame: u32,
         allowed: impl Fn(i32, i32) -> bool,
     ) -> Option<(i32, i32)> {
+        self.nearby_ground_at(ui, None, frame, |x, y| allowed(x, y).then_some(false))
+    }
+
+    /// A forced landing can change level, but the alternative must remain
+    /// on the mover's connected terrain. Prepare the movement plane once.
+    pub(in crate::battle) fn redirected_landing(
+        &mut self, ui: usize, destination: (i32, i32),
+    ) -> Option<(i32, i32)> {
         let u = self.units[ui];
-        let (x, y) = (u.x, u.y);
+        let origin = self.island_id(u.x, u.y, self.unit_on_bridge(u.id), u.id);
+        let frame = self.tick.saturating_sub(1);
+        self.nearby_ground_at(ui, Some(destination), frame, |x, y| {
+            let (_, deck) = self.warp_site(ui, x, y)?;
+            if let Some(zone) = origin {
+                let width = self.terrain_grid()?.width();
+                let plane = self.ground_path.islands.active();
+                if TerrainGrid::island_at(plane, width, x, y, deck) != Some(zone) {
+                    return None;
+                }
+            }
+            Some(deck)
+        })
+    }
+
+    /// Search around a proposed destination. The surface probe excludes
+    /// unavailable cells and distinguishes a bridge deck from the ground.
+    pub(in crate::battle) fn nearby_ground_at(
+        &self,
+        ui: usize,
+        landing: Option<(i32, i32)>,
+        frame: u32,
+        surface: impl Fn(i32, i32) -> Option<bool>,
+    ) -> Option<(i32, i32)> {
+        let u = &self.units[ui];
+        let (x, y) = landing.unwrap_or((u.x, u.y));
         let grid = self.terrain_grid();
         let level = match grid {
             Some(grid) => grid.get(x, y)?.z,
@@ -61,22 +94,23 @@ impl Battle {
                 let Some(cell) = self.cell_index(tx, ty) else {
                     continue;
                 };
-                if !self.cell_playable(tx, ty) || !allowed(tx, ty) {
+                if !self.cell_playable(tx, ty) {
                     continue;
                 }
+                let Some(deck) = surface(tx, ty) else { continue };
                 let projection = if let Some(grid) = grid {
                     let Some(tile) = grid.get(tx, ty) else { continue };
-                    if u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2 {
+                    if landing.is_none() && u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2 {
                         continue;
                     }
                     Some((grid, tile.z))
                 } else {
-                    if self.ground_levels.get(cell).is_some_and(|&h| level.abs_diff(h) >= 2) {
+                    if landing.is_none() && self.ground_levels.get(cell).is_some_and(|&h| level.abs_diff(h) >= 2) {
                         continue;
                     }
                     None
                 };
-                if !self.ground_cell_ok_at(cell, false, &mover) {
+                if !self.ground_cell_ok_at(cell, deck, &mover) {
                     continue;
                 }
                 if projection.is_some_and(|(grid, z)| self.covered_ground(grid, tx, ty, z)) {

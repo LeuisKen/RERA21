@@ -326,7 +326,7 @@ impl Factory {
         self.ally_build
     }
 
-    /// Spy power-plant infiltrate: force rated output to 0 for `frames` economy ticks.
+    /// A power outage begins on the triggering tick, including post-production casts.
     pub(super) fn apply_power_blackout(&mut self, frames: u32) {
         if frames > self.blackout_left {
             self.blackout_left = frames;
@@ -709,8 +709,6 @@ impl Factory {
         // Idle frames still need power / ownership / credit gates (destroy, income, base).
         // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
         self.refresh(b, rules, meta);
-        // Decay after refresh so this frame still sees the blackout output clamp.
-        self.decay_blackout();
         self.flush_refund(b);
         // Door exit finished last battle tick → apply deferred rally (not same-tick).
         self.flush_exit_rallies(b);
@@ -1417,8 +1415,8 @@ impl Factory {
         power
     }
 
-    /// One economy-frame decay of spy power blackout (baseline PowerTrait).
-    fn decay_blackout(&mut self) {
+    /// The house clock advances before this tick's new outages and grid refresh.
+    pub(super) fn decay_blackout(&mut self) {
         if self.blackout_left > 0 {
             self.blackout_left = self.blackout_left.saturating_sub(1);
         }

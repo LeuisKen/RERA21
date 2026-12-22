@@ -500,6 +500,7 @@ mod tests {
     fn marker(name: &str) -> Rc<Clip> {
         Rc::new(Clip {
             full_light: true,
+            above_fog: false,
             name: name.to_owned(),
             bytes: Vec::new(),
             palette: Palette::parse(&[0; 768]).unwrap(),

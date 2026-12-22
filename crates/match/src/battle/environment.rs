@@ -29,6 +29,7 @@ impl SceneLight {
 pub(super) struct Environment {
     pub map: SceneLight,
     pub storm: SceneLight,
+    pub flash: SceneLight,
     pub dominator: SceneLight,
     /// Map `DominatorAmbientChangeRate` → ticks between ambient steps (min 1).
     pub dominator_interval: u32,
@@ -89,6 +90,7 @@ impl Environment {
             milli(rules, "AudioVisual", "AmbientChangeStep", 200).max(0) / 10 * 10;
         Self {
             map: profile("", 1000, [1000; 3], 50, 8),
+            flash: profile("Nuke", 2000, [1750, 1500, 1250], 100, 100),
             storm: profile("Ion", 870, [300, 400, 750], 0, 0),
             dominator: profile("Dominator", 1500, [850, 200, 300], 0, 0),
             dominator_interval,
@@ -123,7 +125,7 @@ impl BattleSession {
     pub fn scene_light(&self) -> SceneLight {
         let env = self.environment;
         let base = self.base_scene_light();
-        match self.support.sky_overlay() {
+        let sky = match self.support.sky_overlay() {
             super::support::SkyOverlay::Dominator { ambient, fading } => {
                 // Dominator priority over storm. Tint snaps with phase; ambient steps.
                 let mut out = if fading { base } else { env.dominator };
@@ -132,7 +134,15 @@ impl BattleSession {
             }
             super::support::SkyOverlay::Storm => env.storm,
             super::support::SkyOverlay::None => base,
-        }
+        };
+        let Some(age) = self.battle.as_ref().and_then(|b| b.flash_age()) else { return sky };
+        let (mut out, from, duration) = if age < 30 {
+            (env.flash, sky.ambient, age + 1)
+        } else {
+            (sky, env.flash.ambient, age - 29)
+        };
+        out.ambient = advance_ambient(from, out.ambient, duration, 1, env.ambient_step_1000);
+        out
     }
 }
 

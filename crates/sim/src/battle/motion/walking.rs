@@ -107,7 +107,13 @@ impl Battle {
     pub(in crate::battle) fn choose_infantry_spot(
         &mut self, ui: usize, (x, y): (i32, i32), on_bridge: bool, previous: u8, boarding: bool,
     ) -> Option<u8> {
-        let unit = self.units[ui];
+        self.choose_infantry_slot(self.units[ui].id, (x, y), on_bridge, previous, boarding)
+    }
+
+    /// A passenger is still in cargo during the final placement check.
+    pub(in crate::battle) fn choose_infantry_slot(
+        &mut self, id: u32, (x, y): (i32, i32), on_bridge: bool, previous: u8, boarding: bool,
+    ) -> Option<u8> {
         let cell = self.cell_index(x, y)?;
         let upper = on_bridge && self.high_deck_at(cell);
         let (slots, mask) = if upper {
@@ -122,7 +128,7 @@ impl Battle {
         // its current offset, including a centered map placement. There is
         // no new choice of a street quadrant when stepping into a vehicle.
         if boarding && previous <= 1 {
-            if mask.is_some() || slots.is_some_and(|s| s.blocks(previous, unit.id)) {
+            if mask.is_some() || slots.is_some_and(|s| s.blocks(previous, id)) {
                 return None;
             }
             return Some(previous);
@@ -142,7 +148,7 @@ impl Battle {
         };
         order.into_iter().find(|&s| {
             mask.is_none_or(|m| !OccupationBits::test(s, m))
-                && slots.is_none_or(|slots| !slots.blocks(s, unit.id))
+                && slots.is_none_or(|slots| !slots.blocks(s, id))
         })
     }
 

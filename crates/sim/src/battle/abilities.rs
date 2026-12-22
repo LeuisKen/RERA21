@@ -105,9 +105,22 @@ pub enum AbilityPulse {
     DelayedSpawnReady { parent: u32, child_type: u16 },
 }
 
+/// Default threat-score coefficients (Q16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreatGlobals {
+    pub my_effectiveness_q16: i64,
+    pub target_effectiveness_q16: i64,
+    pub target_special_threat_q16: i64,
+    pub target_strength_q16: i64,
+    pub target_distance_q16: i64,
+    pub enemy_house_bonus_q16: i64,
+}
+
 /// Battle-wide ability globals (from rules General / AudioVisual).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AbilityGlobals {
+    pub threat: ThreatGlobals,
+    pub hunt_ticks: Option<u32>,
     pub veteran: VeteranRules,
     pub repair: RepairGlobals,
     /// ConditionYellow millipercent (default 500 = 50%).
@@ -128,6 +141,8 @@ pub struct AbilityGlobals {
 impl Default for AbilityGlobals {
     fn default() -> Self {
         Self {
+            threat: ThreatGlobals::default(),
+            hunt_ticks: None,
             veteran: VeteranRules::default(),
             repair: RepairGlobals::default(),
             condition_yellow_1000: 500,
@@ -187,6 +202,7 @@ pub struct UnitAbilityBind {
     pub unit_repair: bool,
     pub unit_reload: bool,
     pub crewed: bool,
+    pub not_human: bool,
     pub construction_yard: bool,
     pub overpower: bool,
     pub sensors: bool,
@@ -205,6 +221,7 @@ pub struct UnitAbilityBind {
     pub attack_friendlies: bool,
     /// BerserkFriendly: immune to berserk auto / fire targeting.
     pub berserk_friendly: bool,
+    pub special_threat_q16: i32,
     /// DontScore: kill awards no organic XP.
     pub dont_score: bool,
     /// Insignificant: kill awards no organic XP.
@@ -249,7 +266,9 @@ pub struct UnitAbility {
     pub type_key: u16,
     /// First visit of this building's active animation, including restarts.
     active_since: u32,
+    pub(super) captured: bool,
     pub crewed: bool,
+    pub not_human: bool,
     pub construction_yard: bool,
     pub powers_key: u16,
     pub organic: bool,
@@ -265,6 +284,7 @@ pub struct UnitAbility {
     pub radar_invisible: bool,
     pub attack_friendlies: bool,
     pub berserk_friendly: bool,
+    pub special_threat_q16: i32,
     pub dont_score: bool,
     pub insignificant: bool,
     /// Building poweredTrait.turnedOn (actions 61 / 62). Default on.
@@ -290,7 +310,9 @@ impl Default for UnitAbility {
             purchase: 0,
             type_key: 0,
             active_since: 0,
+            captured: false,
             crewed: false,
+            not_human: false,
             construction_yard: false,
             powers_key: 0,
             organic: false,
@@ -306,6 +328,7 @@ impl Default for UnitAbility {
             radar_invisible: false,
             attack_friendlies: false,
             berserk_friendly: false,
+            special_threat_q16: 0,
             dont_score: false,
             insignificant: false,
             turned_on: true,
@@ -336,10 +359,20 @@ pub(super) struct Abilities {
     /// One-pass dock cargo index: `(carrier_id, passenger_id)`.
     scratch_pairs: Vec<(u32, u32)>,
     scratch_mutations: Vec<MutationJob>,
+    destroyed_sites: Vec<CrewSite>,
     scratch_survivors: Vec<SurvivorPlan>,
     scratch_delayed: Vec<DelayedSpawn>,
     /// Victim ids already credited for kill XP this cull window (sorted, unique).
     kill_awarded: Vec<u32>,
+}
+
+struct CrewSite {
+    unit: super::Unit,
+    width: i32,
+    height: i32,
+    captured: bool,
+    demolition: bool,
+    yard: bool,
 }
 
 impl Abilities {
@@ -475,6 +508,7 @@ impl Battle {
                 || row.veteran.has_ability(AbilityBits::RADAR_INVISIBLE),
         };
         row.crewed = bind.crewed;
+        row.not_human = bind.not_human;
         row.construction_yard = bind.construction_yard;
         row.powers_key = bind.powers_key;
         row.organic = bind.organic;
@@ -486,6 +520,7 @@ impl Battle {
         row.guard_area = bind.guard_area || row.veteran.has_ability(AbilityBits::GUARD_AREA);
         row.attack_friendlies = bind.attack_friendlies;
         row.berserk_friendly = bind.berserk_friendly;
+        row.special_threat_q16 = bind.special_threat_q16;
         row.dont_score = bind.dont_score;
         row.insignificant = bind.insignificant;
         row.radar_invisible = row.detect.radar_invisible;
@@ -562,7 +597,8 @@ impl Battle {
     /// Drain due mutation jobs (match spawns mutants).
     pub fn drain_mutations(&mut self, out: &mut Vec<MutationJob>) {
         let now = self.tick;
-        self.abilities.mutation.drain_mutations(now, out);
+        let projectiles = &self.projectiles;
+        self.abilities.mutation.drain_mutations(now, out, |id| projectiles.has_animation(id));
     }
 
     /// Drain survivor plans (match spawns crew).
@@ -1001,6 +1037,7 @@ impl Battle {
         self.abilities.mutation.enqueue_mutation(
             self.tick,
             id,
+            0,
             u.side,
             u.x,
             u.y,
@@ -1008,6 +1045,51 @@ impl Battle {
             on_bridge,
             eligible && u.kind == KIND_INFANTRY,
         )
+    }
+
+    /// Preserve the foundation before culling. A sale has its own evacuation
+    /// path. Combat losses do not depend on visibility or on rendering a wreck.
+    pub(super) fn record_crew_site(&mut self, index: usize, demolition: bool) {
+        let Some(row) = self.abilities.rows.get(index).filter(|r| r.crewed) else { return };
+        let unit = self.units[index];
+        let (width, height) = self.structure_size(unit.id).unwrap_or((1, 1));
+        self.abilities.destroyed_sites.push(CrewSite {
+            unit, width, height, captured: row.captured, demolition, yard: row.construction_yard,
+        });
+    }
+
+    /// Resolve house pricing at the loss, before a production tick can change
+    /// the price. Roll once per eligible foundation cell in map order.
+    pub fn resolve_crew_sites(&mut self, mut terms: impl FnMut(u32, u8) -> Option<(u32, u8, bool)>) {
+        let crew = self.abilities.globals.crew;
+        for site in self.abilities.destroyed_sites.drain(..) {
+            let u = site.unit;
+            let Some((refund, house, armed)) = terms(u.id, u.side) else { continue };
+            let divisor = u32::from(crew.divisor_for_side(house)) << u32::from(site.captured);
+            let Some(credit) = refund.checked_div(divisor) else { continue };
+            let mut remaining = credit.clamp(1, 5);
+            let bound = if site.demolition { 1 } else { 2 } + if site.captured { 6 } else { 0 };
+            'foundation: for y in u.y..u.y + site.height {
+                for x in u.x..u.x + site.width {
+                    if self.scenario_rng.range(0..=bound) != 1 { continue; }
+                    // The engineer draw precedes the yard check, even on a non-yard.
+                    let key = if !site.captured && self.scenario_rng.range(0..=99) < 25 && site.yard {
+                        crew.engineer
+                    } else if armed && self.scenario_rng.range(0..=99) < 15 {
+                        crew.technician
+                    } else {
+                        crew.crew_type_for_side(house)
+                    };
+                    if key == 0 { continue; }
+                    self.abilities.mutation.enqueue_survivors(SurvivorPlan {
+                        x, y, side: u.side, crew_count: 1, survivor_type: Some(key),
+                        last_is_engineer: false, veteran: false, from_building: true, source: u.id,
+                    });
+                    remaining -= 1;
+                    if remaining == 0 { break 'foundation; }
+                }
+            }
+        }
     }
 
     /// Crewed destroy / sell → queue survivor plan when gates pass.
@@ -1047,6 +1129,7 @@ impl Battle {
             y: u.y,
             side: u.side,
             crew_count: count,
+            survivor_type: None,
             last_is_engineer: self.abilities.rows[ui].construction_yard,
             veteran: allow_veteran,
             from_building: u.kind == KIND_BASE,

@@ -266,19 +266,7 @@ impl Flights {
         let Some(techno) = rules.get(aircraft) else {
             return false;
         };
-        let level = rules.flight_level_of(techno);
-        let profile = FixedWingProfile {
-            speed: techno.speed,
-            turn_step32: rules
-                .abilities(techno.index)
-                .map_or(0, |p| p.aircraft_turn_step32),
-            flight_level: if level == 0 { 500 } else { level },
-            initial_ammo: 0,
-            ammo: 0,
-            reload_ticks: 0,
-            attack_rate_ticks: 0,
-            slowdown_distance: 0,
-        };
+        let profile = pass_profile(rules, techno);
         if profile.speed == 0 {
             return false;
         }
@@ -580,7 +568,24 @@ fn ensure_next_id(battle: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut 
     advance_next_id(battle, meta, next_id)
 }
 
-fn spawn_plane(
+/// Unarmed aircraft start at cruise altitude and receive a mission waypoint.
+pub(super) fn pass_profile(rules: &Rules, techno: &crate::rules::Techno) -> FixedWingProfile {
+    let level = rules.flight_level_of(techno);
+    FixedWingProfile {
+        speed: techno.speed,
+        turn_step32: rules
+            .abilities(techno.index)
+            .map_or(0, |p| p.aircraft_turn_step32),
+        flight_level: if level == 0 { 500 } else { level },
+        initial_ammo: 0,
+        ammo: 0,
+        reload_ticks: 0,
+        attack_rate_ticks: 0,
+        slowdown_distance: 0,
+    }
+}
+
+pub(super) fn spawn_plane(
     battle: &mut Battle,
     rules: &Rules,
     meta: &mut HashMap<u32, UnitMeta>,
@@ -644,7 +649,7 @@ fn filter_cargo(rules: &Rules, infantry: &[CargoGroup]) -> VecDeque<CargoGroup> 
         .collect()
 }
 
-fn abort_plane(battle: &mut Battle, meta: &mut HashMap<u32, UnitMeta>, plane: u32) {
+pub(super) fn abort_plane(battle: &mut Battle, meta: &mut HashMap<u32, UnitMeta>, plane: u32) {
     if battle.sortie_home(plane).is_some() {
         battle.dock_sorties(&[plane]);
     } else {
@@ -658,7 +663,7 @@ fn host_usable(battle: &Battle, host: u32) -> bool {
     unit_alive(battle, host) && !battle.is_controlled(host)
 }
 
-fn unit_alive(battle: &Battle, id: u32) -> bool {
+pub(super) fn unit_alive(battle: &Battle, id: u32) -> bool {
     matches!(
         super::super::unit_by_sorted_id(battle.units(), id),
         Some(u) if u.hp > 0

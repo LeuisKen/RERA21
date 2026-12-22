@@ -8,6 +8,7 @@ mod falling;
 mod impacts;
 mod paradrop;
 mod particles;
+mod nuclear;
 mod rounds;
 mod smudges;
 mod wakes;
@@ -33,6 +34,7 @@ struct Cel {
 struct Clip {
     name: String,
     full_light: bool,
+    above_fog: bool,
     bytes: Vec<u8>,
     palette: Palette,
     first: usize,
@@ -152,6 +154,7 @@ impl Clip {
             name: name.to_owned(),
             // The alternate unit palette has a single shade. It remains at
             // native brightness even for animations that sample ground light.
+            above_fog: ini.get(name, "Layer").is_some_and(|v| v.trim().eq_ignore_ascii_case("Top")),
             full_light: sequence.is_some()
                 || flag_yes(ini.get(name, "UseNormalLight"))
                 || flag_yes(ini.get(name, "AltPalette")),
@@ -208,7 +211,16 @@ impl Playing {
             Some([x, y, z]) => crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z)),
             None => land.world_lifted(e.x, e.y, e.deck),
         };
-        let (dx, dy) = if e.kind == CombatVisualKind::BuildingDeath && self.origin.is_some() {
+        use rera21_match::battle::PowerPhase;
+        let (dx, dy) = if let CombatVisualKind::Power(phase) = e.kind {
+            let lift = match phase {
+                PowerPhase::DominatorRise => crate::motion::height_pixels(750.0),
+                PowerPhase::StormCloud { lift, .. } => i32::from(lift),
+                PowerPhase::Curtain | PowerPhase::Shield | PowerPhase::IonBlast(_) => crate::motion::height_pixels(5.0),
+                _ => 0,
+            };
+            (0, -lift)
+        } else if e.kind == CombatVisualKind::BuildingDeath && self.origin.is_some() {
             // Each blast has its own simulated world position.
             (0, 0)
         } else {
@@ -308,6 +320,13 @@ struct OreTwinkles {
     cells: Vec<(i32, i32)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Attachment {
+    Controlled,
+    Drain,
+    Permanent,
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     hidden: hidden::Hidden,
@@ -316,6 +335,8 @@ pub(super) struct Effects {
     airborne: paradrop::Airborne,
     falling: Vec<falling::Loss>,
     fall_shadow: OnceCell<super::CachedSprite>,
+    berserk: OnceCell<Option<[u8; 3]>>,
+    curtain: [OnceCell<Option<[u8; 3]>>; 2],
     bursts: impacts::Bursts,
     detail: detail::ParticleDetail,
     particles: particles::Clouds,
@@ -324,14 +345,16 @@ pub(super) struct Effects {
     wakes: wakes::Wakes,
     clips: HashMap<String, Option<Rc<Clip>>>,
     grips: HashMap<usize, Option<Rc<Clip>>>,
+    nuclear: nuclear::Missiles,
     vehicle_blasts: Vec<Playing>,
     ground: Vec<Playing>,
     active: Vec<Playing>,
+    top: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
     fire_points: HashMap<String, Vec<(i32, i32)>>,
     fires: Option<Vec<Rc<Clip>>>,
     bomb: Option<Option<Rc<Clip>>>,
-    attached: [Option<Option<Rc<Clip>>>; 2],
+    attached: [Option<Option<Rc<Clip>>>; 3],
     link_frames: Option<u32>,
     flicker: u32,
     chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
@@ -352,7 +375,7 @@ fn charge_frame(tick: u32, duration: u32, left: u32, rate: u32) -> usize {
     (stage.min(5) * 2 + phase) as usize
 }
 
-fn death_name(rules: &Ini, code: u8) -> Option<&str> {
+pub(crate) fn death_name(rules: &Ini, code: u8) -> Option<&str> {
     let key = match code {
         3 => "InfantryExplode",
         4 => "FlamingInfantry",
@@ -415,6 +438,7 @@ impl Art {
         self.effects.vehicle_blasts.retain(keep);
         self.effects.ground.retain(keep);
         self.effects.active.retain(keep);
+        self.effects.top.retain(keep);
         self.effects.wakes.expire(now);
         self.effects.airborne.expire(now);
         self.expire_strikes(now);
@@ -456,6 +480,54 @@ impl Art {
         paint_at(c, &mut self.effects.drawn, clip, host, frame, at, Some((light, cell)));
     }
 
+    /// ColorAdd entries are packed RGB565 channels in declaration order.
+    fn color_add(&self, field: &str) -> Option<[u8; 3]> {
+        let index = self.rules.get("AudioVisual", field)?.trim().parse::<usize>().ok()?;
+        let (_, value) = self.rules.section("ColorAdd")?.get(index)?;
+        let mut channels = value.split(',').map(|v| v.trim().parse::<u8>().ok());
+        Some([
+            channels.next()??.min(31) << 3,
+            channels.next()??.min(63) << 2,
+            channels.next()??.min(31) << 3,
+        ])
+    }
+
+    pub(crate) fn berserk_color(&self) -> Option<[u8; 3]> {
+        *self.effects.berserk.get_or_init(|| self.color_add("BerserkColor"))
+    }
+
+    pub(crate) fn curtain_color(&self, force: bool) -> Option<[u8; 3]> {
+        *self.effects.curtain[usize::from(force)].get_or_init(|| {
+            self.color_add(if force { "ForceShieldColor" } else { "IronCurtainColor" })
+        })
+    }
+
+    fn power_clip(&mut self, lib: &Library, phase: rera21_match::battle::PowerPhase) -> Option<Rc<Clip>> {
+        use rera21_match::battle::PowerPhase::*;
+        let (field, variant) = match phase {
+            Curtain => ("IronCurtainInvokeAnim", 0),
+            Shield => ("ForceShieldInvokeAnim", 0),
+            DominatorRise => ("DominatorFirstAnim", 0),
+            DominatorStrike => ("DominatorSecondAnim", 0),
+            StormCloud { variant, .. } => ("WeatherConClouds", variant),
+            StormBolt(i) => ("WeatherConBolts", i),
+            StormImpact => ("WeatherConBoltExplosion", 0),
+            MissileLaunch => ("NukeTakeOff", 0),
+            WarheadIntro => return self.clip(lib, "NUKEBALL"),
+            Warhead => {
+                let wh = self.rules.get("SpecialWeapons", "NukeWarhead")?.trim();
+                let name = self.rules.get(wh, "AnimList")?.split(',').next()?.trim();
+                return self.clip(lib, &name.to_owned());
+            }
+            IonBlast(_) => ("IonBlast", 0),
+            Mutate => return None,
+            Reveal | ShieldFading | StormStart | SpyCamera => return None,
+        };
+        let name = self.rules.get("General", field)?.split(',').nth(usize::from(variant))?.trim();
+        if let Some(clip) = self.effects.clips.get(name) { return clip.clone(); }
+        self.clip(lib, &name.to_owned())
+    }
+
     fn clip(&mut self, lib: &Library, name: &str) -> Option<Rc<Clip>> {
         let key = name.trim();
         if let Some(cached) = self.effects.clips.get(key) {
@@ -475,6 +547,21 @@ impl Art {
             .and_then(|p| Clip::load(lib, &self.art_ini, key, p, None))
             .map(Rc::new);
         self.effects.clips.insert(key.to_owned(), clip.clone());
+        clip
+    }
+
+    fn mutation_clip(&mut self, lib: &Library, owner: u8) -> Option<Rc<Clip>> {
+        let name = death_name(&self.rules, 9)?.trim();
+        let paint = self.paint(owner);
+        let key = format!("{name}:MakeInfantry:{}", paint.0);
+        if let Some(cached) = self.effects.clips.get(&key) {
+            return cached.clone();
+        }
+        // The final cels contain the new infantry, so the entire sequence
+        // uses the owning house's unit palette, including the initial flash.
+        let palette = self.house_palettes.get(paint.0)?.clone();
+        let clip = Clip::load(lib, &self.art_ini, name, palette, None).map(Rc::new);
+        self.effects.clips.insert(key, clip.clone());
         clip
     }
 
@@ -573,11 +660,14 @@ impl Art {
         land: Option<&Terrain>,
     ) {
         let clip = match event.kind {
+            CombatVisualKind::Power(phase) => self.power_clip(lib, phase),
             // Self-warp and sphere relocation use the same configured ring
             // at both endpoints. Audio distinguishes arrival from departure.
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => self.chrono_clip(lib, "WarpOut"),
             CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
-            CombatVisualKind::RotaryReport { .. } | CombatVisualKind::BunkerWalls { .. } => return,
+            CombatVisualKind::ReactorTransfer { .. }
+            | CombatVisualKind::RotaryReport { .. }
+            | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
             CombatVisualKind::ChronoBlast { destination } =>
                 self.chrono_clip(lib, if destination { "ChronoBlastDest" } else { "ChronoBlast" }),
@@ -591,9 +681,11 @@ impl Art {
                 return;
             }
             CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
-            CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
+            CombatVisualKind::ImpactDebris | CombatVisualKind::VehicleDeath
+            | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
                 self.combat_loss_prepared(lib, event, id, plan)
             }),
+            CombatVisualKind::InfantryMutation { owner, .. } => self.mutation_clip(lib, owner),
             CombatVisualKind::InfantryDeath(code @ (1 | 2)) => {
                 let wet = event.deck == 0 && land.is_some_and(|l|
                     l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER);
@@ -612,10 +704,16 @@ impl Art {
                 clip,
                 origin: match event.kind {
                     CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
+                    | CombatVisualKind::InfantryMutation { position, .. }
                     | CombatVisualKind::WarpArrival { position, .. } => Some(position),
                     _ => loss.map(|l| l.origin),
                 },
-                animation_id: loss.map_or(0, |l| l.explosion_id),
+                animation_id: match event.kind {
+                    CombatVisualKind::InfantryMutation { animation, .. }
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormCloud { animation, .. })
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::IonBlast(animation)) => animation,
+                    _ => loss.map_or(0, |l| l.explosion_id),
+                },
                 animation_age: 0,
                 delay: 0,
             };
@@ -625,6 +723,7 @@ impl Art {
                 }
                 CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } | CombatVisualKind::WarpAway =>
                     self.effects.ground.push(playing),
+                _ if playing.clip.above_fog => self.effects.top.push(playing),
                 _ => self.effects.active.push(playing),
             }
         }
@@ -702,6 +801,13 @@ impl Art {
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }
 
+    pub(crate) fn paint_top_effects(
+        &mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32, light: FrameLight<'_>,
+    ) {
+        let fx = &mut self.effects;
+        fx.top.retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+    }
+
     pub(crate) fn control_flash(&mut self) -> u32 {
         *self.effects.link_frames.get_or_insert_with(|| {
             self.rules.get("CombatDamage", "MindControlAttackLineFrames")
@@ -710,11 +816,15 @@ impl Art {
     }
 
     pub(crate) fn paint_attached(
-        &mut self, c: &mut Canvas, lib: &Library, id: u32, tick: u32, pos: (i32, i32), drain: bool,
+        &mut self, c: &mut Canvas, lib: &Library, id: u32, tick: u32, pos: (i32, i32), kind: Attachment,
     ) {
-        let index = usize::from(drain);
+        let index = kind as usize;
         if self.effects.attached[index].is_none() {
-            let key = if drain { "DrainAnimationType" } else { "ControlledAnimationType" };
+            let key = match kind {
+                Attachment::Controlled => "ControlledAnimationType",
+                Attachment::Drain => "DrainAnimationType",
+                Attachment::Permanent => "PermaControlledAnimationType",
+            };
             let name = self.rules.get("CombatDamage", key).map(|s| s.trim().to_owned());
             self.effects.attached[index] = Some(name.and_then(|n| self.clip(lib, &n)));
         }

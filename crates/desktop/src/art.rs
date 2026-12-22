@@ -3,7 +3,7 @@
 mod building;
 pub(crate) use building::depth::Profile as StructureDepth;
 mod effects;
-pub(crate) use effects::LossArt;
+pub(crate) use effects::{Attachment, LossArt, death_name};
 pub(crate) use effects::hidden::Cover;
 mod flight;
 mod house_ramp;

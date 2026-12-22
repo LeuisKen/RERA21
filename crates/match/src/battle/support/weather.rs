@@ -1,6 +1,6 @@
 //! LightningStorm: deferment → manifest → cloud bolts with scatter.
 
-use rera21_sim::battle::Battle;
+use rera21_sim::battle::{Battle, PowerPhase};
 
 use super::powers::{PowerGlobals, Powers};
 use crate::rules::Rules;
@@ -25,6 +25,9 @@ pub(super) struct WeatherGlobals {
     pub separation: i32,
     pub warhead: String,
     pub cloud_ticks: Vec<u32>,
+    pub strike_ticks: Vec<u32>,
+    pub bolt_count: usize,
+    pub cloud_lift: u16,
 }
 
 impl WeatherGlobals {
@@ -48,6 +51,9 @@ impl WeatherGlobals {
             separation: separation.unwrap_or(DEFAULT_SEPARATION).max(0),
             warhead: warhead.to_string(),
             cloud_ticks: Vec::new(),
+            strike_ticks: Vec::new(),
+            bolt_count: 0,
+            cloud_lift: 0,
         }
     }
 }
@@ -56,8 +62,8 @@ impl WeatherGlobals {
 struct Cloud {
     x: i32,
     y: i32,
-    duration: u32,
-    left: u32,
+    animation: u64,
+    strike_at: Option<u32>,
 }
 
 enum StormState {
@@ -72,8 +78,7 @@ pub(super) struct LightningEffect {
     state: StormState,
     start_left: u32,
     end_left: u32,
-    next_direct: u32,
-    next_scatter: u32,
+
     clouds: Vec<Cloud>,
 }
 
@@ -90,8 +95,7 @@ impl LightningEffect {
             state: StormState::Approaching,
             start_left: g.deferment,
             end_left: g.duration,
-            next_direct: 0,
-            next_scatter: 0,
+
             clouds: Vec::new(),
         }
     }
@@ -102,126 +106,77 @@ impl LightningEffect {
         battle: &mut Battle,
         rules: &Rules,
         globals: &PowerGlobals,
-        powers: &mut Powers,
+        _powers: &mut Powers,
     ) -> bool {
         let g = &globals.weather;
-        match self.state {
-            StormState::Approaching => {
-                if self.start_left > 0 {
-                    self.start_left -= 1;
-                } else {
-                    self.state = StormState::Manifesting;
-                }
+        if !self.visible() {
+            if self.start_left > 0 {
+                self.start_left -= 1;
+                return false;
             }
-            StormState::Manifesting => {}
+            self.state = StormState::Manifesting;
+            if g.deferment > 0 {
+                battle.detection_set_storm(self.side, true);
+            }
+            battle.power_visual(self.side, self.x, self.y, PowerPhase::StormStart);
         }
-        if matches!(self.state, StormState::Manifesting) {
-            if self.end_left > 0 {
-                self.end_left -= 1;
-                if self.next_direct > 0 {
-                    self.next_direct -= 1;
-                }
-                if self.next_direct == 0 {
-                    self.next_direct = g.hit_delay;
-                    self.spawn_cloud(self.x, self.y, g, powers);
-                }
-                if self.next_scatter > 0 {
-                    self.next_scatter -= 1;
-                }
-                if self.next_scatter == 0 {
-                    self.next_scatter = g.scatter_delay;
-                    if let Some((sx, sy)) = self.pick_scatter(battle, g, powers) {
-                        self.spawn_cloud(sx, sy, g, powers);
-                    }
-                }
+
+        // Newest clouds discharge first. Only the active storm produces new
+        // clouds. Existing ones finish their animation after the weather clears.
+        for cloud in self.clouds.iter_mut().rev() {
+            let Some(age) = battle.impact_logic_age(cloud.animation) else {
+                cloud.animation = 0;
+                continue;
+            };
+            if !cloud.strike_at.is_some_and(|strike| age >= strike) { continue; }
+            cloud.strike_at = None;
+            let (x, y) = (cloud.x, cloud.y);
+            if g.bolt_count != 0 {
+                let variant = battle.power_variant(g.bolt_count) as u16;
+                battle.power_visual(self.side, x, y, PowerPhase::StormBolt(variant));
             }
-            let damage = self.resolve_damage(rules, g);
-            let mut i = 0;
-            while i < self.clouds.len() {
-                if self.clouds[i].left == 0 {
-                    self.clouds.swap_remove(i);
-                    continue;
-                }
-                self.clouds[i].left -= 1;
-                if self.clouds[i].left == self.clouds[i].duration / 2 {
-                    let (cx, cy) = (self.clouds[i].x, self.clouds[i].y);
-                    let tick = battle.tick_count();
-                    let verses = rules
-                        .warhead(&g.warhead)
-                        .map(|wh| wh.verses.as_slice())
-                        .unwrap_or(&[]);
-                    if let Some(id) = battle.power_occupant(cx, cy) {
-                        // allows_hit dedups same victim within the tick; firer
-                        // unit id stays 0 (no cloud techno). Side is storm owner.
-                        if powers.allows_hit(id, tick) {
-                            let _ = battle.power_damage_versed(
-                                id, damage, 0, self.side, verses,
-                            );
-                        }
-                    }
-                }
-                // Drop on the expiry tick so the last cloud does not hold the
-                // ion sky for an extra zero-life frame.
-                if self.clouds[i].left == 0 {
-                    self.clouds.swap_remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            if self.clouds.is_empty() && self.end_left == 0 {
-                return true;
+            battle.power_visual(self.side, x, y, PowerPhase::StormImpact);
+            if let Some(wh) = rules.warhead(&g.warhead) {
+                super::strikes::power_blast(battle, self.side, 0, x, y, g.damage, wh);
             }
         }
-        false
+        self.clouds.retain(|cloud| cloud.animation != 0);
+        if self.end_left == 0 { return self.clouds.is_empty(); }
+        self.end_left -= 1;
+        let frame = battle.tick_count();
+        if frame.is_multiple_of(g.hit_delay.max(1)) {
+            self.spawn_cloud(self.x, self.y, g, battle);
+        }
+        if g.scatter_delay != 0 && g.cell_spread > 0 && frame.is_multiple_of(g.scatter_delay)
+            && let Some((x, y)) = self.pick_scatter(battle, g) {
+            self.spawn_cloud(x, y, g, battle);
+        }
+        self.end_left == 0 && self.clouds.is_empty()
     }
 
-    fn resolve_damage(&self, rules: &Rules, g: &WeatherGlobals) -> i32 {
-        if g.warhead.is_empty() {
-            return g.damage;
-        }
-        // Prefer warhead-only path: damage stays from LightningDamage.
-        let _ = rules.warhead(&g.warhead);
-        g.damage
-    }
-
-    fn spawn_cloud(&mut self, x: i32, y: i32, g: &WeatherGlobals, powers: &mut Powers) {
-        let duration = match g.cloud_ticks.as_slice() {
-            [] => DEFAULT_CLOUD_TICKS,
-            [v] => *v,
-            ticks => ticks[powers.next_rand((ticks.len()-1) as u32) as usize],
+    fn spawn_cloud(&mut self, x: i32, y: i32, g: &WeatherGlobals, battle: &mut Battle) {
+        let (index, duration) = if g.cloud_ticks.is_empty() {
+            (0, DEFAULT_CLOUD_TICKS)
+        } else {
+            let i = battle.power_variant(g.cloud_ticks.len());
+            (i, g.cloud_ticks[i])
         };
-        self.clouds.push(Cloud {
-            x,
-            y,
-            duration,
-            left: duration,
+        if duration == 0 { return; }
+        let strike_at = g.strike_ticks.get(index).copied().unwrap_or(duration / 2 + 1);
+        let animation = battle.admit_weather_cloud(duration);
+        self.clouds.push(Cloud { x, y, animation, strike_at: Some(strike_at) });
+        battle.power_visual(self.side, x, y, PowerPhase::StormCloud {
+            variant: index as u16, lift: g.cloud_lift, animation,
         });
     }
 
-    fn pick_scatter(
-        &self,
-        battle: &Battle,
-        g: &WeatherGlobals,
-        powers: &mut Powers,
-    ) -> Option<(i32, i32)> {
-        let half = g.cell_spread / 2;
-        if half <= 0 {
-            return None;
-        }
-        // Up to 16 attempts with deterministic RNG.
-        for _ in 0..16 {
-            let dx = powers.next_rand((half * 2) as u32) as i32 - half;
-            let dy = powers.next_rand((half * 2) as u32) as i32 - half;
-            let x = self.x.saturating_add(dx);
-            let y = self.y.saturating_add(dy);
-            if !battle.power_in_bounds(x, y) {
-                continue;
-            }
-            let sep = g.separation;
-            let far = self.clouds.iter().all(|c| {
-                (c.x - x).abs().max((c.y - y).abs()) >= sep
-            });
-            if far {
+    fn pick_scatter(&self, battle: &mut Battle, g: &WeatherGlobals) -> Option<(i32, i32)> {
+        let half = (g.cell_spread / 2) as u32;
+        for _ in 0..3 {
+            let x = self.x.saturating_add(battle.power_scatter(half));
+            let y = self.y.saturating_add(battle.power_scatter(half));
+            if battle.power_in_bounds(x, y) && self.clouds.iter().all(|c|
+                (c.x - x).abs() + (c.y - y).abs() >= g.separation) {
                 return Some((x, y));
             }
         }
@@ -267,12 +222,19 @@ mod tests {
         assert!(!fx.visible(), "still approaching at zero deferment");
         assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers)); // → manifest
         assert!(fx.visible(), "manifest starts ion sky profile");
-        assert_eq!(fx.clouds[0].duration, DEFAULT_CLOUD_TICKS);
-        for _ in 0..DEFAULT_CLOUD_TICKS-1 {
+        battle.set_campaign(true);
+        let cloud = fx.clouds[0].animation;
+        for _ in 0..DEFAULT_CLOUD_TICKS {
+            battle.tick();
             assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         }
+        assert!(battle.impact_age(cloud).is_some());
         assert!(fx.visible());
-        assert!((0..8).any(|_| fx.tick(&mut battle,&rules,&globals,&mut powers)));
+        assert!((0..16).any(|_| {
+            battle.tick();
+            fx.tick(&mut battle, &rules, &globals, &mut powers)
+        }));
+        assert_eq!(battle.impact_age(cloud), None);
     }
 
     #[test]
@@ -299,27 +261,21 @@ mod tests {
         };
         let mut powers = Powers::default();
 
-        // Deferment 0 → manifest + spawn on first tick; cloud left 4→3, end_left→0.
+        battle.set_campaign(true);
         assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
         assert!(fx.visible());
         assert_eq!(fx.clouds.len(), 1);
-        assert_eq!(fx.clouds[0].left, 3);
+        let animation = fx.clouds[0].animation;
         assert_eq!(fx.end_left, 0);
-
-        // Still alive while left counts down (3→2→1).
-        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
-        assert_eq!(fx.clouds[0].left, 2);
-        assert!(fx.visible());
-        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
-        assert_eq!(fx.clouds[0].left, 1);
-        assert!(fx.visible());
-
-        // Expiry tick: left 1→0 removes the last cloud and finishes — sky restores now,
-        // not one zero-life frame later.
-        assert!(
-            fx.tick(&mut battle, &rules, &globals, &mut powers),
-            "last cloud expiry must finish the storm on the same tick"
-        );
+        for age in 0..4 {
+            battle.tick();
+            assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
+            assert_eq!(battle.impact_age(animation), Some(age));
+            assert_eq!(fx.clouds[0].strike_at.is_none(), age == 3);
+        }
+        battle.tick();
+        assert!(fx.tick(&mut battle, &rules, &globals, &mut powers));
+        assert_eq!(battle.impact_age(animation), None);
         assert!(fx.clouds.is_empty());
         assert_eq!(fx.end_left, 0);
     }

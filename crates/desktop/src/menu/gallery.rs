@@ -23,7 +23,7 @@ pub const CREDITS_RA2: &str = "credits.txt";
 /// Yuri's Revenge credits text.
 pub const CREDITS_YURI: &str = "creditsmd.txt";
 
-const CREDITS_COLOR: [u8; 4] = [255, 214, 0, 255];
+const CREDITS_COLOR: [u8; 4] = super::YELLOW;
 const CREDITS_SIZE: u32 = 18;
 const CREDITS_LINE_H: i32 = 22;
 /// Scroll speed in logical pixels per second (upward).

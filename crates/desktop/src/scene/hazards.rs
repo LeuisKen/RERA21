@@ -1,7 +1,7 @@
 //! Attached status markers follow the visible carrier, including movement.
 
 use super::{KIND_BASE, Snapshot, unit_by_id, unit_in_view};
-use crate::art::Art;
+use crate::art::{Art, Attachment};
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::motion::Pose;
@@ -35,7 +35,15 @@ pub(super) fn draw_charges(
                     super::beams::draw_control(c, (origin.x, origin.y - 15), position, color, age);
                 }
             }
-            art.paint_attached(c, lib, target, age, position, false);
+            art.paint_attached(c, lib, target, age, position, Attachment::Controlled);
+        }
+    }
+    for (id, age) in session.visible_permanent_control() {
+        if let Some(pose) = crate::input::pose_by_id(poses, id)
+            && let Some(unit) = unit_by_id(snap.units, id) {
+            let tid = super::unit_type_id_ref(unit);
+            let top = art.pips.strip_baseline(pose.y, unit.kind, tid);
+            art.paint_attached(c, lib, id, age, (pose.x, top), Attachment::Permanent);
         }
     }
     for (source, target, slot, color, elapsed) in session.visible_magnets() {
@@ -57,7 +65,7 @@ pub(super) fn draw_charges(
     }
     for (source, _) in session.visible_drains() {
         if let Some(pose) = crate::input::pose_by_id(poses, source) {
-            art.paint_attached(c, lib, source, snap.tick, (pose.x, pose.y), true);
+            art.paint_attached(c, lib, source, snap.tick, (pose.x, pose.y), Attachment::Drain);
         }
     }
     for pose in poses {

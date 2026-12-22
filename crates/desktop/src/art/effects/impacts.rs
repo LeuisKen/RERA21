@@ -145,14 +145,17 @@ impl Art {
     /// Flash brightness runs on the independent light clock.
     pub(crate) fn sync_impact_clocks(&mut self, mut age: impl FnMut(u64) -> Option<u32>) {
         self.effects.rounds.sync_flashes(&mut age);
-        self.effects.vehicle_blasts.retain_mut(|blast| {
+        let mut sync = |blast: &mut super::Playing| {
             if blast.animation_id == 0 {
                 return true;
             }
             let Some(current) = age(blast.animation_id) else { return false };
             blast.animation_age = current;
             true
-        });
+        };
+        self.effects.vehicle_blasts.retain_mut(&mut sync);
+        self.effects.top.retain_mut(&mut sync);
+        self.effects.active.retain_mut(sync);
         let bursts = &mut self.effects.bursts;
         for event in bursts.events.iter_mut().chain(&mut bursts.airborne) {
             if event.animation_id != 0 {

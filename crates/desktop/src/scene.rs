@@ -93,7 +93,8 @@ pub fn accept_effects(
             let braced = deployed.binary_search(&unit.id).is_ok();
             let wet = shot.source_lift == 0
                 && land.surface(shot.x, shot.y) == crate::terrain::SURFACE_WATER;
-            art.note_infantry_fire(lib, unit, shot, braced, wet);
+            let release = samples.infantry_release(shot);
+            art.note_infantry_fire(lib, unit, shot, braced, wet, release);
         }
         if shot.beam.is_some() {
             continue;
@@ -215,6 +216,8 @@ pub fn draw(
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
     if let Some(session) = session {
         art.paint_refinery_smoke(c, lib, land, cam, session);
+        art.paint_gas(c, lib, cam, session);
+        art.paint_nuclear(c, lib, cam, session, snap.tick);
     }
     // At takeoff the exhaust covers the foot of the emerging rocket.
     art.paint_rockets(c, lib, land, cam, snap.tick);
@@ -238,11 +241,13 @@ pub fn draw(
         hazards::draw_charges(c, lib, art, &snap, poses, s, &markers.selected);
     }
     art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
-    finish_world(c, fog, &markers, art, cargo, session);
+    fog.apply(c);
+    art.paint_top_effects(c, land, cam, snap.tick, light);
+    finish_world(c, &markers, art, cargo, session);
     if let Some(session) = session {
         ranges::draw(c, land, state, input, cam, &snap, art, session, range_frame);
         let armed = match &input.mode {
-            Mode::Support(key) => session.chrono_preview(key, false),
+            Mode::Support(key) => session.support_preview(key),
             Mode::ChronoTarget { key, .. } => session.chrono_preview(key, true),
             _ => None,
         };
@@ -564,8 +569,15 @@ fn draw_units<'a>(
             } else {
                 (1, 1)
             };
-            let designation = session.filter(|s| s.designated_targets().any(|(_,target)| target == unit.id))
-                .and_then(|_| art.designation_color());
+            let curtain = session.and_then(|s| s.curtain_tint(unit.id));
+            let designation = if let Some((force, _)) = curtain {
+                art.curtain_color(force)
+            } else if session.is_some_and(|s| s.is_berserk(unit.id)) {
+                art.berserk_color()
+            } else {
+                session.filter(|s| s.designated_targets().any(|(_,target)| target == unit.id))
+                    .and_then(|_| art.designation_color())
+            };
             if let Some((img, ox, oy)) =
                 unit_sprite(lib, art, unit, pose, poses, snap.tick, session, type_id)
             {
@@ -623,7 +635,10 @@ fn draw_units<'a>(
                     opacity
                 };
                 let mut gain = light.body_in_shade(land, unit, pose.flash_q8, shade);
-                gain.designation = designation;
+                if let Some((_, intensity)) = curtain {
+                    gain.curtain(intensity);
+                }
+                gain.designation = designation.filter(|mask| *mask != [0; 3]);
                 if unit.kind == KIND_BASE {
                     let lift = i32::from(land.z_at(unit.x, unit.y)) * HALF_H;
                     walls.blit_structure(c, img, at, lift, gain, opacity);
@@ -692,13 +707,11 @@ fn draw_units<'a>(
 
 fn finish_world(
     c: &mut Canvas,
-    fog: &Fog,
     markers: &UnitMarkers<'_>,
     art: &Art,
     cargo: &[CargoDto],
     session: Option<&BattleSession>,
 ) {
-    fog.apply(c);
     if markers.selected.is_empty() && markers.inspected.is_none() && markers.hover.is_none() {
         return;
     }
@@ -786,7 +799,8 @@ impl HoverPick {
         let (x, y) = input.hover;
         Self {
             surface: None,
-            point: (input.drag.is_none() && in_battlefield(x, y)).then_some((x, y)),
+            point: (input.drag.is_none() && in_battlefield(x, y)
+                && !matches!(input.mode, Mode::Support(_) | Mode::ChronoTarget { .. })).then_some((x, y)),
             front: None,
             score: None,
         }
@@ -1004,7 +1018,7 @@ fn infantry_windup(
         return None;
     }
     let session = session?;
-    let stage = session.infantry_fire_stage(unit.id);
+    let stage = session.infantry_fire_pose(unit.id);
     let motion = if stage.is_none() { session.flight_infantry_pose(unit.id) } else { None };
     if stage.is_none() && motion.is_none() {
         if unit.stride>0 || unit.air_height>0 {return None;}
@@ -2390,12 +2404,14 @@ mod tests {
             <[u8; 4]>::try_from(&c.pixels[i..i + 4]).unwrap()
         };
         canvas.clear(WHITE);
-        finish_world(&mut canvas, &fog, &markers, &art, &[], None);
+        fog.apply(&mut canvas);
+        finish_world(&mut canvas, &markers, &art, &[], None);
         assert_eq!(pixel(&canvas, ORIGIN_X), [0, 255, 0, 255]);
         assert_eq!(pixel(&canvas, ORIGIN_X + 120), [0, 0, 0, 255]);
         markers.hover = None;
         canvas.clear(WHITE);
-        finish_world(&mut canvas, &fog, &markers, &art, &[], None);
+        fog.apply(&mut canvas);
+        finish_world(&mut canvas, &markers, &art, &[], None);
         assert_eq!(pixel(&canvas, ORIGIN_X), [0, 0, 0, 255]);
     }
 

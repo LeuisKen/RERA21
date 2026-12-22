@@ -89,7 +89,7 @@ const ARROW_BTN_H: i32 = 22;
 const DROP_FLOOR: i32 = 287;
 
 const BORDER: [u8; 4] = [140, 200, 230, 255];
-const YELLOW: [u8; 4] = [255, 214, 0, 255];
+use super::YELLOW;
 const FILL: [u8; 4] = [12, 20, 36, 220];
 const FILL_HOT: [u8; 4] = [28, 44, 72, 230];
 const DROP_BG: [u8; 4] = [8, 14, 28, 245];

@@ -583,7 +583,10 @@ impl Battle {
     /// Animation stage for a live infantry attack, including its release
     /// step. The renderer can sample repeatedly without advancing combat.
     pub fn infantry_fire_stage(&self, id: u32) -> Option<u16> {
-        let ui = self.index_of(id)?;
+        self.infantry_windup_at(self.index_of(id)?).map(|(stage, _, _)| stage)
+    }
+
+    fn infantry_windup_at(&self, ui: usize) -> Option<(u16, u8, bool)> {
         let a = &self.agents[ui];
         if a.scan.firing_at_id == 0
             || a.scan.fire_at < self.tick
@@ -592,14 +595,16 @@ impl Battle {
         {
             return None;
         }
-        let delay = if a.motion.jet != 0 {
-            self.jet_profile(ui).ground_fire_up
+        let (slot, delay) = if a.motion.jet != 0 {
+            (0, self.jet_profile(ui).ground_fire_up)
+        } else if let Some(slot) = a.scan.discharge_slot {
+            (slot, u16::try_from(a.ballistics[usize::from(slot)].infantry_discharge[0]).ok()?)
         } else {
             let ti = self.index_of(a.scan.firing_at_id)?;
             let (slot, _) = self.select_engage_weapon(ui, ti)?;
-            a.ballistics[usize::from(slot)].contact_fire_up
+            (slot, a.ballistics[usize::from(slot)].contact_fire_up)
         };
-        Some(delay.saturating_sub((a.scan.fire_at - self.tick) as u16))
+        Some((delay.saturating_sub((a.scan.fire_at - self.tick) as u16), slot, false))
     }
 
     /// Reached only after the usual range, aim and target tests. The caller

@@ -957,7 +957,8 @@ impl<'a> SectionIndex<'a> {
         let impact_ids = map
             .iter()
             .filter(|(_, entries)| {
-                entries.iter().any(|(key, _)| eq_key(key, "AnimList") || eq_key(key, "Bright"))
+                entries.iter().any(|(key, _)| eq_key(key, "AnimList") || eq_key(key, "Bright")
+                    || eq_key(key, "MaxDebris") || eq_key(key, "MinDebris"))
             })
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
@@ -1045,6 +1046,25 @@ fn ingest_types(
     }
 }
 
+/// Body timing belongs to an action, not to the weapon name. A secondary
+/// weapon without a dedicated strip uses the corresponding primary action.
+fn bind_infantry_action(
+    lookup: &SectionIndex<'_>, section: &str, secondary: bool, weapon: &mut Weapon,
+) {
+    let release = |main, alternate, frames| {
+        let own_strip = secondary
+            && lookup.value(section, frames).and_then(parse_u16_clamped).is_some_and(|n| n > 0);
+        lookup.value(section, if own_strip { alternate } else { main })
+            .and_then(|raw| raw.trim().parse::<i16>().ok()).unwrap_or(0)
+    };
+    weapon.ballistics.infantry_discharge = [
+        release("FireUp", "SecondaryFire", "SecondaryFireFrames"),
+        release("FireProne", "SecondaryProne", "SecondaryProneFrames"),
+    ];
+    weapon.ballistics.contact_fire_up = lookup.value(section, "FireUp")
+        .and_then(parse_u16_clamped).unwrap_or(0);
+}
+
 fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: bool) -> Techno {
     let section = id.as_str();
     let strength = parse_i32_floor(lookup.value(section, "Strength").unwrap_or("")).unwrap_or(0);
@@ -1095,8 +1115,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         if let Some(weapon) = weapon {
             weapon.ballistics.mount = weapons::mount(lookup, section, slot != 0, kind == 2);
             if kind == rera21_sim::battle::KIND_INFANTRY {
-                weapon.ballistics.contact_fire_up = lookup.value(section, "FireUp")
-                    .and_then(parse_u16_clamped).unwrap_or(0);
+                bind_infantry_action(lookup, section, slot != 0, weapon);
             }
         }
     }
