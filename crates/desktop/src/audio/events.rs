@@ -44,6 +44,8 @@ struct UnitSounds {
     capture: Option<Id>,
     capture_eva: Option<[Option<Id>; 3]>,
     needs_engineer: bool,
+    turret_rotate: Option<Id>,
+    mind_cleared: Option<Id>,
     working: Option<Id>,
     not_working: Option<Id>,
     deploy: Option<Id>,
@@ -205,6 +207,7 @@ pub(super) struct Cues {
     actors: HashMap<u32, Actor>,
     loops: HashMap<u32, Play>,
     activities: BTreeMap<u32, (Id, Option<Play>)>,
+    turning: BTreeMap<u32, Play>,
     charges: HashMap<u32, Option<Play>>,
     charge_tick: Option<Id>,
     last_cue: u32,
@@ -355,7 +358,7 @@ impl Cues {
                     continue;
                 }
                 let k = key.as_bytes();
-                if !k.first().is_some_and(|ch| b"VvMmDdUuCcAaPpSsEeLlIiWwNn".contains(ch)) {
+                if !k.first().is_some_and(|ch| b"VvMmDdUuCcAaPpSsEeLlIiWwNnTt".contains(ch)) {
                     continue;
                 }
                 let dest = match key.to_ascii_lowercase().as_str() {
@@ -379,6 +382,8 @@ impl Cues {
                         continue;
                     }
                     "voicecapture" => &mut sounds.capture,
+                    "turretrotatesound" => &mut sounds.turret_rotate,
+                    "mindclearedsound" => &mut sounds.mind_cleared,
                     "workingsound" => &mut sounds.working,
                     "notworkingsound" => &mut sounds.not_working,
                     "captureevaevent" => {
@@ -570,6 +575,7 @@ impl Audio {
         self.cues.falling.clear();
         self.cues.wrecks.clear();
         self.cues.activities.clear();
+        self.cues.turning.clear();
         self.send(Command::Clear);
     }
 
@@ -1051,6 +1057,37 @@ impl Audio {
                 }
                 return;
             }
+            CombatVisualKind::TurretMotion { turning } => {
+                let id = event.target;
+                self.stop_turret(id);
+                if turning
+                    && let Some(cue) = self.cues.actors.get(&id).and_then(|a| a.turret_rotate)
+                    && let Some(p) = self.spatial(cue, Origin::Turret(id), (event.x, event.y), land, cam)
+                {
+                    self.cues.turning.insert(id, p);
+                    self.send(Command::Play(p));
+                }
+                return;
+            }
+            CombatVisualKind::ControlTaken { previous_side } => {
+                if !self.cues.observer && (previous_side == 0 || event.side == 0) {
+                    self.at(self.cues.general.get("yurimindcontrolsound").copied(),
+                        Origin::Actor(event.target), event.x, event.y, land, cam);
+                }
+                return;
+            }
+            CombatVisualKind::ControlReleased => {
+                let cue = ty.and_then(|name| get(&self.cues.units, name))
+                    .and_then(|s| s.mind_cleared)
+                    .or_else(|| self.cues.general.get("mindclearedsound").copied());
+                self.at(cue, Origin::Actor(event.target), event.x, event.y, land, cam);
+                return;
+            }
+            CombatVisualKind::ControlOverload => {
+                self.at(self.cues.general.get("mastermindoverloaddeathsound").copied(),
+                    Origin::Actor(event.target), event.x, event.y, land, cam);
+                return;
+            }
             CombatVisualKind::ReactorTransfer { entering, x, y } => {
                 let key = if entering { "enterbioreactorsound" } else { "leavebioreactorsound" };
                 self.at(self.cues.general.get(key).copied(), Origin::Actor(event.target), x, y, land, cam);
@@ -1291,6 +1328,13 @@ impl Audio {
             self.send(Command::StopAt(Origin::Rotary(id)));
         }
         self.stop_activity(id);
+        self.stop_turret(id);
+    }
+
+    fn stop_turret(&mut self, id: u32) {
+        if let Some(p) = self.cues.turning.remove(&id) {
+            self.send(Command::StopAt(p.origin));
+        }
     }
 
     fn stop_activity(&mut self, id: u32) {
@@ -1786,6 +1830,23 @@ impl Audio {
             true
         });
         self.cues.activities = activities;
+        // Only an actual start edge may open a motor. A camera pan or a mixer
+        // rejection cannot start another attack in the middle of a turn.
+        let mut turning = std::mem::take(&mut self.cues.turning);
+        turning.retain(|&id, previous| {
+            let next = unit(units, id).filter(|u| u.hp > 0)
+                .and_then(|u| self.spatial(previous.id, previous.origin, (u.x, u.y), land, cam));
+            let Some(p) = next else {
+                self.send(Command::StopAt(previous.origin));
+                return false;
+            };
+            if p.pan != previous.pan || p.gain != previous.gain {
+                self.send(Command::Position(p));
+                *previous = p;
+            }
+            true
+        });
+        self.cues.turning = turning;
         let mut loops = std::mem::take(&mut self.cues.loops);
         loops.retain(|&id, p| {
             if !unit(units, id).is_some_and(|u| {

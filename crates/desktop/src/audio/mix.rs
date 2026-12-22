@@ -62,6 +62,23 @@ pub(super) fn feedback_choice(actor: u32, tick: u32, count: usize) -> Option<usi
     (count != 0 && rng.index(100) < 30).then(|| rng.index(count))
 }
 
+/// Frame offset from the start of the output block. A queued voice still
+/// owes silence. A continuation already received a shortened output slice.
+#[derive(Clone, Copy)]
+enum BlockOffset {
+    Pending(usize),
+    Rendered(usize),
+}
+
+impl BlockOffset {
+    fn timing(self, delay: usize) -> (usize, usize) {
+        match self {
+            Self::Pending(frames) => (frames + delay, frames + delay),
+            Self::Rendered(frames) => (delay, frames + delay),
+        }
+    }
+}
+
 struct Playing {
     play: Play,
     group: Vec<usize>,
@@ -166,7 +183,7 @@ impl Mixer {
         i: usize,
         cycles: usize,
         ending: bool,
-        offset: usize,
+        offset: BlockOffset,
     ) -> Option<Playing> {
         let index = group[i];
         let spec = &self.catalog.specs[play.id];
@@ -199,12 +216,12 @@ impl Mixer {
         } else {
             0
         };
-        let wait = offset + (delay * u64::from(self.rate) / 1000) as usize;
+        let (wait, onset) = offset.timing((delay * u64::from(self.rate) / 1000) as usize);
         if let Some(log) = &mut self.log {
             let _ = writeln!(
                 log,
                 "{} {} {} {} {:.6} {:.6} {} {:?}",
-                self.clock + wait as u64,
+                self.clock + onset as u64,
                 spec.name,
                 clip.name,
                 hz,
@@ -232,7 +249,7 @@ impl Mixer {
     fn dispatch_speech(&mut self, frames: usize) -> bool {
         while let Some((play, offset)) = self.speech.take(self.clock, frames) {
             let group = Self::order(&mut self.random, &self.catalog.specs[play.id]);
-            if let Some(voice) = self.voice(play, group, 0, 0, false, offset) {
+            if let Some(voice) = self.voice(play, group, 0, 0, false, BlockOffset::Pending(offset)) {
                 self.speech.started(play.id);
                 self.active.push(voice);
                 return true;
@@ -279,11 +296,11 @@ impl Mixer {
             }
         }
         let group = Self::order(&mut self.random, spec);
-        if let Some(voice) = self.voice(play, group, 0, 0, false, 0) {
+        if let Some(voice) = self.voice(play, group, 0, 0, false, BlockOffset::Pending(0)) {
             self.active.push(voice);
         }
     }
-    fn next(&mut self, v: Playing) -> Option<Playing> {
+    fn next(&mut self, v: Playing, rendered: usize) -> Option<Playing> {
         let s = &self.catalog.specs[v.play.id];
         if v.ending {
             return None;
@@ -306,7 +323,7 @@ impl Mixer {
                 return None;
             }
         }
-        self.voice(v.play, group, i, cycles, ending, 0)
+        self.voice(v.play, group, i, cycles, ending, BlockOffset::Rendered(rendered))
     }
     fn stop_origin(&mut self, origin: Origin) {
         let mut i = self.active.len();
@@ -323,7 +340,7 @@ impl Mixer {
             if !v.ending
                 && self.catalog.specs[v.play.id].decay
                 && last > v.current
-                && let Some(mut end) = self.voice(v.play, v.group, last, 0, true, 0)
+                && let Some(mut end) = self.voice(v.play, v.group, last, 0, true, BlockOffset::Pending(0))
             {
                 end.wait = 0;
                 self.active.push(end);
@@ -461,7 +478,7 @@ impl Mixer {
                 }
                 let v = self.active.swap_remove(i);
                 let speech = self.catalog.specs[v.play.id].bus == Bus::Speech;
-                if let Some(next) = self.next(v) {
+                if let Some(next) = self.next(v, n) {
                     self.active.push(next);
                     let j = self.active.len() - 1;
                     self.active.swap(i, j);
@@ -485,6 +502,13 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuation_counts_the_block_prefix_only_in_the_onset_timestamp() {
+        assert_eq!(BlockOffset::Pending(180).timing(7), (187, 187));
+        assert_eq!(BlockOffset::Rendered(180).timing(7), (7, 187));
+        assert_eq!(BlockOffset::Rendered(0).timing(7), (7, 7));
+    }
+
     #[test]
     fn combined_level_quantization_and_spatial_gains() {
         let s = Settings {

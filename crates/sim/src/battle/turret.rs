@@ -43,6 +43,8 @@ pub(super) struct Turret {
     pub omni: [bool; 2],
     travel: DriveTurn,
     mount_heading: u16,
+    /// None skips motion reporting entirely for mounts without a listener.
+    reported_turn: Option<bool>,
     aim: Option<VehicleAim>,
     guard_delay: u16,
     last_fire: u32,
@@ -58,6 +60,19 @@ struct VehicleAim {
 }
 
 impl Turret {
+    /// Sample the travel timer before this step can replace the aim point.
+    /// Only the untimed vehicle path uses the remaining angular error.
+    pub(super) fn motion_edge(&mut self, stationary: bool) -> Option<bool> {
+        let prior = self.reported_turn.as_mut()?;
+        let moving = self.travel.remaining != 0
+            || (!stationary && self.aim.is_none() && self.step32 != 0 && self.yaw32 != self.desired_yaw32);
+        if *prior == moving {
+            return None;
+        }
+        *prior = moving;
+        Some(moving)
+    }
+
     /// A mount changes direction from its current sample. Rounding to the
     /// display angle first can turn a seven-step arc into an eight-step arc.
     fn track_mount(&mut self, heading: u16) {
@@ -236,6 +251,7 @@ impl Battle {
                     omni,
                     travel: DriveTurn::default(),
                     mount_heading: DriveTurn::heading(hull),
+                    reported_turn: None,
                     aim: None,
                     guard_delay: 36,
                     last_fire: 0,
@@ -244,6 +260,15 @@ impl Battle {
         }
         self.agents[i].refresh_gunner_aim();
         true
+    }
+
+    /// Subscribe once. Rebinding a weapon while turning preserves the current edge.
+    pub fn track_turret_motion(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id)
+            && let Some(turret) = &mut self.agents[i].turret
+        {
+            turret.reported_turn.get_or_insert(false);
+        }
     }
 
     /// The post-fire hold shares the guard-area targeting delay.
@@ -1861,11 +1886,23 @@ mod tests {
         assert!(b.configure_turret(1, 45, [false; 2], [false; 2]));
         assert_eq!(b.building_aim(0, 1).map(DriveTurn::yaw_from_raw), Some(9079));
         b.agents[0].order = Order::Guard { target: 2 };
-        for _ in 0..54 {
+        b.track_turret_motion(1);
+        let mut edges = Vec::new();
+        for step in 1..=55 {
+            if step == 12 {
+                b.track_turret_motion(1);
+            }
             b.tick();
-            assert!(b.shots().is_empty());
+            for event in b.combat_visuals() {
+                if let crate::battle::CombatVisualKind::TurretMotion { turning } = event.kind {
+                    edges.push((event.tick, event.target, turning));
+                }
+            }
+            if step < 55 {
+                assert!(b.shots().is_empty());
+            }
         }
-        b.tick();
+        assert_eq!(edges, [(2, 1, true), (55, 1, false)]);
         let shot = b.shots()[0];
         assert_eq!(shot.yaw32, 9079);
         assert_eq!(mount.offset(shot.yaw32, 0), [368, 50, 230]);

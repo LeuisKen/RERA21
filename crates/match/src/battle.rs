@@ -4,7 +4,7 @@ pub(crate) mod houses;
 mod actions;
 mod plan;
 pub use plan::{PlanBlock, PlannedOrder};
-pub use rera21_sim::battle::{GrapplePose, MemberAction};
+pub use rera21_sim::battle::{ControlLoad, GrapplePose, MemberAction};
 mod bindings;
 mod construction;
 mod damage_fire;
@@ -1429,6 +1429,21 @@ impl BattleSession {
     pub fn empty_launcher(&self, id: u32) -> bool {
         self.battle.as_ref().and_then(|b| b.rocket_rack(id))
             .is_some_and(|(ready, _, alternate)| alternate && ready == 0)
+    }
+
+    /// Public building indicators reveal counts only while the structure is visible.
+    pub fn control_load(&self, id: u32) -> Option<ControlLoad> {
+        let battle = self.battle.as_ref()?;
+        let u = unit_by_sorted_id(battle.units(), id)?;
+        if !unit_visible(u, self.vision.as_ref(), battle) {
+            return None;
+        }
+        if !self.can_view_capacity(u.side)
+            && (u.kind != KIND_BASE || !techno_for(&self.unit_meta, self.rules.as_ref()?, id)?.pips_draw_for_all)
+        {
+            return None;
+        }
+        battle.control_load(id)
     }
 
     /// Docked aircraft occupy berths even while reloading.
@@ -3738,6 +3753,12 @@ impl BattleSession {
             }) {
                 continue;
             }
+            if matches!(event.kind, CombatVisualKind::TurretMotion { turning: true })
+                && !unit_by_sorted_id(battle.units(), event.target)
+                    .is_some_and(|u| u.hp > 0 && unit_visible(u, vision, battle))
+            {
+                continue;
+            }
             let name = match event.kind {
                 CombatVisualKind::AirLoss { type_key } | CombatVisualKind::WreckImpact { type_key } => self.rules.as_ref()
                     .and_then(|rules| self.bindings.abilities.techno_for_type_key(rules, type_key))
@@ -3753,7 +3774,8 @@ impl BattleSession {
                 CombatVisualKind::CratePickup(kind) => self.rules.as_ref()
                     .and_then(|r| r.pickup_animation(kind)).map(str::to_owned),
                 CombatVisualKind::ChargeBlast => self.charge_animation().map(str::to_owned),
-                CombatVisualKind::Crushed
+                CombatVisualKind::ControlReleased
+                | CombatVisualKind::Crushed
                 | CombatVisualKind::ShipSinking
                 | CombatVisualKind::CrashStarted
                 | CombatVisualKind::CrashImpact
@@ -7703,6 +7725,9 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
         if !battle.configure_turret(id, step32, guided, omni) {
             return false;
         }
+        if techno.turret_rotate_sound {
+            battle.track_turret_motion(id);
+        }
     }
     true
 }
@@ -9383,6 +9408,8 @@ mod tests {
             can_be_occupied: false,
             construction_yard: false,
             turret: None,
+            turret_rotate_sound: false,
+            pips_draw_for_all: false,
             body_turn: None,
         };
         let spec = techno_to_spec(&techno);
@@ -9481,6 +9508,8 @@ mod tests {
             can_be_occupied: false,
             construction_yard: false,
             turret: None,
+            turret_rotate_sound: false,
+            pips_draw_for_all: false,
             body_turn: None,
         }
     }
@@ -13050,6 +13079,35 @@ mod tests {
             handle(&mut BattleSession::new(), &shelter),
             BattleResponse::error("invalid_layout")
         );
+    }
+
+    #[test]
+    fn public_control_counts_require_a_visible_structure_and_keep_mobile_slots_private() {
+        let body = json!({
+            "op":"start", "profileId":"yuri", "width":16, "height":10, "blocked":[], "shroud":true,
+            "rules":{
+                "VehicleTypes":[["0","VAN"]], "BuildingTypes":[["0","MAST"],["1","POST"]],
+                "VAN":[["Strength","100"],["Speed","5"],["Primary","Link"],["PipsDrawForAll","yes"]],
+                "MAST":[["Strength","250"],["Primary","Link"],["PipsDrawForAll","yes"]],
+                "POST":[["Strength","250"],["Primary","Link"]],
+                "Link":[["Damage","4"],["Range","5"],["ROF","30"],["Warhead","Wave"]],
+                "Wave":[["MindControl","yes"],["Verses","100%"]]
+            },
+            "types":{"1":"VAN","2":"MAST","3":"POST","4":"MAST","5":"VAN"},
+            "units":[
+                {"id":1,"kind":1,"side":0,"x":2,"y":3,"hp":100,"sight":4},
+                {"id":2,"kind":2,"side":1,"x":3,"y":3,"hp":250},
+                {"id":3,"kind":2,"side":1,"x":2,"y":4,"hp":250},
+                {"id":4,"kind":2,"side":1,"x":14,"y":7,"hp":250},
+                {"id":5,"kind":1,"side":1,"x":2,"y":2,"hp":100}
+            ]
+        });
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        for id in 1..=5 {
+            assert_eq!(session.battle.as_ref().unwrap().control_load(id).unwrap().capacity, 4);
+            assert_eq!(session.control_load(id).is_some(), id <= 2, "id={id}");
+        }
     }
 
     #[test]

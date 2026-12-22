@@ -258,6 +258,8 @@ mod tests {
             can_be_occupied: false,
             construction_yard: false,
             turret: None,
+            turret_rotate_sound: false,
+            pips_draw_for_all: false,
             body_turn: None,
         }
     }
@@ -329,6 +331,8 @@ mod tests {
             can_be_occupied: false,
             construction_yard: false,
             turret: None,
+            turret_rotate_sound: false,
+            pips_draw_for_all: false,
             body_turn: None,
         }
     }

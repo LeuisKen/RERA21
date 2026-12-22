@@ -90,7 +90,7 @@ pub use abilities::{
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{
-    CombatDamage, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
+    CombatDamage, ControlLoad, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{PsychicLine, RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
@@ -168,6 +168,10 @@ pub enum CombatVisualKind {
     CratePickup(PowerupKind),
     /// Announced when a live unit first observes its earned rank.
     Promoted { elite: bool },
+    TurretMotion { turning: bool },
+    ControlTaken { previous_side: u8 },
+    ControlReleased,
+    ControlOverload,
     /// A hull made lethal contact without a weapon death sequence.
     Crushed,
     InfantryDeath(u8),
@@ -2129,6 +2133,12 @@ impl Battle {
     fn tick_agent_clock(&mut self, ui: usize) {
         if self.units[ui].kind == KIND_BASE {
             self.observe_building_fire(ui);
+        }
+        if let Some(turret) = &mut self.agents[ui].turret
+            && let Some(turning) = turret.motion_edge(self.units[ui].kind == KIND_BASE)
+            && self.units[ui].hp > 0
+        {
+            self.emit_visual(ui, CombatVisualKind::TurretMotion { turning });
         }
         self.agents[ui].walk_visited = false;
         self.visit_foot_attack_mission(ui);

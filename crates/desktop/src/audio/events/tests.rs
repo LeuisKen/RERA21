@@ -59,6 +59,8 @@ Primary=Basic
 ElitePrimary=Elite
 Secondary=Basic
 MoveSound=Engine
+tUrretRotateSound=Metal
+MindClearedSound=Hurt
 WorkingSound=Engine
 NotWorkingSound=Hurt
 VoiceFeedback=Injured
@@ -104,6 +106,7 @@ fn binding_keeps_silent_slots_and_explicit_elite_weapons() {
     let a = cues.actor(&actor(1, "Vehicle"));
     let b = cues.actor(&actor(2, "VEHICLE"));
     assert!(Arc::ptr_eq(&a.sounds, &b.sounds));
+    assert_eq!((a.turret_rotate, b.mind_cleared), (Some(5), Some(2)));
     for slot in [0, 1] {
         assert_eq!(a.report(slot, false, None, 0), Some(0));
         assert_eq!(a.report(slot, true, None, 0), Some(usize::from(slot == 0)));

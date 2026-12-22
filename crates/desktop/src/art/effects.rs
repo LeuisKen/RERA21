@@ -783,6 +783,10 @@ impl Art {
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => self.chrono_clip(lib, "WarpOut"),
             CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
             CombatVisualKind::ReactorTransfer { .. }
+            | CombatVisualKind::TurretMotion { .. }
+            | CombatVisualKind::ControlTaken { .. }
+            | CombatVisualKind::ControlReleased
+            | CombatVisualKind::ControlOverload
             | CombatVisualKind::RotaryReport { .. }
             | CombatVisualKind::Crushed
             | CombatVisualKind::ShipSinking

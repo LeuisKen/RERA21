@@ -18,7 +18,7 @@ use super::{
     primary_weapon, weapon_can_hit,
 };
 
-/// First overload check delay for infinite controllers (matches overload table row 0 frames).
+/// Initial delay from controller creation. Later visits use the active table row.
 const OVERLOAD_FIRST_CHECK_FRAMES: u16 = 30;
 
 /// Per-unit special flags (mind control / engineer / capture).
@@ -81,6 +81,17 @@ struct Link {
 struct OverloadClock {
     owner: u32,
     countdown: u16,
+    flash: u8,
+    warned: bool,
+}
+
+/// Read-only occupancy of a controller. Overload flashes on the damage tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlLoad {
+    pub held: usize,
+    pub capacity: usize,
+    pub overloaded: bool,
+    pub flashing: bool,
 }
 
 impl Battle {
@@ -91,6 +102,13 @@ impl Battle {
         };
         if self.units[i].hp <= 0 {
             return false;
+        }
+        // The controller owns the clock even with no links. An upgrade or
+        // allegiance change can rebind the same controller during a visit.
+        if special.infinite {
+            self.ensure_overload_clock(id);
+        } else if self.agents[i].special.infinite {
+            self.control.overload.retain(|clock| clock.owner != id);
         }
         self.agents[i].special = special;
         true
@@ -147,6 +165,20 @@ impl Battle {
     /// Active links as `(controller_id, target_id)` in sparse storage order.
     pub fn control_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.control.links.iter().map(|l| (l.owner, l.target))
+    }
+
+    pub fn control_load(&self, id: u32) -> Option<ControlLoad> {
+        let i = self.index_of(id)?;
+        let special = self.agents[i].special;
+        if self.units[i].hp <= 0 || special.capacity == 0 {
+            return None;
+        }
+        let held = self.link_count(id);
+        let capacity = usize::from(special.capacity);
+        let overloaded = special.infinite && held > capacity;
+        let flashing = overloaded && self.control.overload.iter()
+            .any(|clock| clock.owner == id && clock.flash > 0);
+        Some(ControlLoad { held, capacity, overloaded, flashing })
     }
 
     pub fn permanent_control(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -289,10 +321,6 @@ impl Battle {
         self.agents[ai].retaliate = false;
         self.clear_maneuver(ai);
         self.agents[ai].cooldown = self.primary_rof(ai);
-
-        if special.infinite {
-            self.ensure_overload_clock(owner_id);
-        }
         true
     }
 
@@ -308,6 +336,7 @@ impl Battle {
         self.agents[ti].hunting = false;
         self.clear_maneuver(ti);
 
+        self.emit_visual(ti, super::CombatVisualKind::ControlTaken { previous_side: original_side });
         self.control.links.push(Link {
             started: self.tick,
             owner: owner_id,
@@ -330,11 +359,6 @@ impl Battle {
         let mut i = 0;
         while i < self.control.overload.len() {
             let owner = self.control.overload[i].owner;
-            let held = self.link_count(owner);
-            if held == 0 {
-                self.control.overload.remove(i);
-                continue;
-            }
             let Some(ai) = self.index_of(owner) else {
                 self.control.overload.remove(i);
                 continue;
@@ -343,20 +367,28 @@ impl Battle {
                 self.control.overload.remove(i);
                 continue;
             }
-            if self.control.overload[i].countdown > 0 {
-                self.control.overload[i].countdown -= 1;
+            let clock = &mut self.control.overload[i];
+            clock.flash = clock.flash.saturating_sub(1);
+            if clock.countdown > 0 {
+                clock.countdown -= 1;
                 i += 1;
                 continue;
             }
-            let index = overload_row(held, &self.control.table);
-            self.control.overload[i].countdown = self.control.table.frames[index];
+            let index = overload_row(self.link_count(owner), &self.control.table);
+            let clock = &mut self.control.overload[i];
+            clock.countdown = self.control.table.frames[index];
             let raw = i32::from(self.control.table.damage[index]);
-            let damage = if raw > 0 {
-                // Baseline: C4 warhead verses / defenses before inflict.
-                self.warhead_scale_damage(ai, raw)
-            } else {
-                0
-            };
+            if raw == 0 {
+                clock.warned = false;
+                i += 1;
+                continue;
+            }
+            clock.flash = 10;
+            if !clock.warned {
+                clock.warned = true;
+                self.emit_visual(ai, super::CombatVisualKind::ControlOverload);
+            }
+            let damage = self.warhead_scale_damage(ai, raw);
             if damage > 0 {
                 // Attacker-less combat HP drop (no Shot / no forged firer). Record via the
                 // shared campaign health path; tick_control runs before advance_projectiles
@@ -368,7 +400,7 @@ impl Battle {
                 if next == 0 {
                     // Lethal overload: release victims this tick before continuing.
                     self.release_owner_links(owner);
-                    // release_owner_links drops this overload entry; do not advance i.
+                    self.control.overload.remove(i);
                     continue;
                 }
             }
@@ -378,8 +410,7 @@ impl Battle {
 
     /// Detach scenario units from the mind-control graph without HP damage.
     /// First drops links where `ids` are targets (no side restore — caller takes over).
-    /// Then releases links where `ids` are controllers (restores other victims; updates overload).
-    /// Unrelated links are left untouched.
+    /// Outgoing links restore the other victims while live controllers keep their clock.
     pub(super) fn detach_scenario_control(&mut self, ids: &[u32]) {
         if ids.is_empty() || self.control.links.is_empty() {
             return;
@@ -392,11 +423,7 @@ impl Battle {
                 i += 1;
                 continue;
             }
-            let owner = link.owner;
             self.control.links.remove(i);
-            if self.link_count(owner) == 0 {
-                self.control.overload.retain(|clock| clock.owner != owner);
-            }
         }
         // Phase 2: release outgoing control and restore remaining victims.
         for &id in ids {
@@ -446,11 +473,6 @@ impl Battle {
             if target_alive {
                 self.restore_victim(link);
             }
-            if self.link_count(link.owner) == 0 {
-                self.control
-                    .overload
-                    .retain(|clock| clock.owner != link.owner);
-            }
         }
     }
 
@@ -494,6 +516,8 @@ impl Battle {
         self.control.overload.push(OverloadClock {
             owner,
             countdown: OVERLOAD_FIRST_CHECK_FRAMES,
+            flash: 0,
+            warned: false,
         });
     }
 
@@ -507,7 +531,6 @@ impl Battle {
             let link = self.control.links.remove(i);
             self.restore_victim(link);
         }
-        self.control.overload.retain(|c| c.owner != owner);
     }
 
     fn restore_victim(&mut self, link: Link) {
@@ -523,6 +546,7 @@ impl Battle {
         } else {
             link.original_side
         };
+        self.emit_visual(ti, super::CombatVisualKind::ControlReleased);
         // Side restore is also a faction switch; drop sleep / hunt.
         self.clear_carrier_orders(link.target);
         self.units[ti].side = side;
@@ -824,6 +848,35 @@ mod tests {
     }
 
     #[test]
+    fn empty_controller_keeps_its_phase_through_release_and_rebind() {
+        let mut b = Battle::new(6, 3, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+        ], open_map(6, 3));
+        mind_controller(&mut b, 1, 1, true);
+        b.set_overload(Overload { count: [1, 2, 3, 4], damage: [0, 10, 20, 30], frames: [4; 4] });
+        for _ in 0..31 { b.tick_control(); }
+        for i in 1..=2 { assert!(b.control_fire(0, i)); }
+        let hp = b.units[0].hp;
+        for _ in 0..4 { b.tick_control(); }
+        assert_eq!(b.units[0].hp, hp);
+        b.tick_control();
+        assert_eq!(b.units[0].hp, hp - 10);
+        b.release_owner_links(1);
+        assert!(!b.control_load(1).unwrap().overloaded);
+        for _ in 0..7 { b.tick_control(); }
+        mind_controller(&mut b, 1, 1, true);
+        for i in 1..=2 { assert!(b.control_fire(0, i)); }
+        for _ in 0..2 { b.tick_control(); }
+        assert_eq!(b.units[0].hp, hp - 10);
+        b.tick_control();
+        assert_eq!(b.units[0].hp, hp - 20);
+        assert_eq!(b.combat_visuals().iter().filter(|e|
+            e.kind == crate::battle::CombatVisualKind::ControlOverload).count(), 2);
+    }
+
+    #[test]
     fn infinite_overload_damages_and_releases_on_death() {
         let mut b = Battle::new(
             10,
@@ -857,6 +910,14 @@ mod tests {
         assert_eq!(b.units[ai].hp, 100, "no damage during countdown");
         b.tick_control();
         assert_eq!(b.units[ai].hp, 60, "row-1 overload damage");
+        let load = b.control_load(1).unwrap();
+        assert_eq!((load.capacity, load.held, load.overloaded, load.flashing), (1, 4, true, true));
+        for _ in 0..9 {
+            b.tick_control();
+            assert!(b.control_load(1).unwrap().flashing);
+        }
+        b.tick_control();
+        assert!(!b.control_load(1).unwrap().flashing);
         // Force lethal overload: drop hp and fire another overload tick at damage 40.
         b.units[ai].hp = 30;
         // countdown was reset to frames[1]=60; force ready.
@@ -866,6 +927,10 @@ mod tests {
         b.tick_control();
         assert!(b.index_of(1).is_some());
         assert_eq!(b.units[b.index_of(1).unwrap()].hp, 0);
+        assert!(b.control_load(1).is_none());
+        let count = |kind| b.combat_visuals().iter().filter(|e| e.kind == kind).count();
+        assert_eq!(count(crate::battle::CombatVisualKind::ControlOverload), 1);
+        assert_eq!(count(crate::battle::CombatVisualKind::ControlReleased), 4);
         assert!(!b.is_controlled(2));
         assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_ENEMY);
         assert!(b.control.overload.is_empty());
@@ -1022,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn detach_scenario_releases_controller_victims_and_overload() {
+    fn detach_scenario_releases_victims_without_resetting_a_live_controller() {
         let mut b = Battle::new(
             10,
             3,
@@ -1052,10 +1117,8 @@ mod tests {
         assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_ENEMY);
         assert_eq!(b.units[b.index_of(3).unwrap()].side, SIDE_ENEMY);
         assert_eq!(b.units[b.index_of(4).unwrap()].side, SIDE_ENEMY);
-        assert!(
-            b.control.overload.iter().all(|c| c.owner != 1),
-            "controller overload cleared"
-        );
+        assert_eq!(b.control_load(1).unwrap().held, 0);
+        assert!(!b.control_load(1).unwrap().overloaded);
         assert!(b.is_controlled(11), "unrelated controller keeps link");
         assert_eq!(b.units[b.index_of(11).unwrap()].side, SIDE_PLAYER);
     }
@@ -1114,14 +1177,15 @@ mod tests {
         assert!(b.is_controlled(4));
         assert!(b.is_controlled(5));
 
-        // Stripping remaining targets clears the infinite controller's overload.
+        // A live controller continues its visit schedule after the last release.
         b.detach_scenario_control(&[4, 5]);
         assert!(!b.is_controlled(4));
         assert!(!b.is_controlled(5));
         assert_eq!(b.units[b.index_of(4).unwrap()].side, SIDE_PLAYER);
         assert_eq!(b.units[b.index_of(5).unwrap()].side, SIDE_PLAYER);
         assert!(b.control.links.is_empty());
-        assert!(b.control.overload.is_empty());
+        assert_eq!(b.control_load(1).unwrap().held, 0);
+        assert!(b.control.overload.iter().any(|clock| clock.owner == 1));
     }
 
     #[test]

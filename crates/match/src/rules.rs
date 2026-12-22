@@ -920,6 +920,9 @@ pub struct Techno {
     /// Turret=yes building or non-aircraft vehicle: `Some(step32)` with step32 = round(ROT×45) in 1/32°.
     /// `Some(0)` means instant turn; `None` means no turret bind.
     pub turret: Option<u16>,
+    /// Subscribe to mount motion only if an effect was authored.
+    pub turret_rotate_sound: bool,
+    pub pips_draw_for_all: bool,
     /// Hull turn for infantry / non-aircraft vehicles: `Some(round(ROT×45))` in 1/32°.
     /// Missing / zero ROT → `Some(0)` (snap). Buildings and AircraftTypes → `None`.
     pub body_turn: Option<u16>,
@@ -1322,6 +1325,9 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         false,
     );
     let turret = parse_turret_step32(lookup, section, kind, from_aircraft);
+    let pips_draw_for_all = parse_bool(lookup.value(section, "PipsDrawForAll").unwrap_or(""), false);
+    let turret_rotate_sound = turret.is_some() && lookup.value(section, "TurretRotateSound")
+        .is_some_and(|value| !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none"));
     let body_turn = if let Some(jet) = jumpjet {
         Some(jet.turn_rate.saturating_mul(45))
     } else {
@@ -1415,6 +1421,8 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         can_be_occupied,
         construction_yard,
         turret,
+        turret_rotate_sound,
+        pips_draw_for_all,
         body_turn,
     }
 }

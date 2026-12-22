@@ -6,6 +6,7 @@ const EMPTY: usize = 0;
 const GREEN: usize = 1;
 const YELLOW: usize = 2;
 const WHITE: usize = 3;
+const RED: usize = 4;
 const BLUE: usize = 5;
 const BINS: usize = 5;
 const VACANT: usize = 6;
@@ -43,6 +44,7 @@ fn passenger_frame(name: Option<&str>, previous: usize) -> usize {
 enum Scale {
     None,
     Storage,
+    MindControl,
     Ammo { wrap: u16 },
     Passengers(u8),
     Absorbed(u8),
@@ -96,6 +98,8 @@ impl Mobile {
             }
             let scale = if scale.eq_ignore_ascii_case("Tiberium") {
                 Scale::Storage
+            } else if scale.eq_ignore_ascii_case("MindControl") {
+                Scale::MindControl
             } else if scale.eq_ignore_ascii_case("Ammo") {
                 Scale::Ammo { wrap }
             } else if scale.eq_ignore_ascii_case("Passengers") && capacity > 0 {
@@ -192,6 +196,13 @@ impl Pips {
         session: &BattleSession,
     ) {
         let style = self.mobile.style(unit.type_id.as_deref().unwrap_or_default());
+        if style.scale == Scale::MindControl {
+            if let Some(load) = session.control_load(unit.id) {
+                let left = super::roof_corners(at, shape.0, shape.1, 0).3;
+                self.building_slots(canvas, left, control_frames(load));
+            }
+            return;
+        }
         if let Scale::Absorbed(capacity) = style.scale {
             if session.can_view_capacity(unit.side) {
                 let left = super::roof_corners(at, shape.0, shape.1, 0).3;
@@ -266,6 +277,12 @@ impl Pips {
         }
         match style.scale {
             Scale::None | Scale::Absorbed(_) => {}
+            Scale::MindControl => {
+                if let Some(load) = session.control_load(unit.id) {
+                    let frames = control_frames(load);
+                    self.draw_row(canvas, at, frames.len(), frames);
+                }
+            }
             Scale::Ammo { wrap } => {
                 if let Some((loaded, capacity)) = session.aircraft_ammo(unit.id) {
                     self.draw_ammo(canvas, at, loaded, capacity, wrap);
@@ -354,6 +371,19 @@ impl Pips {
             }
         }
     }
+}
+
+fn control_frames(load: rera21_match::battle::ControlLoad) -> impl ExactSizeIterator<Item = usize> {
+    let slots = load.capacity + usize::from(load.overloaded);
+    (0..slots).map(move |i| {
+        if i == load.capacity {
+            if load.flashing { WHITE } else { RED }
+        } else if i < load.held {
+            GREEN
+        } else {
+            EMPTY
+        }
+    })
 }
 
 #[cfg(test)]
@@ -531,6 +561,20 @@ mod tests {
         assert_eq!((red(43, 102), red(47, 102), red(51, 102)), (16, 15, 15));
         assert_eq!(red(43, 122), 13);
         assert_eq!((red(43, 142), red(47, 142), red(51, 142)), (15, 14, 14));
+    }
+
+    #[test]
+    fn control_rows_show_a_single_extra_slot_for_overload() {
+        use rera21_match::battle::ControlLoad;
+        let styles = Mobile::load(&Ini::parse(b"[Tower]\nPipScale=mindCONTROL\n").unwrap());
+        assert_eq!(styles.style("tower").scale, Scale::MindControl);
+        let mut load = ControlLoad { held: 1, capacity: 3, overloaded: false, flashing: false };
+        assert!(control_frames(load).eq([GREEN, EMPTY, EMPTY]));
+        load.held = 6;
+        load.overloaded = true;
+        assert!(control_frames(load).eq([GREEN, GREEN, GREEN, RED]));
+        load.flashing = true;
+        assert!(control_frames(load).eq([GREEN, GREEN, GREEN, WHITE]));
     }
 
     #[test]
