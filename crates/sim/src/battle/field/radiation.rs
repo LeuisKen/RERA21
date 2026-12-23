@@ -1112,10 +1112,11 @@ mod tests {
         assert!(b.field_set_rad_immune(2, true));
         assert!(b.create_rad_site(1, 1, 500, 3));
         assert!(b.combat_visuals().is_empty());
+        let position = b.surface_position(1).unwrap().0;
         b.tick_field();
         let events = b.combat_visuals();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, CombatVisualKind::InfantryDeath(7));
+        assert_eq!(events[0].kind, CombatVisualKind::InfantryDeath { code: 7, position });
         assert_eq!((events[0].target, events[0].x, events[0].y), (1, 1, 1));
         assert!(b.units[b.index_of(2).unwrap()].hp > 0);
         b.tick_field();

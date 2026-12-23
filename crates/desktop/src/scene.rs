@@ -108,7 +108,7 @@ pub fn accept_effects(
         };
         let delta = if shot.projectile_position.is_some() { (0, 0, 0) }
             else { beams::muzzle_delta_for(art, units, shot) };
-        art.note_round(lib, land, units, shot, delta, samples.port_shooter(shot));
+        art.note_round(lib, land, units, shot, delta, samples.port_shooter(shot), || samples.source_house(shot.from));
     }
     art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
@@ -501,18 +501,32 @@ fn draw_units<'a>(
         hover: None,
     };
     let order = markers.order.as_slice();
-    // Unidentified enemy forms participate in ground/deck ordering but
-    // never enter the roster, hover inspection, marquee or pip passes.
+    // Non-interactive bodies share ground/deck depth. At equal depth the
+    // living occupant covers a collapsing body at the same subcell.
+    enum SurfaceBody<'a> {
+        Disguise(rera21_match::battle::TerrainImage<'a>),
+        Infantry(usize),
+    }
     let mut terrain = Vec::new();
     if let Some(session) = session {
         for form in session.terrain_images() {
             let (x, y) = world_to_screen(cam, land.world_lifted(form.x, form.y, form.lift));
             if near_view_with_pad(x, y, UNIT_VIEW_PAD) {
-                terrain.push(((form.lift != 0, y, x), form));
+                terrain.push(((form.lift != 0, y, x), SurfaceBody::Disguise(form)));
             }
         }
     }
-    terrain.sort_unstable_by_key(|&(key, _)| key);
+    for (index, upper, world) in art.infantry_bodies() {
+        let (x, y) = world_to_screen(cam, world);
+        if near_view_with_pad(x, y, UNIT_VIEW_PAD) {
+            terrain.push(((upper, y, x), SurfaceBody::Infantry(index)));
+        }
+    }
+    let paint_body = |c: &mut Canvas, art: &mut Art, body, at| match body {
+        SurfaceBody::Disguise(form) => { decor.paint_disguise(c, land, light, form, at, 255); }
+        SurfaceBody::Infantry(i) => art.paint_infantry_body(c, i, at, land, snap.tick, light),
+    };
+    terrain.sort_unstable_by_key(|(key, _)| *key);
     let mut terrain = terrain.into_iter().peekable();
     let mut walls = std::mem::take(&mut decks.scenery);
     let mut hover = HoverPick::new(input);
@@ -527,7 +541,7 @@ fn draw_units<'a>(
             if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point) {
                 hover.front = None;
             }
-            decor.paint_disguise(c, land, light, form, (x, y), 255);
+            paint_body(c, art, form, (x, y));
         }
         if !decks.is_empty() {
             let cutoff = if index >= first_above { i32::MAX } else { pose.y };
@@ -749,7 +763,7 @@ fn draw_units<'a>(
         if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point) {
             hover.front = None;
         }
-        decor.paint_disguise(c, land, light, form, (x, y), 255);
+        paint_body(c, art, form, (x, y));
     }
     if decks.paint_before(c, i32::MAX, hover.point) {
         hover.front = None;

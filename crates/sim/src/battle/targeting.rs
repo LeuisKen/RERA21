@@ -9,6 +9,7 @@
 //! acquire uses [`Battle::nearest_hostile_from_cell`] with the same cloak gate.
 
 mod approach;
+mod area;
 mod passive;
 mod reach;
 pub(super) use passive::{GroundGuard, PassiveScan};
@@ -162,15 +163,15 @@ impl Battle {
 
     /// A positive guard radius can only narrow the set of weapon contacts.
     fn within_auto_guard(&self, attacker: usize, target: usize, dist: i32) -> bool {
-        let guard = self.agents[attacker].guard_range;
+        let guard = self.agents[attacker].guard_range_256;
         if guard == 0 {
             return true;
         }
         if self.is_ground_drive(attacker) {
             return self.vehicle_reach(attacker, target)
-                .within_horizontal(u64::from(guard) * 256);
+                .within_horizontal(guard as u64);
         }
-        dist <= i32::from(guard)
+        dist <= guard / 256
     }
 
     /// Side filter for auto-acquire. Configured skirmish uses attacker↔candidate
@@ -220,6 +221,7 @@ impl Battle {
 
     fn scan_guard_contacts(
         &self, attacker: usize, side: u8, contacts: &mut Vec<Contact>, indexed: bool,
+        area: Option<area::Search>,
     ) -> Option<Option<u32>> {
         use core::cmp::Reverse;
         if self.refuses_passive_acquire(attacker) {
@@ -227,8 +229,11 @@ impl Battle {
         }
         contacts.clear();
         let origin = self.units[attacker];
-        let (ax, ay) = self.guard_cell(attacker);
-        let radius = self.attack_range_query_radius(attacker);
+        let (ax, ay) = area.map_or_else(|| self.guard_cell(attacker), |s| s.post);
+        let radius = match area {
+            Some(search) => Some(search.rings()),
+            None => self.attack_range_query_radius(attacker),
+        };
         let mut collect = |i: usize| {
             let u = self.units[i];
             if u.in_parasite_limbo() || !self.targeting_candidate_ok(attacker, i, side) {
@@ -238,6 +243,9 @@ impl Battle {
             let (x, y) = self.guard_cell(i);
             let (dx, dy) = (x - ax, y - ay);
             let ring = dx.abs().max(dy.abs());
+            if ground && area.is_some_and(|search| ring >= i32::from(search.rings())) {
+                return;
+            }
             let column = dy.abs() != ring;
             contacts.push(Contact {
                 cell: CellKey {
@@ -261,7 +269,9 @@ impl Battle {
             if self.is_ground_drive(attacker) {
                 bound = bound.saturating_add(1).saturating_add(state.structure_span.max(1));
             }
-            for p in state.grid.candidates(origin.x as u16, origin.y as u16, bound) {
+            let (gx, gy) = area.map_or((origin.x, origin.y), |s| s.post);
+            if !self.in_bounds(gx, gy) { return None; }
+            for p in state.grid.candidates(gx as u16, gy as u16, bound) {
                 let i = p.id as usize;
                 let u = self.units.get(i)?;
                 if (u.x != i32::from(p.x) || u.y != i32::from(p.y))
@@ -281,11 +291,13 @@ impl Battle {
             return Some(None);
         }
         contacts.sort_unstable();
-        let guard = self.agents[attacker].guard_range;
-        let rings = if guard == 0 {
+        let guard = self.agents[attacker].guard_range_256;
+        let rings = if let Some(search) = area {
+            i32::from(search.rings())
+        } else if guard == 0 {
             i32::from(radius.unwrap_or(u16::MAX)) + 1
         } else {
-            i32::from(guard)
+            guard / 256
         };
         let center = self.object_center_256(attacker);
         let mut best = None;
@@ -310,12 +322,24 @@ impl Battle {
             if !self.acquisition_candidate(attacker, i)
                 || !self.can_engage_target(attacker, i)
                 || !self.auto_target_visible(attacker, i)
-                || !self.within_auto_guard(attacker, i, d)
-                || !self.in_attack_range(attacker, i, d)
             {
                 continue;
             }
-            let score = self.threat_score(attacker, i, self.threat_distance(center, i) / 256);
+            let distance = if let Some(search) = area {
+                let distance = self.threat_distance(center, i);
+                if distance > i128::from(search.radius)
+                    || search.explored.is_some_and(|seen| !seen(origin.side, u.x, u.y))
+                {
+                    continue;
+                }
+                distance
+            } else {
+                if !self.within_auto_guard(attacker, i, d) || !self.in_attack_range(attacker, i, d) {
+                    continue;
+                }
+                self.threat_distance(center, i)
+            };
+            let score = self.threat_score(attacker, i, distance / 256);
             if best.is_none_or(|(s, _)| score > s) {
                 best = Some((score, u.id));
             }
@@ -325,14 +349,14 @@ impl Battle {
 
     #[cfg(test)]
     fn nearest_living_in_weapon_range_scan(&self, attacker: usize, side: u8) -> Option<u32> {
-        self.scan_guard_contacts(attacker, side, &mut Vec::new(), false).flatten()
+        self.scan_guard_contacts(attacker, side, &mut Vec::new(), false, None).flatten()
     }
 
     #[cfg(test)]
     fn try_nearest_living_in_weapon_range_spatial(
         &self, attacker: usize, side: u8,
     ) -> Option<Option<u32>> {
-        self.scan_guard_contacts(attacker, side, &mut Vec::new(), true)
+        self.scan_guard_contacts(attacker, side, &mut Vec::new(), true, None)
     }
 
     /// Keep the best eligible contact, including its chosen weapon. Indexed
@@ -414,7 +438,7 @@ impl Battle {
 
     /// Inclusive Chebyshev query radius in cells for the spatial candidate square.
     /// Covers the larger of primary and secondary weapon ranges.
-    /// When `guard_range != 0`, tightens to `min(weapon, guard)`; `0` leaves weapon radius unchanged.
+    /// When `guard_range_256 != 0`, tightens to `min(weapon, guard)`; `0` leaves weapon radius unchanged.
     /// `None` → caller must fall back (overflow / unusable range encoding).
     fn attack_range_query_radius(&self, ui: usize) -> Option<u16> {
         let weapon = match self.agents[ui].spec {
@@ -442,21 +466,25 @@ impl Battle {
             }
             None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),
         }?;
-        let guard = self.agents[ui].guard_range;
+        let guard = self.agents[ui].guard_range_256;
         if guard == 0 {
             Some(weapon)
         } else {
-            Some(weapon.min(guard))
+            Some(i32::from(weapon).min(guard / 256) as u16)
         }
     }
 }
 
 /// Reuse the allocation across attackers, including on a stale index retry.
 pub(super) fn acquire_in_range(battle: &mut Battle, attacker: usize, side: u8) -> Option<u32> {
+    acquire(battle, attacker, side, None)
+}
+
+fn acquire(battle: &mut Battle, attacker: usize, side: u8, area: Option<area::Search>) -> Option<u32> {
     let mut contacts = battle.targeting.as_mut()
         .map(|s| core::mem::take(&mut s.contacts)).unwrap_or_default();
-    let found = battle.scan_guard_contacts(attacker, side, &mut contacts, true)
-        .or_else(|| battle.scan_guard_contacts(attacker, side, &mut contacts, false));
+    let found = battle.scan_guard_contacts(attacker, side, &mut contacts, true, area)
+        .or_else(|| battle.scan_guard_contacts(attacker, side, &mut contacts, false, area));
     if let Some(state) = battle.targeting.as_mut() {
         state.contacts = contacts;
     }

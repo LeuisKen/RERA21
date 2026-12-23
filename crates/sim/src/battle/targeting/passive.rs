@@ -24,7 +24,7 @@ pub(in crate::battle) struct GroundGuard {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Watch {
     Local,
-    Area,
+    Area((i32, i32)),
     Sticky,
 }
 
@@ -46,7 +46,7 @@ enum FootAttack {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::battle) struct PassiveScan {
-    next: u32,
+    pub(super) next: u32,
     pub(in crate::battle) visit: u32,
     pending: u32,
     /// A weapon contact never takes the place of a navigation order.
@@ -178,7 +178,25 @@ impl Battle {
     }
 
     pub fn scenario_area_guard(&mut self, id: u32) {
-        self.scenario_watch(id, Watch::Area, self.area_guard_ticks);
+        let Some(i) = self.index_of(id) else { return };
+        if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY {
+            self.begin_area_watch(i, self.tick.saturating_add(1));
+        }
+    }
+
+    pub(super) fn begin_area_watch(&mut self, i: usize, visit: u32) {
+        let post = (self.units[i].x, self.units[i].y);
+        let a = &mut self.agents[i];
+        a.ground_guard = Some(GroundGuard {
+            watch: Watch::Area(post),
+            ..GroundGuard::new(self.area_guard_ticks)
+        });
+        a.scan.visit = visit;
+        self.set_sentry_post(i, true);
+    }
+
+    pub(in crate::battle) fn is_area_watch(&self, i: usize) -> bool {
+        self.agents[i].ground_guard.is_some_and(|g| matches!(g.watch, Watch::Area(_)))
     }
 
     pub fn scenario_sticky(&mut self, id: u32) {
@@ -194,7 +212,7 @@ impl Battle {
         if a.ground_guard.is_none_or(|guard| guard.watch != watch) {
             a.ground_guard = Some(GroundGuard { watch, ..GroundGuard::new(rate) });
             a.scan.visit = self.tick.saturating_add(1);
-            self.set_sentry_post(i, watch == Watch::Area);
+            self.set_sentry_post(i, false);
         }
     }
 
@@ -397,6 +415,12 @@ impl Battle {
     }
 
     pub(in crate::battle) fn visit_ground_guard(&mut self, i: usize) {
+        self.visit_ground_guard_with_sight(i, &|_, _, _| true);
+    }
+
+    pub(in crate::battle) fn visit_ground_guard_with_sight(
+        &mut self, i: usize, explored: &dyn Fn(u8, i32, i32) -> bool,
+    ) {
         if self.guard_unavailable(i) { return; }
         use super::super::maneuvers::Maneuver;
         let drive = self.is_ground_drive(i);
@@ -476,17 +500,8 @@ impl Battle {
                 self.agents[i].scan.visit = self.tick.saturating_add(delay);
                 return;
             }
-            if watch == Watch::Area {
-                let a = &self.agents[i];
-                if a.order == Order::Idle && self.tick >= a.scan.next && self.has_weapon(i)
-                    && (!a.no_passive || !self.refuses_passive_acquire(i))
-                {
-                    let delay = if self.area_search_ticks == 0 { self.targeting_delay } else { self.area_search_ticks };
-                    self.agents[i].scan.schedule(self.tick, delay, &mut self.scenario_rng);
-                    self.refresh_guard_contact(i);
-                }
-                let delay = rate.saturating_add(self.scenario_rng.range(1..=5));
-                self.agents[i].scan.visit = self.tick.saturating_add(delay);
+            if let Watch::Area(post) = watch {
+                self.visit_area_watch(i, post, rate, explored);
                 return;
             }
             // A foot sentry makes its idle decision before the Guard timer
@@ -845,7 +860,7 @@ mod tests {
         assert_eq!(b.agents[0].scan.foot_attack, FootAttack::Inactive);
         assert_eq!(b.agents[0].scan.visit, b.tick);
         assert_eq!(b.scenario_rng, expected);
-        b.visit_mobile_mission(0);
+        b.visit_mobile_mission(0, &|_, _, _| true);
         assert_eq!(b.agents[0].scan.next, b.tick + 9 + expected.range(0..=2));
         assert_eq!(b.agents[0].scan.visit, b.tick + 21 + expected.range(0..=2));
         assert_eq!(b.scenario_rng, expected);
@@ -982,19 +997,19 @@ mod tests {
         let due = 1 + 26 + expected.range(0..=2);
         assert!(!b.prepare_placed_miner_guard(2, |_| false));
         b.tick = 1;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.agents[1].scan.visit, due);
         assert_eq!(b.scenario_rng, expected);
         // A newly placed dock does not wake an outstanding Guard early.
         b.tick = due - 2;
         assert!(!b.prepare_placed_miner_guard(2, |_| panic!("premature dock check")));
         b.tick += 1;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.scenario_rng, expected);
         // Harvest supersedes the next Guard visit, with no Guard rearm.
         assert!(b.prepare_placed_miner_guard(2, |_| true));
         b.tick += 1;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.scenario_rng, expected);
     }
 
@@ -1016,7 +1031,7 @@ mod tests {
         b.agents[1].maneuver = Maneuver::GuardMove;
         assert!(!b.prepare_placed_miner_guard(2, |_| false));
         b.tick += 1;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         let due = b.tick + 26 + expected.range(0..=2);
         assert_eq!(b.agents[1].scan.visit, due);
         assert_eq!(b.agents[1].order, route);
@@ -1027,7 +1042,7 @@ mod tests {
         b.tick = due - 1;
         assert!(!b.prepare_placed_miner_guard(2, |_| false));
         b.tick = due;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.agents[1].scan.visit, due + 11);
         assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
         assert_eq!(b.scenario_rng, expected);

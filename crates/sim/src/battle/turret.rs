@@ -189,7 +189,7 @@ pub(super) struct BodyTurn {
     pub turning: bool,
     /// Script actually changed facing; cleared on move / morph / appear.
     pub scripted: bool,
-    /// A standing infantry aim holds until the next stride or scripted turn.
+    /// A standing aim or landing pose holds until the next stride or scripted turn.
     aimed: bool,
     drive: DriveTurn,
 }
@@ -1046,6 +1046,17 @@ impl Battle {
             body.drive = DriveTurn::default();
         }
         self.sync_turret_hull(ui, yaw);
+    }
+
+    /// A landing has no stride from which to recover the inherited heading.
+    /// Keep it visible at rest until movement or a new aim takes over.
+    pub(super) fn set_landed_heading(&mut self, ui: usize, yaw: u16) {
+        self.set_rolling_heading(ui, yaw);
+        if self.units[ui].kind == super::KIND_INFANTRY
+            && let Some(body) = self.agents[ui].body.as_mut()
+        {
+            body.aimed = true;
+        }
     }
 
     /// Update hull facing after a successful cell step (`dx`,`dy` of that step).

@@ -539,7 +539,7 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
             }
             MISSION_AREA_GUARD | MISSION_STICKY | MISSION_GUARD
-                if self.foot_deployment(ui).is_some() => {
+                if self.foot_deployment(ui).is_some() || self.abilities.rows[ui].guard_area => {
                 let id = self.units[ui].id;
                 match mission {
                     MISSION_AREA_GUARD => self.scenario_area_guard(id),

@@ -434,6 +434,7 @@ pub(super) struct Effects {
     nuclear: nuclear::Missiles,
     vehicle_blasts: Vec<Playing>,
     ground: Vec<Playing>,
+    infantry_bodies: Vec<Playing>,
     active: Vec<Playing>,
     top: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
@@ -589,11 +590,32 @@ impl Art {
         };
         self.effects.vehicle_blasts.retain(keep);
         self.effects.ground.retain(keep);
+        self.effects.infantry_bodies.retain(keep);
         self.effects.active.retain(keep);
         self.effects.top.retain(keep);
         self.effects.wakes.expire(now);
         self.effects.airborne.expire(now);
         self.expire_strikes(now);
+    }
+
+    pub(crate) fn infantry_bodies(&self) -> impl Iterator<Item = (usize, bool, (i32, i32))> + '_ {
+        self.effects.infantry_bodies.iter().enumerate().filter_map(|(i, p)| {
+            let [x, y, z] = p.origin?;
+            let world = crate::motion::project_leptons(x.into(), y.into(), z.into());
+            Some((i, p.event.deck != 0, world))
+        })
+    }
+
+    pub(crate) fn paint_infantry_body(
+        &mut self, c: &mut Canvas, index: usize, at: (i32, i32), land: &Terrain,
+        now: u32, light: FrameLight<'_>,
+    ) {
+        let fx = &mut self.effects;
+        let p = &fx.infantry_bodies[index];
+        let Some(frame) = p.age(now).and_then(|age| p.frame(age)) else { return };
+        let e = p.event;
+        paint_at(c, &mut fx.drawn, &p.clip, e.target, frame, at,
+            Some((light, (e.x, e.y, land.z_at(e.x, e.y)))));
     }
 
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
@@ -869,12 +891,12 @@ impl Art {
                 self.combat_loss_prepared(lib, event, id, plan)
             }),
             CombatVisualKind::InfantryMutation { owner, .. } => self.mutation_clip(lib, owner),
-            CombatVisualKind::InfantryDeath(code @ (1 | 2)) => {
+            CombatVisualKind::InfantryDeath { code: code @ (1 | 2), .. } => {
                 let wet = event.deck == 0 && land.is_some_and(|l|
                     l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER);
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code, wet))
             }
-            CombatVisualKind::InfantryDeath(code)
+            CombatVisualKind::InfantryDeath { code, .. }
             | CombatVisualKind::InfantryDeathClip { code, .. } => {
                 let Some(name) = death_name(&self.rules, code).map(str::to_owned) else {
                     return;
@@ -889,6 +911,7 @@ impl Art {
                 clip,
                 origin: match event.kind {
                     CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
+                    | CombatVisualKind::InfantryDeath { position, .. }
                     | CombatVisualKind::InfantryDeathClip { position, .. }
                     | CombatVisualKind::InfantryMutation { position, .. }
                     | CombatVisualKind::WarpArrival { position, .. } => Some(position),
@@ -913,6 +936,8 @@ impl Art {
                 }
                 CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } | CombatVisualKind::WarpAway =>
                     self.effects.ground.push(playing),
+                CombatVisualKind::InfantryDeath { code: 1 | 2, .. } =>
+                    self.effects.infantry_bodies.push(playing),
                 _ if playing.clip.above_fog => self.effects.top.push(playing),
                 _ => self.effects.active.push(playing),
             }

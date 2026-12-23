@@ -606,7 +606,7 @@ impl Battle {
         if self.units[ti].kind == super::KIND_BASE {
             self.set_auto_repair(id, false);
         }
-        self.units[ti].side = side;
+        self.assign_side(ti, side);
         let agent = &mut self.agents[ti];
         agent.house = house;
         agent.order = Order::Idle;

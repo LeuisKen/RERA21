@@ -221,6 +221,8 @@ pub struct UnitAbilityBind {
     pub crusher: bool,
     pub c4: bool,
     pub guard_area: bool,
+    pub hold_distance: bool,
+    pub fixed_approach: bool,
     /// AttackFriendlies: auto / ordered fire ignores alliance.
     pub attack_friendlies: bool,
     pub opportunity_fire: bool,
@@ -290,6 +292,8 @@ pub struct UnitAbility {
     pub omni_crush_resistant: bool,
     pub c4: bool,
     pub guard_area: bool,
+    pub hold_distance: bool,
+    pub fixed_approach: bool,
     pub radar_invisible: bool,
     pub attack_friendlies: bool,
     pub berserk_friendly: bool,
@@ -355,6 +359,8 @@ impl Default for UnitAbility {
             omni_crush_resistant: false,
             c4: false,
             guard_area: false,
+            hold_distance: false,
+            fixed_approach: false,
             radar_invisible: false,
             attack_friendlies: false,
             berserk_friendly: false,
@@ -596,6 +602,8 @@ impl Battle {
         row.crusher = bind.crusher;
         row.c4 = bind.c4;
         row.guard_area = bind.guard_area;
+        row.hold_distance = bind.hold_distance;
+        row.fixed_approach = bind.fixed_approach;
         row.attack_friendlies = bind.attack_friendlies;
         self.agents[ui].opportunity_fire = bind.opportunity_fire;
         if !bind.opportunity_fire {

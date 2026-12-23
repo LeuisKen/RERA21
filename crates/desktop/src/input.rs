@@ -163,6 +163,8 @@ impl PointerOverride {
 #[derive(Default, Debug)]
 pub struct Input {
     pub selected: Vec<u32>,
+    /// Previously selected actors temporarily travelling as projectiles.
+    returning: Vec<u32>,
     /// Sorted uppercase type names whose new selections are prepended.
     pub(crate) front_types: Vec<String>,
     /// Foreign targets can retain selection chrome but never enter command groups.
@@ -267,6 +269,7 @@ impl Input {
             return;
         }
         self.selected.clear();
+        self.returning.clear();
         self.inspected = None;
         self.last_select = None;
     }
@@ -494,6 +497,7 @@ impl Input {
             u.kind == KIND_VEHICLE && world.marquee_candidate(u) == Some(false)
         }) {
             self.selected.clear();
+            self.returning.clear();
             self.last_select = None;
             return None;
         }
@@ -762,6 +766,7 @@ impl Input {
                         TargetAction::Boarding | TargetAction::Blocked(_) => return None,
                         TargetAction::Inspect => {
                             self.selected.clear();
+                            self.returning.clear();
                             self.last_select = None;
                             self.inspected = Some(t.id);
                             return None;
@@ -846,6 +851,7 @@ impl Input {
 
         if !shift {
             self.selected.clear();
+            self.returning.clear();
         }
         if shift && self.selected.contains(&unit.id) {
             self.selected.retain(|id| *id != unit.id);
@@ -866,6 +872,7 @@ impl Input {
     fn click_select_empty(&mut self, shift: bool) {
         if !shift {
             self.selected.clear();
+            self.returning.clear();
             self.last_select = None;
         }
     }
@@ -914,6 +921,7 @@ impl Input {
                     prior = Some(self.selected.iter().copied().collect::<HashSet<_>>());
                 } else {
                     self.selected.clear();
+                    self.returning.clear();
                 }
             }
             if selectable && unit.side == SIDE_PLAYER
@@ -1065,6 +1073,29 @@ impl Input {
     /// No-op when nothing is selected (no retain / no extra allocation). Only
     /// clears [`Self::last_select`] when the retained set actually changes.
     pub fn sync_live_selection(&mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>) {
+        self.filter_selection(units, cargo, |_| false);
+    }
+
+    pub(crate) fn sync_launch_selection(
+        &mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>, launched: impl Fn(u32) -> bool,
+    ) {
+        if !self.returning.is_empty() {
+            let start = self.selected.len();
+            self.returning.retain(|&id| {
+                if !unit_is_controllable(units, cargo, id) {
+                    return launched(id);
+                }
+                self.selected.push(id);
+                false
+            });
+            self.order_additions(units, start);
+        }
+        self.filter_selection(units, cargo, launched);
+    }
+
+    fn filter_selection(
+        &mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>, launched: impl Fn(u32) -> bool,
+    ) {
         self.inspected = self.inspected.filter(|&id| {
             self.selected.is_empty() && unit_by_sorted_id(units, id)
                 .is_some_and(|u| u.side != SIDE_PLAYER && u.hp > 0 && !unit_is_passenger(cargo, id))
@@ -1076,6 +1107,9 @@ impl Input {
         self.selected.retain(|&id| {
             let keep = unit_is_controllable(units, cargo, id);
             if !keep {
+                if launched(id) {
+                    self.returning.push(id);
+                }
                 changed = true;
             }
             keep
@@ -1143,6 +1177,7 @@ impl Input {
         };
         if !append {
             self.selected.clear();
+            self.returning.clear();
         }
         let start = self.selected.len();
         if start == 0 {
@@ -1160,6 +1195,7 @@ impl Input {
         self.mode=Mode::Normal;
         self.inspected=None;
         self.selected.clear();
+        self.returning.clear();
         self.selected.extend(ids);
         self.last_select=self.selected.last().copied();
     }
@@ -2554,6 +2590,33 @@ mod tests {
         input.down(390, 480);
         let _ = input.up(390, 480, false, false, &st, &poses, None);
         assert_eq!(input.selected, vec![1], "footpoint still selectable");
+    }
+
+    #[test]
+    fn launch_selection_restores_only_owned_returnees_unless_replaced() {
+        let mut input = Input { selected: vec![1, 2, 3], ..Default::default() };
+        let mut units = [
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 2),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 3, 2),
+            unit(4, SIDE_PLAYER, KIND_VEHICLE, 4, 2),
+        ];
+        input.sync_launch_selection(&units[3..], None, |id| id == 1 || id == 2);
+        assert!(input.selected.is_empty());
+        assert_eq!(input.returning, [1, 2]);
+        units[1].side = SIDE_ENEMY;
+        input.sync_launch_selection(&units, None, |_| false);
+        assert_eq!(input.selected, [1]);
+        assert!(input.returning.is_empty());
+        input.sync_launch_selection(&units[1..], None, |id| id == 1);
+        input.replace_selection([4]);
+        input.sync_launch_selection(&units, None, |_| false);
+        assert_eq!(input.selected, [4]);
+        input.replace_selection([1]);
+        input.sync_launch_selection(&units[1..], None, |id| id == 1);
+        input.cancel();
+        input.sync_launch_selection(&units, None, |_| false);
+        assert!(input.selected.is_empty());
     }
 
     #[test]

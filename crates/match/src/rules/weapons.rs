@@ -772,6 +772,10 @@ pub(crate) fn resolve_weapon(
     weapon.ballistics.wall = flag("Wall");
     weapon.ballistics.wood = flag("Wood");
     weapon.ballistics.wall_absolute = flag("WallAbsoluteDestroyer");
+    // A scanner contributes its range to a patrol but cannot fire at any layer.
+    if parse_bool(lookup.value(&name, "NeverUse").unwrap_or(""), false) {
+        weapon.targets = 0;
+    }
     Some(weapon)
 }
 
@@ -967,7 +971,8 @@ pub(crate) fn parse_ballistics(
     ballistics.suicide = parse_bool(lookup.value(weapon, "Suicide").unwrap_or(""), false);
     ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, u8::MAX);
     ballistics.burst_delays = *burst_delays;
-    if !parse_bool(lookup.value(weapon, "LimboLaunch").unwrap_or(""), false) {
+    ballistics.limbo_launch = parse_bool(lookup.value(weapon, "LimboLaunch").unwrap_or(""), false);
+    if !ballistics.limbo_launch {
         ballistics.muzzle_id = super::map_get_normalized(&lookup.muzzle_ids, weapon)
             .copied().unwrap_or_default();
     }
@@ -1066,6 +1071,27 @@ mod tests {
     }
 
     #[test]
+    fn scanner_and_approach_are_read_independently_of_the_unit_name() {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "SENTRY"), ("1", "OTHER")]),
+            ("SENTRY", &[("DefaultToGuardArea", "yes"), ("CanApproachTarget", "no"),
+                ("CanRecalcApproachTarget", "no"), ("Secondary", "Search")]),
+            ("Search", &[("Range", "5"), ("NeverUse", "yes"), ("Projectile", "Round")]),
+            ("Round", &[("AG", "yes")]),
+            ("OTHER", &[("Strength", "80")]),
+        ]));
+        let sentry = rules.get("SENTRY").unwrap();
+        let ability = rules.abilities(sentry.index).unwrap();
+        assert!(ability.default_to_guard_area);
+        assert!(!ability.can_approach_target && !ability.can_recalc_approach_target);
+        let scanner = sentry.secondary.as_ref().unwrap();
+        assert_eq!((scanner.targets, scanner.range_256), (0, 1280));
+        let ordinary = rules.abilities(rules.get("OTHER").unwrap().index).unwrap();
+        assert!(!ordinary.default_to_guard_area);
+        assert!(ordinary.can_approach_target && ordinary.can_recalc_approach_target);
+    }
+
+    #[test]
     fn instant_shot_gravity_is_independent_of_radial_scatter() {
         let rules = Rules::new(&sections(&[
             ("AudioVisual", &[("Gravity", "12")]),
@@ -1157,7 +1183,10 @@ mod tests {
             times[primary.muzzle_id as usize - 1].as_ref(),
             &[Some(4), Some(4), None, Some(0), Some(4), Some(4), None, Some(4)],
         );
-        assert_eq!(car.secondary.as_ref().unwrap().ballistics.muzzle_id, 0);
+        let secondary = car.secondary.as_ref().unwrap().ballistics;
+        assert_eq!(secondary.muzzle_id, 0);
+        assert!(!primary.limbo_launch);
+        assert!(secondary.limbo_launch);
     }
 
     #[test]

@@ -276,7 +276,7 @@ mod tests {
         b.tick = due;
         let mut stream = b.scenario_rng.clone();
         let reload = 10 + stream.range(0..=2) as u16;
-        b.visit_mobile_mission(0);
+        b.visit_mobile_mission(0, &|_, _, _| true);
         assert_eq!(b.agents[0].cooldown, reload);
         assert_eq!(b.scenario_rng.next_u32(), stream.next_u32());
         assert_eq!(b.shots().len(), 1);

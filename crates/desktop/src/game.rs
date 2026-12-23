@@ -1027,7 +1027,9 @@ impl Game {
         let lim = land.camera_limits(CAM_ORIGIN_X * 2, CAM_ORIGIN_Y * 2);
         let focus = home.and_then(|id| land.map.waypoints.get(&id))
             .map(|&(x, y)| land.world(x, y))
-            .unwrap_or_else(|| center_camera(&land, &state));
+            .or_else(|| player_home_world(&session))
+            .or_else(|| opening_unit(&state).map(|u| land.world(u.x, u.y)))
+            .unwrap_or_default();
         let cam = clamp_cam(lim, field_centered_camera(focus));
         // Input and the framebuffer use the full canvas. The initial depth
         // plane is centred in the usable field above the command strip.
@@ -1254,24 +1256,14 @@ impl Game {
         self.sync_match_time();
     }
 
-    /// Center on own construction yard or MCV without touching selection / mode.
+    /// Re-evaluate ownership and production priority on every keypress.
     fn focus_player_base_cam(&mut self) {
         if self.in_shell() || self.hud.menu {
             return;
         }
-        let Some(state) = self.state.as_ref() else {
-            return;
-        };
-        let Some(land) = self.land.as_ref() else {
-            return;
-        };
-        let BattleResponse::State { units, .. } = state else {
-            return;
-        };
-        let Some(cell) = focus_base_or_mcv(units) else {
-            return;
-        };
-        self.center_world(land.world(cell.0, cell.1));
+        if let Some(world) = self.session.as_ref().and_then(player_home_world) {
+            self.center_world(world);
+        }
     }
 
     /// Drain MissionStatus cues 48 / 112 into `self.cam` (presentation only).
@@ -1658,7 +1650,7 @@ impl Game {
                         self.input.deselect_actor(id);
                     }
                 }
-                sync_selection_after_state(&mut self.input, &resp);
+                sync_selection_after_state(&mut self.input, &resp, session);
                 sync_support_mode_after_state(&mut self.input, &resp);
                 self.motion.note_doorway_births(session.drain_doorway_births());
                 self.motion.update_with_session(&resp, session);
@@ -2344,11 +2336,11 @@ fn sync_support_mode_after_state(input: &mut Input, resp: &BattleResponse) {
 }
 
 /// Successful State: filter the live selection against active controllable units.
-fn sync_selection_after_state(input: &mut Input, resp: &BattleResponse) {
+fn sync_selection_after_state(input: &mut Input, resp: &BattleResponse, session: &BattleSession) {
     let BattleResponse::State { units, cargo, .. } = resp else {
         return;
     };
-    input.sync_live_selection(units, cargo.as_deref());
+    input.sync_launch_selection(units, cargo.as_deref(), |id| session.reselect_after_launch(id));
 }
 
 /// Historical full-map camera AABB helper retained for regression tests.
@@ -2391,63 +2383,21 @@ fn cam_limits_wh(w: i32, h: i32, max_z: i32) -> ((i32, i32), (i32, i32)) {
     ((min_cx, min_cy), (max_cx, max_cy))
 }
 
-/// Prefer a living player base (kind 2), else any living player unit.
 /// Camera coordinates use the full canvas origin. Command focus and
 /// scenario starts use the playable area above the bottom command strip.
 fn field_centered_camera((x, y): (i32, i32)) -> (i32, i32) {
     (x + (CAM_ORIGIN_X - BATTLE_W / 2), y + (CAM_ORIGIN_Y - BAR_Y0 / 2))
 }
 
-fn center_camera(land: &Terrain, state: &BattleResponse) -> (i32, i32) {
-    let BattleResponse::State { units, .. } = state else {
-        return (0_i32, 0_i32);
-    };
-    if let Some(cell) = focus_base_or_mcv(units) {
-        return land.world(cell.0, cell.1);
-    }
-    if let Some(cell) = focus_cell(units, false) {
-        return land.world(cell.0, cell.1);
-    }
-    (0_i32, 0_i32)
+fn player_home_world(session: &BattleSession) -> Option<(i32, i32)> {
+    let [x, y, z] = session.player_home_position()?;
+    Some(crate::motion::project_leptons(x.into(), y.into(), z.into()))
 }
 
-fn focus_cell(units: &[rera21_match::battle::UnitDto], bases_only: bool) -> Option<(i32, i32)> {
-    for u in units {
-        if u.side != 0 || u.hp <= 0 {
-            continue;
-        }
-        if bases_only && u.kind != 2 {
-            continue;
-        }
-        return Some((u.x, u.y));
-    }
-    None
-}
-
-/// Own living construction yard (kind 2), else own MCV — used by KeyH / start cam.
-fn focus_base_or_mcv(units: &[rera21_match::battle::UnitDto]) -> Option<(i32, i32)> {
-    if let Some(cell) = focus_cell(units, true) {
-        return Some(cell);
-    }
-    for u in units {
-        if u.side != 0 || u.hp <= 0 {
-            continue;
-        }
-        if unit_is_mcv(u) {
-            return Some((u.x, u.y));
-        }
-    }
-    None
-}
-
-fn unit_is_mcv(unit: &rera21_match::battle::UnitDto) -> bool {
-    let tid = unit
-        .type_id
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    matches!(tid.as_str(), "MCV" | "AMCV" | "SMCV" | "PCV")
+/// Only an opening without a waypoint or base may focus an arbitrary unit.
+fn opening_unit(state: &BattleResponse) -> Option<&UnitDto> {
+    let BattleResponse::State { units, .. } = state else { return None };
+    units.iter().find(|u| u.side == 0 && u.hp > 0 && !u.sortie)
 }
 
 fn turn_budget(free: bool, available: u32) -> u32 {
@@ -2645,137 +2595,41 @@ mod tests {
     }
 
     #[test]
-    fn focus_prefers_player_base_then_unit() {
-        use rera21_match::battle::UnitDto;
-        let units = vec![
-            UnitDto {
-                id: 1,
-                side: 0,
-                kind: 0,
-                x: 3,
-                y: 4,
-                hp: 100,
-                type_id: None,
-                max_hp: None,
-                sight: None,
-                sortie: false,
-                stride: 0,
-                stride_age: 0,
-                air_height: 0,
-                flash_until: 0,
+    fn home_projects_the_middle_of_the_yard_without_rounding_to_a_cell() {
+        let mut session = BattleSession::new();
+        let start = serde_json::json!({
+            "op":"start", "profileId":"ra2", "width":20, "height":20, "blocked":[],
+            "rules":{
+                "BuildingTypes":[["0","DEPOT"],["1","HQ"]],
+                "DEPOT":[["Strength","800"],["Foundation","1x1"]],
+                "HQ":[["Strength","800"],["ConstructionYard","yes"],["Foundation","4x3"]]
             },
-            UnitDto {
-                id: 2,
-                side: 0,
-                kind: 2,
-                x: 10,
-                y: 12,
-                hp: 800,
-                type_id: None,
-                max_hp: None,
-                sight: None,
-                sortie: false,
-                stride: 0,
-                stride_age: 0,
-                air_height: 0,
-                flash_until: 0,
-            },
-            UnitDto {
-                id: 3,
-                side: 1,
-                kind: 2,
-                x: 99,
-                y: 99,
-                hp: 800,
-                type_id: None,
-                max_hp: None,
-                sight: None,
-                sortie: false,
-                stride: 0,
-                stride_age: 0,
-                air_height: 0,
-                flash_until: 0,
-            },
-        ];
-        assert_eq!(focus_cell(&units, true), Some((10, 12)));
-        assert_eq!(focus_cell(&units, false), Some((3, 4)));
-        assert_eq!(focus_base_or_mcv(&units), Some((10, 12)));
-        let dead_only = vec![UnitDto {
-            id: 9,
-            side: 0,
-            kind: 2,
-            x: 1,
-            y: 1,
-            hp: 0,
-            type_id: None,
-            max_hp: None,
-            sight: None,
-            sortie: false,
-            stride: 0,
-            stride_age: 0,
-            air_height: 0,
-            flash_until: 0,
-        }];
-        assert_eq!(focus_cell(&dead_only, true), None);
-        assert_eq!(focus_base_or_mcv(&dead_only), None);
+            "types":{"1":"DEPOT","2":"HQ"},
+            "units":[
+                {"id":1,"side":0,"kind":2,"x":2,"y":1,"hp":800},
+                {"id":2,"side":0,"kind":2,"x":8,"y":4,"hp":800},
+                {"id":3,"side":1,"kind":1,"x":18,"y":18,"hp":240}
+            ]
+        });
+        let state = session.handle(&serde_json::to_vec(&start).unwrap());
+        assert!(matches!(state, BattleResponse::State { .. }), "{state:?}");
+        // A 4×3 foundation anchored at (8,4) is centred at (9.5,5).
+        assert_eq!(player_home_world(&session), Some((135, 217)));
     }
 
     #[test]
-    fn focus_base_or_mcv_falls_back_to_living_mcv() {
-        use rera21_match::battle::UnitDto;
-        let units = vec![
-            UnitDto {
-                id: 1,
-                side: 0,
-                kind: 1,
-                x: 7,
-                y: 8,
-                hp: 1000,
-                type_id: Some("AMCV".into()),
-                max_hp: None,
-                sight: None,
-                sortie: false,
-                stride: 0,
-                stride_age: 0,
-                air_height: 0,
-                flash_until: 0,
-            },
-            UnitDto {
-                id: 2,
-                side: 0,
-                kind: 0,
-                x: 1,
-                y: 1,
-                hp: 100,
-                type_id: Some("E1".into()),
-                max_hp: None,
-                sight: None,
-                sortie: false,
-                stride: 0,
-                stride_age: 0,
-                air_height: 0,
-                flash_until: 0,
-            },
-            UnitDto {
-                id: 3,
-                side: 0,
-                kind: 2,
-                x: 9,
-                y: 9,
-                hp: 0,
-                type_id: None,
-                max_hp: None,
-                sight: None,
-                sortie: false,
-                stride: 0,
-                stride_age: 0,
-                air_height: 0,
-                flash_until: 0,
-            },
-        ];
-        assert_eq!(focus_base_or_mcv(&units), Some((7, 8)));
-        assert!(unit_is_mcv(&units[0]));
-        assert!(!unit_is_mcv(&units[1]));
+    fn home_without_a_base_leaves_the_opening_unit_to_startup() {
+        let mut session = BattleSession::new();
+        let start = serde_json::json!({
+            "op":"start", "profileId":"ra2", "width":10, "height":10, "blocked":[],
+            "units":[
+                {"id":1,"side":1,"kind":2,"x":1,"y":1,"hp":800},
+                {"id":2,"side":0,"kind":0,"x":7,"y":8,"hp":100}
+            ]
+        });
+        let state = session.handle(&serde_json::to_vec(&start).unwrap());
+        assert_eq!(opening_unit(&state).map(|u| (u.x, u.y)), Some((7, 8)));
+        assert_eq!(player_home_world(&session), None);
     }
 
     #[test]
@@ -3147,7 +3001,8 @@ mod tests {
             support: None,
             descents: None,
         };
-        sync_selection_after_state(&mut input, &resp);
+        let session = BattleSession::new();
+        sync_selection_after_state(&mut input, &resp, &session);
         assert_eq!(
             input.selected,
             vec![1],
@@ -3162,6 +3017,7 @@ mod tests {
             &BattleResponse::Error {
                 error: "no_session",
             },
+            &session,
         );
         assert_eq!(input.selected, vec![1, 9]);
     }

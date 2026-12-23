@@ -13,6 +13,7 @@ use core::cmp::Reverse;
 
 use crate::combat::{ImpactCollision, ImpactProfile};
 mod animation;
+mod boarding;
 mod clusters;
 mod death;
 mod fragments;
@@ -114,6 +115,8 @@ pub enum InstantAim {
 pub struct Ballistics {
     /// Release deals lethal damage to the firing unit instead of launching a round.
     pub suicide: bool,
+    /// The firing unit leaves play with the projectile until contact.
+    pub limbo_launch: bool,
     /// A committed shot exposes the real body without changing the stored terrain.
     pub disguise_flash_ticks: u16,
     pub terrain_fire: bool,
@@ -256,6 +259,7 @@ pub(super) struct Projectiles {
     jitter_rearm: bool,
     burst_tails: BTreeMap<u32, BurstTail>,
     flights: Vec<Flight>,
+    landings: Vec<boarding::Landing>,
     waves: Vec<sonic::Wave>,
     racks: BTreeMap<u32, rocket::Rack>,
     rockets: rocket::Rockets,
@@ -313,6 +317,7 @@ struct BoundDrain {
 
 #[derive(Clone, Copy, Default)]
 struct Flight {
+    boarding: bool,
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
     elite: bool,
@@ -624,6 +629,7 @@ impl Battle {
             &mut self.projectiles.health_changes,
             &mut self.projectiles.health_pending,
         );
+        self.resolve_landings();
     }
 
     pub fn round_holds(&self) -> &[RoundHold] {
@@ -729,6 +735,7 @@ impl Battle {
                     self.projectiles.flights[write] = flight;
                     write += 1;
                 }
+                guidance::Course::Expired if flight.boarding => self.boarding_contact(flight, false),
                 guidance::Course::Impact => {
                     // Vehicles already had their turn. Each removal before
                     // the cursor also moves a successor behind that cursor.
@@ -830,6 +837,12 @@ impl Battle {
         cell: (i32, i32), payload: ShotPayload, rider: Option<usize>,
     ) -> bool {
         let (slot, mut ballistics, mut damage, verses, rof, targets) = payload;
+        let boarding = ballistics.limbo_launch && rider.is_none()
+            && self.warhead_effects(self.units[ai].id, slot).parasite
+            && ti.is_some_and(|i| self.units[i].kind == super::KIND_INFANTRY);
+        if boarding && ti.is_none_or(|i| !self.parasite_target_ok(i)) {
+            return false;
+        }
         if ballistics.suicide && rider.is_none() {
             self.suicide_release(ai);
             return false;
@@ -1120,6 +1133,7 @@ impl Battle {
             self.launch_rocket(from_id, usize::from(rail - 1), kind, ballistics, origin, target, hull_yaw32, floor)
         } else { 0 };
         let record = Flight {
+            boarding,
             rocket,
             launch_row: missile.map(|_| output),
             elite,
@@ -1180,6 +1194,9 @@ impl Battle {
             };
             self.projectiles.waves.push(sonic::Wave { round, age: 0, released_at: None });
         } else {
+            if boarding {
+                self.start_boarding(ai, to_id);
+            }
             self.projectiles.flights.push(record);
         }
         // This animation follows the round in object order. Its removal can
@@ -1718,6 +1735,12 @@ impl Battle {
         &mut self, flight: Flight, impact_x: i32, impact_y: i32,
         homing_alive: bool, impact_index: usize,
     ) {
+        if flight.boarding {
+            if flight.to_id != 0 {
+                self.boarding_contact(flight, flight.collision != ImpactCollision::Wall);
+            }
+            return;
+        }
         // Splits inspect the occupied impact cell before a lethal hit or
         // terrain change can remove the target. Their rounds visit later.
         if let Some(optics) = flight.optics {
@@ -2052,7 +2075,7 @@ impl Battle {
             // A lost lock or an obstacle cannot teleport the explosion
             // to a target which has moved beyond the contact cell.
             let hit = self.index_of(flight.to_id).is_some_and(|i| {
-                self.units[i].hp > 0
+                self.units[i].hp > 0 && !self.units[i].in_parasite_limbo()
                     && (self.missile_target(Some(i), x, y) == position
                         || (flight.live_shell() && self.units[i].kind == super::KIND_BASE
                             && self.unit_covers_cell(i, x, y)))
@@ -2062,7 +2085,7 @@ impl Battle {
         match flight.style {
             2 => {
                 if let Some(ti) = self.index_of(flight.to_id) {
-                    if self.units[ti].hp > 0 {
+                    if self.units[ti].hp > 0 && !self.units[ti].in_parasite_limbo() {
                         return (self.units[ti].x, self.units[ti].y, true);
                     }
                 }
@@ -2555,6 +2578,7 @@ impl Battle {
             };
             let delayed = flight_t > 0;
             let child = Flight {
+                boarding: false,
                 launch_row: None,
                 elite: parent.elite,
                 gunner_mode: parent.gunner_mode,
@@ -2630,6 +2654,7 @@ impl Battle {
                 flight_ticks(d256, parent.shrapnel_speed_256, 0, 0)
             };
             let child = Flight {
+                boarding: false,
                 launch_row: None,
                 elite: parent.elite,
                 gunner_mode: parent.gunner_mode,
@@ -5749,6 +5774,7 @@ mod tests {
         ));
         // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
         let flight = Flight {
+            boarding: false,
             launch_row: None,
             elite: false,
             gunner_mode: None,

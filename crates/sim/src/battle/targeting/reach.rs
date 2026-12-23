@@ -65,6 +65,14 @@ impl Battle {
         VehicleReach::between(origin, target, None)
     }
 
+    /// Cell-based weapons aim from the launcher's floor centre to the
+    /// live target spot. The target can occupy a fractional infantry slot.
+    pub(in crate::battle) fn cell_weapon_reach(&self, ai: usize, ti: usize) -> VehicleReach {
+        let u = self.units[ai];
+        let (z, _) = self.floor_at_offset(ai, (0, 0));
+        self.vehicle_reach_from(ai, ti, [u.x * 256, u.y * 256, z])
+    }
+
     pub(in crate::battle) fn vehicle_reach(&self, ai: usize, ti: usize) -> VehicleReach {
         self.vehicle_reach_from(ai, ti, self.surface_position_at(ai).0)
     }

@@ -660,7 +660,7 @@ impl Battle {
             if self.units[ui].kind == super::KIND_BASE {
                 self.set_auto_repair(id, false);
             }
-            self.units[ui].side = to;
+            self.assign_side(ui, to);
             moved = moved.saturating_add(1);
         }
         // Campaign-side cargo can still ride along when donor/beneficiary are 0/1/2.

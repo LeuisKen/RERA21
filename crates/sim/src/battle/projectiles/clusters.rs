@@ -22,6 +22,10 @@ impl Battle {
 
     pub(super) fn resolve_clusters(&mut self, mut flight: Flight) {
         let count = flight.cluster.unwrap_or(1);
+        if count == 0 && flight.boarding {
+            self.boarding_contact(flight, false);
+            return;
+        }
         let origin = if flight.inviso || count > 1 {
             flight
                 .missile

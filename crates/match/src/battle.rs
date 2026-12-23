@@ -37,6 +37,7 @@ pub use rera21_sim::battle::{DeathSequence, FieldSmudge};
 pub use rera21_sim::combat::debris;
 pub use environment::SceneLight;
 mod harvest;
+mod home;
 mod opening;
 mod opponent;
 mod orders;
@@ -769,6 +770,10 @@ pub struct RoundBatch<'a> {
 }
 
 impl RoundBatch<'_> {
+    pub fn source_house(&self, id: u32) -> Option<u32> {
+        self.session.campaign_unit_house(id)
+    }
+
     /// The firing type can differ from both the carrier and the surviving
     /// entity at this id. Resolve the captured key without a roster scan.
     pub fn weapon_cues(&self) -> impl Iterator<Item = (&WeaponCue, Option<&str>)> {
@@ -833,6 +838,7 @@ pub struct VehicleAnimation {
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
+    home_center: Option<[i32; 3]>,
     sidebar_balance: sidebar_balance::Balance,
     packing: Vec<producer_orders::Packing>,
     sales: Vec<sale::Sale>,
@@ -926,6 +932,7 @@ impl Default for BattleSession {
     fn default() -> Self {
         Self {
             battle: None,
+            home_center: None,
             sidebar_balance: Default::default(),
             packing: Vec::new(),
             sales: Vec::new(),
@@ -1245,6 +1252,14 @@ impl BattleSession {
     pub fn selectable_combatant(&self,id:u32)->bool{
         self.rules.as_ref().and_then(|rules|techno_for(&self.unit_meta,rules,id))
             .is_some_and(|t|t.kind!=KIND_BASE && t.marquee==Some(true) && t.selectable_combatant)
+    }
+
+    /// Only a previously selected local unit can be restored after its attack.
+    pub fn reselect_after_launch(&self, id: u32) -> bool {
+        self.battle.as_ref()
+            .and_then(|battle| battle.boarding_infantry_type(id, SIDE_PLAYER))
+            .and_then(|index| self.rules.as_ref()?.abilities(index))
+            .is_some_and(|profile| profile.reselect_if_limboed)
     }
 
     /// Preserve the logical object through door approaches, replans and arrival.
@@ -3206,6 +3221,7 @@ impl BattleSession {
         // Seed shared vision + AllyReveal for seats that already share alliances.
         self.sync_opening_shared_vision();
         self.sync_diplomacy_vision(true);
+        self.refresh_home_center(true);
         self.state()
     }
 
@@ -3398,7 +3414,10 @@ impl BattleSession {
                 if let Some(rules) = rules {
                     self.bindings.abilities.sync_crew_prices(battle, rules, &self.factory, &self.opponents);
                 }
-                battle.tick_with_environment(|world| {
+                let explored = |side, x, y| {
+                    side != SIDE_PLAYER || self.vision.as_ref().is_none_or(|v| v.is_explored(x, y))
+                };
+                battle.tick_with_sight(&explored, |world| {
                     if let Some(rules) = rules {
                         self.support.discharge_clouds(world, rules);
                         // Crew escaping before the object pass can already walk this step.
@@ -3860,7 +3879,7 @@ impl BattleSession {
         for sample in battle.missile_samples() {
             let x = sample.position[0].saturating_add(128).div_euclid(256);
             let y = sample.position[1].saturating_add(128).div_euclid(256);
-            if vision.is_none_or(|v| v.is_explored(x, y) && shroud_id_visible(sample.from, battle, v)) {
+            if vision.is_none_or(|v| v.is_explored(x, y) && shroud_source_visible(sample.from, battle, v)) {
                 self.missile_samples.push(sample);
             } else {
                 self.obscured_rounds.push(sample.key());
@@ -3914,7 +3933,7 @@ impl BattleSession {
                 | CombatVisualKind::ShipSinking
                 | CombatVisualKind::CrashStarted
                 | CombatVisualKind::CrashImpact
-                | CombatVisualKind::InfantryDeath(_)
+                | CombatVisualKind::InfantryDeath { .. }
                 | CombatVisualKind::InfantryDeathClip { .. }
                 | CombatVisualKind::InfantryMutation { .. }
                 | CombatVisualKind::AirborneInfantryDeath(_)
@@ -6286,6 +6305,7 @@ impl BattleSession {
 
     fn refresh_session_vision(&mut self) {
         self.paint_local_vision();
+        self.refresh_home_center(false);
         // Multi-faction bank: share ordinary sources, not the private satellite feed.
         if let Some(bank) = self.bindings.vision_bank_mut() {
             bank.refresh_side(0, &self.sight_scratch);
@@ -6747,12 +6767,26 @@ fn shroud_id_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool {
     }
 }
 
+/// For a launched unit, the caller checks the visible round or origin cell.
+/// Its absent ground position must neither hide the round nor expose the body.
+fn shroud_source_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool {
+    let Ok(i) = battle.units().binary_search_by_key(&id, |u| u.id) else {
+        return shroud_id_visible(id, battle, vision);
+    };
+    let unit = &battle.units()[i];
+    if unit.in_parasite_limbo() {
+        battle.body_visible_at(SIDE_PLAYER, i)
+    } else {
+        unit_visible_at(unit, i, Some(vision), battle)
+    }
+}
+
 /// Fire trails: both endpoints must be explored; scrub fog unit ids.
 fn shroud_shot(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Option<ShotDto> {
     if !vision.is_explored(shot.x, shot.y) || !vision.is_explored(shot.tx, shot.ty) {
         return None;
     }
-    if !shroud_id_visible(shot.from, battle, vision) {
+    if !shroud_source_visible(shot.from, battle, vision) {
         shot.from = SHROUD_CLEARED_ID;
         shot.elite = false;
         shot.rotary_pair = None;
@@ -6783,7 +6817,7 @@ fn shroud_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Op
         return None;
     }
     let source_visible =
-        vision.is_explored(shot.x, shot.y) && shroud_id_visible(shot.from, battle, vision);
+        vision.is_explored(shot.x, shot.y) && shroud_source_visible(shot.from, battle, vision);
     if !source_visible {
         shot.from = SHROUD_CLEARED_ID;
         shot.elite = false;
@@ -7865,7 +7899,7 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
         return false;
     }
     // GuardRange / CanPassiveAquire bind before ignore_auto; 0 keeps weapon-range detect.
-    if !battle.configure_guard(id, techno.guard_range, techno.no_passive)
+    if !battle.configure_guard_256(id, techno.guard_range_256, techno.no_passive)
         || !battle.configure_air_range_bonus(id, techno.air_range_bonus_256)
     {
         return false;
@@ -9564,7 +9598,7 @@ mod tests {
             c4_delay: None,
             close_range: false,
             can_c4: false,
-            guard_range: 0,
+            guard_range_256: 0,
             air_range_bonus_256: 0,
             no_passive: false,
             foundation: None,
@@ -9665,7 +9699,7 @@ mod tests {
             c4_delay: None,
             close_range: false,
             can_c4: false,
-            guard_range: 0,
+            guard_range_256: 0,
             air_range_bonus_256: 0,
             no_passive: false,
             foundation: None,

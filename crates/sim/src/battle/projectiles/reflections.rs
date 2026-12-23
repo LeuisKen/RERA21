@@ -136,6 +136,7 @@ impl Battle {
             },
         });
         let child = Flight {
+            boarding: false,
             launch_row: None,
             elite: parent.elite,
             gunner_mode: parent.gunner_mode,

@@ -119,9 +119,7 @@ impl Battle {
         }
         let gun = &agent.ballistics[usize::from(slot)];
         let reach = if gun.cell_rangefinding {
-            let u = self.units[ui];
-            let (z, _) = self.floor_at_offset(ui, (0, 0));
-            self.vehicle_reach_from(ui, ti, [u.x * 256, u.y * 256, z])
+            self.cell_weapon_reach(ui, ti)
         } else {
             self.vehicle_reach(ui, ti)
         };

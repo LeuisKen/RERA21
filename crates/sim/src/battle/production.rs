@@ -719,7 +719,7 @@ impl Battle {
         if self.order_ids.is_empty() {
             return;
         }
-        self.cancel_boarding_for_orders();
+        self.reset_order_context(true);
         self.cancel_engineer_for_orders();
         // Index loop: extract id first so clear_maneuver does not fight order_ids borrow.
         let n = self.order_ids.len();

@@ -207,8 +207,8 @@ mod tests {
             let second = expected.range(0..=2);
             assert_ne!(first, second);
             b.tick = 1;
-            b.tick_hunters();
-            b.update_maneuvers();
+            b.tick_hunters(&|_, _, _| true);
+            b.update_maneuvers(&|_, _, _| true);
             b.resolve_movement();
             let (capture, guard) = if order[0] == 1 { (first, second) } else { (second, first) };
             assert_eq!(b.agents[0].ingress_visit, 1 + 14 + capture);

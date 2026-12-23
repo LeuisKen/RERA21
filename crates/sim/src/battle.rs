@@ -73,6 +73,7 @@ pub use score::ScoreEvent;
 mod sorties;
 mod stance;
 mod structures;
+pub use structures::BaseRefresh;
 mod targeting;
 mod tasks;
 mod transport;
@@ -175,7 +176,7 @@ pub enum CombatVisualKind {
     ControlOverload,
     /// A hull made lethal contact without a weapon death sequence.
     Crushed,
-    InfantryDeath(u8),
+    InfantryDeath { code: u8, position: [i32; 3] },
     InfantryDeathClip { code: u8, animation: u64, position: [i32; 3], sequence: DeathSequence },
     /// The victim and the animation's future infantry can have different owners.
     InfantryMutation { owner: u8, animation: u64, position: [i32; 3] },
@@ -657,8 +658,8 @@ struct Agent {
     sortie_home: u32,
     /// Scaled move cadence (`scale == 0` → legacy periods). See [`motion`].
     pub(super) motion: motion::Motion,
-    /// Auto-acquire Chebyshev cap in cells. `0` keeps full weapon-range auto detect.
-    guard_range: u16,
+    /// Auto-acquire radius in 1/256 cells. `0` keeps full weapon-range auto detect.
+    guard_range_256: i32,
     air_range_bonus_256: i32,
     /// When true, refuse passive auto-acquire of new targets.
     no_passive: bool,
@@ -750,7 +751,7 @@ fn idle_agent() -> Agent {
         wing_slots: 0,
         sortie_home: 0,
         motion: motion::Motion::default(),
-        guard_range: 0,
+        guard_range_256: 0,
         air_range_bonus_256: 0,
         no_passive: false,
         opportunity_fire: false,
@@ -928,6 +929,8 @@ pub struct Battle {
     flow: flow::Field,
     /// Skirmish seat / team tables (see [`diplomacy::Diplomacy`]).
     diplomacy: diplomacy::Diplomacy,
+    /// Camera metadata. Never read by orders, pathfinding or the scenario RNG.
+    base_refresh: Option<BaseRefresh>,
     /// Scratch for rules-ground 8-neighbor steps (see [`ground_path`]).
     ground_path: ground_path::Scratch,
     /// Per-cell ground height (tile.z), row-major. Empty = height checks off.
@@ -1068,6 +1071,7 @@ impl Battle {
             control: control::Control::default(),
             flow: flow::Field::default(),
             diplomacy: diplomacy::Diplomacy::default(),
+            base_refresh: None,
             ground_path: ground_path::Scratch::default(),
             ground_levels: Vec::new(),
             playable: Vec::new(),
@@ -1359,13 +1363,17 @@ impl Battle {
     /// Bind auto-acquire guard radius and passive-acquire flag on a living unit.
     /// `range == 0` keeps the prior weapon-range auto-detect distance.
     pub fn configure_guard(&mut self, id: u32, range: u16, no_passive: bool) -> bool {
+        self.configure_guard_256(id, i32::from(range) * 256, no_passive)
+    }
+
+    pub fn configure_guard_256(&mut self, id: u32, range: i32, no_passive: bool) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
         if self.units[i].hp <= 0 {
             return false;
         }
-        self.agents[i].guard_range = range;
+        self.agents[i].guard_range_256 = range.max(0);
         self.agents[i].no_passive = no_passive;
         true
     }
@@ -1526,7 +1534,7 @@ impl Battle {
                 } else if let Some((animation, sequence)) = clip {
                     CombatVisualKind::InfantryDeathClip { code: infantry_code, animation, position, sequence }
                 } else {
-                    CombatVisualKind::InfantryDeath(infantry_code)
+                    CombatVisualKind::InfantryDeath { code: infantry_code, position }
                 };
                 self.emit_surface_loss(ui, kind, position, deck);
             }
@@ -1845,6 +1853,10 @@ impl Battle {
     /// Also clears each unit's `garrison_target` while the slice is borrowed.
     /// Explicit order recipients drop campaign sleep / hunt flags here.
     pub(super) fn cancel_boarding_for_orders(&mut self) {
+        self.reset_order_context(false);
+    }
+
+    fn reset_order_context(&mut self, stopping: bool) {
         self.target_watch_ready = false;
         let ids = core::mem::take(&mut self.order_ids);
         self.cancel_boarding(&ids);
@@ -1861,6 +1873,9 @@ impl Battle {
                 self.agents[i].motion.guard_station = None;
                 self.agents[i].motion.mining_approach = 0;
                 self.agents[i].scan.ordered();
+                if !stopping || self.agents[i].order != Order::Idle {
+                    self.interrupt_watch(i);
+                }
             }
         }
         self.order_ids = ids;
@@ -2054,7 +2069,7 @@ impl Battle {
         if self.order_ids.is_empty() {
             return;
         }
-        self.cancel_boarding_for_orders();
+        self.reset_order_context(true);
         let n = self.order_ids.len();
         for k in 0..n {
             let id = self.order_ids[k];
@@ -2144,8 +2159,24 @@ impl Battle {
     /// Run scheduled world effects after opening this step's event buffers.
     /// A unit destroyed in this phase cannot move or fire later in the step.
     pub fn tick_with_environment(&mut self, apply: impl FnOnce(&mut Self)) {
+        self.tick_with_sight(&|_, _, _| true, apply);
+    }
+
+    /// Exploration comes from the previous completed world step. Camera,
+    /// selection and interpolation never participate in target acquisition.
+    pub fn tick_with_sight(
+        &mut self, explored: &dyn Fn(u8, i32, i32) -> bool, apply: impl FnOnce(&mut Self),
+    ) {
         if self.winner.is_none() {
-            self.run_tick_tasks(apply);
+            let frame = self.tick;
+            self.run_tick_tasks(explored, apply);
+            // A refresh inside the object pass belongs to the frame being
+            // processed. Orders between passes use the completed step count.
+            if let Some(refresh) = &mut self.base_refresh
+                && refresh.tick == self.tick
+            {
+                refresh.tick = frame;
+            }
         }
     }
 
@@ -2554,21 +2585,22 @@ impl Battle {
                         if self.below_weapon_minimum(ui, ti, dist) {
                             continue;
                         }
+                        let patrol = guard && self.is_area_watch(ui) && !braced;
                         // A vehicle on passive watch checks reach at the next
                         // search. It can keep tracking without chasing or firing.
-                        if guard && self.targeting_delay != 0 && self.is_ground_drive(ui) {
+                        if guard && !patrol && self.targeting_delay != 0 && self.is_ground_drive(ui) {
                             continue;
                         }
                         if !guard && braced && self.can_pack_for_mission(ui) {
                             self.leave_stance(ui);
                             continue;
                         }
-                        // A passive guard or a fixed emplacement does not chase.
-                        if guard || braced {
+                        if patrol {
+                            self.area_destination(ui, ti)
+                        } else if guard || braced {
                             self.agents[ui].order = Order::Idle;
                             continue;
-                        }
-                        if self.timed_ground_hunter(ui) {
+                        } else if self.timed_ground_hunter(ui) {
                             self.agents[ui].firing_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
                         } else {
                             self.ordered_firing_destination(ui, ti)
@@ -3182,6 +3214,9 @@ impl Battle {
         for i in 0..self.units.len() {
             if self.units[i].hp <= 0 {
                 let id = self.units[i].id;
+                if self.units[i].kind == KIND_BASE && self.units[i].side == SIDE_PLAYER {
+                    self.note_base_refresh(None);
+                }
                 self.detach_deployment(i);
                 self.forget_unit_systems(id);
             }
@@ -3738,7 +3773,7 @@ impl Battle {
         };
         let (slot, weapon) =
             select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)?;
-        Some((slot, weapon, air))
+        self.can_launch_parasite(ai, ti, slot).then_some((slot, weapon, air))
     }
 
     fn weapon_preference(&self, ai: usize, ti: usize, air: bool) -> naval::WeaponSlotPref {
@@ -3822,10 +3857,16 @@ impl Battle {
                     if let Some(spot) = self.drain_station(attacker, target, slot) {
                         return spot == (self.units[attacker].x, self.units[attacker].y);
                     }
+                    let gun = &self.agents[attacker].ballistics[usize::from(slot)];
+                    if gun.cell_rangefinding && self.is_walking_infantry(attacker) {
+                        return self.agents[attacker].move_cooldown == 0
+                            && self.cell_weapon_reach(attacker, target)
+                                .allows(weapon.range_256, minimum, gun.style == 1)
+                            && self.has_clear_shot(attacker, target, *gun);
+                    }
                     if self.is_ground_drive(attacker)
                         || (self.is_braced(attacker) && self.foot_deployment(attacker).is_some())
                     {
-                        let gun = &self.agents[attacker].ballistics[usize::from(slot)];
                         return self.vehicle_reach(attacker, target)
                             .allows(weapon.range_256, minimum, gun.style == 1)
                             && self.has_clear_shot(attacker, target, *gun);

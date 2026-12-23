@@ -508,7 +508,7 @@ impl Rules {
         }
         let slot = self.wall_links.get(&techno.index)?;
         let mut wall = *self.overlay_walls.get(usize::from(*slot))?;
-        wall.range = techno.guard_range;
+        wall.range = (techno.guard_range_256 / 256).min(i32::from(u16::MAX)) as u16;
         Some(wall)
     }
 
@@ -952,8 +952,8 @@ pub struct Techno {
     pub close_range: bool,
     /// Buildings only: CanC4 (default yes) unless Wall / InvisibleInGame / Immune.
     pub can_c4: bool,
-    /// Auto-acquire Chebyshev cells from GuardRange; 0 keeps weapon-range detect.
-    pub guard_range: u16,
+    /// Auto-acquire radius in 1/256 cells. Zero uses the weapon profile.
+    pub guard_range_256: i32,
     /// Extra weapon reach against an airborne target, in 1/256 cells.
     pub air_range_bonus_256: i32,
     /// True when CanPassiveAquire/Acquire is explicitly no — skip automatic new targets.
@@ -1385,7 +1385,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let c4_delay = parse_c4_delay(lookup, section, kind);
     let close_range = kind == 0 && is_explicit_yes(lookup.value(section, "CloseRange"));
     let can_c4 = parse_can_c4(lookup, section, kind);
-    let guard_range = parse_guard_range(lookup.value(section, "GuardRange").unwrap_or(""));
+    let guard_range_256 = parse_guard_range(lookup.value(section, "GuardRange").unwrap_or(""));
     let air_range_bonus_256 = lookup
         .value(section, "AirRangeBonus")
         .and_then(parse_number)
@@ -1491,7 +1491,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         c4_delay,
         close_range,
         can_c4,
-        guard_range,
+        guard_range_256,
         air_range_bonus_256,
         no_passive,
         foundation,
@@ -2847,24 +2847,13 @@ pub fn within_build_reach(
         && (a < left || b > right || c < top || d > bottom)
 }
 
-/// GuardRange: truncate positive numbers into u16; missing / illegal / non-positive → 0.
-fn parse_guard_range(raw: &str) -> u16 {
-    match parse_number(raw) {
-        Some(n) if n > 0.0 && n.is_finite() => {
-            let v = n.trunc() as i64;
-            if v <= 0 {
-                0
-            } else if v >= i64::from(u16::MAX) {
-                u16::MAX
-            } else {
-                v as u16
-            }
-        }
-        _ => 0,
-    }
+/// Convert once, retaining partial cells through area and weapon calculations.
+fn parse_guard_range(raw: &str) -> i32 {
+    parse_number(raw)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map_or(0, |n| (n * 256.0) as i32)
 }
 
-/// CanPassiveAquire=no (canonical spelling) or CanPassiveAcquire=no → true; else false.
 fn parse_no_passive(lookup: &SectionIndex<'_>, section: &str) -> bool {
     let raw = lookup
         .value(section, "CanPassiveAquire")
@@ -6599,14 +6588,14 @@ mod tests {
 
         // Defaults: missing → 0 / false (keep weapon-range auto detect, allow passive).
         let bare = rules.get("BARE").unwrap();
-        assert_eq!(bare.guard_range, 0);
+        assert_eq!(bare.guard_range_256, 0);
         assert!(!bare.no_passive);
 
-        // Positive range truncates; illegal / zero stay 0.
-        assert_eq!(rules.get("GR10").unwrap().guard_range, 10);
-        assert_eq!(rules.get("GRFRAC").unwrap().guard_range, 10);
-        assert_eq!(rules.get("GRBAD").unwrap().guard_range, 0);
-        assert_eq!(rules.get("GRZERO").unwrap().guard_range, 0);
+        // Only fractional leptons are discarded.
+        assert_eq!(rules.get("GR10").unwrap().guard_range_256, 10 * 256);
+        assert_eq!(rules.get("GRFRAC").unwrap().guard_range_256, 2790);
+        assert_eq!(rules.get("GRBAD").unwrap().guard_range_256, 0);
+        assert_eq!(rules.get("GRZERO").unwrap().guard_range_256, 0);
 
         // Explicit CanPassiveAquire=no; yes / missing stay false.
         assert!(rules.get("NOPASS").unwrap().no_passive);
@@ -6616,7 +6605,7 @@ mod tests {
 
         // Key / value case folded via eq_key / is_explicit_no.
         let mix = rules.get("MIXCASE").unwrap();
-        assert_eq!(mix.guard_range, 25);
+        assert_eq!(mix.guard_range_256, 25 * 256);
         assert!(mix.no_passive);
     }
 

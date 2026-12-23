@@ -442,7 +442,8 @@ impl Battle {
         };
         let ti = self
             .index_of(flight.to_id)
-            .filter(|&i| self.units[i].hp > 0);
+            .filter(|&i| flight.collision != super::ImpactCollision::Wall
+                && self.units[i].hp > 0 && !self.units[i].in_parasite_limbo());
         let target = self.missile_target(ti, flight.aim_x, flight.aim_y);
         let kind = ti.map_or(Target::Ground, |i| {
             let aircraft = self.airfield.previous_launch(self.units[i].id).is_some();

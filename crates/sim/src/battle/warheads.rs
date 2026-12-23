@@ -310,9 +310,12 @@ impl Battle {
         }
 
         if effects.parasite {
-            result.applied_special = true;
             result.detonate_normally = false;
             let target = self.units[ti];
+            if target.kind == KIND_INFANTRY && !self.parasite_target_ok(ti) {
+                return result;
+            }
+            result.applied_special = true;
             if target.kind == KIND_INFANTRY {
                 // Infantry: instant lethal (baseline Infinite damage).
                 let before = self.units[ti].hp;
@@ -321,10 +324,9 @@ impl Battle {
                     self.push_combat_wound(target.id, firer_id, self.units[ai].side, before);
                     self.abilities_on_damage(ti);
                     self.observe_hit(ti, before, 0, firer_id);
-                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
-                        id: target.id,
-                        attacker: firer_id,
-                    });
+                    let side = self.units[ai].side;
+                    self.combat_fell_by(ti, effects.infantry_death, side);
+                    self.record_combat_loss(target.id, firer_id, Some(side));
                     // Parasite + organic infantry still scores through friendlies.
                     let organic = ti < self.abilities.rows.len()
                         && self.abilities.rows[ti].organic;

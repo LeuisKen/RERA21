@@ -30,6 +30,9 @@ const TEMPORAL_HP_FACTOR: i32 = 10;
 // position is absent until they resurface, unlike a flight beyond the map.
 const PARASITE_LIMBO: (i32, i32) = (i32::MIN, i32::MIN);
 
+/// A live host can be contested again if a long flight outlasts this reservation.
+const BOARDING_WINDOW: u32 = 20;
+
 impl Unit {
     pub fn in_parasite_limbo(&self) -> bool {
         (self.x, self.y) == PARASITE_LIMBO
@@ -222,6 +225,7 @@ struct UnitProfile {
     size: u8,
     strength: i32,
     parasiteable: bool,
+    boarding_infantry: bool,
     drainable: bool,
     refinery: bool,
     generator: bool,
@@ -237,6 +241,7 @@ impl Default for UnitProfile {
             size: 1,
             strength: 0,
             parasiteable: true,
+            boarding_infantry: false,
             drainable: false,
             refinery: false,
             generator: false,
@@ -347,6 +352,7 @@ impl Battle {
                 size: size.max(1),
                 strength,
                 parasiteable,
+                boarding_infantry: false,
                 drainable,
                 refinery: false,
                 generator: false,
@@ -448,10 +454,56 @@ impl Battle {
     }
 
     pub fn is_infested(&self, id: u32) -> bool {
-        self.control.status
-            .parasites
-            .iter()
-            .any(|e| e.host == id && (e.parasite != 0 || e.being_boarded))
+        self.parasite_attached(id)
+    }
+
+    pub(in crate::battle) fn parasite_target_ok(&self, ti: usize) -> bool {
+        let target = self.units[ti];
+        target.hp > 0 && target.kind != KIND_BASE && !target.in_parasite_limbo()
+            && !self.status_invulnerable(target.id)
+            && profile_of(&self.control.status.profiles, target.id).is_none_or(|p| p.parasiteable)
+            && !self.parasite_attached(target.id)
+    }
+
+    pub(in crate::battle) fn start_boarding(&mut self, ai: usize, host: u32) {
+        let id = self.units[ai].id;
+        self.status_parasite_boarding(host, true);
+        self.set_boarding_infantry(id, true);
+        self.interrupt_move(id);
+        self.agents[ai].scan.ordered();
+        self.agents[ai].firing_goal = None;
+        self.agents[ai].reentered = None;
+        self.occ_clear_unit_cells(ai);
+        (self.units[ai].x, self.units[ai].y) = PARASITE_LIMBO;
+        self.invalidate_targeting_index();
+    }
+
+    pub(in crate::battle) fn set_boarding_infantry(&mut self, id: u32, active: bool) {
+        let profiles = &mut self.control.status.profiles;
+        if let Ok(i) = profiles.binary_search_by_key(&id, |row| row.id) {
+            profiles[i].boarding_infantry = active;
+        }
+    }
+
+    /// Temporary absence for an infantry attack is distinct from cargo or a grip.
+    pub fn boarding_infantry_type(&self, id: u32, owner: u8) -> Option<u16> {
+        let i = self.index_of(id)?;
+        let u = self.units[i];
+        if u.side != owner || u.hp <= 0 || !u.in_parasite_limbo()
+            || !profile_of(&self.control.status.profiles, id)?.boarding_infantry
+        {
+            return None;
+        }
+        self.agents[i].catalog_index
+    }
+
+    pub(in crate::battle) fn finish_boarding(&mut self, host: u32, launched: u32) {
+        let links = &mut self.control.status.parasites;
+        if let Ok(i) = links.binary_search_by_key(&host, |e| e.host)
+            && links[i].parasite == 0 && links[i].attached == launched
+        {
+            links.remove(i);
+        }
     }
 
     pub fn is_warped(&self, id: u32) -> bool {
@@ -668,6 +720,10 @@ impl Battle {
     /// Mark projectile boarding in flight (parasite warhead pre-limbo).
     pub fn status_parasite_boarding(&mut self, host: u32, boarding: bool) -> bool {
         match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
+            Ok(i) if !boarding && self.control.status.parasites[i].parasite == 0 => {
+                self.control.status.parasites.remove(i);
+                true
+            }
             Ok(i) => {
                 self.control.status.parasites[i].being_boarded = boarding;
                 true
@@ -1245,7 +1301,11 @@ impl Battle {
         while i < self.control.status.parasites.len() {
             let row = self.control.status.parasites[i];
             if row.being_boarded && row.parasite == 0 {
-                i += 1;
+                if self.tick.saturating_sub(row.attached) >= BOARDING_WINDOW {
+                    self.control.status.parasites.remove(i);
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             let Some(hi) = self.index_of(row.host) else {
@@ -1579,6 +1639,13 @@ impl Battle {
                 }
             }
         }
+    }
+
+    /// Live centre in leptons, relative to the centre of map cell (0, 0).
+    pub fn object_center(&self, id: u32) -> Option<[i32; 3]> {
+        let i = self.index_of(id)?;
+        let unit = &self.units[i];
+        (unit.hp > 0 && !unit.in_parasite_limbo()).then(|| self.object_center_256(i))
     }
 
     pub(in crate::battle) fn object_center_256(&self, ui: usize) -> [i32; 3] {

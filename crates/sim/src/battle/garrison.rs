@@ -540,7 +540,7 @@ impl Battle {
                             q.claim_side = prior_side;
                         }
                     }
-                    self.units[bi].side = occ_side;
+                    self.assign_side(bi, occ_side);
                     self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
                         tick: self.tick, building: target, side: occ_side, entering: true,
                         x: arriving.x, y: arriving.y,
@@ -1383,7 +1383,7 @@ impl Battle {
                 x: self.units[ti].x, y: self.units[ti].y,
             }));
         }
-        self.units[ti].side = new_side;
+        self.assign_side(ti, new_side);
         // Last occupant left and house restored — permanent OwnerChanged only.
         if prior_side != new_side {
             self.set_auto_repair(id, false);

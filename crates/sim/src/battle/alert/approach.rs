@@ -45,7 +45,11 @@ impl Battle {
             && let Some(station) = self.drain_station(ai, ti, slot) {
             return Some(station);
         }
-        if !self.is_ground_drive(ai) || self.agents[ai].worker
+        // A walking cell-range weapon needs an open launch spot. Routing
+        // to the occupied victim would bias the last stride to a corner.
+        let walking = self.is_walking_infantry(ai) && self.tracked_weapon(ai, ti)
+            .is_some_and(|(slot, _)| self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding);
+        if (!self.is_ground_drive(ai) && !walking) || self.agents[ai].worker
             || self.agents[ai].spec.is_none() || self.air_target(ti)
             || self.agents[ti].mobility == crate::battle::MOBILITY_FLY || self.is_water_target(ti)
         {

@@ -315,7 +315,7 @@ mod tests {
         b.set_infantry_attack_ticks(14);
         assert!(b.configure_locomotor(1, LocomotorKind::Drive));
         assert!(b.configure_motion(1, 65));
-        b.visit_mobile_mission(0);
+        b.visit_mobile_mission(0, &|_, _, _| true);
         b.tick += 1;
         b
     }
@@ -391,13 +391,13 @@ mod tests {
             hit_sentry(&mut b);
             assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
             let mut expected = b.scenario_rng.clone();
-            b.visit_mobile_mission(0);
+            b.visit_mobile_mission(0, &|_, _, _| true);
             assert_eq!(b.agents[0].scan.visit, due);
             assert_eq!(b.scenario_rng, expected);
             b.tick = due;
-            b.visit_mobile_mission(0);
+            b.visit_mobile_mission(0, &|_, _, _| true);
             due += 14 + expected.range(0..=2);
-            b.visit_mobile_mission(0);
+            b.visit_mobile_mission(0, &|_, _, _| true);
             assert_eq!(b.agents[0].scan.visit, due);
             assert_eq!(b.scenario_rng, expected);
             b.tick += 1;
@@ -413,7 +413,7 @@ mod tests {
         b.agents[0].cooldown = 19;
         b.tick = b.agents[0].scan.visit;
         let before = b.scenario_rng.clone();
-        b.visit_mobile_mission(0);
+        b.visit_mobile_mission(0, &|_, _, _| true);
         assert_eq!(b.agents[0].scan.visit, b.tick + 19);
         assert_eq!(b.scenario_rng, before);
 
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
         b.agents[0].order = Order::Move { x: 6, y: 4 };
         let mut expected = b.scenario_rng.clone();
-        b.visit_mobile_mission(0);
+        b.visit_mobile_mission(0, &|_, _, _| true);
         assert_eq!(b.agents[0].scan.visit, b.tick + 9 + expected.range(0..=2));
         assert_eq!(b.scenario_rng, expected);
     }

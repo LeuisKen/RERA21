@@ -81,7 +81,7 @@ impl Battle {
                 if self.units[i].kind == KIND_BASE && self.units[i].side != side {
                     self.set_auto_repair(id, false);
                 }
-                self.units[i].side = side;
+                self.assign_side(i, side);
             }
         }
 
@@ -444,7 +444,7 @@ impl Battle {
         self.cancel_garrison(&batch);
         self.clear_scenario_orders(ui);
         self.set_auto_repair(id, false);
-        self.units[ui].side = SIDE_NEUTRAL;
+        self.assign_side(ui, SIDE_NEUTRAL);
     }
 
     /// Heal a living mobile unit by direct HP `amount`, capped at [`Battle::unit_max_hp`].

@@ -751,7 +751,7 @@ mod tests {
         };
         b.detonate_power(SIDE_PLAYER, 0, (3, 3), blast, WarheadEffects::default());
         let deaths: Vec<_> = b.combat_visuals().iter().filter_map(|event| match event.kind {
-            CombatVisualKind::InfantryDeath(code) => Some((event.target, code)),
+            CombatVisualKind::InfantryDeath { code, .. } => Some((event.target, code)),
             CombatVisualKind::InfantryMutation { owner: SIDE_PLAYER, .. } => Some((event.target, 9)),
             _ => None,
         }).collect();

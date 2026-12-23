@@ -69,7 +69,7 @@ impl Battle {
 
     /// The active mission owns the object's turn in the scenario sequence.
     /// Changing from Guard to Capture must not move it behind the other guards.
-    fn visit_placed_mobile(&mut self) {
+    fn visit_placed_mobile(&mut self, explored: &dyn Fn(u8, i32, i32) -> bool) {
         let Some(config) = &mut self.ground_hunt else { return };
         config.dispatched.clear();
         if config.placement.is_empty() { return; }
@@ -82,7 +82,7 @@ impl Battle {
             if self.agents[i].worker {
                 self.visit_placed_miner_guard(i);
             } else {
-                self.visit_mobile_mission(i);
+                self.visit_mobile_mission(i, explored);
             }
             dispatched[i] = true;
             true
@@ -210,7 +210,7 @@ impl Battle {
     }
 
     /// Keep a valid target. Timed missions share the mobile turn with Guard.
-    pub(super) fn tick_hunters(&mut self) {
+    pub(super) fn tick_hunters(&mut self, explored: &dyn Fn(u8, i32, i32) -> bool) {
         if !self.campaign || self.winner.is_some() {
             return;
         }
@@ -254,7 +254,7 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
             }
         }
-        self.visit_placed_mobile();
+        self.visit_placed_mobile(explored);
     }
 
     pub(super) fn visit_hunt(&mut self, ui: usize) {
@@ -397,7 +397,7 @@ mod tests {
         stream.range(0..=2); // Target search
         stream.range(0..=2); // Mission interval
         let reload = 8 + stream.range(0..=2) as u16;
-        b.visit_mobile_mission(0);
+        b.visit_mobile_mission(0, &|_, _, _| true);
         assert_eq!(b.agents[0].cooldown, reload);
         assert_eq!(b.shots().len(), 1);
         assert_eq!(b.scenario_rng, stream);
@@ -428,16 +428,16 @@ mod tests {
         assert!(b.status_berserk_start(1, 100));
         assert_eq!(b.hunt_nearest_foe(1), Some(4));
         b.tick += 1;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.agents[1].order, Order::Attack { target: 4 });
         b.agents[2].order = Order::Attack { target: 2 };
         assert_eq!(b.hunt_nearest_foe(1), Some(3));
         b.tick = b.agents[1].scan.visit;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.agents[1].order, Order::Attack { target: 4 });
         b.abilities.rows[3].berserk_friendly = true;
         b.tick = b.agents[1].scan.visit;
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
     }
 
@@ -460,7 +460,7 @@ mod tests {
             b.tick_status();
             assert!(!b.is_berserk(3));
             assert!(b.timed_ground_hunter(2));
-            b.update_maneuvers();
+            b.update_maneuvers(&|_, _, _| true);
             assert_eq!(b.agents[2].order, Order::Attack { target: 1 });
             assert!(b.agents[2].scan.visit > b.tick);
         }
@@ -638,13 +638,13 @@ mod tests {
         let ti = b.index_of(2).unwrap();
         b.units[ti].hp = 0;
         b.tick = 1;
-        b.tick_hunters();
+        b.tick_hunters(&|_, _, _| true);
         assert!(
             b.order_idle(15),
             "off-cadence idle must not rescan every tick"
         );
         b.tick = 15; // 15 % 15 == 15 % 15
-        b.tick_hunters();
+        b.tick_hunters(&|_, _, _| true);
         assert!(matches!(
             b.agents[b.index_of(15).unwrap()].order,
             Order::Attack { target: 8 }

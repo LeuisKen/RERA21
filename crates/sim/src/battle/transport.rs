@@ -1848,9 +1848,9 @@ impl Battle {
                     // New psychic contacts use the occupant's own guard radius.
                     if payload.0 == 0 && rider.special.capacity != 0 {
                         let base = rider.spec.as_ref()?.range_256;
-                        let guard = match rider.guard_range {
+                        let guard = match rider.guard_range_256 {
                             0 => base,
-                            cells => base.min(i32::from(cells) * 256),
+                            range => base.min(range),
                         };
                         if !self.vehicle_reach(ui, vi).allows(guard, payload.2.minimum_256, payload.2.style == 1) {
                             return None;

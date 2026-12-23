@@ -201,6 +201,7 @@ impl Battle {
             self.agents[i].order = Order::Idle;
             self.agents[i].retaliate = false;
             self.agents[i].path_outside = false;
+            self.interrupt_watch(i);
             self.agents[i].maneuver = Maneuver::Hold;
             // Hold preempts an in-flight walk / chrono arm.
             self.agents[i].motion.end_run();
@@ -529,7 +530,8 @@ impl Battle {
 
     /// Dispatch the mission before the next object starts its turn. A walker
     /// can reserve a sub-cell during that visit, immediately after its timer.
-    pub(super) fn visit_mobile_mission(&mut self, ui: usize) {
+    pub(super) fn visit_mobile_mission(&mut self, ui: usize, explored: &dyn Fn(u8, i32, i32) -> bool) {
+        if self.units[ui].in_parasite_limbo() { return; }
         if self.agents[ui].order == Order::AreaUnload {
             self.visit_area_unload(ui);
             return;
@@ -558,13 +560,15 @@ impl Battle {
             self.note_walker_reservation(ui, before);
             return;
         }
+        self.resume_default_watch(ui);
+        let a = &self.agents[ui];
         let hunting = self.timed_ground_hunter(ui);
         if hunting || self.timed_jet_hunter(ui) {
             self.visit_hunt(ui);
         } else if a.motion.parked_guard {
             self.poll_jumpjet_guard(ui);
         } else if a.ground_guard.is_some() {
-            self.visit_ground_guard(ui);
+            self.visit_ground_guard_with_sight(ui, explored);
         }
         self.visit_mobile_search(ui);
         if deployed_gun {
@@ -587,7 +591,7 @@ impl Battle {
     /// Harvest interrupt/resume lives in match `Harvest` (`Interrupted` → Idle after delay).
     /// Also ticks Jumpjet / Winged air↔ground and chrono warp
     /// before [`Battle::resolve_movement`].
-    pub(super) fn update_maneuvers(&mut self) {
+    pub(super) fn update_maneuvers(&mut self, explored: &dyn Fn(u8, i32, i32) -> bool) {
         for ui in 0..self.units.len() {
             if self.units[ui].hp <= 0 {
                 continue;
@@ -607,7 +611,7 @@ impl Battle {
                 continue;
             }
             if pending {
-                self.visit_mobile_mission(ui);
+                self.visit_mobile_mission(ui, explored);
             }
             match self.agents[ui].maneuver {
                 Maneuver::None => {}

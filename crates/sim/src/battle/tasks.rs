@@ -17,7 +17,7 @@ use super::Battle;
 
 impl Battle {
     /// Full simulation step used by [`Battle::tick`] after the ended-gate.
-    pub(super) fn run_tick_tasks(&mut self, apply: impl FnOnce(&mut Self)) {
+    pub(super) fn run_tick_tasks(&mut self, explored: &dyn Fn(u8, i32, i32) -> bool, apply: impl FnOnce(&mut Self)) {
         self.tick_body_frames();
         if self.settled_deployments != 0 {
             self.deployment_cues.drain(..self.settled_deployments);
@@ -56,9 +56,9 @@ impl Battle {
         // Auto-target uses prior-tick sensor stamps (movers have not stepped yet).
         self.prepare_targeting_index();
         if self.campaign {
-            self.tick_hunters();
+            self.tick_hunters(explored);
         }
-        self.update_maneuvers();
+        self.update_maneuvers(explored);
         self.base_defense();
         self.enemy_aggression();
         self.player_retaliation();

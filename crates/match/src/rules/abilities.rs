@@ -153,6 +153,7 @@ pub struct AbilityProfile {
     pub omni_crush_resistant: bool,
     pub bombable: bool,
     pub parasiteable: bool,
+    pub reselect_if_limboed: bool,
     pub ivan: bool,
     pub agent: bool,
     pub infiltrate: bool,
@@ -168,6 +169,9 @@ pub struct AbilityProfile {
     pub immune_to_poison: bool,
     pub type_immune: bool,
     pub warpable: bool,
+    pub default_to_guard_area: bool,
+    pub can_approach_target: bool,
+    pub can_recalc_approach_target: bool,
     pub attack_friendlies: bool,
     /// BerserkFriendly: immune to berserk auto / fire targeting.
     pub berserk_friendly: bool,
@@ -362,6 +366,7 @@ impl Default for AbilityProfile {
             omni_crush_resistant: false,
             bombable: false,
             parasiteable: false,
+            reselect_if_limboed: false,
             ivan: false,
             agent: false,
             infiltrate: false,
@@ -376,6 +381,9 @@ impl Default for AbilityProfile {
             immune_to_poison: false,
             type_immune: false,
             warpable: true,
+            default_to_guard_area: false,
+            can_approach_target: true,
+            can_recalc_approach_target: true,
             attack_friendlies: false,
             berserk_friendly: false,
             special_threat_q16: 0,
@@ -620,6 +628,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "Parasiteable").unwrap_or(""),
             parasiteable_default,
         ),
+        reselect_if_limboed: parse_bool(lookup.value(section, "ReselectIfLimboed").unwrap_or(""), false),
         ivan: parse_bool(lookup.value(section, "Ivan").unwrap_or(""), false),
         agent: parse_bool(lookup.value(section, "Agent").unwrap_or(""), false),
         infiltrate: parse_bool(lookup.value(section, "Infiltrate").unwrap_or(""), false),
@@ -640,6 +649,9 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         ),
         type_immune: parse_bool(lookup.value(section, "TypeImmune").unwrap_or(""), false),
         warpable: parse_bool(lookup.value(section, "Warpable").unwrap_or("yes"), true),
+        default_to_guard_area: parse_bool(lookup.value(section, "DefaultToGuardArea").unwrap_or(""), false),
+        can_approach_target: parse_bool(lookup.value(section, "CanApproachTarget").unwrap_or(""), true),
+        can_recalc_approach_target: parse_bool(lookup.value(section, "CanRecalcApproachTarget").unwrap_or(""), true),
         attack_friendlies: parse_bool(
             lookup.value(section, "AttackFriendlies").unwrap_or(""),
             false,
@@ -1218,6 +1230,19 @@ mod tests {
         let simple = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().simple_guard;
         assert!(simple("A"));
         assert!(!simple("B"));
+    }
+
+    #[test]
+    fn launch_reselection_requires_type_opt_in() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "A"), ("1", "B")]),
+            ("A", &[("Strength", "100"), ("ReselectIfLimboed", "yes")]),
+            ("B", &[("Strength", "100")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let reselect = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().reselect_if_limboed;
+        assert!(reselect("A"));
+        assert!(!reselect("B"));
     }
 
     #[test]

@@ -1242,7 +1242,7 @@ impl Audio {
             }
         }
         let death = match event.kind {
-            CombatVisualKind::InfantryDeath(code)
+            CombatVisualKind::InfantryDeath { code, .. }
             | CombatVisualKind::InfantryDeathClip { code, .. } => Some(code),
             CombatVisualKind::InfantryMutation { .. } => Some(9),
             _ => None,

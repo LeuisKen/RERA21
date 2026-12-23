@@ -202,9 +202,9 @@ impl Battle {
             }
         }
         if pack.guard_range.is_some() || pack.no_passive.is_some() {
-            let range = pack.guard_range.unwrap_or_else(|| {
+            let range = pack.guard_range.map(|r| i32::from(r) * 256).unwrap_or_else(|| {
                 self.index_of(id)
-                    .map(|i| self.agents[i].guard_range)
+                    .map(|i| self.agents[i].guard_range_256)
                     .unwrap_or(0)
             });
             let no_passive = pack.no_passive.unwrap_or_else(|| {
@@ -212,7 +212,7 @@ impl Battle {
                     .map(|i| self.agents[i].no_passive)
                     .unwrap_or(false)
             });
-            if !self.configure_guard(id, range, no_passive) {
+            if !self.configure_guard_256(id, range, no_passive) {
                 return false;
             }
         }
@@ -346,6 +346,9 @@ impl Battle {
             return false;
         }
         self.activate_object(ui);
+        if kind == KIND_BASE && side == super::SIDE_PLAYER {
+            self.note_base_refresh(Some(id));
+        }
         self.agents[ui].scan = super::targeting::PassiveScan::new(self.tick);
         self.agents[ui].report_variant = report.unwrap_or_else(|| self.allocate_unit_report());
         // Birth: claim a free sub-cell without covering a stayer.

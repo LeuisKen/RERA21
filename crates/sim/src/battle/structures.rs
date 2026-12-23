@@ -11,6 +11,49 @@ use super::{
     Unit,
 };
 
+/// Membership at the last local house centre update. An incoming building
+/// joins the roster after the calculation; a transfer out has already left it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BaseRefresh {
+    pub incoming: Option<u32>,
+    /// A live sale or pack is counted before the object leaves the map.
+    /// Preserve its centre and type across removal and id reuse.
+    pub departing: Option<([i32; 3], Option<u16>)>,
+    pub tick: u32,
+}
+
+impl Battle {
+    /// Take the final membership change in the current world transaction.
+    pub fn take_player_base_refresh(&mut self) -> Option<BaseRefresh> {
+        self.base_refresh.take()
+    }
+
+    pub(super) fn note_base_refresh(&mut self, incoming: Option<u32>) {
+        self.base_refresh = Some(BaseRefresh { incoming, departing: None, tick: self.tick });
+    }
+
+    fn before_departure(&self, ui: usize) -> BaseRefresh {
+        BaseRefresh {
+            incoming: None,
+            departing: Some((self.object_center_256(ui), self.agents[ui].catalog_index)),
+            tick: self.tick,
+        }
+    }
+
+    /// Commit ownership after the caller has resolved orders and cargo.
+    pub(super) fn assign_side(&mut self, ui: usize, side: u8) {
+        let u = self.units[ui];
+        if u.kind == KIND_BASE && side != u.side {
+            if side == SIDE_PLAYER {
+                self.note_base_refresh(Some(u.id));
+            } else if u.side == SIDE_PLAYER {
+                self.note_base_refresh(None);
+            }
+        }
+        self.units[ui].side = side;
+    }
+}
+
 /// Reserved multi-cell footprint for a living kind-2 unit (anchor = unit.x/y).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct StructureFootprint {
@@ -345,8 +388,10 @@ impl Battle {
             return false;
         }
         self.clear_entries_for_building(id);
+        let refresh = self.before_departure(ui);
         self.units[ui].hp = 0;
         self.cull_dead();
+        self.base_refresh = Some(refresh);
         true
     }
 
@@ -378,6 +423,7 @@ impl Battle {
         if sold.is_empty() {
             return Vec::new();
         }
+        let mut departure = None;
         for &id in &sold {
             let Some(i) = self.index_of(id) else {
                 continue;
@@ -386,10 +432,16 @@ impl Battle {
                 continue;
             }
             self.clear_entries_for_building(id);
+            if self.units[i].side == SIDE_PLAYER {
+                departure = Some(self.before_departure(i));
+            }
             self.units[i].hp = 0;
         }
         // Single cull prunes footprints and remaps occupancy for the whole batch.
         self.cull_dead();
+        if let Some(refresh) = departure {
+            self.base_refresh = Some(refresh);
+        }
         sold
     }
 
@@ -696,6 +748,13 @@ impl Battle {
         let old_y = self.units[ui].y;
         let local = self.morph_occ_local_ok(ui, (old_x, old_y), (x, y), kind, (w, h));
         if kind != self.units[ui].kind {
+            if self.units[ui].side == SIDE_PLAYER {
+                if kind == KIND_BASE {
+                    self.note_base_refresh(Some(id));
+                } else {
+                    self.base_refresh = Some(self.before_departure(ui));
+                }
+            }
             self.record_deployment(ui, if kind == KIND_BASE {
                 super::DeploymentChange::Unfold
             } else {

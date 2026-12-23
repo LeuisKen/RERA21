@@ -15,7 +15,7 @@ type World = (f64, f64, f64);
 
 #[derive(Default)]
 pub(super) struct Rounds {
-    plans: HashMap<String, Vec<Option<Rc<Plan>>>>,
+    plans: HashMap<String, Vec<Option<CachedPlan>>>,
     palette: OnceCell<Option<Palette>>,
     flashes: Vec<Flash>,
     bolts: Vec<Discharge>,
@@ -23,6 +23,11 @@ pub(super) struct Rounds {
     lines: Vec<Segment>,
     contacts: Vec<(u32, u32, u8)>,
     hulls: HashMap<String, Option<Rc<str>>>,
+}
+
+enum CachedPlan {
+    Common(Rc<Plan>),
+    House(Vec<Option<Rc<Plan>>>),
 }
 
 #[derive(Default)]
@@ -236,6 +241,14 @@ fn weapon_parts<'a>(
     )
 }
 
+fn uses_firer_palette(rules: &Ini, art: &Ini, projectile: &str) -> bool {
+    if !flag_yes(rules.get(projectile, "FirersPalette")) {
+        return false;
+    }
+    let image = rules.get(projectile, "Image").and_then(stem).unwrap_or(projectile);
+    !flag_yes(art.get(image, "AnimPalette"))
+}
+
 // Muzzle lists run clockwise from screen north. Map north projects northeast.
 fn flash_index(yaw32: u16, count: usize) -> usize {
     rera21_match::battle::Ballistics::muzzle_index(yaw32, count)
@@ -290,6 +303,20 @@ fn pixel_offset(art: &Ini, section: &str, secondary: bool) -> Option<Point> {
 }
 
 impl Art {
+    fn house_round_body(&mut self, lib: &Library, name: &str, paint: usize) -> Option<Rc<Clip>> {
+        if flag_yes(self.art_ini.get(name, "Voxel")) {
+            return None;
+        }
+        let key = format!("round:{name}:{paint}");
+        if let Some(clip) = self.effects.clips.get(&key) {
+            return clip.clone();
+        }
+        let palette = self.house_palettes.get(paint)?.clone();
+        let clip = Clip::load(lib, &self.art_ini, name, palette, None).map(Rc::new);
+        self.effects.clips.insert(key, clip.clone());
+        clip
+    }
+
     fn round_body(&mut self, lib: &Library, name: &str) -> Option<Rc<Clip>> {
         if flag_yes(self.art_ini.get(name, "Voxel")) {
             return None;
@@ -316,7 +343,9 @@ impl Art {
 
     fn round_plan(
         &mut self, lib: &Library, tid: &str, rider: bool, weapon: LaunchWeapon,
+        side: u8, house: impl FnOnce() -> Option<u32>,
     ) -> Rc<Plan> {
+        let mut paint = None;
         let slot = weapon.slot(rider);
         let secondary = weapon.secondary;
         if let Some(plan) = self
@@ -326,7 +355,21 @@ impl Art {
             .get(tid)
             .and_then(|p| p.get(slot)?.as_ref())
         {
-            return Rc::clone(plan);
+            match plan {
+                CachedPlan::Common(plan) => return Rc::clone(plan),
+                CachedPlan::House(colors) => {
+                    let team = self.owner_for_slot(side, house()).paint(self).0;
+                    if let Some(Some(plan)) = colors.get(team) {
+                        return Rc::clone(plan);
+                    }
+                    paint = Some(team);
+                }
+            }
+        } else if let Some(projectile) = weapon.name(&self.rules, tid)
+            .and_then(|gun| self.rules.get(gun, "Projectile")).and_then(stem)
+            && uses_firer_palette(&self.rules, &self.art_ini, projectile)
+        {
+            paint = Some(self.owner_for_slot(side, house()).paint(self).0);
         }
         let name = weapon.name(&self.rules, tid);
         let (anim, image, casts_shadow) = weapon_parts(&self.rules, name, rider);
@@ -352,7 +395,10 @@ impl Art {
             }
         }
         if let Some(name) = image {
-            plan.body = self.round_body(lib, &name);
+            plan.body = match paint {
+                Some(team) => self.house_round_body(lib, &name, team),
+                None => self.round_body(lib, &name),
+            };
             plan.rotates = flag_yes(self.art_ini.get(&name, "Rotates"));
             plan.smoke = smoke_spec(&self.art_ini, &name);
             plan.line = line_spec(&self.art_ini, &name);
@@ -365,7 +411,17 @@ impl Art {
         if slots.len() <= slot {
             slots.resize_with(slot + 1, || None);
         }
-        slots[slot] = Some(Rc::clone(&plan));
+        if let Some(team) = paint {
+            let cached = slots[slot].get_or_insert_with(|| CachedPlan::House(Vec::new()));
+            if let CachedPlan::House(colors) = cached {
+                if colors.len() <= team {
+                    colors.resize_with(team + 1, || None);
+                }
+                colors[team] = Some(Rc::clone(&plan));
+            }
+        } else {
+            slots[slot] = Some(CachedPlan::Common(Rc::clone(&plan)));
+        }
         plan
     }
 
@@ -377,17 +433,20 @@ impl Art {
         shot: &ShotDto,
         delta: (i32, i32, i32),
         port: Option<(&str, Option<bool>)>,
+        house: impl FnOnce() -> Option<u32>,
     ) {
         if shot.beam.is_some() || shot.from == 0 {
             return;
         }
+        let firer = unit(units, shot.from);
+        let side = firer.map_or(0, |u| u.side);
         let (tid, rider, weapon) = match port {
             Some((tid, Some(elite))) => (tid, false, LaunchWeapon {
                 secondary: false, occupied: true, numbered: None, elite,
             }),
             _ => {
                 let Some(tid) = port.map(|p| p.0)
-                    .or_else(|| unit(units, shot.from).and_then(|u| u.type_id.as_deref())) else {
+                    .or_else(|| firer.and_then(|u| u.type_id.as_deref())) else {
                     return;
                 };
                 (tid, port.is_some(), LaunchWeapon::new(
@@ -395,7 +454,7 @@ impl Art {
                 ))
             }
         };
-        let plan = self.round_plan(lib, tid.trim(), rider, weapon);
+        let plan = self.round_plan(lib, tid.trim(), rider, weapon, side, house);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
         } else {
@@ -425,7 +484,7 @@ impl Art {
         let aim = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
         let guided = (shot.style == 2 || plan.rocket.is_some()) && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
-            side: unit(units, shot.from).map_or(0, |u| u.side),
+            side,
             slot: shot.slot,
             sampled: guided,
             pending_launch: !guided,
@@ -944,6 +1003,17 @@ mod tests {
             lines
         };
         assert_eq!(check(false), check(true));
+    }
+
+    #[test]
+    fn projectile_can_borrow_house_colors_unless_art_uses_animation_colors() {
+        let rules = Ini::parse(
+            b"[A]\nImage=Body\nFirersPalette=yes\n[B]\nImage=Trail\nFirersPalette=true\n[C]\nImage=Body",
+        ).unwrap();
+        let art = Ini::parse(b"[Body]\nRotates=yes\n[Trail]\nAnimPalette=yes").unwrap();
+        assert!(uses_firer_palette(&rules, &art, "A"));
+        assert!(!uses_firer_palette(&rules, &art, "B"));
+        assert!(!uses_firer_palette(&rules, &art, "C"));
     }
 
     #[test]

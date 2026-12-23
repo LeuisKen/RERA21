@@ -770,7 +770,7 @@ mod tests {
             let mut rng = b.scenario_rng.clone();
             let jitter = rng.range(0..=4) as usize;
             let (dx, dy) = compass[(facing + 4 + jitter - 2) % 8];
-            b.update_maneuvers();
+            b.update_maneuvers(&|_, _, _| true);
             assert_eq!(b.scenario_rng, rng);
             assert_eq!(b.agents[0].order, Order::Move { x: 8 + dx, y: 3 + dy });
             assert!(matches!(
@@ -795,7 +795,7 @@ mod tests {
         };
         b.move_to(&[1], 10, 3);
         assert_eq!(b.agents[0].maneuver, Maneuver::None);
-        b.update_maneuvers();
+        b.update_maneuvers(&|_, _, _| true);
         assert_eq!(b.agents[0].order, Order::Move { x: 10, y: 3 });
     }
 
