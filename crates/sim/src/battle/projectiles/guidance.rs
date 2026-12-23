@@ -62,6 +62,7 @@ pub(super) struct Missile {
     cap: u16,
     accel: u16,
     turn: u8,
+    level: bool,
     arm: u16,
     initial_aim: [i32; 3],
     last_half_range: i64,
@@ -195,6 +196,7 @@ impl Missile {
             cap: rules.speed_256,
             accel: rules.acceleration_q8,
             turn: rules.turn,
+            level: rules.level,
             arm: rules.arm,
             initial_aim: [0; 3],
             last_half_range: i64::MAX,
@@ -210,7 +212,11 @@ impl Missile {
     fn accelerate(&self, target: [i32; 3]) -> [i64; 3] {
         let first = self.velocity == [0; 3];
         let vector = if first {
-            launch_vector(self.launch_yaw, self.delta(target))
+            let mut aim = self.delta(target);
+            if self.level {
+                aim[2] = 0;
+            }
+            launch_vector(self.launch_yaw, aim)
         } else {
             self.velocity
         };
@@ -276,7 +282,6 @@ impl Missile {
             *p = p.saturating_add((v / UNIT) as i32);
         }
         let [dx, dy, dz] = self.delta(target);
-        let range = length([dx, dy, dz]);
         let [vx, vy, vz] = velocity;
         let turn = i32::from(self.turn) * 256;
         let yaw = approach(bearing(-vy, vx), bearing(-dy, dx), turn);
@@ -284,44 +289,11 @@ impl Missile {
         let planar = length([vx, vy, 0]);
         let x = cos * planar / SCALE;
         let y = -sin * planar / SCALE;
-        let horizontal = length([dx * UNIT, dy * UNIT, 0]);
-        let cruise = !matches!(kind, Target::Aircraft | Target::ParkedAircraft)
-            && horizontal / UNIT > i64::from(3 * CELL);
-        let desired = if cruise && self.turn > 1 {
-            // Sample six whole horizontal steps ahead on the new heading.
-            let ahead = |i: usize, v: i64| self.position[i].saturating_add((v / UNIT * 6) as i32);
-            let floor = surface(ahead(0, x), ahead(1, y)).map_or(0, |s| s.deck.unwrap_or(s.floor));
-            let levels = (range / i64::from(CELL)).min(5);
-            let clearance = i64::from(floor) + levels * i64::from(LEVEL);
-            let error = clearance - i64::from(self.position[2]);
-            if error.abs() > 20 {
-                self.position[2] = self.position[2].saturating_add(18 * error.signum() as i32);
-            }
-            // The position nudge and the pitch use the same initial error.
-            (if error > i64::from(LEVEL / 2) {
-                QUARTER / 2
-            } else if error < -i64::from(LEVEL / 2) {
-                QUARTER + QUARTER / 8
-            } else {
-                QUARTER
-            }) as i16
+        self.velocity = if self.level {
+            [x, y, 0]
         } else {
-            bearing(dz * UNIT, horizontal)
+            self.pitch([x, y, vz], [dx, dy, dz], (cos, sin), kind, &surface)
         };
-        let old = bearing(vz, length([x, y, 0]));
-        let pitch = approach(old, desired, turn / 2);
-        let (rise, run) = wave(pitch);
-        let (_, previous_run) = wave(old);
-        let speed = length([x, y, vz]);
-        // Reproject the old planar length through its quantized pitch.
-        // Normalizing again here would discard the steering speed change.
-        let (x, y) = if previous_run > 0 {
-            (x * run / previous_run, y * run / previous_run)
-        } else {
-            let flat = speed * run / SCALE;
-            (cos * flat / SCALE, -sin * flat / SCALE)
-        };
-        self.velocity = [x, y, speed * rise / SCALE];
         let contact = self.contact(origin, surface);
         if contact != Course::Flying {
             return contact;
@@ -362,6 +334,56 @@ impl Missile {
         }
         Course::Flying
     }
+
+    fn pitch(
+        &mut self,
+        [x, y, vz]: [i64; 3],
+        [dx, dy, dz]: [i64; 3],
+        (cos, sin): (i64, i64),
+        kind: Target,
+        surface: &impl Fn(i32, i32) -> Option<Surface>,
+    ) -> [i64; 3] {
+        let turn = i32::from(self.turn) * 256;
+        let horizontal = length([dx * UNIT, dy * UNIT, 0]);
+        let cruise = !matches!(kind, Target::Aircraft | Target::ParkedAircraft)
+            && horizontal / UNIT > i64::from(3 * CELL);
+        let desired = if cruise && self.turn > 1 {
+            // Sample six whole horizontal steps ahead on the new heading.
+            let ahead = |i: usize, v: i64| self.position[i].saturating_add((v / UNIT * 6) as i32);
+            let floor = surface(ahead(0, x), ahead(1, y)).map_or(0, |s| s.deck.unwrap_or(s.floor));
+            let levels = (length([dx, dy, dz]) / i64::from(CELL)).min(5);
+            let clearance = i64::from(floor) + levels * i64::from(LEVEL);
+            let error = clearance - i64::from(self.position[2]);
+            if error.abs() > 20 {
+                self.position[2] = self.position[2].saturating_add(18 * error.signum() as i32);
+            }
+            // The position nudge and the pitch use the same initial error.
+            (if error > i64::from(LEVEL / 2) {
+                QUARTER / 2
+            } else if error < -i64::from(LEVEL / 2) {
+                QUARTER + QUARTER / 8
+            } else {
+                QUARTER
+            }) as i16
+        } else {
+            bearing(dz * UNIT, horizontal)
+        };
+        let old = bearing(vz, length([x, y, 0]));
+        let pitch = approach(old, desired, turn / 2);
+        let (rise, run) = wave(pitch);
+        let (_, previous_run) = wave(old);
+        let speed = length([x, y, vz]);
+        // Reproject the old planar length through its quantized pitch.
+        // Normalizing again here would discard the steering speed change.
+        let (x, y) = if previous_run > 0 {
+            (x * run / previous_run, y * run / previous_run)
+        } else {
+            let flat = speed * run / SCALE;
+            (cos * flat / SCALE, -sin * flat / SCALE)
+        };
+        [x, y, speed * rise / SCALE]
+    }
+
 }
 
 impl Battle {
@@ -375,6 +397,7 @@ impl Battle {
         {
             let (mut point, _) = self.surface_position_at(i);
             point[2] += self.agents[i].motion.air_height.min(i32::MAX as u32 / 2) as i32;
+            point[2] = point[2].saturating_add(self.hover_clearance_at(i));
             return point;
         }
         let (x, y) = ti
@@ -623,6 +646,48 @@ mod tests {
         assert_eq!(m.position, [975, -909, 65]);
         assert_eq!(m.advance(target, Target::Ground, flat), Course::Impact);
         assert_eq!(m.position, target);
+    }
+
+    #[test]
+    fn suspension_changes_guidance_height_without_raising_the_floor() {
+        use crate::battle::{KIND_TANK, LocomotorKind, Unit};
+        let unit = Unit { id: 1, side: 0, kind: KIND_TANK, hp: 100, x: 1, y: 1 };
+        let mut b = Battle::new(3, 3, alloc::vec![unit], alloc::vec![false; 9]);
+        b.set_campaign(true);
+        b.set_hover_suspension(120 << 16, (2 << 16) / 5, 36 << 32, 6);
+        assert!(b.configure_locomotor(1, LocomotorKind::Hover));
+        for _ in 0..32 {
+            b.tick();
+            let (_, height) = b.hover_clearances().next().unwrap();
+            let floor = b.ground_aim_point(1, 1);
+            assert_eq!(b.missile_target(Some(0), 1, 1), [256, 256, floor[2] + height as i32]);
+        }
+        assert!(b.missile_target(Some(0), 1, 1)[2] > b.ground_aim_point(1, 1)[2]);
+    }
+
+    #[test]
+    fn level_round_turns_without_lifting_and_still_hits_terrain() {
+        let mut low = Missile::new(0, [0, 0, 209], 270 * 32, Ballistics {
+            speed_256: 64, turn: 12, arm: 2, acceleration_q8: 3 * 256,
+            level: true, ..Ballistics::default()
+        });
+        let surface = |_, _| Some(Surface { floor: 208, deck: Some(624) });
+        for _ in 0..12 {
+            assert_eq!(low.advance([1536, 256, 208], Target::Ground, surface), Course::Flying);
+            assert_eq!((low.position[2], low.velocity[2]), (209, 0));
+        }
+        assert!(low.position[0] > 0 && low.position[1] > 0);
+        let mut shore = low;
+        assert_eq!(shore.advance([1536, 256, 208], Target::Ground, |_, _|
+            Some(Surface { floor: 312, deck: None })), Course::Impact);
+        assert_eq!(shore.position[2], 312);
+        for _ in 0..40 {
+            if low.advance([1536, 256, 208], Target::Ground, surface) == Course::Impact {
+                return;
+            }
+            assert_eq!(low.position[2], 209);
+        }
+        panic!("level round did not reach the target");
     }
 
     #[test]

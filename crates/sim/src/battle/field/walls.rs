@@ -181,7 +181,7 @@ impl Battle {
             && i16::try_from(x).is_ok()
             && i16::try_from(y).is_ok()
             && !self.field.overlay_blocks_crate(x, y)
-            && self.can_place(x, y, 1, 1)
+            && self.can_build(x, y, 1, 1)
     }
 
     /// One span length per direction, excluding both endpoints. A blocker

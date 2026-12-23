@@ -42,7 +42,7 @@ impl BattleSession {
         let t = techno_for(&self.unit_meta, rules, id).ok_or("invalid_target")?;
         if t.unsellable
             || b.is_controlled(id)
-            || b.is_shelter(id)
+            || b.is_temporary_garrison(id)
             || b.charged(id)
             || b.buildup(id).is_some()
             || self.sales.iter().any(|order| order.id == id)
@@ -67,6 +67,7 @@ impl BattleSession {
             if !battle.begin_buildup(id, duration) {
                 return BattleResponse::error("invalid_target");
             }
+            battle.set_garrison_sale_pending(id, true);
             battle.set_auto_repair(id, false);
             let now = battle.tick_count();
             self.sales.push(Sale {
@@ -107,6 +108,7 @@ impl BattleSession {
                 || !techno_for(&self.unit_meta, self.rules.as_ref().unwrap(), id)
                     .is_some_and(|t| t.index == order.type_index)
             {
+                b.set_garrison_sale_pending(id, false);
                 if b.buildup(id).is_some() {
                     b.begin_buildup_for(id, 0);
                 }

@@ -141,6 +141,8 @@ pub struct Ballistics {
     pub cluster: Option<u32>,
     /// Nonzero on self-propelled guided rounds, in 256ths of a turn.
     pub turn: u8,
+    /// Preserve launch height while steering in the horizontal plane.
+    pub level: bool,
     /// Delay before the proximity fuse can trigger, in combat ticks.
     pub arm: u16,
     pub mount: GunMount,

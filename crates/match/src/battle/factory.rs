@@ -2002,7 +2002,7 @@ fn commit_place(
     let place_ok = if water {
         b.can_place_water(x, y, w, h)
     } else {
-        b.can_place(x, y, w, h)
+        b.can_build(x, y, w, h)
     };
     if !place_ok {
         return Err("cannot_place");

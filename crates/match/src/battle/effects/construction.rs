@@ -144,7 +144,7 @@ fn update_base_plans(
                 break;
             }
             let (w, h) = factory::techno_foundation(techno);
-            if !battle.can_place(node.x, node.y, w, h) {
+            if !battle.can_build(node.x, node.y, w, h) {
                 plan.retry = tick.saturating_add(RETRY_TICKS);
                 break;
             }

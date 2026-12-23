@@ -384,7 +384,7 @@ fn house_building_targets(battle: &Battle, mission: &Mission, owner: &str) -> Ve
     ids
 }
 
-/// Scripted sell: sim filters; refund half cost only for pre-sale player buildings.
+/// Only sold player structures refund credits. Capture their ownership before removal.
 fn finish_sale(
     battle: &mut Battle,
     rules: Option<&Rules>,
@@ -395,39 +395,32 @@ fn finish_sale(
     if ids.is_empty() {
         return;
     }
-    // Snapshot side + cost before scenario_sell drops units; drop the units borrow first.
-    let mut pretax: HashMap<u32, (u8, u32)> = HashMap::new();
-    {
-        let units = battle.units();
-        for &id in ids {
-            let Some(unit) = units.iter().find(|u| u.id == id) else {
-                continue;
-            };
-            if unit.hp <= 0 {
-                continue;
-            }
-            let cost = meta
-                .get(&id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.and_then(|r| r.get(tid)))
-                .map(|t| t.cost)
-                .unwrap_or(0);
-            pretax.insert(id, (unit.side, cost));
+    let mut owned = Vec::new();
+    for &id in ids {
+        if super::unit_by_sorted_id(battle.units(), id)
+            .is_some_and(|u| u.side == SIDE_PLAYER && u.kind == KIND_BUILDING && u.hp > 0)
+        {
+            owned.push(id);
         }
     }
-
-    let sold = battle.scenario_sell(ids);
+    owned.sort_unstable();
+    let mut owner = owned.into_iter().peekable();
+    let prices = factory::PriceBook::default();
     let mut refund = 0u32;
-    for &id in &sold {
-        // Scripted sell success only — one Sold per really sold id.
+    // Both streams are ordered by id. The sale outcome also deduplicates mission tags.
+    for id in battle.scenario_sell(ids) {
+        while owner.peek().is_some_and(|&candidate| candidate < id) {
+            owner.next();
+        }
+        if owner.peek() == Some(&id)
+            && let Some(rules) = rules
+            && let Some(t) = super::techno_for(meta, rules, id)
+        {
+            refund = refund.saturating_add(prices.structure_refund(rules, t));
+        }
         battle.record_campaign_event(CampaignEvent::Sold { id });
         mission.forget_sale(id);
         meta.remove(&id);
-        if let Some(&(side, cost)) = pretax.get(&id) {
-            if side == SIDE_PLAYER {
-                refund = refund.saturating_add(cost / 2);
-            }
-        }
     }
     if refund > 0 {
         battle.grant(refund);
@@ -624,7 +617,7 @@ pub(super) fn create_building(
         return false;
     }
     let (w, h) = factory::techno_foundation(techno);
-    if !battle.can_place(x, y, w, h) {
+    if !battle.can_build(x, y, w, h) {
         return false;
     }
     if !advance_next_id(battle, meta, next_id) {
@@ -1568,6 +1561,31 @@ mod campaign_owner_sale_tests {
             hp: default_hp(kind),
             kind,
         }
+    }
+
+    #[test]
+    fn campaign_sale_uses_rules_for_owned_structures_only() {
+        let mut b = Battle::new(
+            8, 8, vec![unit(1, 0, super::KIND_BUILDING, 1, 1), unit(2, 1, super::KIND_BUILDING, 5, 5)],
+            vec![false; 64],
+        );
+        b.set_campaign(true);
+        b.set_economy(1000);
+        let rules = Rules::new(&sections(&[
+            ("General", &[("RefundPercent", "30%")]),
+            ("BuildingTypes", &[("0", "POST")]),
+            ("POST", &[("Strength", "200"), ("Cost", "700"), ("Unsellable", "yes")]),
+        ]));
+        let mut meta = HashMap::new();
+        for id in [1, 2] {
+            meta.insert(id, super::UnitMeta {
+                type_id: Some("POST".into()), max_hp: Some(200), sight: Some(2),
+            });
+        }
+        let mut mission = house_mission();
+        super::finish_sale(&mut b, Some(&rules), &mut meta, &mut mission, &[2, 1, 1, 99]);
+        assert_eq!(b.credits(), 1210);
+        assert!(meta.is_empty());
     }
 
     #[test]

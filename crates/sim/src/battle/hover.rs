@@ -136,6 +136,17 @@ impl Battle {
         self.hover_fleet.bodies = bodies;
     }
 
+    /// Suspension changes the physical aim point, never the occupancy layer.
+    pub(super) fn hover_clearance_at(&self, i: usize) -> i32 {
+        if self.agents[i].motion.kind != LocomotorKind::Hover as u8 {
+            return 0;
+        }
+        let bodies = &self.hover_fleet.bodies;
+        bodies
+            .binary_search_by_key(&self.units[i].id, |body| body.id)
+            .map_or(0, |j| bodies[j].clearance)
+    }
+
     pub fn hover_clearances(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.hover_fleet
             .bodies

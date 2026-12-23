@@ -152,9 +152,12 @@ fn deploy_player(
             }
             DeployPhase::Aligned => {}
         }
-        (unit.x.saturating_sub(1), unit.y.saturating_sub(1))
+        let (dx, dy) = Battle::deployment_pivot(w, h);
+        (unit.x.saturating_sub(dx), unit.y.saturating_sub(dy))
     } else {
-        (unit.x.saturating_add(1), unit.y.saturating_add(1))
+        let (fw, fh) = battle.structure_size(id).unwrap_or_else(|| factory::techno_foundation(from));
+        let (dx, dy) = Battle::deployment_pivot(fw, fh);
+        (unit.x.saturating_add(dx), unit.y.saturating_add(dy))
     };
 
     if !battle.morph_unit(id, nx, ny, plan.target.kind, new_hp, w, h) {

@@ -1,7 +1,7 @@
 //! Independent vehicle / building turret aim and fire gating for [`Battle`].
 //! Parent owns `Agent::turret`, aims before `resolve_combat`, turns after, and
 //! updates body yaw on cell steps. Callers bind via [`Battle::configure_turret`] /
-//! [`Battle::seed_turret`]; units without a turret keep legacy fire behaviour.
+//! [`Battle::seed_turret`]. Units with fixed weapons aim with the hull.
 //!
 //! Hull / body turn (`Agent::body`) covers scripted ForceFacing plus ground-drive
 //! and non-turret attack facing. Drive holds the cell step until the hull faces
@@ -1101,7 +1101,8 @@ impl Battle {
     /// Fire-aim gate for a selected engage pair. No turret / omni ⇒ allow.
     /// Building mounts use a wrapped bearing independent of projectile steering.
     pub(super) fn turret_may_fire(&self, ui: usize, ti: usize) -> bool {
-        self.tracked_weapon(ui, ti).is_none_or(|(slot, _)| self.turret_slot_ready(ui, slot))
+        self.agents[ui].turret.is_none()
+            || self.tracked_weapon(ui, ti).is_none_or(|(slot, _)| self.turret_slot_ready(ui, slot))
     }
 
     pub(super) fn turret_slot_ready(&self, ui: usize, slot: u8) -> bool {
@@ -1116,9 +1117,7 @@ impl Battle {
                 return true;
             }
             let current = tur.travel.sample(aim.destination);
-            let delta = current.wrapping_sub(aim.sight.unwrap_or(current)) as i16;
-            let tolerance = if guided { 4_096 } else { 2_048 };
-            return delta.unsigned_abs() <= tolerance;
+            return within_fire_arc(current, aim.sight.unwrap_or(current), guided);
         }
         if tur.omni[slot] {
             return true;
@@ -1143,14 +1142,19 @@ impl Battle {
                 .is_some_and(|(slot, _)| guns[usize::from(slot)].omni_fire)
     }
 
-    /// Hull fire gate for units without a turret. Turret / unbound / omni ⇒ allow.
-    /// Same plain-abs / ordinary gate as the non-guided turret path; judge before turn.
+    /// Check the fixed weapon before the hull turns. A turret checks its own bearing.
     pub(super) fn body_may_fire(&self, ui: usize, ti: usize) -> bool {
-        self.hull_free_fire(ui, ti) || self.body_facing_cell(ui, self.units[ti].x, self.units[ti].y)
+        let a = &self.agents[ui];
+        if a.turret.is_some() || a.body.is_none() {
+            return true;
+        }
+        let slot = self.tracked_weapon(ui, ti).map_or(0, |(slot, _)| slot);
+        self.body_facing_cell(ui, slot, self.units[ti].x, self.units[ti].y)
     }
 
-    pub(super) fn body_facing_cell(&self, ui: usize, x: i32, y: i32) -> bool {
-        if self.agents[ui].turret.is_some() {
+    pub(super) fn body_facing_cell(&self, ui: usize, slot: u8, x: i32, y: i32) -> bool {
+        let gun = &self.agents[ui].ballistics[usize::from(slot)];
+        if self.agents[ui].turret.is_some() || gun.omni_fire {
             return true;
         }
         let Some(body) = self.agents[ui].body else {
@@ -1161,9 +1165,15 @@ impl Battle {
         if dx == 0 && dy == 0 {
             return true;
         }
-        let desired = yaw32_from_delta(dx, dy);
-        plain_abs_yaw(desired, body.yaw32) < GATE_NORMAL
+        let desired = super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx)) as u16;
+        within_fire_arc(DriveTurn::heading(body.yaw32), desired, gun.turn != 0)
     }
+}
+
+/// Half-angles of 1/16 and 1/32 turn on the same wrapped circle as the sight.
+fn within_fire_arc(current: u16, desired: u16, guided: bool) -> bool {
+    let tolerance = if guided { 4_096 } else { 2_048 };
+    (current.wrapping_sub(desired) as i16).unsigned_abs() <= tolerance
 }
 
 fn stationary_error(a: u16, b: u16) -> u16 {
@@ -2748,6 +2758,43 @@ mod tests {
             });
             assert!(fired, "an authorized attacker must turn before firing");
         }
+    }
+
+    #[test]
+    fn fire_arc_includes_its_endpoints_across_north() {
+        for (guided, edge) in [(false, 2_048u16), (true, 4_096u16)] {
+            for delta in [edge, edge.wrapping_neg()] {
+                assert!(within_fire_arc(delta, 0, guided));
+                assert!(within_fire_arc(0, delta, guided));
+            }
+            assert!(!within_fire_arc(edge + 1, 0, guided));
+            assert!(!within_fire_arc(0, edge + 1, guided));
+            assert!(!within_fire_arc(0, 32_768, guided));
+        }
+    }
+
+    #[test]
+    fn fixed_weapon_uses_selected_projectile_turn_for_unit_and_cell_fire() {
+        let mut b = Battle::new(
+            3,
+            6,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 1, 4), u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1)],
+            open_map(3, 6),
+        );
+        assert!(b.configure(1, dual_ground_air()));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        b.agents[0].ballistics[1].turn = 1;
+        assert!(b.seed_body_yaw(1, 16));
+        assert!(!b.body_may_fire(0, 1));
+        assert!(!b.body_facing_cell(0, 0, 1, 1));
+        assert!(b.body_facing_cell(0, 1, 1, 1));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        assert!(b.body_may_fire(0, 1));
+        assert!(b.seed_body_yaw(1, 17));
+        assert!(!b.body_may_fire(0, 1));
+        b.agents[0].ballistics[1].omni_fire = true;
+        assert!(b.body_may_fire(0, 1));
     }
 
     #[test]

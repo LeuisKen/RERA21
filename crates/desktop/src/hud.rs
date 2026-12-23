@@ -166,6 +166,7 @@ pub struct Hud {
     tab_held_by_cue: bool,
     assets: Option<HudAssets>,
     hits: Vec<HitRegion>,
+    catalog_grid: Option<CatalogGrid>,
     // A repeated press before the next presentation must not cancel a new hold.
     pending_pause: HashSet<String>,
     tip: String,
@@ -427,6 +428,7 @@ impl Hud {
         self.ensure_assets(lib);
         self.pending_pause.clear();
         self.hits.clear();
+        self.catalog_grid = None;
         if self.menu {
             self.draw_panel(c, lib, input.hover, speed, owners.map(|(session, _)| session));
             return None;
@@ -674,8 +676,12 @@ impl Hud {
         let card_ox = sx + SIDEBAR_CARD_X;
         let card_oy = first_repeater_y + SIDEBAR_CARD_Y;
         let (cw, ch) = self.cameo_cell_size();
-        self.draw_catalog_cameos(
-            c, lib, card_ox, card_oy, slots, cw, ch, catalog, queues.as_deref(),
+        let grid = CatalogGrid {
+            first: self.hits.len(), slots, origin: (card_ox, card_oy), size: (cw, ch),
+            tab: self.active_tab, page: self.page_offset,
+        };
+        self.layout_catalog(
+            Some((c, lib)), grid, catalog, queues.as_deref(),
             current.as_deref(), support_list, *tick, owners.map(|(session, _)| session),
         );
 
@@ -1099,6 +1105,7 @@ impl Hud {
 
     fn seed_contract_hits(&mut self) {
         self.hits.clear();
+        self.catalog_grid = None;
         // Allied fallback strip: (1145,35) briefing, (1234,34) options — sprite-sized, not half-sidebar.
         let (dip_x, dip_y) = side_diplo_pos(0);
         let diplo_x = SIDEBAR_X + dip_x;
@@ -1691,16 +1698,36 @@ impl Hud {
         }
     }
 
+    /// Tab and paging commands can precede the next presentation. Refresh only
+    /// the existing slots, using the same ordering and geometry as painting.
+    pub(crate) fn sync_catalog_input(&mut self, state: &BattleResponse) {
+        let Some(grid) = self.catalog_grid else { return };
+        if self.menu || (grid.tab, grid.page) == (self.active_tab, self.page_offset) {
+            return;
+        }
+        let BattleResponse::State { catalog, queues, current, support, tick, .. } = state else {
+            return;
+        };
+        let support = support.as_deref().unwrap_or_default();
+        self.sync_support_cache(support);
+        self.layout_catalog(
+            None, grid, catalog, queues.as_deref(), current.as_deref(), support, *tick, None,
+        );
+    }
+
+    fn set_slot(&mut self, at: usize, hit: HitRegion) {
+        if at == self.hits.len() {
+            self.push_hit(hit);
+        } else {
+            self.hits[at] = hit;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw_catalog_cameos(
+    fn layout_catalog(
         &mut self,
-        c: &mut Canvas,
-        lib: &Library,
-        origin_x: i32,
-        origin_y: i32,
-        slots: usize,
-        cw: i32,
-        ch: i32,
+        mut paint: Option<(&mut Canvas, &Library)>,
+        grid: CatalogGrid,
         catalog: &[Card],
         queues: Option<&[QueueView]>,
         current: Option<&Current>,
@@ -1708,6 +1735,7 @@ impl Hud {
         tick: u32,
         session: Option<&rera21_match::battle::BattleSession>,
     ) {
+        let CatalogGrid { first, slots, origin: (origin_x, origin_y), size: (cw, ch), .. } = grid;
         let support_items: &[SupportView] = if self.active_tab == TAB_DEFENSE {
             support
         } else {
@@ -1750,6 +1778,7 @@ impl Hud {
         let total = support_items.len() + items.len();
         self.page_offset =
             clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
+        self.catalog_grid = Some(CatalogGrid { tab, page: self.page_offset, ..grid });
         for slot in 0..slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
@@ -1759,38 +1788,47 @@ impl Hud {
             let index = self.page_offset + slot;
             if index < support_items.len() {
                 let key = self.support_order[index];
-                self.paint_support_slot(c, lib, cell, key, &support_items[key]);
+                let item = &support_items[key];
+                if let Some((c, lib)) = paint.as_mut() {
+                    self.blit_cameo_or_label(c, lib, &item.icon, false, x, y, cw, ch);
+                    if !item.ready {
+                        self.blit_cameo_clock(c, x, y, item.remaining, item.total);
+                    }
+                }
+                self.set_slot(first + slot, self.support_hit(cell, key, item));
                 continue;
             }
             let Some(item) = items.get(index - support_items.len()) else {
-                self.push_hit(region(x, y, cw, ch, HitKind::Consume, "", ""));
+                self.set_slot(first + slot, region(x, y, cw, ch, HitKind::Consume, "", ""));
                 continue;
             };
             let type_id = item.type_id.clone();
-            let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
-            self.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
-            if icon_flash_active(&mut self.icon_flashes, &type_id, tick) {
-                let flash = if tick & 4 == 0 {
-                    [255, 240, 160, 110]
-                } else {
-                    [255, 240, 160, 30]
-                };
-                c.rect(x, y, cw, ch, flash);
-            }
             let overlay = cameo_queue_overlay(queue_slice, current, tab, &type_id);
             let is_head = overlay.is_head;
             let paused = overlay.paused;
             let queued_count = overlay.queued_count;
             let ready = overlay.head.is_some_and(|h| h.ready);
-            // The linked factory owns this slot until placement or delivery.
-            // Disabled neighbours use the original mask, never the ready item.
-            if !is_head && !item.enabled {
-                if let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref()) {
-                    c.blit(mask, x, y);
+            if let Some((c, lib)) = paint.as_mut() {
+                let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
+                self.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
+                if icon_flash_active(&mut self.icon_flashes, &type_id, tick) {
+                    let flash = if tick & 4 == 0 {
+                        [255, 240, 160, 110]
+                    } else {
+                        [255, 240, 160, 30]
+                    };
+                    c.rect(x, y, cw, ch, flash);
                 }
-            }
-            if let Some(h) = overlay.head.filter(|h| !h.ready) {
-                self.blit_cameo_clock(c, x, y, h.remaining, h.total);
+                // The linked factory owns this slot until placement or delivery.
+                // Disabled neighbours use the original mask, never the ready item.
+                if !is_head && !item.enabled {
+                    if let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref()) {
+                        c.blit(mask, x, y);
+                    }
+                }
+                if let Some(h) = overlay.head.filter(|h| !h.ready) {
+                    self.blit_cameo_clock(c, x, y, h.remaining, h.total);
+                }
             }
             // Tip uses tech unlock, not queue-busy `enabled` (busy unlocked must not say 未解锁).
             let title = {
@@ -1803,7 +1841,7 @@ impl Hud {
                 let label = localized.unwrap_or(type_id.as_str());
                 build_cameo_title(label, item.cost, item.unlocked, ready, self.cameo_status_labels().0)
             };
-            self.push_hit(HitRegion {
+            self.set_slot(first + slot, HitRegion {
                 x,
                 y,
                 w: cw,
@@ -1823,19 +1861,8 @@ impl Hud {
         }
     }
 
-    fn paint_support_slot(
-        &mut self,
-        c: &mut Canvas,
-        lib: &Library,
-        cell: CameoSlot,
-        index: usize,
-        item: &SupportView,
-    ) {
+    fn support_hit(&self, cell: CameoSlot, index: usize, item: &SupportView) -> HitRegion {
         let CameoSlot { x, y, w: cw, h: ch, .. } = cell;
-        self.blit_cameo_or_label(c, lib, &item.icon, false, x, y, cw, ch);
-        if !item.ready {
-            self.blit_cameo_clock(c, x, y, item.remaining, item.total);
-        }
         let (ready_word, hold_word) = self.cameo_status_labels();
         let title = {
             let (rules, csf) = self
@@ -1846,7 +1873,7 @@ impl Hud {
             support_cameo_title(rules, csf, item, ready_word, hold_word)
         };
         // Index + availability only — key lives in the support cache, not per hit.
-        self.push_hit(HitRegion {
+        HitRegion {
             x,
             y,
             w: cw,
@@ -1860,7 +1887,7 @@ impl Hud {
             type_id: String::new(),
             title,
             catch_all: false,
-        });
+        }
     }
 
     /// Blit cached `gclock2.shp` progress frame (0.5 α baked at load). No solid rect fallback.
@@ -2063,6 +2090,16 @@ fn sidebar_ink(side: u8) -> [u8; 4] {
     } else {
         [255, 255, 0, 255]
     }
+}
+
+#[derive(Clone, Copy)]
+struct CatalogGrid {
+    first: usize,
+    slots: usize,
+    origin: (i32, i32),
+    size: (i32, i32),
+    tab: u8,
+    page: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -4003,6 +4040,39 @@ mod tests {
             .find(|h| matches!(h.kind, HitKind::Build { .. }) && same_type_id(&h.type_id, type_id))
             .cloned()
             .expect("build cameo hit")
+    }
+
+    #[test]
+    fn changing_tabs_between_paints_rebinds_controls_before_mouse_capture() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let state = state_with(1000, 1, vec![
+            structures_card("PLANT"),
+            Card { tab: TAB_DEFENSE, ..structures_card("FORT") },
+        ]);
+        let mut hud = Hud::default();
+        let mut input = Input::default();
+        let mut cam = (0, 0);
+        let mut speed = 5;
+        let mut canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        let count = hud.hits.len();
+        let cell = find_build_hit(&hud, "PLANT");
+        let (x, y) = (cell.x + cell.w / 2, cell.y + cell.h / 2);
+        let previous = hud.begin_control(x, y).unwrap();
+        hud.sidebar_command(crate::commands::Command::Tab(TAB_DEFENSE), &mut input);
+        hud.sync_catalog_input(&state);
+        assert!(!hud.still_over_control(&previous, x, y));
+        let current = hud.begin_control(x, y).unwrap();
+        assert!(hud.still_over_control(&current, x, y));
+        assert!(matches!(
+            hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam),
+            Some(Request::Build { type_id }) if type_id == "FORT"
+        ));
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        assert_eq!(hud.hits.len(), count);
+        assert!(hud.still_over_control(&current, x, y));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

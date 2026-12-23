@@ -26,6 +26,7 @@ pub use abilities::{
 pub use build_rate::BuildRate;
 pub use construction::Construction;
 pub use land::buildable_terrain;
+pub(crate) use land::LAND_SECTIONS;
 pub(crate) use factory_lane::FactoryLane;
 pub use factory_lane::has_factory_bib;
 pub use general::{

@@ -1103,12 +1103,10 @@ impl Battle {
         {
             return self.begin_absorber_exit(ti);
         }
-        let had_transport = self.passengers().any(|(c, _)| c == carrier);
-        let had_shelter = self.is_shelter(carrier) && self.shelter_cargo_count(carrier) > 0;
-        if !had_transport && !had_shelter {
-            return false;
+        if self.is_shelter(carrier) {
+            return self.release_sold_garrison(carrier);
         }
-        if had_transport {
+        if self.passengers().any(|(c, _)| c == carrier) {
             self.ensure_occupancy();
             while self.passengers().any(|(c, _)| c == carrier) {
                 let Some(ti) = self.index_of(carrier) else {
@@ -1132,11 +1130,9 @@ impl Battle {
                 }
             }
             self.entries.hospital.retain(|j| j.building != carrier);
+            return true;
         }
-        if had_shelter && self.shelter_cargo_count(carrier) > 0 {
-            self.evacuate_urgent(carrier);
-        }
-        true
+        false
     }
 
     fn first_entry_perimeter_free(

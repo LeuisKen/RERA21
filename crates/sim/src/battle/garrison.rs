@@ -92,6 +92,8 @@ pub struct Quarters {
     pub claim_side: u8,
     /// Earliest tick for a pending evacuation, including blocked-door retries.
     pub evac_at: Option<u32>,
+    /// A pending sale closes the door independently of construction policy.
+    pub sale_pending: bool,
     /// Building can be repaired by an engineer or the paid repair tool.
     pub repairable: bool,
     /// ClickRepairable further restricts only the paid repair tool.
@@ -149,6 +151,7 @@ impl Default for Quarters {
             map_garrison: false,
             claim_side: CLAIM_UNSET,
             evac_at: None,
+            sale_pending: false,
             repairable: false,
             click_repairable: true,
             undeploys_to_vehicle: false,
@@ -200,6 +203,7 @@ impl Battle {
             if old.claim_side != CLAIM_UNSET {
                 quarters.claim_side = old.claim_side;
             }
+            quarters.sale_pending = old.sale_pending;
             if old.evac_at.is_some() {
                 quarters.evac_at = old.evac_at;
             }
@@ -327,7 +331,7 @@ impl Battle {
         if !self.evacuate(id) { return false; }
         if let Some(i) = self.index_of(id) {
             if self.agents[i].quarters.as_ref().and_then(|q| q.evac_at) == Some(self.tick) {
-                self.release_garrison(id);
+                self.release_garrison(id, false);
             }
         }
         true
@@ -392,12 +396,40 @@ impl Battle {
         out
     }
 
-    /// Urgent full dump onto free perimeter cells + scatter (ConditionRed / sell-style).
-    ///
-    /// Does not arm paced door evacuate. Leftover passengers stay when the ring is sealed.
-    /// Callers that must empty immediately (facility exit / sell) should use this path.
-    pub(super) fn evacuate_urgent(&mut self, carrier: u32) {
-        self.evacuate_shelter_burst(carrier);
+    /// Occupation of a civilian site transfers control but never makes it an asset.
+    /// A faction fortification remains the owner's property even while occupied.
+    pub fn is_temporary_garrison(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| self.temporary_garrison_at(i))
+    }
+
+    pub(super) fn temporary_garrison_at(&self, i: usize) -> bool {
+        self.agents[i].quarters.as_deref().is_some_and(|q| {
+            q.capacity > 0 && (q.map_garrison || q.claim_side == SIDE_NEUTRAL)
+        })
+    }
+
+    pub fn set_garrison_sale_pending(&mut self, id: u32, pending: bool) {
+        if let Some(i) = self.index_of(id)
+            && let Some(q) = self.agents[i].quarters.as_deref_mut()
+        {
+            q.sale_pending = pending;
+        }
+    }
+
+    fn garrison_sale_pending(&self, i: usize) -> bool {
+        self.agents[i].quarters.as_deref().is_some_and(|q| q.sale_pending)
+    }
+
+    /// Sale releases everyone from a common door, including a lone occupant.
+    /// Keep the exit armed if no legal step is available on the first visit.
+    pub(super) fn release_sold_garrison(&mut self, carrier: u32) -> bool {
+        let Some(i) = self.index_of(carrier) else { return false };
+        if !self.is_shelter_unit(i) || self.shelter_cargo_count(carrier) == 0 {
+            return false;
+        }
+        self.arm_door_evacuate(i);
+        self.release_garrison(carrier, true);
+        true
     }
 
     /// Whether `id` is a living capacity>0 base with quarters (neutral or occupied).
@@ -1031,9 +1063,8 @@ impl Battle {
 
     /// Shelter structure gates shared by player, script, and arrival recheck.
     ///
-    /// Strict mode (`Battle::set_strict_garrison`) adds buildup-ready and center
-    /// playable checks. TODO(compat): sell / warped-out states are not modelled
-    /// here yet; do not invent stand-ins until those traits exist.
+    /// Sales close the door in every profile. Strict admission also requires
+    /// completed construction and a playable footprint centre.
     fn shelter_structure_ok(&self, ti: usize) -> bool {
         if !self.is_shelter_unit(ti) {
             return false;
@@ -1041,7 +1072,7 @@ impl Battle {
         if self.at_or_below_red(ti) {
             return false;
         }
-        if self.is_controlled(self.units[ti].id) {
+        if self.is_controlled(self.units[ti].id) || self.garrison_sale_pending(ti) {
             return false;
         }
         if self.strict_garrison {
@@ -1220,29 +1251,36 @@ impl Battle {
                 self.finish_empty_shelter(ti);
                 continue;
             }
-            self.release_garrison(id);
+            self.release_garrison(id, self.garrison_sale_pending(ti));
         }
         self.order_ids = batch;
         self.order_ids.clear();
     }
 
-    fn release_garrison(&mut self, carrier: u32) {
+    fn release_garrison(&mut self, carrier: u32, selling: bool) {
         let Some(ti) = self.index_of(carrier) else { return };
         let (bx, by, w, h) = self.shelter_footprint(ti);
-        let Some((dx, dy)) = door::shelter_door(self, bx, by, w, h) else { return };
         self.ensure_occupancy();
-        if !door::door_clear(self, dx, dy, MOBILITY_LAND) {
-            return;
-        }
+        let exit = if selling {
+            door::first_free_ring(self, bx, by, w, h, MOBILITY_LAND)
+        } else {
+            door::shelter_door(self, bx, by, w, h)
+                .filter(|&(x, y)| door::door_clear(self, x, y, MOBILITY_LAND))
+        };
+        let Some((dx, dy)) = exit else { return };
         let side = self.units[ti].side;
         let cargo = self.shelter_cargo_count(carrier);
+        // Even one walking soldier starts at the threshold and clears it.
+        // Unbound single-passenger scripts use the door as their final cell.
+        let stride = selling || cargo > 1 || self.transport.firing_occupant(carrier, 0)
+            .is_some_and(|slot| self.transport.rider_combat(slot).1.motion.scale > 0);
         let Some(from) = self.cell_index(dx, dy) else { return };
         for _ in 0..cargo {
             let Some(pid) = self.peek_passenger_id(carrier) else { break };
             // The door is an origin, not a one-unit queue. Each stride claims
             // its destination immediately, just like ordinary infantry movement.
             let mut landing = None;
-            if cargo > 1 {
+            if stride {
                 let start = self.scenario_rng.range(0..=7) as usize;
                 for step in 0..8 {
                     let (ox, oy) = super::infantry_scatter::scatter_delta(start, step);
@@ -1971,6 +2009,46 @@ mod tests {
     }
 
     #[test]
+    fn sold_fort_releases_existing_ids_from_one_exit_for_either_sale_path() {
+        for campaign in [false, true] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_PLAYER, x: 2, y: 3, hp: 80, kind: KIND_INFANTRY },
+                Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 4, hp: 92, kind: KIND_INFANTRY },
+                Unit { id: 3, side: SIDE_PLAYER, x: 3, y: 3, hp: 800, kind: KIND_BASE },
+                Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 800, kind: KIND_BASE },
+            ]);
+            b.set_campaign(campaign);
+            assert!(b.reserve_structure(3, 2, 2));
+            assert!(b.configure_quarters(3, Quarters {
+                map_garrison: false, ..quarters_building(2, true, 25)
+            }));
+            for id in [1,2] {
+                assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+            }
+            assert!(b.garrison(&[1,2], 3));
+            b.tick_garrisons();
+            assert_eq!(b.shelter_cargo_count(3), 2);
+            assert!(!b.is_temporary_garrison(3));
+            if campaign {
+                assert_eq!(b.scenario_sell(&[3, 3]), [3]);
+            } else {
+                assert!(b.scenario_sell(&[3]).is_empty());
+                assert_eq!(b.sell_owned_structures(SIDE_PLAYER, &[3, 3, 4]), [3]);
+                assert!(b.scenario_sell(&[4]).is_empty());
+            }
+            let exits: Vec<_> = b.drain_shelter_exits().collect();
+            assert_eq!(exits.len(), 2);
+            assert!(exits.iter().all(|&(_, x, y)| (x, y) == (5, 5)));
+            for (id, hp) in [(1, 80), (2, 92)] {
+                assert!(!b.is_carried(id));
+                assert_eq!(b.units[b.index_of(id).unwrap()].hp, hp);
+            }
+            assert!(b.index_of(3).is_none());
+            assert!(b.index_of(4).is_some());
+        }
+    }
+
+    #[test]
     fn map_garrison_red_auto_evac_faction_bunker_keeps_owner() {
         // TechLevel=-1 map shelter: red HP auto-evac → neutral.
         let mut map = open_battle(vec![
@@ -2273,6 +2351,9 @@ mod tests {
         assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
         assert!(b.begin_buildup(1, 8));
         assert!(b.buildup(1).is_some());
+        b.set_garrison_sale_pending(1, true);
+        assert!(!b.can_garrison(&[2], 1));
+        b.set_garrison_sale_pending(1, false);
         // Default (RA2): buildup does not block garrison.
         assert!(b.can_garrison(&[2], 1));
         assert!(b.garrison(&[2], 1));
@@ -3417,6 +3498,15 @@ mod tests {
 
     #[test]
     fn bound_multi_evacuate_walks_door_stride() {
+        assert_door_stride(&[2, 3]);
+    }
+
+    #[test]
+    fn lone_infantry_also_steps_out_from_the_threshold() {
+        assert_door_stride(&[2]);
+    }
+
+    fn assert_door_stride(ids: &[u32]) {
         let mut b = open_battle(vec![
             Unit {
                 id: 1,
@@ -3462,9 +3552,9 @@ mod tests {
         assert!(b.configure(3, spec));
         assert!(b.configure_motion(2, 100));
         assert!(b.configure_motion(3, 100));
-        assert!(b.garrison(&[2, 3], 1));
+        assert!(b.garrison(ids, 1));
         for _ in 0..128 {
-            if b.shelter_cargo_count(1) == 2 {
+            if b.shelter_cargo_count(1) as usize == ids.len() {
                 break;
             }
             for id in [2u32, 3] {
@@ -3476,12 +3566,12 @@ mod tests {
             b.resolve_movement();
             b.tick_garrisons();
         }
-        assert_eq!(b.shelter_cargo_count(1), 2, "both must embark before evacuate");
+        assert_eq!(b.shelter_cargo_count(1) as usize, ids.len());
         assert!(b.begin_shelter_exit(1));
         assert_eq!(b.shelter_cargo_count(1), 0);
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
         let exits: Vec<_> = b.drain_shelter_exits().collect();
-        assert_eq!(exits.len(), 2);
+        assert_eq!(exits.len(), ids.len());
         for (id, dx, dy) in exits {
             assert_eq!((dx, dy), (5, 5));
             let ui = b.index_of(id).unwrap();

@@ -2472,7 +2472,7 @@ impl BattleSession {
     /// no duplicate coordinates); on success forwards to [`Harvest::set_map_ore`].
     /// Failed batches leave harvest untouched. Not part of the network surface.
     pub fn set_map_ore(&mut self, cells: &[[i32; 4]]) -> bool {
-        let Some(battle) = self.battle.as_ref() else {
+        let Some(battle) = self.battle.as_mut() else {
             return false;
         };
         if battle.tick_count() != 0 {
@@ -2502,7 +2502,7 @@ impl BattleSession {
         if self.harvest.minerals_configured() {
             return false;
         }
-        self.harvest.set_map_ore(cells);
+        self.harvest.replace_map_ore(battle, cells);
         true
     }
 
@@ -2708,6 +2708,7 @@ impl BattleSession {
         };
         let mut harvest = Harvest::new(&req.ore).with_gems(&req.gem_cells);
         harvest.read_minerals(req.scenario.as_ref(), req.rules.as_ref(), req.campaign);
+        harvest.bind_land(&mut prepared, req.scenario.as_ref(), req.rules.as_ref());
         let vehicle_smoke = harvest.read_smoke(
             req.scenario.as_ref(),
             req.rules.as_ref(),
@@ -5032,6 +5033,7 @@ impl BattleSession {
             &mut self.unit_meta,
             &mut self.next_id,
             &mut income,
+            self.vision.as_ref(),
         );
         self.harvest.flush_crew_morphs(battle, rules, &mut self.factory, &mut self.unit_meta);
         // Facility cash / self-heal / spy settle + stolen-tech catalog updates.
@@ -5728,7 +5730,7 @@ impl BattleSession {
         let mut credit_grants: Vec<(u8, i32)> = Vec::new();
         let mut reveal_sides: Vec<u8> = Vec::new();
         let mut reset_sides: Vec<u8> = Vec::new();
-        let mut ore_cells: Vec<(i32, i32, u8)> = Vec::new();
+        let mut ore_cells = Vec::new();
         {
             let battle = self.battle.as_mut().unwrap();
             {
@@ -5742,7 +5744,7 @@ impl BattleSession {
                     reset_sides.push(side);
                 };
                 let mut place_ore = |x: i32, y: i32, bail: u8| {
-                    ore_cells.push((x, y, bail));
+                    ore_cells.push([x, y, i32::from(bail), 25]);
                 };
                 let mut sink = field::FieldSink {
                     add_credits: &mut add_credits,
@@ -5798,12 +5800,8 @@ impl BattleSession {
             }
         }
         // Single-cell ore upsert — never wipe the rest of the map layer.
-        if !ore_cells.is_empty() {
-            let rows: Vec<[i32; 4]> = ore_cells
-                .iter()
-                .map(|&(x, y, bail)| [x, y, i32::from(bail), 25])
-                .collect();
-            self.harvest.refresh_map_ore(&rows);
+        if !ore_cells.is_empty() && let Some(battle) = self.battle.as_mut() {
+            self.harvest.refresh_map_ore(battle, &ore_cells);
         }
         // ICBM crate sides: gift MultiMissile when the catalog exposes that rules index.
         // Probe known SuperWeaponTypes positions; gift_by_index no-ops unknown indices.
@@ -11980,6 +11978,57 @@ mod tests {
                 assert!(session.shelter_occupants(3, &[]).is_none());
             }
         }
+    }
+
+    #[test]
+    fn fortification_sale_closes_admission_and_preserves_the_garrison() {
+        let mut body = start_body();
+        body["rules"] = garrison_rules();
+        body["rules"]["General"] = json!([["BuildupTime", "0.01"], ["RefundPercent", "30%"]]);
+        body["rules"]["CIVH"].as_array_mut().unwrap().extend([
+            json!(["Cost", "700"]), json!(["TechLevel", "1"]),
+            json!(["Crewed", "no"]), json!(["BuildupFrames", "4"]),
+        ]);
+        body["types"] = json!({ "1": "GI", "2": "HTK", "3": "CIVH", "4": "GI" });
+        body["foundations"] = json!({ "3": [2, 2] });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
+            {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
+            {"id": 3, "side": 0, "kind": 2, "x": 3, "y": 2, "hp": 400},
+            {"id": 4, "side": 0, "kind": 0, "x": 2, "y": 3, "hp": 95}
+        ]);
+        let mut session = BattleSession::new();
+        for gate in [json!(["TechLevel", "-1"]), json!(["Unsellable", "yes"])] {
+            let mut blocked = body.clone();
+            blocked["rules"]["CIVH"].as_array_mut().unwrap().push(gate);
+            assert!(matches!(handle(&mut session, &blocked), BattleResponse::State { .. }));
+            assert!(!session.can_sell_structure(3));
+        }
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        assert!(session.can_sell_structure(3));
+        assert!(matches!(handle(&mut session, &json!({"op":"garrison","ids":[1],"target":3})),
+            BattleResponse::State { .. }));
+        for _ in 0..8 {
+            handle(&mut session, &json!({"op":"step","ticks":1}));
+            if session.battle.as_ref().unwrap().is_carried(1) { break; }
+        }
+        assert!(session.battle.as_ref().unwrap().is_carried(1));
+        assert!(session.can_sell_structure(3));
+        session.battle.as_mut().unwrap().set_economy(1000);
+        let sell = json!({"op":"sell","id":3});
+        assert!(matches!(handle(&mut session, &sell), BattleResponse::State { .. }));
+        assert!(!session.can_garrison(&[4], 3));
+        assert_eq!(handle(&mut session, &sell), BattleResponse::error("invalid_request"));
+        for tick in 1..=9 {
+            handle(&mut session, &json!({"op":"step","ticks":1}));
+            let b = session.battle.as_ref().unwrap();
+            assert_eq!(b.is_carried(1), tick < 2);
+            assert_eq!(unit_by_sorted_id(b.units(), 3).is_some(), tick < 8);
+            assert_eq!(b.credits(), if tick < 8 { 1000 } else { 1210 });
+        }
+        let b = session.battle.as_ref().unwrap();
+        assert!(unit_by_sorted_id(b.units(), 1).is_some_and(|u| u.side == 0 && u.hp > 0));
+        assert_eq!(b.units().len(), 3);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::{SectionIndex, parse_millipercent};
 use rera21_sim::map::terrain::{LandKind, LandSpeeds, SpeedClass};
 
-const LAND_SECTIONS: [(&str, LandKind); 11] = [
+pub(crate) const LAND_SECTIONS: [(&str, LandKind); 11] = [
     ("Clear", LandKind::Clear),
     ("Road", LandKind::Road),
     ("Rock", LandKind::Rock),

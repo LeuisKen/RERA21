@@ -87,8 +87,7 @@ impl OreField {
     /// Replace the entire map-bound overlay set. Clears prior map cells first.
     /// Prefer [`Self::refresh_map_ore`] for single-cell / incremental main-loop updates.
     pub(super) fn set_map_ore(&mut self, cells: &[[i32; 4]]) {
-        let old_keys: Vec<(i32, i32)> = self.map_prices.keys().copied().collect();
-        for key in old_keys {
+        for &key in self.map_prices.keys() {
             self.ore.remove(&key);
             self.gems.remove(&key);
             self.depleted.remove(&key);
@@ -106,19 +105,6 @@ impl OreField {
         for row in cells {
             self.upsert_map_cell(row[0], row[1], row[2], row[3], true);
         }
-    }
-
-    /// Clear one map-bound cell without touching neighbors. Emits a dirty hide.
-    pub(super) fn clear_map_ore_at(&mut self, x: i32, y: i32) {
-        let key = (x, y);
-        if !self.map_prices.contains_key(&key) && !self.ore.contains_key(&key) {
-            return;
-        }
-        self.ore.remove(&key);
-        self.map_prices.remove(&key);
-        self.gems.remove(&key);
-        self.depleted.insert(key);
-        self.dirty.push((x, y, self.variant((x, y)), None));
     }
 
     fn upsert_map_cell(&mut self, x: i32, y: i32, data: i32, price: i32, emit_dirty: bool) {
@@ -249,6 +235,7 @@ impl OreField {
         let left = actions - 1;
         if left <= 0 {
             self.ore.remove(&pos);
+            battle.set_mineral_present(pos.0, pos.1, false);
             self.depleted.insert(pos);
             self.map_prices.remove(&pos);
             self.gems.remove(&pos);
@@ -265,7 +252,7 @@ impl OreField {
     }
 
     /// Legacy / profiled non-map take of `amount` stock units (credits or portions).
-    pub(super) fn take_stock(&mut self, pos: (i32, i32), amount: i32) -> i32 {
+    pub(super) fn take_stock(&mut self, battle: &mut Battle, pos: (i32, i32), amount: i32) -> i32 {
         let stock = self.stock(pos);
         if stock <= 0 || amount <= 0 {
             return 0;
@@ -274,6 +261,7 @@ impl OreField {
         let left = stock - take;
         if left <= 0 {
             self.ore.remove(&pos);
+            battle.set_mineral_present(pos.0, pos.1, false);
             self.depleted.insert(pos);
             self.gems.remove(&pos);
         } else {
@@ -284,7 +272,7 @@ impl OreField {
 
     /// Growth pulse: one successful neighbor stack or sprout per stocked source.
     /// `interval` is [`Rules::mineral_growth_interval`] (Riparius.Growth / GrowthRate / 300).
-    pub(super) fn tick_growth(&mut self, b: &Battle, tick: u32, interval: u32) {
+    pub(super) fn tick_growth(&mut self, b: &mut Battle, tick: u32, interval: u32) {
         let pulse = interval.max(1);
         if tick == self.last_growth_tick || tick % pulse != 0 {
             return;
@@ -320,7 +308,7 @@ impl OreField {
 
     /// Try one growth step from `(x,y)`. Prefers stacking an under-cap neighbor,
     /// else sprouts a fresh cell with 1 action (frame 0).
-    fn grow_from(&mut self, b: &Battle, x: i32, y: i32, is_gem: bool) -> bool {
+    fn grow_from(&mut self, b: &mut Battle, x: i32, y: i32, is_gem: bool) -> bool {
         for (dx, dy) in NEIGHBORS {
             let nx = x.saturating_add(dx);
             let ny = y.saturating_add(dy);
@@ -347,6 +335,7 @@ impl OreField {
             }
             // Sprout: one action (data 0). Inherit gem tag / map price from source.
             self.ore.insert(key, 1);
+            b.set_mineral_present(nx, ny, true);
             self.depleted.remove(&key);
             if is_gem {
                 self.gems.insert(key);

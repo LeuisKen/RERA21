@@ -103,7 +103,8 @@ pub(super) fn perimeter_site(
                 let tx = x.saturating_add(-back * dx - side * dy);
                 let ty = y.saturating_add(-back * dy + side * dx);
                 let (left, top) = (tx.saturating_sub(pad), ty.saturating_sub(pad));
-                if b.can_place(left, top, rw, rh)
+                if (pad == 0 || b.can_place(left, top, rw, rh))
+                    && b.can_build(tx, ty, w, h)
                     && !anchors.iter().any(|&(x, y, width, height)| {
                         x < left + rw && y < top + rh && left < x + width && top < y + height
                     })

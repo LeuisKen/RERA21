@@ -197,17 +197,17 @@ pub struct SlaveMinerGlobals {
     pub slave_scan: u16,
     pub long_scan: u16,
     pub scan_correction: u16,
-    pub kick_frame_delay: u16,
+    pub kick_frame_delay: u32,
 }
 
 impl Default for SlaveMinerGlobals {
     fn default() -> Self {
         Self {
-            short_scan: 8,
-            slave_scan: 14,
-            long_scan: 48,
+            short_scan: 5,
+            slave_scan: 16,
+            long_scan: 80,
             scan_correction: 3,
-            kick_frame_delay: 150,
+            kick_frame_delay: i32::MAX as u32,
         }
     }
 }
@@ -1403,38 +1403,26 @@ fn parse_engineer(lookup: &SectionIndex<'_>) -> EngineerGlobals {
 }
 
 fn parse_slave_miner(lookup: &SectionIndex<'_>) -> SlaveMinerGlobals {
-    let mut s = SlaveMinerGlobals::default();
-    s.short_scan = parse_u16_clamped(
-        lookup
-            .value("General", "SlaveMinerShortScan")
-            .unwrap_or("8"),
-    )
-    .unwrap_or(8);
-    s.slave_scan = parse_u16_clamped(
-        lookup
-            .value("General", "SlaveMinerSlaveScan")
-            .unwrap_or("14"),
-    )
-    .unwrap_or(14);
-    s.long_scan = parse_u16_clamped(
-        lookup
-            .value("General", "SlaveMinerLongScan")
-            .unwrap_or("48"),
-    )
-    .unwrap_or(48);
-    s.scan_correction = parse_u16_clamped(
-        lookup
-            .value("General", "SlaveMinerScanCorrection")
-            .unwrap_or("3"),
-    )
-    .unwrap_or(3);
-    s.kick_frame_delay = parse_u16_clamped(
-        lookup
-            .value("General", "SlaveMinerKickFrameDelay")
-            .unwrap_or("150"),
-    )
-    .unwrap_or(150);
-    s
+    let defaults = SlaveMinerGlobals::default();
+    // Distances are stored in world units and queried in whole cells.
+    // An omitted key or a -1 distance keeps the initialized value.
+    let cells = |key, fallback| {
+        lookup.value("General", key)
+            .and_then(parse_number)
+            .filter(|v| *v >= 0.0)
+            .map(|v| ((v * 256.0).round() / 256.0) as u16)
+            .unwrap_or(fallback)
+    };
+    SlaveMinerGlobals {
+        short_scan: cells("SlaveMinerShortScan", defaults.short_scan),
+        slave_scan: cells("SlaveMinerSlaveScan", defaults.slave_scan),
+        long_scan: cells("SlaveMinerLongScan", defaults.long_scan),
+        scan_correction: cells("SlaveMinerScanCorrection", defaults.scan_correction),
+        kick_frame_delay: lookup.value("General", "SlaveMinerKickFrameDelay")
+            .and_then(parse_i32_floor)
+            .map(|v| v.max(0) as u32)
+            .unwrap_or(defaults.kick_frame_delay),
+    }
 }
 
 fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
@@ -2076,7 +2064,7 @@ mod tests {
         assert_eq!(empty.veteran.effects.cap, 2);
         assert_eq!(empty.combat.occupy_weapon_range_cells, 5);
         assert_eq!(empty.engineer.capture_level_1000, 250);
-        assert_eq!(empty.slave_miner.short_scan, 8);
+        assert_eq!(empty.slave_miner.short_scan, 5);
         assert_eq!(
             empty.multiplayer_aicm,
             [0, 0, 0],
@@ -2246,6 +2234,22 @@ mod tests {
             &[("RadColor", "40, 50, 60")],
         )]));
         assert_eq!(custom.general.radiation.color, [40, 50, 60]);
+    }
+
+    #[test]
+    fn slave_scan_overrides_preserve_missing_values_and_long_guard_intervals() {
+        let empty = Rules::new(&sections(&[])).general.slave_miner;
+        assert_eq!((empty.short_scan, empty.slave_scan, empty.long_scan), (5, 16, 80));
+        assert_eq!(empty.kick_frame_delay, i32::MAX as u32);
+        let custom = Rules::new(&sections(&[("General", &[
+            ("SlaveMinerShortScan", "-1"),
+            ("SlaveMinerSlaveScan", "14"),
+            ("SlaveMinerLongScan", "48.75"),
+            ("SlaveMinerKickFrameDelay", "90000"),
+        ])])).general.slave_miner;
+        assert_eq!((custom.short_scan, custom.slave_scan, custom.long_scan), (5, 14, 48));
+        assert_eq!(custom.kick_frame_delay, 90000);
+        assert_eq!(custom.scan_correction, 3);
     }
 
     #[test]

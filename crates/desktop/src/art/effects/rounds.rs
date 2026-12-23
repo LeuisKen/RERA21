@@ -35,7 +35,7 @@ struct Plan {
     flashes: Vec<Option<Rc<Clip>>>,
     offset: Point,
     body: Option<Rc<Clip>>,
-    rocket: Option<RocketArt>,
+    voxel: Option<FlightModel>,
     bolt: Option<bool>,
     rotates: bool,
     shadows: Vec<std::cell::OnceCell<crate::canvas::Image>>,
@@ -43,14 +43,33 @@ struct Plan {
     line: Option<Line>,
 }
 
-struct RocketArt {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlightKind {
+    Surface,
+    Air,
+    Rocket { rising: bool },
+}
+
+struct FlightModel {
     model: String,
-    rising: bool,
+    kind: FlightKind,
     shadow: bool,
 }
 
-impl RocketArt {
-    fn read(rules: &Ini, tid: &str, weapon: &str) -> Option<Self> {
+impl FlightModel {
+    fn projectile(art: &Ini, image: &str, shadow: bool) -> Option<Self> {
+        if !flag_yes(art.get(image, "Voxel")) {
+            return None;
+        }
+        let kind = if flag_yes(art.get(image, "Flat")) {
+            FlightKind::Surface
+        } else {
+            FlightKind::Air
+        };
+        Some(Self { model: image.to_owned(), kind, shadow })
+    }
+
+    fn rocket(rules: &Ini, tid: &str, weapon: &str) -> Option<Self> {
         let model = rules.get(tid, "Spawns").and_then(stem)?;
         if !flag_yes(rules.get(weapon, "Spawner")) || !flag_yes(rules.get(model, "MissileSpawn")) {
             return None;
@@ -63,7 +82,7 @@ impl RocketArt {
         (read("Altitude") != 0).then(|| Self {
             model: model.to_owned(),
             shadow: !flag_yes(rules.get(model, "NoShadow")),
-            rising: family == "CMisl",
+            kind: FlightKind::Rocket { rising: family == "CMisl" },
         })
     }
 }
@@ -379,7 +398,7 @@ impl Art {
                 .and_then(rera21_match::rules::occupant_anim).unwrap_or("")
         } else { anim }.to_owned();
         let mut plan = Plan {
-            rocket: name.and_then(|w| RocketArt::read(&self.rules, tid, w)),
+            voxel: name.and_then(|w| FlightModel::rocket(&self.rules, tid, w)),
             bolt: name.filter(|w| flag_yes(self.rules.get(w, "IsElectricBolt")))
                 .map(|w| flag_yes(self.rules.get(w, "IsAlternateColor"))),
             ..Plan::default()
@@ -395,10 +414,15 @@ impl Art {
             }
         }
         if let Some(name) = image {
-            plan.body = match paint {
-                Some(team) => self.house_round_body(lib, &name, team),
-                None => self.round_body(lib, &name),
-            };
+            if plan.voxel.is_none() {
+                plan.voxel = FlightModel::projectile(&self.art_ini, &name, casts_shadow);
+            }
+            if plan.voxel.is_none() {
+                plan.body = match paint {
+                    Some(team) => self.house_round_body(lib, &name, team),
+                    None => self.round_body(lib, &name),
+                };
+            }
             plan.rotates = flag_yes(self.art_ini.get(&name, "Rotates"));
             plan.smoke = smoke_spec(&self.art_ini, &name);
             plan.line = line_spec(&self.art_ini, &name);
@@ -477,12 +501,13 @@ impl Art {
             let target = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
             self.effects.rounds.bolts.push(Discharge::new(shot.tick, shot.from, at, target, alternate));
         }
-        if shot.flight == 0 || (plan.rocket.is_none() && plan.body.is_none() && plan.smoke.is_none() && plan.line.is_none())
+        if shot.flight == 0 || (plan.voxel.is_none() && plan.body.is_none() && plan.smoke.is_none() && plan.line.is_none())
         {
             return;
         }
         let aim = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
-        let guided = (shot.style == 2 || plan.rocket.is_some()) && shot.projectile_position.is_some();
+        let launched = plan.voxel.as_ref().is_some_and(|v| matches!(v.kind, FlightKind::Rocket { .. }));
+        let guided = (shot.style == 2 || launched) && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
             side,
             slot: shot.slot,
@@ -570,11 +595,18 @@ impl Art {
         model
     }
 
-    pub(crate) fn paint_rockets(&mut self, c: &mut Canvas, lib: &Library, land: &Terrain, cam: Point, now: u32) {
+    pub(crate) fn paint_voxel_rounds(
+        &mut self, c: &mut Canvas, lib: &Library, land: &Terrain, cam: Point, now: u32, surface: bool,
+    ) {
         let flying = std::mem::take(&mut self.effects.rounds.flying);
         for round in &flying {
-            let Some(model) = round.plan.rocket.as_ref() else { continue };
-            let Some(next) = round.direction.filter(|_| round.has_position_at(now)) else { continue };
+            let Some(model) = round.plan.voxel.as_ref() else { continue };
+            if surface != (model.kind == FlightKind::Surface) || now < round.tick
+                || (round.sampled && !round.has_position_at(now))
+            {
+                continue;
+            }
+            let next = round.direction.unwrap_or(round.aim);
             let (x, y) = project(round.at);
             let dx = next.0 - round.at.0;
             let dy = next.2 - round.at.2;
@@ -716,11 +748,11 @@ impl Round {
             if continuous && let Some(line) = self.plan.line {
                 line.connect(previous, self.at, s.tick, now, &mut emit);
             }
-            if let Some(rocket) = &self.plan.rocket {
+            if let Some(FlightKind::Rocket { rising }) = self.plan.voxel.as_ref().map(|v| v.kind) {
                 // The pause and the lift share one exhaust cadence. Moving
                 // trailers and takeoff audio follow the same motor sample.
-                if (rocket.rising && s.motor_age.is_none() && age.is_multiple_of(24))
-                    || (!rocket.rising && s.motor_age == Some(0))
+                if (rising && s.motor_age.is_none() && age.is_multiple_of(24))
+                    || (!rising && s.motor_age == Some(0))
                 {
                     emit(Trail::Smoke("V3TAKOFF", project(self.at), s.tick, self.id));
                 }
@@ -1014,6 +1046,20 @@ mod tests {
         assert!(uses_firer_palette(&rules, &art, "A"));
         assert!(!uses_firer_palette(&rules, &art, "B"));
         assert!(!uses_firer_palette(&rules, &art, "C"));
+    }
+
+    #[test]
+    fn direct_voxels_use_the_image_layer_and_the_projectile_shadow_flag() {
+        let rules = Ini::parse(b"[Launcher]\nProjectile=Round\n[Round]\nImage=Hull\nShadow=no").unwrap();
+        let art = Ini::parse(b"[Hull]\nVoxel=yes\nFlat=yes\n[Pod]\nVoxel=yes\n[Sheet]\nFlat=yes").unwrap();
+        let (_, image, shadow) = weapon_parts(&rules, Some("Launcher"), false);
+        let hull = FlightModel::projectile(&art, image.unwrap(), shadow).unwrap();
+        assert_eq!(hull.kind, FlightKind::Surface);
+        assert!(!hull.shadow);
+        let pod = FlightModel::projectile(&art, "Pod", true).unwrap();
+        assert_eq!(pod.kind, FlightKind::Air);
+        assert!(pod.shadow);
+        assert!(FlightModel::projectile(&art, "Sheet", true).is_none());
     }
 
     #[test]

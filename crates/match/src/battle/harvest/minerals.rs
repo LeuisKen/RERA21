@@ -62,6 +62,28 @@ impl Settings {
     }
 }
 impl Harvest {
+    /// Movement keeps its own costs. Fresh placement reads the live surface,
+    /// including stocks supplied by the headless start payload.
+    pub(crate) fn bind_land(
+        &self,
+        b: &mut Battle,
+        map: Option<&MissionSections>,
+        rules: Option<&MissionSections>,
+    ) {
+        for (section, land) in crate::rules::LAND_SECTIONS {
+            let configured = map.and_then(|r| section_entry(r, section, "Buildable"))
+                .or_else(|| rules.and_then(|r| section_entry(r, section, "Buildable")));
+            if let Some(value) = configured {
+                b.set_buildable_land(land, crate::rules::parse_bool(value, false));
+            } else if rules.is_some_and(|r| r.keys().any(|s| s.eq_ignore_ascii_case(section))) {
+                b.set_buildable_land(land, false);
+            }
+        }
+        for &(x, y) in self.field.ore.keys() {
+            b.set_mineral_present(x, y, true);
+        }
+    }
+
     pub(crate) fn read_minerals(
         &mut self,
         map: Option<&MissionSections>,
@@ -415,6 +437,7 @@ impl Field {
         let price = field.map_prices[&source];
         self.ids.insert(p, id);
         field.ore.insert(p, 4);
+        b.set_mineral_present(p.0, p.1, true);
         field.map_prices.insert(p, price);
         field.depleted.remove(&p);
         if rate.base == 27 {
@@ -509,6 +532,25 @@ mod tests {
         assert_eq!(mineral_base_for_id(167), None);
     }
     #[test]
+    fn last_portion_releases_the_footprint_and_reseeding_reclaims_it() {
+        let mut s = session(&[[5, 9, 1, 25]], 0);
+        let b = s.battle.as_mut().unwrap();
+        let revision = b.construction_revision();
+        assert!(!b.can_build(4, 8, 2, 2));
+        assert_eq!(s.harvest.field.take_stock(b, (5, 9), 1), 1);
+        assert_eq!(b.construction_revision(), revision);
+        assert_eq!(s.harvest.field.take_stock(b, (5, 9), 1), 1);
+        assert!(b.can_build(4, 8, 2, 2));
+        s.harvest.refresh_map_ore(b, &[[5, 9, 0, 50]]);
+        assert!(!b.can_build(4, 8, 2, 2));
+        s.harvest.replace_map_ore(b, &[[6, 9, 0, 50]]);
+        assert!(b.can_build(4, 8, 2, 2));
+        assert!(!b.can_build(5, 8, 2, 2));
+        s.harvest.refresh_map_ore(b, &[[6, 9, -1, 50]]);
+        assert!(b.can_build(5, 8, 2, 2));
+    }
+
+    #[test]
     fn initial_spread_uses_heap_order_and_commits_live_stock_and_variant() {
         let rows = [
             [5, 9, 11, 25],
@@ -548,6 +590,7 @@ mod tests {
             ]
         );
         for (x, y, _, _) in changes {
+            assert!(!s.battle.as_ref().unwrap().can_build(x, y, 1, 1));
             assert_eq!(s.harvest.field.stock((x, y)), 4);
             assert_eq!(s.harvest.field.map_prices[&(x, y)], 25);
         }

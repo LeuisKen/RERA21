@@ -188,7 +188,7 @@ impl Battle {
         }
         if let Some((slot, _)) = self.ground_weapon(ui, x, y)
             && self.turret_slot_ready(ui, slot)
-            && (self.agents[ui].ballistics[usize::from(slot)].omni_fire || self.body_facing_cell(ui, x, y))
+            && self.body_facing_cell(ui, slot, x, y)
         {
             if self.agents[ui].naval.dive_enabled()
                 && !self.agents[ui].ballistics[usize::from(slot)].silent_fire

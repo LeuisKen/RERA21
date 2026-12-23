@@ -117,7 +117,13 @@ pub(in crate::battle) fn spawn_via_war_factory(
                 hp,
                 kind: KIND_VEHICLE,
             };
-            let rally = rallies.and_then(|book| book.assigned(id));
+            // A mobile depot's crew manager takes over at the door. The
+            // factory waypoint is for ordinary products, not a harvest order.
+            let rally = rallies.and_then(|book| book.assigned(id)).filter(|_| {
+                vertical || product.deploys_into.is_empty()
+                    || !rules.abilities(product.index)
+                        .is_some_and(|a| !a.enslaves.is_empty() && a.slaves_number > 0)
+            });
             let admitted = if vertical {
                 let destination = rally.unwrap_or_else(|| {
                     let edge = if product.jumpjet.is_some_and(|profile| profile.balloon_hover) {

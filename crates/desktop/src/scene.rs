@@ -188,6 +188,8 @@ pub fn draw(
         decor.paint_crates(c, land, cam, session, light);
     }
     art.paint_wakes(c, land, cam, snap.tick, light);
+    art.paint_surface_trails(c, land, cam, snap.tick);
+    art.paint_voxel_rounds(c, lib, land, cam, snap.tick, true);
     art.paint_ground_effects(c, land, cam, snap.tick, light);
     if let BattleResponse::State { descents: Some(drops), .. } = state {
         art.paint_descent_shadows(c, land, cam, snap.tick, drops);
@@ -225,7 +227,7 @@ pub fn draw(
         art.paint_nuclear(c, lib, cam, session, snap.tick);
     }
     // At takeoff the exhaust covers the foot of the emerging rocket.
-    art.paint_rockets(c, lib, land, cam, snap.tick);
+    art.paint_voxel_rounds(c, lib, land, cam, snap.tick, false);
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.

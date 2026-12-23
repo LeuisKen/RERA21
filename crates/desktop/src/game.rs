@@ -368,6 +368,11 @@ impl Game {
         let zone = pointer_zone(x, y, self.hud.menu);
         let block_field = self.hud.menu || self.hud.paused;
         self.input.hover = (x, y);
+        if zone == PressOrigin::Hud && matches!(action, "down" | "up" | "rightdown" | "right")
+            && let Some(state) = self.state.as_ref()
+        {
+            self.hud.sync_catalog_input(state);
+        }
         if matches!(action, "down" | "rightdown" | "right") {
             if self.press_origin.is_some() {
                 return;

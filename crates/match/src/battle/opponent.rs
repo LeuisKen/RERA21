@@ -1469,11 +1469,8 @@ impl Opponent {
             if u.side != self.side || u.hp <= 0 || u.kind != KIND_BUILDING {
                 continue;
             }
-            if b.buildup(u.id).is_some() {
+            if b.buildup(u.id).is_some() || b.is_temporary_garrison(u.id) {
                 continue;
-            }
-            if b.is_shelter(u.id) {
-                // Occupied shelters: still sellable; occupants leave with the building.
             }
             let Some(techno) = meta
                 .get(&u.id)
@@ -1506,9 +1503,6 @@ impl Opponent {
     }
 
     /// Sell living buildings and credit the AI ledger.
-    ///
-    /// Campaign: [`Battle::scenario_sell`]. Skirmish: same path via a temporary
-    /// campaign gate so removals actually cull (awaiting `Battle::ai_sell_structures`).
     fn commit_sales(
         &mut self,
         b: &mut Battle,
@@ -1519,15 +1513,7 @@ impl Opponent {
         if ids.is_empty() {
             return 0;
         }
-        let mut sold = b.scenario_sell(ids);
-        if sold.is_empty() {
-            // Skirmish: scenario_sell is campaign-gated. Flip briefly so sales
-            // physically remove structures and free footprints (any side).
-            // Preferred long-term API: Battle::ai_sell_structures(ids).
-            b.set_campaign(true);
-            sold = b.scenario_sell(ids);
-            b.set_campaign(false);
-        }
+        let sold = b.sell_owned_structures(self.side, ids);
         let mut count = 0usize;
         for &id in &sold {
             if let Some((_, refund)) = refunds.iter().find(|(i, _)| *i == id) {
@@ -2625,6 +2611,38 @@ mod tests {
                 ],
             ),
         ]))
+    }
+
+    #[test]
+    fn ready_structure_waits_for_the_last_covered_mineral_to_clear() {
+        let rules = allied_free_unit_buildup_rules();
+        let (mut b, mut meta, mut next_id) = skirmish_with_yards("GACNST", 1000);
+        let mut ai = Opponent::new(10_000);
+        ai.refresh(&b, &rules, &meta);
+        assert!(ai.try_start(&rules, "GAPOWR"));
+        let job = ai.job.as_mut().unwrap();
+        job.ready = true;
+        job.remaining = 0;
+        let (w, h) = (job.w, job.h);
+        // Leave one pad on the east side of the yard, with ore on its far corner.
+        for y in 0..32 {
+            for x in 0..32 {
+                if !(6..6+w).contains(&x) || !(2..2+h).contains(&y) {
+                    b.set_mineral_present(x, y, true);
+                }
+            }
+        }
+        b.set_mineral_present(5+w, 1+h, true);
+        let id = next_id;
+        ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(ai.job.as_ref().is_some_and(|j| j.ready));
+        assert_eq!(next_id, id);
+        assert!(!enemy_has(&meta, &b, "GAPOWR"));
+        b.set_mineral_present(5+w, 1+h, false);
+        ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(ai.job.is_none());
+        assert!(enemy_has(&meta, &b, "GAPOWR"));
+        assert!(b.units().iter().any(|u| u.id == id && (u.x, u.y) == (6, 2)));
     }
 
     #[test]

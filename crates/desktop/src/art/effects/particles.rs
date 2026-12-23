@@ -12,6 +12,7 @@ pub(super) struct Clouds {
     sources: HashMap<String, Option<Rc<Source>>>,
     emitters: HashMap<u32, Emitter>,
     puffs: Vec<Puff>,
+    surface_puffs: Vec<Puff>,
     sparks: Vec<Spark>,
     levels: Option<(f64, f64)>,
     tick: Option<u32>,
@@ -63,6 +64,7 @@ struct Emitter {
 }
 
 struct Source {
+    surface: bool,
     clip: Rc<Clip>,
     // Direct projectile trailers use the animation clock. A particle's state
     // clock replaces the animation rate and must not multiply it a second time.
@@ -335,15 +337,18 @@ impl Clouds {
             self.emitters.clear();
             self.sparks.clear();
             self.puffs.clear();
+            self.surface_puffs.clear();
         }
         self.tick = Some(now);
-        self.puffs.retain(|p| {
+        let alive = |p: &Puff| {
             let age = now.saturating_sub(p.born);
             match &p.source.state {
                 Some(smoke) => age < smoke.life,
                 None => p.source.clip.index(age, false).is_some(),
             }
-        });
+        };
+        self.puffs.retain(alive);
+        self.surface_puffs.retain(alive);
         self.sparks.retain(|s| {
             let age = now.saturating_sub(s.born);
             age < s.style.life
@@ -428,6 +433,7 @@ impl Art {
         }
         let Some(_) = behavior else {
             return Some(Rc::new(Source {
+                surface: self.art_ini.get(name, "Layer").is_some_and(|s| s.trim().eq_ignore_ascii_case("surface")),
                 clip: self.clip(lib, name)?,
                 state: None,
             }));
@@ -443,6 +449,7 @@ impl Art {
             clip = with_opacity(clip, super::fixed_alpha(blend));
         }
         Some(Rc::new(Source {
+            surface: false,
             clip,
             state: Some(state),
         }))
@@ -534,7 +541,9 @@ impl Art {
             return;
         }
         if let Some(source) = self.particle_source(lib, kind) {
-            self.effects.particles.puffs.push(Puff::new(
+            let fx = &mut self.effects.particles;
+            let queue = if source.surface { &mut fx.surface_puffs } else { &mut fx.puffs };
+            queue.push(Puff::new(
                 &source,
                 id,
                 tick,
@@ -606,15 +615,17 @@ impl Art {
         }
     }
 
-    pub(crate) fn paint_particles(
+    pub(crate) fn paint_puffs(
         &mut self,
         c: &mut Canvas,
         land: &Terrain,
         cam: (i32, i32),
         now: u32,
+        surface: bool,
     ) {
         let fx = &mut self.effects;
-        for p in &fx.particles.puffs {
+        let queue = if surface { &fx.particles.surface_puffs } else { &fx.particles.puffs };
+        for p in queue {
             // A direct animation trailer has no particle type or particle gate.
             if p.source.state.as_ref().is_some_and(|s| !fx.detail.admits(s.damaging)) {
                 continue;
@@ -636,6 +647,15 @@ impl Art {
                 y + rise,
             );
         }
+    }
+
+    pub(crate) fn paint_surface_trails(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32) {
+        self.paint_puffs(c, land, cam, now, true);
+    }
+
+    pub(crate) fn paint_particles(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32) {
+        self.paint_puffs(c, land, cam, now, false);
+        let fx = &mut self.effects;
         for s in &fx.particles.sparks {
             if !fx.detail.admits(s.style.damaging) {
                 continue;

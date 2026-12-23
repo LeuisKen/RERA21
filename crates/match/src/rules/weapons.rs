@@ -940,6 +940,7 @@ pub(crate) fn parse_ballistics(
             if rot > 0.0 && !inviso && !is_laser && !is_bolt {
                 ballistics.style = 2;
                 ballistics.turn = rot.clamp(1.0, 255.0) as u8;
+                ballistics.level = enabled("Level");
                 ballistics.arm = lookup.value(proj, "Arm").and_then(parse_u16_clamped).unwrap_or(0);
                 let accel = lookup.value(proj, "Acceleration").and_then(parse_number).unwrap_or(3.0);
                 ballistics.acceleration_q8 = (accel * 256.0).clamp(0.0, f64::from(u16::MAX)) as u16;
@@ -1068,6 +1069,24 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn guided_height_mode_is_a_projectile_setting() {
+        let rows = sections(&[
+            ("VehicleTypes", &[("0", "Carrier")]),
+            ("Carrier", &[("Primary", "A"), ("Secondary", "B")]),
+            ("A", &[("Damage", "1"), ("Range", "7"), ("Projectile", "Low"), ("Speed", "25")]),
+            ("B", &[("Damage", "1"), ("Range", "7"), ("Projectile", "High"), ("Level", "yes")]),
+            ("Low", &[("ROT", "12"), ("Level", "yes"), ("Arm", "2")]),
+            ("High", &[("ROT", "12")]),
+        ]);
+        let rules = Rules::new(&rows);
+        let unit = rules.get("Carrier").unwrap();
+        let low = unit.primary.as_ref().unwrap().ballistics;
+        assert!(low.level);
+        assert_eq!((low.speed_256, low.turn, low.arm), (64, 12, 2));
+        assert!(!unit.secondary.as_ref().unwrap().ballistics.level);
     }
 
     #[test]

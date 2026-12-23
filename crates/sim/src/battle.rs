@@ -73,6 +73,7 @@ pub use score::ScoreEvent;
 mod sorties;
 mod stance;
 mod structures;
+mod buildable;
 pub use structures::BaseRefresh;
 mod targeting;
 mod tasks;
@@ -849,6 +850,7 @@ pub struct Battle {
     production: Option<production::Production>,
     /// Reserved kind-2 footprints by unit id (sorted). Anchor is the unit cell.
     structures: Vec<StructureFootprint>,
+    construction: buildable::Construction,
     // Ground occupancy: one-based roster index. Zero means empty.
     // A large map can contain more than 65535 independently occupied cells.
     // Land / water / amphibious / buildings share this layer.
@@ -1013,6 +1015,7 @@ impl Battle {
             strict_garrison: false,
             production: None,
             structures: Vec::new(),
+            construction: Default::default(),
             occ: vec![0; cells],
             air_occ: BTreeMap::new(),
             air_transit: BTreeMap::new(),

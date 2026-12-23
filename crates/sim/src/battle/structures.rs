@@ -6,6 +6,13 @@
 
 use alloc::vec::Vec;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiteUse {
+    MapObject,
+    Movement,
+    Construction,
+}
+
 use super::{
     Battle, KIND_BASE, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order, SIDE_PLAYER,
     Unit,
@@ -85,6 +92,15 @@ impl Battle {
     /// Checks map bounds, land terrain (blocked / void / water), playable mask, units, and structures.
     pub fn can_place(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         self.can_place_ignoring(x, y, w, h, None)
+    }
+
+    /// Check live construction rules for every cell of a new land foundation.
+    pub fn can_build(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.can_build_ignoring(x, y, w, h, None)
+    }
+
+    fn can_build_ignoring(&self, x: i32, y: i32, w: i32, h: i32, ignore: Option<u32>) -> bool {
+        self.can_place_rect((x, y, w, h), ignore, false, SiteUse::Construction)
     }
 
     /// Whether a `w×h` water footprint with inclusive origin `(x,y)` is free.
@@ -309,7 +325,7 @@ impl Battle {
                 && self.can_place_map_ignoring(unit.x, unit.y, w - 1, h, Some(id))
                 && (unit.y..unit.y + h).all(|y| {
                     let x = unit.x + w - 1;
-                    self.foundation_cell(x, y, false, false)
+                    self.foundation_cell(x, y, false, SiteUse::MapObject)
                         && !self.cell_held_where(x, y, |u| u.id != id && u.kind == KIND_BASE)
                 })
         } else if water {
@@ -397,10 +413,21 @@ impl Battle {
 
     /// Scripted sell of living buildings by id. Campaign only; no-op when ended.
     ///
-    /// Accepts any side (not only the player). Skips shelters, dead units, and non-bases.
-    /// Ids are sorted and deduped; one shared dead cull releases footprints for the batch.
+    /// Scenario actions can target any owner, including more than one house.
     pub fn scenario_sell(&mut self, ids: &[u32]) -> Vec<u32> {
-        if !self.campaign || self.winner.is_some() || ids.is_empty() {
+        if !self.campaign {
+            return Vec::new();
+        }
+        self.sell_batch(ids, None)
+    }
+
+    /// AI liquidation rechecks ownership without switching the match to campaign mode.
+    pub fn sell_owned_structures(&mut self, side: u8, ids: &[u32]) -> Vec<u32> {
+        self.sell_batch(ids, Some(side))
+    }
+
+    fn sell_batch(&mut self, ids: &[u32], owner: Option<u8>) -> Vec<u32> {
+        if self.winner.is_some() || ids.is_empty() {
             return Vec::new();
         }
         self.order_ids.clear();
@@ -412,7 +439,7 @@ impl Battle {
             if u.hp <= 0 || u.kind != KIND_BASE {
                 continue;
             }
-            if self.is_shelter(id) {
+            if owner.is_some_and(|side| u.side != side) || self.temporary_garrison_at(i) {
                 continue;
             }
             self.order_ids.push(id);
@@ -425,6 +452,8 @@ impl Battle {
         }
         let mut departure = None;
         for &id in &sold {
+            // Exiting infantry rejoin the sorted roster and can shift this building's index.
+            self.release_sold_garrison(id);
             let Some(i) = self.index_of(id) else {
                 continue;
             };
@@ -485,11 +514,18 @@ impl Battle {
         if kind != KIND_BASE && (w != 1 || h != 1) {
             return false;
         }
-        if !self.can_place_ignoring(x, y, w, h, Some(id)) {
+        let usage = if kind == KIND_BASE { SiteUse::Construction } else { SiteUse::Movement };
+        if !self.can_place_rect((x, y, w, h), Some(id), false, usage) {
             return false;
         }
         self.commit_morph(ui, id, x, y, kind, hp, w, h);
         true
+    }
+
+    /// Vehicle position relative to the deployed foundation's upper-left cell.
+    /// Compact axes keep the origin. Wider axes use the next cell inwards.
+    pub const fn deployment_pivot(w: i32, h: i32) -> (i32, i32) {
+        ((w > 2) as i32, (h > 2) as i32)
     }
 
     /// Pack a completed mobile facility at its own anchor. Its session
@@ -500,13 +536,15 @@ impl Battle {
         let Some(i) = self.index_of(id) else { return false };
         let unit = self.units[i];
         if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BASE { return false; }
-        let (x, y) = (unit.x.saturating_add(1), unit.y.saturating_add(1));
+        let Some((w, h)) = self.structure_size(id) else { return false };
+        let (dx, dy) = Self::deployment_pivot(w, h);
+        let (x, y) = (unit.x.saturating_add(dx), unit.y.saturating_add(dy));
         if !self.can_place_ignoring(x, y, 1, 1, Some(id)) { return false; }
         self.commit_morph(i, id, x, y, KIND_TANK, hp, 1, 1);
         true
     }
 
-    /// Expand a living skirmish-AI vehicle into a kind-2 base at its cell (origin = x−1,y−1).
+    /// Expand a living skirmish-AI vehicle into a kind-2 base at its deployment pivot.
     ///
     /// Only registered non-player combat seats after [`Battle::set_skirmish_teams`]. Requires an
     /// idle, on-map (not limbo cargo) own tank. Does not forge owners or teleport: placement is
@@ -532,13 +570,14 @@ impl Battle {
         if !matches!(self.agents[ui].order, Order::Idle) {
             return false;
         }
-        let Some(x) = unit.x.checked_sub(1) else {
+        let (dx, dy) = Self::deployment_pivot(w, h);
+        let Some(x) = unit.x.checked_sub(dx) else {
             return false;
         };
-        let Some(y) = unit.y.checked_sub(1) else {
+        let Some(y) = unit.y.checked_sub(dy) else {
             return false;
         };
-        if !self.can_place_ignoring(x, y, w, h, Some(id)) {
+        if !self.can_build_ignoring(x, y, w, h, Some(id)) {
             return false;
         }
         self.commit_morph(ui, id, x, y, KIND_BASE, hp, w, h);
@@ -547,7 +586,7 @@ impl Battle {
 
     /// Whether a `w×h` AI yard would fit if vehicle `id` stood at `(vehicle_x, vehicle_y)`.
     ///
-    /// Origin is `(vehicle_x−1, vehicle_y−1)` with checked underflow. Only this vehicle is
+    /// The origin depends on the deployment pivot. Only this vehicle is
     /// ignored for occupancy; peers, terrain, and map edges are strict. Seat / owner gates
     /// match [`Battle::deploy_ai_base`] (idle not required — used to probe other candidates).
     pub fn can_deploy_ai_at(
@@ -575,13 +614,14 @@ impl Battle {
         if unit.side != side || unit.hp <= 0 || unit.kind != KIND_TANK {
             return false;
         }
-        let Some(x) = vehicle_x.checked_sub(1) else {
+        let (dx, dy) = Self::deployment_pivot(w, h);
+        let Some(x) = vehicle_x.checked_sub(dx) else {
             return false;
         };
-        let Some(y) = vehicle_y.checked_sub(1) else {
+        let Some(y) = vehicle_y.checked_sub(dy) else {
             return false;
         };
-        self.can_place_ignoring(x, y, w, h, Some(id))
+        self.can_build_ignoring(x, y, w, h, Some(id))
     }
 
     /// Registered non-player combat seat after skirmish configuration.
@@ -594,6 +634,7 @@ impl Battle {
     pub fn can_unfold(&self, side: u8, id: u32, w: i32, h: i32) -> bool {
         let Some(i) = self.index_of(id) else { return false };
         let u = self.units[i];
+        let (dx, dy) = Self::deployment_pivot(w, h);
         self.winner.is_none()
             && u.side == side
             && u.hp > 0
@@ -601,8 +642,8 @@ impl Battle {
             && !self.is_controlled(id)
             && !self.factory_delivering(i)
             && self.agents[i].motion.bridge_fall == 0
-            && u.x > 0 && u.y > 0 && w > 0 && h > 0
-            && self.can_place_ignoring(u.x - 1, u.y - 1, w, h, Some(id))
+            && u.x >= dx && u.y >= dy && w > 0 && h > 0
+            && self.can_build_ignoring(u.x - dx, u.y - dy, w, h, Some(id))
     }
 
     /// A live player command only installs the mission. The synchronous
@@ -691,7 +732,7 @@ impl Battle {
 
     /// Campaign / team-script vehicle→building expand for the real owning `side`.
     ///
-    /// Origin is always `(unit.x−1, unit.y−1)` from the live roster cell — no teleport and no
+    /// Origin is calculated from the live cell and deployment pivot — no teleport and no
     /// temporary side rewrite. Exact side match only (allies are not owners). Rejects ended
     /// battles, mind-controlled units, missing / dead / non-tank ids, and illegal footprints
     /// without partial mutation. Roster presence already excludes limbo passengers. Does not
@@ -713,13 +754,14 @@ impl Battle {
         if self.is_controlled(unit.id) {
             return false;
         }
-        let Some(x) = unit.x.checked_sub(1) else {
+        let (dx, dy) = Self::deployment_pivot(w, h);
+        let Some(x) = unit.x.checked_sub(dx) else {
             return false;
         };
-        let Some(y) = unit.y.checked_sub(1) else {
+        let Some(y) = unit.y.checked_sub(dy) else {
             return false;
         };
-        if !self.can_place_ignoring(x, y, w, h, Some(id)) {
+        if !self.can_build_ignoring(x, y, w, h, Some(id)) {
             return false;
         }
         self.commit_morph(ui, id, x, y, KIND_BASE, hp, w, h);
@@ -997,40 +1039,42 @@ impl Battle {
     pub fn placement_cell_clear(
         &self, x: i32, y: i32, water: bool, visible: impl Fn(&Unit) -> bool,
     ) -> bool {
-        self.foundation_cell(x, y, water, true) && !self.cell_held_where(x, y, visible)
+        self.foundation_cell(x, y, water, SiteUse::Construction) && !self.cell_held_where(x, y, visible)
     }
 
-    fn foundation_cell(&self, x: i32, y: i32, water: bool, playable_only: bool) -> bool {
+    fn foundation_cell(&self, x: i32, y: i32, water: bool, usage: SiteUse) -> bool {
         let surface = if water {
             self.structure_water_terrain_ok(x, y)
         } else {
             self.structure_terrain_ok(x, y)
         };
-        surface && (!playable_only || self.cell_playable(x, y)) && self.terrain_object_mask(x, y).is_none()
+        surface && (usage == SiteUse::MapObject || self.cell_playable(x, y))
+            && (water || usage != SiteUse::Construction || self.buildable_land_at(x, y))
+            && self.terrain_object_mask(x, y).is_none()
     }
 
     /// Player / expand placement: terrain plus playable mask.
     fn can_place_ignoring(&self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>) -> bool {
-        self.can_place_rect((x, y, w, h), ignore_id, false, true)
+        self.can_place_rect((x, y, w, h), ignore_id, false, SiteUse::Movement)
     }
 
     fn can_place_water_ignoring(
         &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
     ) -> bool {
-        self.can_place_rect((x, y, w, h), ignore_id, true, true)
+        self.can_place_rect((x, y, w, h), ignore_id, true, SiteUse::Movement)
     }
 
     /// Full-map placement for initial / reserved footprints (no playable gate).
     fn can_place_map_ignoring(
         &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
     ) -> bool {
-        self.can_place_rect((x, y, w, h), ignore_id, false, false)
+        self.can_place_rect((x, y, w, h), ignore_id, false, SiteUse::MapObject)
     }
 
     fn can_place_water_map_ignoring(
         &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
     ) -> bool {
-        self.can_place_rect((x, y, w, h), ignore_id, true, false)
+        self.can_place_rect((x, y, w, h), ignore_id, true, SiteUse::MapObject)
     }
 
     fn can_place_rect(
@@ -1038,14 +1082,14 @@ impl Battle {
         (x, y, w, h): (i32, i32, i32, i32),
         ignore_id: Option<u32>,
         water: bool,
-        playable_only: bool,
+        usage: SiteUse,
     ) -> bool {
         if !self.rect_extent_ok(x, y, w, h) {
             return false;
         }
         for cy in y..y + h {
             for cx in x..x + w {
-                if !self.foundation_cell(cx, cy, water, playable_only)
+                if !self.foundation_cell(cx, cy, water, usage)
                     || self.cell_held_by_other(cx, cy, ignore_id)
                 {
                     return false;
@@ -1787,6 +1831,7 @@ mod tests {
             5,
             Quarters {
                 capacity: 3,
+                map_garrison: true,
                 ..Quarters::default()
             },
         ));
@@ -2176,6 +2221,24 @@ mod tests {
     }
 
     #[test]
+    fn deployment_pivot_roundtrips_compact_and_large_foundations() {
+        for (w, h, x, y) in [(2, 2, 5, 5), (2, 3, 5, 4), (3, 2, 4, 5), (3, 3, 4, 4), (4, 4, 4, 4)] {
+            let mut b = Battle::new(
+                12, 12, vec![mcv_at(1, 1, 1, 240), ai_mcv(2, 4, 5, 5, 240)], open_map(12, 12),
+            );
+            assert!(b.set_skirmish_teams(&[(0, 0), (4, 0)]));
+            assert!(b.can_unfold(4, 2, w, h));
+            assert!(b.can_deploy_ai_at(4, 2, 5, 5, w, h));
+            assert!(b.deploy_ai_base(4, 2, 800, w, h));
+            assert_eq!((b.units()[1].x, b.units()[1].y), (x, y));
+            assert!(b.pack_ai_base(4, 2, 240));
+            assert_eq!((b.units()[1].x, b.units()[1].y), (5, 5));
+            assert!(b.script_deploy_vehicle(4, 2, 800, w, h));
+            assert_eq!((b.units()[1].x, b.units()[1].y), (x, y));
+        }
+    }
+
+    #[test]
     fn deploy_ai_base_side4_expands_at_minus_one() {
         let mut b = skirmish_side4_mcv();
         assert!(b.can_deploy_ai_at(4, 2, 5, 5, 4, 4));
@@ -2242,7 +2305,8 @@ mod tests {
         // Other candidate: only id 2 is ignored; open parking away from the peer.
         assert!(b.can_deploy_ai_at(4, 2, 8, 8, 4, 4));
         // Peer still blocks if the candidate footprint covers them.
-        assert!(!b.can_deploy_ai_at(4, 2, 5, 4, 2, 2));
+        assert!(!b.can_deploy_ai_at(4, 2, 4, 4, 2, 2));
+        assert!(b.can_deploy_ai_at(4, 2, 5, 4, 2, 2));
         // Underflow / map-edge rejection without mutation.
         assert!(!b.can_deploy_ai_at(4, 2, 0, 0, 4, 4));
         assert!(!b.can_deploy_ai_at(4, 2, i32::MIN, 5, 4, 4));

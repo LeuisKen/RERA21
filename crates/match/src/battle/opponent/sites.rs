@@ -52,6 +52,7 @@ pub(super) fn find_site(
         Some((_, s)) => layout_key ^ (s.gap as u64).rotate_left(29) ^ u64::from(s.extra).rotate_left(57),
         None => layout_key,
     };
+    let layout_key = layout_key ^ b.construction_revision().rotate_left(17);
     if clock < miss.retry_at && layout_key == miss.key {
         return None;
     }
@@ -154,7 +155,7 @@ fn search_site(
         let mut best: Option<(i32, i32)> = None;
         for &(ax, ay, ow, oh) in anchors {
             visit_expansion_band(ax, ay, ow, oh, r, |x, y| {
-                if b.can_place(x, y, w, h) && adjacent_to_own(b, meta, x, y, w, h, side) {
+                if b.can_build(x, y, w, h) && adjacent_to_own(b, meta, x, y, w, h, side) {
                     match best {
                         Some((bx, by)) if (y, x) >= (by, bx) => {}
                         _ => best = Some((x, y)),
@@ -349,7 +350,7 @@ mod tests {
                 while y < y1 {
                     let mut x = x0;
                     while x < x1 {
-                        if b.can_place(x, y, w, h) && adjacent_to_own(b, meta, x, y, w, h, side) {
+                        if b.can_build(x, y, w, h) && adjacent_to_own(b, meta, x, y, w, h, side) {
                             match best {
                                 Some((bx, by)) if (y, x) >= (by, bx) => {}
                                 _ => best = Some((x, y)),
@@ -464,7 +465,7 @@ mod tests {
 
     #[test]
     fn defensive_sites_follow_the_weak_direction_and_live_coverage() {
-        let b = Battle::new(40, 40, Vec::new(), vec![false; 1600]);
+        let mut b = Battle::new(40, 40, Vec::new(), vec![false; 1600]);
         let anchors = [(17, 17, 7, 7)];
         let mut policy = Spacing {
             center: Some((20, 20)), gap: 0, extra: false,
@@ -478,6 +479,11 @@ mod tests {
         let covered = [DefenseBuilding { cell: east, values: [0, 20, 10] }];
         let other = perimeter_site(&b, &anchors, 1, 1, policy, &covered).unwrap();
         assert_ne!(other, east);
+        let (x, y) = perimeter_site(&b, &anchors, 2, 2, policy, &[]).unwrap();
+        b.set_mineral_present(x + 1, y + 1, true);
+        let alternative = perimeter_site(&b, &anchors, 2, 2, policy, &[]).unwrap();
+        assert_ne!(alternative, (x, y));
+        assert!(b.can_build(alternative.0, alternative.1, 2, 2));
     }
 
     #[test]

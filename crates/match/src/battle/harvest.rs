@@ -493,6 +493,7 @@ impl Harvest {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
         income: &mut [u32; 256],
+        vision: Option<&super::VisionState>,
     ) {
         let tick = self.prepare(b, rules, meta, Pass::Both);
 
@@ -529,7 +530,7 @@ impl Harvest {
         }
         self.docks.flush_pass_releases();
         self.slaves
-            .tick_spawn(b, rules, &mut self.field, income, meta, next_id);
+            .tick_spawn(b, rules, &mut self.field, income, meta, next_id, vision);
     }
 
     /// One pass over every computer combatant miner (stable id order).
@@ -892,20 +893,28 @@ impl Harvest {
         self.field.depleted_list()
     }
 
-    /// Replace the entire map-bound overlay set (start / full rebind).
-    pub(super) fn set_map_ore(&mut self, cells: &[[i32; 4]]) {
+    pub(super) fn replace_map_ore(&mut self, battle: &mut Battle, cells: &[[i32; 4]]) {
+        for &(x, y) in self.field.map_prices.keys() {
+            battle.set_mineral_present(x, y, false);
+        }
+        self.field.set_map_ore(cells);
+        for &[x, y, _, _] in cells {
+            battle.set_mineral_present(x, y, true);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_map_ore(&mut self, cells: &[[i32; 4]]) {
         self.field.set_map_ore(cells);
     }
 
     /// Incremental map-ore upsert for the session main loop.
     /// Only listed cells change; neighbors keep stock / prices / dirty state.
-    pub(super) fn refresh_map_ore(&mut self, cells: &[[i32; 4]]) {
+    pub(super) fn refresh_map_ore(&mut self, battle: &mut Battle, cells: &[[i32; 4]]) {
         self.field.refresh_map_ore(cells);
-    }
-
-    /// Clear one map-bound cell without resetting the rest of the field.
-    pub(super) fn clear_map_ore_at(&mut self, x: i32, y: i32) {
-        self.field.clear_map_ore_at(x, y);
+        for &[x, y, data, _] in cells {
+            battle.set_mineral_present(x, y, data >= 0);
+        }
     }
 
     /// Publish map-ore cell changes since the last drain.
@@ -1672,15 +1681,8 @@ impl Harvest {
             return self.gather_profiled(b, rules, meta, step, stock);
         }
 
-        let take = (GATHER_RATE as i32).min(stock);
+        let take = self.field.take_stock(b, step.pos, GATHER_RATE as i32);
         if take > 0 {
-            let left = stock - take;
-            if left <= 0 {
-                self.field.ore.remove(&step.pos);
-                self.field.depleted.insert(step.pos);
-            } else {
-                self.field.ore.insert(step.pos, left);
-            }
             if let Some(miner) = self.miners.get_mut(&step.id) {
                 miner.cargo = miner.cargo.saturating_add(take as u32).min(miner.capacity);
                 miner.last_progress_tick = step.tick;
@@ -1764,20 +1766,11 @@ impl Harvest {
     ) -> bool {
         let kind = self.field.kind_at(step.pos);
         let price = self.cell_price(rules, step.pos);
-        let take = (price as i32).min(stock);
+        let take = self.field.take_stock(b, step.pos, price as i32);
         if take <= 0 {
             return false;
         }
         let left = stock - take;
-        if left <= 0 {
-            self.field.ore.remove(&step.pos);
-            self.field.depleted.insert(step.pos);
-            if kind == ResourceKind::Gem {
-                self.field.gems.remove(&step.pos);
-            }
-        } else {
-            self.field.ore.insert(step.pos, left);
-        }
         let depleted = left <= 0;
         {
             let Some(miner) = self.miners.get_mut(&step.id) else {
@@ -6896,7 +6889,7 @@ mod tests {
 
     #[test]
     fn ore_growth_stacks_neighbor_on_interval() {
-        let b = open_battle(vec![Unit {
+        let mut b = open_battle(vec![Unit {
             id: 1,
             side: SIDE_PLAYER,
             x: 0,
@@ -6909,7 +6902,7 @@ mod tests {
         assert!(b.can_place(3, 2, 1, 1));
         harvest
             .field
-            .tick_growth(&b, 300, super::ore::GROWTH_INTERVAL);
+            .tick_growth(&mut b, 300, super::ore::GROWTH_INTERVAL);
         let grew = harvest.field.ore.contains_key(&(3, 2))
             || harvest.field.ore.contains_key(&(2, 3))
             || harvest.field.ore.contains_key(&(1, 2))
@@ -6932,7 +6925,7 @@ mod tests {
         harvest.set_map_ore(&[[1, 1, 2, 10], [3, 3, 4, 20]]);
         assert_eq!(harvest.field.stock((1, 1)), 3);
         assert_eq!(harvest.field.stock((3, 3)), 5);
-        harvest.refresh_map_ore(&[[1, 1, 0, 10]]);
+        harvest.refresh_map_ore(&mut open_battle(Vec::new()), &[[1, 1, 0, 10]]);
         assert_eq!(harvest.field.stock((1, 1)), 1, "updated cell");
         assert_eq!(
             harvest.field.stock((3, 3)),
@@ -7104,6 +7097,7 @@ mod tests {
             &mut [0u32; 256],
             &mut meta,
             &mut next_id,
+            None,
         );
         let crew: Vec<Unit> = b
             .units()
