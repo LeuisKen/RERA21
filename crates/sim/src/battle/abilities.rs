@@ -42,6 +42,7 @@
 mod mirage;
 mod mutation;
 mod prism;
+pub(super) use prism::FireTarget;
 mod repair;
 mod stealth;
 mod veterancy;
@@ -1077,7 +1078,8 @@ impl Battle {
                 && self.agents[i].quarters.as_deref().is_some_and(|q| q.can_fire)
             {
                 // The firing queue advances on launch, not on impact.
-                let Some(slot) = self.transport.firing_occupant(killer) else { return false };
+                let port = self.agents[i].quarters.as_ref().map_or(0, |q| q.firing_port);
+                let Some(slot) = self.transport.firing_occupant(killer, port) else { return false };
                 Recipient::Occupant(slot)
             } else {
                 return false;
@@ -1114,6 +1116,11 @@ impl Battle {
         Self::grant_passives(row, &self.abilities.globals);
         if row.veteran.is_elite() {
             Self::equip_elite(row, agent);
+            if occupant && let Some(i) = self.index_of(killer)
+                && let Some(q) = self.agents[i].quarters.as_deref()
+            {
+                self.bind_firing_port(i, q.firing_port);
+            }
         }
         true
     }

@@ -260,7 +260,7 @@ impl FlightLeg {
         let step = displacement(heading, i32::from(self.velocity));
         let (x, y) = (dx - step.0, dy - step.1);
         let distance = separation(x, y);
-        if height == profile.height {
+        if height >= profile.height {
             if distance < 20 {
                 self.station.heading.advance(x, y, profile.turn_rate);
                 self.station.demand = 0;

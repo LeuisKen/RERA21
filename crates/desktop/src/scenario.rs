@@ -78,8 +78,7 @@ pub struct ClientRules {
 }
 
 /// Loaded session tuple: terrain, match session, start response, map INI, client rules, and
-/// campaign initial facings (final unit id → map facing `0..255`). Non-campaign
-/// loads use an empty facing map.
+/// map-authored initial facings (final unit id → map facing `0..255`).
 pub type LoadedScenario = (
     Terrain,
     BattleSession,
@@ -191,25 +190,10 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         facings
     } else {
         let setup = skirmish_setup.as_ref().unwrap_or(&cfg.setup);
-        // Skirmish: reserve start cells, entityize neutral sites first so escort
-        // rings avoid them, then place faction MCVs / budgeted escorts.
-        let rules_ref = req.rules.as_ref();
-        let (units, types, foundations, site_facings, map_health, plan) = skirmish_units_with_sites(
-            &mut land,
-            &map_ini,
-            width,
-            height,
-            setup,
-            rules_ref,
-            profile,
-            map_name,
-            simulation_seed,
+        let (site_facings, plan) = skirmish_units_with_sites(
+            &mut req, &mut land, &map_ini, setup, profile, map_name, simulation_seed,
         )?;
         opening_plan = Some(plan);
-        req.units = units;
-        req.types = types;
-        req.foundations = foundations;
-        req.map_health = map_health;
         req.skirmish_ai = req.rules.is_some();
         bind_skirmish_seats(&mut req, setup)?;
         req.mcv_redeploys = Some(setup.flags[1]);
@@ -1354,6 +1338,15 @@ fn merge_art_foundations(
                     entries.push((name.to_string(), value.clone()));
                 }
             }
+            let seats = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("MaxNumberOccupants"))
+                .and_then(|(_, v)| v.trim().parse::<u8>().ok()).unwrap_or(0);
+            for slot in 0..seats {
+                let key = format!("MuzzleFlash{slot}");
+                if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) { continue; }
+                if let Some((_, v)) = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                    entries.push((key, v.clone()));
+                }
+            }
             let docks = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("NumberOfDocks"))
                 .and_then(|(_, v)| v.trim().parse::<u8>().ok()).unwrap_or(0);
             for slot in 0..docks {
@@ -1950,70 +1943,44 @@ fn register_escort(
     types.insert(id.to_string(), escort.unit.type_id.clone());
 }
 
-/// Skirmish start payload: units, type map, foundations, tick-0 facings, opening plan.
-type SkirmishStartUnits = (
-    Vec<UnitDto>,
-    BTreeMap<String, String>,
-    BTreeMap<String, [i32; 2]>,
-    HashMap<u32, u8>,
-    HashMap<u32, u16>,
-    OpeningPlan,
-);
-
-/// Skirmish start: neutral sites first, seat MCVs, then cost-budgeted escorts.
-#[allow(clippy::too_many_arguments)]
+/// Map placements reserve cells before seat MCVs and cost-budgeted escorts.
 fn skirmish_units_with_sites(
+    req: &mut StartRequest,
     land: &mut Terrain,
     map_ini: &Ini,
-    width: i32,
-    height: i32,
     setup: &Setup,
-    rules: Option<&Sections>,
     profile: &str,
     map_id: &str,
     seed: u32,
-) -> Result<SkirmishStartUnits, String> {
-    // Each enabled seat keeps its raw side from Setup::side_for_row (empty rows skipped).
+) -> Result<(HashMap<u32, u8>, OpeningPlan), String> {
     let seats = active_skirmish_seats(setup)?;
     let origins = assign_start_origins(&land.map, &seats)?;
-
-    let mut occupied = HashSet::new();
-    // Hold every seat's MCV start so sites and escort rings cannot steal them.
-    for &(x, y) in &origins {
-        occupied.insert(cell_key(x, y));
-    }
-    let mut units = Vec::new();
-    let mut types = BTreeMap::new();
-    let mut foundations = BTreeMap::new();
-    let mut facings = HashMap::new();
-
-    // Entityize Neutral/Special/Civilian capturable / shelter pads before escorts.
-    // Skirmish keeps owners / object_tags unset (campaign binds those maps).
-    let map_health = sites::adopt_neutral_sites(
+    let mut ground = origins.iter().copied().collect();
+    let (mut facings, mut order) = campaign::populate_neutral(req, map_ini, land, &mut ground)?;
+    let mut occupied = ground.into_iter().map(|(x, y)| cell_key(x, y)).collect();
+    let (width, height) = (req.width, req.height);
+    let site_health = sites::adopt_neutral_sites(
         land,
         map_ini,
-        rules,
+        req.rules.as_ref(),
         width,
         height,
         &mut sites::SiteOut {
             occupied: &mut occupied,
-            units: &mut units,
-            types: &mut types,
-            foundations: &mut foundations,
+            units: &mut req.units,
+            types: &mut req.types,
+            foundations: &mut req.foundations,
             facings: &mut facings,
-            placements: None,
-            owners: None,
+            placements: Some(&mut order),
+            owners: Some(&mut req.owners),
             object_tags: None,
         },
     );
+    req.map_health.extend(site_health);
+    order.finish(req);
 
-    let mut next_id: u32 = 1;
-    for u in &units {
-        if u.id >= next_id {
-            next_id = u.id.saturating_add(1);
-        }
-    }
-
+    let rules = req.rules.as_ref();
+    let mut next_id = req.units.last().map_or(1, |u| u.id.saturating_add(1));
     for (i, (row, seat)) in seats.iter().enumerate() {
         let country = concrete_country(seat.country);
         let fac = faction_for_country(country);
@@ -2024,8 +1991,8 @@ fn skirmish_units_with_sites(
             width,
             height,
             &mut occupied,
-            &mut units,
-            &mut types,
+            &mut req.units,
+            &mut req.types,
             &mut next_id,
             *row,
             side,
@@ -2063,10 +2030,10 @@ fn skirmish_units_with_sites(
     for (&(row, _), seat_escorts) in seats.iter().zip(escorts.iter()) {
         let side = Setup::side_for_row(row);
         for escort in seat_escorts {
-            register_escort(&mut units, &mut types, &mut next_id, side, escort);
+            register_escort(&mut req.units, &mut req.types, &mut next_id, side, escort);
         }
     }
-    Ok((units, types, foundations, facings, map_health, plan))
+    Ok((facings, plan))
 }
 
 #[cfg(test)]
@@ -2662,6 +2629,28 @@ mod tests {
     }
 
     #[test]
+    fn fire_ports_keep_indices_and_delay_from_the_resolved_building_image() {
+        let mut rules = Sections::new();
+        rules.insert("BuildingTypes".into(), vec![("0".into(), "POST".into())]);
+        rules.insert("POST".into(), vec![
+            ("Image".into(), "SHELTER".into()), ("Foundation".into(), "1x1".into()),
+            ("CanBeOccupied".into(), "yes".into()), ("MaxNumberOccupants".into(), "3".into()),
+            ("MuzzleFlash0".into(), "7,4".into()),
+        ]);
+        let mut art = Sections::new();
+        art.insert("SHELTER".into(), vec![
+            ("MuzzleFlash0".into(), "1,1".into()), ("MuzzleFlash2".into(), "-8, 20".into()),
+            ("IsAnimDelayedFire".into(), "yes".into()), ("DelayedFireDelay".into(), "17".into()),
+        ]);
+        let merged = merge_art_foundations(rules, &art, |_, _| None);
+        let rules = rera21_match::rules::Rules::new(&merged);
+        let post = rules.get("POST").unwrap();
+        assert_eq!(post.quarters.delayed_fire, 17);
+        let profile = rules.abilities(post.index).unwrap();
+        assert_eq!(&*profile.passenger_ports, &[[7, 4, 0], [0, 0, 0], [-8, 20, 0]]);
+    }
+
+    #[test]
     fn prism_art_fire_delay_honors_image_and_scenario_overrides() {
         let mut rules = Sections::new();
         rules.insert("General".into(), vec![("PrismType".into(), "TOWER".into())]);
@@ -3209,6 +3198,60 @@ mod tests {
         ];
         let err = assign_start_origins(&map, &crowded).unwrap_err();
         assert!(err.contains("no free start"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "requires standard maps and archives in RERA21_ASSETS"]
+    fn mounted_skirmish_preserves_parked_vehicles_across_both_profiles() {
+        let root = std::path::PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        for profile in ["ra2", "yuri"] {
+            let lib = Library::open(std::slice::from_ref(&root), profile).unwrap();
+            let name = crate::config::default_map_for_profile(profile);
+            let bytes = lib.read(name).unwrap();
+            let ini = Ini::parse(&bytes).unwrap();
+            let mut land = Terrain::load(&lib, profile, Map::parse(&bytes).unwrap()).unwrap();
+            let (width, height) = grid_size(&land.map, &[]);
+            let rules = apply_map_rules_overlay(load_rules_sections(&lib, profile).unwrap(), &ini_to_sections(&ini));
+            let art = load_art_sections_optional(&lib, profile).unwrap();
+            let mut req = StartRequest {
+                width, height, profile_id: profile.into(),
+                rules: Some(merge_art_foundations(rules, &art, |_, _| None)),
+                simulation_seed: 3, ..StartRequest::default()
+            };
+            let mut setup = Setup::default();
+            setup.rows[1].country = 1;
+            let (facings, _) = skirmish_units_with_sites(
+                &mut req, &mut land, &ini, &setup, profile, name, 3,
+            ).unwrap();
+            bind_skirmish_seats(&mut req, &setup).unwrap();
+            let rows = ini.section("Units").unwrap();
+            assert!(!rows.is_empty());
+            assert_eq!(req.sleeping.len(), rows.len());
+            let mut session = BattleSession::new();
+            let state = session.start_native(req, NativeOpening {
+                playable: collect_playable_mask(&land, width, height),
+                ground_levels: collect_ground_levels(&land.map, width, height),
+                facings: &facings,
+                terrain: collect_terrain_bytes(&land, width, height),
+                ramps: land.ramps(),
+                terrain_objects: vec![], overlays: vec![], smudges: vec![], bridges: vec![],
+            });
+            assert!(matches!(state, BattleResponse::State { .. }), "{profile}: {state:?}");
+            assert!(session.advance_saved(90, &[]));
+            let BattleResponse::State { units, .. } = session.saved_state() else { panic!() };
+            let parked: Vec<_> = units.iter().filter(|u| u.side == 3 && u.kind == KIND_TANK).collect();
+            assert_eq!(parked.len(), rows.len());
+            for (_, row) in rows {
+                let fields: Vec<_> = row.split(',').map(str::trim).collect();
+                let (x, y) = (fields[3].parse::<i32>().unwrap(), fields[4].parse::<i32>().unwrap());
+                let car = parked.iter().find(|u| (u.x, u.y) == (x, y)).expect(row);
+                assert_eq!(car.type_id.as_deref(), Some(fields[1]));
+                let facing = fields[5].parse::<u8>().unwrap();
+                assert_eq!(facings[&car.id], facing);
+                assert_eq!(session.body_yaw32(car.id), Some(u16::from(facing.wrapping_neg()) * 45));
+                assert!(car.hp > 0 && car.air_height == 0 && car.stride == 0);
+            }
+        }
     }
 
     #[test]

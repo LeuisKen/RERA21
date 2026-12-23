@@ -705,9 +705,14 @@ impl SessionAbilities {
     ) {
         if techno.kind == KIND_TANK {
             let _ = battle.configure_open_topped(id, techno.open_topped);
-            if techno.open_topped {
-                battle.configure_passenger_ports(id, &profile.passenger_ports);
-            }
+        }
+        if !profile.passenger_ports.is_empty() {
+            battle.configure_passenger_ports(id, &profile.passenger_ports);
+        }
+        if let Some(&(weapon, gun)) = profile.elite_occupant.as_deref()
+            && let Some(&key) = self.type_keys.get(&techno.index)
+        {
+            battle.configure_elite_occupant(key, weapon, gun);
         }
         if profile.gunner && !profile.gunner_modes.is_empty() {
             let modes = |elite| profile.gunner_table(elite).iter().map(|mode| GunnerMode {

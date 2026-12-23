@@ -734,7 +734,7 @@ impl Battle {
             let mode = self.unit_occ_mode(pos);
             let mark = pos_u.saturating_add(1);
             let cur = self.layer_mark(c, mode);
-            if cur != 0 && cur != mark {
+            if mode != super::MOBILITY_FLY && cur != 0 && cur != mark {
                 self.occ_covered.insert(c, cur);
             }
             self.set_layer_mark(c, mode, mark);
@@ -750,6 +750,10 @@ impl Battle {
         };
         let mode = self.unit_occ_mode(ui);
         let mark = (ui as u32).saturating_add(1);
+        if mode == super::MOBILITY_FLY {
+            self.release_air_mark(c, mark);
+            return;
+        }
         if self.layer_mark(c, mode) != mark {
             return;
         }
@@ -767,7 +771,7 @@ impl Battle {
         let mode = self.unit_occ_mode(ui);
         let mark = (ui as u32).saturating_add(1);
         let cur = self.layer_mark(c, mode);
-        if cur != 0 && cur != mark {
+        if mode != super::MOBILITY_FLY && cur != 0 && cur != mark {
             self.occ_covered.insert(c, cur);
         }
         self.set_layer_mark(c, mode, mark);

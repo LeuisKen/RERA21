@@ -194,6 +194,11 @@ impl Battle {
             {
                 return;
             }
+            if self.units[ui].kind == KIND_BASE
+                && !self.prepare_building_fire(ui, super::abilities::FireTarget::Ground(x, y), slot)
+            {
+                return;
+            }
             self.collect_shot(ui, 0, x, y);
         }
     }

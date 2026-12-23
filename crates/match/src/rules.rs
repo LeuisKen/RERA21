@@ -364,6 +364,11 @@ impl Rules {
             let idx = i.min(usize::from(u16::MAX)) as u16;
             techno.index = idx;
             techno.quarters.building_reports = base_game && techno.quarters.capacity != 0;
+            if techno.quarters.building_reports && let Some(primary) = techno.primary.as_ref() {
+                let (spec, _, gun, _) = weapons::gunner_mode_tuple(primary, None);
+                techno.quarters.weapon = Some(spec);
+                techno.quarters.ballistics = gun;
+            }
             index_keys.push(key.clone());
         }
         let crash_payloads = by_id.values()
@@ -1019,6 +1024,7 @@ pub(super) struct SectionIndex<'a> {
     /// One-based local ids in the same order as the presentation rows.
     impact_ids: BTreeMap<String, u32>,
     muzzle_ids: BTreeMap<String, u32>,
+    occupant_ids: BTreeMap<String, u32>,
     /// One-based optical weapon ids, stable across normal/elite slot binding.
     laser_ids: BTreeMap<String, u32>,
 }
@@ -1048,7 +1054,7 @@ impl<'a> SectionIndex<'a> {
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
             .collect();
-        let muzzle_ids = map
+        let muzzle_ids: BTreeMap<_, _> = map
             .iter()
             .filter(|(_, entries)| {
                 entries.iter().rev().find(|(k, _)| eq_key(k, "Anim"))
@@ -1057,7 +1063,13 @@ impl<'a> SectionIndex<'a> {
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
             .collect();
-        Self { map, impact_ids, laser_ids, muzzle_ids }
+        let occupant_ids = map.iter().filter(|(_, entries)| {
+            entries.iter().rev().find(|(k, _)| eq_key(k, "OccupantAnim"))
+                .is_some_and(|(_, value)| !value.trim().is_empty())
+        }).enumerate().map(|(i, (name, _))| {
+            (name.clone(), (muzzle_ids.len() + i + 1) as u32)
+        }).collect();
+        Self { map, impact_ids, laser_ids, muzzle_ids, occupant_ids }
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
@@ -1597,6 +1609,10 @@ fn parse_quarters(
         quarters.repairable = parse_bool(lookup.value(section, "Repairable").unwrap_or(""), true);
         quarters.click_repairable =
             parse_bool(lookup.value(section, "ClickRepairable").unwrap_or(""), true);
+        if parse_bool(lookup.value(section, "IsAnimDelayedFire").unwrap_or(""), false) {
+            quarters.delayed_fire = lookup.value(section, "DelayedFireDelay")
+                .and_then(parse_u16_clamped).unwrap_or_default();
+        }
         quarters.bridge_repair_hut =
             parse_bool(lookup.value(section, "BridgeRepairHut").unwrap_or(""), false);
         let can_be_occupied =
@@ -1607,6 +1623,8 @@ fn parse_quarters(
                 .unwrap_or(0);
             if (1..=i64::from(u8::MAX)).contains(&max) {
                 quarters.capacity = max as u8;
+                quarters.occupy_rof_1000 = lookup.value("CombatDamage", "OccupyROFMultiplier")
+                    .and_then(parse_millipercent).filter(|&v| v > 0).unwrap_or(1000) as u32;
                 // Missing CanOccupyFire → RA2-compatible allow fire.
                 quarters.can_fire = match lookup.value(section, "CanOccupyFire") {
                     None => true,
@@ -1621,7 +1639,7 @@ fn parse_quarters(
     // Infantry only: Occupier + OccupyWeapon (else Primary) with CombatDamage multipliers.
     if kind == 0 && parse_bool(lookup.value(section, "Occupier").unwrap_or(""), false) {
         quarters.occupier = true;
-        if let Some((weapon, ballistics)) = parse_occupy_weapon(lookup, section, burst_delays) {
+        if let Some((weapon, ballistics)) = parse_occupy_weapon(lookup, section, burst_delays, false) {
             quarters.weapon = Some(weapon);
             quarters.ballistics = ballistics;
         }
@@ -1649,15 +1667,16 @@ fn parse_occupy_weapon(
     lookup: &SectionIndex<'_>,
     section: &str,
     burst_delays: &[u8; MAX_BURST_DELAYS],
+    elite: bool,
 ) -> Option<(WeaponSpec, Ballistics)> {
-    let occupy = lookup.value(section, "OccupyWeapon").unwrap_or("").trim();
-    let primary = lookup.value(section, "Primary").unwrap_or("").trim();
-    let name = if !occupy.is_empty() && !eq_key(occupy, "none") {
-        occupy
-    } else {
-        primary
-    };
-    let weapon = resolve_weapon(lookup, name, burst_delays, Some(section))?;
+    let field = |name| lookup.value(section, name).unwrap_or("");
+    let name = crew_occupy_weapon_name(
+        field("OccupyWeapon"), field("EliteOccupyWeapon"),
+        field("Primary"), field("ElitePrimary"), elite,
+    )?;
+    let mut weapon = resolve_weapon(lookup, &name, burst_delays, Some(section))?;
+    weapon.ballistics.muzzle_id = map_get_normalized(&lookup.occupant_ids, &name)
+        .copied().unwrap_or_default();
 
     let range_cells = parse_number(
         lookup
@@ -1677,15 +1696,8 @@ fn parse_occupy_weapon(
     .unwrap_or(1.0);
     let damage = clamp_i32(((weapon.damage as f64) * dmg_mult).trunc() as i64);
 
-    let rof_mult = parse_number(
-        lookup
-            .value("CombatDamage", "OccupyROFMultiplier")
-            .unwrap_or(""),
-    )
-    .filter(|n| *n > 0.0)
-    .unwrap_or(1.0);
-    let rof =
-        ((f64::from(weapon.rof) / rof_mult).trunc() as i64).clamp(0, i64::from(u16::MAX)) as u16;
+    // Reload jitter and the live seat count precede the occupancy multiplier.
+    let rof = weapon.rof;
 
     let mut verses = [1000; VERSE_SLOTS];
     for (i, &v) in weapon.verses.iter().take(VERSE_SLOTS).enumerate() {
@@ -2520,6 +2532,12 @@ fn anim_stems(raw: &str) -> impl Iterator<Item = [u8; 16]> + '_ {
         out[..name.len()].copy_from_slice(name.as_bytes());
         out
     })
+}
+
+/// An occupied firing position uses a single animation name. A list of
+/// directions belongs to the field weapon and cannot name a shelter flash.
+pub fn occupant_anim(raw: &str) -> Option<&str> {
+    safe_shp_basename(raw).filter(|name| !eq_key(name, "none") && !eq_key(name, "null"))
 }
 
 /// First safe SHP basename, zero-padded.
@@ -5934,14 +5952,14 @@ mod tests {
         let w = gi.quarters.weapon.as_ref().unwrap();
         assert_eq!(w.damage, 40); // 20 * 2
         assert_eq!(w.range_256, 7 * 256);
-        assert_eq!(w.rof, 20); // 40 / 2
+        assert_eq!(w.rof, 40); // live occupancy is applied at release
         assert_eq!(w.verses[0], 1000);
         assert_eq!(w.verses[1], 500);
 
         let e1 = rules.get("E1").unwrap();
         let pw = e1.quarters.weapon.as_ref().unwrap();
         assert_eq!(pw.damage, 50); // Primary 25 * 2
-        assert_eq!(pw.rof, 10); // 20 / 2
+        assert_eq!(pw.rof, 20);
     }
 
     #[test]

@@ -503,15 +503,14 @@ pub struct StartRequest {
     /// Optional explored-cell shroud (FogOfWar=no). Default off keeps legacy responses.
     #[serde(default)]
     pub shroud: bool,
-    /// Decimal unit id string → map House name. Campaign ownership seed; default empty.
+    /// Decimal unit id string → map House name. Required for neutral mobiles.
     #[serde(default)]
     pub owners: BTreeMap<String, String>,
     /// Decimal unit id → map Tag id. Campaign world-event seed; default empty.
     /// Never emitted on snapshots. Bad keys / empty skipped.
     #[serde(default, rename = "objectTags")]
     pub object_tags: BTreeMap<String, String>,
-    /// Campaign Sleep / Harmless unit ids from map placement. Default empty.
-    /// Applied only when `campaign` is true.
+    /// Sleep / Harmless for campaign actors and neutral map placements.
     #[serde(default)]
     pub sleeping: Vec<u32>,
     /// Explicit opening missions, keyed by final placement id.
@@ -752,7 +751,7 @@ pub struct RoundBatch<'a> {
     pub visible: &'a [MissileSample],
     pub holds: &'a [RoundHold],
     obscured: &'a [(u32, u32, u8)],
-    riders: &'a [(u32, u32, u16)],
+    riders: &'a [(u32, u32, u16, Option<bool>)],
     session: &'a BattleSession,
 }
 
@@ -784,8 +783,16 @@ impl RoundBatch<'_> {
     /// Carried shooters have no independent world sprite. Retain their
     /// weapon type only for a visible fire event in this batch.
     pub fn rider_type(&self, shot: &ShotDto) -> Option<&str> {
+        let (name, rank) = self.port_shooter(shot)?;
+        rank.is_none().then_some(name)
+    }
+
+    /// Resolve the occupant at release. The carrier can rotate its firing
+    /// port, unload or change owner before the client paints this batch.
+    pub fn port_shooter(&self, shot: &ShotDto) -> Option<(&str, Option<bool>)> {
         let i = self.riders.binary_search_by_key(&(shot.tick, shot.from), |e| (e.0, e.1)).ok()?;
-        Some(&self.session.rules.as_ref()?.get_by_index(self.riders[i].2)?.id)
+        let (_, _, key, rank) = self.riders[i];
+        Some((&self.session.rules.as_ref()?.get_by_index(key)?.id, rank))
     }
 
     pub fn obscured(&self, key: (u32, u32, u8)) -> bool {
@@ -825,7 +832,8 @@ pub struct BattleSession {
     missile_samples: Vec<MissileSample>,
     obscured_rounds: Vec<(u32, u32, u8)>,
     round_holds: Vec<RoundHold>,
-    rider_shots: Vec<(u32, u32, u16)>,
+    /// (step, visible source, unit type, occupied rank or None for a hull rider).
+    rider_shots: Vec<(u32, u32, u16, Option<bool>)>,
     weapon_cues: Vec<WeaponCue>,
     chute_cues: Vec<(u32, [i32; 3])>,
     wake_samples: Vec<WakeSample>,
@@ -2605,7 +2613,9 @@ impl BattleSession {
         if let Some(rules) = &rules {
             prepared.set_aircraft_pose_dir(rules.general.audio_visual.pose_dir);
             let hover = &rules.general.hover;
-            prepared.set_hover_suspension(hover.height_q16, hover.dampen_q16, hover.bob_q16, hover.gravity);
+            prepared.set_hover_suspension(
+                hover.height_q16, hover.dampen_q16, hover.bob_ticks_q32, hover.gravity,
+            );
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
             prepared.set_ground_move_ticks(rules.general.move_ticks);
             prepared.set_chrono_rules(rules.general.chrono);
@@ -2618,9 +2628,8 @@ impl BattleSession {
         prepared.enable_production(stock);
         if req.campaign {
             prepared.set_campaign(true);
-            // Sleep / Harmless seed after campaign flag, before tick-0 mission advance.
-            prepared.scenario_sleep(&req.sleeping);
         }
+        prepared.scenario_sleep(&req.sleeping);
 
         apply_unit_mobility(&mut prepared, rules.as_ref(), &unit_meta);
         // Bind VTOL controllers after initial layers are known. A clear surface
@@ -2942,10 +2951,12 @@ impl BattleSession {
         if !req.campaign && let Some(rules) = rules.as_ref() {
             prepared.set_approach_reset(rules.general.approach_reset_multiplier);
         }
-        if req.campaign && let Some(rules) = rules.as_ref() {
-            // Resolve the opening spot after binding flight profiles and
-            // surface occupancy, before any scenario order can cause lift.
+        // Resolve authored spots after binding flight profiles and terrain,
+        // before an opening mission can cause lift.
+        if rules.is_some() {
             prepared.seed_infantry_spots(&req.infantry_spots);
+        }
+        if req.campaign && let Some(rules) = rules.as_ref() {
             // Initial orders need the real weapons and target layers, but must
             // precede tick-zero scripts so explicit mission actions may override.
             let hunters: Vec<_> = req.hunting.into_iter().filter(|&id| {
@@ -2960,9 +2971,14 @@ impl BattleSession {
                 &req.placement_order,
             );
             prepared.scenario_hunt(&hunters);
-            // Ground guards already have their campaign AI. The player-side
-            // stationary flight patrol uses only local weapon-range acquisition.
+        }
+        if let Some(rules) = rules.as_ref() {
             for &id in &req.guarding {
+                if !req.campaign && !unit_by_sorted_id(prepared.units(), id)
+                    .is_some_and(|unit| unit.side == SIDE_NEUTRAL)
+                {
+                    continue;
+                }
                 if techno_for(&unit_meta, rules, id).is_some_and(|t| t.jumpjet.is_some() && !t.harvester) {
                     prepared.scenario_jumpjet_guard(id);
                 } else {
@@ -3880,6 +3896,9 @@ impl BattleSession {
         append_visible_fx(shots, battle.shots(), battle, vision, rules, shroud_shot,
             |event, visible| {
                 if let Some(cue) = WeaponCue::released(event, visible) {
+                    if cue.occupant && let Some(key) = cue.type_key.checked_sub(1) {
+                        self.rider_shots.push((cue.tick, cue.from, key, Some(cue.elite)));
+                    }
                     self.weapon_cues.push(cue);
                 }
             });
@@ -3891,7 +3910,7 @@ impl BattleSession {
                     && let Some(id) = self.unit_meta.get(&shot.from).and_then(|m| m.type_id.as_deref())
                     && let Some(techno) = rules.get(id)
                 {
-                    self.rider_shots.push((shot.tick, shot.from, techno.index));
+                    self.rider_shots.push((shot.tick, shot.from, techno.index, None));
                 }
             }
         }
@@ -7121,7 +7140,6 @@ fn prepare_battle(
             pending.push((unit.clone(), type_id));
         } else {
             if unit.side == SIDE_NEUTRAL {
-                // Campaign-only side-3 mobiles (kind 0/1); skirmish stays shelters-only.
                 admit_neutral_mobile(req, rules, unit, type_id.as_deref(), foundation)?;
             } else if let Some(ref seats) = seat_sides {
                 // Multi-seat skirmish: only registered combatants; side 2 stays excluded.
@@ -7172,7 +7190,8 @@ fn prepare_battle(
                     (unit.x, unit.y), (width, height), cells, &blocked, true, voids.as_deref(),
                     &mut deck_occupied,
                 )?;
-            } else if (share_spots || (req.campaign && !req.infantry_spots.is_empty()))
+            } else if (share_spots
+                || ((req.campaign || unit.side == SIDE_NEUTRAL) && !req.infantry_spots.is_empty()))
                 && unit.kind == rera21_sim::battle::KIND_INFANTRY
                 && unit.id != 0
                 && foundation.is_none()
@@ -7260,8 +7279,8 @@ fn prepare_battle(
     Ok(battle)
 }
 
-/// Campaign side-3 kind 0/1: rules type matches kind, explicit Neutral/Special/Civilian
-/// owner, and no foundation override. Skirmish and kind-2 stay on other paths.
+/// Neutral mobile rows require an explicit map house, a matching rules
+/// type and no foundation. They never register a combatant seat.
 fn admit_neutral_mobile(
     req: &StartRequest,
     rules: Option<&Rules>,
@@ -7269,7 +7288,7 @@ fn admit_neutral_mobile(
     type_id: Option<&str>,
     foundation: Option<(i32, i32)>,
 ) -> Result<(), &'static str> {
-    if !req.campaign || unit.kind > 1 {
+    if unit.kind > 1 {
         return Err("invalid_units");
     }
     if foundation.is_some() {
@@ -7292,14 +7311,14 @@ fn admit_neutral_mobile(
         .get(&unit.id.to_string())
         .map(String::as_str)
         .unwrap_or("");
-    if !is_neutral_campaign_owner(owner) {
+    if !is_neutral_map_owner(owner) {
         return Err("invalid_units");
     }
     Ok(())
 }
 
 /// `owners[id]` must be Neutral / Special / Civilian (trim, ASCII case-insensitive).
-fn is_neutral_campaign_owner(name: &str) -> bool {
+fn is_neutral_map_owner(name: &str) -> bool {
     let name = name.trim();
     name.eq_ignore_ascii_case("neutral")
         || name.eq_ignore_ascii_case("special")
@@ -11731,7 +11750,7 @@ mod tests {
     }
 
     #[test]
-    fn campaign_admits_side3_mobiles_with_neutral_owners() {
+    fn both_modes_validate_neutral_mobile_types_and_map_owners() {
         let mut body = start_body();
         body["campaign"] = json!(true);
         body["rules"] = garrison_rules();
@@ -11760,7 +11779,7 @@ mod tests {
                 .any(|u| u.id == 4 && u.side == 3 && u.kind == 1)
         );
 
-        // Skirmish still rejects side-3 mobiles.
+        // Neutral mobiles coexist with both seats but cannot replace an opponent.
         let mut skirmish = body.clone();
         skirmish["campaign"] = json!(false);
         skirmish["units"] = json!([
@@ -11768,6 +11787,19 @@ mod tests {
             {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
             {"id": 3, "side": 3, "kind": 0, "x": 3, "y": 2, "hp": 100}
         ]);
+        skirmish["sleeping"] = json!([3]);
+        let mut session = BattleSession::new();
+        let BattleResponse::State { units, .. } = handle(&mut session, &skirmish) else {
+            panic!("a registered civilian should enter the battle");
+        };
+        assert!(units.iter().any(|u| u.side == SIDE_NEUTRAL && u.type_id.as_deref() == Some("GI")));
+        let mut without_enemy = skirmish.clone();
+        without_enemy["units"].as_array_mut().unwrap().remove(1);
+        assert_eq!(
+            handle(&mut BattleSession::new(), &without_enemy),
+            BattleResponse::error("invalid_units")
+        );
+        skirmish["owners"] = json!({});
         assert_eq!(
             handle(&mut BattleSession::new(), &skirmish),
             BattleResponse::error("invalid_units")

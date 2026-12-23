@@ -604,6 +604,10 @@ impl Game {
         }
     }
 
+    pub(crate) fn presentation_period(&self, frame: std::time::Duration) -> Option<std::time::Duration> {
+        self.clock.presentation_period(frame).filter(|_| self.running())
+    }
+
     pub(crate) fn free_running(&self) -> bool {
         self.clock.speed() == 6 && self.running()
     }

@@ -288,13 +288,13 @@ impl Default for PrismGlobals {
     }
 }
 
-/// Hover locomotor knobs (Q16 where fractional).
+/// Hover locomotor parameters. Ratios use Q16 and the bob duration uses Q32 ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoverGlobals {
     pub gravity: u32,
     pub height_q16: i64,
     pub dampen_q16: i64,
-    pub bob_q16: i64,
+    pub bob_ticks_q32: u64,
     pub boost_q16: i64,
     pub acceleration_q16: i64,
     pub brake_q16: i64,
@@ -306,7 +306,7 @@ impl Default for HoverGlobals {
             gravity: 6,
             height_q16: 0,
             dampen_q16: 0,
-            bob_q16: 0,
+            bob_ticks_q32: 0,
             boost_q16: 0,
             acceleration_q16: 0,
             brake_q16: 0,
@@ -1497,12 +1497,27 @@ fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
     }
 }
 
+/// Read the scalar in single precision before scaling minutes to ticks.
+/// The integral part sets the wrap point, but the full duration sets the phase.
+fn hover_bob_ticks(raw: &str) -> u64 {
+    let raw = raw.trim();
+    if raw.len() > super::MAX_VALUE {
+        return 0;
+    }
+    let (number, scale) = raw.strip_suffix('%').map_or((raw, 1.0), |n| (n.trim(), 0.01));
+    let Some(minutes) = number.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0) else {
+        return 0;
+    };
+    let per_minute = f64::from(rera21_sim::time::BASE_TICKS_PER_SECOND * 60);
+    (f64::from(minutes) * scale * per_minute * (1_u64 << 32) as f64) as u64
+}
+
 fn parse_hover(lookup: &SectionIndex<'_>) -> HoverGlobals {
     HoverGlobals {
         gravity: trunc_u32_clamped(lookup.value("AudioVisual", "Gravity").unwrap_or(""), 6, u32::from(u16::MAX)),
         height_q16: parse_q16(lookup.value("General", "HoverHeight").unwrap_or(""), 0),
         dampen_q16: parse_q16(lookup.value("General", "HoverDampen").unwrap_or(""), 0),
-        bob_q16: parse_q16(lookup.value("General", "HoverBob").unwrap_or(""), 0),
+        bob_ticks_q32: hover_bob_ticks(lookup.value("General", "HoverBob").unwrap_or("")),
         boost_q16: parse_q16(lookup.value("General", "HoverBoost").unwrap_or(""), 0),
         acceleration_q16: parse_q16(
             lookup.value("General", "HoverAcceleration").unwrap_or(""),
@@ -1911,7 +1926,7 @@ fn trunc_i32_clamped(raw: &str, default: i32, max: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::super::{Rules, Sections};
-    use super::{General, PrereqCategory, VeteranRate};
+    use super::{General, PrereqCategory, VeteranRate, hover_bob_ticks};
 
     #[test]
     fn general_animation_slots_follow_encoded_size_not_object_count() {
@@ -2129,6 +2144,19 @@ mod tests {
         // Flat Rules mirrors stay aligned.
         assert_eq!(rules.queue_capacity, g.queue_capacity);
         assert_eq!(rules.harvester_too_far, g.harvester_too_far);
+    }
+
+    #[test]
+    fn hover_duration_keeps_subtick_precision_across_minute_conversion() {
+        let rules = Rules::new(&sections(&[("General", &[("HoverBob", ".04")])]));
+        let duration = rules.general.hover.bob_ticks_q32;
+        assert_eq!(duration >> 32, 35);
+        assert_eq!(duration, 36 * (1_u64 << 32) - 3456);
+        assert_eq!(hover_bob_ticks("4%"), 36 << 32);
+        assert_eq!(hover_bob_ticks(".025"), hover_bob_ticks("0.0250"));
+        for invalid in ["", "NaN", "inf", "-3"] {
+            assert_eq!(hover_bob_ticks(invalid), 0);
+        }
     }
 
     #[test]

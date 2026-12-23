@@ -826,6 +826,8 @@ impl Battle {
     pub(super) fn rebuild_occupancy_with_structures(&mut self) {
         self.occ.fill(0);
         self.air_occ.clear();
+        self.air_transit.clear();
+        self.apron_cells.clear();
         self.deck_traffic.clear();
         self.occ_covered.clear();
         let n = self.units.len();
@@ -889,14 +891,14 @@ impl Battle {
         while dy < h {
             let mut dx = 0;
             while dx < w {
-                // Bib apron: easternmost column stays walkable (no structure paint).
-                if skip_east && dx == w.saturating_sub(1) && (!berth || dy==h/2) {
-                    dx = dx.saturating_add(1);
-                    continue;
-                }
                 let cx = x.saturating_add(dx);
                 let cy = y.saturating_add(dy);
                 if let Some(c) = self.cell_index(cx, cy) {
+                    if skip_east && dx == w - 1 && (!berth || dy == h / 2) {
+                        self.apron_cells.insert(c, id);
+                        dx += 1;
+                        continue;
+                    }
                     // Bases stay on the ground layer even if mobility were wrong.
                     let cur = self.occ.get(c).copied().unwrap_or(0);
                     if cur != 0 && cur != mark {

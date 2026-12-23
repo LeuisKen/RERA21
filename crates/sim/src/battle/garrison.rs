@@ -76,6 +76,12 @@ pub struct Quarters {
     pub can_fire: bool,
     /// Use the building's own weapon slot for occupied fire reports.
     pub building_reports: bool,
+    /// Current physical seat and the count used by the shared reload clock.
+    pub firing_port: u8,
+    pub firing_count: u8,
+    pub occupy_rof_1000: u32,
+    /// Length of a building's animated pre-fire sequence, in simulation steps.
+    pub delayed_fire: u16,
     pub red_percent: u8,
     pub occupier: bool,
     pub weapon: Option<WeaponSpec>,
@@ -132,6 +138,10 @@ impl Default for Quarters {
             capacity: 0,
             can_fire: false,
             building_reports: false,
+            firing_port: 0,
+            firing_count: 0,
+            occupy_rof_1000: 1000,
+            delayed_fire: 0,
             red_percent: 0,
             occupier: false,
             weapon: None,
@@ -182,6 +192,10 @@ impl Battle {
                 quarters.facility_start = old.facility_start;
                 quarters.berth_partner = old.berth_partner;
                 quarters.raising_with = old.raising_with;
+            }
+            if old.capacity == quarters.capacity && old.can_fire == quarters.can_fire {
+                quarters.firing_port = old.firing_port;
+                quarters.firing_count = old.firing_count;
             }
             if old.claim_side != CLAIM_UNSET {
                 quarters.claim_side = old.claim_side;
@@ -588,8 +602,8 @@ impl Battle {
         }
     }
 
-    /// After a successful shelter shot: rotate first occupant to the tail and refresh weapon.
-    /// Keeps the building fire cooldown / hp / armor.
+    /// Advance only a successful release. Keeping the physical cargo stable
+    /// preserves seat identity, exit order and firing positions across volleys.
     pub(super) fn rotate_garrison(&mut self, ui: usize) {
         if ui >= self.units.len() {
             return;
@@ -604,9 +618,11 @@ impl Battle {
         {
             return;
         }
-        if self.cycle_occupant(self.units[ui].id) {
-            self.apply_occupy_fire(ui);
-        }
+        let Some(q) = self.agents[ui].quarters.as_mut() else { return };
+        if q.firing_count == 0 { return; }
+        q.firing_port = (q.firing_port + 1) % q.firing_count;
+        let seat = q.firing_port;
+        self.bind_firing_port(ui, seat);
     }
 
     fn clear_garrison_at(&mut self, ui: usize) {
@@ -1401,19 +1417,36 @@ impl Battle {
             self.clear_occupy_fire(ti);
             return;
         }
-        let carrier = self.units[ti].id;
-        let Some(occ) = self.occupant_weapon(carrier) else {
+        let count = self.shelter_cargo_count(self.units[ti].id) as u8;
+        let Some(q) = self.agents[ti].quarters.as_mut() else { return };
+        q.firing_count = count;
+        if q.firing_port >= count { q.firing_port = 0; }
+        let seat = q.firing_port;
+        self.bind_firing_port(ti, seat);
+    }
+
+    /// Exits pop the last seat. A blocked door can leave the rest of the
+    /// team inside, so release their share of the reload clock immediately.
+    pub(super) fn remove_firing_seat(&mut self, ti: usize) {
+        let Some(q) = self.agents[ti].quarters.as_deref_mut() else { return };
+        if q.firing_count == 0 { return; }
+        q.firing_count -= 1;
+        if q.firing_count == 0 {
             self.clear_occupy_fire(ti);
-            return;
-        };
-        let Some(mut weapon) = occ.weapon else {
+        } else if q.firing_port >= q.firing_count {
+            q.firing_port = 0;
+            self.bind_firing_port(ti, 0);
+        }
+    }
+
+    pub(super) fn bind_firing_port(&mut self, ti: usize, port: u8) {
+        let Some((mut weapon, ballistics)) = self.occupant_weapon(ti, port) else {
             self.clear_occupy_fire(ti);
             return;
         };
         let (_, _, fw, fh) = self.shelter_footprint(ti);
         let bonus = fw.min(fh) / 2;
         weapon.range_256 = weapon.range_256.saturating_add(bonus.saturating_mul(256));
-        let ballistics = occ.ballistics;
         let max_hp = self.unit_max_hp(ti);
         let (armor, speed) = match self.agents[ti].spec {
             Some(s) => (s.armor, s.speed),
@@ -1435,6 +1468,10 @@ impl Battle {
     }
 
     fn clear_occupy_fire(&mut self, ti: usize) {
+        if let Some(q) = self.agents[ti].quarters.as_mut() {
+            q.firing_port = 0;
+            q.firing_count = 0;
+        }
         if let Some(spec) = self.agents[ti].spec.as_mut() {
             spec.targets = 0;
             spec.range_256 = 0;
@@ -3256,6 +3293,59 @@ mod tests {
         let shot = b.shots()[0];
         assert_eq!(shot.effect.occupant_elite, None);
         assert_eq!(shot.effect.report, Some((b.abilities.rows[shelter].type_key, b.agents[shelter].report_variant)));
+    }
+
+    #[test]
+    fn firing_ports_preserve_boarding_order_use_live_rank_and_share_one_reload() {
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 300, kind: KIND_TANK },
+        ]);
+        let mut quarters = quarters_building(4, true, 25);
+        quarters.occupy_rof_1000 = 1500;
+        assert!(b.configure_quarters(1, quarters));
+        b.configure_passenger_ports(1, &[[-30, 0, 0], [30, 0, 0], [0, 100, 0]]);
+        let mut elite = quarters_occupier(5, 37).weapon.unwrap();
+        elite.rof = 18;
+        b.configure_elite_occupant(3, elite, Ballistics::default());
+        for id in [2, 3] {
+            assert!(b.configure_abilities(id, crate::battle::UnitAbilityBind {
+                type_key: id as u16, ..Default::default()
+            }));
+            let i = b.index_of(id).unwrap();
+            if id == 3 {
+                b.abilities.rows[i].veteran.level = crate::battle::VeteranLevel::Elite;
+            }
+            assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+            assert!(b.garrison(&[id], 1));
+            b.tick_garrisons();
+        }
+        let shelter = b.index_of(1).unwrap();
+        for (offset, damage, delay) in [(-128, 10, 2), (128, 37, 6), (-128, 10, 2)] {
+            b.agents[shelter].cooldown = 0;
+            b.shot_buf.clear();
+            b.collect_shot(shelter, 4, 7, 7);
+            b.fire_collected_shots(0);
+            let shot = b.shots()[0];
+            assert_eq!(shot.effect.damage, damage);
+            assert_eq!(b.agents[shelter].cooldown, delay);
+            assert_eq!(shot.effect.projectile_position, Some([896 + offset, 896 - offset, 0]));
+            assert_eq!(b.passengers().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 3]);
+        }
+        // The next seat exits first. The remaining occupant now has the
+        // first muzzle, their own weapon, and an unshared reload.
+        assert!(b.exit_passenger(1, 4, 3));
+        let shelter = b.index_of(1).unwrap();
+        let q = b.agents[shelter].quarters.as_ref().unwrap();
+        assert_eq!((q.firing_port, q.firing_count), (0, 1));
+        b.agents[shelter].cooldown = 0;
+        b.shot_buf.clear();
+        b.collect_shot(shelter, 4, 7, 7);
+        b.fire_collected_shots(0);
+        assert_eq!(b.shots()[0].effect.damage, 10);
+        assert_eq!(b.agents[shelter].cooldown, 5);
     }
 
     #[test]

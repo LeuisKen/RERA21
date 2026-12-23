@@ -89,6 +89,14 @@ impl LocalPace {
         self.frozen = 0.0;
     }
 
+    /// Lock presentation to the step boundary only when a complete second
+    /// paint would not fit before the next step.
+    pub(super) fn presentation_period(&self, frame: Duration) -> Option<Duration> {
+        let Rate::Buckets(n) = rate(self.level) else { return None };
+        let period = QUANTUM * n;
+        (frame..frame * 2).contains(&period).then_some(period)
+    }
+
     pub(super) fn speed(&self) -> u32 {
         self.level
     }
@@ -235,6 +243,21 @@ mod tests {
         assert_eq!(time.sample(at(80000), false), 2);
         let mut rematch = MatchTime::default();
         assert_eq!(rematch.sample(at(80000), true), 0);
+    }
+
+    #[test]
+    fn presentation_tracks_single_frame_intervals_across_speed_changes() {
+        let mut clock = LocalPace::default();
+        let frame = Duration::from_millis(15);
+        for level in 0..=9 {
+            clock.set_local_speed(level);
+            let expected = (level == 5).then_some(QUANTUM);
+            assert_eq!(clock.presentation_period(frame), expected);
+        }
+        clock.set_local_speed(4);
+        assert_eq!(clock.presentation_period(QUANTUM), None);
+        assert_eq!(clock.presentation_period(QUANTUM * 2), Some(QUANTUM * 2));
+        assert_eq!(clock.presentation_period(QUANTUM * 3), None);
     }
 
     #[test]

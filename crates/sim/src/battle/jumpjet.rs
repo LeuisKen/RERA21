@@ -662,15 +662,12 @@ impl Battle {
         true
     }
 
-    /// Clearance relative to the current travel surface. The air layer,
-    /// the ground stack and the producer's apron can have different owners.
-    /// Read the building under the aircraft, not an order's old producer.
-    fn flight_roof(&self, ui: usize) -> u32 {
-        let u = self.units[ui];
-        if u.kind != super::KIND_TANK || self.structures.is_empty() {
+    /// The cell stamp belongs to the first ground occupant. An apron can
+    /// have a second owner underneath a departing vehicle.
+    fn flight_roof_at(&self, cell: usize) -> u32 {
+        if self.structures.is_empty() {
             return 0;
         }
-        let Some(cell) = self.cell_index(u.x, u.y) else { return 0 };
         let mark = self.layer_mark(cell, MOBILITY_LAND);
         let roof = |index: u32| {
             let building = self.units.get(index.checked_sub(1)? as usize)?;
@@ -679,7 +676,49 @@ impl Battle {
             }
             Some(u32::from(self.footprint(building.id)?.roof_levels) * super::LEVEL_HEIGHT)
         };
-        roof(mark).or_else(|| self.occ_covered.get(&cell).copied().and_then(roof)).unwrap_or(0)
+        roof(mark)
+            .or_else(|| self.occ_covered.get(&cell).copied().and_then(roof))
+            .or_else(|| {
+                let &owner = self.apron_cells.get(&cell)?;
+                let building = self.units.get(self.index_of(owner)?)?;
+                (building.hp > 0).then_some(u32::from(self.footprint(owner)?.roof_levels) * super::LEVEL_HEIGHT)
+            })
+            .unwrap_or(0)
+    }
+
+    fn flight_surface(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        let cell = self.cell_index(x, y)?;
+        let (ground, deck) = match self.terrain_grid().and_then(|grid| grid.cells().get(cell)) {
+            Some(tile) => (tile.surface_z(false, 0, 0), tile.surface_z(tile.has_bridge(), 0, 0)),
+            None => {
+                let level = self.ground_levels.get(cell).copied().unwrap_or(0);
+                let floor = i32::from(level) * super::LEVEL_HEIGHT as i32;
+                (floor, floor)
+            }
+        };
+        Some((ground, deck + self.flight_roof_at(cell) as i32))
+    }
+
+    /// Flight is measured above the physical cell. Sample the leading edge
+    /// on the course of travel, independent of where the weapon is aiming.
+    /// Climb for the higher obstacle and ease down across a receding edge.
+    fn flight_obstacle(&self, ui: usize, steering: bool) -> i32 {
+        let u = self.units[ui];
+        let leg = &self.agents[ui].motion.jet_leg;
+        let (x, y) = if leg.turn.is_none() && leg.remaining != 0 {
+            self.hover_cell_at(ui, self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]))
+        } else {
+            (u.x, u.y)
+        };
+        let Some((floor, top)) = self.flight_surface(x, y) else { return 0 };
+        let Some(turn) = leg.turn.filter(|_| steering) else {
+            return top - floor;
+        };
+        let heading = leg.station_heading().unwrap_or(turn.heading);
+        let octant = usize::from(heading.raw().wrapping_add(4096) >> 13);
+        let (dx, dy) = super::infantry_scatter::scatter_delta(octant, 0);
+        let Some((_, ahead)) = self.flight_surface(x + dx, y + dy) else { return top - floor };
+        ahead.max((top + ahead) / 2) - floor
     }
 
     pub(super) fn advance_jumpjet(&mut self, ui: usize) -> bool {
@@ -821,6 +860,10 @@ impl Battle {
                 && matches!(a.order, Order::Move { x, y } if (x, y) == (unit.x, unit.y));
             let (next, hold) = if at_hover_cell {
                 departure.enter_hover_cell()
+            } else if height == 0 {
+                // The first vertical step uses the initial demand. Consume
+                // elapsed visits before evaluating subsequent approaches.
+                (departure, false)
             } else {
                 (departure.step(), false)
             };
@@ -915,13 +958,30 @@ impl Battle {
         if steering && starting && profile.balloon_hover && height == 0 && unit.kind == super::KIND_TANK {
             return true;
         }
-        let target = if descend || level_off {
-            target
+        // Once the landing column is reached the surface below the craft
+        // governs descent. A building past the destination is not on its route.
+        let landing_column = !profile.balloon_hover
+            && !profile.deploy_to_land
+            && matches!(self.agents[ui].order, Order::Move { x, y } if (x, y) == (unit.x, unit.y))
+            && self.loco_can_land(ui);
+        let obstacle = if descend || level_off || landing_column {
+            0
         } else {
-            target.saturating_add(self.flight_roof(ui))
+            self.flight_obstacle(ui, steering)
         };
-        self.agents[ui].motion.jet_target_height = target;
-        self.agents[ui].motion.air_height = profile.approach_height(height, target);
+        let m = &mut self.agents[ui].motion;
+        if let Some(turn) = &mut m.jet_leg.turn {
+            // The previous clearance controls translation. Do not carry
+            // horizontal momentum through the vertical leg of a climb.
+            turn.hold = obstacle > 0 && height < (obstacle as u32).saturating_add(target / 2);
+            if turn.hold {
+                m.jet_leg.velocity = 0;
+                m.pace = 0;
+            }
+        }
+        let target = target.saturating_add_signed(obstacle);
+        m.jet_target_height = target;
+        m.air_height = profile.approach_height(height, target);
         true
     }
 
@@ -930,7 +990,7 @@ impl Battle {
         self.agents[ui].mobility == MOBILITY_FLY
             && !(profile.deploy_to_land && self.changing_deployment(ui))
             && profile.speed != 0
-            && self.agents[ui].motion.air_height.saturating_sub(self.flight_roof(ui)) > profile.height / 2
+            && self.agents[ui].motion.air_height.saturating_sub(self.flight_obstacle(ui, false).max(0) as u32) > profile.height / 2
     }
 
     pub(super) fn jumpjet_samples(&self, ui: usize) -> Option<[(i16, i16); 2]> {
@@ -1554,6 +1614,80 @@ mod tests {
     }
 
     #[test]
+    fn level_approach_holds_horizontal_position_until_the_roof_is_clear() {
+        let mut b = Battle::new(20, 2, vec![unit(1, KIND_INFANTRY, 1), unit(2, KIND_BASE, 6)], vec![false; 40]);
+        b.set_campaign(true);
+        assert!(b.reserve_structure(2, 4, 2));
+        b.set_structure_roof(2, 10);
+        assert!(b.configure_motion(1, 100));
+        assert!(b.configure_jumpjet(1, JumpjetProfile { climb: 20, balloon_hover: true, ..craft() }));
+        assert!(b.configure_body_turn(1, 4));
+        b.scenario_sleep(&[2]);
+        b.move_to(&[1], 14, 0);
+        let (mut peak, mut held) = (0, 0);
+        for _ in 0..260 {
+            let (p, h) = (position(&b), b.air_height(1));
+            b.tick();
+            let z = b.air_height(1);
+            peak = peak.max(z);
+            if z > h && h >= 500 && h < 10 * super::super::LEVEL_HEIGHT + 250 {
+                assert_eq!(position(&b), p);
+                held += 1;
+            }
+        }
+        assert!(held > 0);
+        assert_eq!(peak, 10 * super::super::LEVEL_HEIGHT + 500);
+        assert_eq!((b.units[0].x, b.air_height(1)), (14, 500));
+    }
+
+    #[test]
+    fn walkable_apron_retains_the_roof_until_the_owner_leaves() {
+        let mut b = Battle::new(12, 3, vec![unit(1, KIND_BASE, 2)], vec![false; 36]);
+        assert!(b.reserve_structure(1, 5, 3));
+        b.set_structure_roof(1, 4);
+        assert!(b.set_factory_apron(1));
+        let edge = b.cell_index(6, 1).unwrap();
+        assert_eq!(b.layer_mark(edge, MOBILITY_LAND), 0);
+        assert_eq!(b.flight_roof_at(edge), 4 * super::super::LEVEL_HEIGHT);
+        assert_eq!(b.flight_roof_at(edge + 1), 0);
+        b.units[0].hp = 0;
+        b.cull_dead();
+        assert_eq!(b.flight_roof_at(edge), 0);
+        assert!(b.apron_cells.is_empty());
+    }
+
+    #[test]
+    fn air_column_survives_compaction_rebuild_and_crossing_departure() {
+        let mut b = Battle::new(12, 1, (1..=4).map(|id| unit(id, KIND_TANK, id as i32)).collect(), vec![false; 12]);
+        for id in 2..=4 {
+            assert!(b.configure_jumpjet(id, craft()));
+            assert!(b.set_mobility(id, MOBILITY_FLY));
+            b.release_air_mark(id as usize, id);
+            b.units[id as usize - 1].x = 5;
+            b.claim_air_mark(5, id);
+        }
+        let occupants = |battle: &Battle| {
+            let mut ids = vec![];
+            battle.collect_layers_at_cell(5, 0, &mut ids);
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(occupants(&b), [2, 3, 4]);
+        b.units[0].hp = 0;
+        b.cull_dead();
+        assert_eq!(b.air_transit[&5], [1, 2]);
+        assert_eq!(occupants(&b), [2, 3, 4]);
+        b.rebuild_occupancy();
+        assert_eq!(b.air_transit[&5], [1, 2]);
+        assert_eq!(occupants(&b), [2, 3, 4]);
+        b.release_air_mark(5, 2);
+        assert_eq!(occupants(&b), [2, 4]);
+        b.release_air_mark(5, 3);
+        assert_eq!(occupants(&b), [2]);
+        assert!(b.air_transit.is_empty());
+    }
+
+    #[test]
     fn mid_stride_redirect_preserves_position_and_takes_only_one_step() {
         let mut b = helicopter();
         b.move_to(&[1], 22, 10);
@@ -1591,11 +1725,16 @@ mod tests {
         }
         b.tick();
         assert_eq!(b.air_height(1), 260);
-        assert_eq!(b.units[0].x, 2);
-        // First cell accelerates 2..30, then settles to the cruise cadence.
-        assert_eq!(b.stride_ticks(1), 15);
-        assert_eq!(b.drive_offsets_256(1), Some([(-254, 0), (-250, 0)]));
-        for _ in 26..50 {
+        // Occupy the physical column while accelerating, including when
+        // pointing straight at the destination from takeoff.
+        assert_eq!(b.units[0].x, 1);
+        assert_eq!(b.layer_mark(1, MOBILITY_FLY), 1);
+        assert_eq!(b.layer_mark(2, MOBILITY_FLY), 0);
+        assert_eq!(b.stride_ticks(1), 0);
+        assert_eq!(b.drive_offsets_256(1).unwrap()[0], (2, 0));
+        b.tick();
+        assert_eq!(b.drive_offsets_256(1).unwrap()[0], (6, 0));
+        for _ in 27..50 {
             b.tick();
         }
         assert_eq!(b.air_height(1), 500);

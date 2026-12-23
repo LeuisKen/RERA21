@@ -7,6 +7,9 @@ use rera21_assets::{ini::Ini, pal::Palette};
 use rera21_match::battle::{MissileSample, RoundHold, ShotDto, UnitDto};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
+mod discharge;
+use discharge::Discharge;
+
 type Point = (i32, i32);
 type World = (f64, f64, f64);
 
@@ -15,6 +18,7 @@ pub(super) struct Rounds {
     plans: HashMap<String, Vec<Option<Rc<Plan>>>>,
     palette: OnceCell<Option<Palette>>,
     flashes: Vec<Flash>,
+    bolts: Vec<Discharge>,
     flying: Vec<Round>,
     lines: Vec<Segment>,
     contacts: Vec<(u32, u32, u8)>,
@@ -27,6 +31,7 @@ struct Plan {
     offset: Point,
     body: Option<Rc<Clip>>,
     rocket: Option<RocketArt>,
+    bolt: Option<bool>,
     rotates: bool,
     shadows: Vec<std::cell::OnceCell<crate::canvas::Image>>,
     smoke: Option<(String, u32)>,
@@ -158,6 +163,7 @@ fn stem(raw: &str) -> Option<&str> {
 
 #[derive(Clone, Copy)]
 struct LaunchWeapon {
+    occupied: bool,
     secondary: bool,
     elite: bool,
     numbered: Option<u16>,
@@ -167,15 +173,22 @@ impl LaunchWeapon {
     fn new(secondary: bool, rotary: Option<(u8, bool)>, gunner: Option<u8>, elite: bool) -> Self {
         let numbered = rotary.map(|(stage, _)| 2 * u16::from(stage) + u16::from(secondary))
             .or_else(|| gunner.map(u16::from));
-        Self { secondary, elite: rotary.map_or(elite, |(_, promoted)| promoted), numbered }
+        Self { occupied: false, secondary, elite: rotary.map_or(elite, |(_, promoted)| promoted), numbered }
     }
 
     fn slot(self, rider: bool) -> usize {
         let index = self.numbered.map_or(usize::from(self.secondary), |i| 2 + usize::from(i));
-        4 * index + 2 * usize::from(self.elite) + usize::from(rider)
+        6 * index + 3 * usize::from(self.elite)
+            + if self.occupied { 2 } else { usize::from(rider) }
     }
 
     fn name<'a>(self, rules: &'a Ini, tid: &str) -> Option<&'a str> {
+        if self.occupied {
+            let key = if self.elite { "EliteOccupyWeapon" } else { "OccupyWeapon" };
+            if let Some(name) = rules.get(tid, key).and_then(stem) {
+                return Some(name);
+            }
+        }
         if let Some(index) = self.numbered {
             let n = index + 1;
             if self.elite && let Some(name) = rules.get(tid, &format!("EliteWeapon{n}")).and_then(stem) {
@@ -318,9 +331,14 @@ impl Art {
         let name = weapon.name(&self.rules, tid);
         let (anim, image, casts_shadow) = weapon_parts(&self.rules, name, rider);
         let image = image.map(str::to_owned);
-        let names = anim.to_owned();
+        let names = if weapon.occupied {
+            name.and_then(|w| self.rules.get(w, "OccupantAnim"))
+                .and_then(rera21_match::rules::occupant_anim).unwrap_or("")
+        } else { anim }.to_owned();
         let mut plan = Plan {
             rocket: name.and_then(|w| RocketArt::read(&self.rules, tid, w)),
+            bolt: name.filter(|w| flag_yes(self.rules.get(w, "IsElectricBolt")))
+                .map(|w| flag_yes(self.rules.get(w, "IsAlternateColor"))),
             ..Plan::default()
         };
         if !names.is_empty() {
@@ -328,9 +346,10 @@ impl Art {
                 .split(',')
                 .map(|name| stem(name).and_then(|n| self.clip(lib, n)))
                 .collect();
-            let art =
-                resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
-            plan.offset = pixel_offset(&self.art_ini, &art, secondary).unwrap_or_default();
+            if !weapon.occupied {
+                let art = resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
+                plan.offset = pixel_offset(&self.art_ini, &art, secondary).unwrap_or_default();
+            }
         }
         if let Some(name) = image {
             plan.body = self.round_body(lib, &name);
@@ -357,16 +376,26 @@ impl Art {
         units: &[UnitDto],
         shot: &ShotDto,
         delta: (i32, i32, i32),
-        rider: Option<&str>,
+        port: Option<(&str, Option<bool>)>,
     ) {
         if shot.beam.is_some() || shot.from == 0 {
             return;
         }
-        let Some(tid) = rider.or_else(|| unit(units, shot.from).and_then(|u| u.type_id.as_deref())) else {
-            return;
+        let (tid, rider, weapon) = match port {
+            Some((tid, Some(elite))) => (tid, false, LaunchWeapon {
+                secondary: false, occupied: true, numbered: None, elite,
+            }),
+            _ => {
+                let Some(tid) = port.map(|p| p.0)
+                    .or_else(|| unit(units, shot.from).and_then(|u| u.type_id.as_deref())) else {
+                    return;
+                };
+                (tid, port.is_some(), LaunchWeapon::new(
+                    shot.slot != 0, shot.rotary_pair, shot.gunner_mode, shot.elite,
+                ))
+            }
         };
-        let weapon = LaunchWeapon::new(shot.slot != 0, shot.rotary_pair, shot.gunner_mode, shot.elite);
-        let plan = self.round_plan(lib, tid.trim(), rider.is_some(), weapon);
+        let plan = self.round_plan(lib, tid.trim(), rider, weapon);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
         } else {
@@ -384,6 +413,10 @@ impl Art {
                 clip: Rc::clone(clip),
                 at: (x + plan.offset.0, y + plan.offset.1),
             });
+        }
+        if let Some(alternate) = plan.bolt {
+            let target = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
+            self.effects.rounds.bolts.push(Discharge::new(shot.tick, shot.from, at, target, alternate));
         }
         if shot.flight == 0 || (plan.rocket.is_none() && plan.body.is_none() && plan.smoke.is_none() && plan.line.is_none())
         {
@@ -428,6 +461,7 @@ impl Art {
                 .is_some()
         });
         rounds.lines.retain(|s| s.alpha(now) >= 8);
+        rounds.bolts.retain(|s| s.live(now));
         // A deck can intercept a shell early. Process all such contacts
         // during the existing flight pass, including simultaneous volleys.
         let mut contacts = std::mem::take(&mut rounds.contacts);
@@ -512,6 +546,9 @@ impl Art {
 
     pub(crate) fn paint_trails(&self, c: &mut Canvas, cam: Point, now: u32) {
         let offset = (556 - cam.0, 480 - cam.1);
+        for bolt in self.effects.rounds.bolts.iter().rev() {
+            bolt.paint(c, offset, now);
+        }
         for segment in self.effects.rounds.lines.iter().rev() {
             segment.paint(c, offset, now);
         }
@@ -937,6 +974,27 @@ mod tests {
         assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"), false).0, "One");
         assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, true).name(&rules, "Unit"), false).0, "Three");
         assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, None, None, true).name(&rules, "Unit"), false).0, "Two");
+    }
+
+    #[test]
+    fn infantry_muzzle_cache_separates_rank_and_firing_platform() {
+        let rules = Ini::parse(
+            b"[Crew]
+Primary=Open
+ElitePrimary=Rapid
+OccupyWeapon=Guard
+EliteOccupyWeapon=Sharp"
+        ).unwrap();
+        let mut keys = std::collections::HashSet::new();
+        for (elite, direct, sheltered) in [(false, "Open", "Guard"), (true, "Rapid", "Sharp")] {
+            let gun = LaunchWeapon::new(false, None, None, elite);
+            let post = LaunchWeapon { occupied: true, ..gun };
+            assert_eq!(gun.name(&rules, "Crew"), Some(direct));
+            assert_eq!(post.name(&rules, "Crew"), Some(sheltered));
+            assert!(keys.insert(gun.slot(false)));
+            assert!(keys.insert(gun.slot(true)));
+            assert!(keys.insert(post.slot(false)));
+        }
     }
 
     #[test]

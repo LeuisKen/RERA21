@@ -498,29 +498,48 @@ impl App {
                 self.sim_elapsed += at.saturating_duration_since(now);
             }
             if self.game.tick() != before {
-                self.game.discard_prepared_view();
-                // The surface is throttled separately. Retain the newest
-                // complete scene until it is presented or superseded.
-                if at < self.next_paint && !self.game.order_needs_paint() {
-                    self.canvas.labels.begin();
-                    self.game.prepare_world(&mut self.canvas);
-                    if self.measuring() {
-                        self.compose_elapsed += at.elapsed();
-                    }
-                }
+                self.prepare_until_paint(at);
             }
             return next;
         }
+        let before = self.game.tick();
         let next = pump_due(
             now,
             self.next_paint,
             |paint| self.game.pump_clock(now, paint, self.shown_tick),
             Instant::now,
         );
+        let at = Instant::now();
         if self.measuring() {
-            self.sim_elapsed += now.elapsed();
+            self.sim_elapsed += at.saturating_duration_since(now);
+        }
+        if let Some(deadline) = next
+            && let Some(period) = self.game.presentation_period(PAINT_PERIOD)
+        {
+            // A separate repeating paint timer drifts across step boundaries.
+            // Reserve the first quarter of the step for scene composition.
+            // Urgent feedback can still request an immediate redraw.
+            self.next_paint = if self.game.tick() == self.shown_tick {
+                deadline
+            } else {
+                deadline - period * 3 / 4
+            };
+            if self.game.tick() != before {
+                self.prepare_until_paint(at);
+            }
         }
         next
+    }
+
+    fn prepare_until_paint(&mut self, at: Instant) {
+        self.game.discard_prepared_view();
+        if at < self.next_paint && !self.game.order_needs_paint() {
+            self.canvas.labels.begin();
+            self.game.prepare_world(&mut self.canvas);
+            if self.measuring() {
+                self.compose_elapsed += at.elapsed();
+            }
+        }
     }
 
     fn render_frame(&mut self) -> Result<(), String> {

@@ -1,4 +1,4 @@
-//! Campaign sleep / wake / hunt: hold fire, resume, and staggered map-wide seek.
+//! Map sleep / wake and campaign hunt missions.
 
 use super::{Battle, KIND_BASE, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, maneuvers::Maneuver};
 use alloc::vec::Vec;
@@ -94,9 +94,9 @@ impl Battle {
     }
 
     /// Mark living non-building units as sleeping (suppresses autonomous fire).
-    /// No-op outside an active campaign.
+    /// In skirmish only map-owned noncombatants may receive this mission.
     pub fn scenario_sleep(&mut self, ids: &[u32]) {
-        if !self.campaign || self.winner.is_some() {
+        if self.winner.is_some() {
             return;
         }
         for &id in ids {
@@ -104,7 +104,7 @@ impl Battle {
                 continue;
             };
             let u = self.units[i];
-            if u.hp <= 0 || u.kind == KIND_BASE {
+            if u.hp <= 0 || u.kind == KIND_BASE || (!self.campaign && u.side != super::SIDE_NEUTRAL) {
                 continue;
             }
             self.agents[i].sleeping = true;
@@ -115,7 +115,7 @@ impl Battle {
     /// Clear sleep only on units that are already marked sleeping.
     /// Active (non-sleeping) units are left unchanged.
     pub fn scenario_wake(&mut self, ids: &[u32]) {
-        if !self.campaign || self.winner.is_some() {
+        if self.winner.is_some() {
             return;
         }
         for &id in ids {
@@ -123,7 +123,7 @@ impl Battle {
                 continue;
             };
             let u = self.units[i];
-            if u.hp <= 0 || u.kind == KIND_BASE {
+            if u.hp <= 0 || u.kind == KIND_BASE || (!self.campaign && u.side != super::SIDE_NEUTRAL) {
                 continue;
             }
             if !self.agents[i].sleeping {
@@ -464,6 +464,27 @@ mod tests {
             assert_eq!(b.agents[2].order, Order::Attack { target: 1 });
             assert!(b.agents[2].scan.visit > b.tick);
         }
+    }
+
+    #[test]
+    fn skirmish_sleep_keeps_parked_targets_stationary_but_vulnerable() {
+        use crate::battle::{KIND_TANK, SIDE_NEUTRAL};
+        let mut b = Battle::new(10, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_NEUTRAL, KIND_TANK, 1, 0),
+            u(3, SIDE_ENEMY, KIND_TANK, 9, 0),
+        ], open_map(10, 1));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        b.scenario_sleep(&[1, 2, 3]);
+        assert!(!b.agents[0].sleeping && b.agents[1].sleeping && !b.agents[2].sleeping);
+        let hp = b.units[1].hp;
+        assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+        b.tick();
+        assert!(b.units[1].hp > 0 && b.units[1].hp < hp);
+        assert_eq!(b.agents[1].order, Order::Idle);
+        assert!(b.agents[1].sleeping && !b.agents[1].retaliate);
+        assert_eq!((b.units[1].x, b.units[1].y), (1, 0));
+        assert_eq!(b.winner(), None);
     }
 
     #[test]

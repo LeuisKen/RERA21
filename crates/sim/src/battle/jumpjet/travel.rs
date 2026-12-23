@@ -15,6 +15,7 @@ pub(super) struct RotorTurn {
     delta: (i16, i16),
     pub(super) heading: JetHeading,
     destination: (i32, i32),
+    pub(super) hold: bool,
 }
 
 impl RotorTurn {
@@ -140,18 +141,12 @@ impl Battle {
             return false;
         }
         let desired = yaw32_from_delta(x - unit.x, y - unit.y);
-        // A surface stride consumes its destination when the last cell is
-        // reserved. Over water the flight must retain that destination
-        // until the landing check, even if the heading is already aligned.
-        if !profile.balloon_hover && desired == body.yaw32 && !self.cell_is_water(x, y) {
-            return false;
-        }
         // Near a blocked edge keep the existing pivot and routed stride.
         let bearing = turn_toward(body.yaw32, desired, YAW_CIRCLE / 4);
         let (dx, dy) = flight_vector(bearing, CELL);
         let tx = unit.x + (dx + CELL / 2).div_euclid(CELL);
         let ty = unit.y + (dy + CELL / 2).div_euclid(CELL);
-        if !self.player_dest_playable(tx, ty) || !self.spawn_cell_open_ready(tx, ty, MOBILITY_FLY) {
+        if !self.player_dest_playable(tx, ty) || !self.terrain_passable(tx, ty, MOBILITY_FLY) {
             return false;
         }
         let offset = self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]);
@@ -176,6 +171,7 @@ impl Battle {
             turn: Some(RotorTurn {
                 offset,
                 delta: (0, 0),
+                hold: false,
                 heading,
                 destination: (x, y),
             }),
@@ -237,6 +233,11 @@ impl Battle {
         }
         let height = a.motion.air_height;
         let unit = self.units[ui];
+        if turn.hold {
+            turn.delta = (0, 0);
+            self.agents[ui].motion.jet_leg.turn = Some(turn);
+            return true;
+        }
         let (dx, dy, distance) = turn.remaining((x - unit.x, y - unit.y));
         if unit.kind == KIND_INFANTRY {
             if a.mobility != MOBILITY_FLY {
@@ -251,9 +252,14 @@ impl Battle {
             self.advance_infantry_action(ui, profile);
             return self.apply_air_step(ui, turn, step, speed, arrived);
         }
-        // The turn already in progress finishes its visit before the new
-        // destination takes over. Translation still uses the current order.
-        let (tx, ty) = core::mem::replace(&mut turn.destination, (x, y));
+        // Takeoff and a turn in progress finish their steering visit before
+        // a new destination takes over. Level flight can redirect immediately.
+        let (tx, ty) = if turn.heading.aligned() && a.motion.jet_leg.velocity != 0 {
+            turn.destination = (x, y);
+            (x, y)
+        } else {
+            core::mem::replace(&mut turn.destination, (x, y))
+        };
         let gate = if profile.balloon_hover { profile.height / 2 } else { profile.height / 4 };
         if height != profile.height && height.saturating_sub(profile.climb) <= gate {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
@@ -268,11 +274,7 @@ impl Battle {
         let yaw = turn.heading.yaw();
         let prev = a.motion.jet_leg.velocity;
         self.set_rolling_heading(ui, yaw);
-        // Hull rotation is admitted before horizontal travel. Leaving
-        // a roof uses clearance above that roof on the preceding visit.
-        let roof = self.flight_roof(ui);
-        let clearance = if roof == 0 { height } else { height.saturating_sub(profile.climb).saturating_sub(roof) };
-        if clearance <= profile.height / 2 && prev == 0 {
+        if height <= profile.height / 2 && prev == 0 {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
             return true;
         }
@@ -323,16 +325,26 @@ impl Battle {
         let ny = (py + CELL / 2).div_euclid(CELL);
         if (nx, ny) != (unit.x, unit.y) {
             if !self.player_dest_playable(nx, ny)
-                || !self.spawn_cell_open_ready(nx, ny, MOBILITY_FLY)
+                || !self.terrain_passable(nx, ny, MOBILITY_FLY)
             {
-                // Hand a newly blocked lane back to normal path selection.
-                self.agents[ui].motion.jet_leg = FlightLeg::default();
-                self.agents[ui].motion.pace = 0;
-                return false;
+                // No surface exists beyond the playable edge. Turn in place
+                // with the fractional position intact until the arc is clear.
+                turn.delta = (0, 0);
+                let motion = &mut self.agents[ui].motion;
+                motion.jet_leg.turn = Some(turn);
+                motion.jet_leg.velocity = 0;
+                motion.pace = 0;
+                return true;
             }
             let from = self.cell_index(unit.x, unit.y).unwrap();
             let to = self.cell_index(nx, ny).unwrap();
             let mark = ui as u32 + 1;
+            // Preserve absolute altitude while the underlying terrain changes.
+            let ground = |cell| self.ground_levels.get(cell).copied().unwrap_or(0u8);
+            let rise = (i32::from(ground(to)) - i32::from(ground(from))) * super::super::LEVEL_HEIGHT as i32;
+            let m = &mut self.agents[ui].motion;
+            m.air_height = m.air_height.saturating_add_signed(-rise);
+            m.jet_target_height = m.jet_target_height.saturating_add_signed(-rise);
             self.occ_vacate_ground(from, MOBILITY_FLY, mark);
             self.set_layer_mark(to, MOBILITY_FLY, mark);
             self.units[ui].x = nx;

@@ -97,6 +97,17 @@ pub struct Pose {
     pub occupied: bool,
 }
 
+impl Pose {
+    /// Round absolute height once for the hull and once for its contact shadow.
+    fn apply_hover(&mut self, floor: i32, clearance: u32) {
+        let z = f64::from(floor);
+        let lift = height_pixels(z + f64::from(clearance)) - height_pixels(z);
+        self.y -= lift;
+        self.shadow_drop += lift;
+        self.cell_offset.1 += lift;
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Track {
     cell_x: i32,
@@ -265,12 +276,10 @@ impl Motion {
         }
         // Keep depth, pointer cell and shadow on the travel surface.
         for (id, clearance) in session.visible_hover_clearances() {
-            if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
-                let pose = &mut poses[i];
-                let lift = air_lift(clearance);
-                pose.y -= lift;
-                pose.shadow_drop += lift;
-                pose.cell_offset.1 += lift;
+            if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id)
+                && let Some(([_, _, floor], _)) = session.surface_position(id)
+            {
+                poses[i].apply_hover(floor, clearance);
             }
         }
         // The gap removes the deck immediately. Only lower the actor's feet;
@@ -1814,6 +1823,24 @@ mod tests {
         }
         assert_eq!(air_lift(500), 72);
         assert_eq!(air_lift(750), 108);
+    }
+
+    #[test]
+    fn hover_rounds_the_combined_height_without_sliding_the_shadow_or_pointer_cell() {
+        let motion = Motion::default();
+        let land = crate::terrain::test_terrain_with_map(
+            16, 16, [0, 0, 14, 14], vec![(4, 5, 2, 0)],
+        );
+        let state = state_with(1, vec![vehicle(1, 4, 5)]);
+        let grounded = motion.poses(&state, &land, (0, 0), 1.0)[0];
+        for (clearance, lift) in [(0, 0), (53, 7), (81, 11), (82, 12), (103, 15)] {
+            let mut pose = grounded;
+            pose.apply_hover(208, clearance);
+            assert_eq!(pose.y, grounded.y - lift);
+            assert_eq!(pose.y + pose.shadow_drop, grounded.y);
+            assert_eq!(pose.y + pose.cell_offset.1, grounded.y + grounded.cell_offset.1);
+            assert_eq!(pose.surface, grounded.surface);
+        }
     }
 
     #[test]

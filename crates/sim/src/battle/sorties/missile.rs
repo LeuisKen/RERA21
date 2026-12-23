@@ -435,7 +435,7 @@ impl Battle {
             self.cell_index(nx, ny),
         ) {
             let mark = (ui as u32).saturating_add(1);
-            self.set_layer_mark(f, mode, 0);
+            self.occ_vacate_ground(f, mode, mark);
             self.set_layer_mark(t, mode, mark);
         }
         self.units[ui].x = nx;

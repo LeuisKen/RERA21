@@ -133,6 +133,7 @@ pub struct AbilityProfile {
     pub occupy_weapon: String,
     /// EliteOccupyWeapon name for veteran/elite garrison fire swap.
     pub elite_occupy_weapon: String,
+    pub(crate) elite_occupant: Option<Box<(WeaponSpec, Ballistics)>>,
     /// Primary weapon section name (crew-swap fallback).
     pub primary_weapon: String,
     /// Active area weapons use their own slot. Radiation has a persistent deploy state.
@@ -344,6 +345,7 @@ impl Default for AbilityProfile {
             allowed_to_start: true,
             occupy_weapon: String::new(),
             elite_occupy_weapon: String::new(),
+            elite_occupant: None,
             primary_weapon: String::new(),
             area_deploy: None,
             secondary_weapon: String::new(),
@@ -586,7 +588,17 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         fearless: parse_bool(lookup.value(section, "Fearless").unwrap_or(""), false),
         crusher: parse_bool(lookup.value(section, "Crusher").unwrap_or(""), false),
         omni_crusher: parse_bool(lookup.value(section, "OmniCrusher").unwrap_or(""), false),
-        passenger_ports: if techno.open_topped {
+        elite_occupant: if techno.quarters.occupier {
+            super::parse_occupy_weapon(lookup, section, &burst_delays, true).map(Box::new)
+        } else { None },
+        passenger_ports: if techno.quarters.capacity != 0 {
+            (0..techno.quarters.capacity).map(|i| {
+                lookup.value(section, &format!("MuzzleFlash{i}")).and_then(|value| {
+                    let (x, y) = value.split_once(',')?;
+                    Some([x.trim().parse().ok()?, y.trim().parse().ok()?, 0])
+                }).unwrap_or_default()
+            }).collect()
+        } else if techno.open_topped {
             (0..techno.passengers).map(|i| {
                 lookup.value(section, &format!("AlternateFLH{i}"))
                     .and_then(super::weapons::parse_mount_flh).unwrap_or_default()

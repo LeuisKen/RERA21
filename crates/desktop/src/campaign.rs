@@ -1,7 +1,7 @@
-//! Campaign map → `StartRequest` seeding (units, owners, tags, scenario).
+//! Map-authored mobile units and campaign scenario data.
 //!
-//! Builds campaign units for `StartRequest` and filters scenario INI sections.
-//! Blocking masks are filled by `scenario` after this returns.
+//! Both modes resolve unit types, terrain layers and opening missions here.
+//! Only a campaign can create combatant houses and bind trigger tags.
 
 use crate::terrain::{SURFACE_BLOCKED, SURFACE_LAND, SURFACE_VOID, SURFACE_WATER, Terrain};
 use rera21_assets::ini::Ini;
@@ -59,6 +59,34 @@ pub(crate) fn populate(
     }
     req.width = width;
     req.height = height;
+    populate_on_map(req, map, land, Placement::Campaign)
+}
+
+enum Placement<'a> {
+    Campaign,
+    Skirmish(&'a mut HashSet<(i32, i32)>),
+}
+
+/// Load neutral mobile rows before buildings and starting forces. Only
+/// ground-level footprints compete with the reserved starting locations.
+pub(crate) fn populate_neutral(
+    req: &mut StartRequest,
+    map: &Ini,
+    land: &Terrain,
+    reserved: &mut HashSet<(i32, i32)>,
+) -> Result<(HashMap<u32, u8>, PlacementOrder), String> {
+    if ["Units", "Aircraft", "Infantry"].iter().all(|name| map.section(name).is_none()) {
+        return Ok((HashMap::new(), PlacementOrder(Vec::new())));
+    }
+    populate_on_map(req, map, land, Placement::Skirmish(reserved))
+}
+
+fn populate_on_map(
+    req: &mut StartRequest,
+    map: &Ini,
+    land: &Terrain,
+    mode: Placement<'_>,
+) -> Result<(HashMap<u32, u8>, PlacementOrder), String> {
     let mut decks = HashMap::new();
     for ov in &land.map.overlays {
         if let Some((cells, high)) = rera21_match::battle::BridgePiece::map_lanes(
@@ -69,14 +97,16 @@ pub(crate) fn populate(
             }
         }
     }
-    populate_layers(req, map, width, height, |x, y| land.surface(x, y), &decks)
+    populate_layers(req, map, req.width, req.height, |x, y| land.surface(x, y), &decks, mode)
 }
 
 #[cfg(test)]
 fn populate_core<F: FnMut(i32, i32) -> u8>(
     req: &mut StartRequest, map: &Ini, width: i32, height: i32, surface: F,
 ) -> Result<HashMap<u32, u8>, String> {
-    let (facings, order) = populate_layers(req, map, width, height, surface, &HashMap::new())?;
+    let (facings, order) = populate_layers(
+        req, map, width, height, surface, &HashMap::new(), Placement::Campaign,
+    )?;
     order.finish(req);
     Ok(facings)
 }
@@ -88,19 +118,24 @@ fn populate_layers<F>(
     height: i32,
     mut surface: F,
     decks: &HashMap<(i32, i32), bool>,
+    mode: Placement<'_>,
 ) -> Result<(HashMap<u32, u8>, PlacementOrder), String>
 where
     F: FnMut(i32, i32) -> u8,
 {
-    let player_name = section_get(map, "Basic", "Player")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "campaign map missing Basic.Player".to_string())?
-        .to_string();
-
-    let player_keys = resolve_player_keys(map, &player_name);
-    let allies = resolve_allies(map, &player_name, &player_keys);
-    let known_tags = known_tag_ids(map);
+    let campaign = matches!(mode, Placement::Campaign);
+    let houses = if campaign {
+        let player = section_get(map, "Basic", "Player")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "campaign map missing Basic.Player".to_string())?;
+        let keys = resolve_player_keys(map, player);
+        let allies = resolve_allies(map, player, &keys);
+        Some((keys, allies))
+    } else {
+        None
+    };
+    let known_tags = if campaign { known_tag_ids(map) } else { HashSet::new() };
     let rules = req.rules.as_ref();
     let fly_types = fly_type_set(rules);
     let rules_kind = rules_kind_index(rules);
@@ -128,8 +163,7 @@ where
             fields.get(9).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(8).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
-            &player_keys,
-            &allies,
+            houses.as_ref(),
             &known_tags,
             &rules_kind,
             rules,
@@ -157,8 +191,7 @@ where
             fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
-            &player_keys,
-            &allies,
+            houses.as_ref(),
             &known_tags,
             &rules_kind,
             rules,
@@ -186,8 +219,7 @@ where
             fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
-            &player_keys,
-            &allies,
+            houses.as_ref(),
             &known_tags,
             &rules_kind,
             rules,
@@ -196,7 +228,8 @@ where
     }
     // Count all source rows, including neutral, invalid and rejected ones.
     // The site pass uses the same ordinal even for sparse or unordered keys.
-    for (row, (_, value)) in map.section("Structures").unwrap_or_default().iter().enumerate() {
+    let structures = map.section("Structures").filter(|_| campaign).unwrap_or_default();
+    for (row, (_, value)) in structures.iter().enumerate() {
         let fields = split_fields(value);
         if fields.len() <= 15 {
             continue;
@@ -217,8 +250,7 @@ where
             0,
             fields.get(6).map(String::as_str).unwrap_or(""),
             "",
-            &player_keys,
-            &allies,
+            houses.as_ref(),
             &known_tags,
             &rules_kind,
             rules,
@@ -229,7 +261,11 @@ where
     candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.order.cmp(&b.order)));
 
     let layer_aware = rules.is_some();
-    let mut occupied: HashSet<(i32, i32)> = HashSet::new();
+    let mut campaign_cells = HashSet::new();
+    let occupied = match mode {
+        Placement::Campaign => &mut campaign_cells,
+        Placement::Skirmish(cells) => cells,
+    };
     let mut occupied_deck = HashSet::new();
     let mut bridge_units = Vec::new();
     let mut map_health = HashMap::new();
@@ -279,10 +315,15 @@ where
         let shared = ground_infantry && ground_groups.get(&anchor).is_some_and(|&(side, count)| {
             side == c.side && count < rera21_match::battle::OpeningBudget::INFANTRY_PER_CELL
         });
+        // A skirmish has no scripted reinforcements to relocate. Invalid
+        // rows must not materialize next to a start or in an unrelated cell.
+        if !campaign && !in_bounds {
+            continue;
+        }
         let cell = if shared {
             Some(anchor)
         } else if let Some(upper) = deck {
-            let layer = if upper { &occupied_deck } else { &occupied };
+            let layer = if upper { &occupied_deck } else { &*occupied };
             (in_bounds && surface(c.rx, c.ry) != SURFACE_VOID && !layer.contains(&anchor))
                 .then_some(anchor)
         } else if mobile && in_bounds && !occupied.contains(&anchor)
@@ -291,6 +332,9 @@ where
             // A scenario may place a vehicle on a surface it cannot enter
             // by driving. Keep its authored position and lower traffic layer.
             Some(anchor)
+        } else if !campaign {
+            (is_air && !occupied_air.contains(&anchor) && surface(c.rx, c.ry) != SURFACE_VOID)
+                .then_some(anchor)
         } else if c.kind == KIND_BASE && (fw > 1 || fh > 1) {
             place_footprint(
                 width,
@@ -299,13 +343,13 @@ where
                 c.ry,
                 fw,
                 fh,
-                &occupied,
+                occupied,
                 c.ignore_blocked,
                 place_mode,
                 &mut surface,
             )
         } else {
-            let layer = if is_air { &occupied_air } else { &occupied };
+            let layer = if is_air { &occupied_air } else { &*occupied };
             place_at(
                 width,
                 height,
@@ -329,7 +373,7 @@ where
         } else if is_air {
             occupied_air.insert((px, py));
         } else if c.kind == KIND_BASE {
-            claim_cells(&mut occupied, px, py, fw, fh);
+            claim_cells(occupied, px, py, fw, fh);
         } else {
             occupied.insert((px, py));
             if ground_infantry {
@@ -393,11 +437,11 @@ where
         }
     }
 
-    if units.is_empty() {
+    if campaign && units.is_empty() {
         return Err("no valid units for campaign".into());
     }
 
-    req.campaign = true;
+    req.campaign = campaign;
     req.units = units;
     req.types = types;
     req.owners = owners;
@@ -411,11 +455,13 @@ where
     req.map_health = map_health;
     req.map_veterancy = map_veterancy;
     req.foundations = foundations;
-    req.skirmish_ai = false;
-    if req.difficulty.trim().is_empty() {
-        req.difficulty = "normal".into();
+    if campaign {
+        req.skirmish_ai = false;
+        if req.difficulty.trim().is_empty() {
+            req.difficulty = "normal".into();
+        }
+        req.scenario = Some(filter_scenario_sections(ini_to_sections(map)));
     }
-    req.scenario = Some(filter_scenario_sections(ini_to_sections(map)));
     Ok((facings, PlacementOrder(placements)))
 }
 
@@ -468,8 +514,7 @@ fn consider(
     experience: u32,
     tag_raw: &str,
     mission_raw: &str,
-    player_keys: &HashSet<String>,
-    allies: &HashSet<String>,
+    houses: Option<&(HashSet<String>, HashSet<String>)>,
     known_tags: &HashSet<String>,
     rules_kind: &HashMap<String, u8>,
     rules: Option<&Sections>,
@@ -495,6 +540,7 @@ fn consider(
         }
         SIDE_NEUTRAL
     } else {
+        let Some((player_keys, allies)) = houses else { return };
         match side_of_owner(house, player_keys, allies) {
             Some(s) => s,
             None => return,
@@ -1311,6 +1357,54 @@ Alpha=1,Name
     }
 
     #[test]
+    fn skirmish_imports_neutral_mobiles_without_claiming_a_seat_or_loading_scripts() {
+        let map = ini(r#"
+[Basic]
+Player=Greece
+[Tags]
+A=0,tag,trigger
+[Infantry]
+0=Neutral,E1,256,4,2,4,Guard,64,A
+1=Neutral,E1,256,4,2,2,Guard,192,None
+[Units]
+0=Neutral,MTNK,128,3,2,128,Sleep,A,100,-1,0,-1,1,1
+1=Special,MTNK,256,3,2,64,Guard,None,0,-1,1,-1,1,1
+2=Greece,MTNK,256,5,2,0,Guard,None,0,-1,0,-1,1,1
+3=Neutral,E1,256,6,2,0,Guard,None,0,-1,0,-1,1,1
+4=Neutral,MTNK,256,7,2,0,Guard,None,0,-1,0,-1,1,1
+5=Neutral,MTNK,256,8,2,0,Guard,None,0,-1,0,-1,1,1
+[Aircraft]
+0=Civilian,ORCA,256,3,2,32,Sleep,None
+"#);
+        let mut req = base_req(tiny_rules());
+        let mut occupied = HashSet::from([(7, 2)]);
+        let (facings, order) = populate_layers(
+            &mut req, &map, 8, 8, |_, _| SURFACE_LAND, &HashMap::from([((3, 2), true)]),
+            Placement::Skirmish(&mut occupied),
+        ).unwrap();
+        order.finish(&mut req);
+        assert!(!req.campaign && req.scenario.is_none() && req.object_tags.is_empty());
+        assert!(req.units.iter().all(|u| u.side == SIDE_NEUTRAL));
+        assert_eq!(req.units.len(), 5);
+        assert_eq!(occupied, HashSet::from([(7, 2), (3, 2), (4, 2)]));
+        let placed = |owner: &str, raw: u8| {
+            req.units.iter().find(|u| req.owners[&u.id.to_string()] == owner
+                && facings[&u.id] == raw).unwrap().id
+        };
+        let lower = placed("Neutral", 128);
+        let upper = placed("Special", 64);
+        let air = placed("Civilian", 32);
+        let right = placed("Neutral", 64);
+        let left = placed("Neutral", 192);
+        assert_eq!(req.map_health[&lower], 128);
+        assert_eq!(req.map_veterancy, [(lower, 100)]);
+        assert_eq!(req.sleeping, [lower, air]);
+        assert_eq!(req.bridge_units, [upper]);
+        assert_eq!(req.infantry_spots, [(right, 4), (left, 2)]);
+        assert_eq!(req.placement_order, [(lower, 128), (upper, 64), (air, 32), (right, 64), (left, 192)]);
+    }
+
+    #[test]
     fn authored_water_positions_and_upper_lane_are_independent_of_load_order() {
         let lower = "Greece,MTNK,256,2,2,0,Guard,None,0,-1,0,0";
         let upper = "Greece,MTNK,256,2,2,0,Guard,None,0,-1,1,0";
@@ -1327,6 +1421,7 @@ Alpha=1,Name
             let mut req = base_req(tiny_rules());
             populate_layers(
                 &mut req, &map, 8, 8, land_surface(&cells), &HashMap::from([((2, 2), true)]),
+                Placement::Campaign,
             ).unwrap();
             let cells: Vec<_> = req.units.iter().map(|u| (u.x, u.y)).collect();
             assert_eq!(cells, [(2, 2), (2, 2), (3, 2)]);

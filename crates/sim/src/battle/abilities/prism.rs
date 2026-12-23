@@ -49,8 +49,14 @@ pub struct PrismSupport {
     pub modifier_1000: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::battle) enum FireTarget {
+    Unit(u32),
+    Ground(i32, i32),
+}
+
 pub(super) struct Charge {
-    target: u32,
+    target: FireTarget,
     side: u8,
     start: u32,
     last_aim: u32,
@@ -115,12 +121,13 @@ impl Battle {
     /// Clock of the active head when it is not replaced by a windup. The
     /// timestamp lives with the unit even after its ordered visit is detached.
     pub fn prism_rotation_elapsed(&self, id: u32) -> Option<u32> {
-        let rule = self.abilities.prism_support?;
         let i = self.index_of(id)?;
         let unit = &self.units[i];
         let row = self.abilities.rows.get(i)?;
-        if !rule.animated_fire || unit.kind != KIND_BASE || unit.hp <= 0
-            || row.type_key != rule.type_key || self.building_up(i)
+        let animated = self.abilities.prism_support
+            .is_some_and(|rule| rule.animated_fire && row.type_key == rule.type_key)
+            || self.agents[i].quarters.as_deref().is_some_and(|q| q.delayed_fire != 0);
+        if !animated || unit.kind != KIND_BASE || unit.hp <= 0 || self.building_up(i)
             || self.prism_charge_elapsed(id).is_some()
         {
             return None;
@@ -153,26 +160,22 @@ impl Battle {
                 .is_some()
     }
 
-    /// Reserve ready support weapons at the beginning of the windup. An
-    /// explicit attack takes priority over an automatic guard response.
-    pub(in crate::battle) fn prepare_prism(&mut self, ai: usize, ti: usize) -> bool {
-        let Some(rule) = self.abilities.prism_support else {
-            return true;
+    /// All delayed building weapons exchange their active layer for a
+    /// charge layer. Only the optical primary reserves other emitters.
+    pub(in crate::battle) fn prepare_building_fire(
+        &mut self, ai: usize, target: FireTarget, slot: u8,
+    ) -> bool {
+        let support = self.abilities.prism_support.filter(|rule| {
+            slot == 0 && self.abilities.rows.get(ai).is_some_and(|row| row.type_key == rule.type_key)
+                && self.laser_profile(self.agents[ai].ballistics[0].laser_id).is_some()
+        });
+        let rule = if let Some(rule) = support {
+            rule
+        } else {
+            let delay = self.agents[ai].quarters.as_deref().map_or(0, |q| q.delayed_fire);
+            if delay == 0 { return true; }
+            PrismSupport { animated_fire: true, fire_up: delay, ..Default::default() }
         };
-        if self
-            .abilities
-            .rows
-            .get(ai)
-            .is_none_or(|row| row.type_key != rule.type_key)
-            || self
-                .laser_profile(self.agents[ai].ballistics[0].laser_id)
-                .is_none()
-            || self
-                .select_engage_weapon(ai, ti)
-                .is_none_or(|(slot, _)| slot != 0)
-        {
-            return true;
-        }
         let gun = self.units[ai];
         if self.abilities.prism_links.contains_key(&gun.id) {
             if matches!(self.agents[ai].order, Order::Attack { .. }) {
@@ -181,7 +184,6 @@ impl Battle {
                 return false;
             }
         }
-        let target = self.units[ti].id;
         if let Some(charge) = self.abilities.prism_charges.get_mut(&gun.id) {
             if charge.target == target && charge.side == gun.side {
                 charge.last_aim = self.tick;
@@ -372,6 +374,10 @@ impl Battle {
         damage: &mut i32,
     ) -> Option<LaserTrace> {
         let gun = self.units[ai];
+        // A non-optical release also completes its charge immediately.
+        let charge = if gun.kind == KIND_BASE && !self.abilities.prism_charges.is_empty() {
+            self.abilities.prism_charges.remove(&gun.id)
+        } else { None };
         let mut trace = self.laser_profile(laser_id)?.trace(gun.side);
         let Some(rule) = self.abilities.prism_support.filter(|p| {
             gun.kind == KIND_BASE
@@ -385,8 +391,7 @@ impl Battle {
             return Some(trace);
         };
         trace.width = 3;
-        let charge = self.abilities.prism_charges.remove(&gun.id)?;
-        let count = charge.delivered;
+        let count = charge?.delivered;
         if count != 0 {
             trace.width = 5;
             let multiplier = 1000 + count as i64 * i64::from(rule.modifier_1000);
@@ -490,6 +495,28 @@ mod tests {
         assert!(b.configure(4, spec(0, 1000)));
         b.attack(&[1], 4);
         b
+    }
+
+    #[test]
+    fn a_delayed_non_optical_head_uses_its_own_delay_and_no_helpers() {
+        let mut b = setup_towers();
+        b.set_laser_profiles(&[], None);
+        for id in 1..=3 {
+            assert!(b.configure_ballistics(id, Ballistics::default(), Ballistics::default()));
+            assert!(b.configure_quarters(id, crate::battle::Quarters {
+                delayed_fire: 3, ..Default::default()
+            }));
+        }
+        for phase in 0..2 {
+            b.tick();
+            assert!(!b.shots().iter().any(|shot| shot.from == 1));
+            assert_eq!(b.prism_charge_elapsed(1), Some(phase));
+            assert!(b.abilities.prism_links.is_empty());
+        }
+        b.tick();
+        assert!(b.shots().iter().any(|shot| shot.from == 1 && shot.to == 4));
+        assert_eq!(b.prism_charge_elapsed(1), None);
+        assert_eq!(b.prism_rotation_elapsed(1), Some(0));
     }
 
     #[test]

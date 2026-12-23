@@ -51,6 +51,7 @@ mod mining;
 mod motion;
 pub use motion::bearing as map_bearing;
 mod jumpjet;
+mod air_traffic;
 
 /// Height in leptons at which a climbing airframe becomes an air target.
 pub const AIR_TARGET_HEIGHT: u32 = 2 * LEVEL_HEIGHT;
@@ -853,6 +854,8 @@ pub struct Battle {
     occ: Vec<u32>,
     /// Air occupancy for `MOBILITY_FLY` only: sparse cell → index+1. Empty cells absent.
     air_occ: BTreeMap<usize, u32>,
+    /// Only cells with simultaneous overflights need extra marks.
+    air_transit: BTreeMap<usize, Vec<u32>>,
     deck_traffic: BTreeMap<usize, bridge_path::DeckCell>,
     hover_fleet: hover::HoverFleet,
     body_clocks: Vec<body_frames::BodyClock>,
@@ -931,6 +934,9 @@ pub struct Battle {
     path_playable_gate: bool,
     /// Living kind-2 ids whose eastern footprint column is a walkable bib apron.
     factory_aprons: Vec<u32>,
+    /// Walkable foundation cells retain their building ID independently of
+    /// ground traffic and roster compaction.
+    apron_cells: BTreeMap<usize, u32>,
     /// Sparse in-progress factory vehicle exits (sorted by producer id).
     factory_exits: Vec<factory_exit::FactoryExit>,
     /// Sparse active C4 building ids (sorted). Empty → O(1) [`Battle::tick_charges`].
@@ -1001,6 +1007,7 @@ impl Battle {
             structures: Vec::new(),
             occ: vec![0; cells],
             air_occ: BTreeMap::new(),
+            air_transit: BTreeMap::new(),
             deck_traffic: BTreeMap::new(),
             hover_fleet: Default::default(),
             body_clocks: Vec::new(),
@@ -1056,6 +1063,7 @@ impl Battle {
             playable: Vec::new(),
             path_playable_gate: false,
             factory_aprons: Vec::new(),
+            apron_cells: BTreeMap::new(),
             factory_exits: Vec::new(),
             charges: Vec::new(),
             demolitions: Vec::new(),
@@ -1159,7 +1167,7 @@ impl Battle {
             };
             let mark = (i as u32).saturating_add(1);
             let dest = self.layer_mark(c, mode);
-            if dest != 0 && dest != mark {
+            if dest != 0 && dest != mark && !(new_air && self.agents[i].motion.jet != 0) {
                 return false;
             }
             if new_air {
@@ -1171,7 +1179,7 @@ impl Battle {
                 self.set_layer_mark(c, mode, mark);
             } else {
                 // Land: vacate air, claim ground (dest conflict already rejected).
-                self.set_layer_mark(c, old, 0);
+                self.occ_vacate_ground(c, old, mark);
                 self.set_layer_mark(c, mode, mark);
                 self.agents[i].motion.air_height = 0;
             }
@@ -1725,7 +1733,7 @@ impl Battle {
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
         self.with_path_playable_gate(true, |b| {
-            if !selection.is_some_and(|order| b.assign_ground_formation(x, y, order)) {
+            if !selection.is_some_and(|order| b.assign_formation(x, y, order)) {
                 b.assign_move_destinations(x, y);
             }
         });
@@ -3018,15 +3026,17 @@ impl Battle {
             if damage <= 0 {
                 return;
             }
+            if self.units[ui].kind == KIND_BASE
+                && !self.prepare_building_fire(ui, abilities::FireTarget::Unit(target), slot)
+            {
+                return;
+            }
             if self.units[ui].kind == KIND_INFANTRY && !flight_infantry
                 && self.agents[ui].mobility != MOBILITY_FLY
                 && !self.ground_infantry_ready(ui, target, slot, previous_action, previous_slot)
             {
                 return;
             }
-        }
-        if self.units[ui].kind == KIND_BASE && !self.prepare_prism(ui, ti) {
-            return;
         }
         if self.agents[ui].mobility == MOBILITY_FLY && !self.fixed_wing_can_fire(ui) {
             return;
@@ -3324,6 +3334,11 @@ impl Battle {
         let oi = (occ as usize).saturating_sub(1);
         if oi >= self.units.len() || self.units[oi].hp <= 0 {
             // Stale mark: treat as blocked so we do not stack on garbage.
+            return true;
+        }
+        if mode == MOBILITY_FLY && self.air_transit.get(&cell).is_some_and(|stack| {
+            stack.iter().any(|&mark| self.order_ids.binary_search(&self.units[mark as usize - 1].id).is_err())
+        }) {
             return true;
         }
         // Movers in this order vacate; their cells stay free for reassignment.
@@ -4018,12 +4033,15 @@ impl Battle {
     /// Assign authored positions after surface and mobility binding. Vacate all
     /// provisional spots first, so a later actor cannot block an earlier swap.
     pub fn seed_infantry_spots(&mut self, placements: &[(u32, u8)]) {
-        if !self.campaign || self.tick != 0 {
+        if self.tick != 0 {
             return;
         }
         for &(id, raw) in placements {
             let Some(i) = self.index_of(id) else { continue; };
             let u = self.units[i];
+            if !self.campaign && u.side != SIDE_NEUTRAL {
+                continue;
+            }
             if raw <= 4 && u.hp > 0 && u.kind == KIND_INFANTRY && self.agents[i].mobility != MOBILITY_FLY {
                 self.infantry_release_at(id, u.x, u.y);
             }
@@ -4031,6 +4049,9 @@ impl Battle {
         for &(id, raw) in placements {
             let Some(i) = self.index_of(id) else { continue; };
             let u = self.units[i];
+            if !self.campaign && u.side != SIDE_NEUTRAL {
+                continue;
+            }
             if raw > 4 || u.hp <= 0 || u.kind != KIND_INFANTRY {
                 continue;
             }
@@ -4092,17 +4113,17 @@ impl Battle {
 
     /// Vacate a ground/air mark without wiping co-located infantry stayers.
     fn occ_vacate_ground(&mut self, cell: usize, mode: u8, leaving_mark: u32) {
-        if mode != MOBILITY_FLY && !self.deck_traffic.is_empty() && self.vacate_upper(cell, leaving_mark) {
+        if mode == MOBILITY_FLY {
+            self.release_air_mark(cell, leaving_mark);
+            return;
+        }
+        if !self.deck_traffic.is_empty() && self.vacate_upper(cell, leaving_mark) {
             return;
         }
         if self.layer_mark(cell, mode) != leaving_mark {
-            if mode != MOBILITY_FLY && self.occ_covered.get(&cell).copied() == Some(leaving_mark) {
+            if self.occ_covered.get(&cell).copied() == Some(leaving_mark) {
                 self.occ_covered.remove(&cell);
             }
-            return;
-        }
-        if mode == MOBILITY_FLY {
-            self.set_layer_mark(cell, mode, 0);
             return;
         }
         if let Some(promoted) = self.promote_sub_occupant_mark(cell) {
@@ -4170,14 +4191,16 @@ impl Battle {
         }
     }
 
-    /// Write occupancy mark for `mode`'s layer. Air `mark == 0` removes the entry.
+    /// Write occupancy mark for `mode`'s layer. Air zero releases the leading occupant.
     #[inline]
     pub(super) fn set_layer_mark(&mut self, cell: usize, mode: u8, mark: u32) {
         if mode == MOBILITY_FLY {
             if mark == 0 {
-                self.air_occ.remove(&cell);
+                if let Some(&prior) = self.air_occ.get(&cell) {
+                    self.release_air_mark(cell, prior);
+                }
             } else {
-                self.air_occ.insert(cell, mark);
+                self.claim_air_mark(cell, mark);
             }
         } else if cell < self.occ.len() {
             self.occ[cell] = mark;
@@ -4241,6 +4264,9 @@ impl Battle {
                     let cx = u.x.saturating_add(dx);
                     let cy = u.y.saturating_add(dy);
                     if let Some(c) = self.cell_index(cx, cy) {
+                        if dx == fp.w - 1 && self.apron_cells.get(&c) == Some(&u.id) {
+                            self.apron_cells.remove(&c);
+                        }
                         self.occ_vacate_ground(c, MOBILITY_LAND, mark);
                     }
                     dx = dx.saturating_add(1);
@@ -4291,7 +4317,15 @@ impl Battle {
             }
         } else if let Some(c) = self.cell_index(u.x, u.y) {
             let mode = self.unit_occ_mode(ui);
-            if self.layer_mark(c, mode) == old_mark {
+            if mode == MOBILITY_FLY {
+                if let Some(mark) = self.air_occ.get_mut(&c).filter(|m| **m == old_mark) {
+                    *mark = new_mark;
+                } else if let Some(stack) = self.air_transit.get_mut(&c)
+                    && let Ok(pos) = stack.binary_search(&old_mark)
+                {
+                    stack[pos] = new_mark;
+                }
+            } else if self.layer_mark(c, mode) == old_mark {
                 self.set_layer_mark(c, mode, new_mark);
             }
         }

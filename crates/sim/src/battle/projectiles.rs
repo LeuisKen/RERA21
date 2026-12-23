@@ -867,16 +867,16 @@ impl Battle {
         );
         // A shelter owns the projectile but the infantryman at the current
         // firing port owns its report. The queue rotates immediately after launch.
-        let crew = if rider.is_none() && self.is_shelter_unit(ai)
-            && shooter.quarters.as_ref().is_some_and(|q| q.can_fire && !q.building_reports)
-        {
-            self.transport.firing_occupant(from_id).map(|i| self.transport.rider_combat(i))
+        let shelter = shooter.quarters.as_deref().filter(|q| rider.is_none() && q.firing_count != 0);
+        let crew = if let Some(q) = shelter.filter(|q| !q.building_reports) {
+            self.transport.firing_occupant(from_id, q.firing_port).map(|i| self.transport.rider_combat(i))
         } else {
             None
         };
         let report = Some(crew.map_or((source, shooter.report_variant), |(r, a)| {
             (r.type_key, a.report_variant)
         }));
+        let occupied = shelter.is_some();
         let occupant_elite = crew.map(|(r, _)| r.veteran.level == super::VeteranLevel::Elite);
         let laser = self.focus_laser(ai, ballistics.laser_id, slot, &mut damage);
         let effect = ShotEffect {
@@ -1053,7 +1053,7 @@ impl Battle {
         } else {
             None
         };
-        if (rider.is_some() && self.shot_buf[index].effect.projectile_position.is_none())
+        if ((rider.is_some() || occupied) && self.shot_buf[index].effect.projectile_position.is_none())
             || (!delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0)
         {
             // Invisible rounds have no in-flight sample. Their muzzle
@@ -1395,7 +1395,17 @@ impl Battle {
             row.disguise.flash_until = self.tick.saturating_add(u32::from(ballistics.disguise_flash_ticks));
         }
         let mut burst = core::mem::take(&mut self.agents[ai].burst);
-        self.agents[ai].cooldown = self.advance_volley(&mut burst, self.units[ai].id, None, to_id, ballistics, rof);
+        let mut delay = self.advance_volley(&mut burst, self.units[ai].id, None, to_id, ballistics, rof);
+        if burst.left == 0 && let Some(q) = self.agents[ai].quarters.as_deref()
+            .filter(|q| q.firing_count > 0)
+        {
+            // The random rearm and veteran modifiers apply before the
+            // integer division among occupied seats. Scale only full reloads.
+            let shared = delay / u16::from(q.firing_count);
+            delay = (u32::from(shared) * 1000 / q.occupy_rof_1000.max(1))
+                .min(u32::from(u16::MAX)) as u16;
+        }
+        self.agents[ai].cooldown = delay;
         self.agents[ai].burst = burst;
     }
 
@@ -2077,6 +2087,13 @@ impl Battle {
                 }
                 if scan_air {
                     self.push_spread_mark(flight, site, (cx, cy), self.layer_mark(ci, MOBILITY_FLY));
+                    if !self.air_transit.is_empty() {
+                        let mut i = 0;
+                        while let Some(&mark) = self.air_transit.get(&ci).and_then(|v| v.get(i)) {
+                            self.push_spread_mark(flight, site, (cx, cy), mark);
+                            i += 1;
+                        }
+                    }
                 }
             }
         }

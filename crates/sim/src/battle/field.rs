@@ -335,6 +335,11 @@ impl Battle {
         };
         let before = out.len();
         push_occ_mark(self, self.layer_mark(ci, MOBILITY_FLY), out);
+        if let Some(stack) = self.air_transit.get(&ci) {
+            for &mark in stack {
+                push_occ_mark(self, mark, out);
+            }
+        }
         if out.len() != before {
             out.sort_unstable();
             out.dedup();

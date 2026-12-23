@@ -106,8 +106,9 @@ pub fn accept_effects(
         } else {
             previous.and_then(Snapshot::from).map_or(&[][..], |s| s.units)
         };
-        let delta = beams::muzzle_delta_for(art, units, shot);
-        art.note_round(lib, land, units, shot, delta, samples.rider_type(shot));
+        let delta = if shot.projectile_position.is_some() { (0, 0, 0) }
+            else { beams::muzzle_delta_for(art, units, shot) };
+        art.note_round(lib, land, units, shot, delta, samples.port_shooter(shot));
     }
     art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
@@ -1743,7 +1744,7 @@ fn note_missing(type_id: &str) {
     }
 }
 
-fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+pub(crate) fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();

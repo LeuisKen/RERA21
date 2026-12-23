@@ -173,19 +173,23 @@ impl WeaponIndex {
 
     /// Scan Warheads list plus every Primary/Secondary/Occupy/Death weapon name seen on technos.
     pub(super) fn build(lookup: &SectionIndex<'_>) -> Self {
+        let muzzle = |entry: &str| {
+            if eq_key(entry.trim(), "none") || eq_key(entry.trim(), "null") {
+                [0; 16]
+            } else {
+                super::parse_anim_list_first(entry)
+            }
+        };
         let mut index = Self {
             lasers: laser_table(lookup),
             impact_art: lookup.impact_ids.keys().map(|id| ImpactArt::read(lookup, id)).collect(),
             muzzle_art: lookup.muzzle_ids.keys().map(|id| {
                 let names = lookup.value(id, "Anim").unwrap_or("");
-                names.split(',').map(|entry| {
-                    if eq_key(entry.trim(), "none") || eq_key(entry.trim(), "null") {
-                        [0; 16]
-                    } else {
-                        super::parse_anim_list_first(entry)
-                    }
-                }).collect()
-            }).collect(),
+                names.split(',').map(muzzle).collect::<Box<[_]>>()
+            }).chain(lookup.occupant_ids.keys().map(|id| {
+                let name = lookup.value(id, "OccupantAnim").and_then(super::occupant_anim);
+                std::iter::once(name.map(super::parse_anim_list_first).unwrap_or_default()).collect()
+            })).collect(),
             splash: super::anim_stems(lookup.value("CombatDamage", "SplashList").unwrap_or("")).collect(),
             nullified: super::parse_anim_list_first(
                 lookup.value("AudioVisual", "WeaponNullifyAnim")
@@ -1150,6 +1154,36 @@ mod tests {
             &[Some(4), Some(4), None, Some(0), Some(4), Some(4), None, Some(4)],
         );
         assert_eq!(car.secondary.as_ref().unwrap().ballistics.muzzle_id, 0);
+    }
+
+    #[test]
+    fn shelter_flash_is_one_name_or_absent() {
+        let read = super::super::occupant_anim;
+        assert_eq!(read("  Window  "), Some("Window"));
+        for raw in ["", "none", "<none>", "NULL", "Left,Right", "Left,", ",Right"] {
+            assert_eq!(read(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn garrison_flash_timing_is_independent_of_directional_fire() {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "Crew"), ("1", "Guard")]),
+            ("Crew", &[("Primary", "Gun"), ("Occupier", "yes")]),
+            ("Guard", &[("Primary", "Quiet"), ("Occupier", "yes")]),
+            ("Gun", &[("Anim", "Front,Back"), ("OccupantAnim", "Window")]),
+            ("Quiet", &[("Anim", "Front"), ("OccupantAnim", "None")]),
+        ]));
+        let times = rules.weapons.muzzle_timing(|name| match name {
+            "Front" => 2, "Back" => 3, "Window" => 7, _ => panic!("unexpected image {name}"),
+        });
+        let crew = rules.get("Crew").unwrap();
+        let ordinary = crew.primary.as_ref().unwrap().ballistics.muzzle_id;
+        let occupied = crew.quarters.ballistics.muzzle_id;
+        let silent = rules.get("Guard").unwrap().quarters.ballistics.muzzle_id;
+        assert_eq!(times[ordinary as usize - 1].as_ref(), &[Some(2), Some(3)]);
+        assert_eq!(times[occupied as usize - 1].as_ref(), &[Some(7)]);
+        assert_eq!(times[silent as usize - 1].as_ref(), &[None]);
     }
 
     #[test]

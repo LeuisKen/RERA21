@@ -2,7 +2,7 @@
 //! new stride. A goal is not a reservation. Sub-cell ownership stays with
 //! the locomotor, including the stride in progress when the command arrives.
 
-use super::{Battle, MOBILITY_LAND};
+use super::{Battle, MOBILITY_FLY, MOBILITY_LAND};
 
 type Cell = (i32, i32);
 
@@ -54,30 +54,38 @@ fn mark((dx, dy): Cell) -> usize {
 impl Battle {
     /// Return false for moves using other surface or movement models. They
     /// retain their own layer, terrain and lane allocation.
-    pub(super) fn assign_ground_formation(&mut self, x: i32, y: i32, selection: &[u32]) -> bool {
+    pub(super) fn assign_formation(&mut self, x: i32, y: i32, selection: &[u32]) -> bool {
         if self.order_ids.len() < 2 || self.terrain_grid().and_then(|g| g.get(x, y)).is_none() {
             return false;
         }
         self.ensure_occupancy();
         self.formation.clear();
         let mut sum = [0i64; 3];
+        let flight = self.index_of(self.order_ids[0]).is_some_and(|i| self.agents[i].motion.jet != 0);
         for (order, &id) in self.order_ids.iter().enumerate() {
             let Some(ui) = self.index_of(id) else {
                 return false;
             };
             let a = &self.agents[ui];
-            if a.mobility != MOBILITY_LAND
-                || a.motion.jet != 0
-                || self.unit_on_bridge(id)
-                || !(self.is_walking_infantry(ui) || self.is_ground_drive(ui))
-            {
-                return false;
-            }
-            let Some((goal, false)) = self.move_surface(x, y, MOBILITY_LAND, Some(id)) else {
-                return false;
-            };
-            if self.assign_cell_blocked(goal, MOBILITY_LAND, false, &[]) {
-                return false;
+            if flight {
+                if a.motion.jet == 0 {
+                    return false;
+                }
+                if order == 0 && !self.formation_air_cell(x, y) {
+                    return false;
+                }
+            } else {
+                if a.mobility != MOBILITY_LAND || a.motion.jet != 0 || self.unit_on_bridge(id)
+                    || !(self.is_walking_infantry(ui) || self.is_ground_drive(ui))
+                {
+                    return false;
+                }
+                let Some((goal, false)) = self.move_surface(x, y, MOBILITY_LAND, Some(id)) else {
+                    return false;
+                };
+                if self.assign_cell_blocked(goal, MOBILITY_LAND, false, &[]) {
+                    return false;
+                }
             }
             // Surface samples use cell centers as zero. Shift to the grid's
             // corner origin before taking the centroid and the occupied cell.
@@ -139,6 +147,9 @@ impl Battle {
         for n in 0..self.formation.len() {
             let m = self.formation[n];
             if self.bfs_seen[m.source] == self.bfs_stamp {
+                if flight {
+                    return false;
+                }
                 self.dests[m.order] = self.dests[self.bfs_parent[m.source] as usize];
                 continue;
             }
@@ -153,10 +164,20 @@ impl Battle {
             } else {
                 self.probe_formation_ray((x, y), delta, m.ui, &claimed)
             };
+            if flight && n != 0 && claimed[mark(slot)] {
+                return false;
+            }
             claimed[mark(slot)] = true;
             self.dests[m.order] = (x + slot.0, y + slot.1);
         }
         true
+    }
+
+    fn formation_air_cell(&self, x: i32, y: i32) -> bool {
+        self.cell_index(x, y).is_some_and(|cell| {
+            self.terrain_passable_at(cell, MOBILITY_FLY)
+                && !self.assign_cell_blocked(cell, MOBILITY_FLY, false, &[])
+        })
     }
 
     fn probe_formation_ray(
@@ -168,6 +189,7 @@ impl Battle {
     ) -> Cell {
         let (x, y) = center;
         let id = self.units[ui].id;
+        let flight = self.agents[ui].motion.jet != 0;
         let mover = self.ground_mover_at(id, MOBILITY_LAND, Some(ui));
         let Some(base) = self
             .terrain_grid()
@@ -182,6 +204,12 @@ impl Battle {
             let (cx, cy) = (x + candidate.0, y + candidate.1);
             if !self.in_bounds(cx, cy) || !self.player_dest_playable(cx, cy) {
                 break;
+            }
+            if flight {
+                if !claimed[mark(candidate)] && self.formation_air_cell(cx, cy) {
+                    return candidate;
+                }
+                continue;
             }
             let Some((cell, false)) =
                 self.move_surface_at(cx, cy, MOBILITY_LAND, Some((ui, mover)))
