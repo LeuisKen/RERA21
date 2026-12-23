@@ -8371,7 +8371,7 @@ mod tests {
             ],
             "Tags": [["tag1", "0,Timer,trig1"]],
             "Triggers": [["trig1", "Soviets,<none>,Rein,0,1,1,1,0"]],
-            // Real YR: count,type,p0,p1 — p1=1 second at 15 Hz, strict > → tick 16.
+            // Real YR: count,type,p0,p1 — p1=1 second at 15 Hz ends at tick 15.
             "Events": [["trig1", "1,47,0,1"]],
             "Actions": [["trig1", "1,7,0,team1,0,0,0,0,A"]],
             "IsoMapPack5": [["1", "should-be-ignored"]],
@@ -9503,23 +9503,23 @@ mod tests {
         assert_eq!(tick, 0);
         assert_eq!(units.len(), 1);
 
-        // Events=1,47,0,1 → 1s at 15 Hz, strict > → no spawn through tick 15.
+        // Events=1,47,0,1 → the first second ends on tick 15.
         handle(&mut session, &json!({"op": "step", "ticks": 8}));
-        handle(&mut session, &json!({"op": "step", "ticks": 7}));
+        handle(&mut session, &json!({"op": "step", "ticks": 6}));
         let mid = handle(&mut session, &json!({"op": "state"}));
         let BattleResponse::State { units, tick, .. } = mid else {
             panic!("expected state, got {mid:?}");
         };
-        assert_eq!(tick, 15);
+        assert_eq!(tick, 14);
         assert_eq!(units.len(), 1);
 
-        // Tick 16 fires once.
+        // Tick 15 fires once.
         handle(&mut session, &json!({"op": "step", "ticks": 1}));
         let after = handle(&mut session, &json!({"op": "state"}));
         let BattleResponse::State { units, tick, .. } = after else {
             panic!("expected state, got {after:?}");
         };
-        assert_eq!(tick, 16);
+        assert_eq!(tick, 15);
         let reinforcements: Vec<_> = units
             .iter()
             .filter(|u| u.id > 1 && u.type_id.as_deref() == Some("E1"))
@@ -9537,7 +9537,7 @@ mod tests {
         let BattleResponse::State { units, tick, .. } = later else {
             panic!("expected state, got {later:?}");
         };
-        assert_eq!(tick, 24);
+        assert_eq!(tick, 23);
         assert_eq!(
             units
                 .iter()
@@ -10733,7 +10733,7 @@ mod tests {
         body["campaign"] = json!(true);
         body["rules"] = rules_sections();
         // LoserIs (2) naming player house → player defeat → winner 1.
-        // Reinforce would fire at scenario second 1 (tick 16) if mission kept advancing.
+        // Reinforce would fire at scenario second 1 (tick 15) if mission kept advancing.
         body["scenario"] = campaign_end_scenario(2, 0, 1);
         body["faction"] = json!(0);
         body["types"] = json!({ "1": "E1", "3": "GACNST" });
@@ -10949,7 +10949,7 @@ mod tests {
         assert!(mission.is_some());
         assert!(units.iter().any(|u| u.id == 1 && u.side == 0 && u.hp > 0));
 
-        // Timer half of Events=2,11,0,0,13,0,1 opens at tick 16; DestroyedAll must still block.
+        // Timer half of Events=2,11,0,0,13,0,1 opens at tick 15; DestroyedAll must still block.
         handle(&mut session, &json!({"op": "step", "ticks": 8}));
         handle(&mut session, &json!({"op": "step", "ticks": 8}));
         let after = handle(&mut session, &json!({"op": "state"}));
@@ -14239,7 +14239,7 @@ mod tests {
             ],
             "Events": [
                 ["open", "1,8,0,0"],
-                ["later", "1,13,0,0"]
+                ["later", "1,13,0,1"]
             ],
             "Actions": [
                 ["open", "2,132,0,0,0,0,0,0,4500,129,0,0,0,0,0,0,90"],
@@ -14256,16 +14256,19 @@ mod tests {
         assert_eq!(open_view[0].remaining, 451);
         assert!(!open_view[0].ready);
 
-        // Normal turn: ElapsedTime 0s fires once elapsed > 0 → 133 clears overlay.
-        handle(&mut session, &json!({"op": "step", "ticks": 1}));
+        // One second after opening, 133 restores the original duration.
+        for ticks in [8, 7] {
+            let state = handle(&mut session, &json!({"op": "step", "ticks": ticks}));
+            assert!(matches!(state, BattleResponse::State { .. }));
+        }
         let after = handle(&mut session, &json!({"op": "state"}));
         let BattleResponse::State { support, .. } = &after else {
             panic!("expected state after step");
         };
         let later = support.as_ref().expect("still owned");
         assert_eq!(later[0].total, 9000, "133 restores rules RechargeTime ticks");
-        // One charge tick ran (451 → 450) before/with the reset; remaining not rewritten.
-        assert_eq!(later[0].remaining, 450);
+        // All 15 charge ticks are preserved across the reset.
+        assert_eq!(later[0].remaining, 436);
 
         // Enemy-owned trigger must not rewrite player charge (side gate).
         let mut foe = BattleSession::new();
@@ -16872,7 +16875,7 @@ mod tests {
         ));
         assert_eq!(skirmish.chrono_screen_phase(), None);
 
-        // d=2 → total 49. Second trigger (ElapsedScenarioTime 4s) restarts at tick 61.
+        // d=2 → total 49. Second trigger (ElapsedScenarioTime 4s) restarts at tick 60.
         let mut body = start_body();
         body["campaign"] = json!(true);
         body["scenario"] = json!({
@@ -16942,10 +16945,12 @@ mod tests {
         assert_eq!(session.chrono_screen_phase(), None);
 
         // Repeat fire takes a fresh start at the scenario-time gate.
+        step_to(&mut session, 59);
+        assert_eq!(session.chrono_screen_phase(), None);
+        step_to(&mut session, 60);
+        assert_eq!(session.chrono_screen_phase(), Some((60, 0, 2)));
         step_to(&mut session, 61);
-        assert_eq!(session.chrono_screen_phase(), Some((61, 0, 2)));
-        step_to(&mut session, 62);
-        assert_eq!(session.chrono_screen_phase(), Some((61, 1, 2)));
+        assert_eq!(session.chrono_screen_phase(), Some((60, 1, 2)));
     }
 
     /// Brace GI + AMCV + filler HTK for DeploySelected multi-order coverage.

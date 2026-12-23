@@ -377,18 +377,16 @@ impl Mission {
                     } else {
                         let was_finished = {
                             let t = &mut self.triggers[tidx];
-                            if !t.disabled && !t.finished {
-                                false
-                            } else {
-                                let was_finished = t.finished;
+                            // Every enable restarts relative time, including
+                            // an already-running countdown. Preserve live tag progress.
+                            t.timer_origin = tick;
+                            let was_finished = t.finished;
+                            if t.disabled || was_finished {
                                 t.disabled = false;
-                                t.timer_origin = tick;
                                 t.fired_edge = false;
-                                if was_finished {
-                                    t.finished = false;
-                                }
-                                was_finished
+                                t.finished = false;
                             }
+                            was_finished
                         };
                         if was_finished {
                             self.world.restart_once_all(tidx);

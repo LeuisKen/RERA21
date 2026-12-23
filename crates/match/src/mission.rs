@@ -2378,13 +2378,13 @@ mod tests {
             ),
             ("Tags", &[("tag1", "0,Timer,trig1")]),
             ("Triggers", &[("trig1", "Soviets,<none>,Rein,0,1,1,1,0")]),
-            // Events=1,47,0,1 → 1s × 15 Hz, strict > → fires at tick 16.
+            // Events=1,47,0,1 → one second ends on tick 15.
             ("Events", &[("trig1", "1,47,0,1")]),
             ("Actions", &[("trig1", &action_line(7, "team1", "A"))]),
         ]);
         let mut mission = Mission::new(&secs);
-        assert!(mission.advance(15).is_empty());
-        let got = mission.advance(16);
+        assert!(mission.advance(14).is_empty());
+        let got = mission.advance(15);
         assert_eq!(got.len(), 2);
         assert_eq!(
             got[0],
@@ -2406,7 +2406,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_three_seconds_fires_at_tick_46_not_zero_or_270() {
+    fn relative_three_seconds_fires_on_the_deadline() {
         // Real map form Events=1,13,0,3: paramKind then seconds — not type-marker-as-value,
         // not ×6 Westwood tenths. Strict > at 15 Hz → first fire at tick 46.
         let secs = sections(&[
@@ -2428,8 +2428,8 @@ mod tests {
         ]);
         let mut mission = Mission::new(&secs);
         assert!(mission.advance(0).is_empty());
-        assert!(mission.advance(45).is_empty());
-        let got = mission.advance(46);
+        assert!(mission.advance(44).is_empty());
+        let got = mission.advance(45);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].type_id, "E1");
         assert!(mission.advance(47).is_empty());
@@ -2455,15 +2455,16 @@ mod tests {
             ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
         ]);
         let mut mission = Mission::new(&secs);
+        assert!(mission.advance(14).is_empty());
+        assert_eq!(mission.advance(15).len(), 1);
         assert!(mission.advance(15).is_empty());
-        assert_eq!(mission.advance(16).len(), 1);
-        assert!(mission.advance(17).is_empty());
-        assert!(mission.advance(31).is_empty());
-        assert_eq!(mission.advance(32).len(), 1);
+        assert!(mission.advance(16).is_empty());
+        assert!(mission.advance(29).is_empty());
+        assert_eq!(mission.advance(30).len(), 1);
     }
 
     #[test]
-    fn enable_already_active_does_not_rezero_relative_timer() {
+    fn enable_restarts_an_active_relative_timer() {
         let secs = sections(&[
             ("Basic", &[("Player", "Greece")]),
             ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
@@ -2488,7 +2489,7 @@ mod tests {
                 "Events",
                 &[
                     ("late", "1,13,0,3"),
-                    ("nudge", "1,47,0,1"), // at tick 16, EnableTrigger late again
+                    ("nudge", "1,47,0,1"), // at tick 15, enable late again
                 ],
             ),
             (
@@ -2500,10 +2501,12 @@ mod tests {
             ),
         ]);
         let mut mission = Mission::new(&secs);
-        // Nudge enable at 16 must not restart the 3s relative clock from mission start.
-        assert!(mission.advance(16).is_empty());
+        // The scenario clock stays absolute. The second enable starts a fresh 3s wait.
+        assert!(mission.advance(15).is_empty());
         assert!(mission.advance(45).is_empty());
-        assert_eq!(mission.advance(46).len(), 1);
+        assert!(mission.advance(59).is_empty());
+        assert_eq!(mission.advance(60).len(), 1);
+        assert!(mission.advance(61).is_empty());
     }
 
     #[test]
@@ -2527,8 +2530,8 @@ mod tests {
             ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
         ]);
         let mut mission = Mission::new(&secs);
-        assert!(mission.advance(15).is_empty());
-        assert_eq!(mission.advance(16).len(), 1);
+        assert!(mission.advance(14).is_empty());
+        assert_eq!(mission.advance(15).len(), 1);
     }
 
     #[test]
@@ -3131,8 +3134,8 @@ mod tests {
         ]);
         let mut mission = Mission::new(&secs);
         let _ = mission.advance(0); // enables late via loop force chain; no arrival yet
-        assert!(mission.advance(15).is_empty());
-        let got = mission.advance(16);
+        assert!(mission.advance(14).is_empty());
+        let got = mission.advance(15);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].type_id, "SHAD");
     }
@@ -3410,13 +3413,13 @@ mod tests {
         assert!(st.winner.is_none());
 
         // Stopped: wall time alone must not expire or shrink the countdown.
-        assert!(mission.advance(15).is_empty());
+        assert!(mission.advance(14).is_empty());
         assert_eq!(mission.status().timer_seconds, Some(3));
 
-        // pause at tick 16: start + extend → 4 seconds, then run down.
-        assert!(mission.advance(16).is_empty());
+        // pause at tick 15: start + extend → 4 seconds, then run down.
+        assert!(mission.advance(15).is_empty());
         assert_eq!(mission.status().timer_seconds, Some(4));
-        let expire_at = 16 + 15 * 4;
+        let expire_at = 15 + 15 * 4;
         assert!(mission.advance(expire_at - 1).is_empty());
         let got = mission.advance(expire_at);
         assert_eq!(got.len(), 1);
@@ -4105,13 +4108,13 @@ mod tests {
         assert_eq!(st0.cues[1].kind, 21);
         assert_eq!(st0.cues[1].value, "EVA_QUAI");
         assert_eq!(st0.revision, rev0, "cues must not bump text_revision");
-        let _ = mission.advance(15);
+        let _ = mission.advance(14);
         assert_eq!(mission.status().cues.len(), 2);
-        let _ = mission.advance(16);
+        let _ = mission.advance(15);
         let st1 = mission.status();
         assert_eq!(st1.cues.len(), 3);
         assert_eq!(st1.cues[2].seq, 3);
-        assert_eq!(st1.cues[2].tick, 16);
+        assert_eq!(st1.cues[2].tick, 15);
         assert_eq!(st1.cues[2].kind, 48);
         assert_eq!(st1.cues[2].x, Some(8));
         assert_eq!(st1.cues[2].y, Some(7));
