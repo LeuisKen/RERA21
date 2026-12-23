@@ -483,7 +483,8 @@ impl App {
         let flow = if urgent || wake <= end {
             ControlFlow::Poll
         } else {
-            ControlFlow::WaitUntil(wake)
+            let playing = advance && self.game.running() && !self.game.free_running();
+            ControlFlow::WaitUntil(timer_wake(end, wake, playing))
         };
         (urgent || end >= self.next_paint, flow)
     }
@@ -990,6 +991,18 @@ impl ApplicationHandler for App {
     }
 }
 
+// Long macOS sleeps can be coalesced past a step boundary. Recheck the
+// remaining quarter of a timed wait and let the OS sleep to the final
+// millisecond. Only the real deadlines above can step or present a frame.
+fn timer_wake(now: Instant, deadline: Instant, playing: bool) -> Instant {
+    let remaining = deadline.saturating_duration_since(now);
+    if cfg!(target_os = "macos") && playing && remaining > Duration::from_millis(1) {
+        deadline - remaining / 4
+    } else {
+        deadline
+    }
+}
+
 // Timed work may span multiple dispatches per wake.
 fn pump_due(
     now: Instant,
@@ -1341,6 +1354,24 @@ mod tests {
         assert!(visibility.drawable());
         visibility.update(0, 0, true, now);
         assert!(!visibility.drawable());
+    }
+
+    #[test]
+    fn timer_rechecks_converge_without_spinning_or_rebasing_the_deadline() {
+        let start = Instant::now();
+        let end = start + Duration::from_millis(16);
+        assert_eq!(timer_wake(start, end, false), end);
+        assert_eq!(timer_wake(end, end, true), end);
+        let mut time = start;
+        let mut wakes = 0;
+        while time < end {
+            let next = timer_wake(time, end, true);
+            assert!(next > time && next <= end);
+            time = next;
+            wakes += 1;
+        }
+        assert_eq!(wakes, if cfg!(target_os = "macos") { 3 } else { 1 });
+        assert_eq!(time, end);
     }
 
     #[test]

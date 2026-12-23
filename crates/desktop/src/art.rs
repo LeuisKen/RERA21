@@ -571,7 +571,7 @@ impl Art {
     }
 
     /// Returns a cached sprite and top-left offset relative to the footpoint.
-    /// `facing` is 8-way clockwise (0=north, 2=east). `frame` 0=stand, 1..=6 walk.
+    /// `facing` is 8-way clockwise (0=north, 2=east). `frame` 0=stand, positive values select one-based walk frames.
     /// `turret_yaw32` is absolute aim in 1/32° (0 north, 90 west); `None` keeps body yaw.
     /// Factory / door callers keep this multi-arg surface; prefer [`Art::sprite_pose`].
     #[allow(clippy::too_many_arguments)] // door/factory keep kind/side/facing/frame/turret args
@@ -654,15 +654,11 @@ impl Art {
         if tid.is_empty() {
             return None;
         }
-        // TODO(compat): client walk clock is fixed at 6 (matches motion WALK_FRAMES).
-        // SHP Walk sequences with frames>6 never reach anim≥6 via this path; replace when
-        // authored walk length drives the rhythm. Retain the 6-frame pace until then.
-        // Live infantry shots are sampled by sprite_for_unit before ordinary poses.
         let mut pose = SpritePose {
             kind: pose.kind,
             owner: pose.owner,
             facing: pose.facing % FACINGS,
-            frame: if pose.kind == KIND_VEHICLE { pose.frame } else { pose.frame.min(6) },
+            frame: pose.frame,
             turret_yaw32: pose.turret_yaw32.map(|y| y % YAW32_CIRCLE),
             turret_model: pose.turret_model,
             chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
@@ -702,9 +698,29 @@ impl Art {
         }
         let stance_tag = infantry_stance_cache_tag(self, lib, tid, pose);
         // Deployed sheet missing: static Ready only — clear move/panic so keys match Ready.
-        if pose.stance.is_some_and(|s| s.deployed) && stance_tag.is_none() {
+        if pose.stance.is_some_and(|s| s.deployed) || stance_tag.is_some() {
             pose.frame = 0;
             pose.panicked = false;
+        } else if pose.kind == KIND_INFANTRY && pose.frame != 0 {
+            // Collapse the action clock to the actual strip before looking up
+            // a raster. Long marches reuse exactly one cycle of cache entries.
+            self.key_buf.clear();
+            self.key_buf.push_str(tid);
+            self.key_buf.make_ascii_uppercase();
+            let kind = match self.types.get(&self.key_buf) {
+                Some(cached) => &cached.as_ref()?.kind,
+                None => &self.resolve_type(lib, tid, KIND_INFANTRY)?.kind,
+            };
+            if let TypeKind::Infantry { walk, panic, .. } = kind {
+                pose.panicked &= panic.frames != 0;
+                let frames = if pose.panicked { panic.frames } else { walk.frames };
+                let delay = if clock.is_none() { 1 } else if pose.panicked {
+                    PANIC_TICKS
+                } else {
+                    WALK_TICKS
+                };
+                pose.frame = movement_frame(pose.frame, delay, frames);
+            }
         }
         let idle_tag = if stance_tag.is_none() {
             infantry_idle_cache_tag(self, lib, tid, pose)
@@ -2164,6 +2180,18 @@ fn pick_infantry_draw(
         }
     }
     (seqs.ready, 0, false, None)
+}
+
+// Per-action intervals are measured in completed simulation steps. The
+// number of images and directional stride are properties of the sprite.
+const WALK_TICKS: u32 = 3;
+const PANIC_TICKS: u32 = 4;
+
+fn movement_frame(tick: u32, interval: u32, frames: usize) -> u32 {
+    if tick == 0 || frames == 0 {
+        return 0;
+    }
+    1 + (((tick - 1) / interval) as usize % frames) as u32
 }
 
 /// Infantry still / move sequence pick (ground Ready / Walk / Panic).
@@ -4670,35 +4698,21 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     }
 
     #[test]
-    fn client_walk_frame_caps_at_six_when_shp_walk_is_longer() {
-        // sprite() clamps frame≤6; motion emits 1..=6. Longer SHP Walk stays truncated.
-        let cap = |f: u32| f.min(6);
-        assert_eq!(cap(0), 0);
-        assert_eq!(cap(6), 6);
-        assert_eq!(cap(7), 6);
-        assert_eq!(cap(99), 6);
-        let walk_frames = 8usize;
-        let room = clamp_seq(
-            Seq {
-                start: 0,
-                frames: walk_frames,
-                facing_mult: 1,
-            },
-            64,
-        );
-        assert_eq!(
-            room.frames, 8,
-            "art keeps authored Walk length when sheet has room"
-        );
-        let anims: Vec<usize> = (1u32..=6)
-            .map(|f| {
-                let frame = cap(f);
-                (frame as usize - 1) % room.frames
-            })
-            .collect();
-        assert_eq!(anims, vec![0, 1, 2, 3, 4, 5]);
-        assert!(!anims.contains(&6));
-        assert!(!anims.contains(&7));
+    fn movement_clock_wraps_on_the_authored_strip_and_bounds_cache_entries() {
+        let walk = parse_seq("8,9,9");
+        let mut keys = std::collections::HashSet::new();
+        for age in 0..2000 {
+            let stage = movement_frame(age + 1, WALK_TICKS, walk.frames);
+            let (_, index, _) = pick_infantry_seq(empty_seq(), walk, empty_seq(), stage, false);
+            assert_eq!(index, (age as usize / 3) % 9);
+            keys.insert(stage);
+        }
+        assert_eq!(keys.len(), walk.frames);
+        assert_eq!(movement_frame(0, WALK_TICKS, 9), 0);
+        assert_eq!(movement_frame(9, WALK_TICKS, 0), 0);
+        assert_eq!(movement_frame(4, PANIC_TICKS, 7), 1);
+        assert_eq!(movement_frame(5, PANIC_TICKS, 7), 2);
+        assert_eq!(movement_frame(29, PANIC_TICKS, 7), 1);
     }
 
     #[test]

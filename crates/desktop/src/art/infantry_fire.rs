@@ -8,6 +8,8 @@ use rera21_match::battle::{ShotDto, UnitDto};
 use std::{collections::HashMap, fmt::Write as _, rc::Rc};
 
 const TICKS_PER_FRAME: u32 = 2;
+const TREAD_TICKS: u32 = 3;
+const SHOVEL_TICKS: u32 = 6;
 
 #[derive(Debug, Copy, Clone)]
 struct Strip {
@@ -133,7 +135,7 @@ impl Sheet {
                 return Some(sample(idle, stage));
             }
         }
-        Some(sample(self.tread?, (still / TICKS_PER_FRAME) as usize))
+        Some(sample(self.tread?, (still / TREAD_TICKS) as usize))
     }
 
     fn posture_frame(&self, facing: u8, walk: u32, (prone, age): (bool, u32)) -> Option<usize> {
@@ -151,7 +153,8 @@ impl Sheet {
         if !prone { return None; }
         let elapsed = age.saturating_sub(self.down.map_or(0, |s| s.seq.frames as u32));
         if walk != 0 && let Some(strip) = self.crawl {
-            return Some(sample(strip, elapsed as usize));
+            // Both a new movement and completing Down start a fresh crawl.
+            return Some(sample(strip, elapsed.min(walk - 1) as usize));
         }
         Some(sample(self.lying?, (elapsed / 6) as usize))
     }
@@ -252,6 +255,7 @@ impl Playback {
         now.checked_sub(self.tick).is_some_and(|age| age < duration)
             && unit.hp > 0
             && unit.kind == KIND_INFANTRY
+            && (self.flying || unit.stride == 0)
             && self.flying == (unit.air_height > 0)
             && unit
                 .type_id
@@ -325,9 +329,9 @@ impl Art {
     ) -> Option<usize> {
         let sheet = self.infantry_fire_sheet(lib, tid)?;
         let (strip, phase) = if carrying {
-            (sheet.carry?, walk.saturating_sub(1))
+            (sheet.carry?, walk.saturating_sub(1) / super::WALK_TICKS)
         } else {
-            (sheet.shovel?, age / TICKS_PER_FRAME)
+            (sheet.shovel?, age / SHOVEL_TICKS)
         };
         let seq = strip.seq;
         let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
@@ -405,6 +409,7 @@ impl Art {
     ) -> Option<(&Image, i32, i32)> {
         if pose.kind == KIND_INFANTRY {
             if let Some(body) = windup.or_else(|| {
+                if pose.frame != 0 { return None; }
                 self.infantry_fire.0.get(&id)
                     .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
                     .filter(|play| posture.is_none_or(|(_, age)| now.saturating_sub(play.tick) <= age))
@@ -437,7 +442,7 @@ mod tests {
         let art = Ini::parse(b"[Unit]\nSequence=Body\n[Body]\nTread=8,4,4\nSwim=40,6,6\nWetIdle2=88,3,0,E\n").unwrap();
         let sheet = Sheet::read(&Ini::default(), &art, "Unit", "Unit", 91,
             super::super::infantry_sequence(&art, "Unit", 91));
-        assert_eq!(sheet.water_frame(0, 0, None, 2), Some(37));
+        assert_eq!(sheet.water_frame(0, 0, None, 3), Some(37));
         assert_eq!(sheet.water_frame(2, 3, None, 0), Some(72));
         assert_eq!(sheet.water_frame(0, 0, Some((2, 4)), 0), Some(89));
         assert_eq!(sheet.water_frame(0, 0, Some((2, 12)), 0), Some(36));
@@ -595,7 +600,9 @@ mod tests {
         assert_eq!(sheet.posture_frame(0, 0, (true, 0)), Some(30));
         assert_eq!(sheet.posture_frame(0, 0, (true, 1)), Some(31));
         assert_eq!(sheet.posture_frame(0, 0, (true, 2)), Some(50));
-        assert_eq!(sheet.posture_frame(0, 1, (true, 3)), Some(61));
+        assert_eq!(sheet.posture_frame(0, 1, (true, 3)), Some(60));
+        assert_eq!(sheet.posture_frame(0, 2, (true, 4)), Some(61));
+        assert_eq!(sheet.posture_frame(0, 1, (true, 47)), Some(60));
         assert_eq!(sheet.posture_frame(0, 0, (false, 0)), Some(40));
         assert_eq!(sheet.posture_frame(0, 0, (false, 2)), None);
         assert_eq!(sheet.ground_frame(0, (1, 1, true)), Some(91));
@@ -672,6 +679,18 @@ mod tests {
         let sheet = Rc::new(Sheet::read(&Ini::default(), &art, "Unit", "Art", 64, seqs));
         assert!(sheet.released(&shot(), false, false).is_none());
         assert!(sheet.released(&shot(), true, false).is_none());
+    }
+
+    #[test]
+    fn a_walk_interrupts_ground_recovery_even_if_the_unit_stops_again() {
+        let mut tracks = Tracks::default();
+        let mut actor = unit();
+        let fired = shot();
+        tracks.note(&fixture(), &fired, false, false, None);
+        assert!(tracks.0.contains_key(&actor.id));
+        actor.stride = 7;
+        tracks.expire(fired.tick + 1, &[actor]);
+        assert!(tracks.0.is_empty());
     }
 
     #[test]

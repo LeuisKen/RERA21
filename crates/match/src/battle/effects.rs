@@ -672,11 +672,8 @@ pub(super) fn create_building(
 }
 
 impl super::BattleSession {
-    /// Whether living unit `id` holds script Panic, visible under the session shroud.
-    ///
-    /// Same living-unit + shroud gate as [`super::BattleSession::scripted_body_yaw32`]:
-    /// missing / dead / fogged ids never leak panic. Forwards to sim
-    /// `Battle::unit_panicked` otherwise.
+    /// Select the panic strip for a visible, living infantryman reacting to
+    /// fear or to a script. Hidden actors never expose this action.
     pub fn unit_panicked(&self, id: u32) -> bool {
         let Some(battle) = self.battle.as_ref() else {
             return false;
@@ -690,7 +687,7 @@ impl super::BattleSession {
         if !super::unit_visible(unit, self.vision.as_ref(), battle) {
             return false;
         }
-        battle.unit_panicked(id)
+        battle.panic_animation(id)
     }
 
     /// Visible attack sequence, including the recovery cels after release.

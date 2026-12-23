@@ -1326,7 +1326,7 @@ fn unit_sprite<'a>(
     )
 }
 
-/// Query script Panic only for moving infantry. Non-infantry / still / no session skip.
+/// Query the panic action only for moving infantry. Non-infantry / still / no session skip.
 ///
 /// Does not scan the roster — one id lookup when the drawn pose is already a walk frame.
 fn infantry_move_panicked(session: Option<&BattleSession>, unit: &UnitDto, pose: &Pose) -> bool {

@@ -17,9 +17,19 @@ pub(super) struct Posture {
 
 const FEAR_LIMIT: u16 = 300;
 const HIT_FEAR: u16 = 100;
+const PANIC_THRESHOLD: u16 = 200;
 const PRONE_THRESHOLD: u16 = 50;
 
 impl Battle {
+    /// Scripted running and a fear reaction can both select the panic strip.
+    /// The latter does not change the mission's configured travel speed.
+    pub fn panic_animation(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            let motion = &self.agents[i].motion;
+            motion.panic || motion.posture.fear >= PANIC_THRESHOLD
+        })
+    }
+
     pub fn configure_infantry_posture(&mut self, id: u32, crawls: bool, fraidycat: bool) {
         let Some(i) = self.index_of(id) else { return };
         if self.units[i].kind != KIND_INFANTRY { return; }
@@ -48,7 +58,13 @@ impl Battle {
             if hp > max * i64::from(g.condition_yellow_1000) { add /= 2; }
             (p.fear + add).min(FEAR_LIMIT)
         };
-        self.agents[i].motion.posture.fear = fear;
+        let m = &mut self.agents[i].motion;
+        if !m.panic && p.fear < PANIC_THRESHOLD && fear >= PANIC_THRESHOLD
+            && let Some(walk) = &mut m.walk
+        {
+            walk.restart_action(self.tick);
+        }
+        m.posture.fear = fear;
     }
 
     pub(super) fn visit_infantry_posture(&mut self, i: usize) {
@@ -72,7 +88,14 @@ impl Battle {
             scan.fire_at = 0;
             scan.discharge_slot = None;
         }
-        self.agents[i].motion.posture = p;
+        let m = &mut self.agents[i].motion;
+        if (m.posture.prone != p.prone
+            || (!m.panic && m.posture.fear >= PANIC_THRESHOLD && p.fear < PANIC_THRESHOLD))
+            && let Some(walk) = &mut m.walk
+        {
+            walk.restart_action(self.tick);
+        }
+        m.posture = p;
     }
 
     /// Current ground posture and ticks since the last Down/Up action.
@@ -368,6 +391,8 @@ mod tests {
         b.configure_infantry_posture(1, true, true);
         b.fear_on_hit(0, true);
         assert_eq!(b.agents[0].motion.posture.fear, 300);
+        assert!(b.panic_animation(1));
+        assert!(!b.unit_panicked(1));
         b.visit_infantry_posture(0);
         assert_eq!(b.infantry_posture(1), None);
         b.abilities.rows[0].fearless = false;

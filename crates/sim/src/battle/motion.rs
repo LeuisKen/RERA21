@@ -387,6 +387,9 @@ impl Battle {
             self.agents[i].motion.rem = rescale_rem(rem, old_den, new_den);
         }
         self.agents[i].motion.panic = panic;
+        if let Some(walk) = &mut self.agents[i].motion.walk {
+            walk.restart_action(self.tick);
+        }
         true
     }
 
@@ -1426,6 +1429,25 @@ mod tests {
     }
 
     #[test]
+    fn walk_action_crosses_waypoints_and_resets_on_arrival() {
+        let mut b = foot_at_center();
+        assert_eq!(b.walk_action(1), None);
+        b.move_to(&[1], 4, 0);
+        for elapsed in 0..45 {
+            b.tick();
+            assert_eq!(b.walk_action(1).map(|s| s.0), Some(elapsed));
+            if elapsed == 19 {
+                assert_eq!(b.stride_ticks(1), 0);
+            }
+        }
+        b.tick();
+        assert_eq!(b.walk_action(1), None);
+        b.move_to(&[1], 3, 0);
+        b.tick();
+        assert_eq!(b.walk_action(1), Some((0, 6)));
+    }
+
+    #[test]
     fn variable_foot_stride_finishes_before_starting_the_next_step() {
         let mut b = foot_at_center();
         b.move_to(&[1], 2, 0);
@@ -1458,6 +1480,23 @@ mod tests {
     }
 
     #[test]
+    fn walk_redirect_does_not_restart_the_cycle_and_stop_at_waypoint_ends_it() {
+        let mut b = foot_at_center();
+        b.move_to(&[1], 5, 0);
+        for _ in 0..8 { b.tick(); }
+        b.move_to(&[1], 2, 0);
+        for _ in 0..12 { b.tick(); }
+        assert_eq!(b.stride_ticks(1), 0);
+        assert_eq!(b.walk_action(1).map(|s| s.0), Some(19));
+        b.stop(&[1]);
+        assert_eq!(b.walk_action(1), None);
+        b.tick();
+        b.move_to(&[1], 2, 0);
+        b.tick();
+        assert_eq!(b.walk_action(1).map(|s| s.0), Some(0));
+    }
+
+    #[test]
     fn blocked_walk_keeps_the_original_spot_and_first_stride() {
         let mut b = foot_at_center();
         b.blocked[5] = true;
@@ -1466,6 +1505,7 @@ mod tests {
             b.tick();
             assert_eq!(b.stride_ticks(1), 0);
             assert_eq!(b.unit_sub_cell(1), Some(0));
+            assert_eq!(b.walk_action(1), None);
             assert_eq!(b.agents[0].motion.walk_arrival, 0);
         }
         b.blocked[5] = false;

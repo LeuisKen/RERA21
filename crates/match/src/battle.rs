@@ -1526,6 +1526,10 @@ impl BattleSession {
 
     /// Current infantry spot used by the rendered feet and the pick target.
     pub fn infantry_sub_cell(&self, id: u32) -> Option<u8> {
+        self.visible_infantry(id)?.unit_sub_cell(id)
+    }
+
+    fn visible_infantry(&self, id: u32) -> Option<&rera21_sim::battle::Battle> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         if unit.kind != rera21_sim::battle::KIND_INFANTRY
@@ -1533,7 +1537,13 @@ impl BattleSession {
         {
             return None;
         }
-        battle.unit_sub_cell(id)
+        Some(battle)
+    }
+
+    /// Fetch the spot and the walk clock under the same visibility check.
+    pub fn infantry_step(&self, id: u32) -> Option<(u8, Option<(u32, u8)>)> {
+        let battle = self.visible_infantry(id)?;
+        Some((battle.unit_sub_cell(id).unwrap_or_default(), battle.walk_action(id)))
     }
 
     /// Current and upcoming ground offsets for one visible drive track.

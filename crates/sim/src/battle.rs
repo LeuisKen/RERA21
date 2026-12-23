@@ -2165,7 +2165,13 @@ impl Battle {
         }
         if a.move_cooldown > 0 {
             a.move_cooldown -= 1;
-            if let Some(walk) = &mut a.motion.walk { walk.advance(); }
+            if let Some(walk) = &mut a.motion.walk {
+                walk.advance();
+                if a.move_cooldown == 0 {
+                    let unit = &self.units[ui];
+                    walk.land(a.order, (unit.x, unit.y));
+                }
+            }
             if a.motion.wall_crossing {
                 self.check_wall_crossing(ui);
             }
@@ -2728,7 +2734,7 @@ impl Battle {
                 }
                 self.agents[ui].move_cooldown = match walk {
                     Some(leg) => {
-                        self.commit_walk(ui, leg, immediate_walk)
+                        self.commit_walk(ui, leg, immediate_walk, (nx, ny) != (gx, gy))
                     }
                     None => self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting),
                 };

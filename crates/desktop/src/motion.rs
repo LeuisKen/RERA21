@@ -27,10 +27,6 @@ const KIND_VEHICLE: u8 = 1;
 /// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
 const TILE_HALF_H: i32 = 15;
 const FACINGS: u8 = 8;
-// TODO(compat): fixed 6-frame walk rhythm; SHP Walk sequences with frames>6 truncate to
-// this clock (art also clamps frame≤6). Motion still only updates facing on cell travel;
-// scene overlays scripted hull yaw on draw. Replace walk clock when authored lengths wire.
-const WALK_FRAMES: u32 = 6;
 /// Target-click flash (HighlightAnimRunner): rate=5fps, loop frames 0..=1, loopCount=2.
 /// At 15 sim ticks/s → 3 ticks per anim frame; map `flash_until` only arms the pulse.
 const FLASH_TICKS_PER_FRAME: u32 = 3;
@@ -85,6 +81,7 @@ pub struct Pose {
     pub x: i32,
     pub y: i32,
     pub facing: u8,
+    /// Ground infantry carry the one-based action tick until the strip is known.
     pub frame: u32,
     /// Target-click body highlight in Q8 (`0` off, `128` = 0.5); never map-duration glow.
     pub flash_q8: u8,
@@ -115,6 +112,8 @@ struct Track {
     to_spot: u8,
     start_tick: u32,
     idle_since: u32,
+    #[serde(default)]
+    walk_tick: u32,
     stride_dur: u16,
     facing: u8,
     moving: bool,
@@ -199,7 +198,7 @@ impl Motion {
         self.sync_snapshot(
             state,
             |id, x, y| session.deck_elevation(id, x, y),
-            |id| session.infantry_sub_cell(id),
+            |id| session.infantry_step(id),
         );
     }
 
@@ -213,6 +212,7 @@ impl Motion {
             track.from_y = f64::from(y);
             track.start_tick = tick;
             track.idle_since = tick;
+            track.walk_tick = 0;
             track.stride_dur = 0;
             track.moving = false;
         }
@@ -287,7 +287,7 @@ impl Motion {
         &mut self,
         state: &BattleResponse,
         mut deck: impl FnMut(u32, i32, i32) -> u8,
-        mut spot: impl FnMut(u32) -> Option<u8>,
+        mut step: impl FnMut(u32) -> Option<(u8, Option<(u32, u8)>)>,
     ) {
         let BattleResponse::State { tick, units, shots, .. } = state else {
             return;
@@ -297,12 +297,12 @@ impl Motion {
         self.visit_gen = self.visit_gen.wrapping_add(1);
         let visit_id = self.visit_gen;
         for unit in units.iter() {
-            let slot = if unit.kind == KIND_INFANTRY {
-                spot(unit.id).unwrap_or(0)
+            let step = if unit.kind == KIND_INFANTRY {
+                step(unit.id).unwrap_or_default()
             } else {
-                0
+                (0, None)
             };
-            self.sync_unit(tick, visit_id, unit, slot, &mut deck);
+            self.sync_unit(tick, visit_id, unit, step, &mut deck);
         }
         for shot in shots.iter() {
             if let Some(track)=self.tracks.get_mut(&shot.from) {
@@ -333,12 +333,22 @@ impl Motion {
                 continue;
             }
             let mut idle_ticks=0;
-            let mut spot_offset = (0, 0);
             let track = self.tracks.get(&unit.id);
+            // A foot reservation outlives the stride cooldown. Sample the
+            // same contact height on arrival, at a waypoint and at rest.
+            let foot_contact = unit.kind == KIND_INFANTRY && (unit.stride != 0
+                || track.is_some_and(|t| t.walk_tick != 0 || t.to_spot != 0));
+            let offsets = if foot_contact || unit.kind == KIND_VEHICLE || unit.air_height != 0
+            {
+                drive(unit.id)
+            } else {
+                None
+            };
+            let mut spot_offset = (0, 0);
             let (mx, my, elev, facing, frame, flash_q8) = match track {
                 Some(track) => {
                     let (mx, my, elev, facing, frame) = sample_track(track, tick, frac, unit);
-                    if unit.kind == KIND_INFANTRY && unit.air_height == 0 {
+                    if offsets.is_none() && unit.kind == KIND_INFANTRY && unit.air_height == 0 {
                         spot_offset = track.spot_offset(tick, frac);
                     }
                     if frame==0 {
@@ -359,14 +369,6 @@ impl Motion {
                     0u8,
                 ),
             };
-            // A vehicle can drive within one cell before its first grid step.
-            // The session supplies samples only while the drive is active.
-            let offsets = if unit.kind == KIND_VEHICLE || unit.air_height != 0
-                || (unit.kind == KIND_INFANTRY && unit.stride > 0) {
-                drive(unit.id)
-            } else {
-                None
-            };
             let mut map_foot = (mx, my);
             let (sx, sy, shadow_drop) = if unit.kind == KIND_INFANTRY && unit.air_height != 0 {
                 let ([a, b], _) = offsets.unwrap_or(([(0, 0); 2], None));
@@ -379,8 +381,6 @@ impl Motion {
             } else {
                 let (x, y) = match offsets {
                     Some(([from, to], floor)) => {
-                        // A walked stride already includes both sub-cell offsets.
-                        spot_offset = (0, 0);
                         map_foot = (
                             f64::from(unit.x) + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0,
                             f64::from(unit.y) + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0,
@@ -469,12 +469,24 @@ impl Motion {
         }
     }
 
+    fn sync_actions(track: &mut Track, tick: u32, unit: &UnitDto, walk: Option<(u32, u8)>) {
+        if let Some((age, facing)) = walk {
+            track.walk_tick = age.saturating_add(1);
+            track.facing = facing;
+            track.idle_since = tick;
+        } else if track.walk_tick != 0 {
+            track.idle_since = tick;
+            track.walk_tick = 0;
+        }
+        Self::sync_flash(track, tick, unit);
+    }
+
     fn sync_unit(
         &mut self,
         tick: u32,
         visit_id: u32,
         unit: &UnitDto,
-        spot: u8,
+        (spot, walk): (u8, Option<(u32, u8)>),
         deck: &mut impl FnMut(u32, i32, i32) -> u8,
     ) {
         let incoming = unit_type_key(unit);
@@ -490,7 +502,7 @@ impl Motion {
                 track.to_spot = spot;
                 track.idle_since=tick;
                 track.seen_gen = visit_id;
-                Self::sync_flash(track, tick, unit);
+                Self::sync_actions(track, tick, unit, walk);
                 return;
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
@@ -508,7 +520,7 @@ impl Motion {
                     track.stride_dur = 0;
                     track.from_elev = elev;
                 }
-                Self::sync_flash(track, tick, unit);
+                Self::sync_actions(track, tick, unit, walk);
                 return;
             }
             track.idle_since=tick;
@@ -533,7 +545,7 @@ impl Motion {
                 track.moving = false;
                 track.kind = kind;
                 // Same type (case-insensitive): keep stored uppercase String.
-                Self::sync_flash(track, tick, unit);
+                Self::sync_actions(track, tick, unit, walk);
                 return;
             }
             let old_x = track.cell_x;
@@ -583,7 +595,7 @@ impl Motion {
                 track.moving = true;
             }
             track.kind = kind;
-            Self::sync_flash(track, tick, unit);
+            Self::sync_actions(track, tick, unit, walk);
         } else {
             // First Track: optional barracks door seed when birth cell was skipped.
             let type_id = normalize_type_id(incoming);
@@ -629,7 +641,7 @@ impl Motion {
             track.to_spot = spot;
             track.idle_since = tick;
             track.seen_gen = visit_id;
-            Self::sync_flash(&mut track, tick, unit);
+            Self::sync_actions(&mut track, tick, unit, walk);
             self.tracks.insert(unit.id, track);
         }
     }
@@ -671,6 +683,7 @@ impl Track {
             to_spot: 0,
             start_tick: 0,
             idle_since: 0,
+            walk_tick: 0,
             stride_dur: 0,
             // TODO(compat): factory-trained units have no scene facing entry and
             // default north here. Replace when production facing is supplied.
@@ -703,6 +716,7 @@ impl Track {
             to_spot: 0,
             start_tick: seed.start_tick,
             idle_since: 0,
+            walk_tick: 0,
             stride_dur: seed.stride_dur,
             facing,
             moving: seed.moving,
@@ -752,18 +766,24 @@ fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f6
         f64::from(track.to_elev),
         t,
     );
-    let moving = track.moving && t < 1.0;
-    // Persist last travel facing through stop / stride cooldown (UnitDto has no face yet).
-    let facing = track.facing;
-    let frame = walk_frame(t, moving || (unit.stride > 0 && t < 1.0));
-    (mx, my, elev, facing, frame)
-}
-
-fn walk_frame(progress: f64, moving: bool) -> u32 {
-    if !moving || progress >= 1.0 {
-        return 0;
-    }
-    1 + ((progress * f64::from(WALK_FRAMES)).floor() as u32) % WALK_FRAMES
+    // Interpolation moves the feet, but never advances or ends an action.
+    let frame = if track.walk_tick != 0 {
+        track.walk_tick
+    } else if track.moving && unit.kind == KIND_INFANTRY && unit.stride > 0 {
+        // Snapshots without a walk clock only describe a single known leg.
+        u32::from(unit.stride_age) + 1
+    } else if track.moving && t < 1.0 {
+        // Vehicle track animation retains its travel-relative phase.
+        if unit.kind == KIND_VEHICLE {
+            const TRACK_PHASES: u32 = 6;
+            1 + (t * f64::from(TRACK_PHASES)) as u32
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    (mx, my, elev, track.facing, frame)
 }
 
 fn unit_type_key(unit: &UnitDto) -> &str {
@@ -1288,18 +1308,29 @@ mod tests {
             assert_eq!(face, want_face);
             assert_eq!(frame, 0, "walk frame resets on stand");
             assert_eq!(track.facing, want_face);
-            assert_eq!(walk_frame(1.0, false), 0);
         }
     }
 
     #[test]
-    fn walk_frame_uses_fixed_six_and_stops_at_zero() {
-        assert_eq!(WALK_FRAMES, 6);
-        assert_eq!(walk_frame(0.0, true), 1);
-        assert_eq!(walk_frame(0.5, true), 4);
-        assert_eq!(walk_frame(0.999, true), 6);
-        assert_eq!(walk_frame(1.0, true), 0);
-        assert_eq!(walk_frame(0.25, false), 0);
+    fn walking_phase_survives_hidden_steps_and_interpolation_but_not_a_stop() {
+        let mut motion = Motion::default();
+        let mut u = infantry(3, 9, 5);
+        u.stride = 25;
+        u.stride_age = 24;
+        let state = state_with(90, vec![u.clone()]);
+        motion.sync_snapshot(&state, |_, _, _| 0, |_| Some((2, Some((77, 6)))));
+        for alpha in [0.0, 0.25, 1.0] {
+            let (_, _, _, facing, phase) = sample_track(&motion.tracks[&3], 90, alpha, &u);
+            assert_eq!((facing, phase), (6, 78));
+        }
+        u.stride = 0;
+        u.stride_age = 0;
+        motion.sync_snapshot(&state_with(91, vec![u.clone()]), |_, _, _| 0,
+            |_| Some((2, Some((78, 6)))));
+        assert_eq!(sample_track(&motion.tracks[&3], 91, 0.0, &u).4, 79);
+        motion.update(&state_with(92, vec![u.clone()]));
+        assert_eq!(sample_track(&motion.tracks[&3], 92, 0.0, &u).4, 0);
+        assert_eq!(motion.tracks[&3].idle_since, 92);
     }
 
     #[test]
@@ -1786,11 +1817,29 @@ mod tests {
     }
 
     #[test]
+    fn waypoint_and_standing_use_the_same_subcell_height_as_the_last_stride() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let mut u = infantry(1, 4, 4);
+        let mut points = Vec::new();
+        for (tick, stride, age) in [(4, 3, Some(2)), (5, 0, Some(3)), (6, 0, None)] {
+            u.stride = stride;
+            let state = state_with(tick, vec![u.clone()]);
+            motion.sync_snapshot(&state, |_, _, _| 0, |_| Some((2, age.map(|n| (n, 2)))));
+            let pose = motion.sample_poses(&state, &land, (0, 0), 1.0, |_, _, _| 0,
+                |_| Some(([(64, -64); 2], Some([52, 52]))))[0];
+            assert_eq!(pose.frame != 0, age.is_some());
+            points.push((pose.x, pose.y));
+        }
+        assert_eq!(points, [(ORIGIN_X + 15, ORIGIN_Y + 112); 3]);
+    }
+
+    #[test]
     fn opening_infantry_have_distinct_pick_points_and_keep_them_until_departure() {
         let mut motion = Motion::default();
         let land = flat_land();
         let state = state_with(0, vec![infantry(1, 4, 4), infantry(2, 4, 4), infantry(3, 4, 4)]);
-        motion.sync_snapshot(&state, |_, _, _| 0, |id| Some(id as u8 + 1));
+        motion.sync_snapshot(&state, |_, _, _| 0, |id| Some((id as u8 + 1, None)));
         let (cx, cy) = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
         let poses = motion.poses(&state, &land, (0, 0), 0.0);
         assert_eq!(
@@ -1803,7 +1852,7 @@ mod tests {
         let mut walker = infantry(1, 5, 4);
         walker.stride = 4;
         let moving = state_with(1, vec![walker]);
-        motion.sync_snapshot(&moving, |_, _, _| 0, |_| Some(4));
+        motion.sync_snapshot(&moving, |_, _, _| 0, |_| Some((4, None)));
         let start = motion.poses(&moving, &land, (0, 0), 0.0)[0];
         assert_eq!((start.x, start.y), (poses[0].x, poses[0].y));
         let track = &motion.tracks[&1];

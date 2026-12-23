@@ -18,9 +18,33 @@ pub(in crate::battle) struct Walk {
     dx: i16,
     dy: i16,
     pace: u16,
+    facing: u8,
+    continues: bool,
+    /// Start of the current action, independent of the active cell reservation.
+    since: u32,
 }
 
 impl Walk {
+    pub(in crate::battle) fn restart_action(&mut self, tick: u32) {
+        self.since = tick;
+    }
+
+    fn movement_continues(
+        &self, order: crate::battle::Order, cell: (i32, i32),
+    ) -> bool {
+        use crate::battle::Order;
+        // A move may have been redirected after this spot was reserved.
+        match order {
+            Order::Move { x, y } => cell != (x, y),
+            Order::Idle => false,
+            _ => self.continues,
+        }
+    }
+
+    pub(in crate::battle) fn land(&mut self, order: crate::battle::Order, cell: (i32, i32)) {
+        self.continues = self.movement_continues(order, cell);
+    }
+
     pub(in crate::battle) fn advance(&mut self) {
         if self.pace == 0 {
             return;
@@ -66,6 +90,27 @@ impl Battle {
 
     pub(in crate::battle) fn walk_spot_offset(&self, ui: usize) -> (i32, i32) {
         offset(self.unit_sub_cell(self.units[ui].id).unwrap_or(0))
+    }
+
+    /// Elapsed simulation ticks and map octant of a continuous foot action.
+    /// Reaching a waypoint spends a tick without reserving the next spot.
+    /// A blocked next step has no action and a later departure starts fresh.
+    pub fn walk_action(&self, id: u32) -> Option<(u32, u8)> {
+        let i = self.index_of(id)?;
+        let a = &self.agents[i];
+        let walk = a.motion.walk?;
+        if walk.pace == 0 {
+            return None;
+        }
+        if a.move_cooldown == 0 {
+            let u = &self.units[i];
+            if a.motion.walk_arrival != self.tick || !walk.continues
+                || !walk.movement_continues(a.order, (u.x, u.y))
+            {
+                return None;
+            }
+        }
+        Some((self.tick.saturating_sub(walk.since), walk.facing))
     }
 
     pub(in crate::battle) fn walk_samples(&self, ui: usize) -> [(i16, i16); 2] {
@@ -163,7 +208,7 @@ impl Battle {
             dx: (unit.x - door.0) * 256 + x,
             dy: (unit.y - door.1) * 256 + y,
         };
-        self.commit_walk(ui, leg, false)
+        self.commit_walk(ui, leg, false, false)
     }
 
     pub(in crate::battle) fn commit_walk(
@@ -171,28 +216,33 @@ impl Battle {
         ui: usize,
         leg: WalkLeg,
         immediate: bool,
+        continues: bool,
     ) -> u16 {
         let agent = &self.agents[ui];
         let speed = agent.spec.map_or(0, |spec| spec.speed);
         let veteran = self.veteran_speed_at(ui);
         let speed = veteran.apply_u16(speed);
-        let speed = if agent.motion.panic {
-            speed.saturating_mul(2)
-        } else if agent.motion.posture.prone {
-            (u32::from(speed) * 2).div_ceil(3) as u16
-        } else {
-            speed
-        };
+        let speed = if agent.motion.panic { speed.saturating_mul(2) } else { speed };
         let scale = u64::from(agent.motion.scale);
         // The surface class decides whether the walker can enter. Once a
         // spot is reserved, the foot locomotor walks at unit speed, even
         // when the unit uses amphibious terrain costs for path selection.
         let pace = (u64::from(speed) * 256 / scale).clamp(1, u64::from(u16::MAX)) as i32;
+        // Reduce the integer lepton step, after converting the type speed.
+        let pace = if agent.motion.posture.prone { pace - pace / 3 } else { pace };
         let ticks = walk_ticks(leg.dx, leg.dy, pace);
+        let start = self.tick.saturating_sub(u32::from(immediate));
+        let since = agent.motion.walk
+            .filter(|w| w.continues && agent.motion.walk_arrival.saturating_add(1) == self.tick)
+            .map_or(start, |w| w.since);
+        let heading = super::bearing(leg.dx, leg.dy).wrapping_add(1024) >> 11;
         let mut walk = Walk {
             dx: leg.dx as i16,
             dy: leg.dy as i16,
             pace: pace as u16,
+            facing: ((heading + 2) / 4 % 8) as u8,
+            continues,
+            since,
         };
         // An immediate process reserved this spot before the regular walk
         // update. Spend that update on the stride, keeping its full duration.
