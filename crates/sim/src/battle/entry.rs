@@ -729,13 +729,9 @@ impl Battle {
     }
 
     fn start_facility_ingress(&mut self, ui: usize, ti: usize) -> bool {
-        let goal = if self.adjacent_to_capture_target(ui, ti) {
-            Some(self.entry_goal(ti))
-        } else {
-            self.ensure_occupancy();
-            self.ingress_approach_cell(ui, ti)
-        };
-        let Some((x, y)) = goal else { return false };
+        // The foundation is the destination throughout the mission. A separate
+        // perimeter order would split the route and force an extra turn.
+        let (x, y) = self.entry_goal(ti);
         self.clear_maneuver(ui);
         self.agents[ui].facility_ingress = Some(self.units[ti].id);
         self.begin_ingress(ui);
@@ -857,6 +853,19 @@ impl Battle {
                 }
                 continue;
             }
+            if self.agents[ui].facility_ingress == Some(pending.building) {
+                if !self.on_shelter_footprint(ui, ti) {
+                    i += 1;
+                    continue;
+                }
+                self.agents[ui].order = Order::Idle;
+                if self.agents[ui].move_cooldown != 0 {
+                    i += 1;
+                    continue;
+                }
+                self.finish_facility_ingress(i, ui, ti);
+                continue;
+            }
             if pending.kind == BuildingUse::TankBunker {
                 if !self.tick_berth(ui, ti, i) {
                     i += 1;
@@ -880,24 +889,6 @@ impl Battle {
                 } else {
                     self.clear_pending_at(i);
                 }
-                continue;
-            }
-            if matches!(pending.kind, BuildingUse::BioReactor | BuildingUse::Grinder)
-                && self.agents[ui].facility_ingress.is_some()
-            {
-                // The approach cell is only the last stop outside the building.
-                if !self.on_shelter_footprint(ui, ti) {
-                    let (x, y) = self.entry_goal(ti);
-                    self.agents[ui].order = Order::Move { x, y };
-                    i += 1;
-                    continue;
-                }
-                self.agents[ui].order = Order::Idle;
-                if self.agents[ui].move_cooldown != 0 {
-                    i += 1;
-                    continue;
-                }
-                self.finish_facility_ingress(i, ui, ti);
                 continue;
             }
             if pending.kind == BuildingUse::Hospital && self.hospital_waiting(pending.building, i) {
@@ -1700,6 +1691,46 @@ mod tests {
             "heal pulse fires once even without exit"
         );
         assert_eq!(b.entries.hospital.len(), 1, "job waits for a free cell");
+    }
+
+    #[test]
+    fn absorber_preserves_the_indoor_destination_until_the_first_foundation_landing() {
+        use crate::battle::{LocomotorKind, UnitSpec};
+        let mut b = Battle::new(
+            64, 80, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 51, 67),
+                u(2, SIDE_PLAYER, KIND_BASE, 53, 71),
+                u(3, SIDE_ENEMY, KIND_BASE, 63, 79),
+            ], open(64, 80),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 100, targets: 0, range_256: 0, damage: 0, rof: 0,
+            speed: 4, armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 2)]);
+        assert!(b.reserve_structure(2, 2, 2));
+        assert!(b.configure_quarters(2, Quarters { infantry_absorb: true, ..Default::default() }));
+        assert!(b.configure_lift(2, 2, 1, 1));
+        assert!(b.enter(&[1], 2, BuildingUse::BioReactor));
+        let mut path = Vec::new();
+        for _ in 0..220 {
+            b.tick();
+            if b.is_carried(1) { break; }
+            let walker = b.units[b.index_of(1).unwrap()];
+            let at = (walker.x, walker.y);
+            if path.last() != Some(&at) { path.push(at); }
+            assert!(!b.combat_visuals().iter().any(|v|
+                matches!(v.kind, crate::battle::CombatVisualKind::ReactorTransfer { .. })));
+        }
+        assert_eq!(path, [(51, 68), (51, 69), (52, 70), (53, 71)]);
+        assert!(b.is_carried(1));
+        assert!(!b.spawn_cell_open(53, 71, MOBILITY_LAND));
+        assert_eq!(b.combat_visuals().iter().filter(|v|
+            matches!(v.kind, crate::battle::CombatVisualKind::ReactorTransfer { entering: true, .. })
+        ).count(), 1);
     }
 
     fn busy_reactor() -> Battle {

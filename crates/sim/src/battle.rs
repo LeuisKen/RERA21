@@ -2600,6 +2600,9 @@ impl Battle {
                 }
                 if let Some(step) = station { return (Some(step), false); }
                 if let Some(step) = exit { return (Some(step), false); }
+                if let Some(target) = b.agents[ui].facility_ingress {
+                    return b.facility_step(ui, target);
+                }
                 match b.building_ingress_step(ui) {
                     Some(n) => (Some(n), true),
                     None => (b.next_step_ungated(ux, uy, gx, gy, uid), false),
@@ -2698,9 +2701,11 @@ impl Battle {
                 if station.is_none() {
                     self.note_turret_body_step(ui, dx, dy);
                 }
+                if walk.is_some() || self.agents[ui].facility_ingress.is_some() {
+                    self.consume_ground_step(ui);
+                }
                 self.agents[ui].move_cooldown = match walk {
                     Some(leg) => {
-                        self.consume_ground_step(ui);
                         self.commit_walk(ui, leg, immediate_walk)
                     }
                     None => self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting),
@@ -2727,6 +2732,10 @@ impl Battle {
                     }
                 }
             } else if matches!(self.agents[ui].order, Order::Move { .. }) {
+                // A reserved contact cannot settle in a formation slot.
+                if self.agents[ui].facility_ingress.is_some() {
+                    continue;
+                }
                 // Unreachable / blocked: settle near the order cell; keep far Move
                 // and all Attack/Guard for retry. Temporary far blocks must not drop orders.
                 let on_open = self.with_path_playable_gate(restrict, |b| {

@@ -65,6 +65,8 @@ pub(super) struct MoverFacts {
     pub(super) crush_walls: WallPass,
     sub: Option<u8>,
     walker_side: Option<u8>,
+    /// One-based occupancy mark, valid only for the current entry search.
+    facility: u32,
 }
 
 /// N,E,S,W then NE,SE,SW,NW. The one-based rank is the direction bias.
@@ -542,6 +544,28 @@ impl Battle {
         goal: (i32, i32),
         id: u32,
     ) -> Option<(i32, i32)> {
+        self.ground_route_step(start, goal, id, 0)
+    }
+
+    pub(super) fn facility_step(&mut self, ui: usize, target: u32) -> (Option<(i32, i32)>, bool) {
+        let Some(ti) = self.index_of(target) else { return (None, false) };
+        let u = self.units[ui];
+        let t = self.units[ti];
+        if t.hp <= 0 || t.side != u.side || self.on_shelter_footprint(ui, ti) {
+            return (None, false);
+        }
+        let step = self.ground_route_step((u.x, u.y), self.entry_goal(ti), u.id, ti as u32 + 1);
+        let entering = step.is_some_and(|(x, y)| self.cell_on_shelter(ti, x, y));
+        (step, entering)
+    }
+
+    fn ground_route_step(
+        &mut self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        id: u32,
+        facility: u32,
+    ) -> Option<(i32, i32)> {
         self.ground_path.following = None;
         self.ground_path.next_floor = None;
         if start == goal {
@@ -556,7 +580,8 @@ impl Battle {
             // Fly keeps the legacy 4-neighbour branch; this helper is ground-only.
             return None;
         }
-        let mover = self.ground_mover_at(id, mode, ui);
+        let mut mover = self.ground_mover_at(id, mode, ui);
+        mover.facility = facility;
         let dual = self.ground_path.terrain.is_some();
         // One fact generation per ground_step: neighbour standability / land speed
         // fill once per cell/deck; never carried into the next search.
@@ -566,7 +591,7 @@ impl Battle {
             let drive = self.is_ground_drive(i) && self.is_ship_drive(i);
             let foot = self.is_walking_infantry(i)
                 && self.agents[i].maneuver == super::maneuvers::Maneuver::WalkMove;
-            (drive || foot)
+            (drive || foot || facility != 0)
                 && (self.units[i].x, self.units[i].y) == start
                 && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
         });
@@ -647,6 +672,7 @@ impl Battle {
             infantry,
             crush_walls: self.path_wall_pass(ui),
             sub,
+            facility: 0,
             walker_side: ui.filter(|&i| infantry && self.is_walking_infantry(i))
                 .map(|i| self.units[i].side),
         }
@@ -1448,6 +1474,11 @@ impl Battle {
                 .deck_blocked(x, y, on_bridge, mover.id)
         {
             return (false, speed);
+        }
+        // Keep normal surface, deck and obstruction checks. No global
+        // occupancy changes are needed to plan up to the first contact.
+        if mover.facility != 0 && !on_bridge && self.layer_mark(cell, mover.mode) == mover.facility {
+            return (true, speed);
         }
         if let Some(side) = mover.walker_side {
             let upper = on_bridge && self.high_deck_at(cell);

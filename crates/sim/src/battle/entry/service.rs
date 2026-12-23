@@ -33,6 +33,7 @@ impl Battle {
             && let Some(ui) = self.index_of(pending.unit)
             && self.agents[ui].facility_ingress.take().is_some()
         {
+            self.ground_path.discard_route(pending.unit);
             self.agents[ui].ingress_visit = 0;
             if let Some(ti) = self.index_of(pending.building)
                 && self.on_shelter_footprint(ui, ti)
