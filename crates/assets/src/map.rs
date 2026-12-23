@@ -247,7 +247,9 @@ fn decode_tiles(compressed: &[u8], width: usize, height: usize) -> Result<Vec<Ma
         if dx < 0 || dy < 0 {
             continue;
         }
-        if dx >= width_i.saturating_mul(2) || dy >= height_i.saturating_mul(2) {
+        // dx == grid_w would alias into column 0 of the next row via index_of,
+        // so the row bound is grid_w, not 2 * width.
+        if dx >= grid_w as i32 || dy >= height_i.saturating_mul(2) {
             continue;
         }
         let slot = index_of(dx as usize, (dy as usize) / 2, grid_w)?;
@@ -933,6 +935,33 @@ mod tests {
         assert_eq!(placed.sub, 4);
         assert_eq!(placed.z, 9);
         assert!(map.tiles.iter().any(|t| t.index == 0 && t.z == 0));
+    }
+
+    #[test]
+    fn rejects_tile_dx_at_grid_width_instead_of_aliasing_next_row() {
+        // width=2 height=2 => grid_w=3, 6 slots. rx-ry == width yields
+        // dx = 2*width-1 = grid_w, which must be rejected rather than written
+        // into column 0 of the next row (slot 3).
+        let mut raw = vec![0u8; 11 * 6 + 4];
+        raw[..11].copy_from_slice(&tile_bytes(3, 1, 9, 4, 9));
+        let iso = b64(&format5_chunk(&lzo_literals(&raw), raw.len()));
+        let ini = map_ini(2, 2, "SNOW", &[(0, &iso)], "", None);
+        let map = Map::parse(ini.as_bytes()).expect("parse");
+        assert_eq!(map.tiles.len(), 6);
+        assert!(map.tiles.iter().all(|t| t.dx < 3 && t.index != 9));
+        // Slot 3 (row 1, column 0) keeps its canonical empty-slot fill.
+        assert_eq!(
+            map.tiles[3],
+            MapTile {
+                rx: 2,
+                ry: 3,
+                dx: 0,
+                dy: 2,
+                index: 0,
+                sub: 0,
+                z: 0,
+            }
+        );
     }
 
     #[test]
