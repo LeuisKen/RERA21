@@ -67,6 +67,7 @@ struct UnitSounds {
     ambient: Option<Id>,
     create: Option<Id>,
     reports: [[Option<Reports>; 2]; 2],
+    occupy: Option<Box<[Option<Reports>; 2]>>,
     gunner: Box<[[Option<Reports>; 2]]>,
     rotary: Option<usize>,
     spawned: bool,
@@ -84,6 +85,14 @@ impl UnitSounds {
             Some(i) => self.gunner.get(usize::from(i)),
             None => self.reports.get(usize::from(slot)),
         }?;
+        Self::variant(pair, elite, variant)
+    }
+
+    fn occupied_report(&self, elite: bool, variant: u16) -> Option<Id> {
+        Self::variant(self.occupy.as_deref()?, elite, variant)
+    }
+
+    fn variant(pair: &[Option<Reports>; 2], elite: bool, variant: u16) -> Option<Id> {
         match pair[usize::from(elite)].as_deref()? {
             [] => None,
             [only] => *only,
@@ -430,6 +439,19 @@ impl Cues {
             let enabled = |key| value(props, key).is_some_and(|v| {
                 v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") || v == "1"
             });
+            if enabled("Occupier") {
+                let occupy = value(props, "OccupyWeapon").unwrap_or("");
+                let upgraded = value(props, "EliteOccupyWeapon").unwrap_or("");
+                let crew = [false, true].map(|elite| {
+                    let name = rera21_match::rules::crew_occupy_weapon_name(
+                        occupy, upgraded, value(props, "Primary").unwrap_or(""),
+                        value(props, "ElitePrimary").unwrap_or(""), elite,
+                    )?;
+                    get(&reports, &name).cloned()
+                });
+                sounds.occupy = Some(Box::new(crew));
+                found = true;
+            }
             if enabled("Gunner") {
                 let count = value(props, "WeaponCount").and_then(|v| v.parse::<u8>().ok()).unwrap_or_default();
                 sounds.gunner = (1..=count).map(|n| {
@@ -696,6 +718,7 @@ impl Audio {
             {
                 result.eva = Some("eva_newrallypointestablished");
             }
+            Place { .. } if !session.local_is_observer() => result.general = Some("buildingslam"),
             Stop { .. } => result.general = Some("stopsound"),
             Guard { .. } => result.general = Some("guardsound"),
             Scatter { .. } => result.general = Some("scattersound"),
@@ -1316,6 +1339,14 @@ impl Audio {
         land: &Terrain,
         cam: (i32, i32),
     ) {
+        for &(plane, [x, y, h]) in batch.chute_cues() {
+            let Some(&id) = self.cues.general.get("chutesound") else { break };
+            let z = h + i32::from(land.z_at((x + 128).div_euclid(256), (y + 128).div_euclid(256))) * 104;
+            let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
+            if let Some(p) = self.projected(id, Origin::Actor(plane), (wx - cam.0, wy - cam.1)) {
+                self.send(Command::Play(p));
+            }
+        }
         for (shot, source) in batch.weapon_cues() {
             let sounds = if let Some(name) = source {
                 self.cues.units.get(name)
@@ -1327,7 +1358,11 @@ impl Audio {
                 None
             };
             let report = sounds.and_then(|s| {
-                s.report(shot.slot, shot.elite, shot.gunner_mode, shot.variant)
+                if shot.occupant {
+                    s.occupied_report(shot.elite, shot.variant)
+                } else {
+                    s.report(shot.slot, shot.elite, shot.gunner_mode, shot.variant)
+                }
             });
             self.at(report, Origin::Actor(shot.from), shot.x, shot.y, land, cam);
         }

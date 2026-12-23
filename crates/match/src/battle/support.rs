@@ -1174,8 +1174,11 @@ impl Support {
 
     /// Active player descents; `None` when empty (caller omits JSON field).
     pub(super) fn descents(&self, battle: &Battle, vision: Option<&super::VisionState>) -> Option<Box<[DescentView]>> {
-        self.flights.descents(|d| super::sight_contributor(battle, d.side)
-            || vision.is_none_or(|v| v.is_explored(d.x, d.y)))
+        self.flights.descents(|d| Self::visible_descent(d, battle, vision))
+    }
+
+    pub(super) fn visible_descent(d: &DescentView, battle: &Battle, vision: Option<&super::VisionState>) -> bool {
+        super::sight_contributor(battle, d.side) || vision.is_none_or(|v| v.is_explored(d.x, d.y))
     }
 
     fn ingest_weapons(&mut self, index: &HashMap<String, &[(String, String)]>, rules: Option<&Rules>) {

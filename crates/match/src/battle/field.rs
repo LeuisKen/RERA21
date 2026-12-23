@@ -423,6 +423,12 @@ impl FieldHost {
 }
 
 impl super::BattleSession {
+    /// The authored sprite stays under unexplored shroud until the cell is revealed.
+    pub fn scenery_visible(&self, x: i32, y: i32) -> bool {
+        self.battle.as_ref().and_then(|b| b.terrain_grid())
+            .is_none_or(|grid| !grid.object_destroyed(x, y) || !self.explored_cell(x, y))
+    }
+
     /// Live state of a destructible map wall. Keep the authored frame for
     /// unbound terrain, other overlay types and cells still under shroud.
     pub fn wall_overlay(&self, x: i32, y: i32, id: u8) -> Option<bool> {

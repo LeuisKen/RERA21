@@ -1677,9 +1677,9 @@ impl Battle {
     }
 
     /// Rotate the first passenger of `carrier` to the end of that building's queue.
-    pub(super) fn cycle_occupant(&mut self, carrier: u32) {
+    pub(super) fn cycle_occupant(&mut self, carrier: u32) -> bool {
         let Some(i) = self.transport.firing_occupant(carrier) else {
-            return;
+            return false;
         };
         let entry = self.transport.cargo.remove(i);
         let insert_at = self
@@ -1690,6 +1690,7 @@ impl Battle {
             .map(|j| j + 1)
             .unwrap_or(self.transport.cargo.len());
         self.transport.cargo.insert(insert_at, entry);
+        true
     }
 
     fn restore_passenger(&mut self, unit: Unit, agent: Agent, ability: UnitAbility, x: i32, y: i32) {

@@ -90,6 +90,20 @@ pub(crate) struct SkirmishMember {
     pub(crate) index: Option<u16>,
 }
 
+/// Map structures may have no ownership or entry interaction. Their
+/// selection flag controls the UI, independently of receiving damage.
+pub fn civilian_structure(rules: &crate::mission::Sections, name: &str) -> bool {
+    let Some(entries) = rules.get(name)
+        .or_else(|| rules.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v))
+    else { return false };
+    let field = |key: &str| entries.iter().rev().find(|(k,_)| k.eq_ignore_ascii_case(key))
+        .map_or("", |(_,v)| v.trim());
+    let yes = |key| parse_bool(field(key), false);
+    (yes("Insignificant") || yes("Nominal") || parse_i32_floor(field("TechLevel")).is_some_and(|n| n < 0))
+        && parse_i32_floor(field("Strength")).is_some_and(|hp| hp > 0)
+        && !yes("Wall") && !yes("Immune") && !yes("InvisibleInGame")
+}
+
 /// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
 #[derive(Debug)]
 pub struct Rules {
@@ -351,6 +365,7 @@ impl Rules {
         for (i, (key, techno)) in by_id.iter_mut().enumerate() {
             let idx = i.min(usize::from(u16::MAX)) as u16;
             techno.index = idx;
+            techno.quarters.building_reports = base_game && techno.quarters.capacity != 0;
             index_keys.push(key.clone());
         }
         let crash_payloads = by_id.values()
@@ -5846,6 +5861,9 @@ mod tests {
         let rules = Rules::new(&ini);
         let civ = rules.get("CIVH").unwrap();
         assert_eq!(civ.quarters.capacity, 10);
+        assert!(!civ.quarters.building_reports);
+        let base = Rules::for_session(&ini, false, true);
+        assert!(base.get("CIVH").unwrap().quarters.building_reports);
         assert!(civ.quarters.can_fire); // missing CanOccupyFire → RA2
         assert_eq!(civ.quarters.red_percent, 40);
         assert!(!civ.quarters.occupier);

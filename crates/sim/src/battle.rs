@@ -433,6 +433,8 @@ pub struct ShotEffect {
     /// Firing type and lifetime sound variant. A secondary visual, such as
     /// a reflected beam, has no independent weapon release.
     pub report: Option<(u16, u16)>,
+    /// Rank of the infantryman using an occupied firing port on this release.
+    pub occupant_elite: Option<bool>,
     /// Local clock handle for this contact animation. Zero means no timer.
     pub animation_id: u64,
     pub elite: bool,
@@ -529,8 +531,8 @@ enum Order {
         x: i32,
         y: i32,
     },
-    /// Fire at a fixed cell, independent of objects entering or leaving it.
-    AttackGround { x: i32, y: i32 },
+    /// A live scenery target expires on destruction. Empty ground keeps firing.
+    AttackGround { x: i32, y: i32, scenery: bool },
     /// Manual or scripted attack: may chase out of current weapon range.
     Attack {
         target: u32,
@@ -1665,7 +1667,7 @@ impl Battle {
                     u32::from(scripted),
                 ],
                 Order::Move { x, y } => [2, x as u32, y as u32],
-                Order::AttackGround { x, y } => [3, x as u32, y as u32],
+                Order::AttackGround { x, y, scenery } => [if scenery { 8 } else { 3 }, x as u32, y as u32],
                 Order::Attack { target } => [4, target, 0],
                 Order::Repair { target } => [5, target, 0],
                 Order::Guard { target } => [6, target, 0],
@@ -1673,6 +1675,13 @@ impl Battle {
             };
             for word in words {
                 mix(word);
+            }
+        }
+        if let Some(grid) = self.terrain_grid() {
+            for piece in grid.objects() {
+                mix(piece.x as u32);
+                mix(piece.y as u32);
+                mix(piece.hp as u32);
             }
         }
         result
@@ -2075,7 +2084,7 @@ impl Battle {
                 maneuvers::Maneuver::GuardMove | maneuvers::Maneuver::C4Retreat { .. }) => None,
             Order::Attack { .. } if self.agents[i].maneuver == maneuvers::Maneuver::C4Planted => None,
             Order::Move { x, y } => Some(OrderTarget::Move { x, y }),
-            Order::AttackGround { x, y } => Some(OrderTarget::AttackGround { x, y }),
+            Order::AttackGround { x, y, .. } => Some(OrderTarget::AttackGround { x, y }),
             Order::Repair { target } => {
                 let ti = self.index_of(target)?;
                 self.repair_weapon(i, ti).map(|_| OrderTarget::Repair { target })
@@ -2535,7 +2544,13 @@ impl Battle {
                     }
                 }
                 Order::Repair { target } => self.repair_destination(ui, target),
-                Order::AttackGround { x, y } => self.ground_firing_destination(ui, x, y),
+                Order::AttackGround { x, y, scenery } => {
+                    if scenery && !self.has_scenery(x, y) {
+                        self.release_weapon_contact(ui);
+                        continue;
+                    }
+                    self.ground_firing_destination(ui, x, y)
+                }
                 Order::Unfold { side, facing, scripted } => {
                     if self.units[ui].side != side || self.is_controlled(self.units[ui].id) {
                         self.agents[ui].order = Order::Idle;
@@ -2873,7 +2888,11 @@ impl Battle {
             return;
         }
         let target = match self.weapon_order(ui) {
-            Order::AttackGround { x, y } => {
+            Order::AttackGround { x, y, scenery } => {
+                if scenery && !self.has_scenery(x, y) {
+                    self.release_weapon_contact(ui);
+                    return;
+                }
                 self.collect_ground_shot(ui, x, y);
                 return;
             }

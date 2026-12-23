@@ -169,7 +169,7 @@ impl Battle {
             return false;
         }
         let target = match self.agents[ui].order {
-            Order::AttackGround { x, y } => return self.in_ground_range(ui, x, y),
+            Order::AttackGround { x, y, .. } => return self.in_ground_range(ui, x, y),
             Order::Attack { target } | Order::Guard { target } => target,
             _ => return false,
         };

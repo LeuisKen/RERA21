@@ -546,7 +546,7 @@ impl Input {
                 use rera21_match::battle::MemberAction::*;
                 return TargetAction::Group(match action {
                     Fire => Icon::Attack,
-                    NoFire => Icon::Blocked,
+                    NoFire | Approach => Icon::Blocked,
                     NoEnter if session.engineer_service_site(t.id) => Icon::Repair(false),
                     NoEnter => Icon::NoEnter,
                     Repair => Icon::EngineerRepair,
@@ -584,10 +584,13 @@ impl Input {
             if t.kind == KIND_BASE && session.can_garrison(ids, t.id) {
                 return TargetAction::Garrison;
             }
-            if t.side == SIDE_NEUTRAL && t.kind == KIND_BASE
-                && matches!(session.group_pointer(ids, t.id), Some(rera21_match::battle::MemberAction::Fire))
-            {
-                return TargetAction::Group(crate::cursor::Icon::Attack);
+            if t.side == SIDE_NEUTRAL && t.kind == KIND_BASE {
+                use rera21_match::battle::MemberAction;
+                match session.group_pointer(ids, t.id) {
+                    Some(MemberAction::Fire) => return TargetAction::Group(crate::cursor::Icon::Attack),
+                    Some(MemberAction::Approach) => return TargetAction::Group(crate::cursor::Icon::Blocked),
+                    _ => {}
+                }
             }
             if ids == [t.id] {
                 if t.kind == KIND_BASE && let Some(promote) = session.primary_action(t.id) {

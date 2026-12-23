@@ -225,7 +225,7 @@ impl BattleSession {
                 }
             }
             if field.tiberium_growth
-                && state.surface(p) != MineralSurface::Blocked
+                && state.surface(b, p) != MineralSurface::Blocked
                 && field.stock(p) < FULL
                 && settings.rates[k].growth.active()
             {
@@ -319,8 +319,10 @@ impl Field {
     fn kind(&self, p: Cell) -> Option<usize> {
         self.settings.kind(*self.ids.get(&p)?)
     }
-    fn surface(&self, (x, y): Cell) -> MineralSurface {
-        if x < 0 || x >= self.width || y < 0 {
+    fn surface(&self, b: &Battle, (x, y): Cell) -> MineralSurface {
+        if x < 0 || x >= self.width || y < 0
+            || b.terrain_grid().and_then(|g| g.get(x,y)).is_some_and(|tile| tile.terrain_object)
+        {
             return MineralSurface::Blocked;
         }
         self.terrain
@@ -333,7 +335,7 @@ impl Field {
         (self.settings.spreads
             && self.settings.rates[k].spread.active()
             && field.stock(p) > 1 + (k / 2) as i32
-            && self.surface(p) != MineralSurface::Blocked
+            && self.surface(b, p) != MineralSurface::Blocked
             && b.mineral_occupant(p.0, p.1).is_none())
         .then_some(k)
     }
@@ -356,7 +358,7 @@ impl Field {
                 continue;
             }
             let mut stock = field.stock(p);
-            if stock < FULL && self.surface(p) != MineralSurface::Blocked {
+            if stock < FULL && self.surface(b, p) != MineralSurface::Blocked {
                 stock += 1;
                 field.ore.insert(p, stock);
                 field
@@ -378,7 +380,7 @@ impl Field {
             let Some(p) = q.spread.pop() else { break };
             let around = neighbors(p);
             let targets = around.map(|c| {
-                self.surface(c) == MineralSurface::Spread
+                self.surface(b, c) == MineralSurface::Spread
                     && !field.ore.contains_key(&c)
                     && b.mineral_occupant(c.0, c.1) != Some(2)
             });

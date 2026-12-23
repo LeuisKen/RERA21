@@ -49,6 +49,8 @@ fn table() -> Cues {
     let rules = Ini::parse(
         b"[AudioVisual]
 BuildingDamageSound=Hurt
+BuildingSlam=Metal
+ChuteSound=Engine
 ConditionRed=20%
 [Basic]
 Report=Gun
@@ -87,6 +89,11 @@ Primary=Mixed
 Gunner=yes
 WeaponCount=1
 Weapon1=Mixed
+[Occupant]
+Occupier=yes
+Primary=Basic
+OccupyWeapon=Mixed
+EliteOccupyWeapon=SilentWeapon
 [Other]
 Weapon1=Basic
 EliteWeapon1=SilentWeapon
@@ -120,6 +127,18 @@ fn binding_keeps_silent_slots_and_explicit_elite_weapons() {
     assert_eq!(gunner.report(0, true, Some(2), 0), Some(0));
     assert_eq!(gunner.report(0, true, Some(3), 0), None);
     assert_eq!(&*cues.explosions["vehicle"], &[None, Some(7)]);
+}
+
+#[test]
+fn occupied_reports_use_the_firing_crew_and_preserve_silent_slots() {
+    let cues = table();
+    assert_eq!(cues.general["buildingslam"], 5);
+    assert_eq!(cues.general["chutesound"], 3);
+    let crew = &cues.units["occupant"];
+    assert_eq!(crew.occupied_report(false, 2), Some(1));
+    assert_eq!(crew.occupied_report(false, 1), None);
+    assert_eq!(crew.occupied_report(true, 0), None);
+    assert_eq!(crew.report(0, false, None, 1), Some(0));
 }
 
 #[test]
@@ -237,6 +256,11 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     let drone = &cues.units["robo"];
     assert!(drone.powered_unit);
     for (slot, name) in [
+        (cues.general.get("buildingslam").copied(), "PlaceBuilding"),
+        (cues.general.get("chutesound").copied(), "ParachuteDrop"),
+        (cues.units["e1"].occupied_report(false, 0), "AlliedOccupiedAttack"),
+        (cues.units["e2"].occupied_report(true, 0), "SovietOccupiedAttack"),
+        (cues.units["init"].occupied_report(true, 0), "InitiateAttack"),
         (drone.offline_select, "RobotTankSelectDeactivated"),
         (drone.activate, "RobotTankOnline"),
         (drone.deactivate, "RobotTankOffline"),

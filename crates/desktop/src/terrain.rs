@@ -524,7 +524,6 @@ impl Terrain {
         height: i32,
         rules: &rera21_assets::ini::Ini,
         playable: &[bool],
-        terrain_objects: &[(i32, i32, u8)],
     ) -> Vec<rera21_match::battle::MineralSurface> {
         use rera21_match::battle::MineralSurface::{Blocked, Source, Spread};
         let buildable = rera21_match::rules::buildable_terrain(|section| {
@@ -556,11 +555,6 @@ impl Terrain {
                 && matches!(surface[i], Spread)
             {
                 surface[i] = Source;
-            }
-        }
-        for &(x, y, _) in terrain_objects {
-            if let Some(i) = index(x, y) {
-                surface[i] = Blocked;
             }
         }
         surface
@@ -1404,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn ore_spread_requires_both_land_and_tileset_and_respects_occupation() {
+    fn ore_spread_static_surface_respects_land_tileset_and_overlays() {
         use rera21_match::battle::MineralSurface::{Blocked, Source, Spread};
         let mut land = terrain_with_cells((41..50).map(|x| (x, 50, 0, 1)).collect());
         for cell in &mut land.cells {
@@ -1418,9 +1412,9 @@ mod tests {
         let mut mask = vec![true; 100 * 100];
         mask[5047] = false;
         let rules = rera21_assets::ini::Ini::parse(b"[Clear]\nBuildable=yes\n").unwrap();
-        let cells = land.mineral_surface(100, 100, &rules, &mask, &[(48, 50, 1)]);
+        let cells = land.mineral_surface(100, 100, &rules, &mask);
         assert_eq!(cells[5040..5050], [
-            Blocked, Spread, Source, Blocked, Source, Source, Source, Source, Blocked, Spread,
+            Blocked, Spread, Source, Blocked, Source, Source, Source, Source, Spread, Spread,
         ]);
     }
 

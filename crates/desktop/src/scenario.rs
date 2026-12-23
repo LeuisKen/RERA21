@@ -264,7 +264,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     let levels = collect_ground_levels(&land.map, width, height);
     let playable = collect_playable_mask(&land, width, height);
     let mineral_surface = (!ore.is_empty()).then(|| {
-        land.mineral_surface(width, height, &hud_rules, &playable, &terrain_objects)
+        land.mineral_surface(width, height, &hud_rules, &playable)
     });
     let terrain = collect_terrain_bytes(&land, width, height);
     let overlays = collect_overlay_seed(&land.map, width, height);
@@ -391,7 +391,8 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
 }
 
 /// Resolve the ground slots once, using the rules and art for this scenario.
-fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&Sections>) -> Vec<(i32, i32, u8)> {
+fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&Sections>) -> Vec<rera21_match::battle::TerrainObject> {
+    use rera21_match::battle::{TerrainObject, armor_index};
     let Some(entries) = ini.section("Terrain") else { return Vec::new() };
     let Some(types) = find_section_key(rules, "TerrainTypes").and_then(|k| rules.get(k)) else {
         return Vec::new();
@@ -420,18 +421,20 @@ fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&S
             (3, 5) => (4, 2),
             _ => continue,
         };
-        by_name.insert(name.to_ascii_uppercase(), (mask as u8, size));
+        let field = |key| section_field(Some(rules), name, key).map(str::trim);
+        by_name.insert(name.to_ascii_uppercase(), TerrainObject {
+            x: 0, y: 0, width: size.0 as u8, height: size.1 as u8, mask: mask as u8,
+            armor: armor_index(field("Armor").unwrap_or("wood")),
+            hp: field("Strength").and_then(|v| v.parse().ok()).unwrap_or(-1),
+            immune: field("Immune").is_some_and(sites::flag_yes),
+        });
     }
     let mut out = Vec::with_capacity(entries.len());
     for (location, name) in entries {
         let Ok(packed) = location.trim().parse::<i32>() else { continue };
         if packed <= 0 { continue; }
-        let Some(&(bits, (w, h))) = by_name.get(&name.trim().to_ascii_uppercase()) else { continue };
-        for dy in 0..h {
-            for dx in 0..w {
-                out.push((packed % 1000 + dx, packed / 1000 + dy, bits));
-            }
-        }
+        let Some(&piece) = by_name.get(&name.trim().to_ascii_uppercase()) else { continue };
+        out.push(TerrainObject { x: packed % 1000, y: packed / 1000, ..piece });
     }
     out
 }
@@ -1338,7 +1341,12 @@ fn merge_art_foundations(
                     entries.push(("BuildupFrames".into(), frames.to_string()));
                 }
             }
-            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp", "Height", "ToOverlay", "DamageLevels"] {
+            if !entries.iter().any(|(key, _)| key.eq_ignore_ascii_case("Height")) {
+                let raw = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case("Height"))
+                    .map(|(_, value)| value.as_str());
+                entries.push(("Height".into(), crate::art::parse_building_height(raw).to_string()));
+            }
+            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp", "ToOverlay", "DamageLevels"] {
                 if entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
                     continue;
                 }
@@ -2694,6 +2702,7 @@ mod tests {
         });
         assert_eq!(section_field(Some(&bound), "SITE", "BuildupFrames"), Some("14"));
         assert_eq!(section_field(Some(&bound), "SITE", "Foundation"), Some("2x3"));
+        assert_eq!(section_field(Some(&bound), "SITE", "Height"), Some("2"));
     }
 
     #[test]
@@ -3218,10 +3227,14 @@ mod tests {
         let rules = Ini::parse(b"[TerrainTypes]\n0=OAK\n1=PINE\n2=BUSH\n[OAK]\nTemperateOccupationBits=12\nSnowOccupationBits=-2\n[BUSH]\nTemperateOccupationBits=8\n").unwrap();
         let map = Ini::parse(b"[Terrain]\n75089=Oak\n77087=PINE\nBAD=OAK\n-2=OAK\n4009=BAD\n5009=BUSH\n").unwrap();
         let rules = ini_to_sections(&rules);
-        assert_eq!(terrain_occupation(&map, &rules, "URBAN", None), [(89, 75, 4), (87, 77, 7), (9, 5, 0)]);
+        let cells = |theater| terrain_occupation(&map, &rules, theater, None).into_iter()
+            .map(|p| (p.x, p.y, p.mask)).collect::<Vec<_>>();
+        assert_eq!(cells("URBAN"), [(89, 75, 4), (87, 77, 7), (9, 5, 0)]);
         let art = ini_to_sections(&Ini::parse(b"[PINE]\nFoundation=2x1\n").unwrap());
-        assert_eq!(terrain_occupation(&map, &rules, "URBAN", Some(&art))[2], (88, 77, 7));
-        assert_eq!(terrain_occupation(&map, &rules, "snow", None), [(89, 75, 6), (87, 77, 7), (9, 5, 7)]);
+        let pine = terrain_occupation(&map, &rules, "URBAN", Some(&art))[1];
+        assert_eq!((pine.x, pine.y, pine.width, pine.height, pine.mask), (87, 77, 2, 1, 7));
+        assert_eq!((pine.armor, pine.hp, pine.immune), (6, -1, false));
+        assert_eq!(cells("snow"), [(89, 75, 6), (87, 77, 7), (9, 5, 7)]);
     }
 
     #[test]

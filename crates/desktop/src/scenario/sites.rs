@@ -2,7 +2,7 @@
 //!
 //! Capturable pads (`Capturable=yes`, no garrison capacity) and occupiable
 //! shelters (`CanBeOccupied=yes` with `MaxNumberOccupants` in 1..=255) become
-//! real battle entities. Ordinary civilian props stay decor-only. Successful
+//! real battle entities, as do damageable civilian structures. Successful
 //! placements call [`Terrain::mark_site`] for later dedup / interaction; they
 //! never rewrite terrain blocked masks.
 
@@ -23,6 +23,7 @@ enum SiteClass {
     BridgeHut,
     Shelter,
     Capturable,
+    Civilian,
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +297,7 @@ fn classify_site(rules: &Sections, type_id: &str) -> Option<SiteClass> {
     if flag_yes(super::section_field(Some(rules), type_id, "Capturable").unwrap_or("")) {
         return Some(SiteClass::Capturable);
     }
-    None
+    rera21_match::rules::civilian_structure(rules, type_id).then_some(SiteClass::Civilian)
 }
 
 fn shelter_capacity(rules: &Sections, type_id: &str) -> i32 {
@@ -421,7 +422,7 @@ fn is_neutral_house(owner: &str) -> bool {
     )
 }
 
-fn flag_yes(raw: &str) -> bool {
+pub(super) fn flag_yes(raw: &str) -> bool {
     let v = raw.trim().to_ascii_lowercase();
     v == "yes" || v == "1" || v == "true" || v == "on"
 }
@@ -514,6 +515,23 @@ mod tests {
             ],
         )]);
         assert!(!is_excluded_light(&hut, "CABHUT"));
+    }
+
+    #[test]
+    fn civilian_damage_is_independent_of_selection_and_garrison() {
+        let rules = rules_with(&[
+            ("SILO", &[("Strength", "400"), ("TechLevel", "-1"), ("Selectable", "no")]),
+            ("PIPE", &[("Strength", "10"), ("Insignificant", "yes"), ("Selectable", "no")]),
+            ("LIGHT", &[("Strength", "10"), ("Nominal", "yes"), ("InvisibleInGame", "yes")]),
+            ("WALL", &[("Strength", "10"), ("Nominal", "yes"), ("Wall", "yes")]),
+            ("STONE", &[("Strength", "10"), ("Nominal", "yes"), ("Immune", "yes")]),
+        ]);
+        for name in ["silo", "PIPE"] {
+            assert_eq!(classify_site(&rules, name), Some(SiteClass::Civilian));
+        }
+        for name in ["LIGHT", "WALL", "STONE"] {
+            assert_eq!(classify_site(&rules, name), None);
+        }
     }
 
     #[test]

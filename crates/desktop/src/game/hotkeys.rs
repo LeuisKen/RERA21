@@ -204,7 +204,16 @@ impl Game {
             }
             Tab(_) | ToggleRepair | ToggleSell | SidebarUp | SidebarDown => {
                 let tab = self.hud.active_tab;
-                self.hud.sidebar_command(cmd, &mut self.input);
+                if let Tab(index) = cmd {
+                    if let Some(state) = self.state.as_ref()
+                        && self.hud.tab_hotkey(index, state, &mut self.input)
+                    {
+                        // An earlier button-down cannot confirm a newly armed placement.
+                        self.abort_field_gesture();
+                    }
+                } else {
+                    self.hud.sidebar_command(cmd, &mut self.input);
+                }
                 if self.hud.active_tab != tab { self.audio.general("guitabsound"); }
             }
             AllToCheer => {

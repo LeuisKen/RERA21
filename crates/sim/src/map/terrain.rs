@@ -5,6 +5,9 @@
 //! Call chain mirrored from baseline `Terrain` / `TileOccupation` / `TerrainRules`
 //! (passable speed, bridge vs ground nodes, elevation links, wall crush, sub-cells).
 
+mod objects;
+pub use objects::TerrainObject;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -265,6 +268,7 @@ pub struct Grid {
     width: u16,
     height: u16,
     cells: Vec<Cell>,
+    objects: objects::Objects,
     speeds: LandSpeeds,
     /// Skip the additional connectivity profile on maps without soft walls.
     crushable_walls: usize,
@@ -392,6 +396,7 @@ impl Grid {
         self.width = width;
         self.height = height;
         self.cells = vec![Cell::default(); n];
+        self.objects = objects::Objects::default();
         self.crushable_walls = 0;
         self.generation = self.generation.wrapping_add(1);
     }

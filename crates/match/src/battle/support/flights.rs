@@ -31,6 +31,9 @@ pub struct DescentView {
     held_at: Option<u32>,
     #[serde(skip)]
     activation: u64,
+    /// Transport centre on the release visit, before steering and door offset.
+    #[serde(skip)]
+    pub(in crate::battle) source: (u32, [i32; 3]),
     #[serde(skip)]
     report: u16,
 }
@@ -370,12 +373,12 @@ impl Flights {
                     self.active[index].visit = tick.saturating_add(1);
                 } else {
                     let f = &mut self.active[index];
-                    let [x, y, _] = battle.airlift_position(id, None).unwrap();
+                    let centre @ [x, y, _] = battle.airlift_position(id, None).unwrap();
                     let near =
                         in_drop_range((x, y), f.target, rules.general.paradrop.radius_leptons);
                     let delay = if stage == Some(AirliftStage::Releasing) && near {
                         let cells = reserved.get_or_insert_with(|| descent_cells(&self.descents));
-                        if let Some(drop) = release(battle, rules, cells, f, tick) {
+                        if let Some(drop) = release(battle, rules, cells, f, tick, centre) {
                             self.next_landing =
                                 Some(self.next_landing.map_or(drop.end, |due| due.min(drop.end)));
                             self.descents.push(drop);
@@ -430,6 +433,7 @@ fn release(
     reserved: &mut BTreeSet<(i32, i32)>,
     f: &mut Flight,
     tick: u32,
+    centre: [i32; 3],
 ) -> Option<DescentView> {
     let [wx, wy, height] = battle.airlift_position(f.plane, Some(f.right))?;
     let p = ((wx + 128).div_euclid(256), (wy + 128).div_euclid(256));
@@ -449,6 +453,7 @@ fn release(
     let fall_speed = rules.general.paradrop.fall_speed;
     let end = tick.saturating_add(DescentView::landing_delay(height, fall_speed));
     Some(DescentView {
+        source: (f.plane, centre),
         report: f.reports.disembark().unwrap_or_default(),
         activation: battle.reserve_object_visit(),
         held_at: None,
@@ -936,6 +941,8 @@ mod tests {
         assert_eq!(flights.descents.len(), 1);
         let d = &flights.descents[0];
         assert_eq!(d.start, blocked_tick + DROP_INTERVAL);
+        assert_eq!(d.source, (plane, b.airlift_position(plane, None).unwrap()));
+        assert_ne!(d.source.1, b.airlift_position(plane, Some(false)).unwrap());
         assert_eq!((d.x, d.y), expected);
         assert_eq!((d.x, d.y), (d.from_x, d.from_y));
         assert!(flights.active[0].right);
@@ -980,6 +987,7 @@ mod tests {
             from_y: 24,
             spot: 4,
             report: 0,
+            source: (5, [6144, 6144, 1500]),
             activation: 1,
             held_at: None,
             start: 0,
@@ -988,6 +996,8 @@ mod tests {
             fall_speed: 3,
         });
         session.refresh_session_vision();
+        session.collect_tick_fx(&mut Vec::new(), &mut Vec::new());
+        assert_eq!(session.round_batch().chute_cues(), &[(5, [6144, 6144, 1500])]);
         assert_eq!(session.sight_scratch.len(), 1);
         for plane in [
             session.vision.as_ref().unwrap(),
@@ -1000,6 +1010,9 @@ mod tests {
         assert_eq!(session.support.released_at(1).count(), 0);
         session.support.flights.descents[0].side = 1;
         session.refresh_session_vision();
+        session.chute_cues.clear();
+        session.collect_tick_fx(&mut Vec::new(), &mut Vec::new());
+        assert!(session.round_batch().chute_cues().is_empty());
         assert!(session.sight_scratch.is_empty());
     }
 
@@ -1014,6 +1027,7 @@ mod tests {
             from_y: 2,
             spot: 4,
             report: 0,
+            source: (5, [6144, 6144, 1500]),
             activation: 0,
             held_at: None,
             start: 100,

@@ -75,7 +75,7 @@ impl CameoStripOrder {
     }
 }
 
-fn card_visible(card: &Card, tab: u8, queues: &[QueueView], current: Option<&Current>) -> bool {
+pub(super) fn card_visible(card: &Card, tab: u8, queues: &[QueueView], current: Option<&Current>) -> bool {
     sidebar_tab(card.tab) == tab
         && (card.unlocked
             || if queues.is_empty() {

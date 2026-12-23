@@ -628,8 +628,8 @@ pub fn elite_weapon_pair(
     Some((p, if secondary.is_some() { Some(s) } else { None }, pb, sb))
 }
 
-/// YR garrison crew weapon swap: elite rank prefers EliteOccupyWeapon, else OccupyWeapon,
-/// else Primary / ElitePrimary. Empty names are skipped. `elite` is veteran rank ≥ Elite.
+/// Select the rank-specific occupied weapon. An empty slot uses the
+/// infantryman's own primary weapon at that rank.
 pub fn crew_occupy_weapon_name(
     occupy: &str,
     elite_occupy: &str,
@@ -653,7 +653,6 @@ pub fn crew_occupy_weapon_name(
     if elite {
         pick(elite_occupy)
             .or_else(|| pick(elite_primary))
-            .or_else(|| pick(occupy))
             .or_else(|| pick(primary))
     } else {
         pick(occupy).or_else(|| pick(primary))
@@ -764,6 +763,7 @@ pub(crate) fn resolve_weapon(
     // A carrier may have replaced the payload without changing the projectile.
     let flag = |key| parse_bool(lookup.value(&weapon.warhead, key).unwrap_or(""), false);
     weapon.ballistics.wall = flag("Wall");
+    weapon.ballistics.wood = flag("Wood");
     weapon.ballistics.wall_absolute = flag("WallAbsoluteDestroyer");
     Some(weapon)
 }
@@ -1356,6 +1356,10 @@ mod tests {
 
     #[test]
     fn crew_occupy_weapon_swaps_on_elite() {
+        assert_eq!(
+            super::crew_occupy_weapon_name("OccupyGun", "", "M1", "", true).as_deref(),
+            Some("M1")
+        );
         assert_eq!(
             super::crew_occupy_weapon_name("OccupyGun", "EliteGun", "M1", "EliteM1", false)
                 .as_deref(),

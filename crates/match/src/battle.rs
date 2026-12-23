@@ -87,7 +87,7 @@ pub use opening::{
     plan_opening_at, reorder_starts_farthest,
 };
 pub use settlement::{ExitKind, LifeEvent};
-pub use rera21_sim::map::terrain::ramp_rise;
+pub use rera21_sim::map::terrain::{TerrainObject, ramp_rise};
 pub use rera21_sim::battle::Ballistics;
 pub use rera21_sim::battle::{PowerupKind, PowerPhase, BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
@@ -629,7 +629,7 @@ pub struct NativeOpening<'a> {
     /// Sparse non-flat TMP shapes in map coordinates.
     pub ramps: Vec<(i32, i32, u8)>,
     /// Terrain objects with ground occupation, independent of the surface and deck.
-    pub terrain_objects: Vec<(i32, i32, u8)>,
+    pub terrain_objects: Vec<TerrainObject>,
     /// Authored overlays `(x, y, id, value)` for walls / bridges / ore marks.
     pub overlays: Vec<(i32, i32, u16, u8)>,
     /// Authored smudges `(x, y, kind, w, h, crater, burn)`.
@@ -727,6 +727,7 @@ pub struct WeaponCue {
     pub elite: bool,
     pub gunner_mode: Option<u8>,
     pub variant: u16,
+    pub occupant: bool,
     type_key: u16,
 }
 
@@ -738,7 +739,8 @@ impl WeaponCue {
         let (type_key, variant) = event.effect.report?;
         Some(Self {
             tick: visible.tick, from: visible.from, x: visible.x, y: visible.y,
-            slot: visible.slot, elite: visible.elite, gunner_mode: visible.gunner_mode,
+            slot: visible.slot, elite: event.effect.occupant_elite.unwrap_or(visible.elite),
+            occupant: event.effect.occupant_elite.is_some(), gunner_mode: visible.gunner_mode,
             variant, type_key,
         })
     }
@@ -764,6 +766,11 @@ impl RoundBatch<'_> {
                 .and_then(|index| rules?.key_by_index(index));
             (cue, key)
         })
+    }
+
+    /// Successful releases only. Landing or later sight must not replay one.
+    pub fn chute_cues(&self) -> &[(u32, [i32; 3])] {
+        &self.session.chute_cues
     }
 
     /// Only a shot on the current step can share the actor's live action.
@@ -820,6 +827,7 @@ pub struct BattleSession {
     round_holds: Vec<RoundHold>,
     rider_shots: Vec<(u32, u32, u16)>,
     weapon_cues: Vec<WeaponCue>,
+    chute_cues: Vec<(u32, [i32; 3])>,
     wake_samples: Vec<WakeSample>,
     fragment_effects: Vec<FragmentEffect>,
     ground_marks: GroundMarks,
@@ -909,6 +917,7 @@ impl Default for BattleSession {
             round_holds: Vec::new(),
             rider_shots: Vec::new(),
             weapon_cues: Vec::new(),
+            chute_cues: Vec::new(),
             wake_samples: Vec::new(),
             fragment_effects: Vec::new(),
             ground_marks: GroundMarks::default(),
@@ -2768,8 +2777,12 @@ impl BattleSession {
                 for (x,y,shape) in ramps {
                     if let Some(cell) = grid.get_mut(x,y) { cell.ramp = shape; }
                 }
-                for (x, y, mask) in terrain_objects {
-                    grid.set_occupy_bits(x, y, mask);
+                let tree_hp = rules.as_ref().map_or(0, |r| r.general.tree_strength);
+                for mut piece in terrain_objects {
+                    if piece.hp == -1 {
+                        piece.hp = tree_hp;
+                    }
+                    grid.place_object(piece);
                 }
             }
         }
@@ -3053,6 +3066,7 @@ impl BattleSession {
         self.round_holds.clear();
         self.rider_shots.clear();
         self.weapon_cues.clear();
+        self.chute_cues.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
         self.stock = stock;
@@ -3210,6 +3224,7 @@ impl BattleSession {
         self.round_holds.clear();
         self.rider_shots.clear();
         self.weapon_cues.clear();
+        self.chute_cues.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
         let mut shots = Vec::new();
@@ -3740,6 +3755,11 @@ impl BattleSession {
         let mut losses = battle.take_combat_losses();
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
+        for (drop, _) in self.support.released_at(battle.tick_count()) {
+            if support::Support::visible_descent(drop, battle, vision) {
+                self.chute_cues.push(drop.source);
+            }
+        }
         for &effect in battle.fragment_effects() {
             let [x, y, _] = effect.position;
             if vision.is_none_or(|v| v.is_explored((x + 128).div_euclid(256), (y + 128).div_euclid(256))) {
@@ -7034,7 +7054,7 @@ fn prepare_battle(
             return Err("invalid_layout");
         }
         if unit.side == SIDE_NEUTRAL && unit.kind == 2 {
-            // Neutral buildings must expose a real interaction in their rules.
+            // Neutral buildings must expose a map interaction in their rules.
             // A bridge repair hut admits an engineer even at full health.
             let Some(rules) = rules else {
                 return Err("invalid_units");
@@ -7050,7 +7070,9 @@ fn prepare_battle(
             }
             let shelter = techno.quarters.capacity > 0;
             let capturable_site = techno.special.capturable && techno.quarters.capacity == 0;
-            if !shelter && !capturable_site && !techno.quarters.bridge_repair_hut {
+            if !shelter && !capturable_site && !techno.quarters.bridge_repair_hut
+                && !req.rules.as_ref().is_some_and(|sections| crate::rules::civilian_structure(sections, tid))
+            {
                 return Err("invalid_units");
             }
             let (w, h) = resolve_start_foundation(foundation, Some(techno), tid, unit.kind);
@@ -7847,7 +7869,7 @@ fn verses_array(verses: &[i32]) -> [i32; VERSE_SLOTS] {
     out
 }
 
-fn armor_index(name: &str) -> u8 {
+pub fn armor_index(name: &str) -> u8 {
     match name.trim().to_ascii_lowercase().as_str() {
         "flak" => 1,
         "plate" => 2,
@@ -11271,7 +11293,7 @@ mod tests {
         assert!(shots.is_empty());
         assert_eq!(reports, [WeaponCue {
             tick: 5, from: 1, x: 1, y: 1, slot: 1, elite: true,
-            gunner_mode: Some(4), variant: 57, type_key: 12,
+            gunner_mode: Some(4), variant: 57, occupant: false, type_key: 12,
         }]);
     }
 

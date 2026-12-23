@@ -832,7 +832,7 @@ impl Battle {
                         }
                         _ => rest,
                     },
-                    Order::AttackGround { x, y } => {
+                    Order::AttackGround { x, y, .. } => {
                         let u = self.units[ui];
                         let (dx, dy) = (x - u.x, y - u.y);
                         if u.kind == KIND_BASE {
@@ -897,7 +897,7 @@ impl Battle {
             if body.drive.remaining != 0 || (body.scripted && body.turning) {
                 continue;
             }
-            let (x, y) = if let Order::AttackGround { x, y } = self.agents[ui].order {
+            let (x, y) = if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
                 if !self.in_ground_range(ui, x, y)
                     || self.ground_weapon(ui, x, y).is_some_and(|(slot,_)|
                         self.agents[ui].ballistics[usize::from(slot)].omni_fire)

@@ -886,6 +886,47 @@ impl Hud {
         self.radar_events.active().last().map(|a|(a.x,a.y))
     }
 
+    /// Keyboard tab commands also pick up a completed structure, even on the
+    /// current tab or when the ready button is scrolled out of view.
+    /// Returns true only when starting a new placement gesture.
+    pub(crate) fn tab_hotkey(&mut self, tab: u8, state: &BattleResponse, input: &mut Input) -> bool {
+        let BattleResponse::State { catalog, queues, current, support, .. } = state else {
+            return false;
+        };
+        let queues = queues.as_deref().unwrap_or_default();
+        let current = current.as_deref();
+        let has_support = support.as_deref().is_some_and(|items| !items.is_empty());
+        if !(tab == TAB_DEFENSE && has_support)
+            && !catalog.iter().any(|c| cameo::card_visible(c, tab, queues, current))
+        {
+            return false;
+        }
+        self.sync_active_tab(!catalog.is_empty(), has_support);
+        self.sidebar_command(crate::commands::Command::Tab(tab), input);
+        if !matches!(tab, TAB_STRUCTURES | TAB_DEFENSE) || matches!(input.mode, Mode::Place(_)) {
+            return false;
+        }
+        // The single-head view is only authoritative for snapshots without queues.
+        let ready = if queues.is_empty() {
+            current.filter(|head| head.ready)
+        } else {
+            queues.iter().find(|q| q.tab == tab && q.head.ready).map(|q| &q.head)
+        };
+        let Some(card) = ready.and_then(|head| {
+            catalog.iter().find(|c| c.tab == tab && same_type_id(&c.type_id, &head.type_id))
+        }) else {
+            return false;
+        };
+        self.pending_pause.remove(&card.type_id);
+        Self::begin_placement(input, card.type_id.clone());
+        true
+    }
+
+    fn begin_placement(input: &mut Input, type_id: String) {
+        input.replace_selection([]);
+        input.mode = Mode::Place(type_id);
+    }
+
     pub(crate) fn sidebar_command(&mut self,cmd:crate::commands::Command,input:&mut Input){
         use crate::commands::Command;
         match cmd {
@@ -951,7 +992,7 @@ impl Hud {
                 self.pending_pause.remove(&type_id);
                 let ready = overlay.is_head && overlay.head.is_some_and(|h| h.ready);
                 if ready {
-                    input.mode = Mode::Place(type_id);
+                    Self::begin_placement(input, type_id);
                     return None;
                 }
                 // Start / resume leaves placement (ready card re-enters Place later).
@@ -5036,6 +5077,97 @@ mod tests {
             };
         }
         state
+    }
+
+    #[test]
+    fn tab_hotkey_picks_the_right_ready_queue_without_replacing_a_live_placement() {
+        let state = state_with_queues(
+            vec![
+                structures_card("GAPOWR"),
+                Card { tab: TAB_DEFENSE, unlocked: false, enabled: false, ..structures_card("GAWALL") },
+            ],
+            Some(head_current("GAPOWR", 0, 10, true)),
+            vec![
+                QueueView {
+                    tab: TAB_STRUCTURES,
+                    head: head_current("GAPOWR", 0, 10, true),
+                    paused: false,
+                    items: vec!["GAPOWR".into()],
+                },
+                QueueView {
+                    tab: TAB_DEFENSE,
+                    head: head_current("GAWALL", 0, 10, true),
+                    paused: false,
+                    items: vec!["GAWALL".into()],
+                },
+            ],
+        );
+        let mut hud = Hud::default();
+        let mut input = Input::default();
+        input.replace_selection([5]);
+        assert!(hud.tab_hotkey(TAB_DEFENSE, &state, &mut input));
+        assert_eq!(hud.active_tab, TAB_DEFENSE);
+        assert_eq!(input.mode, Mode::Place("GAWALL".into()));
+        assert!(input.selected.is_empty());
+        assert!(!hud.tab_hotkey(TAB_STRUCTURES, &state, &mut input));
+        assert_eq!(hud.active_tab, TAB_STRUCTURES);
+        assert_eq!(input.mode, Mode::Place("GAWALL".into()));
+        input.cancel();
+        hud.page_offset = 2;
+        assert!(hud.tab_hotkey(TAB_STRUCTURES, &state, &mut input));
+        assert_eq!(hud.page_offset, 2);
+        assert_eq!(input.mode, Mode::Place("GAPOWR".into()));
+    }
+
+    #[test]
+    fn tab_hotkey_ignores_stale_current_and_only_places_matching_legacy_head() {
+        let mut state = state_with_queues(
+            vec![structures_card("GAPOWR"), Card { tab: TAB_DEFENSE, ..structures_card("GAWALL") }],
+            Some(head_current("GAPOWR", 0, 10, true)),
+            vec![QueueView {
+                tab: TAB_STRUCTURES,
+                head: head_current("GAPOWR", 2, 10, false),
+                paused: true,
+                items: vec!["GAPOWR".into()],
+            }],
+        );
+        let mut hud = Hud::default();
+        let mut input = Input::default();
+        hud.tab_hotkey(TAB_STRUCTURES, &state, &mut input);
+        assert_eq!(input.mode, Mode::Normal);
+        if let BattleResponse::State { queues, .. } = &mut state {
+            *queues = None;
+        }
+        hud.tab_hotkey(TAB_DEFENSE, &state, &mut input);
+        assert_eq!(input.mode, Mode::Normal);
+        hud.tab_hotkey(TAB_STRUCTURES, &state, &mut input);
+        assert_eq!(input.mode, Mode::Place("GAPOWR".into()));
+    }
+
+    #[test]
+    fn tab_hotkey_only_navigates_populated_mobile_and_support_tabs() {
+        let mut state = state_with_queues(
+            vec![
+                aircraft_card("ORCA", true),
+                Card { kind: 0, tab: TAB_INFANTRY, ..vehicle_card("E1", true) },
+            ],
+            None,
+            vec![],
+        );
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(Box::new([support_view("ParaDrop", "PDROP", 0, 10, true, false)]));
+        }
+        let mut hud = Hud::default();
+        let mut input = Input::default();
+        input.replace_selection([5]);
+        for tab in [TAB_INFANTRY, TAB_VEHICLE, TAB_DEFENSE] {
+            hud.tab_hotkey(tab, &state, &mut input);
+            assert_eq!(hud.active_tab, tab);
+            assert_eq!(input.mode, Mode::Normal);
+            assert_eq!(input.selected, [5]);
+        }
+        hud.tab_hotkey(TAB_STRUCTURES, &state, &mut input);
+        assert_eq!(hud.active_tab, TAB_DEFENSE);
     }
 
     #[test]

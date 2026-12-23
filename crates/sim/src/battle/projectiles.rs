@@ -123,6 +123,7 @@ pub struct Ballistics {
     pub subject_to_walls: bool,
     pub wall: bool,
     pub wall_absolute: bool,
+    pub wood: bool,
     /// Vertical acceleration of shells or the first drop of an invisible round.
     pub gravity: u16,
     pub instant: InstantAim,
@@ -864,10 +865,23 @@ impl Battle {
             || self.abilities.rows.get(ai).map_or(0, |row| row.type_key),
             |(row, _)| row.type_key,
         );
-        let report = Some((source, shooter.report_variant));
+        // A shelter owns the projectile but the infantryman at the current
+        // firing port owns its report. The queue rotates immediately after launch.
+        let crew = if rider.is_none() && self.is_shelter_unit(ai)
+            && shooter.quarters.as_ref().is_some_and(|q| q.can_fire && !q.building_reports)
+        {
+            self.transport.firing_occupant(from_id).map(|i| self.transport.rider_combat(i))
+        } else {
+            None
+        };
+        let report = Some(crew.map_or((source, shooter.report_variant), |(r, a)| {
+            (r.type_key, a.report_variant)
+        }));
+        let occupant_elite = crew.map(|(r, _)| r.veteran.level == super::VeteranLevel::Elite);
         let laser = self.focus_laser(ai, ballistics.laser_id, slot, &mut damage);
         let effect = ShotEffect {
             report,
+            occupant_elite,
             animation_id: 0,
             rotary_pair,
             elite,
@@ -912,6 +926,7 @@ impl Battle {
         impact.subject_to_walls |= ballistics.subject_to_walls;
         impact.wall |= ballistics.wall;
         impact.wall_absolute |= ballistics.wall_absolute;
+        impact.wood |= ballistics.wood;
 
         let (mut aim_x, mut aim_y) = cell;
         let mut scattered = self.flak_aim(
@@ -1454,8 +1469,9 @@ impl Battle {
             return false;
         }
         let target = match self.agents[ui].order {
-            Order::AttackGround { x, y } => {
-                return self.agents[ui].burst.target == 0 && self.ground_weapon(ui, x, y).is_some();
+            Order::AttackGround { x, y, scenery } => {
+                return self.agents[ui].burst.target == 0 && (!scenery || self.has_scenery(x,y))
+                    && self.ground_weapon(ui, x, y).is_some();
             }
             Order::Attack { target } | Order::Guard { target } => target,
             _ => return false,
@@ -1613,6 +1629,7 @@ impl Battle {
             anim: flight.anim,
             effect: ShotEffect {
                 report: None,
+                occupant_elite: None,
                 animation_id: 0,
                 rotary_pair: None,
                 elite: flight.elite,
@@ -1772,6 +1789,9 @@ impl Battle {
         } else {
             None
         };
+        if !effects.psychedelic && flight.wood && flight.damage > 0 {
+            self.scenery_blast(flight, impact_x, impact_y);
+        }
         if !effects.psychedelic && (flight.wall || flight.wall_absolute || flight.wood) {
             let damage = if flight.wall_absolute { -1 } else { flight.damage };
             self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
@@ -2312,6 +2332,47 @@ impl Battle {
                 self.scenario_rng.range(1..=u32::from(strength)) < flight.damage as u32
             }
             None => true,
+        }
+    }
+
+    fn scenery_blast(&mut self, flight: &Flight, x: i32, y: i32) {
+        let Some(grid) = self.terrain_grid() else { return };
+        if grid.objects().is_empty() {
+            return;
+        }
+        let point = flight.missile.map(|m| m.position).or(flight.contact_point)
+            .unwrap_or_else(|| self.missile_target(None, x, y));
+        let floor = self.missile_target(None, x, y);
+        if grid.get(x, y).is_some_and(|c| c.is_high_bridge())
+            && (flight.collision == ImpactCollision::OnBridge || point[2] > floor[2].saturating_add(128))
+        {
+            return;
+        }
+        let radius = (i32::from(flight.spread_256) + 253) / 256;
+        let mut opened = false;
+        for cy in y.saturating_sub(radius)..=y.saturating_add(radius) {
+            for cx in x.saturating_sub(radius)..=x.saturating_add(radius) {
+                let Some(piece) = self.terrain_grid().and_then(|g| g.object_at(cx, cy)) else { continue };
+                if piece.immune || piece.nearest(x, y) != (cx, cy) {
+                    continue;
+                }
+                let dist = if (x, y) == (cx, cy) && point[2] <= floor[2].saturating_add(2 * super::LEVEL_HEIGHT as i32) {
+                    0
+                } else {
+                    scatter::distance(point, self.missile_target(None, cx, cy))
+                };
+                if dist > u32::from(flight.spread_256) {
+                    continue;
+                }
+                let verse = flight.verses[usize::from(piece.armor.min(10))];
+                let damage = scatter::damage(flight.damage, dist, flight.spread_256, flight.edge_1000, verse);
+                if damage > 0 && let Some(grid) = self.terrain_grid_mut() {
+                    opened |= grid.hurt_object(cx, cy, damage);
+                }
+            }
+        }
+        if opened {
+            self.invalidate_path_caches();
         }
     }
 

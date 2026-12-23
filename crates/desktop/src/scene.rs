@@ -173,7 +173,7 @@ pub fn draw(
     let Some(snap) = Snapshot::from(state) else {
         art.beams.clear();
         decks.paint_before(c, i32::MAX, None);
-        decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
+        decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows(), session);
         fog.apply(c);
         draw_cursors(c, land, state, input, cam, &[], session);
         draw_marquee(c, input.drag);
@@ -216,7 +216,7 @@ pub fn draw(
         c, lib, art, &snap, input, poses, drawn, session, land, cam, decor, &mut decks,
     );
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
-    decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
+    decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows(), session);
     if let Some(session) = session {
         art.paint_refinery_smoke(c, lib, land, cam, session);
         art.paint_gas(c, lib, cam, session);
@@ -353,6 +353,27 @@ struct UnitMark {
     at: (i32, i32),
     infantry: bool,
     rank: u8,
+}
+
+impl UnitMark {
+    /// The visible roster and the viewer's intelligence determine rank disclosure.
+    /// A temporary change of sprite never changes the owner's insignia.
+    fn from_visible(
+        session: &BattleSession,
+        unit: &UnitDto,
+        pose: &Pose,
+    ) -> Option<(Self, Option<u32>)> {
+        if unit.kind == KIND_BASE {
+            return None;
+        }
+        let (rank, age) = session.rank_insignia(unit)?;
+        let mark = Self {
+            at: (pose.x, pose.y),
+            infantry: unit.kind == KIND_INFANTRY,
+            rank,
+        };
+        Some((mark, age))
+    }
 }
 
 struct UnitMarkers<'a> {
@@ -515,17 +536,9 @@ fn draw_units<'a>(
             air_pending = false;
         }
         let mut flash = pose.flash_q8;
-        if unit.kind != KIND_BASE
-            && let Some(session) = session
-            && let Some((rank, age)) = session.rank_insignia(unit)
-            && !session.camouflage(unit.id).is_some_and(|form| form.terrain.is_some())
-        {
+        if let Some((mark, age)) = session.and_then(|s| UnitMark::from_visible(s, unit, pose)) {
             flash = flash.max(art.pips.highlight(age));
-            markers.status.push(UnitMark {
-                at: (pose.x, pose.y),
-                infantry: unit.kind == KIND_INFANTRY,
-                rank,
-            });
+            markers.status.push(mark);
         }
         // Product already painted between factory door layers (any depth order).
         if door_skip.contains(&unit.id) {
@@ -2440,6 +2453,46 @@ mod tests {
         let (order, _) = visible_order(&poses, &units, &art, |_| false);
         let pairs: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
         assert_eq!(pairs, [(5, 5), (1, 1), (7, 7)]);
+    }
+
+    #[test]
+    fn camouflage_keeps_the_owners_rank_without_revealing_the_opponent() {
+        use rera21_match::battle::Request;
+
+        let mut session = BattleSession::new();
+        let start = serde_json::json!({
+            "op": "start", "profileId": "yuri", "shroud": true,
+            "width": 12, "height": 12, "blocked": [],
+            "rules": {
+                "General": [["DefaultMirageDisguises", "BUSH"]],
+                "VehicleTypes": [["0", "MASK"]],
+                "MASK": [
+                    ["Strength", "300"], ["Speed", "6"], ["Sight", "6"],
+                    ["CanDisguise", "yes"], ["DisguiseWhenStill", "yes"]
+                ]
+            },
+            "types": {"1": "MASK", "2": "MASK"},
+            "mapVeterancy": [[1, 100], [2, 200]],
+            "units": [
+                {"id":1, "side":0, "kind":1, "x":4, "y":4, "hp":240},
+                {"id":2, "side":1, "kind":1, "x":7, "y":4, "hp":240}
+            ]
+        });
+        let started = session.handle(&serde_json::to_vec(&start).unwrap());
+        assert!(matches!(started, BattleResponse::State { .. }), "{started:?}");
+        let art = Art::bare_beams_host();
+        let poses = [pick_pose(1, 100, 120), pick_pose(2, 190, 165)];
+        for (ticks, appearance) in [(1, None), (8, Some("BUSH"))] {
+            let state = session.dispatch(Request::Step { ticks, selected: vec![] });
+            let snap = Snapshot::from(&state).expect("battle");
+            assert_eq!(session.camouflage(1).unwrap().terrain, appearance);
+            assert_eq!(session.terrain_images().count(), 1);
+            let (order, _) = visible_order(&poses, snap.units, &art, |_| false);
+            assert_eq!(order.len(), 1);
+            let (pose, unit) = order[0];
+            let (mark, age) = UnitMark::from_visible(&session, unit, pose).unwrap();
+            assert_eq!((mark.rank, mark.at, age), (1, (100, 120), None));
+        }
     }
 
     #[test]

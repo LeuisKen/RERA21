@@ -17,7 +17,7 @@ use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use crate::terrain::Terrain;
 use alpha::{
-    AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items, draw_alphas,
+    AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items,
 };
 use lighting::{
     Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items,
@@ -138,6 +138,7 @@ impl Anchor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OverlayState {
     Cached,
+    Terrain,
     Bridge { authored: bool },
     Wall(u8),
 }
@@ -487,7 +488,7 @@ impl Decor {
                 // different masks, even if they share the same source frame.
                 frames[body].cache_upright();
                 items.push(DrawItem {
-                    overlay: OverlayState::Cached,
+                    overlay: OverlayState::Terrain,
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
@@ -818,7 +819,7 @@ impl Decor {
         cam: (i32, i32),
         state: Option<&BattleResponse>,
     ) {
-        self.draw_visible_lights(c, land, cam, state, &[]);
+        self.draw_visible_lights(c, land, cam, state, &[], None);
     }
 
     /// Paint cached ground lamps and AlphaImage sprites into the battle
@@ -835,9 +836,10 @@ impl Decor {
         cam: (i32, i32),
         state: Option<&BattleResponse>,
         visible_rows: &[(u16, u16)],
+        session: Option<&BattleSession>,
     ) {
         draw_lamp_items(&self.lamps, &self.lamps.items, c, land, cam, visible_rows);
-        draw_alphas(&self.alphas, c, land, cam);
+        draw_alpha_items(&self.alphas, &self.alphas.items, c, land, cam, session);
         let Some(state) = state else {
             return;
         };
@@ -873,7 +875,7 @@ impl Decor {
             live.key = Some(key);
         }
         draw_lamp_items(&self.lamps, &live.items, c, land, cam, visible_rows);
-        draw_alpha_items(&self.alphas, &live.alphas, c, land, cam);
+        draw_alpha_items(&self.alphas, &live.alphas, c, land, cam, None);
     }
 
     /// Resolve only culled-in items. A removed piece must skip the entire
@@ -885,6 +887,7 @@ impl Decor {
     ) -> Option<bridges::Frame> {
         let (x, y) = (item.cell_rx, item.cell_ry);
         match (item.overlay, session) {
+            (OverlayState::Terrain, Some(session)) if !session.scenery_visible(x, y) => return None,
             (OverlayState::Bridge { authored }, session) => {
                 if let Some((id, data, alive)) = session.and_then(|s| s.bridge_overlay(x, y)) {
                     return self.bridges.lookup(x, y, id, data, alive);

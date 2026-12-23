@@ -138,6 +138,10 @@ impl Battle {
         self.clear_to_cell(from.0, from.1, from.2, (x, y), gun)
     }
 
+    pub(super) fn has_scenery(&self, x: i32, y: i32) -> bool {
+        self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|c| c.terrain_object)
+    }
+
     pub(super) fn order_ground_one(&mut self, id: u32, x: i32, y: i32) -> bool {
         if self.ground_attack_reach(&[id], x, y).is_none() {
             return false;
@@ -147,7 +151,8 @@ impl Battle {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
-        self.assign_attack_order(ui, Order::AttackGround { x, y });
+        let scenery = self.has_scenery(x, y);
+        self.assign_attack_order(ui, Order::AttackGround { x, y, scenery });
         let a = &mut self.agents[ui];
         a.garrison_target = None;
         a.sleeping = false;
@@ -322,6 +327,56 @@ mod tests {
         assert_eq!(b.units[1].hp, 240);
         b.order_stop(&[1]);
         assert_eq!(b.player_order_target(1), None);
+    }
+
+    #[test]
+    fn shared_scenery_health_gates_damage_and_reopens_every_cell() {
+        use crate::combat::debris::Blast;
+        use crate::map::terrain::{Grid, TerrainObject};
+
+        let mut b = scene();
+        let mut grid = Grid::default();
+        grid.resize(20, 20);
+        let piece = TerrainObject {
+            x: 7, y: 4, width: 2, height: 1, mask: 4, hp: 40, armor: 6, immune: false,
+        };
+        assert!(grid.place_object(piece));
+        assert!(!grid.place_object(TerrainObject { x: 6, ..piece }));
+        assert!(!grid.get(6, 4).unwrap().terrain_object);
+        assert!(grid.place_object(TerrainObject { y: 5, immune: true, ..piece }));
+        let generation = grid.generation();
+        assert!(b.bind_terrain(grid));
+        assert_eq!(b.island_id(7, 4, false, 1), None);
+        assert!(b.order_ground_one(1, 8, 4));
+        let before = b.save_stamp();
+        let mut blast = Blast { damage: 40, spread_256: 384, edge_1000: 1000, ..Blast::default() };
+        blast.verses[6] = 500;
+        b.detonate_power(0, 1, (7, 4), blast, Default::default());
+        assert_eq!(before, b.save_stamp(), "a non-wood hit must leave scenery alone");
+        blast.wood = true;
+        b.detonate_power(0, 1, (7, 4), blast, Default::default());
+        assert_ne!(before, b.save_stamp());
+        let grid = b.terrain_grid().unwrap();
+        assert_eq!(grid.object_at(8, 4).unwrap().hp, 20);
+        assert_eq!(grid.generation(), generation);
+        assert!(grid.get(8, 4).unwrap().object_blocks(false));
+        assert!(!grid.get(8, 4).unwrap().object_blocks(true));
+        b.detonate_power(0, 1, (8, 4), blast, Default::default());
+        let grid = b.terrain_grid().unwrap();
+        assert_eq!(grid.generation(), generation + 1);
+        for x in [7, 8] {
+            let cell = grid.get(x, 4).unwrap();
+            assert!(!cell.terrain_object);
+            assert_eq!(cell.occupy_bits, 0);
+            assert!(grid.object_at(x, 4).is_none());
+            assert_eq!(grid.object_at(x, 5).unwrap().hp, 40);
+        }
+        assert!(b.island_id(7, 4, false, 1).is_some());
+        b.tick();
+        assert_eq!(b.player_order_target(1), None);
+        assert!(b.order_ground_one(1, 8, 4));
+        b.tick();
+        assert_eq!(b.player_order_target(1), Some(OrderTarget::AttackGround { x: 8, y: 4 }));
     }
 
     #[test]

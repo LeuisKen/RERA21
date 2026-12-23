@@ -21,6 +21,7 @@ pub struct AlphaSprite {
     pub ry: f64,
     pub frame: usize,
     lift: i32,
+    terrain: bool,
 }
 
 /// Pre-baked AlphaImage for a building type (shared sheet + foundation center).
@@ -50,6 +51,7 @@ impl AlphaRecipe {
             ry,
             frame: self.frame,
             lift: ALPHA_LIFT,
+            terrain: false,
         }
     }
 }
@@ -102,7 +104,7 @@ impl Alphas {
     /// Place a warmed frame at cell center `(rx, ry)` (terrain / 1×1).
     pub fn push_frame(&mut self, frame: usize, rx: f64, ry: f64, at_ground: bool) {
         let lift = if at_ground { 0 } else { ALPHA_LIFT };
-        self.items.push(AlphaSprite { rx, ry, frame, lift });
+        self.items.push(AlphaSprite { rx, ry, frame, lift, terrain: true });
     }
 }
 
@@ -170,22 +172,21 @@ pub fn blend_alpha(dst: &mut [u8], sr: u8, sg: u8, sb: u8) {
 }
 
 /// Project cached AlphaImage sprites onto the battlefield viewport.
-pub fn draw_alphas(alphas: &Alphas, c: &mut Canvas, land: &Terrain, cam: (i32, i32)) {
-    draw_alpha_items(alphas, &alphas.items, c, land, cam);
-}
-
-/// Project an arbitrary sprite slice using sheets owned by `alphas`.
 pub fn draw_alpha_items(
     alphas: &Alphas,
     items: &[AlphaSprite],
     c: &mut Canvas,
     land: &Terrain,
     cam: (i32, i32),
+    session: Option<&rera21_match::battle::BattleSession>,
 ) {
     if items.is_empty() {
         return;
     }
     for sprite in items {
+        if sprite.terrain && session.is_some_and(|s| !s.scenery_visible(sprite.rx as i32, sprite.ry as i32)) {
+            continue;
+        }
         let Some(frame) = alphas.frames.get(sprite.frame) else {
             continue;
         };

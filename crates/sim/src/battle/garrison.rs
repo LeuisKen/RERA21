@@ -74,6 +74,8 @@ const CLAIM_UNSET: u8 = 0xFF;
 pub struct Quarters {
     pub capacity: u8,
     pub can_fire: bool,
+    /// Use the building's own weapon slot for occupied fire reports.
+    pub building_reports: bool,
     pub red_percent: u8,
     pub occupier: bool,
     pub weapon: Option<WeaponSpec>,
@@ -125,6 +127,7 @@ impl Default for Quarters {
         Self {
             capacity: 0,
             can_fire: false,
+            building_reports: false,
             red_percent: 0,
             occupier: false,
             weapon: None,
@@ -594,12 +597,9 @@ impl Battle {
         {
             return;
         }
-        let id = self.units[ui].id;
-        if self.shelter_cargo_count(id) == 0 {
-            return;
+        if self.cycle_occupant(self.units[ui].id) {
+            self.apply_occupy_fire(ui);
         }
-        self.cycle_occupant(id);
-        self.apply_occupy_fire(ui);
     }
 
     fn clear_garrison_at(&mut self, ui: usize) {
@@ -3205,6 +3205,49 @@ mod tests {
         b.cull_dead();
         b.tick_garrisons();
         assert!(b.garrison_target_of(3).is_none());
+    }
+
+    #[test]
+    fn garrison_launch_captures_each_occupant_before_rotation() {
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 300, kind: KIND_TANK },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
+        for id in [2, 3] {
+            assert!(b.configure_abilities(id, crate::battle::UnitAbilityBind {
+                type_key: id as u16, ..Default::default()
+            }));
+            let i = b.index_of(id).unwrap();
+            b.agents[i].report_variant = 50 + id as u16;
+            if id == 3 {
+                b.abilities.rows[i].veteran.level = crate::battle::VeteranLevel::Elite;
+            }
+            assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+            assert!(b.garrison(&[id], 1));
+            b.tick_garrisons();
+        }
+        let shelter = b.index_of(1).unwrap();
+        for key in [2, 3, 2] {
+            b.agents[shelter].cooldown = 0;
+            b.shot_buf.clear();
+            b.collect_shot(shelter, 4, 7, 7);
+            b.fire_collected_shots(0);
+            let shot = b.shots()[0];
+            assert_eq!(shot.from, 1);
+            assert_eq!(shot.effect.report, Some((key, 50 + key)));
+            assert_eq!(shot.effect.occupant_elite, Some(key == 3));
+        }
+        b.agents[shelter].quarters.as_mut().unwrap().building_reports = true;
+        b.agents[shelter].cooldown = 0;
+        b.shot_buf.clear();
+        b.collect_shot(shelter, 4, 7, 7);
+        b.fire_collected_shots(0);
+        let shot = b.shots()[0];
+        assert_eq!(shot.effect.occupant_elite, None);
+        assert_eq!(shot.effect.report, Some((b.abilities.rows[shelter].type_key, b.agents[shelter].report_variant)));
     }
 
     #[test]

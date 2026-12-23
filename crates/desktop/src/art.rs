@@ -540,7 +540,7 @@ impl Art {
 
     /// Building selection footprint: `(Foundation w, Foundation h, art Height)`.
     /// Resolves `rules` `Image=` then reads matching `art_ini` Foundation/Height.
-    /// Missing values fall back to `(1,1,0)`; explicit `Height=0` is kept.
+    /// Unbound placeholders are flat. Authored shapes preserve explicit zero height.
     pub fn building_shape(&self, type_id: &str) -> (i32, i32, i32) {
         let raw = type_id.trim();
         if raw.is_empty() || is_synthetic(raw) {
@@ -2574,12 +2574,14 @@ fn resolve_building_shape(rules: &Ini, art: &Ini, type_id: &str) -> (i32, i32, i
         .or_else(|| rules.get(type_id, "Foundation"))
         .or_else(|| rules.get(&rules_name, "Foundation"));
     let (w, h) = parse_building_foundation(foundation).unwrap_or((1, 1));
-    let height_raw = art
-        .get(&art_name, "Height")
-        .or_else(|| art.get(&art_name, "height"))
-        .or_else(|| art.get(type_id, "Height"))
-        .or_else(|| art.get(&rules_name, "Height"));
-    let height = parse_building_height(height_raw);
+    let height_raw = rules.get(type_id, "Height")
+        .or_else(|| art.get(&art_name, "Height"))
+        .or_else(|| art.get(&art_name, "height"));
+    let height = if height_raw.is_none() && foundation.is_none() && art.section(&art_name).is_none() {
+        0
+    } else {
+        parse_building_height(height_raw)
+    };
     (w, h, height)
 }
 
@@ -2587,15 +2589,11 @@ fn parse_building_foundation(text: Option<&str>) -> Option<(i32, i32)> {
     rera21_match::rules::parse_foundation_size(text?)
 }
 
-/// Explicit `Height=0` stays 0; absent/invalid → 0. Clamped to `0..=HEIGHT_MAX`.
-fn parse_building_height(text: Option<&str>) -> i32 {
-    let Some(raw) = text else {
-        return 0;
-    };
-    let Ok(v) = raw.trim().parse::<i32>() else {
-        return 0;
-    };
-    v.clamp(0, HEIGHT_MAX)
+/// Building art starts with a two-level roof. An explicit zero describes a flat object.
+pub(crate) fn parse_building_height(text: Option<&str>) -> i32 {
+    text.and_then(|raw| raw.trim().parse::<i32>().ok())
+        .unwrap_or(2)
+        .clamp(0, HEIGHT_MAX)
 }
 
 /// Mobile sheets share a centre anchor; buildings use the first tile vertex.
@@ -5298,6 +5296,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(art.building_shape("ALIAS"), (3, 2, 5));
         // Explicit Height=0 is legal and kept.
         assert_eq!(art.building_shape("FLAT"), (2, 1, 0));
+        let short = Ini::parse(b"[OBJECT]\nFoundation=1x1\n").unwrap();
+        assert_eq!(resolve_building_shape(&Ini::default(), &short, "OBJECT"), (1, 1, 2));
         // Missing / synthetic → 1x1 H0.
         assert_eq!(art.building_shape("MISSING"), (1, 1, 0));
         assert_eq!(art.building_shape("BASE"), (1, 1, 0));
@@ -5351,7 +5351,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(parse_building_foundation(Some("wide")), None);
         assert_eq!(parse_building_height(Some("0")), 0);
         assert_eq!(parse_building_height(Some("6")), 6);
-        assert_eq!(parse_building_height(None), 0);
+        assert_eq!(parse_building_height(None), 2);
+        assert_eq!(parse_building_height(Some("invalid")), 2);
         assert_eq!(parse_building_height(Some("-3")), 0);
         assert_eq!(parse_building_height(Some("999")), HEIGHT_MAX);
     }

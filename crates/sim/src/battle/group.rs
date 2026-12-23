@@ -12,6 +12,7 @@ pub enum MemberAction {
     Plant,
     Disarm,
     Fire,
+    Approach,
     NoEnter,
     NoFire,
 }
@@ -65,7 +66,7 @@ impl Battle {
         u.side == SIDE_NEUTRAL
             && u.kind == KIND_BASE
             && u.hp > 0
-            && (self.is_shelter_unit(ti) || self.agents[ti].special.capturable)
+            && !self.is_bridge_hut(ti)
     }
 
     pub(super) fn directed_fire(&self, ui: usize, ti: usize) -> bool {
@@ -115,7 +116,12 @@ impl Battle {
                 return Some(NoEnter);
             }
         }
-        if self.hostile(SIDE_PLAYER, tgt.side) || self.neutral_structure(ti) {
+        let neutral = self.neutral_structure(ti);
+        if neutral && self.declared_ally(ui, ti) {
+            // A friendly footprint blocks entry but can still be approached.
+            return self.unit_mobile(ui).then_some(Approach);
+        }
+        if self.hostile(SIDE_PLAYER, tgt.side) || neutral {
             if self.accepts_player_attack(ui, ti) {
                 return Some(Fire);
             }
@@ -206,6 +212,10 @@ impl Battle {
                 attacks.push(id);
                 false
             }
+            Some(Approach) => {
+                approaches.push(id);
+                false
+            }
             Some(NoFire) if tgt.kind != KIND_BASE => {
                 approaches.push(id);
                 false
@@ -275,6 +285,25 @@ mod tests {
             }
         ));
         battle
+    }
+
+    #[test]
+    fn civilian_orders_follow_the_issuing_house_and_leave_force_fire_available() {
+        let mut b = squad(0);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(1), [(2, 1)]);
+        b.assign_mission_house(4, 2);
+        assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Fire));
+        b.set_house_alliance(1, 2, true);
+        assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Approach));
+        assert_eq!(b.order_group_target(vec![1], 4), [1]);
+        assert!(matches!(b.player_order_target(1), Some(super::super::OrderTarget::Move { .. })));
+        assert!(b.can_force_attack(&[1], 4));
+        assert_eq!(b.order_force_attack(&[1], 4, false), 1);
+        assert!(matches!(b.player_order_target(1), Some(super::super::OrderTarget::Attack { target: 4 })));
+        b.set_house_alliance(1, 2, false);
+        assert_eq!(b.order_group_target(vec![1], 4), [1]);
+        assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Fire));
     }
 
     #[test]
