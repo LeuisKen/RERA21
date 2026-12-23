@@ -469,10 +469,10 @@ impl Battle {
             PathWrapResult::Arrived | PathWrapResult::Blocked => {
                 self.agents[i].order = super::Order::Idle;
                 self.agents[i].path_outside = false;
-                self.agents[i].motion.carry = 0;
-                self.agents[i].motion.pace = 0;
+                if matches!(wrap, PathWrapResult::Blocked) {
+                    self.agents[i].motion.carry = 0;
+                }
                 self.agents[i].motion.wp = 0;
-                self.agents[i].motion.flags &= !super::motion::loco::FLAG_STEP_PENDING;
                 self.clear_maneuver(i);
                 true
             }

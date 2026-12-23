@@ -235,6 +235,16 @@ impl Battle {
     /// Cells already held by the same id are allowed (self-occupancy).
     /// Water-bound buildings (`agent.mobility == MOBILITY_WATER`) use water placement rules.
     pub fn reserve_structure(&mut self, id: u32, w: i32, h: i32) -> bool {
+        self.reserve_footprint(id, w, h, false)
+    }
+
+    /// A scenario can start with a mobile on an existing producer's bib.
+    /// New placements still need the entire foundation to be vacant.
+    pub fn reserve_starting_factory(&mut self, id: u32, w: i32, h: i32) -> bool {
+        self.tick == 0 && w > 1 && self.reserve_footprint(id, w, h, true)
+    }
+
+    fn reserve_footprint(&mut self, id: u32, w: i32, h: i32, bib: bool) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
@@ -251,7 +261,15 @@ impl Battle {
             .map(|a| a.mobility == MOBILITY_WATER)
             .unwrap_or(false);
         // Initial / scripted footprints use the full map (no playable gate).
-        let place_ok = if water {
+        let place_ok = if bib {
+            !water && self.rect_extent_ok(unit.x, unit.y, w, h)
+                && self.can_place_map_ignoring(unit.x, unit.y, w - 1, h, Some(id))
+                && (unit.y..unit.y + h).all(|y| {
+                    let x = unit.x + w - 1;
+                    self.foundation_cell(x, y, false, false)
+                        && !self.cell_held_where(x, y, |u| u.id != id && u.kind == KIND_BASE)
+                })
+        } else if water {
             self.can_place_water_map_ignoring(unit.x, unit.y, w, h, Some(id))
         } else {
             self.can_place_map_ignoring(unit.x, unit.y, w, h, Some(id))
@@ -268,6 +286,9 @@ impl Battle {
                 let pos = self.structures.partition_point(|s| s.id < id);
                 self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None, roof_levels: 0 });
             }
+        }
+        if bib && !self.has_factory_apron(id) {
+            return self.set_factory_apron(id);
         }
         // Rebuild occupancy only (not terrain) so shrinks drop stale cells.
         // Water buildings still paint the ground layer so ships cannot pass through.

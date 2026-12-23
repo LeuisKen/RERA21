@@ -95,8 +95,7 @@ fn rotate(forward: i16, left: i16, yaw: u16) -> (i32, i32) {
     )
 }
 
-/// A deck crossing or a moving target needs a physical sample. Ordinary
-/// stationary shots retain their analytic end tick.
+/// Deck crossings, intercepts and foundation hits require physical samples.
 #[derive(Clone, Copy)]
 pub(super) struct Shell {
     pub position: [i32; 3],
@@ -259,9 +258,13 @@ fn pitch(d: i64, dz: i64, g: i64, speed: i64) -> (i64, i64) {
 }
 
 pub(super) fn solve(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4]) {
-    let d = range((dx * dx + dy * dy) as u64);
-    let (ticks, step, _) = trajectory(dx, dy, dz, g, d, muzzle_speed(d, g));
+    let (ticks, step, _) = solve_sampled(dx, dy, dz, g);
     (ticks, step)
+}
+
+pub(super) fn solve_sampled(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4], bool) {
+    let d = range((dx * dx + dy * dy) as u64);
+    trajectory(dx, dy, dz, g, d, muzzle_speed(d, g))
 }
 
 pub(super) fn muzzle_speed(distance: i64, gravity: i64) -> i64 {

@@ -6,6 +6,7 @@ mod plan;
 pub use plan::{PlanBlock, PlannedOrder};
 pub use rera21_sim::battle::{ControlLoad, GrapplePose, MemberAction};
 mod bindings;
+pub(crate) use bindings::warhead_effects;
 mod construction;
 mod damage_fire;
 pub use rera21_sim::battle::damage_fire::{DamageFireClip, DamageFireSample};
@@ -24,6 +25,8 @@ mod factory;
 mod feedback;
 mod field;
 mod environment;
+mod radiation_light;
+pub use radiation_light::{RadiationField, LocalLight};
 mod smudges;
 mod sidebar_balance;
 mod radial;
@@ -138,7 +141,7 @@ pub fn fresh_skirmish_seed() -> u32 {
 }
 
 /// One skirmish seat in a multi-side start. Empty `skirmishSeats` keeps legacy 0/1 mode.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct SkirmishSeat {
     pub side: u8,
     pub team: u8,
@@ -458,7 +461,7 @@ pub enum Request {
 
 /// Groups `start` inputs so the handler stays within clippy's argument limit.
 /// Boxed inside [`Request::Start`] for `large_enum_variant`; JSON stays flat.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct StartRequest {
     #[serde(rename = "profileId")]
     pub profile_id: String,
@@ -479,6 +482,9 @@ pub struct StartRequest {
     /// rulesmd.ini / rules.ini `meta.sections`.
     #[serde(default)]
     pub rules: Option<MissionSections>,
+    /// Authored infantry sequence lengths, indexed by techno id.
+    #[serde(default, rename = "infantryDeployTiming", skip_serializing_if = "BTreeMap::is_empty")]
+    pub infantry_deploy_timing: BTreeMap<String, crate::rules::InfantryDeployTiming>,
     /// Campaign map `meta.sections` (caller should omit bulky *Pack* blocks).
     #[serde(default)]
     pub scenario: Option<MissionSections>,
@@ -518,6 +524,10 @@ pub struct StartRequest {
     pub hunting: Vec<u32>,
     #[serde(default)]
     pub guarding: Vec<u32>,
+    #[serde(default, rename = "areaGuarding")]
+    pub area_guarding: Vec<u32>,
+    #[serde(default)]
+    pub sticky: Vec<u32>,
     #[serde(default)]
     pub harvesting: Vec<u32>,
     /// Map infantry placement field, keyed by the final unit id.
@@ -577,6 +587,7 @@ impl Default for StartRequest {
             units: Vec::new(),
             campaign: false,
             rules: None,
+            infantry_deploy_timing: BTreeMap::new(),
             scenario: None,
             types: BTreeMap::new(),
             faction: 0,
@@ -590,6 +601,8 @@ impl Default for StartRequest {
             sleeping: Vec::new(),
             hunting: Vec::new(),
             guarding: Vec::new(),
+            area_guarding: Vec::new(),
+            sticky: Vec::new(),
             harvesting: Vec::new(),
             infantry_spots: Vec::new(),
             bridge_units: Vec::new(),
@@ -873,6 +886,8 @@ pub struct BattleSession {
     /// Rules → abilities / field / warhead / sensor assembly.
     bindings: bindings::SessionBindings,
     environment: environment::Environment,
+    radiation_field: std::sync::OnceLock<RadiationField>,
+    light_revision: u64,
     /// Queued player actions (native / LocalSkirmish path).
     actions: actions::SessionActions,
     /// Wall-delta → sim steps with pause / fast-forward.
@@ -952,6 +967,8 @@ impl Default for BattleSession {
             building_delivery: None,
             bindings: bindings::SessionBindings::default(),
             environment: Default::default(),
+            radiation_field: Default::default(),
+            light_revision: 1,
             actions: actions::SessionActions::new(0),
             clock: MatchClock::new(),
             opening_sync: opening::OpeningSync::default(),
@@ -2574,6 +2591,7 @@ impl BattleSession {
             Rules::for_session(sections, req.campaign, req.profile_id.eq_ignore_ascii_case("ra2"))
         });
         if let Some(rules) = rules.as_mut() {
+            rules.bind_infantry_deploy_timing(&req.infantry_deploy_timing);
             rules.mp.mcv_redeploys = !req.campaign
                 && req.mcv_redeploys.unwrap_or(rules.mp.mcv_redeploys);
         }
@@ -2624,6 +2642,19 @@ impl BattleSession {
                 rules.general.normal_targeting_delay,
                 rules.general.guard_aa_ticks,
             );
+            let general = &rules.general;
+            prepared.set_infantry_guard_ticks(general.guard_ground_ticks, general.area_guard_ticks,
+                general.sticky_ticks, general.guard_area_targeting_delay);
+            let delays = general.ai_auto_deploy_frames;
+            let fallback = match difficulty {
+                "hard" if req.campaign => delays[0],
+                "easy" if req.campaign => delays[2],
+                _ => delays[1],
+            };
+            prepared.set_default_auto_deploy_delay(fallback);
+            for seat in req.skirmish_seats.iter().filter(|seat| seat.cpu != 0) {
+                prepared.set_auto_deploy_delay(seat.side, delays[opponent::difficulty_row(seat.cpu)]);
+            }
         }
         prepared.enable_production(stock);
         if req.campaign {
@@ -2751,7 +2782,7 @@ impl BattleSession {
 
         // Reserve footprints for every living building so placement cannot crush
         // the construction yard. Terrain conflicts are ignored so campaigns start.
-        reserve_starting_structures(&mut prepared, &unit_meta, &footprints);
+        reserve_starting_structures(&mut prepared, &unit_meta, &footprints, rules.as_ref());
         if let Some(rules_ref) = rules.as_ref() {
             factory::register_starting_aprons(&mut prepared, rules_ref, &unit_meta);
         }
@@ -2880,9 +2911,9 @@ impl BattleSession {
             abilities,
         );
         if let Some(rules) = rules.as_ref() {
-            for (&index, &payloads) in &rules.crash_payloads {
+            for (&(index, mode), &payloads) in &rules.death_payloads {
                 if let Some(unit) = rules.get_by_index(index) {
-                    prepared.bind_crash_payloads(session_bindings.abilities.type_key_of(&unit.id), payloads);
+                    prepared.bind_death_payloads(session_bindings.abilities.type_key_of(&unit.id), mode, payloads);
                 }
             }
         }
@@ -2973,6 +3004,14 @@ impl BattleSession {
             prepared.scenario_hunt(&hunters);
         }
         if let Some(rules) = rules.as_ref() {
+            if req.campaign {
+                for &id in &req.area_guarding {
+                    prepared.scenario_area_guard(id);
+                }
+                for &id in &req.sticky {
+                    prepared.scenario_sticky(id);
+                }
+            }
             for &id in &req.guarding {
                 if !req.campaign && !unit_by_sorted_id(prepared.units(), id)
                     .is_some_and(|unit| unit.side == SIDE_NEUTRAL)
@@ -3131,6 +3170,7 @@ impl BattleSession {
         self.settlement = settlement;
         self.building_delivery = None;
         self.environment = environment;
+        self.reset_radiation_field();
         self.bindings = session_bindings;
         self.actions = actions::SessionActions::new(0);
         self.clock = MatchClock::new();
@@ -3523,6 +3563,7 @@ impl BattleSession {
                 break;
             }
         }
+        self.expire_radiation_field();
         (span, shots, impacts)
     }
 
@@ -7467,6 +7508,7 @@ fn reserve_starting_structures(
     battle: &mut Battle,
     unit_meta: &HashMap<u32, UnitMeta>,
     footprints: &HashMap<u32, (i32, i32)>,
+    rules: Option<&Rules>,
 ) {
     let mut reserves: Vec<(u32, i32, i32)> = battle
         .units()
@@ -7490,7 +7532,16 @@ fn reserve_starting_structures(
         area_b.cmp(&area_a).then_with(|| a.0.cmp(&b.0))
     });
     for (id, w, h) in reserves {
-        let _ = battle.reserve_structure(id, w, h);
+        let bib = rules.is_some_and(|rules| {
+            techno_for(unit_meta, rules, id)
+                .and_then(|t| rules.factory_lane(t.index))
+                .is_some_and(|lane| lane.apron)
+        });
+        if bib && w > 1 {
+            battle.reserve_starting_factory(id, w, h);
+        } else {
+            battle.reserve_structure(id, w, h);
+        }
     }
 }
 
@@ -7756,6 +7807,11 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     }
     // After specials only; re-running each tick would drop an active brace stash.
     if !battle.configure_stance(id, techno.brace) {
+        return false;
+    }
+    if let Some(deploy) = techno.infantry_deploy
+        && !battle.configure_infantry_deploy(id, deploy)
+    {
         return false;
     }
     // Spin after stance so stage-0 weapons replace the active pair without clearing brace.
@@ -9486,6 +9542,7 @@ mod tests {
             size_limit: 1,
             open_topped: false,
             brace: false,
+            infantry_deploy: None,
             special: rera21_sim::battle::Special::default(),
             spin: None,
             quarters: Default::default(),
@@ -9586,6 +9643,7 @@ mod tests {
             size_limit: 1,
             open_topped: false,
             brace: false,
+            infantry_deploy: None,
             special: rera21_sim::battle::Special::default(),
             spin: None,
             quarters: Default::default(),

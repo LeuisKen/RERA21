@@ -4,6 +4,9 @@
 //! Parent owns `Agent::stance`, move-site `leave_stance`, and match/web wiring.
 //! Successful swaps record the absolute battle tick so native render can age Deploy / Undeploy.
 
+mod infantry;
+pub use infantry::InfantryDeploy;
+
 use alloc::boxed::Box;
 
 use super::{
@@ -72,6 +75,7 @@ pub(super) struct Stance {
     landing: bool,
     switched_at: Option<u32>,
     animation: u64,
+    infantry: Option<infantry::FootDeployment>,
 }
 
 impl super::Agent {
@@ -95,7 +99,7 @@ impl super::Agent {
     ) -> bool {
         let Some(spec) = self.spec.as_mut() else { return false };
         if let Some(stance) = self.stance.as_deref_mut() {
-            if stance.deployed {
+            if stance.deployed && stance.swaps_guns() {
                 stance.weapon = primary;
                 stance.ballistics = ballistics[0];
                 if let Some(weapon) = secondary {
@@ -154,6 +158,7 @@ impl Battle {
             landing: false,
             switched_at: None,
             animation: 0,
+            infantry: None,
         }));
         true
     }
@@ -375,11 +380,11 @@ impl Battle {
             });
         }
         let stance = self.agents[i].stance.as_ref()?;
-        let switched_at = stance.switched_at?;
-        Some(InfantryStance {
-            deployed: stance.deployed,
-            elapsed: self.tick.saturating_sub(switched_at),
-        })
+        let elapsed = self.tick.saturating_sub(stance.switched_at?);
+        if !stance.deployed && stance.infantry.is_some_and(|foot| elapsed >= u32::from(foot.profile.pack_frames)) {
+            return None;
+        }
+        Some(InfantryStance { deployed: stance.deployed, elapsed })
     }
 
     /// True when a living player unit can brace-toggle or rad-deploy-toggle.
@@ -464,10 +469,17 @@ impl Battle {
             agent.stance = Some(stance);
             return;
         };
-        let current = primary_as_weapon(spec);
-        apply_primary(spec, stance.weapon);
-        stance.weapon = current;
-        core::mem::swap(&mut agent.ballistics[0], &mut stance.ballistics);
+        if stance.swaps_guns() {
+            let current = primary_as_weapon(spec);
+            apply_primary(spec, stance.weapon);
+            stance.weapon = current;
+            core::mem::swap(&mut agent.ballistics[0], &mut stance.ballistics);
+        }
+        if stance.infantry.is_some() {
+            agent.scan.firing_at_id = 0;
+            agent.scan.fire_at = 0;
+            agent.scan.discharge_slot = None;
+        }
         stance.deployed = !stance.deployed;
         stance.switched_at = Some(tick);
         // Stance change cancels a committed burst; fire cooldown stays (caller / toggle).
@@ -569,6 +581,170 @@ mod tests {
         assert!(b.configure(id, dual_infantry()));
         assert!(b.configure_ballistics(id, primary_ballistics(), secondary_ballistics()));
         assert!(b.configure_stance(id, true));
+    }
+
+    fn foot_profile() -> InfantryDeploy {
+        InfantryDeploy {
+            weapon: 1, undeploy_delay: -1, immune_to_radiation: false,
+            deploy_frames: 4, pack_frames: 2, fire_frames: 6,
+        }
+    }
+
+    fn sentry_battle(distance: i32, profile: InfantryDeploy, computer: bool) -> Battle {
+        let mut b = Battle::new(
+            24, 5,
+            vec![u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1), u(2, SIDE_PLAYER, KIND_TANK, 1 + distance, 1)],
+            open_map(24, 5),
+        );
+        assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, computer)]));
+        b.set_base_ai(true);
+        b.set_passive_search(27, None);
+        b.set_infantry_guard_ticks(8, 15, 5, 36);
+        b.set_default_auto_deploy_delay(0);
+        b.agents[1].sleeping = true;
+        assert!(b.configure(1, dual_infantry()));
+        let mut gun = primary_ballistics();
+        gun.infantry_discharge = [2, 3];
+        assert!(b.configure_ballistics(1, gun, gun));
+        assert!(b.configure_stance(1, true));
+        assert!(b.configure_infantry_deploy(1, profile));
+        b
+    }
+
+    #[test]
+    fn sentry_deploys_without_contact_and_acquires_with_the_braced_gun() {
+        let mut b = sentry_battle(4, foot_profile(), true);
+        let hp = b.units[1].hp;
+        b.tick();
+        assert!(b.is_deployed(1));
+        assert_eq!(b.agents[0].order, Order::Idle);
+        assert_eq!(b.agents[0].scan.visit, 5);
+        for _ in 2..=6 {
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        b.tick();
+        assert_eq!((b.shots()[0].slot, b.units[1].hp), (1, hp - 25));
+        assert_eq!(b.agents[0].spec.as_ref().unwrap().damage, 25);
+    }
+
+    #[test]
+    fn sentry_delay_is_strict_and_independent_of_a_held_contact() {
+        let mut b = sentry_battle(3, foot_profile(), true);
+        b.set_auto_deploy_delay(SIDE_ENEMY, 1);
+        b.tick();
+        assert!(!b.is_deployed(1));
+        let next = b.agents[0].scan.visit;
+        assert!((9..=11).contains(&next));
+        b.agents[0].order = Order::Guard { target: 2 };
+        while b.tick < next - 1 {
+            b.tick();
+            assert!(!b.is_deployed(1));
+        }
+        b.tick();
+        assert!(b.is_deployed(1));
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+    }
+
+    #[test]
+    fn assigned_attacks_sleep_and_remote_players_do_not_auto_deploy() {
+        for case in 0..6 {
+            let mut profile = foot_profile();
+            if case == 3 { profile.immune_to_radiation = true; }
+            if case == 4 { profile.undeploy_delay = 0; }
+            let mut b = sentry_battle(2, profile, case != 2);
+            match case {
+                0 => b.agents[0].order = Order::Attack { target: 2 },
+                1 => b.agents[0].sleeping = true,
+                5 => b.agents[0].hunting = true,
+                _ => {}
+            }
+            for _ in 0..20 {
+                b.tick();
+                assert!(!b.is_deployed(1), "case {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_assault_can_recruit_a_sentry_and_pack_before_the_first_stride() {
+        let mut b = sentry_battle(20, foot_profile(), true);
+        b.tick();
+        assert!(b.is_deployed(1));
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[1], 1, 1), 0);
+        assert!(b.is_deployed(1));
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[1], 5, 1), 1);
+        assert!(!b.is_deployed(1));
+        b.tick();
+        assert_eq!(b.units[0].x, 1);
+        assert_eq!(b.infantry_stance(1), Some(InfantryStance { deployed: false, elapsed: 1 }));
+        for _ in 0..100 {
+            b.tick();
+            if b.is_deployed(1) { break; }
+        }
+        assert_eq!((b.units[0].x, b.units[0].y), (5, 1));
+        assert!(b.is_deployed(1));
+    }
+
+    #[test]
+    fn primary_deploy_keeps_its_profile_across_rank_and_stance_changes() {
+        let mut b = sentry_battle(2, InfantryDeploy { weapon: 0, ..foot_profile() }, true);
+        b.tick();
+        assert_eq!(b.agents[0].spec.as_ref().unwrap().damage, 10);
+        let spec = dual_infantry();
+        let mut gun = primary_as_weapon(&spec);
+        gun.damage = 16;
+        assert!(b.agents[0].equip_weapons(gun, spec.secondary, [primary_ballistics(); 2]));
+        assert_eq!(b.stance_weapon_source(0, 0), 0);
+        assert_eq!(b.agents[0].spec.as_ref().unwrap().damage, 16);
+        b.leave_stance(0);
+        assert_eq!(b.agents[0].spec.as_ref().unwrap().damage, 16);
+        assert_eq!(b.agents[0].rider_secondary().unwrap().0.damage, 25);
+    }
+
+    #[test]
+    fn area_watch_visits_and_searches_use_distinct_deadlines() {
+        let mut b = sentry_battle(4, foot_profile(), true);
+        b.set_auto_deploy_delay(SIDE_ENEMY, 10);
+        b.scenario_area_guard(1);
+        let mut expected = b.scenario_rng.clone();
+        let first = 1 + 15 + expected.range(1..=5);
+        b.tick();
+        assert_eq!(b.agents[0].scan.visit, first);
+        while b.tick < first { b.tick(); }
+        assert!(b.is_deployed(1));
+        assert_eq!(b.agents[0].scan.visit, first + 4);
+        for _ in 0..4 { b.tick(); }
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        assert!((first + 19..=first + 21).contains(&b.agents[0].scan.visit));
+    }
+
+    #[test]
+    fn explicit_attack_keeps_a_valid_braced_gun_but_packs_to_close_distance() {
+        let mut b = sentry_battle(4, foot_profile(), true);
+        for _ in 0..6 { b.tick(); }
+        b.ai_team_attack(SIDE_ENEMY, &[1], 2);
+        b.tick();
+        assert!(b.is_deployed(1));
+        b.units[1].x = 13;
+        b.tick();
+        assert!(!b.is_deployed(1));
+        assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+    }
+
+    #[test]
+    fn passive_search_can_expire_inside_a_deploy_action() {
+        let mut b = sentry_battle(4, InfantryDeploy { deploy_frames: 60, ..foot_profile() }, true);
+        for _ in 0..45 { b.tick(); }
+        assert_eq!(b.agents[0].order, Order::Idle);
+        b.tick();
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        assert_eq!(b.agents[0].scan.visit, 61);
+        b.tick();
+        b.tick();
+        assert_eq!(b.shots()[0].slot, 1);
+        assert!(b.transitioning_on_foot(0));
     }
 
     fn landed_profile() -> crate::battle::JumpjetProfile {

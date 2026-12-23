@@ -1,7 +1,7 @@
 //! Frame-local light sampler. Material selection is separate from the cached artwork.
 
 use crate::terrain::Terrain;
-use rera21_match::battle::{BattleSession, SceneLight, UnitDto};
+use rera21_match::battle::{BattleSession, LocalLight, RadiationField, SceneLight, UnitDto};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -14,16 +14,13 @@ pub(crate) enum Mode {
 pub(crate) struct FrameLight<'a> {
     state: Option<SceneLight>,
     session: Option<&'a BattleSession>,
-    field: Option<(&'a BattleSession, [u8; 3], u16, u16)>,
+    field: Option<(&'a RadiationField, u64)>,
 }
 
 impl<'a> FrameLight<'a> {
     pub(crate) fn new(session: Option<&'a BattleSession>) -> Self {
         let state = session.map(BattleSession::scene_light);
-        let field = session.filter(|s| s.radiation_active()).and_then(|s| {
-            let (rgb, max, intensity) = s.radiation_light()?;
-            Some((s, rgb, max, intensity))
-        });
+        let field = session.and_then(BattleSession::radiation_field);
         Self {
             state,
             session,
@@ -32,10 +29,11 @@ impl<'a> FrameLight<'a> {
     }
 
     pub(crate) fn key(&self) -> (Option<SceneLight>, u64) {
-        (
-            self.state,
-            self.field.map_or(0, |(s, ..)| s.radiation_revision()),
-        )
+        (self.state, self.field.map_or(0, |(_, revision)| revision))
+    }
+
+    fn local(&self, x: i32, y: i32) -> Option<LocalLight> {
+        self.field?.0.at(x, y)
     }
 
     pub(crate) fn gain(&self, land: &Terrain, x: i32, y: i32, mode: Mode) -> [u32; 3] {
@@ -49,21 +47,14 @@ impl<'a> FrameLight<'a> {
         if mode == Mode::None {
             return [4096; 3];
         }
-        let local = self.field.and_then(|(s, rgb, max, intensity)| {
-            let level = s.radiation_at(x, y);
-            (level > 0).then_some((rgb, intensity, level, max))
-        });
-        diffuse(base, z, mode, extra, local)
+        diffuse(base, z, mode, extra, self.local(x, y))
     }
 
     /// The world animation palette has 53 brightness rows. It samples the
     /// surface light level without inheriting the ground palette's RGB tint.
     pub(crate) fn animation_gain(&self, (x, y, z): (i32, i32, u8)) -> u32 {
         let Some(s) = self.state else { return 4096 };
-        let field = self.field.map_or(0, |(session, _, max, power)| {
-            (u32::from(session.radiation_at(x, y).min(max)) * u32::from(power)
-                / u32::from(max.max(1))) as i32
-        });
+        let field = self.local(x, y).map_or(0, |lamp| lamp.power);
         let level = s.ambient.saturating_sub(s.ground)
             .saturating_add(s.level.saturating_mul(i32::from(z)))
             .saturating_add(field);
@@ -103,9 +94,7 @@ impl<'a> FrameLight<'a> {
     }
 
     fn sample_body(&self, s: SceneLight, (x, y, z): (i32, i32, u8), extra: i32, flash: u8) -> BodyLight {
-        let dose = self.field.map_or(0.0, |(session, _, max, power)| {
-            fraction(session.radiation_at(x, y), max) * f32::from(power) * 0.001
-        });
+        let dose = self.local(x, y).map_or(0.0, |lamp| lamp.power as f32 * 0.001);
         BodyLight::sample(s, z, extra, dose, flash)
     }
 }
@@ -204,16 +193,13 @@ fn palette_gain(level: i32) -> u32 {
 fn q12(v: f32) -> u32 {
     (v * 4096.0).round().clamp(0.0, 65535.0) as u32
 }
-fn fraction(dose: u16, cap: u16) -> f32 {
-    f32::from(dose.min(cap)) / f32::from(cap.max(1))
-}
 
 fn diffuse(
     base: SceneLight,
     z: u8,
     mode: Mode,
     extra: i32,
-    field: Option<([u8; 3], u16, u16, u16)>,
+    field: Option<LocalLight>,
 ) -> [u32; 3] {
     if mode == Mode::None {
         return [4096; 3];
@@ -226,13 +212,22 @@ fn diffuse(
     } else {
         [1.0; 3]
     };
-    if let Some((rgb, power, dose, cap)) = field {
-        let weight = fraction(dose, cap);
-        intensity += weight * f32::from(power) * 0.001;
+    if let Some(source) = field {
+        intensity += source.power as f32 * 0.001;
         if full {
-            for (c, additive) in tint.iter_mut().zip(rgb) {
-                *c += weight * f32::from(additive) / 255.0;
+            // Normalize all lamps together. A saturated channel also limits
+            // the brightness row shared by the other two channels.
+            let rgb = std::array::from_fn::<_, 3, _>(|i| {
+                base.tint[i].saturating_add(source.tint[i]).clamp(0, 2000)
+            });
+            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+            let q = peak * 65536 / 1000;
+            if q < 66 {
+                return [q12(extra as f32 * 0.001); 3];
             }
+            tint = rgb.map(|c| (c * 65536 / q).min(1000) as f32 * 0.001);
+            let level = (intensity * 1000.0).round().clamp(0.0, 2000.0) as i32;
+            intensity = ((level * q) >> 16).min(2000) as f32 * 0.001;
         }
     }
     tint.map(|v| q12(v * intensity + extra as f32 * 0.001))
@@ -317,35 +312,28 @@ mod tests {
 
     #[test]
     fn light_scales_the_palette_instead_of_painting_over_pixels() {
-        let green = [0, 255, 0];
-        let sample = |rgb, intensity, level| {
-            diffuse(
-                white(),
-                0,
-                Mode::Full,
-                0,
-                Some((rgb, intensity, level, 500)),
-            )
+        let sample = |tint, power| {
+            diffuse(white(), 0, Mode::Full, 0, Some(LocalLight { tint, power }))
         };
-        assert_eq!(sample(green, 100, 0), [4096; 3]);
-        assert_eq!(sample(green, 100, 500), [4506, 9011, 4506]);
-        assert_eq!(sample(green, 100, 250), [4301, 6451, 4301]);
-        assert_eq!(sample([255, 0, 0], 0, 500), [8192, 4096, 4096]);
-        assert_eq!(sample(green, 100, 999), sample(green, 100, 500));
+        assert_eq!(sample([0; 3], 0), [4096; 3]);
+        assert_eq!(sample([0, 1000, 0], 100), [4096, 8192, 4096]);
+        assert_eq!(sample([0, 500, 0], 50), [4296, 6451, 4296]);
+        assert_eq!(sample([1000, 0, 0], 0), [8192, 4096, 4096]);
+        assert_eq!(sample([0, 1800, 0], 200), sample([0, 1000, 0], 100));
         let mut c = Canvas::new();
         let src = Image::new(3, 1, vec![0, 0, 0, 255, 40, 60, 80, 255, 10, 20, 30, 0]);
         c.clear([1, 2, 3, 255]);
-        c.blit_gain(&src, 0, 0, sample(green, 100, 500));
+        c.blit_gain(&src, 0, 0, sample([0, 1000, 0], 100));
         assert_eq!(
             &c.pixels[..12],
-            &[0, 0, 0, 255, 44, 132, 88, 255, 1, 2, 3, 255]
+            &[0, 0, 0, 255, 40, 120, 80, 255, 1, 2, 3, 255]
         );
     }
 
     #[test]
     fn only_full_materials_receive_local_tint_and_terrain_uses_height() {
         let base = white();
-        let source = Some(([0, 255, 0], 100, 500, 500));
+        let source = Some(LocalLight { power: 100, tint: [0, 1000, 0] });
         assert_eq!(diffuse(base, 4, Mode::Ambient, 0, source), [4637; 3]);
         let force = SceneLight {
             force_tint: true,

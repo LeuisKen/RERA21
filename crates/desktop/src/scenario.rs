@@ -23,6 +23,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, NativeOpening, OpeningPlan, SkirmishSeat, StartRequest, UnitDto,
 };
 use rera21_match::mission::Sections;
+use rera21_match::rules::InfantryDeployTiming;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_match::battle::MAX_MAP_AXIS as MAX_DIM;
@@ -131,13 +132,16 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     land.apply_cliff_back(cliff_back);
     let art_sections = load_art_sections_optional(lib, profile);
     let art_ini = art_sections.as_ref().map(Ini::from_sections);
-    if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
+    let infantry_deploy_timing = if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
         rules = merge_art_foundations(rules, art, |name, gate| {
             crate::art::Art::construction_frames(lib, ini, &land.map.theater, name, gate)
         });
-        merge_weapon_mounts(&mut rules, &art);
+        let timing = merge_weapon_mounts(&mut rules, art);
         merge_deployment_timing(&mut rules, |name| crate::art::Art::deployment_timing(lib, ini, name));
-    }
+        timing
+    } else {
+        BTreeMap::new()
+    };
 
     let terrain_objects = terrain_occupation(&map_ini, &rules, &land.map.theater, art_sections.as_ref());
     let (mut width, mut height) = grid_size(&land.map, &[]);
@@ -168,6 +172,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         blocked: Vec::new(),
         campaign: cfg.campaign,
         rules: Some(rules),
+        infantry_deploy_timing,
         faction,
         // Skirmish + campaign: shroud on; large maps follow match::vision capacity.
         shroud: true,
@@ -1397,7 +1402,8 @@ fn merge_art_foundations(
 
 /// Bind weapon sockets and infantry action timing once per map.
 /// Preserve explicit scenario overrides.
-fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
+fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) -> BTreeMap<String, InfantryDeployTiming> {
+    let mut timings = BTreeMap::new();
     let art = index_art_sections(art);
     let types: Vec<_> = ["VehicleTypes", "AircraftTypes", "InfantryTypes", "BuildingTypes"]
         .iter()
@@ -1435,14 +1441,26 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
             if let Some((_, name)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Sequence"))
                 && let Some(sequence) = art.get(&name.trim().to_ascii_lowercase())
             {
+                let frames = |action: &str| {
+                    let (_, strip) = sequence.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))?;
+                    strip.split(',').nth(1)?.trim().parse::<u16>().ok()
+                };
+                let timing = InfantryDeployTiming {
+                    deploy: frames("Deploy").unwrap_or_default(),
+                    undeploy: frames("Undeploy").unwrap_or_default(),
+                    fire: frames("DeployedFire").filter(|&n| n > 0)
+                        .or_else(|| frames("DeployFire")).unwrap_or_default(),
+                };
+                if timing != InfantryDeployTiming::default() {
+                    timings.insert(id, timing);
+                }
                 for (action, key) in [
                     ("FireFly", "FireFlyFrames"), ("Hover", "HoverFrames"),
                     ("SecondaryFire", "SecondaryFireFrames"),
                     ("SecondaryProne", "SecondaryProneFrames"),
                 ] {
                     if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
-                        && let Some((_, strip)) = sequence.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
-                        && let Some(frames) = strip.split(',').nth(1).and_then(|n| n.trim().parse::<u16>().ok())
+                        && let Some(frames) = frames(action)
                     {
                         entries.push((key.into(), frames.to_string()));
                     }
@@ -1466,6 +1484,7 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
             }
         }
     }
+    timings
 }
 
 /// Bind the visible cel count and period before the simulation creates any
@@ -2526,6 +2545,44 @@ mod tests {
         assert_eq!(merged.get("COPTER", "DeployFrames"), Some("11"));
         assert_eq!(merged.get("COPTER", "DeployFrameTicks"), Some("9"));
         assert_eq!(merged.get("PLANE", "DeployFrames"), None);
+    }
+
+    #[test]
+    fn infantry_deploy_timing_follows_body_sequence_and_survives_start_serialization() {
+        let mut rules = Sections::new();
+        rules.insert("InfantryTypes".into(), vec![("0".into(), "SENTRY".into())]);
+        rules.insert("SENTRY".into(), vec![
+            ("Primary".into(), "P".into()), ("Secondary".into(), "S".into()),
+            ("Deployer".into(), "yes".into()), ("DeployFire".into(), "yes".into()),
+            ("Image".into(), "Uniform".into()),
+        ]);
+        for id in ["P", "S"] {
+            rules.insert(id.into(), vec![
+                ("Damage".into(), "15".into()), ("Range".into(), "5".into()), ("ROF".into(), "30".into()),
+            ]);
+        }
+        let mut art = Sections::new();
+        art.insert("UNIFORM".into(), vec![("Image".into(), "Body.shp".into())]);
+        art.insert("BODY".into(), vec![
+            ("Sequence".into(), "Actions".into()), ("FireUp".into(), "2".into()),
+        ]);
+        art.insert("ACTIONS".into(), vec![
+            ("Deploy".into(), "300,15,0".into()), ("Undeploy".into(), "276,2,2".into()),
+            ("DeployedFire".into(), "315,6,6".into()),
+        ]);
+        let original = rules["SENTRY"].clone();
+        let infantry_deploy_timing = merge_weapon_mounts(&mut rules, &art);
+        let mut expected = original;
+        expected.push(("FireUp".into(), "2".into()));
+        assert_eq!(rules["SENTRY"], expected);
+        let req = StartRequest { infantry_deploy_timing, rules: Some(rules), ..StartRequest::default() };
+        let req: StartRequest = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let mut data = rera21_match::rules::Rules::new(req.rules.as_ref().unwrap());
+        data.bind_infantry_deploy_timing(&req.infantry_deploy_timing);
+        let sentry = data.get("SENTRY").unwrap();
+        let timing = sentry.infantry_deploy.unwrap();
+        assert_eq!((timing.deploy_frames, timing.pack_frames, timing.fire_frames), (15, 2, 6));
+        assert_eq!(sentry.secondary.as_ref().unwrap().ballistics.infantry_discharge[0], 2);
     }
 
     #[test]

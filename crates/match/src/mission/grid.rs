@@ -192,6 +192,7 @@ mod tests {
             size_limit: 1,
             open_topped: false,
             brace: false,
+            infantry_deploy: None,
             special: Special::default(),
             spin: None,
             quarters: Quarters::default(),

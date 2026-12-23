@@ -81,6 +81,30 @@ impl Battle {
             .map_or_else(|| self.missile_target(Some(ti), 0, 0), |p| p.position)
     }
 
+    pub(super) fn foundation_launch(
+        &self,
+        ai: usize,
+        target: [i32; 3],
+        gun: Ballistics,
+        yaw: u16,
+        hull: u16,
+    ) -> Option<(arc::Shell, u16, [i32; 2])> {
+        let origin = self.shell_origin(ai, gun.mount, yaw, hull);
+        let delta = |i: usize| i64::from(target[i]) - i64::from(origin[i]);
+        let (ticks, step, fractional_z) = arc::solve_sampled(
+            delta(0), delta(1), delta(2), i64::from(gun.gravity),
+        );
+        (step[3] > 0).then_some((
+            arc::Shell {
+                position: origin,
+                step,
+                lead: Some(Travel { launched: self.tick, fractional_z }),
+            },
+            ticks.max(1),
+            cell(target),
+        ))
+    }
+
     pub(super) fn drive_launch(
         &self,
         ai: usize,
@@ -119,7 +143,7 @@ impl Battle {
 
     /// The stored aim, the tracked object and the local surface are three
     /// different contact tests. Do not steer the shell after launch.
-    pub(super) fn visit_drive_shell(
+    pub(super) fn visit_live_shell(
         &self,
         flight: &mut Flight,
         before: arc::Shell,
@@ -142,10 +166,22 @@ impl Battle {
                 })
             };
             let floor = ground(point);
-            let target = self.index_of(flight.to_id)
-                .filter(|&i| self.units[i].hp > 0)
-                .map(|i| self.missile_target(Some(i), x, y));
-            let near = (x, y) == (flight.aim_x, flight.aim_y)
+            let live = self.index_of(flight.to_id).filter(|&i| self.units[i].hp > 0);
+            let foundation = live.filter(|&i| self.units[i].kind == super::super::KIND_BASE);
+            let target = live.map(|i| {
+                if foundation.is_some() {
+                    self.object_center_256(i)
+                } else {
+                    self.missile_target(Some(i), x, y)
+                }
+            });
+            // Aim at the centre, but test entry at the leading edge. Height
+            // belongs to the sample before this integration step.
+            let near = ((x, y) == (flight.aim_x, flight.aim_y)
+                || foundation.is_some_and(|i| {
+                    self.unit_covers_cell(i, x, y)
+                        && self.unit_covers_cell(i, flight.aim_x, flight.aim_y)
+                }))
                 && before.position[2] - ground(before.position) < 2 * 104;
             if near {
                 point[2] = point[2].max(floor);
@@ -181,7 +217,7 @@ fn close_to_aim(mut point: [i32; 3], target: [i32; 3], step: [i32; 4]) -> bool {
     distance <= 128 || distance * distance <= speed_squared.saturating_mul(4)
 }
 
-fn cell([x, y, _]: [i32; 3]) -> [i32; 2] {
+pub(super) fn cell([x, y, _]: [i32; 3]) -> [i32; 2] {
     [x, y].map(|n| n.saturating_add(128).div_euclid(256))
 }
 

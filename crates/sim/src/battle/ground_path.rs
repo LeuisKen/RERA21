@@ -96,7 +96,7 @@ pub(super) struct Scratch {
     parent: Vec<i32>,
     stamp: u32,
     /// Detailed terrain (bridges, walls, land). Empty until [`Battle::bind_terrain`].
-    terrain: Option<TerrainGrid>,
+    pub(super) terrain: Option<TerrainGrid>,
     /// Dynamic ground/air marks + infantry sub-cell slots (optional).
     tiles: TileMap,
     /// Per-unit preferred infantry sub-cell (id → 0..=4). Sparse parallel vecs.

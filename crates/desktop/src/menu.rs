@@ -51,7 +51,7 @@ const PLATE_Y0: i32 = 157;
 const PLATE_Y1: i32 = 240;
 const PLATE_W: i32 = skin::PLATE_W;
 
-const MAX_SPEED: u32 = 9;
+use crate::config::MAX_SPEED;
 const YELLOW: [u8; 4] = dialogs::INK;
 
 /// Independent shell UI clock: 30 animation frames per second.
@@ -1023,7 +1023,6 @@ fn page_has_preview(page: &str) -> bool {
 fn occupancy(page: &str) -> [bool; BTN_ROWS] {
     let mut occ = [false; BTN_ROWS];
     // Enabled flags unused for slide sheet selection; any listed row is occupied.
-    let cfg_speed = 6u32;
     let rows: &[(usize, &str, bool)] = match page {
         "main" => &[
             (0, "", true),
@@ -1038,8 +1037,8 @@ fn occupancy(page: &str) -> [bool; BTN_ROWS] {
         "maps" => &[(0, "", true), (1, "", false), (8, "", true)],
         "campaign" | "load" => &[(0, "", true), (8, "", true)],
         "options" => &[
-            (0, "", cfg_speed > 0),
-            (1, "", cfg_speed < MAX_SPEED),
+            (0, "", true),
+            (1, "", true),
             (8, "", true),
         ],
         "gallery" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
@@ -1212,7 +1211,7 @@ fn hover_hint(
                 }
                 .into()
             } else {
-                format!("遊戲速度：{}", cfg.speed)
+                format!("遊戲速度：{}", crate::config::speed_label(cfg.speed))
             }
         } else if page == "load" && dialogs::contains(hover, SHELL_LIST) {
             maps.caption("stt:loadlist", "列出可供載入的遊戲。").into()
@@ -1262,8 +1261,8 @@ fn hover_hint(
         ("maps", 8) => "取消並保留原地圖".into(),
         ("campaign", 0) => "開始選取的戰役任務".into(),
         ("campaign", 8) => "返回單人遊戲".into(),
-        ("options", 0) => format!("目前速度 {}，再減慢一檔", cfg.speed),
-        ("options", 1) => format!("目前速度 {}，再加快一檔", cfg.speed),
+        ("options", 0) => format!("目前速度 {}，再減慢一檔", crate::config::speed_label(cfg.speed)),
+        ("options", 1) => format!("目前速度 {}，再加快一檔", crate::config::speed_label(cfg.speed)),
         ("options", 8) => "返回主選單".into(),
         ("gallery", 0) => "播放預告片（renegade）".into(),
         ("gallery", 1) => "播放片頭動畫".into(),
@@ -1386,7 +1385,7 @@ fn draw_options_body(
     }
     font::label(
         c,
-        &format!("遊戲速度：{}", cfg.speed),
+        &format!("遊戲速度：{}", crate::config::speed_label(cfg.speed)),
         40,
         120,
         500,

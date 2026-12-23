@@ -139,17 +139,18 @@ impl Battle {
     ) -> bool {
         let agent = &self.agents[ui];
         let weapon = &agent.ballistics[usize::from(slot)];
-        // A deployed weapon, a designator and the remaining rounds in a
-        // committed burst each have their own timing. Deployment is not prone.
+        // A direct-fire stance uses the active gun's release stage. Designators
+        // and subsequent rounds in a burst have their own timing.
+        let deployed = self.is_braced(ui);
         if weapon.designate
             || agent.burst.continues_at(target)
-            || self.is_braced(ui)
+            || (deployed && self.foot_deployment(ui).is_none_or(|p| p.fire_frames == 0))
             || self.changing_deployment(ui)
         {
             return true;
         }
         // Negative release stages cannot match a forward-running action.
-        let prone = agent.motion.posture.prone;
+        let prone = !deployed && agent.motion.posture.prone;
         let Ok(delay) = u16::try_from(weapon.infantry_discharge[usize::from(prone)]) else {
             return false;
         };

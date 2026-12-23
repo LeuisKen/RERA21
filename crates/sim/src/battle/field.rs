@@ -267,12 +267,13 @@ impl Field {
 impl Battle {
     /// Advance all field subsystems one tick. Empty tables are O(1).
     pub fn tick_field(&mut self) {
+        self.tick_radiation(self.field.radiation.step.saturating_add(1));
         self.visit_live_gas();
         self.settle_field();
     }
 
     pub(super) fn settle_field(&mut self) {
-        self.tick_radiation();
+        self.tick_rad_deployers();
         self.tick_crates();
         self.tick_bridges();
         self.tick_lighting();

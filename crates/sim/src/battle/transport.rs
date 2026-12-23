@@ -1149,7 +1149,8 @@ impl Battle {
     fn release_dying_cargo(&mut self, carrier: u32, cx: i32, cy: i32, mobility: u8) {
         // Air, silent script destroy (attacker 0), and script delete liquidate cargo.
         // Combat / hp-only ground deaths still try to spawn survivors (baseline TransportTrait).
-        let kill_all = mobility == MOBILITY_FLY || self.carrier_silent_loss(carrier);
+        let kill_all = mobility == MOBILITY_FLY || self.carrier_silent_loss(carrier)
+            || self.index_of(carrier).is_some_and(|i| self.explodes_on_loss(i));
         self.ensure_occupancy();
         while let Some(ci) = self
             .transport

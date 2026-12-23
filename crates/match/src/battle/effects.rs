@@ -871,6 +871,7 @@ mod infantry_stance_tests {
             "faction": 0,
             "campaign": shroud,
             "shroud": shroud,
+            "infantryDeployTiming": {"GI": {"deploy": 0, "undeploy": 2, "fire": 6}},
             "rules": {
                 "InfantryTypes": [["0", "GI"]],
                 "VehicleTypes": [["0", "HTK"]],

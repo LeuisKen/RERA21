@@ -119,7 +119,7 @@ pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
 pub use projectiles::{DamageCue, FireSight, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
 pub use sorties::AirLaunch;
-pub use stance::{DeploymentChange, DeploymentCue, InfantryStance};
+pub use stance::{DeploymentChange, DeploymentCue, InfantryDeploy, InfantryStance};
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -874,6 +874,11 @@ pub struct Battle {
     /// Ids with a building mission or passive search due after mobile actions.
     building_visits: Vec<u32>,
     targeting_delay: u16,
+    infantry_guard_ticks: Option<u32>,
+    area_guard_ticks: u32,
+    sticky_ticks: u32,
+    area_search_ticks: u16,
+    auto_deploy_delay: [u32; diplomacy::SKIRMISH_SIDE_SLOTS],
     /// Sorted (target, observer) ids, populated on a phase's first casualty.
     target_watch: Vec<(u32, u32)>,
     target_watch_ready: bool,
@@ -899,7 +904,7 @@ pub struct Battle {
     // Presentation data only. Never consumed by targeting or random streams.
     combat_visuals: Vec<CombatVisual>,
     wrecks: Vec<jumpjet::Wreck>,
-    crash_payloads: BTreeMap<u16, [Option<CrashPayload>; 2]>,
+    death_payloads: BTreeMap<(u16, u8), [Option<CrashPayload>; 2]>,
     deployment_cues: Vec<DeploymentCue>,
     settled_deployments: usize,
     facility_cues: Vec<FacilityCue>,
@@ -1025,6 +1030,11 @@ impl Battle {
             ground_move_ticks: None,
             building_visits: Vec::new(),
             targeting_delay: 0,
+            infantry_guard_ticks: None,
+            area_guard_ticks: 0,
+            sticky_ticks: 0,
+            area_search_ticks: 0,
+            auto_deploy_delay: [u32::MAX; diplomacy::SKIRMISH_SIDE_SLOTS],
             target_watch: Vec::new(),
             target_watch_ready: false,
             airfield: airfield::AirTraffic::default(),
@@ -1041,7 +1051,7 @@ impl Battle {
             shot_buf: Vec::new(),
             combat_visuals: Vec::new(),
             wrecks: Vec::new(),
-            crash_payloads: BTreeMap::new(),
+            death_payloads: BTreeMap::new(),
             deployment_cues: Vec::new(),
             settled_deployments: 0,
             facility_cues: Vec::new(),
@@ -1485,6 +1495,7 @@ impl Battle {
 
     fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, demolition: bool) {
         self.expire_combat_target(self.units[ui].id);
+        self.fire_death_weapon(ui);
         if let Some(fall) = self.begin_infantry_fall(ui) {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
             return;
@@ -2440,6 +2451,9 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
+            if self.agents[ui].stance.is_some() && self.transitioning_on_foot(ui) {
+                continue;
+            }
             // Keep the mission interval and destination sub-cell choices
             // adjacent in the object visit, even when orders overlap.
             if self.agents[ui].maneuver == maneuvers::Maneuver::WalkMove {
@@ -2545,7 +2559,11 @@ impl Battle {
                         if guard && self.targeting_delay != 0 && self.is_ground_drive(ui) {
                             continue;
                         }
-                        // Guard and braced deploy never chase; undeployed Attack may.
+                        if !guard && braced && self.can_pack_for_mission(ui) {
+                            self.leave_stance(ui);
+                            continue;
+                        }
+                        // A passive guard or a fixed emplacement does not chase.
                         if guard || braced {
                             self.agents[ui].order = Order::Idle;
                             continue;
@@ -2888,6 +2906,11 @@ impl Battle {
             return;
         }
         if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
+            return;
+        }
+        if self.agents[ui].stance.is_some() && self.transitioning_on_foot(ui)
+            && !(self.is_braced(ui) && matches!(self.agents[ui].order, Order::Guard { .. }))
+        {
             return;
         }
         // Frenzy overrides passive house orders for its duration.
@@ -3799,7 +3822,9 @@ impl Battle {
                     if let Some(spot) = self.drain_station(attacker, target, slot) {
                         return spot == (self.units[attacker].x, self.units[attacker].y);
                     }
-                    if self.is_ground_drive(attacker) {
+                    if self.is_ground_drive(attacker)
+                        || (self.is_braced(attacker) && self.foot_deployment(attacker).is_some())
+                    {
                         let gun = &self.agents[attacker].ballistics[usize::from(slot)];
                         return self.vehicle_reach(attacker, target)
                             .allows(weapon.range_256, minimum, gun.style == 1)

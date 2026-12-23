@@ -41,6 +41,7 @@ impl Battle {
         // Pad ability rows for any append-only spawn that skipped insert hooks.
         self.sync_binding_rows();
 
+        self.tick_radiation(self.tick);
         apply(self);
 
         // --- clocks / status (control ends with tick_status = 状态过期) ------
@@ -67,6 +68,7 @@ impl Battle {
         // Factory lane spawns via stacked occ insert; keep ability rows aligned.
         self.sync_binding_rows();
         self.resolve_movement();
+        self.finish_factory_arrivals();
         self.tick_hovercraft();
         self.reposition_obscured_vehicles();
         // Test the actual locomotor after a move or turn commits, not its order.

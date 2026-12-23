@@ -235,7 +235,7 @@ impl LoadingScreen {
         .unwrap_or_else(|| COUNTRY_LABELS[local_country as usize].to_string());
         let loading_text = lookup_csf(csf, "GUI:LoadingEx").unwrap_or_else(|| "加载中...".into());
 
-        let seats = collect_seats(cfg, csf, players, palette);
+        let seats = collect_seats(cfg, csf, players, palette, lib.local_player_name());
         Self {
             campaign: false,
             logic,
@@ -455,7 +455,13 @@ fn paint_seat_row(c: &mut Canvas, seat: &SeatLine, x: i32, y: i32, load: u8) {
     super::font::label(c, &seat.name, cx, y, 200, 12, false, seat.color);
 }
 
-fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize, palette: &crate::art::SeatPalette) -> Vec<SeatLine> {
+fn collect_seats(
+    cfg: &Config,
+    csf: &HashMap<String, String>,
+    players: usize,
+    palette: &crate::art::SeatPalette,
+    local_name: &str,
+) -> Vec<SeatLine> {
     let n = players.clamp(2, 8);
     let colors = cfg.setup.resolved_colors();
     let mut out = Vec::new();
@@ -471,7 +477,7 @@ fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize, pa
             .unwrap_or(seat.color.min(7)) as usize
             % palette.0.len();
         let name = if row == 0 {
-            "[New Player]".to_string()
+            local_name.to_owned()
         } else {
             CPU_LABELS[seat.cpu.min(3) as usize].to_string()
         };
@@ -993,9 +999,8 @@ mod tests {
         assert_eq!(accent_for_country(9), YURI_ACCENT);
     }
 
-    #[test]
-    fn skirmish_countries_follow_match_seed_not_seat_row() {
-        let mut cfg = Config {
+    fn skirmish_config() -> Config {
+        Config {
             roots: vec![],
             profile: "yuri".into(),
             map: "load.map".into(),
@@ -1009,7 +1014,28 @@ mod tests {
             snapshot: None,
             script: None,
             setup: Setup::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn loading_name_changes_only_the_local_label() {
+        let mut cfg = skirmish_config();
+        cfg.setup.rows[1].cpu = 2;
+        let seed = cfg.match_seed();
+        let countries = skirmish_countries(&cfg);
+        for name in ["RERA2100042", "Test Pilot"] {
+            let seats = collect_seats(&cfg, &HashMap::new(), 2, &Default::default(), name);
+            assert_eq!(seats.len(), 2);
+            assert_eq!(seats[0].name, name);
+            assert_eq!(seats[1].name, CPU_LABELS[2]);
+            assert_eq!(cfg.match_seed(), seed);
+            assert_eq!(skirmish_countries(&cfg), countries);
+        }
+    }
+
+    #[test]
+    fn skirmish_countries_follow_match_seed_not_seat_row() {
+        let mut cfg = skirmish_config();
         cfg.setup.seed = Some(77);
         cfg.setup.rows[0].country = crate::config::RANDOM_COUNTRY;
         cfg.setup.rows[1].country = crate::config::RANDOM_COUNTRY;
@@ -1100,7 +1126,7 @@ mod tests {
             loading_text: "加载中...".into(),
             accent: ALLIED_ACCENT,
             seats: vec![SeatLine {
-                name: "[New Player]".into(),
+                name: "Test Pilot".into(),
                 color: crate::art::SeatPalette::default().0[0],
                 team: "小队: --".into(),
                 start: "位置: --".into(),

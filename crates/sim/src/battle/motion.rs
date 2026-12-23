@@ -162,6 +162,17 @@ const ORTHO_LEPTONS: u32 = 256;
 /// Leptons for a diagonal cell step (≈ √2 × 256).
 const DIAG_LEPTONS: u32 = 362;
 
+impl Motion {
+    /// Stopping cancels velocity. A fixed track also owns a signed sample
+    /// balance which survives idle time until a pivot or a rejected leg.
+    pub(super) fn end_run(&mut self) {
+        self.pace = 0;
+        if !self.track_clock {
+            self.carry = 0;
+        }
+    }
+}
+
 impl Battle {
     /// Body-local pitch relative to the supporting surface. Negative lifts the nose.
     pub fn vehicle_pitch_mrad_at(&self, i: usize) -> i16 {
@@ -534,8 +545,7 @@ impl Battle {
             // legs share the payment that just finished the previous leg.
             let entering = motion.flags & loco::FLAG_STEP_PENDING != 0;
             let fresh = entering && motion.track.handoff_tick != self.tick;
-            let carry = if fresh { 0 } else { motion.carry as i16 };
-            let (ticks, balance) = motion.track.start_leg(carry, pace, diagonal);
+            let (ticks, balance) = motion.track.start_leg(motion.carry as i16, pace, diagonal);
             let remaining = ticks - u16::from(fresh);
             motion.track.handoff_tick = if entering {
                 self.tick.saturating_add(u32::from(remaining))
@@ -683,27 +693,16 @@ impl Battle {
         ) {
             return;
         }
-        let goal = match self.agents[ui].order {
-            super::Order::Move { x, y } => (x, y),
-            super::Order::Attack { .. } | super::Order::AttackGround { .. } | super::Order::Repair { .. } if self.agents[ui].motion.track_clock => {
-                // A chase can continue straight through the next center.
-                // Its residual budget expires at the same deadline as Move.
-                self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
-                return;
+        let a = &mut self.agents[ui];
+        match a.order {
+            super::Order::Move { x, y } if at != (x, y) => return,
+            super::Order::Attack { .. } | super::Order::AttackGround { .. }
+            | super::Order::Repair { .. } if a.motion.track_clock => {
+                // A chase can continue straight through the next centre.
             }
-            _ => {
-                // Stop / arrival cleared Move — drop momentum.
-                self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
-                self.agents[ui].motion.pace = 0;
-                self.agents[ui].motion.carry = 0;
-                return;
-            }
-        };
-        if at == goal {
-            self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
-            self.agents[ui].motion.pace = 0;
-            self.agents[ui].motion.carry = 0;
+            _ => a.motion.end_run(),
         }
+        a.motion.wp = loco::WaypointKind::None as u8;
     }
 }
 
@@ -1049,7 +1048,8 @@ mod tests {
                 }
             }
             assert_eq!(b.stride_ticks(1), 0);
-            assert_eq!(b.agents[0].motion.carry, 0);
+            // Six cells paid at speed 17, including the terminal adjustment.
+            assert_eq!(b.agents[0].motion.carry as i16, if dy == 0 { 8 } else { -2 });
             assert_eq!(b.agents[0].motion.pace, 0);
         }
     }
@@ -1078,6 +1078,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn diagonal_restarts_retain_sample_credit_without_banking_idle_ticks() {
+        let mut b = ground_vehicle(5, 100);
+        for (cell, offset, wait) in [(1, 13, 10), (2, 14, 13), (3, 16, 2)] {
+            b.move_to(&[1], cell + 1, cell + 1);
+            b.tick();
+            assert_eq!(b.surface_position(1).unwrap().0[0], cell * 256 + offset);
+            for _ in 1..19 { b.tick(); }
+            assert_eq!(b.surface_position(1).unwrap().0[0], (cell + 1) * 256);
+            b.stop(&[1]);
+            for _ in 0..wait { b.tick(); }
+            assert_eq!(b.agents[0].motion.carry, cell as u16);
+            assert_eq!(b.agents[0].motion.pace, 0);
+        }
+    }
+
+    #[test]
+    fn diagonal_restarts_settle_debt_and_failed_admissions_discard_it() {
+        let mut b = ground_vehicle(6, 100);
+        b.move_to(&[1], 2, 2);
+        for _ in 0..20 { b.tick(); }
+        assert_eq!(b.agents[0].motion.carry as i16, -2);
+        b.move_to(&[1], 3, 3);
+        b.tick();
+        assert_eq!(b.stride_ticks(1), 16);
+        for _ in 0..20 { b.tick(); }
+        assert_eq!(b.agents[0].motion.carry, 11);
+        assert!(b.apply_path_wrap(1, super::super::routes::PathWrapResult::Blocked));
+        assert_eq!(b.agents[0].motion.carry, 0);
     }
 
     #[test]

@@ -53,7 +53,7 @@ const TILE_HALF_H: i32 = 15;
 const EDGE_SPEED: f64 = 0.55;
 const CAM_KEY_STEP: i32 = 48;
 const MAX_STEP_BATCH: u32 = 8;
-const MAX_SPEED: u32 = 9;
+use crate::config::MAX_SPEED;
 pub(crate) const BAR_Y0: i32 = 928;
 
 /// Where the active left-button gesture began (blocks cross-HUD misfires).
@@ -609,7 +609,7 @@ impl Game {
     }
 
     pub(crate) fn free_running(&self) -> bool {
-        self.clock.speed() == 6 && self.running()
+        self.clock.free_running() && self.running()
     }
 
     // A new order needs a simulation step before the surface can show its
@@ -643,7 +643,7 @@ impl Game {
         // A late wake after a long present must still advance the game.
         // If the current scene is already newer than the last presentation,
         // give it to the surface before starting another free-running turn.
-        let free = self.clock.speed() == 6;
+        let free = self.clock.free_running();
         if free && now >= paint && self.tick() != shown_tick && !self.order_needs_step() {
             return None;
         }
@@ -2521,6 +2521,9 @@ mod tests {
     #[test]
     fn uncapped_turns_return_to_the_scene_before_the_next_step() {
         let mut clock = LocalPace::default();
+        assert!(!clock.free_running());
+        clock.set_local_speed(crate::config::MAX_SPEED);
+        assert!(clock.free_running());
         let now = Instant::now();
         for _ in 0..100 {
             let (count, next) = clock.poll(now, turn_budget(true, MAX_STEP_BATCH));
@@ -2605,10 +2608,10 @@ mod tests {
     fn feedback_frame_leaves_the_simulation_debt_intact() {
         use std::time::Duration;
         let mut clock = LocalPace::default();
-        clock.set_local_speed(9);
+        clock.set_local_speed(8);
         let start = Instant::now();
         assert_eq!(clock.poll(start, MAX_STEP_BATCH).0, 0);
-        let overdue = start + Duration::from_millis(80);
+        let overdue = start + Duration::from_millis(260);
         let mut steps = 0;
         loop {
             let batch = steps_before_feedback(steps);

@@ -714,6 +714,10 @@ pub struct General {
     /// Guard.AARate before the per-visit jitter. A sub-tick rate is Some(0).
     pub guard_aa_ticks: Option<u32>,
     pub guard_ground_ticks: u32,
+    pub area_guard_ticks: u32,
+    pub sticky_ticks: u32,
+    /// Guard deployment delay in simulation frames, ordered hard, medium, easy.
+    pub ai_auto_deploy_frames: [u32; 3],
     pub move_ticks: u32,
     /// Base mission intervals before per-visit jitter.
     pub repair_visit_ticks: u32,
@@ -798,6 +802,9 @@ impl Default for General {
             guard_area_targeting_delay: 0,
             guard_aa_ticks: None,
             guard_ground_ticks: 14,
+            area_guard_ticks: 14,
+            sticky_ticks: 14,
+            ai_auto_deploy_frames: [15, 25, 100],
             move_ticks: 14,
             repair_visit_ticks: 0,
             harvest_ticks: 14,
@@ -848,6 +855,17 @@ impl General {
         // overrides it. Jitter is applied by the mission, after truncation.
         g.guard_ground_ticks = lookup.value("Guard", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(14);
+        g.area_guard_ticks = lookup.value("Area Guard", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.guard_ground_ticks);
+        g.sticky_ticks = lookup.value("Sticky", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.guard_ground_ticks);
+        if let Some(rows) = lookup.value("General", "AIAutoDeployFrameDelay") {
+            for (delay, raw) in g.ai_auto_deploy_frames.iter_mut().zip(rows.split(',')) {
+                if let Some(frames) = super::parse_u32_clamped(raw) {
+                    *delay = frames;
+                }
+            }
+        }
         g.move_ticks = lookup.value("Move", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(g.move_ticks);
         g.repair_visit_ticks = lookup.value("Repair", "Rate")

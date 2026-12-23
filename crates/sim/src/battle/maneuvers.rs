@@ -72,7 +72,7 @@ impl Battle {
             && self.has_weapon(i)
             && !agent.no_passive
             && (agent.special.capacity == 0 || self.control_can_auto_acquire(i))
-            && !self.is_deployed(id)
+            && (!self.is_deployed(id) || self.can_pack_for_mission(i))
     }
 
     /// Commit idle combatants to an assault. The return value counts distinct
@@ -116,6 +116,9 @@ impl Battle {
                 continue;
             };
             let (x, y) = self.dests[n];
+            if self.is_braced(i) {
+                self.leave_stance(i);
+            }
             self.clear_maneuver(i);
             let agent = &mut self.agents[i];
             agent.order = Order::Move { x, y };
@@ -150,9 +153,8 @@ impl Battle {
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
-                // Mission preemption: drop in-flight loco carry / hull turn.
-                self.agents[i].motion.carry = 0;
-                self.agents[i].motion.pace = 0;
+                // Discard the old order and pending hull turn.
+                self.agents[i].motion.end_run();
                 turret::cancel_body_turning(&mut self.agents[i].body);
             }
         }
@@ -201,8 +203,7 @@ impl Battle {
             self.agents[i].path_outside = false;
             self.agents[i].maneuver = Maneuver::Hold;
             // Hold preempts an in-flight walk / chrono arm.
-            self.agents[i].motion.carry = 0;
-            self.agents[i].motion.pace = 0;
+            self.agents[i].motion.end_run();
             turret::cancel_body_turning(&mut self.agents[i].body);
             // Explicit player order wakes sleep / drops hunt.
             self.agents[i].sleeping = false;
@@ -224,8 +225,7 @@ impl Battle {
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
-                self.agents[i].motion.carry = 0;
-                self.agents[i].motion.pace = 0;
+                self.agents[i].motion.end_run();
                 turret::cancel_body_turning(&mut self.agents[i].body);
             }
         }
@@ -513,8 +513,7 @@ impl Battle {
     }
 
     /// Clear maneuver state by agent index.
-    /// Also drops in-flight loco carry / step-pending (stop / arrival / preempt paths
-    /// that call this are real mission-interrupt entries).
+    /// Stop the current run without charging a second terminal sample.
     pub(super) fn clear_maneuver(&mut self, ui: usize) {
         if ui < self.agents.len() {
             self.ground_path.discard_route(self.units[ui].id);
@@ -522,8 +521,7 @@ impl Battle {
                 self.agents[ui].scan.visit = self.tick.saturating_add(1);
             }
             self.agents[ui].maneuver = Maneuver::None;
-            self.agents[ui].motion.carry = 0;
-            self.agents[ui].motion.pace = 0;
+            self.agents[ui].motion.end_run();
             self.agents[ui].motion.flags &= !super::motion::loco::FLAG_STEP_PENDING;
             turret::cancel_body_turning(&mut self.agents[ui].body);
         }
@@ -536,7 +534,21 @@ impl Battle {
             self.visit_area_unload(ui);
             return;
         }
-        self.visit_infantry_discharge(ui);
+        if self.agents[ui].stance.is_some() && self.visit_foot_deployment(ui) {
+            // Unfolding holds the mission deadline. A sentry can still refresh
+            // a contact and release the active weapon while the strip runs.
+            if self.is_braced(ui) {
+                self.visit_mobile_search(ui);
+                self.visit_infantry_discharge(ui);
+            }
+            return;
+        }
+        // Deployed sentries finish the mission and search visits before
+        // a simultaneous shot starts its reload.
+        let deployed_gun = self.is_braced(ui) && self.foot_deployment(ui).is_some();
+        if !deployed_gun {
+            self.visit_infantry_discharge(ui);
+        }
         let a = &self.agents[ui];
         if a.ingress_visit != 0 || a.maneuver == Maneuver::WalkMove {
             self.ensure_occupancy();
@@ -555,6 +567,9 @@ impl Battle {
             self.visit_ground_guard(ui);
         }
         self.visit_mobile_search(ui);
+        if deployed_gun {
+            self.visit_infantry_discharge(ui);
+        }
         // A hunter with a firing position checks its weapon after its mission,
         // before the next object's search. Units still closing distance need
         // the post-movement pass to evaluate their new position.

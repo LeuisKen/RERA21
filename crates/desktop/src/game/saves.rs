@@ -74,7 +74,7 @@ impl Header {
                 .split(['/', '\\'])
                 .any(|s| matches!(s, "." | ".." | ""))
             || self.map.chars().any(char::is_control)
-            || self.speed > 9
+            || self.speed > crate::config::MAX_SPEED
             // Even a map entirely occupied by infantry has finite subcells.
             || self.setup.unit_count > 5 * (MAX_MAP_AXIS as u32).pow(2)
             || self.setup.rows.iter().any(|seat| {

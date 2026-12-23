@@ -4,6 +4,8 @@
 //! [`rera21_assets::archive::Archive`] with bounded header reads only — packages
 //! are never loaded whole into memory.
 
+mod player;
+
 use rera21_assets::archive::{Archive, Location};
 use rera21_assets::ini::Ini;
 use serde_json::Value;
@@ -242,6 +244,7 @@ struct LooseEntry {
 #[derive(Debug)]
 pub struct Library {
     pub(crate) movie_audio: Option<crate::audio::MoviePort>,
+    player_name: std::sync::OnceLock<String>,
     archive: Archive,
     sources: Vec<Source>,
     loose: HashMap<String, LooseEntry>,
@@ -290,6 +293,7 @@ impl Library {
 
         let mut lib = Self {
             movie_audio: None,
+            player_name: Default::default(),
             archive: Archive::default(),
             sources: Vec::new(),
             loose,
@@ -452,13 +456,16 @@ impl Library {
         self.profile.uses_yuri_radar_events()
     }
 
+    fn settings_directory() -> std::io::Result<PathBuf> {
+        std::env::var_os("RERA21_CONFIG_DIR").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/rera21")))
+            .ok_or_else(|| std::io::Error::other("Missing settings folder"))
+    }
+
     // Store per-profile overrides outside the mounted game data. A missing
     // override inherits the player's existing [Options] ShowHidden setting.
     fn hidden_path(&self) -> std::io::Result<PathBuf> {
-        let dir = std::env::var_os("RERA21_CONFIG_DIR").map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/rera21")))
-            .ok_or_else(|| std::io::Error::other("Missing settings folder"))?;
-        Ok(dir.join(match self.profile {
+        Ok(Self::settings_directory()?.join(match self.profile {
             ProfileId::Ra2 => "show-hidden.ini",
             ProfileId::Yuri => "show-hidden-md.ini",
         }))
@@ -492,13 +499,16 @@ impl Library {
         }
     }
 
-    /// The active profile determines the settings file, even in mixed asset roots.
-    pub(crate) fn profile_settings(&self) -> Option<Ini> {
-        let file = match self.profile {
+    fn settings_file(&self) -> &'static str {
+        match self.profile {
             ProfileId::Ra2 => "ra2.ini",
             ProfileId::Yuri => "ra2md.ini",
-        };
-        self.read(file).ok().and_then(|data| Ini::parse(&data).ok())
+        }
+    }
+
+    /// The active profile determines the settings file, even in mixed asset roots.
+    pub(crate) fn profile_settings(&self) -> Option<Ini> {
+        self.read(self.settings_file()).ok().and_then(|data| Ini::parse(&data).ok())
     }
 
     pub(crate) fn unit_action_lines(&self) -> bool {
@@ -1249,7 +1259,7 @@ mod tests {
         f.write_all(bytes).unwrap();
     }
 
-    fn temp_root(label: &str) -> PathBuf {
+    pub(super) fn temp_root(label: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
         dir.push(format!("rera21-library-{}-{}", label, std::process::id()));
         let _ = fs::remove_dir_all(&dir);

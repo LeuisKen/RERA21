@@ -27,6 +27,7 @@ pub use build_rate::BuildRate;
 pub use construction::Construction;
 pub use land::buildable_terrain;
 pub(crate) use factory_lane::FactoryLane;
+pub use factory_lane::has_factory_bib;
 pub use general::{
     AudioVisualGlobals, CombatGlobals, CrewGlobals, EngineerGlobals, General, HoverGlobals,
     LightningGlobals, MineralGlobals, MutationGlobals, ParadropEntry, ParadropGlobals,
@@ -43,12 +44,20 @@ pub(crate) use weapons::{parse_ballistics, resolve_weapon};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rera21_sim::battle::{
-    Ballistics, CrateRules, LocomotorKind, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
+    Ballistics, CrateRules, InfantryDeploy, LocomotorKind, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
     RadiationRules, Special, WallMaterial, WeaponSpec,
 };
 
 /// Ordered INI sections: section name → `(key, value)` entries.
 pub type Sections = BTreeMap<String, Vec<(String, String)>>;
+
+/// Body sequence lengths in simulation frames for a single infantry type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct InfantryDeployTiming {
+    pub deploy: u16,
+    pub undeploy: u16,
+    pub fire: u16,
+}
 
 const MAX_TECHNOS: usize = u16::MAX as usize;
 pub(super) const MAX_NAME: usize = 256;
@@ -180,7 +189,7 @@ pub struct Rules {
     pub(crate) land_speeds: rera21_sim::map::terrain::LandSpeeds,
     /// Pre-indexed warhead / weapon-flag tables.
     pub weapons: WeaponIndex,
-    pub(crate) crash_payloads: BTreeMap<u16, [Option<rera21_sim::battle::CrashPayload>; 2]>,
+    pub(crate) death_payloads: BTreeMap<(u16, u8), [Option<rera21_sim::battle::CrashPayload>; 2]>,
     /// Per-techno ability overlays keyed by `Techno.index`.
     abilities: BTreeMap<u16, AbilityProfile>,
     /// Lowercased country id → binding.
@@ -248,7 +257,7 @@ impl Default for Rules {
             general: General::default(),
             land_speeds: Default::default(),
             weapons: WeaponIndex::default(),
-            crash_payloads: BTreeMap::new(),
+            death_payloads: BTreeMap::new(),
             abilities: BTreeMap::new(),
             countries: BTreeMap::new(),
             country_order: Vec::new(),
@@ -371,14 +380,36 @@ impl Rules {
             }
             index_keys.push(key.clone());
         }
-        let crash_payloads = by_id.values()
-            .filter(|unit| unit.kind == 1 && unit.naval.crashable)
-            .map(|unit| (unit.index, weapons::crash_payloads(&lookup, &weapons, unit)))
-            .collect();
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
         let ally_anchors = collect_ally_anchors(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &by_id);
         let ability_tables = abilities::build_tables(&lookup, &by_id);
+        let mut death_payloads = BTreeMap::new();
+        for unit in by_id.values() {
+            let ability = ability_tables.by_index.get(&unit.index);
+            let armed = unit.kind == 1 && unit.naval.crashable
+                || ability.is_some_and(|p| p.explodes
+                    || (p.elite | p.veteran) & abilities::veteran_bit::EXPLODES != 0);
+            let modes = ability.filter(|p| p.gunner)
+                .map_or(0, |p| p.gunner_modes.len());
+            for mode in 0..modes.max(1) {
+                let numbered = (modes > 0).then_some(mode + 1);
+                let key = |elite| match (numbered, elite) {
+                    (Some(i), true) => format!("EliteWeapon{i}"),
+                    (Some(i), false) => format!("Weapon{i}"),
+                    (None, true) => String::from("ElitePrimary"),
+                    (None, false) => String::from("Primary"),
+                };
+                let current = [false, true].map(|elite| lookup.value(&unit.id, &key(elite)));
+                if !armed && !current.iter().flatten().any(|name| {
+                    weapons.flags(name).is_some_and(|flags| flags.suicide)
+                }) {
+                    continue;
+                }
+                let payload = weapons::death_payloads(&lookup, &weapons, unit, current);
+                death_payloads.insert((unit.index, mode as u8), payload);
+            }
+        }
         let dock_allows = parse_dock_allows(&lookup, &by_id);
         let aircraft_ids = collect_aircraft_ids(&lookup, &by_id);
         let (free_units, soylents) = parse_free_units_and_soylents(&lookup, &by_id, &aircraft_ids);
@@ -456,7 +487,7 @@ impl Rules {
             general,
             land_speeds: land::read(&lookup),
             weapons,
-            crash_payloads,
+            death_payloads,
             abilities: ability_tables.by_index,
             countries: ability_tables.countries,
             country_order: ability_tables.country_order,
@@ -484,6 +515,19 @@ impl Rules {
     /// Case-insensitive techno lookup by type id.
     pub fn get(&self, id: &str) -> Option<&Techno> {
         map_get_normalized(&self.by_id, id)
+    }
+
+    /// Resolve body timing against the final catalog before spawning any units.
+    pub fn bind_infantry_deploy_timing(&mut self, timings: &BTreeMap<String, InfantryDeployTiming>) {
+        for (id, timing) in timings {
+            if let Some(deploy) = map_get_normalized_mut(&mut self.by_id, id)
+                .and_then(|techno| techno.infantry_deploy.as_mut())
+            {
+                deploy.deploy_frames = timing.deploy;
+                deploy.pack_frames = timing.undeploy;
+                deploy.fire_frames = timing.fire;
+            }
+        }
     }
 
     /// Techno at stable `Techno.index` (Rules build order by lowercased id).
@@ -868,6 +912,7 @@ pub struct Techno {
     pub open_topped: bool,
     /// DeployFire weapon swap for infantry and landing deployers.
     pub brace: bool,
+    pub infantry_deploy: Option<InfantryDeploy>,
     /// Mind-control / engineer / capture flags for battle specials.
     pub special: Special,
     /// Gattling spin profile when IsGattling parses to a valid 2..=8 stage ladder.
@@ -949,7 +994,7 @@ pub struct Techno {
 pub struct RadDeploySpec {
     /// Weapon `RadLevel` epicenter strength.
     pub level: u16,
-    /// `CellSpread + 1` radius in 1/256 cells.
+    /// Outer edge of the last irradiated cell in 1/256 cells.
     pub radius_256: u16,
     /// Weapon `FireOnce` — single pulse then idle while still deployed.
     pub fire_once: bool,
@@ -962,7 +1007,7 @@ pub struct RadDeploySpec {
 pub struct RadHitSpec {
     /// Weapon `RadLevel` epicenter strength.
     pub level: u16,
-    /// `CellSpread + 1` radius in 1/256 cells.
+    /// Outer edge of the last irradiated cell in 1/256 cells.
     pub radius_256: u16,
 }
 
@@ -1191,7 +1236,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     // The area-fire pulse owns exactly the deploy slot. A regular weapon
     // may have the same radius and strength without being a deploy weapon.
     if parse_rad_deploy(lookup, section, kind).is_some() {
-        let index = parse_i32_floor(lookup.value(section, "DeployFireWeapon").unwrap_or("")).unwrap_or(1);
+        let index = deploy_fire_weapon(lookup, section);
         if let Some(w) = (if index==0 { &mut primary } else { &mut secondary }).as_mut() {
             w.radiation = None;
         }
@@ -1249,6 +1294,16 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         primary.is_some(),
         secondary.is_some(),
     );
+    let infantry_deploy = (brace && kind == rera21_sim::battle::KIND_INFANTRY).then(|| {
+        InfantryDeploy {
+            weapon: deploy_fire_weapon(lookup, section),
+            undeploy_delay: lookup.value(section, "UndeployDelay").and_then(parse_i32_floor).unwrap_or(-1),
+            immune_to_radiation: parse_bool(lookup.value(section, "ImmuneToRadiation").unwrap_or(""), false),
+            deploy_frames: 0,
+            pack_frames: 0,
+            fire_frames: 0,
+        }
+    });
     let special = parse_special(lookup, section);
     let mut quarters = parse_quarters(lookup, section, kind, &burst_delays);
     if kind == 2 && !undeploys_into.is_empty() {
@@ -1415,6 +1470,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         size_limit,
         open_topped,
         brace,
+        infantry_deploy,
         special,
         spin,
         quarters,
@@ -1805,8 +1861,11 @@ fn parse_burst_delays(lookup: &SectionIndex<'_>, section: &str) -> [u8; MAX_BURS
     out
 }
 
-/// Infantry Deployer=yes + DeployFire=yes with both weapons, rejecting Secondary
-/// AreaFire (e.g. RadEruptionWeapon) and mind-control warheads on either weapon.
+fn deploy_fire_weapon(lookup: &SectionIndex<'_>, section: &str) -> u8 {
+    u8::from(lookup.value(section, "DeployFireWeapon").and_then(parse_i32_floor) != Some(0))
+}
+
+/// Weapon-switching stances exclude area deployment and mind control.
 fn parse_brace(
     lookup: &SectionIndex<'_>,
     section: &str,
@@ -1827,7 +1886,11 @@ fn parse_brace(
     if !parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false) {
         return false;
     }
-    if weapon_has_area_fire(lookup, lookup.value(section, "Secondary").unwrap_or("")) {
+    let slot = if infantry && deploy_fire_weapon(lookup, section) == 0 { "Primary" } else { "Secondary" };
+    if weapon_has_area_fire(lookup, lookup.value(section, slot).unwrap_or(""))
+        || (infantry && lookup.value(section, "DeployFireWeapon").is_none()
+            && weapon_has_area_fire(lookup, lookup.value(section, "Primary").unwrap_or("")))
+    {
         return false;
     }
     if weapon_has_mind_control(lookup, lookup.value(section, "Primary").unwrap_or(""))
@@ -2143,9 +2206,7 @@ fn parse_rad_deploy(
     if !parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false) {
         return None;
     }
-    // DeployFireWeapon: 0 = primary, anything else / missing → secondary (baseline default).
-    let slot = parse_i32_floor(lookup.value(section, "DeployFireWeapon").unwrap_or(""))
-        .unwrap_or(1);
+    let slot = deploy_fire_weapon(lookup, section);
     let weapon_raw = if slot == 0 {
         lookup.value(section, "Primary").unwrap_or("")
     } else {
@@ -2170,7 +2231,7 @@ fn parse_rad_deploy(
     })
 }
 
-/// Weapon `RadLevel` + warhead `CellSpread` → hit-site spec (`None` when either is zero).
+/// A positive weapon level creates a site, including for a single-cell warhead.
 fn parse_rad_hit(lookup: &SectionIndex<'_>, weapon_raw: &str) -> Option<RadHitSpec> {
     let weapon = clamp_name(weapon_raw.trim());
     if weapon.is_empty() || eq_key(&weapon, "none") {
@@ -2191,7 +2252,6 @@ fn parse_rad_hit(lookup: &SectionIndex<'_>, weapon_raw: &str) -> Option<RadHitSp
         return None;
     }
     let spread = weapons::cell_spread_256(lookup, &warhead);
-    if spread == 0 { return None; }
     let radius_256 = rera21_sim::combat::rad_site_radius_256(spread);
     Some(RadHitSpec { level, radius_256 })
 }
@@ -3458,13 +3518,46 @@ mod tests {
         ]));
         for (name, damages) in [("A", [25, 25]), ("B", [75, 105]), ("C", [150, 150])] {
             let index = rules.get(name).unwrap().index;
-            let payloads = rules.crash_payloads[&index];
+            let payloads = rules.death_payloads[&(index, 0)];
             assert_eq!(payloads.map(|v| v.unwrap().blast.damage), damages);
             assert_eq!(payloads[0].unwrap().blast.spread_256, 384);
         }
         let grounded = rules.get("D").unwrap();
         assert!(!grounded.naval.crashable);
-        assert!(!rules.crash_payloads.contains_key(&grounded.index));
+        assert!(!rules.death_payloads.contains_key(&(grounded.index, 0)));
+    }
+
+    #[test]
+    fn death_payloads_bind_ground_units_radiation_and_numbered_suicide_modes() {
+        let rules = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "Generator")]),
+            ("VehicleTypes", &[("0", "Truck"), ("1", "Carrier"), ("2", "Passive")]),
+            ("Generator", &[("Explodes", "yes"), ("DeathWeapon", "Hot"),
+                ("DeathWeaponDamageModifier", ".5")]),
+            ("Truck", &[("Explodes", "yes"), ("DeathWeapon", "Small")]),
+            ("Carrier", &[("Gunner", "yes"), ("WeaponCount", "2"),
+                ("Weapon1", "Normal"), ("Weapon2", "Small"), ("DeathWeapon", "Hot")]),
+            ("Passive", &[("DeathWeapon", "Hot"), ("Secondary", "Small")]),
+            ("Normal", &[("Damage", "10"), ("Warhead", "Burst")]),
+            ("Small", &[("Damage", "300"), ("Suicide", "yes"), ("Warhead", "Burst"), ("RadLevel", "100")]),
+            ("Hot", &[("Damage", "600"), ("Warhead", "Fire"), ("RadLevel", "500")]),
+            ("Burst", &[("CellSpread", "8"), ("AnimList", "FLASH")]),
+            ("Fire", &[("CellSpread", "10"), ("AnimList", "FIRE")]),
+        ]));
+        let key = |name, mode| (rules.get(name).unwrap().index, mode);
+        let payload = |name, mode| rules.death_payloads[&key(name, mode)][0].unwrap();
+        let plant = payload("Generator", 0);
+        assert_eq!(plant.blast.damage, 300);
+        assert_eq!(plant.blast.spread_256, 2560);
+        assert_eq!(plant.radiation.unwrap().0, 500);
+        assert_eq!(&plant.anim[..4], b"FIRE");
+        let truck = payload("Truck", 0);
+        assert_eq!(truck.blast.damage, 300);
+        assert_eq!(truck.radiation.unwrap().0, 100);
+        assert_eq!(&truck.anim[..5], b"FLASH");
+        assert_eq!(payload("Carrier", 1).blast.damage, 600);
+        assert!(!rules.death_payloads.contains_key(&key("Carrier", 0)));
+        assert!(!rules.death_payloads.contains_key(&key("Passive", 0)));
     }
 
     #[test]
@@ -3507,6 +3600,7 @@ mod tests {
         assert_eq!((rotor.speed, rotor.height, rotor.climb), (17, 625, 7));
         assert!(rotor.hover_attack && rotor.deploy_to_land && !rotor.balloon_hover);
         assert!(rules.get("COPTER").unwrap().brace);
+        assert!(rules.get("COPTER").unwrap().infantry_deploy.is_none());
         assert!(rules.get("PLANE").unwrap().jumpjet.is_none());
     }
 
@@ -4777,6 +4871,39 @@ mod tests {
     }
 
     #[test]
+    fn deployment_delays_preserve_difficulty_order_and_zero() {
+        let rows = |raw| Rules::new(&sections(&[
+            ("General", &[("AIAutoDeployFrameDelay", raw)]),
+        ])).general.ai_auto_deploy_frames;
+        assert_eq!(Rules::default().general.ai_auto_deploy_frames, [15, 25, 100]);
+        assert_eq!(rows("3, 0, 71"), [3, 0, 71]);
+        assert_eq!(rows("7,bad"), [7, 25, 100]);
+    }
+
+    #[test]
+    fn primary_deployment_slot_distinguishes_direct_and_area_fire() {
+        let mut ini = sections(&[
+            ("InfantryTypes", &[("0", "GUARD")]),
+            ("GUARD", &[
+                ("Primary", "P"), ("Secondary", "S"), ("Deployer", "yes"),
+                ("DeployFire", "yes"), ("DeployFireWeapon", "0"),
+                ("UndeployDelay", "49"), ("ImmuneToRadiation", "yes"),
+            ]),
+            ("P", &[("Damage", "10"), ("ROF", "10"), ("Range", "4")]),
+            ("S", &[("Damage", "20"), ("ROF", "20"), ("Range", "6")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let config = rules.get("GUARD").unwrap().infantry_deploy.unwrap();
+        assert_eq!((config.weapon, config.undeploy_delay), (0, 49));
+        assert!(config.immune_to_radiation);
+        ini.get_mut("P").unwrap().push(("AreaFire".into(), "yes".into()));
+        let rules = Rules::new(&ini);
+        let unit = rules.get("GUARD").unwrap();
+        assert!(!unit.brace && unit.infantry_deploy.is_none());
+        assert_eq!(rules.abilities(unit.index).unwrap().area_deploy, Some(0));
+    }
+
+    #[test]
     fn brace_deploy_fire_infantry_and_rejections() {
         let ini = sections(&[
             (
@@ -4946,6 +5073,12 @@ mod tests {
 
         assert!(rules.get("GI").unwrap().brace);
         assert!(rules.get("GGI").unwrap().brace);
+        for name in ["GI", "GGI"] {
+            let config = rules.get(name).unwrap().infantry_deploy.unwrap();
+            assert_eq!((config.weapon, config.undeploy_delay), (1, -1));
+            assert!(!config.immune_to_radiation);
+        }
+        assert!(rules.get("DESO").unwrap().infantry_deploy.is_none());
         assert!(!rules.get("NOSEc").unwrap().brace);
         assert!(!rules.get("MCUNIT").unwrap().brace);
         assert!(!rules.get("DESO").unwrap().brace);
@@ -4956,7 +5089,7 @@ mod tests {
         // AreaFire + RadLevel deploy profile (not brace).
         let deso = rules.rad_deploy_of("DESO").expect("rad deploy");
         assert_eq!(deso.level, 500);
-        assert_eq!(deso.radius_256, 4*256);
+        assert_eq!(deso.radius_256, 3 * 256 + 128);
         assert!(!deso.fire_once);
         assert!(rules.rad_deploy_of("GI").is_none());
         assert!(rules.rad_deploy_of("TANKDEP").is_none());
@@ -5025,10 +5158,9 @@ mod tests {
         ]);
         let rules = Rules::new(&ini);
         let slots = rules.rad_hit_slots_of("RADGUN");
-        assert_eq!(slots[0], Some(RadHitSpec { level: 80, radius_256: 640 }));
-        assert_eq!(slots[1], Some(RadHitSpec { level: 40, radius_256: 256 + 76 }));
-        // RadLevel without CellSpread → no hit site.
-        assert_eq!(rules.rad_hit_slots_of("NOSPREAD"), [None, None]);
+        assert_eq!(slots[0], Some(RadHitSpec { level: 80, radius_256: 384 }));
+        assert_eq!(slots[1], Some(RadHitSpec { level: 40, radius_256: 128 }));
+        assert_eq!(rules.rad_hit_slots_of("NOSPREAD"), [Some(RadHitSpec { level: 99, radius_256: 128 }), None]);
         assert!(rules.rad_deploy_of("RADGUN").is_none());
     }
 

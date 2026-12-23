@@ -266,6 +266,9 @@ where
         Placement::Campaign => &mut campaign_cells,
         Placement::Skirmish(cells) => cells,
     };
+    // Building footprints conflict with each other across the whole bib.
+    // Ground traffic may share only the apron, in either placement order.
+    let mut reserved_buildings = HashSet::new();
     let mut occupied_deck = HashSet::new();
     let mut bridge_units = Vec::new();
     let mut map_health = HashMap::new();
@@ -280,6 +283,8 @@ where
     let mut sleeping: Vec<u32> = Vec::new();
     let mut hunting = Vec::new();
     let mut guarding = Vec::new();
+    let mut area_guarding = Vec::new();
+    let mut sticky = Vec::new();
     let mut harvesting = Vec::new();
     let mut infantry_spots = Vec::new();
     let mut ground_groups = HashMap::<(i32, i32), (u8, usize)>::new();
@@ -304,6 +309,8 @@ where
             (1, 1)
         };
 
+        let bib = c.kind == KIND_BASE && fw > 1
+            && rules_section(rules, &c.type_id).is_some_and(rera21_match::rules::has_factory_bib);
         let anchor = (c.rx, c.ry);
         let mobile = !is_air && c.kind != KIND_BASE;
         let deck = decks.get(&anchor).copied().filter(|&high| {
@@ -335,7 +342,7 @@ where
         } else if !campaign {
             (is_air && !occupied_air.contains(&anchor) && surface(c.rx, c.ry) != SURFACE_VOID)
                 .then_some(anchor)
-        } else if c.kind == KIND_BASE && (fw > 1 || fh > 1) {
+        } else if c.kind == KIND_BASE {
             place_footprint(
                 width,
                 height,
@@ -344,6 +351,8 @@ where
                 fw,
                 fh,
                 occupied,
+                &reserved_buildings,
+                bib,
                 c.ignore_blocked,
                 place_mode,
                 &mut surface,
@@ -373,7 +382,8 @@ where
         } else if is_air {
             occupied_air.insert((px, py));
         } else if c.kind == KIND_BASE {
-            claim_cells(occupied, px, py, fw, fh);
+            claim_cells(&mut reserved_buildings, px, py, fw, fh);
+            claim_cells(occupied, px, py, fw - i32::from(bib), fh);
         } else {
             occupied.insert((px, py));
             if ground_infantry {
@@ -425,6 +435,8 @@ where
             // Guard includes the idle mission of noncombatants. Hunt is
             // restricted separately because it assigns hostile targets.
             PlacedMission::Guard => guarding.push(id),
+            PlacedMission::AreaGuard => area_guarding.push(id),
+            PlacedMission::Sticky => sticky.push(id),
             PlacedMission::Harvest => harvesting.push(id),
             _ => {}
         }
@@ -449,6 +461,8 @@ where
     req.sleeping = sleeping;
     req.hunting = hunting;
     req.guarding = guarding;
+    req.area_guarding = area_guarding;
+    req.sticky = sticky;
     req.harvesting = harvesting;
     req.infantry_spots = infantry_spots;
     req.bridge_units = bridge_units;
@@ -493,6 +507,8 @@ enum PlacedMission {
     None,
     Sleep,
     Guard,
+    AreaGuard,
+    Sticky,
     Hunt,
     Harvest,
 }
@@ -585,6 +601,8 @@ fn consider(
             v if is_sleep_or_harmless(v) => PlacedMission::Sleep,
             v if v.eq_ignore_ascii_case("hunt") => PlacedMission::Hunt,
             v if v.eq_ignore_ascii_case("guard") => PlacedMission::Guard,
+            v if v.eq_ignore_ascii_case("area guard") => PlacedMission::AreaGuard,
+            v if v.eq_ignore_ascii_case("sticky") => PlacedMission::Sticky,
             v if v.eq_ignore_ascii_case("harvest") => PlacedMission::Harvest,
             _ => PlacedMission::None,
         },
@@ -1032,6 +1050,8 @@ fn place_footprint<F>(
     fw: i32,
     fh: i32,
     occupied: &HashSet<(i32, i32)>,
+    reserved_buildings: &HashSet<(i32, i32)>,
+    bib: bool,
     ignore_blocked: bool,
     mobility: u8,
     surface: &mut F,
@@ -1048,7 +1068,9 @@ where
                 if cx < 0 || cy < 0 || cx >= width || cy >= height {
                     return false;
                 }
-                if occupied.contains(&(cx, cy)) {
+                if reserved_buildings.contains(&(cx, cy))
+                    || (!(bib && dx == fw - 1) && occupied.contains(&(cx, cy)))
+                {
                     return false;
                 }
                 if !skip_terrain && !cell_passable(mobility, cx, cy, surface) {
@@ -1257,6 +1279,30 @@ Allies=France
         assert_eq!(req.hunting, vec![id(6)]);
         assert_eq!(req.harvesting, vec![id(11)]);
         assert_eq!(req.sleeping, vec![id(8)]);
+    }
+
+    #[test]
+    fn scenario_keeps_the_authored_factory_door_occupied_in_either_house_order() {
+        for owner in ["Greece", "Russians"] {
+            let map = ini(&format!("[Basic]\nPlayer=Greece\n[Structures]\n\
+                0={owner},WORKS,256,4,4,0,None,0,0,0,0,0,0,0,0,0,0\n\
+                [Units]\n0=Greece,MTNK,256,8,5,192,Guard,None,0,-1,0,-1,1,0\n"));
+            let mut rules = tiny_rules();
+            rules.get_mut("BuildingTypes").unwrap().push(("2".into(), "WORKS".into()));
+            rules.insert("WORKS".into(), vec![
+                ("Strength".into(), "800".into()),
+                ("Foundation".into(), "5x3".into()),
+                ("Factory".into(), "UnitType".into()),
+                ("WeaponsFactory".into(), "yes".into()),
+                ("Bib".into(), "yes".into()),
+            ]);
+            let mut req = base_req(rules);
+            populate_core(&mut req, &map, 16, 16, |_, _| SURFACE_LAND).unwrap();
+            let factory = req.units.iter().find(|u| u.kind == KIND_BASE).unwrap();
+            let tank = req.units.iter().find(|u| u.kind == KIND_TANK).unwrap();
+            assert_eq!((factory.x, factory.y), (4, 4));
+            assert_eq!((tank.x, tank.y), (8, 5));
+        }
     }
 
     #[test]

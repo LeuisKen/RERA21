@@ -923,7 +923,7 @@ mod tests {
         assert_eq!(rules.radiation.level_factor, 200);
         let spec = rules.rad_deploy_of("RADU").expect("rad deploy");
         assert_eq!(spec.level, 120);
-        assert_eq!(spec.radius_256, 3*256);
+        assert_eq!(spec.radius_256, 2 * 256 + 128);
 
         // Must keep a living opponent: Battle::new runs refresh_winner, and a
         // player-only roster sets winner immediately — toggle_stance then refuses
@@ -968,7 +968,7 @@ mod tests {
         assert!(battle.toggle_stance(1));
         assert!(battle.is_deployed(1));
 
-        // Prep then first area-fire pulse (DeployFire + RadLevel + CellSpread+1).
+        // Prepare the first area-fire pulse and bind its physical extent.
         let mut credits = |_: u8, _: i32| {};
         let mut reveal = |_: u8| {};
         let mut shroud = |_: u8| {};
@@ -1077,8 +1077,7 @@ mod tests {
             reset_shroud: &mut shroud,
             place_ore: &mut ore,
         };
-        // Arm then dose (application_delay 0).
-        host.tick(&mut battle, &mut sink);
+        // A site already present on the first frame is eligible immediately.
         host.tick(&mut battle, &mut sink);
         let hp = battle
             .units()
@@ -1091,6 +1090,9 @@ mod tests {
             50,
             "RadSite light armor verse halves the cell dose"
         );
+        host.tick(&mut battle, &mut sink);
+        let after = battle.units().iter().find(|u| u.id == 1).map_or(0, |u| u.hp);
+        assert_eq!(hp - after, 50, "one complete packet on every field step");
     }
 
     #[test]

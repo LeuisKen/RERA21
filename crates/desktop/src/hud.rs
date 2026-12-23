@@ -76,8 +76,7 @@ const CAMEO_FALLBACK_W: i32 = 60;
 const CAMEO_FALLBACK_H: i32 = 48;
 const CREDITS_TEXT_LEFT: i32 = 15;
 const CLOCK_TEXT_RIGHT: i32 = 10;
-// The native rail presents seven speed detents. Faster host rates remain valid.
-const SLIDER_MAX_SPEED: u32 = 6;
+use crate::config::MAX_SPEED as SLIDER_MAX_SPEED;
 const CUE_TAB: u32 = 114;
 const CUE_ICON_FLASH: u32 = 115;
 /// Canvas ping half-size in radar pixels (rule colors only; not a substitute art asset).

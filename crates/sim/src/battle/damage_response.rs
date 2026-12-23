@@ -8,9 +8,14 @@ use super::{
 };
 
 impl Battle {
-    /// The same eligibility is used for the immediate reply, the deferred
-    /// player response and the decision to scatter instead.
+    /// A reply order requires a living target, even when the hit itself
+    /// was eligible for an armed response.
     pub(super) fn retaliation_source(&self, i: usize, source: u32, owner: u8) -> Option<usize> {
+        self.response_source(i, source, owner)
+            .filter(|&si| self.units[si].hp > 0)
+    }
+
+    fn response_source(&self, i: usize, source: u32, owner: u8) -> Option<usize> {
         let a = &self.agents[i];
         let guarding = a.order == Order::Idle || a.maneuver == Maneuver::GuardMove;
         if self.units[i].hp <= 0
@@ -25,7 +30,9 @@ impl Battle {
             return None;
         }
         let si = self.index_of(source)?;
-        (self.units[si].hp > 0
+        // A self-detonating source still owns its hit during the death
+        // callback. A projectile outliving its owner has no such contact.
+        ((self.units[si].hp > 0 || self.resolving_death_weapon())
             && self.hostile_damage_source(i, si, owner)
             && self.auto_target_visible(i, si))
         .then_some(si)
@@ -65,6 +72,7 @@ impl Battle {
         if u.hp <= 0
             || !matches!(u.kind, KIND_INFANTRY | KIND_TANK)
             || a.order != Order::Idle
+            || self.guard_unavailable(i)
             || !matches!(a.maneuver, Maneuver::None | Maneuver::Hold)
             || a.sleeping
             || a.hunting
@@ -95,10 +103,16 @@ impl Battle {
         // An available counter takes priority over evasion. Existing fire
         // admission decides whether to hold position or pursue the attacker.
         if self.has_weapon(i)
-            && self
-                .retaliation_source(i, source, source_side)
-                .is_some_and(|si| self.can_engage_target(i, si))
+            && let Some(si) = self.response_source(i, source, source_side)
+            && self.can_engage_target(i, si)
         {
+            let target = self.units[si];
+            if target.hp <= 0 && self.is_ground_drive(i) && a.ground_guard.is_some()
+                && !a.worker && a.maneuver == Maneuver::None
+                && self.in_attack_range(i, si, super::chebyshev(u.x, u.y, target.x, target.y))
+            {
+                self.finish_counterattack_at_visit(i);
+            }
             return;
         }
         if self.factory_delivering(i)
@@ -304,6 +318,59 @@ mod tests {
         b.visit_mobile_mission(0);
         b.tick += 1;
         b
+    }
+
+    fn irradiated_sentry() -> Battle {
+        let mut b = drive_sentry();
+        b.set_passive_search(28, None);
+        b.set_radiation_rules(crate::battle::RadiationRules {
+            application_delay: 16,
+            level_delay: 90,
+            level_factor: 10,
+            ..Default::default()
+        });
+        b.tick = 56;
+        b.tick_radiation(56);
+        assert!(b.create_rad_site(4, 4, 500, 1));
+        b
+    }
+
+    #[test]
+    fn empty_attack_holds_until_its_visit_then_guard_can_scatter_on_a_dose() {
+        let mut b = irradiated_sentry();
+        b.agents[0].scan.visit = 107;
+        b.begin_counterattack(0, 2);
+        b.expire_combat_target(2);
+        for tick in 57..=113 {
+            b.tick = tick;
+            b.tick_radiation(tick);
+            b.visit_foot_attack_mission(0);
+            if tick < 113 {
+                assert_eq!(b.agents[0].order, Order::Idle, "step {tick}");
+            }
+        }
+        assert_eq!(b.units[0].hp, 80);
+        assert_eq!(b.agents[0].order, Order::Move { x: 3, y: 3 });
+        assert_eq!(b.agents[0].maneuver, Maneuver::GuardMove);
+    }
+
+    #[test]
+    fn dose_cannot_replace_a_contact_or_an_explicit_destination() {
+        let mut b = irradiated_sentry();
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.tick = 65;
+        b.tick_radiation(65);
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        b.expire_combat_target(2);
+        b.tick = 81;
+        b.tick_radiation(81);
+        assert_eq!(b.agents[0].order, Order::Move { x: 3, y: 3 });
+        b.agents[0].order = Order::Move { x: 6, y: 5 };
+        b.agents[0].maneuver = Maneuver::None;
+        b.tick = 97;
+        b.tick_radiation(97);
+        assert_eq!(b.agents[0].order, Order::Move { x: 6, y: 5 });
+        assert_eq!(b.units[0].hp, 85);
     }
 
     fn hit_sentry(b: &mut Battle) {

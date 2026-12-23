@@ -613,11 +613,11 @@ impl Battle {
         {
             return None;
         }
-        let prone = a.motion.posture.prone && a.scan.discharge_slot.is_some();
+        let prone = a.motion.posture.prone && a.scan.discharge_slot.is_some() && !self.is_braced(ui);
         let (slot, delay) = if a.motion.jet != 0 {
             (0, self.jet_profile(ui).ground_fire_up)
         } else if let Some(slot) = a.scan.discharge_slot {
-            (slot, u16::try_from(a.ballistics[usize::from(slot)].infantry_discharge[usize::from(prone)]).ok()?)
+            (self.stance_weapon_source(ui, slot), u16::try_from(a.ballistics[usize::from(slot)].infantry_discharge[usize::from(prone)]).ok()?)
         } else {
             let ti = self.index_of(a.scan.firing_at_id)?;
             let (slot, _) = self.select_engage_weapon(ui, ti)?;

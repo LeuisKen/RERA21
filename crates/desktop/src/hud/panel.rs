@@ -419,15 +419,11 @@ impl Hud {
         self.ensure_assets(lib);
         let mut panel = Panel {
             campaign: cfg.campaign,
+            local_name: lib.local_player_name().to_owned(),
             lines,
             ..Panel::default()
         };
-        let file = if cfg.profile.eq_ignore_ascii_case("yuri") {
-            "ra2md.ini"
-        } else {
-            "ra2.ini"
-        };
-        if let Some(ini) = lib.read(file).ok().and_then(|data| Ini::parse(&data).ok()) {
+        if let Some(ini) = lib.profile_settings() {
             if let Some(rate) = ini
                 .get("Options", "ScrollRate")
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -441,9 +437,6 @@ impl Hud {
                     "0" | "no" | "false" | "off"
                 )
             });
-            if let Some(handle) = ini.get("MultiPlayer", "Handle") {
-                panel.local_name = decode_handle(handle);
-            }
         }
         if let Some(enabled) = lib.hidden_preference() {
             panel.show_hidden = enabled;
@@ -776,8 +769,8 @@ impl Hud {
                         ("gui:faster", "Faster"),
                         ("gui:fastest", "Fastest"),
                     ][v.min(6) as usize];
-                    let text = if v > 6 {
-                        v.to_string()
+                    let text = if limit == SLIDER_MAX_SPEED && v >= 6 {
+                        crate::config::speed_label(v)
                     } else {
                         self.panel_text(key, label).to_owned()
                     };
@@ -830,23 +823,6 @@ impl Graphics {
     }
 }
 
-fn decode_handle(value: &str) -> String {
-    let value = value.trim();
-    if !value.contains(',') {
-        return value.to_owned();
-    }
-    value
-        .split(',')
-        .take(32)
-        .map(str::trim)
-        .take_while(|part| !part.is_empty() && *part != "0")
-        .map(|part| u16::from_str_radix(part, 16))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()
-        .and_then(|units| String::from_utf16(&units).ok())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,8 +856,8 @@ mod tests {
         h.panel_pointer("up", 1182, 238, &mut speed);
         h.panel_pointer("move", 650, 350, &mut speed);
         assert_eq!(speed, 9);
-        for step in 0..=6 {
-            let x = 462 + step * 30;
+        for step in 0..=9 {
+            let x = 462 + step * 20;
             h.panel_pointer("down", x, 350, &mut speed);
             h.panel_pointer("up", x, 350, &mut speed);
             assert_eq!(speed, step as u32);
@@ -899,8 +875,6 @@ mod tests {
         h.show_panel(h.briefing_page());
         assert_eq!(h.panel.page, PanelPage::Briefing);
         assert_eq!(tap(&mut h, 1190, 914), PanelCommand::Resume);
-        assert_eq!(decode_handle("a9,b6,"), "©¶");
-        assert_eq!(decode_handle("4e2d,6587,0,"), "中文");
     }
 
     #[test]

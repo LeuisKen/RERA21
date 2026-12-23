@@ -27,6 +27,7 @@ impl SceneLight {
 
 #[derive(Clone, Copy)]
 pub(super) struct Environment {
+    pub snow: bool,
     pub map: SceneLight,
     pub storm: SceneLight,
     pub flash: SceneLight,
@@ -89,6 +90,8 @@ impl Environment {
         let ambient_step_1000 =
             milli(rules, "AudioVisual", "AmbientChangeStep", 200).max(0) / 10 * 10;
         Self {
+            snow: map.and_then(|s| section_entry(s, "Map", "Theater"))
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("SNOW")),
             map: profile("", 1000, [1000; 3], 50, 8),
             flash: profile("Nuke", 2000, [1750, 1500, 1250], 100, 100),
             storm: profile("Ion", 870, [300, 400, 750], 0, 0),

@@ -10,9 +10,17 @@ use std::process;
 const DEFAULT_PROFILE: &str = "yuri";
 const DEFAULT_MAP_YURI: &str = "XMP29U2.map";
 const DEFAULT_MAP_RA2: &str = "MP29U2.map";
-const DEFAULT_SPEED: u32 = 6;
+pub(crate) const DEFAULT_SPEED: u32 = 6;
 const DEFAULT_FACTION: u8 = 0;
-const MAX_SPEED: u32 = 9;
+pub(crate) const MAX_SPEED: u32 = 9;
+pub(crate) const SPEED_SIX_HZ: u32 = 80;
+
+pub(crate) fn speed_label(level: u32) -> String {
+    match level {
+        MAX_SPEED => "不限速".to_owned(),
+        _ => level.to_string(),
+    }
+}
 const MAX_FACTION: u8 = 2;
 
 /// Default skirmish map for a rules pack (RA2 stock vs Yuri expansion).
@@ -622,7 +630,7 @@ Options:
   --map NAME            Map file (default: {yuri_map} for yuri, {ra2_map} for ra2)
   --campaign            Treat map as a campaign mission
   --direct              Skip the menu and start immediately
-  --speed N             Playback gear 0..{MAX_SPEED} (default: {DEFAULT_SPEED})
+  --speed N             Playback gear 0..{MAX_SPEED} (default {DEFAULT_SPEED} at {SPEED_SIX_HZ} Hz, {MAX_SPEED} unlimited)
   --faction N           Player side 0..1 (ra2) or 0..2 (yuri). Defaults to the campaign side or {DEFAULT_FACTION}
   --frames N            Exit after N presented frames
   --offscreen           Draw without a window (requires --frames). One step per frame by default.

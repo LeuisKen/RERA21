@@ -51,30 +51,24 @@ pub struct ImpactProfile {
     pub shrapnel_targets: u8,
     /// Weapon `RadLevel` epicenter strength (`0` = no site on hit).
     pub rad_level: u16,
-    /// Radius in 1/256 cells, including the one-cell margin.
+    /// Radius in 1/256 cells, measured from the center of the source cell.
     pub rad_radius_256: u16,
 }
 
-/// Preserve fractional spread in the native distance scale. A zero spread
-/// disables the site even for weapons with a nonzero epicenter strength.
+/// Radiation reaches the outer edge of the last whole cell. Zero spread
+/// still irradiates the impact cell itself.
 pub fn rad_site_radius_256(spread_256: u16) -> u16 {
-    if spread_256 == 0 {
-        0
-    } else {
-        spread_256.saturating_add(256)
-    }
+    (spread_256 / 256) * 256 + 128
 }
 
 #[cfg(test)]
 mod rad_site_radius_tests {
     use super::rad_site_radius_256;
     #[test]
-    fn fractional_spreads_keep_their_fraction() {
-        assert_eq!(rad_site_radius_256(0), 0);
-        assert_eq!(rad_site_radius_256(77), 333);
-        assert_eq!(rad_site_radius_256(384), 640);
-        assert_eq!(rad_site_radius_256(256), 512);
-        assert_eq!(rad_site_radius_256(8 * 256), 9 * 256);
-        assert_eq!(rad_site_radius_256(u16::MAX), u16::MAX);
+    fn radius_reaches_the_outer_edge_of_the_last_whole_cell() {
+        for (spread, radius) in [(0, 128), (77,128), (384,384), (256,384),
+            (8*256, 8*256+128), (u16::MAX, 255*256+128)] {
+            assert_eq!(rad_site_radius_256(spread), radius);
+        }
     }
 }

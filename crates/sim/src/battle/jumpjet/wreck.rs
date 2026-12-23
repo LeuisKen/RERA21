@@ -63,8 +63,12 @@ impl Wreck {
 
 impl Battle {
     pub fn bind_crash_payloads(&mut self, key: u16, payloads: [Option<CrashPayload>; 2]) {
+        self.bind_death_payloads(key, 0, payloads);
+    }
+
+    pub fn bind_death_payloads(&mut self, key: u16, mode: u8, payloads: [Option<CrashPayload>; 2]) {
         if key != 0 {
-            self.crash_payloads.insert(key, payloads);
+            self.death_payloads.insert((key, mode), payloads);
         }
     }
 
@@ -187,8 +191,8 @@ impl Battle {
         if row.thrust.is_some_and(|t| !t.balloon) {
             self.admit_loss_at(pose.type_key, unit, pose.position);
         } else if let Some(payload) = self
-            .crash_payloads
-            .get(&pose.type_key)
+            .death_payloads
+            .get(&(pose.type_key, 0))
             .and_then(|pair| pair[usize::from(row.elite)])
         {
             self.detonate_wreck(unit, pose.position, deck, payload);

@@ -18,11 +18,19 @@ enum Duty {
 pub(in crate::battle) struct GroundGuard {
     rate: u32,
     duty: Duty,
+    watch: Watch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Watch {
+    Local,
+    Area,
+    Sticky,
 }
 
 impl GroundGuard {
     pub(in crate::battle) fn new(rate: u32) -> Self {
-        Self { rate, duty: Duty::Guard }
+        Self { rate, duty: Duty::Guard, watch: Watch::Local }
     }
 }
 
@@ -30,6 +38,8 @@ impl GroundGuard {
 enum FootAttack {
     Inactive,
     Committed,
+    /// The damage response lost its target before the inherited mission visit.
+    ReplyEnding,
     /// Guard takes over after this visit's passive acquisition phase.
     GuardQueued,
 }
@@ -86,6 +96,9 @@ impl PassiveScan {
     }
 
     pub(in crate::battle) fn ordered(&mut self) {
+        if self.foot_attack == FootAttack::ReplyEnding {
+            self.foot_attack = FootAttack::Inactive;
+        }
         self.pending = 0;
         self.opportunity = 0;
         self.drive_response = false;
@@ -100,7 +113,11 @@ impl PassiveScan {
         if self.next.saturating_sub(now) > 10 {
             self.next = now.saturating_add(rng.range(4..=8));
         }
+        let reply = self.drive_response;
         self.ordered();
+        if reply {
+            self.foot_attack = FootAttack::ReplyEnding;
+        }
     }
 
     pub(in crate::battle) fn schedule(&mut self, tick: u32, delay: u16, rng: &mut ScenarioRng) {
@@ -157,6 +174,34 @@ impl Battle {
         let Some(i) = self.index_of(id) else { return };
         if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY {
             self.agents[i].ground_guard = Some(GroundGuard::new(rate));
+        }
+    }
+
+    pub fn scenario_area_guard(&mut self, id: u32) {
+        self.scenario_watch(id, Watch::Area, self.area_guard_ticks);
+    }
+
+    pub fn scenario_sticky(&mut self, id: u32) {
+        self.scenario_watch(id, Watch::Sticky, self.sticky_ticks);
+    }
+
+    fn scenario_watch(&mut self, id: u32, watch: Watch, rate: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.units[i].kind == KIND_BASE || self.agents[i].mobility == super::super::MOBILITY_FLY {
+            return;
+        }
+        let a = &mut self.agents[i];
+        if a.ground_guard.is_none_or(|guard| guard.watch != watch) {
+            a.ground_guard = Some(GroundGuard { watch, ..GroundGuard::new(rate) });
+            a.scan.visit = self.tick.saturating_add(1);
+            self.set_sentry_post(i, watch == Watch::Area);
+        }
+    }
+
+    pub(in crate::battle) fn leave_sentry_post(&mut self, i: usize) {
+        if let Some(guard) = &mut self.agents[i].ground_guard && guard.watch != Watch::Local {
+            *guard = GroundGuard::new(self.infantry_guard_ticks.unwrap_or(guard.rate));
+            self.set_sentry_post(i, false);
         }
     }
 
@@ -238,6 +283,14 @@ impl Battle {
         a.order = Order::Attack { target };
     }
 
+    /// A responder can lose its target inside the hit's own callbacks.
+    /// It still owes one Attack visit, but has no target to pursue.
+    pub(in crate::battle) fn finish_counterattack_at_visit(&mut self, ui: usize) {
+        let a = &mut self.agents[ui];
+        a.scan.foot_attack = FootAttack::ReplyEnding;
+        a.scan.drive_response = false;
+    }
+
     pub fn configure_close_range(&mut self, id: u32, enabled: bool) -> bool {
         let Some(i) = self.index_of(id) else { return false };
         self.agents[i].close_range = enabled;
@@ -259,11 +312,12 @@ impl Battle {
             if self.tick >= a.scan.visit && self.units[ui].hp > 0 && self.is_walking_infantry(ui) {
                 self.visit_walking_attack(ui, target);
             }
-        } else if a.scan.foot_attack == FootAttack::Committed {
+        } else if matches!(a.scan.foot_attack, FootAttack::Committed | FootAttack::ReplyEnding) {
             // A new mission owns its own clock. Only an empty Attack goes
             // through the ordinary exit before a sentry can resume Guard.
             let empty = a.order == Order::Idle && !a.sleeping && !a.hunting
-                && self.units[ui].hp > 0 && self.is_walking_infantry(ui);
+                && self.units[ui].hp > 0
+                && (a.scan.foot_attack == FootAttack::ReplyEnding || self.is_walking_infantry(ui));
             if empty && self.tick < a.scan.visit {
                 return;
             }
@@ -337,7 +391,7 @@ impl Battle {
     /// Reserving the last cell clears the navigation order before the
     /// body arrives. The entry mission still owns the walker during that
     /// stride, just as Attack owns it until Guard actually takes over.
-    fn guard_unavailable(&self, ui: usize) -> bool {
+    pub(in crate::battle) fn guard_unavailable(&self, ui: usize) -> bool {
         let a = &self.agents[ui];
         a.ingress_visit != 0 || a.scan.foot_attack != FootAttack::Inactive
     }
@@ -357,6 +411,7 @@ impl Battle {
             return;
         }
         let rate = guard.rate;
+        let watch = guard.watch;
         // A sentry answering incoming fire retains the outstanding mission
         // deadline. Subsequent Attack visits are independent of rearming.
         // Check this before assigning a new Move or scripted drive deadline.
@@ -411,6 +466,29 @@ impl Battle {
         }
         if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
             let cooldown = a.cooldown;
+            // A deployed sentry checks its current gun on the mission clock.
+            // The ordinary acquisition timer keeps running independently.
+            if self.is_braced(i) && self.foot_deployment(i).is_some() {
+                if !self.agents[i].no_passive || !self.refuses_passive_acquire(i) {
+                    self.refresh_guard_contact(i);
+                }
+                let delay = self.next_mission_interval(rate);
+                self.agents[i].scan.visit = self.tick.saturating_add(delay);
+                return;
+            }
+            if watch == Watch::Area {
+                let a = &self.agents[i];
+                if a.order == Order::Idle && self.tick >= a.scan.next && self.has_weapon(i)
+                    && (!a.no_passive || !self.refuses_passive_acquire(i))
+                {
+                    let delay = if self.area_search_ticks == 0 { self.targeting_delay } else { self.area_search_ticks };
+                    self.agents[i].scan.schedule(self.tick, delay, &mut self.scenario_rng);
+                    self.refresh_guard_contact(i);
+                }
+                let delay = rate.saturating_add(self.scenario_rng.range(1..=5));
+                self.agents[i].scan.visit = self.tick.saturating_add(delay);
+                return;
+            }
             // A foot sentry makes its idle decision before the Guard timer
             // is rearmed. Parked jumpjets have a separate mission dispatcher.
             if self.foot_sentry(i) {
@@ -570,18 +648,27 @@ impl Battle {
         {
             return;
         }
-        let held = match a.order {
-            Order::Guard { target } => Some(target),
-            Order::Idle if a.motion.parked_guard || a.ground_guard.is_some() => None,
-            _ => return,
-        };
+        if !matches!(a.order, Order::Guard { .. })
+            && !(a.order == Order::Idle && (a.motion.parked_guard || a.ground_guard.is_some()))
+        {
+            return;
+        }
         if !self.has_weapon(ui) || (a.no_passive && self.refuses_passive_acquire(ui))
             || (a.special.capacity > 0 && !self.control_can_auto_acquire(ui))
         {
             return;
         }
+        if a.ground_guard.is_some_and(|g| g.watch != Watch::Local) {
+            return;
+        }
         self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
-        if held.is_some_and(|id| self.passive_contact_valid(ui, id)) {
+        self.refresh_guard_contact(ui);
+    }
+
+    fn refresh_guard_contact(&mut self, ui: usize) {
+        if let Order::Guard { target } = self.agents[ui].order
+            && self.passive_contact_valid(ui, target)
+        {
             return;
         }
         self.agents[ui].order = self.nearest_hostile_in_weapon_range(ui)
@@ -630,7 +717,10 @@ impl Battle {
 
     pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
         let tick = self.tick;
-        if self.guard_unavailable(ui) || self.finishing_drive(ui) {
+        if self.guard_unavailable(ui) || self.finishing_drive(ui)
+            || self.agents[ui].ground_guard.is_some_and(|guard| guard.watch != Watch::Local)
+            || (self.agents[ui].stance.is_some() && self.transitioning_on_foot(ui))
+        {
             return None;
         }
         if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {

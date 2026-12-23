@@ -481,7 +481,7 @@ fn draw_units<'a>(
     }
     for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
         let sprite = flight_pose(art, session, unit, pose);
-        let windup = infantry_windup(lib, art, session, unit, pose.facing);
+        let windup = infantry_windup(lib, art, session, unit, pose.facing, None);
         if let Some((img, ox, oy)) = art.flight_sprite(
             lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, windup, true,
         ) {
@@ -1132,6 +1132,7 @@ fn infantry_windup(
     session: Option<&BattleSession>,
     unit: &UnitDto,
     fallback: u8,
+    stance: Option<InfantryStance>,
 ) -> Option<usize> {
     if unit.kind != KIND_INFANTRY {
         return None;
@@ -1140,15 +1141,21 @@ fn infantry_windup(
     let stage = session.infantry_fire_pose(unit.id);
     let motion = if stage.is_none() { session.flight_infantry_pose(unit.id) } else { None };
     if stage.is_none() && motion.is_none() {
-        if unit.stride>0 || unit.air_height>0 {return None;}
+        if unit.stride > 0 || unit.air_height > 0 || stance.is_some_and(|s| s.deployed) {
+            return None;
+        }
         let age=session.cheer_age(unit.id)?;
         return art.infantry_cheer_frame(lib,unit_type_id_ref(unit),fallback,age);
     }
     let facing = session.body_yaw32(unit.id)
-        .map(flying_infantry_facing)
+        .map(|yaw| if stance.is_some_and(|s| s.deployed) {
+            crate::motion::map_facing_from_yaw32(yaw)
+        } else {
+            flying_infantry_facing(yaw)
+        })
         .unwrap_or(fallback);
     if let Some(stage) = stage {
-        art.infantry_windup_frame(lib, unit_type_id_ref(unit), facing, stage)
+        art.infantry_windup_frame(lib, unit_type_id_ref(unit), facing, stage, stance)
     } else {
         let (moving, phase) = motion?;
         art.infantry_flight_frame(lib, unit_type_id_ref(unit), facing, moving, phase)
@@ -1230,7 +1237,8 @@ fn unit_sprite<'a>(
         );
     }
     let type_id = uniform.map_or(type_id, |form| form.type_id);
-    let windup = infantry_windup(lib, art, session, unit, pose.facing);
+    let stance = if unit.air_height == 0 { unit_infantry_stance(session, unit) } else { None };
+    let windup = infantry_windup(lib, art, session, unit, pose.facing, stance);
     let rotor = if unit.kind == KIND_VEHICLE {
         session.and_then(|s| s.rotor_pose(unit.id))
     } else {
@@ -1271,8 +1279,6 @@ fn unit_sprite<'a>(
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
     let panicked = infantry_move_panicked(session, unit, pose);
-    // Deploy / undeploy age: infantry + session only; includes undeploy (deployed=false).
-    let stance = unit_infantry_stance(session, unit);
     let sentry = if unit.kind == KIND_INFANTRY && pose.frame == 0 && stance.is_none() {
         session.and_then(|s| s.sentry_idle(unit.id))
     } else {
@@ -2322,6 +2328,7 @@ mod tests {
             "height": 8,
             "blocked": [],
             "faction": 0,
+            "infantryDeployTiming": {"GI": {"deploy": 0, "undeploy": 2, "fire": 6}},
             "rules": {
                 "InfantryTypes": [["0", "GI"]],
                 "VehicleTypes": [["0", "HTK"]],
@@ -2439,6 +2446,9 @@ mod tests {
             }),
             "undeploy transition must reach SpritePose"
         );
+        let stepped = session.handle(br#"{"op":"step","ticks":2}"#);
+        assert!(matches!(stepped, BattleResponse::State { .. }), "{stepped:?}");
+        assert_eq!(unit_infantry_stance(Some(&session), &infantry), None);
     }
 
     #[test]

@@ -167,6 +167,7 @@ fn dialog_rules(base: Option<&[(String, String)]>, overlay: &[(String, String)])
 
 /// Interactive skirmish seat / option panel (left 632 px).
 pub struct Panel {
+    local_name: String,
     pub flags: [Option<Image>; 11],
     pub check_on: Option<Image>,
     pub check_off: Option<Image>,
@@ -196,6 +197,7 @@ impl Panel {
         let rules = profile_rules(lib).unwrap_or_default();
         let base_dialog = rules.section(DIALOG).map(<[_]>::to_vec);
         Self {
+            local_name: lib.local_player_name().to_owned(),
             palette: crate::art::SeatPalette::resolve(&rules),
             dialog: dialog_rules(base_dialog.as_deref(), &[]),
             base_dialog,
@@ -252,7 +254,7 @@ impl Panel {
             draw_cell_border(c, COL_TEAM.0, y, COL_TEAM.1 - COL_TEAM.0 + 1, ROW_H);
 
             let player_text = if row == 0 {
-                "[New Player]"
+                self.local_name.as_str()
             } else {
                 CPU_LABELS[seat.cpu.min(3) as usize]
             };
@@ -428,7 +430,7 @@ impl Panel {
             );
             c.outline(SLIDER_X0, track_y, SLIDER_TRACK_W, SLIDER_H, BORDER);
             let (value, t) = match i {
-                0 => (cfg.speed, cfg.speed as f32 / 9.0),
+                0 => (cfg.speed, cfg.speed as f32 / super::MAX_SPEED as f32),
                 1 => (
                     cfg.setup.credits,
                     slider_position(
@@ -455,8 +457,9 @@ impl Panel {
                 c.rect(gx - 5, cy - 6, 10, 12, YELLOW);
                 c.outline(gx - 5, cy - 6, 10, 12, BORDER);
             }
-            let label = format!("{value}");
-            let vw = (SLIDER_VALUE_X1 - SLIDER_VALUE_X0).max(label.len() as i32 * 9 + 2);
+            let label = if i == 0 { crate::config::speed_label(value) } else { value.to_string() };
+            let vw = (SLIDER_VALUE_X1 - SLIDER_VALUE_X0)
+                .max(super::font::line_width(&label, VALUE_SIZE) + 2);
             c.rect(SLIDER_VALUE_X0, track_y, vw, SLIDER_H, VALUE_BG);
             c.outline(SLIDER_VALUE_X0, track_y, vw, SLIDER_H, VALUE_EDGE);
             super::font::label(
@@ -914,7 +917,7 @@ fn slider_value(x: i32, min: u32, max: u32, increment: u32) -> u32 {
 fn apply_slider(cfg: &mut Config, mp: &MpDialog, kind: SliderKind, x: i32) {
     match kind {
         SliderKind::Speed => {
-            cfg.speed = slider_value(x, 0, 9, 1);
+            cfg.speed = slider_value(x, 0, super::MAX_SPEED, 1);
         }
         SliderKind::Credits => {
             cfg.setup.credits = slider_value(x, mp.min_money, mp.max_money, mp.money_increment);
@@ -1232,6 +1235,21 @@ mod tests {
             h: 600,
             pixels: vec![0; 800 * 600 * 4],
         }
+    }
+
+    #[test]
+    fn setup_and_battle_share_the_local_name_without_importing_asset_identity() {
+        let root = temp_root("local-name");
+        write_bytes(&root.join("ra2md.ini"), b"[MultiPlayer]\nHandle=Imported Asset Player\n");
+        let lib = open_lib(&root);
+        let cfg = base_cfg(&root);
+        let panel = Panel::new(&lib);
+        let mut hud = crate::hud::Hud::default();
+        hud.configure_panel(&lib, &cfg, true);
+        assert_ne!(panel.local_name, "Imported Asset Player");
+        assert_eq!(hud.skirmish_player_name(0), panel.local_name);
+        assert_ne!(hud.skirmish_player_name(1), panel.local_name);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

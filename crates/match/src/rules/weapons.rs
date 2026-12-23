@@ -663,23 +663,24 @@ pub fn crew_occupy_weapon_name(
     }
 }
 
-/// Resolve a weapon name into combat payload; applies missile / wing host overlays.
-pub(super) fn crash_payloads(
+/// Freeze both ranks of the current mount before a casualty can remove the source.
+pub(super) fn death_payloads(
     lookup: &SectionIndex<'_>,
     index: &WeaponIndex,
     unit: &super::Techno,
+    current: [Option<&str>; 2],
 ) -> [Option<rera21_sim::battle::CrashPayload>; 2] {
     let name = &unit.id;
     let modifier = lookup.value(name, "DeathWeaponDamageModifier")
         .and_then(parse_number).unwrap_or(1.0) as f32;
     let resolve = |weapon: &str| resolve_weapon(lookup, weapon, &[0; MAX_BURST_DELAYS], None);
     let specific = lookup.value(name, "DeathWeapon").and_then(resolve);
-    let elite = lookup.value(name, "ElitePrimary").and_then(resolve);
+    let [regular, elite] = current.map(|raw| raw.and_then(resolve));
     let default = lookup.value("CombatDamage", "DeathWeapon").and_then(resolve);
     [false, true].map(|promoted| {
         let active = specific.as_ref()
             .or_else(|| elite.as_ref().filter(|_| promoted))
-            .or(unit.primary.as_ref());
+            .or(regular.as_ref());
         let weapon = active.or(default.as_ref())?;
         let damage = if active.is_some() {
             (f64::from(weapon.damage) * f64::from(modifier)) as i32
@@ -689,6 +690,8 @@ pub(super) fn crash_payloads(
         let wh = index.warhead(&weapon.warhead)?;
         let travel = &weapon.ballistics;
         Some(rera21_sim::battle::CrashPayload {
+            effects: crate::battle::warhead_effects(wh),
+            radiation: weapon.radiation.map(|site| (site.level, site.radius_256)),
             impact_id: travel.impact_id,
             anim: travel.anim,
             blast: rera21_sim::combat::debris::Blast {
@@ -961,6 +964,7 @@ pub(crate) fn parse_ballistics(
         ballistics.impact_id = super::map_get_normalized(&lookup.impact_ids, warhead).copied().unwrap_or_default();
     }
 
+    ballistics.suicide = parse_bool(lookup.value(weapon, "Suicide").unwrap_or(""), false);
     ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, u8::MAX);
     ballistics.burst_delays = *burst_delays;
     if !parse_bool(lookup.value(weapon, "LimboLaunch").unwrap_or(""), false) {

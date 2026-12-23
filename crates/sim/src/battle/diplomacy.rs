@@ -15,7 +15,7 @@ pub enum TeamDestination {
 
 /// Highest owner side (computer seat 160 → side 162).
 const SKIRMISH_SIDE_MAX: u8 = 162;
-const SKIRMISH_SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
+pub(super) const SKIRMISH_SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
 
 use alloc::collections::BTreeSet;
 

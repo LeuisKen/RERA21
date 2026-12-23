@@ -14,6 +14,7 @@ const MISSION_SLEEP: i32 = 0;
 const MISSION_ATTACK: i32 = 1;
 /// ScenarioMissionType::Guard — in-range only, never chase.
 const MISSION_GUARD: i32 = 5;
+const MISSION_STICKY: i32 = 6;
 /// ScenarioMissionType::AreaGuard — weapon-range watch; Attack may chase briefly.
 const MISSION_AREA_GUARD: i32 = 11;
 /// ScenarioMissionType::Stop
@@ -537,7 +538,22 @@ impl Battle {
                 self.agents[ui].retaliate = false;
                 self.agents[ui].maneuver = Maneuver::None;
             }
-            MISSION_GUARD => {
+            MISSION_AREA_GUARD | MISSION_STICKY | MISSION_GUARD
+                if self.foot_deployment(ui).is_some() => {
+                let id = self.units[ui].id;
+                match mission {
+                    MISSION_AREA_GUARD => self.scenario_area_guard(id),
+                    MISSION_STICKY => self.scenario_sticky(id),
+                    _ => if let Some(rate) = self.infantry_guard_ticks {
+                        self.scenario_ground_guard(id, rate);
+                    },
+                }
+                self.agents[ui].maneuver = Maneuver::None;
+                self.agents[ui].retaliate = false;
+                self.agents[ui].order = self.script_local_foe(ui, foe)
+                    .map_or(Order::Idle, |target| Order::Guard { target });
+            }
+            MISSION_GUARD | MISSION_STICKY => {
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
                 if let Some(target) = self.script_local_foe(ui, foe) {

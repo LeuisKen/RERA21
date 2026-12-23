@@ -422,7 +422,7 @@ impl Battle {
             let before = *shell;
             let crossing = shell.cross_deck(self.terrain_grid());
             if let Some(travel) = before.lead {
-                return self.visit_drive_shell(flight, before, travel, crossing);
+                return self.visit_live_shell(flight, before, travel, crossing);
             }
             if let Some(side) = crossing {
                 flight.collision = side;

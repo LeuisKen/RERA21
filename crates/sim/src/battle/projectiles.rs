@@ -14,6 +14,7 @@ use core::cmp::Reverse;
 use crate::combat::{ImpactCollision, ImpactProfile};
 mod animation;
 mod clusters;
+mod death;
 mod fragments;
 pub use fragments::{FragmentEffect, FragmentSample};
 pub use animation::ImpactTiming;
@@ -36,9 +37,11 @@ use super::{
     TARGETS_ALL, WeaponSpec, kind_stats, mul_millipercent, targets_match,
 };
 
-/// Prepared once per crashable type and rank, independent of artwork.
+/// Prepared once per type, mount and rank, independent of artwork.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CrashPayload {
+    pub effects: super::WarheadEffects,
+    pub radiation: Option<(u16, u16)>,
     pub blast: crate::combat::debris::Blast,
     pub impact_id: u32,
     pub anim: [u8; 16],
@@ -109,6 +112,8 @@ pub enum InstantAim {
 /// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct Ballistics {
+    /// Release deals lethal damage to the firing unit instead of launching a round.
+    pub suicide: bool,
     /// A committed shot exposes the real body without changing the stored terrain.
     pub disguise_flash_ticks: u16,
     pub terrain_fire: bool,
@@ -272,10 +277,12 @@ pub(super) struct Projectiles {
     /// Layout: `(victim_id, victim_side, victim_kind, firer_id, firer_side, damage)`.
     wounds: Vec<(u32, u8, u8, u32, u8, i32)>,
     combat_start: usize,
+    before_projectiles: bool,
     settled_end: usize,
     damage_cues: Vec<DamageCue>,
     settled_cues: usize,
     candidates: Vec<BlastReceiver>,
+    deaths: death::Chain,
     /// Readable campaign HP drops for the current observe window (`is_combat` flag).
     /// Cleared with [`Battle::hits`] at the start of [`Battle::advance_projectiles`].
     health_changes: Vec<(u32, i32, i32, i32, bool)>,
@@ -579,6 +586,9 @@ impl Battle {
         p.settled_cues = 0;
         p.settled_end = 0;
         p.combat_start = 0;
+        p.impacts.clear();
+        p.hits.clear();
+        p.before_projectiles = true;
     }
 
     pub(super) fn finish_wound_tick(&mut self) {
@@ -598,10 +608,14 @@ impl Battle {
 
     /// Reset the combat view while keeping earlier damage for this tick's AI update.
     pub(super) fn advance_projectiles(&mut self) {
-        self.projectiles.impacts.clear();
+        // Early damage (charges, radiation and powers) can already have
+        // detonated death weapons. Keep those events for this step.
+        if !core::mem::take(&mut self.projectiles.before_projectiles) {
+            self.projectiles.impacts.clear();
+            self.projectiles.hits.clear();
+        }
         self.projectiles.holds.clear();
         self.projectiles.fragment_effects.clear();
-        self.projectiles.hits.clear();
         self.projectiles.combat_start = self.projectiles.wounds.len();
         // Same-tick cleanup as hits: drop prior readable campaign HP events, then
         // promote deferred script damage into the readable buffer (Vec reuse).
@@ -816,6 +830,10 @@ impl Battle {
         cell: (i32, i32), payload: ShotPayload, rider: Option<usize>,
     ) -> bool {
         let (slot, mut ballistics, mut damage, verses, rof, targets) = payload;
+        if ballistics.suicide && rider.is_none() {
+            self.suicide_release(ai);
+            return false;
+        }
         if damage <= 0 {
             return false;
         }
@@ -952,6 +970,15 @@ impl Battle {
         };
         let powered = style != 0 && ballistics.speed_256 > 0;
 
+        let ballistic = style == 1 && ballistics.launch_ticks == 0 && ballistics.gravity > 0;
+        let foundation = ti.filter(|&i| {
+            ballistic && ballistics.turn == 0 && scattered.is_none() && !impact.inaccurate
+                && self.units[i].kind == super::KIND_BASE
+        }).map(|i| self.object_center_256(i));
+        if let Some(point) = foundation {
+            [aim_x, aim_y] = lead::cell(point);
+        }
+
         // SubjectToWalls: clip path onto the first living wall; detonate there.
         let mut collision = if ti.is_some() && self.unit_on_bridge(to_id) && scattered.is_none() {
             ImpactCollision::OnBridge
@@ -971,15 +998,17 @@ impl Battle {
 
         let mut effect = effect;
         let mut travelling = None;
-        let flight = if style == 1 && ballistics.launch_ticks == 0 && ballistics.gravity > 0 {
+        let flight = if ballistic {
             let (flight, step) = if let Some(position) = scattered {
                 let base = self.missile_target(Some(ai), 0, 0);
                 let offset = ballistics.mount.offset(yaw32, hull_yaw32);
                 let delta = |i: usize| i64::from(position[i]) - i64::from(base[i]) - i64::from(offset[i]);
                 arc::solve(delta(0), delta(1), delta(2), i64::from(ballistics.gravity))
             } else if let Some(ti) = ti && !impact.inaccurate && collision != ImpactCollision::Wall
-                && let Some((shell, estimate, [x, y])) =
-                    self.drive_launch(ai, ti, ballistics, yaw32, hull_yaw32)
+                && let Some((shell, estimate, [x, y])) = match foundation {
+                    Some(point) => self.foundation_launch(ai, point, ballistics, yaw32, hull_yaw32),
+                    None => self.drive_launch(ai, ti, ballistics, yaw32, hull_yaw32),
+                }
             {
                 // Intercept alters the velocity, never the saved target cell.
                 flight_aim_x = x;
@@ -1294,7 +1323,7 @@ impl Battle {
     }
 
     pub(super) fn observe_hit(&mut self, ui: usize, before: i32, after: i32, attacker: u32) {
-        self.observe_hp_change(ui, before, after, Some(attacker), false);
+        self.observe_hp_change(ui, before, after, Some(attacker), self.projectiles.before_projectiles);
     }
 
     pub(super) fn observe_hit_pre_clear(&mut self, ui: usize, before: i32, after: i32, attacker: u32) {
@@ -1524,7 +1553,7 @@ impl Battle {
                 // Deploy moves the alternate ballistics to the primary
                 // position. Profiles and presentation still use the source
                 // weapon slot, even if the shooter packs up before impact.
-                let source = if self.is_braced(ai) { 1 } else { slot };
+                let source = self.stance_weapon_source(ai, slot);
                 Some((
                     source,
                     ballistics,
@@ -1574,9 +1603,15 @@ impl Battle {
     pub(super) fn detonate_wreck(
         &mut self, unit: super::Unit, position: [i32; 3], deck: bool, payload: CrashPayload,
     ) {
+        self.resolve_death_chain(unit, position, deck, payload);
+    }
+
+    fn death_round(unit: super::Unit, position: [i32; 3], deck: bool, payload: CrashPayload) -> Flight {
         let blast = payload.blast;
-        self.ensure_occupancy();
-        self.detonate_flight(Flight {
+        let (rad_level, rad_radius_256) = payload.radiation.unwrap_or_default();
+        Flight {
+            rad_level,
+            rad_radius_256,
             from_id: unit.id,
             firer_side: unit.side,
             from_x: unit.x, from_y: unit.y,
@@ -1596,7 +1631,7 @@ impl Battle {
             wall_absolute: blast.wall_absolute,
             wood: blast.wood,
             ..Flight::default()
-        });
+        }
     }
 
     fn detonate_flight(&mut self, flight: Flight) {
@@ -1605,6 +1640,23 @@ impl Battle {
 
     fn detonate_at(&mut self, flight: Flight, offset_origin: Option<[i32; 3]>) {
         let (impact_x, impact_y, homing_alive) = self.impact_cell(&flight);
+        let position = flight.missile.map(|m| m.position).or(flight.contact_point);
+        let impact_index = self.open_impact(&flight, impact_x, impact_y, homing_alive);
+
+        // Destruction and any wreck parts precede the weapon's own
+        // presentation and debris. The latter keep the physical hit point.
+        self.apply_contact(flight, impact_x, impact_y, homing_alive, impact_index);
+        if let Some(point) = offset_origin {
+            let direction = self.scenario_rng.next_u32() as u8;
+            let offset = self.radial_point(point, 32, direction);
+            self.projectiles.impacts[impact_index].effect.projectile_position = Some(offset);
+        }
+        if !self.projectiles.debris_profiles.is_empty() {
+            self.admit_impact_debris(&flight, position.or(offset_origin), impact_x, impact_y);
+        }
+    }
+
+    fn open_impact(&mut self, flight: &Flight, impact_x: i32, impact_y: i32, homing_alive: bool) -> usize {
         let airborne_target = self.index_of(flight.to_id).filter(|&ti| {
             self.agents[ti].mobility == MOBILITY_FLY
                 && (homing_alive || (self.units[ti].x, self.units[ti].y) == (impact_x, impact_y))
@@ -1659,17 +1711,7 @@ impl Battle {
             hull_yaw32: 0,
         });
 
-        // Destruction and any wreck parts precede the weapon's own
-        // presentation and debris. The latter keep the physical hit point.
-        self.apply_contact(flight, impact_x, impact_y, homing_alive, impact_index);
-        if let Some(point) = offset_origin {
-            let direction = self.scenario_rng.next_u32() as u8;
-            let offset = self.radial_point(point, 32, direction);
-            self.projectiles.impacts[impact_index].effect.projectile_position = Some(offset);
-        }
-        if !self.projectiles.debris_profiles.is_empty() {
-            self.admit_impact_debris(&flight, position.or(offset_origin), impact_x, impact_y);
-        }
+        impact_index
     }
 
     fn apply_contact(
@@ -1794,11 +1836,26 @@ impl Battle {
         power: Option<super::WarheadEffects>,
     ) {
         let effects = power.unwrap_or_else(|| self.warhead_effects(flight.from_id, flight.slot));
-        let source = if effects.psychedelic {
-            self.index_of(flight.from_id)
-        } else {
-            None
-        };
+        let mut receivers = self.blast_receivers(flight, (impact_x, impact_y), homing_alive, effects);
+        let base = receivers.start;
+        let primary_hurt = self.damage_receivers(
+            flight, &mut receivers, effects, delay_kill_primary, impact_index,
+        );
+        self.projectiles.candidates.truncate(base);
+        // Finish direct and area damage on the original layer. A collapse
+        // removes ground victims and detaches actors from the deck.
+        if !effects.psychedelic && !effects.psychic_damage {
+            self.apply_terrain_damage(flight, impact_x, impact_y);
+        }
+        if primary_hurt {
+            self.retaliate_from_primary(flight);
+        }
+    }
+
+    fn blast_receivers(
+        &mut self, flight: &Flight, (impact_x, impact_y): (i32, i32), homing_alive: bool,
+        effects: super::WarheadEffects,
+    ) -> core::ops::Range<usize> {
         if !effects.psychedelic && flight.wood && flight.damage > 0 {
             self.scenery_blast(flight, impact_x, impact_y);
         }
@@ -1807,7 +1864,7 @@ impl Battle {
             self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
                 !flight.wall && !flight.wall_absolute);
         }
-        self.projectiles.candidates.clear();
+        let base = self.projectiles.candidates.len();
         if flight.collision == ImpactCollision::Wall && flight.spread_256 == 0 {
             // Wall clip with no CellSpread: no phantom unit hit beyond the wall.
         } else if flight.spread_256 == 0 {
@@ -1825,7 +1882,7 @@ impl Battle {
             if homing_alive && (flight.missile.is_some() || flight.live_shell())
                 && self.index_of(flight.to_id).is_some_and(|i| self.units[i].kind != super::KIND_BASE)
             {
-                if let Some(hit) = self.projectiles.candidates.iter_mut().find(|r| r.id == flight.to_id) {
+                if let Some(hit) = self.projectiles.candidates[base..].iter_mut().find(|r| r.id == flight.to_id) {
                     hit.distance = 0;
                 } else {
                     self.projectiles.candidates.push(BlastReceiver {
@@ -1835,12 +1892,39 @@ impl Battle {
             }
             // Preserve spread order for casualties, follow-up animations
             // and their random draws. Duplicate reservations share one key.
-            self.projectiles.candidates.sort_unstable();
-            self.projectiles.candidates.dedup_by_key(|r| (r.cell, r.id));
+            let rows = &mut self.projectiles.candidates;
+            rows[base..].sort_unstable();
+            if base == 0 {
+                rows.dedup_by_key(|r| (r.cell, r.id));
+            } else {
+                // A child blast must leave its caller's receiver list untouched.
+                let mut write = base;
+                for read in base..rows.len() {
+                    let row = rows[read];
+                    if write > base && (rows[write - 1].cell, rows[write - 1].id) == (row.cell, row.id) {
+                        continue;
+                    }
+                    rows[write] = row;
+                    write += 1;
+                }
+                rows.truncate(write);
+            }
         }
 
+        base..self.projectiles.candidates.len()
+    }
+
+    fn damage_receivers(
+        &mut self, flight: &Flight, receivers: &mut core::ops::Range<usize>,
+        effects: super::WarheadEffects, delay_kill_primary: bool, impact_index: Option<usize>,
+    ) -> bool {
+        let source = if effects.psychedelic {
+            self.index_of(flight.from_id)
+        } else {
+            None
+        };
         let mut primary_hurt = false;
-        for i in 0..self.projectiles.candidates.len() {
+        for i in receivers {
             let BlastReceiver { id: victim_id, distance: dist_256, .. } = self.projectiles.candidates[i];
             let Some(vi) = self.index_of(victim_id) else {
                 continue;
@@ -1900,6 +1984,9 @@ impl Battle {
                     self.scatter_on_wound(vi, flight.from_id, flight.firer_side);
                 }
                 self.record_wound(vi, flight.from_id, flight.firer_side, before.saturating_sub(after));
+                if self.projectiles.before_projectiles {
+                    self.abilities_on_wound(vi, before.saturating_sub(after));
+                }
             }
             self.observe_hit(vi, before, after, flight.from_id);
             // First living→dead combat kill only; attacker is flight firer (splash included).
@@ -1947,16 +2034,12 @@ impl Battle {
                 yaw32: 0,
                 hull_yaw32: 0,
             });
+            if !self.projectiles.deaths.pending.is_empty() {
+                break;
+            }
         }
 
-        // Finish direct and area damage on the original layer. A collapse
-        // removes ground victims and detaches actors from the deck.
-        if !effects.psychedelic && !effects.psychic_damage {
-            self.apply_terrain_damage(flight, impact_x, impact_y);
-        }
-        if primary_hurt {
-            self.retaliate_from_primary(flight);
-        }
+        primary_hurt
     }
 
     fn impact_cell(&self, flight: &Flight) -> (i32, i32, bool) {
@@ -1970,7 +2053,9 @@ impl Battle {
             // to a target which has moved beyond the contact cell.
             let hit = self.index_of(flight.to_id).is_some_and(|i| {
                 self.units[i].hp > 0
-                    && self.missile_target(Some(i), x, y) == position
+                    && (self.missile_target(Some(i), x, y) == position
+                        || (flight.live_shell() && self.units[i].kind == super::KIND_BASE
+                            && self.unit_covers_cell(i, x, y)))
             });
             return (x, y, hit);
         }
@@ -2253,18 +2338,8 @@ impl Battle {
     fn unit_covers_cell(&self, ui: usize, x: i32, y: i32) -> bool {
         let u = self.units[ui];
         if let Some(fp) = self.footprint(u.id) {
-            let mut dy = 0;
-            while dy < fp.h {
-                let mut dx = 0;
-                while dx < fp.w {
-                    if u.x.saturating_add(dx) == x && u.y.saturating_add(dy) == y {
-                        return true;
-                    }
-                    dx = dx.saturating_add(1);
-                }
-                dy = dy.saturating_add(1);
-            }
-            false
+            x >= u.x && x < u.x.saturating_add(fp.w)
+                && y >= u.y && y < u.y.saturating_add(fp.h)
         } else {
             u.x == x && u.y == y
         }
@@ -3798,6 +3873,34 @@ mod tests {
         }
         b.tick_dives();
         assert!((1..=80).all(|id| !b.is_submerged(id)));
+    }
+
+    #[test]
+    fn arcs_enter_a_live_foundation_from_the_side_only_below_two_levels() {
+        let mut b = Battle::new(
+            12, 9,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 3), u(2, SIDE_ENEMY, KIND_BASE, 4, 2)],
+            open_map(12, 9),
+        );
+        assert!(b.reserve_structure(2, 5, 3));
+        assert_eq!(arc::solve(1002, 128, -100, 6).1, [78, 9, 30, 6]);
+        let centre = b.object_center_256(1);
+        assert_eq!(lead::cell(centre), [6, 3]);
+        for (height, aim_x, hit) in [(207, 6, true), (208, 6, false), (207, 9, false)] {
+            let shell = arc::Shell {
+                position: [4 * 256 - 140, 3 * 256, height],
+                step: [78, 0, -12, 6],
+                lead: Some(lead::Travel { launched: 0, fractional_z: false }),
+            };
+            let mut f = Flight {
+                to_id: 2, aim_x, aim_y: 3, shell: Some(shell), style: 1, ..Flight::default()
+            };
+            let result = b.guide_missile(&mut f);
+            assert_eq!(matches!(result, guidance::Course::Impact), hit);
+            if hit {
+                assert_eq!(b.impact_cell(&f), (4, 3, true));
+            }
+        }
     }
 
     #[test]
@@ -5940,9 +6043,9 @@ mod tests {
         );
     }
 
-    /// Same-level re-hit must not raise the epicenter (create_site max-merge).
+    /// The next hit renews the same epicenter with its remaining strength.
     #[test]
-    fn rad_hit_same_level_does_not_stack() {
+    fn rad_hit_same_cell_combines_remaining_level() {
         use crate::combat::ImpactProfile;
         let mut b = Battle::new(
             6,
@@ -5969,16 +6072,15 @@ mod tests {
         b.units[victim].hp=500;
         b.attack(&[1], 2);
         b.tick();
-        let first = b.rad_site_level_at(2, 0);
-        assert!(first >= 50);
-        let shooter=ai(&b,1);
-        b.agents[shooter].cooldown=0;
+        assert_eq!(b.rad_site_level_at(2, 0), 50);
+        let shooter = ai(&b, 1);
+        b.agents[shooter].cooldown = 0;
         b.tick();
-        assert_eq!(
-            b.rad_site_level_at(2, 0),
-            first,
-            "identical RadLevel must not reinforce"
-        );
+        // One of the initial 50 lifetime ticks has elapsed.
+        assert_eq!(b.rad_site_level_at(2, 0), 49 + 50);
+        assert_eq!(b.rad_sites().len(), 1);
+        assert_eq!(b.rad_sites()[0].created_at, b.tick_count());
+        assert_eq!(b.rad_sites()[0].duration, 99);
     }
 
     /// Zero radius or zero level leaves the map clean.

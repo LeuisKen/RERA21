@@ -1,5 +1,6 @@
 //! Single-player simulation deadlines. A paint, a simulation step and an
 //! operating-system wakeup are independent events. Network turns stay external.
+use crate::config::{DEFAULT_SPEED, MAX_SPEED, SPEED_SIX_HZ};
 use std::time::{Duration, Instant};
 
 const QUANTUM: Duration = Duration::from_millis(16);
@@ -54,10 +55,10 @@ enum Rate {
 fn rate(level: u32) -> Rate {
     match level {
         0..=5 => Rate::Buckets(6 - level),
-        6 => Rate::Free,
+        6 => Rate::PerSecond(SPEED_SIX_HZ),
         7 => Rate::PerSecond(120),
         8 => Rate::PerSecond(300),
-        _ => Rate::PerSecond(900),
+        _ => Rate::Free,
     }
 }
 
@@ -73,7 +74,7 @@ pub(super) struct LocalPace {
 impl Default for LocalPace {
     fn default() -> Self {
         Self {
-            level: 6,
+            level: DEFAULT_SPEED,
             origin: Instant::now(),
             last: None,
             credit: 0,
@@ -89,12 +90,21 @@ impl LocalPace {
         self.frozen = 0.0;
     }
 
-    /// Lock presentation to the step boundary only when a complete second
-    /// paint would not fit before the next step.
+    pub(super) fn free_running(&self) -> bool {
+        rate(self.level) == Rate::Free
+    }
+
+    /// Present each turn near the normal surface rate. Slow gears allow extra
+    /// paints for input. Fast forwarding and free run pace the surface separately.
     pub(super) fn presentation_period(&self, frame: Duration) -> Option<Duration> {
-        let Rate::Buckets(n) = rate(self.level) else { return None };
-        let period = QUANTUM * n;
-        (frame..frame * 2).contains(&period).then_some(period)
+        match rate(self.level) {
+            Rate::Buckets(n) => {
+                let period = QUANTUM * n;
+                (frame..frame * 2).contains(&period).then_some(period)
+            }
+            Rate::PerSecond(hz) if hz <= SPEED_SIX_HZ => Some(Duration::from_secs(1) / hz),
+            _ => None,
+        }
     }
 
     pub(super) fn speed(&self) -> u32 {
@@ -102,7 +112,7 @@ impl LocalPace {
     }
 
     pub(super) fn set_local_speed(&mut self, level: u32) {
-        self.change_at(level.min(9), Instant::now());
+        self.change_at(level.min(MAX_SPEED), Instant::now());
     }
 
     fn change_at(&mut self, level: u32, now: Instant) {
@@ -251,7 +261,12 @@ mod tests {
         let frame = Duration::from_millis(15);
         for level in 0..=9 {
             clock.set_local_speed(level);
-            let expected = (level == 5).then_some(QUANTUM);
+            let expected = match level {
+                5 => Some(QUANTUM),
+                6 => Some(Duration::from_micros(12_500)),
+                _ => None,
+            };
+            assert_eq!(clock.free_running(), level == 9);
             assert_eq!(clock.presentation_period(frame), expected);
         }
         clock.set_local_speed(4);
@@ -284,6 +299,7 @@ mod tests {
     fn free_run_depends_on_work_and_never_on_paint_count() {
         let mut c = LocalPace::default();
         let t = c.origin;
+        c.change_at(MAX_SPEED, t);
         for batch in [1, 8, 4, 1, 1, 8] {
             assert_eq!(c.poll(t, batch), (batch, t));
         }
@@ -293,10 +309,10 @@ mod tests {
     fn free_run_consumes_earned_work_without_shortening_a_batch_or_changing_pose() {
         let mut c = LocalPace::default();
         let start = c.origin;
-        c.change_at(9, start);
+        c.change_at(8, start);
         assert_eq!(c.poll(start, 8).0, 0);
-        let switch = start + Duration::from_millis(15); // 13.5 earned steps
-        c.change_at(6, switch);
+        let switch = start + Duration::from_millis(45); // 13.5 earned steps
+        c.change_at(MAX_SPEED, switch);
         assert_eq!(c.poll(switch, 8), (8, switch));
         assert_eq!(c.fraction(switch), 0.0);
         assert_eq!(c.poll(switch, 8), (8, switch));
@@ -307,7 +323,7 @@ mod tests {
 
     #[test]
     fn extended_rates_keep_every_step_through_late_wakes() {
-        for (level, hz) in [(7, 120), (8, 300), (9, 900)] {
+        for (level, hz) in [(6, 80), (7, 120), (8, 300)] {
             let mut c = LocalPace::default();
             let t = c.origin;
             c.change_at(level, t);
@@ -328,12 +344,31 @@ mod tests {
     }
 
     #[test]
+    fn fixed_six_and_unlimited_do_not_share_elapsed_time() {
+        let mut c = LocalPace::default();
+        let t = c.origin;
+        let interval = Duration::from_micros(12_500);
+        assert_eq!(c.poll(t, 8), (0, t + interval));
+        for turn in 1..=800 {
+            let at = t + interval * turn;
+            assert_eq!(c.poll(at - Duration::from_nanos(1), 8), (0, at));
+            assert_eq!(c.poll(at, 8), (1, at + interval));
+        }
+        c.change_at(9, t + interval * 800);
+        let back = t + Duration::from_secs(15);
+        assert_eq!(c.poll(back, 8), (8, back));
+        c.change_at(6, back);
+        assert_eq!(c.poll(back, 8), (0, back + interval));
+        assert_eq!(c.poll(back + interval, 8), (1, back + interval * 2));
+    }
+
+    #[test]
     fn change_speed_and_pause_keep_earned_time_only() {
         let mut c = LocalPace::default();
         let t = c.origin;
-        c.change_at(9, t);
+        c.change_at(8, t);
         c.poll(t, 8);
-        c.suspend(t + Duration::from_millis(25));
+        c.suspend(t + Duration::from_millis(75));
         let resume = t + Duration::from_secs(22);
         c.change_at(7, resume);
         assert_eq!(c.poll(resume, 8), (8, resume));

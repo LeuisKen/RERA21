@@ -473,11 +473,12 @@ impl App {
     fn dispatch(&mut self, active: bool) -> (bool, ControlFlow) {
         let now = Instant::now();
         let advance = !self.fixed_step && active;
-        let wake = if !advance || self.presented == 0 {
-            self.next_paint
+        let next_step = if advance && self.presented != 0 {
+            self.pump(now)
         } else {
-            self.pump(now).map_or(self.next_paint, |t| t.min(self.next_paint))
+            None
         };
+        let wake = next_step.map_or(self.next_paint, |t| t.min(self.next_paint));
         let urgent = advance && self.game.order_needs_paint();
         let end = Instant::now();
         let flow = if urgent || wake <= end {
@@ -486,7 +487,11 @@ impl App {
             let playing = advance && self.game.running() && !self.game.free_running();
             ControlFlow::WaitUntil(timer_wake(end, wake, playing))
         };
-        (urgent || end >= self.next_paint, flow)
+        // A wake can straddle the next step. When the surface already has
+        // this tick, poll the clock again before presenting a timed frame.
+        let paired = next_step.is_some() && self.game.presentation_period(PAINT_PERIOD).is_some();
+        let draw = presentation_due(end, self.next_paint, urgent, paired, self.shown_tick, self.game.tick());
+        (draw, flow)
     }
 
     fn pump(&mut self, now: Instant) -> Option<Instant> {
@@ -1022,6 +1027,12 @@ fn timer_wake(now: Instant, deadline: Instant, playing: bool) -> Instant {
     }
 }
 
+fn presentation_due(
+    end: Instant, deadline: Instant, urgent: bool, paired: bool, shown: u32, tick: u32,
+) -> bool {
+    urgent || (end >= deadline && (!paired || tick != shown))
+}
+
 // Timed work may span multiple dispatches per wake.
 fn pump_due(
     now: Instant,
@@ -1431,6 +1442,17 @@ mod tests {
             assert_eq!(next, stop);
             assert_eq!(deadlines.len(), 0);
         }
+    }
+
+    #[test]
+    fn crossing_a_paired_deadline_requires_a_new_simulation_step() {
+        let due = Instant::now();
+        let late = due + Duration::from_nanos(1);
+        assert!(!presentation_due(late, due, false, true, 12, 12));
+        assert!(presentation_due(late, due, false, true, 12, 13));
+        assert!(!presentation_due(due, late, false, true, 12, 13));
+        assert!(presentation_due(due, late, true, true, 12, 12));
+        assert!(presentation_due(late, due, false, false, 12, 12));
     }
 
     #[test]

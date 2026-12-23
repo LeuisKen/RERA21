@@ -30,9 +30,7 @@ pub(in crate::battle) fn register_starting_aprons(
 /// Outcome of a precise war-factory land exit attempt.
 pub(in crate::battle) enum WarExit {
     /// Unit spawned; meta / configure / `next_id` already applied.
-    /// `vehicle` / `producer` let the session defer post-door rally until
-    /// Delivering clears (baseline ExitFactoryTask: door first, then rally).
-    Spawned { vehicle: u32, producer: u32 },
+    Spawned { vehicle: u32 },
     /// Lane producers exist but none could spawn — keep the paid queue head.
     Blocked,
     /// No lane producer in this ruleset.
@@ -44,9 +42,8 @@ pub(in crate::battle) enum WarExit {
 /// Prefers the crowned primary war factory when it has a free lane; otherwise
 /// walks producers in id order. Under construction / blocked door → `Blocked`.
 ///
-/// Sim spawn gets `rally = None`: door parking is the delivery end state.
-/// Callers queue the producer rally into a deferred list and flush after
-/// `factory_delivery` clears so clear-tick observers see `x = factory.x + w - 1`.
+/// The delivery owns an explicit rally. Without one, the arriving
+/// vehicle chooses an open cell from the live occupancy at the door.
 pub(in crate::battle) fn spawn_via_war_factory(
     b: &mut Battle,
     rules: &Rules,
@@ -120,8 +117,9 @@ pub(in crate::battle) fn spawn_via_war_factory(
                 hp,
                 kind: KIND_VEHICLE,
             };
+            let rally = rallies.and_then(|book| book.assigned(id));
             let admitted = if vertical {
-                let destination = rallies.and_then(|book| book.assigned(id)).unwrap_or_else(|| {
+                let destination = rally.unwrap_or_else(|| {
                     let edge = if product.jumpjet.is_some_and(|profile| profile.balloon_hover) {
                         cand.far_y
                     } else {
@@ -131,7 +129,9 @@ pub(in crate::battle) fn spawn_via_war_factory(
                 });
                 b.spawn_factory_aircraft(unit, id, cand.delay, lane.unload_rate, destination)
             } else {
-                b.spawn_factory_vehicle(unit, product.mobility, id, cand.end_x, cand.delay, None)
+                b.spawn_factory_vehicle_timed(
+                    unit, product.mobility, id, cand.end_x, (cand.delay, lane.unload_rate), rally,
+                )
             };
             if !admitted {
                 continue;
@@ -147,10 +147,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
             let _ = configure_techno(b, spawn_id, product);
             b.face_factory_exit(spawn_id);
             *next_id = next_id.saturating_add(1);
-            return WarExit::Spawned {
-                vehicle: spawn_id,
-                producer: cand.producer,
-            };
+            return WarExit::Spawned { vehicle: spawn_id };
         }
     }
     if saw_lane {
@@ -161,7 +158,6 @@ pub(in crate::battle) fn spawn_via_war_factory(
 }
 
 struct Candidate {
-    producer: u32,
     start_x: i32,
     start_y: i32,
     end_x: i32,
@@ -192,7 +188,6 @@ fn candidate_from(
     let start_y = fy.checked_add(oy)?;
     let end_x = fx.checked_add(w)?.checked_sub(i32::from(lane.apron))?;
     Some(Candidate {
-        producer,
         start_x,
         start_y,
         end_x,

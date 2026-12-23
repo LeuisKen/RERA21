@@ -205,9 +205,6 @@ pub(super) struct Factory {
     extra_output: i32,
     /// Stolen-tech bit changed since last catalog rebuild.
     stolen_dirty: bool,
-    /// Post-door rallies deferred until `factory_delivery` clears
-    /// `(vehicle, producer, rally_x, rally_y)` — continuous buffer, flushed each tick.
-    pending_exit_rallies: Vec<(u32, u32, i32, i32)>,
     /// Per-yard animation clocks are independent of other factories and of ship lifetime.
     launch_ticks: HashMap<u32, u32>,
     pub(super) doorway_births: Vec<(u32, i32, i32)>,
@@ -255,7 +252,6 @@ impl Default for Factory {
             blackout_left: 0,
             extra_output: 0,
             stolen_dirty: false,
-            pending_exit_rallies: Vec::new(),
             launch_ticks: HashMap::new(),
             doorway_births: Vec::new(),
             ally_build: false,
@@ -723,8 +719,6 @@ impl Factory {
         // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
         self.refresh(b, rules, meta);
         self.flush_refund(b);
-        // Door exit finished last battle tick → apply deferred rally (not same-tick).
-        self.flush_exit_rallies(b);
         // FreeUnit: consume sparse ready buildings after battle.tick advanced buildup.
         self.deliver_pending_free(b, rules, meta, next_id, income);
         let any_active = self
@@ -884,12 +878,10 @@ impl Factory {
             return Err("invalid_target");
         }
         meta.remove(&id);
-        // Drop helipad dock rows and any post-door rally still keyed to this hull.
+        // Drop dock reservations and producer-specific launch state.
         self.pads.release_pad(id);
         self.rallies.clear(id);
         self.launch_ticks.remove(&id);
-        self.pending_exit_rallies
-            .retain(|&(_, producer, _, _)| producer != id);
         if refund > 0 {
             b.grant(refund);
         }
@@ -943,7 +935,6 @@ impl Factory {
             &self.primary,
             &self.rallies,
             &mut self.pads,
-            &mut self.pending_exit_rallies,
             &mut self.launch_ticks,
             &mut self.doorway_births,
             veteran,
@@ -1025,7 +1016,6 @@ impl Factory {
             &self.primary,
             &self.rallies,
             &mut self.pads,
-            &mut self.pending_exit_rallies,
             &mut self.launch_ticks,
             &mut self.doorway_births,
             veteran,
@@ -1078,37 +1068,6 @@ impl Factory {
         if self.pending_refund != 0 {
             Self::settle(b, self.pending_refund);
             self.pending_refund = 0;
-        }
-    }
-
-    /// Apply post-door rallies once war-factory Delivering has cleared.
-    /// Keys the producer id so a stale `live_factories` roster cannot release
-    /// the rally while the vehicle is still on the apron lane.
-    fn flush_exit_rallies(&mut self, b: &mut Battle) {
-        if self.pending_exit_rallies.is_empty() {
-            return;
-        }
-        let mut i = 0;
-        while i < self.pending_exit_rallies.len() {
-            let (vehicle, producer, rx, ry) = self.pending_exit_rallies[i];
-            let alive = b
-                .units()
-                .binary_search_by_key(&vehicle, |u| u.id)
-                .ok()
-                .is_some_and(|ui| b.units()[ui].hp > 0);
-            if !alive {
-                self.pending_exit_rallies.remove(i);
-                continue;
-            }
-            let still_delivering = b
-                .factory_delivery(producer)
-                .is_some_and(|(vid, _)| vid == vehicle);
-            if still_delivering {
-                i = i.saturating_add(1);
-                continue;
-            }
-            b.move_to(&[vehicle], rx, ry);
-            self.pending_exit_rallies.remove(i);
         }
     }
 
@@ -2166,7 +2125,7 @@ pub(super) fn release_computer_product(
         return barracks_release(b, rules, meta, next_id, product, factory, side, None, births);
     }
     match spawn_via_war_factory(b, rules, meta, next_id, product, side, Some(factory.2), None) {
-        WarExit::Spawned { vehicle, .. } => Ok(vehicle),
+        WarExit::Spawned { vehicle } => Ok(vehicle),
         WarExit::Blocked => Err("cannot_place"),
         WarExit::Compat => spawn_named_near_side(b, rules, meta, next_id, &product.id,
             (factory.0, factory.1), side),
@@ -2277,7 +2236,6 @@ fn spawn_mobile(
     primary: &PrimaryState,
     rallies: &RallyBook,
     pads: &mut PadBook,
-    pending_exit_rallies: &mut Vec<(u32, u32, i32, i32)>,
     launch_ticks: &mut HashMap<u32, u32>,
     doorway_births: &mut Vec<(u32, i32, i32)>,
     veteran_types: u8,
@@ -2305,10 +2263,7 @@ fn spawn_mobile(
     } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
         // Both routes retry a blocked door without consuming another product.
         match spawn_via_war_factory(b, rules, meta, next_id, techno, SIDE_PLAYER, primary.get(catalog::P_WAR), Some(rallies)) {
-            WarExit::Spawned { vehicle, producer } => {
-                if !b.factory_roof_open(producer) && let Some((rx, ry)) = rallies.get(producer) {
-                    pending_exit_rallies.push((vehicle, producer, rx, ry));
-                }
+            WarExit::Spawned { vehicle } => {
                 promote_if_veteran(b, rules, techno, vehicle, veteran_types);
                 Ok(())
             }
@@ -7921,8 +7876,21 @@ mod tests {
             "delivery clears after exit"
         );
         let done = b.units().iter().find(|u| u.id == vid).unwrap();
-        assert_eq!(done.x, 6, "door parking x = factory.x + w - 1");
-        assert_eq!(done.y, 9);
+        assert_eq!((done.x, done.y), (6, 9), "handoff at the end of the lane");
+        assert_eq!(b.player_order_target(vid), None);
+        assert!(!b.order_idle(vid));
+        for _ in 0..160 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            b.tick();
+            assert_eq!(b.player_order_target(vid), None);
+            if b.order_idle(vid) {
+                break;
+            }
+        }
+        let parked = b.units().iter().find(|u| u.id == vid).unwrap();
+        assert!(b.order_idle(vid));
+        assert_eq!(parked.x, 7);
+        assert!((8..=10).contains(&parked.y));
     }
 
     #[test]
@@ -8032,10 +8000,6 @@ mod tests {
             if next_id <= 97 {
                 next_id = 98;
             }
-            // Align so (tick + producer 20) % 6 == 0 when spawn tries the lower door.
-            while b.tick_count().wrapping_add(20) % 6 != 0 {
-                b.tick();
-            }
             let mut factory = Factory::new(0);
             factory.refresh(&b, &rules, &meta);
             assert!(factory.build(&mut b, "MTNK").is_ok());
@@ -8043,13 +8007,8 @@ mod tests {
             for _ in 0..total {
                 factory.tick(&mut b, &rules, &mut meta, &mut next_id);
             }
-            assert!(
-                matches!(
-                    b.player_order_target(97),
-                    Some(rera21_sim::battle::OrderTarget::Move { .. })
-                ),
-                "idle same-side door occupant must be ordered aside"
-            );
+            assert!(!b.order_idle(97), "idle door occupant must be ordered aside");
+            assert_eq!(b.player_order_target(97), None, "automatic clearance is not a player order");
             assert!(factory.tabs[Q_LAND].is_empty());
             let (vid, _) = b.factory_delivery(30).expect("higher-id factory delivers");
             assert!(b.factory_delivery(20).is_none());
