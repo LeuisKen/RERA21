@@ -871,6 +871,7 @@ pub(crate) fn parse_ballistics(
 ) -> Ballistics {
     let mut ballistics = Ballistics::default();
     ballistics.omni_fire = parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false);
+    ballistics.concealed_fire = !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true);
     ballistics.silent_fire = !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true);
     if parse_bool(lookup.value(weapon, "IsSonic").unwrap_or(""), false) {
         ballistics.sonic_damage = lookup.value(weapon, "AmbientDamage").and_then(parse_u16_clamped).unwrap_or_default();

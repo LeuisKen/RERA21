@@ -257,6 +257,7 @@ impl Battle {
         let host = self.units[ai].id;
         let target = self.units[ti].id;
         let rof = weapon.rof;
+        self.disclose_fire(ai, ti, self.agents[ai].ballistics[usize::from(slot)].concealed_fire);
         self.launches.push(AirLaunch { host, target });
         self.agents[ai].cooldown = rof;
         self.agents[ai].burst = Default::default();

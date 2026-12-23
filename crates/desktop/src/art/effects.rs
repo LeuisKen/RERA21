@@ -423,6 +423,7 @@ pub(super) struct Effects {
     bomb: Option<Option<Rc<Clip>>>,
     attached: [Option<Option<Rc<Clip>>>; 3],
     link_frames: Option<u32>,
+    ring_offsets: Box<[(String, i32)]>,
     flicker: u32,
     chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
     placements: Placements,
@@ -513,7 +514,39 @@ fn center(w: i32, h: i32) -> (i32, i32) {
     ((w - h) * 15, (w + h - 2) * 15 / 2)
 }
 
+const DEFAULT_RING_HEIGHT: i32 = 140;
+
+impl Effects {
+    pub(super) fn with_controls(rules: &Ini) -> Self {
+        let mut offsets: Vec<_> = rules.sections().filter_map(|(name, fields)| {
+            let (_, value) = fields.iter().rev().find(|(key, _)|
+                key.eq_ignore_ascii_case("MindControlRingOffset"))?;
+            let height = value.trim().parse().ok()?;
+            (height != DEFAULT_RING_HEIGHT).then(|| (name.to_ascii_uppercase(), height))
+        }).collect();
+        offsets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Self {
+            ring_offsets: offsets.into_boxed_slice(),
+            ..Self::default()
+        }
+    }
+
+    fn ring_height(&self, kind: &str) -> i32 {
+        self.ring_offsets.binary_search_by(|(id, _)|
+            id.bytes().cmp(kind.bytes().map(|b| b.to_ascii_uppercase())))
+            .map_or(DEFAULT_RING_HEIGHT, |i| self.ring_offsets[i].1)
+    }
+}
+
 impl Art {
+    /// Project both heights at the same subcell. The link and the health
+    /// strip have separate anchors and do not move with the ring.
+    pub(crate) fn ring_lift(&self, kind: &str, z: i32) -> i32 {
+        use crate::motion::height_pixels;
+        let top = f64::from(z) + f64::from(self.effects.ring_height(kind));
+        height_pixels(top) - height_pixels(f64::from(z))
+    }
+
     pub(crate) fn enable_effect_report(&mut self) {
         self.effects.drawn.get_or_insert_with(Vec::new);
     }
@@ -1070,6 +1103,18 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_ring_uses_world_height_and_ignores_health_strip_adjustments() {
+        let mut ini = Ini::parse(b"[Tank]\nMindControlRingOffset=30\n[Other]\nPixelSelectionBracketDelta=9\n[Zero]\nMindControlRingOffset=0\n").unwrap();
+        ini.merge(&Ini::parse(b"[TANK]\nmindcontrolringoffset=348\nPixelSelectionBracketDelta=12\n").unwrap());
+        let mut art = Art::bare_beams_host();
+        art.effects = Effects::with_controls(&ini);
+        assert_eq!(art.ring_lift("tank", 208), 50);
+        assert_eq!(art.ring_lift("Other", 208), 20);
+        assert_eq!(art.ring_lift("ZERO", 208), 0);
+        assert_eq!(art.ring_lift("Other", 624), crate::motion::height_pixels(764.) - crate::motion::height_pixels(624.));
+    }
 
     #[test]
     fn damage_fire_art_excludes_shadow_bank_and_projects_each_socket_in_world_space() {

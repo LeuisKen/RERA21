@@ -1869,6 +1869,7 @@ impl Battle {
                 entry.agent.cooldown = weapon.rof;
                 entry.agent.order = Order::Idle;
                 let side = entry.unit.side;
+                self.disclose_fire(ui, vi, gun.concealed_fire);
                 self.rider_control(id, side, vi);
                 continue;
             }

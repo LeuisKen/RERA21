@@ -439,7 +439,7 @@ impl Art {
         let palette = load_unit_palette(lib, &theater);
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
-            effects: Default::default(),
+            effects: effects::Effects::with_controls(&rules),
             infantry_fire: Default::default(),
             vehicle_fire: Default::default(),
             recoil: Default::default(),

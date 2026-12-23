@@ -315,6 +315,7 @@ impl Battle {
             }
         }
 
+        self.disclose_fire(ai, ti, self.agents[ai].ballistics[0].concealed_fire);
         self.transfer_control(owner_id, new_side, ti);
         // Controller stops the current attack after a successful hit.
         self.agents[ai].order = Order::Idle;
@@ -644,6 +645,29 @@ mod tests {
         assert_eq!(o.count, [3, 6, 10, 50]);
         assert_eq!(o.damage, [0, 50, 100, 500]);
         assert_eq!(o.frames, [30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn control_disclosure_is_for_the_victim_before_transfer_only_on_success() {
+        for concealed in [false, true] {
+            let mut b = Battle::new(9, 5, vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+            ], open_map(9, 5));
+            mind_controller(&mut b, 1, 1, false);
+            b.agents[0].ballistics[0].concealed_fire = concealed;
+            assert!(!b.control_fire(0, 0));
+            assert!(b.fire_sight().is_empty());
+            assert!(b.control_fire(0, 1));
+            assert_eq!(b.units[1].side, SIDE_ENEMY);
+            assert_eq!(b.fire_sight().len(), usize::from(!concealed));
+            if let Some(event) = b.fire_sight().first() {
+                assert_eq!((event.viewer, event.x, event.y), (SIDE_PLAYER, 5, 1));
+            }
+            b.tick();
+            assert!(b.fire_sight().is_empty());
+        }
     }
 
     #[test]

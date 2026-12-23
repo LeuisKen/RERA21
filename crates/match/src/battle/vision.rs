@@ -395,6 +395,9 @@ pub struct VisionState {
     width: i32,
     height: i32,
     explored: ExploredPlane,
+    /// Sparse contacts since the last map sweep. Permanent discovery and
+    /// shared exploration must never inherit these short-lived bits.
+    exposed: std::collections::BTreeSet<usize>,
     darken: DarkenPlane,
     revision: u32,
     painted: Vec<SightSource>,
@@ -610,6 +613,7 @@ impl VisionState {
             width,
             height,
             explored: ExploredPlane::new(width, height),
+            exposed: Default::default(),
             darken: DarkenPlane::new(width, height),
             painted: Vec::new(),
             snapshot: OnceLock::new(),
@@ -617,7 +621,36 @@ impl VisionState {
         }
     }
 
-    pub(super) fn explored_bytes(&self) -> &[u8] { &self.explored.bytes }
+    pub(super) fn explored_bytes(&self) -> &[u8] {
+        if self.exposed.is_empty() { &self.explored.bytes } else { self.published().packed() }
+    }
+
+    fn published(&self) -> &VisionBits {
+        self.snapshot.get_or_init(|| {
+            let mut bytes: Box<[u8]> = self.explored.bytes.as_slice().into();
+            for &cell in &self.exposed {
+                bytes[cell / 8] |= 1 << (cell % 8);
+            }
+            VisionBits(Arc::new(PlaneSnapshot { bytes, encoded: OnceLock::new() }))
+        })
+    }
+
+    fn expose(&mut self, cell: usize) -> bool {
+        !self.explored.get(cell) && self.exposed.insert(cell)
+    }
+
+    fn expire_fire(&mut self) {
+        if !self.exposed.is_empty() {
+            let changed = self.exposed.iter().any(|&i| !self.explored.get(i));
+            self.exposed.clear();
+            if changed { self.invalidate_snapshot(); }
+        }
+    }
+
+    fn invalidate_snapshot(&mut self) {
+        self.snapshot.take();
+        self.revision = self.revision.saturating_add(1);
+    }
 
     pub fn revision(&self) -> u32 {
         self.revision
@@ -625,7 +658,7 @@ impl VisionState {
 
     pub fn is_explored(&self, x: i32, y: i32) -> bool {
         match self.index(x, y) {
-            Some(i) => self.explored.get(i),
+            Some(i) => self.explored.get(i) || self.exposed.contains(&i),
             None => false,
         }
     }
@@ -641,10 +674,7 @@ impl VisionState {
             width: self.width,
             height: self.height,
             revision: self.revision,
-            bits: self.snapshot.get_or_init(|| VisionBits(Arc::new(PlaneSnapshot {
-                bytes: self.explored.bytes.as_slice().into(),
-                encoded: OnceLock::new(),
-            }))).clone(),
+            bits: self.published().clone(),
         }
     }
 
@@ -791,12 +821,13 @@ impl VisionState {
     fn bump(&mut self) {
         // External changes may have cleared a previously covered cell.
         self.painted.clear();
-        self.snapshot.take();
-        self.revision = self.revision.saturating_add(1);
+        self.invalidate_snapshot();
     }
 
     fn set_all(&mut self, value: bool) -> bool {
-        self.explored.fill_all(value)
+        let had_fire = !self.exposed.is_empty();
+        self.exposed.clear();
+        self.explored.fill_all(value) || had_fire
     }
 
     fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, value: bool) -> bool {
@@ -858,6 +889,12 @@ impl VisionState {
             changed |= if value {
                 self.explored.or_span(start, end)
             } else {
+                if !self.exposed.is_empty() {
+                    while let Some(&cell) = self.exposed.range(start..=end).next() {
+                        self.exposed.remove(&cell);
+                        changed = true;
+                    }
+                }
                 self.explored.clear_span(start, end)
             };
         }
@@ -1063,6 +1100,77 @@ mod tests {
         });
         assert!(vision.is_explored(28, 15));
         assert!(!vision.is_explored(29, 15));
+    }
+
+    #[test]
+    fn temporary_weapon_disclosure_expires_without_erasing_later_exploration() {
+        let mut plane = VisionState::new(10, 10);
+        let first = plane.dto();
+        assert!(plane.expose(44));
+        assert!(plane.expose(45));
+        assert!(!plane.expose(45));
+        plane.invalidate_snapshot();
+        let exposed = plane.dto();
+        assert_ne!(first.bits, exposed.bits);
+        assert!(plane.is_explored(4, 4) && plane.is_explored(5, 4));
+        assert_eq!(plane.explored_bytes(), exposed.bits.packed());
+        let mut ally = VisionState::new(10, 10);
+        assert!(!ally.merge_explored_from(&plane));
+        assert!(!ally.is_explored(4, 4));
+        plane.refresh_from(&[SightSource::observer(4, 4, 0)]);
+        plane.expire_fire();
+        assert!(plane.is_explored(4, 4));
+        assert!(!plane.is_explored(5, 4));
+        assert_ne!(plane.dto().bits, exposed.bits);
+        assert_eq!(exposed.bits.packed()[5] & 48, 48);
+        assert!(plane.expose(72));
+        plane.invalidate_snapshot();
+        assert!(plane.hide_disk(2, 7, 1));
+        assert!(!plane.is_explored(2, 7));
+        assert!(plane.expose(72));
+        plane.apply_effect(SightEffect::Reset);
+        assert_eq!(plane.dto().bits, first.bits);
+    }
+
+    #[test]
+    fn weapon_disclosure_tracks_visible_target_without_disclosing_a_hidden_controller() {
+        for reveal in [false, true] {
+            let mut body = shroud_start((2, 4), (8, 4), 2);
+            body["rules"] = json!({
+                "InfantryTypes":[["0","SOLDIER"],["1","CAPTOR"]],
+                "SOLDIER":[["Strength","100"],["Sight","2"]],
+                "CAPTOR":[["Strength","100"],["Primary","Link"],["Sight","9"]],
+                "Link":[["Damage","1"],["Range","9"],["ROF","150"],["Warhead","Wave"],
+                        ["RevealOnFire", if reveal {"yes"} else {"no"}]],
+                "Wave":[["MindControl","yes"],["Verses","100%"]]
+            });
+            body["types"] = json!({"1":"SOLDIER","2":"CAPTOR","3":"SOLDIER"});
+            body["units"].as_array_mut().unwrap().push(json!(
+                {"id":3, "side":0,"kind":0,"x":1,"y":4,"hp":100,"sight":2}
+            ));
+            let mut session = BattleSession::new();
+            assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+            assert!(session.visible_body(2).is_none());
+            let battle = session.battle.as_mut().unwrap();
+            battle.set_campaign(true);
+            assert_eq!(battle.control_load(2).unwrap().capacity, 1);
+            battle.script_attack(1, &[2], 1);
+            for _ in 0..100 {
+                battle.tick();
+                if battle.is_controlled(1) { break; }
+            }
+            assert!(battle.is_controlled(1));
+            session.refresh_session_vision();
+            assert_eq!(session.visible_control_markers().next(), Some((reveal.then_some(2), 1, 0)));
+            assert_eq!(session.visible_control_links().count(), usize::from(reveal));
+            assert_eq!(session.screen_sight.as_ref().unwrap().plane.is_explored(8, 4), reveal);
+            let battle = session.battle.as_mut().unwrap();
+            while battle.tick_count() < 122 { battle.tick(); }
+            session.refresh_session_vision();
+            assert!(session.visible_body(2).is_none());
+            assert_eq!(session.visible_control_markers().next().unwrap().0, None);
+            assert!(!session.screen_sight.as_ref().unwrap().plane.is_explored(8, 4));
+        }
     }
 
     #[test]

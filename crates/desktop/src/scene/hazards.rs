@@ -16,35 +16,32 @@ pub(super) fn draw_charges(
     session: &BattleSession,
     selected: &[u32],
 ) {
-    for (source, target, age) in session.visible_control_links() {
-        if let Some(pose) = crate::input::pose_by_id(poses, target)
-            && let Some(unit) = unit_by_id(snap.units, target) {
-            let tid = super::unit_type_id_ref(unit);
-            let position = if unit.kind == KIND_BASE {
-                let (w,h,height) = art.building_shape(tid);
-                (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2 - 15 * height)
-            } else {
-                (pose.x, art.pips.strip_baseline(pose.y, unit.kind, tid))
-            };
-            if age < art.control_flash() || selected.binary_search(&source).is_ok()
-                || selected.binary_search(&target).is_ok()
-            {
-                if let Some(origin) = crate::input::pose_by_id(poses, source)
-                    && let Some(owner) = unit_by_id(snap.units, source) {
-                    let color = art.beam_house_rgb(owner.side);
-                    super::beams::draw_control(c, (origin.x, origin.y - 15), position, color, age);
-                }
-            }
-            art.paint_attached(c, lib, target, age, position, Attachment::Controlled);
+    let temporary = session.visible_control_markers().map(|(source, id, age)|
+        (id, age, source, Attachment::Controlled));
+    let permanent = session.visible_permanent_control().map(|(id, age)|
+        (id, age, None, Attachment::Permanent));
+    for (id, age, source, attachment) in temporary.chain(permanent) {
+        let Some(pose) = crate::input::pose_by_id(poses, id) else { continue };
+        let Some(unit) = unit_by_id(snap.units, id) else { continue };
+        let tid = super::unit_type_id_ref(unit);
+        let position = if unit.kind == KIND_BASE {
+            let (w, h, height) = art.building_shape(tid);
+            (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2 - 15 * height)
+        } else {
+            let floor = session.surface_position(id).map_or(0, |(p, _)| p[2]);
+            let z = floor.saturating_add_unsigned(unit.air_height);
+            (pose.x, pose.y - art.ring_lift(tid, z))
+        };
+        if let Some(source) = source
+            && (age < art.control_flash() || selected.binary_search(&source).is_ok()
+                || selected.binary_search(&id).is_ok())
+            && let Some(origin) = crate::input::pose_by_id(poses, source)
+            && let Some(owner) = unit_by_id(snap.units, source)
+        {
+            let color = art.beam_house_rgb(owner.side);
+            super::beams::draw_control(c, (origin.x, origin.y - 15), (pose.x, pose.y), color, age);
         }
-    }
-    for (id, age) in session.visible_permanent_control() {
-        if let Some(pose) = crate::input::pose_by_id(poses, id)
-            && let Some(unit) = unit_by_id(snap.units, id) {
-            let tid = super::unit_type_id_ref(unit);
-            let top = art.pips.strip_baseline(pose.y, unit.kind, tid);
-            art.paint_attached(c, lib, id, age, (pose.x, top), Attachment::Permanent);
-        }
+        art.paint_attached(c, lib, id, age, position, attachment);
     }
     for (source, target, slot, color, elapsed) in session.visible_magnets() {
         let Some(start) = crate::input::pose_by_id(poses, source) else { continue };

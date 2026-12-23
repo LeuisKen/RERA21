@@ -32,6 +32,7 @@ impl Battle {
         self.order_bank.vacated_ground.clear();
         self.target_watch_ready = false;
         self.shot_buf.clear();
+        self.projectiles.disclosures.clear();
         self.combat_visuals.clear();
         self.losses.clear();
         self.launches.clear();

@@ -484,6 +484,7 @@ impl Battle {
         let (a, t) = (self.units[ui], self.units[ti]);
         t.hp > 0
             && self.combat_may_target(ui, ti)
+            && self.acquisition_candidate(ui, ti)
             && self.tracked_target_visible(ui, ti)
             && self.can_engage_target(ui, ti)
             // Reloading masks a range failure on a guard's contact check.

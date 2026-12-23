@@ -155,6 +155,8 @@ pub struct Ballistics {
     pub designate: bool,
     /// This weapon can fire while submerged or cloaked.
     pub silent_fire: bool,
+    /// True when the weapon suppresses disclosure to the target house.
+    pub concealed_fire: bool,
     /// No hull alignment required for this particular weapon slot.
     pub omni_fire: bool,
     /// Per-cell wave damage. Sonic weapons do not emit a direct-impact projectile.
@@ -241,6 +243,7 @@ pub struct DamageCue {
 /// In-flight and per-tick impact / hit buffers. Scratch vecs are reused across detonations.
 #[derive(Default)]
 pub(super) struct Projectiles {
+    pub(super) disclosures: Vec<FireSight>,
     /// Only vehicles with an active stride or turn need a pre-movement pose.
     drive_targets: Vec<lead::DriveTarget>,
     bridge_strength: Option<u16>,
@@ -355,7 +358,36 @@ struct Flight {
     rad_radius_256: u16,
 }
 
+/// Location and viewer fixed at discharge, before any ownership or damage effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FireSight {
+    pub viewer: u8,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
 impl Battle {
+    pub fn fire_sight(&self) -> &[FireSight] {
+        &self.projectiles.disclosures
+    }
+
+    pub(super) fn disclose_fire(&mut self, source: usize, target: usize, concealed: bool) {
+        let viewer = self.units[target].side;
+        if concealed || viewer == self.units[source].side || viewer == super::SIDE_NEUTRAL
+            || self.computer_controlled(target)
+        {
+            return;
+        }
+        let [x, y, z] = self.object_center_256(source);
+        self.projectiles.disclosures.push(FireSight {
+            viewer,
+            x: (x + 128).div_euclid(256),
+            y: (y + 128).div_euclid(256),
+            z,
+        });
+    }
+
     /// Bind primary / secondary ballistics on a living unit. Does not change HP or weapon spec.
     pub fn configure_ballistics(
         &mut self,
@@ -851,6 +883,9 @@ impl Battle {
         };
 
         // DrainWeapon: attach power drain and skip ordinary HP / flights.
+        if let Some(target) = ti {
+            self.disclose_fire(ai, target, ballistics.concealed_fire);
+        }
         if let Some(ti) = ti && self.is_drain_weapon(from_id, slot) {
             let range_cells = self
                 .select_engage_weapon(ai, ti)

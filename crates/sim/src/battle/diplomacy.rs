@@ -788,7 +788,7 @@ impl Battle {
             if u.hp <= 0 || !self.hostile(from_side, u.side) {
                 continue;
             }
-            if !self.auto_candidate(ui) {
+            if !attacker.map_or_else(|| self.auto_candidate(ui), |ai| self.acquisition_candidate(ai, ui)) {
                 continue;
             }
             if !preferred_kind_ok(preferred, u.kind) {

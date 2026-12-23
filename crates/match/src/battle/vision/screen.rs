@@ -33,14 +33,14 @@ impl ScreenSight {
             if !reset && self.painted.get(i) == Some(&(source, z)) {
                 continue;
             }
-            changed |= Self::paint(plane, self.by_height, battle, source, z, None);
+            changed |= Self::paint::<false>(plane, self.by_height, battle, source, z, None);
         }
         self.finish(changed);
     }
 
     pub(super) fn paint_counted(&mut self, battle: &Battle, i: usize, overlap: &mut ExploredPlane) {
         let (source, z) = self.sources[i];
-        Self::paint(
+        Self::paint::<false>(
             &mut self.plane,
             self.by_height,
             battle,
@@ -50,7 +50,7 @@ impl ScreenSight {
         );
     }
 
-    fn paint(
+    fn paint<const FIRE: bool>(
         plane: &mut VisionState,
         by_height: bool,
         battle: &Battle,
@@ -95,8 +95,10 @@ impl ScreenSight {
                             shared.set(index, true);
                         }
                     }
-                    changed |= plane.explored.set(index, true);
+                    changed |= if FIRE { plane.expose(index) } else { plane.explored.set(index, true) };
                 }
+            } else if FIRE {
+                for x in lo..=hi { changed |= plane.expose(row + x as usize); }
             } else if let Some(shared) = overlap.as_deref_mut() {
                 changed |= plane.reveal_counted(row + lo as usize, row + hi as usize, shared);
             } else {
@@ -104,6 +106,51 @@ impl ScreenSight {
             }
         }
         changed
+    }
+
+    pub(in crate::battle) fn fire(
+        battle: &Battle, world: &mut VisionState, mut screen: Option<&mut Self>,
+        mut bank: Option<&mut super::VisionBank>,
+    ) {
+        // The map sweeps pending cells every 120 logical frames. Opening
+        // setup and the first published frame precede the first full interval.
+        let tick = battle.tick_count();
+        if tick > 120 && (tick - 2).is_multiple_of(120) {
+            world.expire_fire();
+            if let Some(layer) = screen.as_deref_mut() {
+                layer.plane.expire_fire();
+                layer.revision = layer.plane.revision;
+            }
+            if let Some(layers) = bank.as_deref_mut() {
+                for layer in &mut layers.layers { layer.1.expire_fire(); }
+            }
+        }
+        for shot in battle.fire_sight() {
+            let (x, y, z) = (shot.x, shot.y, shot.z);
+            let floor = super::super::observer_floor(battle, x, y);
+            let shift = Self::height_shift(z) - Self::height_shift(floor);
+            let source = SightSource::observer(x, y, 3);
+            let plane_fire = |plane: &mut VisionState| {
+                if plane.is_explored(x - shift, y - shift) { return false; }
+                let area = SightSource::observer(x - shift, y - shift, source.radius);
+                if Self::paint::<true>(plane, false, battle, area, 0, None) {
+                    plane.invalidate_snapshot();
+                }
+                true
+            };
+            let local = super::super::sight_contributor(battle, shot.viewer);
+            if let Some(layers) = bank.as_deref_mut() {
+                if let Some(plane) = layers.get_mut(shot.viewer) { plane_fire(plane); }
+                if local && shot.viewer != super::SIDE_PLAYER
+                    && let Some(plane) = layers.get_mut(super::SIDE_PLAYER) { plane_fire(plane); }
+            }
+            if local && plane_fire(world) && let Some(layer) = screen.as_deref_mut()
+                && Self::paint::<true>(&mut layer.plane, layer.by_height, battle, source, z, None)
+            {
+                layer.plane.invalidate_snapshot();
+                layer.revision = layer.plane.revision;
+            }
+        }
     }
 
     pub(super) fn finish(&mut self, changed: bool) {

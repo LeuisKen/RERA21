@@ -116,7 +116,7 @@ pub use motion::loco::{
 pub use naval::NavalProfile;
 pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
-pub use projectiles::{DamageCue, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
+pub use projectiles::{DamageCue, FireSight, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
 pub use sorties::AirLaunch;
 pub use stance::{DeploymentChange, DeploymentCue, InfantryStance};
 
@@ -602,7 +602,7 @@ struct Agent {
     ground_handoff: bool,
     /// Normally excluded from auto-acquire unless already a garrisoned building.
     ignore_auto: bool,
-    /// Unlike an illegal target, this building can trigger a local flight guard.
+    /// Legal utility building with low threat, separate from explicit targeting bans.
     low_threat_structure: bool,
     /// Attack-move / guard / scatter route state (see [`maneuvers`]).
     pub(super) maneuver: maneuvers::Maneuver,
@@ -3519,13 +3519,14 @@ impl Battle {
         }
     }
 
-    fn nearest_living(&self, side: u8, x: i32, y: i32) -> Option<u32> {
+    fn nearest_living(&self, attacker: usize, side: u8, x: i32, y: i32) -> Option<u32> {
         let mut best: Option<(i32, u32)> = None;
         for (ui, u) in self.units.iter().enumerate() {
             if u.side != side || u.hp <= 0 {
                 continue;
             }
-            if !self.auto_candidate(ui) {
+            if !self.acquisition_candidate(attacker, ui) || !self.can_engage_target(attacker, ui)
+                || !self.auto_target_visible(attacker, ui) {
                 continue;
             }
             let d = chebyshev(x, y, u.x, u.y);

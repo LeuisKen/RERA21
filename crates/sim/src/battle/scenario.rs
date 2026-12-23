@@ -609,7 +609,7 @@ impl Battle {
                 }
             }
         }
-        let target = self.nearest_living(foe, ux, uy)?;
+        let target = self.nearest_living(ui, foe, ux, uy)?;
         let ti = self.index_of(target)?;
         if !self.can_engage_target(ui, ti) {
             return None;

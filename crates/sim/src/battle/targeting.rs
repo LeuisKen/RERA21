@@ -142,15 +142,14 @@ impl Battle {
         self.is_shelter(id) && self.shelter_cargo_count(id) > 0
     }
 
-    /// A map-assigned jumpjet guard can engage a nearby hostile structure
-    /// even when its threat score is zero. Do not extend this exception to
-    /// other missions, illegal targets, or long-range candidate queries.
-    fn local_guard_candidate(&self, attacker: usize, ui: usize) -> bool {
-        self.auto_candidate(ui)
-            || (self.agents[ui].low_threat_structure
-                && self.agents[attacker].motion.parked_guard
-                && !self.agents[attacker].hunting
-                && self.hostile(self.units[attacker].side, self.units[ui].side))
+    /// Zero threat suppresses ordinary player guards. A computer mission can
+    /// engage a utility building. Recheck authority after capture or release.
+    pub(super) fn acquisition_candidate(&self, attacker: usize, target: usize) -> bool {
+        self.auto_candidate(target)
+            || (self.agents[target].low_threat_structure
+                && self.hostile(self.units[attacker].side, self.units[target].side)
+                && (self.computer_controlled(attacker)
+                    || (self.agents[attacker].motion.parked_guard && !self.agents[attacker].hunting)))
     }
 
     /// `CanPassiveAquire=no`: refuse picking a new auto-acquire target.
@@ -308,7 +307,7 @@ impl Battle {
             let i = contact.index.0;
             let u = self.units[i];
             let d = chebyshev(origin.x, origin.y, u.x, u.y);
-            if !self.local_guard_candidate(attacker, i)
+            if !self.acquisition_candidate(attacker, i)
                 || !self.can_engage_target(attacker, i)
                 || !self.auto_target_visible(attacker, i)
                 || !self.within_auto_guard(attacker, i, d)
@@ -347,7 +346,7 @@ impl Battle {
         let mut visit = |ui: usize| {
             let u = self.units[ui];
             if ui == observer || u.hp <= 0 || !self.hostile(origin.side, u.side)
-                || !self.auto_candidate(ui) || !self.auto_target_visible(observer, ui)
+                || !self.acquisition_candidate(observer, ui) || !self.auto_target_visible(observer, ui)
             {
                 return;
             }
@@ -1114,6 +1113,27 @@ mod tests {
         let scan = b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER);
         assert_eq!(spatial, scan);
         assert_eq!(spatial, Some(2));
+    }
+
+    #[test]
+    fn utility_building_is_a_computer_target_but_forbidden_targets_stay_excluded() {
+        for (source, target) in [(SIDE_ENEMY, SIDE_PLAYER), (SIDE_PLAYER, SIDE_ENEMY)] {
+            let mut b = Battle::new(16, 4, vec![
+                u(1, source, KIND_TANK, 0, 0),
+                u(2, target, KIND_BASE, 1, 0),
+                u(3, target, KIND_BASE, 2, 0),
+            ], open_map(16, 4));
+            assert!(b.configure(1, range_spec(5)));
+            assert!(b.set_ignore_auto(2, true));
+            assert!(b.configure_auto_filter(3, true, true));
+            b.prepare_targeting_index();
+            let expected = (source == SIDE_ENEMY).then_some(3);
+            assert_eq!(nearest_living_in_weapon_range(&b, 0, target), expected);
+            assert_eq!(b.nearest_living_in_weapon_range_scan(0, target), expected);
+            assert_eq!(b.nearest_hostile_living(source, 0, 0, Some(0)), expected);
+            assert_eq!(b.hunt_nearest_foe(0), expected);
+            assert_eq!(b.maneuver_target_valid(0, 3), expected.is_some());
+        }
     }
 
     #[test]

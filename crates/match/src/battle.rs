@@ -1626,17 +1626,22 @@ impl BattleSession {
             self.visible_body(id).is_some() && !b.is_controlled(id)))
     }
 
-    pub fn visible_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    /// An attachment belongs to its visible target. Only expose the link
+    /// origin when its carrier is separately visible to this viewer.
+    pub fn visible_control_markers(&self) -> impl Iterator<Item = (Option<u32>, u32, u32)> + '_ {
         self.battle.iter().flat_map(move |b| b.timed_control_links().filter_map(move |(owner, target, age)| {
-            let source = if unit_by_sorted_id(b.units(), owner).is_some() {
-                owner
-            } else {
-                b.open_transporter(owner)?
-            };
-            self.visible_body(source)?;
             self.visible_body(target)?;
-            Some((source, target, age))
+            let source = if unit_by_sorted_id(b.units(), owner).is_some() {
+                Some(owner)
+            } else {
+                b.open_transporter(owner)
+            };
+            Some((source.filter(|&id| self.visible_body(id).is_some()), target, age))
         }))
+    }
+
+    pub fn visible_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        self.visible_control_markers().filter_map(|(source, target, age)| Some((source?, target, age)))
     }
 
     pub fn visible_magnets(&self) -> impl Iterator<Item = (u32, u32, u8, [u8; 3], u32)> + '_ {
@@ -6172,6 +6177,9 @@ impl BattleSession {
         // Multi-faction bank: share ordinary sources, not the private satellite feed.
         if let Some(bank) = self.bindings.vision_bank_mut() {
             bank.refresh_side(0, &self.sight_scratch);
+        }
+        if let (Some(battle), Some(world)) = (&self.battle, &mut self.vision) {
+            ScreenSight::fire(battle, world, self.screen_sight.as_mut(), self.bindings.vision_bank_mut());
         }
     }
 
