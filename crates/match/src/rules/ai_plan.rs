@@ -207,6 +207,7 @@ impl PlanRules {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TeamRecipe {
+    pub capture_decision: u8,
     pub script: Option<usize>,
     pub members: Vec<super::SkirmishMember>,
     pub house: Option<String>,
@@ -252,6 +253,8 @@ impl Programs {
             let key = |field: &str| lookup.value(name, field).map(str::trim);
             ids.entry(super::normalize_key(name)).or_insert(teams.len());
             teams.push(TeamRecipe {
+                capture_decision: key("MindControlDecision")
+                    .and_then(|v| v.trim().parse().ok()).unwrap_or(0),
                 script: key("Script")
                     .and_then(|id| map_get_normalized(&scripts, id))
                     .copied()

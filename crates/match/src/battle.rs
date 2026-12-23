@@ -18,6 +18,7 @@ mod producer_orders;
 pub use producer_orders::BuildingGround;
 mod effects;
 mod facilities;
+mod control_orders;
 pub use facilities::{InfiltrationCue, InfiltrationKind};
 mod factory;
 mod feedback;
@@ -2604,6 +2605,7 @@ impl BattleSession {
         configure_known_units(&mut prepared, rules.as_ref(), &unit_meta);
         if let Some(rules_ref) = rules.as_ref() {
             prepared.set_overload(rules_ref.overload);
+            prepared.enable_control_orders();
         }
 
         let campaign_credits = if req.campaign {
@@ -3311,6 +3313,12 @@ impl BattleSession {
                             &mut self.next_id, &self.settlement, self.mission.as_mut(), &mut self.registered_owners);
                     }
                 });
+                if let Some(rules) = rules {
+                    control_orders::advance(
+                        battle, rules, self.mission.as_mut(), &self.opponents,
+                        &self.factory, &self.facilities, &self.unit_meta,
+                    );
+                }
                 self.destroy_notes.clear();
                 self.owner_notes.clear();
                 // Linear merge: building_snap and units() are both id-sorted.

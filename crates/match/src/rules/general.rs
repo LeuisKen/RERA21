@@ -620,6 +620,57 @@ impl SkirmishAiRules {
     }
 }
 
+/// Cumulative action thresholds for the four controller-house conditions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapturePolicy {
+    minimum: u32,
+    wounded_q16: i64,
+    thresholds: [[i32; 6]; 4],
+    counts: [u8; 4],
+}
+
+impl CapturePolicy {
+    fn read(ini: &SectionIndex<'_>) -> Self {
+        let mut policy = Self {
+            minimum: ini.value("General", "AICaptureLowMoneyMark")
+                .and_then(parse_i32_floor).unwrap_or(0).max(0) as u32,
+            wounded_q16: parse_q16(ini.value("General", "AICaptureWoundedMark")
+                .unwrap_or(""), 0).clamp(0, i64::from(i32::MAX)),
+            ..Self::default()
+        };
+        for (row, key) in ["AICaptureLowMoney", "AICaptureLowPower", "AICaptureWounded",
+            "AICaptureNormal"].iter().enumerate()
+        {
+            let Some(value) = ini.value("General", key) else { continue };
+            let mut sum = 0i32;
+            for (i, weight) in value.split(',').take(6).enumerate() {
+                let Ok(weight) = weight.trim().parse::<i32>() else { break };
+                sum = sum.wrapping_add(weight);
+                policy.thresholds[row][i] = sum;
+                policy.counts[row] += 1;
+            }
+        }
+        policy
+    }
+
+    pub(crate) fn decide(
+        &self, funds: u32, powered: bool, hp: i32, strength: i32, roll: u8, team: u8,
+    ) -> Option<u8> {
+        let row = if funds < self.minimum {
+            0
+        } else if !powered {
+            1
+        } else if i64::from(hp) * 65536 < i64::from(strength) * self.wounded_q16 {
+            2
+        } else {
+            3
+        };
+        let bucket = self.thresholds[row][..usize::from(self.counts[row])]
+            .iter().position(|&end| i32::from(roll) <= end)?;
+        Some(if team == 0 { bucket as u8 + 1 } else { team })
+    }
+}
+
 /// Once-parsed global rules binding for match / sim consumers.
 #[derive(Clone, Debug)]
 pub struct General {
@@ -700,6 +751,7 @@ pub struct General {
     pub hover: HoverGlobals,
     pub crew: CrewGlobals,
     pub threat: ThreatGlobals,
+    pub(crate) capture_policy: CapturePolicy,
     pub lightning: LightningGlobals,
     pub radar: RadarGlobals,
     pub audio_visual: AudioVisualGlobals,
@@ -772,6 +824,7 @@ impl Default for General {
             hover: HoverGlobals::default(),
             crew: CrewGlobals::default(),
             threat: ThreatGlobals::default(),
+            capture_policy: CapturePolicy::default(),
             lightning: LightningGlobals::default(),
             radar: RadarGlobals::default(),
             audio_visual: AudioVisualGlobals::default(),
@@ -947,6 +1000,7 @@ impl General {
         g.hover = parse_hover(lookup);
         g.crew = parse_crew(lookup);
         g.threat = parse_threat(lookup);
+        g.capture_policy = CapturePolicy::read(lookup);
         g.lightning = parse_lightning(lookup);
         g.radar = parse_radar(lookup);
         g.audio_visual = parse_audio_visual(lookup);
@@ -1880,6 +1934,27 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn capture_conditions_are_ordered_and_use_the_authoritative_roll() {
+        let rules = Rules::new(&sections(&[("General", &[
+            ("AICaptureLowMoneyMark", "2000"),
+            ("AICaptureWoundedMark", ".25"),
+            ("AICaptureLowMoney", "0,100"),
+            ("AICaptureLowPower", "0,0,100"),
+            ("AICaptureWounded", "0,0,0,100"),
+            ("AICaptureNormal", "15,40,20,5,10"),
+        ])]));
+        let p = &rules.general.capture_policy;
+        assert_eq!(p.decide(1999, false, 1, 400, 100, 0), Some(2));
+        assert_eq!(p.decide(2000, false, 1, 400, 100, 0), Some(3));
+        assert_eq!(p.decide(2000, true, 99, 400, 100, 0), Some(4));
+        for (roll, action) in [(1, 1), (15, 1), (16, 2), (55, 2), (56, 3), (76, 4), (90, 5)] {
+            assert_eq!(p.decide(2000, true, 100, 400, roll, 0), Some(action));
+        }
+        assert_eq!(p.decide(2000, true, 100, 400, 1, 4), Some(4));
+        assert_eq!(p.decide(2000, true, 100, 400, 91, 4), None);
     }
 
     #[test]

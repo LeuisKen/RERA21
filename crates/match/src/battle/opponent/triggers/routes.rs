@@ -67,6 +67,20 @@ pub(super) struct Route {
 }
 
 impl TriggerEngine {
+    pub(in crate::battle::opponent) fn controller_team(&self, id: u32) -> Option<usize> {
+        if self.assigned.iter().any(|&(unit, _)| unit == id)
+            && let Some(team) = &self.active
+        {
+            return self.triggers.get(team.trigger_slot).map(|t| t.team);
+        }
+        if let Some(team) = &self.support
+            && team.assigned.iter().any(|&(unit, _)| unit == id)
+        {
+            return Some(team.team);
+        }
+        self.deployed.iter().find(|team| team.ids.contains(&id)).map(|team| team.team)
+    }
+
     pub(in crate::battle::opponent) fn response_roles(&self, slots: &mut Vec<(u32, bool)>) {
         slots.clear();
         if let Some(team) = &self.active {

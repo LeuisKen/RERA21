@@ -1044,6 +1044,10 @@ impl Mission {
         self.scripted.attach(group, id);
     }
 
+    pub(crate) fn capture_decision(&self, id: u32) -> u8 {
+        self.scripted.capture_decision(id)
+    }
+
     /// Drop units from scripted team control (player order takeover).
     pub fn detach_orders(&mut self, ids: &[u32]) {
         self.recruits.detach(ids);

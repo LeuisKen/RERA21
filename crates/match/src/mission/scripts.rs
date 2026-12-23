@@ -156,6 +156,7 @@ struct TeamScriptRef {
     idx: u32,
     /// Index into `scripts` catalog; absent / empty → group 0.
     script: Option<usize>,
+    capture_decision: u8,
     /// TeamTypes `Full=yes` — reinforcement preload only (not recruit).
     full: bool,
 }
@@ -650,6 +651,12 @@ impl Teams {
                 g.members.sort_unstable();
             }
         }
+    }
+
+    pub(super) fn capture_decision(&self, id: u32) -> u8 {
+        self.unit_group.get(&id).and_then(|i| self.groups.get(i))
+            .filter(|g| !g.done).and_then(|g| self.teams.get(&g.team))
+            .map_or(0, |team| team.capture_decision)
     }
 
     pub(super) fn detach(&mut self, ids: &[u32]) {
@@ -2846,7 +2853,9 @@ fn read_team_scripts(
             .is_some_and(parse_bool_flag);
         let idx = team_order.len() as u32;
         team_order.push(key.clone());
-        teams.insert(key, TeamScriptRef { idx, script, full });
+        let capture_decision = entries.and_then(|fields| entry(fields, "MindControlDecision"))
+            .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        teams.insert(key, TeamScriptRef { idx, script, full, capture_decision });
     }
     (teams, team_order)
 }
@@ -2925,6 +2934,22 @@ mod tests {
             hp: default_hp(kind),
             kind,
         }
+    }
+
+    #[test]
+    fn controller_directive_follows_active_team_membership() {
+        let mut teams = Teams::new(&sections(&[
+            ("ScriptTypes", &[("0", "Hold")]),
+            ("Hold", &[("0", "5,10")]),
+            ("TeamTypes", &[("0", "Guard")]),
+            ("Guard", &[("Script", "Hold"), ("MindControlDecision", "3")]),
+        ]));
+        let group = teams.start("Guard", SIDE_ENEMY);
+        assert_ne!(group, 0);
+        teams.attach(group, 1);
+        assert_eq!(teams.capture_decision(1), 3);
+        teams.detach(&[1]);
+        assert_eq!(teams.capture_decision(1), 0);
     }
 
     fn campaign_battle(units: Vec<Unit>) -> Battle {

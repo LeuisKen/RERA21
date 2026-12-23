@@ -330,6 +330,30 @@ impl Battle {
         {
             return false;
         }
+        self.seek_team_facility(side, id, kind, buildings)
+    }
+
+    pub fn seek_control_facility(&mut self, id: u32, kind: BuildingUse) -> bool {
+        if !matches!(kind, BuildingUse::BioReactor | BuildingUse::Grinder) { return false; }
+        let Some(i) = self.index_of(id) else { return false };
+        if !self.computer_controlled(i) { return false; }
+        let side = self.units[i].side;
+        let house = self.controlling_house(i);
+        let mut ids = core::mem::take(&mut self.order_ids);
+        ids.clear();
+        ids.extend(self.units.iter().enumerate().filter_map(|(j, u)|
+            (u.hp > 0 && u.kind == KIND_BASE && u.side == side
+                && house.is_none_or(|h| self.controlling_house(j) == Some(h))).then_some(u.id)));
+        let accepted = self.seek_team_facility(side, id, kind, ids.iter().copied());
+        ids.clear();
+        self.order_ids = ids;
+        accepted
+    }
+
+    fn seek_team_facility(
+        &mut self, side: u8, id: u32, kind: BuildingUse,
+        buildings: impl Iterator<Item = u32>,
+    ) -> bool {
         let Some(ui) = self.index_of(id) else { return false };
         if self.units[ui].side != side || self.units[ui].hp <= 0 {
             return false;
@@ -487,9 +511,9 @@ impl Battle {
         if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
-        // Recycling consumes the unit permanently. The current owner can
-        // recycle a captured unit while the control link is still valid.
-        if (kind != BuildingUse::Grinder && self.is_controlled(u.id)) || self.is_carried(u.id) {
+        // A change of allegiance does not forbid industrial facilities.
+        let industrial = matches!(kind, BuildingUse::Grinder | BuildingUse::BioReactor);
+        if (!industrial && self.is_controlled(u.id)) || self.is_carried(u.id) {
             return false;
         }
         if self.control_links().any(|(c, _)| c == u.id) {

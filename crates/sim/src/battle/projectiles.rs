@@ -3338,6 +3338,33 @@ mod tests {
     }
 
     #[test]
+    fn control_change_preserves_elapsed_reload_without_committing_a_second_salvo() {
+        let mut b = Battle::new(6, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+        ], open_map(6, 1));
+        assert!(b.configure(1, gunner(10, 22)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        assert!(b.configure_ballistics(1, instant_burst(3, [6, 6, 0, 0, 0, 0, 0], [0; 16]),
+            Ballistics::default()));
+        b.attack(&[1], 2);
+        b.tick();
+        let i = ai(&b, 1);
+        assert!(b.bursting(i));
+        let timer = b.agents[i].cooldown;
+        assert!(timer > 0 && timer < 22);
+        b.rider_control(2, SIDE_ENEMY, i);
+        b.check_bursts_in(i..i + 1);
+        assert!(!b.bursting(i));
+        assert_eq!(b.agents[i].cooldown, timer);
+        b.hunt_after_control(1);
+        assert!(b.agents[i].hunting);
+        assert_eq!(b.agents[i].scan.visit, b.tick_count() + 1);
+    }
+
+    #[test]
     fn target_switch_cancels_remaining_burst_and_applies_rof() {
         let mut b = Battle::new(
             5,

@@ -54,6 +54,8 @@ impl Default for Overload {
 #[derive(Default)]
 pub(super) struct Control {
     links: Vec<Link>,
+    track_orders: bool,
+    changes: alloc::collections::VecDeque<ControlChange>,
     /// Permanent ownership survives the loss of the caster. Only the ring
     /// needs an animation clock, keyed by the victim's stable unit id.
     pub(super) permanent: alloc::collections::BTreeMap<u32, u32>,
@@ -75,6 +77,23 @@ struct Link {
     owner: u32,
     target: u32,
     original_side: u8,
+    original_house: Option<(u32, u8)>,
+    controller_house: Option<u32>,
+    controller_side: u8,
+}
+
+/// Stable transfer data for the mission dispatcher. The controller can be
+/// gone when its captive is returned, so retain its last house information.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlChange {
+    pub controller: u32,
+    pub controller_house: Option<u32>,
+    pub controller_side: u8,
+    pub unit: u32,
+    pub side: u8,
+    pub roll: Option<u8>,
+    pub hp: i32,
+    pub strength: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +114,31 @@ pub struct ControlLoad {
 }
 
 impl Battle {
+    /// Enable the mission handoff when a consumer is bound to this battle.
+    pub fn enable_control_orders(&mut self) {
+        self.control.track_orders = true;
+    }
+
+    pub fn next_control_change(&mut self) -> Option<ControlChange> {
+        self.control.changes.pop_front()
+    }
+
+    fn control_changed(&mut self, link: Link, ti: usize) {
+        if !self.control.track_orders { return; }
+        let unit = self.units[ti];
+        let roll = self.computer_controlled(ti).then(|| self.scenario_rng.range(1..=100) as u8);
+        self.control.changes.push_back(ControlChange {
+            controller: link.owner,
+            controller_house: link.controller_house,
+            controller_side: link.controller_side,
+            unit: unit.id,
+            side: unit.side,
+            roll,
+            hp: unit.hp,
+            strength: self.unit_max_hp(ti),
+        });
+    }
+
     /// Bind special flags on a living unit. Does not change HP or orders.
     pub fn configure_special(&mut self, id: u32, special: Special) -> bool {
         let Some(i) = self.index_of(id) else {
@@ -328,22 +372,23 @@ impl Battle {
     fn transfer_control(&mut self, owner_id: u32, new_side: u8, ti: usize) {
         let target_id = self.units[ti].id;
         let original_side = self.units[ti].side;
-        // Transfer ownership; HP unchanged. Side flip drops sleep / hunt.
-        self.clear_carrier_orders(target_id);
-        self.units[ti].side = new_side;
-        self.agents[ti].order = Order::Idle;
-        self.agents[ti].retaliate = false;
-        self.agents[ti].sleeping = false;
-        self.agents[ti].hunting = false;
-        self.clear_maneuver(ti);
-
-        self.emit_visual(ti, super::CombatVisualKind::ControlTaken { previous_side: original_side });
-        self.control.links.push(Link {
+        let link = Link {
             started: self.tick,
             owner: owner_id,
             target: target_id,
             original_side,
-        });
+            original_house: self.agents[ti].house,
+            controller_house: self.mission_house(owner_id).or_else(|| {
+                let (_, carrier, _) = self.transport.open_rider(owner_id)?;
+                self.mission_house(carrier)
+            }),
+            controller_side: new_side,
+        };
+        self.switch_control(ti, new_side, link.controller_house.map(|slot| (slot, new_side)));
+
+        self.emit_visual(ti, super::CombatVisualKind::ControlTaken { previous_side: original_side });
+        self.control.links.push(link);
+        self.control_changed(link, ti);
     }
 
     /// Advance infinite-controller overload clocks and apply table damage.
@@ -548,13 +593,30 @@ impl Battle {
             link.original_side
         };
         self.emit_visual(ti, super::CombatVisualKind::ControlReleased);
-        // Side restore is also a faction switch; drop sleep / hunt.
-        self.clear_carrier_orders(link.target);
+        self.switch_control(ti, side, link.original_house);
+        self.control_changed(link, ti);
+    }
+
+    fn switch_control(&mut self, ti: usize, side: u8, house: Option<(u32, u8)>) {
+        let id = self.units[ti].id;
+        self.clear_carrier_orders(id);
+        self.cancel_capture(&[id]);
+        self.cancel_garrison(&[id]);
+        self.cancel_entry(&[id]);
         self.units[ti].side = side;
-        self.agents[ti].order = Order::Idle;
-        self.agents[ti].retaliate = false;
-        self.agents[ti].sleeping = false;
-        self.agents[ti].hunting = false;
+        let agent = &mut self.agents[ti];
+        agent.house = house;
+        agent.order = Order::Idle;
+        agent.retaliate = false;
+        agent.sleeping = false;
+        agent.hunting = false;
+        agent.firing_goal = None;
+        // Clear the scheduled discharge and pending contact but retain the
+        // guard deadline if the new owner leaves the unit on watch.
+        agent.scan.ordered();
+        // Discard the old target's remaining rounds. Keep the actual timer
+        // from the last shot, without charging another full reload.
+        agent.burst = Default::default();
         self.clear_maneuver(ti);
     }
 
@@ -645,6 +707,39 @@ mod tests {
         assert_eq!(o.count, [3, 6, 10, 50]);
         assert_eq!(o.damage, [0, 50, 100, 500]);
         assert_eq!(o.frames, [30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn only_automated_receivers_roll_and_temporary_ownership_is_reversible() {
+        for (controller, victim) in [(SIDE_ENEMY, SIDE_PLAYER), (SIDE_PLAYER, SIDE_ENEMY)] {
+            let mut b = Battle::new(9, 5, vec![
+                u(1, controller, KIND_INFANTRY, 5, 1),
+                u(2, victim, KIND_INFANTRY, 2, 1),
+            ], open_map(9, 5));
+            b.set_campaign(true);
+            b.configure_mission_houses(Some(7), []);
+            let house = if controller == SIDE_ENEMY { 12 } else { 7 };
+            b.assign_mission_house(1, house);
+            b.assign_mission_house(2, 19 - house);
+            b.enable_control_orders();
+            mind_controller(&mut b, 1, 1, false);
+            let mut rng = b.scenario_rng.clone();
+            let expected = rng.range(1..=100) as u8;
+            assert!(!b.control_fire(0, 0));
+            assert!(b.next_control_change().is_none());
+            assert!(b.control_fire(0, 1));
+            let acquired = b.next_control_change().unwrap();
+            assert_eq!(acquired.roll, (controller == SIDE_ENEMY).then_some(expected));
+            assert_eq!(b.mission_house(2), Some(house));
+            b.release_owner_links(1);
+            let released = b.next_control_change().unwrap();
+            assert_eq!(released.controller_house, Some(house));
+            assert_eq!(released.side, victim);
+            assert_eq!(released.roll, (victim == SIDE_ENEMY).then_some(expected));
+            assert_eq!(b.mission_house(2), Some(19 - house));
+            assert!(b.next_control_change().is_none());
+            assert_eq!(b.scenario_rng.range(1..=1000), rng.range(1..=1000));
+        }
     }
 
     #[test]
@@ -961,6 +1056,32 @@ mod tests {
     }
 
     #[test]
+    fn industrial_entry_releases_the_controller_only_after_admission() {
+        use crate::battle::{BuildingUse, Quarters};
+        let mut b = Battle::new(9, 5, vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            u(3, SIDE_ENEMY, KIND_BASE, 3, 1),
+            u(4, SIDE_PLAYER, KIND_BASE, 8, 4),
+        ], open_map(9, 5));
+        b.set_campaign(true);
+        mind_controller(&mut b, 1, 1, false);
+        assert!(b.configure_quarters(3, Quarters { infantry_absorb: true, ..Default::default() }));
+        assert!(b.configure_lift(3, 2, 1, 1));
+        assert!(b.control_fire(0, 1));
+        assert!(!b.seek_control_facility(2, BuildingUse::Grinder));
+        assert!(b.seek_control_facility(2, BuildingUse::BioReactor));
+        assert!(b.is_controlled(2));
+        assert!(!b.control_can_auto_acquire(0));
+        b.tick_entries();
+        b.release_lost_control();
+        assert!(b.is_carried(2));
+        assert_eq!(b.cargo_count(3), 1);
+        assert!(b.control_can_auto_acquire(0));
+        assert!(!b.is_controlled(2));
+    }
+
+    #[test]
     fn recycling_a_captured_vehicle_refunds_current_owner_and_frees_slot() {
         use crate::battle::{BuildingUse, Quarters};
         let mut b = Battle::new(8, 3, vec![
@@ -1177,6 +1298,9 @@ mod tests {
             owner: 2,
             target: 3,
             original_side: SIDE_ENEMY,
+            original_house: None,
+            controller_house: None,
+            controller_side: SIDE_PLAYER,
         });
         let i3 = b.index_of(3).unwrap();
         b.units[i3].side = SIDE_PLAYER;

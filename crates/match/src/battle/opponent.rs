@@ -215,6 +215,12 @@ impl Opponent {
         }
     }
 
+    pub(super) fn capture_decision(&self, id: u32, rules: &Rules) -> u8 {
+        self.triggers.controller_team(id)
+            .and_then(|i| rules.ai_plan.as_ref()?.programs.teams.get(i))
+            .map_or(0, |team| team.capture_decision)
+    }
+
     /// House power is independent of whether a production job exists.
     pub(super) fn grid_online(&self) -> bool {
         self.blackout_remain == 0 && self.power_out >= self.power_drain

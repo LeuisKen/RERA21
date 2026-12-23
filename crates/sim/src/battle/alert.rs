@@ -171,23 +171,41 @@ impl Battle {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
-            self.agents[i].garrison_target = None;
-            self.agents[i].engineer_target = None;
-            self.agents[i].sleeping = false;
-            self.agents[i].hunting = true;
-            self.agents[i].firing_goal = None;
-            self.agents[i].retaliate = false;
-            self.agents[i].maneuver = Maneuver::None;
-            if self.timed_hunter(i) {
-                self.agents[i].scan.visit = self.tick.saturating_add(1);
-                self.agents[i].order = Order::Idle;
-                continue;
-            }
-            if let Some(target) = self.hunt_nearest_foe(i) {
-                self.agents[i].order = Order::Attack { target };
-            } else {
-                self.agents[i].order = Order::Idle;
-            }
+            self.begin_hunt(i);
+        }
+    }
+
+    pub fn hunt_after_control(&mut self, id: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        if !self.computer_controlled(i) || self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE
+            || self.agents[i].worker || !self.has_weapon(i)
+        {
+            return;
+        }
+        self.cancel_boarding(&[id]);
+        self.cancel_garrison(&[id]);
+        self.cancel_capture(&[id]);
+        self.cancel_entry(&[id]);
+        self.begin_hunt(i);
+    }
+
+    fn begin_hunt(&mut self, i: usize) {
+        self.agents[i].garrison_target = None;
+        self.agents[i].engineer_target = None;
+        self.agents[i].sleeping = false;
+        self.agents[i].hunting = true;
+        self.agents[i].firing_goal = None;
+        self.agents[i].retaliate = false;
+        self.agents[i].maneuver = Maneuver::None;
+        if self.timed_hunter(i) {
+            self.agents[i].scan.visit = self.tick.saturating_add(1);
+            self.agents[i].order = Order::Idle;
+            return;
+        }
+        if let Some(target) = self.hunt_nearest_foe(i) {
+            self.agents[i].order = Order::Attack { target };
+        } else {
+            self.agents[i].order = Order::Idle;
         }
     }
 

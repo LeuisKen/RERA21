@@ -90,7 +90,7 @@ pub use abilities::{
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{
-    CombatDamage, ControlLoad, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
+    CombatDamage, ControlChange, ControlLoad, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{PsychicLine, RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
