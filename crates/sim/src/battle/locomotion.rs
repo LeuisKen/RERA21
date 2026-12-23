@@ -1004,6 +1004,9 @@ impl Battle {
         let attacker = self.units[ui];
         for ti in occupants {
             if ti == usize::MAX { break; }
+            // Crossing the reserved cell is legal. Contact only applies
+            // after touchdown, even below the anti-air height threshold.
+            if self.parachuting_at(ti) { continue; }
             let victim = self.units[ti];
             self.units[ti].hp = 0;
             self.observe_hit(ti, victim.hp, 0, attacker.id);
@@ -1419,6 +1422,28 @@ mod tests {
         }
         assert!(b.units().iter().all(|u| u.hp > 0));
         assert_eq!(b.agents[0].motion.rock, Default::default());
+    }
+
+    #[test]
+    fn paratrooper_at_low_altitude_is_crushable_only_after_landing() {
+        let mut b = Battle::new(
+            4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_loco_flags(1, true, false, true, false, false));
+        let mut reports = b.board_airlift(1);
+        let soldier = u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0);
+        assert!(b.release_paratrooper(
+            soldier, crate::battle::MOBILITY_LAND, 2, 1, false, &mut reports,
+        ).is_some());
+        assert!(b.crush_at_contact(0, 1, false));
+        assert_eq!(b.units()[1].hp, soldier.hp);
+        assert!(b.combat_visuals().is_empty());
+        assert!(!b.advance_paratrooper(2, 0));
+        assert!(b.crush_at_contact(0, 1, false));
+        assert_eq!(b.units()[1].hp, 0);
+        assert_eq!(b.combat_visuals()[0].kind, CombatVisualKind::Crushed);
     }
 
     #[test]

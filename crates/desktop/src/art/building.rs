@@ -62,6 +62,8 @@ struct LayerSpec {
     garrisoned: String,
     x: i32,
     y: i32,
+    z_adjust: i32,
+    y_sort: i32,
     /// `*Powered` — default true: freeze on tick 0 while unpowered.
     pause_unpowered: bool,
     /// `*PoweredLight` — default false: hide the layer while unpowered.
@@ -70,6 +72,7 @@ struct LayerSpec {
 
 #[derive(Clone, Debug)]
 struct AnimVariant {
+    ground_sort: Option<i32>,
     shp: String,
     shadow_start: usize,
     start: usize,
@@ -105,6 +108,8 @@ struct OverlayLayer {
     key: &'static str,
     x: i32,
     y: i32,
+    z_adjust: i32,
+    y_sort: i32,
     normal: AnimVariant,
     damaged: Option<AnimVariant>,
     garrisoned: Option<AnimVariant>,
@@ -487,7 +492,9 @@ impl Art {
             let mut rendered = render_building(
                 self, lib, &plan, side, team, clock, buildup, damaged, delivery, occupied, turret, special, berth,
             )?;
-            plan.depth.bake(&mut rendered, self.building_relief.as_ref(), buildup.is_some());
+            if !rendered.image.has_relief() {
+                plan.depth.bake(&mut rendered, self.building_relief.as_ref(), buildup.is_some());
+            }
             self.insert_cache(key.clone(), rendered);
         }
         let entry = self.cache.get(&key)?;
@@ -583,7 +590,9 @@ impl Art {
                         self.insert_cache(under_key.clone(), u);
                     }
                     if need_front {
-                        plan.depth.bake(&mut f, self.building_relief.as_ref(), false);
+                        if !f.image.has_relief() {
+                            plan.depth.bake(&mut f, self.building_relief.as_ref(), false);
+                        }
                         self.insert_cache(front_key.clone(), f);
                     }
                 }
@@ -796,7 +805,7 @@ fn render_building(
             layer.x,
             layer.y,
             v.normal_light,
-        )
+        ).map(|blit| blit.animation(layer, v))
     });
 
     for layer in &plan.overlays {
@@ -824,7 +833,7 @@ fn render_building(
             layer.y,
             v.normal_light,
         ) {
-            parts.push(blit);
+            parts.push(blit.animation(layer, v));
         }
         // Missing optional overlay: skip (keep body / other layers).
     }
@@ -838,18 +847,18 @@ fn render_building(
             if let Some(blit) = cached_layer_blit(
                 art, lib, &v.shp, frame, v.shadow_start, side, team, layer.x, layer.y, v.normal_light,
             ) {
-                parts.push(blit);
+                parts.push(blit.animation(layer, v));
             }
         }
         if let Some(vehicle) = vehicle && let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, pose) {
-            parts.push(LayerBlit { image: image.clone(), ox: ox + dx, oy: oy + BUILDING_TOP_DY + dy, normal_light: false });
+            parts.push(LayerBlit { animation: None, image: image.clone(), ox: ox + dx, oy: oy + BUILDING_TOP_DY + dy, normal_light: false });
         }
     }
     if let Some((layer, v, frame)) = special {
         if let Some(blit) = cached_layer_blit(
             art, lib, &v.shp, frame, v.shadow_start, side, team, layer.x, layer.y, v.normal_light,
         ) {
-            parts.push(blit);
+            parts.push(blit.animation(layer, v));
         }
     }
     if let Some((layer, pose)) = turret {
@@ -858,7 +867,7 @@ fn render_building(
         }
     }
 
-    Some(composite_layers(parts))
+    Some(composite_structure(parts, art, plan))
 }
 
 /// Side 3 (neutral / unowned tech) is unpowered for overlay pause/hide; capture restores motion.
@@ -924,8 +933,60 @@ struct LayerBlit {
     image: Image,
     ox: i32,
     oy: i32,
+    animation: Option<Attachment>,
     /// Propagate art `UseNormalLight` into the composite material plane.
     normal_light: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Attachment {
+    z_adjust: i32,
+    ground: Option<GroundOrder>,
+}
+
+#[derive(Clone, Copy)]
+struct GroundOrder {
+    inserted: i32,
+    retained: i32,
+}
+
+impl LayerBlit {
+    fn animation(mut self, layer: &OverlayLayer, variant: &AnimVariant) -> Self {
+        let ground = variant.ground_sort.map(|initial| {
+            // Inverse ground projection. Each axis is truncated separately.
+            let (x, y) = (layer.x, layer.y * 2);
+            let diagonal = (y + x) * 256 / 60 + (y - x) * 256 / 60;
+            GroundOrder {
+                inserted: diagonal + initial,
+                retained: diagonal + layer.y_sort,
+            }
+        });
+        self.animation = Some(Attachment { z_adjust: layer.z_adjust, ground });
+        self
+    }
+
+    fn ground_order(&self) -> Option<GroundOrder> {
+        self.animation?.ground
+    }
+}
+
+/// A ground animation enters the display list with its type adjustment.
+/// The slot then supplies the retained sort value. Equal retained keys keep
+/// their insertion order. Detached units and mounts are separate passes.
+fn order_attachments(parts: &mut [LayerBlit]) {
+    for i in 1..parts.len() {
+        let Some(key) = parts[i].ground_order() else { continue };
+        let mut j = i;
+        while j != 0 && parts[j - 1].ground_order().is_some_and(|old| {
+            old.retained > key.retained ||
+                (old.retained == key.retained && old.retained > key.inserted)
+        }) {
+            j -= 1;
+        }
+        if j < i {
+            parts[j..=i].rotate_right(1);
+        }
+    }
 }
 
 /// Raster one SHP sheet frame; reuse Art sprite cache so static bodies are not re-parsed.
@@ -945,6 +1006,7 @@ fn cached_layer_blit(
     let key = layer_raster_key(shp_name, body, shadow_start, team.0);
     if let Some(hit) = art.cache.get(&key) {
         return Some(LayerBlit {
+            animation: None,
             image: hit.image.clone(),
             ox: hit.ox.saturating_add(x_off),
             oy: hit.oy.saturating_add(y_off),
@@ -960,6 +1022,7 @@ fn cached_layer_blit(
         ShpAnchor::Building,
     )?;
     let blit = LayerBlit {
+        animation: None,
         image: sprite.image.clone(),
         ox: sprite.ox.saturating_add(x_off),
         oy: sprite.oy.saturating_add(y_off),
@@ -986,8 +1049,8 @@ fn layer_to_cached(mut layer: LayerBlit) -> CachedSprite {
 /// During the final deployment cel, the unit underneath is already visible.
 pub(super) fn overlay_unit((image, ox, oy): (&Image, i32, i32), top: CachedSprite) -> CachedSprite {
     composite_layers(vec![
-        LayerBlit { image: image.clone(), ox, oy, normal_light: false },
-        LayerBlit { image: top.image, ox: top.ox, oy: top.oy, normal_light: false },
+        LayerBlit { animation: None, image: image.clone(), ox, oy, normal_light: false },
+        LayerBlit { animation: None, image: top.image, ox: top.ox, oy: top.oy, normal_light: false },
     ])
 }
 
@@ -1006,11 +1069,36 @@ fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
         return layer_to_cached(parts.into_iter().next().unwrap());
     }
 
+    merge_layers(&parts)
+}
+
+fn composite_structure(mut parts: Vec<LayerBlit>, art: &Art, plan: &BuildingPlan) -> CachedSprite {
+    if parts.len() < 2 {
+        return composite_layers(parts);
+    }
+    order_attachments(&mut parts[1..]);
+    let mut sprite = merge_layers(&parts);
+    plan.depth.bake(&mut sprite, art.building_relief.as_ref(), false);
+    let offset = |p: &LayerBlit| (p.ox - sprite.ox, p.oy - sprite.oy);
+    for layer in &parts[1..] {
+        sprite.image.cache_layer_depth(
+            &layer.image,
+            offset(layer),
+            layer.animation.map(|a| a.z_adjust),
+            layer.ground_order().is_some(),
+        );
+    }
+    sprite.image.restrict_wall(&parts[0].image, offset(&parts[0]));
+    sprite.bytes = sprite.image.storage_bytes();
+    sprite
+}
+
+fn merge_layers(parts: &[LayerBlit]) -> CachedSprite {
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
-    for p in &parts {
+    for p in parts {
         min_x = min_x.min(p.ox);
         min_y = min_y.min(p.oy);
         max_x = max_x.max(p.ox.saturating_add(p.image.w as i32));
@@ -1030,7 +1118,7 @@ fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
     // The first part is the body. An animation can grow the canvas without
     // moving the bottom of the crop used for depth.
     image.shp_bottom = parts[0].image.shp_bottom.map(|b| b + parts[0].oy - min_y);
-    for p in &parts {
+    for p in parts {
         blit_image(
             &mut image,
             &p.image,
@@ -1164,6 +1252,8 @@ fn load_building_plan(
             key: spec.key,
             x: spec.x,
             y: spec.y,
+            z_adjust: spec.z_adjust,
+            y_sort: spec.y_sort,
             normal,
             damaged,
             garrisoned,
@@ -1311,6 +1401,7 @@ impl TurretLayer {
                 }
                 let sprite = art.cache.get(&key)?;
                 Some(LayerBlit {
+                    animation: None,
                     image: sprite.image.clone(),
                     ox: sprite.ox.saturating_add(self.x),
                     // A voxel has its own pivot, unlike the centered SHP canvas.
@@ -1441,6 +1532,8 @@ fn load_named_overlay_layer(
         key,
         x: bounded_i32(section_get(section, &format!("{key}X")), 0),
         y: bounded_i32(section_get(section, &format!("{key}Y")), 0),
+        z_adjust: bounded_i32(section_get(section, &format!("{key}ZAdjust")), 0),
+        y_sort: bounded_i32(section_get(section, &format!("{key}YSort")), 0),
         normal,
         damaged,
         garrisoned: None,
@@ -1610,11 +1703,11 @@ fn render_factory_door_front(
             overlay.y,
             av.normal_light,
         ) {
-            parts.push(blit);
+            parts.push(blit.animation(overlay, av));
         }
     }
 
-    Some(composite_layers(parts))
+    Some(composite_structure(parts, art, plan))
 }
 
 /// Visible production frame while delivering, or `None` when idle / finished / missing art.
@@ -1668,6 +1761,7 @@ fn resolve_buildup_variant(
         body
     };
     Some(AnimVariant {
+        ground_sort: None,
         shp,
         shadow_start,
         start: 0,
@@ -1710,6 +1804,9 @@ fn load_anim_variant(
         range.start = start;
     }
     Some(AnimVariant {
+        ground_sort: art_ini.get(active_name, "Layer")
+            .filter(|v| v.trim().eq_ignore_ascii_case("ground"))
+            .map(|_| bounded_i32(art_ini.get(active_name, "YSortAdjust"), 0)),
         shp,
         shadow_start,
         start: range.start,
@@ -1917,6 +2014,8 @@ fn layer_specs(section: Option<&[(String, String)]>) -> Vec<LayerSpec> {
             garrisoned,
             x,
             y,
+            z_adjust: bounded_i32(section_get(section, &format!("{key}ZAdjust")), 0),
+            y_sort: bounded_i32(section_get(section, &format!("{key}YSort")), 0),
             pause_unpowered,
             hide_unpowered,
         });
@@ -2312,12 +2411,14 @@ mod tests {
 
         let marked = composite_layers(vec![
             LayerBlit {
+                animation: None,
                 image: body.clone(),
                 ox: 0,
                 oy: 0,
                 normal_light: false,
             },
             LayerBlit {
+                animation: None,
                 image: unlit_overlay,
                 ox: 0,
                 oy: 0,
@@ -2344,18 +2445,21 @@ mod tests {
 
         let restored = composite_layers(vec![
             LayerBlit {
+                animation: None,
                 image: body,
                 ox: 0,
                 oy: 0,
                 normal_light: false,
             },
             LayerBlit {
+                animation: None,
                 image: Image::new(2, 1, vec![0, 80, 0, 255, 0, 0, 0, 0]),
                 ox: 0,
                 oy: 0,
                 normal_light: true,
             },
             LayerBlit {
+                animation: None,
                 image: lit_cover,
                 ox: 0,
                 oy: 0,
@@ -2744,10 +2848,33 @@ ActiveAnim=GLOW\n\
     }
 
     #[test]
+    fn ground_attachments_keep_insertion_order_when_retained_keys_tie() {
+        let part = |marker, inserted, retained| LayerBlit {
+            image: Image::new(1, 1, vec![255; 4]),
+            ox: marker,
+            oy: 0,
+            animation: Some(Attachment {
+                z_adjust: 0,
+                ground: Some(GroundOrder { inserted, retained }),
+            }),
+            normal_light: false,
+        };
+        let mut layers = [
+            part(1, 0, 40),
+            part(2, 0, 40),
+            part(3, 40, 40),
+            part(4, 40, -1),
+            part(5, 0, 80),
+        ];
+        order_attachments(&mut layers);
+        assert_eq!(layers.map(|p| p.ox), [4, 2, 1, 3, 5]);
+    }
+
+    #[test]
     fn layer_specs_preset_idle_and_active_stack_with_offsets() {
         let art = Ini::parse(
             b"[DOCK]\nIdleAnim=mockidle\nActiveAnimThree=mockcrane\n\
-              ActiveAnimThreeX=4\nActiveAnimThreeY=-8\nActiveAnimFour=none\n\
+              ActiveAnimThreeX=4\nActiveAnimThreeY=-8\nActiveAnimThreeZAdjust=-19\nActiveAnimThreeYSort=17\nActiveAnimFour=none\n\
               ActiveAnimThreeDamaged=mockcrane_d\n\
               ActiveAnimThreeGarrisoned=mockcrane_g\n\
               ActiveAnimThreePowered=yes\nActiveAnimThreePoweredLight=yes\n\
@@ -2766,6 +2893,10 @@ ActiveAnim=GLOW\n\
         assert_eq!(specs[1].garrisoned, "mockcrane_g");
         assert_eq!(specs[1].x, 4);
         assert_eq!(specs[1].y, -8);
+        assert_eq!(specs[0].z_adjust, 0);
+        assert_eq!(specs[1].z_adjust, -19);
+        assert_eq!(specs[0].y_sort, 0);
+        assert_eq!(specs[1].y_sort, 17);
         assert!(specs[1].pause_unpowered);
         assert!(specs[1].hide_unpowered);
     }
@@ -2865,6 +2996,7 @@ ActiveAnim=GLOW\n\
             body_frames: 2,
             bib: None,
             buildup: Some(AnimVariant {
+                ground_sort: None,
                 shp: "mk.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -2883,10 +3015,13 @@ ActiveAnim=GLOW\n\
             door: None,
             roof: None,
             overlays: vec![OverlayLayer {
+                z_adjust: 0,
+                y_sort: 0,
                 key: "IdleAnim",
                 x: 0,
                 y: 0,
                 normal: AnimVariant {
+                    ground_sort: None,
                     shp: "idle.shp".into(),
                     shadow_start: 0,
                     start: 0,
@@ -2908,10 +3043,13 @@ ActiveAnim=GLOW\n\
     fn sample_door_layers(rate: u32, count: usize) -> FactoryDoorLayers {
         FactoryDoorLayers {
             under: OverlayLayer {
+                z_adjust: 0,
+                y_sort: 0,
                 key: "UnderDoorAnim",
                 x: -2,
                 y: 1,
                 normal: AnimVariant {
+                    ground_sort: None,
                     shp: "under.shp".into(),
                     shadow_start: 0,
                     start: 0,
@@ -2923,6 +3061,7 @@ ActiveAnim=GLOW\n\
                     normal_light: false,
                 },
                 damaged: Some(AnimVariant {
+                    ground_sort: None,
                     shp: "under_d.shp".into(),
                     shadow_start: 0,
                     start: 0,
@@ -2938,10 +3077,13 @@ ActiveAnim=GLOW\n\
                 hide_unpowered: false,
             },
             deploying: OverlayLayer {
+                z_adjust: 0,
+                y_sort: 0,
                 key: "DeployingAnim",
                 x: 3,
                 y: -4,
                 normal: AnimVariant {
+                    ground_sort: None,
                     shp: "deploy.shp".into(),
                     shadow_start: 0,
                     start: 0,
@@ -2953,6 +3095,7 @@ ActiveAnim=GLOW\n\
                     normal_light: false,
                 },
                 damaged: Some(AnimVariant {
+                    ground_sort: None,
                     shp: "deploy_d.shp".into(),
                     shadow_start: 0,
                     start: 0,
@@ -2973,10 +3116,13 @@ ActiveAnim=GLOW\n\
     fn sample_plan_with_production(rate: u32, count: usize, loop_count: i32) -> BuildingPlan {
         let mut plan = sample_plan(DEFAULT_RATE, 4);
         plan.production = Some(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ProductionAnim",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "prod.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -2994,10 +3140,13 @@ ActiveAnim=GLOW\n\
         });
         // Active stays while production replaces Idle.
         plan.overlays.push(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ActiveAnim",
             x: 1,
             y: -2,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "active.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3206,10 +3355,13 @@ ActiveAnim=GLOW\n\
     #[test]
     fn garrisoned_overlay_wins_over_damaged_in_variant_pick() {
         let layer = OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ActiveAnim",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "n.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3221,6 +3373,7 @@ ActiveAnim=GLOW\n\
                 normal_light: false,
             },
             damaged: Some(AnimVariant {
+                ground_sort: None,
                 shp: "d.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3232,6 +3385,7 @@ ActiveAnim=GLOW\n\
                 normal_light: false,
             }),
             garrisoned: Some(AnimVariant {
+                ground_sort: None,
                 shp: "g.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3259,6 +3413,7 @@ ActiveAnim=GLOW\n\
         let mut plan = sample_plan(DEFAULT_RATE, 4);
         plan.body_frames = 4;
         plan.overlays[0].garrisoned = Some(AnimVariant {
+            ground_sort: None,
             shp: "idle_g.shp".into(),
             shadow_start: 0,
             start: 0,
@@ -3284,10 +3439,13 @@ ActiveAnim=GLOW\n\
         let mut plan = sample_plan(DEFAULT_RATE, 4);
         plan.overlays.clear();
         plan.overlays.push(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ActiveAnim",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "crane.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3304,10 +3462,13 @@ ActiveAnim=GLOW\n\
             hide_unpowered: false,
         });
         plan.overlays.push(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ActiveAnimTwo",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "flag.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3349,10 +3510,13 @@ ActiveAnim=GLOW\n\
         let mut plan = sample_plan(DEFAULT_RATE, 4);
         plan.overlays.clear();
         plan.overlays.push(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ActiveAnim",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "glow.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3369,10 +3533,13 @@ ActiveAnim=GLOW\n\
             hide_unpowered: true,
         });
         plan.overlays.push(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "IdleAnim",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "idle.shp".into(),
                 shadow_start: 0,
                 start: 0,
@@ -3848,10 +4015,13 @@ ActiveAnim=GLOW\n\
         let mut plan = sample_plan(450, 4);
         plan.door = Some(sample_door_layers(450, 4));
         plan.overlays.push(OverlayLayer {
+            z_adjust: 0,
+            y_sort: 0,
             key: "ActiveAnim",
             x: 0,
             y: 0,
             normal: AnimVariant {
+                ground_sort: None,
                 shp: "active.shp".into(),
                 shadow_start: 0,
                 start: 0,

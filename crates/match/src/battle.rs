@@ -1720,18 +1720,27 @@ impl BattleSession {
         }))
     }
 
-    pub fn psychic_aims(&self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
-        self.battle.iter().flat_map(move |b| b.psychic_lines().iter().filter_map(move |line| {
-            let detector = unit_by_sorted_id(b.units(), line.detector)?;
-            if detector.side != 0 || detector.hp <= 0 { return None; }
-            self.visible_body(line.target)?;
-            Some((line.target, line.x, line.y))
-        }))
+    pub fn has_psychic_coverage(&self) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.has_psychic_coverage(SIDE_PLAYER))
+    }
+
+    pub fn visible_psychic_aim(&self, source: u32) -> Option<[i32; 3]> {
+        let point = self.battle.as_ref()?.psychic_intent(SIDE_PLAYER, source)?;
+        self.visible_body(source)?;
+        Some(point)
     }
 
     pub fn unit_offline(&self, id: u32) -> bool {
         self.battle.as_ref().is_some_and(|b| b.is_power_offline(id))
             && self.visible_body(id).is_some()
+    }
+
+    /// Visible infantry covered by the passenger and canopy animation.
+    pub fn parachuting(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| {
+            b.units().binary_search_by_key(&id, |u| u.id)
+                .is_ok_and(|i| b.parachuting_at(i) && unit_visible_at(&b.units()[i], i, self.vision.as_ref(), b))
+        })
     }
 
     pub fn aircraft_airborne(&self, id: u32) -> bool {
@@ -3424,7 +3433,9 @@ impl BattleSession {
                         Self::bind_crew_arrivals(world, rules, &mut self.bindings, &mut self.unit_meta,
                             &mut self.next_id, &self.settlement, self.mission.as_mut(), &mut self.registered_owners);
                     }
+                    world.sync_flight_ids(&mut self.next_id);
                 });
+                battle.sync_flight_ids(&mut self.next_id);
                 if let Some(rules) = rules {
                     control_orders::advance(
                         battle, rules, self.mission.as_mut(), &self.opponents,
@@ -3529,7 +3540,9 @@ impl BattleSession {
                 && battle.winner().is_none()
             {
                 self.harvest.visit_missions(battle, rules, &self.unit_meta);
+                let first = self.next_id;
                 self.support.visit_transports(battle, rules, &mut self.unit_meta, &mut self.next_id);
+                self.bind_additions(first);
             }
             let sight = self.apply_mission_tick(selected);
             self.sync_campaign_winner();
@@ -6342,7 +6355,13 @@ impl BattleSession {
             .units()
             .iter()
             .enumerate()
-            .filter(|&(index, unit)| unit_visible_at(unit, index, vision, battle))
+            .filter(|&(index, unit)| {
+                // A friendly passenger has no actionable ground body until
+                // touchdown. Enemies still need a pose for manual targeting.
+                !battle.rocket_aircraft_at(index)
+                    && !(unit.side == SIDE_PLAYER && battle.parachuting_at(index))
+                    && unit_visible_at(unit, index, vision, battle)
+            })
             .map(|(index, unit)| {
                 if unit.hp > 0 && battle.is_deployed(unit.id) {
                     deployed.push(unit.id);
@@ -6667,11 +6686,13 @@ fn collect_sight_sources(
     out.clear();
     if let Some(layer) = screen.as_deref_mut() { layer.sources.clear(); }
     for (ui,unit) in battle.units().iter().enumerate() {
-        if unit.hp <= 0 || unit.in_parasite_limbo() || !sight_contributor(battle, unit.side) {
+        if unit.hp <= 0 || unit.in_parasite_limbo() || !sight_contributor(battle, unit.side)
+            || battle.parachuting_at(ui)
+        {
             continue;
         }
         let meta = unit_meta.get(&unit.id);
-        let sight = meta.and_then(|m| m.sight);
+        let sight = meta.and_then(|m| m.sight).or_else(|| battle.rocket_sight_at(ui));
         if sight == Some(0) {
             continue;
         }
@@ -7831,7 +7852,12 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     if !battle.configure_naval(id, techno.naval) {
         return false;
     }
-    if !battle.configure_special(id, techno.special) {
+    // Only a positive drain consults the owner's power ratio.
+    let mut special = techno.special;
+    if techno.kind == KIND_BASE {
+        special.powered &= techno.power.checked_neg().is_some_and(|drain| drain > 0);
+    }
+    if !battle.configure_special(id, special) {
         return false;
     }
     if let Some(profile) = techno.jumpjet {
@@ -15450,7 +15476,7 @@ mod tests {
         body["blocked"] = json!([]);
         body["rules"] = json!({
             "BuildingTypes": [["0", "DEF"], ["1", "SITE"]],
-            "DEF": [["Strength", "800"], ["Powered", "yes"]],
+            "DEF": [["Strength", "800"], ["Powered", "yes"], ["Power", "-1"]],
             "SITE": [["Strength", "800"], ["NeedsEngineer", "yes"], ["Capturable", "yes"]]
         });
         body["types"] = json!({ "1": "DEF", "2": "SITE", "3": "DEF" });
@@ -15467,6 +15493,46 @@ mod tests {
         assert_eq!(session.building_operational(1, false), Some(true));
         assert!(session.battle.as_mut().unwrap().set_building_turned_on(1, false));
         assert_eq!(session.building_operational(1, false), Some(false));
+    }
+
+    #[test]
+    fn foreign_defenses_draw_only_from_their_own_house_and_recover() {
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["rules"] = json!({
+            "BuildingTypes": [["0", "TOWER"], ["1", "PLANT"], ["2", "ZERO"]],
+            "TOWER": [["Strength", "800"], ["Powered", "yes"], ["Power", "-50"]],
+            "PLANT": [["Strength", "800"], ["Power", "100"]],
+            "ZERO": [["Strength", "800"], ["Powered", "yes"], ["Power", "0"]]
+        });
+        body["types"] = json!({ "1": "ZERO", "2": "TOWER", "3": "PLANT", "4": "ZERO" });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 2, "x": 1, "y": 1, "hp": 800},
+            {"id": 2, "side": 1, "kind": 2, "x": 4, "y": 1, "hp": 800},
+            {"id": 3, "side": 1, "kind": 2, "x": 6, "y": 4, "hp": 800},
+            {"id": 4, "side": 1, "kind": 2, "x": 7, "y": 1, "hp": 800}
+        ]);
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        session.opponents.clear();
+        let b = session.battle.as_mut().unwrap();
+        b.set_campaign(true);
+        b.assign_mission_house(2, 11);
+        b.assign_mission_house(3, 12);
+        b.assign_mission_house(4, 11);
+        let check = |s: &mut BattleSession, on| {
+            s.step(1, &[]);
+            let b = s.battle.as_ref().unwrap();
+            assert_eq!(b.building_operational(2, false), Some(on));
+            assert_eq!(b.building_operational(4, false), Some(true));
+        };
+        check(&mut session, false);
+        let b = session.battle.as_mut().unwrap();
+        b.assign_mission_house(3, 11);
+        b.scenario_damage(6, 4, 400);
+        check(&mut session, true);
+        session.battle.as_mut().unwrap().scenario_damage(6, 4, 1);
+        check(&mut session, false);
     }
 
     #[test]

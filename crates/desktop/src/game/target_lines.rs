@@ -270,10 +270,12 @@ impl TargetLines {
                     }
                 }
             }
-            for (source, x, y) in view.session.psychic_aims() {
-                if let Some((sx, sy)) = pose_xy(view.poses, source) {
-                    let (tx, ty) = world_to_screen(view.cam, view.land.world(x, y));
-                    paint_segment(c, sx, sy, tx, ty, ATTACK_COLOR);
+            if view.session.has_psychic_coverage() {
+                for pose in view.poses {
+                    if let Some([x, y, z]) = view.session.visible_psychic_aim(pose.id) {
+                        let world = crate::motion::project_leptons(x.into(), y.into(), z.into());
+                        draw_psychic(c, (pose.x, pose.y), world_to_screen(view.cam, world), view.tick);
+                    }
                 }
             }
         }
@@ -496,6 +498,26 @@ fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) -> bool {
     painted
 }
 
+/// Detection traces are single-pixel marching dashes without command handles.
+fn draw_psychic(c: &mut Canvas, start: (i32, i32), end: (i32, i32), tick: u32) {
+    if start.0.max(end.0) < 0 || start.0.min(end.0) >= VIEW_W
+        || start.1.max(end.1) < 0 || start.1.min(end.1) >= VIEW_H || start == end
+    {
+        return;
+    }
+    // Red holds for half the cycle. The other half fades through white.
+    let fade = 8u32.saturating_sub((tick % 32).abs_diff(16));
+    let tint = (76 + (255 - 76) * fade / 8) as u8;
+    let ink = [255, tint, tint, 255];
+    let mut phase = tick.wrapping_neg();
+    walk_line(start.0, start.1, end.0, end.1, |x, y| {
+        if phase & 7 < 5 {
+            put_field(c, x, y, ink);
+        }
+        phase = phase.wrapping_add(1);
+    });
+}
+
 fn draw_rally(c: &mut Canvas, start: (i32, i32), end: (i32, i32), tick: u32, color: [u8; 4]) {
     let phase = (i32::MAX.wrapping_sub(tick as i32) % 15) as u32;
     for (row, ink) in [(2, [0, 0, 0, 255]), (1, color), (0, color)] {
@@ -650,6 +672,22 @@ mod tests {
         assert_eq!(pixel(&c, 101, 201), MOVE_COLOR);
         assert_eq!(pixel(&c, 98, 200), [0, 0, 0, 255]);
         assert_eq!(pixel(&c, 100, 198), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn detection_dashes_advance_without_handles_or_sidebar_overdraw() {
+        let mut c = Canvas::new();
+        let bg = [17, 17, 17, 255];
+        for tick in [0, 1, u32::MAX] {
+            c.clear(bg);
+            draw_psychic(&mut c, (1096, 120), (1140, 120), tick);
+            for x in 1095..1120 {
+                let on = (1096..1112).contains(&x) && (x as u32).wrapping_sub(tick) % 8 < 5;
+                assert_eq!(pixel(&c, x, 120) != bg, on);
+                assert_eq!(pixel(&c, x, 119), bg);
+                assert_eq!(pixel(&c, x, 121), bg);
+            }
+        }
     }
 
     #[test]

@@ -860,7 +860,9 @@ impl Battle {
         let site_verses = self.field.radiation.site_verses;
         for ui in 0..self.units.len() {
             let u = self.units[ui];
-            if u.hp <= 0 || u.kind == KIND_BASE || self.agents[ui].mobility == MOBILITY_FLY {
+            if u.hp <= 0 || u.kind == KIND_BASE || self.agents[ui].mobility == MOBILITY_FLY
+                || self.air_target(ui)
+            {
                 continue;
             }
             let [x, y, _] = self.object_center_256(ui);

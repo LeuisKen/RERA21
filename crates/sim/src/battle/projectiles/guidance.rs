@@ -446,7 +446,7 @@ impl Battle {
                 && self.units[i].hp > 0 && !self.units[i].in_parasite_limbo());
         let target = self.missile_target(ti, flight.aim_x, flight.aim_y);
         let kind = ti.map_or(Target::Ground, |i| {
-            let aircraft = self.airfield.previous_launch(self.units[i].id).is_some();
+            let aircraft = self.rocket_aircraft_at(i) || self.airfield.previous_launch(self.units[i].id).is_some();
             let airborne =
                 self.air_target(i) && super::targets_match(flight.targets, true);
             match (aircraft, airborne) {

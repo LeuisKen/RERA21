@@ -477,6 +477,9 @@ impl Battle {
             return self.jumpjet_samples(i).map(|pair| pair.map(TravelSample::at));
         }
         if a.mobility == super::MOBILITY_FLY {
+            if a.naval.rocket_key != 0 {
+                return self.rocket_offset(i).map(|offset| [TravelSample::at(offset); 2]);
+            }
             return self.magnet_samples(id).or_else(|| self.airfield.samples(id)).map(|pair| pair.map(TravelSample::at));
         }
         if self.uses_infantry_spots(i) {

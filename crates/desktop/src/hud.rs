@@ -269,6 +269,67 @@ struct ShpArt {
     w: i32,
     h: i32,
     frames: Vec<Image>,
+    copies: Vec<Option<Box<[SheetSpan]>>>,
+}
+
+/// A decoded sidebar frame has immutable binary coverage. Keep only opaque
+/// stretches. Clipped, translucent and fragmented frames use the normal blitter.
+struct SheetSpan {
+    row: u16,
+    x: u16,
+    len: u16,
+}
+
+fn sheet_spans(img: &Image) -> Option<Box<[SheetSpan]>> {
+    if img.w == 0 || img.w > u16::MAX as usize || img.h > u16::MAX as usize {
+        return None;
+    }
+    let mut runs = Vec::new();
+    for (y, row) in img.pixels.chunks_exact(img.w * 4).enumerate() {
+        let mut x = 0;
+        while x < img.w {
+            match row[x * 4 + 3] {
+                0 => x += 1,
+                255 => {
+                    let start = x;
+                    x += 1;
+                    while x < img.w && row[x * 4 + 3] == 255 {
+                        x += 1;
+                    }
+                    // Never spend more on indexing than the source plane.
+                    if runs.len() >= img.pixels.len() / std::mem::size_of::<SheetSpan>() {
+                        return None;
+                    }
+                    runs.push(SheetSpan { row: y as u16, x: start as u16, len: (x - start) as u16 });
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(runs.into_boxed_slice())
+}
+
+impl ShpArt {
+    fn blit(&self, c: &mut Canvas, frame: usize, x: i32, y: i32) {
+        let index = if frame < self.frames.len() { frame } else { 0 };
+        let Some(img) = self.frames.get(index) else { return };
+        if let Some(Some(spans)) = self.copies.get(index)
+            && x >= 0 && y >= 0
+            && x as usize + img.w <= c.w && y as usize + img.h <= c.h
+        {
+            let dst = y as usize * c.w + x as usize;
+            for span in spans {
+                let col = usize::from(span.x);
+                let row = usize::from(span.row);
+                let bytes = usize::from(span.len) * 4;
+                let src = (row * img.w + col) * 4;
+                let out = (dst + row * c.w + col) * 4;
+                c.pixels[out..out + bytes].copy_from_slice(&img.pixels[src..src + bytes]);
+            }
+        } else {
+            c.blit(img, x, y);
+        }
+    }
 }
 
 struct HudAssets {
@@ -1341,6 +1402,7 @@ impl Hud {
                         scale_image_alpha(frame, CLOCK_ALPHA_NUM, CLOCK_ALPHA_DEN);
                     }
                 }
+                art.copies = art.frames.iter().map(sheet_spans).collect();
                 sheets.insert((*name).to_string(), art);
             }
         }
@@ -1450,9 +1512,7 @@ impl Hud {
         let Some(art) = self.sheet(name) else {
             return;
         };
-        if let Some(img) = art.frames.get(frame).or_else(|| art.frames.first()) {
-            c.blit(img, x, y);
-        }
+        art.blit(c, frame, x, y);
     }
 
     fn cameo_cell_size(&self) -> (i32, i32) {
@@ -2484,6 +2544,7 @@ fn load_shp_art(lib: &Library, name: &str, pal: Option<&Palette>) -> Option<ShpA
         return None;
     }
     Some(ShpArt {
+        copies: Vec::new(),
         w: shp.width as i32,
         h: shp.height as i32,
         frames,
@@ -2824,6 +2885,28 @@ mod tests {
             deployed: None,
             support: None,
             descents: None,
+        }
+    }
+
+    #[test]
+    fn sheet_runs_preserve_transparency_clipping_and_frame_fallback() {
+        let mut image = Image::new(12, 4, vec![]);
+        for (i, pixel) in image.pixels.chunks_exact_mut(4).enumerate() {
+            if (3..16).contains(&i) || i > 38 {
+                pixel.copy_from_slice(&[i as u8, 29, 14, 255]);
+            }
+        }
+        let mut faded = image.clone();
+        faded.pixels[15] = 127;
+        let frames = vec![image, faded];
+        let sheet = ShpArt { w: 12, h: 4, copies: frames.iter().map(sheet_spans).collect(), frames };
+        assert!(sheet.copies[0].is_some() && sheet.copies[1].is_none());
+        let mut a = Canvas::new();
+        let mut b = Canvas::new();
+        for (x, y, frame) in [(12, 17, 0), (130, 90, 1), (-3, 8, 0), (1277, 958, 0), (27, 14, 9)] {
+            a.blit(&sheet.frames[if frame == 1 { 1 } else { 0 }], x, y);
+            sheet.blit(&mut b, frame, x, y);
+            assert!(a.pixels == b.pixels);
         }
     }
 

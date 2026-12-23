@@ -1675,7 +1675,7 @@ impl Battle {
 
     fn open_impact(&mut self, flight: &Flight, impact_x: i32, impact_y: i32, homing_alive: bool) -> usize {
         let airborne_target = self.index_of(flight.to_id).filter(|&ti| {
-            self.agents[ti].mobility == MOBILITY_FLY
+            (self.agents[ti].mobility == MOBILITY_FLY || self.parachuting_at(ti))
                 && (homing_alive || (self.units[ti].x, self.units[ti].y) == (impact_x, impact_y))
         });
         let position = flight.missile.map(|m| m.position).or(flight.contact_point);
@@ -2269,7 +2269,7 @@ impl Battle {
             let physical = scatter::distance(position, target);
             if flight.contact_point.is_some()
                 && self.agents[ui].motion.air_height >= super::AIR_TARGET_HEIGHT
-                && self.aircraft_airborne(id)
+                && (self.aircraft_airborne(id) || self.rocket_aircraft_at(ui))
             {
                 physical / 2
             } else {
@@ -2323,6 +2323,9 @@ impl Battle {
             return false;
         }
         let air = self.air_target(vi);
+        if self.rocket_aircraft_at(vi) && !air {
+            return false;
+        }
         targets_match(flight.targets, air)
     }
 
@@ -3602,6 +3605,7 @@ mod tests {
         let rules = super::RocketRules {
             count: 1, pause: 0, tilt: 60, initial: 430, final_pitch: 1024, turn: 65,
             altitude: 768, body: 256, lazy: true, regen: 40, alternate: true, raise: 0, release: 60, second_offset: [0; 3],
+            strength: 50, ..Default::default()
         };
         let shot = Ballistics { style:1, speed_256:38, acceleration_q8:102,
             spread_256, edge_1000: 250, launch_ticks:60, rocket:Some(rules), ..Default::default() };
@@ -3640,6 +3644,91 @@ mod tests {
         assert_eq!(hp(&b,2), health - 20 - fringe_damage);
         assert_eq!(b.rocket_rack(1), Some((1,1,true)));
         assert!(b.missile_samples().next().is_none());
+    }
+
+    #[test]
+    fn rocket_interception_uses_aircraft_armor_and_stops_the_original_payload() {
+        let run = |verse: i32| {
+            let mut b = Battle::new(
+                24, 7, vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+                    u(2, SIDE_ENEMY, KIND_BASE, 18, 2),
+                    u(3, SIDE_ENEMY, KIND_BASE, 12, 4),
+                ], open_map(24, 7),
+            );
+            b.set_campaign(true);
+            let mut next = 30;
+            b.sync_flight_ids(&mut next);
+            assert!(b.configure(1, UnitSpec { range_256: 20 * 256, ..gunner(200, 500) }));
+            assert!(b.configure(2, unarmed()));
+            let mut aa = UnitSpec {
+                targets: TARGETS_AIR, range_256: 12 * 256, damage: 75, rof: 55, ..unarmed()
+            };
+            aa.verses[10] = verse;
+            assert!(b.configure(3, aa));
+            assert!(b.configure_ballistics(3, Ballistics {
+                style: 2, turn: 80, speed_256: 255, arm: 2, spread_256: 76, edge_1000: 1000,
+                mount: GunMount { flh: [0, 0, 180], ..Default::default() },
+                ..Default::default()
+            }, Ballistics::default()));
+            let rocket = RocketRules {
+                strength: 50, armor: 10, count: 1, regen: 80, release: 80, height_gated: true,
+                initial: 2048, final_pitch: 2048, turn: 130, altitude: 768, body: 128,
+                raise: 1, pause: 20, tilt: 100, ..Default::default()
+            };
+            assert!(b.configure_ballistics(1, Ballistics {
+                style: 1, speed_256: 51, acceleration_q8: 256, spread_256: 384, edge_1000: 250,
+                launch_ticks: 120, rocket: Some(rocket), ..Default::default()
+            }, Ballistics::default()));
+            for _ in 0..40 { b.tick(); }
+            let health = hp(&b, 2);
+            b.attack(&[1], 2);
+            b.tick();
+            assert!(b.missile_samples().next().is_some());
+            b.order_stop(&[1]);
+            let mut payload = None;
+            let mut acquired = false;
+            let mut climbed = false;
+            let mut history = Vec::new();
+            for _ in 0..400 {
+                b.tick();
+                history.push(b.save_stamp());
+                if let Some(i) = b.index_of(30) {
+                    assert!(b.rocket_aircraft_at(i));
+                    if !b.rocket_is_high(i) && !acquired {
+                        climbed = true;
+                    }
+                }
+                for shot in b.shots().iter().filter(|s| s.from == 3) {
+                    assert_eq!(shot.to, 30);
+                    assert!(shot.effect.target_air_height >= crate::battle::AIR_TARGET_HEIGHT);
+                    acquired = true;
+                }
+                for hit in b.impacts().iter().filter(|s| s.from == 1) {
+                    assert!(payload.replace(*hit).is_none());
+                }
+            }
+            b.sync_flight_ids(&mut next);
+            assert_eq!(next, 31);
+            assert!(climbed);
+            assert!(b.index_of(30).is_none());
+            assert!(b.missile_samples().next().is_none());
+            let hit = payload.expect("one payload detonation");
+            if verse == 0 {
+                assert_eq!(hit.to, 2);
+                assert!(hp(&b, 2) < health);
+            } else {
+                assert!(acquired);
+                assert_eq!(hit.to, 0);
+                assert!(hit.tx < 18);
+                assert!(hit.effect.target_air_height > 0);
+                assert_eq!(hp(&b, 2), health);
+            }
+            history
+        };
+        let intercepted = run(1000);
+        assert_eq!(intercepted, run(1000));
+        assert_ne!(intercepted, run(0));
     }
 
     #[test]

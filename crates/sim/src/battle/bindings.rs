@@ -289,6 +289,7 @@ impl Battle {
 
     /// Keep dense ability rows parallel after `units` / `agents` insert at `pos`.
     pub(super) fn on_unit_row_insert(&mut self, pos: usize) {
+        self.reserve_flight_ids_through(self.units[pos].id);
         self.abilities.on_insert(pos);
     }
 

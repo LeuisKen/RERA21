@@ -1910,6 +1910,7 @@ impl Game {
             &self.lib,
             self.art.as_mut().unwrap(),
             self.land.as_ref().unwrap(),
+            &self.ground.surface,
             self.state.as_ref().unwrap(),
             &self.input,
             cam,

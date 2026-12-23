@@ -296,8 +296,9 @@ impl SessionBindings {
         let ids: Vec<u32> = battle
             .units()
             .iter()
-            .filter(|u| u.hp > 0)
-            .map(|u| u.id)
+            .enumerate()
+            .filter(|&(i, u)| u.hp > 0 && !battle.rocket_aircraft_at(i))
+            .map(|(_, u)| u.id)
             .collect();
         for id in ids {
             let _ = self.bind_unit(battle, rules, meta, id);

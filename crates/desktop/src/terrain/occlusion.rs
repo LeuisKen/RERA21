@@ -1,7 +1,136 @@
-//! Static scenery and the opaque faces of raised terrain share projected
-//! pixels. Resolve them once in world coordinates during map loading.
+//! Projected terrain depth. Static foliage can be clipped once at load time.
+//! Moving sprites and animated structures share the current ground raster.
 
-use super::{Art, HALF_H, HashMap, Image, TERRAIN_CLIFF, Terrain, world_point};
+use super::{Art, HALF_H, HashMap, Image, TERRAIN_CLIFF, Terrain, VIEW_H, VIEW_W, world_point};
+
+const STRIDE: usize = VIEW_W as usize;
+const ROWS: usize = VIEW_H as usize;
+const EMPTY: i16 = i16::MIN;
+const SIDE: usize = 32;
+const COLS: usize = STRIDE.div_ceil(SIDE);
+
+/// Store the distance *from the current row* to the projected ground row.
+/// This cancels camera translation, including a one-pixel vertical scroll.
+/// The maximum per square lets a whole sprite skip the pixel pass.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub(crate) struct Surface {
+    rows: Vec<i16>,
+    maxima: Vec<i16>,
+}
+
+impl Surface {
+    /// The TMP depth ramp counts from the last covered row (height - 1).
+    /// A level diamond thus contributes one more than its elevation.
+    pub(crate) fn raised(sample: i16, lift: i32) -> bool {
+        i32::from(sample) > lift + 1
+    }
+
+    /// A single sample for the sparse overlap of animated ground layers.
+    pub(crate) fn above(&self, x: i32, y: i32, lift: i32) -> bool {
+        (x as usize) < STRIDE
+            && (y as usize) < ROWS
+            && self
+                .rows
+                .get(y as usize * STRIDE + x as usize)
+                .is_some_and(|&z| Self::raised(z, lift))
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.rows.clear();
+        self.rows.resize(STRIDE * ROWS, EMPTY);
+    }
+
+    pub(super) fn scroll(&mut self, dx: i32, dy: i32) {
+        let x = (-dx).max(0) as usize;
+        let y = (-dy).max(0) as usize;
+        let sx = dx.max(0) as usize;
+        let sy = dy.max(0) as usize;
+        let w = STRIDE - x - sx;
+        let h = ROWS - y - sy;
+        // Move overlapping rows in the order that preserves unread samples.
+        for i in 0..h {
+            let row = if dy < 0 { h - 1 - i } else { i };
+            let dst = (y + row) * STRIDE;
+            let src = (sy + row) * STRIDE + sx;
+            self.rows.copy_within(src..src + w, dst + x);
+            self.rows[dst..dst + x].fill(EMPTY);
+            self.rows[dst + x + w..dst + STRIDE].fill(EMPTY);
+        }
+        self.rows[..y * STRIDE].fill(EMPTY);
+        self.rows[(y + h) * STRIDE..].fill(EMPTY);
+    }
+
+    pub(super) fn tile(&mut self, art: &Art, x: i32, y: i32, level: u8) {
+        if art.depth.is_empty() {
+            return;
+        }
+        let first = x.max(0);
+        let last = (x + art.image.w as i32).min(VIEW_W);
+        if first >= last {
+            return;
+        }
+        // Both the diamond and its extended plane use the same diamond
+        // bottom. The extra art's crop does not move the depth origin.
+        let bottom = y + art.oy + art.bh + i32::from(level) * HALF_H;
+        let width = (last - first) as usize;
+        for row in y.max(0)..(y + art.image.h as i32).min(VIEW_H) {
+            let src = (row - y) as usize * art.image.w + (first - x) as usize;
+            let dst = row as usize * STRIDE + first as usize;
+            let offset = (bottom - row) as i16;
+            let samples = &art.depth[src..src + width];
+            for (slot, &sample) in self.rows[dst..dst + width].iter_mut().zip(samples) {
+                if sample != u8::MAX {
+                    *slot = (*slot).max(offset - i16::from(sample));
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self) {
+        self.maxima.clear();
+        self.maxima.resize(COLS * ROWS.div_ceil(SIDE), EMPTY);
+        for (y, line) in self.rows.chunks_exact(STRIDE).enumerate() {
+            let base = y / SIDE * COLS;
+            for (col, samples) in line.chunks(SIDE).enumerate() {
+                let top = &mut self.maxima[base + col];
+                *top = (*top).max(*samples.iter().max().unwrap());
+            }
+        }
+    }
+
+    /// Send only the overlapping rows, with samples in the same depth axis
+    /// as upright sprites and structure relief. Never query the full map.
+    pub(crate) fn visit(
+        &self,
+        (w, h): (usize, usize),
+        (x, y): (i32, i32),
+        lift: i32,
+        mut visit: impl FnMut(i32, usize, &[i16]),
+    ) {
+        let first = x.max(0) as usize;
+        let last = (x + w as i32).clamp(0, VIEW_W) as usize;
+        let top = y.max(0) as usize;
+        let end = (y + h as i32).clamp(0, VIEW_H) as usize;
+        if first >= last || top >= end || self.maxima.is_empty() {
+            return;
+        }
+        let cols = first / SIDE..last.div_ceil(SIDE);
+        for band in top / SIDE..end.div_ceil(SIDE) {
+            let start = band * COLS;
+            if self.maxima[start + cols.start..start + cols.end]
+                .iter()
+                .all(|&z| !Self::raised(z, lift))
+            {
+                continue;
+            }
+            for row in top.max(band * SIDE)..end.min((band + 1) * SIDE) {
+                let src = (row as i32 - y) as usize * w + (first as i32 - x) as usize;
+                let start = row * STRIDE;
+                visit(row as i32, src, &self.rows[start + first..start + last]);
+            }
+        }
+    }
+}
 
 const BLOCK: i32 = 128;
 
@@ -117,7 +246,122 @@ impl<'a> Faces<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::{Canvas, SHADOW_A, depth::Walls};
     use crate::terrain::test_terrain_with_map;
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    #[test]
+    fn level_tile_ramp_never_cuts_its_own_structure_or_unit() {
+        let mut land = test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(3, 4, 1, TERRAIN_CLIFF)]);
+        let art = &mut land.arts[0];
+        art.image = Image::new(1, 29, vec![255; 29 * 4]);
+        art.bh = 30;
+        art.oy = 0;
+        art.depth = (1..30).rev().collect::<Vec<u8>>().into();
+        let mut surface = Surface::default();
+        surface.reset();
+        surface.tile(art, 32, 32, 2);
+        surface.finish();
+        surface.visit((1, 29), (32, 32), 30, |_, _, _| panic!("flat terrain"));
+        let mut tested = 0;
+        surface.visit((1, 29), (32, 32), 15, |_, _, samples| {
+            assert_eq!(samples, &[31]);
+            tested += 1;
+        });
+        assert_eq!(tested, 29);
+    }
+
+    #[test]
+    fn ground_attachments_cast_only_on_visible_lower_layers() {
+        let mut land = test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(3, 4, 1, TERRAIN_CLIFF)]);
+        let art = &mut land.arts[0];
+        art.image = Image::new(6, 1, vec![255; 24]);
+        art.bh = 30;
+        art.oy = 0;
+        art.depth = vec![29, 24, 29, 29, 29, 29].into();
+        let mut surface = Surface::default();
+        surface.reset();
+        surface.tile(art, 125, 32, 0);
+        surface.finish();
+
+        let mut walls = Walls::default();
+        walls.surface = Some(Arc::new(surface));
+        let mut post = Image::new(1, 1, vec![255; 4]);
+        post.cache_relief(0, None, |_, _| -4);
+        walls.register_scenery(&post, (128, 32), 0);
+        let mut layer = Image::new(6, 1, [200, 80, 202, 255].repeat(6));
+        layer.shp_bottom = Some(1);
+        let shadow = Image::new(6, 1, [0, 0, 0, SHADOW_A].repeat(6));
+        let body = Image::new(1, 1, vec![255; 4]);
+        let mut composite = layer.clone();
+        composite.cache_relief(0, None, |_, _| -9);
+        composite.cache_layer_depth(&layer, (0, 0), Some(-24), true);
+        composite.cache_layer_depth(&shadow, (0, 0), Some(-24), true);
+        // An unrelated pass neither contributes a shadow nor counts as its receiver.
+        composite.cache_layer_depth(&body, (4, 0), None, false);
+        composite.cache_layer_depth(&shadow, (0, 0), Some(-24), false);
+        composite.restrict_wall(&body, (2, 0));
+        let cached = composite.clone();
+        let mut c = Canvas::new();
+        for lift in [0, 15, 0] {
+            walls.blit_structure(&mut c, &composite, (125, 32), lift, [4096; 3], 255);
+            let reds = [0, 1, 2, 3, 4, 5].map(|x| c.pixels[4 * (32 * c.w + 125 + x)]);
+            // Low ground, cliff, owner body, post, mount, low ground.
+            assert_eq!(
+                reds,
+                [100, if lift == 0 { 200 } else { 100 }, 200, 200, 200, 100]
+            );
+        }
+        assert_eq!(composite, cached);
+    }
+
+    #[test]
+    fn raised_surface_compares_structure_relief_aprons_shadows_and_moving_bodies() {
+        let mut land = test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(3, 4, 1, TERRAIN_CLIFF)]);
+        let art = &mut land.arts[0];
+        art.image = Image::new(6, 1, vec![255; 24]);
+        art.bh = 30;
+        art.oy = 3;
+        // Diamond bottom checks include the extension offset. At this row
+        // the visible relief is 12, 10, 8, transparent, 12 and 0.
+        art.depth = vec![36, 38, 40, u8::MAX, 36, 48].into();
+        let mut surface = Surface::default();
+        surface.reset();
+        surface.tile(art, 125, 32, 1);
+        surface.tile(art, 125, 32, 0);
+        surface.finish();
+        let mut walls = Walls::default();
+        walls.surface = Some(Arc::new(surface));
+        let mut building = Image::new(6, 1, vec![255; 24]);
+        building.pixels[19] = SHADOW_A;
+        building.cache_relief(0, None, |_, _| -10);
+        let original = building.clone();
+        let mut c = Canvas::new();
+        let visible = |canvas: &Canvas| {
+            [0, 1, 2, 3, 4, 5].map(|i| canvas.pixels[4 * (32 * canvas.w + 125 + i) + 3] != 0)
+        };
+        walls.blit_structure(&mut c, &building, (125, 32), 0, [4096; 3], 255);
+        assert_eq!(visible(&c), [false, false, true, true, false, true]);
+        assert_eq!(building, original);
+        c.clear([0; 4]);
+        let apron = Image::new(6, 1, vec![255; 24]);
+        walls.blit_structure(&mut c, &apron, (125, 32), 0, [4096; 3], 255);
+        assert_eq!(visible(&c), [false, false, false, true, false, true]);
+        walls.blit_structure(&mut c, &building, (125, 32), 15, [4096; 3], 255);
+        assert_eq!(visible(&c), [true; 6]);
+        let mut moving = apron;
+        moving.model_bottom = Some(3);
+        let mut low = Cow::Borrowed(&moving);
+        walls.clip(&mut low, (125, 32), 32, 0, || 0);
+        assert_eq!(
+            [low.pixels[3], low.pixels[15], low.pixels[23]],
+            [0, 255, 255]
+        );
+        let mut high = Cow::Borrowed(&moving);
+        walls.clip(&mut high, (125, 32), 32, 0, || 15);
+        assert!(matches!(high, Cow::Borrowed(_)));
+    }
 
     #[test]
     fn transparent_holes_and_depth_ties_keep_the_shared_sprite() {

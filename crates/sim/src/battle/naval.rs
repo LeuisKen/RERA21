@@ -56,6 +56,8 @@ pub struct NavalProfile {
     pub crashable: bool,
     pub crash_left: u16,
     pub missile_spawn: bool,
+    /// One-based handle to an active rocket controller. Other craft have no handle.
+    pub(super) rocket_key: u32,
     pub missile_stage: u8,
     pub missile_left: u16,
     /// Stashed tilt frames for the active missile launch.

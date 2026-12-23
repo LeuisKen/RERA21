@@ -151,6 +151,7 @@ pub fn draw(
     lib: &Library,
     art: &mut Art,
     land: &Terrain,
+    surface: &std::sync::Arc<crate::terrain::occlusion::Surface>,
     state: &BattleResponse,
     input: &Input,
     cam: (i32, i32),
@@ -168,7 +169,7 @@ pub fn draw(
     }
     let light = crate::lighting::FrameLight::new(session);
     let mut decks = decor.paint_items(
-        c, land, cam, state, Some(light), session,
+        c, land, cam, state, Some(light), session, Some(surface),
     );
 
     let Some(snap) = Snapshot::from(state) else {
@@ -480,6 +481,9 @@ fn draw_units<'a>(
         }
     }
     for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
+        if unit.kind == KIND_INFANTRY && session.is_some_and(|s| s.parachuting(unit.id)) {
+            continue;
+        }
         let sprite = flight_pose(art, session, unit, pose);
         let windup = infantry_windup(lib, art, session, unit, pose.facing, None);
         if let Some((img, ox, oy)) = art.flight_sprite(
@@ -565,6 +569,17 @@ fn draw_units<'a>(
             continue;
         }
 
+        // The descent pass owns this passenger's body and shadow. Retain
+        // the projected hit target without painting a second flying sprite.
+        if unit.kind == KIND_INFANTRY && unit.air_height != 0
+            && session.is_some_and(|s| s.parachuting(unit.id))
+        {
+            if land.in_playable(unit.x, unit.y) {
+                hover.ground_from(index, order, (1, 1), (pose.x, pose.y));
+            }
+            continue;
+        }
+
         // A parked tank is composited between the rear and front walls.
         // Keep its own picking and selection; never stamp a second hull above the wall.
         if unit.kind == KIND_VEHICLE && session.is_some_and(|s| s.vehicle_between_walls(unit.id)) {
@@ -641,11 +656,16 @@ fn draw_units<'a>(
                 unit_sprite(lib, art, unit, pose, poses, snap.tick, session, type_id, uniform)
             {
                 let mut shade = false;
-                let mut visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
+                let on_ground = index < first_above && unit.kind != KIND_BASE;
+                let surface = if on_ground {
+                    session.and_then(|s| s.surface_position(unit.id))
+                } else {
+                    None
+                };
+                let mut visible = if on_ground && decks.has_spans() {
                     // The lighting transition follows the world position.
                     // Reversing a rounded screen point can lose a cell at the
                     // edge of a bridge. Art clipping still uses the drawn pose.
-                    let surface = session.and_then(|s| s.surface_position(unit.id));
                     let z = surface.map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * 104, |(p, _)| p[2]);
                     let cell = decks.ground_cell((pose.x, pose.y), z);
                     if let (Some(s), Some((x, y))) = (session, surface.and_then(under_bridge_cell)) {
@@ -659,10 +679,9 @@ fn draw_units<'a>(
                     Cow::Borrowed(img)
                 };
                 let at = (pose.x + ox, pose.y + oy);
-                if unit.kind != KIND_BASE && index < first_above {
+                if on_ground {
                     walls.clip(&mut visible, at, pose.y, decks.scroll_y, || {
-                        let surface = session.and_then(|s| s.surface_position(unit.id))
-                            .map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
+                        let surface = surface.map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
                                 |(p, _)| (p[2] * HALF_H + 52).div_euclid(104));
                         ground_depth_lift(unit.kind, surface)
                     });

@@ -49,8 +49,8 @@ impl BattleSession {
         None
     }
 
-    /// Campaign houses need not have a factory controller. Only fold grids
-    /// belonging to active foreign generators. Skip the roster on ordinary maps.
+    /// Controllers own skirmish grids. In a campaign fold the building list
+    /// once per step, before any tower scans, even when there is no satellite.
     pub(in crate::battle) fn sync_foreign_grid(&mut self, centers: bool) {
         let (Some(battle), Some(rules)) = (self.battle.as_mut(), self.rules.as_ref()) else {
             return;
@@ -64,7 +64,10 @@ impl BattleSession {
             }
         };
         if centers {
-            battle.power_source_sides().for_each(register);
+            battle.begin_house_grid();
+            for &(_, side, _, _) in &self.building_snap {
+                register(side);
+            }
         } else {
             for (ui, _) in battle.gap_sites() {
                 register(battle.units()[ui].side);
@@ -73,32 +76,36 @@ impl BattleSession {
         if !found {
             return;
         }
-        for opponent in &self.opponents {
-            let side = opponent.side();
-            if core::mem::take(&mut owners[usize::from(side)]) {
-                battle.detection_set_power(side, opponent.grid_online());
+        if self.mission.is_none() {
+            for opponent in &self.opponents {
+                let side = opponent.side();
+                if core::mem::take(&mut owners[usize::from(side)]) {
+                    battle.detection_set_power(side, opponent.grid_online());
+                }
             }
         }
         if !owners.contains(&true) {
             return;
         }
         let mut balance = [0i64; 256];
-        for unit in battle.units() {
+        let mut fold = |battle: &mut Battle, unit: crate::battle::Unit| {
             let side = usize::from(unit.side);
             if unit.kind != KIND_BASE
                 || !owners[side]
                 || unit.hp <= 0
                 || battle.buildup(unit.id).is_some()
             {
-                continue;
+                return;
             }
             let Some(meta) = self.unit_meta.get(&unit.id) else {
-                continue;
+                return;
             };
             let Some(t) = meta.type_id.as_deref().and_then(|id| rules.get(id)) else {
-                continue;
+                return;
             };
-            let net = if t.power > 0 {
+            let net = if t.power > 0 && self.facilities.absorber_loaded(unit.id, &self.unit_meta) == Some(true) {
+                self.facilities.absorb_power_output(battle, &self.unit_meta, unit.id)
+            } else if t.power > 0 {
                 facilities::facility_scaled_power(
                     t.power,
                     0,
@@ -109,11 +116,29 @@ impl BattleSession {
                 t.power
             };
             balance[side] += i64::from(net);
+            if centers && let Some(slot) = battle.mission_house(unit.id) {
+                battle.add_house_power(slot, net);
+            }
+        };
+        if centers {
+            for &(id, side, _, _) in &self.building_snap {
+                if owners[usize::from(side)]
+                    && let Some(&unit) = crate::battle::unit_by_sorted_id(battle.units(), id)
+                {
+                    fold(battle, unit);
+                }
+            }
+        } else {
+            for i in 0..battle.units().len() {
+                let unit = battle.units()[i];
+                if unit.kind == KIND_BASE {
+                    fold(battle, unit);
+                }
+            }
         }
         for (side, own) in owners.into_iter().enumerate() {
             if own {
-                let power = balance[side] + i64::from(self.facilities.extra_power(side as u8));
-                battle.detection_set_power(side as u8, power >= 0);
+                battle.detection_set_power(side as u8, balance[side] >= 0);
             }
         }
     }

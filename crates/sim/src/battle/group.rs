@@ -362,6 +362,21 @@ mod tests {
     }
 
     #[test]
+    fn two_in_range_attackers_keep_the_group_reticle_and_both_accept_the_order() {
+        let mut b = Battle::new(10, 10, vec![
+            unit(1, KIND_TANK, SIDE_PLAYER, 1, 3),
+            unit(2, KIND_TANK, SIDE_PLAYER, 1, 5),
+            unit(3, KIND_TANK, SIDE_ENEMY, 3, 4),
+        ], vec![false; 100]);
+        assert!(b.attack_in_reach(&[1], 3) && b.attack_in_reach(&[2], 3));
+        assert!(!b.attack_in_reach(&[1, 2], 3));
+        b.attack(&[1, 2], 3);
+        for i in 0..2 {
+            assert!(matches!(b.agents[i].order, super::super::Order::Attack { target: 3 }));
+        }
+    }
+
+    #[test]
     fn immediate_reach_is_for_one_shooter_and_never_changes_its_orders() {
         let mut b = squad(1);
         b.units[4].x = 2;

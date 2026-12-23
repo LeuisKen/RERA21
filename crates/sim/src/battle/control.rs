@@ -63,6 +63,8 @@ pub(super) struct Control {
     table: Overload,
     /// Player power grid; powered controllers release when this is false.
     powered: bool,
+    /// Distinct campaign houses can share a tactical side but never share energy.
+    house_balance: Vec<(u32, i64)>,
     /// Optional C4-warhead verses for overload damage (millipercent).
     overload_verses: Option<[i32; 11]>,
     /// Special warhead bindings + combat-damage knobs.
@@ -168,42 +170,59 @@ impl Battle {
         self.control.powered = powered;
     }
 
-    /// Whether unit index `ui` may fire under the player power grid.
-    /// Buildings honour scenario `turned_on` (actions 61 / 62); ElectricAssault
-    /// overcharge (`has_chargers_to_power_on`) bypasses an explicit off switch.
-    /// Player buildings with `special.powered` also require [`Control::powered`].
-    /// Invalid index is false.
+    /// The campaign host supplies one signed contribution per live building.
+    /// Retain the allocation in between steps. House slots need not be dense.
+    pub fn begin_house_grid(&mut self) {
+        self.control.house_balance.clear();
+    }
+
+    pub fn add_house_power(&mut self, slot: u32, net: i32) {
+        let rows = &mut self.control.house_balance;
+        match rows.binary_search_by_key(&slot, |p| p.0) {
+            Ok(i) => rows[i].1 += i64::from(net),
+            Err(i) => rows.insert(i, (slot, i64::from(net))),
+        }
+    }
+
+    pub(super) fn house_powered(&self, ui: usize) -> Option<bool> {
+        let rows = &self.control.house_balance;
+        if rows.is_empty() {
+            return None;
+        }
+        let slot = self.controlling_house(ui)?;
+        let i = rows.binary_search_by_key(&slot, |p| p.0).ok()?;
+        Some(rows[i].1 >= 0)
+    }
+
+    /// Both the scenario switch and insufficient grid output can be bypassed by
+    /// a charged tower. Power follows the current owner on capture or release.
     pub(super) fn weapon_powered(&self, ui: usize) -> bool {
         if ui >= self.units.len() || ui >= self.agents.len() || self.offline_at(ui) {
             return false;
         }
         let u = self.units[ui];
-        if u.kind == KIND_BASE {
-            if self.is_drain_victim(u.id) || (self.agents[ui].special.powered && self.grid_drained(u.side)) {
+        if u.kind != KIND_BASE {
+            return true;
+        }
+        if self.is_drain_victim(u.id) {
+            return false;
+        }
+        if let Some(row) = self.abilities.rows.get(ui) {
+            if row.overpower.has_chargers_to_power_on() {
+                return true;
+            }
+            if !row.turned_on {
                 return false;
             }
-            let turned = self
-                .abilities
-                .rows
-                .get(ui)
-                .map(|r| r.turned_on)
-                .unwrap_or(true);
-            if !turned {
-                let charged = self
-                    .abilities
-                    .rows
-                    .get(ui)
-                    .map(|r| r.overpower.has_chargers_to_power_on())
-                    .unwrap_or(false);
-                if !charged {
-                    return false;
-                }
-            }
         }
-        if u.side == SIDE_PLAYER && u.kind == KIND_BASE && self.agents[ui].special.powered {
-            return self.control.powered;
+        if !self.agents[ui].special.powered {
+            return true;
         }
-        true
+        !self.grid_drained(u.side) && if u.side == SIDE_PLAYER {
+            self.control.powered
+        } else {
+            self.detector_powered(ui, true)
+        }
     }
 
     /// Active links as `(controller_id, target_id)` in sparse storage order.

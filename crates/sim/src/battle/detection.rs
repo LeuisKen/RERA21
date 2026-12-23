@@ -7,7 +7,7 @@
 //! - `SharedDetectCloakTrait` / `SharedDetectDisguiseTrait` (incl. nativeSensors)
 //! - `GapGeneratorTrait` / `MapShroudTrait` gap + shared vision
 //! - `RadarTrait` power / free-radar / storm / scenario blackout
-//! - `PsychicDetectorTrait` aim-radius scan / independent refresh / low-power disable
+//! - Live detection of hostile intentions at powered sensors
 //! - `WeaponTargeting` cloak gate + `AttackTrait.canAttackThroughDisguise`
 //!
 //! # Battle integration
@@ -31,9 +31,6 @@ use super::{Battle, KIND_BASE, Order, chebyshev};
 
 /// Gap shroud refresh period: `5 * BASE_TICKS_PER_SECOND` (75).
 const GAP_REFRESH_TICKS: u16 = 75;
-
-/// Psychic scan period: `GameSpeed.BASE_TICKS_PER_SECOND` (15).
-const PSYCHIC_SCAN_TICKS: u16 = 15;
 
 /// Max owner side stored in the compact house table (covers skirmish seat 162).
 const HOUSE_SIDE_MAX: u8 = 162;
@@ -185,10 +182,6 @@ pub(super) struct Detection {
     radars: Vec<RadarRow>,
     satellites: Vec<u32>,
     psychics: Vec<PsychicRow>,
-    /// Latest psychic lines (per-detector refresh; drained by match HUD).
-    psychic_lines: Vec<PsychicLine>,
-    /// Sorted `(cell_key, attacker_id)` aim index shared by psychic detectors.
-    psychic_aims: Vec<(u32, u32)>,
     /// Disguise detection and sonar have independent radii and owners.
     disguise_fields: Vec<SensorField>,
     houses: [HouseDetect; HOUSE_SLOTS],
@@ -215,8 +208,6 @@ impl Default for Detection {
             radars: Vec::new(),
             satellites: Vec::new(),
             psychics: Vec::new(),
-            psychic_lines: Vec::new(),
-            psychic_aims: Vec::new(),
             disguise_fields: Vec::new(),
             houses: [HouseDetect::default(); HOUSE_SLOTS],
             events: Vec::new(),
@@ -291,17 +282,6 @@ struct RadarRow {
 struct PsychicRow {
     id: u32,
     radius: u16,
-    /// Ticks until next scan ([`PSYCHIC_SCAN_TICKS`]; independent per building).
-    next_scan: u16,
-}
-
-/// One psychic-sensor attack-line observation (Yuri psychic detection).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PsychicLine {
-    pub detector: u32,
-    pub target: u32,
-    pub x: i32,
-    pub y: i32,
 }
 
 impl Detection {
@@ -458,7 +438,6 @@ impl Battle {
     }
 
     /// Bind a psychic detection building. `radius == 0` clears the binding.
-    /// Fresh binds start a full [`PSYCHIC_SCAN_TICKS`] period (baseline ctor).
     pub fn configure_psychic(&mut self, id: u32, radius: u16) -> bool {
         let Some(ui) = self.index_of(id) else {
             return false;
@@ -468,29 +447,10 @@ impl Battle {
         }
         let rows = &mut self.detection.psychics;
         match rows.binary_search_by_key(&id, |r| r.id) {
-            Ok(i) => {
-                if radius == 0 {
-                    rows.remove(i);
-                    self.detection
-                        .psychic_lines
-                        .retain(|l| l.detector != id);
-                } else {
-                    rows[i].radius = radius;
-                    rows[i].next_scan = PSYCHIC_SCAN_TICKS;
-                }
-            }
-            Err(i) => {
-                if radius > 0 {
-                    rows.insert(
-                        i,
-                        PsychicRow {
-                            id,
-                            radius,
-                            next_scan: PSYCHIC_SCAN_TICKS,
-                        },
-                    );
-                }
-            }
+            Ok(i) if radius == 0 => { rows.remove(i); }
+            Ok(i) => rows[i].radius = radius,
+            Err(i) if radius > 0 => rows.insert(i, PsychicRow { id, radius }),
+            Err(_) => {}
         }
         true
     }
@@ -638,9 +598,6 @@ impl Battle {
         }
         if let Ok(i) = self.detection.psychics.binary_search_by_key(&id, |r| r.id) {
             self.detection.psychics.remove(i);
-            self.detection
-                .psychic_lines
-                .retain(|l| l.detector != id);
         }
         if let Some(s) = side {
             self.refresh_radar_for_side(s);
@@ -665,13 +622,11 @@ impl Battle {
         was
     }
 
-    /// Advance sensor pierce, disguise detect sets, gap clocks, radar expiry,
-    /// and psychic scans. Call after [`Battle::tick_abilities`].
+    /// Advance sensor pierce, disguise detect sets, gap clocks and radar expiry. Call after [`Battle::tick_abilities`].
     pub fn tick_detection(&mut self) {
         self.sync_sensor_stamps();
         self.uncloak_in_sensor_range();
         self.tick_gaps();
-        self.tick_psychics();
         self.tick_radar_blackouts();
     }
 
@@ -712,7 +667,7 @@ impl Battle {
     pub fn gap_sites(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
         self.detection.gaps.iter().filter_map(|g| {
             let ui = self.index_of(g.id)?;
-            self.gap_ready(ui).then_some((ui, g.radius))
+            self.detector_ready(ui).then_some((ui, g.radius))
         })
     }
 
@@ -721,7 +676,7 @@ impl Battle {
         self.gap_sites().filter(|&(ui, _)| self.detector_powered(ui, true))
     }
 
-    fn gap_ready(&self, ui: usize) -> bool {
+    fn detector_ready(&self, ui: usize) -> bool {
         let unit = &self.units[ui];
         unit.hp > 0 && unit.kind == KIND_BASE && !self.building_up(ui)
             && !self.is_warped(unit.id)
@@ -735,7 +690,7 @@ impl Battle {
             let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
-            if !self.gap_ready(ui) || self.units[ui].side != owner {
+            if !self.detector_ready(ui) || self.units[ui].side != owner {
                 continue;
             }
             if !self.detector_powered(ui, true) {
@@ -759,7 +714,7 @@ impl Battle {
             let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
-            if !self.gap_ready(ui) || !self.detector_powered(ui, true) {
+            if !self.detector_ready(ui) || !self.detector_powered(ui, true) {
                 continue;
             }
             out.push((
@@ -796,16 +751,6 @@ impl Battle {
     /// Whether radar is jammed for `side` (storm / blackout / missing power).
     pub fn radar_jammed(&self, side: u8) -> bool {
         !self.radar_enabled(side)
-    }
-
-    /// Latest psychic detection lines (HUD). Cleared on drain.
-    pub fn drain_psychic_lines(&mut self) -> Vec<PsychicLine> {
-        core::mem::take(&mut self.detection.psychic_lines)
-    }
-
-    /// Borrow current psychic lines without clearing.
-    pub fn psychic_lines(&self) -> &[PsychicLine] {
-        &self.detection.psychic_lines
     }
 
     /// Re-run sensor / disguise pierce after a house power flip.
@@ -926,7 +871,7 @@ impl Battle {
             let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
-            if !self.gap_ready(ui) || self.units[ui].side != owner {
+            if !self.detector_ready(ui) || self.units[ui].side != owner {
                 continue;
             }
             if !self.detector_powered(ui, true) {
@@ -1203,7 +1148,7 @@ impl Battle {
             let Some(ui) = self.index_of(id) else {
                 continue;
             };
-            if !self.gap_ready(ui) {
+            if !self.detector_ready(ui) {
                 self.detection.gaps[i].refresh = 0;
                 continue;
             }
@@ -1229,161 +1174,63 @@ impl Battle {
         }
     }
 
-    fn tick_psychics(&mut self) {
-        // Baseline PsychicDetectorTrait: each building owns nextScan + detectionLines.
-        // Low power / warp / death → disable (clear lines, nextScan = 0).
-        // Radius tests the attack *destination* only (currentTarget / order aim),
-        // never the gunner's cell. Aims are indexed once, then queried per disk.
-        let n = self.detection.psychics.len();
-        self.detection.scratch.clear();
-        for i in 0..n {
-            let id = self.detection.psychics[i].id;
-            let Some(ui) = self.index_of(id) else {
-                self.detection.psychics[i].next_scan = 0;
-                self.detection
-                    .psychic_lines
-                    .retain(|l| l.detector != id);
-                continue;
-            };
-            if self.units[ui].hp <= 0
-                || !self.detector_powered(ui, true)
-                || self.is_warped(id)
-            {
-                // Baseline disable(): clear lines and arm an immediate rescan.
-                self.detection.psychics[i].next_scan = 0;
-                self.detection
-                    .psychic_lines
-                    .retain(|l| l.detector != id);
-                continue;
-            }
-            let row = &mut self.detection.psychics[i];
-            if row.next_scan > 0 {
-                row.next_scan = row.next_scan.saturating_sub(1);
-            }
-            if row.next_scan == 0 {
-                row.next_scan = PSYCHIC_SCAN_TICKS;
-                self.detection.scratch.push(id);
-            }
-        }
-        if self.detection.scratch.is_empty() {
-            return;
-        }
-        self.rebuild_psychic_aims();
-        let scan_n = self.detection.scratch.len();
-        for si in 0..scan_n {
-            let id = self.detection.scratch[si];
-            self.rescan_psychic_detector(id);
-        }
-        self.detection
-            .psychic_lines
-            .sort_unstable_by_key(|l| (l.detector, l.target));
-        self.detection
-            .psychic_lines
-            .dedup_by_key(|l| (l.detector, l.target));
+    fn powered_detectors(&self, viewer: u8) -> impl Iterator<Item = (usize, u16)> + '_ {
+        self.detection.psychics.iter().filter_map(move |sensor| {
+            let i = self.index_of(sensor.id)?;
+            (self.units[i].side == viewer && self.detector_ready(i) && self.detector_powered(i, true))
+                .then_some((i, sensor.radius))
+        })
     }
 
-    /// One army walk → reusable `(cell_key, attacker_id)` aim index.
-    fn rebuild_psychic_aims(&mut self) {
-        self.detection.psychic_aims.clear();
-        let unit_n = self.units.len().min(self.agents.len());
-        for ti in 0..unit_n {
-            let tu = self.units[ti];
-            if tu.hp <= 0 {
-                continue;
+    pub fn has_psychic_coverage(&self, viewer: u8) -> bool {
+        self.powered_detectors(viewer).next().is_some()
+    }
+
+    /// Read live orders on demand for visible actors. A hidden or dormant
+    /// sensor does not require a periodic army scan or a second target list.
+    pub fn psychic_intent(&self, viewer: u8, source: u32) -> Option<[i32; 3]> {
+        let i = self.index_of(source)?;
+        let unit = &self.units[i];
+        if unit.hp <= 0 || unit.in_parasite_limbo() || self.allied(viewer, unit.side) {
+            return None;
+        }
+        let agent = &self.agents[i];
+        let order = agent.order;
+        let point = if let Some(id) = agent.scan.tracking(order) {
+            let ti = self.index_of(id)?;
+            if self.units[ti].hp <= 0 || self.units[ti].in_parasite_limbo() {
+                return None;
             }
-            // Baseline: attackTrait.currentTarget, else unitOrderTrait target /
-            // first path node. Radius always tests that destination cell.
-            let (tx, ty) = match self.agents[ti].order {
-                Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => {
-                    match self.index_of(target) {
-                        Some(i) if self.units[i].hp > 0 => {
-                            (self.units[i].x, self.units[i].y)
-                        }
-                        _ => continue,
-                    }
+            self.object_center_256(ti)
+        } else {
+            match order {
+                Order::Repair { target } => {
+                    let ti = self.index_of(target)?;
+                    if self.units[ti].hp <= 0 { return None; }
+                    self.object_center_256(ti)
                 }
-                Order::Move { x, y } | Order::AttackGround { x, y, .. } => (x, y),
-                Order::Idle | Order::AreaUnload | Order::Unfold { .. } => continue,
-            };
-            let Some(key) = SensorField::cell_key(tx, ty) else {
-                continue;
-            };
-            self.detection.psychic_aims.push((key, tu.id));
-        }
-        self.detection.psychic_aims.sort_unstable();
-    }
-
-    /// Replace one detector's lines via the shared aim index (disk cells only).
-    fn rescan_psychic_detector(&mut self, detector: u32) {
-        self.detection
-            .psychic_lines
-            .retain(|l| l.detector != detector);
-        let Ok(pi) = self
-            .detection
-            .psychics
-            .binary_search_by_key(&detector, |r| r.id)
-        else {
-            return;
+                Order::Move { x, y } | Order::AttackGround { x, y, .. } if self.in_bounds(x, y) => {
+                    self.ground_aim_point(x, y)
+                }
+                _ => return None,
+            }
         };
-        let radius = self.detection.psychics[pi].radius;
-        let Some(ui) = self.index_of(detector) else {
-            return;
-        };
-        if self.units[ui].hp <= 0
-            || !self.detector_powered(ui, true)
-            || self.is_warped(detector)
-        {
-            return;
-        }
-        let dside = self.units[ui].side;
-        let dx = self.units[ui].x;
-        let dy = self.units[ui].y;
-        let r = i32::from(radius);
-        let min_x = dx.saturating_sub(r).max(0);
-        let max_x = dx.saturating_add(r).min(self.width.saturating_sub(1));
-        let min_y = dy.saturating_sub(r).max(0);
-        let max_y = dy.saturating_add(r).min(self.height.saturating_sub(1));
-        if min_x > max_x || min_y > max_y {
-            return;
-        }
-        let mut aim_buf = core::mem::take(&mut self.detection.cell_scratch);
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                if chebyshev(dx, dy, x, y) > r {
-                    continue;
+        // Compare truncated spatial distance in world units. Return one
+        // endpoint even where the coverage of several sensors overlaps.
+        let covered = self.powered_detectors(viewer).any(|(detector, radius)| {
+            let center = self.object_center_256(detector);
+            let limit = i64::from(radius) * 256 + 1;
+            let mut distance = 0;
+            for axis in 0..3 {
+                let d = i64::from(point[axis]) - i64::from(center[axis]);
+                if d.abs() >= limit {
+                    return false;
                 }
-                let Some(key) = SensorField::cell_key(x, y) else {
-                    continue;
-                };
-                Self::collect_aims_at_key(&self.detection.psychic_aims, key, &mut aim_buf);
-                for &attacker in &aim_buf {
-                    let Some(ai) = self.index_of(attacker) else {
-                        continue;
-                    };
-                    if self.units[ai].hp <= 0 || self.allied(dside, self.units[ai].side) {
-                        continue;
-                    }
-                    self.detection.psychic_lines.push(PsychicLine {
-                        detector,
-                        target: attacker,
-                        x,
-                        y,
-                    });
-                }
+                distance += d * d;
             }
-        }
-        self.detection.cell_scratch = aim_buf;
-    }
-
-    fn collect_aims_at_key(aims: &[(u32, u32)], key: u32, out: &mut Vec<u32>) {
-        out.clear();
-        let start = aims.partition_point(|&(k, _)| k < key);
-        for &(k, id) in aims[start..].iter() {
-            if k != key {
-                break;
-            }
-            out.push(id);
-        }
+            distance < limit * limit
+        });
+        covered.then_some(point)
     }
 
     fn tick_radar_blackouts(&mut self) {
@@ -1460,7 +1307,7 @@ impl Battle {
             return true;
         }
         let side = self.units[ui].side;
-        Detection::house(&self.detection.houses, side).powered
+        self.house_powered(ui).unwrap_or_else(|| Detection::house(&self.detection.houses, side).powered)
     }
 
     /// A granted detector has no explicit stamp. Probe only those sources
@@ -2072,98 +1919,56 @@ mod tests {
         assert!(
             matches!(b.agents[b.index_of(4).unwrap()].order, Order::Attack { target: 5 })
         );
-        // Fresh bind waits a full PSYCHIC_SCAN_TICKS period before the first scan.
-        for _ in 0..(PSYCHIC_SCAN_TICKS - 1) {
-            b.tick_detection();
-            assert!(
-                b.psychic_lines().is_empty(),
-                "no lines before the first scan period elapses"
-            );
-        }
-        b.tick_detection();
-        let lines = b.psychic_lines();
-        assert!(
-            lines.iter().any(|l| l.detector == 1 && l.target == 2 && l.x == 2 && l.y == 0),
-            "aim inside radius must reveal the hostile attacker"
-        );
-        assert!(
-            !lines.iter().any(|l| l.target == 4),
-            "gunner inside with aim outside must stay hidden"
-        );
-
-        // Path-node branch: hostile Move destination inside radius counts.
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), Some([512, 0, 0]));
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 4), None);
+        assert_eq!(b.psychic_intent(SIDE_ENEMY, 2), None);
         b.script_stop(SIDE_ENEMY, &[2, 4]);
         b.script_move(SIDE_ENEMY, &[2], 3, 0);
-        for _ in 0..PSYCHIC_SCAN_TICKS {
-            b.tick_detection();
-        }
-        assert!(
-            b.psychic_lines()
-                .iter()
-                .any(|l| l.detector == 1 && l.target == 2 && l.x == 3 && l.y == 0),
-            "move path destination inside radius must light"
-        );
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), Some([768, 0, 0]));
         b.script_move(SIDE_ENEMY, &[2], 12, 0);
-        for _ in 0..PSYCHIC_SCAN_TICKS {
-            b.tick_detection();
-        }
-        assert!(
-            !b.psychic_lines().iter().any(|l| l.target == 2),
-            "move path destination outside radius must stay dark"
-        );
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), None);
     }
 
     #[test]
-    fn psychic_scan_power_gate_and_refresh_period() {
-        let mut b = Battle::new(
-            20,
-            4,
-            vec![
-                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
-                u(2, SIDE_ENEMY, KIND_INFANTRY, 8, 0),
-                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
-            ],
-            open(20, 4),
-        );
+    fn psychic_boundary_and_cancel_are_live() {
+        let mut b = Battle::new(20, 12, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
+        ], open(20, 12));
         b.set_campaign(true);
         assert!(b.configure_psychic(1, 5));
         b.detection_set_power(SIDE_PLAYER, true);
+        b.script_move(SIDE_ENEMY, &[2], 3, 4);
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), Some([768, 1024, 0]));
+        b.script_move(SIDE_ENEMY, &[2], 4, 4);
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), None);
+        b.script_move(SIDE_ENEMY, &[2], 2, 3);
+        assert!(b.psychic_intent(SIDE_PLAYER, 2).is_some());
+        b.script_stop(SIDE_ENEMY, &[2]);
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), None);
+    }
+
+    #[test]
+    fn psychic_power_recovery_and_target_death_do_not_wait_for_a_poll() {
+        let mut b = Battle::new(20, 4, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 8, 0),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+        ], open(20, 4));
+        b.set_campaign(true);
+        assert!(b.configure_psychic(1, 5));
         b.script_attack(SIDE_ENEMY, &[2], 3);
-        for _ in 0..PSYCHIC_SCAN_TICKS {
+        for on in [true, false, true] {
+            b.detection_set_power(SIDE_PLAYER, on);
+            assert_eq!(b.has_psychic_coverage(SIDE_PLAYER), on);
+            assert_eq!(b.psychic_intent(SIDE_PLAYER, 2).is_some(), on);
             b.tick_detection();
+            assert_eq!(b.psychic_intent(SIDE_PLAYER, 2).is_some(), on);
         }
-        assert!(
-            b.psychic_lines()
-                .iter()
-                .any(|l| l.detector == 1 && l.target == 2),
-            "first period must emit the aim-in line"
-        );
-        // Low power disables immediately (baseline disable → nextScan = 0).
-        b.detection_set_power(SIDE_PLAYER, false);
-        b.tick_detection();
-        assert!(
-            b.psychic_lines().iter().all(|l| l.detector != 1),
-            "unpowered detector must clear its lines"
-        );
-        // Power restore with next_scan == 0 rescans on the next tick.
-        b.detection_set_power(SIDE_PLAYER, true);
-        b.tick_detection();
-        assert!(
-            b.psychic_lines()
-                .iter()
-                .any(|l| l.detector == 1 && l.target == 2),
-            "restore from disable must rescan immediately"
-        );
-        // Independent period: lines hold until the next full interval.
-        let after = b.psychic_lines().to_vec();
-        for _ in 0..(PSYCHIC_SCAN_TICKS - 1) {
-            b.tick_detection();
-            assert_eq!(
-                b.psychic_lines(),
-                after.as_slice(),
-                "lines must stay until the detector's own period fires"
-            );
-        }
+        b.units[2].hp = 0;
+        assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), None);
+        assert!(b.configure_psychic(1, 0));
+        assert!(!b.has_psychic_coverage(SIDE_PLAYER));
     }
 
     #[test]

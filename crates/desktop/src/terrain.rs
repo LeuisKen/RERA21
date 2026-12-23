@@ -86,6 +86,7 @@ struct Cell {
 pub(crate) struct GroundFrame {
     lighting: (Option<rera21_match::battle::SceneLight>, u64),
     frame: Option<((i32, i32), Canvas)>,
+    pub(crate) surface: std::sync::Arc<occlusion::Surface>,
 }
 
 impl GroundFrame {
@@ -95,7 +96,9 @@ impl GroundFrame {
             self.lighting = key;
             if let Some((prior, cached)) = &mut self.frame {
                 c.clear([0,0,0,255]);
-                land.draw(c,cam,None,light);
+                let surface = std::sync::Arc::make_mut(&mut self.surface);
+                surface.reset();
+                land.draw(c,cam,None,light,surface);
                 cached.pixels.copy_from_slice(&c.pixels);
                 *prior = cam;
                 return;
@@ -108,8 +111,10 @@ impl GroundFrame {
             }
         }
         c.clear([0, 0, 0, 255]);
+        let surface = std::sync::Arc::make_mut(&mut self.surface);
         let Some((origin, frame)) = &mut self.frame else {
-            land.draw(c, cam, None, light);
+            surface.reset();
+            land.draw(c, cam, None, light, surface);
             self.frame = Some((cam, c.clone()));
             return;
         };
@@ -124,7 +129,8 @@ impl GroundFrame {
             let bottom = h - dy.max(0);
             // Render only tiles intersecting an exposed edge, then overwrite
             // the retained rectangle to avoid double blending clipped edges.
-            land.draw(c, cam, Some((left, top, right, bottom)), light);
+            surface.scroll(dx, dy);
+            land.draw(c, cam, Some((left, top, right, bottom)), light, surface);
             let bytes = (right - left) as usize * 4;
             for y in top..bottom {
                 let dst = (y as usize * c.w + left as usize) * 4;
@@ -132,7 +138,8 @@ impl GroundFrame {
                 c.pixels[dst..dst + bytes].copy_from_slice(&frame.pixels[src..src + bytes]);
             }
         } else {
-            land.draw(c, cam, None, light);
+            surface.reset();
+            land.draw(c, cam, None, light, surface);
         }
         frame.pixels.copy_from_slice(&c.pixels);
         *origin = cam;
@@ -714,7 +721,7 @@ impl Terrain {
 
     /// Draw visible tiles onto `c`. `cam` is battlefield-center world pixels;
     /// screen = world − cam + (556, 480).
-    fn draw(&self, c: &mut Canvas, cam: (i32, i32), retained: Option<(i32,i32,i32,i32)>, light: crate::lighting::FrameLight<'_>) {
+    fn draw(&self, c: &mut Canvas, cam: (i32, i32), retained: Option<(i32,i32,i32,i32)>, light: crate::lighting::FrameLight<'_>, surface: &mut occlusion::Surface) {
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
         let right = VIEW_W + VIEW_PAD;
@@ -777,7 +784,9 @@ impl Terrain {
             }
             let gain = light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0);
             c.blit_gain(&art.image, dx, dy, gain);
+            surface.tile(art, dx, dy, cell.z);
         }
+        surface.finish();
     }
 
     pub(crate) fn z_at(&self, x: i32, y: i32) -> u8 {
@@ -1454,6 +1463,7 @@ mod tests {
         );
         for (i, art) in land.arts.iter_mut().enumerate() {
             art.image = Image::new(49, 26, [86, 140, 172, 155 + 50 * i as u8].repeat(49 * 26));
+            art.depth = vec![(i + 1) as u8; 49 * 26].into();
             art.bw = 49;
             art.bh = 26;
         }
@@ -1464,7 +1474,10 @@ mod tests {
             actual.clear([255, 0, 0, 255]);
             cache.paint(&mut actual, &land, cam, Default::default());
             expected.clear([0, 0, 0, 255]);
-            land.draw(&mut expected, cam, None, Default::default());
+            let mut surface = occlusion::Surface::default();
+            surface.reset();
+            land.draw(&mut expected, cam, None, Default::default(), &mut surface);
+            assert!(*cache.surface == surface, "cached terrain depth drifted at {cam:?}");
             assert!(expected.pixels.chunks_exact(4).any(|p| p[0] != 0));
             assert!(expected.pixels == actual.pixels, "ground diverged at {cam:?}");
         }

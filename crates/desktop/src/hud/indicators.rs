@@ -404,6 +404,7 @@ mod tests {
     #[test]
     fn top_pip_uses_the_fifth_frame_without_extending_the_column() {
         let mut art = ShpArt {
+            copies: Vec::new(),
             w: 1,
             h: 1,
             frames: (0u8..5)

@@ -447,8 +447,8 @@ fn scan_life(
     meta: &HashMap<u32, UnitMeta>,
 ) -> [SideLife; SIDE_SLOTS] {
     let mut life = [SideLife::default(); SIDE_SLOTS];
-    for u in b.units() {
-        if u.hp <= 0 || (u.side as usize) >= SIDE_SLOTS {
+    for (i, u) in b.units().iter().enumerate() {
+        if u.hp <= 0 || (u.side as usize) >= SIDE_SLOTS || b.rocket_aircraft_at(i) {
             continue;
         }
         // Roster units are on-map (not limbo cargo).

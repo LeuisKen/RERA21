@@ -2,6 +2,7 @@
 //! axis. Smaller values are nearer. Only test pixels where two sheets overlap.
 
 use super::{Canvas, Image, SHADOW_A};
+use crate::terrain::occlusion::Surface;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -32,11 +33,33 @@ struct Span {
     start: usize,
 }
 
+/// Temporary marker while the fixed art slots are composited. The final
+/// sample stores only its owner, with sparse cast-shadow runs kept separately.
+const SHADED: u8 = 1 << 7;
+
+#[derive(Debug, PartialEq)]
+struct ShadowRun {
+    row: i32,
+    left: i32,
+    right: i32,
+}
+
+/// The finite set of animated art slots shares a one-byte material plane.
+/// Slot zero is the regular structure. Only the body writes depth for
+/// following units, but each attachment tests its own depth when drawn.
+#[derive(Debug, PartialEq)]
+struct Layers {
+    slots: Box<[u8]>,
+    profiles: Vec<(i32, i32, bool)>,
+    shadows: Vec<ShadowRun>,
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Relief {
     // Empty rows and transparent margins need no depth samples.
     spans: Box<[Span]>,
     samples: Box<[i16]>,
+    layers: Option<Layers>,
     adjust: i32,
     upright: Option<i32>,
 }
@@ -46,6 +69,11 @@ impl Relief {
         std::mem::size_of::<Self>()
             + std::mem::size_of_val(&*self.samples)
             + std::mem::size_of_val(&*self.spans)
+            + self.layers.as_ref().map_or(0, |l| {
+                l.slots.len()
+                    + l.profiles.capacity() * std::mem::size_of::<(i32, i32, bool)>()
+                    + l.shadows.capacity() * std::mem::size_of::<ShadowRun>()
+            })
     }
 }
 
@@ -99,9 +127,106 @@ impl Image {
             self.relief = Some(Arc::new(Relief {
                 spans: spans.into_boxed_slice(),
                 samples: samples.into_boxed_slice(),
+                layers: None,
                 adjust,
                 upright,
             }));
+        }
+    }
+
+    /// Record the top material while the composite is still private. Layers
+    /// with no animation profile restore ordinary structure depth.
+    pub(crate) fn cache_layer_depth(
+        &mut self,
+        layer: &Image,
+        (dx, dy): (i32, i32),
+        adjust: Option<i32>,
+        ground: bool,
+    ) {
+        let Some(r) = self.relief.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        let profile = layer.shp_bottom.zip(adjust);
+        if profile.is_none() && r.layers.is_none() {
+            return;
+        }
+        let layers = r.layers.get_or_insert_with(|| Layers {
+            slots: vec![0; r.samples.len()].into_boxed_slice(),
+            profiles: Vec::new(),
+            shadows: Vec::new(),
+        });
+        let slot = profile.map_or(0, |(bottom, z)| {
+            layers.profiles.push((dy + bottom, z, ground));
+            debug_assert!(layers.profiles.len() < usize::from(SHADED));
+            u8::try_from(layers.profiles.len()).expect("animation slot index")
+        });
+        for row in dy.max(0)..(dy + layer.h as i32).min(self.h as i32) {
+            let span = &r.spans[row as usize];
+            let left = dx.max(span.first);
+            let end = (dx + layer.w as i32).min(span.first + span.len);
+            if left >= end {
+                continue;
+            }
+            let start = span.start + (left - span.first) as usize;
+            let count = (end - left) as usize;
+            let src = ((row - dy) as usize * layer.w + (left - dx) as usize) * 4;
+            let rgba = &layer.pixels[src..src + 4 * count];
+            for (id, pixel) in layers.slots[start..start + count]
+                .iter_mut()
+                .zip(rgba.chunks_exact(4))
+            {
+                if pixel[3] > SHADOW_A {
+                    *id = slot;
+                } else if ground
+                    && pixel[3] != 0
+                    && *id != 0
+                    && *id < SHADED
+                    && layers.profiles[usize::from(*id) - 1].2
+                {
+                    // Shadow= is a separate flat pass after this layer's
+                    // body. It can fall on an earlier read-only attachment.
+                    *id |= SHADED;
+                }
+            }
+        }
+    }
+
+    /// Animated parts outside the opaque body do not become solid walls.
+    pub(crate) fn restrict_wall(&mut self, body: &Image, (dx, dy): (i32, i32)) {
+        let Some(r) = self.relief.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        let Some(layers) = &mut r.layers else { return };
+        for (row, span) in r.spans.iter().enumerate() {
+            let y = (row as i32 - dy) as usize;
+            for col in 0..span.len as usize {
+                let i = span.start + col;
+                if layers.slots[i] == 0 {
+                    continue;
+                }
+                let shaded = layers.slots[i] & SHADED != 0;
+                layers.slots[i] &= !SHADED;
+                let left = span.first + col as i32;
+                let x = (left - dx) as usize;
+                if y >= body.h || x >= body.w || body.pixels[(y * body.w + x) * 4 + 3] <= SHADOW_A {
+                    r.samples[i] = CLEAR;
+                    if shaded {
+                        let row = row as i32;
+                        if let Some(run) = layers.shadows.last_mut()
+                            && run.row == row
+                            && run.right == left
+                        {
+                            run.right += 1;
+                        } else {
+                            layers.shadows.push(ShadowRun {
+                                row,
+                                left,
+                                right: left + 1,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -125,6 +250,7 @@ impl Wall {
 
 #[derive(Default)]
 pub(crate) struct Walls {
+    pub(crate) surface: Option<Arc<Surface>>,
     // A cache eviction during the pass must not invalidate an earlier layer.
     painted: Vec<Wall>,
     // Ground scenery precedes the unit pass. Later structures must not
@@ -184,6 +310,75 @@ impl Relief {
     }
 }
 
+/// One structure layer is tested against both raised ground and scenery.
+/// Use the shared relief only for opaque body fragments. Aprons and shadows
+/// follow the surface under the structure.
+struct Structure<'a> {
+    image: &'a Image,
+    base: i32,
+    lift: i32,
+    top: i32,
+    scroll: i32,
+}
+
+impl Structure<'_> {
+    fn compare(
+        &self,
+        mask: &mut Occlusion,
+        row: i32,
+        first: usize,
+        samples: &[i16],
+        project: impl Fn(i16, bool) -> Option<i32>,
+    ) {
+        let y = (row - self.top) as usize;
+        let x = first - y * self.image.w;
+        let mut run = None;
+        let mut src = first * 4;
+        let mut last_layer = (0, 0);
+        for (offset, &sample) in samples.iter().enumerate() {
+            let alpha = self.image.pixels[src + 3];
+            let shadow = alpha <= SHADOW_A;
+            let covered = alpha != 0
+                && project(sample, shadow).is_some_and(|near| {
+                    let depth = match &self.image.relief {
+                        Some(relief) if !shadow => {
+                            let span = &relief.spans[y];
+                            let col = x + offset - span.first as usize;
+                            let i = span.start + col;
+                            let slot = relief.layers.as_ref().map_or(0, |l| l.slots[i]);
+                            if slot == 0 {
+                                self.base + i32::from(relief.samples[i])
+                            } else {
+                                if slot != last_layer.0 {
+                                    let (bottom, adjust, _) =
+                                        relief.layers.as_ref().unwrap().profiles[slot as usize - 1];
+                                    let upright = Upright::new(
+                                        self.top + bottom,
+                                        self.lift + crate::art::SHP_BODY_BIAS - adjust,
+                                        self.scroll,
+                                    );
+                                    last_layer = (slot, upright.at(row));
+                                }
+                                last_layer.1
+                            }
+                        }
+                        _ => -row - self.lift - 3,
+                    };
+                    depth >= near
+                });
+            if covered {
+                run.get_or_insert(src);
+            } else if let Some(a) = run.take() {
+                mask.hide(a, src);
+            }
+            src += 4;
+        }
+        if let Some(a) = run {
+            mask.hide(a, src);
+        }
+    }
+}
+
 impl Walls {
     pub(crate) fn begin_scene(&mut self, scroll: i32) {
         self.scroll = scroll;
@@ -205,14 +400,33 @@ impl Walls {
         light: impl Into<crate::lighting::BodyLight>,
         opacity: u8,
     ) {
-        if self.scenery_end == 0 || img.w == 0 || img.h == 0 {
-            c.blit_faded(img, x, y, light, opacity);
+        if img.w == 0 || img.h == 0 {
             return;
         }
-        let relief = img.relief.as_deref();
-        let base = relief.map_or(0, |r| r.base(y, lift, self.scroll));
+        let shadows = img
+            .relief
+            .as_ref()
+            .and_then(|r| r.layers.as_ref())
+            .map_or(&[][..], |layers| layers.shadows.as_slice());
+        let layer = Structure {
+            image: img,
+            base: img
+                .relief
+                .as_deref()
+                .map_or(0, |r| r.base(y, lift, self.scroll)),
+            lift,
+            top: y,
+            scroll: self.scroll,
+        };
         let mask = &mut self.mask;
         mask.runs.clear();
+        if let Some(surface) = &self.surface {
+            surface.visit((img.w, img.h), (x, y), lift, |row, first, samples| {
+                layer.compare(mask, row, first, samples, |z, _| {
+                    Surface::raised(z, lift).then_some(-row - i32::from(z))
+                });
+            });
+        }
         for column in band(x)..=band(x + img.w as i32 - 1) {
             for &idx in &self.bands[column] {
                 if idx >= self.scenery_end {
@@ -240,33 +454,14 @@ impl Walls {
                     }
                     let start = span.start + (first - origin) as usize;
                     let old = &other.relief.samples[start..start + (last - first) as usize];
-                    let sy = (row - y) as usize;
-                    let mut src = (sy * img.w + (first - x) as usize) * 4;
-                    let mut run = None;
-                    for (offset, &z) in old.iter().enumerate() {
-                        let alpha = img.pixels[src + 3];
-                        let covered = z != CLEAR
-                            && alpha != 0
-                            && (alpha <= SHADOW_A || {
-                                let depth = if let Some(r) = relief {
-                                    let span = &r.spans[sy];
-                                    let col = first + offset as i32 - x - span.first;
-                                    base + i32::from(r.samples[span.start + col as usize])
-                                } else {
-                                    -row - lift - 3
-                                };
-                                depth >= near + i32::from(z)
-                            });
-                        if covered {
-                            run.get_or_insert(src);
-                        } else if let Some(a) = run.take() {
-                            mask.hide(a, src);
-                        }
-                        src += 4;
-                    }
-                    if let Some(a) = run {
-                        mask.hide(a, src);
-                    }
+                    let src = (row - y) as usize * img.w + (first - x) as usize;
+                    layer.compare(mask, row, src, old, |z, shadow| {
+                        (z != CLEAR).then_some(if shadow {
+                            i32::MIN
+                        } else {
+                            near + i32::from(z)
+                        })
+                    });
                 }
             }
         }
@@ -277,6 +472,51 @@ impl Walls {
             mask.next = 0;
             c.blit_masked(img, (x, y), light.into(), opacity, mask);
         }
+        if opacity != 0 && !shadows.is_empty() {
+            self.cast_shadows(c, (x, y), lift, shadows);
+        }
+    }
+
+    /// A shadow tests the ground at the owner's elevation, independent of
+    /// the attachment's Z adjustment. Apply it to the lit destination once.
+    fn cast_shadows(&self, c: &mut Canvas, (x, y): (i32, i32), lift: i32, runs: &[ShadowRun]) {
+        for run in runs {
+            let row = y + run.row;
+            if row < 0 || row >= c.h as i32 {
+                continue;
+            }
+            for col in (x + run.left).max(0)..(x + run.right).min(c.w as i32) {
+                if self
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| s.above(col, row, lift))
+                    || self.scenery_at(col, row)
+                {
+                    continue;
+                }
+                let first = 4 * (row as usize * c.w + col as usize);
+                for channel in &mut c.pixels[first..first + 3] {
+                    *channel /= 2;
+                }
+            }
+        }
+    }
+
+    fn scenery_at(&self, x: i32, y: i32) -> bool {
+        for &idx in &self.bands[band(x)] {
+            if idx >= self.scenery_end {
+                break;
+            }
+            let wall = &self.painted[idx];
+            let Some(span) = wall.relief.spans.get((y - wall.y) as usize) else {
+                continue;
+            };
+            let col = (x - wall.x - span.first) as usize;
+            if col < span.len as usize && wall.relief.samples[span.start + col] != CLEAR {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn register(&mut self, img: &Image, (x, y): (i32, i32), lift: i32) {
@@ -313,11 +553,28 @@ impl Walls {
         else {
             return;
         };
-        let upright = std::cell::LazyCell::new(|| Upright::new(bottom, lift(), scroll));
+        let lift = std::cell::LazyCell::new(lift);
+        let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, scroll));
         let w = sprite.w;
         let h = sprite.h;
         if w == 0 || h == 0 {
             return;
+        }
+        if let Some(surface) = &self.surface {
+            surface.visit((w, h), (x, y), *lift, |row, first, samples| {
+                let body = -row - upright.at(row);
+                for (offset, &sample) in samples.iter().enumerate() {
+                    if !Surface::raised(sample, *lift) {
+                        continue;
+                    }
+                    let raised = i32::from(sample);
+                    let at = (first + offset) * 4 + 3;
+                    let alpha = sprite.pixels[at];
+                    if alpha != 0 && raised >= if alpha <= SHADOW_A { *lift + 3 } else { body } {
+                        sprite.to_mut().pixels[at] = 0;
+                    }
+                }
+            });
         }
         for column in band(x)..=band(x + w as i32 - 1) {
             for &wall_id in &self.bands[column] {
@@ -396,6 +653,49 @@ mod tests {
         assert_eq!(pixel(&c, 126, 10), BODY);
         assert_eq!(pixel(&c, 130, 10), WALL);
         assert_eq!(building, cached);
+    }
+
+    #[test]
+    fn animated_layers_test_their_own_depth_but_only_the_body_blocks_units() {
+        let mut obstacle = Image::new(5, 1, WALL.repeat(5));
+        obstacle.cache_relief(0, None, |_, _| -15);
+        let mut composite = Image::new(5, 1, BODY.repeat(5));
+        composite.cache_relief(0, None, |_, _| -8);
+
+        let mut near = Image::new(4, 1, BODY.repeat(4));
+        near.shp_bottom = Some(1);
+        near.pixels[7] = 0;
+        composite.cache_layer_depth(&near, (1, 0), Some(-24), true);
+        let mut far = Image::new(1, 1, BODY.to_vec());
+        far.shp_bottom = Some(1);
+        composite.cache_layer_depth(&far, (3, 0), Some(6), true);
+        let body = Image::new(4, 1, BODY.repeat(4));
+        composite.restrict_wall(&body, (0, 0));
+
+        for scroll in [0, 1, 19] {
+            let mut c = Canvas::new();
+            let mut walls = Walls::default();
+            walls.begin_scene(scroll);
+            let at = (126, 30 - scroll);
+            c.blit(&obstacle, at.0, at.1);
+            walls.register_scenery(&obstacle, at, 0);
+            walls.blit_structure(&mut c, &composite, at, 0, [4096; 3], 255);
+            assert_eq!(
+                [126, 127, 128, 129, 130].map(|x| pixel(&c, x, at.1 as usize)),
+                [WALL, BODY, WALL, WALL, BODY]
+            );
+
+            let mut walls = Walls::default();
+            walls.register(&composite, at, 0);
+            let mut moving = Image::new(5, 1, BODY.repeat(5));
+            moving.shp_bottom = Some(1);
+            let mut visible = Cow::Borrowed(&moving);
+            walls.clip(&mut visible, at, at.1, scroll, || 0);
+            assert_eq!(
+                [0, 1, 2, 3, 4].map(|i| visible.pixels[i * 4 + 3]),
+                [0, 0, 0, 0, 255]
+            );
+        }
     }
 
     #[test]

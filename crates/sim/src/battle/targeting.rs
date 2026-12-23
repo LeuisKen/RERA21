@@ -31,12 +31,12 @@ struct CellKey {
     far_edge: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy)]
 struct Contact {
     cell: CellKey,
     below_deck: bool,
-    entered: core::cmp::Reverse<u32>,
-    index: core::cmp::Reverse<usize>,
+    entered: u32,
+    index: usize,
 }
 
 /// Reusable spatial targeting buffers owned by [`Battle`].
@@ -146,6 +146,14 @@ impl Battle {
     /// Zero threat suppresses ordinary player guards. A computer mission can
     /// engage a utility building. Recheck authority after capture or release.
     pub(super) fn acquisition_candidate(&self, attacker: usize, target: usize) -> bool {
+        // Secondary-only land fire is an explicit order capability. A threat
+        // search tests the occupied surface before scoring the contact.
+        if self.agents[attacker].naval.land == 2 && !self.air_target(target) {
+            let u = self.units[target];
+            if !self.cell_is_water(u.x, u.y) {
+                return false;
+            }
+        }
         self.auto_candidate(target)
             || (self.agents[target].low_threat_structure
                 && self.hostile(self.units[attacker].side, self.units[target].side)
@@ -223,7 +231,6 @@ impl Battle {
         &self, attacker: usize, side: u8, contacts: &mut Vec<Contact>, indexed: bool,
         area: Option<area::Search>,
     ) -> Option<Option<u32>> {
-        use core::cmp::Reverse;
         if self.refuses_passive_acquire(attacker) {
             return Some(None);
         }
@@ -239,7 +246,10 @@ impl Battle {
             if u.in_parasite_limbo() || !self.targeting_candidate_ok(attacker, i, side) {
                 return;
             }
-            let ground = !self.air_target(i);
+            // Acquisition order follows cell or aircraft membership, whereas
+            // weapon selection below always tests the live height.
+            let ground = self.agents[i].motion.descent == Some(super::motion::Descent::Cell)
+                || !self.air_target(i);
             let (x, y) = self.guard_cell(i);
             let (dx, dy) = (x - ax, y - ay);
             let ring = dx.abs().max(dy.abs());
@@ -256,8 +266,8 @@ impl Battle {
                     far_edge: ground && if column { dx > 0 } else { dy > 0 },
                 },
                 below_deck: self.agents[i].motion.flags & super::FLAG_ON_BRIDGE == 0,
-                entered: Reverse(self.abilities.rows[i].entered_cell_at),
-                index: Reverse(i),
+                entered: self.abilities.rows[i].entered_cell_at,
+                index: i,
             });
         };
         if indexed {
@@ -290,7 +300,12 @@ impl Battle {
         if contacts.is_empty() {
             return Some(None);
         }
-        contacts.sort_unstable();
+        // Ground-cell stacks are newest first. The airborne list traverses
+        // in insertion order, so the first of two equally scored flights wins.
+        contacts.sort_unstable_by_key(|c| {
+            let order = if c.cell.ground { (!c.entered, !c.index) } else { (c.entered, c.index) };
+            (c.cell, c.cell.ground && c.below_deck, order)
+        });
         let guard = self.agents[attacker].guard_range_256;
         let rings = if let Some(search) = area {
             i32::from(search.rings())
@@ -316,7 +331,7 @@ impl Battle {
             if cell.ground && previous.replace(cell) == Some(cell) {
                 continue;
             }
-            let i = contact.index.0;
+            let i = contact.index;
             let u = self.units[i];
             let d = chebyshev(origin.x, origin.y, u.x, u.y);
             if !self.acquisition_candidate(attacker, i)
@@ -616,6 +631,102 @@ mod tests {
             beam: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn paratrooper_and_aircraft_reach_uses_slant_distance_for_ground_shooters() {
+        for kind in [KIND_INFANTRY, KIND_TANK, KIND_BASE] {
+            let mut b = Battle::new(16, 12, vec![
+                u(1, SIDE_PLAYER, kind, 3, 4),
+                u(2, SIDE_ENEMY, KIND_TANK, 9, 4),
+            ], open_map(16, 12));
+            assert!(b.set_mobility(2, MOBILITY_FLY));
+            assert!(b.configure(1, ground_primary_air_secondary(4, 8)));
+            assert!(b.set_air_height(2, 6 * 256));
+            b.prepare_targeting_index();
+            assert!(!b.in_attack_range(0, 1, 6));
+            assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), None);
+            assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(None));
+            assert!(b.set_air_height(2, 4 * 256));
+            assert!(b.in_attack_range(0, 1, 6));
+            assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), Some(2));
+            assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(Some(2)));
+            assert!(b.configure_ballistics(1, Ballistics::default(), min_ballistics(7)));
+            assert!(!b.below_weapon_minimum(0, 1, 6));
+            assert!(b.set_air_height(2, 2 * 256));
+            assert!(b.below_weapon_minimum(0, 1, 6));
+            assert!(!b.in_attack_range(0, 1, 6));
+        }
+    }
+
+    #[test]
+    fn paratrooper_death_uses_the_airborne_contact_instead_of_a_ground_sequence() {
+        use crate::battle::{CombatVisualKind, MOBILITY_LAND};
+
+        let mut b = Battle::new(5, 5, vec![], open_map(5, 5));
+        let mut reports = b.board_airlift(1);
+        assert!(b.release_paratrooper(
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2), MOBILITY_LAND, 3, 631, false, &mut reports,
+        ).is_some());
+        b.units[0].hp = 0;
+        b.combat_fell(0, 1);
+        match b.combat_visuals()[0].kind {
+            CombatVisualKind::InfantryDeath { code: 3, position }
+            | CombatVisualKind::InfantryDeathClip { code: 3, position, .. } => assert_eq!(position[2], 631),
+            _ => panic!("missing airborne explosion"),
+        }
+        assert!(!b.advance_paratrooper(1, 0));
+    }
+
+    #[test]
+    fn paratrooper_is_a_live_air_target_with_a_ground_slot_until_touchdown() {
+        use crate::battle::{AIR_TARGET_HEIGHT, MOBILITY_LAND};
+
+        let mut b = Battle::new(16, 12, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+        ], open_map(16, 12));
+        b.set_campaign(true);
+        b.start_object_visits(&[]);
+        assert!(b.configure(1, ground_primary_air_secondary(4, 8)));
+        let mut reports = b.board_airlift(1);
+        let serial = b.release_paratrooper(
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 9, 4), MOBILITY_LAND, 4,
+            AIR_TARGET_HEIGHT, false, &mut reports,
+        ).unwrap();
+        assert_ne!(serial, 0);
+        assert_eq!(b.unit_sub_cell(2), Some(4));
+        assert!(!b.spawn_cell_open(9, 4, MOBILITY_LAND));
+        assert!(b.spawn_cell_open(9, 4, MOBILITY_FLY));
+        assert!(b.air_target(1));
+        assert!(!b.unit_mobile(1));
+        assert!(!b.can_engage_target(1, 0));
+        b.prepare_targeting_index();
+        assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), Some(2));
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(Some(2)));
+        assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 1);
+        assert!(b.can_player_attack(&[1], 2));
+        let hp = b.units[1].hp;
+        b.attack(&[1], 2);
+        for _ in 0..20 {
+            b.tick();
+            if b.units[1].hp < hp {
+                break;
+            }
+        }
+        let injured = b.units[1].hp;
+        assert!(injured > 0 && injured < hp);
+
+        assert!(b.advance_paratrooper(2, AIR_TARGET_HEIGHT - 1));
+        assert!(!b.air_target(1));
+        assert!(!b.unit_mobile(1));
+        assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 0);
+        assert!(!b.in_attack_range(0, 1, 6));
+        assert!(!b.advance_paratrooper(2, 0));
+        assert!(b.unit_mobile(1));
+        assert!(b.can_engage_target(1, 0));
+        assert_eq!(b.units.len(), 2);
+        assert_eq!(b.agents[1].activation, serial);
+        assert_eq!((b.units[1].hp, b.unit_sub_cell(2)), (injured, Some(4)));
     }
 
     #[test]
@@ -1189,6 +1300,51 @@ mod tests {
 
         b.attack(&[1], 2);
         assert!(b.test_order_is_attack(1, 2));
+    }
+
+    #[test]
+    fn secondary_land_orders_do_not_grant_passive_shore_acquisition() {
+        let mut b = Battle::new(24, 8, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 13, 2),
+            u(3, SIDE_ENEMY, KIND_TANK, 5, 2),
+        ], open_map(24, 8));
+        let mut water = open_map(24, 8);
+        water[2 * 24 + 1] = true;
+        water[2 * 24 + 5] = true;
+        b.set_surfaces(water, vec![]);
+        let mut spec = ground_primary_air_secondary(7, 20);
+        spec.secondary.as_mut().unwrap().targets = 1;
+        assert!(b.configure(1, spec));
+        b.agents[0].naval.land = 2;
+        b.agents[0].naval.sea = 7;
+        b.agents[2].naval.naval = true;
+        b.prepare_targeting_index();
+        assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), Some(3));
+        b.units[2].hp = 0;
+        assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), None);
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(None));
+        assert_eq!(b.attack_slot(1, 2), Some(1));
+        assert!(b.can_player_attack(&[1], 2));
+        b.attack(&[1], 2);
+        assert!(matches!(b.agents[0].order, super::super::Order::Attack { target: 2 }));
+        b.agents[0].naval.land = 0;
+        assert!(b.acquisition_candidate(0, 1));
+    }
+
+    #[test]
+    fn equal_air_contacts_use_insertion_order_in_both_searches() {
+        let mut b = Battle::new(12, 10, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 1, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 5, 5),
+            u(3, SIDE_ENEMY, KIND_TANK, 5, 3),
+        ], open_map(12, 10));
+        assert!(b.configure(1, range_spec(8)));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        assert!(b.set_mobility(3, MOBILITY_FLY));
+        b.prepare_targeting_index();
+        assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), Some(2));
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(Some(2)));
     }
 
     #[test]

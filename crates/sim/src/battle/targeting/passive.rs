@@ -411,7 +411,7 @@ impl Battle {
     /// stride, just as Attack owns it until Guard actually takes over.
     pub(in crate::battle) fn guard_unavailable(&self, ui: usize) -> bool {
         let a = &self.agents[ui];
-        a.ingress_visit != 0 || a.scan.foot_attack != FootAttack::Inactive
+        a.motion.descent.is_some() || a.ingress_visit != 0 || a.scan.foot_attack != FootAttack::Inactive
     }
 
     pub(in crate::battle) fn visit_ground_guard(&mut self, i: usize) {

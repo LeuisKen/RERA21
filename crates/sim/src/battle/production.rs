@@ -367,16 +367,52 @@ impl Battle {
         self.register_arrival(id, report)
     }
 
-    /// Transfer a descending passenger to a real walkable ground slot.
-    pub fn land_paratrooper(&mut self, unit: Unit, mode: u8, spot: u8, report: u16) -> bool {
-        if unit.kind != KIND_INFANTRY || spot > 4 || !self.cell_playable(unit.x, unit.y)
-            || !self.reinforce_at(unit, mode, None, Some(report))
+    /// Unload once at the actual door position. A walking passenger keeps
+    /// its infantry slot and activation serial during the entire descent.
+    pub fn release_paratrooper(
+        &mut self, unit: Unit, mode: u8, spot: u8, height: u32, tracked: bool,
+        reports: &mut crate::time::BoardingReports,
+    ) -> Option<u64> {
+        if spot > 4 || !self.cell_playable(unit.x, unit.y)
+            || !self.spawn_foot_at(unit, mode, spot, false, Some(0))
         {
+            return None;
+        }
+        let a = self.agents.last_mut()?;
+        a.report_variant = reports.disembark().unwrap_or_default();
+        a.motion.descent = Some(if tracked && height >= super::AIR_TARGET_HEIGHT {
+            super::motion::Descent::Tracked
+        } else {
+            super::motion::Descent::Cell
+        });
+        a.motion.air_height = height;
+        Some(a.activation)
+    }
+
+    /// The transport no longer owns the passenger. A casualty terminates
+    /// its canopy without creating a replacement on the scheduled landing.
+    /// Return true only while this same living unit is still descending.
+    pub fn advance_paratrooper(&mut self, id: u32, altitude: u32) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        if self.units[i].hp <= 0 || !self.parachuting_at(i) {
             return false;
         }
-        self.infantry_release_at(unit.id, unit.x, unit.y);
-        self.infantry_claim_at(unit.id, unit.x, unit.y, Some(spot));
-        true
+        let a = &mut self.agents[i];
+        a.motion.air_height = altitude;
+        if altitude != 0 {
+            return true;
+        }
+        a.motion.descent = None;
+        if let Some(rate) = self.infantry_guard_ticks {
+            a.ground_guard = Some(super::targeting::GroundGuard::new(rate));
+            a.scan.visit = self.tick.saturating_add(1);
+        }
+        false
+    }
+
+    #[inline]
+    pub fn parachuting_at(&self, index: usize) -> bool {
+        self.agents.get(index).is_some_and(|a| a.motion.descent.is_some())
     }
 
     /// An unassigned recruit clears the doorway onto the nearest open ring.

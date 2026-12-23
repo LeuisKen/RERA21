@@ -1,4 +1,4 @@
-//! Physical range for ground vehicles. The grid identifies possible contacts,
+//! Physical range for ground weapons. The grid identifies possible contacts,
 //! including a moving unit that has reserved the next cell on its route.
 use super::super::{Battle, KIND_BASE, range_square};
 
@@ -63,6 +63,31 @@ impl VehicleReach {
 impl Battle {
     pub(in crate::battle) fn cell_reach_from(origin: [i32; 3], target: [i32; 3]) -> VehicleReach {
         VehicleReach::between(origin, target, None)
+    }
+
+    /// Resolve a surface shooter's range to a body above the terrain.
+    /// The slot controls the source point. Below the air threshold only
+    /// the range test uses ground Z; the projectile still sees the body.
+    pub(in crate::battle) fn elevated_reach(
+        &self, ai: usize, ti: usize, cell_rangefinding: bool,
+    ) -> Option<VehicleReach> {
+        let altitude = self.agents[ti].motion.air_height;
+        if altitude == 0 || self.agents[ai].mobility == super::super::MOBILITY_FLY
+            || self.agents[ai].motion.air_height != 0
+        {
+            return None;
+        }
+        let mut origin = self.object_center_256(ai);
+        if cell_rangefinding {
+            origin[0] = (origin[0] + 128).div_euclid(256) * 256;
+            origin[1] = (origin[1] + 128).div_euclid(256) * 256;
+            origin[2] = self.floor_at_offset(ai, (0, 0)).0;
+        }
+        let mut target = self.fire_target_position(ai, ti);
+        if !self.air_target(ti) {
+            target[2] = target[2].saturating_sub(altitude.min(i32::MAX as u32 / 2) as i32);
+        }
+        Some(VehicleReach::between(origin, target, None))
     }
 
     /// Cell-based weapons aim from the launcher's floor centre to the

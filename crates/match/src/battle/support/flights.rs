@@ -1,7 +1,7 @@
 //! A paradrop flies from an edge, releases from alternating doors and departs.
 //! Released troops own their descent independently of the transport.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use super::super::{UnitMeta, advance_next_id, configure_techno};
 use crate::rules::{ParadropEntry as CargoGroup, Rules};
@@ -15,6 +15,8 @@ const KIND_INFANTRY: u8 = 0;
 #[derive(Debug, PartialEq, Eq, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DescentView {
+    /// Same roster identity during the descent and after touchdown.
+    pub id: u32,
     pub type_id: String,
     pub side: u8,
     pub x: i32,
@@ -34,8 +36,6 @@ pub struct DescentView {
     /// Transport centre on the release visit, before steering and door offset.
     #[serde(skip)]
     pub(in crate::battle) source: (u32, [i32; 3]),
-    #[serde(skip)]
-    report: u16,
 }
 
 fn distance_fallen(age: u32, speed: u32) -> u64 {
@@ -70,7 +70,6 @@ impl DescentView {
 pub(super) struct Flights {
     active: Vec<Flight>,
     descents: Vec<DescentView>,
-    next_landing: Option<u32>,
     map: Option<Airspace>,
     edges: HashMap<u8, Edge>,
 }
@@ -334,7 +333,6 @@ impl Flights {
             return;
         }
         let tick = battle.tick_count();
-        let mut reserved = None;
         let mut index = 0;
         while index < self.active.len() {
             let f = &self.active[index];
@@ -377,10 +375,7 @@ impl Flights {
                     let near =
                         in_drop_range((x, y), f.target, rules.general.paradrop.radius_leptons);
                     let delay = if stage == Some(AirliftStage::Releasing) && near {
-                        let cells = reserved.get_or_insert_with(|| descent_cells(&self.descents));
-                        if let Some(drop) = release(battle, rules, cells, f, tick, centre) {
-                            self.next_landing =
-                                Some(self.next_landing.map_or(drop.end, |due| due.min(drop.end)));
+                        if let Some(drop) = release(battle, rules, meta, next_id, f, tick, centre) {
                             self.descents.push(drop);
                             f.cargo.count -= 1;
                             f.right = !f.right;
@@ -398,23 +393,9 @@ impl Flights {
             }
             index += 1;
         }
-        if self.next_landing.is_some_and(|due| due <= tick) {
-            self.descents.retain(|d| {
-                tick < d.end
-                    || !spawn_infantry(
-                        battle,
-                        rules,
-                        meta,
-                        next_id,
-                        &d.type_id,
-                        d.side,
-                        (d.x, d.y),
-                        d.spot,
-                        d.report,
-                    )
-            });
-            self.next_landing = self.descents.iter().map(|d| d.end).min();
-        }
+        // Iterate the active drops, never the whole roster. A killed
+        // passenger disappears on this visit, even before its landing time.
+        self.descents.retain(|d| battle.advance_paratrooper(d.id, d.altitude(tick)));
     }
 }
 
@@ -430,7 +411,8 @@ fn in_drop_range(plane: (i32, i32), target: (i32, i32), radius: u32) -> bool {
 fn release(
     battle: &mut Battle,
     rules: &Rules,
-    reserved: &mut BTreeSet<(i32, i32)>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
     f: &mut Flight,
     tick: u32,
     centre: [i32; 3],
@@ -440,22 +422,38 @@ fn release(
     // The door fixes the cell. A blocked outlet keeps this passenger aboard
     // until the next release visit, when the aircraft has moved on.
     let (x, y) = p;
-    let mobility = rules.get(&f.cargo.infantry)?.mobility;
+    let techno = rules.get(&f.cargo.infantry)?;
     if !battle.cell_playable(x, y)
-        || reserved.contains(&p)
-        || !battle.spawn_cell_open(x, y, mobility)
+        || !battle.spawn_cell_open(x, y, techno.mobility)
+        || !ensure_next_id(battle, meta, next_id)
     {
         return None;
     }
     let spot = battle.airlift_spot(x, y, (wx - x * 256, wy - y * 256))?;
-    reserved.insert((x, y));
     let height = height.max(0) as u32;
+    let id = *next_id;
+    let hp = techno.strength.max(1);
+    let unit = Unit { id, side: f.side, x, y, hp, kind: KIND_INFANTRY };
+    let activation = battle.release_paratrooper(
+        unit, techno.mobility, spot, height, rules.considered_aircraft(techno.index),
+        &mut f.reports,
+    )?;
+    *next_id += 1;
+    meta.insert(
+        id,
+        UnitMeta {
+            type_id: Some(techno.id.clone()),
+            max_hp: Some(hp),
+            sight: Some(techno.sight),
+        },
+    );
+    let _ = configure_techno(battle, id, techno);
     let fall_speed = rules.general.paradrop.fall_speed;
     let end = tick.saturating_add(DescentView::landing_delay(height, fall_speed));
     Some(DescentView {
         source: (f.plane, centre),
-        report: f.reports.disembark().unwrap_or_default(),
-        activation: battle.reserve_object_visit(),
+        id,
+        activation,
         held_at: None,
         type_id: f.cargo.infantry.clone(),
         side: f.side,
@@ -471,59 +469,8 @@ fn release(
     })
 }
 
-fn spawn_infantry(
-    battle: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    type_id: &str,
-    side: u8,
-    pos: (i32, i32),
-    spot: u8,
-    report: u16,
-) -> bool {
-    let Some(techno) = rules.get(type_id) else {
-        // Unknown type: drop the parachute rather than retry forever.
-        return true;
-    };
-    if techno.kind != KIND_INFANTRY {
-        return true;
-    }
-    if !ensure_next_id(battle, meta, next_id) {
-        return false;
-    }
-    let id = *next_id;
-    let hp = techno.strength.max(1);
-    let unit = Unit {
-        id,
-        side,
-        x: pos.0,
-        y: pos.1,
-        hp,
-        kind: KIND_INFANTRY,
-    };
-    if !battle.land_paratrooper(unit, techno.mobility, spot, report) {
-        return false;
-    }
-    meta.insert(
-        id,
-        UnitMeta {
-            type_id: Some(techno.id.clone()),
-            max_hp: Some(hp),
-            sight: Some(techno.sight),
-        },
-    );
-    let _ = configure_techno(battle, id, techno);
-    *next_id = next_id.saturating_add(1);
-    true
-}
-
-fn descent_cells(descents: &[DescentView]) -> BTreeSet<(i32, i32)> {
-    descents.iter().map(|d| (d.x, d.y)).collect()
-}
-
 fn has_nearby_drop_cell(battle: &Battle, target: (i32, i32)) -> bool {
-    find_drop_candidate(battle, target, &BTreeSet::new()).is_some()
+    find_drop_candidate(battle, target).is_some()
 }
 
 /// Chebyshev rings, then row-major order within each ring. A flying plane
@@ -531,7 +478,6 @@ fn has_nearby_drop_cell(battle: &Battle, target: (i32, i32)) -> bool {
 fn find_drop_candidate(
     battle: &Battle,
     target: (i32, i32),
-    reserved: &BTreeSet<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     let (tx, ty) = target;
     for r in 0..=battle.map_width().max(battle.map_height()) {
@@ -543,7 +489,7 @@ fn find_drop_candidate(
             }) {
                 let x = tx.saturating_add(dx);
                 let y = ty.saturating_add(dy);
-                if !reserved.contains(&(x, y)) && battle.can_place(x, y, 1, 1) {
+                if battle.can_place(x, y, 1, 1) {
                     return Some((x, y));
                 }
             }
@@ -554,15 +500,14 @@ fn find_drop_candidate(
 
 /// Engine requires ids strictly above the live field max; bump stale counters first.
 fn ensure_next_id(battle: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut u32) -> bool {
-    let mut max_id = 0u32;
-    for u in battle.units() {
-        max_id = max_id.max(u.id);
-    }
+    // Detached cargo may have a higher id than the sorted live table.
+    // The metadata table is sparse and may retain casualty records.
+    let mut max_id = battle.units().last().map_or(0, |u| u.id);
     for (_, u) in battle.passengers() {
         max_id = max_id.max(u.id);
     }
-    for &id in meta.keys() {
-        max_id = max_id.max(id);
+    if *next_id <= max_id || meta.contains_key(next_id) {
+        max_id = max_id.max(meta.keys().copied().max().unwrap_or(0));
     }
     if *next_id <= max_id {
         if max_id == u32::MAX {
@@ -986,7 +931,7 @@ mod tests {
             from_x: 24,
             from_y: 24,
             spot: 4,
-            report: 0,
+            id: 6,
             source: (5, [6144, 6144, 1500]),
             activation: 1,
             held_at: None,
@@ -1026,7 +971,7 @@ mod tests {
             from_x: 2,
             from_y: 2,
             spot: 4,
-            report: 0,
+            id: 6,
             source: (5, [6144, 6144, 1500]),
             activation: 0,
             held_at: None,
@@ -1209,6 +1154,35 @@ mod tests {
     }
 
     #[test]
+    fn paratrooper_killed_during_descent_never_respawns_at_touchdown() {
+        let rules = paradrop_rules();
+        let (mut b, mut meta, mut next) = battle_host();
+        let mut flights = Flights::default();
+        assert!(flights.launch(1, (8, 8), &[team(1)], &mut b, &rules, &mut meta, &mut next));
+        for _ in 0..300 {
+            b.tick();
+            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            if !flights.descents.is_empty() {
+                break;
+            }
+        }
+        let first = flights.descents[0].clone();
+        assert_eq!(unit_pos(&b, first.id), Some((first.x, first.y)));
+        assert_eq!(b.unit_sub_cell(first.id), Some(first.spot));
+        assert_eq!(meta[&first.id].type_id.as_deref(), Some("E1"));
+        b.scenario_destroy(&[first.id]);
+        b.tick();
+        flights.tick(&mut b, &rules, &mut meta, &mut next);
+        assert!(flights.descents.is_empty());
+        while b.tick_count() <= first.end {
+            b.tick();
+            flights.tick(&mut b, &rules, &mut meta, &mut next);
+        }
+        assert!(!unit_alive(&b, first.id));
+        assert!(b.units().iter().all(|u| u.kind != KIND_INFANTRY));
+    }
+
+    #[test]
     fn aircraft_loss_cancels_only_unreleased_cargo_and_spares_other_sorties() {
         let rules = paradrop_rules();
         let (mut b, mut meta, mut next) = battle_host();
@@ -1223,6 +1197,7 @@ mod tests {
             }
         }
         let first = flights.descents[0].clone();
+        assert_eq!(unit_pos(&b, first.id), Some((first.x, first.y)));
         b.scenario_destroy(&[plane]);
         while b.tick_count() <= first.end {
             b.tick();
@@ -1232,6 +1207,8 @@ mod tests {
             b.units().iter().filter(|u| u.kind == KIND_INFANTRY).count(),
             1
         );
+        assert_eq!(unit_pos(&b, first.id), Some((first.x, first.y)));
+        assert_eq!(b.unit_sub_cell(first.id), Some(first.spot));
         assert!(flights.active.is_empty() && flights.descents.is_empty());
     }
 }

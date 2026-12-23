@@ -94,7 +94,7 @@ pub use control::status::GrapplePose;
 pub use control::{
     CombatDamage, ControlChange, ControlLoad, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
 };
-pub use detection::{PsychicLine, RadarEventKind, RadarPulse};
+pub use detection::{RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
@@ -1091,6 +1091,9 @@ impl Battle {
             events: events::new_hub(),
         };
         battle.sync_binding_rows();
+        if let Some(last) = battle.units.last() {
+            battle.reserve_flight_ids_through(last.id);
+        }
         // Opening roster: default loco / ability rows (id 0 is never a living unit).
         let opening: Vec<(u32, u8, u8)> = battle
             .units
@@ -1397,9 +1400,8 @@ impl Battle {
         }
     }
 
-    /// An airborne passenger enters the active order at release, before
-    /// there is a ground unit row to hold its visit serial. Synchronous
-    /// sessions without a visit pass use zero throughout.
+    /// A unit enters the active order once, including passengers released at
+    /// altitude. Synchronous sessions without a visit pass use zero throughout.
     pub fn reserve_object_visit(&mut self) -> u64 {
         let serial = self.order_bank.next_activation;
         if serial != 0 {
@@ -1508,6 +1510,10 @@ impl Battle {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
             return;
         }
+        // A parachuting infantryman cannot switch to a ground death
+        // sequence. Its explosion occurs at the passenger's live altitude.
+        let falling = self.parachuting_at(ui);
+        let infantry_code = if falling { 3 } else { infantry_code };
         match self.units[ui].kind {
             KIND_INFANTRY if infantry_code != 0 => {
                 let infantry_code = if infantry_code == 9 && !self.can_mutate_infantry(ui) {
@@ -1517,8 +1523,13 @@ impl Battle {
                 };
                 // A stride reserves its destination before crossing the cell
                 // boundary. Freeze the contact point while the walker exists.
-                let (position, deck) = self.surface_position_at(ui);
-                let grounded = !deck && self.agents[ui].motion.bridge_fall < 30;
+                let (mut position, deck) = self.surface_position_at(ui);
+                if falling {
+                    position[2] = position[2].saturating_add(
+                        i32::try_from(self.agents[ui].motion.air_height).unwrap_or(i32::MAX),
+                    );
+                }
+                let grounded = !falling && !deck && self.agents[ui].motion.bridge_fall < 30;
                 let clip = self.emit_death_effect(infantry_code, position, grounded);
                 let kind = if infantry_code == 9 {
                     // The animation owns the replacement. Keep its house and
@@ -1542,6 +1553,12 @@ impl Battle {
                 let agent = &self.agents[ui];
                 if agent.mobility == MOBILITY_FLY {
                     if agent.naval.missile_spawn {
+                        let type_key = self.abilities.rows.get(ui).map_or(0, |row| row.type_key);
+                        if agent.naval.rocket_key != 0 && type_key != 0 {
+                            let position = self.object_center_256(ui);
+                            self.admit_loss_at(type_key, self.units[ui], position);
+                            self.emit_surface_loss(ui, CombatVisualKind::AirLoss { type_key }, position, false);
+                        }
                         return;
                     }
                     if agent.naval.crash_left != 0 {
@@ -1685,6 +1702,10 @@ impl Battle {
             mix(u.x as u32);
             mix(u.y as u32);
             mix(u.hp as u32);
+            if let Some(layer) = a.motion.descent {
+                mix(a.motion.air_height);
+                mix(u32::from(layer == motion::Descent::Tracked));
+            }
             mix((u32::from(a.move_cooldown) << 16) | u32::from(a.cooldown));
             let words = match a.order {
                 Order::Idle => [0, 0, 0],
@@ -1704,6 +1725,7 @@ impl Battle {
                 mix(word);
             }
         }
+        self.stamp_rockets(&mut mix);
         if let Some(grid) = self.terrain_grid() {
             for piece in grid.objects() {
                 mix(piece.x as u32);
@@ -2931,7 +2953,9 @@ impl Battle {
         } else {
             ((0, 0), None)
         };
-        if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
+        if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0
+            || self.parachuting_at(ui)
+        {
             return;
         }
         if self.offline_at(ui) || self.chrono_frozen(ui) || self.grip_blocks_action(ui) {
@@ -3265,8 +3289,8 @@ impl Battle {
         // fully configured matches (use manage_skirmish_end + finish_skirmish).
         let mut player = false;
         let mut enemy = false;
-        for u in &self.units {
-            if u.hp <= 0 || u.side == SIDE_NEUTRAL {
+        for (i, u) in self.units.iter().enumerate() {
+            if u.hp <= 0 || u.side == SIDE_NEUTRAL || self.rocket_aircraft_at(i) {
                 continue;
             }
             if self.skirmish_configured() {
@@ -3666,7 +3690,7 @@ impl Battle {
 
     fn has_weapon(&self, ui: usize) -> bool {
         // A disarm tool must never participate in automatic fire.
-        if self.agents[ui].special.engineer {
+        if self.parachuting_at(ui) || self.agents[ui].special.engineer {
             return false;
         }
         if self.agents[ui].special.capacity > 0 {
@@ -3694,7 +3718,7 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        if self.bunker_vehicle_link(target).is_some()
+        if self.parachuting_at(attacker) || self.bunker_vehicle_link(target).is_some()
             || self.grip_blocks_action(attacker) || self.agents[attacker].motion.bridge_fall != 0
             || self.carried_by_magnet(self.units[attacker].id)
             || self.agents[target].motion.bridge_fall != 0 || self.factory_delivering(attacker)
@@ -3723,6 +3747,12 @@ impl Battle {
     /// terrain levels. Keep that reservation independent of weapon selection.
     fn air_target(&self, ui: usize) -> bool {
         let a = &self.agents[ui];
+        if a.naval.rocket_key != 0 {
+            return self.rocket_is_high(ui);
+        }
+        if a.motion.descent.is_some() {
+            return a.motion.air_height >= AIR_TARGET_HEIGHT;
+        }
         a.mobility == MOBILITY_FLY
             && (a.motion.air_height >= AIR_TARGET_HEIGHT
                 || (a.motion.jet == 0 && self.airfield.yaw(self.units[ui].id).is_none()))
@@ -3858,6 +3888,12 @@ impl Battle {
                         return spot == (self.units[attacker].x, self.units[attacker].y);
                     }
                     let gun = &self.agents[attacker].ballistics[usize::from(slot)];
+                    if let Some(reach) = self.elevated_reach(attacker, target, gun.cell_rangefinding) {
+                        return !(gun.cell_rangefinding && self.is_walking_infantry(attacker)
+                            && self.agents[attacker].move_cooldown != 0)
+                            && reach.allows(weapon.range_256, minimum, gun.style == 1)
+                            && self.has_clear_shot(attacker, target, *gun);
+                    }
                     if gun.cell_rangefinding && self.is_walking_infantry(attacker) {
                         return self.agents[attacker].move_cooldown == 0
                             && self.cell_weapon_reach(attacker, target)
@@ -3900,15 +3936,18 @@ impl Battle {
         }
     }
 
-    /// Selected weapon slot's [`Ballistics::minimum_256`] (primary 0 / secondary 1).
+    fn selected_ballistics(&self, attacker: usize, target: usize) -> Option<&Ballistics> {
+        let agent = &self.agents[attacker];
+        let slot = if agent.special.capacity == 0 && agent.spec.is_some() {
+            usize::from(self.select_engage_weapon(attacker, target)?.0)
+        } else {
+            0
+        };
+        Some(&agent.ballistics[slot])
+    }
+
     fn selected_ballistics_minimum(&self, attacker: usize, target: usize) -> u32 {
-        match self.agents[attacker].spec.as_ref() {
-            Some(_) => match self.select_engage_weapon(attacker, target) {
-                Some((slot, _)) => self.agents[attacker].ballistics[usize::from(slot)].minimum_256,
-                None => 0,
-            },
-            None => self.agents[attacker].ballistics[0].minimum_256,
-        }
+        self.selected_ballistics(attacker, target).map_or(0, |gun| gun.minimum_256)
     }
 
     /// Use the same distance and endpoint as the selected weapon's fire gate.
@@ -3916,15 +3955,19 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        let minimum = if self.agents[attacker].special.capacity > 0 {
-            self.agents[attacker].ballistics[0].minimum_256
-        } else {
-            self.selected_ballistics_minimum(attacker, target)
-        };
-        if minimum != 0 && self.is_ground_drive(attacker) && self.agents[attacker].special.capacity == 0 {
-            return self.vehicle_reach(attacker, target).below_minimum(minimum);
+        let Some(gun) = self.selected_ballistics(attacker, target) else { return false };
+        let minimum = gun.minimum_256;
+        if minimum == 0 { return false; }
+        let agent = &self.agents[attacker];
+        if agent.special.capacity == 0 {
+            if let Some(reach) = self.elevated_reach(attacker, target, gun.cell_rangefinding) {
+                return reach.below_minimum(minimum);
+            }
+            if self.is_ground_drive(attacker) {
+                return self.vehicle_reach(attacker, target).below_minimum(minimum);
+            }
         }
-        if minimum != 0 && self.agents[attacker].motion.jet != 0 && self.agents[attacker].motion.air_height != 0 {
+        if agent.motion.jet != 0 && agent.motion.air_height != 0 {
             return self.jet_range(attacker, target).0 < u64::from(minimum).pow(2);
         }
         weapon_below_minimum(minimum, dist_cells)
@@ -3951,7 +3994,7 @@ impl Battle {
 
     fn unit_mobile(&self, ui: usize) -> bool {
         if self.offline_at(ui) || self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0
-            || self.bunker_vehicle_link(ui).is_some()
+            || self.parachuting_at(ui) || self.bunker_vehicle_link(ui).is_some()
         {
             return false;
         }

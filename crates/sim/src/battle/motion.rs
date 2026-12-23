@@ -79,12 +79,22 @@ impl Rock {
     }
 }
 
+/// A parachuting foot unit remains in the cell list even when its altitude
+/// requires an anti-air weapon. Only types marked as aircraft also participate
+/// in the aircraft search pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Descent {
+    Cell,
+    Tracked,
+}
+
 /// Per-agent scaled stride + compact locomotor runtime.
 /// `scale == 0` means legacy move periods.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Motion {
     /// Altitude relative to the surface below the unit, in leptons.
     pub air_height: u32,
+    pub(super) descent: Option<Descent>,
     /// Remaining height above the floor while falling through a broken span.
     /// This does not reserve an aircraft cell or enable flight controls.
     pub bridge_fall: u16,
@@ -324,6 +334,7 @@ impl Battle {
         let last_tile = self.agents[i].motion.last_tile;
         self.agents[i].motion = Motion {
             air_height: self.agents[i].motion.air_height,
+            descent: self.agents[i].motion.descent,
             bridge_fall: self.agents[i].motion.bridge_fall,
             jet: self.agents[i].motion.jet,
             rotor_frame: self.agents[i].motion.rotor_frame,

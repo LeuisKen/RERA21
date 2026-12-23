@@ -794,7 +794,7 @@ impl Decor {
     /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.
     /// Ground lamps still run when `items` is empty.
     pub fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-        self.paint_items(c, land, cam, state, None, None).paint_before(c, i32::MAX, None);
+        self.paint_items(c, land, cam, state, None, None, None).paint_before(c, i32::MAX, None);
         self.draw_lights(c, land, cam, Some(state));
     }
 
@@ -812,7 +812,7 @@ impl Decor {
         state: &BattleResponse,
         light: crate::lighting::FrameLight<'_>,
     ) {
-        self.paint_items(c, land, cam, state, Some(light), None).paint_before(c, i32::MAX, None);
+        self.paint_items(c, land, cam, state, Some(light), None, None).paint_before(c, i32::MAX, None);
     }
 
     /// Draw a view with no shroud, including previews outside a battle.
@@ -916,6 +916,7 @@ impl Decor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_items(
         &self,
         c: &mut Canvas,
@@ -924,11 +925,13 @@ impl Decor {
         state: &BattleResponse,
         light: Option<crate::lighting::FrameLight<'_>>,
         session: Option<&BattleSession>,
+        surface: Option<&std::sync::Arc<crate::terrain::occlusion::Surface>>,
     ) -> Decks<'_> {
         let mut decks = Decks::default();
         decks.origin = cam.1 - ORIGIN_Y;
         decks.scroll_y = decks.origin - self.bridges.depth_origin;
         decks.scenery.begin_scene(decks.scroll_y);
+        decks.scenery.surface = surface.cloned();
         decks.left = cam.0 - ORIGIN_X;
         if self.items.is_empty() && session.is_none() {
             return decks;
@@ -5021,7 +5024,7 @@ UseNormalLight=yes\nShadow=no\n",
             let point = (ORIGIN_X, ORIGIN_Y + bridges::origin_y(24));
             let bg = [7, 7, 7, 255];
             canvas.clear(bg);
-            let mut decks = decor.paint_items(&mut canvas, &land, cam, state, None, session);
+            let mut decks = decor.paint_items(&mut canvas, &land, cam, state, None, session, None);
             let covered = decks.paint_before(&mut canvas, i32::MAX, Some(point));
             assert_eq!(pixel_at(&canvas, point.0, point.1) != bg, covered);
             covered
@@ -5157,7 +5160,7 @@ UseNormalLight=yes\nShadow=no\n",
         let ground = [0, 0, 80, 255];
         c.clear(ground);
         let cam = land.world(2, 2);
-        let mut decks = decor.paint_items(&mut c, &land, cam, &state_depleted(vec![]), None, None);
+        let mut decks = decor.paint_items(&mut c, &land, cam, &state_depleted(vec![]), None, None, None);
         let (sx, sy) = (ORIGIN_X, ORIGIN_Y - 16);
         let (lx, ly) = land.world(4, 4);
         assert_eq!(pixel_at(&c, ORIGIN_X + lx - cam.0, ORIGIN_Y + ly - cam.1), rgba8(63, 0, 0));

@@ -701,13 +701,13 @@ impl Battle {
                 removed.insert((x,y), (high, height));
             }
         }
-        // The fourth structural strip does not carry traffic. Unlanded
-        // parachutes and aircraft do not occupy either traffic layer.
+        // The fourth structural strip does not carry traffic. A descending
+        // body is not supported by the deck even when it has a cell slot.
         for ui in 0..self.units.len() {
             let unit = self.units[ui];
             let a = &self.agents[ui];
             if unit.hp <= 0 || unit.kind == KIND_BASE || a.mobility == MOBILITY_FLY
-                || a.motion.bridge_fall != 0 {
+                || a.motion.bridge_fall != 0 || a.motion.descent.is_some() {
                 continue;
             }
             let Some(&(high,height)) = removed.get(&(unit.x,unit.y)) else { continue };

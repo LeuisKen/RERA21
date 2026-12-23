@@ -18,7 +18,8 @@ impl Battle {
     }
 
     pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
-        (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
+        !self.parachuting_at(ui)
+            && (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
             && self.berth_allows_attack(ui, ti)
     }
 
@@ -50,6 +51,7 @@ impl Battle {
         if u.side != SIDE_PLAYER
             || u.hp <= 0
             || a.motion.bridge_fall != 0
+            || a.motion.descent.is_some()
             || a.special.engineer
             || a.special.capacity > 0
             || a.mobility == MOBILITY_FLY

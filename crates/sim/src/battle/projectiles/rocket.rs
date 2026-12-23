@@ -2,13 +2,29 @@
 //! Ordinary rounds do not carry a flight controller.
 use super::{
     Battle, Flight, MissileSample,
-    guidance::{Course, SCALE, bearing, phase_wave},
+    guidance::{Course, SCALE, bearing, phase_wave, wave},
 };
 use alloc::vec::Vec;
+use crate::battle::{AIR_TARGET_HEIGHT, KIND_TANK, MOBILITY_FLY, Unit, UnitSpec};
+use crate::battle::turret::DriveTurn;
+use crate::map::terrain::Cell;
+
+mod aircraft;
 
 /// Pitch and turn rate are 8192ths of a revolution. Height and length are leptons.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RocketRules {
+    /// One-based aircraft type in the session catalog, or zero when unlisted.
+    pub type_key: u16,
+    /// The child aircraft owns its armour and health independently of the hull.
+    pub strength: i32,
+    pub armor: u8,
+    pub sight: u16,
+    pub dont_score: bool,
+    pub immune_psionics: bool,
+    pub ignore_auto: bool,
+    /// Vertical launchers use the ordinary height gate, even with a running motor.
+    pub height_gated: bool,
     pub count: u8,
     pub pause: u16,
     pub tilt: u16,
@@ -16,6 +32,10 @@ pub struct RocketRules {
     pub initial: i16,
     pub final_pitch: i16,
     pub turn: u16,
+    /// Signed Q8 remainder after rounding the pitch step to a phase bin.
+    pub turn_fraction: i8,
+    /// Aircraft yaw rate in 256ths of a turn per tick. Zero snaps to the new bearing.
+    pub rot: u8,
     pub altitude: u16,
     pub body: u16,
     pub lazy: bool,
@@ -71,6 +91,7 @@ impl Rack {
 pub(super) struct Rockets {
     live: Vec<Rocket>,
     free: Vec<u32>,
+    next_id: u32,
 }
 
 impl Rockets {
@@ -87,21 +108,26 @@ impl Rockets {
 
 #[derive(Clone, Copy)]
 struct Rocket {
+    /// Stable roster id from ignition until detonation. Independent of rack reuse.
+    aircraft: u32,
     kind: RocketRules,
     launched: u32,
     position: [i32; 3],
     target: [i32; 3],
     ceiling: i32,
-    heading: i32,
-    pitch: i32,
+    heading: u16,
+    yaw: DriveTurn,
+    pitch_q8: i32,
     speed: i32,
     cap: i32,
     acceleration: i32,
     cruise_distance: i32,
+    diving: bool,
 }
 
-fn direction(angle: i32) -> (i64, i64) {
-    phase_wave(angle.rem_euclid(8192) as usize)
+fn direction(phase_q8: i32) -> (i64, i64) {
+    let phase = (phase_q8 + 128).div_euclid(256);
+    phase_wave(phase.rem_euclid(8192) as usize)
 }
 
 impl RocketRules {
@@ -116,10 +142,33 @@ impl RocketRules {
 }
 
 impl Rocket {
+    fn azimuth(&self) -> (i64, i64) {
+        let (s, c) = wave(self.yaw.sample(self.heading) as i16);
+        (c, -s)
+    }
+
     fn direction(self) -> [i64; 3] {
-        let (sy, cy) = direction(self.heading);
-        let (sz, cz) = direction(self.pitch);
+        let (cy, sy) = self.azimuth();
+        let (sz, cz) = direction(self.pitch_q8);
         [cy * cz / SCALE, sy * cz / SCALE, sz]
+    }
+
+    // The motor and the warhead project along the same axis. Quantize
+    // horizontal reach first, then truncate the absolute world coordinates.
+    fn along_axis(&self, length: i32) -> [i32; 3] {
+        let (s, c) = direction(self.pitch_q8);
+        let reach = c * i64::from(length) / SCALE;
+        let (x, y) = self.azimuth();
+        let offset = [x * reach, y * reach, s * i64::from(length)];
+        core::array::from_fn(|axis| {
+            let bias = if axis < 2 { 128 } else { 0 };
+            let world = i64::from(self.position[axis]) + bias;
+            ((world * SCALE + offset[axis]) / SCALE - bias) as i32
+        })
+    }
+
+    fn nose(&self) -> [i32; 3] {
+        self.along_axis(i32::from(self.kind.body))
     }
 
     fn sample(self, tick: u32, from: u32, slot: u8) -> MissileSample {
@@ -138,63 +187,85 @@ impl Rocket {
         }
     }
 
-    fn advance(&mut self, tick: u32) -> bool {
+    fn advance(&mut self, tick: u32, surface: Option<Cell>) -> bool {
         let k = self.kind;
         let t = tick.saturating_sub(self.launched);
         let Some(age) = t.checked_sub(k.tilt_start()) else { return false };
         if t < k.motor_start() {
-            self.pitch = i32::from(k.initial)
-                + ((i64::from(k.final_pitch - k.initial) * i64::from(age)) / i64::from(k.tilt))
+            self.pitch_q8 = i32::from(k.initial) * 256
+                + ((i64::from(k.final_pitch - k.initial) * 256 * i64::from(age)) / i64::from(k.tilt))
                     as i32;
-            self.position[2] += i32::from(k.raise);
+            // A vertical tube spends the final preparation visit igniting.
+            if t + 1 < k.motor_start() {
+                self.position[2] += i32::from(k.raise);
+            }
             return false;
         }
         let [dx, dy, dz] = core::array::from_fn(|axis| {
             i64::from(self.target[axis]) - i64::from(self.position[axis])
         });
         let distance = (dx * dx + dy * dy).isqrt() as i32;
-        let turn = i32::from(k.turn).max(1);
-        // A boost follows the launch rail in both axes. In particular,
-        // a broadside ship must not yaw the ascending round at its target.
-        // Once level-off has begun, descending below the ceiling is terminal.
-        let boosting = self.cruise_distance == 0 && self.position[2] < self.ceiling;
-        if !boosting && distance != 0 {
-            let desired = 2048 - i32::from(bearing(dy, dx)) / 8;
-            let delta = (desired - self.heading + 4096).rem_euclid(8192) - 4096;
-            self.heading = (self.heading + delta.clamp(-turn, turn)).rem_euclid(8192);
-        }
-        self.speed = if self.acceleration == 0 {
-            self.cap
-        } else {
-            (self.speed + self.acceleration).min(self.cap)
-        };
-        if boosting {
-            self.pitch = i32::from(k.final_pitch);
-        } else {
-            self.cruise_distance = self.cruise_distance.max(distance).max(1);
-            let goal = (2048 - i32::from(bearing(dz, i64::from(distance))) / 8).clamp(-2048, 2048);
-            let desired = if k.lazy {
-                goal + ((i64::from(i32::from(k.final_pitch) - goal) * i64::from(distance))
-                    / i64::from(self.cruise_distance)) as i32
-            } else if i64::from(distance) <= -dz {
-                goal
+        let turn = (i32::from(k.turn) * 256 + i32::from(k.turn_fraction)).max(0);
+        let [x, y, z] = self.position;
+        let floor = surface.map_or(0, |c| {
+            c.surface_z(false, (x + 128).rem_euclid(256) - 128, (y + 128).rem_euclid(256) - 128)
+        });
+        self.yaw.advance();
+        if !self.diving {
+            self.speed = if self.acceleration == 0 {
+                self.cap
             } else {
-                0
+                (self.speed + self.acceleration).min(self.cap)
             };
-            self.pitch += (desired - self.pitch).clamp(-turn, turn);
-            // The nose, not the centre of the model, contacts the target.
-            let reach = i64::from(k.body) + i64::from(self.speed / 256);
-            if dx * dx + dy * dy + dz * dz <= reach * reach {
+        }
+        if self.cruise_distance == 0 {
+            // The climb visit still travels along the launch rail. Levelling
+            // begins on the next visit, after crossing the local altitude.
+            self.pitch_q8 = i32::from(k.final_pitch) * 256;
+            let ceiling = surface.map_or(self.ceiling, |_| floor + i32::from(k.altitude));
+            if z >= ceiling {
+                self.cruise_distance = distance.max(1);
+            }
+        } else {
+            if z <= floor {
                 return true;
             }
+            // Test the current nose before changing pitch or advancing.
+            // A bridge over the destination's floor presents its deck.
+            if k.lazy || self.diving {
+                let nose = self.nose()[2];
+                if nose <= self.target[2] || surface.is_some_and(|c| {
+                    c.is_high_bridge() && c.surface_z(false, 0, 0) == self.target[2]
+                        && nose <= c.surface_z(true, 0, 0)
+                }) {
+                    return true;
+                }
+                let goal = if distance == 0 {
+                    -2048
+                } else {
+                    (2048 - i32::from(bearing(dz, i64::from(distance))) / 8).clamp(-2048, 2048)
+                } * 256;
+                if k.lazy {
+                    self.pitch_q8 = goal + ((i64::from(i32::from(k.final_pitch) * 256 - goal) * i64::from(distance))
+                        / i64::from(self.cruise_distance)) as i32;
+                } else {
+                    self.pitch_q8 += (goal - self.pitch_q8).clamp(-turn, turn);
+                }
+            }
+            if !self.diving {
+                if !k.lazy {
+                    self.pitch_q8 = (self.pitch_q8 - turn).max(0);
+                    self.diving = i64::from(distance) <= -dz;
+                }
+                let desired = bearing(-dy, dx) as u16;
+                if desired != self.heading {
+                    self.yaw = DriveTurn::begin(self.yaw.sample(self.heading), desired, u16::from(k.rot) * 45);
+                    self.heading = desired;
+                }
+            }
         }
-        let step = self
-            .direction()
-            .map(|n| (n * i64::from(self.speed) / (SCALE * 256)) as i32);
-        for (pos, delta) in self.position.iter_mut().zip(step) {
-            *pos = pos.saturating_add(delta);
-        }
-        self.cruise_distance != 0 && step[2] < 0 && self.position[2] <= self.target[2]
+        self.position = self.along_axis(self.speed / 256);
+        false
     }
 }
 
@@ -237,39 +308,81 @@ impl Battle {
     ) -> u32 {
         self.projectiles.racks.get_mut(&id).expect("reserved rail").fire(index, self.tick, kind);
         self.projectiles.rockets.launch(Rocket {
+            aircraft: 0,
             kind,
             launched: self.tick,
             position: origin,
             target,
             ceiling: floor + i32::from(kind.altitude),
-            heading: (-2048 - i32::from(yaw) * 8192 / (360 * 32)).rem_euclid(8192),
-            pitch: i32::from(kind.initial),
+            heading: DriveTurn::heading(yaw),
+            yaw: DriveTurn::default(),
+            pitch_q8: i32::from(kind.initial) * 256,
             speed: 0,
             cap: i32::from(gun.speed_256) * 256,
             acceleration: i32::from(gun.acceleration_q8),
             cruise_distance: 0,
+            diving: false,
         })
     }
 
     pub(super) fn rocket_sample(&self, flight: &Flight) -> Option<MissileSample> {
         let rocket = self.projectiles.rockets.live.get(flight.rocket.checked_sub(1)? as usize)?;
+        if rocket.aircraft != 0 && self.index_of(rocket.aircraft).is_none_or(|i| self.units[i].hp <= 0) {
+            return None;
+        }
         Some(rocket.sample(self.tick, flight.from_id, flight.slot))
     }
 
     pub(super) fn fly_rocket(&mut self, flight: &mut Flight) -> Course {
-        let rocket = &mut self.projectiles.rockets.live[(flight.rocket - 1) as usize];
-        let hit = rocket.advance(self.tick);
+        let slot = (flight.rocket - 1) as usize;
+        let [x, y, _] = self.projectiles.rockets.live[slot].position;
+        let surface = self.terrain_grid()
+            .and_then(|g| g.get((x + 128).div_euclid(256), (y + 128).div_euclid(256))).copied();
+        let rocket = &mut self.projectiles.rockets.live[slot];
+        let hit = rocket.advance(self.tick, surface);
         let x = rocket.position[0].saturating_add(128).div_euclid(256);
         let y = rocket.position[1].saturating_add(128).div_euclid(256);
         let outside = x < 0 || y < 0 || x >= self.width || y >= self.height;
-        if !hit && !outside {
+        let aircraft = rocket.aircraft;
+        let airborne = rocket.speed > 0 && rocket.kind.strength > 0;
+        let index = (aircraft != 0).then(|| self.index_of(aircraft)).flatten();
+        let intercepted = aircraft != 0 && index.is_none_or(|i| self.units[i].hp <= 0);
+        if !hit && !outside && !intercepted {
+            if airborne {
+                self.track_rocket(flight, index, x, y);
+            }
             return Course::Flying;
         }
+        if let Some(i) = index.filter(|_| !intercepted) {
+            self.expire_combat_target(aircraft);
+            self.units[i].hp = 0;
+        }
+        let rocket = &self.projectiles.rockets.live[slot];
         flight.flight = self
             .tick
             .saturating_sub(rocket.launched)
             .min(u32::from(u16::MAX)) as u16;
-        flight.contact_point = Some(rocket.target);
+        // Both normal and intercepted warheads explode at their actual nose.
+        // A still-live target does not pull the explosion back to its centre.
+        let nose = rocket.nose();
+        flight.contact_point = Some(nose);
+        flight.aim_x = nose[0].saturating_add(128).div_euclid(256);
+        flight.aim_y = nose[1].saturating_add(128).div_euclid(256);
+        if intercepted || !self.index_of(flight.to_id).is_some_and(|i| {
+            self.units[i].hp > 0 && self.unit_covers_cell(i, flight.aim_x, flight.aim_y)
+        }) {
+            flight.to_id = 0;
+            flight.collision = super::ImpactCollision::None;
+        }
+        if intercepted {
+            flight.targets = super::TARGETS_ALL;
+        }
+        let floor = self.ground_aim_point(flight.aim_x, flight.aim_y)[2];
+        if nose[2].saturating_sub(floor) > i32::from(flight.spread_256) {
+            flight.wall = false;
+            flight.wall_absolute = false;
+            flight.wood = false;
+        }
         self.projectiles.rockets.free.push(flight.rocket);
         if outside {
             Course::Expired
@@ -282,6 +395,76 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descending_round() -> Rocket {
+        Rocket {
+            aircraft: 0,
+            kind: RocketRules { body: 128, turn: 65, ..Default::default() },
+            launched: 0,
+            position: [768, 768, 101],
+            target: [790, 768, 0],
+            ceiling: 768,
+            heading: DriveTurn::heading(270 * 32),
+            yaw: DriveTurn::default(),
+            pitch_q8: -1024 * 256,
+            speed: 32 * 256,
+            cap: 32 * 256,
+            acceleration: 0,
+            cruise_distance: 2048,
+            diving: true,
+        }
+    }
+
+    #[test]
+    fn terminal_contact_samples_the_nose_before_steering_and_ignores_planar_proximity() {
+        let mut r = descending_round();
+        // Already closer than one body length, but the nose is still clear.
+        assert_eq!(r.nose(), [858, 768, 10]);
+        assert!(!r.advance(1, None));
+        let point = r.nose();
+        assert!(point[2] < 0 && point[0] > r.target[0]);
+        assert!(r.advance(2, None));
+        assert_eq!(r.nose(), point);
+    }
+
+    #[test]
+    fn bridge_contact_requires_the_destination_to_share_the_cell_floor() {
+        let bridge = Cell {
+            bridge: crate::map::terrain::BridgeDeck::High,
+            bridge_elev: 4,
+            ..Cell::default()
+        };
+        let mut r = descending_round();
+        r.position[2] = bridge.surface_z(true, 0, 0) + 60;
+        assert!(r.nose()[2] < bridge.surface_z(true, 0, 0));
+        assert!(r.advance(1, Some(bridge)));
+        r.target[2] += 104;
+        assert!(!r.advance(1, Some(bridge)));
+    }
+
+    #[test]
+    fn pitch_and_yaw_have_independent_rates_and_a_dive_keeps_its_course() {
+        let mut r = descending_round();
+        r.position[2] = 768;
+        r.target = [768, 3072, 0];
+        r.diving = false;
+        r.pitch_q8 = 1024 * 256;
+        r.kind.turn_fraction = 67;
+        r.kind.rot = 4;
+        let mut snap = r;
+        snap.kind.rot = 0;
+        assert!(!r.advance(1, None));
+        assert!(!snap.advance(1, None));
+        assert_eq!(r.pitch_q8, 1024 * 256 - 65 * 256 - 67);
+        assert_eq!(r.pitch_q8, snap.pitch_q8);
+        assert!(r.position[0] > snap.position[0] && r.position[1] < snap.position[1]);
+        r.diving = true;
+        let course = r.heading;
+        r.target[0] += 1024;
+        assert!(!r.advance(2, None));
+        assert_eq!(r.heading, course);
+    }
+
     #[test]
     fn salvo_replaces_both_children_before_starting_another_attack() {
         let kind = RocketRules { count: 2, release: 80, regen: 80, ..Default::default() };
@@ -306,6 +489,7 @@ mod tests {
             (20, 100, 2048, 2048, 1, false),
         ] {
             let mut r = Rocket {
+                aircraft: 0,
                 kind: RocketRules {
                     pause,
                     tilt,
@@ -321,34 +505,36 @@ mod tests {
                 position: [0, 0, 0],
                 target: [12 * 256, -6 * 256, 0],
                 ceiling: 768,
-                heading: 0,
-                pitch: i32::from(initial),
+                heading: 16384,
+                yaw: DriveTurn::default(),
+                pitch_q8: i32::from(initial) * 256,
                 speed: 0,
                 cap: 38 * 256,
                 acceleration: 102,
                 cruise_distance: 0,
+                diving: false,
             };
             let ignition = u32::from(pause + tilt) + u32::from(raise != 0);
             for t in 0..ignition {
-                assert!(!r.advance(t));
+                assert!(!r.advance(t, None));
                 assert_eq!(r.position[0], 0);
                 assert!(r.sample(t, 1, 0).motor_age.is_none());
             }
-            assert_eq!(r.position[2], i32::from(raise) * i32::from(tilt));
+            assert_eq!(r.position[2], i32::from(raise) * i32::from(tilt - 1));
             let mut high = 0;
             let impact = (ignition..600).find(|&t| {
                 assert_eq!(r.sample(t, 1, 0).motor_age, Some(t - ignition));
                 high = high.max(r.position[2]);
                 let boosting = high < r.ceiling;
-                let hit = r.advance(t);
+                let hit = r.advance(t, None);
                 if boosting {
-                    assert_eq!(r.heading, 0);
+                    assert_eq!(r.heading, 16384);
                     assert_eq!(r.position[1], 0);
                 }
                 hit
             });
             assert!(impact.is_some());
-            assert!(high >= 768 && r.pitch < 0 && r.position[1] < 0);
+            assert!(high >= 768 && r.pitch_q8 < 0 && r.position[1] < 0);
         }
     }
 }

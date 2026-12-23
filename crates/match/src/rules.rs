@@ -380,6 +380,9 @@ impl Rules {
             }
             index_keys.push(key.clone());
         }
+        for host in by_id.values_mut() {
+            missiles::bind_aircraft_type(&lookup, &index_keys, host);
+        }
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
         let ally_anchors = collect_ally_anchors(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &by_id);
