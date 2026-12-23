@@ -434,6 +434,10 @@ mod tests {
             }
         ));
         assert!(b.abilities_disguise_as(2, DisguiseKind::Terrain, 1));
+        // The shooter still recognizes house 10 as a friend, so its disguise
+        // cannot fool the receiver until that declaration is withdrawn.
+        assert_eq!(b.retaliation_source(0, 2, SIDE_PLAYER), Some(1));
+        b.configure_mission_houses(Some(20), []);
         assert_eq!(b.retaliation_source(0, 2, SIDE_PLAYER), None);
         b.scatter_on_wound(0, 2, SIDE_PLAYER);
         assert_eq!(b.agents[0].maneuver, Maneuver::GuardMove);

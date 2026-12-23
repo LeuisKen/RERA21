@@ -616,8 +616,9 @@ fn draw_units<'a>(
                 session.filter(|s| s.designated_targets().any(|(_,target)| target == unit.id))
                     .and_then(|_| art.designation_color())
             };
+            let uniform = infantry_uniform(session, unit);
             if let Some((img, ox, oy)) =
-                unit_sprite(lib, art, unit, pose, poses, snap.tick, session, type_id)
+                unit_sprite(lib, art, unit, pose, poses, snap.tick, session, type_id, uniform)
             {
                 let mut shade = false;
                 let mut visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
@@ -664,6 +665,9 @@ fn draw_units<'a>(
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
                 let mut opacity = mask.map_or(255, |m| m.opacity);
+                if let Some(form) = uniform {
+                    opacity = form.opacity;
+                }
                 if unit.kind == KIND_VEHICLE && let Some(s) = session {
                     opacity = opacity.min(s.underwater_opacity(unit.id));
                 }
@@ -744,7 +748,7 @@ fn draw_units<'a>(
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
             && !is_synthetic(tid)
-            && unit_sprite(lib, art, unit, pose, poses, snap.tick, session, tid)
+            && unit_sprite(lib, art, unit, pose, poses, snap.tick, session, tid, infantry_uniform(session, unit))
                 .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
     });
     markers
@@ -1142,6 +1146,13 @@ fn flight_pose(art: &Art, session: Option<&BattleSession>, unit: &UnitDto, pose:
 /// Infantry/vehicle via `Art::sprite`; buildings via multilayer `building_sprite`.
 /// Ground war-factory vehicle delivery uses the front door layer for hover hits
 /// so opaque picks match the top painted door sandwich (body/Idle hidden).
+fn infantry_uniform<'a>(
+    session: Option<&'a BattleSession>,
+    unit: &UnitDto,
+) -> Option<rera21_match::battle::InfantryUniform<'a>> {
+    session.filter(|_| unit.kind == KIND_INFANTRY)?.infantry_uniform(unit.id, unit.side)
+}
+
 fn unit_sprite<'a>(
     lib: &Library,
     art: &'a mut Art,
@@ -1151,6 +1162,7 @@ fn unit_sprite<'a>(
     tick: u32,
     session: Option<&BattleSession>,
     type_id: &str,
+    uniform: Option<rera21_match::battle::InfantryUniform<'_>>,
 ) -> Option<(&'a Image, i32, i32)> {
     if unit.kind == KIND_BASE {
         let owner = art.unit_owner(session, unit);
@@ -1188,6 +1200,7 @@ fn unit_sprite<'a>(
             }),
         );
     }
+    let type_id = uniform.map_or(type_id, |form| form.type_id);
     let windup = infantry_windup(lib, art, session, unit, pose.facing);
     let rotor = if unit.kind == KIND_VEHICLE {
         session.and_then(|s| s.rotor_pose(unit.id))
@@ -1254,7 +1267,10 @@ fn unit_sprite<'a>(
     let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
     let body = SpritePose {
         kind: unit.kind,
-        owner: art.unit_owner(session, unit),
+        owner: match uniform {
+            Some(form) => art.owner_for_slot(form.side, form.house),
+            None => art.unit_owner(session, unit),
+        },
         facing,
         frame: pose.frame,
         turret_yaw32: turret_yaw,

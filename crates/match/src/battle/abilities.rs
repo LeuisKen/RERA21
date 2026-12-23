@@ -100,14 +100,16 @@ impl SessionAbilities {
         battle: &mut Battle,
         meta: &HashMap<u32, UnitMeta>,
     ) -> Self {
-        Self::new_with_context(rules, battle, meta, 0, None, true)
+        let mut session = Self::from_rules(rules, battle, 0, None, true);
+        session.rebind_roster(battle, meta, rules);
+        battle.detection_set_power(super::SIDE_PLAYER, true);
+        session
     }
 
-    /// Open with faction / country / power-grid context for crew + mutation binds.
-    pub(super) fn new_with_context(
+    /// Load the type tables before binding house-specific defaults to the roster.
+    pub(super) fn from_rules(
         rules: Option<&Rules>,
         battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
         player_faction: u8,
         player_country: Option<&str>,
         grid_powered: bool,
@@ -158,8 +160,6 @@ impl SessionAbilities {
             session.apply_open_topped_combat(battle, rules);
         }
         battle.set_ability_globals(session.globals);
-        session.rebind_roster(battle, meta, rules);
-        battle.detection_set_power(super::SIDE_PLAYER, grid_powered);
         session
     }
 
@@ -312,6 +312,12 @@ impl SessionAbilities {
             &fallback
         };
         let mut bind = self.make_bind(rules, techno, profile, side);
+        if profile.perma_disguise && profile.can_disguise
+            && let Some(name) = self.unit_country(battle, id, side)
+            && let Some(country) = rules.country(name)
+        {
+            bind.house_side = country.side as u8;
+        }
         if profile.trainable && let Some(country) = self.unit_country(battle, id, side)
             && let Some(profile) = rules.country(country)
         {
@@ -797,6 +803,11 @@ fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
     ag.condition_red_1000 = 250;
     ag.disguise_blink_ticks = g.infantry_blink_ticks;
     ag.mirage_len = g.mirage_disguises.len() as u32;
+    let [allied, soviet, third] = g.infantry_disguises.each_ref().map(|name| {
+        rules.get(name).filter(|t| t.kind == KIND_INFANTRY)
+            .map_or(0, |t| t.index.saturating_add(1))
+    });
+    ag.infantry_disguise = [allied, soviet, third, third, third];
     ag.crew = CrewTables {
         allied_divisor: g.crew.allied_survivor_divisor,
         soviet_divisor: g.crew.soviet_survivor_divisor,
@@ -1214,14 +1225,7 @@ mod tests {
         meta_map.insert(meta(5, "MTNK").0, meta(5, "MTNK").1);
         meta_map.insert(meta(9, "E1").0, meta(9, "E1").1);
 
-        let mut session = SessionAbilities::new_with_context(
-            Some(&rules),
-            &mut battle,
-            &meta_map,
-            0,
-            None,
-            true,
-        );
+        let mut session = SessionAbilities::new(Some(&rules), &mut battle, &meta_map);
         assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 1, SIDE_PLAYER));
         assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 3, SIDE_PLAYER));
         assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 5, SIDE_PLAYER));

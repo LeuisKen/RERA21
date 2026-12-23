@@ -84,7 +84,9 @@ impl SessionBindings {
         meta: &HashMap<u32, UnitMeta>,
         open: FieldOpen,
     ) {
-        self.open_with_context(battle, rules, meta, open, BindContext::default());
+        let ctx = BindContext::default();
+        let abilities = SessionAbilities::from_rules(rules, battle, ctx.faction, None, ctx.grid_powered);
+        self.open_with_context(battle, rules, meta, open, ctx, abilities);
     }
 
     /// Open with faction / country / vision-bank / power-grid context.
@@ -95,17 +97,13 @@ impl SessionBindings {
         meta: &HashMap<u32, UnitMeta>,
         open: FieldOpen,
         ctx: BindContext,
+        abilities: SessionAbilities,
     ) {
         self.open = open;
         self.ctx = ctx;
-        self.abilities = SessionAbilities::new_with_context(
-            rules,
-            battle,
-            meta,
-            self.ctx.faction,
-            self.ctx.country.as_deref(),
-            self.ctx.grid_powered,
-        );
+        self.abilities = abilities;
+        self.abilities.rebind_roster(battle, meta, rules);
+        battle.detection_set_power(super::SIDE_PLAYER, self.ctx.grid_powered);
         self.field = FieldHost::bind(
             battle,
             rules,

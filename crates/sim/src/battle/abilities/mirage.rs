@@ -59,14 +59,22 @@ impl Battle {
                 let Some(mark) = self.deck_mark(cell, upper).checked_sub(1) else {
                     continue;
                 };
-                let Some(other) = self.units.get(mark as usize) else {
-                    continue;
-                };
-                // Only the first occupant of the relevant layer is probed.
-                if other.kind == KIND_INFANTRY
-                    && other.hp > 0
-                    && !self.allied(unit.side, other.side)
-                {
+                // A vehicle entering a cell can temporarily cover its first
+                // infantryman. Resolve that layer only, including its subslots.
+                let infantry = |&ui: &usize| self.units.get(ui)
+                    .is_some_and(|u| u.hp > 0 && u.kind == KIND_INFANTRY);
+                let first = Some(mark as usize).filter(infantry)
+                    .or_else(|| self.covered_crush_target(cell, upper).filter(infantry))
+                    .or_else(|| {
+                        let slots = if upper {
+                            &self.deck_traffic.get(&cell)?.slots
+                        } else {
+                            self.occ_subs.sub_slots(unit.x + dx, unit.y + dy)?
+                        };
+                        slots.slots().iter().copied().filter(|&id| id != 0)
+                            .filter_map(|id| self.index_of(id)).find(infantry)
+                    });
+                if first.is_some_and(|other| !self.declared_ally(i, other)) {
                     return true;
                 }
             }
@@ -241,6 +249,22 @@ mod tests {
         b.visit_disguises();
         assert_eq!(b.terrain_disguise(2).unwrap().as_type, form);
         assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn contact_uses_the_camouflaged_owners_alliance_and_covered_infantry() {
+        let mut b = scene(true);
+        b.set_campaign(true);
+        b.assign_mission_house(2, 9);
+        b.assign_mission_house(3, 7);
+        b.configure_mission_houses(Some(6), [(9, 7)]);
+        assert!(!b.disguise_contact(1));
+        b.configure_mission_houses(Some(6), [(7, 9)]);
+        assert!(b.disguise_contact(1));
+        let cell = b.cell_index(5, 2).unwrap();
+        b.occ_covered.insert(cell, 3);
+        b.set_layer_mark(cell, crate::battle::MOBILITY_LAND, 1);
+        assert!(b.disguise_contact(1));
     }
 
     #[test]

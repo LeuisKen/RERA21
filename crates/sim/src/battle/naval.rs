@@ -153,6 +153,12 @@ impl NavalProfile {
         }
     }
 
+    /// The first stage at or beyond half opacity ends the dive. The full
+    /// reverse sequence is still used when rising to fire.
+    fn diving_ticks(&self) -> u16 {
+        u16::from(self.cloaking_speed) * u16::from(self.stages().div_ceil(2))
+    }
+
     fn surfacing_ticks(&self) -> u16 {
         let speed = u16::from(self.cloaking_speed.max(1));
         let stages = u16::from(self.stages().saturating_sub(1));
@@ -211,9 +217,19 @@ impl Battle {
         if n.underwater { return 128; }
         if n.surfacing == 0 && n.diving == 0 { return 255; }
         let step = u16::from(n.cloaking_speed.max(1));
+        if n.diving != 0 {
+            // The first frame arms the clock. A new stage is visible on
+            // the following draw, in the same phase as the cloak gate.
+            let elapsed = n.diving_ticks().saturating_sub(n.diving);
+            let stage = elapsed.saturating_sub(1) / step;
+            return match (stage * 4).div_ceil(u16::from(n.stages())) {
+                0 => 255,
+                1 => 192,
+                _ => 128,
+            };
+        }
         let ticks = n.surfacing_ticks();
-        let depth = if n.diving != 0 { ticks.saturating_sub(n.diving) } else { n.surfacing };
-        let stage = depth.div_ceil(step).min(ticks / step);
+        let stage = n.surfacing.div_ceil(step).min(ticks / step);
         255 - (127 * u32::from(stage) / u32::from((ticks / step).max(1))) as u8
     }
 
@@ -357,8 +373,7 @@ impl Battle {
             }
 
             let n = &mut self.agents[i].naval;
-            n.diving = n.surfacing_ticks().saturating_sub(1);
-            n.underwater = n.diving == 0;
+            n.diving = n.diving_ticks();
         }
     }
 }
@@ -908,10 +923,34 @@ mod tests {
     }
 
     #[test]
+    fn fresh_dives_hide_the_hull_and_rank_together_without_a_resurface_delay() {
+        use crate::battle::{UnitAbilityBind, VeteranLevel};
+        for (speed, first_hidden) in [(1, 7), (5, 27)] {
+            let mut b = Battle::new(4, 1, vec![u(1, SIDE_ENEMY, KIND_TANK, 0, 0)], open(4, 1));
+            b.configure_dive(1, speed, 9, 18);
+            let mut globals = *b.ability_globals();
+            globals.cloak_delay_ticks = 18;
+            b.set_ability_globals(globals);
+            assert!(b.configure_abilities(1, UnitAbilityBind {
+                cloakable: true, needs_submerge: true, trainable: true,
+                cost: 100, initial_level: VeteranLevel::Veteran, ..Default::default()
+            }));
+            for tick in 1..=first_hidden + 3 {
+                b.tick = tick;
+                b.tick_abilities();
+                b.tick_dives();
+                assert_eq!(b.body_visible_at(SIDE_PLAYER, 0), tick < first_hidden);
+                assert_eq!(b.insignia_for(SIDE_PLAYER, 1).is_some(), tick < first_hidden);
+                assert!(b.insignia_for(SIDE_ENEMY, 1).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn dive_fades_in_authored_steps_and_wounds_cancel_it() {
         let mut b = Battle::new(4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open(4, 1));
         assert!(b.configure_dive(1, 2, 5, 3));
-        for opacity in [224, 224, 192, 192, 160, 160, 128, 128] {
+        for opacity in [255, 255, 255, 192, 192, 128, 128, 128] {
             b.tick_dives();
             assert_eq!(b.underwater_opacity(1), opacity);
         }
@@ -951,10 +990,12 @@ mod tests {
         assert!(b.prepare_dive_fire(1), "still surfacing");
         b.tick_dives();
         assert!(!b.prepare_dive_fire(1), "surfaced — fire allowed");
-        // After cloak_delay elapses while idle, re-submerge.
+        // The cooldown arms a fresh transition; its first stage takes one tick.
         for _ in 0..3 {
             b.tick_dives();
         }
+        assert!(b.diving(1) && !b.is_submerged(1));
+        b.tick_dives();
         assert!(b.is_submerged(1));
     }
 }

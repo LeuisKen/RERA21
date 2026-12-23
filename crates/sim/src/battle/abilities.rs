@@ -381,6 +381,8 @@ pub(super) struct Abilities {
     pub rows: Vec<UnitAbility>,
     /// Stable ids survive factory insertions and transport removals later in the step.
     disguise_visits: Vec<u32>,
+    /// Fast rejection for matches without any infantry uniforms.
+    has_uniforms: bool,
     pub globals: AbilityGlobals,
     pub centers: Vec<PowerCenter>,
     /// Bound provider ids survive unit compaction. Keys are resolved at type binding.
@@ -518,6 +520,7 @@ impl Battle {
         }
         self.abilities.ensure_len(self.units.len());
         let g = self.abilities.globals;
+        let house = self.controlling_house(ui);
         let row = &mut self.abilities.rows[ui];
         row.veteran.bind(
             bind.cost,
@@ -624,10 +627,14 @@ impl Battle {
         row.elite_weapons = bind.elite_weapons;
         row.elite_weapons_applied = false;
         // Perma disguise on spawn.
-        if bind.perma_disguise && bind.can_disguise {
-            let side = usize::from(bind.house_side.min(4));
-            let def = g.infantry_disguise[side];
-            row.disguise.on_spawn(def);
+        if bind.perma_disguise && bind.can_disguise && row.disguise.as_type == 0 {
+            let def = g.infantry_disguise[usize::from(bind.house_side.min(4))];
+            if def != 0 {
+                self.abilities.has_uniforms = true;
+                row.disguise.on_spawn(def);
+                row.disguise.as_side = Some(self.units[ui].side);
+                row.disguise.as_house = house;
+            }
         }
         // Apply any already-ranked passive bits (scenario veteran).
         self.apply_veteran_passives(ui);
@@ -820,6 +827,69 @@ impl Battle {
         Some((row.veteran.level, row.veteran.elite_at, row.organic))
     }
 
+    /// The view may show a soldier under a borrowed identity. A stationary
+    /// terrain form is drawn separately, without a selectable unit underneath.
+    pub fn body_visible_at(&self, viewer: u8, ui: usize) -> bool {
+        let Some(unit) = self.units.get(ui) else { return false };
+        let Some(row) = self.abilities.rows.get(ui) else { return true };
+        if row.cloak.active && !self.cloak_detected_by(viewer, ui) {
+            return false;
+        }
+        let mask = &row.disguise;
+        !mask.has_terrain() || mask.flash_until > self.tick
+            || self.friendly_to_viewer(unit.side, self.controlling_house(ui), viewer)
+            || self.disguise_detected_at(viewer, ui)
+    }
+
+    /// Infantry names stay truthful for allies even when the uniform is visible.
+    pub fn disclosed_infantry_type(&self, viewer: u8, ui: usize) -> Option<u16> {
+        let mask = self.infantry_disguise_at(ui)?;
+        let unit = self.units.get(ui)?;
+        if self.friendly_to_viewer(unit.side, self.controlling_house(ui), viewer) {
+            return None;
+        }
+        u16::try_from(mask.as_type).ok()
+    }
+
+    /// The owner grants recognition to friends. A borrowed uniform fools only
+    /// viewers who themselves accept the represented house as friendly.
+    pub(super) fn disguise_fools(&self, viewer: u8, house: Option<u32>, ui: usize) -> bool {
+        let Some(row) = self.abilities.rows.get(ui) else { return false };
+        let mask = &row.disguise;
+        mask.active
+            && !self.considers_friendly(self.units[ui].side, self.controlling_house(ui), viewer, house)
+            && !self.disguise_detected_at(viewer, ui)
+            && mask.as_side.is_none_or(|side| self.considers_friendly(viewer, house, side, mask.as_house))
+    }
+
+    /// Keep selection, the visible sprite and insignia disclosure independent.
+    /// The caller has already culled units outside the viewer's sight.
+    pub fn insignia_for(&self, viewer: u8, id: u32) -> Option<(VeteranLevel, Option<u32>)> {
+        let ui = self.index_of(id)?;
+        let row = self.abilities.rows.get(ui)?;
+        if row.veteran.level == VeteranLevel::None || self.units[ui].hp <= 0 {
+            return None;
+        }
+        if row.cloak.active && !self.cloak_detected_by(viewer, ui) {
+            return None;
+        }
+        if self.disguise_fools(viewer, self.viewer_house(viewer), ui) {
+            return None;
+        }
+        Some((row.veteran.level, row.veteran.elite_at))
+    }
+
+    pub fn infantry_uniform(&self, id: u32) -> Option<&DisguiseState> {
+        if !self.abilities.has_uniforms { return None; }
+        self.infantry_disguise_at(self.index_of(id)?)
+    }
+
+    /// Current uniform for an infantryman, indexed alongside the live unit slice.
+    pub fn infantry_disguise_at(&self, index: usize) -> Option<&DisguiseState> {
+        let mask = &self.abilities.rows.get(index)?.disguise;
+        (mask.active && mask.kind == DisguiseKind::Infantry).then_some(mask)
+    }
+
     /// Presentation clock origin for an earned elite rank. Starting ranks have none.
     pub fn elite_promotion_tick(&self, id: u32) -> Option<u32> {
         self.abilities.rows.get(self.index_of(id)?)?.veteran.elite_at
@@ -899,7 +969,12 @@ impl Battle {
             return false;
         }
         match kind {
-            DisguiseKind::Infantry => self.abilities.rows[ui].disguise.disguise_infantry(type_index),
+            DisguiseKind::Infantry => {
+                let mask = &mut self.abilities.rows[ui].disguise;
+                self.abilities.has_uniforms = true;
+                mask.disguise_infantry(type_index);
+                mask.acquired_at = self.tick;
+            }
             DisguiseKind::Terrain => self.abilities.rows[ui].disguise.acquire_terrain(u32::from(type_index), self.tick),
             DisguiseKind::None => return false,
         }
@@ -1899,6 +1974,61 @@ mod tests {
             verses: [1000; 11],
             secondary: None,
         }
+    }
+
+    #[test]
+    fn real_owner_and_borrowed_uniform_use_opposite_alliance_directions() {
+        let mut b = Battle::new(8, 6, vec![
+            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_INFANTRY, hp: 100, x: 1, y: 1 },
+            Unit { id: 2, side: SIDE_ENEMY, kind: KIND_INFANTRY, hp: 100, x: 5, y: 2 },
+        ], open_map(8, 6));
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(6), [(6, 9)]);
+        b.assign_mission_house(2, 9);
+        b.abilities.globals.infantry_disguise[1] = 4;
+        assert!(b.configure_abilities(2, UnitAbilityBind {
+            can_disguise: true, perma_disguise: true, house_side: 1, trainable: true, cost: 100,
+            initial_level: VeteranLevel::Veteran, ..Default::default()
+        }));
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
+        b.configure_mission_houses(Some(6), [(9, 6)]);
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_some());
+        b.abilities.rows[1].disguise.as_house = Some(7);
+        b.configure_mission_houses(Some(6), [(6, 7)]);
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
+        assert!(!b.can_attack_through_disguise(0, 1, true, false));
+        assert!(b.configure_abilities(1, UnitAbilityBind {
+            detect_disguise: true, detect_disguise_range: 0, ..Default::default()
+        }));
+        assert!(b.can_attack_through_disguise(0, 1, true, false));
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
+        b.configure_mission_houses(Some(6), [(7, 6)]);
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_some());
+    }
+
+    #[test]
+    fn terrain_cover_checks_the_owners_declaration_even_during_a_weapon_flash() {
+        let mut b = Battle::new(8, 6, vec![
+            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_TANK, hp: 150, x: 1, y: 1 },
+            Unit { id: 2, side: SIDE_ENEMY, kind: KIND_TANK, hp: 150, x: 5, y: 2 },
+        ], open_map(8, 6));
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(6), [(6, 9)]);
+        b.assign_mission_house(2, 9);
+        assert!(b.configure_abilities(2, UnitAbilityBind {
+            can_disguise: true, trainable: true, cost: 100,
+            initial_level: VeteranLevel::Veteran, ..Default::default()
+        }));
+        assert!(b.abilities_disguise_as(2, DisguiseKind::Terrain, 1));
+        assert!(!b.body_visible_at(SIDE_PLAYER, 1));
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
+        b.abilities.rows[1].disguise.flash_until = 10;
+        assert!(b.body_visible_at(SIDE_PLAYER, 1));
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
+        b.set_house_alliance(6, 9, true);
+        assert_eq!(b.insignia_for(SIDE_PLAYER, 2), Some((VeteranLevel::Veteran, None)));
+        b.set_house_alliance(6, 9, false);
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
     }
 
     #[test]

@@ -931,21 +931,19 @@ impl Battle {
         if ai >= self.abilities.rows.len() || !self.abilities.rows[ai].disguise.can_disguise {
             return false;
         }
-        let type_index = self
-            .abilities
-            .rows
-            .get(ti)
-            .map(|r| r.type_key)
-            .unwrap_or(0);
-        if type_index == 0 {
+        let (key, side, house) = if let Some(form) = self.infantry_disguise_at(ti) {
+            let Ok(key) = u16::try_from(form.as_type) else { return false };
+            (key, form.as_side, form.as_house)
+        } else {
+            (self.abilities.rows[ti].type_key, Some(target.side), self.controlling_house(ti))
+        };
+        if !self.abilities_disguise_as(firer.id, super::super::abilities::DisguiseKind::Infantry, key) {
             return false;
         }
-        // Infantry and vehicle MakesDisguise both store a type index (baseline disguiseAs).
-        self.abilities_disguise_as(
-            firer.id,
-            super::super::abilities::DisguiseKind::Infantry,
-            type_index,
-        )
+        let form = &mut self.abilities.rows[ai].disguise;
+        form.as_side = side;
+        form.as_house = house;
+        true
     }
 
     pub(in crate::battle) fn charge_target_open(&self, target: u32) -> bool {
@@ -2041,6 +2039,47 @@ mod tests {
 
     fn open(w: i32, h: i32) -> Vec<bool> {
         vec![false; (w * h) as usize]
+    }
+
+    #[test]
+    fn uniform_copies_the_apparent_house_and_rank_follows_the_viewer() {
+        use crate::battle::{UnitAbilityBind, VeteranLevel};
+        let units = [SIDE_PLAYER, SIDE_ENEMY, 5, 4, SIDE_PLAYER].into_iter().enumerate().map(|(i, side)| Unit {
+            id: i as u32 + 1, side, kind: if i == 4 { KIND_BASE } else { KIND_INFANTRY },
+            hp: 100, x: i as i32 + 1, y: 2,
+        }).collect();
+        let mut b = Battle::new(12, 8, units, open(12, 8));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (5, 2), (4, 1)]));
+        b.abilities.globals.infantry_disguise[1] = 9;
+        for id in 1..=4 {
+            let spy = matches!(id, 2 | 3);
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                can_disguise: spy, perma_disguise: spy, house_side: 1, type_key: id as u16 + 10,
+                trainable: true, cost: 100, initial_level: VeteranLevel::Elite, ..Default::default()
+            }));
+        }
+        // A default uniform belongs to the actual owner. It does not pass as our side.
+        assert_eq!(b.infantry_uniform(2).unwrap().as_type, 9);
+        assert_eq!(b.disclosed_infantry_type(SIDE_PLAYER, 1), Some(9));
+        assert_eq!(b.disclosed_infantry_type(5, 1), None);
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_some());
+        assert!(b.status_mark_disguise(1, 0));
+        assert_eq!(b.infantry_uniform(2).unwrap().as_side, Some(SIDE_PLAYER));
+        assert_eq!(b.infantry_uniform(2).unwrap().as_type, 11);
+        assert!(b.insignia_for(SIDE_ENEMY, 2).is_some());
+        assert!(b.insignia_for(5, 2).is_some());
+        assert!(b.insignia_for(4, 2).is_none());
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_none());
+        assert!(b.body_visible_at(SIDE_PLAYER, 1));
+        assert!(b.status_mark_disguise(2, 1));
+        assert_eq!(b.infantry_uniform(3).unwrap().as_side, Some(SIDE_PLAYER));
+        assert_eq!(b.infantry_uniform(3).unwrap().as_type, 11);
+        assert!(b.insignia_for(SIDE_PLAYER, 3).is_none());
+        assert!(b.configure_sensors(5, false, 0, true, 5, false, 1, 1));
+        b.tick_detection();
+        assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
+        assert!(b.insignia_for(SIDE_PLAYER, 2).is_some());
+        assert_eq!(b.disclosed_infantry_type(SIDE_PLAYER, 1), Some(11));
     }
 
     #[test]

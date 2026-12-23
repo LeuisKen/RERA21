@@ -190,40 +190,25 @@ pub fn sim_unit_visible_to_player(
     vision: Option<&VisionState>,
     sight_contributor: bool,
 ) -> bool {
-    let sight_ok = match vision {
-        None => true,
-        Some(_) if sight_contributor => true,
-        Some(v) => v.is_explored(unit_x, unit_y)
-            || battle.structure_size(unit_id).is_some_and(|(w, h)| {
-                (0..h).any(|dy| (0..w).any(|dx| v.is_explored(unit_x + dx, unit_y + dy)))
-            }),
-    };
-    if !sight_ok {
+    let Ok(index) = battle.units().binary_search_by_key(&unit_id, |u| u.id) else { return false };
+    let unit = &battle.units()[index];
+    (unit.side, unit.x, unit.y) == (unit_side, unit_x, unit_y)
+        && visible_at(battle, index, viewer, vision, sight_contributor)
+}
+
+pub(in crate::battle) fn visible_at(
+    battle: &Battle, index: usize, viewer: u8, vision: Option<&VisionState>, sight_contributor: bool,
+) -> bool {
+    let Some(unit) = battle.units().get(index) else { return false };
+    if let Some(v) = vision
+        && !sight_contributor && !v.is_explored(unit.x, unit.y)
+        && !battle.structure_size(unit.id).is_some_and(|(w, h)| {
+            (0..h).any(|dy| (0..w).any(|dx| v.is_explored(unit.x + dx, unit.y + dy)))
+        })
+    {
         return false;
     }
-    if sight_contributor || unit_side == viewer || battle.allied(viewer, unit_side) {
-        return true;
-    }
-    let cloaked = battle.is_cloaked(unit_id);
-    let disguised = battle.is_disguised(unit_id);
-    if !cloaked && !disguised {
-        return true;
-    }
-    let target_ui = match battle.units().binary_search_by_key(&unit_id, |u| u.id) {
-        Ok(i) => i,
-        Err(_) => return false,
-    };
-    let cloak_detected = !cloaked || battle.cloak_detected_by(viewer, target_ui);
-    let disguise_detected = !disguised || battle.disguise_detected_by(viewer, unit_id)
-        || battle.terrain_disguise(unit_id).is_some_and(|d| d.flash_until > battle.tick_count());
-    unit_combat_visible(
-        true,
-        cloaked,
-        cloak_detected,
-        disguised,
-        disguise_detected,
-        battle.has_terrain_disguise(unit_id),
-    )
+    battle.body_visible_at(viewer, index)
 }
 
 /// Multi-faction variant: pick the viewer's layer from [`VisionBank`].

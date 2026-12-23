@@ -321,15 +321,31 @@ impl Battle {
         }
     }
 
+    pub(super) fn viewer_house(&self, viewer: u8) -> Option<u32> {
+        (self.campaign && viewer == SIDE_PLAYER).then_some(self.diplomacy.player_house).flatten()
+    }
+
+    /// Campaign declarations are directed and can distinguish houses on one tactical side.
+    pub(super) fn considers_friendly(
+        &self, from: u8, house: Option<u32>, to: u8, other: Option<u32>,
+    ) -> bool {
+        if self.campaign && let (Some(a), Some(b)) = (house, other) {
+            return a == b || self.diplomacy.house_links.contains(&(a, b));
+        }
+        self.allied(from, to)
+    }
+
+    pub(super) fn friendly_to_viewer(&self, side: u8, house: Option<u32>, viewer: u8) -> bool {
+        self.considers_friendly(side, house, viewer, self.viewer_house(viewer))
+    }
+
     /// Explicit orders use the issuing house's declaration. A neutral map
     /// owner can be an ally without being an active combatant.
     pub(super) fn declared_ally(&self, actor: usize, target: usize) -> bool {
-        if self.campaign
-            && let (Some(a), Some(b)) = (self.controlling_house(actor), self.controlling_house(target))
-        {
-            return a == b || self.diplomacy.house_links.contains(&(a, b));
-        }
-        self.allied(self.units[actor].side, self.units[target].side)
+        self.considers_friendly(
+            self.units[actor].side, self.controlling_house(actor),
+            self.units[target].side, self.controlling_house(target),
+        )
     }
 
     /// Retaliation consults the receiver's declaration only. A change of

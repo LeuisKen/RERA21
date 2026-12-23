@@ -22,6 +22,14 @@ pub struct Camouflage<'a> {
     pub opacity: u8,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct InfantryUniform<'a> {
+    pub type_id: &'a str,
+    pub side: u8,
+    pub house: Option<u32>,
+    pub opacity: u8,
+}
+
 fn owner_form(terrain: &str, age: u32) -> Camouflage<'_> {
     let phase = age % 256;
     Camouflage {
@@ -46,6 +54,38 @@ fn terrain_only(battle: &Battle, unit: &Unit, vision: Option<&VisionState>) -> b
 }
 
 impl BattleSession {
+    /// Uniform, owner paint and name need not describe the same identity.
+    /// Only the controlling player sees the timed transition to the actual body.
+    pub fn infantry_uniform(&self, id: u32, side: u8) -> Option<InfantryUniform<'_>> {
+        let battle = self.battle.as_ref()?;
+        let mask = battle.infantry_uniform(id)?;
+        let rules = self.rules.as_ref()?;
+        let key = u16::try_from(mask.as_type).ok()?.checked_sub(1)?;
+        let borrowed = &rules.get_by_index(key)?.id;
+        let (wear, opacity) = if side == SIDE_PLAYER {
+            let phase = owner_form(borrowed, battle.tick_count().wrapping_sub(mask.acquired_at));
+            (phase.terrain.is_some(), phase.opacity)
+        } else {
+            (mask.flash_until <= battle.tick_count()
+                && !battle.disguise_detected_by(SIDE_PLAYER, id), 255)
+        };
+        Some(if wear {
+            InfantryUniform {
+                type_id: borrowed,
+                side: mask.as_side.unwrap_or(side),
+                house: mask.as_house,
+                opacity,
+            }
+        } else {
+            InfantryUniform {
+                type_id: self.unit_meta.get(&id)?.type_id.as_deref()?,
+                side,
+                house: battle.mission_house(id),
+                opacity,
+            }
+        })
+    }
+
     /// Visible units retain their own controls and selection while disguised.
     pub fn camouflage(&self, id: u32) -> Option<Camouflage<'_>> {
         let battle = self.battle.as_ref()?;

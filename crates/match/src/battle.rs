@@ -12,7 +12,7 @@ pub use rera21_sim::battle::damage_fire::{DamageFireClip, DamageFireSample};
 mod sale;
 pub use sale::SaleCue;
 mod camouflage;
-pub use camouflage::{Camouflage, TerrainImage};
+pub use camouflage::{Camouflage, InfantryUniform, TerrainImage};
 mod deploy;
 mod producer_orders;
 pub use producer_orders::BuildingGround;
@@ -67,7 +67,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vision::{
     RadarHud, SightSource, VisionDto, VisionState, ally_reveal_applies, ingest_sim_radar,
-    shares_live_sight, sim_unit_visible_to_player, sync_detection_after_tick,
+    shares_live_sight, sync_detection_after_tick,
 };
 
 use crate::clock::MatchClock;
@@ -1176,12 +1176,7 @@ impl BattleSession {
     /// The promotion clock is local presentation data, independent of selection.
     pub fn rank_insignia(&self, unit: &UnitDto) -> Option<(u8, Option<u32>)> {
         let battle = self.battle.as_ref()?;
-        let (level, promoted, _) = battle.rank_display(unit.id)?;
-        if level as u8 == 0 || (unit.side != SIDE_PLAYER && battle.is_disguised(unit.id)
-            && !battle.disguise_detected_by(SIDE_PLAYER, unit.id))
-        {
-            return None;
-        }
+        let (level, promoted) = battle.insignia_for(SIDE_PLAYER, unit.id)?;
         Some((level as u8, promoted.map(|start| battle.tick_count().wrapping_sub(start))))
     }
 
@@ -2823,6 +2818,30 @@ impl BattleSession {
             map_h: req.height,
             grid_powered: factory.control_powered(),
         };
+        // Birth uniforms and country-specific ranks need the actual owner on the first bind.
+        let mut abilities = abilities::SessionAbilities::from_rules(
+            rules.as_ref(), &mut prepared, bind_ctx.faction, bind_ctx.country.as_deref(),
+            bind_ctx.grid_powered,
+        );
+        abilities.set_seat_countries(&req.skirmish_countries);
+        if let Some(mission) = mission.as_mut() {
+            mission.houses = campaign_houses;
+            // Campaign only: one script-RNG reset per mission load / replay.
+            mission.set_script_seed(req.simulation_seed);
+            seed_mission_owners(
+                mission,
+                &prepared,
+                &req.owners,
+                player_house.as_deref(),
+                &mut registered_owners,
+            );
+            mission.seed_battle_houses(&mut prepared);
+            if let Some(rules) = rules.as_ref() {
+                abilities.bind_campaign_crew(
+                    &mut prepared, rules, mission, player_house.as_deref(),
+                );
+            }
+        }
         let mut session_bindings = bindings::SessionBindings::default();
         session_bindings.open_with_context(
             &mut prepared,
@@ -2830,8 +2849,8 @@ impl BattleSession {
             &unit_meta,
             field_open,
             bind_ctx,
+            abilities,
         );
-        session_bindings.abilities.set_seat_countries(&req.skirmish_countries);
         if let Some(rules) = rules.as_ref() {
             for (&index, &payloads) in &rules.crash_payloads {
                 if let Some(unit) = rules.get_by_index(index) {
@@ -2934,22 +2953,6 @@ impl BattleSession {
         }
 
         if let Some(mission) = mission.as_mut() {
-            mission.houses = campaign_houses;
-            // Campaign only: one script-RNG reset per mission load / replay.
-            mission.set_script_seed(req.simulation_seed);
-            seed_mission_owners(
-                mission,
-                &prepared,
-                &req.owners,
-                player_house.as_deref(),
-                &mut registered_owners,
-            );
-            mission.seed_battle_houses(&mut prepared);
-            if let Some(rules) = rules.as_ref() {
-                session_bindings.abilities.bind_campaign_crew(
-                    &mut prepared, rules, mission, player_house.as_deref(),
-                );
-            }
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
             mission.observe_population(prepared.units(), prepared.credits());
@@ -6237,8 +6240,9 @@ impl BattleSession {
         let units = battle
             .units()
             .iter()
-            .filter(|unit| unit_visible(unit, vision, battle))
-            .map(|unit| {
+            .enumerate()
+            .filter(|&(index, unit)| unit_visible_at(unit, index, vision, battle))
+            .map(|(index, unit)| {
                 if unit.hp > 0 && battle.is_deployed(unit.id) {
                     deployed.push(unit.id);
                 }
@@ -6250,15 +6254,31 @@ impl BattleSession {
                     .map(|mission| mission.flash_until(unit.id))
                     .filter(|&until| until > battle.tick_count())
                     .unwrap_or(0);
-                unit_dto(
+                let uniform = if unit.kind == rera21_sim::battle::KIND_INFANTRY {
+                    battle.disclosed_infantry_type(SIDE_PLAYER, index)
+                        .and_then(|key| self.rules.as_ref()?.get_by_index(key.checked_sub(1)?))
+                } else {
+                    None
+                };
+                let mut dto = unit_dto(
                     unit,
-                    self.unit_meta.get(&unit.id),
+                    if uniform.is_none() { self.unit_meta.get(&unit.id) } else { None },
                     battle.sortie_home(unit.id).is_some(),
                     battle.stride_ticks(unit.id),
                     battle.stride_age(unit.id),
                     battle.air_height(unit.id),
                     flash_until,
-                )
+                );
+                if let Some(apparent) = uniform {
+                    let hp = self.unit_meta.get(&unit.id).and_then(|meta| meta.max_hp)
+                        .unwrap_or(apparent.strength).max(1);
+                    dto.hp = ((i64::from(unit.hp) * i64::from(apparent.strength)) / i64::from(hp))
+                        .clamp(i64::from(unit.hp > 0), i64::from(apparent.strength.max(1))) as i32;
+                    dto.max_hp = Some(apparent.strength);
+                    dto.type_id = Some(apparent.id.clone());
+                    dto.sight = Some(apparent.sight);
+                }
+                dto
             })
             .collect();
         let impacts = if impacts.is_empty() {
@@ -6588,21 +6608,13 @@ fn sight_contributor(battle: &Battle, side: u8) -> bool {
 }
 
 fn unit_visible(unit: &Unit, vision: Option<&VisionState>, battle: &Battle) -> bool {
-    // A parasite has no independent map position until the host releases it.
+    let Ok(index) = battle.units().binary_search_by_key(&unit.id, |u| u.id) else { return false };
+    unit_visible_at(unit, index, vision, battle)
+}
+
+fn unit_visible_at(unit: &Unit, index: usize, vision: Option<&VisionState>, battle: &Battle) -> bool {
     if unit.in_parasite_limbo() { return false; }
-    // Local player (side 0) combat visibility: shroud + cloak / disguise pierce.
-    // Tick-0 turret / yaw queries use the same gate so fog enemies never leak.
-    let contributor = sight_contributor(battle, unit.side);
-    sim_unit_visible_to_player(
-        battle,
-        unit.id,
-        unit.side,
-        unit.x,
-        unit.y,
-        0,
-        vision,
-        contributor,
-    )
+    vision::visible_at(battle, index, SIDE_PLAYER, vision, sight_contributor(battle, unit.side))
 }
 
 /// Reserved id for shroud-scrubbed endpoints (never a live unit).

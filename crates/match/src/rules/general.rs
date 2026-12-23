@@ -684,6 +684,8 @@ pub struct General {
     pub base_units: Vec<String>,
     /// Ordered terrain ids. Duplicate entries deliberately weight the random draw.
     pub mirage_disguises: Vec<String>,
+    /// Default infantry identities for the three country groups.
+    pub infantry_disguises: [String; 3],
     pub bridge_explosions: Vec<String>,
     pub infantry_blink_ticks: u16,
     pub attack_cursor_on_disguise: bool,
@@ -772,6 +774,7 @@ impl Default for General {
             chrono: ChronoRules::default(),
             base_units: default_base_units(),
             mirage_disguises: Vec::new(),
+            infantry_disguises: Default::default(),
             bridge_explosions: Vec::new(),
             infantry_blink_ticks: 0,
             attack_cursor_on_disguise: false,
@@ -904,6 +907,8 @@ impl General {
             "BridgeExplosions", lookup.value("General", "BridgeExplosions").unwrap_or(""),
         ).map(clamp_name).filter(|name| !name.is_empty()).collect();
         g.mirage_disguises = parse_list(lookup.value("General", "DefaultMirageDisguises").unwrap_or(""));
+        g.infantry_disguises = ["AlliedDisguise", "SovietDisguise", "ThirdDisguise"]
+            .map(|key| lookup.value("General", key).unwrap_or("").trim().to_owned());
         g.infantry_blink_ticks = lookup.value("General", "InfantryBlinkDisguiseTime")
             .and_then(parse_u16_clamped).unwrap_or_default();
         g.attack_cursor_on_disguise = parse_bool(

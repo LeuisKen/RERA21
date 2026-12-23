@@ -189,17 +189,19 @@ pub(super) struct Detection {
     psychic_lines: Vec<PsychicLine>,
     /// Sorted `(cell_key, attacker_id)` aim index shared by psychic detectors.
     psychic_aims: Vec<(u32, u32)>,
-    /// `(viewer_side, target_id)` sorted; disguise currently pierced for viewer.
-    disguise_seen: Vec<(u8, u32)>,
+    /// Disguise detection and sonar have independent radii and owners.
+    disguise_fields: Vec<SensorField>,
     houses: [HouseDetect; HOUSE_SLOTS],
     events: Vec<RadarPulse>,
     /// Gap refresh pulses for match shroud apply.
     gap_pulses: Vec<GapPulse>,
     /// Per-owner sensor cell counts (sorted by side).
     sensor_fields: Vec<SensorField>,
+    /// Ability-granted probes without a stamped detector row, in unit order.
+    ability_probes: Vec<u32>,
     /// Scratch id / side list reused across refresh passes.
     scratch: Vec<u32>,
-    /// Scratch side list for allied viewer fan-out (disguise / radar pulses).
+    /// Scratch side list for allied radar pulses.
     scratch_sides: Vec<u8>,
     /// One-cell / radius occupant ids (spatial detect; no full-army walk).
     cell_scratch: Vec<u32>,
@@ -215,11 +217,12 @@ impl Default for Detection {
             psychics: Vec::new(),
             psychic_lines: Vec::new(),
             psychic_aims: Vec::new(),
-            disguise_seen: Vec::new(),
+            disguise_fields: Vec::new(),
             houses: [HouseDetect::default(); HOUSE_SLOTS],
             events: Vec::new(),
             gap_pulses: Vec::new(),
             sensor_fields: Vec::new(),
+            ability_probes: Vec::new(),
             scratch: Vec::new(),
             scratch_sides: Vec::new(),
             cell_scratch: Vec::new(),
@@ -329,6 +332,12 @@ impl Detection {
             .ok()
             .map(|i| &fields[i])
     }
+
+    fn forget_ability_probe(&mut self, id: u32) {
+        if let Ok(i) = self.ability_probes.binary_search(&id) {
+            self.ability_probes.remove(i);
+        }
+    }
 }
 
 impl Battle {
@@ -353,8 +362,14 @@ impl Battle {
         let side = self.units[ui].side;
         let x = self.units[ui].x;
         let y = self.units[ui].y;
-        let live = (sensors && sensor_range > 0) || (detect_disguise && detect_disguise_range > 0);
+        // Mobile units have personal recognition. Only a building registers
+        // disguise coverage for its house, even if a mobile type has a range.
+        let detect_disguise = is_building && detect_disguise && detect_disguise_range > 0;
+        let live = (sensors && sensor_range > 0) || detect_disguise;
         let cloak_sensors = sensors && sensor_range > 0;
+        if live {
+            self.detection.forget_ability_probe(id);
+        }
         // Unstamp previous row before mutate / remove.
         if let Ok(i) = self.detection.sensors.binary_search_by_key(&id, |r| r.id) {
             self.unstamp_sensor_at(i);
@@ -366,7 +381,7 @@ impl Battle {
                 id,
                 sensors: cloak_sensors,
                 sensor_range,
-                detect_disguise: detect_disguise && detect_disguise_range > 0,
+                detect_disguise,
                 detect_disguise_range,
                 needs_power: needs_power && is_building,
                 footprint_w: footprint_w.max(1),
@@ -388,7 +403,7 @@ impl Battle {
                     id,
                     sensors: cloak_sensors,
                     sensor_range,
-                    detect_disguise: detect_disguise && detect_disguise_range > 0,
+                    detect_disguise,
                     detect_disguise_range,
                     needs_power: needs_power && is_building,
                     footprint_w: footprint_w.max(1),
@@ -600,6 +615,7 @@ impl Battle {
 
     /// Drop detection rows for a culled / reused id (not ability cloak/disguise).
     pub fn detection_forget(&mut self, id: u32) {
+        self.detection.forget_ability_probe(id);
         if let Ok(i) = self.detection.satellites.binary_search(&id) {
             self.detection.satellites.remove(i);
         }
@@ -626,7 +642,6 @@ impl Battle {
                 .psychic_lines
                 .retain(|l| l.detector != id);
         }
-        self.detection.disguise_seen.retain(|&(_, tid)| tid != id);
         if let Some(s) = side {
             self.refresh_radar_for_side(s);
         }
@@ -654,7 +669,6 @@ impl Battle {
     /// and psychic scans. Call after [`Battle::tick_abilities`].
     pub fn tick_detection(&mut self) {
         self.sync_sensor_stamps();
-        self.refresh_all_disguise_detect();
         self.uncloak_in_sensor_range();
         self.tick_gaps();
         self.tick_psychics();
@@ -821,12 +835,12 @@ impl Battle {
             }
         }
         self.sync_sensor_stamps();
-        self.detection_refresh_around();
+        self.uncloak_in_sensor_range();
     }
 
     /// Existing radar outages survive changes to the alliance graph.
     pub fn detection_refresh_diplomacy(&mut self) {
-        self.refresh_all_disguise_detect();
+        self.sync_sensor_stamps();
     }
 
     /// Whether house `side` currently has a live radar (HUD / intel).
@@ -858,15 +872,17 @@ impl Battle {
             .is_some_and(|r| r.disguise.has_terrain())
     }
 
-    /// Whether `viewer` side currently pierces `target` disguise.
+    /// Area probes pierce disguise for their owner, independently of shared sight.
     pub fn disguise_detected_by(&self, viewer: u8, target: u32) -> bool {
-        if Detection::house(&self.detection.houses, viewer).observer {
-            return true;
-        }
-        self.detection
-            .disguise_seen
-            .binary_search(&(viewer, target))
-            .is_ok()
+        self.index_of(target).is_some_and(|ui| self.disguise_detected_at(viewer, ui))
+    }
+
+    pub(super) fn disguise_detected_at(&self, viewer: u8, ui: usize) -> bool {
+        let target = &self.units[ui];
+        Detection::house(&self.detection.houses, viewer).observer
+            || Detection::field(&self.detection.disguise_fields, viewer)
+                .is_some_and(|field| field.get(target.x, target.y) > 0)
+            || self.ability_probe_covers(viewer, target.x, target.y, true)
     }
 
     /// Sensor visibility for a cloaked target as seen by `viewer`.
@@ -879,8 +895,20 @@ impl Battle {
             return true;
         }
         let target = &self.units[target_ui];
-        if !self.is_cloaked(target.id) {
+        let Some(row) = self.abilities.rows.get(target_ui) else {
             return true;
+        };
+        if !row.cloak.active || viewer == target.side {
+            return true;
+        }
+        if row.cloak.needs_submerge {
+            // Allied hulls can be visible in a skirmish, but sonar coverage
+            // of a different house's hull belongs only to the observing side.
+            return (!self.campaign
+                && self.allied(viewer, target.side)
+                && self.allied(target.side, viewer))
+                || self.sensor_count_at(viewer, target.x, target.y) > 0
+                || self.ability_probe_covers(viewer, target.x, target.y, false);
         }
         if self.allied(viewer, target.side) {
             return true;
@@ -969,43 +997,12 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        let tid = self.units[target].id;
-        let Some(row) = self
-            .index_of(tid)
-            .and_then(|ui| self.abilities.rows.get(ui))
-        else {
-            return true;
-        };
-        if !row.disguise.active {
+        let Some(row) = self.abilities.rows.get(target) else { return true };
+        if !row.disguise.active || (!passive && (force || !row.disguise.has_terrain())) {
             return true;
         }
-        let a_side = self.units[attacker].side;
-        let t_side = self.units[target].side;
-        if self.allied(a_side, t_side) {
-            return true;
-        }
-        let detected = self.disguise_detected_by(a_side, tid);
-        let attacker_detects = self.attacker_has_detect_disguise(attacker);
-
-        if !force && row.disguise.has_terrain() && !detected && !attacker_detects {
-            return false;
-        }
-        if !passive {
-            return true;
-        }
-        if self.unit_idle(target) && !attacker_detects && !detected {
-            return false;
-        }
-        if row.disguise.kind == super::abilities::DisguiseKind::Infantry
-            && !attacker_detects
-            && !detected
-        {
-            let appear = row.disguise.house_side;
-            if appear == a_side || self.allied(a_side, appear) {
-                return false;
-            }
-        }
-        true
+        self.attacker_has_detect_disguise(attacker)
+            || !self.disguise_fools(self.units[attacker].side, self.controlling_house(attacker), target)
     }
 }
 
@@ -1023,10 +1020,14 @@ impl Battle {
             self.collect_cloak_hits_around(sensor);
         }
         // Ability-only detectors not already listed as explicit rows.
+        self.detection.ability_probes.clear();
         let unit_n = self.units.len().min(self.abilities.rows.len());
         for ui in 0..unit_n {
             let u = self.units[ui];
-            if u.hp <= 0 {
+            let d = self.abilities.rows[ui].detect;
+            if u.hp <= 0 || !((d.sensors && d.sensor_range > 0)
+                || (u.kind == KIND_BASE && d.detect_disguise && d.detect_disguise_range > 0))
+            {
                 continue;
             }
             if self
@@ -1037,8 +1038,8 @@ impl Battle {
             {
                 continue;
             }
-            let d = self.abilities.rows[ui].detect;
-            if !(d.sensors && d.sensor_range > 0) {
+            self.detection.ability_probes.push(u.id);
+            if !d.sensors || d.sensor_range == 0 {
                 continue;
             }
             let fp = self.structure_size(u.id).unwrap_or((1, 1));
@@ -1132,7 +1133,10 @@ impl Battle {
                     if self.units[ti].hp <= 0 || self.allied(s_side, self.units[ti].side) {
                         continue;
                     }
-                    if !self.is_cloaked(id) {
+                    // Detection of a submerged hull never resets its cloak
+                    // clock or announces its position to other viewers.
+                    let Some(row) = self.abilities.rows.get(ti) else { continue };
+                    if !row.cloak.active || row.cloak.needs_submerge {
                         continue;
                     }
                     if !self.detection.scratch.contains(&id) {
@@ -1190,120 +1194,6 @@ impl Battle {
             }
         }
         None
-    }
-
-    fn refresh_all_disguise_detect(&mut self) {
-        // Detector-centric spatial query (baseline SharedDetectDisguiseTrait
-        // findTechnosAroundDetector) — no disguised×army secondary scan.
-        self.detection.disguise_seen.clear();
-        let sensor_n = self.detection.sensors.len();
-        for i in 0..sensor_n {
-            let sensor = self.detection.sensors[i];
-            if !sensor.detect_disguise || sensor.detect_disguise_range == 0 {
-                continue;
-            }
-            self.scan_disguise_around_sensor(sensor);
-        }
-        let unit_n = self.units.len().min(self.abilities.rows.len());
-        for ui in 0..unit_n {
-            let u = self.units[ui];
-            if u.hp <= 0 {
-                continue;
-            }
-            if self
-                .detection
-                .sensors
-                .binary_search_by_key(&u.id, |r| r.id)
-                .is_ok()
-            {
-                continue;
-            }
-            let d = self.abilities.rows[ui].detect;
-            if !(d.detect_disguise && d.detect_disguise_range > 0) {
-                continue;
-            }
-            let fp = self.structure_size(u.id).unwrap_or((1, 1));
-            let sensor = SensorRow {
-                id: u.id,
-                sensors: false,
-                sensor_range: 0,
-                detect_disguise: true,
-                detect_disguise_range: d.detect_disguise_range,
-                needs_power: u.kind == KIND_BASE,
-                footprint_w: fp.0.max(1),
-                footprint_h: fp.1.max(1),
-                stamp_x: u.x,
-                stamp_y: u.y,
-                stamped: false,
-                stamp_side: u.side,
-            };
-            self.scan_disguise_around_sensor(sensor);
-        }
-        self.detection.disguise_seen.sort_unstable();
-        self.detection.disguise_seen.dedup();
-    }
-
-    /// Mark disguised hostiles in range of one detector via per-cell occupancy.
-    fn scan_disguise_around_sensor(&mut self, sensor: SensorRow) {
-        let Some(si) = self.index_of(sensor.id) else {
-            return;
-        };
-        if self.units[si].hp <= 0 || !self.detector_powered(si, sensor.needs_power) {
-            return;
-        }
-        let s_side = self.units[si].side;
-        let sx = self.units[si].x;
-        let sy = self.units[si].y;
-        let range = i32::from(sensor.detect_disguise_range);
-        let fw = sensor.footprint_w.max(1);
-        let fh = sensor.footprint_h.max(1);
-        let min_x = sx.saturating_sub(range).max(0);
-        let max_x = sx
-            .saturating_add(fw.saturating_sub(1))
-            .saturating_add(range)
-            .min(self.width.saturating_sub(1));
-        let min_y = sy.saturating_sub(range).max(0);
-        let max_y = sy
-            .saturating_add(fh.saturating_sub(1))
-            .saturating_add(range)
-            .min(self.height.saturating_sub(1));
-        if min_x > max_x || min_y > max_y {
-            return;
-        }
-        let mut cell_buf = core::mem::take(&mut self.detection.cell_scratch);
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let d = min_chebyshev_footprint(sx, sy, (fw, fh), x, y);
-                if d > range {
-                    continue;
-                }
-                self.collect_layers_at_cell(x, y, &mut cell_buf);
-                for &tid in &cell_buf {
-                    let Some(ti) = self.index_of(tid) else {
-                        continue;
-                    };
-                    if self.units[ti].hp <= 0 || self.allied(s_side, self.units[ti].side) {
-                        continue;
-                    }
-                    if !self.is_disguised(tid) {
-                        continue;
-                    }
-                    self.note_disguise_seen(s_side, tid);
-                    self.collect_allied_sides(s_side);
-                    let n_allies = self.detection.scratch_sides.len();
-                    for i in 0..n_allies {
-                        let ally = self.detection.scratch_sides[i];
-                        self.note_disguise_seen(ally, tid);
-                    }
-                }
-            }
-        }
-        self.detection.cell_scratch = cell_buf;
-    }
-
-    fn detection_refresh_around(&mut self) {
-        self.refresh_all_disguise_detect();
-        self.uncloak_in_sensor_range();
     }
 
     fn tick_gaps(&mut self) {
@@ -1573,6 +1463,31 @@ impl Battle {
         Detection::house(&self.detection.houses, side).powered
     }
 
+    /// A granted detector has no explicit stamp. Probe only those sources
+    /// using the same open disk as SensorField, without rescanning the army.
+    fn ability_probe_covers(&self, viewer: u8, x: i32, y: i32, disguise: bool) -> bool {
+        self.detection.ability_probes.iter().any(|&id| {
+            let Some(ui) = self.index_of(id) else { return false };
+            let unit = self.units[ui];
+            if unit.side != viewer || unit.hp <= 0
+                || !self.detector_powered(ui, unit.kind == KIND_BASE)
+            {
+                return false;
+            }
+            let Some(row) = self.abilities.rows.get(ui) else { return false };
+            let profile = row.detect;
+            let radius = match disguise {
+                true if unit.kind == KIND_BASE && profile.detect_disguise => u64::from(profile.detect_disguise_range),
+                false if profile.sensors => u64::from(profile.sensor_range),
+                _ => return false,
+            };
+            let (w, h) = self.structure_size(id).unwrap_or((1, 1));
+            let dx = u64::from((unit.x + w / 2).abs_diff(x));
+            let dy = u64::from((unit.y + h / 2).abs_diff(y));
+            dx < radius && dy < radius && dx * dx + dy * dy < radius * radius
+        })
+    }
+
     fn sensor_covers(&self, viewer: u8, target_ui: usize) -> bool {
         let tx = self.units[target_ui].x;
         let ty = self.units[target_ui].y;
@@ -1607,25 +1522,11 @@ impl Battle {
         false
     }
 
+    /// Individual recognition does not require an area or reveal to other units.
     fn attacker_has_detect_disguise(&self, attacker: usize) -> bool {
-        let id = self.units[attacker].id;
-        if let Ok(i) = self.detection.sensors.binary_search_by_key(&id, |r| r.id) {
-            return self.detection.sensors[i].detect_disguise;
-        }
-        self.abilities
-            .rows
-            .get(attacker)
-            .is_some_and(|r| r.detect.detect_disguise && r.detect.detect_disguise_range > 0)
-    }
-
-    fn unit_idle(&self, ui: usize) -> bool {
-        matches!(self.agents[ui].order, Order::Idle)
-    }
-
-    fn note_disguise_seen(&mut self, viewer: u8, target: u32) {
-        // Append only; `refresh_all_disguise_detect` sorts + dedups once.
-        // Avoids repeated ordered inserts on the hot spatial scan.
-        self.detection.disguise_seen.push((viewer, target));
+        self.abilities.rows.get(attacker).is_some_and(|r| r.detect.detect_disguise)
+            || self.detection.sensors.binary_search_by_key(&self.units[attacker].id, |r| r.id)
+                .is_ok_and(|i| self.detection.sensors[i].detect_disguise)
     }
 
     /// Fill `scratch_sides` with sides allied to `side` (excluding `side`).
@@ -1699,24 +1600,28 @@ impl Battle {
         explicit.chain(from_abilities)
     }
 
+    /// Stamp both channels on changes only. Debit the old owner and position even
+    /// when the source has already moved, changed sides or been removed.
+    fn adjust_sensor_coverage(&mut self, row: SensorRow, delta: i16) {
+        let x = row.stamp_x + row.footprint_w / 2;
+        let y = row.stamp_y + row.footprint_h / 2;
+        for (fields, enabled, range) in [
+            (&mut self.detection.sensor_fields, row.sensors, row.sensor_range),
+            (&mut self.detection.disguise_fields, row.detect_disguise, row.detect_disguise_range),
+        ] {
+            if enabled && range > 0 {
+                Detection::field_mut(fields, row.stamp_side, self.width, self.height)
+                    .stamp_disk(x, y, i32::from(range), delta, delta < 0);
+            }
+        }
+    }
+
     fn unstamp_sensor_at(&mut self, index: usize) {
         let row = self.detection.sensors[index];
-        if !row.stamped || !row.sensors || row.sensor_range == 0 {
-            if let Some(r) = self.detection.sensors.get_mut(index) {
-                r.stamped = false;
-            }
-            return;
+        if row.stamped {
+            self.adjust_sensor_coverage(row, -1);
+            self.detection.sensors[index].stamped = false;
         }
-        let side = row.stamp_side;
-        let radius = i32::from(row.sensor_range);
-        let field = Detection::field_mut(
-            &mut self.detection.sensor_fields,
-            side,
-            self.width,
-            self.height,
-        );
-        field.stamp_disk(row.stamp_x, row.stamp_y, radius, -1, true);
-        self.detection.sensors[index].stamped = false;
     }
 
     fn restamp_sensor_id(&mut self, id: u32) {
@@ -1732,7 +1637,7 @@ impl Battle {
             self.unstamp_sensor_at(index);
             return;
         };
-        if self.units[ui].hp <= 0 || !row.sensors || row.sensor_range == 0 {
+        if self.units[ui].hp <= 0 {
             self.unstamp_sensor_at(index);
             return;
         }
@@ -1743,7 +1648,6 @@ impl Battle {
         let side = self.units[ui].side;
         let x = self.units[ui].x;
         let y = self.units[ui].y;
-        let radius = i32::from(row.sensor_range);
         if row.stamped
             && row.stamp_x == x
             && row.stamp_y == y
@@ -1754,18 +1658,11 @@ impl Battle {
         if row.stamped {
             self.unstamp_sensor_at(index);
         }
-        let field = Detection::field_mut(
-            &mut self.detection.sensor_fields,
-            side,
-            self.width,
-            self.height,
-        );
-        field.stamp_disk(x, y, radius, 1, false);
-        let row = &mut self.detection.sensors[index];
-        row.stamp_x = x;
-        row.stamp_y = y;
-        row.stamp_side = side;
-        row.stamped = true;
+        let updated = SensorRow {
+            stamp_x: x, stamp_y: y, stamp_side: side, stamped: true, ..row
+        };
+        self.adjust_sensor_coverage(updated, 1);
+        self.detection.sensors[index] = updated;
     }
 
     /// Move / power / death: keep sensor cell counts aligned without full rebuild.
@@ -1797,7 +1694,10 @@ fn min_chebyshev_footprint(x: i32, y: i32, footprint: (i32, i32), tx: i32, ty: i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{KIND_INFANTRY, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
+    use crate::battle::{
+        KIND_INFANTRY, KIND_TANK, NavalProfile, SIDE_ENEMY, SIDE_PLAYER, Unit, VeteranLevel,
+        default_hp,
+    };
     use super::super::abilities::UnitAbilityBind;
     use alloc::vec;
 
@@ -1820,6 +1720,119 @@ mod tests {
         UnitAbilityBind {
             cloakable: true,
             ..UnitAbilityBind::default()
+        }
+    }
+
+    fn submerged_veteran() -> Battle {
+        let mut b = Battle::new(
+            16,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 3, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 5, 1),
+                u(3, 4, KIND_TANK, 6, 1),
+                u(4, 5, KIND_TANK, 7, 1),
+            ],
+            open(16, 4),
+        );
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (4, 2), (5, 0)]));
+        assert!(b.configure_naval(2, NavalProfile {
+            naval: true,
+            underwater: true,
+            ..Default::default()
+        }));
+        assert!(b.configure_abilities(2, UnitAbilityBind {
+            trainable: true,
+            cost: 100,
+            initial_level: VeteranLevel::Veteran,
+            needs_submerge: true,
+            ..cloak_bind()
+        }));
+        b.tick_abilities();
+        assert!(b.is_cloaked(2));
+        b.clear_ability_pulses();
+        b
+    }
+
+    fn check_sub_view(b: &Battle, viewer: u8, visible: bool) {
+        let target = b.index_of(2).unwrap();
+        assert!(b.is_cloaked(2) && b.is_submerged(2));
+        assert_eq!(b.cloak_detected_by(viewer, target), visible);
+        assert_eq!(b.body_visible_at(viewer, target), visible);
+        assert_eq!(b.insignia_for(viewer, 2).is_some(), visible);
+    }
+
+    #[test]
+    fn sonar_reveals_only_to_its_viewer_until_the_detector_leaves() {
+        let mut b = submerged_veteran();
+        check_sub_view(&b, SIDE_ENEMY, true);
+        check_sub_view(&b, 4, true);
+        check_sub_view(&b, SIDE_PLAYER, false);
+        check_sub_view(&b, 5, false);
+        assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
+        b.tick_detection();
+        let sub = b.index_of(2).unwrap();
+        let detector = b.index_of(1).unwrap();
+        let other = b.index_of(4).unwrap();
+        check_sub_view(&b, SIDE_PLAYER, true);
+        check_sub_view(&b, 5, false);
+        assert!(b.auto_target_visible(detector, sub));
+        assert!(!b.auto_target_visible(other, sub));
+        assert!(b.set_detection_observer(5, true));
+        check_sub_view(&b, 5, true);
+        assert!(b.set_detection_observer(5, false));
+        assert!(b.power_relocate(1, 12, 1));
+        b.tick_detection();
+        assert_eq!(b.sensor_count_at(SIDE_PLAYER, 5, 1), 0);
+        check_sub_view(&b, SIDE_PLAYER, false);
+        check_sub_view(&b, 5, false);
+        assert!(!b.tracked_target_visible(detector, sub));
+        assert!(b.ability_pulses().is_empty());
+        assert!(b.drain_radar_pulses().is_empty());
+    }
+
+    #[test]
+    fn campaign_ally_needs_own_sonar_even_with_a_detecting_partner() {
+        let mut b = submerged_veteran();
+        b.set_campaign(true);
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, true));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, 4, true));
+        assert!(b.configure_sensors(3, true, 5, false, 0, false, 1, 1));
+        b.tick_detection();
+        check_sub_view(&b, SIDE_ENEMY, true);
+        check_sub_view(&b, 4, true);
+        check_sub_view(&b, SIDE_PLAYER, false);
+        assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
+        b.tick_detection();
+        check_sub_view(&b, SIDE_PLAYER, true);
+        assert!(b.configure_sensors(1, false, 0, false, 0, false, 1, 1));
+        check_sub_view(&b, SIDE_PLAYER, false);
+    }
+
+    #[test]
+    fn granted_sonar_and_explicit_sonar_use_the_same_cell_disk() {
+        for granted in [false, true] {
+            let mut b = submerged_veteran();
+            if granted {
+                assert!(b.configure_abilities(1, UnitAbilityBind {
+                    sensors: true,
+                    sensor_range: 4,
+                    ..Default::default()
+                }));
+            } else {
+                assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
+            }
+            b.tick_detection();
+            check_sub_view(&b, SIDE_PLAYER, true);
+            check_sub_view(&b, 5, false);
+            assert!(b.power_relocate(1, 9, 1));
+            b.tick_detection();
+            check_sub_view(&b, SIDE_PLAYER, false);
+            assert!(b.power_relocate(1, 3, 1));
+            b.tick_detection();
+            check_sub_view(&b, SIDE_PLAYER, true);
+            assert!(b.configure_sensors(1, true, 1, false, 0, false, 1, 1));
+            check_sub_view(&b, SIDE_PLAYER, false);
         }
     }
 
@@ -1884,14 +1897,14 @@ mod tests {
     }
 
     #[test]
-    fn disguise_detect_shares_to_allies() {
+    fn disguise_detection_is_private_even_with_allied_sight() {
         let mut b = Battle::new(
             16,
             2,
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                 u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
-                u(3, 4, KIND_INFANTRY, 1, 0),
+                u(3, 4, KIND_BASE, 1, 0),
             ],
             open(16, 2),
         );
@@ -1905,7 +1918,43 @@ mod tests {
         assert!(b.configure_sensors(3, false, 0, true, 5, false, 1, 1));
         b.tick_detection();
         assert!(b.disguise_detected_by(4, 2));
-        assert!(b.disguise_detected_by(SIDE_PLAYER, 2), "ally shares pierce");
+        assert!(!b.disguise_detected_by(SIDE_PLAYER, 2));
+        assert!(b.configure_abilities(1, UnitAbilityBind {
+            detect_disguise: true, detect_disguise_range: 5, ..Default::default()
+        }));
+        assert!(b.configure_sensors(1, false, 0, true, 5, false, 1, 1));
+        b.tick_detection();
+        assert!(b.attacker_has_detect_disguise(0));
+        assert!(!b.disguise_detected_by(SIDE_PLAYER, 2));
+        b.detection_forget(3);
+        assert!(!b.disguise_detected_by(4, 2));
+    }
+
+    #[test]
+    fn detection_disks_use_the_center_exclude_the_rim_and_unstamp_independently() {
+        let mut b = Battle::new(36, 36, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 15, 15),
+            u(2, SIDE_ENEMY, KIND_TANK, 30, 16),
+            u(3, SIDE_ENEMY, KIND_TANK, 31, 16),
+            u(4, SIDE_ENEMY, KIND_TANK, 25, 28),
+            u(5, SIDE_ENEMY, KIND_TANK, 27, 27),
+            u(6, SIDE_PLAYER, KIND_BASE, 30, 15),
+        ], open(36, 36));
+        assert!(b.configure_sensors(1, true, 3, true, 15, true, 2, 2));
+        assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
+        for id in 3..=5 {
+            assert!(!b.disguise_detected_by(SIDE_PLAYER, id));
+        }
+        assert_eq!(b.sensor_count_at(SIDE_PLAYER, 30, 16), 0);
+        assert!(b.configure_sensors(6, false, 0, true, 2, false, 1, 1));
+        b.detection_set_power(SIDE_PLAYER, false);
+        b.detection_refresh_power(SIDE_PLAYER);
+        assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
+        b.detection_forget(6);
+        assert!(!b.disguise_detected_by(SIDE_PLAYER, 2));
+        b.detection_set_power(SIDE_PLAYER, true);
+        b.detection_refresh_power(SIDE_PLAYER);
+        assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
     }
 
     #[test]

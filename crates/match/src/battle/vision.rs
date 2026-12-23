@@ -21,6 +21,7 @@
 //!   [`VisionBank::reveal_building_for`] gated by [`ally_reveal_applies`].
 
 mod detection;
+pub(super) use detection::visible_at;
 
 pub use detection::{
     BridgeRepairCue, GapPulseRow, RadarHud, RadarHudDto, RadarPulseDto, ally_reveal_applies,

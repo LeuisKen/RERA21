@@ -59,7 +59,9 @@ impl CloakState {
         if !cloakable {
             self.active = false;
             self.cooldown = 0;
-        } else if self.cooldown == 0 && !self.active {
+        } else if !needs_submerge && self.cooldown == 0 && !self.active {
+            // A fresh naval unit already has a dive transition. The surface
+            // delay is armed by breaking cloak, never by its first bind.
             self.reset_cooldown();
         }
     }
@@ -116,6 +118,10 @@ pub struct DisguiseState {
     pub kind: DisguiseKind,
     /// Packed disguise type index (match resolves name → index). 0 = unset.
     pub as_type: u32,
+    /// The copied uniform carries a player identity independent of the real owner.
+    /// Terrain has no represented house.
+    pub as_side: Option<u8>,
+    pub as_house: Option<u32>,
     /// House side used for default infantry disguise (0=GDI, 1=Nod, 4=Third).
     pub house_side: u8,
     /// Absolute deadlines keep weapon appearance independent of logical acquisition.
@@ -148,6 +154,8 @@ impl DisguiseState {
         self.active = false;
         self.kind = DisguiseKind::None;
         self.as_type = 0;
+        self.as_side = None;
+        self.as_house = None;
         self.acquired_at = 0;
         self.blocked_until = 0;
         self.flash_until = 0;
@@ -176,6 +184,8 @@ impl DisguiseState {
     /// Apply an infantry disguise (spy / perma default).
     pub fn disguise_infantry(&mut self, type_index: u16) {
         self.as_type = u32::from(type_index);
+        self.as_side = None;
+        self.as_house = None;
         self.kind = DisguiseKind::Infantry;
         self.active = true;
         self.blocked_until = 0;
@@ -183,6 +193,8 @@ impl DisguiseState {
 
     pub fn acquire_terrain(&mut self, type_index: u32, now: u32) {
         self.as_type = type_index;
+        self.as_side = None;
+        self.as_house = None;
         self.acquired_at = now;
         self.kind = DisguiseKind::Terrain;
         self.active = true;
