@@ -722,7 +722,14 @@ impl Audio {
             Stop { .. } => result.general = Some("stopsound"),
             Guard { .. } => result.general = Some("guardsound"),
             Scatter { .. } => result.general = Some("scattersound"),
-            Repair { .. } => result.eva = Some("eva_repairing"),
+            Repair { id } => {
+                if session.can_repair_structure(*id) {
+                    result.general = Some("genericclick");
+                    if !session.repairing_structure(*id) {
+                        result.eva = Some("eva_repairing");
+                    }
+                }
+            }
             Sell { .. } => {}
             SellWall { .. } => {
                 result.eva = Some("eva_structuresold");

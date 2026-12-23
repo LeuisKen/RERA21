@@ -38,6 +38,7 @@ fn with_opacity(clip: Rc<Clip>, opacity: u8) -> Rc<Clip> {
         palette: clip.palette.clone(),
         first: clip.first,
         rate: clip.rate,
+        normalized: clip.normalized,
         opacity: Some(opacity),
         frames: (0..clip.frames.len()).map(|_| Default::default()).collect(),
     })

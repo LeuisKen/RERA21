@@ -123,7 +123,7 @@ impl Sheets {
             shadow_start: frame.shadow_start,
             // Wall sheets share a cell-relative center, regardless of the
             // canvas height or the extent of the artwork in the current frame.
-            anchor: Anchor::Center(-12),
+            anchor: Anchor::CELL_OBJECT,
             ore: false,
             ore_gone: false,
             ore_sheet: usize::MAX,

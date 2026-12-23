@@ -440,7 +440,10 @@ impl Input {
                 return None;
             }
             Mode::Repair => {
-                if let Some(u) = pick().filter(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE) {
+                if let Some(u) = pick().filter(|u| {
+                    u.side == SIDE_PLAYER && u.kind == KIND_BASE
+                        && session.is_none_or(|s| s.can_repair_structure(u.id))
+                }) {
                     return Some(Request::Repair { id: u.id });
                 }
                 return None;

@@ -658,6 +658,7 @@ impl Battle {
         if unit.kind == KIND_INFANTRY {
             let _ = self.infantry_claim_at(unit.id, unit.x, unit.y, None);
         }
+        self.pickup_on_landing(ui);
         true
     }
 

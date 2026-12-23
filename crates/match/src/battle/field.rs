@@ -54,28 +54,14 @@ use super::{Rules, UnitMeta};
 /// Re-export rule readers the session uses beside field bind (mutation / ICBM / intel).
 pub use crate::rules::MpDialog;
 
-/// Trigger CreateCrate type ids → powerup (baseline CreateCrateExecutor map).
-const CRATE_TYPE_MAP: &[(u32, Option<PowerupKind>)] = &[
-    (0, Some(PowerupKind::Money)), // special 5000
-    (1, Some(PowerupKind::Unit)),
-    (2, Some(PowerupKind::HealBase)),
-    (3, Some(PowerupKind::Cloak)),
-    (4, Some(PowerupKind::Explosion)),
-    (5, Some(PowerupKind::Napalm)),
-    (6, Some(PowerupKind::Money)),
-    (7, Some(PowerupKind::Darkness)),
-    (8, Some(PowerupKind::Reveal)),
-    (9, Some(PowerupKind::Armor)),
-    (10, Some(PowerupKind::Speed)),
-    (11, Some(PowerupKind::Firepower)),
-    (12, Some(PowerupKind::Icbm)),
-    (13, None),
-    (14, Some(PowerupKind::Veteran)),
-    (15, None),
-    (16, Some(PowerupKind::Gas)),
-    (17, Some(PowerupKind::Tiberium)),
-    (18, None),
-];
+/// Map overlays and scripted crate creation use the same ordered slots.
+const CRATE_SLOTS: [PowerupKind; 19] = {
+    use PowerupKind::*;
+    [
+        Money, Unit, HealBase, Cloak, Explosion, Napalm, Money, Darkness, Reveal,
+        Armor, Speed, Firepower, Icbm, Invulnerability, Veteran, IonStorm, Gas, Tiberium, Pod,
+    ]
+};
 
 /// Overlay data is an ordered map slot, independent of the runtime enum.
 pub(super) fn seed_crate_overlays(
@@ -85,10 +71,6 @@ pub(super) fn seed_crate_overlays(
     overlays: &mut Vec<(i32, i32, u16, u8)>,
 ) {
     use PowerupKind::*;
-    const SLOTS: [PowerupKind; 19] = [
-        Money, Unit, HealBase, Cloak, Explosion, Napalm, Squad, Darkness, Reveal,
-        Armor, Speed, Firepower, Icbm, Invulnerability, Veteran, IonStorm, Gas, Tiberium, Pod,
-    ];
     if rules.crate_overlays.is_empty() {
         return;
     }
@@ -96,9 +78,9 @@ pub(super) fn seed_crate_overlays(
         let Some(&(water, solo)) = rules.crate_overlays.get(&id) else { return true };
         let default_slot = campaign && data == 0;
         let kind = if default_slot { Some(solo.unwrap_or(Money)) }
-            else { SLOTS.get(usize::from(data)).copied() };
-        let credits = (default_slot && kind == Some(Money) && rules.solo_crate_money > 0)
-            .then_some(rules.solo_crate_money);
+            else { CRATE_SLOTS.get(usize::from(data)).copied() };
+        let credits = (default_slot && kind == Some(Money) && rules.crates.solo_credits > 0)
+            .then_some(rules.crates.solo_credits);
         !battle.field_seed_crate(x, y, kind, water, credits)
     });
 }
@@ -504,7 +486,7 @@ impl super::BattleSession {
 
 /// Action 108 / mission CreateCrate entry (usable without a live [`FieldHost`]).
 ///
-/// `regen` mirrors baseline `cratesAppear` (expiry + random refill arm).
+/// `regen` controls expiry and random refill.
 pub fn spawn_crate_action(
     battle: &mut Battle,
     crate_type: u32,
@@ -512,15 +494,9 @@ pub fn spawn_crate_action(
     y: i32,
     regen: bool,
 ) -> bool {
-    match CRATE_TYPE_MAP.iter().find(|(t, _)| *t == crate_type) {
-        Some((_, Some(PowerupKind::Money))) if crate_type == 0 => {
-            battle.field_spawn_crate(x, y, PowerupKind::Money, 5000, false, regen)
-        }
-        Some((_, Some(kind))) => {
-            let data = default_data(*kind);
-            battle.field_spawn_crate(x, y, *kind, data, false, regen)
-        }
-        Some((_, None)) => false,
+    match CRATE_SLOTS.get(crate_type as usize).copied() {
+        Some(PowerupKind::Invulnerability | PowerupKind::IonStorm | PowerupKind::Pod) => false,
+        Some(kind) => battle.field_spawn_scripted_crate(x, y, kind, crate_type == 0, regen),
         None => battle.field_spawn_random_crate(x, y, false, regen),
     }
 }
@@ -572,16 +548,6 @@ fn apply_grant(sink: &mut FieldSink<'_>, icbm: &mut Vec<u8>, g: CrateGrant) {
             // Applied inside sim `grant_powerup` (unit / upgrade / stealth / invuln / blast).
         }
         _ => {}
-    }
-}
-
-fn default_data(kind: PowerupKind) -> i32 {
-    match kind {
-        PowerupKind::Money => 2000,
-        PowerupKind::Armor | PowerupKind::Firepower | PowerupKind::Speed => 1500,
-        PowerupKind::Veteran => 1,
-        PowerupKind::Explosion | PowerupKind::Napalm => 500,
-        _ => 0,
     }
 }
 
@@ -786,6 +752,30 @@ mod tests {
         session.rules.as_mut().unwrap().crate_unit = None;
         let index = session.reward_type(grant).unwrap();
         assert_eq!(session.rules.as_ref().unwrap().get_by_index(index).unwrap().id, "Scout");
+    }
+
+    #[test]
+    fn scripted_crates_and_map_slots_keep_payloads_even_with_zero_random_weight() {
+        let rules = Rules::new(&sections(&[
+            ("OverlayTypes", &[("1", "Chest")]),
+            ("Chest", &[("Crate", "yes")]),
+            ("CrateRules", &[("CrateImg", "Chest"), ("SoloCrateMoney", "654")]),
+            ("Powerups", &[("Speed", "0,Faster,yes,2"), ("Money", "1,Coin,yes,1250.0")]),
+        ]));
+        let unit = Unit { id: 1, x: 0, y: 0, hp: 80, side: SIDE_PLAYER, kind: KIND_INFANTRY };
+        let mut b = Battle::new(5, 1, vec![unit], vec![false; 5]);
+        let host = FieldHost::bind(&mut b, Some(&rules), 1, false, 3);
+        let mut overlays = vec![(1, 0, 0, 10)];
+        seed_crate_overlays(&mut b, &rules, true, &mut overlays);
+        assert!(overlays.is_empty());
+        assert!(host.on_create_crate(&mut b, 10, 2, 0));
+        assert!(host.on_create_crate(&mut b, 0, 3, 0));
+        let rows = b.field_crates();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].data, 2000);
+        assert_eq!(rows[1].data, rows[0].data);
+        assert_eq!(rows[2].data, 1250);
+        assert_eq!(rows[2].fixed_credits, Some(654));
     }
 
     #[test]

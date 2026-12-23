@@ -603,6 +603,9 @@ impl Battle {
         self.cancel_capture(&[id]);
         self.cancel_garrison(&[id]);
         self.cancel_entry(&[id]);
+        if self.units[ti].kind == super::KIND_BASE {
+            self.set_auto_repair(id, false);
+        }
         self.units[ti].side = side;
         let agent = &mut self.agents[ti];
         agent.house = house;

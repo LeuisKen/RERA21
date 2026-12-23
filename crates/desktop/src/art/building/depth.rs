@@ -68,7 +68,7 @@ impl Profile {
         let top = dy + oy;
         // Seed at the last row of the body crop with the common two-row
         // foreground bias. Neither sheet padding nor shadow bounds affect it.
-        let seed = -(bottom - 1) - 2;
+        let seed = -(bottom - 1) - crate::art::SHP_BODY_BIAS;
         image.cache_relief(self.adjust, None, |x, y| {
             seed - sample(frame, left + x, top + y)
         });

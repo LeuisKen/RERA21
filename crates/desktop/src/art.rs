@@ -71,6 +71,8 @@ const UNIT_SCALE: f32 = 0.707_106_77 / HALF_W; // cos(45°)/30
 const HEIGHT: f32 = HALF_W * 1.224_744_9; // 30 * sqrt(1.5)
 /// First-cell diamond top vertex relative to the tile-center pose.
 pub(crate) const BUILDING_TOP_DY: i32 = 15;
+/// Depth bias of an opaque SHP body, measured in projected rows.
+pub(crate) const SHP_BODY_BIAS: i32 = 2;
 /// Ground / amplitude space for pulsed combat beams (one map tile).
 pub(crate) const BEAM_LEPTONS_PER_TILE: f64 = 256.0;
 /// Beam lifetime in simulation ticks (1s at base 15 Hz).
@@ -2999,6 +3001,21 @@ fn normalize_id(id: &str) -> String {
 
 fn is_synthetic(id: &str) -> bool {
     matches!(normalize_id(id).as_str(), "" | "BASE" | "TANK" | "INFANTRY")
+}
+
+/// Normalize an authored delay in whole game steps. Short
+/// intervals use whole-tick speed presets. Faster local fast-forward modes
+/// keep the fastest preset and advance along with the simulation.
+pub(crate) fn normalized_delay(delay: u32, speed: u32) -> u32 {
+    let level = speed.min(6) as usize;
+    match delay {
+        0 => 1,
+        1 => [1, 1, 1, 1, 1, 2, 2][level],
+        2 => [1, 2, 2, 2, 3, 3, 3][level],
+        3 => [2, 2, 3, 3, 4, 4, 5][level],
+        4 => [3, 4, 4, 4, 5, 6, 7][level],
+        _ => delay * 8 / (7 - level as u32),
+    }
 }
 
 pub(crate) fn flag_yes(value: Option<&str>) -> bool {

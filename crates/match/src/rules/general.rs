@@ -64,9 +64,9 @@ pub struct RepairGlobals {
     pub self_heal_infantry_amount: i32,
     pub self_heal_unit_frames: u32,
     pub self_heal_unit_amount: i32,
-    /// RepairPercent as millipercent (1000 = 100%); missing → 0.
+    /// RepairPercent as millipercent (1000 = 100%).
     pub repair_percent_1000: u16,
-    /// RepairStep HP; missing → 0.
+    /// Hit points restored for each paid repair step.
     pub repair_step: u16,
     /// RepairRate drives building repair and the global self-healing pulse.
     pub repair_ticks: u32,
@@ -84,8 +84,8 @@ impl Default for RepairGlobals {
             self_heal_infantry_amount: 1,
             self_heal_unit_frames: 1000,
             self_heal_unit_amount: 1,
-            repair_percent_1000: 0,
-            repair_step: 0,
+            repair_percent_1000: 250,
+            repair_step: 5,
             // The rules default is .016 minutes at 900 ticks per minute.
             repair_ticks: 16 * 900 / 1000,
             u_repair_ticks: 0,
@@ -1172,11 +1172,12 @@ fn parse_repair(lookup: &SectionIndex<'_>) -> RepairGlobals {
     );
     r.repair_percent_1000 = parse_millipercent_u16(
         lookup.value("General", "RepairPercent").unwrap_or(""),
-        0,
+        r.repair_percent_1000,
         1000,
     );
-    r.repair_step =
-        parse_u16_clamped(lookup.value("General", "RepairStep").unwrap_or("")).unwrap_or(0);
+    if let Some(step) = lookup.value("General", "RepairStep").and_then(parse_u16_clamped) {
+        r.repair_step = step;
+    }
     if let Some(ticks) = lookup.value("General", "RepairRate").and_then(super::mission_rate_ticks) {
         r.repair_ticks = ticks;
     }
@@ -2037,6 +2038,8 @@ mod tests {
         assert_eq!(empty.harvester_too_far, 5);
         assert_eq!(empty.repair.self_heal_infantry_frames, 1000);
         assert_eq!(empty.repair.repair_ticks, 14);
+        assert_eq!(empty.repair.repair_step, 5);
+        assert_eq!(empty.repair.repair_percent_1000, 250);
         assert_eq!(empty.veteran.effects.cap, 2);
         assert_eq!(empty.combat.occupy_weapon_range_cells, 5);
         assert_eq!(empty.engineer.capture_level_1000, 250);

@@ -1180,6 +1180,15 @@ impl BattleSession {
         Some((level as u8, promoted.map(|start| battle.tick_count().wrapping_sub(start))))
     }
 
+    pub fn can_repair_structure(&self, id: u32) -> bool {
+        !self.sales.iter().any(|sale| sale.id == id)
+            && self.battle.as_ref().is_some_and(|b| b.can_repair_structure(id))
+    }
+
+    pub fn repairing_structure(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.repairing_structure(id))
+    }
+
     /// The unit owner's alliance controls disclosure of shared repair capability.
     pub fn repair_indicator(&self, unit: &UnitDto) -> Option<(bool, bool)> {
         let battle = self.battle.as_ref()?;
@@ -4223,7 +4232,7 @@ impl BattleSession {
         if !player_owned(battle, &[id]) {
             return BattleResponse::error("invalid_request");
         }
-        if battle.is_shelter(id) || self.sales.iter().any(|order| order.id == id) {
+        if self.sales.iter().any(|order| order.id == id) {
             return BattleResponse::error("invalid_request");
         }
         if let Err(code) = battle.repair(id) {
@@ -5430,9 +5439,11 @@ impl BattleSession {
         for id in pending.sells {
             let _ = self.sell_structure(id);
         }
-        for (id, enable) in pending.repairs {
-            if enable {
-                let _ = self.repair_unit(id);
+        if let Some(battle) = self.battle.as_mut() {
+            for (id, enable) in pending.repairs {
+                if !enable || !self.sales.iter().any(|sale| sale.id == id) {
+                    battle.set_auto_repair(id, enable);
+                }
             }
         }
         for (key, x, y) in pending.supports {
@@ -11482,6 +11493,7 @@ mod tests {
                 ["Strength", "400"],
                 ["Sight", "4"],
                 ["CanBeOccupied", "yes"],
+                ["ClickRepairable", "no"],
                 ["MaxNumberOccupants", "5"]
             ],
             "GACNST": [
@@ -12035,6 +12047,81 @@ mod tests {
         assert!(matches!(session.contextual_order(&[1], 3), Some(Request::EngineerRepair { .. })));
         assert_eq!(session.dispatch(Request::DisarmCharge { ids: vec![1], target: 3 }),
             BattleResponse::error("invalid_disarm"));
+    }
+
+    #[test]
+    fn building_repair_excludes_only_single_cell_vehicle_deployments() {
+        let mut body = start_body();
+        body["rules"] = capturable_site_rules();
+        body["types"] = json!({ "1": "ENG", "2": "HTK", "3": "GAGAP" });
+        body["units"][2]["hp"] = json!(400);
+        for (vehicle, size, allowed) in [
+            ("HTK", [1, 1], false),
+            ("HTK", [1, 2], true),
+            ("HTK", [2, 1], true),
+            ("", [1, 1], true),
+        ] {
+            body["rules"]["GAGAP"] = json!([
+                ["Strength", "800"], ["Cost", "400"], ["UndeploysInto", vehicle]
+            ]);
+            body["foundations"] = json!({ "3": size });
+            let mut session = BattleSession::new();
+            let start = handle(&mut session, &body);
+            assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+            assert_eq!(session.can_repair_structure(3), allowed);
+            let response = session.dispatch(Request::Repair { id: 3 });
+            assert_eq!(matches!(response, BattleResponse::State { .. }), allowed);
+            assert_eq!(session.repairing_structure(3), allowed);
+        }
+    }
+
+    #[test]
+    fn building_repair_uses_rules_for_occupied_sites_and_explicit_order_state() {
+        let mut body = start_body();
+        body["rules"] = garrison_rules();
+        body["rules"]["General"] = json!([
+            ["RepairStep", "8"], ["RepairPercent", "15%"], ["RepairRate", ".016"]
+        ]);
+        body["types"] = json!({ "1": "GI", "2": "HTK", "3": "CIVH" });
+        body["units"][2]["hp"] = json!(400);
+        for (repairable, click, allowed) in [("yes", "no", false), ("no", "yes", false), ("yes", "yes", true)] {
+            body["rules"]["CIVH"] = json!([
+                ["Strength", "600"], ["Cost", "1500"], ["Soylent", "400"],
+                ["CanBeOccupied", "yes"], ["MaxNumberOccupants", "5"],
+                ["Repairable", repairable], ["ClickRepairable", click]
+            ]);
+            let mut session = BattleSession::new();
+            let start = handle(&mut session, &body);
+            assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+            assert_eq!(session.can_repair_structure(3), allowed);
+            let response = session.dispatch(Request::Repair { id: 3 });
+            assert_eq!(matches!(response, BattleResponse::State { .. }), allowed);
+            assert_eq!(session.repairing_structure(3), allowed);
+            if !allowed {
+                continue;
+            }
+            let status = |s: &BattleSession| {
+                let b = s.battle.as_ref().unwrap();
+                (b.units().iter().find(|u| u.id == 3).unwrap().hp, b.credits())
+            };
+            let credits = status(&session).1;
+            assert_eq!(status(&session).0, 300);
+            session.apply_extern_pending(ExternPending {
+                repairs: vec![(3, true), (3, true)],
+                ..Default::default()
+            });
+            assert!(session.repairing_structure(3));
+            let step = handle(&mut session, &json!({"op": "step", "ticks": 1}));
+            assert!(matches!(step, BattleResponse::State { .. }), "{step:?}");
+            assert_eq!(status(&session), (308, credits - 3));
+            session.apply_extern_pending(ExternPending {
+                repairs: vec![(3, false), (3, false)],
+                ..Default::default()
+            });
+            assert!(!session.repairing_structure(3));
+            let _ = handle(&mut session, &json!({"op": "step", "ticks": 14}));
+            assert_eq!(status(&session), (308, credits - 3));
+        }
     }
 
     #[test]
@@ -16114,6 +16201,32 @@ mod tests {
         assert!(!session.can_sell_structure(3));
         assert_eq!(handle(&mut session, &sell), BattleResponse::error("invalid_request"));
         session
+    }
+
+    #[test]
+    fn building_repair_cancels_at_sale_and_cannot_restart_during_reversal() {
+        let mut session = BattleSession::new();
+        let mut body = delivery_place_start();
+        body["rules"]["General"] = json!([["BuildupTime", "0.01"]]);
+        body["rules"]["GAPOWR"].as_array_mut().unwrap().push(json!(["BuildupFrames", "4"]));
+        body["types"]["3"] = json!("GAPOWR");
+        body["units"].as_array_mut().unwrap().push(json!(
+            {"id":3, "side":0, "kind":2, "x":6, "y":2, "hp":400}
+        ));
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        let repair = json!({"op": "repair", "id": 3});
+        assert!(matches!(handle(&mut session, &repair), BattleResponse::State { .. }));
+        assert!(session.repairing_structure(3));
+        let sold = handle(&mut session, &json!({"op": "sell", "id": 3}));
+        assert!(matches!(sold, BattleResponse::State { .. }));
+        assert!(!session.can_repair_structure(3));
+        assert!(!session.repairing_structure(3));
+        assert_eq!(handle(&mut session, &repair), BattleResponse::error("invalid_request"));
+        session.apply_extern_pending(ExternPending {
+            repairs: vec![(3, true)],
+            ..Default::default()
+        });
+        assert!(!session.repairing_structure(3));
     }
 
     #[test]

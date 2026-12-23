@@ -78,6 +78,9 @@ impl Battle {
                 }
                 // Same-side transfer still clears orders; side assign is idempotent.
                 self.clear_scenario_orders(i);
+                if self.units[i].kind == KIND_BASE && self.units[i].side != side {
+                    self.set_auto_repair(id, false);
+                }
                 self.units[i].side = side;
             }
         }
@@ -275,6 +278,7 @@ impl Battle {
         }
         let max = self.unit_max_hp(ui);
         self.units[ui].hp = max;
+        self.set_auto_repair(id, false);
         true
     }
 
@@ -439,6 +443,7 @@ impl Battle {
         self.cancel_capture(&batch);
         self.cancel_garrison(&batch);
         self.clear_scenario_orders(ui);
+        self.set_auto_repair(id, false);
         self.units[ui].side = SIDE_NEUTRAL;
     }
 

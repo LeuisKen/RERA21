@@ -1157,6 +1157,7 @@ mod tests {
                 palette: Palette::parse(&[0; 768]).unwrap(),
                 first: 0,
                 rate: 900,
+                normalized: false,
                 opacity: Some(255),
                 frames: vec![OnceCell::from(Some(frame))],
             })

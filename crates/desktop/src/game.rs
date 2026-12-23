@@ -1660,6 +1660,7 @@ impl Game {
                 self.motion.update_with_session(&resp, session);
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
+                    art.animation_speed = self.clock.speed();
                     if stepping {
                         let batch = session.round_batch();
                         self.audio.shots(self.state.as_ref(), &batch, land, self.cam);
@@ -1773,7 +1774,10 @@ impl Game {
         let building=target.is_some_and(|u|u.side==0 && u.kind==2);
         match &self.input.mode {
             crate::input::Mode::Place(_)=>return Icon::Arrow,
-            crate::input::Mode::Repair=>return Icon::Repair(building && target.is_some_and(|u|u.max_hp.is_some_and(|hp|u.hp<hp))),
+            crate::input::Mode::Repair => return Icon::Repair(
+                building && hovered.is_some_and(|id| self.session.as_ref()
+                    .is_some_and(|s| s.can_repair_structure(id))),
+            ),
             crate::input::Mode::Sell => {
                 let wall = self.session.as_ref().is_some_and(|session| {
                     let (wx, wy) = screen_to_world(cam, x, y);

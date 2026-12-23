@@ -1,6 +1,6 @@
-//! Self-heal, dock repair, auto-repair, powered-unit, and overpower chargers.
+//! Self-heal, dock repair, building repair, powered-unit and overpower chargers.
 //! House self-heal remains in match facilities. Innate and veteran healing
-//! use the scenario clock, while repair orders and docks run independently.
+//! share the building repair clock. Dock repairs use a separate cadence.
 
 /// Dock / wrench repair status.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -17,102 +17,31 @@ pub struct SelfHealState {
     pub enabled: bool,
 }
 
-/// Building auto-repair / wrench (starts disabled until player enables).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AutoRepairState {
-    pub free: bool,
-    pub disabled: bool,
-    pub cooldown: u32,
-    /// Fractional leftover ×1000 from percent-cost heals.
-    pub leftover_1000: u16,
-    pub period: u32,
-    pub step: u16,
-    /// RepairPercent millipercent; 0 = free / flat step.
-    pub percent_1000: u16,
-}
-
-impl AutoRepairState {
-    pub fn bind(&mut self, free: bool, period: u32, step: u16, percent_1000: u16) {
-        self.free = free;
-        self.period = period;
-        self.step = step;
-        self.percent_1000 = if free { 0 } else { percent_1000 };
-        // Buildings start disabled; mobiles start disabled too until ordered.
-        self.disabled = true;
-        self.cooldown = 0;
-        self.leftover_1000 = 0;
+/// The service pad can spend the remaining balance on a partial mobile repair.
+pub(super) fn dock_repair_step(
+    hp: i32,
+    max_hp: i32,
+    purchase: u32,
+    credits: u32,
+    step: u16,
+    percent: u16,
+) -> (i32, u32) {
+    if hp <= 0 || hp >= max_hp || step == 0 {
+        return (0, 0);
     }
-
-    pub fn set_disabled(&mut self, disabled: bool) {
-        self.disabled = disabled;
-        if disabled {
-            self.cooldown = 0;
-        }
+    let room = max_hp - hp;
+    if percent == 0 {
+        return (i32::from(step).min(room), 0);
     }
-
-    /// Compute heal HP and credit cost for one step. `purchase` is unit value.
-    /// Returns `(heal_hp, credit_cost)`. `(0,0)` means no work / out of funds.
-    pub fn plan_step(
-        &self,
-        hp: i32,
-        max_hp: i32,
-        purchase: u32,
-        credits: u32,
-    ) -> (i32, u32) {
-        if self.disabled || hp <= 0 || hp >= max_hp || self.step == 0 {
-            return (0, 0);
-        }
-        let step = i32::from(self.step);
-        let percent = self.percent_1000;
-        if percent == 0 {
-            let room = max_hp.saturating_sub(hp);
-            return (step.min(room).max(0), 0);
-        }
-        if max_hp <= 0 || purchase == 0 {
-            return (0, 0);
-        }
-        // creditsPerHitPoint = percent/1000 * purchase / maxHp
-        // cost = min(credits, max(1, floor(creditsPerHitPoint * step)))
-        let numer = u64::from(percent).saturating_mul(u64::from(purchase));
-        let cphp_num = numer; // / (1000 * max_hp) later
-        let denom = 1000u64.saturating_mul(max_hp as u64);
-        if denom == 0 {
-            return (0, 0);
-        }
-        // floor(cphp * step) = floor(numer * step / denom)
-        let want = (cphp_num.saturating_mul(u64::from(self.step))) / denom;
-        let cost = (want.max(1) as u32).min(credits);
-        if cost == 0 {
-            return (0, 0);
-        }
-        // heal = floor(cost / cphp) = floor(cost * denom / numer) but numer may be 0
-        let heal = if cphp_num == 0 {
-            step
-        } else {
-            let h = (u64::from(cost).saturating_mul(denom)) / cphp_num;
-            (h as i32).min(step).max(0)
-        };
-        let room = max_hp.saturating_sub(hp);
-        (heal.min(room).max(0), cost)
+    if purchase == 0 {
+        return (0, 0);
     }
-
-    /// Advance cooldown; returns true when a repair step should run.
-    pub fn tick_ready(&mut self, damaged: bool) -> bool {
-        if self.disabled || self.period == 0 || self.step == 0 {
-            return false;
-        }
-        if !damaged {
-            self.disabled = true;
-            self.cooldown = 0;
-            return false;
-        }
-        if self.cooldown == 0 {
-            self.cooldown = self.period;
-            return true;
-        }
-        self.cooldown = self.cooldown.saturating_sub(1);
-        false
-    }
+    let numer = u64::from(percent) * u64::from(purchase);
+    let denom = 1000 * max_hp as u64;
+    let want = numer.saturating_mul(u64::from(step)) / denom;
+    let cost = want.max(1).min(u64::from(credits));
+    let heal = cost.saturating_mul(denom) / numer;
+    ((heal.min(u64::from(step)) as i32).min(room), cost as u32)
 }
 
 /// Docked unit-repair pad on a building.
@@ -337,7 +266,7 @@ pub struct RepairGlobals {
 impl RepairGlobals {
     /// The simulation increments its tick before visiting frame zero.
     /// Being damaged, promoted or unloaded never restarts this cadence.
-    pub(super) fn self_heal_due(&self, tick: u32) -> bool {
+    pub(in crate::battle) fn self_heal_due(&self, tick: u32) -> bool {
         self.self_heal_period != 0 && tick != 0 && (tick - 1).is_multiple_of(self.self_heal_period)
     }
 }

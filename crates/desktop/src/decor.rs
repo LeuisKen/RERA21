@@ -121,6 +121,10 @@ enum Anchor {
 }
 
 impl Anchor {
+    /// Standing overlays share a cell-relative origin for body and shadow.
+    /// Only flat resource tiles use the canvas-relative overlay anchor.
+    const CELL_OBJECT: Self = Self::Center(-12);
+
     fn terrain(spawns_ore: bool) -> Self {
         Self::Center(if spawns_ore { -16 } else { 0 })
     }
@@ -727,7 +731,7 @@ impl Decor {
             let (wx, wy) = land.world_lifted(x, y, 0);
             let image = &self.frames[sprite.body];
             let left = 556 + wx - cam.0 - image.w as i32 / 2;
-            let top = 480 + wy - cam.1 - image.h as i32 / 2;
+            let top = Anchor::CELL_OBJECT.top(480 + wy - cam.1, image.h as i32);
             if let Some(shadow) = sprite.shadow {
                 blit_shadow(c, &self.frames[shadow], left, top, None);
             }
@@ -4527,6 +4531,9 @@ ActiveAnim=GAPOLE_A\n\
         assert_eq!(Anchor::terrain(false).top(100, 133), 34);
         assert_eq!(Anchor::terrain(true).top(100, 56), 56);
         assert_eq!(Anchor::Overlay.top(100, 60), 55);
+        for height in [48, 60, 71] {
+            assert_eq!(Anchor::CELL_OBJECT.top(100, height) + height / 2, 88);
+        }
     }
 
     #[test]

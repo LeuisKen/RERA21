@@ -657,6 +657,9 @@ impl Battle {
                 continue;
             }
             self.clear_skirmish_orders(ui);
+            if self.units[ui].kind == super::KIND_BASE {
+                self.set_auto_repair(id, false);
+            }
             self.units[ui].side = to;
             moved = moved.saturating_add(1);
         }

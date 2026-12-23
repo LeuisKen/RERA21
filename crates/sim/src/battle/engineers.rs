@@ -470,6 +470,7 @@ impl Battle {
             );
         } else {
             self.units[building_ui].hp = self.unit_max_hp(building_ui);
+            self.set_auto_repair(building_id, false);
             self.agents[building_ui].order = Order::Idle;
             self.agents[building_ui].retaliate = false;
         }
@@ -793,6 +794,7 @@ impl Battle {
             self.entries.cloning_sites[i..].rotate_left(1);
         }
         self.clear_scenario_orders(building_ui);
+        self.set_auto_repair(building_id, false);
         self.units[building_ui].side = new_side;
         self.agents[building_ui].house = house.map(|slot| (slot, new_side));
         self.agents[building_ui].scan.retarget(self.tick);

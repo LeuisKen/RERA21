@@ -404,6 +404,7 @@ impl Art {
                     origin: Some(burst.position),
                     animation_id: burst.animation_id,
                     animation_age: 0,
+                    interval: clip.playback_interval(self.animation_speed),
                     delay: burst.delay,
                 });
             }
@@ -539,6 +540,7 @@ mod tests {
             palette: Palette::parse(&[0; 768]).unwrap(),
             first: 0,
             rate: 900,
+            normalized: false,
             opacity: Some(255),
             bounds: vec![[0, 0, 1, 1]],
             frames: vec![OnceCell::from(Some(Cel {
@@ -694,6 +696,7 @@ mod tests {
             origin: Some([9 * 256, 8 * 256 + 128, 0]),
             animation_id: 8,
             animation_age: 0,
+            interval: 1,
             delay: 0,
         });
         for _ in 0..2 {
@@ -725,6 +728,7 @@ mod tests {
             origin: Some([13418, 17408, 208]),
             animation_id: 8,
             animation_age: 0,
+            interval: 1,
             delay: 0,
         });
         art.note_debris_animation(

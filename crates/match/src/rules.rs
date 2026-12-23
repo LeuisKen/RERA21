@@ -119,7 +119,6 @@ pub struct Rules {
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<WallMaterial>,
     pub(crate) crate_overlays: BTreeMap<u16, (bool, Option<PowerupKind>)>,
-    pub(crate) solo_crate_money: i32,
     pub(crate) crate_unit: Option<u16>,
     pub(crate) crate_candidates: Vec<(u16, bool)>,
     /// Wall building index → ToOverlay slot, resolved once at load.
@@ -216,7 +215,6 @@ impl Default for Rules {
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
             crate_overlays: BTreeMap::new(),
-            solo_crate_money: 0,
             crate_unit: None,
             crate_candidates: Vec::new(),
             wall_links: BTreeMap::new(),
@@ -419,8 +417,6 @@ impl Rules {
             crate_overlays,
             crate_unit,
             crate_candidates,
-            solo_crate_money: lookup.value("CrateRules", "SoloCrateMoney")
-                .and_then(parse_i32_floor).unwrap_or_default().max(0),
             wall_links,
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
@@ -1242,7 +1238,12 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         secondary.is_some(),
     );
     let special = parse_special(lookup, section);
-    let quarters = parse_quarters(lookup, section, kind, &burst_delays);
+    let mut quarters = parse_quarters(lookup, section, kind, &burst_delays);
+    if kind == 2 && !undeploys_into.is_empty() {
+        quarters.undeploys_to_vehicle = lookup.get("VehicleTypes").is_some_and(|types| {
+            types.iter().any(|(_, name)| eq_key(name.trim(), &undeploys_into))
+        });
+    }
     let body_rates = if kind == rera21_sim::battle::KIND_TANK {
         let walk = lookup.value(section, "WalkRate").and_then(parse_u32_clamped);
         let idle = lookup.value(section, "IdleRate").and_then(parse_u32_clamped);
@@ -1594,6 +1595,8 @@ fn parse_quarters(
         // Engineer repair is enabled for buildings unless explicitly disabled.
         // ClickRepairable only governs the player's paid repair tool.
         quarters.repairable = parse_bool(lookup.value(section, "Repairable").unwrap_or(""), true);
+        quarters.click_repairable =
+            parse_bool(lookup.value(section, "ClickRepairable").unwrap_or(""), true);
         quarters.bridge_repair_hut =
             parse_bool(lookup.value(section, "BridgeRepairHut").unwrap_or(""), false);
         let can_be_occupied =
@@ -1898,6 +1901,8 @@ fn parse_overload(lookup: &SectionIndex<'_>) -> Overload {
 /// `[CrateRules]` → sim [`CrateRules`].
 fn parse_crate_rules(lookup: &SectionIndex<'_>) -> CrateRules {
     let mut c = CrateRules::default();
+    c.solo_credits = lookup.value("CrateRules", "SoloCrateMoney")
+        .and_then(parse_i32_floor).unwrap_or_default().max(0);
     c.maximum = parse_u16_clamped(lookup.value("CrateRules", "CrateMaximum").unwrap_or(""))
         .unwrap_or(u16::from(c.maximum))
         .min(255) as u8;
@@ -1951,7 +1956,7 @@ fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, Vec<Option<
             .get(2)
             .map(|w| parse_bool(w, false))
             .unwrap_or(false);
-        let data = parts.get(3).map(|d| parse_powerup_data(d)).unwrap_or(0);
+        let data = parts.get(3).map(|d| parse_powerup_data(kind, d)).unwrap_or(0);
         let name = clamp_name(anim);
         let slot = kind as usize;
         if slot >= art.len() {
@@ -2012,15 +2017,15 @@ fn powerup_kind_from_name(name: &str) -> Option<PowerupKind> {
     }
 }
 
-fn parse_powerup_data(raw: &str) -> i32 {
+fn parse_powerup_data(kind: PowerupKind, raw: &str) -> i32 {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return 0;
     }
     match parse_number(trimmed) {
         Some(n) if n.is_finite() => {
-            // Multipliers (1.5 armor) → milliscale; whole credits stay as trunc.
-            if trimmed.contains('.') {
+            // The prize determines the unit, regardless of decimal spelling.
+            if matches!(kind, PowerupKind::Armor | PowerupKind::Firepower | PowerupKind::Speed) {
                 let milli = (n * 1000.0).trunc() as i64;
                 milli.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
             } else {

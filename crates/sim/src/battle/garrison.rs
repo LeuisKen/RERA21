@@ -86,8 +86,12 @@ pub struct Quarters {
     pub claim_side: u8,
     /// Earliest tick for a pending evacuation, including blocked-door retries.
     pub evac_at: Option<u32>,
-    /// Building accepts engineer repair (`Repairable=yes`).
+    /// Building can be repaired by an engineer or the paid repair tool.
     pub repairable: bool,
+    /// ClickRepairable further restricts only the paid repair tool.
+    pub click_repairable: bool,
+    /// Building has an UndeploysInto link to a vehicle type.
+    pub undeploys_to_vehicle: bool,
     /// Engineers restore a nearby broken span instead of healing this building.
     pub bridge_repair_hut: bool,
     /// An idle vehicle must leave the footprint of a newly restored high span.
@@ -136,6 +140,8 @@ impl Default for Quarters {
             claim_side: CLAIM_UNSET,
             evac_at: None,
             repairable: false,
+            click_repairable: true,
+            undeploys_to_vehicle: false,
             bridge_repair_hut: false,
             too_big_to_fit_under_bridge: false,
             spyable: false,
@@ -527,6 +533,7 @@ impl Battle {
                     }));
                     // Permanent house flip only — same-owner first claim is silent.
                     if prior_side != occ_side {
+                        self.set_auto_repair(target, false);
                         self.record_campaign_event(super::CampaignEvent::OwnerChanged {
                             id: target,
                         });
@@ -1363,6 +1370,7 @@ impl Battle {
         self.units[ti].side = new_side;
         // Last occupant left and house restored — permanent OwnerChanged only.
         if prior_side != new_side {
+            self.set_auto_repair(id, false);
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
         }
         if let Some(q) = self.agents[ti].quarters.as_mut() {

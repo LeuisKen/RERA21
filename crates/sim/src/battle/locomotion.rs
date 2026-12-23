@@ -821,6 +821,7 @@ impl Battle {
             self.set_layer_mark(cell, mode, (ui as u32).saturating_add(1));
         }
         self.on_cell_entered(ui, (u.x, u.y), (x, y));
+        self.pickup_on_landing(ui);
         let (destination, _) = self.surface_position_at(ui);
         self.invalidate_targeting_index();
         destination
@@ -839,6 +840,7 @@ impl Battle {
         let _ = self.set_mobility(id, MOBILITY_LAND);
         let (x, y) = (self.units[ui].x, self.units[ui].y);
         self.loco_crush_at(ui, x, y, self.unit_on_bridge(id));
+        self.pickup_on_landing(ui);
     }
 
     pub(in crate::battle) fn loco_can_land(&self, ui: usize) -> bool {

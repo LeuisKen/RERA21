@@ -23,6 +23,7 @@ pub struct Pips {
     mobile: mobile::Mobile,
     resource: Vec<Option<Crop>>,
     building_sheet: Vec<Option<Crop>>,
+    wrench: ShpCrops,
     layout: PipLayout,
     elite_flash_ticks: u32,
     infantry_brd: Option<Crop>,
@@ -55,6 +56,7 @@ impl Default for Pips {
             mobile: mobile::Mobile::default(),
             resource: Vec::new(),
             building_sheet: Vec::new(),
+            wrench: ShpCrops::default(),
             layout: PipLayout::for_profile(ProfileId::Ra2),
             elite_flash_ticks: 0,
             infantry_brd: None,
@@ -94,10 +96,14 @@ impl Pips {
     pub fn load(lib: &Library, rules: &Ini) -> Self {
         let yellow = parse_ratio(rules.get("AudioVisual", "ConditionYellow"), DEFAULT_YELLOW);
         let red = parse_ratio(rules.get("AudioVisual", "ConditionRed"), DEFAULT_RED);
+        let wrench = load_pal(lib, "mousepal.pal")
+            .map(|pal| load_shp_crops(lib, "wrench.shp", &pal))
+            .unwrap_or_default();
         let Some(pal) = load_pal(lib, "palette.pal") else {
             return Self {
                 yellow,
                 red,
+                wrench,
                 ..Self::default()
             };
         };
@@ -128,6 +134,7 @@ impl Pips {
             bld_yellow: pips.frames.get(2).cloned().flatten(),
             bld_red: pips.frames.get(4).cloned().flatten(),
             building_sheet: pips.frames,
+            wrench,
             layout,
             elite_flash_ticks: rules.get("AudioVisual", "EliteFlashTimer")
                 .and_then(|v| v.trim().parse().ok()).unwrap_or(0),
@@ -152,6 +159,13 @@ impl Pips {
         {
             let center = if infantry { (x + 5, y + 2) } else { (x + 10, y + 6) };
             blit_centered_crop(c, frame, center, self.sheet_w, self.sheet_h);
+        }
+    }
+
+    pub(crate) fn draw_wrench(&self, c: &mut Canvas, center: (i32, i32), frame: usize) {
+        let sheet = &self.wrench;
+        if let Some(Some(crop)) = sheet.frames.get(frame) {
+            blit_centered_crop(c, crop, center, sheet.sheet_w, sheet.sheet_h);
         }
     }
 
@@ -336,6 +350,14 @@ impl Pips {
             self.bld_red.as_ref()
         }
     }
+}
+
+/// The seven wrench poses share a global clock, independent of repair payments.
+pub(crate) fn wrench_frame(tick: u32, speed: u32) -> usize {
+    let period = (crate::art::normalized_delay(14, speed) / 4).max(2);
+    // Snapshots count completed updates. The first update paints phase zero.
+    let phase = tick.saturating_sub(1) % period;
+    (phase * 6 / (period - 1)) as usize
 }
 
 /// Roof diamond: top, right, bottom, left.
@@ -528,6 +550,7 @@ impl PipLayout {
     }
 }
 
+#[derive(Clone, Debug, Default)]
 struct ShpCrops {
     sheet_w: i32,
     sheet_h: i32,
@@ -637,6 +660,16 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wrench_uses_global_time_at_normal_and_fast_speeds() {
+        assert_eq!((1..=10).map(|t| wrench_frame(t, 4)).collect::<Vec<_>>(),
+            [0, 0, 1, 2, 3, 3, 4, 5, 6, 0]);
+        for speed in [6, 9] {
+            assert_eq!(wrench_frame(28, speed), 6);
+            assert_eq!(wrench_frame(29, speed), 0);
+        }
+    }
 
     fn push_u16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -1022,6 +1055,10 @@ mod tests {
         };
         let classic = load("ra2");
         let expanded = load("yuri");
+        for pips in [&classic, &expanded] {
+            assert!(pips.wrench.frames.len() >= 7);
+            assert!(pips.wrench.frames[..7].iter().all(Option::is_some));
+        }
         let symbols = |p: &Pips| {
             let sheet = &p.building_sheet;
             let pl = p.layout;

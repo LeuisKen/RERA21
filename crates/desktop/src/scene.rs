@@ -376,8 +376,13 @@ impl UnitMark {
     }
 }
 
+enum StatusMark {
+    Rank(UnitMark),
+    Wrench { center: (i32, i32), frame: usize },
+}
+
 struct UnitMarkers<'a> {
-    status: Vec<UnitMark>,
+    status: Vec<StatusMark>,
     order: Vec<(&'a Pose, &'a UnitDto)>,
     selected: Cow<'a, [u32]>,
     groups: Vec<Option<u8>>,
@@ -538,7 +543,7 @@ fn draw_units<'a>(
         let mut flash = pose.flash_q8;
         if let Some((mark, age)) = session.and_then(|s| UnitMark::from_visible(s, unit, pose)) {
             flash = flash.max(art.pips.highlight(age));
-            markers.status.push(mark);
+            markers.status.push(StatusMark::Rank(mark));
         }
         // Product already painted between factory door layers (any depth order).
         if door_skip.contains(&unit.id) {
@@ -641,9 +646,10 @@ fn draw_units<'a>(
                 let at = (pose.x + ox, pose.y + oy);
                 if unit.kind != KIND_BASE && index < first_above {
                     walls.clip(&mut visible, at, pose.y, decks.scroll_y, || {
-                        session.and_then(|s| s.surface_position(unit.id))
+                        let surface = session.and_then(|s| s.surface_position(unit.id))
                             .map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
-                                |(p, _)| (p[2] * HALF_H + 52).div_euclid(104))
+                                |(p, _)| (p[2] * HALF_H + 52).div_euclid(104));
+                        ground_depth_lift(unit.kind, surface)
                     });
                 }
                 let img = visible.as_ref();
@@ -722,6 +728,13 @@ fn draw_units<'a>(
             && unit_buildup(session, unit).is_none()
         {
             art.paint_damage_fires(c, lib, unit, game, (pose.x, pose.y));
+            if game.repairing_structure(unit.id) {
+                // The marker belongs to the north corner of the anchor cell.
+                markers.status.push(StatusMark::Wrench {
+                    center: (pose.x, pose.y - crate::art::BUILDING_TOP_DY),
+                    frame: crate::pips::wrench_frame(snap.tick, art.animation_speed),
+                });
+            }
         }
 
         if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
@@ -797,7 +810,10 @@ fn finish_world(
     session: Option<&BattleSession>,
 ) {
     for mark in &markers.status {
-        art.pips.draw_rank(c, mark.at, mark.infantry, mark.rank);
+        match mark {
+            StatusMark::Rank(mark) => art.pips.draw_rank(c, mark.at, mark.infantry, mark.rank),
+            StatusMark::Wrench { center, frame } => art.pips.draw_wrench(c, *center, *frame),
+        }
     }
     if markers.selected.is_empty() && markers.inspected.is_none() && markers.hover.is_none() {
         return;
@@ -867,6 +883,18 @@ fn building_view_pad(fw: i32, fh: i32, height: i32) -> i32 {
         .saturating_add(height.saturating_mul(HALF_H))
         .saturating_add(HALF_H);
     UNIT_VIEW_PAD.saturating_add(span_x.max(span_y))
+}
+
+/// Apply the infantry body's depth offset before upright row quantisation.
+/// The exclusive crop bottom already includes the one-row ground offset.
+/// Screen position, cast shadows and pointer anchors stay on the surface.
+fn ground_depth_lift(kind: u8, surface: i32) -> i32 {
+    const INFANTRY_BODY_BIAS: i32 = 10;
+    if kind == KIND_INFANTRY {
+        surface + crate::art::SHP_BODY_BIAS + INFANTRY_BODY_BIAS
+    } else {
+        surface
+    }
 }
 
 fn should_show_pips(selected: bool, hover_id: Option<u32>, unit_id: u32) -> bool {
@@ -1897,6 +1925,33 @@ mod tests {
         assert_eq!(poses[0].id, 1);
         assert_eq!(poses[1].id, 3); // same y, smaller x first
         assert_eq!(poses[2].id, 2);
+    }
+
+    #[test]
+    fn infantry_clears_apron_but_stays_behind_the_nearer_wall() {
+        // Two columns of the same structure intersect a 30-row standing pose.
+        // Its rear apron and nearer wall share the same opaque sprite.
+        let mut building = Image::new(2, 15, vec![255; 2 * 15 * 4]);
+        building.cache_relief(0, None, |x, row| {
+            let front = if x == 0 { -45 } else { -60 };
+            front + row / 3
+        });
+        let mut body = Image::new(2, 30, vec![255; 2 * 30 * 4]);
+        body.shp_bottom = Some(30);
+        for (surface, scroll) in [(0, 0), (0, 1), (15, 17)] {
+            let top = 104 - surface - scroll;
+            let mut walls = crate::canvas::depth::Walls::default();
+            walls.register(&building, (10, top), surface);
+            let mut shown = Cow::Borrowed(&body);
+            walls.clip(&mut shown, (10, top), top + 26, scroll, || {
+                ground_depth_lift(KIND_INFANTRY, surface)
+            });
+            for (row, pixels) in shown.pixels.chunks_exact(8).enumerate() {
+                assert_eq!(pixels[3], 255);
+                assert_eq!(pixels[7], if row < 15 { 0 } else { 255 });
+            }
+            assert_eq!(ground_depth_lift(KIND_VEHICLE, surface), surface);
+        }
     }
 
     #[test]

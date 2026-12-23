@@ -1120,7 +1120,71 @@ mod tests {
     }
 
     #[test]
-    fn ground_drive_retarget_during_a_bend_keeps_its_exit_but_not_the_rest_of_the_path() {
+    fn crate_contact_follows_the_last_cell_handoff_for_all_three_sources() {
+        use crate::battle::{PowerupKind, PowerupWeight};
+        for source in 0..3 {
+            let mut b = ground_vehicle(7, 100);
+            b.field_set_powerups(&[PowerupWeight {
+                kind: PowerupKind::Money, data: 2000, shares: 1, water_ok: false,
+            }]);
+            assert!(match source {
+                0 => b.field_seed_crate(5, 1, Some(PowerupKind::Money), false, Some(5000)),
+                1 => b.field_spawn_scripted_crate(5, 1, PowerupKind::Money, false, false),
+                _ => b.field_spawn_random_crate(5, 1, false, true),
+            });
+            b.move_to(&[1], 5, 1);
+            for _ in 0..29 {
+                b.tick();
+                assert_eq!(b.field_crates().len(), 1);
+            }
+            let x = b.surface_position(1).unwrap().0[0];
+            assert_eq!(x - 256, 765);
+            b.tick();
+            assert!(b.field_crates().is_empty());
+            assert_eq!(b.units()[0].x, 5);
+            assert!(b.surface_position(1).unwrap().0[0] < 5 * 256);
+            let mut grants = alloc::vec::Vec::new();
+            b.field_drain_crate_grants(&mut grants);
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].kind, PowerupKind::Money);
+            if source == 0 {
+                assert_eq!(grants[0].data, 5000);
+            } else {
+                assert!((2000..=2900).contains(&grants[0].data));
+            }
+        }
+    }
+
+    #[test]
+    fn crate_speed_applies_to_the_first_paid_sample_of_the_prize_leg() {
+        use crate::battle::{CombatVisualKind, PowerupKind};
+        for facing in [64, 192] {
+            let mut b = ground_vehicle(7, 100);
+            assert!(b.configure_body_turn(1, 225));
+            assert!(b.seed_body_yaw(1, facing));
+            assert!(b.field_spawn_crate(2, 1, PowerupKind::Speed, 2000, false, false));
+            b.move_to(&[1], 3, 1);
+            for _ in 0..32 {
+                b.tick();
+                if b.units()[0].x == 2 {
+                    break;
+                }
+                assert_eq!(b.field_peek_crate(2, 1), Some(PowerupKind::Speed));
+                assert_eq!(b.field_crate_bonuses(1).speed_1000, 1000);
+            }
+            assert_eq!(b.units()[0].x, 2);
+            assert_eq!(b.field_peek_crate(2, 1), None);
+            assert_eq!(b.agents[0].motion.track.speed(), 34);
+            assert_eq!(b.stride_ticks(1), 5);
+            let mut visuals = b.combat_visuals().iter()
+                .filter(|e| e.kind == CombatVisualKind::CratePickup(PowerupKind::Speed));
+            let event = visuals.next().unwrap();
+            assert_eq!((event.x, event.y), (2, 1));
+            assert!(visuals.next().is_none());
+        }
+    }
+
+    fn bending_vehicle() -> Battle {
         let mut blocked = vec![true; 24];
         for (x, y) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (5, 3)] {
             blocked[y * 6 + x] = false;
@@ -1139,6 +1203,34 @@ mod tests {
         assert!(b.configure_body_turn(1, 225));
         assert!(b.seed_body_yaw(1, 64));
         b.move_to(&[1], 4, 2);
+        b
+    }
+
+    #[test]
+    fn crate_vehicle_reserves_a_bend_exit_before_the_second_leg() {
+        use crate::battle::PowerupKind;
+        let mut b = bending_vehicle();
+        assert!(b.field_seed_crate(2, 1, Some(PowerupKind::Unit), false, None));
+        for _ in 0..9 {
+            b.tick();
+            assert!(b.agents[0].motion.track.bending());
+            assert_eq!(b.field_peek_crate(2, 1), Some(PowerupKind::Unit));
+        }
+        b.tick();
+        assert!(!b.agents[0].motion.track.bending());
+        assert_eq!((b.units()[0].x, b.units()[0].y), (1, 0));
+        assert_eq!(b.field_peek_crate(2, 1), None);
+        assert!(!b.field_seed_crate(2, 1, Some(PowerupKind::Money), false, None));
+        let mut grants = alloc::vec::Vec::new();
+        b.field_drain_crate_grants(&mut grants);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].kind, PowerupKind::Unit);
+        assert!(b.reinforce(u(3, SIDE_PLAYER, KIND_TANK, 2, 1)));
+    }
+
+    #[test]
+    fn ground_drive_retarget_during_a_bend_keeps_its_exit_but_not_the_rest_of_the_path() {
+        let mut b = bending_vehicle();
         b.tick();
         assert_eq!(b.stride_ticks(1), 10);
         assert!(b.agents[0].motion.track.bending());

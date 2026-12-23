@@ -40,6 +40,7 @@ struct Clip {
     palette: Palette,
     first: usize,
     rate: u32,
+    normalized: bool,
     /// None uses a sequence fade. Fixed blends apply unchanged to every frame.
     opacity: Option<u8>,
     bounds: Vec<[i32; 4]>,
@@ -74,6 +75,11 @@ fn steps_per_frame(rate: u32) -> u32 {
 }
 
 impl Clip {
+    fn playback_interval(&self, speed: u32) -> u32 {
+        let delay = steps_per_frame(self.rate);
+        if self.normalized { super::normalized_delay(delay, speed) } else { delay }
+    }
+
     fn index(&self, age: u32, looping: bool) -> Option<usize> {
         // The animation clock reloads a whole-step timer for each cel.
         // No fractional remainder carries into the next timer.
@@ -178,6 +184,7 @@ impl Clip {
             palette: pal,
             first,
             rate,
+            normalized: sequence.is_none() && flag_yes(ini.get(name, "Normalized")),
             opacity: if flag_yes(ini.get(name, "Translucent")) {
                 None
             } else {
@@ -194,10 +201,21 @@ struct Playing {
     origin: Option<[i32; 3]>,
     animation_id: u64,
     animation_age: u32,
+    interval: u32,
     delay: u32,
 }
 
 impl Playing {
+    /// Simulation-owned animation visits already run on their own clock.
+    /// Local effects keep the speed selected at the moment the clip started.
+    fn frame(&self, age: u32) -> Option<usize> {
+        if self.animation_id != 0 {
+            return self.clip.index(age, false);
+        }
+        let frame = (age / self.interval) as usize;
+        (frame < self.clip.frames.len()).then_some(frame)
+    }
+
     fn age(&self, now: u32) -> Option<u32> {
         let mut elapsed = now.checked_sub(self.event.tick)?;
         if matches!(self.event.kind, CombatVisualKind::WarpArrival { defer_ring: true, .. }) {
@@ -223,7 +241,7 @@ impl Playing {
         let Some(age) = self.age(now) else {
             return true;
         };
-        let Some(frame) = self.clip.index(age, false) else {
+        let Some(frame) = self.frame(age) else {
             return false;
         };
         let e = self.event;
@@ -567,7 +585,7 @@ impl Art {
     pub(crate) fn expire_combat_effects(&mut self, now: u32) {
         let keep = |p: &Playing| {
             p.age(now)
-                .is_none_or(|age| p.clip.index(age, false).is_some())
+                .is_none_or(|age| p.frame(age).is_some())
         };
         self.effects.vehicle_blasts.retain(keep);
         self.effects.ground.retain(keep);
@@ -867,6 +885,7 @@ impl Art {
         if let Some(clip) = clip {
             let playing = Playing {
                 event,
+                interval: clip.playback_interval(self.animation_speed),
                 clip,
                 origin: match event.kind {
                     CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
@@ -1137,6 +1156,10 @@ mod tests {
         let bytes = lib.read("chronoar.shp").unwrap();
         assert_eq!(placement.frames.len(), Shp::parse(&bytes).unwrap().frame_count());
         assert!(placement.frames.len() > end);
+        let reward = art.clip(&lib, "MONEY").unwrap();
+        assert_eq!(reward.playback_interval(4), 3);
+        assert_eq!(reward.playback_interval(3), 2);
+        assert_eq!(reward.playback_interval(6), reward.playback_interval(9));
         let cloud = art.clip(&lib, "WCCLOUD1").unwrap();
         assert_eq!(&cloud.palette, art.palette.as_ref().unwrap());
         assert!(cloud.full_light);

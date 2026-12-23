@@ -58,7 +58,7 @@ pub use mutation::{
     survivor_count,
 };
 pub use repair::{
-    AutoRepairState, DockRepairState, OverpowerState, PowerCenter, PoweredUnitState, RepairGlobals,
+    DockRepairState, OverpowerState, PowerCenter, PoweredUnitState, RepairGlobals,
     RepairStatus, SelfHealState,
 };
 pub use stealth::{
@@ -259,7 +259,6 @@ pub struct UnitAbility {
     pub(crate) crate_bonus: super::CrateBonuses,
     pub veteran: VeteranState,
     pub self_heal: SelfHealState,
-    pub auto_repair: AutoRepairState,
     pub dock: DockRepairState,
     pub cloak: CloakState,
     pub disguise: DisguiseState,
@@ -328,7 +327,6 @@ impl Default for UnitAbility {
             veteran: VeteranState::default(),
             crate_bonus: super::CrateBonuses::default(),
             self_heal: SelfHealState::default(),
-            auto_repair: AutoRepairState::default(),
             dock: DockRepairState::default(),
             cloak: CloakState::default(),
             disguise: DisguiseState::default(),
@@ -550,23 +548,6 @@ impl Battle {
             bind.house_side,
         );
         let kind = self.units[ui].kind;
-        // Auto-repair: buildings use repair_step; infantry use i_repair_*; vehicles u_*.
-        let (period, step) = match kind {
-            KIND_INFANTRY => (u32::from(g.repair.i_repair_period), g.repair.i_repair_step),
-            KIND_BASE => (g.repair.self_heal_period, g.repair.repair_step),
-            _ => (u32::from(g.repair.u_repair_period), g.repair.repair_step),
-        };
-        // Baseline AutoRepairTrait(freeRepair = !isBuilding()): mobiles heal free.
-        row.auto_repair.bind(
-            kind != KIND_BASE,
-            period,
-            step,
-            if kind == KIND_BASE {
-                g.repair.repair_percent_1000
-            } else {
-                0
-            },
-        );
         let dock_period = if bind.unit_reload {
             g.repair.reload_period
         } else {
@@ -982,20 +963,6 @@ impl Battle {
             id,
             active: true,
         });
-        true
-    }
-
-    /// Enable / disable auto-repair (wrench) on a unit.
-    pub fn set_auto_repair(&mut self, id: u32, enabled: bool) -> bool {
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        if ui >= self.abilities.rows.len() || self.units[ui].hp <= 0 {
-            return false;
-        }
-        self.abilities.rows[ui]
-            .auto_repair
-            .set_disabled(!enabled);
         true
     }
 
@@ -1465,7 +1432,7 @@ impl Battle {
         true
     }
 
-    /// Per-tick ability clocks: cloak, disguise, self-heal, auto-repair, dock,
+    /// Per-tick ability clocks: cloak, disguise, self-heal, building repair, dock,
     /// powered-unit, overpower prune, delayed drains (pulses only).
     pub fn tick_abilities(&mut self) {
         self.abilities.ensure_len(self.units.len());
@@ -1473,7 +1440,7 @@ impl Battle {
         self.tick_overpower();
         self.tick_unit_abilities();
         self.tick_self_heal();
-        self.tick_auto_repair();
+        self.tick_building_repairs();
         self.tick_dock_repair();
         self.tick_ability_queues();
     }
@@ -1748,50 +1715,6 @@ impl Battle {
         }
     }
 
-    fn tick_auto_repair(&mut self) {
-        let n = self.units.len().min(self.abilities.rows.len());
-        for ui in 0..n {
-            if self.units[ui].hp <= 0 {
-                continue;
-            }
-            // Skip neutrals.
-            if self.units[ui].side == SIDE_NEUTRAL {
-                continue;
-            }
-            let max = self.unit_max_hp(ui);
-            let hp = self.units[ui].hp;
-            let damaged = hp < max;
-            if !self.abilities.rows[ui].auto_repair.tick_ready(damaged) {
-                continue;
-            }
-            let purchase = self.abilities.rows[ui].purchase;
-            // Credits: only player ledger is on Battle; other sides heal free here.
-            let credits = if self.units[ui].side == super::SIDE_PLAYER {
-                self.credits()
-            } else {
-                u32::MAX
-            };
-            let (heal, cost) = self.abilities.rows[ui]
-                .auto_repair
-                .plan_step(hp, max, purchase, credits);
-            if heal <= 0 {
-                if cost == 0 && self.abilities.rows[ui].auto_repair.percent_1000 > 0 {
-                    self.abilities.rows[ui].auto_repair.set_disabled(true);
-                }
-                continue;
-            }
-            if cost > 0 && self.units[ui].side == super::SIDE_PLAYER {
-                // spendCreditsOnRepairs — debit via grant negative path if present.
-                if !self.spend_repair_credits(cost) {
-                    self.abilities.rows[ui].auto_repair.set_disabled(true);
-                    continue;
-                }
-            }
-            let id = self.units[ui].id;
-            let _ = self.heal_hitpoints(id, heal);
-        }
-    }
-
     fn tick_dock_repair(&mut self) {
         let n = self.units.len().min(self.abilities.rows.len());
         // One cargo scan for all pads — filter by carrier below (no per-dock full walk).
@@ -1849,20 +1772,8 @@ impl Battle {
                 } else {
                     u32::MAX
                 };
-                let (heal, cost) = if percent == 0 {
-                    (step.min(max.saturating_sub(view.hp)), 0)
-                } else {
-                    let plan = AutoRepairState {
-                        free: false,
-                        disabled: false,
-                        cooldown: 0,
-                        leftover_1000: 0,
-                        period: 1,
-                        step: step as u16,
-                        percent_1000: percent,
-                    };
-                    plan.plan_step(view.hp, max, purchase, credits)
-                };
+                let (heal, cost) =
+                    repair::dock_repair_step(view.hp, max, purchase, credits, step as u16, percent);
                 if heal <= 0 {
                     continue;
                 }
@@ -1935,6 +1846,9 @@ impl Battle {
                 return false;
             }
             self.units[ui].hp = next;
+            if next == max && self.units[ui].kind == KIND_BASE {
+                self.set_auto_repair(id, false);
+            }
             return true;
         }
         // Docked / hospital / transport riders keep HP on the cargo entry.

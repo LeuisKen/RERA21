@@ -1634,20 +1634,8 @@ fn playing_production_frame(
     }
 }
 
-/// Authored Rate is quantized before local playback normalization. Short
-/// intervals use whole-tick speed presets. Faster local fast-forward modes
-/// keep the fastest preset and advance along with the simulation.
 fn normalized_interval(rate: u32, speed: u32) -> u32 {
-    let delay = 900u32.checked_div(rate).unwrap_or(0);
-    let level = speed.min(6) as usize;
-    match delay {
-        0 => 1,
-        1 => [1, 1, 1, 1, 1, 2, 2][level],
-        2 => [1, 2, 2, 2, 3, 3, 3][level],
-        3 => [2, 2, 3, 3, 4, 4, 5][level],
-        4 => [3, 4, 4, 4, 5, 6, 7][level],
-        _ => delay * 8 / (7 - level as u32),
-    }
+    super::normalized_delay(900u32.checked_div(rate).unwrap_or(0), speed)
 }
 
 fn resolve_buildup_variant(

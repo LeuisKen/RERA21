@@ -67,6 +67,7 @@ impl BattleSession {
             if !battle.begin_buildup(id, duration) {
                 return BattleResponse::error("invalid_target");
             }
+            battle.set_auto_repair(id, false);
             let now = battle.tick_count();
             self.sales.push(Sale {
                 id,

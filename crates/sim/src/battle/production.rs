@@ -13,8 +13,6 @@ const INITIAL_CREDITS: u64 = 2000;
 const INCOME_INTERVAL: u32 = 60;
 const INCOME_AMOUNT: u64 = 100;
 const STOCK_CAP: u64 = 500;
-const REPAIR_COST: u64 = 50;
-const REPAIR_HEAL: i32 = 100;
 const ENEMY_REINFORCE_INTERVAL: u32 = 300;
 const STALEMATE_LIMIT: u32 = 90;
 
@@ -30,6 +28,8 @@ pub(super) struct Production {
     /// Warehouse credits in stock mode (capped). Spend hits stock before ledger balance.
     stock: u64,
     ledger: Ledger,
+    /// Paid repairs visit living buildings in stable id order when funds are scarce.
+    repairs: Vec<u32>,
     queue: Vec<u8>,
     remaining: u32,
     next_id: u32,
@@ -51,6 +51,7 @@ impl Production {
                 repairs: 0,
                 refunded: 0,
             },
+            repairs: Vec::new(),
             queue: Vec::new(),
             remaining: 0,
             next_id,
@@ -600,39 +601,102 @@ impl Battle {
         Ok(())
     }
 
-    pub fn repair(&mut self, id: u32) -> Result<(), &'static str> {
+    fn repair_site(&self, id: u32) -> Result<(usize, i32), &'static str> {
+        let i = self.index_of(id).ok_or("invalid_target")?;
+        let unit = self.units[i];
+        if unit.side != SIDE_PLAYER || unit.kind != KIND_BASE || unit.hp <= 0 {
+            return Err("invalid_target");
+        }
+        if self.agents[i].quarters.as_ref().is_some_and(|q| {
+            !q.repairable || !q.click_repairable
+                || (q.undeploys_to_vehicle && self.structure_size(id) == Some((1, 1)))
+        }) {
+            return Err("invalid_request");
+        }
+        let max = self.unit_max_hp(i);
+        if unit.hp >= max {
+            return Err("full_health");
+        }
+        Ok((i, max))
+    }
+
+    fn check_repair(&self, id: u32) -> Result<(), &'static str> {
         if self.production.is_none() {
             return Err("disabled");
         }
         if self.winner.is_some() {
             return Err("finished");
         }
-        let Some(index) = self.index_of(id) else {
-            return Err("invalid_target");
-        };
-        let unit = self.units[index];
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 {
-            return Err("invalid_target");
+        self.repair_site(id)?;
+        let rules = self.abilities.globals.repair;
+        if rules.repair_step == 0 || rules.self_heal_period == 0 {
+            return Err("disabled");
         }
-        let cap = self.unit_max_hp(index);
-        if unit.hp >= cap {
-            return Err("full_health");
-        }
-        {
-            let p = self.production.as_ref().unwrap();
-            if p.available() < REPAIR_COST {
-                return Err("no_credits");
-            }
-        }
-        {
-            let p = self.production.as_mut().unwrap();
-            if !p.pay_repair(REPAIR_COST) {
-                return Err("no_credits");
-            }
-        }
-        let hp = self.units[index].hp.saturating_add(REPAIR_HEAL);
-        self.units[index].hp = if hp > cap { cap } else { hp };
         Ok(())
+    }
+
+    pub fn can_repair_structure(&self, id: u32) -> bool {
+        self.check_repair(id).is_ok()
+    }
+
+    pub fn repairing_structure(&self, id: u32) -> bool {
+        self.production.as_ref().is_some_and(|p| p.repairs.binary_search(&id).is_ok())
+            && self.can_repair_structure(id)
+    }
+
+    /// Local clicks toggle. Explicit orders may be replayed without toggling twice.
+    pub fn repair(&mut self, id: u32) -> Result<(), &'static str> {
+        self.check_repair(id)?;
+        let repairs = &mut self.production.as_mut().unwrap().repairs;
+        match repairs.binary_search(&id) {
+            Ok(i) => { repairs.remove(i); }
+            Err(i) => repairs.insert(i, id),
+        }
+        Ok(())
+    }
+
+    pub fn set_auto_repair(&mut self, id: u32, enabled: bool) -> bool {
+        if enabled && !self.can_repair_structure(id) {
+            return false;
+        }
+        let Some(p) = self.production.as_mut() else { return false };
+        match p.repairs.binary_search(&id) {
+            Ok(i) if !enabled => { p.repairs.remove(i); }
+            Err(i) if enabled => p.repairs.insert(i, id),
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn tick_building_repairs(&mut self) {
+        let Some(p) = self.production.as_mut() else { return };
+        if p.repairs.is_empty() {
+            return;
+        }
+        let mut repairs = core::mem::take(&mut p.repairs);
+        let rules = self.abilities.globals.repair;
+        let due = rules.self_heal_due(self.tick);
+        repairs.retain(|&id| {
+            let Ok((i, max)) = self.repair_site(id) else { return false };
+            if rules.repair_step == 0 || rules.self_heal_period == 0 {
+                return false;
+            }
+            if !due || self.is_warped(id) {
+                return true;
+            }
+            // Round the step count and the base cost per step before applying
+            // the percentage. Even the final partial step costs a full quote.
+            let steps = (max as u32 / u32::from(rules.repair_step)).max(1);
+            let share = self.abilities.rows[i].veteran.cost / steps;
+            let price = (u64::from(share) * u64::from(rules.repair_percent_1000) / 1000).max(1);
+            if !self.production.as_mut().unwrap().pay_repair(price) {
+                return false;
+            }
+            let hp = &mut self.units[i].hp;
+            *hp = hp.saturating_add(i32::from(rules.repair_step)).min(max);
+            *hp < max
+        });
+        self.production.as_mut().unwrap().repairs = repairs;
     }
 
     /// Clear orders on living player units. Works even when production is disabled.
@@ -1063,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_heals_and_stop_clears_orders() {
+    fn building_repair_rejects_infantry_and_stop_clears_orders() {
         let mut b = duel_bases();
         // Add a wounded infantry.
         let pos = b.units.partition_point(|u| u.id < 3);
@@ -1086,11 +1150,9 @@ mod tests {
             p.next_id = 4;
         }
 
-        assert_eq!(b.repair(3), Ok(()));
-        assert_eq!(b.credits(), 1950);
-        // 40 + 100 heal, capped by default infantry HP.
-        assert_eq!(b.units().iter().find(|u| u.id == 3).unwrap().hp, 100);
-        assert_eq!(b.repair(3), Err("full_health"));
+        assert_eq!(b.repair(3), Err("invalid_target"));
+        assert_eq!(b.credits(), 2000);
+        assert_eq!(b.units[pos].hp, 40);
 
         b.stop(&[3]);
         let i = b.units.iter().position(|u| u.id == 3).unwrap();
@@ -1295,40 +1357,115 @@ mod tests {
         assert_eq!(b.enemy_mobile_count(), 0);
     }
 
-    #[test]
-    fn repair_respects_configured_max_hp() {
+    fn repair_battle(credits: u32) -> Battle {
         let mut b = duel_bases();
-        let pos = b.units.partition_point(|u| u.id < 3);
-        b.units.insert(
-            pos,
-            Unit {
-                id: 3,
-                side: SIDE_PLAYER,
-                x: 2,
-                y: 1,
-                hp: 40,
-                kind: KIND_INFANTRY,
-            },
-        );
-        b.agents.insert(pos, super::super::idle_agent());
-        b.rebuild_occupancy();
-        assert!(b.configure(
-            3,
-            crate::battle::UnitSpec {
-                max_hp: 60,
-                range_256: 3 * 256,
-                damage: 12,
-                rof: 8,
-                speed: 4,
-                armor: 0,
-                verses: [1000; 11],
-                targets: 3,
-                secondary: None,
-            },
-        ));
-        assert_eq!(b.repair(3), Ok(()));
-        // 40 + 100 heal, capped by configured max_hp 60 (not kind default 100).
-        assert_eq!(b.units().iter().find(|u| u.id == 3).unwrap().hp, 60);
+        b.set_economy(credits);
+        b.abilities.globals.repair = crate::battle::RepairGlobals {
+            self_heal_period: 14,
+            repair_step: 8,
+            repair_percent_1000: 150,
+            ..Default::default()
+        };
+        b.units[0].hp = 787;
+        assert!(b.configure_abilities(1, crate::battle::UnitAbilityBind {
+            cost: 2000,
+            purchase: 400,
+            ..Default::default()
+        }));
+        b
+    }
+
+    #[test]
+    fn building_repair_follows_global_pulses_and_pays_full_price_on_completion() {
+        let mut b = repair_battle(20);
+        b.tick();
+        assert_eq!(b.repair(1), Ok(()));
+        assert!(b.repairing_structure(1));
+        assert_eq!((b.units[0].hp, b.credits()), (787, 20));
+        for _ in 0..13 {
+            b.tick();
+        }
+        assert_eq!((b.units[0].hp, b.credits()), (787, 20));
+        b.tick();
+        assert_eq!((b.units[0].hp, b.credits()), (795, 17));
+        assert!(b.repairing_structure(1));
+        for _ in 0..14 {
+            b.tick();
+        }
+        assert_eq!((b.units[0].hp, b.credits()), (800, 14));
+        let ledger = &b.production.as_ref().unwrap().ledger;
+        assert_eq!((ledger.repairs, ledger.production), (6, 0));
+        assert!(!b.repairing_structure(1));
+        assert_eq!(b.repair(1), Err("full_health"));
+        b.units[0].hp -= 1;
+        assert!(!b.repairing_structure(1));
+    }
+
+    #[test]
+    fn building_repair_stops_on_click_owner_change_or_insufficient_balance() {
+        let mut b = repair_battle(2);
+        assert_eq!(b.repair(1), Ok(()));
+        assert_eq!(b.repair(1), Ok(()));
+        assert!(!b.repairing_structure(1));
+        assert!(b.set_auto_repair(1, true));
+        assert!(b.set_auto_repair(1, true));
+        assert!(b.repairing_structure(1));
+        b.tick();
+        assert!(!b.repairing_structure(1));
+        assert_eq!((b.units[0].hp, b.credits()), (787, 2));
+        b.grant(30);
+        assert!(!b.repairing_structure(1));
+        assert!(b.set_auto_repair(1, true));
+        b.campaign = true;
+        assert_eq!(b.scenario_transfer(&[1], SIDE_ENEMY), [1]);
+        assert_eq!(b.scenario_transfer(&[1], SIDE_PLAYER), [1]);
+        assert!(!b.repairing_structure(1));
+        assert!(b.set_auto_repair(1, true));
+        assert!(b.scenario_heal_base(1));
+        b.units[0].hp -= 1;
+        assert!(!b.repairing_structure(1));
+    }
+
+    #[test]
+    fn building_repair_accepts_building_up_and_checks_funds_only_on_the_pulse() {
+        let mut b = repair_battle(0);
+        assert!(b.begin_buildup(1, 30));
+        b.detection_set_power(SIDE_PLAYER, false);
+        b.set_control_power(false);
+        assert_eq!(b.repair(1), Ok(()));
+        assert!(b.repairing_structure(1));
+        b.tick();
+        assert_eq!((b.units[0].hp, b.credits()), (787, 0));
+        assert!(!b.repairing_structure(1));
+        assert_eq!(b.repair(1), Ok(()));
+        b.grant(3);
+        for _ in 0..14 {
+            b.tick();
+        }
+        assert!(b.buildup(1).is_some());
+        assert_eq!((b.units[0].hp, b.credits()), (795, 0));
+        assert!(b.repairing_structure(1));
+    }
+
+    #[test]
+    fn building_repair_rounds_base_cost_before_percentage_in_stable_order() {
+        let mut b = repair_battle(1);
+        for id in [2, 1] {
+            let i = b.index_of(id).unwrap();
+            b.units[i].side = SIDE_PLAYER;
+            b.units[i].hp = 100;
+            assert!(b.configure_abilities(id, crate::battle::UnitAbilityBind {
+                cost: 1399,
+                ..Default::default()
+            }));
+            assert!(b.set_auto_repair(id, true));
+        }
+        // 1399 / (800 / 8) = 13. Then 15% of 13 costs one credit.
+        b.tick = 1;
+        b.tick_abilities();
+        assert_eq!((b.units[0].hp, b.units[1].hp, b.credits()), (108, 100, 0));
+        assert!(b.repairing_structure(1));
+        assert!(!b.repairing_structure(2));
     }
 
     #[test]

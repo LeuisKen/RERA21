@@ -2641,15 +2641,6 @@ impl Battle {
                     && self.last_path_on_bridge()
                     && self.terrain_grid().and_then(|g| g.get(nx, ny)).is_some_and(|c| c.has_bridge()));
                 let ordinary = !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
-                if ordinary && !on_bridge && self.agents[ui].mobility != MOBILITY_FLY
-                    && self.reserve_vehicle_reward(ui, nx, ny)
-                {
-                    continue;
-                }
-                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
-                if !entering && exit.is_none() && !wall_leg {
-                    self.admit_drive_bend(ui, (nx, ny));
-                }
                 let walk = if self.is_walking_infantry(ui) {
                     let Some(leg) = self.walking_leg(ui, (nx, ny), on_bridge, boarding_deck.is_some()) else {
                         continue;
@@ -2658,6 +2649,22 @@ impl Battle {
                 } else {
                     None
                 };
+                // Both edges of a rolling turn can enter a prize cell. The
+                // walker must also have obtained an actual landing spot.
+                if (ordinary || exit.is_some()) && !on_bridge && self.agents[ui].mobility != MOBILITY_FLY
+                    && self.crate_stops_stride(ui, nx, ny)
+                {
+                    let motion = &mut self.agents[ui].motion;
+                    motion.track = Default::default();
+                    motion.pace = 0;
+                    motion.carry = 0;
+                    motion.flags &= !FLAG_STEP_PENDING;
+                    continue;
+                }
+                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
+                if !entering && exit.is_none() && !wall_leg {
+                    self.admit_drive_bend(ui, (nx, ny));
+                }
                 // Release from-sub before vacating the layer mark so stayers promote.
                 if infantry {
                     self.infantry_release_at(uid, ux, uy);
