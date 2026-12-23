@@ -32,7 +32,7 @@ impl Battle {
                 self.pending_shelter(ui, target).is_some(),
                 self.capture_ticks,
             )
-        } else if let Some(target) = agent.absorber_target {
+        } else if let Some(target) = agent.facility_ingress {
             (self.index_of(target).is_some_and(|ti| {
                 self.units[ti].hp > 0 && self.units[ti].side == self.units[ui].side
             }), self.enter_ticks)

@@ -101,7 +101,7 @@ pub use field::{
     FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, WallMaterial,
     PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
 };
-pub use garrison::{GarrisonCue, Quarters};
+pub use garrison::{FacilityCue, GarrisonCue, Quarters};
 pub use transport::GunnerMode;
 pub use gattling::{SpinProfile, SpinStage};
 pub use jumpjet::{InfantryFall, JumpjetProfile, WreckPose};
@@ -611,7 +611,7 @@ struct Agent {
     /// Active engineer capture target id, if any.
     pub(super) engineer_target: Option<u32>,
     /// Only a reserved absorber may admit a final stride through its foundation.
-    absorber_target: Option<u32>,
+    facility_ingress: Option<u32>,
     /// Next walking Capture or Enter visit. Zero outside an active approach.
     ingress_visit: u32,
     /// C4 fuse length in ticks (`None` = not a C4 infantry).
@@ -725,7 +725,7 @@ fn idle_agent() -> Agent {
         maneuver: maneuvers::Maneuver::None,
         special: Special::default(),
         engineer_target: None,
-        absorber_target: None,
+        facility_ingress: None,
         ingress_visit: 0,
         c4_delay: None,
         close_range: false,
@@ -897,8 +897,8 @@ pub struct Battle {
     crash_payloads: BTreeMap<u16, [Option<CrashPayload>; 2]>,
     deployment_cues: Vec<DeploymentCue>,
     settled_deployments: usize,
-    garrison_cues: Vec<GarrisonCue>,
-    settled_garrisons: usize,
+    facility_cues: Vec<FacilityCue>,
+    settled_facilities: usize,
     flash_start: Option<u32>,
     loss_profiles: BTreeMap<u16, crate::combat::debris::Profile>,
     losses: BTreeMap<u32, crate::combat::debris::Loss>,
@@ -1035,8 +1035,8 @@ impl Battle {
             crash_payloads: BTreeMap::new(),
             deployment_cues: Vec::new(),
             settled_deployments: 0,
-            garrison_cues: Vec::new(),
-            settled_garrisons: 0,
+            facility_cues: Vec::new(),
+            settled_facilities: 0,
             flash_start: None,
             loss_profiles: BTreeMap::new(),
             losses: BTreeMap::new(),

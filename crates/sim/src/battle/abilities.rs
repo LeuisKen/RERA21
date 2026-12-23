@@ -1202,6 +1202,20 @@ impl Battle {
         self.abilities.mission_crew.entry(slot).or_default().replace_prices(prices);
     }
 
+    /// Works for both a roster unit and the detached row in a cargo slot.
+    pub(super) fn recycling_value(&self, side: u8, agent: &super::Agent, type_key: u16) -> u32 {
+        self.owner_slot(side, agent.house)
+            .and_then(|slot| self.abilities.mission_crew.get(&slot))
+            .or_else(|| self.abilities.crew_houses.get(usize::from(side)))
+            .and_then(|h| h.quotes.get(usize::from(type_key)).copied().flatten())
+            .map_or_else(|| agent.quarters.as_ref().map_or(0, |q| q.refund), |q| q.refund)
+    }
+
+    pub(super) fn roster_recycling_value(&self, ui: usize) -> u32 {
+        let key = self.abilities.rows.get(ui).map_or(0, |row| row.type_key);
+        self.recycling_value(self.units[ui].side, &self.agents[ui], key)
+    }
+
     /// Refresh one house when its country or production discounts change.
     pub fn set_crew_quotes(
         &mut self, side: u8, faction: u8, quotes: impl IntoIterator<Item = (u16, u32, bool)>,
@@ -1223,6 +1237,7 @@ impl Battle {
     /// initial budget skips it; exhausting it on a successful exit does not
     /// suppress the remaining ground damage. Sales have their own exit path.
     pub(super) fn record_crew_site(&mut self, index: usize, demolition: bool) {
+        if self.units[index].kind != super::KIND_BASE { return; }
         let Some(row) = self.abilities.rows.get(index).filter(|r| r.crewed) else { return };
         let unit = self.units[index];
         let owner = self.controlling_house(index);

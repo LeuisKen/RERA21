@@ -189,7 +189,7 @@ impl SessionAbilities {
         }
         if self.crew_prices[seat] == Some((prices, house)) { return; }
         self.crew_prices[seat] = Some((prices, house));
-        battle.set_crew_quotes(side, house, self.crew_quotes(rules, prices));
+        battle.set_crew_quotes(side, house, self.return_quotes(rules, prices, side == 0));
         battle.set_experience_prices(side, self.experience_prices(rules, prices));
     }
 
@@ -222,7 +222,7 @@ impl SessionAbilities {
             if Some(slot) == local { continue; }
             let Some(profile) = rules.country(country) else { continue };
             let book = super::factory::PriceBook::for_country(rules, Some(country));
-            battle.set_mission_crew_quotes(slot, profile.side as u8, self.crew_quotes(rules, book));
+            battle.set_mission_crew_quotes(slot, profile.side as u8, self.return_quotes(rules, book, false));
             battle.set_mission_experience_prices(slot, self.experience_prices(rules, book));
         }
     }
@@ -236,12 +236,15 @@ impl SessionAbilities {
         })
     }
 
-    fn crew_quotes<'a>(
-        &'a self, rules: &'a Rules, prices: super::factory::PriceBook,
+    fn return_quotes<'a>(
+        &'a self, rules: &'a Rules, prices: super::factory::PriceBook, player: bool,
     ) -> impl Iterator<Item = (u16, u32, bool)> + 'a {
         rules.iter().filter_map(move |t| {
-            if t.kind != KIND_BASE || !rules.abilities(t.index)?.crewed { return None; }
             let key = *self.type_keys.get(&t.index)?;
+            if t.kind != KIND_BASE {
+                return Some((key, prices.refund(rules, t, player), false));
+            }
+            if !rules.abilities(t.index)?.crewed { return None; }
             Some((key, prices.structure_refund(rules, t), t.primary.is_some() || t.secondary.is_some()))
         })
     }

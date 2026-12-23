@@ -790,6 +790,12 @@ impl Battle {
         self.transport.cargo.iter().any(|e| e.unit.id == id)
     }
 
+    /// Roster rows are sorted. Detached cargo and stored workers keep their ids.
+    pub(super) fn can_append_unit_id(&self, id: u32) -> bool {
+        self.units.last().is_none_or(|tail| tail.id < id)
+            && self.transport.cargo.iter().all(|e| e.unit.id < id)
+    }
+
     /// Living limbo passenger still aboard `carrier` (hospital / prune gate).
     pub(super) fn carrier_holds(&self, carrier: u32, passenger: u32) -> bool {
         self.transport.cargo.iter().any(|e| {
@@ -1589,7 +1595,7 @@ impl Battle {
         agent.maneuver = Maneuver::None;
         agent.engineer_target = None;
         agent.garrison_target = None;
-        agent.absorber_target = None;
+        agent.facility_ingress = None;
         agent.ingress_visit = 0;
         agent.scan.ordered();
         agent.scan.visit = self.tick;
@@ -1635,6 +1641,19 @@ impl Battle {
     /// LIFO (last boarded first), matching vehicle unload / building evacuate.
     pub(super) fn exit_passenger(&mut self, carrier: u32, x: i32, y: i32) -> bool {
         self.exit_passenger_at(carrier, x, y, None)
+    }
+
+    /// Consumed passengers must leave cargo before carrier-loss evacuation.
+    /// Boarding prevents loaded transports from boarding another transport.
+    pub(super) fn recycle_cargo(&mut self, carrier: u32) -> u32 {
+        let mut sum = 0u32;
+        while let Some(i) = self.transport.cargo.iter().rposition(|e| e.carrier_id == carrier && !e.depot) {
+            let e = self.transport.cargo.remove(i);
+            if e.unit.hp <= 0 { continue; }
+            sum = sum.saturating_add(self.recycling_value(e.unit.side, &e.agent, e.ability.type_key));
+            self.record_campaign_event(super::CampaignEvent::Consumed { id: e.unit.id });
+        }
+        sum
     }
 
     pub(super) fn cargo_head(&self, carrier: u32) -> Option<Unit> {

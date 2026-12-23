@@ -54,6 +54,17 @@ impl Random {
     }
 }
 
+pub(super) fn loss_sound<T: Copy>(sounds: &[T], actor: u32, tick: u32) -> Option<T> {
+    match sounds {
+        [] => None,
+        [only] => Some(*only),
+        list => {
+            let seed = (u64::from(tick) << 32) | u64::from(actor);
+            Some(list[Random(seed.wrapping_add(1)).index(list.len())])
+        }
+    }
+}
+
 /// Use an event-local audio draw. Voice or music playback on one client
 /// must not change the battle stream or another unit's feedback decision.
 pub(super) fn feedback_choice(actor: u32, tick: u32, count: usize) -> Option<usize> {

@@ -789,6 +789,9 @@ impl Battle {
         // Flip ownership; keep hp / id / footprint.
         self.detach_scenario_control(&[building_id]);
         self.clear_entries_for_building(building_id);
+        if let Some(i) = self.entries.cloning_sites.iter().position(|&id| id == building_id) {
+            self.entries.cloning_sites[i..].rotate_left(1);
+        }
         self.clear_scenario_orders(building_ui);
         self.units[building_ui].side = new_side;
         self.agents[building_ui].house = house.map(|slot| (slot, new_side));

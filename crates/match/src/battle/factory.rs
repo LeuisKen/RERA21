@@ -2175,6 +2175,28 @@ pub(super) fn release_computer_product(
 
 fn barracks_release(
     b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
+    techno: &Techno, factory: (i32, i32, u32), side: u8,
+    rallies: Option<&RallyBook>, doorway_births: &mut Vec<(u32, i32, i32)>,
+) -> Result<u32, &'static str> {
+    // Only the purchased recruit completes a queue or satisfies an AI request.
+    // Commit its door first so retries cannot mint another set of copies.
+    let recruit = release_infantry(b, rules, meta, next_id, techno, factory, side, rallies, doorway_births)?;
+    let producer = meta.get(&factory.2).and_then(|m| m.type_id.as_deref()).and_then(|id| rules.get(id));
+    if producer.is_some_and(|t| producer_slot(t) == Some(catalog::P_INFANTRY)
+        && !rules.abilities(t.index).is_some_and(|a| a.cloning))
+    {
+        let mut cursor = 0;
+        while let Some(site) = b.next_cloning_site(side, &mut cursor) {
+            // A refused copy has no paid queue to hold or retry.
+            let _ = release_infantry(b, rules, meta, next_id, techno, (site.x, site.y, site.id),
+                side, rallies, doorway_births);
+        }
+    }
+    Ok(recruit)
+}
+
+fn release_infantry(
+    b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
     techno: &Techno, (fx, fy, producer): (i32, i32, u32), side: u8,
     rallies: Option<&RallyBook>, doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
@@ -2217,20 +2239,27 @@ fn barracks_release(
     // unit parked outside the door cannot make the next trainees flash onto the ring.
     // Door occupied → cannot_place (queue head retries) — never Exact-teleport onto the rim.
     // Without a live footprint, land on the free cell (no door stack available).
-    let (id, walk_out) = if b.structure_size(producer).is_some() {
+    let rally = rallies.and_then(|book| book.assigned(producer));
+    let (id, walk_out, cell) = if live {
         let id = spawn_named_at(
             b, rules, meta, next_id, type_id, start, (side, Placement::Door(producer)),
         )?;
         doorway_births.push((id, start.0, start.1));
+        let cell = if side == SIDE_PLAYER && rally.is_none() {
+            b.recruit_destination(id, producer).unwrap_or(cell)
+        } else {
+            cell
+        };
         send_out(b, id, cell.0, cell.1);
-        (id, true)
+        (id, true, cell)
     } else {
         (
             spawn_named_exact_side(b, rules, meta, next_id, type_id, cell, side)?,
             false,
+            cell,
         )
     };
-    if let Some((rx, ry)) = rallies.and_then(|book| book.get(producer)) {
+    if let Some((rx, ry)) = rally {
         if (rx, ry) != cell && (rx, ry) != preferred {
             b.order_move(&[id], rx, ry, walk_out);
         }
@@ -2580,7 +2609,7 @@ fn advance_next_id(b: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut u32)
         if *next_id == u32::MAX {
             return false;
         }
-        let taken = meta.contains_key(next_id) || b.units().iter().any(|unit| unit.id == *next_id);
+        let taken = meta.contains_key(next_id) || super::unit_by_sorted_id(b.units(), *next_id).is_some();
         if !taken {
             return true;
         }
@@ -2955,6 +2984,8 @@ mod tests {
         assert_eq!(e1.tab, TAB_INFANTRY);
 
         let before = b.units().len();
+        assert!(factory.set_rally(11, 7, 6));
+        assert_eq!(factory.assigned_rally(11), Some((7, 6)));
         assert!(factory.build(&mut b, "E1").is_ok());
         let total = factory.view().1.unwrap().total;
         for _ in 0..total {
@@ -2980,7 +3011,7 @@ mod tests {
         assert_eq!(
             factory.rally_of(11),
             Some((7, 6)),
-            "default barracks rally matches exit exterior"
+            "assigned barracks rally survives delivery"
         );
 
         // Sell barracks → half cost; gates refresh immediately.
@@ -2998,6 +3029,72 @@ mod tests {
             !e1_after.enabled,
             "selling barracks must lock infantry gate"
         );
+    }
+
+    #[test]
+    fn unassigned_recruits_share_the_delivery_frame_for_ring_selection() {
+        for (frame, expected) in [(130, [(57, 68), (51, 70)]), (131, [(58, 68), (52, 70)])] {
+            let rules = allied_rules();
+            let mut b = Battle::new(80, 80, vec![], vec![false; 6400]);
+            b.set_campaign(true);
+            for _ in 0..frame { b.tick(); }
+            assert_eq!(b.tick_count(), frame);
+            for (i, (x, y, w)) in [(56, 66, 3), (51, 68, 2)].into_iter().enumerate() {
+                let producer = 1 + 2 * i as u32;
+                let id = producer + 1;
+                assert!(b.reinforce_exact(Unit { id: producer, side: SIDE_PLAYER, x, y, hp: 500, kind: KIND_BUILDING }, 0));
+                assert!(b.reserve_structure(producer, w, 2));
+                assert!(b.spawn_barracks_infantry(Unit {
+                    id, side: SIDE_PLAYER, x: x + 1, y: y + 1, hp: 100, kind: KIND_INFANTRY,
+                }, 0, producer));
+                configure_techno(&mut b, id, rules.get("E1").unwrap());
+                assert_eq!(b.recruit_destination(id, producer), Some(expected[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn paid_infantry_fans_out_once_per_owned_site_for_either_producer() {
+        for side in [SIDE_PLAYER, 1] {
+            let mut sections = allied_rules_sections();
+            sections.get_mut("BuildingTypes").unwrap().push(("6".into(), "VAT".into()));
+            sections.insert("VAT".into(), vec![("Strength".into(), "500".into()),
+                ("Cloning".into(), "yes".into()), ("Power".into(), "-200".into())]);
+            let rules = Rules::new(&sections);
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            b.set_campaign(true);
+            for (id, name, owner, x, y) in [
+                (2, "GAPILE", side, 6, 2),
+                (3, "VAT", side, 2, 8),
+                (4, "VAT", 1 - side, 6, 8),
+                (5, "VAT", side, 10, 8),
+            ] {
+                let t = rules.get(name).unwrap();
+                assert!(b.reinforce_exact(Unit { id, side: owner, x, y, hp: 500, kind: KIND_BUILDING }, 0));
+                assert!(b.reserve_structure(id, if id == 2 { 3 } else { 2 }, 2));
+                meta.insert(id, UnitMeta { type_id: Some(t.id.clone()), max_hp: Some(500), sight: Some(4) });
+                next_id = id + 1;
+            }
+            let mut facilities = super::super::facilities::Facilities::new(Some(&sections), &b, &meta);
+            facilities.bind_quarters(&mut b, &meta);
+            facilities.bind_quarters(&mut b, &meta);
+            let mut births = Vec::new();
+            let t = rules.get("E1").unwrap();
+            let paid = if side == SIDE_PLAYER {
+                barracks_release(&mut b, &rules, &mut meta, &mut next_id, t,
+                    (6, 2, 2), side, None, &mut births)
+            } else {
+                release_computer_product(&mut b, &rules, &mut meta, &mut next_id, t,
+                    side, &mut births, &mut None)
+            }.unwrap();
+            assert_eq!(paid, 6);
+            assert_eq!(next_id, 9);
+            assert_eq!(births, [(6, 7, 3), (7, 3, 9), (8, 11, 9)]);
+            for id in 6..9 {
+                assert_eq!(meta[&id].type_id.as_deref(), Some("E1"));
+                assert_eq!(live_unit(&b, id).unwrap().side, side);
+            }
+        }
     }
 
     #[test]
@@ -3176,23 +3273,10 @@ mod tests {
             b.stop(&[born_id]);
         }
         assert_eq!(births.len(), 3);
-        assert_eq!(exit_cells[0], (7, 6), "first walks to the preferred exterior");
-        assert_ne!(exit_cells[1], (7, 6), "second takes a free ring cell");
-        assert_ne!(exit_cells[2], (7, 6), "third takes a free ring cell");
-        assert_eq!(exit_cells[1].1, 6, "second stays on the south ring");
-        assert_eq!(exit_cells[2].1, 6, "third stays on the south ring");
-        assert_ne!(exit_cells[1], exit_cells[2], "later exits must not share a cell");
-        for &(x, y) in &exit_cells[1..] {
-            assert!(
-                matches!(x, 6 | 8),
-                "door-adjacent south ring, got {},{}",
-                x,
-                y
-            );
-            // Door→ring Chebyshev ≤ 1: walk-out / client lerp stay wall-safe.
-            let step = (x - 7).unsigned_abs().max((y - 5).unsigned_abs());
-            assert!(step <= 1, "adjacent door step, got {},{}", x, y);
-        }
+        assert_eq!(factory.assigned_rally(11), None);
+        assert_eq!(exit_cells[0], (6, 6), "frame zero takes the first free outer spot");
+        exit_cells.sort_unstable();
+        assert_eq!(exit_cells, [(6, 6), (7, 6), (8, 6)], "fill all adjacent cells without overlap");
         assert!(!b.spawn_cell_open(7, 5, 0), "door remains the barracks footprint");
         assert_eq!(factory.rally_of(11), Some((7, 6)), "default rally unchanged");
     }

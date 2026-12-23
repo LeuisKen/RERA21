@@ -18,7 +18,7 @@ impl Battle {
         let mut same = self.entries.pending.iter().enumerate()
             .filter(|(_, p)| p.building == entry.building);
         if same.next().is_none() {
-            if self.start_absorber_ingress(ui, ti) {
+            if self.start_facility_ingress(ui, ti) {
                 self.entries.pending.push(entry);
             }
             return;
@@ -47,21 +47,6 @@ impl Battle {
         } else {
             self.agents[ui].order = Order::Idle;
         }
-    }
-
-    pub(super) fn start_absorber_ingress(&mut self, ui: usize, ti: usize) -> bool {
-        let goal = if self.adjacent_to_capture_target(ui, ti) {
-            Some(self.entry_goal(ti))
-        } else {
-            self.ensure_occupancy();
-            self.ingress_approach_cell(ui, ti)
-        };
-        let Some((x, y)) = goal else { return false };
-        self.clear_maneuver(ui);
-        self.agents[ui].absorber_target = Some(self.units[ti].id);
-        self.begin_ingress(ui);
-        self.agents[ui].order = Order::Move { x, y };
-        true
     }
 
     pub fn set_unload_ticks(&mut self, ticks: u32) {

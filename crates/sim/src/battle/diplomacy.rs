@@ -310,8 +310,11 @@ impl Battle {
     }
 
     pub(super) fn controlling_house(&self, i: usize) -> Option<u32> {
-        let side = self.units[i].side;
-        match self.agents[i].house {
+        self.owner_slot(self.units[i].side, self.agents[i].house)
+    }
+
+    pub(super) fn owner_slot(&self, side: u8, assignment: Option<(u32, u8)>) -> Option<u32> {
+        match assignment {
             Some((slot, bound)) if bound == side => Some(slot),
             _ if side == SIDE_PLAYER => self.diplomacy.player_house,
             _ => None,

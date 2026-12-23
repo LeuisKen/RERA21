@@ -28,7 +28,7 @@ mod sidebar_balance;
 mod radial;
 pub use radial::RadialIndicator;
 pub use smudges::{GroundMarks, GroundEffect};
-pub use rera21_sim::battle::{GarrisonCue, DeploymentChange, DeploymentCue, DamageCue, FragmentEffect, FragmentSample, GasEmitter, GasProfile, GasSample};
+pub use rera21_sim::battle::{FacilityCue, GarrisonCue, DeploymentChange, DeploymentCue, DamageCue, FragmentEffect, FragmentSample, GasEmitter, GasProfile, GasSample};
 pub use rera21_sim::battle::{DeathSequence, FieldSmudge};
 pub use rera21_sim::combat::debris;
 pub use environment::SceneLight;
@@ -812,7 +812,7 @@ pub struct BattleSession {
     visuals: Vec<(CombatVisual, Option<String>, Option<debris::Loss>)>,
     damage_cues: Vec<DamageCue>,
     deployment_cues: Vec<DeploymentCue>,
-    garrison_cues: Vec<GarrisonCue>,
+    facility_cues: Vec<FacilityCue>,
     infiltration_cues: Vec<InfiltrationCue>,
     missile_samples: Vec<MissileSample>,
     obscured_rounds: Vec<(u32, u32, u8)>,
@@ -901,7 +901,7 @@ impl Default for BattleSession {
             visuals: Vec::new(),
             damage_cues: Vec::new(),
             deployment_cues: Vec::new(),
-            garrison_cues: Vec::new(),
+            facility_cues: Vec::new(),
             infiltration_cues: Vec::new(),
             missile_samples: Vec::new(),
             obscured_rounds: Vec::new(),
@@ -2996,6 +2996,7 @@ impl BattleSession {
         // After tick-0 mission work; borrow rules sections before `req` ends.
         let mut facilities = facilities::Facilities::new(req.rules.as_ref(), &prepared, &unit_meta);
         // Spy / hospital / grind Quarters live before the first economy tick.
+        prepared.set_clone_recycling(req.profile_id.eq_ignore_ascii_case("ra2"));
         facilities.bind_quarters(&mut prepared, &unit_meta);
         // Final ownership sync (no charge advance yet on open).
         support.sync(&prepared, &unit_meta, factory.control_powered());
@@ -3037,7 +3038,7 @@ impl BattleSession {
         self.visuals.clear();
         self.damage_cues.clear();
         self.deployment_cues.clear();
-        self.garrison_cues.clear();
+        self.facility_cues.clear();
         self.infiltration_cues.clear();
         self.support.cues.clear();
         self.missile_samples.clear();
@@ -3194,7 +3195,7 @@ impl BattleSession {
         self.visuals.clear();
         self.damage_cues.clear();
         self.deployment_cues.clear();
-        self.garrison_cues.clear();
+        self.facility_cues.clear();
         self.infiltration_cues.clear();
         self.support.cues.clear();
         self.missile_samples.clear();
@@ -3472,19 +3473,41 @@ impl BattleSession {
         self.visuals.drain(..).map(|(event, name, _)| (event, name))
     }
 
-    fn collect_garrison_cues(&mut self) {
-        if let Some(battle) = self.battle.as_mut() {
-            self.garrison_cues.extend(battle.drain_garrison_cues().filter(|cue| cue.side == SIDE_PLAYER));
-        }
+    fn collect_facility_cues(&mut self) {
+        let Some(battle) = self.battle.as_mut() else { return };
+        if battle.facility_cues().is_empty() { return; }
+        let sight = self.vision.as_ref();
+        self.facility_cues.extend(battle.facility_cues().iter().copied().filter(|cue| match cue {
+            FacilityCue::Garrison(g) => g.side == SIDE_PLAYER,
+            FacilityCue::Recycled { side, building, .. } => *side == SIDE_PLAYER
+                || unit_by_sorted_id(battle.units(), *building)
+                    .is_some_and(|u| unit_visible(u, sight, battle)),
+        }));
+        battle.clear_facility_cues();
     }
 
     pub fn drain_infiltration_cues(&mut self) -> impl Iterator<Item = InfiltrationCue> + '_ {
         self.infiltration_cues.drain(..)
     }
 
+    pub fn drain_facility_cues(&mut self) -> impl Iterator<Item = (FacilityCue, Option<&str>)> + '_ {
+        self.collect_facility_cues();
+        let rules = self.rules.as_ref();
+        self.facility_cues.drain(..).map(move |cue| {
+            let source = match cue {
+                FacilityCue::Recycled { source: Some(key), .. } =>
+                    rules.and_then(|r| r.get_by_index(key)).map(|t| t.id.as_str()),
+                _ => None,
+            };
+            (cue, source)
+        })
+    }
+
     pub fn drain_garrison_cues(&mut self) -> impl Iterator<Item = GarrisonCue> + '_ {
-        self.collect_garrison_cues();
-        self.garrison_cues.drain(..)
+        self.drain_facility_cues().filter_map(|(cue, _)| match cue {
+            FacilityCue::Garrison(garrison) => Some(garrison),
+            FacilityCue::Recycled { .. } => None,
+        })
     }
 
     fn collect_deployment_cues(&mut self) {
@@ -3684,7 +3707,7 @@ impl BattleSession {
 
     fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
         self.collect_deployment_cues();
-        self.collect_garrison_cues();
+        self.collect_facility_cues();
         self.collect_damage_cues();
         let battle = self.battle.as_mut().expect("session present");
         for (event, source, burst) in battle.drain_impact_debris() {
@@ -11630,6 +11653,9 @@ mod tests {
         let enter = grinder.contextual_order(&[1], 3).unwrap();
         assert!(matches!(grinder.dispatch(enter), BattleResponse::State { .. }));
         assert_eq!(grinder.battle.as_ref().unwrap().credits(), before + 100);
+        assert!(matches!(grinder.drain_facility_cues().collect::<Vec<_>>().as_slice(),
+            [(FacilityCue::Recycled { building: 3, side: SIDE_PLAYER, grinding: true, .. }, _)]));
+        assert_eq!(grinder.drain_facility_cues().count(), 0);
     }
 
     #[test]

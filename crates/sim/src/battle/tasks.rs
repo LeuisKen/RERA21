@@ -23,9 +23,9 @@ impl Battle {
             self.deployment_cues.drain(..self.settled_deployments);
             self.settled_deployments = 0;
         }
-        if self.settled_garrisons != 0 {
-            self.garrison_cues.drain(..self.settled_garrisons);
-            self.settled_garrisons = 0;
+        if self.settled_facilities != 0 {
+            self.facility_cues.drain(..self.settled_facilities);
+            self.settled_facilities = 0;
         }
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
@@ -110,7 +110,7 @@ impl Battle {
         self.production_tick();
         self.refresh_winner();
         self.settled_deployments = self.deployment_cues.len();
-        self.settled_garrisons = self.garrison_cues.len();
+        self.settled_facilities = self.facility_cues.len();
         self.finish_wound_tick();
     }
 }

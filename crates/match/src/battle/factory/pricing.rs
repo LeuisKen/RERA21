@@ -53,13 +53,20 @@ impl PriceBook {
         if item.wall {
             return 0;
         }
+        self.refund(rules, item, true)
+    }
+
+    /// An explicit return value is already net of any partial refund.
+    pub(in crate::battle) fn refund(&self, rules: &Rules, item: &Techno, player: bool) -> u32 {
         let value = if let Some(amount) = rules.soylent(item) {
             let country = self.rate(item, &self.country);
             i64::from(amount) * i64::from(country) / 1000
         } else {
-            let gift = rules.free_unit_of(&item.id).map_or(0, |u| u.cost);
+            let gift = if item.kind == KIND_BUILDING {
+                rules.free_unit_of(&item.id).map_or(0, |u| u.cost)
+            } else { 0 };
             let base = self.adjusted(item, i64::from(item.cost.saturating_sub(gift)));
-            base * i64::from(rules.general.refund_percent_1000) / 1000
+            if player { base * i64::from(rules.general.refund_percent_1000) / 1000 } else { base }
         };
         value.clamp(0, i64::from(u32::MAX)) as u32
     }
@@ -98,6 +105,23 @@ impl PriceBook {
 mod tests {
     use super::*;
     use crate::rules::Sections;
+
+    #[test]
+    fn mobile_return_distinguishes_explicit_value_plant_and_player_rates() {
+        let mut sections = Sections::new();
+        sections.insert("VehicleTypes".into(), vec![("0".into(), "A".into()), ("1".into(), "B".into())]);
+        sections.insert("General".into(), vec![("RefundPercent".into(), "50%".into())]);
+        sections.insert("A".into(), vec![("Cost".into(), "700".into()), ("Soylent".into(), "700".into())]);
+        sections.insert("B".into(), vec![("Cost".into(), "700".into())]);
+        let rules = Rules::new(&sections);
+        let mut book = PriceBook::default();
+        book.country.units_1000 = 900;
+        book.plants.units_1000 = 800;
+        for player in [true, false] {
+            assert_eq!(book.refund(&rules, rules.get("A").unwrap(), player), 630);
+            assert_eq!(book.refund(&rules, rules.get("B").unwrap(), player), if player { 252 } else { 504 });
+        }
+    }
 
     #[test]
     fn structure_refund_uses_explicit_value_once_and_retains_free_units() {

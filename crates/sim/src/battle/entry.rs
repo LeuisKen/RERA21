@@ -86,6 +86,9 @@ struct HospitalJob {
 /// Contiguous enter / hospital / pulse buffers owned by [`Battle`].
 #[derive(Default)]
 pub(super) struct Entries {
+    /// Bound in acquisition order. Ownership and liveness are checked on delivery.
+    pub(super) cloning_sites: Vec<u32>,
+    recycle_at_cloning_sites: bool,
     pending: Vec<PendingEnter>,
     departures: Vec<bunker::Departure>,
     tracks: Vec<bunker::Track>,
@@ -98,6 +101,15 @@ pub(super) struct Entries {
 }
 
 impl Battle {
+    /// Some rulesets also allow infantry to be returned at a cloning facility.
+    pub fn set_clone_recycling(&mut self, enabled: bool) {
+        self.entries.recycle_at_cloning_sites = enabled;
+    }
+
+    fn recycler(&self, q: &super::Quarters) -> bool {
+        q.grinding || (self.entries.recycle_at_cloning_sites && q.cloning)
+    }
+
     pub(super) fn has_berth_tracks(&self) -> bool {
         !self.entries.tracks.is_empty()
     }
@@ -131,7 +143,7 @@ impl Battle {
             BuildingUse::TankBunker
         } else if q.infantry_absorb || q.unit_absorb {
             BuildingUse::BioReactor
-        } else if q.grinding || q.cloning {
+        } else if self.recycler(q) {
             BuildingUse::Grinder
         } else if q.hospital {
             BuildingUse::Hospital
@@ -458,7 +470,7 @@ impl Battle {
                     && self.agents[ti].lift[0] > 0
             }
             BuildingUse::Hospital => q.is_some_and(|q| q.hospital),
-            BuildingUse::Grinder => q.is_some_and(|q| q.grinding || q.cloning),
+            BuildingUse::Grinder => q.is_some_and(|q| self.recycler(q)),
         }
     }
 
@@ -517,13 +529,12 @@ impl Battle {
             }
             BuildingUse::Grinder => {
                 let grinding = bq.is_some_and(|q| q.grinding);
-                let cloning = bq.is_some_and(|q| q.cloning);
                 // Engineers never recycle; chrono / fly already gated.
                 if self.agents[ui].special.engineer {
                     return false;
                 }
                 if u.kind == KIND_INFANTRY {
-                    grinding || cloning
+                    bq.is_some_and(|q| self.recycler(q))
                 } else if u.kind == KIND_TANK {
                     grinding
                 } else {
@@ -538,7 +549,7 @@ impl Battle {
         self.agents[ui].lift[2].max(1)
     }
 
-    pub(super) fn entry_destination(&self, id: u32) -> Option<u32> {
+    pub fn entry_destination(&self, id: u32) -> Option<u32> {
         self.entries.pending.iter()
             .find(|p| p.player && p.unit == id)
             .map(|p| p.building)
@@ -659,6 +670,11 @@ impl Battle {
                     unit: id, building: target, kind, side, player, next_service: None, landed: None,
                 });
                 self.agents[ui].order = Order::Move { x, y };
+            } else if kind == BuildingUse::Grinder && self.agents[ui].motion.scale != 0 {
+                if !self.start_facility_ingress(ui, ti) { continue; }
+                self.entries.pending.push(PendingEnter {
+                    unit: id, building: target, kind, side, player, next_service: None, landed: None,
+                });
             } else if kind == BuildingUse::BioReactor && self.is_walking_infantry(ui) {
                 self.dispatch_absorber(ui, ti, PendingEnter {
                     unit: id, building: target, kind, side, player, next_service: None, landed: None,
@@ -670,7 +686,7 @@ impl Battle {
                     continue;
                 }
                 // Resolve immediately when already at the door.
-                if !self.apply_enter_arrival(ui, ti, kind, side) {
+                if !self.apply_enter_arrival(ui, ti, kind) {
                     continue;
                 }
             } else if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
@@ -685,6 +701,21 @@ impl Battle {
                 });
             }
         }
+        true
+    }
+
+    fn start_facility_ingress(&mut self, ui: usize, ti: usize) -> bool {
+        let goal = if self.adjacent_to_capture_target(ui, ti) {
+            Some(self.entry_goal(ti))
+        } else {
+            self.ensure_occupancy();
+            self.ingress_approach_cell(ui, ti)
+        };
+        let Some((x, y)) = goal else { return false };
+        self.clear_maneuver(ui);
+        self.agents[ui].facility_ingress = Some(self.units[ti].id);
+        self.begin_ingress(ui);
+        self.agents[ui].order = Order::Move { x, y };
         true
     }
 
@@ -709,7 +740,7 @@ impl Battle {
         self.entries.displaced.clear();
         if self.order_bank.next_activation == 0 || !self.entries.pending.iter().any(|p| {
             p.kind == BuildingUse::BioReactor && self.index_of(p.unit).is_some_and(|ui| {
-                self.agents[ui].absorber_target == Some(p.building)
+                self.agents[ui].facility_ingress == Some(p.building)
                     && self.agents[ui].move_cooldown == 1
                     && self.index_of(p.building).is_some_and(|ti| self.on_shelter_footprint(ui, ti))
             })
@@ -721,17 +752,19 @@ impl Battle {
         while let Some(&(_, id)) = cursor.next() {
             let Some(ui) = self.index_of(id) else { continue };
             self.tick_agent_clock(ui);
-            let Some(target) = self.agents[ui].absorber_target else { continue };
+            let Some(target) = self.agents[ui].facility_ingress else { continue };
             if self.agents[ui].move_cooldown != 0 || self.chrono_frozen(ui) { continue; }
             let Some(ti) = self.index_of(target) else { continue };
             if !self.on_shelter_footprint(ui, ti) { continue; }
             let Some(i) = self.entries.pending.iter().position(|p| p.unit == id && p.building == target)
                 else { continue };
             let pending = self.entries.pending[i];
-            if !self.valid_entry_contact(pending, ui, ti) || !self.visit_ingress(ui) {
+            if pending.kind != BuildingUse::BioReactor
+                || !self.valid_entry_contact(pending, ui, ti) || !self.visit_ingress(ui)
+            {
                 continue;
             }
-            if self.finish_absorber_walk(i, ui, ti)
+            if self.finish_facility_ingress(i, ui, ti)
                 && let Some(&(_, next)) = cursor.next()
                 && let Some(peer) = self.index_of(next)
             {
@@ -748,12 +781,12 @@ impl Battle {
         true
     }
 
-    fn finish_absorber_walk(&mut self, i: usize, ui: usize, ti: usize) -> bool {
+    fn finish_facility_ingress(&mut self, i: usize, ui: usize, ti: usize) -> bool {
         self.agents[ui].order = Order::Idle;
-        self.agents[ui].absorber_target = None;
+        self.agents[ui].facility_ingress = None;
         self.agents[ui].ingress_visit = 0;
         let pending = self.release_entry(i);
-        self.apply_enter_arrival(ui, ti, pending.kind, pending.side)
+        self.apply_enter_arrival(ui, ti, pending.kind)
     }
 
     fn tick_pending_enters(&mut self) {
@@ -786,13 +819,13 @@ impl Battle {
             }
             if pending.kind == BuildingUse::BioReactor
                 && self.is_walking_infantry(ui)
-                && self.agents[ui].absorber_target.is_none()
+                && self.agents[ui].facility_ingress.is_none()
             {
                 // A seat reservation alone does not admit a walker onto the
                 // foundation. Finish the reserved stride before changing orders.
                 if self.agents[ui].move_cooldown == 0
                     && !self.entries.pending[..i].iter().any(|p| p.building == pending.building)
-                    && !self.start_absorber_ingress(ui, ti)
+                    && !self.start_facility_ingress(ui, ti)
                 {
                     self.clear_pending_at(i);
                 } else {
@@ -825,7 +858,9 @@ impl Battle {
                 }
                 continue;
             }
-            if pending.kind == BuildingUse::BioReactor && self.agents[ui].absorber_target.is_some() {
+            if matches!(pending.kind, BuildingUse::BioReactor | BuildingUse::Grinder)
+                && self.agents[ui].facility_ingress.is_some()
+            {
                 // The approach cell is only the last stop outside the building.
                 if !self.on_shelter_footprint(ui, ti) {
                     let (x, y) = self.entry_goal(ti);
@@ -838,7 +873,7 @@ impl Battle {
                     i += 1;
                     continue;
                 }
-                self.finish_absorber_walk(i, ui, ti);
+                self.finish_facility_ingress(i, ui, ti);
                 continue;
             }
             if pending.kind == BuildingUse::Hospital && self.hospital_waiting(pending.building, i) {
@@ -852,13 +887,66 @@ impl Battle {
             }
             // Arrive: remove pending first so capacity math excludes this seat.
             self.release_entry(i);
-            if !self.apply_enter_arrival(ui, ti, pending.kind, pending.side)
+            if !self.apply_enter_arrival(ui, ti, pending.kind)
                 && pending.kind == BuildingUse::TankBunker
             {
                 self.clear_berth_track(pending.unit);
             }
             // Roster may have shrunk (grind / embark); do not advance i.
         }
+    }
+
+    /// Both scripted and ordered arrivals settle once, before the actor is culled.
+    pub(super) fn recycle_entrant(&mut self, ui: usize, ti: usize, grinding: bool) -> bool {
+        let unit_id = self.units[ui].id;
+        let building_id = self.units[ti].id;
+        let side = self.units[ui].side;
+        let mut refund = self.roster_recycling_value(ui);
+        self.cancel_boarding(&[unit_id]);
+        self.cancel_capture(&[unit_id]);
+        self.cancel_garrison(&[unit_id]);
+        let Some(ui) = self.index_of(unit_id) else {
+            return false;
+        };
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].retaliate = false;
+        self.agents[ui].maneuver = Maneuver::None;
+        self.agents[ui].path_outside = false;
+        self.detach_scenario_control(&[unit_id]);
+        self.record_campaign_event(super::CampaignEvent::Enter {
+            target: building_id,
+            actor: unit_id,
+        });
+        if self.units[ui].kind == KIND_TANK {
+            refund = refund.saturating_add(self.recycle_cargo(unit_id))
+                .saturating_add(self.release_recycled_host(unit_id));
+        }
+        self.occ_clear_unit_cells(ui);
+        self.units[ui].hp = 0;
+        if side == SIDE_PLAYER && refund > 0 {
+            self.grant(refund);
+        }
+        self.record_campaign_event(super::CampaignEvent::Consumed { id: unit_id });
+        if grinding && let Some(quarters) = self.agents[ti].quarters.as_mut() {
+            quarters.facility_start = Some(self.tick);
+        }
+        self.facility_cues.push(super::FacilityCue::Recycled {
+            tick: self.tick,
+            building: building_id,
+            actor: unit_id,
+            source: self.agents[ui].catalog_index,
+            side,
+            x: self.units[ui].x,
+            y: self.units[ui].y,
+            grinding,
+        });
+        self.push_building_pulse(BuildingPulse::Recycled {
+            actor: unit_id,
+            side,
+            refund,
+            grinding,
+        });
+        true
     }
 
     /// Apply door arrival. `ui`/`ti` must be live indices. Returns false when rejected.
@@ -871,52 +959,16 @@ impl Battle {
         ui: usize,
         ti: usize,
         kind: BuildingUse,
-        side: u8,
     ) -> bool {
         let unit_id = self.units[ui].id;
         let building_id = self.units[ti].id;
         match kind {
             BuildingUse::Grinder => {
-                let refund = self.agents[ui]
-                    .quarters
-                    .as_ref()
-                    .map(|q| q.refund)
-                    .unwrap_or(0);
                 let grinding = self.agents[ti]
                     .quarters
                     .as_ref()
                     .is_some_and(|q| q.grinding);
-                self.cancel_boarding(&[unit_id]);
-                self.cancel_capture(&[unit_id]);
-                self.cancel_garrison(&[unit_id]);
-                let Some(ui) = self.index_of(unit_id) else {
-                    return false;
-                };
-                self.agents[ui].order = Order::Idle;
-                self.agents[ui].retaliate = false;
-                self.agents[ui].maneuver = Maneuver::None;
-                self.agents[ui].path_outside = false;
-                self.detach_scenario_control(&[unit_id]);
-                self.occ_clear_unit_cells(ui);
-                self.units[ui].hp = 0;
-                if side == SIDE_PLAYER && refund > 0 {
-                    self.grant(refund);
-                }
-                self.record_campaign_event(super::CampaignEvent::Enter {
-                    target: building_id,
-                    actor: unit_id,
-                });
-                self.record_campaign_event(super::CampaignEvent::Consumed { id: unit_id });
-                if grinding && let Some(quarters) = self.agents[ti].quarters.as_mut() {
-                    quarters.facility_start = Some(self.tick);
-                }
-                self.push_building_pulse(BuildingPulse::Recycled {
-                    actor: unit_id,
-                    side,
-                    refund,
-                    grinding,
-                });
-                true
+                self.recycle_entrant(ui, ti, grinding)
             }
             BuildingUse::TankBunker | BuildingUse::BioReactor | BuildingUse::Hospital => {
                 let size = self.entry_cost(ui, kind);
@@ -1372,6 +1424,87 @@ mod tests {
     }
 
     #[test]
+    fn recycling_consumes_only_aboard_passengers_and_emits_one_arrival() {
+        let mut b = Battle::new(8, 5, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(4, SIDE_PLAYER, KIND_BASE, 2, 2),
+            u(5, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+            u(6, SIDE_PLAYER, KIND_TANK, 4, 1),
+            u(9, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+        ], open(8, 5));
+        b.set_campaign(true);
+        b.set_economy(1000);
+        for (id, refund) in [(1, 100), (2, 75), (3, 500), (5, 40)] {
+            assert!(b.configure_quarters(id, Quarters { refund, ..Default::default() }));
+        }
+        assert!(b.configure_quarters(4, Quarters { grinding: true, ..Default::default() }));
+        assert!(b.board(&[(1, 1), (2, 1)], 3, 5, 1));
+        assert!(b.board(&[(5, 1)], 6, 5, 1));
+        assert!(b.enter(&[3], 4, BuildingUse::Grinder));
+        assert_eq!(b.credits(), 1675);
+        assert!(!b.enter(&[3], 4, BuildingUse::Grinder));
+        assert_eq!(b.cargo_count(3), 0);
+        assert_eq!(b.cargo_count(6), 1);
+        assert!(matches!(b.facility_cues(), [crate::battle::FacilityCue::Recycled {
+            tick: 0, building: 4, actor: 3, grinding: true, x: 1, y: 2, ..
+        }]));
+        b.tick();
+        assert_eq!(b.facility_cues().len(), 1);
+        b.tick();
+        assert!(b.facility_cues().is_empty());
+        assert!(!b.units().iter().any(|u| u.id <= 3));
+        assert!(b.is_carried(5));
+    }
+
+    #[test]
+    fn walking_recycle_waits_for_contact_and_cancellation_restores_occupancy() {
+        use crate::battle::{LocomotorKind, UnitSpec};
+        for cancel in [false, true] {
+            let mut b = Battle::new(9, 7, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(2, SIDE_PLAYER, KIND_BASE, 4, 3),
+                u(3, SIDE_ENEMY, KIND_BASE, 8, 6),
+            ], open(9, 7));
+            b.set_campaign(true);
+            b.set_economy(100);
+            assert!(b.configure(1, UnitSpec {
+                max_hp: 100, targets: 0, range_256: 0, damage: 0, rof: 0,
+                speed: 4, armor: 0, verses: [1000; 11], secondary: None,
+            }));
+            assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+            assert!(b.configure_motion(1, 100));
+            assert!(b.reserve_structure(2, 2, 2));
+            assert!(b.configure_quarters(1, Quarters { refund: 25, ..Default::default() }));
+            assert!(b.configure_quarters(2, Quarters { cloning: true, ..Default::default() }));
+            assert!(b.facility_kind(2).is_none());
+            assert!(!b.enter(&[1], 2, BuildingUse::Grinder));
+            b.set_clone_recycling(true);
+            assert_eq!(b.facility_kind(2), Some(BuildingUse::Grinder));
+            assert!(b.enter(&[1], 2, BuildingUse::Grinder));
+            b.tick();
+            assert!(b.facility_cues().is_empty());
+            assert_eq!(b.credits(), 100);
+            if cancel { b.move_to(&[1], 2, 1); }
+            for _ in 0..80 {
+                b.tick();
+                if !b.facility_cues().is_empty() { break; }
+            }
+            assert_eq!(b.credits(), if cancel { 100 } else { 125 });
+            assert_eq!(b.index_of(1).is_some(), cancel);
+            assert!(b.quarters(2).unwrap().facility_start.is_none());
+            if !cancel {
+                assert!(matches!(b.facility_cues(), [crate::battle::FacilityCue::Recycled {
+                    actor: 1, grinding: false, x: 4, ..
+                }]));
+            }
+            assert_eq!(b.entry_destination(1), None);
+            assert!(!b.spawn_cell_open(4, 3, MOBILITY_LAND));
+        }
+    }
+
+    #[test]
     fn hospital_heals_after_delay_then_exits() {
         let mut b = Battle::new(
             8,
@@ -1626,7 +1759,7 @@ mod tests {
         let i = b.index_of(2).unwrap();
         assert_eq!(b.agents[i].order, Order::Move { x: 8, y: 6 });
         assert_eq!(b.agents[i].maneuver, Maneuver::WalkMove);
-        assert_eq!(b.agents[i].absorber_target, None);
+        assert_eq!(b.agents[i].facility_ingress, None);
         assert_eq!(b.entry_destination(2), Some(3));
         assert_eq!(b.facility_room(b.index_of(3).unwrap(), BuildingUse::BioReactor), Some(0));
         let mut transferred = 0;
@@ -1638,7 +1771,7 @@ mod tests {
             if b.is_carried(2) { break; }
             let i = b.index_of(2).unwrap();
             if !b.is_carried(1) {
-                assert_eq!(b.agents[i].absorber_target, None);
+                assert_eq!(b.agents[i].facility_ingress, None);
                 assert!(!b.on_shelter_footprint(i, b.index_of(3).unwrap()));
             }
         }
@@ -1655,7 +1788,7 @@ mod tests {
         for id in [2, 5, 1] {
             assert!(b.enter(&[id], 3, BuildingUse::BioReactor));
         }
-        assert_eq!(b.agents[b.index_of(2).unwrap()].absorber_target, Some(3));
+        assert_eq!(b.agents[b.index_of(2).unwrap()].facility_ingress, Some(3));
         assert!(b.entries.pending.iter().map(|p| p.unit).eq([2, 1, 5]));
     }
 
@@ -1668,10 +1801,10 @@ mod tests {
         let arrival = b.agents[i].motion.walk_arrival;
         b.cancel_entry(&[1]);
         b.tick_entries();
-        assert_eq!(b.agents[i].absorber_target, None);
+        assert_eq!(b.agents[i].facility_ingress, None);
         assert_eq!(b.agents[i].motion.walk_arrival, arrival);
         for _ in b.tick..arrival { b.tick(); }
-        assert_eq!(b.agents[i].absorber_target, Some(3));
+        assert_eq!(b.agents[i].facility_ingress, Some(3));
         assert_eq!(b.agents[i].maneuver, Maneuver::None);
         assert_eq!(b.cargo_count(3), 0);
     }

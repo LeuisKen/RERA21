@@ -315,6 +315,9 @@ impl Battle {
             return false;
         }
         match kind {
+            FACILITY_GRINDER if self.agents[ui].motion.scale != 0 => {
+                self.script_enter(side, unit, building, super::BuildingUse::Grinder)
+            }
             FACILITY_GRINDER => self.script_facility_approach(side, unit, building),
             FACILITY_TANK_BUNKER | FACILITY_BIO_REACTOR => {
                 self.script_facility_board(side, unit, building)
@@ -364,23 +367,9 @@ impl Battle {
         if !self.adjacent_to_capture_target(ui, bi) {
             return false;
         }
-        self.cancel_boarding(&[unit]);
-        self.cancel_capture(&[unit]);
-        self.cancel_garrison(&[unit]);
-        let Some(ui) = self.index_of(unit) else {
+        if !self.recycle_entrant(ui, bi, true) {
             return false;
-        };
-        self.agents[ui].order = Order::Idle;
-        self.agents[ui].retaliate = false;
-        self.agents[ui].maneuver = Maneuver::None;
-        self.occ_clear_unit_cells(ui);
-        self.units[ui].hp = 0;
-        // Observe order matches engineer capture: Enter then Consumed.
-        self.record_campaign_event(CampaignEvent::Enter {
-            target: building,
-            actor: unit,
-        });
-        self.record_campaign_event(CampaignEvent::Consumed { id: unit });
+        }
         self.cull_dead();
         true
     }

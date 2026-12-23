@@ -1613,8 +1613,8 @@ impl Game {
                     for cue in session.drain_infiltration_cues() {
                         self.audio.infiltration(cue, &mut self.hud, observer);
                     }
-                    for cue in session.drain_garrison_cues() {
-                        self.audio.garrison(cue, &mut self.hud, observer, land, self.cam);
+                    for (cue, source) in session.drain_facility_cues() {
+                        self.audio.facility(cue, source, &mut self.hud, observer, land, self.cam);
                     }
                     for (cue, source) in session.drain_deployment_cues() {
                         self.audio.deployment(cue, source, land, self.cam);

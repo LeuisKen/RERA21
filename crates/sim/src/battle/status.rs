@@ -1340,6 +1340,19 @@ impl Battle {
         }
     }
 
+    pub(in crate::battle) fn release_recycled_host(&mut self, host: u32) -> u32 {
+        let Some(index) = self.control.status.parasites.iter()
+            .position(|link| link.host == host && link.parasite != 0) else { return 0 };
+        let id = self.control.status.parasites[index].parasite;
+        let Some(pi) = self.index_of(id).filter(|&i| self.units[i].hp > 0) else { return 0 };
+        let refund = self.roster_recycling_value(pi);
+        self.uninfest_at(index, false);
+        const FORCED_RELEASE_TICKS: u32 = 50;
+        let until = self.tick.saturating_add(FORCED_RELEASE_TICKS);
+        self.agents[pi].disabled_until = self.agents[pi].disabled_until.max(until);
+        refund
+    }
+
     fn uninfest_at(&mut self, index: usize, sonic: bool) {
         use super::super::turret::DriveTurn;
         let link = self.control.status.parasites.remove(index);

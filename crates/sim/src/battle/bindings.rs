@@ -315,6 +315,7 @@ impl Battle {
             .index_of(id)
             .is_some_and(|ui| self.units[ui].kind == KIND_BASE)
         {
+            self.entries.cloning_sites.retain(|&site| site != id);
             self.clear_entries_for_building(id);
         }
     }

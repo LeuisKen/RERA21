@@ -50,7 +50,8 @@ struct UnitSounds {
     not_working: Option<Id>,
     deploy: Option<Id>,
     packup: Option<Id>,
-    die: Option<Id>,
+    die: Box<[Id]>,
+    die_voice: Box<[Id]>,
     sinking_voice: Option<Id>,
     sinking: Option<Id>,
     crushed: Option<Id>,
@@ -394,7 +395,16 @@ impl Cues {
                     "voicedeploy" => &mut sounds.deploy,
                     "packupsound" => &mut sounds.packup,
                     "voiceharvest" => &mut sounds.harvest,
-                    "diesound" => &mut sounds.die,
+                    "diesound" => {
+                        sounds.die = tokens(v).filter_map(|name| c.sound(name)).collect();
+                        found |= !sounds.die.is_empty();
+                        continue;
+                    }
+                    "voicedie" => {
+                        sounds.die_voice = tokens(v).filter_map(|name| c.sound(name)).collect();
+                        found |= !sounds.die_voice.is_empty();
+                        continue;
+                    }
                     "voicesinking" => &mut sounds.sinking_voice,
                     "sinkingsound" => &mut sounds.sinking,
                     "crushsound" => &mut sounds.crushed,
@@ -1278,9 +1288,9 @@ impl Audio {
                 None
             }
             CombatVisualKind::Crushed => kind.and_then(|s| s.crushed),
-            CombatVisualKind::BuildingDeath => kind.and_then(|s| s.die)
+            CombatVisualKind::BuildingDeath => kind.and_then(|s| super::mix::loss_sound(&s.die, event.target, event.tick))
                 .or_else(|| self.cues.general.get("buildingdiesound").copied()),
-            _ => kind.and_then(|s| s.die),
+            _ => kind.and_then(|s| super::mix::loss_sound(&s.die, event.target, event.tick)),
         };
         self.at(
             cue,
@@ -1372,11 +1382,32 @@ impl Audio {
         }
     }
 
-    pub fn garrison(
-        &self, cue: rera21_match::battle::GarrisonCue, hud: &mut Hud,
+    pub fn facility(
+        &self, cue: rera21_match::battle::FacilityCue, source: Option<&str>, hud: &mut Hud,
         observer: bool, land: &Terrain, cam: (i32, i32),
     ) {
-        if observer { return; }
+        use rera21_match::battle::FacilityCue;
+        let cue = match cue {
+            FacilityCue::Recycled { building, actor, side, x, y, tick, grinding, .. } => {
+                let sounds = source.and_then(|name| get(&self.cues.units, name))
+                    .or_else(|| self.cues.actors.get(&actor).map(|a| &a.sounds));
+                if let Some(sounds) = sounds {
+                    if !observer && side == 0 {
+                        self.at(super::mix::loss_sound(&sounds.die_voice, actor, tick),
+                            Origin::Actor(actor), x, y, land, cam);
+                    }
+                    self.at(super::mix::loss_sound(&sounds.die, actor, tick),
+                        Origin::Actor(actor), x, y, land, cam);
+                }
+                if grinding {
+                    self.at(self.cues.general.get("entergrindersound").copied(),
+                        Origin::Actor(building), x, y, land, cam);
+                }
+                return;
+            }
+            FacilityCue::Garrison(garrison) if !observer => garrison,
+            FacilityCue::Garrison(_) => return,
+        };
         if cue.entering {
             self.eva("eva_structuregarrisoned");
             self.at(self.cues.general.get("buildinggarrisonedsound").copied(),

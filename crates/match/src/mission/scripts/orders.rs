@@ -145,7 +145,7 @@ impl Teams {
                         if matches!(
                             kind,
                             ACT_ENTER_GRINDER | ACT_ENTER_BIO_REACTOR | ACT_ENTER_TANK_BUNKER
-                        ) && !battle.is_carried(uid)
+                        ) && !battle.is_carried(uid) && battle.entry_destination(uid) != Some(target)
                         {
                             self.facility_seeks.push(FacilitySeek {
                                 unit: uid,

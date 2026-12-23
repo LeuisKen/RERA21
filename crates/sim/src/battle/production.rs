@@ -243,17 +243,7 @@ impl Battle {
         if unit.id == 0 || unit.hp <= 0 {
             return false;
         }
-        if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
-            return false;
-        }
-        let max_id = self
-            .units
-            .iter()
-            .map(|u| u.id)
-            .chain(self.passengers().map(|(_, u)| u.id))
-            .max()
-            .unwrap_or(0);
-        if unit.id <= max_id {
+        if !self.can_append_unit_id(unit.id) {
             return false;
         }
         if unit.x == i32::MIN || unit.y == i32::MIN || unit.x == i32::MAX || unit.y == i32::MAX {
@@ -388,6 +378,19 @@ impl Battle {
         true
     }
 
+    /// An unassigned recruit clears the doorway onto the nearest open ring.
+    /// Use the delivery frame for all the houses' exits, without a random draw.
+    pub fn recruit_destination(&self, id: u32, producer: u32) -> Option<(i32, i32)> {
+        let ui = self.index_of(id)?;
+        let ti = self.index_of(producer)?;
+        if !self.is_walking_infantry(ui) || !self.on_shelter_footprint(ui, ti) {
+            return None;
+        }
+        self.nearby_ground_destination(ui, self.tick, |x, y| {
+            !self.cell_on_shelter(ti, x, y) && self.open_scatter_step(ui, x, y)
+        })
+    }
+
     /// A freshly trained infantryman may take the doorway cell of its own producer.
     /// The first ordinary movement step restores the structure's occupancy.
     pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32) -> bool {
@@ -468,17 +471,7 @@ impl Battle {
         if unit.id == 0 || unit.hp <= 0 {
             return false;
         }
-        if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
-            return false;
-        }
-        let max_id = self
-            .units
-            .iter()
-            .map(|u| u.id)
-            .chain(self.passengers().map(|(_, u)| u.id))
-            .max()
-            .unwrap_or(0);
-        if unit.id <= max_id {
+        if !self.can_append_unit_id(unit.id) {
             return false;
         }
         if unit.x == i32::MIN || unit.y == i32::MIN || unit.x == i32::MAX || unit.y == i32::MAX {

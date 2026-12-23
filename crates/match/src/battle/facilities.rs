@@ -1096,7 +1096,6 @@ fn parse_facility_marks_indexed(
     let mut m = FacilityMarks::default();
     let mut cost = 0u32;
     let mut soylent = 0u32;
-    let mut saw_soylent = false;
     let mut saw_bunkerable = false;
     for (k, v) in entries {
         if eq_key(k, "Repairable") {
@@ -1143,7 +1142,6 @@ fn parse_facility_marks_indexed(
         } else if eq_key(k, "Cost") {
             cost = clamp_u32_trunc(v, 0, u32::MAX);
         } else if eq_key(k, "Soylent") {
-            saw_soylent = true;
             soylent = clamp_u32_trunc(v, 0, u32::MAX);
         }
     }
@@ -1160,17 +1158,12 @@ fn parse_facility_marks_indexed(
     }
     // Mobile refund: Soylent when set, else Cost × RefundPercent.
     if with_refund {
-        let purchase = if saw_soylent && soylent > 0 {
+        m.refund = if soylent != 0 {
             soylent
         } else {
-            cost
+            ((u64::from(cost) * u64::from(refund_1000)) / 1000) as u32
         };
-        if purchase > 0 {
-            m.refund = ((u64::from(purchase) * u64::from(refund_1000)) / 1000) as u32;
-            if m.refund > 0 {
-                m.any = true;
-            }
-        }
+        m.any |= m.refund > 0;
     }
     m
 }

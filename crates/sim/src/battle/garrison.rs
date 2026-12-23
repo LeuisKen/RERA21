@@ -33,10 +33,32 @@ pub struct GarrisonCue {
     pub y: i32,
 }
 
+/// Snapshot the entrant's position before consumption removes its unit row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FacilityCue {
+    Garrison(GarrisonCue),
+    Recycled {
+        tick: u32, building: u32, actor: u32, source: Option<u16>,
+        side: u8, x: i32, y: i32, grinding: bool,
+    },
+}
+
 impl Battle {
+    pub fn facility_cues(&self) -> &[FacilityCue] {
+        &self.facility_cues
+    }
+
+    pub fn clear_facility_cues(&mut self) {
+        self.settled_facilities = 0;
+        self.facility_cues.clear();
+    }
+
     pub fn drain_garrison_cues(&mut self) -> impl Iterator<Item = GarrisonCue> + '_ {
-        self.settled_garrisons = 0;
-        self.garrison_cues.drain(..)
+        self.settled_facilities = 0;
+        self.facility_cues.drain(..).filter_map(|cue| match cue {
+            FacilityCue::Garrison(garrison) => Some(garrison),
+            FacilityCue::Recycled { .. } => None,
+        })
     }
 }
 
@@ -159,8 +181,37 @@ impl Battle {
                 quarters.evac_at = old.evac_at;
             }
         }
-        self.agents[i].quarters = Some(Box::new(quarters));
+        if self.units[i].kind == KIND_BASE
+            && self.agents[i].quarters.as_ref().is_some_and(|q| q.cloning) != quarters.cloning
+        {
+            if quarters.cloning {
+                self.entries.cloning_sites.push(id);
+            } else {
+                self.entries.cloning_sites.retain(|&site| site != id);
+            }
+        }
+        if let Some(slot) = self.agents[i].quarters.as_mut() {
+            **slot = quarters;
+        } else {
+            self.agents[i].quarters = Some(Box::new(quarters));
+        }
         true
+    }
+
+    /// Production visits only registered sites. An exit can append infantry
+    /// without invalidating the site cursor or borrowing the roster.
+    pub fn next_cloning_site(&self, side: u8, cursor: &mut usize) -> Option<super::Unit> {
+        while let Some(&id) = self.entries.cloning_sites.get(*cursor) {
+            *cursor += 1;
+            let Some(i) = self.index_of(id) else { continue };
+            let u = self.units[i];
+            if u.hp > 0 && u.side == side && u.kind == KIND_BASE
+                && self.agents[i].quarters.as_ref().is_some_and(|q| q.cloning)
+            {
+                return Some(u);
+            }
+        }
+        None
     }
 
     /// Read-only quarters snapshot for a living unit (facility / shelter marks).
@@ -467,10 +518,10 @@ impl Battle {
                         }
                     }
                     self.units[bi].side = occ_side;
-                    self.garrison_cues.push(GarrisonCue {
+                    self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
                         tick: self.tick, building: target, side: occ_side, entering: true,
                         x: arriving.x, y: arriving.y,
-                    });
+                    }));
                     // Permanent house flip only — same-owner first claim is silent.
                     if prior_side != occ_side {
                         self.record_campaign_event(super::CampaignEvent::OwnerChanged {
@@ -582,7 +633,7 @@ impl Battle {
         if a.motion.scale == 0 {
             return None;
         }
-        a.garrison_target.or(a.engineer_target).or(a.absorber_target).or_else(|| {
+        a.garrison_target.or(a.engineer_target).or(a.facility_ingress).or_else(|| {
             let Order::Attack { target } = a.order else {
                 return None;
             };
@@ -1304,10 +1355,10 @@ impl Battle {
         let id = self.units[ti].id;
         let prior_side = self.units[ti].side;
         if prior_side != SIDE_NEUTRAL && claim != CLAIM_UNSET {
-            self.garrison_cues.push(GarrisonCue {
+            self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
                 tick: self.tick, building: id, side: prior_side, entering: false,
                 x: self.units[ti].x, y: self.units[ti].y,
-            });
+            }));
         }
         self.units[ti].side = new_side;
         // Last occupant left and house restored — permanent OwnerChanged only.
