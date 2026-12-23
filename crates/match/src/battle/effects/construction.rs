@@ -396,25 +396,9 @@ fn sync_house_diplomacy(battle: &mut Battle, mission: &Mission) {
     for (owner, side) in &houses {
         sync_house_preferred(battle, mission, owner, *side);
     }
-    // Dynamic allies among scripted houses (MakeAlly / MakeEnemy).
-    let n = houses.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (ref a_owner, a_side) = houses[i];
-            let (ref b_owner, b_side) = houses[j];
-            if a_side == b_side {
-                continue;
-            }
-            let want = mission.houses_allied(a_owner, b_owner);
-            let have = battle.allied(a_side, b_side);
-            if want && !have {
-                let _ = battle.set_campaign_alliance(a_side, b_side, true);
-            } else if !want && have {
-                // Do not break legacy player↔ally (sides 0/2) without an overlay pair.
-                let _ = battle.set_campaign_alliance(a_side, b_side, false);
-            }
-        }
-    }
+    // Named declarations are seeded once and updated by mission actions.
+    // Multiple owners share a tactical side, so projecting their pairs here
+    // would make an unrelated owner's declaration override the whole side.
 }
 
 fn sync_house_preferred(battle: &mut Battle, mission: &Mission, owner: &str, side: u8) {

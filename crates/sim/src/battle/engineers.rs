@@ -354,15 +354,11 @@ impl Battle {
     }
 
     fn infiltrate_spy_ok(&self, ui: usize) -> bool {
-        self.infiltrate_side_ok(ui, SIDE_PLAYER)
-    }
-
-    fn infiltrate_side_ok(&self, ui: usize, side: u8) -> bool {
-        if ui >= self.units.len() {
+        if !self.player_controls_at(ui) {
             return false;
         }
         let u = self.units[ui];
-        if u.side != side || u.hp <= 0 || u.kind != KIND_INFANTRY {
+        if u.kind != KIND_INFANTRY {
             return false;
         }
         if !self.agents[ui]
@@ -436,6 +432,9 @@ impl Battle {
             return false;
         }
         let side = self.units[ui].side;
+        if self.campaign && side != SIDE_PLAYER {
+            return self.hostile_contact(ui, ti);
+        }
         if b.side == side || b.side == SIDE_NEUTRAL {
             return false;
         }

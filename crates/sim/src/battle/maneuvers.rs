@@ -786,8 +786,7 @@ impl Battle {
             let Some(i) = self.index_of(id) else {
                 return false;
             };
-            let u = self.units[i];
-            if u.side != SIDE_PLAYER || u.hp <= 0 {
+            if !self.player_controls_at(i) {
                 return false;
             }
         }

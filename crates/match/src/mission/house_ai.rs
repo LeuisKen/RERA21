@@ -16,7 +16,8 @@
 //! | `Recruiter::set_preferred_cell(house, cell)` | actions 135 / 136 (`y*1000+x`) |
 //! | `Recruiter::make_ally` / `make_enemy` | actions 37 / 38 (+ map Allies= seed) |
 //! | `Recruiter::set_production` / `set_autocreate` | actions 3 / 13 → plans / Autocreate |
-//! | `Recruiter::set_difficulty` / `configure_general` | `Mission::with_rules` |
+//! | `Recruiter::set_ai_difficulty` | `Mission::with_rules` |
+//! | `Recruiter::set_require_both_defense_teams` | Campaign profile binding |
 //! | `Recruiter::observe_house` | credits / power / iron·chrono nearly via Mission |
 //! | `Recruiter::record_team_outcome` | instance release (Success latch) / pending DestroyTeam |
 //! | `HouseAi::pick` + Autocreate | queued inside `Recruiter::run` |
@@ -27,15 +28,14 @@ use super::Sections;
 
 const CONDITION_HEX_LEN: usize = 64;
 /// Weight that forces exclusive selection (baseline priority band).
-const WEIGHT_PRIORITY: i32 = 5000;
+const WEIGHT_PRIORITY: u32 = 5000;
+/// One-time phase between houses when the campaign initializes the team timers.
+const HOUSE_PHASE_TICKS: u32 = 175;
 /// Default TeamDelays (campaign complement: player easy → AI hard row).
 const DEFAULT_TEAM_DELAYS: [u32; 3] = [2000, 2500, 3500];
 const DEFAULT_TOTAL_AI_TEAM_CAP: [u32; 3] = [30, 30, 30];
 const DEFAULT_MIN_DEFENSE: [u32; 3] = [1, 1, 1];
 const DEFAULT_MAX_DEFENSE: [u32; 3] = [2, 2, 2];
-const DEFAULT_SUCCESS_DELTA: i32 = 1;
-const DEFAULT_FAILURE_DELTA: i32 = -1;
-const DEFAULT_TRACK_COEFF: i32 = 1;
 
 /// Campaign difficulty row for AI vectors (house indexes hardest-first complement).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,12 +54,12 @@ impl AiDifficulty {
         }
     }
 
-    /// Player difficulty → AI row (campaign: complement).
+    /// Campaign computers use the complementary difficulty, indexed hardest first.
     fn ai_row(self) -> usize {
         match self {
-            Self::Hard => 0,
+            Self::Easy => 0,
             Self::Medium => 1,
-            Self::Easy => 2,
+            Self::Hard => 2,
         }
     }
 }
@@ -151,19 +151,21 @@ struct TriggerDef {
     secondary_team: Option<String>,
     owner: String,
     condition: Condition,
-    weight_current: i32,
-    weight_min: i32,
-    weight_max: i32,
+    record: WeightRecord,
+    weight_min: u32,
+    weight_max: u32,
     side_index: i32,
-    base_defense: bool,
+    /// Grants multiplayer eligibility. Campaigns accept either value.
     skirmish: bool,
     difficulties: DiffFlags,
+    global: bool,
     enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct WeightRecord {
-    weight: i32,
+    /// Feedback can accumulate fractional points between integer draws.
+    weight: f64,
     attempts: u32,
     successes: u32,
 }
@@ -173,6 +175,13 @@ struct TeamMeta {
     house: String,
     max: i32,
     base_defense: bool,
+}
+
+struct HouseSettings {
+    country: String,
+    side: Option<u8>,
+    phase: u32,
+    passive: bool,
 }
 
 /// Per-house runtime observation supplied each tick (no heap in hot path beyond maps).
@@ -219,7 +228,7 @@ pub(crate) struct HouseAi {
     alliances: HashSet<(String, String)>,
     production: HashSet<String>,
     autocreate: HashSet<String>,
-    weights: HashMap<String, WeightRecord>,
+    houses: HashMap<String, HouseSettings>,
     /// House → next eligible tick.
     next_tick: HashMap<String, u32>,
     /// House → last observation.
@@ -236,9 +245,10 @@ pub(crate) struct HouseAi {
     min_defense: [u32; 3],
     max_defense: [u32; 3],
     use_min_defense: bool,
-    success_delta: i32,
-    failure_delta: i32,
-    track_coeff: i32,
+    require_both_defense_teams: bool,
+    success_delta: f64,
+    failure_delta: f64,
+    track_coeff: f64,
     /// Scratch: eligible trigger indices.
     eligible: Vec<usize>,
     /// Scratch: picks for this tick.
@@ -273,7 +283,7 @@ impl HouseAi {
             alliances: HashSet::new(),
             production: HashSet::new(),
             autocreate: HashSet::new(),
-            weights: HashMap::new(),
+            houses: HashMap::new(),
             next_tick: HashMap::new(),
             obs: HashMap::new(),
             type_counts: HashMap::new(),
@@ -285,26 +295,48 @@ impl HouseAi {
             min_defense: DEFAULT_MIN_DEFENSE,
             max_defense: DEFAULT_MAX_DEFENSE,
             use_min_defense: true,
-            success_delta: DEFAULT_SUCCESS_DELTA,
-            failure_delta: DEFAULT_FAILURE_DELTA,
-            track_coeff: DEFAULT_TRACK_COEFF,
+            require_both_defense_teams: false,
+            success_delta: 1.0,
+            failure_delta: -1.0,
+            track_coeff: 1.0,
             eligible: Vec::new(),
             picks: Vec::new(),
             forced_defense_full: HashSet::new(),
             rng: 0xC1A1_u32,
         };
-        ai.load_teams(sections);
-        if let Some(rules) = rule_sections {
-            ai.load_triggers(rules, sections, type_index, type_names);
+        let map = SectionIndex::new(sections);
+        let rules = rule_sections.map(SectionIndex::new);
+        ai.load_teams(&map);
+        ai.load_houses(&map, rules.as_ref());
+        if let Some(rules) = &rules {
+            ai.load_triggers(rules, true, type_index, type_names);
             ai.configure_general(rules);
         }
-        ai.load_triggers(sections, sections, type_index, type_names);
+        ai.configure_general(&map);
+        ai.load_triggers(&map, false, type_index, type_names);
+        if let Some(switches) = map.get("AITriggerTypesEnable") {
+            for (id, value) in switches {
+                if let Some(&idx) = ai.by_id.get(&normalize(id)) {
+                    ai.triggers[idx].enabled = parse_bool_flag(value);
+                }
+            }
+        }
+        if map
+            .get("Basic")
+            .and_then(|e| entry(e, "IgnoreGlobalAITriggers"))
+            .is_some_and(parse_bool_flag)
+        {
+            for trigger in &mut ai.triggers {
+                if trigger.global {
+                    trigger.enabled = false;
+                }
+            }
+        }
         ai
     }
 
     /// Apply `[General]` AI scalars from rules sections (TeamDelays, caps, weight deltas).
-    pub(crate) fn configure_general(&mut self, sections: &Sections) {
-        let index = SectionIndex::new(sections);
+    fn configure_general(&mut self, index: &SectionIndex<'_>) {
         let Some(entries) = index.get("General") else {
             return;
         };
@@ -331,19 +363,27 @@ impl HouseAi {
         if let Some(raw) = entry(entries, "UseMinDefenseRule") {
             self.use_min_defense = parse_bool_flag(raw);
         }
-        if let Some(n) = entry(entries, "AITriggerSuccessWeightDelta").and_then(parse_i32) {
+        if let Some(n) = entry(entries, "AITriggerSuccessWeightDelta").and_then(parse_scalar) {
             self.success_delta = n;
         }
-        if let Some(n) = entry(entries, "AITriggerFailureWeightDelta").and_then(parse_i32) {
+        if let Some(n) = entry(entries, "AITriggerFailureWeightDelta").and_then(parse_scalar) {
             self.failure_delta = n;
         }
-        if let Some(n) = entry(entries, "AITriggerTrackRecordCoefficient").and_then(parse_i32) {
+        if let Some(n) = entry(entries, "AITriggerTrackRecordCoefficient").and_then(parse_scalar) {
             self.track_coeff = n;
         }
     }
 
     pub(crate) fn set_difficulty(&mut self, diff: AiDifficulty) {
         self.difficulty = diff;
+    }
+
+    pub(super) fn set_require_both_defense_teams(&mut self, required: bool) {
+        self.require_both_defense_teams = required;
+    }
+
+    pub(super) fn is_declared_house(&self, key: &str) -> bool {
+        self.houses.contains_key(key)
     }
 
     /// Current difficulty row's TotalAITeamCap (campaign complement already applied).
@@ -591,18 +631,25 @@ impl HouseAi {
 
     /// Adjust weights after a TeamType finishes (`succeeded`) or fails/cancels.
     pub(crate) fn record_team_outcome(&mut self, team_id: &str, succeeded: bool) {
-        let key = normalize(team_id);
-        // Index walk avoids holding `&self.triggers` across `&mut self` weight updates.
-        let n = self.triggers.len();
-        for i in 0..n {
-            if self.triggers[i].primary_team != key {
+        let team_id = team_id.trim();
+        for trigger in &mut self.triggers {
+            if !trigger.primary_team.eq_ignore_ascii_case(team_id) {
                 continue;
             }
-            let id = self.triggers[i].id.clone();
-            let min = self.triggers[i].weight_min;
-            let max = self.triggers[i].weight_max;
-            let current = self.triggers[i].weight_current;
-            self.update_weight(&id, min, max, current, succeeded);
+            let record = &mut trigger.record;
+            // Only preceding outcomes contribute. Keep the half point for odd counts.
+            let track = f64::from(record.successes) - f64::from(record.attempts) * 0.5;
+            let next = if succeeded {
+                record.weight + self.success_delta + track.max(0.0)
+            } else {
+                record.weight + self.failure_delta + (track * self.track_coeff).min(0.0)
+            };
+            // Apply each bound in order, including when a map reverses them.
+            record.weight = next
+                .max(f64::from(trigger.weight_min))
+                .min(f64::from(trigger.weight_max));
+            record.attempts = record.attempts.saturating_add(1);
+            record.successes = record.successes.saturating_add(u32::from(succeeded));
         }
     }
 
@@ -636,28 +683,44 @@ impl HouseAi {
             if house_key.is_empty() {
                 continue;
             }
-            if !self.ai_on.get(house_key).copied().unwrap_or(false) {
+            let settings = self.houses.get(house_key);
+            let active = self.ai_on.get(house_key).copied().unwrap_or(false);
+            if settings.is_some_and(|h| h.passive) || (settings.is_none() && !active) {
                 continue;
             }
-            let due = self.next_tick.get(house_key).copied().unwrap_or(0);
+            // The initial phase belongs to the house, independent of actions 74–76.
+            let due = self
+                .next_tick
+                .get(house_key)
+                .copied()
+                .unwrap_or_else(|| settings.map_or(0, |h| delay.saturating_add(h.phase)));
             if tick < due {
                 continue;
             }
-            self.next_tick
-                .insert(house_key.clone(), tick.saturating_add(delay));
+            let next = tick.saturating_add(delay);
+            if let Some(due) = self.next_tick.get_mut(house_key) {
+                *due = next;
+            } else {
+                self.next_tick.insert(house_key.clone(), next);
+            }
 
             let ratio = self.ratio.get(house_key).copied().unwrap_or(100);
             let roll = self.rand_inclusive(1, 100);
-            if roll > ratio.max(0) as u32 {
+            if !active || roll > ratio.max(0) as u32 {
                 continue;
             }
 
             let obs = self.obs.get(house_key).copied().unwrap_or_default();
             let mut team_total = obs.team_total;
-            let mut team_defense = obs.team_defense;
+            let team_defense = obs.team_defense;
+            let side = self
+                .houses
+                .get(house_key)
+                .and_then(|h| h.side)
+                .unwrap_or(obs.country_side);
             // Recruiter may have already freed one defense slot and stamped force_defense_full.
-            let defense_full = team_defense > max_def
-                || self.forced_defense_full.contains(house_key);
+            let defense_full =
+                team_defense > max_def || self.forced_defense_full.contains(house_key);
             if team_total >= total_cap {
                 continue;
             }
@@ -671,8 +734,7 @@ impl HouseAi {
                     .find(|(n, _)| *n == e)
                     .map(|(_, &s)| s as u32)
             });
-            let needs_defense = enemy.is_none()
-                || (self.use_min_defense && team_defense < min_def);
+            let needs_defense = enemy.is_none() || (self.use_min_defense && team_defense < min_def);
 
             self.eligible.clear();
             for (ti, trigger) in self.triggers.iter().enumerate() {
@@ -682,14 +744,10 @@ impl HouseAi {
                 if !self.diff_allows(trigger.difficulties) {
                     continue;
                 }
-                if trigger.skirmish {
-                    // Campaign path skips skirmish-only rows.
-                    continue;
-                }
                 if !self.owner_matches(&trigger.owner, house_key) {
                     continue;
                 }
-                if !self.side_matches(trigger.side_index, obs.country_side) {
+                if !self.side_matches(trigger.side_index, side) {
                     continue;
                 }
                 let primary = self.teams.get(&trigger.primary_team);
@@ -697,9 +755,14 @@ impl HouseAi {
                     .secondary_team
                     .as_ref()
                     .and_then(|id| self.teams.get(id));
-                let base_defense = trigger.base_defense
-                    || primary.is_some_and(|t| t.base_defense)
-                    || secondary.is_some_and(|t| t.base_defense);
+                let first_defends = primary.is_some_and(|team| team.base_defense);
+                let base_defense = match secondary {
+                    None => first_defends,
+                    Some(other) if self.require_both_defense_teams => {
+                        first_defends && other.base_defense
+                    }
+                    Some(other) => first_defends || other.base_defense,
+                };
                 if base_defense {
                     if defense_full {
                         continue;
@@ -719,17 +782,8 @@ impl HouseAi {
 
             if let Some(sel) = self.select_weighted() {
                 let trigger = &self.triggers[sel];
-                let teams = [
-                    Some(trigger.primary_team.clone()),
-                    trigger.secondary_team.clone(),
-                ];
+                let teams = [Some(&trigger.primary_team), trigger.secondary_team.as_ref()];
                 for team_id in teams.into_iter().flatten() {
-                    if let Some(meta) = self.teams.get(&team_id) {
-                        if meta.max >= 0 {
-                            // Cap checked in team_available; still skip if over.
-                        }
-                        let _ = meta;
-                    }
                     if team_total >= total_cap {
                         break;
                     }
@@ -739,19 +793,13 @@ impl HouseAi {
                         house: house_key.clone(),
                     });
                     team_total = team_total.saturating_add(1);
-                    if self.teams.get(&team_id).is_some_and(|t| t.base_defense)
-                        || trigger.base_defense
-                    {
-                        team_defense = team_defense.saturating_add(1);
-                    }
                 }
             }
         }
         &self.picks
     }
 
-    fn load_teams(&mut self, sections: &Sections) {
-        let index = SectionIndex::new(sections);
+    fn load_teams(&mut self, index: &SectionIndex<'_>) {
         let Some(list) = index.get("TeamTypes") else {
             return;
         };
@@ -787,62 +835,81 @@ impl HouseAi {
         }
     }
 
+    fn load_houses(&mut self, map: &SectionIndex<'_>, rules: Option<&SectionIndex<'_>>) {
+        let Some(houses) = map.get("Houses") else {
+            return;
+        };
+        let player = map.get("Basic").and_then(|e| entry(e, "Player"));
+        let sides = rules
+            .and_then(|index| index.get("Sides"))
+            .or_else(|| map.get("Sides"));
+        for (ordinal, (_, name)) in houses.iter().enumerate() {
+            let key = normalize(name);
+            if key.is_empty() || is_none(&key) {
+                continue;
+            }
+            let fields = map.get(&key).unwrap_or_default();
+            let country = entry(fields, "Country")
+                .map(normalize)
+                .unwrap_or_else(|| key.clone());
+            let country_field = |field: &str| {
+                map.get(&country)
+                    .and_then(|e| entry(e, field))
+                    .or_else(|| rules?.get(&country).and_then(|e| entry(e, field)))
+            };
+            let side = country_field("Side").and_then(|name| {
+                let index = sides?
+                    .iter()
+                    .position(|(k, _)| k.eq_ignore_ascii_case(name))?;
+                u8::try_from(index).ok()
+            });
+            let passive = player.is_some_and(|p| p.eq_ignore_ascii_case(&key))
+                || entry(fields, "PlayerControl").is_some_and(parse_bool_flag)
+                || country_field("MultiplayPassive").is_some_and(parse_bool_flag);
+            if let Some(value) = entry(fields, "RatioAITriggerTeam").and_then(parse_i32) {
+                self.ratio.insert(key.clone(), value);
+            }
+            self.houses.insert(
+                key,
+                HouseSettings {
+                    country,
+                    side,
+                    phase: (ordinal as u32).saturating_mul(HOUSE_PHASE_TICKS),
+                    passive,
+                },
+            );
+        }
+    }
+
     fn load_triggers(
         &mut self,
-        source: &Sections,
-        enable_source: &Sections,
+        source: &SectionIndex<'_>,
+        global: bool,
         type_index: &mut HashMap<String, u32>,
         type_names: &mut Vec<String>,
     ) {
-        let index = SectionIndex::new(source);
-        let enable_index = SectionIndex::new(enable_source);
-        let Some(list) = index.get("AITriggerTypes") else {
+        let Some(list) = source.get("AITriggerTypes") else {
             return;
         };
-        let ignore_global = enable_index
-            .get("Basic")
-            .and_then(|e| entry(e, "IgnoreGlobalAITriggers"))
-            .map(parse_bool_flag)
-            .unwrap_or(false);
-
-        for (id, value) in list {
-            let id = id.trim();
-            if id.is_empty() || is_none(id) {
+        for (id, csv) in list {
+            let key = normalize(id);
+            if key.is_empty() || is_none(&key) {
                 continue;
             }
-            // Directory rows are `id = csv`; numbered lists use value as id — accept both.
-            let (trig_id, csv) = if value.contains(',') {
-                (id, value.as_str())
+            // A local replacement keeps its slot and enable bit. New map rows
+            // start disabled. The scenario switches are applied after both passes.
+            let slot = self.by_id.get(&key).copied();
+            let enabled = slot.map_or(global, |i| self.triggers[i].enabled);
+            let Some(mut def) = parse_trigger(&key, csv, enabled, type_index, type_names) else {
+                continue;
+            };
+            def.global = global;
+            if let Some(i) = slot {
+                self.triggers[i] = def;
             } else {
-                continue;
-            };
-            let key = normalize(trig_id);
-            if self.by_id.contains_key(&key) {
-                continue;
+                self.by_id.insert(key, self.triggers.len());
+                self.triggers.push(def);
             }
-            let enabled = enable_index
-                .get("AITriggerTypesEnable")
-                .and_then(|e| entry(e, trig_id))
-                .map(parse_bool_flag)
-                .unwrap_or(false);
-            // IgnoreGlobalAITriggers: only keep rows that this map explicitly enables.
-            if ignore_global && !enabled {
-                continue;
-            }
-            let Some(def) = parse_trigger(&key, csv, enabled, type_index, type_names) else {
-                continue;
-            };
-            let idx = self.triggers.len();
-            self.by_id.insert(key, idx);
-            self.weights.insert(
-                def.id.clone(),
-                WeightRecord {
-                    weight: def.weight_current,
-                    attempts: 0,
-                    successes: 0,
-                },
-            );
-            self.triggers.push(def);
         }
     }
 
@@ -859,6 +926,10 @@ impl HouseAi {
             return true;
         }
         trigger_owner == house
+            || self
+                .houses
+                .get(house)
+                .is_some_and(|h| h.country == trigger_owner)
     }
 
     fn side_matches(&self, side_index: i32, country_side: u8) -> bool {
@@ -962,7 +1033,7 @@ impl HouseAi {
             let Some(meta) = self.teams.get(team_id) else {
                 return false;
             };
-            if !meta.house.is_empty() && meta.house != house {
+            if !meta.house.is_empty() && !self.owner_matches(&meta.house, house) {
                 return false;
             }
             // TeamType.Max is per-type reserved (active+pending+waiting), not house total.
@@ -986,102 +1057,35 @@ impl HouseAi {
     }
 
     fn select_weighted(&mut self) -> Option<usize> {
-        if self.eligible.is_empty() {
-            return None;
-        }
+        // Walk the authored order twice. Keep the accumulator at the same
+        // 32-bit width as the random draw, including sums crossing its boundary.
         let mut priority = false;
-        let mut total: i64 = 0;
+        let mut total = 0_u32;
         for &ti in &self.eligible {
-            let id = &self.triggers[ti].id;
-            let w = self
-                .weights
-                .get(id)
-                .map(|r| r.weight)
-                .unwrap_or(self.triggers[ti].weight_current);
-            if w == WEIGHT_PRIORITY {
+            let weight = self.triggers[ti].record.weight as u32;
+            if weight == WEIGHT_PRIORITY && !priority {
+                total = 0;
                 priority = true;
             }
-            if w > 0 {
-                total = total.saturating_add(i64::from(w));
+            if !priority || weight == WEIGHT_PRIORITY {
+                total = total.wrapping_add(weight);
             }
         }
-        if total <= 0 && !priority {
+        if total == 0 {
             return None;
         }
-        let use_priority = priority;
-        let mut band_total: i64 = 0;
+        let roll = self.rand_inclusive(1, total);
+        let mut sum = 0_u32;
         for &ti in &self.eligible {
-            let id = &self.triggers[ti].id;
-            let w = self
-                .weights
-                .get(id)
-                .map(|r| r.weight)
-                .unwrap_or(self.triggers[ti].weight_current);
-            if use_priority {
-                if w == WEIGHT_PRIORITY {
-                    band_total = band_total.saturating_add(i64::from(w));
+            let weight = self.triggers[ti].record.weight as u32;
+            if !priority || weight == WEIGHT_PRIORITY {
+                sum = sum.wrapping_add(weight);
+                if roll <= sum {
+                    return Some(ti);
                 }
-            } else if w > 0 {
-                band_total = band_total.saturating_add(i64::from(w));
             }
         }
-        if band_total <= 0 {
-            return None;
-        }
-        let mut roll = if band_total == 1 {
-            1
-        } else {
-            i64::from(self.rand_inclusive(1, band_total as u32))
-        };
-        for &ti in &self.eligible {
-            let id = &self.triggers[ti].id;
-            let w = self
-                .weights
-                .get(id)
-                .map(|r| r.weight)
-                .unwrap_or(self.triggers[ti].weight_current);
-            let take = if use_priority {
-                w == WEIGHT_PRIORITY
-            } else {
-                w > 0
-            };
-            if !take {
-                continue;
-            }
-            roll -= i64::from(w);
-            if roll <= 0 {
-                return Some(ti);
-            }
-        }
-        self.eligible.last().copied()
-    }
-
-    fn update_weight(
-        &mut self,
-        id: &str,
-        min: i32,
-        max: i32,
-        initial: i32,
-        succeeded: bool,
-    ) {
-        let record = self.weights.entry(id.to_string()).or_insert(WeightRecord {
-            weight: initial,
-            attempts: 0,
-            successes: 0,
-        });
-        let track = record.successes as i32 - (record.attempts as i32) / 2;
-        let delta = if succeeded {
-            self.success_delta.saturating_add(track.max(0))
-        } else {
-            self.failure_delta
-                .saturating_add((track * self.track_coeff).min(0))
-        };
-        let next = record.weight.saturating_add(delta);
-        record.weight = next.clamp(min, max);
-        record.attempts = record.attempts.saturating_add(1);
-        if succeeded {
-            record.successes = record.successes.saturating_add(1);
-        }
+        None
     }
 
     /// Inclusive range `1..=upper` (or `0` when upper is 0).
@@ -1127,12 +1131,6 @@ fn parse_trigger(
     };
     let cond_type = parse_i32(fields[4])?;
     let kind = ConditionKind::from_i32(cond_type)?;
-    let object_raw = fields[5].trim();
-    let object = if object_raw.is_empty() || is_none(object_raw) {
-        None
-    } else {
-        intern_type_name(object_raw, type_index, type_names)
-    };
     let hex = fields[6].trim();
     if hex.len() != CONDITION_HEX_LEN || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -1149,12 +1147,11 @@ fn parse_trigger(
         }
         _ => None,
     };
-    let weight_current = parse_i32(fields[7])?;
-    let weight_min = parse_i32(fields[8])?;
-    let weight_max = parse_i32(fields[9])?;
+    let current = parse_weight(fields[7])?;
+    let weight_min = parse_weight(fields[8])?;
+    let weight_max = parse_weight(fields[9])?;
     let skirmish = parse_i32(fields[10]).unwrap_or(0) != 0;
     let side_index = parse_i32(fields[12]).unwrap_or(0);
-    let base_defense = parse_i32(fields[13]).unwrap_or(0) != 0;
     let secondary = {
         let s = fields[14].trim();
         if s.is_empty() || is_none(s) {
@@ -1168,21 +1165,47 @@ fn parse_trigger(
         medium: parse_i32(fields[16]).unwrap_or(0) != 0,
         hard: parse_i32(fields[17]).unwrap_or(0) != 0,
     };
+    let object_raw = fields[5].trim();
+    let object = if object_raw.is_empty() || is_none(object_raw) {
+        None
+    } else {
+        intern_type_name(object_raw, type_index, type_names)
+    };
     Some(TriggerDef {
         id: normalize(id),
         primary_team: primary,
         secondary_team: secondary,
         owner,
         condition: Condition { kind, object, cmp },
-        weight_current,
+        record: WeightRecord {
+            weight: f64::from(current),
+            ..WeightRecord::default()
+        },
         weight_min,
         weight_max,
         side_index,
-        base_defense,
+        global: false,
         skirmish,
         difficulties,
         enabled,
     })
+}
+
+/// The three authored weights are decimal numbers converted toward zero.
+/// Store their low unsigned word before applying any outcome feedback.
+fn parse_weight(raw: &str) -> Option<u32> {
+    let n = raw.trim().parse::<f64>().ok()?;
+    let lower = i64::MIN as f64;
+    (lower..-lower).contains(&n).then(|| n as i64 as u32)
+}
+
+fn parse_scalar(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    let n = match raw.strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => raw.parse::<f64>().ok()?,
+    };
+    n.is_finite().then_some(n)
 }
 
 fn read_i32_le_hex(hex: &str, byte_offset: usize) -> Option<i32> {
@@ -1324,6 +1347,202 @@ mod tests {
         let mut type_names = Vec::new();
         let ai = HouseAi::new(map, None, &mut type_index, &mut type_names);
         (ai, type_index, type_names)
+    }
+
+    #[test]
+    fn authored_decimal_weights_and_invalid_rows_are_atomic() {
+        let csv = trigger_csv("team", "north", 1, "Scout");
+        let row = csv.replace(",50,0,100,", ",49.999999,10.000000,7.5e1,");
+        let (ai, types, _) = fresh_ai(&sections(&[("AITriggerTypes", &[("one", &row)])]));
+        let t = &ai.triggers[0];
+        assert_eq!(t.record.weight, 49.0);
+        assert_eq!((t.weight_min, t.weight_max), (10, 75));
+        assert!(types.contains_key("SCOUT"));
+        assert_eq!(parse_weight("-1.9"), Some(u32::MAX));
+        for field in ["49.999999", "10.000000", "7.5e1"] {
+            for invalid in ["", "?", "NaN", "inf", "1e999", "2%"] {
+                let bad = row.replace(field, invalid);
+                let (ai, types, _) = fresh_ai(&sections(&[("AITriggerTypes", &[("bad", &bad)])]));
+                assert!(ai.triggers.is_empty());
+                assert!(types.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn map_replaces_in_place_before_applying_campaign_switches() {
+        let fixed = trigger_csv("old", "north", -1, "<none>");
+        let local = trigger_csv("new", "north", -1, "<none>");
+        let rules = sections(&[("AITriggerTypes", &[("A", &fixed), ("B", &fixed)])]);
+        let map = sections(&[
+            ("Basic", &[("IgnoreGlobalAITriggers", "yes")]),
+            (
+                "AITriggerTypes",
+                &[("a", &local), ("C", &local), ("D", &local)],
+            ),
+            ("AITriggerTypesEnable", &[("b", "yes"), ("c", "no")]),
+        ]);
+        let ai = HouseAi::new(&map, Some(&rules), &mut HashMap::new(), &mut Vec::new());
+        assert_eq!(ai.triggers.len(), 4);
+        assert_eq!(ai.triggers[0].primary_team, "NEW");
+        assert!(
+            ai.triggers[0].enabled,
+            "replacement inherits the enabled bit"
+        );
+        assert!(
+            !ai.triggers[1].enabled,
+            "an ignored global cannot be enabled"
+        );
+        assert!(!ai.triggers[2].enabled);
+        assert!(
+            !ai.triggers[3].enabled,
+            "a new map row needs an explicit switch"
+        );
+        let map = sections(&[("AITriggerTypesEnable", &[("a", "no")])]);
+        let ai = HouseAi::new(&map, Some(&rules), &mut HashMap::new(), &mut Vec::new());
+        assert!(!ai.triggers[0].enabled);
+        assert!(ai.triggers[1].enabled);
+    }
+
+    #[test]
+    fn campaign_timer_uses_map_delay_house_order_and_independent_switches() {
+        let hex = cond_hex_ge_one();
+        let row =
+            format!("pick,team,country,0,-1,<none>,{hex},50.000000,1.0,100.0,1,0,2,0,<none>,0,1,0");
+        let rules = sections(&[
+            (
+                "General",
+                &[("TeamDelays", "20,30,40"), ("UseMinDefenseRule", "no")],
+            ),
+            ("Sides", &[("East", "other"), ("West", "country")]),
+            ("country", &[("Side", "West")]),
+        ]);
+        let map = sections(&[
+            ("General", &[("TeamDelays", "3,5,7")]),
+            ("Houses", &[("0", "Player"), ("1", "North")]),
+            (
+                "Player",
+                &[("PlayerControl", "yes"), ("Country", "country")],
+            ),
+            (
+                "North",
+                &[("Country", "country"), ("RatioAITriggerTeam", "0")],
+            ),
+            ("TeamTypes", &[("0", "team")]),
+            ("team", &[("House", "north")]),
+            ("AITriggerTypes", &[("T", &row)]),
+            ("AITriggerTypesEnable", &[("t", "yes")]),
+        ]);
+        let mut ai = HouseAi::new(&map, Some(&rules), &mut HashMap::new(), &mut Vec::new());
+        assert!(ai.triggers[0].skirmish);
+        assert_eq!(ai.team_delays[AiDifficulty::Easy.ai_row()], 3);
+        assert_eq!(ai.team_delays[AiDifficulty::Hard.ai_row()], 7);
+        let houses = ["NORTH".into(), "PLAYER".into()];
+        let slots = [0, 1];
+        ai.set_ai_triggers("North", true);
+        ai.set_ai_triggers("Player", true);
+        assert!(ai.pick(179, &houses, &slots).is_empty());
+        assert!(!ai.next_tick.contains_key("PLAYER"));
+        assert!(!ai.next_tick.contains_key("NORTH"));
+        assert!(
+            ai.pick(180, &houses, &slots).is_empty(),
+            "map ratio is zero"
+        );
+        ai.set_ai_ratio("North", 100);
+        assert!(ai.pick(184, &houses, &slots).is_empty());
+        assert_eq!(ai.pick(185, &houses, &slots)[0].house, "NORTH");
+        ai.set_ai_triggers("North", false);
+        assert!(ai.pick(190, &houses, &slots).is_empty());
+        ai.set_ai_triggers("North", true);
+        assert!(ai.pick(191, &houses, &slots).is_empty());
+        assert_eq!(ai.pick(195, &houses, &slots).len(), 1);
+        ai.set_difficulty(AiDifficulty::Hard);
+        assert!(ai.pick(200, &houses, &slots).is_empty(), "normal only");
+    }
+
+    #[test]
+    fn profile_controls_mixed_team_defense_admission() {
+        let hex = cond_hex_ge_one();
+        for (primary, secondary, expected_all, expected_any) in [
+            ("patrol", "raid", 0, 2),
+            ("raid", "patrol", 0, 2),
+            ("patrol", "guard", 2, 2),
+            ("patrol", "<none>", 1, 1),
+            ("raid", "<none>", 0, 0),
+        ] {
+            let csv =
+                format!("pair,{primary},north,0,-1,<none>,{hex},10,1,20,0,0,0,0,{secondary},1,1,1");
+            let map = sections(&[
+                (
+                    "TeamTypes",
+                    &[("0", "patrol"), ("1", "raid"), ("2", "guard")],
+                ),
+                ("patrol", &[("IsBaseDefense", "yes")]),
+                ("raid", &[("IsBaseDefense", "no")]),
+                ("guard", &[("IsBaseDefense", "yes")]),
+                ("AITriggerTypes", &[("pair", &csv)]),
+                ("AITriggerTypesEnable", &[("pair", "yes")]),
+            ]);
+            for (require_both, expected) in [(true, expected_all), (false, expected_any)] {
+                let (mut ai, _, _) = fresh_ai(&map);
+                ai.set_require_both_defense_teams(require_both);
+                ai.set_ai_triggers("North", true);
+                assert_eq!(ai.pick(0, &["NORTH".into()], &[0]).len(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_feedback_accumulates_before_integer_draw_and_clamps() {
+        let row =
+            trigger_csv("team", "north", -1, "<none>").replace(",50,0,100,", ",50.0,48.0,52.0,");
+        let (mut ai, _, _) = fresh_ai(&sections(&[
+            ("AITriggerTypes", &[("T", &row)]),
+            (
+                "General",
+                &[
+                    ("AITriggerSuccessWeightDelta", "0.25"),
+                    ("AITriggerFailureWeightDelta", "-0.50"),
+                    ("AITriggerTrackRecordCoefficient", "0.5"),
+                ],
+            ),
+        ]));
+        ai.record_team_outcome("team", true);
+        assert_eq!(ai.triggers[0].record.weight, 50.25);
+        ai.record_team_outcome("team", true);
+        assert_eq!(ai.triggers[0].record.weight, 51.0);
+        ai.record_team_outcome("team", true);
+        assert_eq!(ai.triggers[0].record.weight, 52.0);
+        for _ in 0..12 {
+            ai.record_team_outcome("team", false);
+        }
+        assert_eq!(ai.triggers[0].record.weight, 48.0);
+    }
+
+    #[test]
+    fn priority_band_uses_integer_draw_weights_and_requires_positive_total() {
+        let csv = trigger_csv("team", "north", -1, "<none>");
+        let priority = csv.replace(",50,0,100,", ",5000.50,1.0,6000.0,");
+        let regular = csv.replace(",50,0,100,", ",5001.0,1.0,6000.0,");
+        let zero = csv.replace(",50,0,100,", ",0.5,0.0,0.0,");
+        let (mut ai, _, _) = fresh_ai(&sections(&[(
+            "AITriggerTypes",
+            &[
+                ("low", &csv),
+                ("priority", &priority),
+                ("regular", &regular),
+                ("zero", &zero),
+            ],
+        )]));
+        ai.eligible.extend([0, 1, 2]);
+        for _ in 0..16 {
+            assert_eq!(ai.select_weighted(), Some(1));
+        }
+        ai.eligible.clear();
+        ai.eligible.push(3);
+        let seed = ai.rng;
+        assert_eq!(ai.select_weighted(), None);
+        assert_eq!(ai.rng, seed);
     }
 
     #[test]
@@ -1483,12 +1702,12 @@ mod tests {
         ]);
         let (mut ai, _, _) = fresh_ai(&map);
         ai.record_team_outcome("atkTeam", true);
-        let w = ai.weights.get("TRIG1").copied().expect("weight row");
+        let w = ai.triggers[ai.by_id["TRIG1"]].record;
         assert_eq!(w.attempts, 1);
         assert_eq!(w.successes, 1);
-        assert!(w.weight > 50, "success should raise weight from 50");
+        assert!(w.weight > 50.0, "success should raise weight from 50");
         ai.record_team_outcome("atkTeam", false);
-        let w2 = ai.weights.get("TRIG1").copied().expect("weight row");
+        let w2 = ai.triggers[ai.by_id["TRIG1"]].record;
         assert_eq!(w2.attempts, 2);
         assert_eq!(w2.successes, 1);
         assert!(w2.weight < w.weight, "failure should lower weight");

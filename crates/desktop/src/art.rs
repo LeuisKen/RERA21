@@ -428,16 +428,14 @@ impl Art {
 
     /// Prime type caches from the exact rules used to create the match.
     pub fn new(lib: &Library, profile: &str, theater: &str, rules: Ini) -> Self {
-        let is_ra2 = profile.eq_ignore_ascii_case("ra2");
+        use rera21_profiles::classic::{RA2, YURI};
+        let (module, fallback_art) = if profile.eq_ignore_ascii_case(RA2.id) {
+            (RA2.module, YURI.module.art)
+        } else {
+            (YURI.module, RA2.module.art)
+        };
         let theater = theater_info(theater);
-        let art_ini = load_ini_chain(
-            lib,
-            if is_ra2 {
-                &["art.ini", "artmd.ini"]
-            } else {
-                &["artmd.ini", "art.ini"]
-            },
-        );
+        let art_ini = load_ini_chain(lib, &[module.art, fallback_art]);
         let palette = load_unit_palette(lib, &theater);
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
@@ -475,6 +473,7 @@ impl Art {
             key_buf: String::new(),
         };
         art.bind_loss_art(profile);
+        art.bind_parachute(module.parachute_section);
         art.set_player_color(0);
         for id in PRIORITY_TYPES {
             let _ = art.resolve_type(lib, id, kind_hint_for_priority(id));

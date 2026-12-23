@@ -2,10 +2,12 @@
 //! The transport is a separate aircraft and can already have left the battle.
 use super::debris::Cycle;
 use super::*;
+use crate::art::{KIND_INFANTRY, SpritePose};
 use rera21_match::battle::support::DescentView;
 
 #[derive(Default)]
 pub(super) struct Airborne {
+    canopy_name: Option<String>,
     folding: Vec<Folding>,
     shadows: HashMap<String, bool>,
     canopies: HashMap<usize, Option<(Rc<Clip>, Cycle)>>,
@@ -59,8 +61,17 @@ fn offset(spot: u8) -> (f64, f64) {
 }
 
 impl Art {
+    pub(in crate::art) fn bind_parachute(&mut self, section: &str) {
+        let fx = &mut self.effects.airborne;
+        fx.canopy_name = self.rules.get(section, "Parachute")
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("<none>") && !name.eq_ignore_ascii_case("none"))
+            .map(str::to_owned);
+        fx.canopies.clear();
+    }
+
     fn parachute(&mut self, lib: &Library, team: usize) -> Option<(Rc<Clip>, Cycle)> {
-        let name = self.rules.get("General", "Parachute")?.trim().to_owned();
+        let name = self.effects.airborne.canopy_name.clone()?;
         let clip = if flag_yes(self.art_ini.get(&name, "AltPalette")) {
             Rc::new(Clip::load(
                 lib,
@@ -91,7 +102,7 @@ impl Art {
         now: u32,
     ) {
         for d in drops.iter().filter(|d| before < d.end && d.end <= now) {
-            let team = self.paint(d.side).0;
+            let team = self.owner_for_slot(d.side, d.house).paint(self).0;
             self.warm_canopy(lib, team);
             let fx = &mut self.effects.airborne;
             let Some(Some((clip, cycle))) = fx.canopies.get(&team) else {
@@ -153,9 +164,42 @@ impl Art {
         .map(Rc::new)
     }
 
+    /// Enemy vehicles already have a targetable body in the flight pass.
+    /// Draw a local hull with that same rasterizer without adding a pick target.
+    fn paint_dropped_vehicle(
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        d: &DescentView,
+        now: u32,
+        (x, y): (i32, i32),
+        shadow: bool,
+    ) {
+        if !d.local_passenger() {
+            return;
+        }
+        let pose = SpritePose {
+            kind: d.kind,
+            owner: self.owner_for_slot(d.side, d.house),
+            facing: d.chassis_yaw32.map(crate::motion::map_facing_from_yaw32).unwrap_or_default(),
+            frame: 0,
+            chassis_yaw32: d.chassis_yaw32,
+            turret_yaw32: d.turret_yaw32,
+            turret_model: 0,
+            incline: Default::default(),
+            panicked: false,
+            stance: None,
+            idle: None,
+        };
+        if let Some((image, ox, oy)) = self.flight_sprite(lib, &d.type_id, d.id, now, pose, None, shadow) {
+            c.blit(image, x + ox, y + oy);
+        }
+    }
+
     pub(crate) fn paint_descent_shadows(
         &mut self,
         c: &mut Canvas,
+        lib: &Library,
         land: &Terrain,
         cam: (i32, i32),
         now: u32,
@@ -164,6 +208,11 @@ impl Art {
         use crate::art::flight::{infantry_contact_shadow, shadow_index};
         for d in drops {
             if now < d.start || now >= d.end {
+                continue;
+            }
+            if d.kind != KIND_INFANTRY {
+                let ((x, y), _) = crate::motion::infantry_projection(land, (d.x, d.y), 0., offset(d.spot), 0);
+                self.paint_dropped_vehicle(c, lib, d, now, (556 + x - cam.0, 480 + y - cam.1), true);
                 continue;
             }
             let tid = d.type_id.as_str();
@@ -212,9 +261,10 @@ impl Art {
             if now < d.start || now >= d.end {
                 continue;
             }
-            let team = self.paint(d.side).0;
+            let team = self.owner_for_slot(d.side, d.house).paint(self).0;
             self.warm_canopy(lib, team);
-            if !self
+            let infantry = d.kind == KIND_INFANTRY;
+            if infantry && !self
                 .effects
                 .airborne
                 .passengers
@@ -241,18 +291,26 @@ impl Art {
                 );
                 (556 + x - cam.0, 480 + y - cam.1)
             };
-            let fx = &mut self.effects;
-            if let Some(Some(body)) = fx.airborne.passengers[&team].get(d.type_id.as_str()) {
-                let (x, y) = position(height);
-                if let Some(frame) = body.index(age, true) {
-                    paint(c, &mut fx.drawn, body, d.start, frame, x, y);
+            let at = position(height);
+            if infantry {
+                let fx = &mut self.effects;
+                if let Some(Some(body)) = fx.airborne.passengers[&team].get(d.type_id.as_str())
+                    && let Some(frame) = body.index(age, true)
+                {
+                    paint(c, &mut fx.drawn, body, d.start, frame, at.0, at.1);
                 }
+            } else {
+                self.paint_dropped_vehicle(c, lib, d, now, at, false);
             }
+            let fx = &mut self.effects;
             if let Some(Some((clip, cycle))) = fx.airborne.canopies.get(&team) {
                 // The canopy follows a point above the passenger's feet.
                 let (x, y) = position(height.saturating_add(75));
                 let frame = cycle.frame(u64::from(age / steps_per_frame(clip.rate)));
                 paint(c, &mut fx.drawn, clip, d.start, frame, x, y);
+            }
+            if let Some(rank) = d.local_rank {
+                self.pips.draw_rank(c, at, infantry, rank);
             }
         }
     }
@@ -261,6 +319,45 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canopy_binding_respects_profile_and_map_overlay() {
+        use rera21_profiles::classic::{RA2, YURI};
+        let mut art = Art::bare_beams_host();
+        art.rules = Ini::parse(b"[AudioVisual]\nParachute=A\n[General]\nParachute=B\n").unwrap();
+        art.bind_parachute(RA2.module.parachute_section);
+        assert_eq!(art.effects.airborne.canopy_name.as_deref(), Some("A"));
+        art.bind_parachute(YURI.module.parachute_section);
+        assert_eq!(art.effects.airborne.canopy_name.as_deref(), Some("B"));
+        art.rules.merge(&Ini::parse(b"[AudioVisual]\nparachute=Map\n[General]\nParachute=<none>\n").unwrap());
+        art.bind_parachute(RA2.module.parachute_section);
+        assert_eq!(art.effects.airborne.canopy_name.as_deref(), Some("Map"));
+        art.bind_parachute(YURI.module.parachute_section);
+        assert!(art.effects.airborne.canopy_name.is_none());
+        art.rules = Ini::parse(b"[General]\nParachute=B\n").unwrap();
+        art.bind_parachute(RA2.module.parachute_section);
+        assert!(art.effects.airborne.canopy_name.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires both local game profiles in RERA21_ASSETS"]
+    fn mounted_canopy_frames_use_the_passenger_palette() {
+        use rera21_profiles::classic::{RA2, YURI};
+        let path = std::path::PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        for profile in [RA2, YURI] {
+            let lib = Library::open(std::slice::from_ref(&path), profile.id).unwrap();
+            let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
+            let mut art = Art::new(&lib, profile.id, "temperate", rules);
+            let (first, cycle) = art.parachute(&lib, 0).unwrap();
+            let (other, _) = art.parachute(&lib, 1).unwrap();
+            assert_eq!(first.name, other.name);
+            let index = cycle.frame(100);
+            let a = first.decode(index).unwrap();
+            let b = other.decode(index).unwrap();
+            assert!(a.image.pixels.chunks_exact(4).any(|p| p[3] != 0));
+            assert!(a.image.pixels != b.image.pixels);
+        }
+    }
 
     #[test]
     fn landing_keeps_the_current_frame_and_exits_the_loop() {

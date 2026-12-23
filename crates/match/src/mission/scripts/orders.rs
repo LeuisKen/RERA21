@@ -201,9 +201,8 @@ impl Teams {
         }
 
         battle.script_stop(side, &remain);
-        let end_tick = battle.tick_count().saturating_add(1);
         if let Some(g) = self.groups.get_mut(&group_id) {
-            g.phase = super::Phase::Guarding { end_tick };
+            g.phase = super::Phase::JumpPending { index: g.index.saturating_add(1) };
         }
         self.scratch_ids.append(&mut remain);
         self.scratch_ids.clear();

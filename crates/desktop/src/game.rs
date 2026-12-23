@@ -2971,6 +2971,7 @@ mod tests {
                 stride: 0,
                 stride_age: 0,
                 air_height: 0,
+                shared_control: false,
                 flash_until: 0,
             }
         }
@@ -3368,6 +3369,7 @@ mod tests {
                 stride: 0,
                 stride_age: 0,
                 air_height: 0,
+                shared_control: false,
                 flash_until: 0,
             });
         }
@@ -3385,6 +3387,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         });
         units.push(UnitDto {
@@ -3401,6 +3404,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         });
         let sides = report_visible_sides(&units);
@@ -3436,6 +3440,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         };
         let state = BattleResponse::State {

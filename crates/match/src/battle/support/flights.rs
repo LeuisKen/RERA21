@@ -1,7 +1,9 @@
 //! A paradrop flies from an edge, releases from alternating doors and departs.
 //! Released troops own their descent independently of the transport.
 
-use std::collections::{HashMap, VecDeque};
+mod campaign;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::super::{UnitMeta, advance_next_id, configure_techno};
 use crate::rules::{ParadropEntry as CargoGroup, Rules};
@@ -19,6 +21,18 @@ pub struct DescentView {
     pub id: u32,
     pub type_id: String,
     pub side: u8,
+    /// Local visual data only. The active simulation does not depend on
+    /// the viewer's palette, selection, rank visibility or model angles.
+    #[serde(skip)]
+    pub kind: u8,
+    #[serde(skip)]
+    pub house: Option<u32>,
+    #[serde(skip)]
+    pub local_rank: Option<u8>,
+    #[serde(skip)]
+    pub chassis_yaw32: Option<u16>,
+    #[serde(skip)]
+    pub turret_yaw32: Option<u16>,
     pub x: i32,
     pub y: i32,
     pub from_x: i32,
@@ -44,6 +58,23 @@ fn distance_fallen(age: u32, speed: u32) -> u64 {
 }
 
 impl DescentView {
+    /// Local passengers have no targetable roster pose before touchdown.
+    /// Visible opponents still use it for their vehicle sprite and insignia.
+    pub fn local_passenger(&self) -> bool {
+        self.side == rera21_sim::battle::SIDE_PLAYER
+    }
+
+    pub(in crate::battle) fn bind_visuals(&mut self, battle: &Battle) {
+        self.house = battle.mission_house(self.id);
+        if self.local_passenger() {
+            self.local_rank = battle.insignia_for(self.side, self.id).map(|(level, _)| level as u8);
+            if self.kind != KIND_INFANTRY {
+                self.chassis_yaw32 = battle.render_body_yaw32(self.id);
+                self.turret_yaw32 = battle.turret_yaw32(self.id);
+            }
+        }
+    }
+
     pub fn altitude(&self, tick: u32) -> u32 {
         u64::from(self.height).saturating_sub(distance_fallen(
             tick.saturating_sub(self.start)
@@ -72,15 +103,29 @@ pub(super) struct Flights {
     descents: Vec<DescentView>,
     map: Option<Airspace>,
     edges: HashMap<u8, Edge>,
+    teams: BTreeMap<u32, campaign::DropTeam>,
+    house_edges: HashMap<String, Edge>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 enum Edge {
     #[default]
     North,
     East,
     South,
     West,
+}
+
+impl Edge {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "east" => Some(Self::East),
+            "south" => Some(Self::South),
+            "west" => Some(Self::West),
+            "north" => Some(Self::North),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +202,7 @@ impl From<&str> for CargoGroup {
 struct Flight {
     plane: u32,
     side: u8,
+    edge: Edge,
     target: (i32, i32),
     cargo: CargoGroup,
     reports: rera21_sim::time::BoardingReports,
@@ -170,6 +216,9 @@ impl Flights {
             return;
         };
         self.map = Airspace::from_scenario(map);
+        if req.campaign {
+            self.index_house_edges(map);
+        }
         for u in &req.units {
             if self.edges.contains_key(&u.side) {
                 continue;
@@ -180,19 +229,16 @@ impl Flights {
             let Some(value) = super::super::section_entry(map, owner, "Edge") else {
                 continue;
             };
-            let edge = match value.trim().to_ascii_lowercase().as_str() {
-                "east" => Edge::East,
-                "south" => Edge::South,
-                "west" => Edge::West,
-                "north" => Edge::North,
-                _ => continue,
-            };
+            let Some(edge) = Edge::parse(value) else { continue };
             self.edges.entry(u.side).or_insert(edge);
         }
     }
 
     pub(super) fn edge(&self, b: &mut Battle, side: u8) -> (i32, i32) {
-        let e = self.edges.get(&side).copied().unwrap_or_default();
+        self.entry_cell(b, self.edges.get(&side).copied().unwrap_or_default())
+    }
+
+    fn entry_cell(&self, b: &mut Battle, e: Edge) -> (i32, i32) {
         if let Some(map) = self.map {
             let (x, y) = map.edge_cell(b, e);
             if x >= 0 && y >= 0 && x < b.map_width() && y < b.map_height() {
@@ -274,27 +320,40 @@ impl Flights {
         }
         let first = self.active.len();
         for cargo in filter_cargo(rules, infantry) {
-            let report = battle.allocate_unit_report();
-            let at = self.edge(battle, side);
-            let Some(plane) = spawn_plane(battle, rules, meta, next_id, aircraft, side, at, report)
-            else {
-                continue;
-            };
-            if !battle.start_airlift(plane, host, target, profile) {
-                abort_plane(battle, meta, plane);
-                continue;
-            }
-            self.active.push(Flight {
-                plane,
-                side,
-                target,
-                reports: battle.board_airlift(cargo.count),
-                cargo,
-                visit: battle.tick_count().saturating_add(1),
-                right: false,
-            });
+            let _ = self.start_run(
+                side, host, None, None, target, aircraft, profile, cargo.count, cargo,
+                battle, rules, meta, next_id,
+            );
         }
         self.active.len() != first
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_run(
+        &mut self, side: u8, host: Option<u32>, origin: Option<(i32, i32)>,
+        house_edge: Option<Edge>, target: (i32, i32), aircraft: &str, profile: FixedWingProfile,
+        total: u32, cargo: CargoGroup, battle: &mut Battle, rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
+    ) -> Option<u32> {
+        let report = battle.allocate_unit_report();
+        let edge = house_edge.or_else(|| self.edges.get(&side).copied()).unwrap_or_default();
+        let at = origin.unwrap_or_else(|| self.entry_cell(battle, edge));
+        let plane = spawn_plane(battle, rules, meta, next_id, aircraft, side, at, report)?;
+        if !battle.start_airlift(plane, host, target, profile) {
+            abort_plane(battle, meta, plane);
+            return None;
+        }
+        self.active.push(Flight {
+            plane,
+            side,
+            edge,
+            target,
+            reports: battle.board_airlift(total),
+            cargo,
+            visit: battle.tick_count().saturating_add(1),
+            right: false,
+        });
+        Some(plane)
     }
 
     /// Releases append in visit order. The normal path sees an empty tail.
@@ -358,13 +417,16 @@ impl Flights {
                     battle.dock_sorties(&[id]);
                     meta.remove(&id);
                 }
+                if let Some(team) = self.teams.get_mut(&id) {
+                    team.closed = true;
+                }
                 self.active.remove(index);
                 continue;
             }
             let stage = battle.airlift_stage(id);
             if stage != Some(AirliftStage::Departing) && tick >= f.visit {
                 if stage == Some(AirliftStage::Handoff) {
-                    let exit = self.edge(battle, f.side);
+                    let exit = self.entry_cell(battle, f.edge);
                     battle.leave_airlift(id, exit);
                 } else if f.cargo.count == 0 {
                     battle.finish_airlift_pass(id);
@@ -376,8 +438,11 @@ impl Flights {
                         in_drop_range((x, y), f.target, rules.general.paradrop.radius_leptons);
                     let delay = if stage == Some(AirliftStage::Releasing) && near {
                         if let Some(drop) = release(battle, rules, meta, next_id, f, tick, centre) {
-                            self.descents.push(drop);
                             f.cargo.count -= 1;
+                            if let Some(team) = self.teams.get_mut(&id) {
+                                team.released(drop.id, &mut f.cargo);
+                            }
+                            self.descents.push(drop);
                             f.right = !f.right;
                         }
                         DROP_INTERVAL
@@ -395,7 +460,13 @@ impl Flights {
         }
         // Iterate the active drops, never the whole roster. A killed
         // passenger disappears on this visit, even before its landing time.
-        self.descents.retain(|d| battle.advance_paratrooper(d.id, d.altitude(tick)));
+        self.descents.retain(|d| {
+            let falling = battle.advance_paratrooper(d.id, d.altitude(tick));
+            if !falling && let Some(team) = self.teams.get_mut(&d.source.0) {
+                team.finish_descent(d.id);
+            }
+            falling
+        });
     }
 }
 
@@ -429,11 +500,15 @@ fn release(
     {
         return None;
     }
-    let spot = battle.airlift_spot(x, y, (wx - x * 256, wy - y * 256))?;
+    let spot = if techno.kind == KIND_INFANTRY {
+        battle.airlift_spot(x, y, (wx - x * 256, wy - y * 256))?
+    } else {
+        0
+    };
     let height = height.max(0) as u32;
     let id = *next_id;
     let hp = techno.strength.max(1);
-    let unit = Unit { id, side: f.side, x, y, hp, kind: KIND_INFANTRY };
+    let unit = Unit { id, side: f.side, x, y, hp, kind: techno.kind };
     let activation = battle.release_paratrooper(
         unit, techno.mobility, spot, height, rules.considered_aircraft(techno.index),
         &mut f.reports,
@@ -456,6 +531,11 @@ fn release(
         activation,
         held_at: None,
         type_id: f.cargo.infantry.clone(),
+        kind: techno.kind,
+        house: None,
+        local_rank: None,
+        chassis_yaw32: None,
+        turret_yaw32: None,
         side: f.side,
         x,
         y,
@@ -925,6 +1005,11 @@ mod tests {
         session.screen_sight = Some(ScreenSight::new(48, 48, false));
         session.support.flights.descents.push(DescentView {
             type_id: "E1".into(),
+            kind: KIND_INFANTRY,
+            house: None,
+            local_rank: None,
+            chassis_yaw32: None,
+            turret_yaw32: None,
             side: 0,
             x: 24,
             y: 24,
@@ -961,10 +1046,14 @@ mod tests {
         assert!(session.sight_scratch.is_empty());
     }
 
-    #[test]
-    fn descent_is_accelerated_then_speed_limited() {
-        let d = DescentView {
+    fn descent_fixture() -> DescentView {
+        DescentView {
             type_id: "E1".into(),
+            kind: KIND_INFANTRY,
+            house: None,
+            local_rank: None,
+            chassis_yaw32: None,
+            turret_yaw32: None,
             side: 0,
             x: 2,
             y: 2,
@@ -979,7 +1068,36 @@ mod tests {
             end: 601,
             height: 1500,
             fall_speed: 3,
-        };
+        }
+    }
+
+    #[test]
+    fn descent_visuals_are_local_to_the_visible_copy() {
+        for (side, kind) in [(0, KIND_INFANTRY), (0, 1), (1, 1), (1, KIND_INFANTRY)] {
+            let d = DescentView { side, kind, ..descent_fixture() };
+            let unit = Unit { id: d.id, side, x: d.x, y: d.y, hp: 60, kind };
+            let mut battle = Battle::new(8, 8, vec![unit], vec![false; 64]);
+            battle.set_campaign(true);
+            battle.assign_mission_house(d.id, 17);
+            assert!(battle.seed_veterancy(d.id, 200));
+            let mut copy = d.clone();
+            copy.bind_visuals(&battle);
+            assert_eq!(copy.house, Some(17));
+            assert_eq!(copy.local_passenger(), side == 0);
+            assert_eq!(copy.local_rank, (side == 0).then_some(2));
+            assert_eq!(d.house, None);
+            assert_eq!(d.local_rank, None);
+            let json = serde_json::to_value(&copy).unwrap();
+            assert_eq!(json, serde_json::to_value(&d).unwrap());
+            for field in ["kind", "house", "localRank", "chassisYaw32", "turretYaw32"] {
+                assert!(json.get(field).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn descent_is_accelerated_then_speed_limited() {
+        let d = descent_fixture();
         assert_eq!(
             [100, 101, 102, 103, 104, 600, 601].map(|t| d.altitude(t)),
             [1500, 1499, 1497, 1494, 1491, 3, 0]

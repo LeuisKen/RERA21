@@ -271,7 +271,7 @@ impl BattleSession {
         let Some(unit) = unit_by_sorted_id(battle.units(), id) else {
             return false;
         };
-        if unit.side != SIDE_PLAYER
+        if !battle.player_controls(id)
             || unit.hp <= 0
             || unit.kind == KIND_BASE
             || battle.aircraft_offset_256(id).is_some()
@@ -312,7 +312,7 @@ impl BattleSession {
             let Some(unit) = unit_by_sorted_id(battle.units(), id) else {
                 return Err(PlanBlock::Invalid);
             };
-            if unit.hp <= 0 || unit.side != SIDE_PLAYER {
+            if unit.hp <= 0 || !battle.player_controls(id) {
                 return Err(PlanBlock::Invalid);
             }
             if unit.kind == KIND_BASE {
@@ -363,7 +363,7 @@ impl BattleSession {
                     || battle.sortie_home(id).is_some()
                     || battle.aircraft_offset_256(id).is_some()
                     || !unit_by_sorted_id(battle.units(), id)
-                        .is_some_and(|u| u.side == SIDE_PLAYER && u.hp > 0 && u.kind != KIND_BASE)
+                        .is_some_and(|u| battle.player_controls(id) && u.hp > 0 && u.kind != KIND_BASE)
                 {
                     return false;
                 }

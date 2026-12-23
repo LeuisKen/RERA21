@@ -4,6 +4,9 @@
 //! first passenger's IFV mode. Parent owns `Battle::transport`, tick wiring, and
 //! Techno defaults (`configure_lift` / match bind).
 
+mod landing;
+mod manifest;
+
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 
 use super::{
@@ -24,6 +27,8 @@ pub(super) struct Transport {
     pub(super) exits: Vec<(u32, i32, i32)>,
     /// Reservations still approaching a carrier.
     pending: Vec<PendingBoard>,
+    /// Landed transports holding an exit while their passengers disembark.
+    unloading: Vec<landing::Unload>,
     /// OpenTopped=yes carriers (sorted unique ids).
     open_topped: Vec<u32>,
     /// Indexed by the compact carrier type, shared across all hulls.
@@ -74,6 +79,7 @@ impl Default for Transport {
             ready: Vec::new(),
             exits: Vec::new(),
             pending: Vec::new(),
+            unloading: Vec::new(),
             open_topped: Vec::new(),
             ports: BTreeMap::new(),
             elite_occupants: BTreeMap::new(),
@@ -637,6 +643,9 @@ impl Battle {
         let started = self.cargo_count(target);
         // Soft + gunner + single rider at start → still evacuate that rider (All).
         let keep_last = !force && gunner && started > 1;
+        if self.agents[ti].motion.jet != 0 {
+            return self.begin_landed_unload(ti, keep_last);
+        }
 
         self.ensure_occupancy();
         let cx = carrier.x;
@@ -984,6 +993,7 @@ impl Battle {
     pub(super) fn tick_boarding(&mut self) {
         self.tick_cargo_cooldowns();
         self.eject_dying_carriers();
+        self.tick_landed_unloads();
         if self.transport.pending.is_empty() {
             return;
         }

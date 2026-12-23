@@ -396,7 +396,7 @@ fn trail(view: &DrawView<'_>, id: u32, (x, y): (i32, i32)) -> Option<OrderTarget
 
 /// Player-owned and living — mind-controlled / dead units must not keep a trail.
 fn trailing_owner_ok(unit: &UnitDto) -> bool {
-    unit.side == 0 && unit.hp > 0
+    unit.player_commands() && unit.hp > 0
 }
 
 /// Explicit Move memory may paint only while the unit sits on the stored cell,
@@ -604,6 +604,7 @@ mod tests {
             stride,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         }
     }

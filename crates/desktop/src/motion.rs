@@ -1205,6 +1205,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         };
         let s0 = state_with(0, vec![u0.clone()]);
@@ -1249,6 +1250,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         };
         motion.update(&state_with(0, vec![u0.clone()]));
@@ -1787,6 +1789,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         }
     }

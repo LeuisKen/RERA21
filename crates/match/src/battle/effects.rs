@@ -160,13 +160,13 @@ pub(super) fn apply(
                 other,
                 form,
             } => {
-                // Mission already updated ally set; mirror onto sim diplomacy now.
-                let from = mission.house_effect_side(&owner);
-                let to = mission.house_effect_side(&other);
                 if let (Some(a), Some(b)) = (mission.house_slot(&owner), mission.house_slot(&other)) {
                     battle.set_house_alliance(a, b, form);
+                } else {
+                    let from = mission.house_effect_side(&owner);
+                    let to = mission.house_effect_side(&other);
+                    let _ = battle.set_campaign_alliance(from, to, form);
                 }
-                let _ = battle.set_campaign_alliance(from, to, form);
             }
             WorldEffect::IonStorm {
                 active,

@@ -156,7 +156,7 @@ impl Battle {
         }
         self.auto_candidate(target)
             || (self.agents[target].low_threat_structure
-                && self.hostile(self.units[attacker].side, self.units[target].side)
+                && self.hostile_contact(attacker, target)
                 && (self.computer_controlled(attacker)
                     || (self.agents[attacker].motion.parked_guard && !self.agents[attacker].hunting)))
     }
@@ -212,6 +212,9 @@ impl Battle {
         if attacker < self.abilities.rows.len() && self.abilities.rows[attacker].attack_friendlies
         {
             return true;
+        }
+        if self.campaign {
+            return self.units[candidate].side == side_filter && self.hostile_contact(attacker, candidate);
         }
         self.targeting_side_ok(attacker, self.units[candidate].side, side_filter)
     }
@@ -384,7 +387,7 @@ impl Battle {
         let mut key = (i32::MAX, u32::MAX);
         let mut visit = |ui: usize| {
             let u = self.units[ui];
-            if ui == observer || u.hp <= 0 || !self.hostile(origin.side, u.side)
+            if ui == observer || u.hp <= 0 || !self.hostile_contact(observer, ui)
                 || !self.acquisition_candidate(observer, ui) || !self.auto_target_visible(observer, ui)
             {
                 return;

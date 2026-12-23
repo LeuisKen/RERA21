@@ -1027,6 +1027,7 @@ impl Battle {
             self.agents[ui].retaliate = false;
             // Script approaches may leave the playable mask; player garrison does not.
             self.agents[ui].path_outside = path_outside;
+            self.agents[ui].outside_source = super::MoveSource::Automatic;
             if self.on_shelter_footprint(ui, ti) {
                 // Already inside: idle until tick embarks (same tick if called mid-frame).
                 self.agents[ui].order = Order::Idle;

@@ -192,7 +192,7 @@ pub fn draw(
     art.paint_voxel_rounds(c, lib, land, cam, snap.tick, true);
     art.paint_ground_effects(c, land, cam, snap.tick, light);
     if let BattleResponse::State { descents: Some(drops), .. } = state {
-        art.paint_descent_shadows(c, land, cam, snap.tick, drops);
+        art.paint_descent_shadows(c, lib, land, cam, snap.tick, drops);
     }
     let cargo: &[CargoDto] = match state {
         BattleResponse::State { cargo, .. } => cargo.as_deref().unwrap_or_default(),
@@ -870,7 +870,7 @@ fn finish_world(
             }
         } else {
             let badge = slot
-                .filter(|_| unit.side == SIDE_PLAYER && !unit.sortie)
+                .filter(|_| unit.player_commands() && !unit.sortie)
                 .and_then(|number| badges.image(number, art.group_color(session, unit)?));
             art.pips.draw_unit(
                 c, (pose.x, pose.y), unit.kind, unit_type_id_ref(unit), health, selected, badge,
@@ -1523,7 +1523,7 @@ fn draw_cursors(
 pub(crate) fn selection_has_mobile(selected: &[u32], units: &[UnitDto]) -> bool {
     selected.iter().any(|&id| {
         unit_by_id(units, id).is_some_and(|u| {
-            u.side == SIDE_PLAYER && u.hp > 0 && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
+            u.player_commands() && u.hp > 0 && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
         })
     })
 }
@@ -1890,6 +1890,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         }
     }

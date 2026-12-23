@@ -183,6 +183,7 @@ pub(super) fn adopt_neutral_sites(
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         });
         let key = id.to_string();
@@ -663,6 +664,7 @@ mod tests {
                 stride: 0,
                 stride_age: 0,
                 air_height: 0,
+                shared_control: false,
                 flash_until: 0,
             },
             UnitDto {
@@ -679,6 +681,7 @@ mod tests {
                 stride: 0,
                 stride_age: 0,
                 air_height: 0,
+                shared_control: false,
                 flash_until: 0,
             },
         ];
@@ -1026,6 +1029,7 @@ Player=Local
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         }];
         let mut types = BTreeMap::new();

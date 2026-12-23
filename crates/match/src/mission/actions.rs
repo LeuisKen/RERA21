@@ -289,16 +289,16 @@ impl Mission {
         match action.kind {
             0 => {} // NoAction
             7 => {
-                self.reinforce(&action.params[1], None, arrivals);
+                self.reinforce(&action.params[1], None, false, arrivals);
             }
             80 => {
                 let wp = parse_alpha_waypoint(&action.params[6]);
-                self.reinforce(&action.params[1], wp, arrivals);
+                self.reinforce(&action.params[1], wp, false, arrivals);
             }
             107 => {
                 let wp = parse_alpha_waypoint(&action.params[6]);
                 let before = arrivals.len();
-                self.reinforce(&action.params[1], wp, arrivals);
+                self.reinforce(&action.params[1], wp, true, arrivals);
                 if arrivals.len() > before {
                     let landed = &arrivals[before];
                     self.push_cue(
@@ -420,6 +420,9 @@ impl Mission {
                 self.input_locked = false;
             }
             4 | 5 => {
+                if action.kind == 5 {
+                    self.cancel_air_team(&action.params[1]);
+                }
                 self.recruits.queue(action.kind, &action.params[1]);
             }
             28 => {

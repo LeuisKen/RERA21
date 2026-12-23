@@ -39,6 +39,7 @@ pub use environment::SceneLight;
 mod harvest;
 mod home;
 mod opening;
+mod reinforcement;
 mod opponent;
 mod orders;
 mod settlement;
@@ -179,6 +180,16 @@ pub struct UnitDto {
     /// Mission flash overlay end tick (actions 104 / 131); omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero_u32", rename = "flashUntil")]
     pub flash_until: u32,
+    /// This unit belongs to a different house with local command authority.
+    /// Presentation only. The session checks the current owner on dispatch.
+    #[serde(default, skip_serializing_if = "is_false", rename = "sharedControl")]
+    pub shared_control: bool,
+}
+
+impl UnitDto {
+    pub fn player_commands(&self) -> bool {
+        self.side == SIDE_PLAYER || self.shared_control
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2787,11 +2798,13 @@ impl BattleSession {
         let environment = environment::Environment::read(req.scenario.as_ref(), req.rules.as_ref());
         let mut mission = if req.campaign {
             req.scenario.map(|sections| {
-                Mission::with_rules(
+                let mut mission = Mission::with_rules(
                     &filter_pack_sections(sections),
                     req.rules.as_ref(),
                     difficulty,
-                )
+                );
+                mission.bind_campaign_profile(&profile.module);
+                mission
             })
         } else {
             None
@@ -3075,13 +3088,15 @@ impl BattleSession {
                     factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
                 }
             }
-            spawn_arrivals(
+            spawn_bound_arrivals(
                 &mut prepared,
                 rules.as_ref(),
                 &mut unit_meta,
                 &mut next_id,
                 Some(mission),
                 Some(&mut registered_owners),
+                &mut support,
+                &mut session_bindings,
                 arrivals,
             );
             // After tick-0 reinforcements: resolve pending team/building flashes.
@@ -3544,6 +3559,9 @@ impl BattleSession {
                 let first = self.next_id;
                 self.support.visit_transports(battle, rules, &mut self.unit_meta, &mut self.next_id);
                 self.bind_additions(first);
+                if let (Some(battle), Some(mission)) = (&mut self.battle, &mut self.mission) {
+                    self.support.bind_air_teams(battle, mission, &mut self.registered_owners);
+                }
             }
             let sight = self.apply_mission_tick(selected);
             self.sync_campaign_winner();
@@ -4150,13 +4168,15 @@ impl BattleSession {
                     .and_then(|b| b.units().iter().map(|u| u.id).max())
                     .unwrap_or(0);
                 let battle = self.battle.as_mut().expect("checked above");
-                spawn_arrivals(
+                spawn_bound_arrivals(
                     battle,
                     self.rules.as_ref(),
                     &mut self.unit_meta,
                     &mut self.next_id,
                     self.mission.as_mut(),
                     Some(&mut self.registered_owners),
+                    &mut self.support,
+                    &mut self.bindings,
                     arrivals,
                 );
                 battle
@@ -4257,7 +4277,7 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
-        if !player_owned(battle, ids) || !enemy_target(battle, target) {
+        if !player_owned(battle, ids) || !battle.player_opposes_target(ids, target) {
             return BattleResponse::error("invalid_request");
         }
         if !terrain && !unit_by_sorted_id(battle.units(), target)
@@ -4923,7 +4943,7 @@ impl BattleSession {
                 let Some(unit) = unit_by_sorted_id(battle.units(), id) else {
                     continue;
                 };
-                if unit.side != 0 || unit.hp <= 0 || battle.sortie_home(id).is_some() {
+                if unit.hp <= 0 || !battle.player_controls(id) || battle.sortie_home(id).is_some() {
                     continue;
                 }
                 if battle.bunker_host(id).is_some() || battle.can_toggle_stance(id) {
@@ -6357,7 +6377,7 @@ impl BattleSession {
                 // A friendly passenger has no actionable ground body until
                 // touchdown. Enemies still need a pose for manual targeting.
                 !battle.rocket_aircraft_at(index)
-                    && !(unit.side == SIDE_PLAYER && battle.parachuting_at(index))
+                    && !(battle.parachuting_at(index) && battle.player_controls_at(index))
                     && unit_visible_at(unit, index, vision, battle)
             })
             .map(|(index, unit)| {
@@ -6387,6 +6407,8 @@ impl BattleSession {
                     battle.air_height(unit.id),
                     flash_until,
                 );
+                dto.shared_control = self.mission.is_some() && unit.side != SIDE_PLAYER
+                    && battle.player_controls_at(index);
                 if let Some(apparent) = uniform {
                     let hp = self.unit_meta.get(&unit.id).and_then(|meta| meta.max_hp)
                         .unwrap_or(apparent.strength).max(1);
@@ -6408,6 +6430,13 @@ impl BattleSession {
             .mission
             .as_ref()
             .map(|mission| Box::new(mission.status()));
+        // Populate the native overlay only on the visible snapshot copy.
+        let mut descents = self.support.descents(battle, vision);
+        if let Some(drops) = descents.as_deref_mut() {
+            for drop in drops {
+                drop.bind_visuals(battle);
+            }
+        }
         BattleResponse::State {
             tick: battle.tick_count(),
             winner: battle.winner(),
@@ -6429,7 +6458,7 @@ impl BattleSession {
             controls: controls_snapshot(battle, vision),
             deployed: (!deployed.is_empty()).then(|| deployed.into_boxed_slice()),
             support: self.support.view(),
-            descents: self.support.descents(battle, vision),
+            descents,
         }
     }
 }
@@ -6986,6 +7015,7 @@ fn unit_dto(
         stride_age,
         air_height,
         flash_until,
+        shared_control: false,
     }
 }
 
@@ -7019,14 +7049,14 @@ fn valid_ids_len(ids: &[u32]) -> bool {
 fn player_owned(battle: &Battle, ids: &[u32]) -> bool {
     for &id in ids {
         match unit_by_sorted_id(battle.units(), id) {
-            Some(unit) if unit.side == 0 && unit.hp > 0 && battle.sortie_home(id).is_none() => {}
+            Some(unit) if unit.hp > 0 && battle.player_controls(id) && battle.sortie_home(id).is_none() => {}
             _ => return false,
         }
     }
     true
 }
 
-/// Filter ally selection for focus pulses: living, on-field, side 0 (binary id lookup).
+/// Filter focus pulses to living, locally controlled units on the field (binary id lookup).
 /// All-valid slices are borrowed; unknown / non-player ids force a filtered copy.
 fn ally_selected_on_field<'a>(battle: &Battle, selected: &'a [u32]) -> Cow<'a, [u32]> {
     let units = battle.units();
@@ -7034,7 +7064,7 @@ fn ally_selected_on_field<'a>(battle: &Battle, selected: &'a [u32]) -> Cow<'a, [
     let all_valid = slice.iter().all(|&id| {
         matches!(
             unit_by_sorted_id(units, id),
-            Some(unit) if unit.side == 0 && unit.hp > 0 && battle.sortie_home(id).is_none()
+            Some(unit) if unit.hp > 0 && battle.player_controls(id) && battle.sortie_home(id).is_none()
         )
     });
     if all_valid {
@@ -7043,18 +7073,13 @@ fn ally_selected_on_field<'a>(battle: &Battle, selected: &'a [u32]) -> Cow<'a, [
     let mut out = Vec::new();
     for &id in slice {
         match unit_by_sorted_id(units, id) {
-            Some(unit) if unit.side == 0 && unit.hp > 0 && battle.sortie_home(id).is_none() => {
+            Some(unit) if unit.hp > 0 && battle.player_controls(id) && battle.sortie_home(id).is_none() => {
                 out.push(id)
             }
             _ => {}
         }
     }
     Cow::Owned(out)
-}
-
-fn enemy_target(battle: &Battle, target: u32) -> bool {
-    unit_by_sorted_id(battle.units(), target)
-        .is_some_and(|unit| unit.hp > 0 && battle.hostile(0, unit.side))
 }
 
 /// Structural seat checks before `prepare_battle`. Empty seats → legacy mode.
@@ -7659,16 +7684,72 @@ fn techno_spawn_mobility(techno: &Techno) -> u8 {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_arrivals(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    unit_meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    mission: Option<&mut Mission>,
+    registered: Option<&mut HashSet<u32>>,
+    support: &mut support::Support,
+    arrivals: Vec<Arrival>,
+) {
+    spawn_bound_arrivals(
+        battle, rules, unit_meta, next_id, mission, registered, support,
+        &mut bindings::SessionBindings::default(), arrivals,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_bound_arrivals(
     battle: &mut Battle,
     rules: Option<&Rules>,
     unit_meta: &mut HashMap<u32, UnitMeta>,
     next_id: &mut u32,
     mut mission: Option<&mut Mission>,
     mut registered: Option<&mut HashSet<u32>>,
+    support: &mut support::Support,
+    bindings: &mut bindings::SessionBindings,
     arrivals: Vec<Arrival>,
 ) {
-    for arrival in arrivals {
+    let mut remaining = arrivals.into_iter();
+    let mut previous_group = 0;
+    while let Some(first) = remaining.as_slice().first() {
+        let group = first.group;
+        if group != 0 && group != previous_group && first.airlift.is_none()
+            && let (Some(rules), Some(mission)) = (rules, mission.as_deref_mut())
+            && mission.pending_full_transport(group)
+        {
+            let lines = remaining.as_slice();
+            let count = lines.iter().take_while(|a| {
+                a.group == group && a.airlift.is_none()
+            }).count();
+            if reinforcement::spawn_loaded(
+                battle, rules, unit_meta, next_id, mission, registered.as_deref_mut(),
+                bindings, &lines[..count],
+            ) {
+                mission.finish_full_transport(group);
+                let _ = remaining.nth(count - 1);
+                continue;
+            }
+        }
+        previous_group = group;
+        let mut arrival = remaining.next().expect("arrival at the front of the slice");
+        if let Some(lift) = arrival.airlift.take() {
+            if let (Some(rules), Some(mission)) = (rules, mission.as_deref_mut()) {
+                let plane = support.launch_air_team(
+                    *lift, arrival, battle, rules, unit_meta, next_id, mission,
+                );
+                if let Some(id) = plane {
+                    if let Some(registered) = registered.as_deref_mut() {
+                        registered.insert(id);
+                    }
+                }
+            }
+            continue;
+        }
         for _ in 0..arrival.count {
             if !advance_next_id(battle, unit_meta, next_id) {
                 return;
@@ -10563,6 +10644,7 @@ mod tests {
             &mut next_id,
             None,
             None,
+            &mut support::Support::default(),
             vec![Arrival {
                 type_id: "E1".into(),
                 owner: "Soviets".into(),
@@ -10571,6 +10653,7 @@ mod tests {
                 y: 1,
                 count: u16::MAX,
                 group: 0,
+                airlift: None,
             }],
         );
         // Map has 16 cells; one occupied → at most 15 new units, never overwrite id 1/2.
@@ -12942,6 +13025,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         };
         let encoded = serde_json::to_value(&quiet).unwrap();

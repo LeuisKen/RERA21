@@ -31,7 +31,7 @@ pub(crate) fn eligible<'a>(
     let passengers = passenger_id_set(cargo);
     units.iter().filter(move |u| {
         u.hp > 0
-            && u.side == 0
+            && u.player_commands()
             && !u.sortie
             && u.kind != 2
             && !passengers.as_ref().is_some_and(|p| p.contains(&u.id))
@@ -173,7 +173,7 @@ impl Game {
                         return false;
                     };
                     if u.hp <= 0
-                        || u.side != 0
+                        || !u.player_commands()
                         || u.sortie
                         || passengers.as_ref().is_some_and(|p| p.contains(id))
                     {

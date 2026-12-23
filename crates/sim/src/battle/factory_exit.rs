@@ -338,7 +338,7 @@ impl Battle {
         if u.side == super::SIDE_PLAYER {
             self.move_to(&[u.id], x, y);
         } else {
-            self.issue_side_move(u.side, &[u.id], x, y);
+            self.issue_side_move(u.side, &[u.id], x, y, super::MoveSource::Automatic);
         }
     }
 

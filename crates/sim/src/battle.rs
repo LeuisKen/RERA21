@@ -559,6 +559,23 @@ pub const MOBILITY_FLY: u8 = 2;
 /// Amphibious: land (non-blocked) or navigable water.
 pub const MOBILITY_AMPHIBIOUS: u8 = 3;
 
+/// Permission to leave the playable mask is independent of who issued the order.
+/// Only an authored movement command may enter script flight navigation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MoveSource {
+    Script,
+    Player,
+    Automatic,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExplicitFire {
+    /// A forced attack is valid only against the original tactical side.
+    Forced(u8),
+    /// Ordinary orders from an additional controller use live house relations.
+    Shared,
+}
+
 #[derive(Clone, Debug)]
 struct Agent {
     /// Stable across id-sorted roster shifts. Reassigned on entry or replacement.
@@ -593,7 +610,7 @@ struct Agent {
     retaliate: bool,
     /// An explicit firing order may name a friendly object. Ownership changes
     /// invalidate that permission. It is never used for autonomous acquisition.
-    directed_side: Option<u8>,
+    explicit_fire: Option<ExplicitFire>,
     /// Optional real weapon / armor profile. `None` keeps kind defaults.
     spec: Option<UnitSpec>,
     /// Primary / secondary ballistics. Reset when [`Battle::configure`] rebinds weapons.
@@ -673,10 +690,10 @@ struct Agent {
     /// Kind-2 buildup: `(start_tick, total_ticks)`. `None` = ready / never started.
     /// See [`buildup`].
     buildup: Option<(u32, u32)>,
-    /// Active script Move may path outside the playable mask. Cleared when the
-    /// Move ends or when attack / stop / player orders replace it — pathing only
-    /// honors the flag while `order` is still Move.
+    /// The mask exception applies only while the current move is active.
     path_outside: bool,
+    /// Relevant only when the current move has a mask exception.
+    outside_source: MoveSource,
     /// Producer id while this unit is mid war-factory delivery (`None` = normal).
     factory_producer: Option<u32>,
 }
@@ -718,7 +735,7 @@ fn idle_agent() -> Agent {
         disabled_until: 0,
         reentered: None,
         retaliate: false,
-        directed_side: None,
+        explicit_fire: None,
         spec: None,
         ballistics: [Ballistics::default(); 2],
         mobility: MOBILITY_LAND,
@@ -760,6 +777,7 @@ fn idle_agent() -> Agent {
         body: None,
         buildup: None,
         path_outside: false,
+        outside_source: MoveSource::Automatic,
         factory_producer: None,
     }
 }
@@ -804,6 +822,8 @@ const fn kind_stats(kind: u8) -> KindStats {
 /// Recorded only while [`Battle::set_campaign`] is enabled; observer clears explicitly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CampaignEvent {
+    /// Successful air-to-surface arrival. The horizontal cell need not change.
+    Touchdown { id: u32, x: i32, y: i32 },
     /// Unit entered a building / object (`target` = building, `actor` = entrant).
     Enter { target: u32, actor: u32 },
     /// Unit consumed (engineer capture, etc.) — not ordinary combat death.
@@ -1761,8 +1781,7 @@ impl Battle {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                let u = self.units[i];
-                if u.side == SIDE_PLAYER && u.hp > 0 && self.unit_mobile(i)
+                if self.player_controls_at(i) && self.unit_mobile(i)
                     && !self.chrono_frozen(i) && !self.deployment_blocks_move(i)
                 {
                     self.order_ids.push(id);
@@ -1801,9 +1820,8 @@ impl Battle {
     pub fn can_player_attack(&self, ids: &[u32], target: u32) -> bool {
         let Some(ti) = self.index_of(target) else { return false; };
         self.winner.is_none() && self.units[ti].hp > 0
-            && self.hostile(SIDE_PLAYER, self.units[ti].side)
             && ids.iter().any(|&id| self.index_of(id).is_some_and(|i| {
-                self.units[i].side == SIDE_PLAYER && self.units[i].hp > 0
+                self.player_controls_at(i) && self.hostile_contact(i, ti)
                     && self.agents[i].motion.bridge_fall == 0
                     && self.accepts_player_attack(i, ti)
             }))
@@ -1818,13 +1836,14 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return;
         };
-        if self.units[ti].hp <= 0 || !self.hostile(SIDE_PLAYER, self.units[ti].side) {
+        if self.units[ti].hp <= 0 {
             return;
         }
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                let u = self.units[i];
-                if u.side == SIDE_PLAYER && u.hp > 0 && self.agents[i].motion.bridge_fall == 0 {
+                if self.player_controls_at(i) && self.agents[i].motion.bridge_fall == 0
+                    && self.hostile_contact(i, ti)
+                {
                     self.order_ids.push(id);
                 }
             }
@@ -1851,6 +1870,9 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.assign_explicit_attack(i, target);
+                if self.campaign && self.units[i].side != SIDE_PLAYER {
+                    self.agents[i].explicit_fire = Some(ExplicitFire::Shared);
+                }
             }
         }
     }
@@ -1867,7 +1889,7 @@ impl Battle {
         }
         let agent = &mut self.agents[i];
         agent.order = order;
-        agent.directed_side = None;
+        agent.explicit_fire = None;
         agent.firing_goal = None;
         agent.retaliate = false;
         agent.path_outside = false;
@@ -1919,7 +1941,7 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return;
         }
-        self.issue_side_move(side, ids, x, y);
+        self.issue_side_move(side, ids, x, y, MoveSource::Script);
     }
 
     /// Skirmish AI move for living enemy mobile units. Rejects campaign battles,
@@ -1966,7 +1988,9 @@ impl Battle {
     ///
     /// Campaign script moves may leave the playable mask (`path_outside`); skirmish
     /// AI moves keep the gated formation / path rules when a mask is bound.
-    pub(super) fn issue_side_move(&mut self, side: u8, ids: &[u32], x: i32, y: i32) {
+    fn issue_side_move(
+        &mut self, side: u8, ids: &[u32], x: i32, y: i32, source: MoveSource,
+    ) {
         if x == i32::MIN || y == i32::MIN || x == i32::MAX || y == i32::MAX {
             return;
         }
@@ -1982,10 +2006,10 @@ impl Battle {
                 }
             }
         }
-        self.commit_side_move(x, y);
+        self.commit_side_move(x, y, source);
     }
 
-    fn commit_side_move(&mut self, x: i32, y: i32) {
+    fn commit_side_move(&mut self, x: i32, y: i32, source: MoveSource) {
         self.order_ids.sort_unstable();
         self.order_ids.dedup();
         if self.order_ids.is_empty() {
@@ -1994,45 +2018,36 @@ impl Battle {
         self.cancel_boarding_for_orders();
         // Campaign script: full map. Skirmish AI: respect playable when masked.
         let allow_outside = self.campaign;
-        self.with_path_playable_gate(!allow_outside, |b| b.assign_move_destinations(x, y));
+        // A script moves the team toward one waypoint. Each locomotor
+        // resolves occupancy at arrival, including shared infantry spots.
+        // Losing a member must not remove the waypoint from the order.
+        let waypoint = source == MoveSource::Script;
+        if !waypoint {
+            self.with_path_playable_gate(!allow_outside, |b| b.assign_move_destinations(x, y));
+        }
         for n in 0..self.order_ids.len() {
             let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
-                let (dx, dy) = self.dests[n];
+                let (dx, dy) = if waypoint { (x, y) } else { self.dests[n] };
                 // script_move / ai_move: braced units undeploy on a valid move order.
                 self.leave_stance(i);
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = allow_outside;
+                self.agents[i].outside_source = source;
                 self.agents[i].maneuver = maneuvers::Maneuver::None;
             }
         }
     }
 
-    /// Campaign script attack. Allies cannot attack; player may only hit enemies;
-    /// enemies may only hit the player. No friendly fire.
+    /// Scripted groups retain their own house declarations.
     pub fn script_attack(&mut self, side: u8, ids: &[u32], target: u32) {
         if !self.campaign || self.winner.is_some() {
             return;
         }
-        // Passive allies are limited to move / stop.
-        if side == SIDE_ALLY {
-            return;
-        }
-        let Some(ti) = self.index_of(target) else {
-            return;
-        };
+        let Some(ti) = self.index_of(target) else { return };
         if self.units[ti].hp <= 0 {
-            return;
-        }
-        let target_side = self.units[ti].side;
-        let allowed = match side {
-            SIDE_PLAYER => target_side == SIDE_ENEMY,
-            SIDE_ENEMY => target_side == SIDE_PLAYER,
-            _ => false,
-        };
-        if !allowed {
             return;
         }
         self.issue_team_attack(side, ids, target, ti);
@@ -2043,7 +2058,7 @@ impl Battle {
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 let u = self.units[i];
-                if u.side == side && u.hp > 0 {
+                if u.side == side && u.hp > 0 && self.hostile_contact(i, ti) {
                     self.order_ids.push(id);
                 }
             }
@@ -2121,7 +2136,7 @@ impl Battle {
         let (Some(i), Some(t)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.units[i].side == SIDE_PLAYER && self.c4_pair(i, t)
+        self.player_controls_at(i) && self.c4_pair(i, t)
     }
 
     /// Read-only explicit living-player Move / Attack target.
@@ -2134,8 +2149,7 @@ impl Battle {
             return None;
         }
         let i = self.index_of(id)?;
-        let u = self.units[i];
-        if u.side != SIDE_PLAYER || u.hp <= 0 {
+        if !self.player_controls_at(i) {
             return None;
         }
         match self.agents[i].order {
@@ -2166,8 +2180,7 @@ impl Battle {
     /// A stationary unit at a door may still be waiting to enter.
     pub fn player_interaction_target(&self, id: u32) -> Option<u32> {
         let i = self.index_of(id)?;
-        let u = &self.units[i];
-        if self.winner.is_some() || u.side != SIDE_PLAYER || u.hp <= 0 {
+        if self.winner.is_some() || !self.player_controls_at(i) {
             return None;
         }
         let a = &self.agents[i];
@@ -2974,6 +2987,7 @@ impl Battle {
         }
         // Frenzy overrides passive house orders for its duration.
         if matches!(self.units[ui].side, SIDE_ALLY | SIDE_NEUTRAL)
+            && !(self.campaign && self.units[ui].side == SIDE_ALLY && self.controlling_house(ui).is_some())
             && !self.is_berserk(self.units[ui].id)
         {
             return;
@@ -5534,6 +5548,33 @@ mod tests {
             Some(SIDE_PLAYER),
             "finish must not touch campaign winner"
         );
+    }
+
+    #[test]
+    fn script_waypoint_is_shared_while_player_orders_keep_formation() {
+        let mut b = Battle::new(
+            8, 5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 2),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+            ],
+            open_map(8, 5),
+        );
+        b.set_campaign(true);
+        b.script_move(SIDE_PLAYER, &[2, 1, 2, 3], 5, 2);
+        for i in 0..2 {
+            assert!(matches!(b.agents[i].order, Order::Move { x: 5, y: 2 }));
+            assert!(b.agents[i].path_outside);
+        }
+        assert!(b.order_idle(3));
+        b.move_to(&[1, 2], 5, 2);
+        let goals = [0, 1].map(|i| {
+            assert!(!b.agents[i].path_outside);
+            let Order::Move { x, y } = b.agents[i].order else { panic!("expected a move") };
+            (x, y)
+        });
+        assert_ne!(goals[0], goals[1]);
     }
 
     #[test]

@@ -166,7 +166,9 @@ struct TeamScriptRef {
 enum Phase {
     /// Evaluate / dispatch the current script line.
     Ready,
-    /// Wait one tick before jumping to `index`.
+    /// The current order needs a field member. Resume on a real touchdown.
+    AwaitingLanding,
+    /// A completed line commits its next cursor at the next team visit.
     JumpPending { index: usize },
     /// Move / patrol: orders issued once; advance when idle or timed out.
     Moving {
@@ -224,6 +226,9 @@ struct Group {
     done: bool,
     /// Full reinforcement: one-shot instant `script_load` before the first step.
     preload: bool,
+    /// The reinforcement manifest holds the members until touchdown. Its
+    /// team can already run script lines that do not require a field body.
+    in_transit: bool,
     /// Carriers snapshotted when unload (8) begins.
     snap_carriers: Vec<u32>,
     /// Cabin members snapshotted when unload (8) begins.
@@ -238,6 +243,12 @@ struct Group {
     weight_on_drop: bool,
     /// Recruiter / mission birth sequence for TotalAITeamCap eviction age.
     born_seq: u32,
+}
+
+impl Group {
+    fn alive(&self) -> bool {
+        !self.done && (self.in_transit || !self.members.is_empty())
+    }
 }
 
 /// Live TeamType script instances keyed by group id (`0` reserved = none).
@@ -283,6 +294,18 @@ pub(super) struct Teams {
     pending_fire_sales: Vec<String>,
     /// TeamType outcomes (Success latch / natural end / DestroyTeam) for AITrigger weights.
     pending_outcomes: Vec<(String, bool)>,
+}
+
+impl super::Mission {
+    pub(crate) fn pending_full_transport(&self, group: u32) -> bool {
+        self.scripted.groups.get(&group).is_some_and(|g| !g.done && g.preload)
+    }
+
+    pub(crate) fn finish_full_transport(&mut self, group: u32) {
+        if let Some(g) = self.scripted.groups.get_mut(&group) {
+            g.preload = false;
+        }
+    }
 }
 
 impl Teams {
@@ -404,6 +427,7 @@ impl Teams {
                 members: Vec::new(),
                 done: false,
                 preload: false,
+                in_transit: false,
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
@@ -444,12 +468,58 @@ impl Teams {
         id
     }
 
+    /// The carrier is not a team member. It owns the manifest, so there is
+    /// no second Full preload to perform when the passengers reach the ground.
+    pub(super) fn start_airlift(&mut self, team_id: &str, side: u8) -> u32 {
+        let id = self.start(team_id, side);
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.in_transit = true;
+        }
+        id
+    }
+
+    /// A late passenger joins the current line, without resetting its clock
+    /// or issuing a new order to members already on the ground.
+    pub(super) fn land_airlift_member(&mut self, group: u32, id: u32, battle: &mut Battle) {
+        let Some(g) = self.groups.get(&group) else { return };
+        if g.done || !g.in_transit || self.busy(id) {
+            return;
+        }
+        let (side, phase) = (g.side, g.phase);
+        self.attach(group, id);
+        match phase {
+            Phase::AwaitingLanding => {
+                if let Some(g) = self.groups.get_mut(&group) {
+                    g.phase = Phase::Ready;
+                }
+            }
+            Phase::Moving { x, y, issued: true, .. } => battle.script_move(side, &[id], x, y),
+            Phase::Attacking { target: Some(target), issued: true, .. }
+                if target_alive(battle, target) => battle.script_attack(side, &[id], target),
+            Phase::Assigning { mission, .. } => battle.script_assign(side, &[id], mission),
+            _ => {}
+        }
+    }
+
+    /// Commit exactly once, even when the entire manifest has been lost.
+    /// A removed or completed script cannot be recreated by a late landing.
+    pub(super) fn finish_airlift(&mut self, id: u32) -> bool {
+        let Some(group) = self.groups.get_mut(&id) else { return false };
+        if group.done || !std::mem::take(&mut group.in_transit) {
+            return false;
+        }
+        if matches!(group.phase, Phase::AwaitingLanding) {
+            group.phase = Phase::Ready;
+        }
+        true
+    }
+
     /// Whether `id` is still bound to a live script group.
     pub(super) fn busy(&self, id: u32) -> bool {
         self.unit_group.contains_key(&id)
     }
 
-    /// Whether `group` is a live script instance: non-zero, present, not done, with members.
+    /// A live group has field members or an outstanding airlift manifest.
     pub(super) fn group_alive(&self, group: u32) -> bool {
         if group == 0 {
             return false;
@@ -457,7 +527,7 @@ impl Teams {
         let Some(g) = self.groups.get(&group) else {
             return false;
         };
-        !g.done && !g.members.is_empty()
+        g.alive()
     }
 
     /// Active (non-done) instances for this TeamType, not ScriptType.
@@ -710,7 +780,9 @@ impl Teams {
         self.tick_iron_pulse(battle);
         self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
-        self.scratch_ids.extend(self.groups.keys().copied());
+        self.scratch_ids.extend(self.groups.iter().filter_map(|(&id, group)| {
+            (!matches!(group.phase, Phase::AwaitingLanding)).then_some(id)
+        }));
         let ids = std::mem::take(&mut self.scratch_ids);
         for &group_id in &ids {
             let mut steps = 0u32;
@@ -726,7 +798,7 @@ impl Teams {
         // Natural script end / emptied roster: one AITrigger weight row per instance.
         self.scratch_ids.clear();
         for (&gid, g) in &self.groups {
-            if g.done || g.members.is_empty() {
+            if !g.alive() {
                 self.scratch_ids.push(gid);
             }
         }
@@ -833,7 +905,7 @@ impl Teams {
             }
         }
 
-        let (script_idx, index, phase, side, done_or_empty) = {
+        let (script_idx, index, phase, side, in_transit, has_members, alive) = {
             let Some(g) = self.groups.get(&group_id) else {
                 return false;
             };
@@ -842,13 +914,22 @@ impl Teams {
                 g.index,
                 g.phase,
                 g.side,
-                g.done || g.members.is_empty(),
+                g.in_transit,
+                !g.members.is_empty(),
+                g.alive(),
             )
         };
-        if done_or_empty {
+        if !alive {
             if let Some(g) = self.groups.get_mut(&group_id) {
                 g.done = true;
             }
+            return false;
+        }
+        // A casualty or reassignment can leave no field members between
+        // consecutive drops. Keep the pending order for the next survivor.
+        if !has_members && !matches!(phase,
+            Phase::Ready | Phase::JumpPending { .. } | Phase::Guarding { .. }
+        ) {
             return false;
         }
         let script_len = self
@@ -897,7 +978,7 @@ impl Teams {
                     }
                     return false;
                 }
-                if team_all_idle(battle, &members) || waited >= MOVE_TIMEOUT_TICKS {
+                if (!in_transit && team_all_idle(battle, &members)) || waited >= MOVE_TIMEOUT_TICKS {
                     self.scratch_members = members;
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.index = index.saturating_add(1);
@@ -917,12 +998,12 @@ impl Teams {
                 return false;
             }
             Phase::Guarding { end_tick } => {
-                if battle.tick_count() >= end_tick {
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.index = index.saturating_add(1);
-                        g.phase = Phase::Ready;
-                    }
-                    return true;
+                // Expiry marks the line complete. Fetching another line is
+                // a distinct visit, with no new countdown on the successor.
+                if battle.tick_count() >= end_tick
+                    && let Some(g) = self.groups.get_mut(&group_id)
+                {
+                    g.phase = Phase::JumpPending { index: index.saturating_add(1) };
                 }
                 return false;
             }
@@ -1170,6 +1251,7 @@ impl Teams {
                 }
                 return true;
             }
+            Phase::AwaitingLanding => return false,
             Phase::Ready => {}
         }
 
@@ -1185,6 +1267,17 @@ impl Teams {
             return false;
         };
 
+        // Team clocks and script control flow do not require an on-map
+        // member. Never issue ground orders to passengers still in transit.
+        if in_transit && !has_members && !matches!(
+            action.kind,
+            ACT_GUARD | ACT_JUMP | ACT_SET_LOCAL | ACT_CLEAR_LOCAL | ACT_SUCCESS | ACT_PLAY_SPEECH
+        ) {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.phase = Phase::AwaitingLanding;
+            }
+            return false;
+        }
         match action.kind {
             ACT_MOVE_WAYPOINT | ACT_PATROL => {
                 let Some(&(x, y)) = self.waypoints.get(&(action.param.max(0) as u32)) else {
@@ -1206,7 +1299,7 @@ impl Teams {
             }
             ACT_GUARD => {
                 let secs = action.param.max(0) as u32;
-                let duration = secs.saturating_mul(TICKS_PER_SECOND).max(1);
+                let duration = secs.saturating_mul(TICKS_PER_SECOND);
                 let end_tick = battle.tick_count().saturating_add(duration);
                 if self.load_members(group_id) {
                     let members = std::mem::take(&mut self.scratch_members);
@@ -1214,7 +1307,11 @@ impl Teams {
                     self.scratch_members = members;
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Guarding { end_tick };
+                    g.phase = if duration == 0 {
+                        Phase::JumpPending { index: index.saturating_add(1) }
+                    } else {
+                        Phase::Guarding { end_tick }
+                    };
                 }
                 false
             }
@@ -2128,6 +2225,7 @@ impl Teams {
                             .is_some_and(|old| old != slot);
                         // Owner register without detach_orders (keeps script binding).
                         fx.owner_by_unit.insert(id, slot);
+                        battle.assign_mission_house(id, slot as u32);
                         if differed {
                             battle.record_campaign_event(CampaignEvent::OwnerChanged { id });
                         }
@@ -2223,9 +2321,8 @@ impl Teams {
 
         // No target: cancel old commands (clears garrison_target via script_stop).
         battle.script_stop(side, &remain);
-        let end_tick = battle.tick_count().saturating_add(1);
         if let Some(g) = self.groups.get_mut(&group_id) {
-            g.phase = Phase::Guarding { end_tick };
+            g.phase = Phase::JumpPending { index: g.index.saturating_add(1) };
         }
         // Reclaim remain alloc into scratch_ids after stop consumes the ids.
         self.scratch_ids.append(&mut remain);
@@ -2340,6 +2437,7 @@ impl Teams {
                 members,
                 done: false,
                 preload: false,
+                in_transit: false,
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
@@ -2588,7 +2686,7 @@ fn team_all_idle(battle: &Battle, members: &[u32]) -> bool {
         if battle.is_carried(id) {
             continue;
         }
-        if !battle.order_idle(id) {
+        if !battle.script_move_settled(id) {
             return false;
         }
     }
@@ -2991,6 +3089,78 @@ mod tests {
     }
 
     #[test]
+    fn script_transport_lands_unloads_detaches_and_flies_back() {
+        use rera21_sim::battle::{CampaignEvent, JumpjetProfile};
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "10015"), ("1", "10012")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "3,0"), ("1", "8,1"), ("2", "3,1"), ("3", "39,7")]),
+            ("TeamTypes", &[("0", "lift")]),
+            ("lift", &[("Script", "route")]),
+        ]));
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 11, 9),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 12, 9),
+            unit(3, SIDE_PLAYER, KIND_TANK, 12, 10),
+        ]);
+        let group = teams.start("lift", SIDE_PLAYER);
+        for id in [1, 2, 3] {
+            teams.attach(group, id);
+            assert!(b.configure_lift(id, if id == 3 { 2 } else { 0 }, 1, 1));
+        }
+        assert!(b.configure_motion(3, 100));
+        assert!(b.configure_body_turn(3, 180));
+        assert!(b.configure_jumpjet(3, JumpjetProfile {
+            height: 500, climb: 10, crash: None, speed: 30, acceleration: 2,
+            turn_rate: 4, guard_ticks: 27, ground_fire_up: 2, fire_frames: 6,
+            hover_frames: 6, balloon_hover: false, deploy_to_land: false,
+            deploy_frames: 0, deploy_frame_ticks: 0, walk_rate: 1, idle_rate: 0,
+            hover_attack: true,
+        }));
+        b.set_unload_ticks(7);
+        assert!(b.script_load(SIDE_PLAYER, &[1, 2, 3], true));
+        assert_eq!(b.cargo_count(3), 2);
+        let mut locals = HashMap::new();
+        let mut descending = false;
+        let mut first_exit = None;
+        let mut returning = false;
+        for _ in 0..MOVE_TIMEOUT_TICKS {
+            teams.tick(&mut b, &mut locals);
+            if b.campaign_events().is_empty() {
+                if b.air_height(3) != 0 && b.order_idle(3) {
+                    descending = true;
+                    assert!(matches!(teams.groups[&group].phase, Phase::Moving { .. }));
+                }
+                assert_eq!(b.cargo_count(3), 2);
+            } else if b.cargo_count(3) != 0 {
+                assert_eq!(b.air_height(3), 0);
+                assert!(matches!(teams.groups[&group].phase, Phase::Unloading { .. }));
+                if b.cargo_count(3) == 1 {
+                    first_exit.get_or_insert(b.tick_count());
+                    assert!(!b.is_carried(2));
+                    assert!(teams.unit_group.contains_key(&2));
+                }
+            } else if !returning {
+                assert!(b.tick_count() - first_exit.expect("one passenger per visit") >= 7);
+                assert!(!teams.unit_group.contains_key(&1));
+                assert!(!teams.unit_group.contains_key(&2));
+                assert!(!b.order_idle(3));
+                returning = true;
+            }
+            if locals.get(&7) == Some(&true) {
+                break;
+            }
+            b.tick();
+        }
+        assert!(descending && returning);
+        assert_eq!(locals.get(&7), Some(&true));
+        assert_eq!(b.campaign_events(), &[
+            CampaignEvent::Touchdown { id: 3, x: 15, y: 10 },
+            CampaignEvent::Touchdown { id: 3, x: 12, y: 10 },
+        ]);
+    }
+
+    #[test]
     fn move_large_waypoint_issues_once_then_advances_when_idle() {
         let secs = catalog_move_patrol_jump();
         let mut teams = Teams::new(&secs);
@@ -3084,8 +3254,141 @@ mod tests {
             assert!(!locals.contains_key(&1));
         }
         battle.tick(); // tick_count reaches end_tick
-        teams.tick(&mut battle, &mut locals); // advance + set local same frame
+        teams.tick(&mut battle, &mut locals);
+        assert!(!locals.contains_key(&1));
+        assert_eq!(teams.groups[&group].phase, Phase::JumpPending { index: 1 });
+        assert_eq!(teams.groups[&group].index, 0);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn team_airlift_guard_clock_and_ground_readiness_are_independent() {
+        let data = sections(&[
+            ("Waypoints", &[("3", "4004")]),
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "5,1"), ("1", "3,3")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc"), ("Full", "yes")]),
+        ]);
+        for landing in [1, TICKS_PER_SECOND, TICKS_PER_SECOND + 7] {
+            let mut teams = Teams::new(&data);
+            let group = teams.start_airlift("tm", SIDE_ENEMY);
+            assert!(teams.group_alive(group));
+            assert!(!teams.groups[&group].preload);
+            let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1)]);
+            let mut locals = HashMap::new();
+            let issued = landing.max(TICKS_PER_SECOND + 1);
+            for tick in 0..=issued {
+                if tick == landing {
+                    teams.land_airlift_member(group, 1, &mut battle);
+                    assert!(teams.finish_airlift(group));
+                    assert!(!teams.finish_airlift(group));
+                }
+                teams.tick(&mut battle, &mut locals);
+                assert!(teams.group_alive(group));
+                if tick < TICKS_PER_SECOND {
+                    assert_eq!(teams.groups[&group].phase, Phase::Guarding { end_tick: TICKS_PER_SECOND });
+                }
+                if tick > TICKS_PER_SECOND && tick < landing {
+                    assert_eq!(teams.groups[&group].phase, Phase::AwaitingLanding);
+                }
+                if tick < issued {
+                    assert!(battle.order_idle(1));
+                    battle.tick();
+                }
+            }
+            assert!(matches!(teams.groups[&group].phase, Phase::Moving { x: 4, y: 4, issued: true, .. }));
+            assert!(!battle.order_idle(1));
+        }
+    }
+
+    #[test]
+    fn team_airlift_staggered_landings_join_the_active_waypoint_individually() {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("3", "4004")]),
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "3,3"), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]));
+        let group = teams.start_airlift("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+        ]);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(teams.groups[&group].phase, Phase::AwaitingLanding);
+        assert!(battle.order_idle(1) && battle.order_idle(2));
+
+        battle.tick();
+        teams.land_airlift_member(group, 1, &mut battle);
+        teams.tick(&mut battle, &mut locals);
+        assert!(teams.busy(1) && !teams.busy(2));
+        assert!(!battle.order_idle(1) && battle.order_idle(2));
+
+        // The first member comes to rest before its teammate reaches the ground.
+        battle.script_stop(SIDE_ENEMY, &[1]);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.order_idle(1) && battle.order_idle(2));
+        assert!(!locals.contains_key(&1));
+        let active = teams.groups[&group].phase;
+        teams.land_airlift_member(group, 2, &mut battle);
+        assert!(teams.finish_airlift(group));
+        assert!(battle.order_idle(1) && !battle.order_idle(2));
+        assert_eq!(teams.groups[&group].phase, active);
+        battle.script_stop(SIDE_ENEMY, &[2]);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(locals.get(&1), Some(&true));
+        assert!(!teams.busy(1) && !teams.busy(2));
+    }
+
+    #[test]
+    fn team_airlift_without_survivors_or_released_script_cannot_resume() {
+        let data = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "5,1"), ("1", "39,8")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&data);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1)]);
+        let mut locals = HashMap::new();
+        let lost = teams.start_airlift("tm", SIDE_ENEMY);
+        teams.tick(&mut battle, &mut locals);
+        assert!(teams.finish_airlift(lost));
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+        assert!(!teams.group_alive(lost));
+        let cancelled = teams.start_airlift("tm", SIDE_ENEMY);
+        teams.release_team("tm", &mut battle);
+        assert!(!teams.finish_airlift(cancelled));
+        assert!(!teams.group_alive(cancelled));
+        assert!(!locals.contains_key(&8));
+    }
+
+    #[test]
+    fn guard_zero_completes_on_entry_and_next_line_runs_on_next_visit() {
+        let mut teams = Teams::new(&sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "5,0"), ("1", "39,8")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]));
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1)]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(teams.groups[&group].phase, Phase::JumpPending { index: 1 });
+        assert!(!locals.contains_key(&8));
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(locals.get(&8), Some(&true));
     }
 
     #[test]
@@ -3760,8 +4063,8 @@ mod tests {
         assert!(teams.busy(1));
         assert_eq!(teams.groups.get(&group).unwrap().side, SIDE_ENEMY);
 
-        // Wait out Guard(1s) so the instance actually releases after the keep-alive line.
-        for _ in 0..(TICKS_PER_SECOND - 1) {
+        // The expiry visit completes Guard. The next fetch releases the group.
+        for _ in 0..TICKS_PER_SECOND {
             battle.tick();
             let mut fx = ScriptFx {
                 owner_by_unit: &mut owner_by_unit,
@@ -3779,6 +4082,7 @@ mod tests {
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1));
         }
+        assert!(matches!(teams.groups[&group].phase, Phase::JumpPending { .. }));
         battle.tick();
         {
             let mut fx = ScriptFx {
@@ -3854,8 +4158,8 @@ mod tests {
         assert_eq!(locals.get(&3), Some(&true));
         assert!(teams.busy(1), "script must stay bound");
 
-        // Wait out Guard(1s) so the instance actually releases after the keep-alive line.
-        for _ in 0..(TICKS_PER_SECOND - 1) {
+        // The expiry visit completes Guard. The next fetch releases the group.
+        for _ in 0..TICKS_PER_SECOND {
             battle.tick();
             let mut fx = ScriptFx {
                 owner_by_unit: &mut owner_by_unit,
@@ -3873,6 +4177,7 @@ mod tests {
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1), "script must stay bound");
         }
+        assert!(matches!(teams.groups[&group].phase, Phase::JumpPending { .. }));
         battle.tick();
         {
             let mut fx = ScriptFx {
@@ -4768,6 +5073,7 @@ mod tests {
             "action 60 must not enter nearest"
         );
         assert!(teams2.busy(7), "no grinder target keeps member for wait");
+        assert!(!locals2.contains_key(&2));
         b2.tick();
         {
             let mut fx = ScriptFx {
@@ -5692,6 +5998,11 @@ mod tests {
             battle.tick();
             teams.tick(&mut battle, &mut locals);
         }
+        assert!(battle.is_deployed(1));
+        assert_eq!(teams.groups[&group].phase, Phase::JumpPending { index: 2 });
+        assert!(!locals.contains_key(&21));
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert!(!battle.is_deployed(1), "second Deploy packs infantry");
         assert_eq!(
             locals.get(&21),

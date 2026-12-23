@@ -373,9 +373,18 @@ impl Battle {
         &mut self, unit: Unit, mode: u8, spot: u8, height: u32, tracked: bool,
         reports: &mut crate::time::BoardingReports,
     ) -> Option<u64> {
-        if spot > 4 || !self.cell_playable(unit.x, unit.y)
-            || !self.spawn_foot_at(unit, mode, spot, false, Some(0))
-        {
+        if !self.cell_playable(unit.x, unit.y) {
+            return None;
+        }
+        let placed = match unit.kind {
+            KIND_INFANTRY if spot <= 4 => self.spawn_foot_at(unit, mode, spot, false, Some(0)),
+            // A vehicle occupies a whole cell and cannot claim a foot slot.
+            KIND_TANK if matches!(mode, super::MOBILITY_LAND | super::MOBILITY_AMPHIBIOUS) => {
+                self.reinforce_at(unit, mode, None, Some(0))
+            }
+            _ => false,
+        };
+        if !placed {
             return None;
         }
         let a = self.agents.last_mut()?;
@@ -407,6 +416,8 @@ impl Battle {
             a.ground_guard = Some(super::targeting::GroundGuard::new(rate));
             a.scan.visit = self.tick.saturating_add(1);
         }
+        let Unit { x, y, .. } = self.units[i];
+        self.record_campaign_event(super::CampaignEvent::Touchdown { id, x, y });
         false
     }
 
@@ -746,8 +757,7 @@ impl Battle {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                let u = self.units[i];
-                if u.side == SIDE_PLAYER && u.hp > 0 {
+                if self.player_controls_at(i) {
                     self.order_ids.push(id);
                 }
             }

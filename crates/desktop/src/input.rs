@@ -658,7 +658,7 @@ impl Input {
                 return TargetAction::Ground;
             }
         }
-        if t.side == SIDE_PLAYER { TargetAction::Select } else { TargetAction::Inspect }
+        if t.player_commands() { TargetAction::Select } else { TargetAction::Inspect }
     }
 
     pub(crate) fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool) {
@@ -685,7 +685,7 @@ impl Input {
                 // A parked gun cannot drive to close the gap. An own object
                 // outside its reach still takes the ordinary selection path.
                 if let [id] = ids.as_slice() && session.in_tank_berth(*id) {
-                    return (t.side != SIDE_PLAYER).then_some(NoAction);
+                    return (!t.player_commands()).then_some(NoAction);
                 }
                 return Some(Blocked);
             }
@@ -776,7 +776,7 @@ impl Input {
                     }
                 }
             }
-            if t.side == SIDE_PLAYER {
+            if t.player_commands() {
                 if !shift && self.selected.contains(&t.id) {
                     if let Some(req) = self.try_double_select_special(t, world.cargo, world.deployed) {
                         return Some(req);
@@ -924,7 +924,7 @@ impl Input {
                     self.returning.clear();
                 }
             }
-            if selectable && unit.side == SIDE_PLAYER
+            if selectable && unit.player_commands()
                 && !prior.as_ref().is_some_and(|s| s.contains(&unit.id)) {
                 self.selected.push(unit.id);
             }
@@ -1098,7 +1098,7 @@ impl Input {
     ) {
         self.inspected = self.inspected.filter(|&id| {
             self.selected.is_empty() && unit_by_sorted_id(units, id)
-                .is_some_and(|u| u.side != SIDE_PLAYER && u.hp > 0 && !unit_is_passenger(cargo, id))
+                .is_some_and(|u| !u.player_commands() && u.hp > 0 && !unit_is_passenger(cargo, id))
         });
         if self.selected.is_empty() {
             return;
@@ -1204,7 +1204,7 @@ impl Input {
     fn selection_has_mobile(&self, units: &[UnitDto]) -> bool {
         self.selected.iter().any(|&id| {
             unit_by_sorted_id(units,id).is_some_and(|u| {
-                u.side == SIDE_PLAYER
+                u.player_commands()
                     && u.hp > 0
                     && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
             })
@@ -1222,7 +1222,7 @@ fn unit_is_controllable(units: &[UnitDto], cargo: Option<&[CargoDto]>, id: u32) 
     let Some(u) = unit_by_sorted_id(units, id) else {
         return false;
     };
-    u.side == SIDE_PLAYER && u.hp > 0 && !u.sortie && !unit_is_passenger(cargo, id)
+    u.player_commands() && u.hp > 0 && !u.sortie && !unit_is_passenger(cargo, id)
 }
 
 /// One-shot passenger id set when cargo is non-empty; `None` skips membership tests.
@@ -1575,6 +1575,7 @@ mod tests {
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         }
     }
@@ -2001,6 +2002,26 @@ mod tests {
         let r = input.up(400, 200, false, false, &st, &poses, Some((3, 3)));
         assert!(r.is_none());
         assert_eq!(input.selected, vec![2]);
+    }
+
+    #[test]
+    fn delegated_commands_are_independent_of_team_color_and_expire_on_transfer() {
+        let mut input = Input::default();
+        let mut units = vec![
+            unit(1, 2, KIND_INFANTRY, 0, 0),
+            unit(2, 2, KIND_INFANTRY, 1, 0),
+        ];
+        units[1].shared_control = true;
+        let poses = vec![pose(1, 100, 100), pose(2, 120, 100)];
+        input.down(90, 90);
+        input.motion(150, 120);
+        input.up(150, 120, false, false, &state(units.clone()), &poses, None);
+        assert_eq!(input.selected, vec![2]);
+        input.sync_live_selection(&units, None);
+        assert_eq!(input.selected, vec![2]);
+        units[1].shared_control = false;
+        input.sync_live_selection(&units, None);
+        assert!(input.selected.is_empty());
     }
 
     #[test]

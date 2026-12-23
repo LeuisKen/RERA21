@@ -466,6 +466,23 @@ impl Battle {
         self.jumpjet_profiles[self.agents[ui].motion.jet as usize - 1]
     }
 
+    /// A navigation order can clear on the last horizontal stride. A landing
+    /// vehicle still owns that move until occupancy transfers to the ground.
+    pub fn script_move_settled(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            let a = &self.agents[i];
+            if a.order != Order::Idle {
+                return false;
+            }
+            if a.motion.jet == 0 {
+                return true;
+            }
+            let profile = self.jet_profile(i);
+            profile.balloon_hover || profile.deploy_to_land
+                || (a.mobility != MOBILITY_FLY && a.motion.air_height == 0 && a.move_cooldown == 0)
+        })
+    }
+
     pub(super) fn jumpjet_in_motion(&self, i: usize) -> bool {
         let a = &self.agents[i];
         let m = &a.motion;
@@ -933,7 +950,17 @@ impl Battle {
             && self.loco_can_land(ui);
         let descend = !stay_up && cooldown == 0 && self.loco_can_land(ui);
         if descend && height <= profile.climb {
-            return self.land_jumpjet(ui);
+            let landed = self.land_jumpjet(ui);
+            // Binding a placed unit also claims a ground cell. Only a real
+            // descent can generate a new arrival at an unchanged map cell.
+            if landed && height > 0 {
+                self.record_campaign_event(super::CampaignEvent::Touchdown {
+                    id: unit.id,
+                    x: unit.x,
+                    y: unit.y,
+                });
+            }
+            return landed;
         }
         let target = if descend {
             0
@@ -1923,6 +1950,76 @@ mod tests {
         assert_eq!(position(&b), (1792, -768));
         assert_eq!(b.air_height(1), 0);
         assert_eq!(b.layer_mark(7 * 28 + 19, MOBILITY_LAND), 1);
+    }
+
+    #[test]
+    fn landed_transport_rejects_airborne_exit_and_recovers_after_terrain_clears() {
+        use crate::battle::CampaignEvent;
+        let mut b = Battle::new(14, 10, vec![
+            Unit { y: 5, ..unit(1, KIND_TANK, 3) },
+            Unit { side: SIDE_PLAYER, y: 4, ..unit(2, KIND_INFANTRY, 3) },
+        ], vec![false; 140]);
+        b.set_campaign(true);
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        assert!(b.configure_jumpjet(1, craft()));
+        assert!(b.campaign_events().is_empty(), "initial ground placement");
+        assert!(b.configure_motion(1, 100));
+        assert!(b.configure_body_turn(1, 180));
+        assert!(b.configure_lift(1, 1, 1, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.script_load(SIDE_PLAYER, &[1, 2], true));
+        let mut water = vec![false; 140];
+        water[5 * 14 + 8] = true;
+        b.set_surfaces(water, vec![]);
+        b.script_move(SIDE_PLAYER, &[1], 8, 5);
+        for _ in 0..200 {
+            b.tick();
+            assert!(!b.script_unload(SIDE_PLAYER, &[1, 2]));
+            assert!(!b.unload_all(1));
+        }
+        assert!(b.order_idle(1));
+        assert!(!b.script_move_settled(1));
+        assert!(b.is_carried(2));
+        assert!(b.campaign_events().is_empty());
+        b.set_surfaces(vec![false; 140], vec![]);
+        for _ in 0..100 {
+            b.tick();
+            if b.script_move_settled(1) {
+                break;
+            }
+        }
+        assert_eq!(b.campaign_events(), &[CampaignEvent::Touchdown { id: 1, x: 8, y: 5 }]);
+        assert!(b.script_move_settled(1));
+        assert!(b.unload_all(1));
+        b.tick();
+        b.script_move(SIDE_PLAYER, &[1], 5, 5);
+        for _ in 0..200 {
+            b.tick();
+        }
+        assert!(b.is_carried(2), "a new flight cancels the previous unload");
+        assert_eq!(b.campaign_events().len(), 2);
+        assert!(b.unload_all(1));
+        for _ in 0..6 {
+            b.tick();
+        }
+        assert!(!b.is_carried(2));
+        assert_eq!(b.campaign_events().len(), 2, "no duplicate while parked");
+    }
+
+    #[test]
+    fn landed_transport_settlement_excludes_permanent_hover_and_deploy_to_land() {
+        for (balloon_hover, deploy_to_land) in [(true, false), (false, true)] {
+            let mut b = runway(KIND_TANK);
+            assert!(b.set_mobility(1, MOBILITY_FLY));
+            assert!(b.set_air_height(1, 500));
+            assert!(b.configure_jumpjet(1, JumpjetProfile {
+                balloon_hover, deploy_to_land, ..craft()
+            }));
+            b.tick();
+            assert!(b.script_move_settled(1));
+            assert_eq!(b.air_height(1), 500);
+            assert!(b.campaign_events().is_empty());
+        }
     }
 
     #[test]

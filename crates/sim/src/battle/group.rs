@@ -1,5 +1,5 @@
 //! Object clicks choose one pointer but are interpreted by each selected member.
-use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER};
+use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ impl Battle {
             .filter_map(|id| {
                 let ui = self.index_of(id)?;
                 let unit = self.units[ui];
-                if unit.hp <= 0 || unit.side != super::SIDE_PLAYER {
+                if !self.player_controls_at(ui) {
                     return None;
                 }
                 let spec = self.agents[ui].spec.as_ref();
@@ -70,8 +70,8 @@ impl Battle {
     }
 
     pub(super) fn directed_fire(&self, ui: usize, ti: usize) -> bool {
-        self.units[ui].side == SIDE_PLAYER
-            && self.agents[ui].directed_side == Some(self.units[ti].side)
+        self.player_controls_at(ui)
+            && self.agents[ui].explicit_fire == Some(super::ExplicitFire::Forced(self.units[ti].side))
             && !self.agents[ui].retaliate
             && matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
             && self.units[ti].hp > 0
@@ -80,11 +80,9 @@ impl Battle {
     fn member_action(&self, id: u32, ti: usize, open: bool) -> Option<MemberAction> {
         use MemberAction::*;
         let ui = self.index_of(id)?;
-        let u = self.units[ui];
         let tgt = self.units[ti];
         if ui == ti
-            || u.hp <= 0
-            || u.side != SIDE_PLAYER
+            || !self.player_controls_at(ui)
             || self.is_berserk(id)
             || self.agents[ui].motion.bridge_fall != 0
         {
@@ -121,7 +119,7 @@ impl Battle {
             // A friendly footprint blocks entry but can still be approached.
             return self.unit_mobile(ui).then_some(Approach);
         }
-        if self.hostile(SIDE_PLAYER, tgt.side) || neutral {
+        if self.hostile_contact(ui, ti) || neutral {
             if self.accepts_player_attack(ui, ti) {
                 return Some(Fire);
             }
@@ -149,8 +147,7 @@ impl Battle {
         };
         let (a, t) = (&self.units[ai], &self.units[ti]);
         ai != ti
-            && a.side == SIDE_PLAYER
-            && a.hp > 0
+            && self.player_controls_at(ai)
             && t.hp > 0
             && self.in_attack_range(ai, ti, super::chebyshev(a.x, a.y, t.x, t.y))
     }
@@ -241,7 +238,7 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, Unit};
+    use crate::battle::{KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, SIDE_PLAYER, Unit};
     use alloc::vec;
 
     fn unit(id: u32, kind: u8, side: u8, x: i32, y: i32) -> Unit {

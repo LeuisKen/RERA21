@@ -109,6 +109,7 @@ pub(super) struct WorldEvents {
     near_watch: bool,
     /// True when any bound trigger lists EnteredBy (1) or 59 (gates cell/object enter pulses).
     enter_watch: bool,
+    extended_cell_entry: bool,
     /// `[Houses]` id → population slot (sorted house-key order, aligned with Mission).
     house_id_to_slot: HashMap<i64, usize>,
     /// OnceAll remaining targets per trigger index.
@@ -271,6 +272,7 @@ impl WorldEvents {
             waypoints,
             near_watch,
             enter_watch,
+            extended_cell_entry: rera21_profiles::classic::YURI.module.extended_cell_entry,
             house_id_to_slot,
             once_all,
             prev_alive: HashSet::new(),
@@ -527,7 +529,11 @@ impl WorldEvents {
         // Event 34: same real-move filter (birth / unload have no prev_pos).
         // Skip the mover walk entirely when no enter / near / line events are bound.
         if self.enter_watch || self.near_watch || self.line_watch {
-            for (&id, &(x, y)) in &self.next_pos {
+            for unit in battle.units() {
+                if unit.hp <= 0 {
+                    continue;
+                }
+                let (id, x, y) = (unit.id, unit.x, unit.y);
                 let Some(&(px, py)) = self.prev_pos.get(&id) else {
                     continue;
                 };
@@ -540,18 +546,7 @@ impl WorldEvents {
                     self.tile_enters.push(TileEnter { x, y, house });
                 }
                 if self.enter_watch {
-                    if let Some(cell) = cell_key(x, y) {
-                        if let Some(tag) = self.cell_to_tag.get(&cell) {
-                            self.enters
-                                .entry(tag.clone())
-                                .or_default()
-                                .push(EnterPulse {
-                                    target: TargetId::Cell(cell),
-                                    airborne,
-                                    house,
-                                });
-                        }
-                    }
+                    self.enter_cell(battle, id, x, y, airborne, house);
                 }
                 if self.line_watch && !airborne {
                     if let Some(cell) = cell_key(x, y) {
@@ -597,6 +592,11 @@ impl WorldEvents {
         let mut pending_enter: HashMap<u32, u32> = HashMap::new();
         for event in battle.campaign_events() {
             match *event {
+                CampaignEvent::Touchdown { id, x, y } => {
+                    if self.enter_watch {
+                        self.enter_cell(battle, id, x, y, false, owner_by_unit.get(&id).copied());
+                    }
+                }
                 CampaignEvent::Enter { target, actor } => {
                     // No EnteredBy (1/59) bound → skip pulses and capture pre_loss tracking.
                     if !self.enter_watch {
@@ -660,6 +660,37 @@ impl WorldEvents {
         mem::swap(&mut self.prev_alive, &mut self.next_alive);
         mem::swap(&mut self.prev_pos, &mut self.next_pos);
         mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
+    }
+
+    // Both a move and a vertical landing can reach the same tagged cell.
+    // Merge equivalent arrivals within this observation window.
+    fn enter_cell(
+        &mut self,
+        battle: &Battle,
+        id: u32,
+        x: i32,
+        y: i32,
+        airborne: bool,
+        house: Option<usize>,
+    ) {
+        let Some(cell) = cell_key(x, y) else { return };
+        let Some(tag) = self.cell_to_tag.get(&cell) else { return };
+        if !airborne
+            && battle.terrain_grid().is_some_and(|grid| {
+                grid.index(x, y).is_some_and(|i| grid.cells()[i].is_high_bridge())
+            })
+            && !battle.unit_on_bridge(id)
+        {
+            return;
+        }
+        let pulses = match self.enters.get_mut(tag) {
+            Some(pulses) => pulses,
+            None => self.enters.entry(tag.clone()).or_default(),
+        };
+        let target = TargetId::Cell(cell);
+        if !pulses.iter().any(|p| p.target == target && p.house == house && p.airborne == airborne) {
+            pulses.push(EnterPulse { target, airborne, house });
+        }
     }
 
     /// Diff living bridge pieces for event 31. Call each advance with
@@ -735,7 +766,7 @@ impl WorldEvents {
         }
         match kind {
             1 => self.enter_match(&bind.tag, house, false),
-            59 => self.enter_match(&bind.tag, house, true),
+            59 => self.extended_cell_entry && self.enter_match(&bind.tag, house, true),
             25 => self.line_match_h(&bind.tag, house),
             26 => self.line_match_v(&bind.tag, house),
             4 => self
@@ -1272,6 +1303,11 @@ impl WorldEvents {
 }
 
 impl Mission {
+    pub(crate) fn bind_campaign_profile(&mut self, module: &rera21_profiles::classic::ClassicRts) {
+        self.recruits.set_require_both_defense_teams(module.require_both_defense_teams);
+        self.world.extended_cell_entry = module.extended_cell_entry;
+    }
+
     /// Diff real field bridge pieces for event 31, then mirror collapse into
     /// the condition pulse buffer so `conditions_met` / `bridge_matches` holds.
     ///
@@ -1829,6 +1865,56 @@ mod tests {
     }
 
     #[test]
+    fn canopy_touches_down_on_its_own_cell_once_for_the_landing_house() {
+        use rera21_sim::battle::MOBILITY_LAND;
+        let (secs, ids) = map_enter();
+        let mut world = WorldEvents::new(&secs, &ids);
+        let owners = [(1, 0)].into_iter().collect();
+        let mut b = battle(vec![]);
+        b.set_campaign(true);
+        world.observe(&b, |_| None, &owners);
+        let mut reports = b.board_airlift(1);
+        let foot = unit(1, SIDE_PLAYER, KIND_INFANTRY, 5, 5);
+        assert!(b.release_paratrooper(foot, MOBILITY_LAND, 0, 256, false, &mut reports).is_some());
+        assert!(b.advance_paratrooper(1, 1));
+        world.observe(&b, |_| Some(("E1", true)), &owners);
+        assert!(!world.matches(0, 1, -1, None));
+        world.clear();
+        assert!(!b.advance_paratrooper(1, 0));
+        assert!(!b.advance_paratrooper(1, 0));
+        assert_eq!(b.campaign_events(), &[CampaignEvent::Touchdown { id: 1, x: 5, y: 5 }]);
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(world.matches(0, 1, -1, Some(0)));
+        assert!(!world.matches(0, 1, -1, Some(1)));
+        b.clear_campaign_events();
+        world.clear();
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(!world.matches(0, 1, -1, None));
+    }
+
+    #[test]
+    fn elevated_cell_tag_observes_the_deck_instead_of_the_lane_below() {
+        use rera21_sim::map::terrain::{BridgeDeck, Grid, LandKind};
+        let (secs, ids) = map_enter();
+        let owners = [(1, 0)].into_iter().collect();
+        for deck in [false, true] {
+            let mut world = WorldEvents::new(&secs, &ids);
+            let start = battle(vec![unit(1, SIDE_PLAYER, KIND_TANK, 5, 4)]);
+            world.observe(&start, |_| Some(("Tank", false)), &owners);
+            let mut b = battle(vec![unit(1, SIDE_PLAYER, KIND_TANK, 5, 5)]);
+            let mut grid = Grid::default();
+            grid.resize(20, 20);
+            assert!(grid.set_bridge(5, 5, BridgeDeck::High, 4, Some(LandKind::Road)));
+            assert!(b.bind_terrain(grid));
+            if deck {
+                assert!(b.set_unit_on_bridge(1, true));
+            }
+            world.observe(&b, |_| Some(("Tank", false)), &owners);
+            assert_eq!(world.matches(0, 1, -1, Some(0)), deck);
+        }
+    }
+
+    #[test]
     fn move_into_cell_tag_pulses_and_repeat_can_reenter() {
         let (secs, ids) = map_enter();
         let mut world = WorldEvents::new(&secs, &ids);
@@ -1856,6 +1942,25 @@ mod tests {
         let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 5, 5)]);
         world.observe(&b, |_| Some(("E1", false)), &owners);
         assert!(world.matches(0, 1, -1, None));
+    }
+
+    #[test]
+    fn campaign_profile_selects_extended_entry_for_the_same_overflight() {
+        use rera21_profiles::classic;
+        let (mut sections, _) = map_enter();
+        sections.insert("Triggers".into(), vec![("trigA".into(), "House,<none>,n,0,1,1,1,0".into())]);
+        sections.insert("Events".into(), vec![("trigA".into(), "1,59,0,-1".into())]);
+        sections.insert("Actions".into(), vec![("trigA".into(), "1,46,0,0,0,0,0,0,A".into())]);
+        for (profile, allowed) in [(classic::RA2, false), (classic::YURI, true)] {
+            let mut m = Mission::new(&sections);
+            m.bind_campaign_profile(&profile.module);
+            for (tick, x) in [(0, 4), (1, 5)] {
+                let b = battle(vec![unit(1, SIDE_PLAYER, KIND_TANK, x, 5)]);
+                m.observe_world(&b, |_| Some(("Air", true)));
+                m.advance(tick);
+            }
+            assert_eq!(m.input_locked(), allowed, "{}", profile.id);
+        }
     }
 
     #[test]

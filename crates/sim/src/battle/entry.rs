@@ -676,6 +676,7 @@ impl Battle {
             self.clear_maneuver(ui);
             self.agents[ui].retaliate = false;
             self.agents[ui].path_outside = !playable;
+            self.agents[ui].outside_source = super::MoveSource::Automatic;
             self.agents[ui].engineer_target = None;
             self.agents[ui].garrison_target = None;
 

@@ -1036,7 +1036,14 @@ impl Battle {
         {
             return true;
         }
-        self.hostile(self.units[attacker].side, self.units[target].side)
+        let command = &self.agents[attacker];
+        if self.campaign && command.explicit_fire == Some(super::ExplicitFire::Shared)
+            && !command.retaliate
+            && matches!(command.order, super::Order::Attack { target: id } if id == self.units[target].id)
+        {
+            return self.player_controls_at(attacker) && self.hostile_contact(attacker, target);
+        }
+        self.hostile_contact(attacker, target)
     }
 
     /// Note a combat kill for organic XP. Credits each victim at most once until cull.

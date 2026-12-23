@@ -1,4 +1,4 @@
-//! Bounded CreateTeam / DestroyTeam recruiter for campaign missions.
+//! CreateTeam / DestroyTeam recruiter for campaign missions.
 //! Recruits living non-building map units by TeamType House + TaskForce counts;
 //! never spawns. Script launch goes through `scripts::Teams::{start,attach}`.
 //!
@@ -35,7 +35,7 @@ struct TeamSpec {
     house_slot: usize,
     task_force: Vec<TaskEntry>,
     full: bool,
-    /// Authored Max; `<= 0` behaves as capacity 1 for deferred creates.
+    /// Automatic creation quota. Negative means unlimited. Explicit actions bypass it.
     max: i32,
     recruiter: bool,
     base_defense: bool,
@@ -67,6 +67,14 @@ struct Request {
     born_seq: u32,
 }
 
+/// A passenger is unavailable to other teams until its flight finishes forming.
+/// A command can take ownership during the gap between individual landings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AirClaim {
+    Assigned,
+    Detached,
+}
+
 /// Pending CreateTeam / DestroyTeam scheduler over existing battle units.
 pub(super) struct Recruiter {
     teams: HashMap<String, TeamSpec>,
@@ -78,8 +86,10 @@ pub(super) struct Recruiter {
     type_names: Vec<String>,
     /// Reserved unit → owning request index into `requests`.
     reserved: HashMap<u32, usize>,
+    /// Unlike request slots, these claims survive request list rebuilds.
+    air_claims: HashMap<u32, AirClaim>,
     requests: Vec<Request>,
-    /// CreateTeam intents waiting for Max capacity (FIFO).
+    /// Accepted creation intents in action order, one entry per instance.
     waiting: VecDeque<String>,
     /// Parallel birth seq for `waiting` (same length; capacity reused).
     waiting_born: VecDeque<u32>,
@@ -99,6 +109,8 @@ pub(super) struct Recruiter {
     team_defense_scratch: Vec<u32>,
     /// Reused pick / autocreate buffers (capacity preserved).
     scratch_picks: Vec<u32>,
+    /// Live roster buckets, ordered by id and reused across simulation steps.
+    candidates: HashMap<(usize, u32), Vec<u32>>,
     scratch_queue: Vec<String>,
     /// Aggregated missing TaskForce `(type_idx, count)` for production houses.
     production_needs: Vec<(u32, u16)>,
@@ -213,6 +225,7 @@ impl Recruiter {
             type_index,
             type_names,
             reserved: HashMap::new(),
+            air_claims: HashMap::new(),
             requests: Vec::new(),
             waiting: VecDeque::new(),
             waiting_born: VecDeque::new(),
@@ -225,6 +238,7 @@ impl Recruiter {
             team_total_scratch: Vec::new(),
             team_defense_scratch: Vec::new(),
             scratch_picks: Vec::new(),
+            candidates: HashMap::new(),
             scratch_queue: Vec::new(),
             production_needs: Vec::new(),
             production_need_scratch: HashMap::new(),
@@ -288,8 +302,8 @@ impl Recruiter {
         self.ai.set_difficulty(diff);
     }
 
-    pub(super) fn configure_ai_general(&mut self, sections: &Sections) {
-        self.ai.configure_general(sections);
+    pub(super) fn set_require_both_defense_teams(&mut self, required: bool) {
+        self.ai.set_require_both_defense_teams(required);
     }
 
     pub(super) fn observe_ai_house(&mut self, house: &str, obs: HouseObs) {
@@ -331,28 +345,50 @@ impl Recruiter {
         self.type_names.get(type_idx as usize).map(String::as_str)
     }
 
+    /// Trigger actions are ordered. Each explicit creation requests a distinct
+    /// team, even if its members will only become available on a later tick.
     pub(super) fn queue(&mut self, kind: u32, team_id: &str) {
         let key = normalize(team_id);
-        if key.is_empty() || is_none(team_id) {
+        if key.is_empty() || is_none(&key) {
             return;
         }
         match kind {
-            ACT_CREATE_TEAM => {
-                if !self.teams.contains_key(&key) {
-                    return;
+            ACT_CREATE_TEAM if self.teams.contains_key(&key) => self.enqueue_instance(key),
+            ACT_DESTROY_TEAM => {
+                // Discard only earlier creations. Live groups and reservations
+                // are released once the battle and script state are available.
+                let before = self.waiting.len();
+                let mut keys = self.waiting.iter();
+                self.waiting_born.retain(|_| keys.next() != Some(&key));
+                self.waiting.retain(|k| k != &key);
+                for _ in self.waiting.len()..before {
+                    self.record_team_outcome(&key, false);
                 }
-                if self.waiting.iter().any(|k| k == &key) {
-                    return;
+                if !self.cancels.contains(&key) {
+                    self.cancels.push(key);
                 }
-                let born = self.next_born_seq();
-                self.waiting.push_back(key);
-                self.waiting_born.push_back(born);
-            }
-            ACT_DESTROY_TEAM if !self.cancels.iter().any(|k| k == &key) => {
-                self.cancels.push(key);
             }
             _ => {}
         }
+    }
+
+    /// AI picks and periodic scans can both request the same type this pass.
+    /// They share the quota and never enqueue a duplicate or undo a cancellation.
+    fn queue_automatic(&mut self, key: String, scripted: &Teams) {
+        let Some(spec) = self.teams.get(&key) else { return };
+        if self.cancels.contains(&key)
+            || self.waiting.contains(&key)
+            || !self.has_automatic_capacity(&key, spec, scripted)
+        {
+            return;
+        }
+        self.enqueue_instance(key);
+    }
+
+    fn enqueue_instance(&mut self, key: String) {
+        let born = self.next_born_seq();
+        self.waiting.push_back(key);
+        self.waiting_born.push_back(born);
     }
 
     fn next_born_seq(&mut self) -> u32 {
@@ -390,7 +426,9 @@ impl Recruiter {
         self.scratch_ids.sort_unstable();
         self.scratch_ids.dedup();
         self.unit_types
-            .retain(|id, _| self.scratch_ids.binary_search(id).is_ok());
+            // A lost reservation still needs its type to restore the missing
+            // task-force slot in prune_lost before the next recruitment pass.
+            .retain(|id, _| self.scratch_ids.binary_search(id).is_ok() || self.reserved.contains_key(id));
         for i in 0..self.scratch_ids.len() {
             let id = self.scratch_ids[i];
             if self.unit_types.contains_key(&id) {
@@ -409,8 +447,19 @@ impl Recruiter {
         }
     }
 
+    pub(super) fn claim_air_member(&mut self, id: u32) {
+        self.air_claims.insert(id, AirClaim::Assigned);
+    }
+
+    pub(super) fn take_air_member(&mut self, id: u32) -> bool {
+        self.air_claims.remove(&id) == Some(AirClaim::Assigned)
+    }
+
     pub(super) fn detach(&mut self, ids: &[u32]) {
         for &id in ids {
+            if let Some(claim) = self.air_claims.get_mut(&id) {
+                *claim = AirClaim::Detached;
+            }
             let Some(req_idx) = self.reserved.remove(&id) else {
                 continue;
             };
@@ -454,8 +503,12 @@ impl Recruiter {
         self.run_autocreate(battle.tick_count(), scripted);
         self.apply_cancels(battle, scripted);
         self.prune_lost(battle, owner_by_unit, house_pop_index);
-        self.promote_waiting(battle, scripted, owner_by_unit, house_pop_index);
-        self.progress_requests(battle, scripted, owner_by_unit, house_pop_index);
+        if !self.requests.is_empty() || !self.waiting.is_empty() {
+            self.index_candidates(battle, owner_by_unit);
+            // Give earlier incomplete instances first claim on newly available units.
+            self.progress_requests(battle, scripted, house_pop_index);
+            self.promote_waiting(battle, scripted, house_pop_index);
+        }
         self.rebuild_production_needs(under_construction);
     }
 
@@ -525,12 +578,19 @@ impl Recruiter {
                 self.house_order.swap(i, best);
             }
         }
-        // One name per population slot (first after slot/name sort).
+        // Each slot keeps its declared house. A country alias can sort before
+        // the house name used by campaign actions and recruitment requests.
         let mut write = 0usize;
         let mut last_slot = usize::MAX;
         for i in 0..n {
             let slot = self.house_slots[i];
             if slot == last_slot {
+                if write > 0
+                    && self.ai.is_declared_house(&self.house_order[i])
+                    && !self.ai.is_declared_house(&self.house_order[write - 1])
+                {
+                    self.house_order.swap(i, write - 1);
+                }
                 continue;
             }
             last_slot = slot;
@@ -601,7 +661,10 @@ impl Recruiter {
         // B: pending requests by index (borrow team_key in place).
         let n_req = self.requests.len();
         for i in 0..n_req {
-            self.accumulate_named_team_counts_i(true, i, 1, n_slots);
+            // Augment requests refer to groups already counted as active.
+            if self.requests[i].mode == Mode::Forming {
+                self.accumulate_named_team_counts_i(true, i, 1, n_slots);
+            }
         }
         // C: waiting queue by index.
         let n_wait = self.waiting.len();
@@ -652,7 +715,7 @@ impl Recruiter {
         // Index + clone team_id so queue can mutably borrow self without holding last_picks.
         for i in 0..self.last_picks.len() {
             let team_id = self.last_picks[i].team_id.clone();
-            self.queue(ACT_CREATE_TEAM, &team_id);
+            self.queue_automatic(team_id, scripted);
         }
     }
 
@@ -951,21 +1014,14 @@ impl Recruiter {
             if !self.ai.autocreate_active(&spec.house) {
                 continue;
             }
-            if !self.has_deferred_capacity(team_key, spec, scripted) {
-                continue;
-            }
-            if self.waiting.iter().any(|k| k == team_key) {
-                continue;
-            }
             self.scratch_queue.push(team_key.clone());
         }
         self.scratch_queue.sort();
-        let queued = std::mem::take(&mut self.scratch_queue);
-        for team_key in &queued {
-            self.queue(ACT_CREATE_TEAM, team_key);
+        let mut queued = std::mem::take(&mut self.scratch_queue);
+        for team_key in queued.drain(..) {
+            self.queue_automatic(team_key, scripted);
         }
         self.scratch_queue = queued;
-        self.scratch_queue.clear();
     }
 
     fn apply_cancels(&mut self, battle: &mut Battle, scripted: &mut Teams) {
@@ -974,29 +1030,15 @@ impl Recruiter {
         }
         let cancels = std::mem::take(&mut self.cancels);
         for team_key in cancels {
-            // Pending waiting/requests each register a failure; live groups report
-            // via release_team (Success latch). Avoid double-counting instances.
-            let pending_n = self.waiting.iter().filter(|k| *k == &team_key).count()
-                + self
-                    .requests
-                    .iter()
-                    .filter(|r| r.team_key == team_key)
-                    .count();
-            // Keep waiting_born aligned with waiting while dropping this TeamType.
-            let mut wi = 0usize;
-            while wi < self.waiting.len() {
-                if self.waiting[wi] == team_key {
-                    self.waiting.remove(wi);
-                    if wi < self.waiting_born.len() {
-                        self.waiting_born.remove(wi);
-                    }
-                } else {
-                    wi = wi.saturating_add(1);
-                }
-            }
+            // Live groups, including those receiving more members, report once
+            // through release_team. Only independent forming teams remain.
+            let mut pending_n = 0;
             self.scratch_ids.clear();
             for (idx, req) in self.requests.iter().enumerate() {
                 if req.team_key == team_key {
+                    if req.mode == Mode::Forming {
+                        pending_n += 1;
+                    }
                     self.scratch_ids.push(idx as u32);
                 }
             }
@@ -1054,45 +1096,27 @@ impl Recruiter {
 
     fn promote_waiting(
         &mut self,
-        battle: &mut Battle,
+        battle: &Battle,
         scripted: &mut Teams,
-        owner_by_unit: &HashMap<u32, usize>,
         house_pop_index: &HashMap<String, usize>,
     ) {
         while let Some(team_key) = self.waiting.front().cloned() {
             let born_front = self.waiting_born.front().copied().unwrap_or(0);
-            // Borrow fields without cloning the whole TeamSpec / task_force vec.
-            let (house_key, full, recruiter, max) = {
-                let Some(spec) = self.teams.get(&team_key) else {
-                    let _ = self.pop_waiting_front();
-                    continue;
-                };
-                (
-                    spec.house.clone(),
-                    spec.full,
-                    spec.recruiter,
-                    spec.max,
-                )
-            };
-            let Some(&house_slot) = house_pop_index.get(&house_key) else {
+            let Some(spec) = self.teams.get(&team_key) else {
                 let _ = self.pop_waiting_front();
                 continue;
             };
-
-            let mut remaining = {
-                let Some(spec) = self.teams.get(&team_key) else {
-                    let _ = self.pop_waiting_front();
-                    continue;
-                };
-                remaining_from_task_force(&spec.task_force)
+            let Some(&house_slot) = house_pop_index.get(&spec.house) else {
+                let _ = self.pop_waiting_front();
+                continue;
             };
+            let (full, recruiter) = (spec.full, spec.recruiter);
+            let mut remaining = remaining_from_task_force(&spec.task_force);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
             picks.clear();
             self.pick_candidates(
-                battle,
                 scripted,
-                owner_by_unit,
                 house_slot,
                 (&remaining, &[]),
                 &mut picks,
@@ -1132,20 +1156,8 @@ impl Recruiter {
                 continue;
             }
 
-            // Defer: occupy a Max pending slot, or wait at the front.
-            let deferred_ok = {
-                let active = scripted.active_count(&team_key);
-                let pending = self
-                    .requests
-                    .iter()
-                    .filter(|r| r.team_key == team_key)
-                    .count();
-                active.saturating_add(pending) < pending_cap(max)
-            };
-            if !deferred_ok {
-                self.scratch_picks = picks;
-                break;
-            }
+            // Admission is final. Reserve partial picks for this instance
+            // without blocking unrelated teams queued behind it.
             let _ = self.pop_waiting_front();
             let req_idx = self.requests.len();
             // Copy ids into the request so scratch_picks keeps its capacity.
@@ -1173,33 +1185,26 @@ impl Recruiter {
 
     fn progress_requests(
         &mut self,
-        battle: &mut Battle,
+        battle: &Battle,
         scripted: &mut Teams,
-        owner_by_unit: &HashMap<u32, usize>,
         house_pop_index: &HashMap<String, usize>,
     ) {
         let mut idx = 0usize;
         while idx < self.requests.len() {
-            let team_key = self.requests[idx].team_key.clone();
-            let (house_key, full, recruiter) = {
-                let Some(spec) = self.teams.get(&team_key) else {
-                    self.remove_request(idx);
-                    continue;
-                };
-                (spec.house.clone(), spec.full, spec.recruiter)
-            };
-            let Some(&house_slot) = house_pop_index.get(&house_key) else {
+            let Some(spec) = self.teams.get(&self.requests[idx].team_key) else {
                 self.remove_request(idx);
                 continue;
             };
-
+            let Some(&house_slot) = house_pop_index.get(&spec.house) else {
+                self.remove_request(idx);
+                continue;
+            };
+            let (full, recruiter) = (spec.full, spec.recruiter);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
             picks.clear();
             self.pick_candidates(
-                battle,
                 scripted,
-                owner_by_unit,
                 house_slot,
                 (&self.requests[idx].remaining, &self.requests[idx].pending),
                 &mut picks,
@@ -1240,7 +1245,7 @@ impl Recruiter {
                     } else {
                         born
                     };
-                    let group = scripted.start_with_born(&team_key, side, born);
+                    let group = scripted.start_with_born(&self.requests[idx].team_key, side, born);
                     for &id in &members {
                         scripted.attach(group, id);
                     }
@@ -1251,13 +1256,11 @@ impl Recruiter {
                         idx = idx.saturating_add(1);
                     } else {
                         self.remove_request(idx);
-                        self.promote_waiting(battle, scripted, owner_by_unit, house_pop_index);
                     }
                 }
                 Mode::Augment { group } => {
                     if group == 0 || !scripted.group_alive(group) {
                         self.remove_request(idx);
-                        self.promote_waiting(battle, scripted, owner_by_unit, house_pop_index);
                         continue;
                     }
                     let members = std::mem::take(&mut self.requests[idx].pending);
@@ -1267,7 +1270,6 @@ impl Recruiter {
                     }
                     if complete {
                         self.remove_request(idx);
-                        self.promote_waiting(battle, scripted, owner_by_unit, house_pop_index);
                     } else {
                         idx = idx.saturating_add(1);
                     }
@@ -1276,63 +1278,56 @@ impl Recruiter {
         }
     }
 
-    /// Stable id order via `battle.units()` (sorted by id).
-    fn pick_candidates(
-        &self,
-        battle: &Battle,
-        scripted: &Teams,
-        owner_by_unit: &HashMap<u32, usize>,
-        house_slot: usize,
-        slots: (&[(u32, u16)], &[u32]),
-        out: &mut Vec<u32>,
-    ) {
-        let (remaining, already) = slots;
-        let mut need: Vec<(u32, u16)> = remaining.iter().copied().filter(|&(_, c)| c > 0).collect();
-        if need.is_empty() {
-            return;
+    fn index_candidates(&mut self, battle: &Battle, owners: &HashMap<u32, usize>) {
+        for ids in self.candidates.values_mut() {
+            ids.clear();
         }
         for unit in battle.units() {
             if unit.hp <= 0 || unit.kind == KIND_BASE {
                 continue;
             }
-            // Boarded units leave the roster; skip any still-visible cargo edge.
-            if battle.is_carried(unit.id) {
-                continue;
-            }
-            if owner_by_unit.get(&unit.id).copied() != Some(house_slot) {
-                continue;
-            }
-            if scripted.busy(unit.id) {
-                continue;
-            }
-            if self.reserved.contains_key(&unit.id) {
-                continue;
-            }
-            if already.contains(&unit.id) || out.contains(&unit.id) {
-                continue;
-            }
-            let Some(&type_idx) = self.unit_types.get(&unit.id) else {
-                continue;
-            };
-            let Some(slot) = need.iter_mut().find(|(t, c)| *t == type_idx && *c > 0) else {
-                continue;
-            };
-            slot.1 = slot.1.saturating_sub(1);
-            out.push(unit.id);
-            if need.iter().all(|&(_, c)| c == 0) {
-                break;
+            let Some(&kind) = self.unit_types.get(&unit.id) else { continue };
+            let Some(&owner) = owners.get(&unit.id) else { continue };
+            if !battle.is_carried(unit.id) && !self.air_claims.contains_key(&unit.id) {
+                self.candidates.entry((owner, kind)).or_default().push(unit.id);
             }
         }
     }
 
-    fn has_deferred_capacity(&self, team_key: &str, spec: &TeamSpec, scripted: &Teams) -> bool {
+    fn pick_candidates(
+        &self,
+        scripted: &Teams,
+        house_slot: usize,
+        slots: (&[(u32, u16)], &[u32]),
+        out: &mut Vec<u32>,
+    ) {
+        let (remaining, already) = slots;
+        // TaskForce slots are already merged by type. Each bucket is in
+        // roster order. Reservations may change between consecutive claims.
+        for &(kind, count) in remaining {
+            if count == 0 { continue; }
+            let Some(ids) = self.candidates.get(&(house_slot, kind)) else { continue };
+            let eligible = ids.iter().copied().filter(|id| {
+                !self.reserved.contains_key(id) && !scripted.busy(*id) && !already.contains(id)
+            });
+            out.extend(eligible.take(usize::from(count)));
+        }
+        if remaining.len() > 1 {
+            out.sort_unstable();
+        }
+    }
+
+    fn has_automatic_capacity(&self, team_key: &str, spec: &TeamSpec, scripted: &Teams) -> bool {
+        if spec.max < 0 {
+            return true;
+        }
         let active = scripted.active_count(team_key);
-        let pending = self
+        let forming = self
             .requests
             .iter()
-            .filter(|r| r.team_key == team_key)
+            .filter(|r| r.mode == Mode::Forming && r.team_key == team_key)
             .count();
-        active.saturating_add(pending) < pending_cap(spec.max)
+        active.saturating_add(forming) < spec.max as usize
     }
 
     fn remove_request(&mut self, idx: usize) {
@@ -1368,11 +1363,6 @@ impl Recruiter {
         self.type_index.insert(key, idx);
         Some(idx)
     }
-}
-
-fn pending_cap(max: i32) -> usize {
-    let m = if max == 0 { 1 } else { max };
-    m.max(1) as usize
 }
 
 fn remaining_from_task_force(entries: &[TaskEntry]) -> Vec<(u32, u16)> {
@@ -1549,6 +1539,30 @@ mod tests {
         map
     }
 
+    #[test]
+    fn shared_country_keeps_declared_names_and_first_registered_action_owner() {
+        let rules = sections(&[("Countries", &[("0", "Common")])]);
+        let map = sections(&[
+            ("Houses", &[("0", "Zulu"), ("1", "North")]),
+            ("Zulu", &[("Country", "Common")]),
+            ("North", &[("Country", "Common")]),
+        ]);
+        let by_country = super::super::countries::resolve(&map, Some(&rules)).unwrap();
+        assert_eq!(by_country[&0], "ZULU");
+        let mut recruiter = Recruiter::with_rules(&map, Some(&rules));
+        for alias_slot in [0, 1] {
+            let population = HashMap::from([
+                ("COMMON".to_owned(), alias_slot),
+                ("NORTH".to_owned(), 0),
+                ("ZULU".to_owned(), 1),
+            ]);
+            recruiter.refresh_house_order(&population);
+            assert_eq!(recruiter.house_order_keys(), ["NORTH", "ZULU"]);
+            assert_eq!(recruiter.house_order_slots(), [0, 1]);
+            assert_eq!(recruiter.house_order_keys()[1], by_country[&0]);
+        }
+    }
+
     fn unit(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
         Unit {
             id,
@@ -1620,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_teams_keep_fifo_order_and_reject_duplicates() {
+    fn automatic_teams_keep_fifo_order_and_reject_duplicate_polls() {
         let mut secs = catalog_two_houses(false, 1);
         for i in 0..129 {
             let team = format!("T{i}");
@@ -1629,13 +1643,203 @@ mod tests {
             secs.get_mut("TeamTypes").unwrap().push(((i + 2).to_string(), team));
         }
         let mut recruiter = Recruiter::new(&secs);
+        let scripted = Teams::new(&secs);
         for i in 0..129 {
-            recruiter.queue(ACT_CREATE_TEAM, &format!("T{i}"));
+            recruiter.queue_automatic(format!("T{i}"), &scripted);
         }
-        recruiter.queue(ACT_CREATE_TEAM, "T12");
+        recruiter.queue_automatic("T12".into(), &scripted);
         assert_eq!(recruiter.waiting.len(), 129);
         assert_eq!(recruiter.waiting_born.len(), 129);
         assert_eq!(recruiter.waiting.back().map(String::as_str), Some("T128"));
+    }
+
+    #[test]
+    fn repeated_creates_transfer_and_flash_distinct_members_then_recruit_again() {
+        use super::super::{flashes::Flashes, scripts::ScriptFx};
+        let mut secs = catalog_two_houses(false, 3);
+        secs.insert("tf".into(), vec![("0".into(), "1,E1".into())]);
+        secs.insert("sc".into(), vec![("0".into(), "20,2".into()), ("1".into(), "50,9".into())]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        owners.insert(3, 0);
+        owners.insert(4, 0);
+        let mut battle = campaign_battle(
+            (1..=4).map(|id| unit(id, SIDE_PLAYER, KIND_INFANTRY, id as i32, 3)).collect(),
+        );
+        rec.observe(&battle, |_| Some(("E1", false)));
+        for name in ["allyTeam", "ALLYTEAM", "allyTeam"] {
+            rec.queue(ACT_CREATE_TEAM, name);
+        }
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.active_count("allyTeam"), 3);
+        assert_eq!(teams.members_for_flash("allyTeam"), [1, 2, 3]);
+        assert!(rec.reserved.is_empty() && rec.requests.is_empty());
+
+        let mut flashes = Flashes::new();
+        let tick = battle.tick_count();
+        teams.tick_with_targets(
+            &mut battle,
+            &mut HashMap::new(),
+            &HashMap::new(),
+            &mut ScriptFx {
+                owner_by_unit: &mut owners,
+                flashes: &mut flashes,
+                cues: &mut Vec::new(),
+                cue_seq: &mut 0,
+                tick,
+                house_by_id: &HashMap::from([(2, "RUSSIANS".into())]),
+                house_pop_index: &houses,
+                player_keys: &HashSet::new(),
+                ally_keys: &HashSet::new(),
+                deploy: None,
+                support: None,
+            },
+        );
+        for id in 1..=3 {
+            assert_eq!(owners[&id], 1);
+            assert_eq!(flashes.flash_until(id), tick + 9);
+        }
+        assert_eq!(owners[&4], 0);
+        assert_eq!(flashes.flash_until(4), 0);
+
+        rec.queue(ACT_DESTROY_TEAM, "allyTeam");
+        for _ in 0..3 {
+            rec.queue(ACT_CREATE_TEAM, "enemyTeam");
+        }
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.active_count("allyTeam"), 0);
+        assert_eq!(teams.active_count("enemyTeam"), 3);
+        assert_eq!(teams.members_for_flash("enemyTeam"), [1, 2, 3]);
+        assert!(!teams.busy(4));
+    }
+
+    #[test]
+    fn candidate_buckets_preserve_roster_order_across_types_and_repeated_slots() {
+        let mut secs = catalog_two_houses(true, 1);
+        secs.insert("tf".into(), vec![
+            ("0".into(), "1,E2".into()),
+            ("1".into(), "1,E1".into()),
+            ("2".into(), "1,E2".into()),
+        ]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        owners.insert(3, 0);
+        owners.insert(4, 0);
+        let mut battle = campaign_battle(
+            (1..=4).map(|id| unit(id, SIDE_PLAYER, KIND_INFANTRY, id as i32, 3)).collect(),
+        );
+        rec.observe(&battle, |id| Some((if id == 1 { "E1" } else { "E2" }, false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.members_for_flash("allyTeam"), [1, 2, 3]);
+        assert!(!teams.busy(4));
+    }
+
+    #[test]
+    fn explicit_instances_reserve_independently_and_cancel_only_earlier_work() {
+        let secs = catalog_two_houses(true, 1);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        owners.insert(3, 0);
+        owners.insert(4, 0);
+        rec.set_production("Greece", true);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(rec.requests.len(), 2);
+        assert_eq!(rec.reserved.get(&1), Some(&0));
+        assert_eq!(rec.production_needs(), &[(rec.type_index["E1"], 3)]);
+        rec.queue_automatic("ALLYTEAM".into(), &teams);
+        assert!(rec.waiting.is_empty());
+
+        // Lost reservations return their slot. Two replacements fill the
+        // first team, and the third remains reserved by the second team.
+        let mut battle = campaign_battle(vec![
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+            unit(4, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+        ]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.active_count("allyTeam"), 1);
+        assert_eq!(teams.members_for_flash("allyTeam"), [2, 3]);
+        assert_eq!(rec.reserved, HashMap::from([(4, 0)]));
+        assert_eq!(rec.production_needs(), &[(rec.type_index["E1"], 1)]);
+
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.queue(ACT_DESTROY_TEAM, "allyTeam");
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.queue_automatic("ALLYTEAM".into(), &teams);
+        assert_eq!(rec.waiting.len(), 1);
+        assert_eq!(rec.waiting_born.len(), 1);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.active_count("allyTeam"), 1);
+        assert_eq!(teams.members_for_flash("allyTeam"), [2, 3]);
+        assert!(rec.reserved.is_empty() && rec.requests.is_empty());
+        assert!(rec.production_needs().is_empty());
+        assert!(!teams.busy(4));
+    }
+
+    #[test]
+    fn automatic_quota_counts_a_partial_live_team_only_once() {
+        for (max, expected) in [(0, 0), (1, 0), (2, 1), (-1, 1)] {
+            let mut secs = catalog_two_houses(false, max);
+            let team = secs.get_mut("allyTeam").unwrap();
+            team.push(("Recruiter".into(), "yes".into()));
+            team.push(("Autocreate".into(), "yes".into()));
+            let mut rec = Recruiter::new(&secs);
+            let mut teams = Teams::new(&secs);
+            let (owners, houses) = owners_two_houses();
+            let mut battle = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)]);
+            rec.observe(&battle, |_| Some(("E1", false)));
+            rec.queue(ACT_CREATE_TEAM, "allyTeam");
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            assert_eq!(teams.active_count("allyTeam"), 1);
+            assert!(matches!(rec.requests[0].mode, Mode::Augment { .. }));
+            rec.set_autocreate("Greece", true);
+            rec.run_autocreate(90, &teams);
+            rec.queue_automatic("ALLYTEAM".into(), &teams);
+            assert_eq!(rec.waiting.len(), expected, "Max={max}");
+            rec.queue(ACT_DESTROY_TEAM, "allyTeam");
+            rec.run_autocreate(180, &teams);
+            assert!(rec.waiting.is_empty());
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            assert_eq!(teams.active_count("allyTeam"), 0);
+            assert!(rec.requests.is_empty() && !teams.busy(1));
+        }
+    }
+
+    #[test]
+    fn team_airlift_reservations_survive_request_rebuild_and_command_takeover() {
+        let secs = catalog_two_houses(true, 1);
+        let mut rec = Recruiter::new(&secs);
+        let mut scripted = Teams::new(&secs);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+        ]);
+        let names = [(1, "E1"), (2, "E1")].into_iter().collect();
+        let (owners, houses) = owners_two_houses();
+        rec.observe(&battle, resolve_map(&names));
+        rec.claim_air_member(1);
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
+        assert!(!scripted.busy(1));
+        assert!(!rec.reserved.contains_key(&1));
+        assert!(rec.reserved.contains_key(&2));
+        rec.detach(&[1]);
+        rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
+        assert!(!scripted.busy(1));
+        assert!(!rec.take_air_member(1));
+        assert!(rec.air_claims.is_empty());
+        // This unit can participate in later recruitment under the ordinary rules.
+        rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
+        assert!(scripted.busy(1) && scripted.busy(2));
     }
 
     #[test]

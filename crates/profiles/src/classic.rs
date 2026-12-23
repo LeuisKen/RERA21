@@ -104,6 +104,12 @@ pub struct ClassicRts {
     /// YR-style garrison admission (construction ready + center playable).
     /// Independent of [`Economy`]; RA2 keeps the looser CanBeOccupiedBy path.
     pub strict_garrison: bool,
+    /// Classify a pair as defensive only if both team definitions are defensive.
+    pub require_both_defense_teams: bool,
+    /// Campaign event 59 also observes units flying through a marked cell.
+    pub extended_cell_entry: bool,
+    /// Rules section that binds the canopy animation for a paradrop passenger.
+    pub parachute_section: &'static str,
     /// Opening / lobby policy for this classic-rts profile.
     pub opening: OpeningDefaults,
 }
@@ -176,6 +182,9 @@ pub const RA2: Profile<ClassicRts> = Profile {
         prefer_local_archives: &[],
         economy: Economy::Classic,
         strict_garrison: false,
+        require_both_defense_teams: true,
+        extended_cell_entry: false,
+        parachute_section: "AudioVisual",
         opening: RA2_OPENING,
     },
 };
@@ -201,6 +210,9 @@ pub const YURI: Profile<ClassicRts> = Profile {
         prefer_local_archives: &["expandmd01.mix", "localmd.mix", "loadmd.mix"],
         economy: Economy::StockResources,
         strict_garrison: true,
+        require_both_defense_teams: false,
+        extended_cell_entry: true,
+        parachute_section: "General",
         opening: YURI_OPENING,
     },
 };

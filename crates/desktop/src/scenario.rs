@@ -758,6 +758,7 @@ fn unit_dto(id: u32, side: u8, kind: u8, x: i32, y: i32) -> UnitDto {
         stride: 0,
         stride_age: 0,
         air_height: 0,
+        shared_control: false,
         flash_until: 0,
     }
 }

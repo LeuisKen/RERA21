@@ -1028,7 +1028,7 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return;
         };
-        if self.units[i].side != SIDE_PLAYER || self.units[i].hp <= 0 || !self.unit_mobile(i) {
+        if !self.player_controls_at(i) || !self.unit_mobile(i) {
             return;
         }
         self.cancel_boarding(&[id]);
@@ -1041,6 +1041,7 @@ impl Battle {
         self.agents[i].order = Order::Move { x, y };
         self.agents[i].retaliate = false;
         self.agents[i].path_outside = true;
+        self.agents[i].outside_source = super::MoveSource::Player;
         self.agents[i].maneuver = Maneuver::None;
         self.agents[i].sleeping = false;
         self.agents[i].hunting = false;
@@ -1071,7 +1072,8 @@ impl Battle {
         }
         if !force {
             // Ordinary attack: must be hostile under overlay-aware check.
-            if !self.orders_hostile(SIDE_PLAYER, self.units[ti].side) {
+            let Some(ui) = self.index_of(id) else { return false };
+            if !self.hostile_contact(ui, ti) {
                 return false;
             }
             self.attack(&[id], target);
@@ -1087,7 +1089,7 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return;
         };
-        if self.units[i].side != SIDE_PLAYER || self.units[i].hp <= 0 {
+        if !self.player_controls_at(i) {
             return;
         }
         let Some(ti) = self.index_of(target) else {
@@ -1103,7 +1105,7 @@ impl Battle {
         };
         self.agents[i].garrison_target = None;
         self.assign_explicit_attack(i, target);
-        self.agents[i].directed_side = Some(self.units[ti].side);
+        self.agents[i].explicit_fire = Some(super::ExplicitFire::Forced(self.units[ti].side));
         self.agents[i].sleeping = false;
         self.agents[i].hunting = false;
     }
@@ -1348,8 +1350,7 @@ impl Battle {
     fn living_player(&self, id: u32) -> bool {
         match self.index_of(id) {
             Some(i) => {
-                let u = self.units[i];
-                u.side == SIDE_PLAYER && u.hp > 0 && self.agents[i].motion.bridge_fall == 0
+                self.player_controls_at(i) && self.agents[i].motion.bridge_fall == 0
                     && !self.parachuting_at(i)
                     && !self.offline_at(i) && !self.grip_blocks_action(i) && !self.carried_by_magnet(id)
             }

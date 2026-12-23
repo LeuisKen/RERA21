@@ -407,6 +407,7 @@ where
             stride: 0,
             stride_age: 0,
             air_height: 0,
+            shared_control: false,
             flash_until: 0,
         });
         placements.push((c.section, c.order, id, c.facing));

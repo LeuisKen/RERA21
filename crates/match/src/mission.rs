@@ -9,6 +9,8 @@
 //! `flash_until` are `pub(crate)` for the match battle loop.
 
 mod actions;
+mod airlift;
+pub use airlift::AirInsertion;
 mod conditions;
 mod construction;
 mod countries;
@@ -46,6 +48,8 @@ pub struct Arrival {
     pub count: u16,
     /// Scripted team instance from `Teams::start_arrival`; `0` means no script.
     pub group: u32,
+    /// An airborne task force stays together on one transport until release.
+    pub airlift: Option<Box<AirInsertion>>,
 }
 
 /// Queued shroud change from trigger actions 16 / 17 / 18 / 51 / 101.
@@ -124,6 +128,8 @@ pub struct Mission {
     /// Map declarations are directional. Transfer them to the simulation
     /// once, before the first mission action or boarding request.
     initial_house_links: Vec<(u32, u32)>,
+    /// Explicit campaign command permissions, independent of alliances and ownership.
+    controlled_house_slots: Vec<u32>,
     /// Living unit / building counts and whether the house ever appeared on-map.
     house_pops: Vec<HousePop>,
     /// Unit id → house population slot from `register_owner` / side-0 default.
@@ -228,6 +234,10 @@ struct TeamDef {
     task_force: String,
     waypoint: Option<u32>,
     transport_waypoint: Option<u32>,
+    drop_pod: bool,
+    use_transport_origin: bool,
+    veteran_percent: u32,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -376,6 +386,7 @@ impl Mission {
         // ("Greeks") matches house_by_id ("Greece") without per-frame string work.
         let mut house_pop_index = HashMap::new();
         let mut house_pops = Vec::new();
+        let mut controlled_house_slots = Vec::new();
         let mut house_keys: Vec<&String> = house_meta.keys().collect();
         house_keys.sort();
         // Reserve every explicit house before binding country aliases. Two
@@ -386,6 +397,9 @@ impl Mission {
         for key in house_keys {
             let idx = house_pop_index[key];
             if let Some(meta) = house_meta.get(key) {
+                if meta.player_control {
+                    controlled_house_slots.push(idx as u32);
+                }
                 for alias in &meta.aliases {
                     house_pop_index.entry(alias.clone()).or_insert(idx);
                 }
@@ -602,6 +616,7 @@ impl Mission {
             house_by_id,
             house_pop_index,
             initial_house_links,
+            controlled_house_slots,
             house_pops,
             owner_by_unit: HashMap::new(),
             basic_player_idx,
@@ -666,7 +681,6 @@ impl Mission {
             .recruits
             .set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
         if let Some(rules) = rule_sections {
-            mission.recruits.configure_ai_general(rules);
             mission.load_rule_type_caches(rules);
         }
         mission.resync_recruits_control();
@@ -1218,6 +1232,7 @@ impl Mission {
             self.basic_player_idx.map(|i| i as u32),
             mem::take(&mut self.initial_house_links),
         );
+        battle.set_mission_controlled_houses(self.controlled_house_slots.iter().copied());
         for (&id, &slot) in &self.owner_by_unit {
             battle.assign_mission_house(id, slot as u32);
         }
@@ -1539,6 +1554,7 @@ impl Mission {
         &mut self,
         team_raw: &str,
         action_wp: Option<u32>,
+        chrono: bool,
         arrivals: &mut Vec<Arrival>,
     ) -> bool {
         let team_id = team_raw.trim();
@@ -1549,7 +1565,9 @@ impl Mission {
             return false;
         };
         let tf_key = normalize(&team.task_force);
-        let Some(wp) = action_wp.or(team.waypoint).or(team.transport_waypoint) else {
+        let by_air = team.drop_pod && !chrono;
+        let fallback = (!team.use_transport_origin && !by_air).then_some(team.transport_waypoint).flatten();
+        let Some(wp) = action_wp.or(team.waypoint).or(fallback) else {
             return false;
         };
         let Some(&(x, y)) = self.waypoints.get(&wp) else {
@@ -1557,6 +1575,14 @@ impl Mission {
         };
         let owner = team.house.clone();
         let side = self.side_of(&owner);
+        if by_air {
+            let Some(entries) = self.task_forces.get(&tf_key) else { return false };
+            let Some(arrival) = self.air_insertion(team_id, team, entries, (x, y), side) else {
+                return false;
+            };
+            arrivals.push(arrival);
+            return true;
+        }
         // Validate without cloning the TaskForce; re-borrow after `scripted.start_arrival`.
         match self.task_forces.get(&tf_key) {
             Some(entries) if !entries.is_empty() => {}
@@ -1581,6 +1607,7 @@ impl Mission {
                 y,
                 count: entry.count,
                 group,
+                airlift: None,
             });
         }
         arrivals.len() > before
@@ -1790,6 +1817,7 @@ impl Mission {
 struct HouseMeta {
     aliases: Vec<String>,
     allies: Vec<String>,
+    player_control: bool,
 }
 
 struct SectionIndex<'a> {
@@ -1813,7 +1841,9 @@ impl<'a> SectionIndex<'a> {
 fn read_house(index: &SectionIndex<'_>, name: &str) -> HouseMeta {
     let mut aliases = vec![normalize(name)];
     let mut allies = Vec::new();
+    let mut player_control = false;
     if let Some(entries) = index.get(name) {
+        player_control = entry(entries, "PlayerControl").is_some_and(parse_bool_flag);
         if let Some(country) = entry(entries, "Country") {
             let country = country.trim();
             if !country.is_empty() && !is_none(country) {
@@ -1836,7 +1866,7 @@ fn read_house(index: &SectionIndex<'_>, name: &str) -> HouseMeta {
             }
         }
     }
-    HouseMeta { aliases, allies }
+    HouseMeta { aliases, allies, player_control }
 }
 
 #[derive(Clone, Copy)]
@@ -1972,6 +2002,14 @@ fn read_team(index: &SectionIndex<'_>, id: &str) -> Option<TeamDef> {
         task_force,
         waypoint,
         transport_waypoint,
+        drop_pod: entry(entries, "Droppod").is_some_and(parse_bool_flag),
+        use_transport_origin: entry(entries, "UseTransportOrigin").is_some_and(parse_bool_flag),
+        veteran_percent: entry(entries, "VeteranLevel")
+            .and_then(parse_i64)
+            .unwrap_or(1)
+            .clamp(1, 3)
+            .saturating_sub(1) as u32 * 100,
+        generation: 0,
     })
 }
 
@@ -2265,6 +2303,82 @@ mod tests {
     }
 
     #[test]
+    fn campaign_control_is_per_house_even_for_allies_sharing_a_country() {
+        use rera21_sim::battle::{Battle, KIND_INFANTRY, SIDE_ALLY, SIDE_ENEMY};
+        let mut mission = Mission::new(&sections(&[
+            ("Basic", &[("Player", "Local")]),
+            ("Houses", &[("0", "Local"), ("1", "West"), ("2", "East"), ("3", "North"), ("4", "South")]),
+            ("Local", &[("PlayerControl", "no"), ("Allies", "West,East,North")]),
+            ("West", &[("Country", "Shared"), ("PlayerControl", "yes")]),
+            ("East", &[("Country", "Shared")]),
+            ("North", &[("Country", "Reserve"), ("playercontrol", "TRUE")]),
+            ("South", &[("PlayerControl", "yes"), ("Allies", "South")]),
+        ]));
+        let mut units = Vec::new();
+        for (id, name) in [(1, "Local"), (2, "West"), (3, "East"), (4, "Reserve"), (5, "South")] {
+            let side = mission.side_of(name);
+            mission.register_owner(id, name);
+            units.push(Unit { id, side, kind: KIND_INFANTRY, x: id as i32, y: 1, hp: 100 });
+        }
+        let mut b = Battle::new(6, 3, units, vec![false; 18]);
+        b.set_campaign(true);
+        mission.seed_battle_houses(&mut b);
+        assert!(b.player_controls(1));
+        assert!(b.player_controls(2));
+        assert!(!b.player_controls(3));
+        assert!(b.player_controls(4));
+        assert!(b.player_controls(5));
+        assert_ne!(b.mission_house(2), b.mission_house(3));
+        assert_eq!(b.mission_house(4), mission.house_slot("North"));
+        assert!(b.units()[1..4].iter().all(|u| u.side == SIDE_ALLY));
+        assert_eq!(b.units()[4].side, SIDE_ENEMY);
+        assert!(!mission.houses_allied("Local", "South"));
+        assert!(!mission.owns(2, "Local"));
+        assert!(!mission.owns(2, "East"));
+    }
+
+    #[test]
+    fn same_side_script_transfer_updates_command_access_and_keeps_the_team() {
+        use rera21_sim::battle::{Battle, KIND_INFANTRY, SIDE_ALLY};
+        let rules = sections(&[("Countries", &[("0", "Home")])]);
+        let map = sections(&[
+            ("Basic", &[("Player", "Local")]),
+            ("Countries", &[("0", "Partner"), ("1", "Transport")]),
+            ("Houses", &[("0", "Local"), ("1", "Escort"), ("2", "Detachment")]),
+            ("Local", &[("Country", "Home"), ("Allies", "Escort,Detachment")]),
+            ("Escort", &[("Country", "Transport"), ("PlayerControl", "no")]),
+            ("Detachment", &[("Country", "Partner"), ("PlayerControl", "yes")]),
+            ("ScriptTypes", &[("0", "Transfer")]),
+            ("Transfer", &[("0", "20,1"), ("1", "5,2")]),
+            ("TeamTypes", &[("0", "Team")]),
+            ("Team", &[("Script", "Transfer")]),
+        ]);
+        let mut mission = Mission::with_rules(&map, Some(&rules), "normal");
+        let units = (1..=2)
+            .map(|id| Unit { id, side: SIDE_ALLY, kind: KIND_INFANTRY, x: id as i32, y: 1, hp: 100 })
+            .collect();
+        let mut b = Battle::new(4, 3, units, vec![false; 12]);
+        b.set_campaign(true);
+        mission.register_owner(1, "Transport");
+        mission.register_owner(2, "Transport");
+        mission.seed_battle_houses(&mut b);
+        assert!(!b.player_controls(1));
+        let group = mission.scripted.start("Team", SIDE_ALLY);
+        mission.bind_arrival(group, 1);
+        mission.tick_teams(&mut b);
+        assert!(mission.scripted.busy(1));
+        assert!(mission.owns(1, "Partner"));
+        assert_eq!(b.mission_house(1), mission.house_slot("Detachment"));
+        assert!(b.player_controls(1));
+        assert_eq!(b.mission_house(2), mission.house_slot("Escort"));
+        assert!(!b.player_controls(2));
+        assert!(b.units().iter().all(|u| u.side == SIDE_ALLY));
+        mission.bind_battle_owner(&mut b, 1, "Escort");
+        assert!(!b.player_controls(1));
+        assert!(mission.owns(1, "Transport"));
+    }
+
+    #[test]
     fn transport_consent_uses_named_houses_even_on_the_same_ally_side() {
         use rera21_sim::battle::{Battle, KIND_INFANTRY, KIND_TANK, SIDE_ALLY};
         let mut mission = Mission::new(&sections(&[
@@ -2396,6 +2510,7 @@ mod tests {
                 y: 20,
                 count: 3,
                 group: 0,
+                airlift: None,
             }
         );
         assert_eq!(got[1].group, got[0].group);

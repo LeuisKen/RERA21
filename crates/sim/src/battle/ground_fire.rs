@@ -1,7 +1,7 @@
 //! Explicit fire at a fixed cell. A cell is never converted to an object ID:
 //! fog, a departing victim and a later arrival cannot grant a tracking lock.
 use super::{
-    Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_PLAYER, TARGETS_ALL, WeaponRef, kind_stats, naval,
+    Battle, KIND_BASE, MOBILITY_FLY, Order, TARGETS_ALL, WeaponRef, kind_stats, naval,
     select_slot, targets_match,
 };
 
@@ -32,8 +32,7 @@ impl Battle {
             && ids.iter().any(|&id| {
                 id != target
                     && self.index_of(id).is_some_and(|ui| {
-                        self.units[ui].side == SIDE_PLAYER
-                            && self.units[ui].hp > 0
+                        self.player_controls_at(ui)
                             && !self.is_berserk(id)
                             && self.can_engage_target(ui, ti)
                             && self.berth_allows_attack(ui, ti)
@@ -48,7 +47,7 @@ impl Battle {
     pub(super) fn ground_weapon(&self, ui: usize, x: i32, y: i32) -> Option<(u8, WeaponRef<'_>)> {
         let a = &self.agents[ui];
         let u = self.units[ui];
-        if u.side != SIDE_PLAYER
+        if !self.player_controls_at(ui)
             || u.hp <= 0
             || a.motion.bridge_fall != 0
             || a.motion.descent.is_some()
@@ -209,7 +208,7 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{Ballistics, KIND_TANK, OrderTarget, SIDE_ENEMY, Unit};
+    use crate::battle::{Ballistics, KIND_TANK, OrderTarget, SIDE_ENEMY, SIDE_PLAYER, Unit};
     use crate::orders::{OrderFocus, OrderKind, OrderSpec};
     use alloc::vec;
 

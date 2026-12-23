@@ -2057,7 +2057,7 @@ impl Battle {
             Order::Attack { target } | Order::Guard { target } if target == host)
         {
             clear_orders_at(self, ai);
-            self.agents[ai].directed_side = None;
+            self.agents[ai].explicit_fire = None;
         }
         true
     }

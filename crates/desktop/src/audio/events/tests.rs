@@ -18,6 +18,7 @@ fn actor(id: u32, name: &str) -> UnitDto {
         stride: 0,
         stride_age: 0,
         air_height: 0,
+        shared_control: false,
         flash_until: 0,
     }
 }
