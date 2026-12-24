@@ -117,8 +117,11 @@ fn parse_ground_factory_lane(lookup: &SectionIndex<'_>, techno: &Techno) -> Opti
         return None;
     }
     let section = techno.id.as_str();
-    let offset = parse_exit_coord_cells(lookup.value(section, "ExitCoord").unwrap_or(""));
     let apron = parse_bool(lookup.value(section, "Bib").unwrap_or(""), false);
+    let offset = parse_exit_coord_cells(
+        lookup.value(section, "ExitCoord").unwrap_or(""),
+        apron && techno.foundation == Some((5, 3)),
+    );
     let delay = parse_nonneg_minutes_ticks_900(lookup.value(section, "DeployTime").unwrap_or(""))
         .unwrap_or(0);
     Some(FactoryLane {
@@ -131,7 +134,7 @@ fn parse_ground_factory_lane(lookup: &SectionIndex<'_>, techno: &Techno) -> Opti
 
 /// ExitCoord triple → relative cells via `floor((128 + lepton) / 256)`.
 /// Missing / wrong arity / non-finite / overflow → `None` (caller uses foundation center).
-fn parse_exit_coord_cells(raw: &str) -> Option<(i32, i32)> {
+fn parse_exit_coord_cells(raw: &str, stock_apron: bool) -> Option<(i32, i32)> {
     let value = raw.trim();
     if value.is_empty() {
         return None;
@@ -148,8 +151,13 @@ fn parse_exit_coord_cells(raw: &str) -> Option<(i32, i32)> {
     }
     let x = parse_number(x_raw).filter(|n| n.is_finite())?;
     let y = parse_number(y_raw).filter(|n| n.is_finite())?;
-    // Third component required for a valid triple; relative cells use x/y only.
-    let _z = parse_number(z_raw).filter(|n| n.is_finite())?;
+    let z = parse_number(z_raw).filter(|n| n.is_finite())?;
+    // The stock 5x3 apron opens onto the middle row. Rounding its door
+    // coordinate as a cell puts vehicles one lane above the ramp. Match
+    // the exact triple before flooring so custom offsets keep their lane.
+    if stock_apron && (x, y, z) == (384.0, 96.0, 0.0) {
+        return Some((2, 1));
+    }
     let lx = floor_to_i64(x)?;
     let ly = floor_to_i64(y)?;
     let cx = leptons_to_rel_cell(lx)?;
@@ -252,6 +260,37 @@ mod tests {
         assert!(!rules.considered_aircraft(tank.index));
         let air = rules.get("BEAG").unwrap();
         assert!(rules.considered_aircraft(air.index));
+    }
+
+    #[test]
+    fn stock_apron_uses_the_middle_lane_without_recentering_custom_exits() {
+        let offset = |size: &str, bib: &str, exit: &str| {
+            let ini = sections(&[
+                ("BuildingTypes", &[("0", "WEAP")]),
+                (
+                    "WEAP",
+                    &[
+                        ("Strength", "1000"),
+                        ("Foundation", size),
+                        ("Factory", "UnitType"),
+                        ("WeaponsFactory", "yes"),
+                        ("Bib", bib),
+                        ("ExitCoord", exit),
+                    ],
+                ),
+            ]);
+            let rules = Rules::new(&ini);
+            let id = rules.get("WEAP").unwrap().index;
+            rules.factory_lane(id).unwrap().offset
+        };
+        assert_eq!(offset("5x3", "yes", "384, 96, 0"), Some((2, 1)));
+        assert_eq!(offset("5x3", "no", "384,96,0"), Some((2, 0)));
+        assert_eq!(offset("4x3", "yes", "384,96,0"), Some((2, 0)));
+        assert_eq!(offset("5x3", "yes", "384,96,1"), Some((2, 0)));
+        assert_eq!(offset("5x3", "yes", "384,96.5,0"), Some((2, 0)));
+        assert_eq!(offset("5x3", "yes", "512,0,0"), Some((2, 0)));
+        assert_eq!(offset("5x3", "yes", "512,256,0"), Some((2, 1)));
+        assert_eq!(offset("5x3", "yes", "512,512,0"), Some((2, 2)));
     }
 
     #[test]
@@ -519,7 +558,10 @@ mod tests {
         assert_eq!(leptons_to_rel_cell(-385), Some(-2));
         assert_eq!(leptons_to_rel_cell(-129), Some(-1));
         // Overflowing lepton sum → None (malformed center path).
-        assert_eq!(parse_exit_coord_cells(&format!("{},0,0", i64::MAX)), None);
+        assert_eq!(
+            parse_exit_coord_cells(&format!("{},0,0", i64::MAX), false),
+            None
+        );
         assert_eq!(leptons_to_rel_cell(i64::MAX), None);
     }
 }
