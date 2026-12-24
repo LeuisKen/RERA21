@@ -3,6 +3,7 @@
 //! Loads player-local PCX chrome (flags, checkboxes, track grip, arrow) and
 //! writes every interaction into the shared [`Config`].
 
+use super::dialogs::{Name, Rect, contains};
 use crate::canvas::{Canvas, Image};
 use crate::config::{
     Config, RANDOM_COUNTRY, Seat, Setup, country_display_index, country_dropdown_len,
@@ -20,6 +21,7 @@ const ROW0_Y: i32 = 57;
 const ROW_H: i32 = 26;
 
 const COL_PLAYER: (i32, i32) = (56, 211);
+pub(super) const NAME_RECT: Rect = (COL_PLAYER.0, ROW0_Y, COL_PLAYER.1 - COL_PLAYER.0 + 1, ROW_H);
 const COL_FLAG: (i32, i32) = (227, 272);
 const COL_COUNTRY: (i32, i32) = (284, 405);
 const COL_COLOR: (i32, i32) = (421, 468);
@@ -167,7 +169,7 @@ fn dialog_rules(base: Option<&[(String, String)]>, overlay: &[(String, String)])
 
 /// Interactive skirmish seat / option panel (left 632 px).
 pub struct Panel {
-    local_name: String,
+    pub(super) local_name: String,
     pub flags: [Option<Image>; 11],
     pub check_on: Option<Image>,
     pub check_off: Option<Image>,
@@ -178,6 +180,7 @@ pub struct Panel {
     pub arrow_press: Option<Image>,
     pub(super) open: Option<OpenDrop>,
     pub(super) drag: Option<SliderKind>,
+    pub(super) name: Option<Name>,
     base_dialog: Option<Vec<(String, String)>>,
     pub(super) palette: crate::art::SeatPalette,
     dialog: MpDialog,
@@ -209,6 +212,7 @@ impl Panel {
             arrow_press,
             open: None,
             drag: None,
+            name: None,
         }
     }
 
@@ -253,22 +257,28 @@ impl Panel {
             draw_cell_border(c, COL_START.0, y, COL_START.1 - COL_START.0 + 1, ROW_H);
             draw_cell_border(c, COL_TEAM.0, y, COL_TEAM.1 - COL_TEAM.0 + 1, ROW_H);
 
-            let player_text = if row == 0 {
-                self.local_name.as_str()
+            if row == 0
+                && let Some(name) = &self.name
+            {
+                name.draw(c);
             } else {
-                CPU_LABELS[seat.cpu.min(3) as usize]
-            };
-            fill_if_hot(c, COL_PLAYER, y, hover, self.open_is(row, Field::Cpu));
-            super::font::label(
-                c,
-                player_text,
-                COL_PLAYER.0 + 4,
-                y + 5,
-                COL_PLAYER.1 - COL_PLAYER.0 - 18,
-                TEXT_SIZE,
-                false,
-                YELLOW,
-            );
+                let player_text = if row == 0 {
+                    self.local_name.as_str()
+                } else {
+                    CPU_LABELS[seat.cpu.min(3) as usize]
+                };
+                fill_if_hot(c, COL_PLAYER, y, hover, self.open_is(row, Field::Cpu));
+                super::font::label(
+                    c,
+                    player_text,
+                    COL_PLAYER.0 + 4,
+                    y + 5,
+                    COL_PLAYER.1 - COL_PLAYER.0 - 18,
+                    TEXT_SIZE,
+                    false,
+                    YELLOW,
+                );
+            }
             if row > 0 {
                 blit_arrow_btn(
                     c,
@@ -510,10 +520,11 @@ impl Panel {
         }
     }
 
-    /// Collapse any open dropdown.
+    /// Clear temporary input state when leaving the form.
     pub fn close(&mut self) {
         self.open = None;
         self.drag = None;
+        self.name = None;
     }
 
     fn pointer_down(&mut self, x: i32, y: i32, cfg: &mut Config, n: usize) -> bool {
@@ -532,6 +543,17 @@ impl Panel {
             }
             // Click outside the list closes; may still hit another control below.
             self.open = None;
+        }
+
+        if contains((x, y), NAME_RECT) {
+            if let Some(name) = &mut self.name {
+                name.click(x);
+            } else {
+                let mut name = Name::new(NAME_RECT, TEXT_SIZE, crate::library::PLAYER_NAME_LIMIT);
+                name.select_initial(&self.local_name);
+                self.name = Some(name);
+            }
+            return true;
         }
 
         for (i, &(cx, cy)) in CHECK_POS.iter().enumerate() {

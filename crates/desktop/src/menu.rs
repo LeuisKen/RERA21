@@ -110,6 +110,7 @@ impl NavAnim {
 }
 
 pub(crate) enum MenuAction {
+    SavePlayerName(String),
     List,
     Load(String),
     Sound,
@@ -179,6 +180,37 @@ impl Menu {
             ui_origin: Instant::now(),
             ui_bias_ms: 0,
             nav: NavAnim::idle(),
+        }
+    }
+
+    pub(crate) fn player_name_area(&self) -> Option<dialogs::Rect> {
+        let (x, y, w, h) = setup::NAME_RECT;
+        self.panel.name.as_ref().map(|_| {
+            (
+                x * PHYS_W / LOGIC_W,
+                y * PHYS_H / LOGIC_H,
+                w * PHYS_W / LOGIC_W,
+                h * PHYS_H / LOGIC_H,
+            )
+        })
+    }
+
+    pub(crate) fn input_player_name(&mut self, text: &str) {
+        if let Some(name) = &mut self.panel.name {
+            name.insert(text);
+        }
+    }
+
+    pub(crate) fn refresh_player_name(&mut self, lib: &Library) {
+        self.panel.local_name = lib.local_player_name().to_owned();
+    }
+
+    fn commit_player_name(&mut self) {
+        if let Some(name) = self.panel.name.take()
+            && name.text() != self.panel.local_name
+        {
+            self.panel.local_name = name.text().to_owned();
+            self.pending_action = Some(MenuAction::SavePlayerName(self.panel.local_name.clone()));
         }
     }
 
@@ -448,6 +480,9 @@ impl Menu {
                 false
             }
             "down" => {
+                if !dialogs::contains((lx, ly), setup::NAME_RECT) {
+                    self.commit_player_name();
+                }
                 if in_rail(lx, ly) {
                     self.press_rail = true;
                     self.press_row = rail_row_at(lx, ly);
@@ -485,6 +520,7 @@ impl Menu {
             "right" => {
                 self.press_row = None;
                 self.press_rail = false;
+                self.panel.name = None;
                 if self.page == "setup" && !in_rail(lx, ly) {
                     let players = self.maps.players(false).max(2);
                     let _ = self.panel.pointer("right", lx, ly, cfg, players);
@@ -508,6 +544,16 @@ impl Menu {
             return false;
         }
         if self.transitioning() || self.nav.load_ready {
+            return false;
+        }
+        if let Some(name) = &mut self.panel.name {
+            match key {
+                "Enter" | "NumpadEnter" | "Tab" => self.commit_player_name(),
+                "Escape" => self.panel.name = None,
+                _ => {
+                    name.key(key);
+                }
+            }
             return false;
         }
         if self.page == "load" && !matches!(key, "Escape" | "Enter" | "NumpadEnter") {
@@ -1804,6 +1850,65 @@ mod tests {
         let (px, py) = phys_of_logic(lx, ly);
         assert!(!menu.pointer("down", px, py, cfg, lib));
         assert!(!menu.pointer("up", px, py, cfg, lib));
+    }
+
+    #[test]
+    fn player_name_edits_are_local_until_accepted_and_enter_never_starts_a_match() {
+        let root = temp_root("skirmish-name");
+        write_bytes(&root.join("xmp29u2.map"), map_skirmish("XMP").as_bytes());
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        let edit = |menu: &mut Menu, cfg: &mut Config| click_logic(menu, cfg, &lib, 90, 70);
+
+        assert_eq!(menu.panel.local_name, lib.local_player_name());
+        edit(&mut menu, &mut cfg);
+        assert!(menu.player_name_area().is_some());
+        menu.input_player_name("  指揮官🦊X");
+        assert!(!menu.key("Backspace", &mut cfg));
+        assert!(!menu.key("Enter", &mut cfg));
+        assert_eq!(menu.page(), "setup");
+        assert!(menu.player_name_area().is_none());
+        assert_eq!(menu.panel.local_name, "指揮官🦊");
+        assert!(matches!(
+            menu.take_action(),
+            Some(MenuAction::SavePlayerName(_))
+        ));
+
+        edit(&mut menu, &mut cfg);
+        menu.input_player_name("cancel");
+        assert!(!menu.key("Escape", &mut cfg));
+        assert_eq!(menu.panel.local_name, "指揮官🦊");
+        assert!(menu.take_action().is_none());
+
+        edit(&mut menu, &mut cfg);
+        menu.input_player_name(&"中".repeat(60));
+        click_logic(&mut menu, &mut cfg, &lib, 100, 296);
+        assert_eq!(
+            menu.panel.local_name.chars().count(),
+            crate::library::PLAYER_NAME_LIMIT
+        );
+        assert!(matches!(
+            menu.take_action(),
+            Some(MenuAction::SavePlayerName(_))
+        ));
+        edit(&mut menu, &mut cfg);
+        assert!(!menu.key("Delete", &mut cfg));
+        assert!(!menu.key("Tab", &mut cfg));
+        assert!(
+            matches!(menu.take_action(), Some(MenuAction::SavePlayerName(value)) if value.is_empty())
+        );
+        menu.refresh_player_name(&lib);
+        assert_eq!(menu.panel.local_name, lib.local_player_name());
+
+        // Clicking into a legacy name and leaving it alone must not truncate it.
+        menu.panel.local_name = "X".repeat(40);
+        edit(&mut menu, &mut cfg);
+        assert!(!menu.key("Tab", &mut cfg));
+        assert!(menu.take_action().is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

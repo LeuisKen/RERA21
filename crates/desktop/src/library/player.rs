@@ -18,7 +18,24 @@ fn format_name(entropy: u64) -> String {
     format!("RERA21{:05}", entropy % 100_000)
 }
 
+pub(crate) const PLAYER_NAME_LIMIT: usize = 24;
+
 impl Library {
+    pub(crate) fn set_player_name(&mut self, name: String) -> io::Result<()> {
+        let dir = Self::settings_directory()?;
+        if dir.as_os_str().is_empty() {
+            return Err(io::Error::other("Missing settings folder"));
+        }
+        save_override(&dir, self.settings_file(), &name)?;
+        // A blank edit restores the inherited profile or shared name.
+        if name.is_empty() {
+            self.player_name.take();
+        } else {
+            self.player_name = name.into();
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_player_name(&self) -> &str {
         self.player_name.get_or_init(|| {
             let Ok(dir) = Self::settings_directory() else {
@@ -35,7 +52,30 @@ impl Library {
     }
 }
 
+// A separate, plain UTF-8 file avoids rewriting imported INI files or
+// interpreting literal names such as "ABC,DEF" as legacy UTF-16 handles.
+fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let target = dir.join(profile).with_extension("player-name.txt");
+    let temp = target.with_extension(format!("{}.tmp", RandomState::new().hash_one(name)));
+    let mut file = File::create_new(&temp)?;
+    let result = file.write_all(name.as_bytes()).and_then(|()| {
+        drop(file);
+        fs::rename(&temp, target)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 fn resolve(dir: &Path, profile: &str) -> String {
+    if let Ok(text) = fs::read_to_string(dir.join(profile).with_extension("player-name.txt")) {
+        let name = text.trim();
+        if !name.is_empty() && !name.chars().any(char::is_control) {
+            return name.chars().take(PLAYER_NAME_LIMIT).collect();
+        }
+    }
     let shared = dir.join("player.ini");
     if let Some(name) = read_name(&dir.join(profile)).or_else(|| read_name(&shared)) {
         return name;
@@ -120,6 +160,24 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(resolve(&dir, "ra2md.ini"), "Test Pilot");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn edited_names_persist_per_profile_without_touching_imported_handles() {
+        let dir = temp_root("edited-handle");
+        let ini = "[MultiPlayer]\nHandle=Pilot\n";
+        fs::write(dir.join("ra2.ini"), ini).unwrap();
+        fs::write(dir.join("player.ini"), ini).unwrap();
+        for name in ["ABC,DEF", "指揮官🦊"] {
+            save_override(&dir, "ra2.ini", name).unwrap();
+            assert_eq!(resolve(&dir, "ra2.ini"), name);
+            assert_eq!(resolve(&dir, "ra2md.ini"), "Pilot");
+        }
+        save_override(&dir, "ra2.ini", "").unwrap();
+        assert_eq!(resolve(&dir, "ra2.ini"), "Pilot");
+        assert_eq!(fs::read_to_string(dir.join("ra2.ini")).unwrap(), ini);
+        assert_eq!(fs::read_to_string(dir.join("player.ini")).unwrap(), ini);
         fs::remove_dir_all(dir).unwrap();
     }
 

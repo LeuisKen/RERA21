@@ -302,14 +302,48 @@ fn timestamp(seconds: u64) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Default)]
-struct Name {
+/// Single-line UTF-8 editor shared by the save dialog and the skirmish lobby.
+pub(super) struct Name {
     value: String,
     at: usize,
     first: usize,
     all: bool,
+    rect: Rect,
+    size: u32,
+    limit: usize,
 }
+
+impl Default for Name {
+    fn default() -> Self {
+        Self::new(EDIT, 16, 128)
+    }
+}
+
 impl Name {
+    pub(super) fn new(rect: Rect, size: u32, limit: usize) -> Self {
+        Self {
+            value: String::new(),
+            at: 0,
+            first: 0,
+            all: false,
+            rect,
+            size,
+            limit,
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        self.value.trim()
+    }
+
+    pub(super) fn select_initial(&mut self, text: &str) {
+        let limit = self.limit;
+        self.limit = limit.max(text.chars().count());
+        self.fill(text);
+        self.limit = limit;
+        self.key("Ctrl+KeyA");
+    }
+
     fn fill(&mut self, text: &str) {
         self.value.clear();
         self.at = 0;
@@ -317,7 +351,7 @@ impl Name {
         self.all = false;
         self.insert(text);
     }
-    fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, text: &str) {
         if !text.chars().any(|ch| !ch.is_control()) {
             return;
         }
@@ -327,14 +361,14 @@ impl Name {
             self.first = 0;
             self.all = false
         }
-        let left = 128usize.saturating_sub(self.value.chars().count());
+        let left = self.limit.saturating_sub(self.value.chars().count());
         for ch in text.chars().filter(|v| !v.is_control()).take(left) {
             self.value.insert(self.at, ch);
             self.at += ch.len_utf8();
         }
         self.reveal();
     }
-    fn key(&mut self, key: &str) -> bool {
+    pub(super) fn key(&mut self, key: &str) -> bool {
         if self.all && matches!(key, "Backspace" | "Delete") {
             self.fill("");
             return true;
@@ -383,17 +417,17 @@ impl Name {
     // is idle. Both byte offsets always land on UTF-8 boundaries.
     fn reveal(&mut self) {
         self.first = self.first.min(self.at);
-        let mut width = font::line_width(&self.value[self.first..self.at], 16);
+        let mut width = font::line_width(&self.value[self.first..self.at], self.size);
         for ch in self.value[self.first..self.at].chars() {
-            if width <= EDIT.2 - 12 {
+            if width <= self.rect.2 - 12 {
                 break;
             }
             let n = ch.len_utf8();
-            width -= font::line_width(&self.value[self.first..self.first + n], 16);
+            width -= font::line_width(&self.value[self.first..self.first + n], self.size);
             self.first += n;
         }
     }
-    fn click(&mut self, x: i32) {
+    pub(super) fn click(&mut self, x: i32) {
         let start = self.first;
         let visible = &self.value[start..];
         self.all = false;
@@ -401,23 +435,32 @@ impl Name {
         let mut last = 0;
         for (n, ch) in visible.char_indices() {
             let stop = n + ch.len_utf8();
-            let right = last + font::line_width(&visible[n..stop], 16);
-            if x - EDIT.0 - 4 < (right + last) / 2 {
+            let right = last + font::line_width(&visible[n..stop], self.size);
+            if x - self.rect.0 - 4 < (right + last) / 2 {
                 break;
             }
             self.at = start + stop;
             last = right;
         }
     }
-    fn draw(&self, c: &mut Canvas) {
-        let (x, y, w, h) = EDIT;
+    pub(super) fn draw(&self, c: &mut Canvas) {
+        let (x, y, w, h) = self.rect;
         bevel(c, (x, y, w, h));
         let start = self.first;
         if self.all {
             c.rect(x + 2, y + 2, w - 4, h - 4, FOCUS)
         }
-        font::label(c, &self.value[start..], x + 4, y + 4, w - 8, 16, false, INK);
-        let at = font::line_width(&self.value[start..self.at], 16);
+        font::label(
+            c,
+            &self.value[start..],
+            x + 4,
+            y + 4,
+            w - 8,
+            self.size,
+            false,
+            INK,
+        );
+        let at = font::line_width(&self.value[start..self.at], self.size);
         c.rect(x + 4 + at, y + 3, 1, h - 6, [255; 4]);
     }
 }
@@ -467,7 +510,7 @@ impl Slots {
         self.selected().map(|s| s.id.as_str())
     }
     pub(crate) fn name(&self) -> &str {
-        self.draft.value.trim()
+        self.draft.text()
     }
     pub(crate) fn can_run(&self) -> bool {
         if self.mode == Storage::Save {
