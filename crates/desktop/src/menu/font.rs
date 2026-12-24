@@ -381,7 +381,7 @@ impl Overlay {
                         );
                     }
                     Op::Cover { x, y, w, h, grid } => {
-                        // Match nearest texel sampling including non-integer viewport ratios.
+                        // Clear covered text at the same physical pixel centres as the overlay.
                         let edge = |n: i32, dim: usize, src: i32| {
                             ((f64::from(n) * dim as f64 / f64::from(src) - 0.5).ceil() as usize)
                                 .min(dim)
@@ -434,23 +434,10 @@ impl Overlay {
             }
         }
     }
-    /// Script captures use the same native coverage and nearest art as the window.
+    /// Compose the same art and native label coverage as the window shader.
     pub fn capture(&self, base: &Canvas) -> Canvas {
         let mut out = self.pixels.clone();
-        let (w, h) = (out.w, out.h);
-        for (y, row) in out.pixels.chunks_exact_mut(w * 4).enumerate() {
-            let sy = (2 * y + 1) * base.h / (2 * h);
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
-                let sx = (2 * x + 1) * base.w / (2 * w);
-                let i = (sy * base.w + sx) * 4;
-                let inv = 255 - u32::from(p[3]);
-                for k in 0..3 {
-                    p[k] = p[k]
-                        .saturating_add(((u32::from(base.pixels[i + k]) * inv + 127) / 255) as u8);
-                }
-                p[3] = 255;
-            }
-        }
+        crate::present::composite(base, &mut out);
         out
     }
 }
