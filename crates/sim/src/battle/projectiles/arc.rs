@@ -53,6 +53,37 @@ impl GunMount {
         ]
     }
 
+    /// The flight frame uses the visible heading. The socket also turns
+    /// relative to the course, before bank and pitch are applied.
+    pub(super) fn airborne_offset(
+        self, yaw: u16, pose: super::super::airfield::LaunchAttitude,
+    ) -> [i32; 3] {
+        use super::guidance::SCALE;
+        let course = Self::facing(pose.course);
+        let mount = if self.hull_fixed { course } else { Self::facing(yaw) };
+        let (s, c) = Self::rotation(mount - course);
+        let [forward, left, height] = self.flh.map(i64::from);
+        let f = forward * c - left * s + i64::from(self.pivot) * SCALE;
+        let l = forward * s + left * c;
+        let h = height * SCALE;
+        let rotate_plane = |x: i64, y: i64, angle: i32| {
+            if angle == 0 {
+                return (x, y);
+            }
+            let phase = (i64::from(angle) * 8192 / 360_000).rem_euclid(8192);
+            let (s, c) = guidance::phase_wave(phase as usize);
+            let component = |a: i64, b: i64| ((i128::from(a) * i128::from(c)
+                + i128::from(b) * i128::from(s)) / i128::from(SCALE)) as i64;
+            (component(x, -y), component(y, x))
+        };
+        let (l, h) = rotate_plane(l, h, pose.roll);
+        let (f, h) = rotate_plane(f, h, pose.pitch);
+        let (s, c) = Self::rotation(mount - 8);
+        let project = |x: i64, y: i64| ((i128::from(x) * i128::from(c)
+            + i128::from(y) * i128::from(s)) / i128::from(SCALE).pow(2)) as i32;
+        [project(f, -l), -project(l, f), (h / SCALE) as i32]
+    }
+
     /// Map axes (x, y, height), relative to the cell centre.
     pub fn offset(self, yaw: u16, hull: u16) -> [i32; 3] {
         let yaw = if self.hull_fixed { hull } else { yaw };

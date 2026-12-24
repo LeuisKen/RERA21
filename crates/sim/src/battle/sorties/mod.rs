@@ -26,6 +26,24 @@ pub struct AirLaunch {
     pub target: u32,
 }
 
+/// A directed order updates the host before the weapon can nominate it
+/// to a hangar. Guard contacts originate in the weapon visit itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WingCommand {
+    Ready,
+    Queued,
+    Admitted,
+}
+
+impl WingCommand {
+    pub(super) fn admit(&mut self) {
+        *self = match *self {
+            Self::Queued => Self::Admitted,
+            Self::Admitted | Self::Ready => Self::Ready,
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WingMission {
     Object { id: u32, forced_side: Option<u8> },
@@ -51,6 +69,12 @@ impl Battle {
             }
         };
         self.wing_missions.insert(host, mission);
+    }
+
+    /// A newly admitted directive belongs to the host. An existing
+    /// patrol keeps its own orders until the next weapon visit.
+    pub fn admitting_wing_order(&self, host: u32) -> bool {
+        self.index_of(host).is_some_and(|i| self.agents[i].wing_command == WingCommand::Admitted)
     }
 
     /// Redirect an existing wing without waiting for the host's weapon
@@ -410,6 +434,9 @@ impl Battle {
         if self.agents[ai].wing_slots & bit == 0 {
             return false;
         }
+        if self.agents[ai].wing_command == WingCommand::Admitted {
+            return true;
+        }
         let host = self.units[ai].id;
         let target = if let Some(ti) = ti {
             self.disclose_fire(ai, ti, self.agents[ai].ballistics[usize::from(slot)].concealed_fire);
@@ -567,6 +594,12 @@ mod tests {
         assert!(b.configure_wing(1, WING_PRIMARY));
         b.attack(&[1], 2);
         b.tick();
+        assert!(b.air_launches().is_empty());
+        assert!(b.shots().is_empty());
+        assert!(b.admitting_wing_order(1));
+        assert_eq!(b.agents[0].cooldown, 0);
+        b.attack(&[1], 2);
+        b.tick();
         assert_eq!(b.air_launches(), &[AirLaunch { host: 1, target: 2 }]);
         assert!(b.shots().is_empty(), "wing slot must not emit Shot");
         let enemy_hp = b.units().iter().find(|x| x.id == 2).unwrap().hp;
@@ -590,6 +623,9 @@ mod tests {
         assert!(b.configure_wing(1, WING_PRIMARY));
         let aim = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 6, y: 4 });
         assert_eq!(b.issue_player_orders(&[1], aim), 1);
+        b.tick();
+        assert!(b.air_launches().is_empty());
+        assert!(b.admitting_wing_order(1));
         b.tick();
         assert_eq!(b.air_launches(), &[AirLaunch { host: 1, target: 0 }]);
         assert_eq!(b.wing_ground_target(1), Some((6, 4)));
@@ -689,6 +725,7 @@ mod tests {
         assert!(b.bind_sortie(3, 1));
         assert!(b.configure_craft(3, 1, 1, true));
         assert!(b.start_deck_flight(3, crate::battle::FixedWingProfile {
+            attitude: Default::default(),
             speed: 12, turn_step32: 135, flight_level: 1500,
             initial_ammo: 0, ammo: 0, reload_ticks: 0,
             slowdown_distance: 500, attack_rate_ticks: 14,

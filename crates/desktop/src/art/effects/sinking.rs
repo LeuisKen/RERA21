@@ -8,9 +8,24 @@ use crate::scene::{unit_near_view, world_to_screen};
 #[derive(Default)]
 pub(super) struct Waterlines {
     rows: HashMap<(u32, u32), i32>,
+    // These are projected pivots only. Detached bodies never regain
+    // selection handles, weapon eligibility or an occupied map cell.
+    drawn: Vec<(i32, i32)>,
+    drawing: Vec<(i32, i32)>,
 }
 
 impl Waterlines {
+    fn begin_frame(&mut self) {
+        std::mem::swap(&mut self.drawn, &mut self.drawing);
+        self.drawing.clear();
+    }
+
+    fn covers(&self, cam: (i32, i32), point: (i32, i32)) -> bool {
+        self.drawn.iter().any(|&world| {
+            crate::input::body_hit(world_to_screen(cam, world), point.0, point.1).is_some()
+        })
+    }
+
     fn clip(&mut self, id: u32, start: u32, world_bottom: i32, screen_shift: i32) -> Option<i32> {
         use std::collections::hash_map::Entry;
         match self.rows.entry((id, start)) {
@@ -26,6 +41,10 @@ impl Waterlines {
 }
 
 impl Art {
+    pub(crate) fn over_sinking_body(&self, cam: (i32, i32), point: (i32, i32)) -> bool {
+        self.effects.waterlines.covers(cam, point)
+    }
+
     pub(crate) fn paint_sinking(
         &mut self,
         c: &mut Canvas,
@@ -35,6 +54,7 @@ impl Art {
         light: FrameLight<'_>,
         scene: &mut crate::canvas::depth::Walls,
     ) {
+        self.effects.waterlines.begin_frame();
         let Some((session, oldest)) = session.and_then(|s| Some((s, s.oldest_sinking_tick()?)))
         else {
             self.effects.waterlines.rows.clear();
@@ -85,6 +105,7 @@ impl Art {
             ) else {
                 continue;
             };
+            lines.drawing.push(project_leptons(x.into(), y.into(), body.previous_z.into()));
             let bottom = image
                 .model_bottom
                 .unwrap_or_else(|| oy + image.shp_bottom.unwrap_or(image.h as i32));
@@ -113,6 +134,25 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_pivots_use_the_drawn_body_score_and_follow_camera_motion() {
+        let mut lines = Waterlines::default();
+        let camera = (20, 30);
+        let point = (80, 70);
+        let (x, y) = world_to_screen(camera, point);
+        lines.drawing.push(point);
+        assert!(!lines.covers(camera, (x, y)));
+        lines.begin_frame();
+        assert!(lines.covers(camera, (x + 14, y)));
+        assert!(!lines.covers(camera, (x + 15, y)));
+        assert!(lines.covers(camera, (x, y - 19)));
+        assert!(!lines.covers(camera, (x, y - 20)));
+        assert!(!lines.covers((camera.0 + 30, camera.1), (x, y)));
+        assert!(lines.covers((camera.0 + 30, camera.1), (x - 30, y)));
+        lines.begin_frame();
+        assert!(!lines.covers(camera, (x, y)));
+    }
 
     #[test]
     fn first_composite_bottom_stays_in_world_space_across_pitch_scroll_and_id_reuse() {

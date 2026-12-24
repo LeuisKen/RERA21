@@ -37,6 +37,7 @@ pub(super) struct Companion {
     id: u64,
     body: arc::Shell,
     aim: (i32, i32),
+    foundation: Option<u32>,
 }
 
 impl Companion {
@@ -49,7 +50,12 @@ impl Companion {
             .and_then(|g| g.get(x, y))
             .map_or(0, |c| c.surface_z(false, at[0] - x * 256, at[1] - y * 256));
         let clearance = at[2] - floor;
-        deck.is_some() || clearance <= -4 * LEVEL || ((x, y) == self.aim && clearance < 2 * LEVEL)
+        if deck.is_some() || clearance <= -4 * LEVEL {
+            return true;
+        }
+        let foundation = self.foundation.and_then(|id| battle.index_of(id))
+            .filter(|&i| battle.units[i].hp > 0);
+        clearance < 2 * LEVEL && battle.shell_reached_aim((x, y), self.aim, foundation)
     }
 }
 
@@ -129,6 +135,7 @@ impl Battle {
             if let Some(body) = bodies.next_if(|b| b.id == fx.id) {
                 stamp.word(1);
                 stamp.point(body.aim);
+                stamp.word(body.foundation.unwrap_or(0));
                 for &v in body.body.position.iter().chain(&body.body.step) {
                     stamp.word(v as u32);
                 }
@@ -137,6 +144,9 @@ impl Battle {
                 let round = &wave.round;
                 stamp.word(round.from_id);
                 stamp.word(round.to_id);
+                if round.to_id == 0 {
+                    stamp.point((round.aim_x, round.aim_y));
+                }
                 stamp.word(round.firer_side.into());
                 stamp.word(round.slot.into());
                 stamp.word(round.targets.into());
@@ -188,9 +198,20 @@ impl Battle {
         position
     }
 
-    pub(super) fn emit_wave(&mut self, round: Flight, ai: usize, ti: usize, gravity: u16) {
+    // The cell endpoint follows the deck while damage in each crossed
+    // cell selects its layer from the emitter's height.
+    pub(in crate::battle) fn sonic_cell_point(&self, x: i32, y: i32) -> [i32; 3] {
+        let z = self.terrain_grid().and_then(|grid| grid.get(x, y))
+            .map_or(0, |tile| tile.surface_z(tile.is_high_bridge(), 0, 0));
+        [x * 256, y * 256, z]
+    }
+
+    pub(super) fn emit_wave(&mut self, round: Flight, ai: usize, ti: Option<usize>, gravity: u16) {
         let origin = self.wave_point(ai);
-        let target = self.wave_point(ti);
+        let target = match ti {
+            Some(ti) => self.wave_point(ti),
+            None => self.sonic_cell_point(round.aim_x, round.aim_y),
+        };
         // A level projectile leaves the muzzle horizontally. Its body falls
         // independently of the wave, towards the original, fixed aim cell.
         if gravity > 0 {
@@ -210,6 +231,8 @@ impl Battle {
                     lead: None,
                 },
                 aim: surface_cell(target),
+                foundation: ti.filter(|&i| self.units[i].kind == super::super::KIND_BASE)
+                    .map(|i| self.units[i].id),
             });
         }
         // Establish the first segment at emission, before the first visit.
@@ -231,24 +254,44 @@ impl Battle {
     }
 
     fn visit_wave(&mut self, wave: &mut Wave) -> bool {
+        // On expiry the last occupied cells remain active for one final
+        // visit. Reconstruct that ray and query the *current* occupants.
+        let prior = wave.span;
+        let prior_released = wave.released;
         let Wave {
             round,
             span,
             released,
             ..
         } = wave;
-        let (Some(ai), Some(ti)) = (self.index_of(round.from_id), self.index_of(round.to_id))
-        else {
-            return false;
-        };
-        if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
+        let Some(ai) = self.index_of(round.from_id) else { return false };
+        if self.units[ai].hp <= 0 {
             return false;
         }
+        let receiver = if round.to_id == 0 {
+            None
+        } else {
+            let Some(ti) = self.index_of(round.to_id) else { return false };
+            if self.units[ti].hp <= 0 {
+                return false;
+            }
+            Some(ti)
+        };
         if !*released {
             let source = self.wave_point(ai);
-            let target = self.wave_point(ti);
-            let tracking = matches!(self.weapon_order(ai),
-                Order::Attack { target } | Order::Guard { target } if target == round.to_id);
+            let order = self.weapon_order(ai);
+            let (target, tracking) = match receiver {
+                Some(ti) => (
+                    self.wave_point(ti),
+                    matches!(order, Order::Attack { target } | Order::Guard { target }
+                        if target == round.to_id),
+                ),
+                None => (
+                    self.sonic_cell_point(round.aim_x, round.aim_y),
+                    matches!(order, Order::AttackGround { x, y, .. }
+                        if (x, y) == (round.aim_x, round.aim_y)),
+                ),
+            };
             let distance = guidance::length(core::array::from_fn(|axis| {
                 i64::from(source[axis]) - i64::from(target[axis])
             }));
@@ -262,10 +305,12 @@ impl Battle {
         }
         span.age += 1;
         span.tail = span.age.saturating_sub(BAND).min(span.front);
+        let active = span.tail < span.front;
+        let (span, decaying) = if active { (*span, *released) } else { (prior, prior_released) };
         let effects = self.warhead_effects(round.from_id, round.slot);
         let mut previous = surface_cell(span.origin);
         // A stopped emitter no longer energises cells behind its trailing edge.
-        let start = if *released { span.tail.max(1) } else { 1 };
+        let start = if decaying { span.tail.max(1) } else { 1 };
         for j in start..=span.front {
             // On an exact boundary the sweep enters the next cell in
             // either direction, including a westward or northward ray.
@@ -282,7 +327,7 @@ impl Battle {
             previous = cell;
             *released |= self.wave_cell(round, ai, cell, span.origin[2], effects);
         }
-        span.tail < span.front
+        active
     }
 
     fn wave_cell(
@@ -383,13 +428,48 @@ mod tests {
                 ..Default::default()
             },
             0,
-            1,
+            Some(1),
             6,
         );
         if !preceding {
             b.queue_animation(1);
         }
         b
+    }
+
+    #[test]
+    fn last_sweep_uses_the_previous_ray_and_live_occupants() {
+        for (prior_x, loss) in [(3, 0), (4, 10), (5, 10)] {
+            let mut b = launch(false);
+            b.attack(&[1], 2);
+            b.ensure_occupancy();
+            let mut wave = b.projectiles.waves.pop().unwrap();
+            wave.round.targets = crate::battle::TARGETS_GROUND;
+            wave.round.verses = [1000; 11];
+            wave.round.firer_side = SIDE_PLAYER;
+            wave.span.target[0] = prior_x * 256;
+            wave.span.front = SonicSpan::STEPS;
+            wave.span.tail = SonicSpan::STEPS - 1;
+            wave.span.age = SonicSpan::STEPS + BAND - 1;
+            assert!(!b.visit_wave(&mut wave));
+            assert_eq!(b.units[1].hp, 200 - loss);
+        }
+    }
+
+    #[test]
+    fn only_a_targeted_foundation_stops_the_companion_at_its_edge() {
+        let mut b = launch(false);
+        b.units[1].kind = crate::battle::KIND_BASE;
+        assert!(b.reserve_structure(2, 2, 1));
+        let mut shell = b.projectiles.wave_rounds[0];
+        shell.aim = (5, 0);
+        shell.body.position = [3 * 256, 0, 0];
+        shell.body.step = [256, 0, 0, 0];
+        let mut fixed = shell;
+        shell.foundation = Some(2);
+        assert!(shell.visit(&b));
+        assert!(!fixed.visit(&b));
+        assert!(fixed.visit(&b));
     }
 
     #[test]

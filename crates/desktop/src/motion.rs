@@ -410,18 +410,16 @@ impl Motion {
             let cell_offset = if unit.air_height == 0 && (unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE)
                 && (offsets.is_some() || unit.stride != 0)
             {
-                // The drive reserves the next cell before the vehicle reaches it.
-                // Pick the cell under the visible hull. A walking spot still
-                // belongs to its reserved cell, including on a shared edge.
-                let (cx, cy) = if unit.kind == KIND_VEHICLE {
-                    ((map_foot.0 + 0.5).floor() as i32, (map_foot.1 + 0.5).floor() as i32)
-                } else {
-                    (unit.x, unit.y)
-                };
+                // Both drives and walkers reserve cells ahead of the displayed
+                // position. The walk samples already include the subcell spot.
+                let (cx, cy) = (
+                    (map_foot.0 + 0.5).floor() as i32,
+                    (map_foot.1 + 0.5).floor() as i32,
+                );
                 // The host can already be off the bridge in the simulation
                 // while its displayed position still lies on the last span.
                 let lift = match track {
-                    Some(t) if unit.kind == KIND_VEHICLE && t.moving
+                    Some(t) if t.moving
                         && (cx, cy) != (unit.x, unit.y)
                         && (t.from_x, t.from_y) == (f64::from(cx), f64::from(cy)) => t.from_elev,
                     _ => deck(unit.id, cx, cy),
@@ -2028,17 +2026,20 @@ mod tests {
     }
 
     #[test]
-    fn walking_infantry_pick_keeps_its_reserved_cell() {
+    fn walking_infantry_pick_crosses_the_edge_with_the_displayed_foot() {
         let mut rider = infantry(1, 4, 4);
         rider.stride = 8;
         let land = flat_land();
         let state = state_with(1, vec![rider]);
-        let pose = Motion::default().sample_poses(
-            &state, &land, (0, 0), 0.0, |_, _, _| 0,
-            |_| Some(([(-200, 64), (-190, 64)], None)),
-        )[0];
-        assert_eq!((pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1),
-                   map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0));
+        for (fraction, cx) in [(0.0, 3), (0.25, 3), (0.5, 4), (1.0, 4)] {
+            let pose = Motion::default().sample_poses(
+                &state, &land, (0, 0), fraction, |_, _, _| 0,
+                |_| Some(([(-200, 64), (-56, 64)], None)),
+            )[0];
+            assert_eq!(pose.surface.unwrap().xy, (cx, 4));
+            assert_eq!((pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1),
+                       map_to_screen(&land, f64::from(cx), 4.0, (0, 0), 0.0));
+        }
     }
 
     #[test]

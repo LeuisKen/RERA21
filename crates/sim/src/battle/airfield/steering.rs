@@ -52,6 +52,10 @@ impl Thrust {
         self.0
     }
 
+    pub(super) fn above(self, milli: i32) -> bool {
+        i128::from(self.0) * 1000 > i128::from(milli) * i128::from(Self::FULL)
+    }
+
     const FULL: u64 = 1 << 56;
     const STEP: u64 = (Self::FULL + 5) / 10;
 
@@ -78,6 +82,12 @@ impl Thrust {
             Self::round((scaled / u128::from(slowdown)) as u64)
         };
         self.advance_toward(speed, target)
+    }
+
+    /// A turn onto final approach cuts existing thrust once. Subsequent
+    /// motion uses the ordinary coast rate, including any residual drift.
+    pub(super) fn reduce_for_approach(&mut self) {
+        self.0 /= 2;
     }
 
     pub(super) fn coast(&mut self, speed: i32) -> i32 {

@@ -894,23 +894,23 @@ impl Battle {
             let Some(body) = self.agents[ui].body else {
                 continue;
             };
-            if body.drive.remaining != 0 || (body.scripted && body.turning) {
-                continue;
-            }
-            // A ship can acquire a contact while crossing, but a fixed
-            // mount shares the hull with its locomotor until handoff.
+            // A fixed naval mount follows a moving contact during an in-place
+            // turn. An active crossing or script still owns the hull.
             let vessel = self.agents[ui].mobility == super::MOBILITY_WATER && self.is_ship_drive(ui);
-            if vessel && self.agents[ui].motion.sail.underway() {
+            if (body.scripted && body.turning)
+                || (!vessel && body.drive.remaining != 0)
+                || (vessel && self.agents[ui].motion.sail.underway())
+            {
                 continue;
             }
-            let (x, y) = if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
+            let (x, y, target_index) = if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
                 if !self.in_ground_range(ui, x, y)
                     || self.ground_weapon(ui, x, y).is_some_and(|(slot,_)|
                         self.agents[ui].ballistics[usize::from(slot)].omni_fire)
                 {
                     continue;
                 }
-                (x, y)
+                (x, y, None)
             } else {
                 let target = match self.agents[ui].order {
                     Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
@@ -948,19 +948,21 @@ impl Battle {
                 if !in_reach {
                     continue;
                 }
-                (self.units[ti].x, self.units[ti].y)
+                (self.units[ti].x, self.units[ti].y, Some(ti))
             };
+            if vessel {
+                let Some(heading) = self.hull_bearing(ui, target_index, x, y) else { continue };
+                let desired = DriveTurn::yaw_from_raw(heading);
+                if (body.drive.remaining == 0 && body.yaw32 != desired)
+                    || (body.drive.remaining != 0 && body.desired_yaw32 != desired)
+                {
+                    self.begin_drive_turn(ui, desired, false);
+                }
+                continue;
+            }
             let dx = x - self.units[ui].x;
             let dy = y - self.units[ui].y;
             if dx == 0 && dy == 0 {
-                continue;
-            }
-            if vessel {
-                let heading = super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx));
-                let desired = DriveTurn::yaw_from_raw(heading as u16);
-                if body.yaw32 != desired {
-                    self.begin_drive_turn(ui, desired, false);
-                }
                 continue;
             }
             let desired = yaw32_from_delta(dx, dy);
@@ -1163,10 +1165,26 @@ impl Battle {
             return true;
         }
         let slot = self.tracked_weapon(ui, ti).map_or(0, |(slot, _)| slot);
-        self.body_facing_cell(ui, slot, self.units[ti].x, self.units[ti].y)
+        self.hull_permits_fire(ui, slot, Some(ti), self.units[ti].x, self.units[ti].y)
     }
 
     pub(super) fn body_facing_cell(&self, ui: usize, slot: u8, x: i32, y: i32) -> bool {
+        self.hull_permits_fire(ui, slot, None, x, y)
+    }
+
+    fn hull_bearing(&self, ui: usize, target: Option<usize>, x: i32, y: i32) -> Option<u16> {
+        if self.agents[ui].mobility == super::MOBILITY_WATER && self.is_ship_drive(ui) {
+            return match target {
+                Some(ti) => self.contact_bearing(ui, ti),
+                None => self.vehicle_bearing(ui, x * 256, y * 256),
+            };
+        }
+        let dx = x - self.units[ui].x;
+        let dy = y - self.units[ui].y;
+        (dx != 0 || dy != 0).then(|| super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx)) as u16)
+    }
+
+    fn hull_permits_fire(&self, ui: usize, slot: u8, target: Option<usize>, x: i32, y: i32) -> bool {
         let gun = &self.agents[ui].ballistics[usize::from(slot)];
         if self.agents[ui].turret.is_some() || gun.omni_fire {
             return true;
@@ -1174,12 +1192,7 @@ impl Battle {
         let Some(body) = self.agents[ui].body else {
             return true;
         };
-        let dx = x - self.units[ui].x;
-        let dy = y - self.units[ui].y;
-        if dx == 0 && dy == 0 {
-            return true;
-        }
-        let desired = super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx)) as u16;
+        let Some(desired) = self.hull_bearing(ui, target, x, y) else { return true };
         within_fire_arc(DriveTurn::heading(body.yaw32), desired, gun.turn != 0)
     }
 }
@@ -2785,6 +2798,62 @@ mod tests {
             assert!(!within_fire_arc(0, edge + 1, guided));
             assert!(!within_fire_arc(0, 32_768, guided));
         }
+    }
+
+    #[test]
+    fn fixed_naval_weapon_tracks_physical_contacts_and_keeps_ground_aim_separate() {
+        use crate::battle::{LocomotorKind, MOBILITY_WATER, NavalProfile, ShipRules, TARGETS_ALL};
+        let mut b = Battle::new(
+            9, 9,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 3, 6),
+                u(2, SIDE_ENEMY, KIND_TANK, 4, 4),
+                u(3, SIDE_ENEMY, KIND_BASE, 3, 2),
+            ],
+            open_map(9, 9),
+        );
+        assert!(b.configure(1, UnitSpec { targets: TARGETS_ALL, ..armed(6, 10, 20) }));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.reserve_structure(3, 3, 1));
+        assert!(b.set_mobility(1, MOBILITY_WATER));
+        assert!(b.set_mobility(2, MOBILITY_WATER));
+        assert!(b.configure_naval(1, NavalProfile {
+            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+            naval: true,
+            floats: true,
+            ..Default::default()
+        }));
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 0));
+
+        // Only a quarter of the way into the cell, still in the forward arc.
+        let mover = &mut b.agents[1];
+        mover.motion.from_x = 3;
+        mover.motion.from_y = 4;
+        mover.motion.stride = 12;
+        mover.move_cooldown = 9;
+        assert!(b.body_may_fire(0, 1));
+        assert!(!b.body_facing_cell(0, 0, 4, 4));
+        assert!(!b.body_may_fire(0, 2));
+        assert!(b.body_facing_cell(0, 0, 3, 2));
+
+        // During a turn, only a changed bearing starts a new arc.
+        assert!(b.seed_body_yaw(1, 128));
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.aim_turrets();
+        let first = b.agents[0].body.unwrap();
+        assert!(first.turning);
+        assert!(b.waiting_for_drive_turn(0));
+        let underway = b.agents[0].body.unwrap();
+        b.aim_turrets();
+        assert_eq!(b.agents[0].body.unwrap(), underway);
+        b.agents[1].move_cooldown = 3;
+        b.aim_turrets();
+        let changed = b.agents[0].body.unwrap();
+        assert_ne!(changed.desired_yaw32, first.desired_yaw32);
+        assert_eq!(changed.desired_yaw32, DriveTurn::yaw_from_raw(b.contact_bearing(0, 1).unwrap()));
     }
 
     #[test]

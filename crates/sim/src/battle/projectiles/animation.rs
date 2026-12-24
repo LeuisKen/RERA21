@@ -48,7 +48,15 @@ impl<T> ImpactTiming<T> {
 }
 
 #[derive(Clone, Copy)]
+enum Successor {
+    Effect,
+    AwaitingArrival,
+    Active(u32),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Animation {
+    successor: Successor,
     /// How many rounds precede this effect in the shared visit order.
     pub before: usize,
     pub(super) id: u64,
@@ -217,7 +225,53 @@ impl Battle {
         let ticks = self.projectiles.local_move_flash_ticks;
         if ticks != 0 {
             self.insert_animation(ticks, 1, 1);
+            if self.order_bank.next_activation != 0 {
+                self.projectiles.animations.last_mut().unwrap().successor = Successor::AwaitingArrival;
+            }
         }
+    }
+
+    pub(in crate::battle) fn stamp_arrival_contacts(&self, stamp: &mut crate::battle::SyncStamp) {
+        if self.projectiles.local_move_flash_ticks == 0 || self.order_bank.next_activation == 0 {
+            return;
+        }
+        for (index, timer) in self.projectiles.animations.iter().enumerate() {
+            let id = match timer.successor {
+                Successor::Effect => continue,
+                Successor::AwaitingArrival => 0,
+                Successor::Active(id) => id,
+            };
+            stamp.word(index as u32);
+            timer.stamp_timing(stamp);
+            stamp.word(id);
+        }
+    }
+
+    /// An arriving unit interleaves at the tail of the active list. A
+    /// projectile or another effect born in between owns that slot instead.
+    pub(in crate::battle) fn link_arrival_visit(&mut self, id: u32) {
+        let p = &mut self.projectiles;
+        if let Some(fx) = p.animations.last_mut()
+            && matches!(fx.successor, Successor::AwaitingArrival)
+            && fx.before == p.flights.len()
+        {
+            fx.successor = Successor::Active(id);
+        }
+    }
+
+    /// Only the leading timer is certain to receive its visit before the
+    /// first active unit. All other timers stay in the combat pass, where
+    /// their predecessors can still affect the order of visits.
+    pub(in crate::battle) fn finish_leading_contact(&mut self) -> Option<u32> {
+        let mut head = *self.projectiles.animations.first()?;
+        let Successor::Active(id) = head.successor else { return None };
+        if head.before != 0 || !head.finished(false)
+            || !self.index_of(id).is_some_and(|i| self.units[i].hp > 0)
+        {
+            return None;
+        }
+        self.projectiles.animations.remove(0);
+        Some(id)
     }
 
     pub fn impact_age(&self, id: u64) -> Option<u32> {
@@ -259,6 +313,7 @@ impl Battle {
         let p = &mut self.projectiles;
         p.animation_id += 1;
         p.animations.push(Animation {
+            successor: Successor::Effect,
             before: p.flights.len(),
             id: p.animation_id,
             duration,
@@ -316,6 +371,51 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    fn arrivals(enabled: bool, intervening: bool) -> Battle {
+        use crate::battle::{Unit, SIDE_PLAYER, KIND_TANK};
+        let original = Unit { id: 1, x: 1, y: 1, hp: 100, side: SIDE_PLAYER, kind: KIND_TANK };
+        let mut b = Battle::new(12, 8, vec![original], vec![false; 96]);
+        b.set_campaign(true);
+        b.start_object_visits(&[]);
+        if enabled {
+            b.set_local_move_flash_ticks(2);
+        }
+        b.note_player_move_flash();
+        if intervening {
+            b.admit_animation(5);
+        }
+        for id in [2, 3] {
+            assert!(b.reinforce(Unit { id, x: 3 * id as i32, ..original }));
+        }
+        for a in &mut b.agents {
+            a.cooldown = 6;
+        }
+        b
+    }
+
+    #[test]
+    fn leading_contact_owns_only_the_following_arrival() {
+        let mut b = arrivals(true, false);
+        let mut peer = arrivals(true, false);
+        for expected in [[5, 5, 5], [4, 5, 4], [3, 4, 3]] {
+            assert_eq!(b.sync_stamp(), peer.sync_stamp());
+            b.tick();
+            peer.tick();
+            assert_eq!([b.agents[0].cooldown, b.agents[1].cooldown, b.agents[2].cooldown], expected);
+            assert_eq!(b.sync_stamp(), peer.sync_stamp());
+        }
+        assert!(b.projectiles.animations.is_empty());
+    }
+
+    #[test]
+    fn unbound_or_intervening_effect_does_not_displace_an_arrival() {
+        for mut b in [arrivals(false, false), arrivals(true, true)] {
+            b.tick();
+            b.tick();
+            assert!(b.agents.iter().all(|a| a.cooldown == 4));
+        }
+    }
+
     #[test]
     fn impact_timer_starts_even_when_its_first_visit_is_skipped() {
         let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
@@ -341,6 +441,7 @@ mod tests {
     #[test]
     fn only_a_due_frame_waits_for_a_visit_and_restarts_its_timer_once() {
         let mut fx = Animation {
+            successor: Successor::Effect,
             before: 0,
             id: 1,
             duration: 6,

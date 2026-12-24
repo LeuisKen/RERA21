@@ -37,6 +37,7 @@ fn phase(leg: Leg) -> (u32, u32) {
             DeckPhase::Docked => (26, 0),
             DeckPhase::Rejoin => (27, 0),
             DeckPhase::Depart => (28, 0),
+            DeckPhase::Settling => (29, 0),
         },
     }
 }
@@ -69,6 +70,9 @@ impl Flight {
         }
         stamp.wide(self.thrust.raw());
         stamp.word(self.previous_yaw.into());
+        stamp.word(self.launch_attitude.course.into());
+        stamp.word(self.launch_attitude.pitch as u32);
+        stamp.word(self.launch_attitude.roll as u32);
         for v in self.previous_position {
             stamp.word(v as u32);
         }

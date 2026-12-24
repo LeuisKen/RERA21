@@ -26,6 +26,29 @@ pub struct FixedWingProfile {
     pub reload_ticks: u32,
     pub attack_rate_ticks: u32,
     pub slowdown_distance: u32,
+    pub attitude: FlightAttitude,
+}
+
+/// Angular settings are in thousandths of a degree, speed is a fraction
+/// of full thrust in thousandths. A speed above one disables inclination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlightAttitude {
+    pub pitch_mdeg: i32,
+    pub roll_mdeg: i32,
+    pub speed_milli: i32,
+}
+
+impl Default for FlightAttitude {
+    fn default() -> Self {
+        Self { pitch_mdeg: 20_000, roll_mdeg: 30_000, speed_milli: 250 }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct LaunchAttitude {
+    pub(super) course: u16,
+    pub(super) pitch: i32,
+    pub(super) roll: i32,
 }
 
 /// Authored offset relative to a pad's foundation center, in leptons.
@@ -120,6 +143,7 @@ struct Flight {
     approach: Option<(i32, i32)>,
     aim: u16,
     previous_yaw: u16,
+    launch_attitude: LaunchAttitude,
     previous_position: [i32; 3],
     offset: (i16, i16),
     delta: (i16, i16),
@@ -134,6 +158,19 @@ struct Flight {
 }
 
 impl Flight {
+    fn sample_mount(&mut self, rule: FixedWingProfile) {
+        self.previous_yaw = self.mount.yaw();
+        let tilt = rule.attitude;
+        let moving = self.height != 0 && self.thrust.above(tilt.speed_milli);
+        let turn = self.mount.target().wrapping_sub(self.mount.raw()) as i16;
+        self.launch_attitude = LaunchAttitude {
+            course: self.course.yaw(),
+            pitch: if moving { tilt.pitch_mdeg } else { 0 },
+            roll: if moving { i32::from(turn.signum()) * tilt.roll_mdeg } else { 0 },
+        };
+    }
+
+
     /// The dock handshake takes two visits. The enter mission then polls
     /// every three ticks. The visit after it observes descent starts centering.
     fn poll_entry(&mut self, tick: u32, descending: bool) {
@@ -200,9 +237,9 @@ impl AirTraffic {
 
     /// The mount can already be tracking a target while the airframe
     /// continues around its approach point.
-    pub(super) fn previous_launch(&self, id: u32) -> Option<([i32; 3], u16)> {
+    pub(super) fn previous_launch(&self, id: u32) -> Option<([i32; 3], u16, LaunchAttitude)> {
         let state = &self.aircraft.get(&id)?.state;
-        Some((state.previous_position, state.previous_yaw))
+        Some((state.previous_position, state.previous_yaw, state.launch_attitude))
     }
 }
 
@@ -409,7 +446,7 @@ impl Battle {
             })
     }
 
-    pub(super) fn fixed_wing_fired(&mut self, i: usize) {
+    pub(super) fn fixed_wing_fired(&mut self, i: usize, recipient: Option<usize>) {
         if self.bursting(i) {
             return;
         }
@@ -418,6 +455,16 @@ impl Battle {
         };
         let f = &mut craft.state;
         if matches!(f.leg, Leg::Deck(_)) {
+            // The first release commits the pass. A subsequent release
+            // updates the navigation object, sampled on the next visit.
+            if f.leg == Leg::Deck(DeckPhase::Pass) {
+                if let Some(ti) = recipient {
+                    f.target = self.units[ti].id;
+                } else if let Order::AttackGround { x, y, .. } = self.agents[i].order {
+                    f.target = 0;
+                    f.approach = Some((x * CELL, y * CELL));
+                }
+            }
             // The hangar owns the magazine. Keep the run straight throughout
             // a strafing pass, including the gaps between its discharges.
             f.leg = Leg::Deck(DeckPhase::Pass);
@@ -661,6 +708,12 @@ impl Battle {
         if let Leg::Deck(phase) = craft.state.leg {
             if self.agents[i].naval.crash_left == 0 {
                 self.advance_deck_flight(i, phase);
+                // A firing pass precedes the next aircraft's mission
+                // visit. Resolve the real release here, including reload
+                // variation, and let the combat pass skip this aircraft.
+                if self.fixed_wing_can_fire(i) {
+                    self.visit_weapon_release(i);
+                }
             }
             return true;
         }
@@ -671,7 +724,7 @@ impl Battle {
             return true;
         }
         let (rule, mut f) = (craft.rule, craft.state);
-        f.previous_yaw = f.mount.yaw();
+        f.sample_mount(rule);
         let px = unit.x * CELL + i32::from(f.offset.0);
         let py = unit.y * CELL + i32::from(f.offset.1);
         f.previous_position = [px, py, f.height as i32];
@@ -993,6 +1046,7 @@ mod tests {
         assert!(b.configure_fixed_wing(
             2,
             FixedWingProfile {
+                attitude: Default::default(),
                 speed: 14,
                 turn_step32: 135,
                 flight_level: 1500,
@@ -1057,7 +1111,7 @@ mod tests {
                     b.air_height(2) as i32,
                 ];
                 b.tick();
-                let (launch_position, launch_yaw) = b.airfield.previous_launch(2).unwrap();
+                let (launch_position, launch_yaw, _) = b.airfield.previous_launch(2).unwrap();
                 assert_eq!(launch_position, mount);
                 let height = b.air_height(2);
                 top = top.max(height);

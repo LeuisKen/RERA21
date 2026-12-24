@@ -733,6 +733,7 @@ mod tests {
         assert_eq!((b.units[1].x, b.units[1].y), (2, 2));
         assert!(b.bind_sortie(2, 1));
         assert!(b.start_deck_flight(2, crate::battle::FixedWingProfile {
+            attitude: Default::default(),
             speed: 12, turn_step32: 135, flight_level: 1500,
             initial_ammo: 0, ammo: 0, reload_ticks: 0,
             slowdown_distance: 500, attack_rate_ticks: 14,

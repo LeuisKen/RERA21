@@ -178,15 +178,19 @@ pub(super) fn length([x, y, z]: [i64; 3]) -> i64 {
     (scaled.isqrt() as i64) << (scale / 2)
 }
 
-fn launch_vector(yaw: u16, [x, y, z]: [i64; 3]) -> [i64; 3] {
-    let heading = i32::from(yaw % (360 * 32)) * 65_536 / (360 * 32);
-    let (sin, cos) = wave((-heading) as i16);
+fn launch_pitch([x, y, z]: [i64; 3]) -> (i64, i64) {
     let pitch = if z.abs() > 200 {
         bearing(z - z.signum() * 20, length([x, y, 0]))
     } else {
         QUARTER as i16
     };
-    let (rise, run) = wave(pitch);
+    wave(pitch)
+}
+
+fn launch_vector(yaw: u16, [x, y, z]: [i64; 3]) -> [i64; 3] {
+    let heading = i32::from(yaw % (360 * 32)) * 65_536 / (360 * 32);
+    let (sin, cos) = wave((-heading) as i16);
+    let (rise, run) = launch_pitch([x, y, z]);
     [cos * run / SCALE, -sin * run / SCALE, rise]
 }
 
@@ -229,9 +233,21 @@ impl Missile {
             return None;
         }
         let magnitude = i64::from(speed) * UNIT;
-        self.velocity = delta.map(|d| {
-            (i128::from(d * UNIT) * i128::from(magnitude) / i128::from(distance)) as i64
-        });
+        // The mount supplies the initial elevation. Re-aiming from the
+        // airframe changes pitch on that already quantized horizontal run.
+        let [dx, dy, dz] = delta;
+        let (sin, cos) = wave(bearing(-dy, dx));
+        let (rise, mut run) = wave(bearing(dz * UNIT, length([dx * UNIT, dy * UNIT, 0])));
+        if !self.level {
+            let (old_rise, old_run) = launch_pitch(self.delta(aim));
+            let projected = wave(bearing(old_rise, old_run)).1;
+            if projected > 0 {
+                run = run * old_run / projected;
+            }
+        }
+        let vector = [cos * run / SCALE, -sin * run / SCALE, rise];
+        let norm = i128::from(length(vector).max(1));
+        self.velocity = vector.map(|v| (i128::from(v) * i128::from(magnitude) / norm) as i64);
         // Presentation estimate only. Guidance and contact decide the hit.
         let steps = (distance as u64).div_ceil(magnitude as u64);
         Some(steps.min(u64::from(u16::MAX)) as u16)
@@ -383,8 +399,9 @@ impl Missile {
         let turn = i32::from(self.turn) * 256;
         let horizontal = length([dx * UNIT, dy * UNIT, 0]);
         let cruise = !matches!(kind, Target::Aircraft | Target::ParkedAircraft)
-            && horizontal / UNIT > i64::from(3 * CELL);
-        let desired = if cruise && self.turn > 1 {
+            && horizontal / UNIT > i64::from(3 * CELL)
+            && self.turn > 1;
+        let desired = if cruise {
             // Sample six whole horizontal steps ahead on the new heading.
             let ahead = |i: usize, v: i64| self.position[i].saturating_add((v / UNIT * 6) as i32);
             let floor = surface(ahead(0, x), ahead(1, y)).map_or(0, |s| s.deck.unwrap_or(s.floor));
@@ -406,7 +423,10 @@ impl Missile {
             bearing(dz * UNIT, horizontal)
         };
         let old = bearing(vz, length([x, y, 0]));
-        let pitch = approach(old, desired, turn / 2);
+        // Direct pursuit has one additional rotation unit before
+        // halving the pitch rate. Terrain-following uses the base rate.
+        let pitch_rate = if cruise { turn } else { turn + 256 };
+        let pitch = approach(old, desired, pitch_rate / 2);
         let (rise, run) = wave(pitch);
         let (_, previous_run) = wave(old);
         let speed = length([x, y, vz]);
@@ -467,14 +487,13 @@ impl Battle {
         // Aircraft move before the combat pass. Fire from the mount at the
         // start of the step, before the airframe travels or banks.
         let aircraft = self.airfield.previous_launch(self.units[ai].id);
-        let (base, yaw, hull) = match aircraft {
-            Some(([x, y, h], bearing)) => {
+        let (base, yaw, mount) = match aircraft {
+            Some(([x, y, h], bearing, pose)) => {
                 let z = self.missile_target(None, grid_cell(x), grid_cell(y))[2];
-                ([x, y, h.saturating_add(z)], bearing, bearing)
+                ([x, y, h.saturating_add(z)], bearing, rules.mount.airborne_offset(bearing, pose))
             }
-            None => (self.missile_target(Some(ai), 0, 0), yaw, hull),
+            None => (self.missile_target(Some(ai), 0, 0), yaw, rules.mount.offset(yaw, hull)),
         };
-        let mount = rules.mount.offset(yaw, hull);
         let origin = core::array::from_fn(|i| base[i].saturating_add(mount[i]));
         let mut missile = Missile::new(self.tick, origin, yaw, rules);
         let release = if aircraft.is_some() && rules.turn == 1 {
@@ -611,6 +630,19 @@ mod tests {
 
     fn flat(_: i32, _: i32) -> Option<Surface> {
         Some(Surface::default())
+    }
+
+    #[test]
+    fn banked_hardpoint_combines_mount_and_course_before_truncation() {
+        use crate::battle::{airfield::LaunchAttitude, GunMount};
+        let mount = GunMount { flh: [0, 32, 0], ..Default::default() };
+        let mut pose = LaunchAttitude { course: 15 * 360, pitch: 0, roll: -30_000 };
+        assert_eq!(mount.airborne_offset(20 * 360, pose), [-7, -29, -8]);
+        assert_eq!(mount.airborne_offset(21 * 360, pose), [-18, -25, -6]);
+        pose.roll = 0;
+        assert_eq!(mount.airborne_offset(pose.course, pose), [31, 6, 0]);
+        pose.roll = 30_000;
+        assert_eq!(mount.airborne_offset(20 * 360, pose), [-7, -29, 8]);
     }
 
     #[test]

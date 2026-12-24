@@ -15,6 +15,8 @@ pub struct SinkingHull {
     pub house: Option<u32>,
     pub type_key: u16,
     pub position: [i32; 3],
+    /// Height of the body before its latest descent, for projected picking.
+    pub previous_z: i32,
     pub floor: i32,
     pub yaw: u16,
     pub mount: Option<(u16, u16)>,
@@ -69,6 +71,7 @@ impl Battle {
             house: self.mission_house(id),
             type_key: self.abilities.rows.get(i).map_or(0, |r| r.type_key),
             position,
+            previous_z: position[2],
             floor: position[2],
             yaw: self.body_yaw32(id).unwrap_or_default(),
             mount: self.vehicle_mount(id),
@@ -119,6 +122,7 @@ impl Battle {
             }
             // Once the host is detached its payload cannot stay on deck.
             body.empty_launcher |= body.release_payload;
+            body.previous_z = body.position[2];
             body.position[2] -= DESCENT;
             if body.floor - body.position[2] > LAST_DEPTH {
                 return false;

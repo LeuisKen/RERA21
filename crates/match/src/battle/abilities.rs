@@ -361,6 +361,7 @@ impl SessionAbilities {
             && (profile.airport_bound || rules.is_pad_aircraft(type_id))
         {
             let rule = rera21_sim::battle::FixedWingProfile {
+                attitude: profile.flight_attitude,
                 speed: techno.speed,
                 turn_step32: profile.aircraft_turn_step32,
                 flight_level: rules.flight_level_of(techno),

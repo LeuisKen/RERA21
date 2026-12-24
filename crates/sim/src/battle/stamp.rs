@@ -51,6 +51,7 @@ impl Battle {
             state.optional(armed.and_then(|a| a.charge_owner).map(u32::from));
         }
         self.stamp_mission_visits(&mut state);
+        self.stamp_arrival_contacts(&mut state);
         self.stamp_sonic(&mut state);
         self.stamp_wing_missions(&mut state);
         self.stamp_sinking(&mut state);

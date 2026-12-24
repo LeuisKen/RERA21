@@ -1842,6 +1842,11 @@ impl Game {
             }
             return Icon::Move;
         }
+        // A hull below the waterline has no live target. It can still
+        // change the pointer over its last drawn centre, never the click.
+        if self.art.as_ref().is_some_and(|art| art.over_sinking_body(cam, (x, y))) {
+            return Icon::Blocked;
+        }
         let (wx, wy) = screen_to_world(cam, x, y);
         match land.pick_surface(wx, wy, session) {
             Some((cx,cy)) if land.in_playable(cx,cy) => {

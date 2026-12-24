@@ -679,7 +679,7 @@ impl Art {
                 }
                 if let Some(Some(TypeArt { kind: TypeKind::VehicleShp { sheet, .. } })) = self.types.get(&self.key_buf) {
                     let face = pose.chassis_yaw32.map(crate::motion::map_facing_from_yaw32).unwrap_or(pose.facing);
-                    let resumed = animation.reentry_age.and_then(|age| sheet.reentry(tick, age, face));
+                    let resumed = animation.reentry_age.and_then(|age| sheet.reentry(tick, age));
                     let release = self.vehicle_fire.get(&id).copied().or(resumed);
                     let body = sheet.sample(face, pose.frame != 0, tick, release, animation.frame);
                     let _ = write!(self.key_buf, "|sheet|{}|{body}", pose.owner.sprite_key());

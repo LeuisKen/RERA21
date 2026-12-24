@@ -465,7 +465,7 @@ fn draw_units<'a>(
     // Detached shadows are painted onto the surface, never on top of a body.
     art.paint_falling_shadows(c, land, cam, snap.tick);
     paint_wrecks(c, lib, art, session, cam, snap.tick, light, true);
-    // A sinking wreck remains below the bridge deck and detached from picking.
+    // Submerged hulls participate in pointer feedback only, below the bridge deck.
     art.paint_sinking(c, lib, session, cam, light, &mut decks.scenery);
     let hover_shadows = session.into_iter().flat_map(|s| s.visible_hover_clearances())
         .filter_map(|(id, _)| {

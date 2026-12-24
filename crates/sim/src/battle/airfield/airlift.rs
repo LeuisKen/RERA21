@@ -230,7 +230,7 @@ impl Battle {
             unit.y * CELL + i32::from(f.offset.1),
         );
         f.previous_position = [px, py, f.height as i32];
-        f.previous_yaw = f.mount.yaw();
+        f.sample_mount(rule);
         let distance = separation(tx - px, ty - py);
         let (mut dx, mut dy) = if f.lift == 0 {
             (0, 0)
@@ -337,6 +337,7 @@ mod tests {
         let terrain = crate::map::Grid::from_surface(80, 80, &vec![1; 6400], &heights).unwrap();
         assert!(b.bind_terrain(terrain));
         let profile = FixedWingProfile {
+            attitude: Default::default(),
             flight_level: 1500,
             speed: 15,
             turn_step32: 90,
@@ -379,6 +380,7 @@ mod tests {
     fn course_updates_after_motion_and_the_drop_run_holds_its_heading() {
         let mut b = Battle::new(80, 80, vec![], vec![false; 6400]);
         let profile = FixedWingProfile {
+            attitude: Default::default(),
             flight_level: 1500,
             speed: 15,
             turn_step32: 90,

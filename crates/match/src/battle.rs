@@ -3457,6 +3457,7 @@ impl BattleSession {
                     side != SIDE_PLAYER || self.vision.as_ref().is_none_or(|v| v.is_explored(x, y))
                 };
                 battle.tick_with_sight(&explored, |world| {
+                    self.wings.refresh_formations(world);
                     if let Some(rules) = rules {
                         self.support.discharge_clouds(world, rules);
                         // Crew escaping before the object pass can already walk this step.

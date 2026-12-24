@@ -113,7 +113,7 @@ pub use transport::GunnerMode;
 pub use gattling::{SpinProfile, SpinStage};
 pub use jumpjet::{InfantryFall, JumpjetProfile, WreckPose};
 pub use projectiles::{CrashPayload, SonicSpan};
-pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile};
+pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
 pub use motion::loco::{
     ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,
     FLAG_BALLOON, FLAG_CRUSHER, FLAG_CRUSH_WALLS, FLAG_LANDABLE, FLAG_OMNI_CRUSHER, FLAG_ON_BRIDGE,
@@ -676,6 +676,7 @@ struct Agent {
     naval: NavalProfile,
     /// Wing launcher mask: bit0 = primary, bit1 = secondary. Zero = ordinary guns.
     wing_slots: u8,
+    wing_command: sorties::WingCommand,
     /// Carrier id while this unit is an active sortie craft; `0` = not a sortie unit.
     sortie_home: u32,
     /// Scaled move cadence (`scale == 0` → legacy periods). See [`motion`].
@@ -771,6 +772,7 @@ fn idle_agent() -> Agent {
         firing_goal: None,
         naval: NavalProfile::default(),
         wing_slots: 0,
+        wing_command: sorties::WingCommand::Ready,
         sortie_home: 0,
         motion: motion::Motion::default(),
         guard_range_256: 0,
@@ -1448,6 +1450,7 @@ impl Battle {
         let serial = self.reserve_object_visit();
         if serial != 0 {
             self.agents[i].activation = serial;
+            self.link_arrival_visit(self.units[i].id);
         }
     }
 
@@ -1900,6 +1903,11 @@ impl Battle {
             self.agents[i].scan.visit = self.tick.saturating_add(1);
         }
         let agent = &mut self.agents[i];
+        if agent.wing_slots != 0 && agent.order != order
+            && matches!(order, Order::Attack { .. } | Order::AttackGround { .. })
+        {
+            agent.wing_command = sorties::WingCommand::Queued;
+        }
         agent.order = order;
         agent.explicit_fire = None;
         agent.firing_goal = None;
@@ -1933,6 +1941,7 @@ impl Battle {
                 self.agents[i].motion.mining_approach = 0;
                 self.agents[i].scan.ordered();
                 if stopping {
+                    self.agents[i].wing_command = sorties::WingCommand::Ready;
                     self.stop_drive_mission(i);
                     // Only the accepted hangar request owns a virtual reload.
                     // Stopping a ship's ordinary gun must not rearm it.
@@ -2244,7 +2253,9 @@ impl Battle {
             return;
         }
         for ui in 0..self.agents.len() {
-            self.tick_agent_clock(ui);
+            if !self.missed_contact_visit(self.units[ui].id) {
+                self.tick_agent_clock(ui);
+            }
         }
     }
 
@@ -2259,6 +2270,9 @@ impl Battle {
             self.emit_visual(ui, CombatVisualKind::TurretMotion { turning });
         }
         self.agents[ui].walk_visited = false;
+        if self.agents[ui].wing_slots != 0 {
+            self.agents[ui].wing_command.admit();
+        }
         self.visit_foot_attack_mission(ui);
         // Stride age depends on move_cooldown. Sample before spending it.
         self.remember_drive_target(ui);
@@ -3200,7 +3214,7 @@ impl Battle {
             if to_id == 0 && matches!(self.agents[ai].order, Order::AttackGround { .. }) {
                 if self.agents[ai].cooldown == 0 && self.enqueue_aim(s, w, ai, None) {
                     if self.agents[ai].mobility == MOBILITY_FLY {
-                        self.fixed_wing_fired(ai);
+                        self.fixed_wing_fired(ai, None);
                     }
                     self.note_turret_fire(ai);
                     self.rotate_garrison(ai);
@@ -3234,7 +3248,7 @@ impl Battle {
             if self.enqueue_shot(s, w, ai, ti) {
                 self.note_turret_fire(ai);
                 if self.agents[ai].mobility == MOBILITY_FLY {
-                    self.fixed_wing_fired(ai);
+                    self.fixed_wing_fired(ai, Some(ti));
                 }
                 self.rotate_garrison(ai);
                 if w != s {

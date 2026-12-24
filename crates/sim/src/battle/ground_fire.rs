@@ -117,11 +117,19 @@ impl Battle {
         self.ground_weapon_reaches(ui, x, y, slot, w.range_256)
     }
 
+    fn ground_weapon_point(&self, gun: &super::Ballistics, x: i32, y: i32) -> [i32; 3] {
+        if gun.sonic_damage.is_some() {
+            self.sonic_cell_point(x, y)
+        } else {
+            self.ground_aim_point(x, y)
+        }
+    }
+
     fn ground_weapon_reaches(&self, ui: usize, x: i32, y: i32, slot: u8, reach: i32) -> bool {
         let a = &self.agents[ui];
         let gun = a.ballistics[usize::from(slot)];
         let origin = self.surface_position_at(ui).0;
-        let dest = self.ground_aim_point(x, y);
+        let dest = self.ground_weapon_point(&gun, x, y);
         let range = a.target_range(reach, false);
         if !Self::cell_reach_from(origin, dest).allows(range, gun.minimum_256, gun.style == 1) {
             return false;
@@ -178,7 +186,7 @@ impl Battle {
             self.agents[ui].firing_goal = None;
             return None;
         }
-        self.seek_ground_firing_cell(ui, self.ground_aim_point(x, y), range, gun)
+        self.seek_ground_firing_cell(ui, self.ground_weapon_point(&gun, x, y), range, gun)
     }
 
     pub(super) fn collect_ground_shot(&mut self, ui: usize, x: i32, y: i32) {

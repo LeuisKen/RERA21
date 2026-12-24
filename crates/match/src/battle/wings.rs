@@ -111,6 +111,32 @@ struct Airborne {
 }
 
 impl Wings {
+    /// Resolve the carrier's formation command before aircraft movement.
+    /// Weapons and completed berth transfers still settle after combat.
+    pub(super) fn refresh_formations(&self, battle: &mut Battle) {
+        let tick = battle.tick_count();
+        if self.carriers.is_empty() || hangar_visit(tick) != tick {
+            return;
+        }
+        for (&host, carrier) in &self.carriers {
+            if carrier.flight_level == 0 || !carrier.assigned
+                || !carrier.air.iter().any(|a| a.on_deck && !a.returning)
+                || !host_usable(battle, host)
+            {
+                continue;
+            }
+            let target = battle.wing_redirect(host, carrier.target).unwrap_or(carrier.target);
+            if !battle.wing_order_active(host, target) || !target_attackable(battle, host, target) {
+                continue;
+            }
+            for slot in &carrier.air {
+                if slot.on_deck && !slot.returning {
+                    battle.resume_deck_formation(slot.craft);
+                }
+            }
+        }
+    }
+
     pub(super) fn designated_targets(&self) -> impl Iterator<Item=(u32,u32)> + '_ {
         self.strikes.iter().filter_map(|(&host, call)| {
             call.planes.iter().any(|p| !p.departing).then_some((host, call.target))
@@ -171,6 +197,7 @@ impl Wings {
             let Some(payload) = plane.primary.as_ref() else {continue};
             let Some(aim) = unit_pos(battle, target) else {continue};
             let profile = rera21_sim::battle::FixedWingProfile {
+                attitude: rules.abilities(plane.index).map_or(Default::default(), |p| p.flight_attitude),
                 speed: plane.speed,
                 turn_step32: rules.abilities(plane.index).map_or(0, |p| p.aircraft_turn_step32),
                 flight_level: rules.flight_level_of(plane),
@@ -262,6 +289,7 @@ impl Wings {
         for (&host, carrier) in &mut self.carriers {
             if carrier.assigned
                 && let Some(target) = battle.wing_redirect(host, carrier.target)
+                && !battle.admitting_wing_order(host)
                 && target_attackable(battle, host, target)
             {
                 carrier.designate(battle, host, target, tick);
@@ -451,6 +479,7 @@ impl Wings {
         carrier.flight_level = u32::from(catalog.flight_level_of(plane));
         let ability = catalog.abilities(plane.index);
         let flight = rera21_sim::battle::FixedWingProfile {
+            attitude: ability.map_or(Default::default(), |p| p.flight_attitude),
             speed: plane.speed,
             turn_step32: ability.map_or(0, |a| a.aircraft_turn_step32),
             flight_level: catalog.flight_level_of(plane),
@@ -549,7 +578,10 @@ impl Wings {
             let deck = carrier.flight_level != 0;
             let service = deck && hangar_visit(tick) == tick;
             let legal = target_attackable(battle, host, target);
-            let target_ok = legal && (!deck || battle.wing_order_active(host, target));
+            // The host can already show a new attack while the hangar
+            // still owns its last valid assignment. This is not a recall.
+            let target_ok = legal && (!deck || battle.wing_order_active(host, target)
+                || (battle.admitting_wing_order(host) && battle.wing_redirect(host, target).is_some()));
             // Stop cancels the pending launch immediately. Aircraft already
             // in the air collect the recall at the next hangar visit. Loss
             // of a target or permission to engage still invalidates it now.
@@ -1142,7 +1174,10 @@ mod tests {
 
         // Cover the normal weapon request, the in-flight redirect during
         // host reload, and a new dispatch while the old flight is returning.
-        for (stop, dispatch) in [(false, true), (false, false), (true, true)] {
+        for (stop, dispatch, before_service) in [
+            (false, true, None), (false, false, None), (true, true, None),
+            (false, false, Some(3)), (false, false, Some(2)), (false, false, Some(1)),
+        ] {
             let (mut battle, mut meta, mut next) = battle_host_target();
             let gun = UnitSpec {
                 max_hp: 400, targets: TARGETS_GROUND, range_256: 16 * 256, damage: 1,
@@ -1161,6 +1196,7 @@ mod tests {
             assert!(battle.configure(9, UnitSpec { speed: 12, ..gun }));
             assert!(battle.configure_craft(9, 1, 1, true));
             assert!(battle.start_deck_flight(9, FixedWingProfile {
+                attitude: Default::default(),
                 speed: 12, turn_step32: 135, flight_level: 1500, initial_ammo: 0,
                 ammo: 0, reload_ticks: 0, attack_rate_ticks: 14, slowdown_distance: 500,
             }));
@@ -1189,6 +1225,26 @@ mod tests {
                     wings.tick(&mut battle, None, &mut meta, &mut next);
                 }
                 assert!(wings.carriers[&1].air[0].returning);
+            }
+            if let Some(lead) = before_service {
+                let boundary = hangar_visit(battle.tick_count() + 1);
+                while battle.tick_count() + lead < boundary {
+                    battle.tick();
+                    wings.tick(&mut battle, None, &mut meta, &mut next);
+                }
+                battle.attack(&[1], 3);
+                // The host admits the order on its visit, then the weapon
+                // offers it to the hangar. A coincident service went first.
+                let expected = if lead > 2 { boundary } else { boundary + HANGAR_VISIT };
+                while battle.tick_count() < expected {
+                    assert_eq!(battle.player_order_target(9), Some(OrderTarget::Attack { target: 2 }));
+                    assert!(!wings.carriers[&1].air[0].returning);
+                    battle.tick();
+                    wings.tick(&mut battle, None, &mut meta, &mut next);
+                }
+                assert_eq!(battle.player_order_target(9), Some(OrderTarget::Attack { target: 3 }));
+                assert_eq!(wings.carriers[&1].air[0].last_refresh, expected);
+                continue;
             }
             battle.attack(&[1], 3);
             if dispatch {

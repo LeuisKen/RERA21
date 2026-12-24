@@ -754,11 +754,21 @@ impl Battle {
         !self.entries.displaced.is_empty() && self.entries.displaced.binary_search(&id).is_ok()
     }
 
+    fn move_into_visited_slot(&mut self, id: u32) {
+        let Some(peer) = self.index_of(id) else { return };
+        self.entries.displaced.push(id);
+        let a = &mut self.agents[peer];
+        if a.move_cooldown != 0 && a.motion.walk.is_some() {
+            a.motion.walk_arrival = a.motion.walk_arrival.saturating_add(1);
+        }
+    }
+
     /// Finishing the last walking stride can remove its owner. The next
     /// object then occupies the slot just visited, so its clocks and motion
     /// resume on the following visit. Pending seats alone never stop a peer.
     pub(super) fn visit_contact_clocks(&mut self) -> bool {
         self.entries.displaced.clear();
+        let arriving = self.finish_leading_contact();
         if self.order_bank.next_activation == 0 || !self.entries.pending.iter().any(|p| {
             p.kind == BuildingUse::BioReactor && self.index_of(p.unit).is_some_and(|ui| {
                 self.agents[ui].facility_ingress == Some(p.building)
@@ -766,11 +776,20 @@ impl Battle {
                     && self.index_of(p.building).is_some_and(|ti| self.on_shelter_footprint(ui, ti))
             })
         }) {
+            // A timer gives us its immediate successor directly. No visit
+            // list or sort is needed when no ingress changes the roster.
+            if let Some(id) = arriving {
+                self.move_into_visited_slot(id);
+            }
             return false;
         }
         let mut active = self.take_active_visits();
         let mut cursor = active.iter();
         while let Some(&(_, id)) = cursor.next() {
+            if arriving == Some(id) {
+                self.move_into_visited_slot(id);
+                continue;
+            }
             let Some(ui) = self.index_of(id) else { continue };
             self.tick_agent_clock(ui);
             let Some(target) = self.agents[ui].facility_ingress else { continue };
@@ -787,13 +806,8 @@ impl Battle {
             }
             if self.finish_facility_ingress(i, ui, ti)
                 && let Some(&(_, next)) = cursor.next()
-                && let Some(peer) = self.index_of(next)
             {
-                self.entries.displaced.push(next);
-                let a = &mut self.agents[peer];
-                if a.move_cooldown != 0 && a.motion.walk.is_some() {
-                    a.motion.walk_arrival = a.motion.walk_arrival.saturating_add(1);
-                }
+                self.move_into_visited_slot(next);
             }
         }
         active.clear();

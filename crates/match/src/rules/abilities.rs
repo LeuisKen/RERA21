@@ -258,6 +258,7 @@ pub struct AbilityProfile {
     pub aircraft_reload_ticks: u32,
     pub aircraft_attack_rate_ticks: u32,
     pub aircraft_slowdown_distance: u32,
+    pub flight_attitude: rera21_sim::battle::FlightAttitude,
     pub weapons_factory: bool,
     pub infantry_absorb: bool,
     pub unit_absorb: bool,
@@ -457,6 +458,7 @@ impl Default for AbilityProfile {
             aircraft_reload_ticks: 0,
             aircraft_attack_rate_ticks: 14,
             aircraft_slowdown_distance: 500,
+            flight_attitude: Default::default(),
             weapons_factory: false,
             infantry_absorb: false,
             unit_absorb: false,
@@ -494,6 +496,21 @@ pub(super) fn build_tables(
         countries,
         country_order,
     }
+}
+
+fn flight_attitude(lookup: &SectionIndex<'_>, section: &str) -> rera21_sim::battle::FlightAttitude {
+    let mut attitude = rera21_sim::battle::FlightAttitude::default();
+    let angle = |key: &str, fallback| {
+        lookup.value(section, key).and_then(parse_number)
+            .filter(|&v| v != -1.0)
+            .map_or(fallback, |v| ((v % 360.0) * 1000.0).round() as i32)
+    };
+    attitude.pitch_mdeg = angle("PitchAngle", attitude.pitch_mdeg);
+    attitude.roll_mdeg = angle("RollAngle", attitude.roll_mdeg);
+    if let Some(ratio) = lookup.value(section, "PitchSpeed").and_then(super::parse_millipercent) {
+        attitude.speed_milli = ratio;
+    }
+    attitude
 }
 
 fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile {
@@ -783,6 +800,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         // ROT is measured in 256ths of a revolution per simulation step.
         aircraft_turn_step32: parse_u16_clamped(lookup.value(section, "ROT").unwrap_or(""))
             .unwrap_or(0).min(127) * 45,
+        flight_attitude: flight_attitude(lookup, section),
         aircraft_attack_rate_ticks: lookup.value("Attack", "Rate")
             .and_then(super::mission_rate_ticks)
             .unwrap_or(14),
@@ -1264,7 +1282,8 @@ mod tests {
             ("AircraftTypes", &[("0", "JET"), ("1", "STATIC")]),
             ("Attack", &[("Rate", "0.02")]),
             ("JET", &[("Strength", "100"), ("ROT", "3")]),
-            ("STATIC", &[("Strength", "100"), ("ROT", "0"), ("SlowdownDistance", "0")]),
+            ("STATIC", &[("Strength", "100"), ("ROT", "0"), ("SlowdownDistance", "0"),
+                          ("PitchSpeed", ".9"), ("RollAngle", "-1"), ("PitchAngle", "0")]),
         ]);
         let rules = Rules::new(&ini);
         let jet = rules.abilities(rules.get("JET").unwrap().index).unwrap();
@@ -1274,6 +1293,10 @@ mod tests {
         let stationary = rules.abilities(rules.get("STATIC").unwrap().index).unwrap();
         assert_eq!(stationary.aircraft_turn_step32, 0);
         assert_eq!(stationary.aircraft_slowdown_distance, 0);
+        assert_eq!(jet.flight_attitude, Default::default());
+        assert_eq!(stationary.flight_attitude.speed_milli, 900);
+        assert_eq!(stationary.flight_attitude.roll_mdeg, 30_000);
+        assert_eq!(stationary.flight_attitude.pitch_mdeg, 0);
     }
 
     #[test]

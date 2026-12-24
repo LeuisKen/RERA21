@@ -149,6 +149,9 @@ impl Battle {
             state.word(scan.opportunity);
             state.word(scan.foot_attack as u32);
             state.word(u32::from(scan.drive_response));
+            if a.wing_slots != 0 {
+                state.word(a.wing_command as u32);
+            }
             state.word(scan.fire_at);
             state.word(scan.firing_at_id);
             state.optional(scan.discharge_slot.map(u32::from));
@@ -542,7 +545,9 @@ impl Battle {
                 a.scan.visit = self.tick;
                 // Stop admits Guard on the current dispatch. Its first
                 // mission visit follows admission, independently of reload.
-                if accepting_guard {
+                if accepting_guard || (duty == Duty::Attack
+                    && a.wing_command == super::super::sorties::WingCommand::Admitted)
+                {
                     return;
                 }
             }

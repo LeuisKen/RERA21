@@ -658,7 +658,13 @@ impl Input {
                 }
             }
             if t.kind != KIND_BASE && ids.contains(&t.id) {
-                return TargetAction::Ground;
+                // Hitting the sole selected body has no new destination.
+                // Keep active orders after deploy and interaction checks.
+                return if ids.len() == 1 {
+                    TargetAction::Blocked(crate::cursor::Icon::Blocked)
+                } else {
+                    TargetAction::Ground
+                };
             }
         }
         if t.player_commands() { TargetAction::Select } else { TargetAction::Inspect }

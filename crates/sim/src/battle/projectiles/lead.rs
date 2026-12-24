@@ -141,6 +141,19 @@ impl Battle {
         ))
     }
 
+    /// Only a live target whose footprint contains the launch aim can
+    /// turn the outer edge of that footprint into an earlier contact.
+    pub(super) fn shell_reached_aim(
+        &self,
+        cell: (i32, i32),
+        aim: (i32, i32),
+        foundation: Option<usize>,
+    ) -> bool {
+        cell == aim || foundation.is_some_and(|i| {
+            self.unit_covers_cell(i, cell.0, cell.1) && self.unit_covers_cell(i, aim.0, aim.1)
+        })
+    }
+
     /// The stored aim, the tracked object and the local surface are three
     /// different contact tests. Do not steer the shell after launch.
     pub(super) fn visit_live_shell(
@@ -177,11 +190,7 @@ impl Battle {
             });
             // Aim at the centre, but test entry at the leading edge. Height
             // belongs to the sample before this integration step.
-            let near = ((x, y) == (flight.aim_x, flight.aim_y)
-                || foundation.is_some_and(|i| {
-                    self.unit_covers_cell(i, x, y)
-                        && self.unit_covers_cell(i, flight.aim_x, flight.aim_y)
-                }))
+            let near = self.shell_reached_aim((x, y), (flight.aim_x, flight.aim_y), foundation)
                 && before.position[2] - ground(before.position) < 2 * 104;
             if near {
                 point[2] = point[2].max(floor);

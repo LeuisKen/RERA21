@@ -1,7 +1,6 @@
 //! A vehicle sheet lays out actions first, then headings within each action.
 //! The shadow plane repeats the body indices without participating in the layout.
 use super::{Art, Ini, KIND_VEHICLE, Library, TypeKind, vehicle_shp_facing};
-use crate::motion::map_facing_from_yaw32;
 use rera21_match::battle::{ShotDto, UnitDto};
 
 #[derive(Clone, Copy, Debug)]
@@ -21,7 +20,6 @@ pub(super) struct Sheet {
 pub(super) struct Release {
     tick: u32,
     duration: u32,
-    facing: u8,
 }
 
 impl Sheet {
@@ -75,13 +73,13 @@ impl Sheet {
         })
     }
 
-    /// Resume the remaining firing frames at the exit bearing. The
+    /// Resume the remaining firing frames at the current bearing. The
     /// animation is sampled from the simulation even on the first visible draw.
-    pub(super) fn reentry(self, tick: u32, age: u32, facing: u8) -> Option<Release> {
+    pub(super) fn reentry(self, tick: u32, age: u32) -> Option<Release> {
         let duration = self.fire as u32 * 2;
         let elapsed = age.saturating_sub(2);
         (elapsed < duration).then_some(Release {
-            tick: tick.saturating_sub(elapsed), duration, facing,
+            tick: tick.saturating_sub(elapsed), duration,
         })
     }
 
@@ -103,15 +101,16 @@ impl Sheet {
         release: Option<Release>,
         phase: Option<u32>,
     ) -> usize {
+        // A shot starts the countdown. Turning changes the sprite row
+        // without restarting the action or freezing the chassis.
+        let row = vehicle_shp_facing(face, self.directions);
         if let Some(shot) = release
             && let Some(age) = tick.checked_sub(shot.tick)
             && age < shot.duration
             && shot.duration == self.fire as u32 * 2
         {
-            let row = vehicle_shp_facing(shot.facing, self.directions);
             return self.fire_start + (row + 1) * self.fire - 1 - (age / 2) as usize;
         }
-        let row = vehicle_shp_facing(face, self.directions);
         let rate = if moving {
             self.walk_rate
         } else {
@@ -155,7 +154,6 @@ impl Art {
             Release {
                 tick: shot.tick,
                 duration: sheet.fire as u32 * 2,
-                facing: map_facing_from_yaw32(shot.yaw32),
             },
         );
     }
@@ -185,13 +183,28 @@ mod tests {
             let shot = Some(Release {
                 tick: 20,
                 duration: 8,
-                facing: d,
             });
             assert_eq!(sheet.frame(d, false, 20, shot), 56 + row * 4 + 3);
             assert_eq!(sheet.frame(d, false, 27, shot), 56 + row * 4);
             assert_eq!(sheet.frame(d, false, 28, shot), 48 + row);
         }
         assert!(Sheet::read(&art, &Ini::default(), "WALKER", "UNIT", 87).is_none());
+    }
+
+    #[test]
+    fn firing_tracks_turns_without_resetting_the_countdown() {
+        use crate::motion::map_facing_from_yaw32;
+        let art = Ini::parse(b"[SWIM]\nWalkFrames=6\nFiringFrames=6\n").unwrap();
+        let sheet = Sheet::read(&art, &Ini::default(), "SWIM", "UNIT", 104).unwrap();
+        let before = map_facing_from_yaw32(3599);
+        let after = map_facing_from_yaw32(3600);
+        let shot = sheet.reentry(20, 2);
+        assert_ne!(before, after);
+        assert_eq!(sheet.frame(before, false, 20, shot), 103);
+        assert_eq!(sheet.frame(after, false, 25, shot), 95);
+        assert_eq!(sheet.frame(after, false, 25, sheet.reentry(25, 7)), 95);
+        assert_eq!(sheet.frame(after, false, 32, shot), 54);
+        assert!(sheet.reentry(32, 14).is_none());
     }
 
     #[test]

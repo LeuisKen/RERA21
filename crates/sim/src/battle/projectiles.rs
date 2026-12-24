@@ -1201,15 +1201,22 @@ impl Battle {
             rad_radius_256: impact.rad_radius_256,
         };
 
-        if let (Some(ambient), Some(target)) = (ballistics.sonic_damage, ti) {
+        if let Some(ambient) = ballistics.sonic_damage
+            && (ti.is_some() || matches!(self.weapon_order(ai),
+                Order::AttackGround { x, y, .. } if (x, y) == cell))
+        {
             self.shot_buf[index].flight = 0;
             self.shot_buf[index].style = 0;
             let round = Flight {
                 damage: ambient,
-                affects_allies: affects_allies || self.sonic_rescue(from_id, to_id),
+                affects_allies: affects_allies || (ti.is_some() && self.sonic_rescue(from_id, to_id)),
+                // A cell order retains its own coordinates even when a projectile
+                // would scatter or strike an intervening obstacle.
+                aim_x: cell.0,
+                aim_y: cell.1,
                 ..record
             };
-            self.emit_wave(round, ai, target, ballistics.gravity);
+            self.emit_wave(round, ai, ti, ballistics.gravity);
         } else {
             if boarding {
                 self.start_boarding(ai, to_id);
@@ -4271,6 +4278,108 @@ mod tests {
             assert_eq!(500 - hp(&b, 2), loss, "owner={owner} type={type_key} immune={immune}");
             assert_eq!(500 - hp(&b, 3), 50);
         }
+    }
+
+    #[test]
+    fn sonic_cell_order_sweeps_each_crossed_foundation_cell_on_every_visit() {
+        use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+        let mut b = Battle::new(
+            7, 7,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                 Unit { hp: 500, ..u(2, SIDE_ENEMY, KIND_BASE, 1, 1) }],
+            open_map(7, 7),
+        );
+        assert!(b.reserve_structure(2, 3, 3));
+        let mut gun = gunner(4, 120);
+        gun.range_256 = 6 * 256;
+        assert!(b.configure(1, gun));
+        assert!(b.configure(2, unarmed()));
+        let pulse = Ballistics { sonic_damage: Some(10), gravity: 6, ..splash_ballistics(26) };
+        assert!(b.configure_ballistics(1, pulse, Ballistics::default()));
+        let order = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 4, y: 4 });
+        assert_eq!(b.issue_player_orders(&[1], order), 1);
+        let before = hp(&b, 2);
+        let mut visits = [0; 4];
+        for _ in 0..32 {
+            let previous = hp(&b, 2);
+            b.tick();
+            if let Some((source, target, span)) = b.sonic_waves().next() {
+                assert_eq!((source, target), (1, 0));
+                assert_eq!(span.target, [4 * 256, 4 * 256, 0]);
+            }
+            let loss = previous - hp(&b, 2);
+            assert_eq!(loss % 10, 0);
+            visits[(loss / 10) as usize] += 1;
+        }
+        // The diagonal enters the three occupied cells at phases 3, 8
+        // and 13. The last damaging visit repeats the full segment.
+        assert_eq!(&visits[1..], &[5, 5, 10]);
+        assert_eq!(before - hp(&b, 2), 450);
+        assert!(b.sonic_waves().next().is_none());
+    }
+
+    #[test]
+    fn sonic_cell_order_uses_water_rules_and_releases_on_a_different_cell_or_stop() {
+        use crate::battle::NavalProfile;
+        for stop in [false, true] {
+            let mut b = Battle::new(
+                7, 3,
+                vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 4, 0)],
+                open_map(7, 3),
+            );
+            let mut water = vec![true; 21];
+            water[6] = false;
+            b.set_surfaces(water, vec![false; 21]);
+            assert!(b.configure_naval(1, NavalProfile { land: 1, sea: 5, ..Default::default() }));
+            assert!(b.configure(1, gunner(4, 120)));
+            assert!(b.configure(2, unarmed()));
+            let pulse = Ballistics { sonic_damage: Some(10), ..splash_ballistics(26) };
+            assert!(b.configure_ballistics(1, pulse, Ballistics::default()));
+            assert_eq!(b.ground_attack_reach(&[1], 6, 0), None);
+            assert!(b.order_ground_one(1, 5, 0));
+            let before = hp(&b, 2);
+            for _ in 0..6 { b.tick(); }
+            assert_eq!(b.sonic_waves().next().unwrap().2.target, [5 * 256, 0, 0]);
+            if stop {
+                b.order_stop(&[1]);
+            } else {
+                assert!(b.order_ground_one(1, 4, 1));
+            }
+            for _ in 0..20 { b.tick(); }
+            assert!(b.sonic_waves().next().is_none());
+            assert_eq!(hp(&b, 2), before);
+        }
+    }
+
+    #[test]
+    fn sonic_cell_order_uses_deck_height_for_reach_and_emitter_height_for_damage() {
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        let mut b = Battle::new(
+            7, 1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 2, 0)],
+            open_map(7, 1),
+        );
+        let mut grid = Grid::default();
+        grid.resize(7, 1);
+        for cell in grid.cells_mut() { cell.z = 2; }
+        for x in [2, 4, 5] {
+            assert!(grid.set_bridge(x, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
+        }
+        assert!(b.bind_terrain(grid));
+        assert!(b.configure(1, gunner(4, 120)));
+        assert!(b.configure(2, unarmed()));
+        let pulse = Ballistics { sonic_damage: Some(10), ..splash_ballistics(26) };
+        assert!(b.configure_ballistics(1, pulse, Ballistics::default()));
+        assert_eq!(b.ground_attack_reach(&[1], 5, 0), Some(false));
+        assert_eq!(b.ground_attack_reach(&[1], 4, 0), Some(true));
+        assert!(b.order_ground_one(1, 4, 0));
+        let before = hp(&b, 2);
+        b.tick();
+        let span = b.sonic_waves().next().unwrap().2;
+        assert_eq!(span.origin[2], 2 * 104);
+        assert_eq!(span.target[2], 6 * 104);
+        for _ in 0..20 { b.tick(); }
+        assert!(hp(&b, 2) < before);
     }
 
     #[test]
