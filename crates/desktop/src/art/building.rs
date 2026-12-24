@@ -1264,7 +1264,7 @@ fn load_building_plan(
 
     let (w, h, _) = super::resolve_building_shape(rules, art_ini, raw);
     Some(BuildingPlan {
-        depth: depth::Profile::read(section, (w, h)),
+        depth: depth::Profile::read(section, (w, h), rules.get(raw, "Factory")),
         body_shp,
         body_shadow,
         body_frames,

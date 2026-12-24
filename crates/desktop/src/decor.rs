@@ -644,7 +644,11 @@ impl Decor {
                 cover.insert(&art_ini, &section, (rx, ry), foundation);
                 let frame = &mut frames[body];
                 if !frame.has_relief() {
-                    let profile = crate::art::StructureDepth::read(art_ini.section(&section), foundation);
+                    let profile = crate::art::StructureDepth::read(
+                        art_ini.section(&section),
+                        foundation,
+                        lighting::rules_get(&rules_fields, "Factory").map(String::as_str),
+                    );
                     let offset = crate::art::building_sprite_offset(frame.w, frame.h);
                     profile.bake_image(frame, offset, sheet.as_ref(), false);
                 }

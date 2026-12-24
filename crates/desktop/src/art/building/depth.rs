@@ -29,10 +29,15 @@ pub(crate) struct Profile {
     foundation: (i32, i32),
     shift: (i32, i32),
     adjust: i32,
+    barracks: bool,
 }
 
 impl Profile {
-    pub(crate) fn read(section: Option<&[(String, String)]>, foundation: (i32, i32)) -> Self {
+    pub(crate) fn read(
+        section: Option<&[(String, String)]>,
+        foundation: (i32, i32),
+        factory: Option<&str>,
+    ) -> Self {
         let shift = section_get(section, "ZShapePointMove")
             .and_then(|s| s.split_once(','))
             .map(|(x, y)| (bounded_i32(Some(x), 0), bounded_i32(Some(y), 0)))
@@ -42,17 +47,23 @@ impl Profile {
             foundation,
             shift,
             adjust,
+            barracks: factory.is_some_and(|f| f.trim().eq_ignore_ascii_case("InfantryType")),
         }
+    }
+
+    fn last_cell(&self) -> (i32, i32) {
+        let (w, h) = self.foundation;
+        ((w - h) * 30, (w + h - 2) * 15)
     }
 
     fn offset(&self, frame: &Frame, building_up: bool) -> (i32, i32) {
         // Coordinates in the shared sheet, measured from its top-left corner.
         const ORIGIN: (i32, i32) = (198, 446);
-        let (w, h) = self.foundation;
+        let (cx, cy) = self.last_cell();
         let (x, y) = if building_up { (0, 0) } else { self.shift };
         (
-            ORIGIN.0 + frame.x + x - (w - h) * 30,
-            ORIGIN.1 + frame.y + y - (w + h - 2) * 15 + BUILDING_TOP_DY,
+            ORIGIN.0 + frame.x + x - cx,
+            ORIGIN.1 + frame.y + y - cy + BUILDING_TOP_DY,
         )
     }
 
@@ -76,10 +87,25 @@ impl Profile {
         let Some(bottom) = image.shp_bottom else {
             return;
         };
-        // The shared template supports up to seven columns. Larger footprints
-        // and sets without the sheet use the ordinary upright SHP gradient.
+        // The two front sides of a foundation recede one row per two
+        // columns. An infantry factory's floor extends past the doorway.
+        // Keep that apron behind troops once they cross either front edge.
+        let (cx, cy) = self.last_cell();
+        let nearest = |x: i32, y: i32| {
+            let edge = cy + BUILDING_TOP_DY - oy - (x + ox - cx).abs() / 2;
+            -edge - 1 + (y - edge).div_euclid(3)
+        };
+        // The shared template supports up to seven columns. The upright
+        // fallback stores its bottom separately for scroll quantization.
         let Some(frame) = sheet.filter(|_| self.foundation.0 < 8) else {
-            image.cache_relief(self.adjust, Some(bottom), |_, y| (y - bottom).div_euclid(3));
+            image.cache_relief(self.adjust, Some(bottom), |x, y| {
+                let depth = (y - bottom).div_euclid(3);
+                if self.barracks {
+                    depth.max(bottom + nearest(x, y))
+                } else {
+                    depth
+                }
+            });
             return;
         };
         let (dx, dy) = self.offset(frame, building_up);
@@ -89,7 +115,12 @@ impl Profile {
         // foreground bias. Neither sheet padding nor shadow bounds affect it.
         let seed = -(bottom - 1) - crate::art::SHP_BODY_BIAS;
         image.cache_relief(self.adjust, None, |x, y| {
-            seed - sample(frame, left + x, top + y)
+            let depth = seed - sample(frame, left + x, top + y);
+            if self.barracks {
+                depth.max(nearest(x, y))
+            } else {
+                depth
+            }
         });
     }
 }
@@ -130,23 +161,14 @@ mod tests {
 
     #[test]
     fn apron_relief_leaves_both_exit_flanks_visible_but_hides_units_inside() {
-        let profile = Profile::read(None, (3, 2));
-        let mut sheet = Frame {
+        let profile = Profile::read(None, (3, 2), Some(" InfantryType "));
+        let sheet = Frame {
             x: 0,
             y: 0,
             width: 396,
             height: 477,
             pixels: vec![65; 396 * 477],
         };
-        // Two synthetic setbacks on the left and right of the front edge.
-        // A neutral surface at the same position must still occlude a unit.
-        let flanks = [(-45, 30, 43), (-15, 45, 58), (75, 45, 58)];
-        for (x, _, value) in flanks {
-            let center = (profile.offset(&sheet, false).0 + x) as usize;
-            for row in sheet.pixels.chunks_exact_mut(sheet.width) {
-                row[center - 4..=center + 4].fill(value);
-            }
-        }
         let mut building = Image::new(170, 110, vec![255; 170 * 110 * 4]);
         building.shp_bottom = Some(104);
         let mut soldier = Image::new(9, 26, vec![255; 9 * 26 * 4]);
@@ -157,12 +179,14 @@ mod tests {
                 let top = 100 - lift - scroll;
                 let mut walls = Walls::default();
                 walls.register(&building, (100 - 70, top - 50), lift);
-                for (x, y, _) in flanks {
+                // The three units on either flank are in front of the
+                // apron. Move them back to check occlusion inside.
+                for (x, y) in [(-45, 30), (-15, 45), (75, 45)] {
                     for dy in [0, -25] {
                         let foot = top + y + dy;
                         let mut shown = Cow::Borrowed(&soldier);
                         walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || lift);
-                        let alpha = if dy == 0 && relief.is_some() { 255 } else { 0 };
+                        let alpha = if dy == 0 { 255 } else { 0 };
                         assert!(shown.pixels.chunks_exact(4).all(|p| p[3] == alpha));
                     }
                 }
@@ -176,7 +200,7 @@ mod tests {
             ("ZShapePointMove".into(), "30,15".into()),
             ("NormalZAdjust".into(), "2".into()),
         ];
-        let profile = Profile::read(Some(&entries), (3, 2));
+        let profile = Profile::read(Some(&entries), (3, 2), None);
         let mut frame = Frame {
             x: 0,
             y: 0,
