@@ -937,6 +937,7 @@ impl ApplicationHandler for App {
     ) {
         if let winit::event::DeviceEvent::MouseMotion { delta } = event
             && self.mouse.locked()
+            && !self.mouse.releasing()
             && self.live_input()
             && let (Some(window), Some(at)) = (&self.window, self.cursor_physical)
             && let Some((x, y)) = mac_mouse::advance(
@@ -1052,6 +1053,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A hidden window may receive no further redraws after focus loss.
+        #[cfg(target_os = "macos")]
+        if self.mouse.releasing() {
+            self.mouse.release(None);
+        }
         if self.finished {
             return;
         }
