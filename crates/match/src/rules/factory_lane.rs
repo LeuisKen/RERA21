@@ -263,8 +263,14 @@ mod tests {
 
     #[test]
     fn waiting_position_is_independent_of_apron_and_foundation() {
-        assert_eq!(parse_exit_coord_cells("384,96,15"), Some(((2, 0), [-128, 96, 15])));
-        assert_eq!(parse_exit_coord_cells("400,100,-1"), Some(((2, 0), [-112, 100, -1])));
+        assert_eq!(
+            parse_exit_coord_cells("384,96,15"),
+            Some(((2, 0), [-128, 96, 15]))
+        );
+        assert_eq!(
+            parse_exit_coord_cells("400,100,-1"),
+            Some(((2, 0), [-112, 100, -1]))
+        );
         let offset = |size: &str, bib: &str, exit: &str| {
             let ini = sections(&[
                 ("BuildingTypes", &[("0", "WEAP")]),
@@ -559,10 +565,7 @@ mod tests {
         assert_eq!(leptons_to_rel_cell(-385), Some(-2));
         assert_eq!(leptons_to_rel_cell(-129), Some(-1));
         // Overflowing lepton sum → None (malformed center path).
-        assert_eq!(
-            parse_exit_coord_cells(&format!("{},0,0", i64::MAX)),
-            None
-        );
+        assert_eq!(parse_exit_coord_cells(&format!("{},0,0", i64::MAX)), None);
         assert_eq!(leptons_to_rel_cell(i64::MAX), None);
     }
 }

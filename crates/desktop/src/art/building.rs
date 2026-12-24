@@ -4347,11 +4347,18 @@ ActiveAnim=GLOW\n\
         let yuri = depth::read_relief(&lib, ProfileId::Yuri).unwrap();
         assert_eq!(yuri.pixels, [66]);
         let (_root, lib) = bib_fixture_lib(&[("buildngz.shp", &base), ("buildngz.sha", b"bad")]);
-        assert_eq!(depth::read_relief(&lib, ProfileId::Yuri).unwrap().pixels, [64]);
-        let (_root, lib) = bib_fixture_lib(&[("buildngz.shp", b"bad"), ("buildngz.sha", &expansion)]);
+        assert_eq!(
+            depth::read_relief(&lib, ProfileId::Yuri).unwrap().pixels,
+            [64]
+        );
+        let (_root, lib) =
+            bib_fixture_lib(&[("buildngz.shp", b"bad"), ("buildngz.sha", &expansion)]);
         assert_eq!(depth::load_relief(&lib).unwrap().pixels, [66]);
         let (_root, lib) = bib_fixture_lib(&[("buildngz.shp", &base)]);
-        assert_eq!(depth::read_relief(&lib, ProfileId::Yuri).unwrap().pixels, [64]);
+        assert_eq!(
+            depth::read_relief(&lib, ProfileId::Yuri).unwrap().pixels,
+            [64]
+        );
         let (_root, lib) = bib_fixture_lib(&[("buildngz.shp", b"bad")]);
         assert!(depth::load_relief(&lib).is_none());
         let (_root, lib) = bib_fixture_lib(&[]);

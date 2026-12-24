@@ -1146,7 +1146,10 @@ mod tests {
             let mut data = preview_meta_ini("").into_bytes();
             data.extend_from_slice(b"\n[Basic]\nName=");
             data.extend_from_slice(title);
-            assert_eq!(super::preview_with_name(&data).unwrap().1.as_deref(), expected);
+            assert_eq!(
+                super::preview_with_name(&data).unwrap().1.as_deref(),
+                expected
+            );
         }
     }
 

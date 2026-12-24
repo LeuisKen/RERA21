@@ -463,11 +463,12 @@ impl Battle {
     pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
         let i = self.index_of(id)?;
         let samples = self.travel_samples(i)?;
-        let heights = (self.agents[i].mobility != super::MOBILITY_FLY && self.terrain_grid().is_some())
-            .then(|| {
-                let lift = self.ramp_height(i);
-                samples.map(|p| self.floor_at_offset(i, p.contact).0 + lift)
-            });
+        let heights = (self.agents[i].mobility != super::MOBILITY_FLY
+            && self.terrain_grid().is_some())
+        .then(|| {
+            let lift = self.ramp_height(i);
+            samples.map(|p| self.floor_at_offset(i, p.contact).0 + lift)
+        });
         Some((samples.map(|p| p.offset), heights))
     }
 
@@ -475,7 +476,9 @@ impl Battle {
         let id = self.units[i].id;
         let u = self.units[i];
         let a = &self.agents[i];
-        if a.factory_producer.is_some() && let Some(pair) = self.ramp_offsets(i) {
+        if a.factory_producer.is_some()
+            && let Some(pair) = self.ramp_offsets(i)
+        {
             return Some(pair.map(TravelSample::at));
         }
         // A placed flight infantryman keeps the same quarter-cell aim

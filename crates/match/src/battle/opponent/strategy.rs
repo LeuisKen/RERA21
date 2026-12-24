@@ -298,7 +298,11 @@ pub(super) fn recovery_rebuild_target<T>(
     if miner.is_some() && has_war_factory && (has_destination || refinery.is_none()) {
         return miner;
     }
-    if has_war_factory { refinery } else { refinery.or(war_factory) }
+    if has_war_factory {
+        refinery
+    } else {
+        refinery.or(war_factory)
+    }
 }
 
 /// Opening wallet boost: trunc(credits × coefficient / 100).
@@ -548,11 +552,18 @@ mod tests {
 
     #[test]
     fn large_base_sales_cover_all_plan_entries() {
-        let mut cands: Vec<_> = (1..=96).map(|id| SellCandidate {
-            id, refund: 1, plan_order: id as usize,
-        }).collect();
+        let mut cands: Vec<_> = (1..=96)
+            .map(|id| SellCandidate {
+                id,
+                refund: 1,
+                plan_order: id as usize,
+            })
+            .collect();
         let mut ids = vec![0; 96];
-        assert_eq!(pick_recovery_sales(&mut cands, 0, 96, &mut ids, |_, _| true), (96, 96));
+        assert_eq!(
+            pick_recovery_sales(&mut cands, 0, 96, &mut ids, |_, _| true),
+            (96, 96)
+        );
         assert_eq!((ids[0], ids[95]), (96, 1));
         assert_eq!(pick_liquidation_sales(&cands, &mut ids), 96);
         assert_eq!((ids[0], ids[95]), (1, 96));
@@ -629,7 +640,10 @@ mod tests {
             Some(2000),
             "refinery rebuild when war factory absent"
         );
-        assert_eq!(recovery_rebuild_target(None, None, Some(2000), true, false), None);
+        assert_eq!(
+            recovery_rebuild_target(None, None, Some(2000), true, false),
+            None
+        );
         assert_eq!(
             recovery_rebuild_target(None, None, Some(2000), false, false),
             Some(2000),
@@ -733,9 +747,15 @@ mod tests {
         assert_eq!(out[0], 5);
         assert_eq!(cash, 900);
         // Starting cash equal to the quote never enters emergency recovery.
-        assert_eq!(pick_recovery_sales(&mut cands, 900, 900, &mut out, |_, _| true), (0, 900));
+        assert_eq!(
+            pick_recovery_sales(&mut cands, 900, 900, &mut out, |_, _| true),
+            (0, 900)
+        );
         // Reaching equality *during* sales still visits the next plan node.
-        assert_eq!(pick_recovery_sales(&mut cands, 100, 900, &mut out, |_, _| true), (2, 1400));
+        assert_eq!(
+            pick_recovery_sales(&mut cands, 100, 900, &mut out, |_, _| true),
+            (2, 1400)
+        );
         assert_eq!(&out[..2], &[5, 3]);
         let n = pick_liquidation_sales(&cands, &mut out);
         assert_eq!(n, 3, "fire-sale keeps zero-refund walls");

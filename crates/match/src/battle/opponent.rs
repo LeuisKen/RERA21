@@ -1479,8 +1479,11 @@ impl Opponent {
         fire_sale: bool,
     ) -> Vec<SellCandidate> {
         let candidate = |u: &Unit, plan_order| {
-            if u.side != self.side || u.hp <= 0 || u.kind != KIND_BUILDING
-                || b.buildup(u.id).is_some() || b.is_temporary_garrison(u.id)
+            if u.side != self.side
+                || u.hp <= 0
+                || u.kind != KIND_BUILDING
+                || b.buildup(u.id).is_some()
+                || b.is_temporary_garrison(u.id)
             {
                 return None;
             }
@@ -1496,16 +1499,22 @@ impl Opponent {
                 self.prices.refund(rules, techno, false)
             };
             let refund = ai_sell_refund(purchase, techno.wall, !fire_sale && techno.unsellable);
-            Some(SellCandidate { id: u.id, refund, plan_order })
+            Some(SellCandidate {
+                id: u.id,
+                refund,
+                plan_order,
+            })
         };
         if fire_sale {
             b.units().iter().filter_map(|u| candidate(u, 0)).collect()
         } else {
             // A starting yard or captured structure without a plan node must
             // never enter a recovery sale, even if it was built most recently.
-            self.plan_ids.iter().enumerate().filter_map(|(i, &id)| {
-                candidate(&live_unit(b, id)?, i)
-            }).collect()
+            self.plan_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &id)| candidate(&live_unit(b, id)?, i))
+                .collect()
         }
     }
 
@@ -1613,13 +1622,16 @@ impl Opponent {
             return false;
         };
         let need = self.prices.price(rules, target);
-        let active = self.product_slot(rules, slot).as_ref()
+        let active = self
+            .product_slot(rules, slot)
+            .as_ref()
             .filter(|j| eq_id(&j.type_id, &target.id))
             .map(|j| j.cost.saturating_sub(j.paid));
         // An affordable balance on an existing order needs no intervention.
         // Other orders are refundable only after the sale decision.
         if self.credits >= active.unwrap_or(need)
-            || (active.is_none() && target.kind == KIND_BUILDING
+            || (active.is_none()
+                && target.kind == KIND_BUILDING
                 && !self.within_build_limit(rules, target))
         {
             return false;
@@ -1631,9 +1643,16 @@ impl Opponent {
         let mut legacy = rules.ai_plan.is_none().then(|| self.owned.clone());
         let mut protected_at_cost = false;
         let (take, projected) = pick_recovery_sales(
-            &mut candidates, self.credits, need, &mut ids, |id, at_cost| {
-                let Some(t) = meta.get(&id).and_then(|m| m.type_id.as_deref())
-                    .and_then(|id| rules.get(id)) else {
+            &mut candidates,
+            self.credits,
+            need,
+            &mut ids,
+            |id, at_cost| {
+                let Some(t) = meta
+                    .get(&id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .and_then(|id| rules.get(id))
+                else {
                     return false;
                 };
                 let producer = producer_slot(t) == Some(slot);
@@ -4158,7 +4177,10 @@ mod tests {
             assert_eq!(ai.recover_economy_sales(&mut b, &rules, &mut meta), hunt);
             assert!(meta.contains_key(&2) && meta.contains_key(&4) && meta.contains_key(&6));
             assert_eq!(ai.plan_ids, plan);
-            assert_eq!(ai.job.as_ref().map(|j| j.type_id.as_str()), started.then_some("CMIN"));
+            assert_eq!(
+                ai.job.as_ref().map(|j| j.type_id.as_str()),
+                started.then_some("CMIN")
+            );
             assert_eq!(ai.credits + ai.job.as_ref().map_or(0, |j| j.paid), wallet);
         }
     }
@@ -4263,7 +4285,13 @@ mod tests {
         assert_eq!(ai.factory_count(&rules, P_WAR), 1);
         assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
         assert_eq!(ai.credits, 600);
-        assert_eq!(ai.mobiles[usize::from(KIND_VEHICLE)].as_ref().unwrap().type_id, "CMIN");
+        assert_eq!(
+            ai.mobiles[usize::from(KIND_VEHICLE)]
+                .as_ref()
+                .unwrap()
+                .type_id,
+            "CMIN"
+        );
     }
 
     #[test]

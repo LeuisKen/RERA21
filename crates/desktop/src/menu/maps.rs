@@ -703,10 +703,7 @@ fn collect_skirmish(
         }
         seen.insert(key);
         order.push(name.clone());
-        meta.insert(
-            name.clone(),
-            (String::new(), Vec::new(), 0),
-        );
+        meta.insert(name.clone(), (String::new(), Vec::new(), 0));
     }
 
     promote_default_map(&mut order, profile);
@@ -1082,7 +1079,10 @@ pub(crate) fn battlefield_label(
     let pkt = read_missions(lib, &cfg.profile);
     let stem = stem_of(&cfg.map);
     if cfg.campaign {
-        let desc = pkt.as_ref().and_then(|ini| ini.get(&stem, "Description")).unwrap_or("");
+        let desc = pkt
+            .as_ref()
+            .and_then(|ini| ini.get(&stem, "Description"))
+            .unwrap_or("");
         return resolve_label(desc, &cfg.map, csf, true);
     }
     if let Some(pkt) = pkt.as_ref()
@@ -1101,7 +1101,7 @@ fn display_text(value: &str) -> Option<&str> {
     (!value.is_empty()
         && !value.contains(char::is_control)
         && !value.contains(char::REPLACEMENT_CHARACTER))
-        .then_some(value)
+    .then_some(value)
 }
 
 fn catalog_title(pkt: &Ini, stem: &str, path: &str, csf: &HashMap<String, String>) -> String {
@@ -1600,7 +1600,10 @@ mod tests {
         let pkt = Ini::parse(
             b"[MultiMaps]\n1= A \n7=B\nkey=C\n8=map.yrm\n9=../B\n[A]\nGameMode=coop,standard\n[B]\nGameMode=cooperative\n",
         ).unwrap();
-        assert_eq!(catalog_entries(&pkt).collect::<Vec<_>>(), [(1, "A"), (7, "B")]);
+        assert_eq!(
+            catalog_entries(&pkt).collect::<Vec<_>>(),
+            [(1, "A"), (7, "B")]
+        );
         assert!(skirmish_modes(&pkt, "A", "A.yrm").is_some());
         assert!(skirmish_modes(&pkt, "B", "B.yrm").is_none());
     }
@@ -1608,7 +1611,13 @@ mod tests {
     #[test]
     fn loose_titles_are_literals_and_catalog_descriptions_are_localized() {
         let csf = HashMap::from([("name:snow".to_owned(), "雪山".to_owned())]);
-        for title in ["Wide Open Spaces", "Tributaries", "Name:Snow", "$Name:Snow", "New Map"] {
+        for title in [
+            "Wide Open Spaces",
+            "Tributaries",
+            "Name:Snow",
+            "$Name:Snow",
+            "New Map",
+        ] {
             assert_eq!(loose_title("test.yrm", Some(title), &csf), title);
         }
         for name in [None, Some(""), Some("x\ny"), Some("�")] {
@@ -1617,7 +1626,8 @@ mod tests {
         assert_eq!(loose_title("snow.yrm", None, &csf), "雪山");
         let pkt = Ini::parse(
             b"[A]\nDescription=$Name:Snow\nDescriptionText=Literal\n[B]\nDescription=Name:Snow\n",
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(catalog_title(&pkt, "A", "A.map", &csf), "Literal");
         assert_eq!(catalog_title(&pkt, "B", "B.map", &csf), "雪山");
     }
