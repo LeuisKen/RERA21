@@ -53,7 +53,7 @@ impl Battle {
             || a.motion.descent.is_some()
             || a.special.engineer
             || a.special.capacity > 0
-            || a.mobility == MOBILITY_FLY
+            || (a.mobility == MOBILITY_FLY && !self.deck_aircraft(u.id))
             || self.is_berserk(u.id)
             || self.factory_delivering(ui)
             || self.building_up(ui)
@@ -182,13 +182,19 @@ impl Battle {
     }
 
     pub(super) fn collect_ground_shot(&mut self, ui: usize, x: i32, y: i32) {
-        if self.agents[ui].cooldown != 0 || !self.in_ground_range(ui, x, y) {
+        if self.agents[ui].cooldown != 0 || !self.in_ground_range(ui, x, y)
+            || (self.agents[ui].mobility == MOBILITY_FLY && !self.fixed_wing_can_fire(ui))
+        {
             return;
         }
-        if let Some((slot, _)) = self.ground_weapon(ui, x, y)
+        if let Some((slot, weapon)) = self.ground_weapon(ui, x, y)
             && self.turret_slot_ready(ui, slot)
             && self.body_facing_cell(ui, slot, x, y)
         {
+            let rof = weapon.rof;
+            if self.agents[ui].wing_slots != 0 && self.dispatch_air_launch(ui, None, slot, rof) {
+                return;
+            }
             if self.agents[ui].naval.dive_enabled()
                 && !self.agents[ui].ballistics[usize::from(slot)].silent_fire
                 && self.prepare_dive_fire(self.units[ui].id)

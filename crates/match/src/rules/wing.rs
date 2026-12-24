@@ -52,6 +52,10 @@ fn is_marked_spawned_non_missile(lookup: &SectionIndex<'_>, spawn_id: &str) -> b
         && !parse_bool(lookup.value(spawn_id, "MissileSpawn").unwrap_or(""), false)
 }
 
+fn berth_count(lookup: &SectionIndex<'_>, host: &str) -> u16 {
+    lookup.value(host, "SpawnsNumber").and_then(parse_u16_clamped).unwrap_or_default()
+}
+
 fn spawner_weapon(lookup: &SectionIndex<'_>, weapon_name: &str) -> bool {
     let name = weapon_name.trim();
     if name.is_empty() || eq_key(name, "none") {
@@ -85,6 +89,11 @@ pub(super) fn overlay_wing_launcher(
         return;
     }
     if is_valid_wing_aircraft(lookup, &spawn_id) {
+        // A disabled hangar cannot lend the receiver a direct-fire weapon.
+        if berth_count(lookup, host) == 0 {
+            weapon.damage = 0;
+            return;
+        }
         let primary = lookup.value(&spawn_id, "Primary").unwrap_or("");
         let Some(payload) = resolve_weapon(lookup, primary, &[0u8; 7], None) else {
             weapon.damage = 0;
@@ -131,7 +140,7 @@ fn strike_team(lookup: &SectionIndex<'_>, host: &str, primary: bool, secondary: 
             elite_aircraft: elite.to_owned(),
             elite_recharge: field("EliteAirstrikeRechargeTime").unwrap_or(reload),
         }),
-        slots, count, aircraft, reload, ammo: 0, regen: 0,
+        slots, count, aircraft, reload, ammo: 0, regen: 0, alternate: false,
     })
 }
 
@@ -175,7 +184,7 @@ pub(super) fn parse_wing(
     }
 
     // SpawnsNumber = hangar berths on the host; Ammo = bombs per craft (aircraft section).
-    let count = parse_u16_clamped(lookup.value(section, "SpawnsNumber").unwrap_or("")).unwrap_or(1).max(1);
+    let count = berth_count(lookup, section);
     let ammo = parse_u16_clamped(lookup.value(&aircraft, "Ammo").unwrap_or("")).unwrap_or(1).max(1);
     let reload =
         parse_u16_clamped(lookup.value(section, "SpawnReloadRate").unwrap_or("")).unwrap_or(0);
@@ -184,6 +193,7 @@ pub(super) fn parse_wing(
 
     Some(WingRules {
         strike: None,
+        alternate: parse_bool(lookup.value(section, "NoSpawnAlt").unwrap_or(""), false),
         slots,
         aircraft,
         count,
@@ -330,6 +340,7 @@ mod tests {
         assert_eq!(wing.slots, WING_PRIMARY);
         assert_eq!(wing.aircraft, "ORCA");
         assert_eq!(wing.count, 29);
+        assert!(!wing.alternate);
         assert_eq!(wing.ammo, 301);
         assert_eq!(wing.reload, 50);
         assert_eq!(wing.regen, 100);
@@ -471,6 +482,7 @@ mod tests {
                 "SHIP",
                 &[
                     ("Secondary", "Deck"),
+                    ("NoSpawnAlt", "yes"),
                     ("Spawns", "JET"),
                     ("SpawnsNumber", "1"),
                     ("Ammo", "1"),
@@ -515,8 +527,31 @@ mod tests {
             "promoted secondary uses primary bit"
         );
         assert_eq!(wing.slots & WING_SECONDARY, 0);
+        assert!(wing.alternate);
         assert!(ship.primary.is_none());
         assert_eq!(ship.secondary.as_ref().unwrap().damage, 18);
+    }
+
+    #[test]
+    fn missing_and_empty_hangars_cannot_deal_the_aircraft_damage() {
+        for capacity in [None, Some("0"), Some("-1")] {
+            let mut host = vec![("Primary", "Launch"), ("Spawns", "Plane")];
+            if let Some(value) = capacity {
+                host.push(("SpawnsNumber", value));
+            }
+            let ini = sections(&[
+                ("VehicleTypes", &[("0", "Host")]),
+                ("AircraftTypes", &[("0", "Plane")]),
+                ("Host", &host),
+                ("Plane", &[("Spawned", "yes"), ("Primary", "Payload")]),
+                ("Launch", &[("Damage", "1"), ("Range", "8"), ("Spawner", "yes")]),
+                ("Payload", &[("Damage", "20"), ("Range", "2")]),
+            ]);
+            let rules = Rules::new(&ini);
+            let host = rules.get("Host").unwrap();
+            assert_eq!(host.wing.as_ref().unwrap().count, 0);
+            assert_eq!(host.primary.as_ref().unwrap().damage, 0);
+        }
     }
 
     #[test]

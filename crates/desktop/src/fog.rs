@@ -217,6 +217,12 @@ impl Fog {
         &self.rows
     }
 
+    /// Prevent a displaced sample from carrying unseen terrain across the shroud.
+    pub(crate) fn opaque_at(&self, x: i32, y: i32) -> bool {
+        debug_assert!((0..VIEW_W).contains(&x) && (0..VIEW_H).contains(&y));
+        self.mask.get((y * VIEW_W + x) as usize) == Some(&255)
+    }
+
     fn index_rows(&mut self, band: std::ops::Range<usize>) {
         const CLEAR: [u8; BLOCK] = [0; BLOCK];
         self.rows.resize(VIEW_H as usize, (0, 0));

@@ -39,6 +39,7 @@
 //! House self-heal stacking (InfantryGainSelfHeal / UnitsGainSelfHeal) stays in
 //! match `facilities`; call [`Battle::heal_mobile`] from there as today.
 
+mod cloak_scatter;
 mod mirage;
 mod mutation;
 mod prism;
@@ -201,6 +202,7 @@ pub struct UnitAbilityBind {
     pub perma_disguise: bool,
     pub house_side: u8,
     pub type_key: u16,
+    pub type_immune: bool,
     pub powered_unit: bool,
     pub powers_key: u16,
     pub unit_repair: bool,
@@ -271,6 +273,7 @@ pub struct UnitAbility {
     pub purchase: u32,
     /// Packed techno type key (disguise / PowersUnit match); 0 = unset.
     pub type_key: u16,
+    pub type_immune: bool,
     /// First visit of this building's active animation, including restarts.
     active_since: u32,
     last_kill_credit: u64,
@@ -340,6 +343,7 @@ impl Default for UnitAbility {
             detect: DetectProfile::default(),
             purchase: 0,
             type_key: 0,
+            type_immune: false,
             active_since: 0,
             last_kill_credit: u64::MAX,
             captured: false,
@@ -547,6 +551,9 @@ impl Battle {
         row.self_heal.enabled = bind.self_healing;
         let cloakable = bind.cloakable || row.veteran.has_ability(AbilityBits::CLOAK);
         row.cloak.bind(cloakable, g.cloak_delay_ticks, bind.needs_submerge);
+        if bind.needs_submerge && !cloakable && self.agents[ui].naval.dive_enabled() {
+            self.agents[ui].naval.reset_dive();
+        }
         row.disguise.bind(
             bind.can_disguise,
             bind.disguise_when_still,
@@ -575,6 +582,7 @@ impl Battle {
             row.active_since = self.tick.saturating_add(1);
         }
         row.type_key = bind.type_key;
+        row.type_immune = bind.type_immune;
         row.overpower.bind(bind.overpower && kind == KIND_BASE, true);
         row.detect = DetectProfile {
             sensors: bind.sensors,
@@ -1704,16 +1712,22 @@ impl Battle {
             if self.units[ui].kind == KIND_TANK && state.can_disguise && !state.perma {
                 self.abilities.disguise_visits.push(id);
             }
-            // Cloak gate: vehicles that need submerge require naval.underwater.
+            let cloak = self.abilities.rows[ui].cloak;
+            if !cloak.enabled {
+                continue;
+            }
             let may_cloak = if self.tick < self.agents[ui].disabled_until || self.units[ui].in_parasite_limbo() {
                 false
-            } else if self.abilities.rows[ui].cloak.needs_submerge {
-                ui < self.agents.len() && self.agents[ui].naval.underwater
+            } else if cloak.needs_submerge {
+                self.agents[ui].naval.underwater
             } else {
-                true
+                !cloak.active && cloak.cooldown <= 1 && self.can_start_cloak(ui)
             };
-            // Temporal / warping not modelled here — always allow when other gates pass.
             if self.abilities.rows[ui].cloak.tick(may_cloak) {
+                // A dynamic dive already dispatched the move on completion.
+                if !cloak.needs_submerge || !self.agents[ui].naval.dive_enabled() {
+                    self.scatter_after_cloak(ui);
+                }
                 self.abilities.pulses.push(AbilityPulse::CloakChanged {
                     id,
                     cloaked: true,

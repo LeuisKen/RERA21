@@ -1,6 +1,6 @@
 //! Land / naval weapon-slot gates and dynamic submerge (潜航) for [`Battle`].
 //! Parent owns `Agent::naval`, `Battle::configure_naval`, and the engage-time selector.
-//! Dive timers live on [`NavalProfile`]; `underwater` is the targeting gate.
+//! Submersible type and current dive state serve separate targeting gates.
 
 use super::{Battle, Order};
 
@@ -15,7 +15,10 @@ pub struct NavalProfile {
     pub land: u8,
     /// NavalTargeting: 0..=7 (see sea slot rules).
     pub sea: u8,
-    /// Target is submerged (static or driven by dynamic dive).
+    /// Type property used by dedicated anti-submarine weapons even when
+    /// damage or a firing order has temporarily exposed the target.
+    pub underwater_type: bool,
+    /// Current state, used by visibility and weapons restricted to surfaced units.
     pub underwater: bool,
     pub organic: bool,
     /// Resolved from the hull type, independent of the current dive phase.
@@ -29,7 +32,7 @@ pub struct NavalProfile {
     /// Per-tick throttle profile. Water drives and ground recall miners
     /// share the speed controller, independently of naval targeting.
     pub ship: Option<super::ShipRules>,
-    /// Attacker is a spawned craft (UnderwaterSecondary uses primary vs subs).
+    /// Attacker is a spawned craft.
     pub spawned: bool,
     /// Attacker had secondary promoted into the primary slot (no real secondary).
     pub promoted: bool,
@@ -103,17 +106,17 @@ pub(super) fn sea_slot(
             }
         }
         1 => {
-            // UnderwaterSecondary: submerged → secondary (spawned attackers keep primary).
-            if target.underwater && !attacker.spawned {
+            // UnderwaterSecondary selects by hull type, including during exposure.
+            if target.underwater_type {
                 WeaponSlotPref::Secondary
             } else {
                 WeaponSlotPref::Primary
             }
         }
         2 => {
-            // UnderwaterOnly: surface taboo; submerged allows either gun.
-            if target.underwater {
-                WeaponSlotPref::Any
+            // UnderwaterOnly designates the primary for a submersible type.
+            if target.underwater_type {
+                WeaponSlotPref::Primary
             } else {
                 WeaponSlotPref::Forbid
             }
@@ -145,6 +148,14 @@ impl NavalProfile {
     /// Dynamic dive enabled when cloaking speed is bound.
     pub fn dive_enabled(&self) -> bool {
         self.cloaking_speed > 0
+    }
+
+    pub(super) fn reset_dive(&mut self) {
+        self.underwater = false;
+        self.diving = 0;
+        self.surfacing = 0;
+        self.dive_cd = 0;
+        self.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
     }
 
     fn stages(&self) -> u8 {
@@ -186,6 +197,7 @@ impl Battle {
         }
         let n = &mut self.agents[i].naval;
         n.diving = 0;
+        n.underwater_type |= cloaking_speed != 0;
         n.cloaking_speed = cloaking_speed;
         n.cloaking_stages = stages;
         n.cloak_delay = cloak_delay;
@@ -235,6 +247,13 @@ impl Battle {
         255 - (127 * u32::from(stage) / u32::from((ticks / step).max(1))) as u8
     }
 
+    /// Type and timing data survive loss of the ability. A promotion can
+    /// restore it without replacing the hull's targeting or movement profile.
+    fn dive_permitted(&self, i: usize) -> bool {
+        let cloak = self.abilities.rows[i].cloak;
+        !cloak.needs_submerge || cloak.enabled
+    }
+
     /// Force surface: clear underwater, optional cloak re-submerge delay.
     pub fn emerge(&mut self, id: u32) -> bool {
         let Some(i) = self.index_of(id) else {
@@ -243,15 +262,13 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
+        let can_dive = self.dive_permitted(i);
         let n = &mut self.agents[i].naval;
         if !n.underwater && n.surfacing == 0 && !n.dive_enabled() {
             return true;
         }
-        n.underwater = false;
-        n.surfacing = 0;
-        n.diving = 0;
-        n.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
-        if n.dive_enabled() {
+        n.reset_dive();
+        if n.dive_enabled() && can_dive {
             n.dive_cd = n.cloak_delay;
             self.abilities_uncloak(id);
         }
@@ -268,10 +285,10 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
-        let n = &mut self.agents[i].naval;
-        if !n.dive_enabled() {
+        if !self.agents[i].naval.dive_enabled() || !self.dive_permitted(i) {
             return false;
         }
+        let n = &mut self.agents[i].naval;
         if n.surfacing > 0 {
             return true;
         }
@@ -312,7 +329,7 @@ impl Battle {
             if self.units[i].hp <= 0 {
                 continue;
             }
-            if !self.agents[i].naval.dive_enabled() {
+            if !self.agents[i].naval.dive_enabled() || !self.dive_permitted(i) {
                 continue;
             }
             // A carrier missile or crashing aircraft cannot enter the water.
@@ -337,6 +354,14 @@ impl Battle {
                 let n = &mut self.agents[i].naval;
                 n.diving -= 1;
                 n.underwater = n.diving == 0;
+                // Navigation changes on the final dive step, before the
+                // visibility pass publishes concealment on the next step.
+                if n.underwater {
+                    let cloak = self.abilities.rows[i].cloak;
+                    if cloak.enabled && cloak.needs_submerge && !cloak.active && cloak.cooldown <= 1 {
+                        self.scatter_after_cloak(i);
+                    }
+                }
                 continue;
             }
 
@@ -351,30 +376,16 @@ impl Battle {
                 }
             }
 
-            // Hold surface while still needing weapons after a fire emerge.
-            let surfaced_for_weapon =
-                self.agents[i].naval.dive_bits & DIVE_SURFACED_FOR_WEAPON != 0;
-            if surfaced_for_weapon {
-                let armed = self.agents[i].cooldown == 0;
-                let attacking = matches!(
-                    self.agents[i].order,
-                    Order::Attack { .. } | Order::Guard { .. }
-                );
-                if !armed || attacking {
-                    continue;
-                }
-                self.agents[i].naval.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
-            }
-
             // Do not cloak while moving.
             if matches!(self.agents[i].order, Order::Move { .. }) {
                 continue;
             }
-            if self.agents[i].move_cooldown > 0 {
+            if self.agents[i].move_cooldown > 0 || !self.can_start_cloak(i) {
                 continue;
             }
 
             let n = &mut self.agents[i].naval;
+            n.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
             n.diving = n.diving_ticks();
         }
     }
@@ -479,6 +490,7 @@ mod tests {
         let atk = NavalProfile::default();
         let mut tgt = NavalProfile::default();
         assert_eq!(sea_slot(&atk, &tgt, false), WeaponSlotPref::Any);
+        tgt.underwater_type = true;
         tgt.underwater = true;
         assert_eq!(sea_slot(&atk, &tgt, false), WeaponSlotPref::Forbid);
         let mut a1 = NavalProfile {
@@ -487,7 +499,7 @@ mod tests {
         };
         assert_eq!(sea_slot(&a1, &tgt, false), WeaponSlotPref::Secondary);
         a1.spawned = true;
-        assert_eq!(sea_slot(&a1, &tgt, false), WeaponSlotPref::Primary);
+        assert_eq!(sea_slot(&a1, &tgt, false), WeaponSlotPref::Secondary);
         assert_eq!(
             sea_slot(
                 &NavalProfile {
@@ -508,7 +520,7 @@ mod tests {
                 &tgt,
                 false
             ),
-            WeaponSlotPref::Any
+            WeaponSlotPref::Primary
         );
         let org = NavalProfile {
             organic: true,
@@ -686,7 +698,7 @@ mod tests {
         assert_eq!(slot_damage(&b, ai, ship), Some((0, 10)));
         assert_eq!(slot_damage(&b, ai, sub), None);
 
-        // Sea 1: ship primary; sub secondary; spawned keeps primary vs sub.
+        // Sea 1 selects the secondary for a submersible regardless of who fired.
         assert!(b.configure_naval(
             1,
             NavalProfile {
@@ -706,9 +718,9 @@ mod tests {
                 ..NavalProfile::default()
             },
         ));
-        assert_eq!(slot_damage(&b, ai, sub), Some((0, 10)));
+        assert_eq!(slot_damage(&b, ai, sub), Some((1, 55)));
 
-        // Sea 2: only sub; either gun → primary when both can hit.
+        // Sea 2 restricts the primary to a submersible type.
         assert!(b.configure_naval(
             1,
             NavalProfile {
@@ -946,6 +958,29 @@ mod tests {
                 assert!(b.insignia_for(SIDE_ENEMY, 1).is_some());
             }
         }
+    }
+
+    #[test]
+    fn exposing_a_submersible_preserves_the_anti_submarine_slots() {
+        let mut b = Battle::new(4, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+        ], open(4, 1));
+        assert!(b.configure(1, dual()));
+        assert!(b.configure(2, bare()));
+        assert!(b.configure_naval(2, NavalProfile {
+            underwater_type: true, naval: true, underwater: true, ..Default::default()
+        }));
+        assert!(b.configure_dive(2, 1, 5, 3));
+        b.agents[0].naval.sea = 1;
+        assert_eq!(slot_damage(&b, 0, 1), Some((1, 55)));
+        assert!(b.emerge(2));
+        assert!(!b.is_submerged(2));
+        assert_eq!(slot_damage(&b, 0, 1), Some((1, 55)));
+        b.agents[0].naval.sea = 2;
+        assert_eq!(slot_damage(&b, 0, 1), Some((0, 10)));
+        b.agents[0].naval.sea = 0;
+        assert_eq!(slot_damage(&b, 0, 1), Some((0, 10)));
     }
 
     #[test]

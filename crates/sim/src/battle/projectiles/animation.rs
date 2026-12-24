@@ -58,6 +58,13 @@ pub(super) struct Animation {
 }
 
 impl Animation {
+    pub(super) fn stamp_timing(&self, stamp: &mut crate::battle::SyncStamp) {
+        stamp.word(self.before as u32);
+        stamp.word(self.duration);
+        stamp.word(self.elapsed);
+        stamp.word(self.frame_ticks);
+    }
+
     fn logical_age(&self) -> u32 {
         self.elapsed.saturating_sub(1)
     }

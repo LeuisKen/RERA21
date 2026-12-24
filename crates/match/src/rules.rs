@@ -1023,6 +1023,8 @@ pub struct WingRules {
     /// Bit0 = primary, bit1 = secondary (after weapon_pair promotion).
     pub slots: u8,
     pub aircraft: String,
+    /// NoSpawnAlt selects the empty hull while no craft are on board.
+    pub alternate: bool,
     /// Host hangar berths from SpawnsNumber.
     pub count: u16,
     /// Bombs per craft from Ammo (default 1).
@@ -1608,6 +1610,7 @@ fn parse_naval(
         0,
         7,
     );
+    profile.underwater_type = underwater_type;
     // Static submerged only when Underwater without naval dive clocks.
     profile.underwater = underwater_type && !naval;
     profile.organic = parse_bool(lookup.value(section, "Organic").unwrap_or(""), false);
@@ -6221,7 +6224,7 @@ mod tests {
         assert_eq!(u.naval.dive_cd, 0);
         assert_eq!(rules.general.cloak_delay, 18);
         let gun = u.primary.as_ref().unwrap().ballistics;
-        assert_eq!(gun.sonic_damage, 10);
+        assert_eq!(gun.sonic_damage, Some(10));
         assert!(gun.silent_fire);
     }
 
@@ -6340,6 +6343,7 @@ mod tests {
         let sub = rules.get("SUB").unwrap();
         assert!(sub.naval.naval);
         // Naval+Underwater → dynamic dive; starts surfaced (baseline Submergible isActive=false).
+        assert!(sub.naval.underwater_type);
         assert!(!sub.naval.underwater);
         assert_eq!(sub.naval.cloaking_speed, 7);
         assert!(sub.naval.dive_enabled());

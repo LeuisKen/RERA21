@@ -93,7 +93,7 @@ pub use opening::{
 };
 pub use settlement::{ExitKind, LifeEvent};
 pub use rera21_sim::map::terrain::{TerrainObject, ramp_rise};
-pub use rera21_sim::battle::Ballistics;
+pub use rera21_sim::battle::{Ballistics, SonicSpan};
 pub use rera21_sim::battle::{PowerupKind, PowerPhase, BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
 pub use rera21_sim::time::random::Random;
@@ -1433,7 +1433,7 @@ impl BattleSession {
         self.wings.deck.drain(..)
     }
 
-    pub fn sonic_waves(&self) -> impl Iterator<Item=(u32,u32,u8)> + '_ {
+    pub fn sonic_waves(&self) -> impl Iterator<Item = (u32, u32, SonicSpan)> + '_ {
         self.battle.iter().flat_map(|b| b.sonic_waves())
     }
 
@@ -1494,6 +1494,7 @@ impl BattleSession {
     pub fn empty_launcher(&self, id: u32) -> bool {
         self.battle.as_ref().and_then(|b| b.rocket_rack(id))
             .is_some_and(|(ready, _, alternate)| alternate && ready == 0)
+            || self.wings.empty_hull(id)
     }
 
     /// Public building indicators reveal counts only while the structure is visible.
@@ -3315,6 +3316,16 @@ impl BattleSession {
         self.battle.as_ref().map(Battle::save_stamp)
     }
 
+    /// Simulation diagnostics include pending air service without consuming
+    /// presentation events or changing the versioned save journal.
+    pub fn sync_stamp(&self) -> Option<u64> {
+        let battle = self.battle.as_ref()?;
+        let mut state = rera21_sim::battle::SyncStamp::new(battle.sync_stamp());
+        state.word(self.next_id);
+        self.wings.stamp(&mut state, battle);
+        Some(state.finish())
+    }
+
     /// State at a save boundary, independent of frame-local notification queues.
     pub fn saved_state(&self) -> BattleResponse {
         let mut state = self.state();
@@ -3521,13 +3532,21 @@ impl BattleSession {
             self.apply_session_order_effects();
             {
                 let battle = self.battle.as_mut().unwrap();
+                battle.capture_sinking_decks(|id, key| {
+                    let alternate = self.rules.as_ref()
+                        .and_then(|rules| self.bindings.abilities.techno_for_type_key(rules, key))
+                        .and_then(|unit| unit.wing.as_ref())
+                        .is_some_and(|wing| wing.alternate);
+                    (self.wings.empty_hull(id), alternate)
+                });
                 // Spawn / recover wing craft from this tick's AirLaunch requests.
                 self.wings.strike_tick(battle, self.rules.as_ref(), &self.support, &mut self.unit_meta, &mut self.next_id);
-                self.wings.tick(
+                self.wings.service(
                     battle,
                     self.rules.as_ref(),
                     &mut self.unit_meta,
                     &mut self.next_id,
+                    &self.support,
                 );
                 for id in self.wings.launched.drain(..) {
                     self.bindings.bind_unit(battle, self.rules.as_ref(), &self.unit_meta, id);
@@ -3820,6 +3839,25 @@ impl BattleSession {
             }
             let unit = self.bindings.abilities.techno_for_type_key(self.rules.as_ref()?, pose.type_key)?;
             Some((pose, unit.id.as_str()))
+        })
+    }
+
+    /// Keep the presentation history while a hull is off camera. A hidden
+    /// hull exposes no position, ownership or type to the draw loop.
+    pub fn oldest_sinking_tick(&self) -> Option<u32> {
+        Some(self.battle.as_ref()?.sinking_hulls().first()?.started)
+    }
+
+    pub fn visible_sinking(&self) -> impl Iterator<Item = (&rera21_sim::battle::SinkingHull, &str)> {
+        self.battle.iter().flat_map(|battle| battle.sinking_hulls()).filter_map(|hull| {
+            let [x, y, _] = hull.position;
+            if self.vision.as_ref().is_some_and(|v| !v.is_explored(
+                (x + 128).div_euclid(256), (y + 128).div_euclid(256),
+            )) {
+                return None;
+            }
+            let unit = self.bindings.abilities.techno_for_type_key(self.rules.as_ref()?, hull.type_key)?;
+            Some((hull, unit.id.as_str()))
         })
     }
 

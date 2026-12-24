@@ -657,6 +657,7 @@ impl SessionAbilities {
             perma_disguise: profile.perma_disguise,
             house_side,
             type_key,
+            type_immune: profile.type_immune,
             powered_unit: profile.powered_unit,
             powers_key,
             unit_repair: profile.unit_repair,

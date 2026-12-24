@@ -113,6 +113,7 @@ impl Battle {
             return true;
         }
         self.emit_visual(i, CombatVisualKind::CrashStarted);
+        self.airfield.release_deck_claim(id);
         self.agents[i].naval.crash_left = ticks;
         self.agents[i].naval.crashable = true;
         self.agents[i].order = Order::Idle;

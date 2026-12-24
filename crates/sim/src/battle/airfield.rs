@@ -1,14 +1,17 @@
-//! Airfield-bound fighters. Only registered craft use this controller. Carrier
-//! sorties and jumpjet locomotion have their own launch and landing states.
+//! Fixed-wing traffic. Pad, transport and deck missions share continuous
+//! position, steering and launch samples but own their flight phases.
 use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, turret};
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 
 mod airlift;
+mod stamp;
+mod deck;
+use deck::DeckPhase;
 pub(super) mod steering;
 use steering::{Heading, Thrust, bearing, displacement};
 
 const CELL: i32 = 256;
-const CLIMB: u32 = 20;
+pub(super) const CLIMB: u32 = 20;
 const DESCENT: u32 = 50;
 const FINAL_APPROACH: u32 = 85;
 const ENTER_INTERVAL: u32 = 3;
@@ -82,6 +85,7 @@ enum Leg {
     #[default]
     Parked,
     Airlift(AirliftStage),
+    Deck(DeckPhase),
     Outbound,
     Approach {
         remaining: u32,
@@ -110,6 +114,9 @@ struct Flight {
     enter_check: u32,
     course: Heading,
     mount: Heading,
+    /// Pose at the end of displacement, before this step's navigation order.
+    /// The hangar and flight can both set a waypoint in the same step.
+    deck_pose: Option<(Heading, Heading)>,
     approach: Option<(i32, i32)>,
     aim: u16,
     previous_yaw: u16,
@@ -153,10 +160,14 @@ pub(super) struct AirTraffic {
     pose_dir: u8,
     aircraft: BTreeMap<u32, Aircraft>,
     airports: BTreeMap<u32, Airport>,
+    /// Derived from active departure orders. The owner distinguishes
+    /// simultaneous orders to the same map-edge cell.
+    deck_claims: BTreeSet<((i32, i32), u32)>,
 }
 
 impl AirTraffic {
     pub(super) fn forget(&mut self, id: u32) {
+        self.release_deck_claim(id);
         self.aircraft.remove(&id);
         self.airports.remove(&id);
     }
@@ -388,6 +399,9 @@ impl Battle {
             .aircraft
             .get(&self.units[i].id)
             .is_none_or(|craft| {
+                if let Leg::Deck(phase) = craft.state.leg {
+                    return phase.can_fire() && self.agents[i].naval.ammo != 0;
+                }
                 (craft.state.leg == Leg::Release ||
                     (craft.state.leg == Leg::Airlift(AirliftStage::Inbound) && craft.rule.ammo != 0))
                     && craft.state.height != 0
@@ -403,6 +417,12 @@ impl Battle {
             return;
         };
         let f = &mut craft.state;
+        if matches!(f.leg, Leg::Deck(_)) {
+            // The hangar owns the magazine. Keep the run straight throughout
+            // a strafing pass, including the gaps between its discharges.
+            f.leg = Leg::Deck(DeckPhase::Pass);
+            return;
+        }
         f.ammo = f.ammo.saturating_sub(1);
         if matches!(f.leg, Leg::Airlift(_)) {
             return;
@@ -614,13 +634,36 @@ impl Battle {
         f.mount.advance();
     }
 
-    /// Update only registered pad aircraft. Surface claims remain independent
+    /// In transit, aircraft share the map column but retain independent
+    /// positions and altitude. Exclusive berths are reserved separately.
+    fn move_airframe_column(&mut self, i: usize, x: i32, y: i32) -> bool {
+        let unit = self.units[i];
+        if (unit.x, unit.y) == (x, y) {
+            return true;
+        }
+        let Some(new) = self.cell_index(x, y) else { return false };
+        let Some(old) = self.cell_index(unit.x, unit.y) else { return false };
+        let mark = i as u32 + 1;
+        self.release_air_mark(old, mark);
+        self.claim_air_mark(new, mark);
+        self.units[i].x = x;
+        self.units[i].y = y;
+        true
+    }
+
+    /// Update only registered aircraft. Surface claims remain independent
     /// from the air layer, including when parked on an occupied foundation.
     pub(super) fn advance_fixed_wing(&mut self, i: usize) -> bool {
         let unit = self.units[i];
         let Some(craft) = self.airfield.aircraft.get(&unit.id) else {
             return false;
         };
+        if let Leg::Deck(phase) = craft.state.leg {
+            if self.agents[i].naval.crash_left == 0 {
+                self.advance_deck_flight(i, phase);
+            }
+            return true;
+        }
         if let Leg::Airlift(stage) = craft.state.leg {
             if self.agents[i].naval.crash_left == 0 {
                 self.advance_airlift(i, stage);
@@ -853,26 +896,14 @@ impl Battle {
             }
         }
         let (x, y) = ((nx + 128).div_euclid(CELL), (ny + 128).div_euclid(CELL));
-        if (x, y) != (unit.x, unit.y) {
-            let old = self.cell_index(unit.x, unit.y);
-            let new = self
-                .cell_index(x, y)
-                .filter(|&cell| self.layer_mark(cell, MOBILITY_FLY) == 0);
-            if let (Some(a), Some(b)) = (old, new) {
-                let mark = i as u32 + 1;
-                self.occ_vacate_ground(a, MOBILITY_FLY, mark);
-                self.set_layer_mark(b, MOBILITY_FLY, mark);
-                self.units[i].x = x;
-                self.units[i].y = y;
-            } else {
-                nx = px;
-                ny = py;
-                let yaw = (f.course.yaw() + rule.turn_step32.min(turret::YAW_CIRCLE))
-                    % turret::YAW_CIRCLE;
-                f.course = Heading::from_yaw(yaw);
-                if f.leg == Leg::Returning {
-                    f.home = None;
-                }
+        if !self.move_airframe_column(i, x, y) {
+            nx = px;
+            ny = py;
+            let yaw = (f.course.yaw() + rule.turn_step32.min(turret::YAW_CIRCLE))
+                % turret::YAW_CIRCLE;
+            f.course = Heading::from_yaw(yaw);
+            if f.leg == Leg::Returning {
+                f.home = None;
             }
         }
         if steering {

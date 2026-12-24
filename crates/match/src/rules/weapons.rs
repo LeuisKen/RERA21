@@ -885,12 +885,14 @@ pub(crate) fn parse_ballistics(
     ballistics.concealed_fire = !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true);
     ballistics.silent_fire = !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true);
     if parse_bool(lookup.value(weapon, "IsSonic").unwrap_or(""), false) {
-        ballistics.sonic_damage = lookup.value(weapon, "AmbientDamage").and_then(parse_u16_clamped).unwrap_or_default();
+        let ambient = lookup.value(weapon, "AmbientDamage").and_then(parse_i32_floor);
+        ballistics.sonic_damage = Some(ambient.unwrap_or_default());
     }
     ballistics.designate = parse_bool(lookup.value(warhead, "Airstrike").unwrap_or(""), false);
     ballistics.disguise_flash_ticks = lookup.value(weapon, "DisguiseFakeBlinkTime")
         .and_then(parse_u16_clamped).unwrap_or_default();
     ballistics.terrain_fire = parse_bool(lookup.value(weapon, "TerrainFire").unwrap_or(""), false);
+    ballistics.sabotage_cursor = parse_bool(lookup.value(weapon, "SabotageCursor").unwrap_or(""), false);
     ballistics.cell_rangefinding =
         parse_bool(lookup.value(weapon, "CellRangefinding").unwrap_or(""), false);
     ballistics.laser_id = super::map_get_normalized(&lookup.laser_ids, weapon)
@@ -924,7 +926,10 @@ pub(crate) fn parse_ballistics(
                 InstantAim::Proximity
             };
         }
-        if arcing || ballistics.instant != InstantAim::Direct {
+        // A level round launched alongside a wave also integrates gravity,
+        // even though the sprite and damage belong to the wave itself.
+        let wave_round = ballistics.sonic_damage.is_some() && enabled("Level") && !inviso;
+        if arcing || wave_round || ballistics.instant != InstantAim::Direct {
             ballistics.gravity = lookup.value("AudioVisual", "Gravity")
                 .and_then(parse_u16_clamped).unwrap_or(6);
             if enabled("Floater") {
@@ -1072,6 +1077,31 @@ mod tests {
     }
 
     #[test]
+    fn wave_emission_does_not_depend_on_a_positive_ambient_damage_or_warhead_name() {
+        for ambient in [None, Some("0"), Some("15")] {
+            let mut weapon = vec![("Damage", "4"), ("Range", "6"), ("IsSonic", "yes"), ("Projectile", "Flat")];
+            if let Some(value) = ambient {
+                weapon.push(("AmbientDamage", value));
+            }
+            let rows = sections(&[
+                ("VehicleTypes", &[("0", "Boat")]),
+                ("Boat", &[("Primary", "A"), ("Secondary", "B")]),
+                ("A", &weapon),
+                ("Flat", &[("Level", "yes")]),
+                ("AudioVisual", &[("Gravity", "12")]),
+                ("B", &[("Damage", "3"), ("Range", "5"), ("AmbientDamage", "10"), ("Warhead", "W")]),
+                ("W", &[("Sonic", "yes")]),
+            ]);
+            let rules = Rules::new(&rows);
+            let unit = rules.get("Boat").unwrap();
+            let primary = unit.primary.as_ref().unwrap().ballistics;
+            assert_eq!(primary.sonic_damage, Some(if ambient == Some("15") { 15 } else { 0 }));
+            assert_eq!(primary.gravity, 12);
+            assert_eq!(unit.secondary.as_ref().unwrap().ballistics.sonic_damage, None);
+        }
+    }
+
+    #[test]
     fn guided_height_mode_is_a_projectile_setting() {
         let rows = sections(&[
             ("VehicleTypes", &[("0", "Carrier")]),
@@ -1108,6 +1138,22 @@ mod tests {
         let ordinary = rules.abilities(rules.get("OTHER").unwrap().index).unwrap();
         assert!(!ordinary.default_to_guard_area);
         assert!(ordinary.can_approach_target && ordinary.can_recalc_approach_target);
+    }
+
+    #[test]
+    fn sabotage_cursor_belongs_to_each_weapon_and_defaults_off() {
+        for (flag, expected) in [("yes", true), ("no", false)] {
+            let rules = Rules::new(&sections(&[
+                ("InfantryTypes", &[("0", "Scout")]),
+                ("Scout", &[("Primary", "Rifle"), ("Secondary", "Charge"), ("C4", "yes")]),
+                ("Rifle", &[("Damage", "4"), ("Range", "6"), ("Projectile", "Shot")]),
+                ("Charge", &[("Damage", "80"), ("Range", "1.5"), ("Projectile", "Shot"), ("SabotageCursor", flag)]),
+                ("Shot", &[("SabotageCursor", "yes")]),
+            ]));
+            let unit = rules.get("Scout").unwrap();
+            assert!(!unit.primary.as_ref().unwrap().ballistics.sabotage_cursor);
+            assert_eq!(unit.secondary.as_ref().unwrap().ballistics.sabotage_cursor, expected);
+        }
     }
 
     #[test]

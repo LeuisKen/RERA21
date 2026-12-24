@@ -67,13 +67,18 @@ fn encounter(rof: u16) -> Battle {
     assert!(b.configure_ballistics(
         DOLPHIN,
         Ballistics {
-            sonic_damage: 10,
+            sonic_damage: Some(10),
             silent_fire: true,
             spread_256: 26,
             edge_1000: 1000,
             ..Default::default()
         },
         Ballistics::default()
+    ));
+    assert!(b.configure_warhead(
+        DOLPHIN,
+        0,
+        WarheadEffects { sonic: true, ..Default::default() }
     ));
     assert!(b.configure_warhead(
         SQUID,

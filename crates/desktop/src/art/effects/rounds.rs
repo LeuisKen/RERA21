@@ -589,7 +589,8 @@ impl Art {
         if let Some(cached) = hulls.get(tid) {
             return cached.clone();
         }
-        let name = format!("{tid}WO");
+        let base = resolve_rules_image(&self.rules, tid);
+        let name = format!("{base}WO");
         let model = lib.has(&format!("{}.vxl", name.to_ascii_lowercase())).then(|| Rc::<str>::from(name));
         hulls.insert(tid.to_owned(), model.clone());
         model

@@ -6,6 +6,7 @@ mod beams;
 mod door;
 mod groups;
 mod ranges;
+mod sonic;
 pub(crate) use ranges::RangeClock;
 mod hazards;
 
@@ -198,14 +199,11 @@ pub fn draw(
         BattleResponse::State { cargo, .. } => cargo.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => &[],
     };
-    // Both ends must have a visible pose. Use presentation time only for
-    // the line's red/orange pulse, never the synchronized random stream.
     if let Some(session) = session {
-        for (from, to, age) in session.sonic_waves() {
-            let Some(source) = poses.iter().find(|p| p.id == from) else { continue };
-            let Some(target) = poses.iter().find(|p| p.id == to) else { continue };
-            sonic_ripple(c, (source.x, source.y), (target.x, target.y), i32::from(age));
-        }
+        // A submerged emitter can fire without revealing its hull. The final
+        // shroud pass masks the wave itself, independently of unit visibility.
+        sonic::draw(c, cam, fog, session.sonic_waves());
+        // Designation lines need both visible poses.
         for (from, to) in session.designated_targets() {
             let Some(source) = poses.iter().find(|p| p.id == from) else { continue };
             let Some(target) = poses.iter().find(|p| p.id == to) else { continue };
@@ -330,11 +328,11 @@ fn visible_order<'a>(
     }
     // Deck and aircraft pivots are lifted on screen. Sort within each surface,
     // keeping the deck between a vehicle below and one crossing above it.
-    order.sort_by(|a, b| depth_ord(a.0, b.0));
+    order.sort_by_key(|(pose, unit)| depth_key(pose, unit.sortie));
     let first_above = order.len();
-    above.sort_by(|a, b| {
-        (a.1.air_height > 0).cmp(&(b.1.air_height > 0))
-            .then_with(|| depth_ord(a.0, b.0))
+    above.sort_by_key(|(pose, unit)| {
+        let flying = unit.air_height > 0;
+        (flying, depth_key(pose, !flying && unit.sortie))
     });
     order.extend(above);
     (order, first_above)
@@ -467,6 +465,8 @@ fn draw_units<'a>(
     // Detached shadows are painted onto the surface, never on top of a body.
     art.paint_falling_shadows(c, land, cam, snap.tick);
     paint_wrecks(c, lib, art, session, cam, snap.tick, light, true);
+    // A sinking wreck remains below the bridge deck and detached from picking.
+    art.paint_sinking(c, lib, session, cam, light, &mut decks.scenery);
     let hover_shadows = session.into_iter().flat_map(|s| s.visible_hover_clearances())
         .filter_map(|(id, _)| {
             let unit = unit_by_id(snap.units, id)?;
@@ -895,7 +895,7 @@ fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art) -> bool {
     near_view_with_pad(x, y, building_view_pad(fw, fh, height))
 }
 
-fn unit_near_view(x: i32, y: i32) -> bool {
+pub(crate) fn unit_near_view(x: i32, y: i32) -> bool {
     near_view_with_pad(x, y, UNIT_VIEW_PAD)
 }
 
@@ -1718,7 +1718,7 @@ fn draw_iso_cell(c: &mut Canvas, (cx, cy): (i32, i32), color: [u8; 4]) {
     }
 }
 
-fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
+pub(crate) fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
     (world.0 - cam.0 + ORIGIN_X, world.1 - cam.1 + ORIGIN_Y)
 }
 
@@ -1745,9 +1745,10 @@ fn unit_by_id(units: &[UnitDto], id: u32) -> Option<&UnitDto> {
         .map(|i| &units[i])
 }
 
-fn depth_ord(a: &Pose, b: &Pose) -> std::cmp::Ordering {
-    // Stable depth by interpolated screen footpoint (iso: higher screen-y is closer).
-    a.y.cmp(&b.y).then(a.x.cmp(&b.x)).then(a.id.cmp(&b.id))
+fn depth_key(pose: &Pose, landed_sortie: bool) -> (i32, i32, bool, u32) {
+    // A returning craft shares the launcher's pivot before stowage. The
+    // superstructure covers it there, regardless of which id spawned first.
+    (pose.y, pose.x, !landed_sortie, pose.id)
 }
 
 fn marquee_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
@@ -1964,7 +1965,7 @@ mod tests {
                 occupied: false,
             },
         ];
-        poses.sort_by(depth_ord);
+        poses.sort_by_key(|pose| depth_key(pose, false));
         assert_eq!(poses[0].id, 1);
         assert_eq!(poses[1].id, 3); // same y, smaller x first
         assert_eq!(poses[2].id, 2);
@@ -2537,6 +2538,25 @@ mod tests {
         ];
         let (order, _) = visible_order(&poses, &units, &art, |_| false);
         assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 3, 1]);
+    }
+
+    #[test]
+    fn a_landed_sortie_sits_behind_the_hull_only_at_the_shared_pivot() {
+        let art = Art::bare_beams_host();
+        let mut units = [1, 2, 3, 4].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "X"));
+        units[1].sortie = true;
+        units[2].sortie = true;
+        units[3].sortie = true;
+        units[3].air_height = 1;
+        let poses = [
+            pick_pose(1, 20, 30),
+            pick_pose(2, 20, 30),
+            pick_pose(3, 20, 31),
+            pick_pose(4, 20, 30),
+        ];
+        let (order, first_above) = visible_order(&poses, &units, &art, |_| false);
+        assert_eq!(first_above, 3);
+        assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 1, 3, 4]);
     }
 
     #[test]
@@ -3660,23 +3680,5 @@ mod tests {
         assert_eq!(unit_delivery_elapsed(None, &factory), None);
         assert_eq!(door::unit_factory_delivery(None, &factory), None);
         assert_eq!(door::FACTORY_EXIT_FACING, 2);
-    }
-}
-
-/// Displace the surface at the moving front, before drawing hulls and wakes.
-fn sonic_ripple(c: &mut Canvas, (x,y):(i32,i32), (tx,ty):(i32,i32), age:i32) {
-    let (dx,dy)=(tx-x,ty-y);
-    let length=dx.abs().max(dy.abs());
-    if length==0 {return}
-    let norm=length*20;
-    for row in (y.min(ty)-15).max(1)..(y.max(ty)+16).min(c.h as i32-1) {
-        for col in (x.min(tx)-15).max(1)..(x.max(tx)+16).min(c.w as i32-1) {
-            let dist=(col-x)*dx+(row-y)*dy;
-            let phase=(age*(dx*dx+dy*dy)-dist*20)/norm;
-            if !(0..=12).contains(&phase) || ((col-x)*dy-(row-y)*dx).abs()>length*12 {continue}
-            let at=(row as usize*c.w+col as usize)*4;
-            let src=if phase%6<3 { at+c.w*4 } else { at-c.w*4 };
-            c.pixels.copy_within(src..src+4,at);
-        }
     }
 }

@@ -11,6 +11,7 @@ mod particles;
 mod nuclear;
 mod rounds;
 mod smudges;
+mod sinking;
 mod wakes;
 
 use super::{
@@ -429,6 +430,7 @@ pub(super) struct Effects {
     rounds: rounds::Rounds,
     smudges: HashMap<u16, Option<Cel>>,
     wakes: wakes::Wakes,
+    waterlines: sinking::Waterlines,
     clips: HashMap<String, Option<Rc<Clip>>>,
     grips: HashMap<usize, Option<Rc<Clip>>>,
     nuclear: nuclear::Missiles,
@@ -862,6 +864,7 @@ impl Art {
             | CombatVisualKind::ControlOverload
             | CombatVisualKind::RotaryReport { .. }
             | CombatVisualKind::Crushed
+            // The retained hull is drawn in the water pass.
             | CombatVisualKind::ShipSinking
             | CombatVisualKind::CrashStarted
             | CombatVisualKind::CrashImpact

@@ -220,7 +220,13 @@ impl Battle {
 
     /// Like [`Battle::reinforce`] but places with the given mobility mode (0–3).
     pub fn reinforce_as(&mut self, unit: Unit, mode: u8) -> bool {
-        self.place_arrival(unit, mode, None)
+        self.place_arrival(unit, mode, None, None)
+    }
+
+    /// A launched aircraft enters the column above the ship. An earlier
+    /// aircraft may still occupy that column at a different altitude.
+    pub fn place_deck_flight(&mut self, unit: Unit, host: u32) -> bool {
+        self.place_arrival(unit, super::MOBILITY_FLY, None, Some(host))
     }
 
     /// Transport creation precedes selecting a map entrance.
@@ -233,10 +239,10 @@ impl Battle {
     }
 
     pub fn place_airlift(&mut self, unit: Unit, report: u16) -> bool {
-        self.place_arrival(unit, super::MOBILITY_FLY, Some(report))
+        self.place_arrival(unit, super::MOBILITY_FLY, Some(report), None)
     }
 
-    fn place_arrival(&mut self, mut unit: Unit, mode: u8, report: Option<u16>) -> bool {
+    fn place_arrival(&mut self, mut unit: Unit, mode: u8, report: Option<u16>, deck: Option<u32>) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
@@ -252,15 +258,30 @@ impl Battle {
         }
         // Occupancy is kept in sync across ticks/inserts; rebuild only if dirty.
         self.ensure_occupancy();
-        let Some((x, y)) = self.first_free_spiral_open_for(unit.x, unit.y, mode) else {
-            return false;
+        let mut agent = agent_with_mobility(mode);
+        let (x, y) = if let Some(id) = deck {
+            let Some(i) = self.index_of(id) else { return false };
+            let ship = self.units[i];
+            let column = Self::deck_cell(self.object_center_256(i));
+            if ship.hp <= 0 || ship.side != unit.side || unit.kind == KIND_BASE
+                || !self.terrain_passable(column.0, column.1, mode)
+            {
+                return false;
+            }
+            agent.motion.air_height = super::airfield::CLIMB;
+            column
+        } else {
+            let Some(at) = self.first_free_spiral_open_for(unit.x, unit.y, mode) else {
+                return false;
+            };
+            at
         };
         unit.x = x;
         unit.y = y;
         let id = unit.id;
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
-        self.agents.insert(pos, agent_with_mobility(mode));
+        self.agents.insert(pos, agent);
         self.note_spawned_id(id);
         self.occ_note_insert(pos, x, y);
         let _ = self.register_arrival(id, report);

@@ -716,6 +716,37 @@ mod tests {
     }
 
     #[test]
+    fn a_deck_launch_and_formation_use_the_hull_before_the_track_handoff() {
+        let mut b = ship(32);
+        b.move_to(&[1], 3, 1);
+        for _ in 0..60 {
+            b.tick();
+            if displacement(&b).0 > 0 {
+                break;
+            }
+        }
+        let (dx, dy) = displacement(&b);
+        assert!(dx > 0 && dx < 128 && dy == -dx);
+        let hull = b.units[0];
+        assert_eq!((hull.x, hull.y), (3, 1));
+        assert!(b.place_deck_flight(Unit { id: 2, ..hull }, 1));
+        assert_eq!((b.units[1].x, b.units[1].y), (2, 2));
+        assert!(b.bind_sortie(2, 1));
+        assert!(b.start_deck_flight(2, crate::battle::FixedWingProfile {
+            speed: 12, turn_step32: 135, flight_level: 1500,
+            initial_ammo: 0, ammo: 0, reload_ticks: 0,
+            slowdown_distance: 500, attack_rate_ticks: 14,
+        }));
+        assert_eq!(b.surface_position(2), b.surface_position(1));
+        let launch = b.body_yaw32(1).unwrap();
+        b.assemble_deck_flight(2);
+        for _ in 0..5 {
+            b.tick();
+            assert_eq!(b.airfield.yaw(2), Some(launch));
+        }
+    }
+
+    #[test]
     fn retargeting_keeps_the_physical_crossing_and_returns_on_the_water_lane() {
         let mut b = ship(64);
         b.move_to(&[1], 13, 2);

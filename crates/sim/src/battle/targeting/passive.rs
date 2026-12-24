@@ -10,6 +10,8 @@ enum Duty {
     Guard,
     PlacedMiner,
     Move,
+    Attack,
+    Stopping,
     Assigned,
 }
 
@@ -128,7 +130,7 @@ impl PassiveScan {
     pub(in crate::battle) fn tracking(&self, order: Order) -> Option<u32> {
         match order {
             Order::Attack { target } | Order::Guard { target } => Some(target),
-            Order::Idle if self.pending != 0 => Some(self.pending),
+            Order::Idle | Order::Move { .. } if self.pending != 0 => Some(self.pending),
             Order::Idle | Order::Move { .. } if self.opportunity != 0 => Some(self.opportunity),
             _ => None,
         }
@@ -136,6 +138,49 @@ impl PassiveScan {
 }
 
 impl Battle {
+    /// The orders and positions can agree while the next search or dive
+    /// differs. Visit in roster order and include only logical state.
+    pub(in crate::battle) fn stamp_mission_visits(&self, state: &mut super::super::SyncStamp) {
+        for (i, a) in self.agents.iter().enumerate() {
+            let scan = &a.scan;
+            state.word(scan.next);
+            state.word(scan.visit);
+            state.word(scan.pending);
+            state.word(scan.opportunity);
+            state.word(scan.foot_attack as u32);
+            state.word(u32::from(scan.drive_response));
+            state.word(scan.fire_at);
+            state.word(scan.firing_at_id);
+            state.optional(scan.discharge_slot.map(u32::from));
+            state.word(u32::from(scan.guard_approach));
+            if let Some(g) = a.ground_guard {
+                state.word(1);
+                state.word(g.rate);
+                state.word(g.duty as u32);
+                match g.watch {
+                    Watch::Local => state.word(0),
+                    Watch::Area(post) => {
+                        state.word(1);
+                        state.point(post);
+                    }
+                    Watch::Sticky => state.word(2),
+                }
+            } else {
+                state.word(0);
+            }
+            let cloak = self.abilities.rows[i].cloak;
+            state.word(u32::from(cloak.enabled));
+            state.word(u32::from(cloak.active));
+            state.word(cloak.cooldown.into());
+            let n = &a.naval;
+            state.word(u32::from(n.underwater));
+            state.word(n.dive_cd.into());
+            state.word(n.surfacing.into());
+            state.word(n.diving.into());
+            state.word(n.dive_bits.into());
+        }
+    }
+
     /// Resolve target expiry before rolling any effects for this casualty.
     /// Build once per damage phase and reuse the allocation. Stable ids
     /// survive roster compaction and spawning.
@@ -197,6 +242,10 @@ impl Battle {
 
     pub(in crate::battle) fn is_area_watch(&self, i: usize) -> bool {
         self.agents[i].ground_guard.is_some_and(|g| matches!(g.watch, Watch::Area(_)))
+    }
+
+    pub(in crate::battle) fn is_sticky_watch(&self, i: usize) -> bool {
+        self.agents[i].ground_guard.is_some_and(|g| g.watch == Watch::Sticky)
     }
 
     pub fn scenario_sticky(&mut self, id: u32) {
@@ -414,6 +463,30 @@ impl Battle {
         a.motion.descent.is_some() || a.ingress_visit != 0 || a.scan.foot_attack != FootAttack::Inactive
     }
 
+    pub(in crate::battle) fn stop_drive_mission(&mut self, i: usize) {
+        if let Some(g) = self.agents[i].ground_guard.as_mut()
+            && matches!(g.duty, Duty::Move | Duty::Attack)
+        {
+            g.duty = Duty::Stopping;
+        }
+    }
+
+    /// A map unit can leave Sleep on a direct order without ever having
+    /// held a Guard mission. Give it the same mission clock as a sentry.
+    pub(in crate::battle) fn admit_drive_order(&mut self, i: usize) {
+        let a = &self.agents[i];
+        if a.ground_guard.is_some() || a.sleeping || a.hunting || a.worker
+            || !matches!(a.order, Order::Attack { .. } | Order::AttackGround { .. } | Order::Move { .. })
+        {
+            return;
+        }
+        if let Some(rate) = self.infantry_guard_ticks
+            && (self.is_ground_drive(i) || self.is_ship_drive(i))
+        {
+            self.agents[i].ground_guard = Some(GroundGuard::new(rate));
+        }
+    }
+
     pub(in crate::battle) fn visit_ground_guard(&mut self, i: usize) {
         self.visit_ground_guard_with_sight(i, &|_, _, _| true);
     }
@@ -423,7 +496,7 @@ impl Battle {
     ) {
         if self.guard_unavailable(i) { return; }
         use super::super::maneuvers::Maneuver;
-        let drive = self.is_ground_drive(i);
+        let drive = self.is_ground_drive(i) || self.is_ship_drive(i);
         let finishing = self.finishing_drive(i);
         let teleport = self.is_chrono_infantry(i);
         let foot = teleport || self.is_walking_infantry(i);
@@ -452,10 +525,11 @@ impl Battle {
             }
             return;
         }
-        if drive && let Some(period) = self.ground_move_ticks {
+        if drive && let Some(move_ticks) = self.ground_move_ticks {
             // A drive reserves its final cell before the last stride ends.
             // Clearing an obstruction is part of Guard, even while driving.
             let duty = match (a.order, a.maneuver) {
+                (Order::Attack { .. } | Order::AttackGround { .. }, Maneuver::None) => Duty::Attack,
                 (Order::Move { .. }, Maneuver::None) => Duty::Move,
                 (Order::Idle, _) if finishing => Duty::Move,
                 (Order::Move { .. }, Maneuver::GuardMove)
@@ -463,13 +537,29 @@ impl Battle {
                 _ => Duty::Assigned,
             };
             if guard.duty != duty {
+                let accepting_guard = guard.duty == Duty::Stopping && duty == Duty::Guard;
                 guard.duty = duty;
                 a.scan.visit = self.tick;
+                // Stop admits Guard on the current dispatch. Its first
+                // mission visit follows admission, independently of reload.
+                if accepting_guard {
+                    return;
+                }
             }
             if duty != Duty::Guard {
-                if duty == Duty::Move && !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
-                    let delay = period.saturating_add(self.scenario_rng.range(0..=2)).max(1);
-                    a.scan.visit = self.tick.saturating_add(delay);
+                // Attack mission visits are independent of weapon reload,
+                // even when another object carries out the attack. Changing
+                // the target of a running Attack keeps its current deadline.
+                let period = match duty {
+                    Duty::Attack => self.infantry_attack_ticks,
+                    Duty::Move => Some(move_ticks),
+                    _ => None,
+                };
+                if let Some(period) = period
+                    && !a.sleeping && !a.hunting && self.tick >= a.scan.visit
+                {
+                    let delay = self.next_mission_interval(period);
+                    self.agents[i].scan.visit = self.tick.saturating_add(delay);
                 }
                 return;
             }
@@ -656,6 +746,21 @@ impl Battle {
                 self.agents[ui].order = Order::Guard { target };
             }
         }
+        // During a guard pivot a contact belongs to the weapon. Once the
+        // crossing owns the route it can finish independently of Guard.
+        let a = &self.agents[ui];
+        if a.scan.pending != 0 && self.units[ui].kind != KIND_BASE
+            && self.is_ship_drive(ui)
+            && (a.motion.sail.underway() || !matches!(a.order, Order::Move { .. }))
+        {
+            let target = core::mem::take(&mut self.agents[ui].scan.pending);
+            if (self.agents[ui].maneuver == super::super::maneuvers::Maneuver::GuardMove
+                || self.agents[ui].order == Order::Idle)
+                && self.passive_contact_valid(ui, target)
+            {
+                self.agents[ui].order = Order::Guard { target };
+            }
+        }
         let a = &self.agents[ui];
         if self.targeting_delay == 0 || self.tick < a.scan.next || self.finishing_drive(ui)
             || self.units[ui].kind == KIND_BASE || a.sleeping || a.hunting
@@ -663,7 +768,10 @@ impl Battle {
         {
             return;
         }
-        if !matches!(a.order, Order::Guard { .. })
+        let guard_move = a.maneuver == super::super::maneuvers::Maneuver::GuardMove
+            && matches!(a.order, Order::Move { .. }) && a.ground_guard.is_some()
+            && !a.opportunity_fire;
+        if !guard_move && !matches!(a.order, Order::Guard { .. })
             && !(a.order == Order::Idle && (a.motion.parked_guard || a.ground_guard.is_some()))
         {
             return;
@@ -677,7 +785,20 @@ impl Battle {
             return;
         }
         self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
-        self.refresh_guard_contact(ui);
+        if guard_move {
+            // A failed search must leave the current destination intact.
+            if let Some(target) = self.nearest_hostile_in_weapon_range(ui) {
+                if self.is_ship_drive(ui) && !self.agents[ui].motion.sail.underway()
+                    && !self.body_turn_idle(self.units[ui].id)
+                {
+                    self.agents[ui].scan.pending = target;
+                } else {
+                    self.agents[ui].order = Order::Guard { target };
+                }
+            }
+        } else {
+            self.refresh_guard_contact(ui);
+        }
     }
 
     fn refresh_guard_contact(&mut self, ui: usize) {
@@ -1248,6 +1369,56 @@ mod tests {
         b.visit_mobile_search(1);
         assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
         assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn attack_visits_survive_redirect_and_use_their_own_mission_rate() {
+        let mut b = scene(None);
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Drive));
+        b.set_ground_move_ticks(4);
+        b.set_infantry_attack_ticks(8);
+        b.set_infantry_guard_ticks(26, 0, 0, 0);
+        b.agents[1].ground_guard = None;
+        b.agents[1].sleeping = true;
+        b.agents[1].order = Order::Attack { target: 1 };
+        b.tick = 57;
+        let mut expected = b.scenario_rng.clone();
+        b.admit_drive_order(1);
+        assert!(b.agents[1].ground_guard.is_none());
+        b.agents[1].sleeping = false;
+        b.agents[1].cooldown = 100;
+        b.admit_drive_order(1);
+        b.visit_ground_guard(1);
+        let due = b.tick + 8 + expected.range(0..=2);
+        assert_eq!(b.agents[1].scan.visit, due);
+        b.tick += 1;
+        b.agents[1].order = Order::AttackGround { x: 5, y: 1, scenery: false };
+        b.visit_ground_guard(1);
+        assert_eq!(b.scenario_rng, expected);
+        b.tick = due;
+        b.visit_ground_guard(1);
+        assert_eq!(b.agents[1].scan.visit, due + 8 + expected.range(0..=2));
+        b.tick += 1;
+        b.agents[1].order = Order::Move { x: 6, y: 1 };
+        b.visit_ground_guard(1);
+        assert_eq!(b.agents[1].scan.visit, b.tick + 4 + expected.range(0..=2));
+        assert_eq!(b.scenario_rng, expected);
+        assert_eq!(b.agents[1].cooldown, 100);
+    }
+
+    #[test]
+    fn diagnostic_stamp_observes_pending_visits_and_incomplete_dives() {
+        let mut b = scene(None);
+        let before = b.sync_stamp();
+        let journal = b.save_stamp();
+        b.agents[0].scan.visit += 1;
+        assert_ne!(before, b.sync_stamp());
+        assert_eq!(journal, b.save_stamp());
+        b.agents[0].scan.visit -= 1;
+        assert_eq!(before, b.sync_stamp());
+        b.agents[0].naval.diving = 1;
+        assert_ne!(before, b.sync_stamp());
     }
 
     #[test]

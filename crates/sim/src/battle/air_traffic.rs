@@ -21,7 +21,7 @@ impl Battle {
         // after a full occupancy rebuild in stable id order.
         let key = |m: u32| {
             let a = &self.agents[m as usize - 1];
-            (a.motion.jet == 0 && a.naval.rocket_key == 0, m)
+            (a.motion.air_height == 0 && a.motion.jet == 0 && a.naval.rocket_key == 0, m)
         };
         if key(mark) > key(*primary) {
             core::mem::swap(primary, &mut mark);

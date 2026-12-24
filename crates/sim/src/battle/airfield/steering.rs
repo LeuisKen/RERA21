@@ -17,6 +17,10 @@ impl Heading {
         }
     }
 
+    pub(super) fn target(self) -> u16 {
+        self.desired
+    }
+
     pub(super) fn raw(self) -> u16 {
         self.arc.sample(self.desired)
     }
@@ -44,6 +48,10 @@ impl Heading {
 pub(super) struct Thrust(u64);
 
 impl Thrust {
+    pub(super) fn raw(self) -> u64 {
+        self.0
+    }
+
     const FULL: u64 = 1 << 56;
     const STEP: u64 = (Self::FULL + 5) / 10;
 

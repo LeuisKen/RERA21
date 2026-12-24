@@ -273,6 +273,34 @@ mod tests {
     }
 
     #[test]
+    fn sinking_seeds_depth_at_the_clipped_bottom_and_suppresses_the_shadow() {
+        let mut surface = Surface::default();
+        surface.reset();
+        surface.rows.fill(31);
+        surface.finish();
+        let mut scene = Walls::default();
+        scene.surface = Some(Arc::new(surface));
+        let mut c = Canvas::new();
+        let mut ship = Image::new(2, 50, [200, 60, 40, 255].repeat(100));
+        ship.pixels[4..8].copy_from_slice(&[0, 0, 0, SHADOW_A]);
+        let cached = ship.clone();
+        for scroll in [0, 5, 2] {
+            scene.begin_scene(scroll);
+            let top = 50 - scroll;
+            c.clear([4, 5, 6, 255]);
+            scene.blit_sinking(&mut c, &ship, (10, top), (top + 50, Some(top + 30)),
+                10, [2048, 4096, 4096].into());
+            let red = |x: usize, row: i32| c.pixels[4 * ((top + row) as usize * c.w + x)];
+            assert_eq!(red(11, 0), 4);
+            assert_eq!(red(10, 0), 100);
+            // Above the fixed line yet behind the water in depth.
+            assert_eq!(red(10, 21), 4);
+            assert_eq!(red(10, 39), 4);
+        }
+        assert_eq!(ship, cached);
+    }
+
+    #[test]
     fn ground_attachments_cast_only_on_visible_lower_layers() {
         let mut land = test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(3, 4, 1, TERRAIN_CLIFF)]);
         let art = &mut land.arts[0];

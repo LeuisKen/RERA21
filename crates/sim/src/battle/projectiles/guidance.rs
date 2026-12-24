@@ -96,6 +96,10 @@ const WAVE: [i32; 2049] = quarter_wave();
 // inverse once, by advancing through the first quadrant in increasing order.
 const SLOPE_STEP: i64 = 3_276_705; // Q27
 const RIGHT: i64 = 1 << 27;
+// At a saturated slope the angle table returns a single-precision
+// quarter turn. Retain its rounding before reflecting the quadrant.
+const VERTICAL: i64 = (core::f32::consts::FRAC_PI_2 as f64
+    / core::f64::consts::FRAC_PI_2 * RIGHT as f64 + 0.5) as i64;
 const fn slopes() -> [i32; 4097] {
     const fn residual(i: usize, slope: i64) -> i64 {
         (slope >> 7) * WAVE[2048 - i] as i64 - UNIT * WAVE[i] as i64
@@ -129,7 +133,7 @@ pub(in crate::battle) fn bearing(y: i64, x: i64) -> i16 {
     } else {
         let bin = (i128::from(y).abs() << 27) / (i128::from(x).abs() * i128::from(SLOPE_STEP));
         if bin > 4096 {
-            RIGHT
+            VERTICAL
         } else {
             i64::from(ANGLES[bin as usize])
         }
@@ -207,6 +211,30 @@ impl Missile {
 
     fn delta(&self, target: [i32; 3]) -> [i64; 3] {
         core::array::from_fn(|i| i64::from(target[i]) - i64::from(self.position[i]))
+    }
+
+    /// A strafing release starts at the weapon mount, but the initial
+    /// velocity points from the aircraft's center to the target. The
+    /// primary weapon supplies its magnitude before normal steering.
+    fn aircraft_release(&mut self, center: [i32; 3], aim: [i32; 3], speed: u16) -> Option<u16> {
+        if self.turn != 1 || speed == 0 {
+            return None;
+        }
+        let mut delta = core::array::from_fn(|i| i64::from(aim[i]) - i64::from(center[i]));
+        if self.level {
+            delta[2] = 0;
+        }
+        let distance = length(delta.map(|d| d * UNIT));
+        if distance == 0 {
+            return None;
+        }
+        let magnitude = i64::from(speed) * UNIT;
+        self.velocity = delta.map(|d| {
+            (i128::from(d * UNIT) * i128::from(magnitude) / i128::from(distance)) as i64
+        });
+        // Presentation estimate only. Guidance and contact decide the hit.
+        let steps = (distance as u64).div_ceil(magnitude as u64);
+        Some(steps.min(u64::from(u16::MAX)) as u16)
     }
 
     fn accelerate(&self, target: [i32; 3]) -> [i64; 3] {
@@ -295,7 +323,13 @@ impl Missile {
             self.pitch([x, y, vz], [dx, dy, dz], (cos, sin), kind, &surface)
         };
         let contact = self.contact(origin, surface);
-        if contact != Course::Flying {
+        // A surface collision and the armed fuse can occur in the same
+        // integration step. Resolve the fuse on the contacted layer before
+        // returning a terrain-only impact. A deck or ridge on a different
+        // layer must still intercept the round.
+        if contact == Course::Expired
+            || (contact == Course::Impact && (self.age <= self.arm || self.position[2] != target[2]))
+        {
             return contact;
         }
         // The live target and the armed launch-point fuse are independent.
@@ -321,6 +355,9 @@ impl Missile {
                 return Course::Impact;
             }
             self.last_half_range = half_range;
+        }
+        if contact == Course::Impact {
+            return contact;
         }
         // Measure closing progress against the same target pose on both ends
         // of this tick. A circling missile must not survive indefinitely.
@@ -425,10 +462,12 @@ impl Battle {
         rules: Ballistics,
         yaw: u16,
         hull: u16,
-    ) -> (Missile, [i32; 3], u16) {
+        target: (Option<usize>, i32, i32),
+    ) -> (Missile, [i32; 3], u16, Option<u16>) {
         // Aircraft move before the combat pass. Fire from the mount at the
         // start of the step, before the airframe travels or banks.
-        let (base, yaw, hull) = match self.airfield.previous_launch(self.units[ai].id) {
+        let aircraft = self.airfield.previous_launch(self.units[ai].id);
+        let (base, yaw, hull) = match aircraft {
             Some(([x, y, h], bearing)) => {
                 let z = self.missile_target(None, grid_cell(x), grid_cell(y))[2];
                 ([x, y, h.saturating_add(z)], bearing, bearing)
@@ -437,7 +476,15 @@ impl Battle {
         };
         let mount = rules.mount.offset(yaw, hull);
         let origin = core::array::from_fn(|i| base[i].saturating_add(mount[i]));
-        (Missile::new(self.tick, origin, yaw, rules), origin, yaw)
+        let mut missile = Missile::new(self.tick, origin, yaw, rules);
+        let release = if aircraft.is_some() && rules.turn == 1 {
+            let (ti, x, y) = target;
+            let aim = self.missile_target(ti, x, y);
+            missile.aircraft_release(base, aim, self.agents[ai].ballistics[0].speed_256)
+        } else {
+            None
+        };
+        (missile, origin, yaw, release)
     }
 
     pub(super) fn guide_missile(&self, flight: &mut Flight) -> Course {
@@ -538,6 +585,15 @@ impl Battle {
 mod tests {
     use super::*;
 
+    #[test]
+    fn saturated_bearings_keep_the_quadrant_on_both_sides_of_south() {
+        assert_eq!(bearing(-512, -1), 32766);
+        assert_eq!(bearing(-512, 0), 32767);
+        assert_eq!(bearing(-512, 1), 32767);
+        assert_eq!(bearing(512, 1), 0);
+        assert_eq!(bearing(512, -1), 0);
+    }
+
     fn flight(position: [i32; 3], yaw: u16) -> Missile {
         Missile::new(
             0,
@@ -555,6 +611,53 @@ mod tests {
 
     fn flat(_: i32, _: i32) -> Option<Surface> {
         Some(Surface::default())
+    }
+
+    #[test]
+    fn strafing_round_leaves_the_mount_at_primary_speed_and_uses_airframe_aim() {
+        let rules = Ballistics {
+            turn: 1, arm: 2, speed_256: 76, acceleration_q8: 3 * 256,
+            ..Ballistics::default()
+        };
+        let center = [1024, 1024, 520];
+        let mount = [1046, 1046, 520];
+        let target = [476, 1497, 0];
+        let mut bomb = Missile::new(0, mount, 0, rules);
+        assert_eq!(bomb.aircraft_release(center, target, rules.speed_256), Some(12));
+        assert_eq!(bomb.advance(target, Target::Ground, flat), Course::Flying);
+        assert_eq!(bomb.position, [1000, 1086, 476]);
+        let mut ground = Missile::new(0, mount, 0, rules);
+        assert_eq!(ground.advance(target, Target::Ground, flat), Course::Flying);
+        assert!(length(ground.delta(mount)) < 6);
+        let mut guided = Missile::new(0, mount, 0, Ballistics { turn: 2, ..rules });
+        assert_eq!(guided.aircraft_release(center, target, rules.speed_256), None);
+        assert_eq!(guided.velocity, [0; 3]);
+    }
+
+    #[test]
+    fn armed_fuse_and_surface_contact_resolve_together_on_the_target_layer() {
+        let aim = [512, 512, 208];
+        let mut dive = Missile::new(0, [512, 512, 248], 0, Ballistics {
+            speed_256: 64, turn: 1, arm: 2, ..Ballistics::default()
+        });
+        dive.age = 3;
+        dive.initial_aim = aim;
+        dive.velocity = [8 * UNIT, 0, -63 * UNIT];
+        let water = |_, _| Some(Surface { floor: aim[2], deck: None });
+        let mut safe = dive;
+        safe.age = 1;
+        assert_eq!(safe.advance(aim, Target::Ground, water), Course::Impact);
+        assert_ne!(safe.position, aim);
+        let mut nearby = dive;
+        assert_eq!(nearby.advance(aim, Target::Ground, water), Course::Impact);
+        assert_eq!(nearby.position, aim);
+        let mut far = dive;
+        far.position[0] += CELL;
+        assert_eq!(far.advance(aim, Target::Ground, water), Course::Impact);
+        assert!(far.position[0] > aim[0] + CELL);
+        let deck = |_, _| Some(Surface { floor: aim[2], deck: Some(232) });
+        assert_eq!(dive.advance(aim, Target::Ground, deck), Course::Impact);
+        assert_eq!(dive.position[2], 232);
     }
 
     #[test]

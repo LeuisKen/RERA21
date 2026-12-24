@@ -176,19 +176,6 @@ impl Battle {
             || (self.agents[attacker].no_passive && !self.is_berserk(unit.id))
     }
 
-    /// A positive guard radius can only narrow the set of weapon contacts.
-    fn within_auto_guard(&self, attacker: usize, target: usize, dist: i32) -> bool {
-        let guard = self.agents[attacker].guard_range_256;
-        if guard == 0 {
-            return true;
-        }
-        if self.is_ground_drive(attacker) {
-            return self.vehicle_reach(attacker, target)
-                .within_horizontal(guard as u64);
-        }
-        dist <= guard / 256
-    }
-
     /// Side filter for auto-acquire. Configured skirmish uses attacker↔candidate
     /// [`Battle::hostile`] and ignores `side_filter`; otherwise keep exact-side match.
     fn targeting_side_ok(&self, attacker: usize, candidate_side: u8, side_filter: u8) -> bool {
@@ -253,6 +240,14 @@ impl Battle {
             Some(search) => Some(search.rings()),
             None => self.attack_range_query_radius(attacker),
         };
+        let guard = self.agents[attacker].guard_range_256;
+        let rings = if let Some(search) = area {
+            i32::from(search.rings())
+        } else if guard == 0 {
+            i32::from(radius.unwrap_or(u16::MAX)) + 1
+        } else {
+            guard / 256
+        };
         let mut collect = |i: usize| {
             let u = self.units[i];
             if u.in_parasite_limbo() || !self.targeting_candidate_ok(attacker, i, side) {
@@ -262,10 +257,20 @@ impl Battle {
             // weapon selection below always tests the live height.
             let ground = self.agents[i].motion.descent == Some(super::motion::Descent::Cell)
                 || !self.air_target(i);
-            let (x, y) = self.guard_cell(i);
+            // A foundation is present in every occupied cell. Its near
+            // edge can enter the search before the anchor cell does.
+            let (x, y) = if ground && u.kind == super::KIND_BASE
+                && let Some(fp) = self.footprint(u.id)
+            {
+                (ax.clamp(u.x, u.x + fp.w.max(1) - 1), ay.clamp(u.y, u.y + fp.h.max(1) - 1))
+            } else {
+                self.guard_cell(i)
+            };
             let (dx, dy) = (x - ax, y - ay);
             let ring = dx.abs().max(dy.abs());
-            if ground && area.is_some_and(|search| ring >= i32::from(search.rings())) {
+            // Ground search walks whole cell rings below the configured
+            // limit. The airborne pass has no cell-ring cutoff.
+            if ground && ring >= rings {
                 return;
             }
             let column = dy.abs() != ring;
@@ -337,14 +342,6 @@ impl Battle {
             let order = if c.cell.ground { (!c.entered, !c.index) } else { (c.entered, c.index) };
             (c.cell, c.cell.ground && c.below_deck, order)
         });
-        let guard = self.agents[attacker].guard_range_256;
-        let rings = if let Some(search) = area {
-            i32::from(search.rings())
-        } else if guard == 0 {
-            i32::from(radius.unwrap_or(u16::MAX)) + 1
-        } else {
-            guard / 256
-        };
         let center = self.object_center_256(attacker);
         let mut best = None;
         let mut previous = None;
@@ -380,10 +377,18 @@ impl Battle {
                 }
                 distance
             } else {
-                if !self.within_auto_guard(attacker, i, d) || !self.in_attack_range(attacker, i, d) {
+                if !self.in_attack_range(attacker, i, d) {
                     continue;
                 }
-                self.threat_distance(center, i)
+                let distance = self.threat_distance(center, i);
+                if guard > 0 && if cell.ground {
+                    distance > i128::from(guard)
+                } else {
+                    !self.vehicle_reach(attacker, i).within_horizontal(guard as u64)
+                } {
+                    continue;
+                }
+                distance
             };
             let score = self.threat_score(attacker, i, distance / 256);
             if best.is_none_or(|(s, _)| score > s) {
@@ -1423,8 +1428,9 @@ mod tests {
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                 u(2, SIDE_ENEMY, KIND_INFANTRY, 25, 0),
-                u(3, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 9, 0),
                 u(4, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+                u(5, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
             ],
             open_map(40, 2),
         );
@@ -1434,13 +1440,13 @@ mod tests {
         b.prepare_targeting_index();
         let pi = b.index_of(1).unwrap();
 
-        // Nearest legal auto target is id 3 at Chebyshev 10 (5 is below minimum).
+        // Nearest legal auto target is id 3 at distance 9 (5 is below minimum).
         let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
         let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
         assert_eq!(spatial, Some(3));
         assert_eq!(spatial, scan);
 
-        // Only the far target remains: both paths refuse auto-acquire at 25.
+        // The outer ring and the far target both stay outside the search.
         b.test_set_unit_hp(3, 0);
         b.test_set_unit_hp(4, 0);
         b.invalidate_targeting_index();
@@ -1450,7 +1456,13 @@ mod tests {
         assert_eq!(spatial, None);
         assert_eq!(spatial, scan);
 
-        // Explicit attack still uses full weapon reach (25), not GuardRange.
+        // The contact at the boundary is still a legal manual target.
+        assert!(b.can_player_attack(&[1], 5));
+        b.attack(&[1], 5);
+        assert!(b.test_order_is_attack(1, 5));
+
+        // A direct order can also use the full weapon reach.
+
         let ti = b.index_of(2).unwrap();
         assert!(b.in_attack_range(pi, ti, 25));
         b.attack(&[1], 2);

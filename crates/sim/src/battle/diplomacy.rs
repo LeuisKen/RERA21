@@ -371,6 +371,19 @@ impl Battle {
         self.owner_slot(self.units[i].side, self.agents[i].house)
     }
 
+    /// Compare actual control, without treating an alliance or shared
+    /// tactical side as a common owner. Unassigned actors use seat identity.
+    pub(super) fn same_owner(&self, i: usize, j: usize) -> bool {
+        if self.campaign {
+            match (self.controlling_house(i), self.controlling_house(j)) {
+                (Some(a), Some(b)) => return a == b,
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+        self.units[i].side == self.units[j].side
+    }
+
     pub(super) fn owner_slot(&self, side: u8, assignment: Option<(u32, u8)>) -> Option<u32> {
         match assignment {
             Some((slot, bound)) if bound == side => Some(slot),

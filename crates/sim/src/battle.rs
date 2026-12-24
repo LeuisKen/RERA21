@@ -69,6 +69,10 @@ mod routes;
 mod scenario;
 mod sailing;
 mod score;
+mod sinking;
+mod stamp;
+pub use stamp::SyncStamp;
+pub use sinking::SinkingHull;
 pub use score::ScoreEvent;
 mod sorties;
 mod stance;
@@ -108,7 +112,7 @@ pub use garrison::{FacilityCue, GarrisonCue, Quarters};
 pub use transport::GunnerMode;
 pub use gattling::{SpinProfile, SpinStage};
 pub use jumpjet::{InfantryFall, JumpjetProfile, WreckPose};
-pub use projectiles::CrashPayload;
+pub use projectiles::{CrashPayload, SonicSpan};
 pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile};
 pub use motion::loco::{
     ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,
@@ -927,6 +931,7 @@ pub struct Battle {
     // Presentation data only. Never consumed by targeting or random streams.
     combat_visuals: Vec<CombatVisual>,
     wrecks: Vec<jumpjet::Wreck>,
+    sinking: Vec<SinkingHull>,
     death_payloads: BTreeMap<(u16, u8), [Option<CrashPayload>; 2]>,
     deployment_cues: Vec<DeploymentCue>,
     settled_deployments: usize,
@@ -939,6 +944,8 @@ pub struct Battle {
     charge_death: u8,
     /// Wing launch requests from the latest combat apply phase (see [`sorties`]).
     launches: Vec<AirLaunch>,
+    /// Accepted flight orders outlive changes to the host's navigation.
+    wing_missions: BTreeMap<u32, sorties::WingMission>,
     /// In-flight rounds and impact/hit scratch (see [`projectiles::Projectiles`]).
     projectiles: projectiles::Projectiles,
     /// Optional spatial index for weapon-range auto-targeting (absent on empty / huge maps).
@@ -1077,6 +1084,7 @@ impl Battle {
             shot_buf: Vec::new(),
             combat_visuals: Vec::new(),
             wrecks: Vec::new(),
+            sinking: Vec::new(),
             death_payloads: BTreeMap::new(),
             deployment_cues: Vec::new(),
             settled_deployments: 0,
@@ -1088,6 +1096,7 @@ impl Battle {
             site_death: 0,
             charge_death: 0,
             launches: Vec::new(),
+            wing_missions: BTreeMap::new(),
             projectiles: projectiles::Projectiles::default(),
             targeting: TargetingState::try_new(width.max(0), height.max(0)),
             transport: transport::Transport::default(),
@@ -1370,6 +1379,8 @@ impl Battle {
         if self.agents[i].naval.ship != profile.ship {
             self.agents[i].motion.sail = Default::default();
         }
+        let mut profile = profile;
+        profile.underwater_type |= profile.underwater || profile.dive_enabled();
         self.agents[i].naval = profile;
         true
     }
@@ -1602,6 +1613,7 @@ impl Battle {
                         None => self.cell_is_water(x, y),
                     };
                     if water {
+                        self.begin_sinking(ui, position);
                         self.emit_surface_loss(ui, CombatVisualKind::ShipSinking, position, false);
                         return;
                     }
@@ -1920,6 +1932,14 @@ impl Battle {
                 self.agents[i].motion.guard_station = None;
                 self.agents[i].motion.mining_approach = 0;
                 self.agents[i].scan.ordered();
+                if stopping {
+                    self.stop_drive_mission(i);
+                    // Only the accepted hangar request owns a virtual reload.
+                    // Stopping a ship's ordinary gun must not rearm it.
+                    if self.agents[i].wing_slots != 0 && self.wing_missions.remove(&id).is_some() {
+                        self.agents[i].cooldown = 0;
+                    }
+                }
                 if !stopping || self.agents[i].order != Order::Idle {
                     self.interrupt_watch(i);
                 }
@@ -2136,7 +2156,8 @@ impl Battle {
         let (Some(i), Some(t)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.player_controls_at(i) && self.c4_pair(i, t)
+        self.player_controls_at(i) && self.units[t].hp > 0
+            && (self.c4_pair(i, t) || self.sabotage_weapon(i, t))
     }
 
     /// Read-only explicit living-player Move / Attack target.
@@ -3178,6 +3199,9 @@ impl Battle {
             }
             if to_id == 0 && matches!(self.agents[ai].order, Order::AttackGround { .. }) {
                 if self.agents[ai].cooldown == 0 && self.enqueue_aim(s, w, ai, None) {
+                    if self.agents[ai].mobility == MOBILITY_FLY {
+                        self.fixed_wing_fired(ai);
+                    }
                     self.note_turret_fire(ai);
                     self.rotate_garrison(ai);
                     if w != s {
@@ -4646,6 +4670,7 @@ mod tests {
             b.cull_dead();
             assert_eq!(b.combat_visuals().len(), 1);
             assert_eq!(b.combat_visuals()[0].kind, expected, "mode={mode}");
+            assert_eq!(b.sinking_hulls().len(), usize::from(expected == ShipSinking));
         }
     }
 

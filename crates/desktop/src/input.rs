@@ -122,7 +122,7 @@ struct PointerModifiers {
 /// Resolve that distinction before normal selection or context orders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PointerOverride {
-    Fire(u32, bool),
+    Fire(u32, crate::cursor::Icon),
     Ground(i32, i32, bool),
     Terrain(i32, i32, bool),
     Move(i32, i32),
@@ -136,7 +136,8 @@ impl PointerOverride {
     pub(crate) fn icon(self) -> crate::cursor::Icon {
         use crate::cursor::Icon;
         match self {
-            Self::Fire(_, near) | Self::Ground(_, _, near) | Self::Terrain(_, _, near) => Icon::attack(near),
+            Self::Fire(_, icon) => icon,
+            Self::Ground(_, _, near) | Self::Terrain(_, _, near) => Icon::attack(near),
             Self::Move(..) => Icon::Move,
             Self::Advance(..) => Icon::AttackMove,
             Self::NoEnter => Icon::NoEnter,
@@ -553,6 +554,7 @@ impl Input {
                 use rera21_match::battle::MemberAction::*;
                 return TargetAction::Group(match action {
                     Fire => Icon::Attack,
+                    Sabotage => Icon::Demolish,
                     NoFire | Approach => Icon::Blocked,
                     NoEnter if session.engineer_service_site(t.id) => Icon::Repair(false),
                     NoEnter => Icon::NoEnter,
@@ -594,6 +596,7 @@ impl Input {
             if t.side == SIDE_NEUTRAL && t.kind == KIND_BASE {
                 use rera21_match::battle::MemberAction;
                 match session.group_pointer(ids, t.id) {
+                    Some(MemberAction::Sabotage) => return TargetAction::Group(crate::cursor::Icon::Demolish),
                     Some(MemberAction::Fire) => return TargetAction::Group(crate::cursor::Icon::Attack),
                     Some(MemberAction::Approach) => return TargetAction::Group(crate::cursor::Icon::Blocked),
                     _ => {}
@@ -629,7 +632,7 @@ impl Input {
                 }
             }
             if self.is_hostile(t.side) && session.can_attack(ids, t.id) {
-                if t.kind == KIND_BASE && session.demolition_approach(ids, t.id) {
+                if session.demolition_approach(ids, t.id) {
                     return TargetAction::Sabotage;
                 }
                 return TargetAction::Attack;
@@ -680,7 +683,12 @@ impl Input {
         if ctrl && !shift {
             if let Some(t) = target {
                 if session.can_force_attack(ids, t.id) {
-                    return Some(Fire(t.id, session.attack_in_reach(ids, t.id)));
+                    let icon = if session.demolition_approach(ids, t.id) {
+                        crate::cursor::Icon::Demolish
+                    } else {
+                        crate::cursor::Icon::attack(session.attack_in_reach(ids, t.id))
+                    };
+                    return Some(Fire(t.id, icon));
                 }
                 // A parked gun cannot drive to close the gap. An own object
                 // outside its reach still takes the ordinary selection path.
@@ -3454,6 +3462,13 @@ mod tests {
         assert!(matches!(&command, Request::Board { ids, target: 2 } if ids == &[4]));
         assert!(matches!(session.dispatch(command), BattleResponse::State { .. }));
         assert!(session.boarding_approach(&[4], 2));
+    }
+
+    #[test]
+    fn demolition_feedback_keeps_the_forced_object_command() {
+        let click = PointerOverride::Fire(7, crate::cursor::Icon::Demolish);
+        assert_eq!(click.icon(), crate::cursor::Icon::Demolish);
+        assert!(matches!(click.request(&[2]), Some(Request::ForceAttack { ids, target: 7 }) if ids == [2]));
     }
 
     #[test]

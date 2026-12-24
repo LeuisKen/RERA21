@@ -87,6 +87,7 @@ impl Battle {
         self.tick_spin();
         self.advance_projectiles();
         self.advance_wrecks();
+        self.advance_sinking();
         self.tick_open_topped();
         // Units commit their shots before the ordered projectile visit.
         self.aim_turrets();

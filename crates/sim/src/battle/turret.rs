@@ -897,6 +897,12 @@ impl Battle {
             if body.drive.remaining != 0 || (body.scripted && body.turning) {
                 continue;
             }
+            // A ship can acquire a contact while crossing, but a fixed
+            // mount shares the hull with its locomotor until handoff.
+            let vessel = self.agents[ui].mobility == super::MOBILITY_WATER && self.is_ship_drive(ui);
+            if vessel && self.agents[ui].motion.sail.underway() {
+                continue;
+            }
             let (x, y) = if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
                 if !self.in_ground_range(ui, x, y)
                     || self.ground_weapon(ui, x, y).is_some_and(|(slot,_)|
@@ -947,6 +953,14 @@ impl Battle {
             let dx = x - self.units[ui].x;
             let dy = y - self.units[ui].y;
             if dx == 0 && dy == 0 {
+                continue;
+            }
+            if vessel {
+                let heading = super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx));
+                let desired = DriveTurn::yaw_from_raw(heading as u16);
+                if body.yaw32 != desired {
+                    self.begin_drive_turn(ui, desired, false);
+                }
                 continue;
             }
             let desired = yaw32_from_delta(dx, dy);
@@ -1171,7 +1185,7 @@ impl Battle {
 }
 
 /// Half-angles of 1/16 and 1/32 turn on the same wrapped circle as the sight.
-fn within_fire_arc(current: u16, desired: u16, guided: bool) -> bool {
+pub(super) fn within_fire_arc(current: u16, desired: u16, guided: bool) -> bool {
     let tolerance = if guided { 4_096 } else { 2_048 };
     (current.wrapping_sub(desired) as i16).unsigned_abs() <= tolerance
 }

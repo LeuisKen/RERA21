@@ -12,6 +12,8 @@ pub enum MemberAction {
     Plant,
     Disarm,
     Fire,
+    /// Weapon attack with a demolition pointer, distinct from entering a building.
+    Sabotage,
     Approach,
     NoEnter,
     NoFire,
@@ -70,6 +72,20 @@ impl Battle {
     }
 
     pub(super) fn directed_fire(&self, ui: usize, ti: usize) -> bool {
+        let home = self.agents[ui].sortie_home;
+        if home != 0 {
+            // A sortie borrows the current designation, never a durable
+            // permission to attack the victim's whole side.
+            return !self.agents[ui].retaliate
+                && matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
+                && self.index_of(home).is_some_and(|hi| {
+                    self.units[ui].side == self.units[hi].side && self.wing_designation(hi, ti)
+                });
+        }
+        self.forced_designation(ui, ti)
+    }
+
+    pub(super) fn forced_designation(&self, ui: usize, ti: usize) -> bool {
         self.player_controls_at(ui)
             && self.agents[ui].explicit_fire == Some(super::ExplicitFire::Forced(self.units[ti].side))
             && !self.agents[ui].retaliate
@@ -121,13 +137,18 @@ impl Battle {
         }
         if self.hostile_contact(ui, ti) || neutral {
             if self.accepts_player_attack(ui, ti) {
-                return Some(Fire);
+                return Some(if self.sabotage_weapon(ui, ti) { Sabotage } else { Fire });
             }
             if self.unit_mobile(ui) {
                 return Some(NoFire);
             }
         }
         None
+    }
+
+    pub(super) fn sabotage_weapon(&self, ui: usize, ti: usize) -> bool {
+        self.units[ui].kind == super::KIND_INFANTRY
+            && self.selected_ballistics(ui, ti).is_some_and(|gun| gun.sabotage_cursor)
     }
 
     pub fn attack_slot(&self, id: u32, target: u32) -> Option<u8> {
@@ -205,7 +226,7 @@ impl Battle {
             Some(Demolish) => self.demolish(id, target),
             Some(Plant) => self.order_place_bomb(&[id], target, false) > 0,
             Some(Disarm) => !self.order_disarm_charge(&[id], target).is_empty(),
-            Some(Fire) => {
+            Some(Fire | Sabotage) => {
                 attacks.push(id);
                 false
             }
@@ -356,6 +377,32 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn sabotage_reticle_follows_the_selected_slot_without_changing_the_order() {
+        let mut b = squad(0);
+        let ui = b.index_of(2).unwrap();
+        use crate::battle::{TARGETS_AIR, TARGETS_GROUND, UnitSpec, WeaponSpec};
+        let spec = UnitSpec {
+            max_hp: 100, targets: TARGETS_AIR, range_256: 768, damage: 6,
+            rof: 5, speed: 4, armor: 0, verses: [1000; 11],
+            secondary: Some(WeaponSpec {
+                targets: TARGETS_GROUND, range_256: 384, damage: 40, rof: 20, verses: [1000; 11],
+            }),
+        };
+        b.agents[ui].spec = Some(spec);
+        b.agents[ui].ballistics[1].sabotage_cursor = true;
+        assert_eq!(b.attack_slot(2, 5), Some(1));
+        assert!(b.approaches_for_demolition(2, 5));
+        assert!(!b.approaches_for_demolition(2, 99));
+        assert_eq!(b.group_pointer(&[2], 5), Some(MemberAction::Sabotage));
+        assert_eq!(b.order_group_target(vec![2], 5), [2]);
+        assert!(matches!(b.agents[ui].order, Order::Attack { target: 5 }));
+        b.agents[ui].spec.as_mut().unwrap().targets = TARGETS_GROUND;
+        assert_eq!(b.attack_slot(2, 5), Some(0));
+        assert!(!b.approaches_for_demolition(2, 5));
+        assert_eq!(b.group_pointer(&[2], 5), Some(MemberAction::Fire));
     }
 
     #[test]

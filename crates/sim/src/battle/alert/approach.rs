@@ -51,7 +51,8 @@ impl Battle {
             .is_some_and(|(slot, _)| self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding);
         if (!self.is_ground_drive(ai) && !walking) || self.agents[ai].worker
             || self.agents[ai].spec.is_none() || self.air_target(ti)
-            || self.agents[ti].mobility == crate::battle::MOBILITY_FLY || self.is_water_target(ti)
+            || self.agents[ti].mobility == crate::battle::MOBILITY_FLY
+            || (!walking && self.is_water_target(ti))
         {
             self.agents[ai].firing_goal = None;
             return self.firing_step(ai, ti).or(Some((t.x, t.y)));
@@ -254,6 +255,28 @@ mod tests {
         assert!(b.configure_motion(id, 65));
         assert!(b.configure_locomotor(id, LocomotorKind::Drive));
         assert!(b.configure_drive_accel(id, false, 30));
+    }
+
+    #[test]
+    fn swimming_infantry_approach_an_open_launch_cell_for_a_contact_weapon() {
+        use crate::battle::{KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_WATER};
+        let mut b = Battle::new(16, 16, vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 10, 4),
+            unit(2, SIDE_ENEMY, KIND_TANK, 6, 6),
+        ], vec![false; 256]);
+        b.set_surfaces(vec![true; 256], vec![false; 256]);
+        assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+        assert!(b.set_mobility(2, MOBILITY_WATER));
+        assert!(b.configure(1, spec(384)));
+        assert!(b.configure(2, spec(0)));
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 2)]);
+        b.ensure_occupancy();
+        assert_eq!(b.ordered_firing_destination(0, 1), Some((6, 6)));
+        let gun = Ballistics { cell_rangefinding: true, ..Default::default() };
+        assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+        assert_eq!(b.ordered_firing_destination(0, 1), Some((7, 6)));
     }
 
     fn scene(guard: u32, hunter: u32) -> Battle {

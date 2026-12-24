@@ -420,6 +420,7 @@ impl Battle {
     /// positions on the simulation clock, before a batched step loses them.
     pub fn visit_wakes(&self, mut emit: impl FnMut(WakeSample)) {
         self.grapple_water().iter().copied().for_each(&mut emit);
+        self.visit_sinking_wakes(&mut emit);
         let Some(frame) = self.tick.checked_sub(1) else { return };
         if !frame.is_multiple_of(8) && !frame.is_multiple_of(10) {
             return;

@@ -23,6 +23,7 @@ mod arc;
 mod guidance;
 mod rocket;
 mod sonic;
+pub use sonic::SonicSpan;
 pub use rocket::RocketRules;
 mod lead;
 mod terrain;
@@ -90,6 +91,7 @@ struct BlastSite {
     radius: u32,
     upper: bool,
     raised: bool,
+    wave: bool,
 }
 
 /// How an invisible round resolves its first movement at the aim point.
@@ -120,6 +122,8 @@ pub struct Ballistics {
     /// A committed shot exposes the real body without changing the stored terrain.
     pub disguise_flash_ticks: u16,
     pub terrain_fire: bool,
+    /// Infantry object attacks can advertise demolition while still firing a weapon.
+    pub sabotage_cursor: bool,
     /// Measure from the firer's cell centre while retaining the target's actual position.
     pub cell_rangefinding: bool,
     /// Ground infantry action frames before a contact weapon is released.
@@ -170,8 +174,8 @@ pub struct Ballistics {
     pub concealed_fire: bool,
     /// No hull alignment required for this particular weapon slot.
     pub omni_fire: bool,
-    /// Per-cell wave damage. Sonic weapons do not emit a direct-impact projectile.
-    pub sonic_damage: u16,
+    /// A wave with zero ambient damage still travels and refracts the surface.
+    pub sonic_damage: Option<i32>,
     pub acceleration_q8: u16,
     /// Fire-tracer RGB when the bound weapon slot has `IsRadBeam`; else `None`.
     pub beam: Option<[u8; 3]>,
@@ -263,6 +267,7 @@ pub(super) struct Projectiles {
     flights: Vec<Flight>,
     landings: Vec<boarding::Landing>,
     waves: Vec<sonic::Wave>,
+    wave_rounds: Vec<sonic::Companion>,
     racks: BTreeMap<u32, rocket::Rack>,
     rockets: rocket::Rockets,
     holds: Vec<RoundHold>,
@@ -648,7 +653,6 @@ impl Battle {
     /// this pass. Removing a slot moves its successor into the slot just
     /// visited. Keep that successor for the next tick. Compact in one pass.
     pub(super) fn visit_projectiles(&mut self, start: usize) {
-        self.advance_sonic();
         if start == self.projectiles.flights.len() && self.projectiles.animations.is_empty() {
             self.projectiles.ground_contacts.clear();
             return;
@@ -661,6 +665,7 @@ impl Battle {
         let mut write_piece = 0;
         let mut smoke = super::smoke::SmokePass::default();
         let mut ground = animation::GroundPass::default();
+        let mut sonic = sonic::Pass::default();
         let mut read_fx = 0;
         let mut write_fx = 0;
         while read < self.projectiles.flights.len() || read_fx < self.projectiles.animations.len() {
@@ -685,6 +690,11 @@ impl Battle {
                         self.projectiles.fragments[write_piece] = piece;
                         write_piece += 1;
                     }
+                    done
+                } else if sonic.owns(&self.projectiles, fx.id) {
+                    let first = self.combat_visuals.len();
+                    let done = sonic.visit(self, fx.id, held);
+                    skipped += self.removed_vehicles_since(first);
                     done
                 } else if smoke.owns(&self.damage_smoke, fx.id) {
                     smoke.visit(self, held)
@@ -754,6 +764,7 @@ impl Battle {
         self.projectiles.fragments.truncate(write_piece);
         smoke.finish(&mut self.damage_smoke);
         ground.finish(self);
+        sonic.finish(&mut self.projectiles);
     }
 
     #[cfg(test)]
@@ -1013,6 +1024,10 @@ impl Battle {
 
         let mut effect = effect;
         let mut travelling = None;
+        let guided = (style == 2 && ballistics.turn != 0 && powered).then(|| {
+            let victim = ti.filter(|_| collision != ImpactCollision::Wall);
+            self.launch_missile(ai, ballistics, yaw32, hull_yaw32, (victim, flight_aim_x, flight_aim_y))
+        });
         let flight = if ballistic {
             let (flight, step) = if let Some(position) = scattered {
                 let base = self.missile_target(Some(ai), 0, 0);
@@ -1038,6 +1053,8 @@ impl Battle {
             };
             effect.arc = Some(step);
             flight
+        } else if let Some((_, _, _, Some(estimate))) = &guided {
+            *estimate
         } else if powered {
             let d256 = dist_256(from_x, from_y, flight_aim_x, flight_aim_y);
             flight_ticks(
@@ -1081,8 +1098,7 @@ impl Battle {
         // Berserk fire hits friendlies (WeaponTargeting) — snapshot into splash gate.
         let affects_allies = ballistics.affects_allies || self.is_berserk(from_id);
 
-        let missile = (style == 2 && ballistics.turn != 0 && powered).then(|| {
-            let (missile, origin, bearing) = self.launch_missile(ai, ballistics, yaw32, hull_yaw32);
+        let missile = guided.map(|(missile, origin, bearing, _)| {
             self.shot_buf[index].effect.projectile_position = Some(origin);
             self.shot_buf[index].yaw32 = bearing;
             missile
@@ -1185,16 +1201,15 @@ impl Battle {
             rad_radius_256: impact.rad_radius_256,
         };
 
-        if ballistics.sonic_damage != 0 && ti.is_some() {
+        if let (Some(ambient), Some(target)) = (ballistics.sonic_damage, ti) {
             self.shot_buf[index].flight = 0;
             self.shot_buf[index].style = 0;
             let round = Flight {
-                damage: i32::from(ballistics.sonic_damage),
-                affects_allies: self.is_berserk(from_id) || self.sonic_rescue(from_id, to_id),
-                contact_point: None,
-                missile: None, shell: None, ..record
+                damage: ambient,
+                affects_allies: affects_allies || self.sonic_rescue(from_id, to_id),
+                ..record
             };
-            self.projectiles.waves.push(sonic::Wave { round, age: 0, released_at: None });
+            self.emit_wave(round, ai, target, ballistics.gravity);
         } else {
             if boarding {
                 self.start_boarding(ai, to_id);
@@ -1444,7 +1459,8 @@ impl Battle {
         }
         let mut burst = core::mem::take(&mut self.agents[ai].burst);
         let mut delay = self.advance_volley(&mut burst, self.units[ai].id, None, to_id, ballistics, rof);
-        if burst.left == 0 && let Some(q) = self.agents[ai].quarters.as_deref()
+        if ballistics.sonic_damage.is_none() && burst.left == 0
+            && let Some(q) = self.agents[ai].quarters.as_deref()
             .filter(|q| q.firing_count > 0)
         {
             // The random rearm and veteran modifiers apply before the
@@ -1475,47 +1491,49 @@ impl Battle {
         &mut self, burst: &mut BurstState, unit_id: u32, rider: Option<usize>, to_id: u32,
         ballistics: &Ballistics, rof: u16,
     ) -> u16 {
-        if burst.left > 0 && burst.target != to_id {
-            *burst = BurstState::default();
-        }
-        if burst.left > 0 {
+        let mut reload = rof;
+        if burst.continues_at(to_id) {
             burst.left -= 1;
             burst.index = burst.index.saturating_add(1);
-            if burst.left > 0 {
-                let index = usize::from(burst.index);
-                let configured = if index < burst.delays.len() {
-                    burst.delays[index]
-                } else {
-                    self.projectiles.burst_tails.get(&unit_id)
-                        .and_then(|row| row.committed.as_deref())
-                        .and_then(|tail| tail.get(index - burst.delays.len()))
-                        .copied().unwrap_or(0)
-                };
-                let delay = self.burst_inter_delay(configured);
-                return self.status_weapon_delay(unit_id, delay);
+            if burst.left == 0 {
+                reload = burst.rof;
+                *burst = BurstState::default();
             }
-            let delay = self.full_rearm(unit_id, rider, burst.rof);
-            *burst = BurstState::default();
-            return delay;
-        }
-        let count = ballistics.burst;
-        if count <= 1 {
-            *burst = BurstState::default();
-            return self.full_rearm(unit_id, rider, rof);
-        }
-        *burst = BurstState {
-            left: count - 1,
-            index: 0,
-            target: to_id,
-            rof,
-            delays: ballistics.burst_delays,
-        };
-        if usize::from(count - 1) > ballistics.burst_delays.len() {
-            if let Some(row) = self.projectiles.burst_tails.get_mut(&unit_id) {
+        } else if ballistics.burst > 1 {
+            let left = ballistics.burst - 1;
+            *burst = BurstState {
+                left,
+                index: 0,
+                target: to_id,
+                rof,
+                delays: ballistics.burst_delays,
+            };
+            if usize::from(left) > burst.delays.len()
+                && let Some(row) = self.projectiles.burst_tails.get_mut(&unit_id)
+            {
                 row.committed.clone_from(&row.configured);
             }
+        } else {
+            *burst = BurstState::default();
         }
-        let delay = self.burst_inter_delay(ballistics.burst_delays[0]);
+        // Sonic weapons still advance the volley, but every shot arms the weapon's
+        // own ROF before any burst gap, random draw or rate modifier.
+        if ballistics.sonic_damage.is_some() {
+            return rof;
+        }
+        if burst.left == 0 {
+            return self.full_rearm(unit_id, rider, reload);
+        }
+        let index = usize::from(burst.index);
+        let configured = if index < burst.delays.len() {
+            burst.delays[index]
+        } else {
+            self.projectiles.burst_tails.get(&unit_id)
+                .and_then(|row| row.committed.as_deref())
+                .and_then(|tail| tail.get(index - burst.delays.len()))
+                .copied().unwrap_or(0)
+        };
+        let delay = self.burst_inter_delay(configured);
         self.status_weapon_delay(unit_id, delay)
     }
 
@@ -2157,6 +2175,7 @@ impl Battle {
             upper: tile.is_some_and(|c| c.is_high_bridge())
                 && height.map_or(flight.collision == ImpactCollision::OnBridge, |h| h > 128),
             raised: height.is_some_and(|h| h > 0),
+            wave: false,
         };
         // Airborne fixed-wing targets use half the physical blast distance.
         // Leave one more cell for a moving target's reserved position.
@@ -2173,28 +2192,7 @@ impl Battle {
                 let cx = impact_x.saturating_add(dx);
                 let cy = impact_y.saturating_add(dy);
                 let Some(ci) = self.cell_index(cx, cy) else { continue };
-                if site.upper {
-                    if let Some(deck) = self.deck_traffic.get(&ci) {
-                        let slots = *deck.slots.slots();
-                        let top = self.deck_mark(ci, true);
-                        self.push_spread_stack(flight, site, (cx, cy), top, slots);
-                        if let Some(i) = self.covered_crush_target(ci, true) {
-                            self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
-                        }
-                    }
-                } else {
-                    let top = self.layer_mark(ci, MOBILITY_LAND);
-                    if top != 0 {
-                        if let Some(slots) = self.occ_subs.sub_slots(cx, cy) {
-                            self.push_spread_stack(flight, site, (cx, cy), top, *slots.slots());
-                        } else {
-                            self.push_spread_mark(flight, site, (cx, cy), top);
-                        }
-                        if let Some(i) = self.covered_crush_target(ci, false) {
-                            self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
-                        }
-                    }
-                }
+                self.collect_surface_occupants(flight, site, (cx, cy), ci);
                 if scan_air {
                     self.push_spread_mark(flight, site, (cx, cy), self.layer_mark(ci, MOBILITY_FLY));
                     if !self.air_transit.is_empty() {
@@ -2204,6 +2202,34 @@ impl Battle {
                             i += 1;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Shared ground/deck lookup for radial blasts and swept cell contacts.
+    fn collect_surface_occupants(
+        &mut self, flight: &Flight, site: BlastSite, (cx, cy): (i32, i32), ci: usize,
+    ) {
+        if site.upper {
+            if let Some(deck) = self.deck_traffic.get(&ci) {
+                let slots = *deck.slots.slots();
+                let top = self.deck_mark(ci, true);
+                self.push_spread_stack(flight, site, (cx, cy), top, slots);
+                if let Some(i) = self.covered_crush_target(ci, true) {
+                    self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
+                }
+            }
+        } else {
+            let top = self.layer_mark(ci, MOBILITY_LAND);
+            if top != 0 {
+                if let Some(slots) = self.occ_subs.sub_slots(cx, cy) {
+                    self.push_spread_stack(flight, site, (cx, cy), top, *slots.slots());
+                } else {
+                    self.push_spread_mark(flight, site, (cx, cy), top);
+                }
+                if let Some(i) = self.covered_crush_target(ci, false) {
+                    self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
                 }
             }
         }
@@ -2247,7 +2273,17 @@ impl Battle {
         let BlastSite { x: impact_x, y: impact_y, point: contact, .. } = site;
         let mut physical_cell = cell;
         let foundation = self.units[ui].kind == super::KIND_BASE;
-        let dist = if foundation {
+        let dist = if site.wave {
+            // Travelling hulls reserve ahead; hover height does not move
+            // an occupant to a different cell or onto the bridge deck.
+            if !foundation {
+                physical_cell = sonic::surface_cell(self.surface_position_at(ui).0);
+            }
+            if physical_cell != (impact_x, impact_y) {
+                return;
+            }
+            0
+        } else if foundation {
             let point = contact.unwrap_or_else(|| self.missile_target(None, impact_x, impact_y));
             let ground = self.missile_target(None, cell.0, cell.1);
             if cell == (impact_x, impact_y) {
@@ -2322,6 +2358,18 @@ impl Battle {
         // Snapshot side ignores later control / death of the firer unit.
         // A psychedelic receiver checks its own house declaration below.
         if !psychedelic && !flight.affects_allies && self.allied(flight.firer_side, victim.side) {
+            return false;
+        }
+        // TypeImmune belongs to the receiver. It compares the live owners
+        // and techno classes at impact, independent of alliance treaties.
+        if let Some(receiver) = self.abilities.rows.get(vi)
+            && receiver.type_immune
+            && flight.damage >= 0
+            && receiver.type_key != 0
+            && let Some(ai) = self.index_of(flight.from_id)
+            && self.abilities.rows.get(ai).is_some_and(|a| a.type_key == receiver.type_key)
+            && self.same_owner(ai, vi)
+        {
             return false;
         }
         let air = self.air_target(vi);
@@ -3168,6 +3216,55 @@ mod tests {
             b.apply_burst_after_fire(0, 2, &burst, 60);
             assert_eq!(b.agents[0].cooldown, (60 + expected.range(0..=2) as u16) / 2);
             assert_eq!(b.scenario_rng, expected);
+        }
+    }
+
+    #[test]
+    fn sonic_rearm_preserves_random_stream_and_advances_burst_without_rate_modifiers() {
+        let mut b = Battle::new(
+            4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 2, 0)],
+            open_map(4, 1),
+        );
+        b.seed_scenario(7);
+        assert!(b.status_berserk_start(0, 600));
+        let mut expected = b.scenario_rng.clone();
+        let mut weapon = instant_burst(3, [5, 0, 0, 0, 0, 0, 0], [0; 16]);
+        weapon.sonic_damage = Some(0);
+        for left in [2, 1, 0] {
+            b.apply_burst_after_fire(0, 2, &weapon, 40);
+            assert_eq!(b.agents[0].burst.left, left);
+            assert_eq!(b.agents[0].cooldown, 40);
+            assert_eq!(b.scenario_rng, expected);
+        }
+        weapon.sonic_damage = None;
+        weapon.burst = 1;
+        b.apply_burst_after_fire(0, 2, &weapon, 40);
+        assert_eq!(b.agents[0].cooldown, (40 + expected.range(0..=2) as u16) / 2);
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
+    fn sonic_fire_repeats_on_configured_ticks_across_seeds() {
+        for seed in [3, 7, 23] {
+            let mut b = Battle::new(
+                4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 2, 0)],
+                open_map(4, 1),
+            );
+            b.seed_scenario(seed);
+            let pulse = Ballistics { sonic_damage: Some(1), ..splash_ballistics(26) };
+            assert!(b.configure(1, gunner(1, 37)));
+            assert!(b.configure(2, unarmed()));
+            assert!(b.configure_ballistics(1, pulse, Ballistics::default()));
+            b.attack(&[1], 2);
+            let mut fired = Vec::new();
+            for _ in 0..90 {
+                b.tick();
+                if !b.shots().is_empty() {
+                    fired.push(b.tick_count());
+                }
+            }
+            assert_eq!(fired.len(), 3);
+            assert!(fired.windows(2).all(|pair| pair[1] - pair[0] == 37));
         }
     }
 
@@ -4031,6 +4128,217 @@ mod tests {
     }
 
     #[test]
+    fn wave_contacts_the_cell_below_a_hovering_hull_without_a_radial_blast() {
+        use crate::battle::LocomotorKind;
+        for (height, spread, ambient, verse) in [
+            (false, 26, 10, 800),
+            (true, 26, 10, 1000),
+            (true, 0, 15, 800),
+            (true, 512, 10, 1000),
+            (true, 26, 0, 1000),
+        ] {
+            let mut b = Battle::new(
+                7, 5,
+                vec![u(1, SIDE_PLAYER, KIND_TANK, 5, 1), u(2, SIDE_ENEMY, KIND_TANK, 1, 3),
+                     u(3, SIDE_ENEMY, KIND_TANK, 1, 4)],
+                open_map(7, 5),
+            );
+            b.set_campaign(true);
+            for id in 1..=3 {
+                b.configure(id, unarmed());
+            }
+            if height {
+                b.set_hover_suspension(120 << 16, (2 << 16) / 5, 36 << 32, 6);
+                assert!(b.configure_locomotor(2, LocomotorKind::Hover));
+                for _ in 0..32 {
+                    b.tick();
+                }
+                assert!(b.hover_clearances().next().unwrap().1 > 26);
+            }
+            let mut gun = gunner(4, 120);
+            gun.verses = [verse; 11];
+            b.configure(1, gun);
+            let pulse = Ballistics { sonic_damage: Some(ambient), ..splash_ballistics(spread) };
+            b.configure_ballistics(1, pulse, Ballistics::default());
+            let (initial, other) = (hp(&b, 2), hp(&b, 3));
+            b.attack(&[1], 2);
+            let mut seen = false;
+            let mut hits = 0;
+            for _ in 0..48 {
+                let before = hp(&b, 2);
+                b.tick();
+                seen |= b.sonic_waves().next().is_some();
+                if hp(&b, 2) < before {
+                    hits += 1;
+                    assert_eq!(before - hp(&b, 2), ambient * verse / 1000);
+                }
+            }
+            assert!(seen);
+            assert_eq!(hits, if ambient == 0 { 0 } else { 5 });
+            assert_eq!(hp(&b, 2), initial - 5 * ambient * verse / 1000);
+            assert_eq!(hp(&b, 3), other);
+        }
+    }
+
+    #[test]
+    fn type_immunity_follows_campaign_house_and_live_control_for_direct_and_area_hits() {
+        use crate::battle::{Special, UnitAbilityBind};
+
+        let mut b = Battle::new(
+            5, 1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                 u(2, SIDE_PLAYER, KIND_TANK, 2, 0),
+                 u(3, SIDE_ENEMY, KIND_TANK, 4, 0)],
+            open_map(5, 1),
+        );
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(4), [(4, 5), (5, 4)]);
+        b.assign_mission_house(1, 4);
+        b.assign_mission_house(2, 5);
+        b.assign_mission_house(3, 7);
+        for id in [1, 2] {
+            assert!(b.configure(id, unarmed()));
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                type_key: 1, type_immune: true, ..Default::default()
+            }));
+        }
+        let hit = |b: &mut Battle, spread_256| {
+            let before = hp(b, 2);
+            b.detonate_flight(Flight {
+                from_id: 1, to_id: 2, aim_x: 2, firer_side: SIDE_PLAYER,
+                targets: TARGETS_GROUND, damage: 10, verses: [1000; 11],
+                affects_allies: true, spread_256, edge_1000: 1000,
+                ..Default::default()
+            });
+            before - hp(b, 2)
+        };
+        // Two allied houses on one tactical side still damage each other.
+        assert_eq!(hit(&mut b, 0), 10);
+        assert_eq!(hit(&mut b, 128), 10);
+        b.assign_mission_house(2, 4);
+        assert_eq!(hit(&mut b, 0), 0);
+        assert_eq!(hit(&mut b, 128), 0);
+        let repair = Flight {
+            from_id: 1, to_id: 2, firer_side: SIDE_PLAYER, affects_allies: true,
+            targets: TARGETS_GROUND, damage: -10, ..Default::default()
+        };
+        assert!(b.splash_eligible(&repair, ai(&b, 2), false));
+
+        assert!(b.configure(3, gunner(1, 12)));
+        assert!(b.configure_special(3, Special { capacity: 1, ..Default::default() }));
+        assert!(b.control_fire(ai(&b, 3), ai(&b, 2)));
+        assert_eq!(b.mission_house(2), Some(7));
+        assert_eq!(hit(&mut b, 0), 10);
+        b.detach_scenario_control(&[3]);
+        assert_eq!(b.mission_house(2), Some(4));
+        assert_eq!(hit(&mut b, 128), 0);
+    }
+
+    #[test]
+    fn wave_immunity_checks_the_receivers_type_and_owner_without_stopping_the_wave() {
+        use crate::battle::UnitAbilityBind;
+
+        for (owner, type_key, immune, affects_allies, loss) in [
+            (SIDE_PLAYER, 1, true, true, 0),
+            (SIDE_PLAYER, 1, false, true, 150),
+            (SIDE_PLAYER, 2, true, true, 150),
+            (SIDE_ALLY, 1, true, true, 150),
+            (SIDE_ENEMY, 1, true, true, 150),
+            (SIDE_PLAYER, 2, false, false, 0),
+        ] {
+            let mut b = Battle::new(
+                7, 5,
+                vec![u(1, SIDE_PLAYER, KIND_TANK, 5, 1),
+                     Unit { hp: 500, ..u(2, owner, KIND_TANK, 3, 2) },
+                     Unit { hp: 500, ..u(3, SIDE_ENEMY, KIND_TANK, 1, 3) }],
+                open_map(7, 5),
+            );
+            b.configure(1, gunner(4, 120));
+            b.configure(2, unarmed());
+            b.configure(3, unarmed());
+            assert!(b.configure_abilities(1, UnitAbilityBind {
+                type_key: 1, type_immune: true, ..Default::default()
+            }));
+            assert!(b.configure_abilities(2, UnitAbilityBind {
+                type_key, type_immune: immune, ..Default::default()
+            }));
+            let pulse = Ballistics {
+                sonic_damage: Some(10), gravity: 6, affects_allies, ..splash_ballistics(26)
+            };
+            b.configure_ballistics(1, pulse, Ballistics::default());
+            b.attack(&[1], 3);
+            for _ in 0..48 { b.tick(); }
+            assert_eq!(500 - hp(&b, 2), loss, "owner={owner} type={type_key} immune={immune}");
+            assert_eq!(500 - hp(&b, 3), 50);
+        }
+    }
+
+    #[test]
+    fn wave_and_level_round_share_visits_across_gravity_settings() {
+        for (gravity, skipped_visit) in [(3, 16), (6, 12), (12, 8)] {
+            let mut b = Battle::new(
+                7, 5,
+                vec![u(1, SIDE_PLAYER, KIND_TANK, 5, 1),
+                     Unit { hp: 500, ..u(2, SIDE_ENEMY, KIND_TANK, 3, 2) },
+                     Unit { hp: 500, ..u(3, SIDE_ENEMY, KIND_TANK, 1, 3) }],
+                open_map(7, 5),
+            );
+            b.configure(1, gunner(4, 120));
+            b.configure(2, unarmed());
+            b.configure(3, unarmed());
+            let pulse = Ballistics { sonic_damage: Some(10), gravity, ..splash_ballistics(26) };
+            b.configure_ballistics(1, pulse, Ballistics::default());
+            b.attack(&[1], 3);
+            let mut visit = 0;
+            let initial = (hp(&b, 2), hp(&b, 3));
+            for _ in 0..48 {
+                let before = (hp(&b, 2), hp(&b, 3));
+                b.tick();
+                if visit == 0 && b.sonic_waves().next().is_none() {
+                    continue;
+                }
+                visit += 1;
+                let crossed = visit >= 7 && visit != skipped_visit;
+                assert_eq!(before.0 - hp(&b, 2), if crossed { 10 } else { 0 }, "g={gravity} step={visit}");
+                assert_eq!(before.1 - hp(&b, 3), if visit >= 18 { 10 } else { 0 });
+                if b.sonic_waves().next().is_none() {
+                    break;
+                }
+            }
+            assert_eq!(visit, 22);
+            assert_eq!(initial.0 - hp(&b, 2), 150);
+            assert_eq!(initial.1 - hp(&b, 3), 50);
+        }
+    }
+
+    #[test]
+    fn wave_stops_advancing_when_the_firer_retargets() {
+        let mut b = Battle::new(
+            6, 6,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 1, 1), u(2, SIDE_ENEMY, KIND_TANK, 5, 1),
+                 u(3, SIDE_ENEMY, KIND_TANK, 1, 5)],
+            open_map(6, 6),
+        );
+        b.configure(1, gunner(4, 120));
+        b.configure(2, unarmed());
+        b.configure(3, unarmed());
+        let pulse = Ballistics { sonic_damage: Some(10), ..splash_ballistics(26) };
+        b.configure_ballistics(1, pulse, Ballistics::default());
+        let initial = hp(&b, 2);
+        b.attack(&[1], 2);
+        for _ in 0..8 { b.tick(); }
+        let front = b.sonic_waves().next().unwrap().2.front;
+        b.attack(&[1], 3);
+        b.tick();
+        assert_eq!(b.sonic_waves().next().unwrap().2.front, front + 1);
+        b.tick();
+        assert!(b.sonic_waves().next().is_none());
+        for _ in 0..24 { b.tick(); }
+        assert!(b.sonic_waves().next().is_none());
+        assert_eq!(hp(&b, 2), initial);
+    }
+
+    #[test]
     fn wave_reaches_intervening_hulls_before_its_target_without_direct_damage() {
         let mut b = Battle::new(
             7, 1,
@@ -4040,7 +4348,7 @@ mod tests {
         );
         b.configure(1,gunner(4,120));
         for id in 2..=4 {b.configure(id,unarmed());}
-        let pulse = Ballistics { sonic_damage:10, silent_fire:true, ..splash_ballistics(26) };
+        let pulse = Ballistics { sonic_damage:Some(10), silent_fire:true, ..splash_ballistics(26) };
         b.configure_ballistics(1, pulse, Ballistics::default());
         let initial = hp(&b,3);
         b.attack(&[1],3);

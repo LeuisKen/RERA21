@@ -55,6 +55,7 @@ impl Battle {
         if !self.configure_fixed_wing(id, profile, None) {
             return false;
         }
+        self.airfield.release_deck_claim(id);
         let u = self.units[i];
         let f = &mut self.airfield.aircraft.get_mut(&id).unwrap().state;
         f.leg = Leg::Airlift(AirliftStage::Inbound);

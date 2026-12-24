@@ -57,6 +57,9 @@ impl Battle {
                 self.note_base_refresh(None);
             }
         }
+        if side != u.side && self.agents[ui].wing_slots != 0 {
+            self.wing_missions.remove(&u.id);
+        }
         self.units[ui].side = side;
     }
 }

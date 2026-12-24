@@ -1,29 +1,169 @@
-//! An expanding wave revisits the cells swept by its front. The presenting
-//! client uses the same progress counter; a wave never creates a direct hit.
-use super::{Battle, Flight, MOBILITY_LAND};
+//! Phase is measured in simulation visits. The moving refractive band is
+//! narrower than the set of cells receiving sustained weapon damage.
+use super::super::WarheadEffects;
+use super::{Battle, BlastSite, Flight, Order, Projectiles, arc, guidance};
 
-const FRONT_STEPS: i32 = 20;
-const TAIL_STEPS: i32 = 2;
+const BAND: u8 = 2;
+// Weapon range gates launch. A live channel breaks beyond six tile
+// diagonals, measured in full 3-D after truncating the distance.
+const TRACKING_LIMIT_SQ: i64 = 2 * (6 * 256) * (6 * 256);
+const LEVEL: i32 = super::super::LEVEL_HEIGHT as i32;
 
-#[derive(Clone, Copy)]
-pub(super) struct Wave {
-    pub(super) round: Flight,
-    pub(super) age: u8,
-    // A rescued target ends sustained fire. Keep the actual age so the
-    // front and the displayed wave never jump forward on first contact.
-    pub(super) released_at: Option<u8>,
+/// Current segment in world coordinates, with both ends in twentieths.
+#[derive(Clone, Copy, Default)]
+pub struct SonicSpan {
+    pub origin: [i32; 3],
+    pub target: [i32; 3],
+    pub front: u8,
+    pub tail: u8,
+    pub age: u8,
 }
 
-fn surface_cell([x, y, _]: [i32; 3]) -> (i32, i32) {
+impl SonicSpan {
+    pub const STEPS: u8 = 20;
+}
+
+#[derive(Default)]
+pub(super) struct Wave {
+    id: u64,
+    round: Flight,
+    span: SonicSpan,
+    visible: SonicSpan,
+    released: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Companion {
+    id: u64,
+    body: arc::Shell,
+    aim: (i32, i32),
+}
+
+impl Companion {
+    fn visit(&mut self, battle: &Battle) -> bool {
+        let grid = battle.terrain_grid();
+        let deck = self.body.cross_deck(grid);
+        let at = self.body.position;
+        let (x, y) = surface_cell(at);
+        let floor = grid
+            .and_then(|g| g.get(x, y))
+            .map_or(0, |c| c.surface_z(false, at[0] - x * 256, at[1] - y * 256));
+        let clearance = at[2] - floor;
+        deck.is_some() || clearance <= -4 * LEVEL || ((x, y) == self.aim && clearance < 2 * LEVEL)
+    }
+}
+
+/// Sparse companion rounds and waves share the same ordered visits as
+/// normal projectiles and effects. Removal advances the shared cursor,
+/// including when a different object was inserted before this pair.
+#[derive(Default)]
+pub(super) struct Pass {
+    read_round: usize,
+    write_round: usize,
+    read_wave: usize,
+    write_wave: usize,
+}
+
+impl Pass {
+    pub(super) fn owns(&self, shots: &Projectiles, id: u64) -> bool {
+        shots
+            .wave_rounds
+            .get(self.read_round)
+            .is_some_and(|r| r.id == id)
+            || shots.waves.get(self.read_wave).is_some_and(|w| w.id == id)
+    }
+
+    pub(super) fn visit(&mut self, battle: &mut Battle, id: u64, held: bool) -> bool {
+        if let Some(mut round) = battle.projectiles.wave_rounds.get(self.read_round).copied()
+            && round.id == id
+        {
+            self.read_round += 1;
+            if !held && round.visit(battle) {
+                return true;
+            }
+            battle.projectiles.wave_rounds[self.write_round] = round;
+            self.write_round += 1;
+        } else {
+            let mut wave = core::mem::take(&mut battle.projectiles.waves[self.read_wave]);
+            self.read_wave += 1;
+            debug_assert_eq!(wave.id, id);
+            // Present the segment at the start of this interval. A held
+            // object has identical start and end phases.
+            wave.visible = wave.span;
+            if !held && !battle.visit_wave(&mut wave) {
+                return true;
+            }
+            battle.projectiles.waves[self.write_wave] = wave;
+            self.write_wave += 1;
+        }
+        false
+    }
+
+    pub(super) fn finish(self, shots: &mut Projectiles) {
+        debug_assert_eq!(self.read_round, shots.wave_rounds.len());
+        debug_assert_eq!(self.read_wave, shots.waves.len());
+        shots.wave_rounds.truncate(self.write_round);
+        shots.waves.truncate(self.write_wave);
+    }
+}
+
+pub(super) fn surface_cell([x, y, _]: [i32; 3]) -> (i32, i32) {
     ((x + 128).div_euclid(256), (y + 128).div_euclid(256))
 }
 
 impl Battle {
-    pub fn sonic_waves(&self) -> impl Iterator<Item = (u32, u32, u8)> + '_ {
+    pub(in crate::battle) fn stamp_sonic(&self, stamp: &mut crate::battle::SyncStamp) {
+        let shots = &self.projectiles;
+        stamp.word(shots.waves.len() as u32);
+        stamp.word(shots.wave_rounds.len() as u32);
+        if shots.waves.is_empty() && shots.wave_rounds.is_empty() {
+            return;
+        }
+        // A predecessor expiring can hold the next visit. Record the merged
+        // sequence without hashing absolute animation ids or a rendered pose.
+        let mut waves = shots.waves.iter().peekable();
+        let mut bodies = shots.wave_rounds.iter().peekable();
+        stamp.word(shots.animations.len() as u32);
+        for fx in &shots.animations {
+            fx.stamp_timing(stamp);
+            if let Some(body) = bodies.next_if(|b| b.id == fx.id) {
+                stamp.word(1);
+                stamp.point(body.aim);
+                for &v in body.body.position.iter().chain(&body.body.step) {
+                    stamp.word(v as u32);
+                }
+            } else if let Some(wave) = waves.next_if(|w| w.id == fx.id) {
+                stamp.word(2);
+                let round = &wave.round;
+                stamp.word(round.from_id);
+                stamp.word(round.to_id);
+                stamp.word(round.firer_side.into());
+                stamp.word(round.slot.into());
+                stamp.word(round.targets.into());
+                stamp.word(round.affects_allies.into());
+                stamp.word(round.damage as u32);
+                for v in round.verses {
+                    stamp.word(v as u32);
+                }
+                stamp.word(wave.released.into());
+                stamp.word(wave.span.front.into());
+                stamp.word(wave.span.tail.into());
+                stamp.word(wave.span.age.into());
+                for &v in wave.span.origin.iter().chain(&wave.span.target) {
+                    stamp.word(v as u32);
+                }
+            } else {
+                stamp.word(0);
+            }
+        }
+        debug_assert!(waves.next().is_none() && bodies.next().is_none());
+    }
+
+    pub fn sonic_waves(&self) -> impl Iterator<Item = (u32, u32, SonicSpan)> + '_ {
         self.projectiles
             .waves
             .iter()
-            .map(|w| (w.round.from_id, w.round.to_id, w.age))
+            .map(|w| (w.round.from_id, w.round.to_id, w.visible))
     }
 
     pub fn sonic_rescue(&self, id: u32, target: u32) -> bool {
@@ -35,90 +175,241 @@ impl Battle {
         };
         self.allied(self.units[i].side, self.units[t].side)
             && self.select_engage_weapon(i, t).is_some_and(|(slot, _)| {
-                self.agents[i].ballistics[usize::from(slot)].sonic_damage > 0
+                self.agents[i].ballistics[usize::from(slot)]
+                    .sonic_damage
+                    .is_some()
+                    && self.warhead_effects(id, slot).sonic
             })
     }
 
-    pub(super) fn advance_sonic(&mut self) {
-        if self.projectiles.waves.is_empty() {
-            return;
+    fn wave_point(&self, i: usize) -> [i32; 3] {
+        let mut position = self.object_center_256(i);
+        position[2] += self.hover_clearance_at(i);
+        position
+    }
+
+    pub(super) fn emit_wave(&mut self, round: Flight, ai: usize, ti: usize, gravity: u16) {
+        let origin = self.wave_point(ai);
+        let target = self.wave_point(ti);
+        // A level projectile leaves the muzzle horizontally. Its body falls
+        // independently of the wave, towards the original, fixed aim cell.
+        if gravity > 0 {
+            let dx = i64::from(target[0] - origin[0]);
+            let dy = i64::from(target[1] - origin[1]);
+            let distance = guidance::length([dx, dy, 0]);
+            let speed = arc::muzzle_speed(distance, gravity.into());
+            let (north, east) = guidance::wave(guidance::bearing(-dy, dx));
+            let component = |v: i64| (v * speed).div_euclid(guidance::SCALE) as i32;
+            let step = [component(east), component(-north), 0, i32::from(gravity)];
+            let id = self.queue_animation(u32::MAX);
+            self.projectiles.wave_rounds.push(Companion {
+                id,
+                body: arc::Shell {
+                    position: origin,
+                    step,
+                    lead: None,
+                },
+                aim: surface_cell(target),
+            });
         }
-        self.ensure_occupancy();
-        let mut keep = 0;
-        for i in 0..self.projectiles.waves.len() {
-            let mut wave = self.projectiles.waves[i];
-            let round = &mut wave.round;
-            let (Some(ai), Some(ti)) = (self.index_of(round.from_id), self.index_of(round.to_id))
-            else {
-                continue;
+        // Establish the first segment at emission, before the first visit.
+        let id = self.queue_animation(u32::MAX);
+        let span = SonicSpan {
+            origin,
+            target,
+            front: 1,
+            tail: 0,
+            age: 1,
+        };
+        self.projectiles.waves.push(Wave {
+            id,
+            round,
+            span,
+            visible: span,
+            released: false,
+        });
+    }
+
+    fn visit_wave(&mut self, wave: &mut Wave) -> bool {
+        let Wave {
+            round,
+            span,
+            released,
+            ..
+        } = wave;
+        let (Some(ai), Some(ti)) = (self.index_of(round.from_id), self.index_of(round.to_id))
+        else {
+            return false;
+        };
+        if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
+            return false;
+        }
+        if !*released {
+            let source = self.wave_point(ai);
+            let target = self.wave_point(ti);
+            let tracking = matches!(self.weapon_order(ai),
+                Order::Attack { target } | Order::Guard { target } if target == round.to_id);
+            let distance = guidance::length(core::array::from_fn(|axis| {
+                i64::from(source[axis]) - i64::from(target[axis])
+            }));
+            if distance * distance > TRACKING_LIMIT_SQ || !tracking {
+                *released = true;
+            } else {
+                span.origin = source;
+                span.target = target;
+                span.front = (span.front + 1).min(SonicSpan::STEPS);
+            }
+        }
+        span.age += 1;
+        span.tail = span.age.saturating_sub(BAND).min(span.front);
+        let effects = self.warhead_effects(round.from_id, round.slot);
+        let mut previous = surface_cell(span.origin);
+        // A stopped emitter no longer energises cells behind its trailing edge.
+        let start = if *released { span.tail.max(1) } else { 1 };
+        for j in start..=span.front {
+            // On an exact boundary the sweep enters the next cell in
+            // either direction, including a westward or northward ray.
+            let axis_cell = |axis: usize| {
+                let d = span.target[axis] - span.origin[axis];
+                let n = i32::from(SonicSpan::STEPS);
+                ((span.origin[axis] + 128) * n + d * i32::from(j) - i32::from(d < 0))
+                    .div_euclid(256 * n)
             };
-            if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
+            let cell = (axis_cell(0), axis_cell(1));
+            if cell == previous {
                 continue;
             }
-            let a = self.surface_position_at(ai).0;
-            let t = self.surface_position_at(ti).0;
-            if (i64::from(a[0]) - i64::from(t[0])).pow(2)
-                + (i64::from(a[1]) - i64::from(t[1])).pow(2)
-                > 2172_i64.pow(2)
-            {
-                continue;
-            }
-            wave.age += 1;
-            let front = i32::from(wave.age).min(FRONT_STEPS);
-            let mut previous = surface_cell(a);
-            for j in 1..=front {
-                let point =
-                    |axis: usize| a[axis] + ((t[axis] - a[axis]) * j).div_euclid(FRONT_STEPS);
-                let cell = surface_cell([point(0), point(1), 0]);
-                if cell == previous {
-                    continue;
+            previous = cell;
+            *released |= self.wave_cell(round, ai, cell, span.origin[2], effects);
+        }
+        span.tail < span.front
+    }
+
+    fn wave_cell(
+        &mut self,
+        round: &Flight,
+        ai: usize,
+        (x, y): (i32, i32),
+        z: i32,
+        effects: WarheadEffects,
+    ) -> bool {
+        let upper = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|tile| tile.is_high_bridge() && z >= tile.surface_z(true, 0, 0));
+        let site = BlastSite {
+            x,
+            y,
+            point: None,
+            upper,
+            radius: 0,
+            raised: false,
+            wave: true,
+        };
+        let first = self.projectiles.candidates.len();
+        // Only motion reservations can lie outside the swept cell. The
+        // surface collector admits bodies physically inside it, exactly once.
+        for cy in y - 1..=y + 1 {
+            for cx in x - 1..=x + 1 {
+                if let Some(ci) = self.cell_index(cx, cy) {
+                    self.collect_surface_occupants(round, site, (cx, cy), ci);
                 }
-                previous = cell;
-                // A hull reserves its next cell before it physically crosses
-                // the boundary. Probe the neighbouring reservations in stable
-                // lattice order without mutating pathfinding occupancy.
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let Some(index) = self.cell_index(cell.0 + dx, cell.1 + dy) else {
-                            continue;
-                        };
-                        let Some(victim) = self.layer_mark(index, MOBILITY_LAND).checked_sub(1)
-                        else {
-                            continue;
-                        };
-                        let vi = victim as usize;
-                        if vi == ai || vi >= self.units.len() || self.units[vi].hp <= 0 {
-                            continue;
-                        }
-                        // A structure can own many marks. Its foundation
-                        // reacts only at the swept cell, not every neighbour.
-                        if self.units[vi].kind == super::super::KIND_BASE {
-                            if dx == 0 && dy == 0 {
-                                round.contact_point = None;
-                                self.resolve_blast(round, cell, false, false, None);
-                            }
-                            continue;
-                        }
-                        let contact = self.surface_position_at(vi).0;
-                        if surface_cell(contact) != cell {
-                            continue;
-                        }
-                        if self.status_sonic_hit(ai, vi) && round.to_id == self.units[vi].id {
-                            // An explicit rescue ends at the third contact with
-                            // the hull. The released swimmer is not the target.
-                            wave.released_at.get_or_insert(wave.age);
-                        }
-                        round.contact_point = Some(contact);
-                        self.resolve_blast(round, cell, false, false, None);
-                    }
-                }
-            }
-            let end = wave.released_at.map_or(FRONT_STEPS, i32::from);
-            if i32::from(wave.age) < end + TAIL_STEPS {
-                self.projectiles.waves[keep] = wave;
-                keep += 1;
             }
         }
-        self.projectiles.waves.truncate(keep);
+        let rows = &mut self.projectiles.candidates;
+        if rows.len() == first {
+            return false;
+        }
+        rows[first..].sort_unstable();
+        let mut end = first;
+        for i in first..rows.len() {
+            if end == first || rows[end - 1].id != rows[i].id {
+                rows[end] = rows[i];
+                end += 1;
+            }
+        }
+        let mut released = false;
+        if effects.sonic {
+            for i in first..end {
+                let id = self.projectiles.candidates[i].id;
+                if self.parasite_attached(id)
+                    && let Some(vi) = self.index_of(id)
+                    && self.splash_eligible(round, vi, false)
+                    && !self.status_invulnerable(id)
+                    && self.status_sonic_hit(ai, vi)
+                {
+                    released |= id == round.to_id;
+                }
+            }
+        }
+        let hurt = self.damage_receivers(round, &mut (first..end), effects, false, None);
+        self.projectiles.candidates.truncate(first);
+        if hurt {
+            self.retaliate_from_primary(round);
+        }
+        released
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit};
+    use alloc::vec;
+
+    fn launch(preceding: bool) -> Battle {
+        let unit = |id, side, x| Unit {
+            id,
+            side,
+            x,
+            y: 0,
+            kind: KIND_TANK,
+            hp: 200,
+        };
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![unit(1, SIDE_PLAYER, 0), unit(2, SIDE_ENEMY, 4)],
+            vec![false; 6],
+        );
+        if preceding {
+            b.queue_animation(1);
+        }
+        b.emit_wave(
+            Flight {
+                from_id: 1,
+                to_id: 2,
+                damage: 10,
+                ..Default::default()
+            },
+            0,
+            1,
+            6,
+        );
+        if !preceding {
+            b.queue_animation(1);
+        }
+        b
+    }
+
+    #[test]
+    fn wave_sync_stamp_covers_visit_order_carrier_and_release_without_advancing_rng() {
+        let mut b = launch(true);
+        let other = launch(false);
+        let save = b.save_stamp();
+        let sync = b.sync_stamp();
+        assert_eq!(save, other.save_stamp());
+        assert_ne!(sync, other.sync_stamp());
+        assert_eq!(sync, b.sync_stamp());
+        b.projectiles.waves[0].visible.front += 1;
+        assert_eq!(sync, b.sync_stamp());
+        b.projectiles.waves[0].released = true;
+        assert_ne!(sync, b.sync_stamp());
+        b.projectiles.waves[0].released = false;
+        b.projectiles.wave_rounds[0].body.step[2] -= 1;
+        assert_ne!(sync, b.sync_stamp());
+        assert_eq!(save, b.save_stamp());
+        let mut expected = launch(true);
+        assert_eq!(b.scenario_rng.next_u32(), expected.scenario_rng.next_u32());
     }
 }

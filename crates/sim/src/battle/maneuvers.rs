@@ -561,6 +561,7 @@ impl Battle {
             return;
         }
         self.resume_default_watch(ui);
+        self.admit_drive_order(ui);
         let a = &self.agents[ui];
         let hunting = self.timed_ground_hunter(ui);
         if hunting || self.timed_jet_hunter(ui) {
