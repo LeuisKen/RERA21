@@ -669,6 +669,28 @@ impl Grid {
         let Some(b) = self.get(to.0, to.1) else {
             return EdgeLink::Blocked;
         };
+        // Most edges join two floor cells. A high span can be crossed
+        // underneath, whereas a low span replaces the floor entirely.
+        if !from_bridge && !to_bridge {
+            if a.bridge == BridgeDeck::Low || b.bridge == BridgeDeck::Low || a.z.abs_diff(b.z) > 1 {
+                return EdgeLink::Blocked;
+            }
+            return EdgeLink::Open {
+                from_bridge,
+                to_bridge,
+            };
+        }
+        Self::deck_edge(a, from, from_bridge, b, to, to_bridge)
+    }
+
+    fn deck_edge(
+        a: &Cell,
+        from: (i32, i32),
+        from_bridge: bool,
+        b: &Cell,
+        to: (i32, i32),
+        to_bridge: bool,
+    ) -> EdgeLink {
         // Honour the requested deck: asking for a bridge that is not there is blocked.
         if (from_bridge && a.bridge_land.is_none()) || (to_bridge && b.bridge_land.is_none())
             || (!from_bridge && a.bridge == BridgeDeck::Low)
@@ -686,21 +708,12 @@ impl Grid {
                 return EdgeLink::Blocked;
             }
         }
-        let use_from_bridge = from_bridge;
-        let use_to_bridge = to_bridge;
-        let max_delta: u16 = if use_from_bridge || use_to_bridge {
-            0
-        } else {
-            1
-        };
-        let ha = a.height(use_from_bridge);
-        let hb = b.height(use_to_bridge);
-        if ha.abs_diff(hb) > max_delta {
+        if a.height(from_bridge) != b.height(to_bridge) {
             return EdgeLink::Blocked;
         }
         EdgeLink::Open {
-            from_bridge: use_from_bridge,
-            to_bridge: use_to_bridge,
+            from_bridge,
+            to_bridge,
         }
     }
 
@@ -1000,6 +1013,29 @@ mod tests {
             }
         );
         assert_eq!(g.edge_ok((0, 0), false, (2, 0), false), EdgeLink::Blocked);
+    }
+
+    #[test]
+    fn floor_links_follow_height_and_live_bridge_edits_in_both_directions() {
+        let mut grid = Grid::default();
+        grid.resize(2, 1);
+        let check = |grid: &Grid, open| {
+            for (from, to) in [(0, 1), (1, 0)] {
+                let edge = grid.edge_ok((from, 0), false, (to, 0), false);
+                assert_eq!(matches!(edge, EdgeLink::Open { .. }), open);
+            }
+        };
+        grid.cells_mut()[1].z = 2;
+        check(&grid, false);
+        grid.cells_mut()[1].z = 1;
+        check(&grid, true);
+        assert!(grid.set_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
+        check(&grid, true);
+        assert_eq!(grid.edge_ok((0, 0), false, (1, 0), true), EdgeLink::Blocked);
+        assert!(grid.set_bridge(1, 0, BridgeDeck::Low, 0, Some(LandKind::Road)));
+        check(&grid, false);
+        assert!(grid.destroy_bridge(1, 0));
+        check(&grid, true);
     }
 
     #[test]

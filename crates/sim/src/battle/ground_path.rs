@@ -50,7 +50,7 @@ use crate::map::terrain::{
 };
 use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+use core::cmp::Reverse;
 
 /// One full-speed cell, in thousandths. Travel duration is computed separately.
 const CELL_COST: u32 = 1000;
@@ -201,27 +201,21 @@ impl Scratch {
     }
 }
 
-/// Min-(f, g, cell) via max-heap reverse ordering for stable ties.
-#[derive(Clone, Eq, PartialEq)]
-struct Open {
-    f: u32,
-    g: u32,
-    cell: u32,
-}
+/// Lexicographic min-(f, g, cell). A single unsigned comparison keeps heap
+/// sifts cheap in a crowd. Keep all 32 bits of each field, including deck.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct Open(Reverse<u128>);
 
-impl Ord for Open {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .f
-            .cmp(&self.f)
-            .then_with(|| other.g.cmp(&self.g))
-            .then_with(|| other.cell.cmp(&self.cell))
+impl Open {
+    fn new(f: u32, g: u32, cell: u32) -> Self {
+        Self(Reverse(
+            (u128::from(f) << 64) | (u128::from(g) << 32) | u128::from(cell),
+        ))
     }
-}
 
-impl PartialOrd for Open {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+    fn cost_and_node(self) -> (u32, usize) {
+        let Self(Reverse(key)) = self;
+        ((key >> 32) as u32, key as u32 as usize)
     }
 }
 
@@ -1021,11 +1015,9 @@ impl Battle {
         }
 
         let h0 = remaining_cost(start, goal);
-        self.ground_path.heap.push(Open {
-            f: h0,
-            g: 0,
-            cell: start_node as u32,
-        });
+        self.ground_path
+            .heap
+            .push(Open::new(h0, 0, start_node as u32));
 
         let mut best_node = start_node;
         let mut best_h = h0;
@@ -1033,8 +1025,8 @@ impl Battle {
         let mut found_node = start_node;
         let mut expanded = 0usize;
 
-        while let Some(Open { g, cell, .. }) = self.ground_path.heap.pop() {
-            let cur = cell as usize;
+        while let Some(open) = self.ground_path.heap.pop() {
+            let (g, cur) = open.cost_and_node();
             if g != self.ground_path.g[cur] {
                 continue;
             }
@@ -1416,11 +1408,9 @@ impl Battle {
             *best_node = next_node;
         }
         let f = ng.saturating_add(h);
-        self.ground_path.heap.push(Open {
-            f,
-            g: ng,
-            cell: next_node as u32,
-        });
+        self.ground_path
+            .heap
+            .push(Open::new(f, ng, next_node as u32));
     }
 
     #[inline]
@@ -1682,14 +1672,43 @@ impl Battle {
     }
 }
 
+/// Nearby goals repeat the same integer roots across a formation. The
+/// read-only 64 KiB table is shared by every battle and contains no map data.
+const NEAR: usize = 128;
+static NEAR_COST: [[u32; NEAR]; NEAR] = {
+    let mut costs = [[0; NEAR]; NEAR];
+    let mut x = 0;
+    while x < NEAR {
+        let mut y = 0;
+        while y <= x {
+            let cost = distance_cost(x as u64, y as u64);
+            costs[x][y] = cost;
+            costs[y][x] = cost;
+            y += 1;
+        }
+        x += 1;
+    }
+    costs
+};
+
+const fn distance_cost(dx: u64, dy: u64) -> u32 {
+    let squared = (dx * dx).saturating_add(dy * dy);
+    squared
+        .saturating_mul((CELL_COST * CELL_COST) as u64)
+        .isqrt() as u32
+}
+
 /// Euclidean priority in thousandths, rounded down once. This can exceed
 /// the cost of a diagonal route and favours early progress on both axes.
 #[inline]
 fn remaining_cost(at: (i32, i32), goal: (i32, i32)) -> u32 {
-    let dx = u64::from(at.0.abs_diff(goal.0));
-    let dy = u64::from(at.1.abs_diff(goal.1));
-    let squared = (dx * dx).saturating_add(dy * dy);
-    squared.saturating_mul(u64::from(CELL_COST * CELL_COST)).isqrt() as u32
+    let dx = at.0.abs_diff(goal.0);
+    let dy = at.1.abs_diff(goal.1);
+    if dx < NEAR as u32 && dy < NEAR as u32 {
+        NEAR_COST[dx as usize][dy as usize]
+    } else {
+        distance_cost(u64::from(dx), u64::from(dy))
+    }
 }
 
 /// Apply the destination's speed before adding the compass bias.
@@ -2359,6 +2378,21 @@ mod tests {
     }
 
     #[test]
+    fn near_and_far_priority_match_the_same_integer_root_at_the_boundary() {
+        let limit = super::NEAR as i32;
+        for x in 0..=limit + 1 {
+            for y in 0..=limit + 1 {
+                let expected = ((x * x + y * y) as u64 * 1_000_000).isqrt() as u32;
+                assert_eq!(super::remaining_cost((x, -y), (0, 0)), expected);
+            }
+        }
+        assert_eq!(
+            super::remaining_cost((i32::MIN, 0), (i32::MAX, 0)),
+            u32::MAX
+        );
+    }
+
+    #[test]
     fn remaining_distance_uses_euclidean_thousandths_in_every_quadrant() {
         assert_eq!(super::remaining_cost((2, 2), (2, 2)), 0);
         assert_eq!(super::remaining_cost((2, 2), (1, 1)), 1414);
@@ -2403,30 +2437,17 @@ mod tests {
 
     #[test]
     fn open_tie_break_keeps_min_f_then_g_then_cell() {
-        // Equal f and g: lower cell index wins (max-heap reverses Ord).
-        let a = super::Open {
-            f: 10,
-            g: 4,
-            cell: 7,
-        };
-        let b = super::Open {
-            f: 10,
-            g: 4,
-            cell: 3,
-        };
+        use super::Open;
+        let a = Open::new(10, 4, 7);
+        let b = Open::new(10, 4, 3);
         assert!(b > a, "lower cell pops first when f and g tie");
-        let c = super::Open {
-            f: 10,
-            g: 3,
-            cell: 9,
-        };
+        let c = Open::new(10, 3, 9);
         assert!(c > a, "lower g pops first when f ties");
-        let d = super::Open {
-            f: 9,
-            g: 99,
-            cell: 99,
-        };
+        let d = Open::new(9, 99, 99);
         assert!(d > a, "lower f pops first");
+        let high = Open::new(u32::MAX, u32::MAX - 1, u32::MAX);
+        assert!(high > Open::new(u32::MAX, u32::MAX, 0));
+        assert_eq!(high.cost_and_node(), (u32::MAX - 1, u32::MAX as usize));
     }
 
     #[test]
