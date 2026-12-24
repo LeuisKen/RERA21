@@ -90,8 +90,8 @@ impl Default for Setup {
             credits: 10_000,
             unit_count: 10,
             skirmish_sliders_initialized: false,
-            // Flags 1 through 3 currently stay menu-only.
-            flags: [true; 5],
+            // Superweapons are opt-in for a new skirmish.
+            flags: [true, true, true, false, true],
             rows,
             seed: None,
         }
@@ -698,7 +698,7 @@ mod tests {
         assert_eq!(cfg.setup.seed, None);
         assert_eq!(cfg.setup.credits, 10_000);
         assert_eq!(cfg.setup.unit_count, 10);
-        assert_eq!(cfg.setup.flags, [true; 5]);
+        assert_eq!(cfg.setup.flags, [true, true, true, false, true]);
         assert_eq!(cfg.setup.rows[0].country, 0);
         assert_eq!(cfg.setup.rows[0].color, 0);
         assert_eq!(cfg.setup.rows[0].cpu, 0);
@@ -782,7 +782,7 @@ mod tests {
         let setup = Setup::default();
         assert_eq!(setup.credits, 10_000);
         assert_eq!(setup.unit_count, 10);
-        assert_eq!(setup.flags, [true; 5]);
+        assert_eq!(setup.flags, [true, true, true, false, true]);
         assert_eq!(
             setup.rows[0],
             Seat {

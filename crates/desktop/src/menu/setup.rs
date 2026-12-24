@@ -1447,6 +1447,10 @@ mod tests {
         let lib = open_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut panel = Panel::new(&lib);
+        assert_eq!(cfg.setup.flags, [true, true, true, false, true]);
+
+        let (cx, cy) = CHECK_POS[3];
+        assert!(panel.pointer("down", cx + 2, cy + 2, &mut cfg, 2));
         assert_eq!(cfg.setup.flags, [true; 5]);
 
         let (cx, cy) = CHECK_POS[0];
