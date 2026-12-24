@@ -869,7 +869,7 @@ impl Game {
             value["missiles"] = serde_json::json!(missiles);
         }
         serde_json::to_string(&value).unwrap_or_else(|_| {
-            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"seed\":0,\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null,\"beams\":0,\"shotBeams\":0}".into()
+            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"seed\":0,\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,false,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null,\"beams\":0,\"shotBeams\":0}".into()
         })
     }
 }
