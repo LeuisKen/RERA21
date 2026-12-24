@@ -1,5 +1,8 @@
 //! Native GPU present path: upload fixed 1280x960 RGBA8 sRGB frames to a
-//! letterboxed, nearest-filtered fullscreen triangle on a wgpu surface.
+//! letterboxed fullscreen triangle with pixel coverage at fractional scales.
+
+mod sampling;
+pub(crate) use sampling::composite;
 
 use crate::{canvas::Canvas, menu::font::Overlay};
 use std::sync::Arc;
@@ -41,8 +44,22 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
-    let art = textureSampleLevel(tex, samp, in.uv, 0.0);
-    let ink = textureSampleLevel(labels, samp, in.uv, 0.0);
+    let size = textureDimensions(tex);
+    let display = textureDimensions(labels);
+    let pixel = min(vec2u(in.uv * vec2f(display)), display - vec2u(1u));
+    let ink = textureLoad(labels, vec2i(pixel), 0);
+    var art: vec4f;
+    if all(display % size == vec2u(0u)) {
+        art = textureLoad(tex, vec2i(in.uv * vec2f(size)), 0);
+    } else {
+        // Interpolate only where a physical pixel straddles an art texel
+        // edge. A reduction falls back to linear filtering. Labels stay 1:1.
+        let scale = vec2f(display) / vec2f(size);
+        let p = (vec2f(pixel) + vec2f(0.5)) / scale;
+        let edge = round(p);
+        let offset = clamp((p - edge) * max(scale, vec2f(1.0)), vec2f(-0.5), vec2f(0.5));
+        art = textureSampleLevel(tex, samp, (edge + offset) / vec2f(size), 0.0);
+    }
     if ink.a == 0.0 {return art;}
     // Grayscale glyph coverage is premultiplied in display space. Keep the
     // exact same edge intensity on sRGB surfaces and in exported snapshots.
@@ -246,12 +263,12 @@ impl Presenter {
             view_formats: &[],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("content-nearest"),
+            label: Some("content-pixel-coverage"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
