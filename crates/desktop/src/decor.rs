@@ -540,7 +540,7 @@ impl Decor {
             }
         }
         let mut cover = crate::art::Cover::default();
-        let sheets = std::cell::LazyCell::new(|| crate::art::StructureSheets::load(lib, profile));
+        let sheet = std::cell::LazyCell::new(|| crate::art::load_relief(lib));
         let mut anim_layers: Vec<AnimLayer> = Vec::new();
         if let Some(entries) = ini.section("Structures") {
             for (_, value) in entries {
@@ -644,13 +644,9 @@ impl Decor {
                 cover.insert(&art_ini, &section, (rx, ry), foundation);
                 let frame = &mut frames[body];
                 if !frame.has_relief() {
-                    let profile = crate::art::StructureDepth::read(
-                        art_ini.section(&section),
-                        foundation,
-                        lighting::rules_get(&rules_fields, "Factory").map(String::as_str),
-                    );
+                    let profile = crate::art::StructureDepth::read(art_ini.section(&section), foundation);
                     let offset = crate::art::building_sprite_offset(frame.w, frame.h);
-                    profile.bake_image(frame, offset, &sheets, false);
+                    profile.bake_image(frame, offset, sheet.as_ref(), false);
                 }
                 let art_section = section_map(&art_ini, &section);
                 let anims = load_structure_anim_layers(
