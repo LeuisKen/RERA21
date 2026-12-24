@@ -168,26 +168,33 @@ impl Game {
                     self.nav.band = (self.nav.band + 1) % 3;
                 }
                 let passengers = passenger_id_set(cargo.as_deref());
-                let matches = self.nav.cohort.iter().copied().filter(|id| {
-                    let Some(u) = unit_by_sorted_id(units, *id) else {
-                        return false;
-                    };
+                let band_for = |id: u32| {
+                    let u = unit_by_sorted_id(units, id)?;
                     if u.hp <= 0
                         || !u.player_commands()
                         || u.sortie
-                        || passengers.as_ref().is_some_and(|p| p.contains(id))
+                        || passengers.as_ref().is_some_and(|p| p.contains(&id))
                     {
-                        return false;
+                        return None;
                     }
-                    let band = if cmd == Command::VeterancyNav {
-                        2u8.saturating_sub(session.unit_rank(*id))
+                    Some(if cmd == Command::VeterancyNav {
+                        2u8.saturating_sub(session.unit_rank(id))
                     } else {
                         self.art
                             .as_ref()
                             .map_or(2, |a| a.pips.health_band(u.hp, u.max_hp.unwrap_or(u.hp)))
-                    };
-                    band == self.nav.band
-                });
+                    })
+                };
+                if cmd == Command::VeterancyNav {
+                    let available = self.nav.cohort.iter().copied().filter_map(band_for);
+                    self.nav.band = next_rank_band(self.nav.band, available);
+                }
+                let matches = self
+                    .nav
+                    .cohort
+                    .iter()
+                    .copied()
+                    .filter(|&id| band_for(id) == Some(self.nav.band));
                 if shifted && repeated {
                     let start = self.input.selected.len();
                     let seen: HashSet<_> = self.input.selected.iter().copied().collect();
@@ -252,6 +259,36 @@ impl Game {
             );
         } else {
             self.nav.follow = None;
+        }
+    }
+}
+
+/// Bands are ordered from elite (0) through veteran (1) to rookies (2). Empty ranks
+/// should never deselect a force or require repeated presses to skip.
+fn next_rank_band(start: u8, available: impl Iterator<Item = u8>) -> u8 {
+    available
+        .min_by_key(|&band| (band + 3 - start) % 3)
+        .unwrap_or(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_rank_band;
+
+    #[test]
+    fn veterancy_selection_skips_empty_ranks_and_wraps() {
+        for (present, expected) in [
+            (&[2][..], [2, 2, 2]),
+            (&[2, 1, 2], [1, 1, 2]),
+            (&[2, 0], [0, 2, 2]),
+            (&[2, 0, 1], [0, 1, 2]),
+        ] {
+            for start in 0..3 {
+                assert_eq!(
+                    next_rank_band(start, present.iter().copied()),
+                    expected[start as usize]
+                );
+            }
         }
     }
 }
