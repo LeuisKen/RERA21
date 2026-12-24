@@ -91,7 +91,9 @@ impl<'a> Shp<'a> {
 
     /// Frame rectangle in sheet coordinates without touching the pixel payload.
     pub fn frame_bounds(&self, index: usize) -> Option<(i32, i32, usize, usize)> {
-        self.frames.get(index).map(|f| (f.x, f.y, f.width, f.height))
+        self.frames
+            .get(index)
+            .map(|f| (f.x, f.y, f.width, f.height))
     }
 
     pub fn frame(&self, index: usize) -> Result<Frame, String> {
@@ -212,8 +214,7 @@ fn decode_rows_raw(
     pixel_count: usize,
 ) -> Result<Vec<u8>, String> {
     let mut pixels = vec![0u8; pixel_count];
-    let mut written = 0usize;
-    for _ in 0..height {
+    for row in 0..height {
         if offset
             .checked_add(2)
             .map(|end| end > data.len())
@@ -227,26 +228,21 @@ fn decode_rows_raw(
             return Err("shp invalid row length".into());
         }
         let payload = row_len - 2;
+        let row_start_at = offset;
         let row_end = offset
             .checked_add(payload)
             .ok_or_else(|| "shp row payload overflow".to_string())?;
         if row_end > data.len() {
             return Err("shp truncated row payload".into());
         }
-        if written
-            .checked_add(payload)
-            .map(|end| end > pixel_count)
-            .unwrap_or(true)
-        {
-            return Err("shp row payload exceeds frame".into());
-        }
-        pixels[written..written + payload].copy_from_slice(&data[offset..row_end]);
-        written += payload;
-        offset = row_end;
-        // Well-formed scanlines carry exactly `width` bytes; reject oversize rows.
+        // Scanlines carry exactly `width` bytes; reject oversize rows.
         if payload > width {
             return Err("shp row wider than frame".into());
         }
+        // A short row keeps its transparent tail so the rows below it stay aligned.
+        offset = row_end;
+        let row_start = row * width;
+        pixels[row_start..row_start + payload].copy_from_slice(&data[row_start_at..row_end]);
     }
     Ok(pixels)
 }
@@ -453,6 +449,31 @@ mod tests {
         assert_eq!(empty.height, 0);
         assert!(empty.pixels.is_empty());
         assert_eq!(shp.frame(2).unwrap().pixels, vec![9, 0]);
+    }
+
+    #[test]
+    fn short_scanline_keeps_rows_aligned() {
+        // 4x2 frame whose first row carries only two bytes: row 1 must still land
+        // at pixels 4..8 instead of sliding up behind the short row.
+        let mut bytes = Vec::new();
+        file_header(&mut bytes, 4, 2, 1);
+        let data_at = (FILE_HEADER_LEN + FRAME_HEADER_LEN) as i32;
+        push_frame_header(&mut bytes, 0, 0, 4, 2, 2, data_at);
+        put_i16(&mut bytes, 4);
+        bytes.extend_from_slice(&[10, 11]);
+        put_i16(&mut bytes, 6);
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+
+        let shp = Shp::parse(&bytes).expect("parse");
+        assert_eq!(shp.frame(0).unwrap().pixels, vec![10, 11, 0, 0, 1, 2, 3, 4]);
+
+        // A row longer than the frame width is still rejected.
+        let mut wide = Vec::new();
+        file_header(&mut wide, 2, 1, 1);
+        push_frame_header(&mut wide, 0, 0, 2, 1, 2, data_at);
+        put_i16(&mut wide, 5);
+        wide.extend_from_slice(&[1, 2, 3]);
+        assert!(Shp::parse(&wide).unwrap().frame(0).is_err());
     }
 
     #[test]
