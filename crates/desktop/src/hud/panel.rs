@@ -415,12 +415,15 @@ impl Hud {
         self.panel.show_hidden
     }
 
-    pub(crate) fn configure_panel(&mut self, lib: &Library, cfg: &Config, lines: bool) {
+    pub(crate) fn set_panel_lines(&mut self, lines: bool) {
+        self.panel.lines = lines;
+    }
+
+    pub(crate) fn configure_panel(&mut self, lib: &Library, cfg: &Config, title: Option<&str>) {
         self.ensure_assets(lib);
         let mut panel = Panel {
             campaign: cfg.campaign,
             local_name: lib.local_player_name().to_owned(),
-            lines,
             ..Panel::default()
         };
         if let Some(ini) = lib.profile_settings() {
@@ -466,7 +469,7 @@ impl Hud {
                     .collect::<Vec<_>>()
                     .join("\n");
             } else {
-                panel.map_label = menu::battlefield_label(lib, cfg, &assets.csf);
+                panel.map_label = menu::battlefield_label(lib, cfg, &assets.csf, title);
                 for (row, seat) in cfg.setup.rows.iter().enumerate() {
                     if row == 0 || seat.cpu > 0 {
                         panel.seats.push(Seat {

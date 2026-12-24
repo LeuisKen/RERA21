@@ -712,7 +712,8 @@ fn collect_skirmish(
         .into_iter()
         .filter_map(|name| {
             let (label, modes, mut players) = meta.remove(&name)?;
-            let (preview, seats) = load_preview(lib, &name, Some(&mut *dialogs));
+            let (preview, seats, embedded) = load_preview(lib, &name, Some(&mut *dialogs));
+            let label = skirmish_title(label, &name, embedded.as_deref(), csf);
             if seats > 0 {
                 players = seats;
             }
@@ -748,7 +749,7 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
             continue;
         }
         let label = campaign_label(&name, profile, csf);
-        let (preview, players) = load_preview(lib, &name, None);
+        let (preview, players, _) = load_preview(lib, &name, None);
         out.push(Entry {
             name,
             label,
@@ -765,21 +766,21 @@ pub(super) fn load_preview(
     lib: &Library,
     name: &str,
     dialogs: Option<&mut MapDialogs>,
-) -> (Option<Image>, usize) {
+) -> (Option<Image>, usize, Option<String>) {
     let Ok(bytes) = lib.read(name) else {
-        return (None, 0);
+        return (None, 0, None);
     };
     if let Some(dialogs) = dialogs {
         if let Some(rows) = super::setup::map_dialog(&bytes) {
             dialogs.insert(name.to_owned(), rows);
         }
     }
-    let Ok(p) = map::preview(&bytes) else {
-        return (None, 0);
+    let Ok((p, title)) = map::preview_with_name(&bytes) else {
+        return (None, 0, None);
     };
     let seats = consecutive_starts(&p.waypoints);
     let img = preview_to_image(&p);
-    (img, seats)
+    (img, seats, title)
 }
 
 fn preview_to_image(p: &map::Preview) -> Option<Image> {
@@ -1065,11 +1066,46 @@ const DIGITS: [[u8; 5]; 10] = [
 ];
 
 /// Resolve a direct launch without loading every preview from the catalog.
-pub(crate) fn battlefield_label(lib: &Library, cfg: &Config, csf: &HashMap<String, String>) -> String {
+pub(crate) fn battlefield_label(
+    lib: &Library,
+    cfg: &Config,
+    csf: &HashMap<String, String>,
+    embedded: Option<&str>,
+) -> String {
     let pkt = read_missions(lib, &cfg.profile);
     let stem = stem_of(&cfg.map);
     let description = pkt.as_ref().and_then(|ini| ini.get(&stem, "Description")).unwrap_or("");
-    resolve_label(description, &cfg.map, csf, cfg.campaign)
+    let label = resolve_label(description, &cfg.map, csf, cfg.campaign);
+    if cfg.campaign {
+        label
+    } else {
+        skirmish_title(label, &cfg.map, embedded, csf)
+    }
+}
+
+/// Preserve localized catalog names. Only replace a filename fallback, and
+/// never use the display title to look up or save a scenario.
+fn skirmish_title(
+    label: String,
+    path: &str,
+    embedded: Option<&str>,
+    csf: &HashMap<String, String>,
+) -> String {
+    let Some(title) = embedded.map(str::trim).filter(|t| !t.is_empty()) else {
+        return label;
+    };
+    if !label.eq_ignore_ascii_case(&basename_display(path))
+        || title.contains(char::is_control)
+        || title.contains(char::REPLACEMENT_CHARACTER)
+        || title.eq_ignore_ascii_case("New Map")
+    {
+        return label;
+    }
+    let key = title.trim_start_matches('$');
+    if title.starts_with('$') || key.to_ascii_lowercase().starts_with("name:") {
+        return lookup_csf(csf, key).unwrap_or(label);
+    }
+    title.to_owned()
 }
 
 fn read_missions(lib: &Library, profile: &str) -> Option<Ini> {
@@ -1535,6 +1571,28 @@ mod tests {
             snapshot: None,
             script: None,
             setup: Default::default(),
+        }
+    }
+
+    #[test]
+    fn custom_map_title_only_replaces_a_filename_and_respects_localization() {
+        let csf = HashMap::from([("name:snow".to_owned(), "雪山".to_owned())]);
+        let title = |base: &str, name| skirmish_title(base.to_owned(), "maps/test.mpr", name, &csf);
+        assert_eq!(
+            title("test.mpr", Some(" Wide Open Spaces ")),
+            "Wide Open Spaces"
+        );
+        assert_eq!(title("test.mpr", Some("Tributaries")), "Tributaries");
+        assert_eq!(title("test.mpr", Some("$Name:Snow")), "雪山");
+        assert_eq!(title("本地化地图", Some("Name:Snow")), "本地化地图");
+        for name in [
+            None,
+            Some("Name:Missing"),
+            Some("new map"),
+            Some("x\ny"),
+            Some("�"),
+        ] {
+            assert_eq!(title("test.mpr", name), "test.mpr");
         }
     }
 
