@@ -1246,9 +1246,28 @@ impl Battle {
         self.control.status.berserk.truncate(w);
     }
 
-    // Evacuate live occupants before indices are compacted, even if their
-    // host was destroyed by another attacker after this tick's status pass.
-    pub(in crate::battle) fn release_lost_hosts(&mut self) {
+    /// A charge can kill an earlier row, another host or its own planter.
+    /// Consume it before applying splash, then check again in target id order.
+    /// Leave living timers alone. Only the regular status pass advances them.
+    pub(in crate::battle) fn resolve_lost_attachments(&mut self) {
+        loop {
+            self.release_lost_hosts();
+            let dead = self
+                .control
+                .status
+                .ivan
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| {
+                    let ti = self.index_of(row.target)?;
+                    (self.units[ti].hp <= 0).then_some((i, ti))
+                });
+            let Some((i, ti)) = dead else { return };
+            self.detonate_attached_charge(i, ti);
+        }
+    }
+
+    fn release_lost_hosts(&mut self) {
         let mut i = 0;
         while let Some(link) = self.control.status.parasites.get(i) {
             let dead = |id| self.index_of(id).is_none_or(|j| self.units[j].hp <= 0);
@@ -1676,6 +1695,16 @@ impl Battle {
         })
     }
 
+    fn detonate_attached_charge(&mut self, i: usize, ti: usize) {
+        let row = self.control.status.ivan.remove(i);
+        self.ivan_detonate(
+            ti,
+            row.attacker,
+            row.owner,
+            self.control.status.combat.ivan_damage,
+        );
+    }
+
     fn tick_ivan(&mut self) {
         if self.control.status.ivan.is_empty() {
             return;
@@ -1686,7 +1715,6 @@ impl Battle {
         } else {
             self.control.status.bomb_refresh -= 1;
         }
-        let damage = self.control.status.combat.ivan_damage;
         let mut i = 0;
         while i < self.control.status.ivan.len() {
             let row = self.control.status.ivan[i];
@@ -1696,8 +1724,7 @@ impl Battle {
             };
             if self.units[ti].hp <= 0 {
                 // Death (non-plant) detonates splash via the bound charge warhead.
-                self.control.status.ivan.remove(i);
-                self.ivan_detonate(ti, row.attacker, row.owner, damage);
+                self.detonate_attached_charge(i, ti);
                 continue;
             }
             if refresh {
@@ -1711,8 +1738,7 @@ impl Battle {
                 i += 1;
                 continue;
             }
-            self.control.status.ivan.remove(i);
-            self.ivan_detonate(ti, row.attacker, row.owner, damage);
+            self.detonate_attached_charge(i, ti);
         }
     }
 
