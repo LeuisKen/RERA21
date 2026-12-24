@@ -283,7 +283,7 @@ pub(super) fn can_make_money(e: EconomyResources) -> bool {
     }
 }
 
-/// Rebuild target for economy recovery sales (`NativeSkirmishHouseAi.recoverEconomy`).
+/// Resolve the product for an emergency rebuild before quoting its cost.
 ///
 /// Returns `None` when economy lists cannot resolve a miner / refinery / war-factory
 /// rebuild — callers must not sell in that case (missing AI.BuildRefinery /
@@ -298,7 +298,7 @@ pub(super) fn recovery_rebuild_target<T>(
     if miner.is_some() && has_war_factory && (has_destination || refinery.is_none()) {
         return miner;
     }
-    refinery.or(war_factory)
+    if has_war_factory { refinery } else { refinery.or(war_factory) }
 }
 
 /// Opening wallet boost: trunc(credits × coefficient / 100).
@@ -496,31 +496,33 @@ pub(super) fn ai_sell_refund(purchase: u32, wall: bool, unsellable: bool) -> u32
     }
 }
 
-/// Pick buildings to sell until `need` credits are covered (reverse plan order).
+/// Visit planned buildings in reverse order until projected cash exceeds the
+/// rebuild cost. Stop on exact funding if the next sale would defeat the rebuild.
 /// Writes up to `out.len()` ids; returns (count, projected_cash_after).
 pub(super) fn pick_recovery_sales(
-    candidates: &[SellCandidate],
+    candidates: &mut [SellCandidate],
     credits: u32,
     need: u32,
     out: &mut [u32],
+    mut allow: impl FnMut(u32, bool) -> bool,
 ) -> (usize, u32) {
-    if need == 0 || out.is_empty() {
+    if credits >= need || out.is_empty() {
         return (0, credits);
     }
-    // Sort copy indices by descending plan_order, then descending id.
-    let mut order: Vec<_> = (0..candidates.len()).collect();
-    order.sort_unstable_by_key(|&i| {
-        let c = &candidates[i];
-        core::cmp::Reverse((c.plan_order, c.id))
-    });
+    candidates.sort_unstable_by_key(|c| core::cmp::Reverse((c.plan_order, c.id)));
     let mut cash = credits;
-    let mut written = 0usize;
-    for oi in order {
-        if cash >= need || written >= out.len() {
+    let mut written = 0;
+    for c in candidates {
+        if cash > need || written == out.len() {
             break;
         }
-        let c = candidates[oi];
         if c.refund == 0 {
+            continue;
+        }
+        if !allow(c.id, cash == need) {
+            if cash == need {
+                break;
+            }
             continue;
         }
         out[written] = c.id;
@@ -546,11 +548,11 @@ mod tests {
 
     #[test]
     fn large_base_sales_cover_all_plan_entries() {
-        let cands: Vec<_> = (1..=96).map(|id| SellCandidate {
+        let mut cands: Vec<_> = (1..=96).map(|id| SellCandidate {
             id, refund: 1, plan_order: id as usize,
         }).collect();
         let mut ids = vec![0; 96];
-        assert_eq!(pick_recovery_sales(&cands, 0, 96, &mut ids), (96, 96));
+        assert_eq!(pick_recovery_sales(&mut cands, 0, 96, &mut ids, |_, _| true), (96, 96));
         assert_eq!((ids[0], ids[95]), (96, 1));
         assert_eq!(pick_liquidation_sales(&cands, &mut ids), 96);
         assert_eq!((ids[0], ids[95]), (1, 96));
@@ -627,6 +629,7 @@ mod tests {
             Some(2000),
             "refinery rebuild when war factory absent"
         );
+        assert_eq!(recovery_rebuild_target(None, None, Some(2000), true, false), None);
         assert_eq!(
             recovery_rebuild_target(None, None, Some(2000), false, false),
             Some(2000),
@@ -707,7 +710,7 @@ mod tests {
 
     #[test]
     fn recovery_and_liquidation_sales() {
-        let cands = [
+        let mut cands = [
             SellCandidate {
                 id: 3,
                 refund: 500,
@@ -725,10 +728,15 @@ mod tests {
             },
         ];
         let mut out = [0u32; 4];
-        let (n, cash) = pick_recovery_sales(&cands, 100, 600, &mut out);
+        let (n, cash) = pick_recovery_sales(&mut cands, 100, 600, &mut out, |_, _| true);
         assert_eq!(n, 1);
         assert_eq!(out[0], 5);
         assert_eq!(cash, 900);
+        // Starting cash equal to the quote never enters emergency recovery.
+        assert_eq!(pick_recovery_sales(&mut cands, 900, 900, &mut out, |_, _| true), (0, 900));
+        // Reaching equality *during* sales still visits the next plan node.
+        assert_eq!(pick_recovery_sales(&mut cands, 100, 900, &mut out, |_, _| true), (2, 1400));
+        assert_eq!(&out[..2], &[5, 3]);
         let n = pick_liquidation_sales(&cands, &mut out);
         assert_eq!(n, 3, "fire-sale keeps zero-refund walls");
         assert_eq!(&out[..3], &[3, 4, 5]);

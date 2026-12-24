@@ -341,8 +341,10 @@ impl Opponent {
                 self.triggers.record_outcome(false);
                 self.liquidate_buildings(b, rules, meta);
                 self.issue_attack(b, rules, meta, share);
-            } else if !self.economy_viable(b, rules, meta) {
-                self.recover_economy_sales(b, rules, meta);
+            } else if !self.economy_viable(b, rules, meta)
+                && self.recover_economy_sales(b, rules, meta)
+            {
+                self.issue_attack(b, rules, meta, share);
             }
             self.finish_strategy(b);
         }
@@ -1068,9 +1070,9 @@ impl Opponent {
             has_destination: destinations > 0,
             has_gatherer: gatherers > 0,
             has_war_factory: self.has_factory(rules, FACTORY_UNIT),
-            refinery_cost: refinery.map(|t| t.cost),
-            war_factory_cost: war.map(|t| t.cost),
-            miner_cost: miner.map(|t| t.cost),
+            refinery_cost: refinery.map(|t| self.prices.price(rules, t)),
+            war_factory_cost: war.map(|t| self.prices.price(rules, t)),
+            miner_cost: miner.map(|t| self.prices.price(rules, t)),
         })
     }
 
@@ -1476,63 +1478,35 @@ impl Opponent {
         meta: &HashMap<u32, UnitMeta>,
         fire_sale: bool,
     ) -> Vec<SellCandidate> {
-        let mut out = Vec::new();
-        for u in b.units() {
-            if u.side != self.side || u.hp <= 0 || u.kind != KIND_BUILDING {
-                continue;
-            }
-            if b.buildup(u.id).is_some() || b.is_temporary_garrison(u.id) {
-                continue;
-            }
-            let Some(techno) = meta
-                .get(&u.id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.get(tid))
-            else {
-                continue;
-            };
-            // UndeploysInto non-yard packs instead of selling — needs AI undeploy API.
-            if !techno.undeploys_into.is_empty() && !techno.construction_yard {
-                continue;
-            }
-            // The starting yard has no plan index. It must not sort ahead
-            // of every planned building when raising money for a replacement.
-            let plan_order = self.plan_ids.iter().position(|&id| id == u.id);
-            if !fire_sale
-                && (plan_order.is_none()
-                    || techno.unsellable
-                    || techno.construction_yard
-                    || eq_id(&techno.factory, FACTORY_BUILDING)
-                    || eq_id(&techno.factory, FACTORY_UNIT)
-                    || techno.refinery
-                    || rules.resource_flags(techno.index).destination
-                    || rules
-                        .abilities(techno.index)
-                        .is_some_and(|p| p.factory_plant)
-                    || self
-                        .mobiles
-                        .iter()
-                        .flatten()
-                        .any(|j| producer_slot(techno) == Some(j.factory_slot)))
+        let candidate = |u: &Unit, plan_order| {
+            if u.side != self.side || u.hp <= 0 || u.kind != KIND_BUILDING
+                || b.buildup(u.id).is_some() || b.is_temporary_garrison(u.id)
             {
-                continue;
+                return None;
             }
-            let purchase = rules.soylent_or_cost(techno);
-            // Fire-sale bypasses unsellable; walls still pay 0.
-            let refund = if techno.wall {
-                0
-            } else if fire_sale {
-                purchase
+            let techno = rules.get(meta.get(&u.id)?.type_id.as_deref()?)?;
+            if (!techno.undeploys_into.is_empty() && !techno.construction_yard)
+                || (!fire_sale && techno.unsellable)
+            {
+                return None;
+            }
+            let purchase = if fire_sale {
+                rules.soylent_or_cost(techno)
             } else {
-                ai_sell_refund(purchase, false, techno.unsellable)
+                self.prices.refund(rules, techno, false)
             };
-            out.push(SellCandidate {
-                id: u.id,
-                refund,
-                plan_order: plan_order.unwrap_or_default(),
-            });
+            let refund = ai_sell_refund(purchase, techno.wall, !fire_sale && techno.unsellable);
+            Some(SellCandidate { id: u.id, refund, plan_order })
+        };
+        if fire_sale {
+            b.units().iter().filter_map(|u| candidate(u, 0)).collect()
+        } else {
+            // A starting yard or captured structure without a plan node must
+            // never enter a recovery sale, even if it was built most recently.
+            self.plan_ids.iter().enumerate().filter_map(|(i, &id)| {
+                candidate(&live_unit(b, id)?, i)
+            }).collect()
         }
-        out
     }
 
     /// Sell living buildings and credit the AI ledger.
@@ -1601,43 +1575,17 @@ impl Opponent {
         self.triggers.clear_active();
     }
 
-    /// Check the complete sale against the remaining buildings, including
-    /// duplicate producers and alternative members of a prerequisite group.
-    fn keeps_recovery_prerequisites(
-        &self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        target: &Techno,
-        ids: &[u32],
-    ) -> bool {
-        let retained = b
-            .units()
-            .iter()
-            .filter(|u| u.side == self.side && u.hp > 0 && u.kind == KIND_BUILDING)
-            .filter(|u| !ids.contains(&u.id))
-            .filter_map(|u| meta.get(&u.id)?.type_id.as_ref());
-        if let Some(plan) = &rules.ai_plan {
-            let indices: Vec<_> = retained
-                .filter_map(|id| rules.get(id).map(|t| t.index))
-                .collect();
-            plan.prerequisites(target.index, false, |i| indices.contains(&i))
-        } else {
-            meets_prerequisites(&retained.cloned().collect::<Vec<_>>(), target)
-        }
-    }
-
+    /// True when the plan ran out of sale nodes and combatants should attack.
     fn recover_economy_sales(
         &mut self,
         b: &mut Battle,
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
-    ) {
-        // IQ.RepairSell gates auto-repair cash sales; broke recovery still runs.
+    ) -> bool {
+        // IQ.RepairSell governs repairs, not emergency recovery.
         let _ = self.kit.allows_repair_sell(self.level);
-        // baseline recoverEconomy requires an active house plan; empty plan → no sells.
         if self.plan_ids.is_empty() {
-            return;
+            return false;
         }
         // A refinery under construction can already owe this house a miner.
         if self.pending_free.iter().any(|&id| {
@@ -1648,9 +1596,9 @@ impl Opponent {
                     .and_then(|name| free_unit_for(rules, name))
                     .is_some_and(|t| t.harvester)
         }) {
-            return;
+            return false;
         }
-        let (destinations, gatherers) = count_resource_marks(b, rules, meta, self.side);
+        let (destinations, _) = count_resource_marks(b, rules, meta, self.side);
         let (refinery, miner, war) = self.economy_products(rules);
         let Some(target) = recovery_rebuild_target(
             refinery,
@@ -1659,71 +1607,89 @@ impl Opponent {
             self.has_factory(rules, FACTORY_UNIT),
             destinations > 0,
         ) else {
-            return;
+            return false;
         };
-        let Some((slot, _)) = self.production_slot(rules, target) else {
-            return;
+        let Some((slot, mut producers)) = self.production_slot(rules, target) else {
+            return false;
         };
-        let current = self.product_slot(rules, slot).as_ref();
-        let paid = current.map_or(0, |j| j.paid.min(j.cost));
-        let in_progress = current
+        let need = self.prices.price(rules, target);
+        let active = self.product_slot(rules, slot).as_ref()
             .filter(|j| eq_id(&j.type_id, &target.id))
-            .map(|j| j.cost);
-        let need = in_progress.unwrap_or_else(|| self.prices.price(rules, target));
-        if self.credits >= need {
-            return;
-        }
-        if in_progress.is_none()
-            && target.kind == KIND_BUILDING
-            && !self.within_build_limit(rules, target)
+            .map(|j| j.cost.saturating_sub(j.paid));
+        // An affordable balance on an existing order needs no intervention.
+        // Other orders are refundable only after the sale decision.
+        if self.credits >= active.unwrap_or(need)
+            || (active.is_none() && target.kind == KIND_BUILDING
+                && !self.within_build_limit(rules, target))
         {
-            return;
-        }
-        if in_progress.is_none()
-            && target.harvester
-            && b.skirmish_configured()
-            && !self.wants_harvester(
-                b,
-                rules,
-                meta,
-                (destinations, gatherers),
-                rules.standard_miner_for(self.faction).is_some() && self.refinery(rules).is_some(),
-            )
-        {
-            return;
+            return false;
         }
 
-        // Paid installments count once, either as progress on this product
-        // or as a refund from the order occupying its production slot.
-        let cash = self.credits.saturating_add(paid);
-        if cash < need {
-            let cands = self.sell_candidates(b, rules, meta, false);
-            let mut ids = vec![0; cands.len()];
-            let (take, projected) = pick_recovery_sales(&cands, cash, need, &mut ids);
-            if projected < need {
-                return;
-            }
-            ids.truncate(take);
-            if !self.keeps_recovery_prerequisites(b, rules, meta, target, &ids) {
-                return;
-            }
-            let refunds: Vec<_> = cands.iter().map(|c| (c.id, c.refund)).collect();
-            if self.commit_sales(b, meta, &ids, &refunds) != take {
-                return;
-            }
-            self.refresh(b, rules, meta);
+        let mut candidates = self.sell_candidates(b, rules, meta, false);
+        let mut ids = vec![0; candidates.len()];
+        let mut sold = HashMap::<u16, u32>::new();
+        let mut legacy = rules.ai_plan.is_none().then(|| self.owned.clone());
+        let mut protected_at_cost = false;
+        let (take, projected) = pick_recovery_sales(
+            &mut candidates, self.credits, need, &mut ids, |id, at_cost| {
+                let Some(t) = meta.get(&id).and_then(|m| m.type_id.as_deref())
+                    .and_then(|id| rules.get(id)) else {
+                    return false;
+                };
+                let producer = producer_slot(t) == Some(slot);
+                // Do not fund an order by selling its last producer or one
+                // of its mandatory inputs. Duplicate suppliers are expendable.
+                if producer && producers == 1 {
+                    protected_at_cost = at_cost;
+                    return false;
+                }
+                let keep = if let Some(plan) = &rules.ai_plan {
+                    plan.prerequisites(target.index, false, |i| {
+                        let removed = sold.get(&i).copied().unwrap_or(0);
+                        self.build_plan.count(i) > removed + u32::from(i == t.index)
+                    })
+                } else if let Some(owned) = &mut legacy {
+                    let Some(idx) = owned.iter().position(|name| eq_id(name, &t.id)) else {
+                        return false;
+                    };
+                    let name = owned.swap_remove(idx);
+                    if meets_prerequisites(owned, target) {
+                        true
+                    } else {
+                        owned.push(name);
+                        false
+                    }
+                } else {
+                    false
+                };
+                if keep {
+                    producers -= u32::from(producer);
+                    *sold.entry(t.index).or_default() += 1;
+                } else {
+                    protected_at_cost = at_cost;
+                }
+                keep
+            },
+        );
+        if take == 0 {
+            return false;
         }
-        if in_progress.is_some() {
-            return;
+        let exhausted = ids[take - 1] == self.plan_ids[0];
+        let refunds: Vec<_> = candidates.iter().map(|c| (c.id, c.refund)).collect();
+        if self.commit_sales(b, meta, &ids[..take], &refunds) != take {
+            return false;
         }
-        // Keep unrelated construction, infantry and aircraft orders intact.
-        let previous = self.product_slot(rules, slot).take();
-        let balance = self.credits;
-        self.credits = balance.saturating_add(paid);
-        if !self.try_start(rules, &target.id) {
-            self.credits = balance;
-            *self.product_slot(rules, slot) = previous;
+        self.refresh(b, rules, meta);
+        if projected < need || (projected == need && !protected_at_cost) {
+            return true;
         }
+        self.refund_all_jobs();
+        self.strategy.production = if target.kind == KIND_BUILDING {
+            strategy::ProductionMode::Mixed
+        } else {
+            strategy::ProductionMode::UnitsFirst
+        };
+        !self.try_start(rules, &target.id) || exhausted
     }
 
     /// A new recruit or a factory exit invalidates both the cached selection
@@ -4152,7 +4118,7 @@ mod tests {
     }
 
     #[test]
-    fn miner_recovery_uses_paid_credits_before_selling_a_healthy_base() {
+    fn miner_recovery_accounts_for_refunds_only_after_selling() {
         let rules = allied_rules();
         let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
         seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
@@ -4167,43 +4133,38 @@ mod tests {
         ai.recover_economy_sales(&mut b, &rules, &mut meta);
         assert!(meta.contains_key(&2), "the construction yard was sold");
         assert_eq!(ai.job.as_ref().unwrap().type_id, "CMIN");
-        assert_eq!(ai.credits + ai.job.as_ref().unwrap().paid, 1_400);
-        assert_eq!(b.units().len(), (next - 1) as usize);
-        assert_eq!(meta[&2].type_id.as_deref(), Some("GACNST"));
-        // Another strategy tick while the replacement is being paid for
-        // must neither cancel the job nor trigger a fresh sale.
+        assert_eq!(ai.credits + ai.job.as_ref().unwrap().paid, 1_900);
+        assert_eq!(ai.plan_ids, [3, 4, 6]);
         ai.job.as_mut().unwrap().remaining = 12;
         ai.recover_economy_sales(&mut b, &rules, &mut meta);
         assert_eq!(ai.job.as_ref().unwrap().remaining, 12);
-        assert_eq!(ai.plan_ids.len(), 4);
+        assert_eq!(ai.plan_ids, [3, 4, 6]);
     }
 
     #[test]
-    fn miner_recovery_keeps_yard_factory_and_refinery_and_avoids_partial_sales() {
-        let rules = allied_rules();
-        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
-        seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
-        let mut ai = Opponent::for_side(0, SIDE_ENEMY, 2);
-        ai.refresh(&b, &rules, &meta);
-        // Even a yard explicitly in the plan stays out of economy sales.
-        ai.plan_ids = (2..next).collect();
-        let sale = ai.sell_candidates(&b, &rules, &meta, false);
-        assert_eq!(sale.iter().map(|c| c.id).collect::<Vec<_>>(), [3, 5]);
-        // Selling every eligible building would still leave us short.
-        ai.recover_economy_sales(&mut b, &rules, &mut meta);
-        assert_eq!(ai.credits, 0);
-        assert_eq!(ai.plan_ids.len(), 5);
-        assert!(ai.job.is_none());
-        // With a smaller deficit sell only the last eligible plan node.
-        ai.credits = 1_000;
-        ai.recover_economy_sales(&mut b, &rules, &mut meta);
-        assert_eq!(ai.job.as_ref().unwrap().type_id, "CMIN");
-        assert_eq!(ai.plan_ids, [2, 3, 4, 6]);
-        assert_eq!(ai.credits + ai.job.as_ref().unwrap().paid, 1_500);
+    fn miner_recovery_preserves_an_unplanned_yard_and_the_only_factory() {
+        for (initial, wallet, plan, started, hunt) in [
+            (0, 1300, vec![4, 6], false, true),
+            (900, 1400, vec![3, 4, 6], true, false),
+            (1000, 1500, vec![3, 4, 6], true, false),
+            (1400, 1400, vec![3, 4, 6, 5], false, false),
+        ] {
+            let rules = allied_rules();
+            let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+            seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
+            let mut ai = Opponent::for_side(initial, SIDE_ENEMY, 2);
+            ai.refresh(&b, &rules, &meta);
+            ai.plan_ids = vec![3, 4, 6, 5];
+            assert_eq!(ai.recover_economy_sales(&mut b, &rules, &mut meta), hunt);
+            assert!(meta.contains_key(&2) && meta.contains_key(&4) && meta.contains_key(&6));
+            assert_eq!(ai.plan_ids, plan);
+            assert_eq!(ai.job.as_ref().map(|j| j.type_id.as_str()), started.then_some("CMIN"));
+            assert_eq!(ai.credits + ai.job.as_ref().map_or(0, |j| j.paid), wallet);
+        }
     }
 
     #[test]
-    fn recovery_funds_only_the_shortfall_of_a_miner_in_production() {
+    fn recovery_preserves_a_miner_when_the_remaining_balance_is_funded() {
         let rules = allied_rules();
         let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
         seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
@@ -4214,10 +4175,10 @@ mod tests {
         let job = ai.job.as_mut().unwrap();
         job.paid = 900;
         job.remaining = 45;
-        ai.credits = 0;
+        ai.credits = 500;
         ai.recover_economy_sales(&mut b, &rules, &mut meta);
         assert_eq!(ai.credits, 500);
-        assert_eq!(ai.plan_ids, [3, 4, 6]);
+        assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
         let job = ai.job.unwrap();
         assert_eq!((job.paid, job.remaining), (900, 45));
     }
@@ -4259,11 +4220,11 @@ mod tests {
     }
 
     #[test]
-    fn recovery_does_not_sell_for_a_disabled_harvester() {
-        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
-        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
-        seed_allied_army_base(&mut b, &allied_rules(), &mut meta, &mut next);
+    fn emergency_recovery_does_not_use_normal_harvester_quotas() {
         for (level, quota) in [(1, "2"), (2, "0")] {
+            let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+            assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+            seed_allied_army_base(&mut b, &allied_rules(), &mut meta, &mut next);
             let mut input = training_sections();
             input.insert("IQ".into(), vec![("Harvester".into(), "2".into())]);
             input
@@ -4276,14 +4237,37 @@ mod tests {
             ai.refresh(&b, &rules, &meta);
             ai.plan_ids = (3..next).collect();
             ai.recover_economy_sales(&mut b, &rules, &mut meta);
-            assert_eq!(ai.credits, 1_000);
-            assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
-            assert!(ai.job.is_none());
+            assert_eq!(ai.plan_ids, [3, 4, 6]);
+            assert_eq!(ai.job.as_ref().unwrap().type_id, "CMIN");
         }
     }
 
     #[test]
-    fn recovery_only_refunds_the_conflicting_vehicle_order() {
+    fn recovery_can_sell_a_redundant_producer_but_not_the_last_one() {
+        let mut input = training_sections();
+        input.get_mut("AI").unwrap().extend([
+            ("BuildConst".into(), "GACNST".into()),
+            ("BuildPower".into(), "GAPOWR".into()),
+            ("BuildWeapons".into(), "GAWEAP".into()),
+            ("BuildBarracks".into(), "GAPILE".into()),
+        ]);
+        let rules = Rules::new(&input);
+        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+        seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
+        seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAWEAP", (18, 12));
+        let mut ai = Opponent::for_side(0, SIDE_ENEMY, 2);
+        ai.refresh(&b, &rules, &meta);
+        ai.plan_ids = (3..next).collect();
+        assert_eq!(ai.factory_count(&rules, P_WAR), 2);
+        ai.recover_economy_sales(&mut b, &rules, &mut meta);
+        assert_eq!(ai.factory_count(&rules, P_WAR), 1);
+        assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
+        assert_eq!(ai.credits, 600);
+        assert_eq!(ai.mobiles[usize::from(KIND_VEHICLE)].as_ref().unwrap().type_id, "CMIN");
+    }
+
+    #[test]
+    fn recovery_refunds_all_factories_after_the_sale() {
         let mut input = training_sections();
         input.get_mut("AI").unwrap().extend([
             ("BuildConst".into(), "GACNST".into()),
@@ -4303,16 +4287,10 @@ mod tests {
         assert!(ai.try_start(&rules, "MTNK"));
         assert_eq!(ai.credits, 700);
         ai.recover_economy_sales(&mut b, &rules, &mut meta);
-        assert_eq!(ai.credits, 0);
-        assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
-        assert_eq!(ai.job.as_ref().unwrap().type_id, "GAPOWR");
-        assert_eq!(
-            ai.mobiles[usize::from(KIND_INFANTRY)]
-                .as_ref()
-                .unwrap()
-                .type_id,
-            "E1"
-        );
+        assert_eq!(ai.credits, 2_300);
+        assert_eq!(ai.plan_ids, [4, 6]);
+        assert!(ai.job.is_none());
+        assert!(ai.mobiles[usize::from(KIND_INFANTRY)].is_none());
         let replacement = ai.mobiles[usize::from(KIND_VEHICLE)].as_mut().unwrap();
         assert_eq!(replacement.type_id, "CMIN");
         replacement.remaining = 12;
@@ -4324,7 +4302,7 @@ mod tests {
                 .remaining,
             12
         );
-        assert_eq!(ai.credits, 0);
+        assert_eq!(ai.credits, 2_300);
     }
 
     #[test]
