@@ -85,24 +85,24 @@ impl Opponent {
         }
     }
 
-    pub(super) fn economy_costs(&self, rules: &Rules) -> (Option<u32>, Option<u32>, Option<u32>) {
+    pub(super) fn economy_products<'a>(
+        &self,
+        rules: &'a Rules,
+    ) -> (Option<&'a Techno>, Option<&'a Techno>, Option<&'a Techno>) {
         let miner = rules.standard_miner_for(self.faction);
         let refinery = self.refinery(rules);
         if let Some(plan) = &rules.ai_plan {
             return (
-                refinery.map(|t| t.cost),
-                miner.map(|t| t.cost),
-                self.group_member(rules, plan, PrereqCategory::Factory)
-                    .map(|t| t.cost),
+                refinery,
+                miner,
+                self.group_member(rules, plan, PrereqCategory::Factory),
             );
         }
         let chain = build_chain(self.faction);
         (
-            refinery.or_else(|| rules.get(chain[1])).map(|t| t.cost),
-            miner
-                .or_else(|| harvester_type(self.faction).and_then(|id| rules.get(id)))
-                .map(|t| t.cost),
-            rules.get(chain[3]).map(|t| t.cost),
+            refinery.or_else(|| rules.get(chain[1])),
+            miner.or_else(|| harvester_type(self.faction).and_then(|id| rules.get(id))),
+            rules.get(chain[3]),
         )
     }
 
