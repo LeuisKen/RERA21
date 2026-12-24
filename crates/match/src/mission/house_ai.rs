@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Sections;
+use rera21_sim::battle::Battle;
 
 const CONDITION_HEX_LEN: usize = 64;
 /// Weight that forces exclusive selection (baseline priority band).
@@ -182,6 +183,7 @@ struct HouseSettings {
     side: Option<u8>,
     phase: u32,
     passive: bool,
+    admitted_frame: Option<u32>,
 }
 
 /// Per-house runtime observation supplied each tick (no heap in hot path beyond maps).
@@ -256,8 +258,6 @@ pub(crate) struct HouseAi {
     /// Houses that freed a TotalAITeamCap slot by dropping a defense team this pick.
     /// Forces `defense_full` so the freed slot goes to a non-defense pick.
     forced_defense_full: HashSet<String>,
-    /// Deterministic RNG state (xorshift32); seeded once.
-    rng: u32,
 }
 
 impl HouseAi {
@@ -302,7 +302,6 @@ impl HouseAi {
             eligible: Vec::new(),
             picks: Vec::new(),
             forced_defense_full: HashSet::new(),
-            rng: 0xC1A1_u32,
         };
         let map = SectionIndex::new(sections);
         let rules = rule_sections.map(SectionIndex::new);
@@ -436,10 +435,6 @@ impl HouseAi {
     /// Toggle General.UseMinDefenseRule (tests / rules overlay).
     pub(crate) fn set_use_min_defense(&mut self, on: bool) {
         self.use_min_defense = on;
-    }
-
-    pub(crate) fn set_seed(&mut self, seed: u32) {
-        self.rng = if seed == 0 { 0xC1A1 } else { seed };
     }
 
     pub(crate) fn set_ai_triggers(&mut self, house: &str, enabled: bool) {
@@ -653,12 +648,46 @@ impl HouseAi {
         }
     }
 
+    /// Visit each house before its production decisions. An admitted attempt
+    /// is consumed once, after the recruiter has refreshed live team counts.
+    pub(crate) fn visit_team_clock(&mut self, battle: &mut Battle, frame: u32, house: &str) {
+        if self.ratio_allows_team(battle, frame, house)
+            && let Some(settings) = self.houses.get_mut(house)
+        {
+            settings.admitted_frame = Some(frame);
+        }
+    }
+
+    fn ratio_allows_team(&mut self, battle: &mut Battle, frame: u32, key: &str) -> bool {
+        let settings = self.houses.get(key);
+        let active = self.ai_on.get(key).copied().unwrap_or(false);
+        if settings.is_some_and(|s| s.passive) || (settings.is_none() && !active) {
+            return false;
+        }
+        let delay = self.team_delays[self.difficulty.ai_row()].max(1);
+        let due = self.next_tick.get(key).copied()
+            .unwrap_or_else(|| settings.map_or(0, |s| delay.saturating_add(s.phase)));
+        if frame < due {
+            return false;
+        }
+        let next = frame.saturating_add(delay);
+        if let Some(deadline) = self.next_tick.get_mut(key) {
+            *deadline = next;
+        } else {
+            self.next_tick.insert(key.to_owned(), next);
+        }
+        // The ratio test precedes the trigger switch, even with an empty catalog.
+        let ratio = self.ratio.get(key).copied().unwrap_or(100).max(0) as u32;
+        battle.next_ai_choice(1..=100) <= ratio && active
+    }
+
     /// Run due houses; returns CreateTeam picks (also stored in `self.picks`).
     ///
     /// `house_order` / `house_slots` are parallel: already-normalized names and their
     /// population slots. Slots drive ownership counts; names keep control-surface maps.
     pub(crate) fn pick(
         &mut self,
+        battle: &mut Battle,
         tick: u32,
         house_order: &[String],
         house_slots: &[usize],
@@ -674,7 +703,6 @@ impl HouseAi {
             }
         }
         let row = self.difficulty.ai_row();
-        let delay = self.team_delays[row].max(1);
         let total_cap = self.total_cap[row];
         let min_def = self.min_defense[row];
         let max_def = self.max_defense[row];
@@ -683,30 +711,10 @@ impl HouseAi {
             if house_key.is_empty() {
                 continue;
             }
-            let settings = self.houses.get(house_key);
-            let active = self.ai_on.get(house_key).copied().unwrap_or(false);
-            if settings.is_some_and(|h| h.passive) || (settings.is_none() && !active) {
-                continue;
-            }
-            // The initial phase belongs to the house, independent of actions 74–76.
-            let due = self
-                .next_tick
-                .get(house_key)
-                .copied()
-                .unwrap_or_else(|| settings.map_or(0, |h| delay.saturating_add(h.phase)));
-            if tick < due {
-                continue;
-            }
-            let next = tick.saturating_add(delay);
-            if let Some(due) = self.next_tick.get_mut(house_key) {
-                *due = next;
-            } else {
-                self.next_tick.insert(house_key.clone(), next);
-            }
-
-            let ratio = self.ratio.get(house_key).copied().unwrap_or(100);
-            let roll = self.rand_inclusive(1, 100);
-            if !active || roll > ratio.max(0) as u32 {
+            let admitted = self.houses.get_mut(house_key)
+                .and_then(|house| house.admitted_frame.take()) == Some(tick);
+            // Script-only houses can enter recruitment without a production pass.
+            if !admitted && !self.ratio_allows_team(battle, tick, house_key) {
                 continue;
             }
 
@@ -780,7 +788,7 @@ impl HouseAi {
                 self.eligible.push(ti);
             }
 
-            if let Some(sel) = self.select_weighted() {
+            if let Some(sel) = self.select_weighted(battle) {
                 let trigger = &self.triggers[sel];
                 let teams = [Some(&trigger.primary_team), trigger.secondary_team.as_ref()];
                 for team_id in teams.into_iter().flatten() {
@@ -840,6 +848,9 @@ impl HouseAi {
             return;
         };
         let player = map.get("Basic").and_then(|e| entry(e, "Player"));
+        let countries = rules
+            .and_then(|index| index.get("Countries"))
+            .unwrap_or_default();
         let sides = rules
             .and_then(|index| index.get("Sides"))
             .or_else(|| map.get("Sides"));
@@ -849,9 +860,7 @@ impl HouseAi {
                 continue;
             }
             let fields = map.get(&key).unwrap_or_default();
-            let country = entry(fields, "Country")
-                .map(normalize)
-                .unwrap_or_else(|| key.clone());
+            let country = normalize(crate::rules::house_country(entry(fields, "Country"), countries));
             let country_field = |field: &str| {
                 map.get(&country)
                     .and_then(|e| entry(e, field))
@@ -876,6 +885,7 @@ impl HouseAi {
                     side,
                     phase: (ordinal as u32).saturating_mul(HOUSE_PHASE_TICKS),
                     passive,
+                    admitted_frame: None,
                 },
             );
         }
@@ -1056,7 +1066,7 @@ impl HouseAi {
         true
     }
 
-    fn select_weighted(&mut self) -> Option<usize> {
+    fn select_weighted(&self, battle: &mut Battle) -> Option<usize> {
         // Walk the authored order twice. Keep the accumulator at the same
         // 32-bit width as the random draw, including sums crossing its boundary.
         let mut priority = false;
@@ -1074,7 +1084,7 @@ impl HouseAi {
         if total == 0 {
             return None;
         }
-        let roll = self.rand_inclusive(1, total);
+        let roll = battle.next_ai_choice(1..=total);
         let mut sum = 0_u32;
         for &ti in &self.eligible {
             let weight = self.triggers[ti].record.weight as u32;
@@ -1088,20 +1098,7 @@ impl HouseAi {
         None
     }
 
-    /// Inclusive range `1..=upper` (or `0` when upper is 0).
-    fn rand_inclusive(&mut self, lo: u32, hi: u32) -> u32 {
-        if hi <= lo {
-            return lo;
-        }
-        // xorshift32
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = if x == 0 { 0xC1A1 } else { x };
-        let span = hi.saturating_sub(lo).saturating_add(1);
-        lo.saturating_add(x % span)
-    }
+
 }
 
 fn parse_trigger(
@@ -1406,6 +1403,7 @@ mod tests {
 
     #[test]
     fn campaign_timer_uses_map_delay_house_order_and_independent_switches() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         let row =
             format!("pick,team,country,0,-1,<none>,{hex},50.000000,1.0,100.0,1,0,2,0,<none>,0,1,0");
@@ -1441,27 +1439,28 @@ mod tests {
         let slots = [0, 1];
         ai.set_ai_triggers("North", true);
         ai.set_ai_triggers("Player", true);
-        assert!(ai.pick(179, &houses, &slots).is_empty());
+        assert!(ai.pick(&mut battle, 179, &houses, &slots).is_empty());
         assert!(!ai.next_tick.contains_key("PLAYER"));
         assert!(!ai.next_tick.contains_key("NORTH"));
         assert!(
-            ai.pick(180, &houses, &slots).is_empty(),
+            ai.pick(&mut battle, 180, &houses, &slots).is_empty(),
             "map ratio is zero"
         );
         ai.set_ai_ratio("North", 100);
-        assert!(ai.pick(184, &houses, &slots).is_empty());
-        assert_eq!(ai.pick(185, &houses, &slots)[0].house, "NORTH");
+        assert!(ai.pick(&mut battle, 184, &houses, &slots).is_empty());
+        assert_eq!(ai.pick(&mut battle, 185, &houses, &slots)[0].house, "NORTH");
         ai.set_ai_triggers("North", false);
-        assert!(ai.pick(190, &houses, &slots).is_empty());
+        assert!(ai.pick(&mut battle, 190, &houses, &slots).is_empty());
         ai.set_ai_triggers("North", true);
-        assert!(ai.pick(191, &houses, &slots).is_empty());
-        assert_eq!(ai.pick(195, &houses, &slots).len(), 1);
+        assert!(ai.pick(&mut battle, 191, &houses, &slots).is_empty());
+        assert_eq!(ai.pick(&mut battle, 195, &houses, &slots).len(), 1);
         ai.set_difficulty(AiDifficulty::Hard);
-        assert!(ai.pick(200, &houses, &slots).is_empty(), "normal only");
+        assert!(ai.pick(&mut battle, 200, &houses, &slots).is_empty(), "normal only");
     }
 
     #[test]
     fn profile_controls_mixed_team_defense_admission() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         for (primary, secondary, expected_all, expected_any) in [
             ("patrol", "raid", 0, 2),
@@ -1487,7 +1486,7 @@ mod tests {
                 let (mut ai, _, _) = fresh_ai(&map);
                 ai.set_require_both_defense_teams(require_both);
                 ai.set_ai_triggers("North", true);
-                assert_eq!(ai.pick(0, &["NORTH".into()], &[0]).len(), expected);
+                assert_eq!(ai.pick(&mut battle, 0, &["NORTH".into()], &[0]).len(), expected);
             }
         }
     }
@@ -1520,7 +1519,62 @@ mod tests {
     }
 
     #[test]
+    fn missing_country_uses_type_zero_for_side_and_team_eligibility() {
+        let rules = sections(&[
+            ("Countries", &[("0", "First"), ("1", "Civil")]),
+            ("Sides", &[("East", "Civil"), ("West", "First")]),
+            ("First", &[("Side", "West")]),
+            ("Civil", &[("Side", "East"), ("MultiplayPassive", "yes")]),
+        ]);
+        let map = sections(&[
+            ("General", &[("TeamDelays", "7,7,7")]),
+            ("Houses", &[("0", "Civil"), ("1", "Other"), ("2", "Blank"), ("3", "Unknown")]),
+            ("Other", &[("Country", "Civil")]),
+            ("Blank", &[("Country", " ")]),
+            ("Unknown", &[("Country", "Unregistered")]),
+        ]);
+        let mut ai = HouseAi::new(&map, Some(&rules), &mut HashMap::new(), &mut Vec::new());
+        for name in ["CIVIL", "BLANK", "UNKNOWN"] {
+            assert_eq!(ai.houses[name].country, "FIRST");
+            assert_eq!(ai.houses[name].side, Some(1));
+            assert!(!ai.houses[name].passive);
+        }
+        assert!(ai.houses["OTHER"].passive);
+        assert_eq!(ai.houses["OTHER"].side, Some(0));
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
+        let mut expected = Battle::new(1, 1, vec![], vec![false]);
+        ai.visit_team_clock(&mut battle, 7, "CIVIL");
+        ai.visit_team_clock(&mut battle, 7 + HOUSE_PHASE_TICKS, "OTHER");
+        expected.next_ai_choice(1..=100);
+        assert_eq!(battle.save_stamp(), expected.save_stamp());
+    }
+
+    #[test]
+    fn team_clock_uses_one_shared_ratio_test_even_when_disabled() {
+        let map = sections(&[
+            ("Houses", &[("0", "Player"), ("1", "North")]),
+            ("Basic", &[("Player", "Player")]),
+            ("General", &[("TeamDelays", "7,7,7")]),
+        ]);
+        let (mut ai, _, _) = fresh_ai(&map);
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
+        let mut expected = Battle::new(1, 1, vec![], vec![false]);
+        let names: [String; 2] = ["PLAYER".into(), "NORTH".into()];
+        let due = HOUSE_PHASE_TICKS + 7;
+        for frame in [7, due - 1, due, due + 1, due + 7] {
+            ai.visit_team_clock(&mut battle, frame, &names[0]);
+            ai.visit_team_clock(&mut battle, frame, &names[1]);
+            if frame == due || frame == due + 7 {
+                expected.next_ai_choice(1..=100);
+            }
+            assert!(ai.pick(&mut battle, frame, &names, &[0, 1]).is_empty());
+            assert_eq!(battle.save_stamp(), expected.save_stamp());
+        }
+    }
+
+    #[test]
     fn priority_band_uses_integer_draw_weights_and_requires_positive_total() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let csv = trigger_csv("team", "north", -1, "<none>");
         let priority = csv.replace(",50,0,100,", ",5000.50,1.0,6000.0,");
         let regular = csv.replace(",50,0,100,", ",5001.0,1.0,6000.0,");
@@ -1536,13 +1590,13 @@ mod tests {
         )]));
         ai.eligible.extend([0, 1, 2]);
         for _ in 0..16 {
-            assert_eq!(ai.select_weighted(), Some(1));
+            assert_eq!(ai.select_weighted(&mut battle), Some(1));
         }
         ai.eligible.clear();
         ai.eligible.push(3);
-        let seed = ai.rng;
-        assert_eq!(ai.select_weighted(), None);
-        assert_eq!(ai.rng, seed);
+        let seed = battle.save_stamp();
+        assert_eq!(ai.select_weighted(&mut battle), None);
+        assert_eq!(battle.save_stamp(), seed);
     }
 
     #[test]
@@ -1564,6 +1618,7 @@ mod tests {
 
     #[test]
     fn parses_enable_and_picks_when_house_owns() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         let csv = format!(
             "n,atkTeam,SOVIETS,0,1,E1,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
@@ -1603,7 +1658,7 @@ mod tests {
         ai.observe_house("GREECE", HouseObs::default());
         let houses = vec!["SOVIETS".into(), "GREECE".into()];
         let slots = vec![0usize, 1];
-        let picks = ai.pick(0, &houses, &slots);
+        let picks = ai.pick(&mut battle, 0, &houses, &slots);
         assert_eq!(picks.len(), 1);
         assert_eq!(picks[0].team_id, "ATKTEAM");
         assert_eq!(picks[0].house, "SOVIETS");
@@ -1624,6 +1679,7 @@ mod tests {
 
     #[test]
     fn weight_priority_beats_lower_weights() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         let low = format!(
             "n,lowTeam,SOVIETS,0,-1,<none>,{hex},10,0,100,0,0,0,0,<none>,1,1,1"
@@ -1645,13 +1701,14 @@ mod tests {
         ai.observe_house("SOVIETS", HouseObs::default());
         let houses = vec!["SOVIETS".into(), "GREECE".into()];
         let slots = vec![0usize, 1];
-        let picks = ai.pick(0, &houses, &slots);
+        let picks = ai.pick(&mut battle, 0, &houses, &slots);
         assert_eq!(picks.len(), 1);
         assert_eq!(picks[0].team_id, "HITEAM");
     }
 
     #[test]
     fn team_max_uses_reserved_not_house_total() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         let csv = format!(
             "n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
@@ -1678,12 +1735,12 @@ mod tests {
         );
         let houses = vec!["SOVIETS".into(), "GREECE".into()];
         let slots = vec![0usize, 1];
-        assert_eq!(ai.pick(0, &houses, &slots).len(), 1);
+        assert_eq!(ai.pick(&mut battle, 0, &houses, &slots).len(), 1);
         ai.next_tick.insert("SOVIETS".into(), 0);
         ai.clear_team_reserved();
         ai.add_team_reserved("ATKTEAM", 1);
         assert!(
-            ai.pick(1, &houses, &slots).is_empty(),
+            ai.pick(&mut battle, 1, &houses, &slots).is_empty(),
             "Max=1 blocks when this TeamType is already reserved"
         );
     }
@@ -1715,6 +1772,7 @@ mod tests {
 
     #[test]
     fn forced_defense_full_blocks_defense_after_cap_eviction() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         let def = format!(
             "n,defTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,1,0,<none>,1,1,1"
@@ -1750,13 +1808,14 @@ mod tests {
         );
         let houses = vec!["SOVIETS".into(), "GREECE".into()];
         let slots = vec![0usize, 1];
-        let picks = ai.pick(0, &houses, &slots);
+        let picks = ai.pick(&mut battle, 0, &houses, &slots);
         assert_eq!(picks.len(), 1, "freed slot should admit a non-defense team");
         assert_eq!(picks[0].team_id, "ATKTEAM");
     }
 
     #[test]
     fn switches_off_until_ai_triggers_begin() {
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
         let csv = format!(
             "n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
@@ -1773,12 +1832,12 @@ mod tests {
         ai.observe_house("SOVIETS", HouseObs::default());
         let houses = vec!["SOVIETS".into(), "GREECE".into()];
         let slots = vec![0usize, 1];
-        assert!(ai.pick(0, &houses, &slots).is_empty());
+        assert!(ai.pick(&mut battle, 0, &houses, &slots).is_empty());
         ai.set_ai_triggers("Soviets", true);
-        assert_eq!(ai.pick(0, &houses, &slots).len(), 1);
+        assert_eq!(ai.pick(&mut battle, 0, &houses, &slots).len(), 1);
         ai.set_ai_triggers("Soviets", false);
         // next_tick still in future from prior pick — force due.
         ai.next_tick.insert("SOVIETS".into(), 0);
-        assert!(ai.pick(10_000, &houses, &slots).is_empty());
+        assert!(ai.pick(&mut battle, 10_000, &houses, &slots).is_empty());
     }
 }

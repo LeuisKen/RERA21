@@ -226,6 +226,10 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return false;
         };
+        // During freefall only an actual landing stance may be requested.
+        if self.parachuting_at(i) && !self.toggle_stance_eligible_for(side, i) {
+            return false;
+        }
         // Area-fire radiation deployers share Deploy / DeploySelected entry points.
         if self.can_toggle_rad_deploy_for(side, i) {
             return self.toggle_rad_deploy_for(side, id);
@@ -257,6 +261,15 @@ impl Battle {
         self.agents[i].order = Order::Idle;
         self.agents[i].retaliate = false;
         self.agents[i].maneuver = Maneuver::None;
+        if self.parachuting_at(i) {
+            if let Some(stance) = self.agents[i].stance.as_mut() {
+                // A repeated command replaces the pending mission. The weapon
+                // and animation do not change until this passenger touches down.
+                stance.landing = true;
+                return true;
+            }
+            return false;
+        }
         if self.deploys_to_land(i) {
             self.agents[i].ground_guard = None;
         }
@@ -854,6 +867,64 @@ mod tests {
         [
             anim[0], anim[1], anim[2], anim[3], anim[4], anim[5], anim[6],
         ]
+    }
+
+    fn falling_infantry() -> Battle {
+        let mut b = Battle::new(16, 12, vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)], open_map(16, 12));
+        b.set_campaign(true);
+        let mut reports = b.board_airlift(1);
+        assert!(b.release_paratrooper(
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4), crate::battle::MOBILITY_LAND,
+            4, 450, false, &mut reports,
+        ).is_some());
+        ready_brace(&mut b, 2);
+        b
+    }
+
+    #[test]
+    fn falling_move_has_feedback_but_only_steps_after_touchdown() {
+        let mut b = falling_infantry();
+        assert_eq!(b.order_move(&[2], 9, 4, false), 1);
+        for height in [240, 1] {
+            assert!(b.advance_paratrooper(2, height));
+            b.tick();
+            assert_eq!((b.units[1].x, b.units[1].y), (3, 4));
+            assert!(b.player_order_target(2).is_some());
+        }
+        assert!(!b.advance_paratrooper(2, 0));
+        b.tick();
+        assert_ne!((b.units[1].x, b.units[1].y), (3, 4));
+    }
+
+    #[test]
+    fn falling_move_can_be_stopped_before_touchdown() {
+        let mut b = falling_infantry();
+        assert_eq!(b.order_move(&[2], 9, 4, false), 1);
+        assert_eq!(b.order_stop(&[2]), 1);
+        assert!(b.player_order_target(2).is_none());
+        assert!(!b.advance_paratrooper(2, 0));
+        b.tick();
+        assert_eq!((b.units[1].x, b.units[1].y), (3, 4));
+        assert!(!b.is_deployed(2));
+    }
+
+    #[test]
+    fn falling_deploy_survives_stop_but_move_replaces_it() {
+        let mut b = falling_infantry();
+        assert!(b.toggle_stance(2));
+        assert!(b.landing_for_deploy(1));
+        assert_eq!(b.order_move(&[2], 9, 4, false), 1);
+        assert!(!b.landing_for_deploy(1));
+        assert!(b.toggle_stance(2));
+        assert!(b.player_order_target(2).is_none());
+        b.tick();
+        assert!(b.toggle_stance(2));
+        assert_eq!(b.order_stop(&[2]), 1);
+        assert!(b.landing_for_deploy(1));
+        assert!(!b.is_deployed(2));
+        assert!(!b.advance_paratrooper(2, 0));
+        assert!(b.is_deployed(2));
+        assert!(!b.landing_for_deploy(1));
     }
 
     #[test]

@@ -307,7 +307,7 @@ impl Battle {
         span.tail = span.age.saturating_sub(BAND).min(span.front);
         let active = span.tail < span.front;
         let (span, decaying) = if active { (*span, *released) } else { (prior, prior_released) };
-        let effects = self.warhead_effects(round.from_id, round.slot);
+        let effects = self.flight_effects(round);
         let mut previous = surface_cell(span.origin);
         // A stopped emitter no longer energises cells behind its trailing edge.
         let start = if decaying { span.tail.max(1) } else { 1 };

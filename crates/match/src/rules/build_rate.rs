@@ -10,7 +10,7 @@ const Q16: i64 = 1 << 16;
 const Q16_BITS: u32 = 16;
 /// MultipleFactory power base after Q16: floor to 6 decimal places (1e-6 units).
 const MICRO: i64 = 1_000_000;
-const CHARGE_STEP: u32 = 54;
+const CHARGE_STEP: u32 = BuildRate::STAGES;
 use super::MAX_TECHNOS;
 const TYPE_LISTS: [&str; 4] = [
     "InfantryTypes",
@@ -41,6 +41,8 @@ pub struct BuildRate {
 }
 
 impl BuildRate {
+    pub(crate) const STAGES: u32 = 54;
+
     /// `Some` only when General.BuildSpeed parses to a finite value `> 0`.
     pub(super) fn new(lookup: &SectionIndex<'_>) -> Option<Self> {
         let speed_raw = lookup.value("General", "BuildSpeed").unwrap_or("");
@@ -87,7 +89,7 @@ impl BuildRate {
 
     /// Queue-head charge period T in simulation ticks.
     ///
-    /// `T = max(54, floor(cost·0.9·BuildSpeed·BuildTimeMultiplier·MultipleFactory^(n−1)·wall / M / 54)·54)`.
+    /// `T = 54 · clamp(floor(cost·0.9·BuildSpeed·BuildTimeMultiplier·MultipleFactory^(n−1)·wall / M / 54), 1, 255)`.
     /// Free (`cost == 0`) items always take 54 ticks. `factories` is clamped to at least 1.
     pub fn charge_ticks(
         &self,
@@ -128,7 +130,7 @@ impl BuildRate {
             return CHARGE_STEP;
         }
 
-        let max_segments = i128::from(u32::MAX / CHARGE_STEP);
+        let max_segments = i128::from(u8::MAX);
         let segments = (num / den).clamp(0, max_segments) as u32;
         segments.saturating_mul(CHARGE_STEP).max(CHARGE_STEP)
     }
@@ -593,7 +595,7 @@ mod tests {
         let huge_cost = rate.charge_ticks("X", u32::MAX, 1, 100, 100);
         assert_eq!(huge_cost % 54, 0);
         assert!(huge_cost >= 54);
-        assert!(huge_cost <= u32::MAX - (u32::MAX % 54));
+        assert_eq!(huge_cost, 54 * 255);
 
         // MultipleFactory > 1 with huge n saturates instead of panicking.
         let fast = rate_with(

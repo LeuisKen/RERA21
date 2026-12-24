@@ -118,6 +118,7 @@ enum TrackMode {
     List(usize),
 }
 enum Command {
+    ServiceEffects,
     Play(Play),
     Position(Play),
     StopAt(Origin),

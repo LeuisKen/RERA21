@@ -5,6 +5,8 @@ use super::*;
 use crate::art::{KIND_INFANTRY, SpritePose};
 use rera21_match::battle::support::DescentView;
 
+const CANOPY_HEIGHT: u32 = 75;
+
 #[derive(Default)]
 pub(super) struct Airborne {
     canopy_name: Option<String>,
@@ -15,14 +17,13 @@ pub(super) struct Airborne {
 }
 
 /// Ground contact releases the animation loop. Continue at its current
-/// frame and timer phase, independently of the now controllable infantry.
+/// frame and timer phase while still attached to the passenger.
 struct Folding {
     clip: Rc<Clip>,
     start: u32,
     contact: u32,
     frame: usize,
-    cell: (i32, i32),
-    spot: u8,
+    passenger: u32,
 }
 
 fn released_frame(start: u32, contact: u32, first: usize, delay: u32, now: u32) -> Option<usize> {
@@ -114,8 +115,7 @@ impl Art {
                 start: d.start,
                 contact: d.end,
                 frame: cycle.frame(u64::from(step)),
-                cell: (d.x, d.y),
-                spot: d.spot,
+                passenger: d.id,
             };
             if canopy.current(now).is_some() {
                 fx.folding.push(canopy);
@@ -126,23 +126,24 @@ impl Art {
     pub(crate) fn paint_grounded_canopies(
         &mut self,
         c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
+        poses: &[crate::motion::Pose],
         now: u32,
     ) {
         let fx = &mut self.effects;
         for p in &fx.airborne.folding {
-            if let Some(frame) = p.current(now) {
-                let ((x, y), _) =
-                    crate::motion::infantry_projection(land, p.cell, 0., offset(p.spot), 75);
+            // Sample the same visible, interpolated foot as the walking sprite.
+            if let Some(frame) = p.current(now)
+                && let Ok(index) = poses.binary_search_by_key(&p.passenger, |pose| pose.id)
+            {
+                let pose = &poses[index];
                 paint(
                     c,
                     &mut fx.drawn,
                     &p.clip,
                     p.start,
                     frame,
-                    556 + x - cam.0,
-                    480 + y - cam.1,
+                    pose.x,
+                    pose.y - crate::motion::air_lift(CANOPY_HEIGHT),
                 );
             }
         }
@@ -165,7 +166,7 @@ impl Art {
     }
 
     /// Enemy vehicles already have a targetable body in the flight pass.
-    /// Draw a local hull with that same rasterizer without adding a pick target.
+    /// Draw the local hull once. Picking still uses the shared passenger pose.
     fn paint_dropped_vehicle(
         &mut self,
         c: &mut Canvas,
@@ -305,7 +306,7 @@ impl Art {
             let fx = &mut self.effects;
             if let Some(Some((clip, cycle))) = fx.airborne.canopies.get(&team) {
                 // The canopy follows a point above the passenger's feet.
-                let (x, y) = position(height.saturating_add(75));
+                let (x, y) = position(height.saturating_add(CANOPY_HEIGHT));
                 let frame = cycle.frame(u64::from(age / steps_per_frame(clip.rate)));
                 paint(c, &mut fx.drawn, clip, d.start, frame, x, y);
             }

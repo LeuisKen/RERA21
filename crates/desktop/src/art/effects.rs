@@ -5,6 +5,7 @@ pub(crate) use debris::LossArt;
 mod detail;
 pub(super) mod hidden;
 mod falling;
+mod running;
 mod impacts;
 mod paradrop;
 mod particles;
@@ -36,6 +37,7 @@ struct Cel {
 struct Clip {
     name: String,
     full_light: bool,
+    running_frames: u16,
     above_fog: bool,
     bytes: Vec<u8>,
     palette: Palette,
@@ -174,6 +176,7 @@ impl Clip {
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             bounds,
+            running_frames: running::bank_width(ini, name, count),
             name: name.to_owned(),
             // The alternate unit palette has a single shade. It remains at
             // native brightness even for animations that sample ground light.
@@ -437,6 +440,7 @@ pub(super) struct Effects {
     vehicle_blasts: Vec<Playing>,
     ground: Vec<Playing>,
     infantry_bodies: Vec<Playing>,
+    runners: Vec<running::Runner>,
     active: Vec<Playing>,
     top: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
@@ -593,6 +597,7 @@ impl Art {
         self.effects.vehicle_blasts.retain(keep);
         self.effects.ground.retain(keep);
         self.effects.infantry_bodies.retain(keep);
+        self.effects.runners.retain(|r| r.alive(now));
         self.effects.active.retain(keep);
         self.effects.top.retain(keep);
         self.effects.wakes.expire(now);
@@ -932,6 +937,16 @@ impl Art {
                 animation_age: 0,
                 delay: 0,
             };
+            if playing.clip.running_frames > 0
+                && let (Some(land), Some(position)) = (land, playing.origin)
+                && matches!(event.kind, CombatVisualKind::InfantryDeath { .. }
+                    | CombatVisualKind::InfantryDeathClip { .. })
+            {
+                self.effects.runners.push(running::Runner::new(
+                    playing.clip, event, position, land,
+                ));
+                return;
+            }
             match event.kind {
                 CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
                 | CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
@@ -1015,6 +1030,7 @@ impl Art {
         let fx = &mut self.effects;
         fx.falling
             .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now, light));
+        fx.runners.retain(|r| r.paint(c, &mut fx.drawn, land, cam, now, light));
         fx.active
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }

@@ -170,6 +170,7 @@ impl Battle {
             edge_1000: 1000,
             affects_allies: false,
             slot: parent.slot,
+            payload_id: split.payload_id,
             infantry_death: split.infantry_death,
             collision,
             wall: false,

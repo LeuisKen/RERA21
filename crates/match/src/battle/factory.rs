@@ -260,6 +260,24 @@ impl Default for Factory {
 }
 
 impl Factory {
+    pub(super) fn stamp_production(&self, state: &mut rera21_sim::battle::SyncStamp) {
+        for queue in &self.tabs {
+            state.word(u32::from(queue.paused));
+            state.word(queue.items.len() as u32);
+            for job in &queue.items {
+                state.word(job.type_id.len() as u32);
+                for byte in job.type_id.bytes() {
+                    state.word(u32::from(byte));
+                }
+                state.word(job.cost);
+                state.word(job.total);
+                state.word(job.remaining);
+                state.word(u32::from(job.ready));
+                job.billing.stamp(state);
+            }
+        }
+    }
+
     pub(super) fn new(faction: u8) -> Self {
         Self {
             faction: faction.min(2),
@@ -552,8 +570,9 @@ impl Factory {
         };
         // Paused head of the same type: resume without charging (even if full / poor).
         if self.tabs[qi].paused {
-            if let Some(head) = self.tabs[qi].head() {
+            if let Some(head) = self.tabs[qi].head_mut() {
                 if eq_id(&head.type_id, type_id) {
+                    head.billing.restart_timer();
                     self.tabs[qi].paused = false;
                     self.apply_enabled(b);
                     return Ok(());
@@ -969,17 +988,6 @@ impl Factory {
         if rules.build_rate.is_none() {
             return;
         }
-        // Resolve cached T before mutably borrowing the job (tabs vs catalog).
-        let charge_ticks = match self.tabs[tab].head() {
-            Some(job) if !job.ready => self
-                .catalog
-                .iter()
-                .find(|c| eq_id(&c.type_id, &job.type_id))
-                .map(|c| c.ticks)
-                .unwrap_or(job.total),
-            Some(_) => return,
-            None => return,
-        };
         let type_id = {
             let Some(job) = self.tabs[tab].head_mut() else {
                 return;
@@ -987,14 +995,12 @@ impl Factory {
             if job.ready {
                 return;
             }
-            let charge = job.billing.advance(job.cost, charge_ticks, b.credits());
+            let charge = job.billing.advance(job.cost, job.total, b.credits());
             if charge > 0 {
                 let _ = b.spend(charge);
             }
-            // Update HUD totals from cached T; billing paid/rem are not reset when T changes.
-            job.total = charge_ticks;
-            job.remaining = job.billing.remaining(job.cost, charge_ticks);
-            if !job.billing.ready(job.cost) {
+            job.remaining = job.billing.remaining(job.total);
+            if !job.billing.ready() {
                 return;
             }
             job.remaining = 0;
@@ -1139,9 +1145,13 @@ impl Factory {
             // The active contract keeps its unpaid balance. Waiting copies
             // have no balance until the preceding item leaves the factory.
             for queue in &mut self.tabs {
-                for job in queue.items.iter_mut().skip(1) {
+                for (index, job) in queue.items.iter_mut().enumerate() {
                     if let Some(item) = rules.get(&job.type_id) {
-                        job.cost = self.prices.price(rules, item);
+                        if index != 0 {
+                            job.cost = self.prices.price(rules, item);
+                        }
+                        job.total = catalog_charge_ticks(rules, item, &producers, output, drain);
+                        job.remaining = job.billing.remaining(job.total);
                     }
                 }
             }
@@ -1159,6 +1169,13 @@ impl Factory {
                 continue;
             };
             card.ticks = catalog_charge_ticks(rules, techno, &producers, output, drain);
+        }
+        // Update queued durations when rates change, outside the per-step charge path.
+        for job in self.tabs.iter_mut().flat_map(|queue| &mut queue.items) {
+            if let Some(item) = rules.get(&job.type_id) {
+                job.total = catalog_charge_ticks(rules, item, &producers, output, drain);
+                job.remaining = job.billing.remaining(job.total);
+            }
         }
     }
 
@@ -6156,7 +6173,8 @@ mod tests {
         for _ in 0..2 {
             factory.build(&mut b, "MTNK").unwrap();
         }
-        for _ in 0..4 {
+        let period = factory.tabs[Q_LAND].head().unwrap().total / 54;
+        for _ in 0..period {
             factory.tick(&mut b, &rules, &mut meta, &mut next);
         }
         factory.pause_build("MTNK").unwrap();
@@ -6220,7 +6238,9 @@ mod tests {
         assert!(!head.ready);
 
         b.grant(50);
-        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        for _ in 0..8 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
         let paid_after = factory.tabs[TAB_STRUCTURES as usize]
             .head()
             .unwrap()
@@ -6292,25 +6312,15 @@ mod tests {
         assert_eq!(total0, 972);
         assert_eq!(rem0, 972);
 
-        // T972: tick1 pays 0 (800/972 floor), rem stays ceil(800*972/800)=972.
+        for _ in 0..17 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            assert_eq!(factory.view().1.unwrap().remaining, 972);
+        }
         factory.tick(&mut b, &rules, &mut meta, &mut next_id);
-        let head1 = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
-        assert_eq!(head1.billing.paid(), 0);
-        assert_eq!(head1.remaining, 972);
-        assert_eq!(factory.view().1.unwrap().remaining, 972);
-
-        // Tick2 cumulative paid 1 → ceil(799*972/800)=971. No alternate-skip.
-        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
-        let head2 = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
-        assert_eq!(head2.billing.paid(), 1);
-        assert_eq!(head2.remaining, 971);
-
-        // Tick3 cumulative paid 2 → ceil(798*972/800)=970.
-        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
-        let head3 = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
-        assert_eq!(head3.billing.paid(), 2);
-        assert_eq!(head3.remaining, 970);
-        assert!(!head3.ready);
+        let head = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
+        assert_eq!(head.billing.paid(), 15);
+        assert_eq!(head.remaining, 954);
+        assert!(!head.ready);
     }
 
     #[test]
@@ -6503,7 +6513,8 @@ mod tests {
         // Defense tab stays capacity-1; a second pill is busy, not a fixture gap.
         assert!(factory.build(&mut b, "GAPILL").is_err());
 
-        for _ in 0..5 {
+        let period = factory.tabs[TAB_STRUCTURES as usize].head().unwrap().total / 54;
+        for _ in 0..period {
             factory.tick(&mut b, &rules, &mut meta, &mut next_id);
         }
         // Both independent heads charge while active.
@@ -6652,7 +6663,7 @@ mod tests {
         assert!(factory.build(&mut b, "GAPOWR").is_ok());
         assert_eq!(factory.view().1.unwrap().total, 486);
 
-        for _ in 0..8 {
+        for _ in 0..9 {
             factory.tick(&mut b, &rules, &mut meta, &mut next_id);
         }
         let paid_one = factory.tabs[TAB_STRUCTURES as usize]
@@ -6663,7 +6674,7 @@ mod tests {
         assert!(paid_one > 0);
         let credits_after_one = b.credits();
 
-        // Second ready yard shortens T; paid/fraction must continue, not reset.
+        // Second ready yard shortens T; paid/stage must continue, not reset.
         seed_building(
             &mut b,
             &rules,
@@ -7120,7 +7131,8 @@ mod tests {
         let mut factory = Factory::new(0);
         factory.refresh(&b, &rules, &meta);
         assert!(factory.build(&mut b, "GAWEAP").is_ok());
-        for _ in 0..6 {
+        let period = factory.tabs[TAB_STRUCTURES as usize].head().unwrap().total / 54;
+        for _ in 0..period {
             factory.tick(&mut b, &rules, &mut meta, &mut next_id);
         }
         let paid = factory.tabs[TAB_STRUCTURES as usize]
@@ -7578,28 +7590,27 @@ mod tests {
             "no fifth HUD tab"
         );
 
-        // Shared balance: with 1 credit, only land bills this tick (land before ship).
-        b.set_economy(1);
+        // Both timers expire together. Only the first whole installment fits.
+        let installment = |i: usize| factory.tabs[i].head().unwrap().cost / 53;
+        let (land, ship) = (installment(Q_LAND), installment(Q_NAVAL));
+        let period = |i: usize| factory.tabs[i].head().unwrap().total / 54;
+        let (land_period, ship_period) = (period(Q_LAND), period(Q_NAVAL));
+        for _ in 0..land_period * ship_period - 1 {
+            b.set_economy(0);
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        b.set_economy(land);
         factory.tick(&mut b, &rules, &mut meta, &mut next_id);
-        assert_eq!(factory.tabs[Q_LAND].head().unwrap().billing.paid(), 1);
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().billing.paid(), land);
         assert_eq!(factory.tabs[Q_NAVAL].head().unwrap().billing.paid(), 0);
         assert_eq!(b.credits(), 0);
-        // Next tick with enough credits: both advance; land still first within the tick.
-        b.set_economy(5);
-        let before = b.credits();
-        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
-        let land_paid = factory.tabs[Q_LAND].head().unwrap().billing.paid();
-        let ship_paid = factory.tabs[Q_NAVAL].head().unwrap().billing.paid();
-        assert!(land_paid > 1, "land billed again");
-        assert!(ship_paid > 0, "ship billed after land");
-        assert_eq!(land_paid + ship_paid, before - b.credits() + 1); // +1 already paid on land
-
-        // Independent pause: land freeze must not stop ship billing.
         assert!(factory.pause_build("MTNK").is_ok());
         let ship_before = factory.tabs[Q_NAVAL].head().unwrap().billing.paid();
         let land_before = factory.tabs[Q_LAND].head().unwrap().billing.paid();
-        b.set_economy(50);
-        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        b.set_economy(ship);
+        for _ in 0..ship_period {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
         assert_eq!(
             factory.tabs[Q_LAND].head().unwrap().billing.paid(),
             land_before,

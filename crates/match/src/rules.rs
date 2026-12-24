@@ -1074,6 +1074,8 @@ pub(super) struct SectionIndex<'a> {
     map: BTreeMap<String, &'a [(String, String)]>,
     /// One-based local ids in the same order as the presentation rows.
     impact_ids: BTreeMap<String, u32>,
+    /// Combat payloads also include warheads with no impact artwork.
+    payload_ids: BTreeMap<String, u32>,
     muzzle_ids: BTreeMap<String, u32>,
     occupant_ids: BTreeMap<String, u32>,
     /// One-based optical weapon ids, stable across normal/elite slot binding.
@@ -1120,7 +1122,18 @@ impl<'a> SectionIndex<'a> {
         }).enumerate().map(|(i, (name, _))| {
             (name.clone(), (muzzle_ids.len() + i + 1) as u32)
         }).collect();
-        Self { map, impact_ids, laser_ids, muzzle_ids, occupant_ids }
+        let mut payload_ids = BTreeMap::new();
+        for entries in map.values() {
+            for (key, value) in *entries {
+                if eq_key(key, "Warhead") && !value.trim().is_empty() && !eq_key(value.trim(), "none") {
+                    payload_ids.insert(normalize_key(value), 0);
+                }
+            }
+        }
+        for (i, id) in payload_ids.values_mut().enumerate() {
+            *id = i as u32 + 1;
+        }
+        Self { map, impact_ids, payload_ids, laser_ids, muzzle_ids, occupant_ids }
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
@@ -2701,6 +2714,22 @@ fn split_list(raw: &str) -> impl Iterator<Item = &str> + Clone {
         let p = part.trim();
         if p.is_empty() { None } else { Some(p) }
     })
+}
+
+/// House identity and team scheduling must resolve the same country. Unknown
+/// or absent values use type zero when a country catalog is available.
+pub(crate) fn house_country<'a>(
+    field: Option<&'a str>,
+    countries: &'a [(String, String)],
+) -> &'a str {
+    let value = field.unwrap_or_default().trim();
+    if countries.is_empty() {
+        return value;
+    }
+    if !value.is_empty() && countries.iter().any(|(_, v)| v.trim().eq_ignore_ascii_case(value)) {
+        return value;
+    }
+    countries[0].1.trim()
 }
 
 pub(super) fn parse_bool(raw: &str, default: bool) -> bool {

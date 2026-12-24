@@ -437,6 +437,7 @@ impl Battle {
             a.ground_guard = Some(super::targeting::GroundGuard::new(rate));
             a.scan.visit = self.tick.saturating_add(1);
         }
+        self.finish_deploy_landing(i);
         let Unit { x, y, .. } = self.units[i];
         self.record_campaign_event(super::CampaignEvent::Touchdown { id, x, y });
         false
@@ -796,7 +797,11 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;
-                self.cancel_deploy_landing(i);
+                // Stop clears navigation. While parachuting, an assigned stance
+                // survives until touchdown unless replaced by a new destination.
+                if !self.parachuting_at(i) {
+                    self.cancel_deploy_landing(i);
+                }
                 self.clear_maneuver(i);
             }
         }

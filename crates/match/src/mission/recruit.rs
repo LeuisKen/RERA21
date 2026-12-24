@@ -706,12 +706,12 @@ impl Recruiter {
             self.ai.observe_house(&house, obs);
         }
 
-        let tick = battle.tick_count();
+        let frame = battle.tick_count().saturating_sub(1);
         // Pick into reusable last_picks via clear+extend (no intermediate Vec clone).
         // Weighted select consumes RNG in house_order sequence — unchanged.
         self.last_picks.clear();
         self.last_picks
-            .extend_from_slice(self.ai.pick(tick, &self.house_order, &self.house_slots));
+            .extend_from_slice(self.ai.pick(battle, frame, &self.house_order, &self.house_slots));
         // Index + clone team_id so queue can mutably borrow self without holding last_picks.
         for i in 0..self.last_picks.len() {
             let team_id = self.last_picks[i].team_id.clone();

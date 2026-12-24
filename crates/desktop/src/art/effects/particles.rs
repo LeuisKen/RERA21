@@ -31,6 +31,7 @@ fn with_opacity(clip: Rc<Clip>, opacity: u8) -> Rc<Clip> {
         return clip;
     }
     Rc::new(Clip {
+        running_frames: 0,
         full_light: clip.full_light,
         above_fog: clip.above_fog,
         name: clip.name.clone(),

@@ -32,6 +32,7 @@ pub struct LaserSplit {
     pub child: u32,
     pub impact_id: u32,
     pub anim: [u8; 16],
+    pub payload_id: u32,
     pub infantry_death: u8,
     pub subject_to_walls: bool,
 }
@@ -728,6 +729,7 @@ mod tests {
                 child: 2,
                 impact_id: 7,
                 anim: [0; 16],
+                payload_id: 0,
                 infantry_death: 4,
                 minimum_256: 0,
                 subject_to_walls: false,

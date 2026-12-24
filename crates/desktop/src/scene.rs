@@ -236,7 +236,7 @@ pub fn draw(
     };
     art.paint_chrono_source(c, lib, land, cam, placement, snap.tick);
     art.paint_combat(c, land, cam, snap.tick, light);
-    art.paint_grounded_canopies(c, land, cam, snap.tick);
+    art.paint_grounded_canopies(c, poses, snap.tick);
     if let BattleResponse::State { descents: Some(drops), .. } = state {
         art.paint_descents(c, lib, land, cam, snap.tick, drops);
     }
@@ -483,7 +483,9 @@ fn draw_units<'a>(
         }
     }
     for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
-        if unit.kind == KIND_INFANTRY && session.is_some_and(|s| s.parachuting(unit.id)) {
+        if (unit.kind == KIND_INFANTRY || unit.side == SIDE_PLAYER)
+            && session.is_some_and(|s| s.parachuting(unit.id))
+        {
             continue;
         }
         let sprite = flight_pose(art, session, unit, pose);
@@ -562,7 +564,10 @@ fn draw_units<'a>(
             air_pending = false;
         }
         let mut flash = pose.flash_q8;
-        if let Some((mark, age)) = session.and_then(|s| UnitMark::from_visible(s, unit, pose)) {
+        let descending = unit.air_height != 0 && session.is_some_and(|s| s.parachuting(unit.id));
+        if !(descending && unit.side == SIDE_PLAYER)
+            && let Some((mark, age)) = session.and_then(|s| UnitMark::from_visible(s, unit, pose))
+        {
             flash = flash.max(art.pips.highlight(age));
             markers.status.push(StatusMark::Rank(mark));
         }
@@ -573,9 +578,7 @@ fn draw_units<'a>(
 
         // The descent pass owns this passenger's body and shadow. Retain
         // the projected hit target without painting a second flying sprite.
-        if unit.kind == KIND_INFANTRY && unit.air_height != 0
-            && session.is_some_and(|s| s.parachuting(unit.id))
-        {
+        if descending && (unit.kind == KIND_INFANTRY || unit.side == SIDE_PLAYER) {
             if land.in_playable(unit.x, unit.y) {
                 hover.ground_from(index, order, (1, 1), (pose.x, pose.y));
             }

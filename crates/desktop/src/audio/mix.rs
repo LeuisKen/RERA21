@@ -134,6 +134,7 @@ pub(super) struct Mixer {
     bank: Bank,
     settings: Settings,
     active: Vec<Playing>,
+    pending: Vec<Play>,
     speech: Speech,
     random: Random,
     music: Option<Music>,
@@ -162,6 +163,7 @@ impl Mixer {
             settings,
             current,
             active: Vec::new(),
+            pending: Vec::new(),
             random: Random(37817220239),
             music: None,
             mode: TrackMode::Stop,
@@ -403,9 +405,32 @@ impl Mixer {
     }
     pub fn handle(&mut self, cmd: Command) {
         match cmd {
-            Command::Play(p) => self.start(p),
-            Command::StopAt(origin) => self.stop_origin(origin),
+            Command::Play(p) => {
+                let spec = &self.catalog.specs[p.id];
+                // Single-instance interruptible one-shots supersede an earlier
+                // request for the same sound before the next sound service.
+                if spec.bus == Bus::Effects && spec.interrupt && spec.limit == 1 && !spec.repeat {
+                    if let Some(queued) = self.pending.iter_mut().find(|q| q.id == p.id) {
+                        *queued = p;
+                    } else {
+                        self.pending.push(p);
+                    }
+                } else {
+                    self.start(p);
+                }
+            }
+            Command::ServiceEffects => {
+                for i in 0..self.pending.len() {
+                    self.start(self.pending[i]);
+                }
+                self.pending.clear();
+            }
+            Command::StopAt(origin) => {
+                self.pending.retain(|q| q.origin != origin);
+                self.stop_origin(origin);
+            }
             Command::Clear => {
+                self.pending.clear();
                 self.active.clear();
                 self.speech.clear();
                 self.movie = None;
@@ -433,6 +458,11 @@ impl Mixer {
                 }
             }
             Command::Position(p) => {
+                for q in &mut self.pending {
+                    if q.origin == p.origin && q.id == p.id {
+                        *q = p;
+                    }
+                }
                 for v in &mut self.active {
                     if v.play.origin == p.origin && v.play.id == p.id {
                         v.play = p;
@@ -626,6 +656,24 @@ mod mounted {
                 Settings::default(),
                 current.clone(),
             );
+            let up = catalog.sound("CreditUp").unwrap();
+            let down = catalog.sound("CreditDown").unwrap();
+            for id in [up, up, down, up] {
+                m.handle(Command::Play(Play::ui(id)));
+            }
+            assert_eq!(m.pending.len(), 2);
+            assert!(m.active.is_empty());
+            m.handle(Command::ServiceEffects);
+            assert_eq!(m.active.len(), 2);
+            assert!(m.pending.is_empty());
+            m.handle(Command::Play(Play::ui(up)));
+            m.handle(Command::Clear);
+            m.handle(Command::ServiceEffects);
+            assert!(m.active.is_empty());
+            m.handle(Command::Play(Play::ui(up)));
+            m.handle(Command::StopAt(Origin::Ui));
+            m.handle(Command::ServiceEffects);
+            assert!(m.active.is_empty());
             let voice = catalog.sound("GIMove").unwrap();
             let click = catalog
                 .sound("PlanningModeAdd")

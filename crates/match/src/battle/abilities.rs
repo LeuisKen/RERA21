@@ -155,6 +155,7 @@ impl SessionAbilities {
                 })
             });
             battle.set_laser_profiles(&rules.weapons.lasers, support);
+            battle.set_projectile_payloads(&rules.weapons.payloads);
             session.apply_combat_damage(battle, rules);
             session.bind_mutation(battle, rules, Some((0, rules.mutation_duration())));
             session.apply_open_topped_combat(battle, rules);

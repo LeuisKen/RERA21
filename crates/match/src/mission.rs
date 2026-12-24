@@ -759,11 +759,18 @@ impl Mission {
 
     /// Reset the campaign script RNG once per mission load / replay.
     ///
-    /// Forwards to `scripted.set_script_seed` and seeds House AI weight rolls.
-    /// Never re-seeds per member or per script line.
+    /// Team production draws belong to the battle, not the script interpreter.
     pub(crate) fn set_script_seed(&mut self, seed: u32) {
         self.scripted.set_script_seed(seed);
-        self.recruits.ai_mut().set_seed(seed);
+    }
+
+    pub(crate) fn visit_team_clock(
+        &mut self,
+        battle: &mut rera21_sim::battle::Battle,
+        frame: u32,
+        house: &str,
+    ) {
+        self.recruits.ai_mut().visit_team_clock(battle, frame, house);
     }
 
     /// Refresh House AI economy / power observation for one house (battle loop).

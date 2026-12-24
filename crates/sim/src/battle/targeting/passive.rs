@@ -143,6 +143,11 @@ impl Battle {
     pub(in crate::battle) fn stamp_mission_visits(&self, state: &mut super::super::SyncStamp) {
         for (i, a) in self.agents.iter().enumerate() {
             let scan = &a.scan;
+            state.word(u32::from(a.commissioned));
+            if a.stance.is_some() {
+                state.word(u32::from(self.landing_for_deploy(i)));
+                state.word(u32::from(self.is_braced(i)));
+            }
             state.word(scan.next);
             state.word(scan.visit);
             state.word(scan.pending);

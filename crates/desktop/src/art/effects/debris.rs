@@ -533,6 +533,7 @@ mod tests {
 
     fn marker(name: &str) -> Rc<Clip> {
         Rc::new(Clip {
+            running_frames: 0,
             full_light: true,
             above_fog: false,
             name: name.to_owned(),

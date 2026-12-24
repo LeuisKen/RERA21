@@ -1324,6 +1324,7 @@ EliteOccupyWeapon=Sharp"
                 image: Image::new(1, 1, vec![80, 160, 240, 255]),
             };
             Rc::new(Clip {
+                running_frames: 0,
                 full_light: true,
                 above_fog: false,
                 name: name.to_owned(),

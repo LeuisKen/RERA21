@@ -3323,6 +3323,8 @@ impl BattleSession {
         let mut state = rera21_sim::battle::SyncStamp::new(battle.sync_stamp());
         state.word(self.next_id);
         self.wings.stamp(&mut state, battle);
+        self.factory.stamp_production(&mut state);
+        self.facilities.stamp_income(&mut state);
         Some(state.finish())
     }
 
@@ -6416,10 +6418,8 @@ impl BattleSession {
             .iter()
             .enumerate()
             .filter(|&(index, unit)| {
-                // A friendly passenger has no actionable ground body until
-                // touchdown. Enemies still need a pose for manual targeting.
+                // Released passengers already have an identity and a projected hit target.
                 !battle.rocket_aircraft_at(index)
-                    && !(battle.parachuting_at(index) && battle.player_controls_at(index))
                     && unit_visible_at(unit, index, vision, battle)
             })
             .map(|(index, unit)| {
@@ -13938,8 +13938,7 @@ mod tests {
         assert_eq!(kept_credits, mid_credits);
     }
 
-    /// Same-tick oil grant must land before progressive factory charge.
-    /// Distinguishes harvest/facilities → factory from factory-first (would leave oil intact).
+    /// Oil income must be available before the first production installment.
     #[test]
     fn same_tick_oil_funds_buildspeed_queue_before_factory_charge() {
         const OIL_AMOUNT: u32 = 25;
@@ -13987,7 +13986,7 @@ mod tests {
                     ["Capturable", "yes"],
                     ["ProduceCashStartup", "0"],
                     ["ProduceCashAmount", "25"],
-                    ["ProduceCashDelay", "100"]
+                    ["ProduceCashDelay", "10"]
                 ]
             },
             "types": { "1": "GACNST", "2": "OIL" },
@@ -14041,22 +14040,20 @@ mod tests {
         };
         assert_eq!(
             credits,
-            OIL_AMOUNT - 1,
-            "owned oil amount then first progressive charge (1 of 800/486)"
+            0,
+            "no grant or charge before either timer expires"
         );
         let after_queues = after_queues.expect("queue survives charge");
         assert_eq!(after_queues[0].head.type_id, "GAPOWR");
         assert!(!after_queues[0].head.ready);
-        // HUD: ceil((800−1)·486/800)=486 — paid 1 does not drop remaining yet.
         assert_eq!(after_queues[0].head.total, 486);
         assert_eq!(after_queues[0].head.remaining, 486);
         let after_current = after_current.expect("current head");
         assert_eq!(after_current.type_id, "GAPOWR");
         assert_eq!(after_current.remaining, 486);
 
-        // Second tick: cumulative paid 3 → remaining ceil(797·486/800)=485.
-        // Oil delay 100 → no second grant; spend another 2 → credits 22.
-        let stepped2 = handle(&mut session, &json!({"op": "step", "ticks": 1}));
+        // First stage completes on step nine.
+        let stepped2 = handle(&mut session, &json!({"op": "step", "ticks": 8}));
         let BattleResponse::State {
             credits: credits2,
             queues: queues2,
@@ -14066,14 +14063,14 @@ mod tests {
         else {
             panic!("expected state after second step, got {stepped2:?}");
         };
-        assert_eq!(credits2, OIL_AMOUNT - 3);
-        let queues2 = queues2.expect("queue survives second charge");
+        assert_eq!(credits2, OIL_AMOUNT - 15);
+        let queues2 = queues2.expect("queue survives first charge");
         assert_eq!(queues2[0].head.type_id, "GAPOWR");
         assert!(!queues2[0].head.ready);
-        assert_eq!(queues2[0].head.remaining, 485);
-        let current2 = current2.expect("current head after second charge");
+        assert_eq!(queues2[0].head.remaining, 477);
+        let current2 = current2.expect("current head after first charge");
         assert_eq!(current2.type_id, "GAPOWR");
-        assert_eq!(current2.remaining, 485);
+        assert_eq!(current2.remaining, 477);
     }
 
     /// Minimal rules for session `{op:support}` paradrop tests.
@@ -14460,6 +14457,28 @@ mod tests {
             900,
             "enemy-side 129 must not touch player support"
         );
+    }
+
+    #[test]
+    fn falling_passenger_keeps_one_commandable_pose_through_touchdown() {
+        use rera21_sim::battle::{KIND_INFANTRY, MOBILITY_LAND, SIDE_PLAYER, Unit};
+        let mut session = BattleSession::new();
+        let _ = handle(&mut session, &para_support_start("0"));
+        let battle = session.battle.as_mut().unwrap();
+        let mut reports = battle.board_airlift(1);
+        let unit = Unit { id: 3, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 4, y: 4, hp: 125 };
+        assert!(battle.release_paratrooper(unit, MOBILITY_LAND, 1, 450, false, &mut reports).is_some());
+        for height in [450, 0] {
+            if height == 0 {
+                assert!(!session.battle.as_mut().unwrap().advance_paratrooper(3, 0));
+            }
+            let BattleResponse::State { units, .. } = session.state() else { panic!("expected state") };
+            let mut matches = units.iter().filter(|u| u.id == 3);
+            let pose = matches.next().unwrap();
+            assert!(matches.next().is_none());
+            assert!(pose.player_commands() && !pose.sortie);
+            assert_eq!(pose.air_height, height);
+        }
     }
 
     #[test]

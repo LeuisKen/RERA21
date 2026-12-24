@@ -144,6 +144,7 @@ impl ImpactArt {
 #[derive(Debug, Default)]
 pub struct WeaponIndex {
     pub(crate) lasers: Vec<rera21_sim::battle::LaserProfile>,
+    pub(crate) payloads: Vec<rera21_sim::battle::WarheadEffects>,
     /// Lowercased warhead id → profile.
     warheads: BTreeMap<String, WarheadProfile>,
     /// Lowercased weapon id → flags (only entries that appear on indexed technos / lists).
@@ -200,6 +201,13 @@ impl WeaponIndex {
         };
         ingest_warhead_list(lookup, &mut index.warheads);
         ingest_weapon_flags_from_lists(lookup, &mut index);
+        index.payloads = lookup.payload_ids.keys().map(|name| {
+            if let Some(profile) = index.warheads.get(name) {
+                crate::battle::warhead_effects(profile)
+            } else {
+                crate::battle::warhead_effects(&parse_warhead(lookup, name))
+            }
+        }).collect();
         index
     }
 
@@ -768,6 +776,8 @@ pub(crate) fn resolve_weapon(
         }
     }
     // A carrier may have replaced the payload without changing the projectile.
+    weapon.ballistics.payload_id = super::map_get_normalized(&lookup.payload_ids, &weapon.warhead)
+        .copied().unwrap_or_default();
     let flag = |key| parse_bool(lookup.value(&weapon.warhead, key).unwrap_or(""), false);
     weapon.ballistics.wall = flag("Wall");
     weapon.ballistics.wood = flag("Wood");
@@ -821,6 +831,7 @@ fn laser_table(lookup: &SectionIndex<'_>) -> Vec<rera21_sim::battle::LaserProfil
                 minimum_256: weapon.ballistics.minimum_256,
                 impact_id: weapon.ballistics.impact_id,
                 anim: weapon.ballistics.anim,
+                payload_id: weapon.ballistics.payload_id,
                 infantry_death: parse_warhead(lookup, &weapon.warhead).infantry_death,
                 subject_to_walls: parse_bool(lookup.value(projectile, "SubjectToWalls").unwrap_or(""), false),
             })
@@ -1261,6 +1272,34 @@ mod tests {
         for raw in ["", "none", "<none>", "NULL", "Left,Right", "Left,", ",Right"] {
             assert_eq!(read(raw), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn garrison_payload_uses_rank_specific_warhead_even_without_impact_art() {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "Crew"), ("1", "Guard")]),
+            ("Crew", &[
+                ("Primary", "Sidearm"), ("Occupier", "yes"), ("OccupyWeapon", "Rifle"),
+                ("EliteOccupyWeapon", "Flame"),
+            ]),
+            ("Guard", &[("Primary", "Sidearm"), ("Occupier", "yes")]),
+            ("Sidearm", &[("Warhead", "Silent")]),
+            ("Rifle", &[("Warhead", "burst")]),
+            ("Flame", &[("Warhead", "Burn")]),
+            ("Silent", &[("InfDeath", "0")]),
+            ("Burst", &[("InfDeath", "1"), ("ProneDamage", "50%")]),
+            ("Burn", &[("InfDeath", "4"), ("ProneDamage", "75%")]),
+        ]));
+        let crew = rules.get("Crew").unwrap();
+        let elite = rules.abilities(crew.index).unwrap().elite_occupant.as_ref().unwrap();
+        let payload = |gun: super::Ballistics| {
+            assert_eq!(gun.impact_id, 0);
+            let wh = rules.weapons.payloads[gun.payload_id as usize - 1];
+            (wh.infantry_death, wh.prone_damage_1000)
+        };
+        assert_eq!(payload(crew.quarters.ballistics), (1, Some(500)));
+        assert_eq!(payload(elite.1), (4, Some(750)));
+        assert_eq!(payload(rules.get("Guard").unwrap().quarters.ballistics), (0, Some(1000)));
     }
 
     #[test]

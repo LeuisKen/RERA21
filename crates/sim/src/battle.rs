@@ -587,6 +587,8 @@ struct Agent {
     /// Map house and the control side at the time of the permanent assignment.
     /// This moves with the unit, including while it is in transport cargo.
     house: Option<(u32, u8)>,
+    /// Map ownership alone does not commission a facility requiring an engineer.
+    commissioned: bool,
     scan: targeting::PassiveScan,
     area_slot: Option<u8>,
     area_pending: bool,
@@ -720,6 +722,7 @@ fn idle_agent() -> Agent {
     Agent {
         activation: 0,
         house: None,
+        commissioned: false,
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
         catalog_index: None,
@@ -1478,7 +1481,7 @@ impl Battle {
             return None;
         }
         Some(
-            (!needs_engineer || unit.side != SIDE_NEUTRAL)
+            (!needs_engineer || self.agents[i].commissioned)
                 && !self.building_up(i)
                 && self.weapon_powered(i),
         )
@@ -1734,7 +1737,7 @@ impl Battle {
         for _ in 0..250 {
             mix(rng.next_u32());
         }
-        for (u, a) in self.units.iter().zip(&self.agents) {
+        for (ui, (u, a)) in self.units.iter().zip(&self.agents).enumerate() {
             mix(u.id);
             mix((u32::from(u.side) << 8) | u32::from(u.kind));
             mix(u.x as u32);
@@ -1742,7 +1745,8 @@ impl Battle {
             mix(u.hp as u32);
             if let Some(layer) = a.motion.descent {
                 mix(a.motion.air_height);
-                mix(u32::from(layer == motion::Descent::Tracked));
+                mix(u32::from(layer == motion::Descent::Tracked)
+                    | (u32::from(self.landing_for_deploy(ui)) << 1));
             }
             mix((u32::from(a.move_cooldown) << 16) | u32::from(a.cooldown));
             let words = match a.order {
@@ -1796,7 +1800,7 @@ impl Battle {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i) && self.unit_mobile(i)
+                if self.player_controls_at(i) && self.accepts_move_destination(i)
                     && !self.chrono_frozen(i) && !self.deployment_blocks_move(i)
                 {
                     self.order_ids.push(id);
@@ -4053,8 +4057,13 @@ impl Battle {
     }
 
     fn unit_mobile(&self, ui: usize) -> bool {
+        !self.parachuting_at(ui) && self.accepts_move_destination(ui)
+    }
+
+    // A falling passenger may hold a destination before its locomotor can step.
+    fn accepts_move_destination(&self, ui: usize) -> bool {
         if self.offline_at(ui) || self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0
-            || self.parachuting_at(ui) || self.bunker_vehicle_link(ui).is_some()
+            || self.bunker_vehicle_link(ui).is_some()
         {
             return false;
         }

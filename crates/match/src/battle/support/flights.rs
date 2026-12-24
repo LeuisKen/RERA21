@@ -58,8 +58,7 @@ fn distance_fallen(age: u32, speed: u32) -> u64 {
 }
 
 impl DescentView {
-    /// Local passengers have no targetable roster pose before touchdown.
-    /// Visible opponents still use it for their vehicle sprite and insignia.
+    /// The descent pass owns local vehicle sprites and rank insignia.
     pub fn local_passenger(&self) -> bool {
         self.side == rera21_sim::battle::SIDE_PLAYER
     }

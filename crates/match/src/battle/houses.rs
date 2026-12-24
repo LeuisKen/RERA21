@@ -53,7 +53,6 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
         .unwrap_or(0.5);
     let player = section_entry(map, "Basic", "Player").unwrap_or("").trim();
     let countries = rules.map_or(&[][..], |r| entries(r, "Countries"));
-    let first_country = countries.first().map_or("", |(_, name)| name.trim());
     houses.difficulty = match req.difficulty.as_str() {
         "hard" => 0,
         "easy" => 2,
@@ -64,16 +63,7 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
         if name.is_empty() {
             continue;
         }
-        let country = section_entry(map, name, "Country")
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && (countries.is_empty()
-                        || countries
-                            .iter()
-                            .any(|(_, v)| v.trim().eq_ignore_ascii_case(s)))
-            })
-            .unwrap_or(first_country);
+        let country = crate::rules::house_country(section_entry(map, name, "Country"), countries);
         let player_control = section_entry(map, name, "PlayerControl")
             .is_some_and(|v| crate::rules::parse_bool(v, false));
         let passive = !country.is_empty()
@@ -148,7 +138,7 @@ impl Houses {
     fn update(
         &mut self,
         battle: &mut Battle,
-        mission: &Mission,
+        mission: &mut Mission,
         rules: Option<&Rules>,
         frame: u32,
     ) {
@@ -217,6 +207,7 @@ impl Houses {
                         .map(|(_, rank)| *rank)
                 });
             }
+            mission.visit_team_clock(battle, frame, &house.name);
             let [vehicles, infantry, aircraft] = &house.needs;
             house
                 .state

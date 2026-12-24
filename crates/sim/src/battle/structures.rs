@@ -51,6 +51,7 @@ impl Battle {
     pub(super) fn assign_side(&mut self, ui: usize, side: u8) {
         let u = self.units[ui];
         if u.kind == KIND_BASE && side != u.side {
+            self.agents[ui].commissioned = self.is_combatant(side);
             if side == SIDE_PLAYER {
                 self.note_base_refresh(Some(u.id));
             } else if u.side == SIDE_PLAYER {

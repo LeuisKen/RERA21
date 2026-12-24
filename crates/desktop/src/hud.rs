@@ -266,6 +266,13 @@ pub(crate) struct PressedControl {
     menu: bool,
 }
 
+impl PressedControl {
+    /// Queue orders use the press edge. Other controls confirm on release.
+    pub(crate) fn on_press(&self) -> bool {
+        !self.menu && matches!(self.identity, TipHoverId::Build(_))
+    }
+}
+
 struct ShpArt {
     w: i32,
     h: i32,
@@ -3005,6 +3012,7 @@ mod tests {
     fn pressing_one_control_does_not_activate_a_neighbour_or_replacement() {
         let mut hud = Hud::default();
         let press = hud.begin_control(1145, 35).expect("menu");
+        assert!(!press.on_press());
         assert!(hud.still_over_control(&press, 1145, 35));
         assert!(!hud.still_over_control(&press, 1234, 34));
         hud.hits.clear();
@@ -4061,6 +4069,7 @@ mod tests {
         let cell = find_build_hit(&hud, "PLANT");
         let (x, y) = (cell.x + cell.w / 2, cell.y + cell.h / 2);
         let previous = hud.begin_control(x, y).unwrap();
+        assert!(previous.on_press());
         hud.sidebar_command(crate::commands::Command::Tab(TAB_DEFENSE), &mut input);
         hud.sync_catalog_input(&state);
         assert!(!hud.still_over_control(&previous, x, y));

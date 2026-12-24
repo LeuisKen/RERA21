@@ -197,11 +197,14 @@ impl Battle {
         {
             return 0;
         }
+        let during_descent = matches!(spec.kind,
+            OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove
+                | OrderKind::Deploy | OrderKind::DeploySelected | OrderKind::Stop);
         let mut selected = core::mem::take(&mut self.order_bank.scratch);
         selected.extend(
             ids.iter()
                 .copied()
-                .filter(|&id| self.living_player(id) && !self.is_berserk(id)),
+                .filter(|&id| self.player_recipient(id, during_descent) && !self.is_berserk(id)),
         );
         if spec.kind == OrderKind::ForceAttack && let OrderFocus::Cell { x, y } = spec.focus {
             selected.retain(|&id| self.ground_attack_reach(&[id], x, y).is_some());
@@ -849,7 +852,7 @@ impl Battle {
         let mut ready = core::mem::take(&mut self.order_bank.ready);
         ready.clear();
         queues.retain(|&id, queue| {
-            if !self.living_player(id) {
+            if !self.player_recipient(id, true) {
                 self.order_bank.pending_total -= queue.len() as u32;
                 return false;
             }
@@ -1028,7 +1031,7 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return;
         };
-        if !self.player_controls_at(i) || !self.unit_mobile(i) {
+        if !self.player_controls_at(i) || !self.accepts_move_destination(i) {
             return;
         }
         self.cancel_boarding(&[id]);
@@ -1348,10 +1351,14 @@ impl Battle {
     }
 
     fn living_player(&self, id: u32) -> bool {
+        self.player_recipient(id, false)
+    }
+
+    fn player_recipient(&self, id: u32, during_descent: bool) -> bool {
         match self.index_of(id) {
             Some(i) => {
                 self.player_controls_at(i) && self.agents[i].motion.bridge_fall == 0
-                    && !self.parachuting_at(i)
+                    && (during_descent || !self.parachuting_at(i))
                     && !self.offline_at(i) && !self.grip_blocks_action(i) && !self.carried_by_magnet(id)
             }
             None => false,
@@ -1419,7 +1426,7 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return false;
         };
-        if self.units[i].hp <= 0 {
+        if self.units[i].hp <= 0 || self.parachuting_at(i) {
             return false;
         }
         matches!(self.agents[i].order, Order::Idle)

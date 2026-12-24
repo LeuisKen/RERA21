@@ -285,15 +285,18 @@ impl Battle {
     pub(super) fn note_turret_fire(&mut self, ui: usize) {
         if let Some(tur) = &mut self.agents[ui].turret {
             tur.last_fire = self.tick;
-            if self.timed_mount(ui) {
-                self.agents[ui].scan.fire_at = self.tick.saturating_add(1);
-            }
+        }
+        if self.timed_mount(ui) {
+            self.agents[ui].scan.fire_at = self.tick.saturating_add(1);
         }
     }
 
     fn timed_mount(&self, ui: usize) -> bool {
-        self.units[ui].kind == KIND_BASE && self.guard_aa_ticks.is_some()
-            && self.agents[ui].turret.is_some()
+        let agent = &self.agents[ui];
+        self.units[ui].kind == KIND_BASE
+            && self.guard_aa_ticks.is_some()
+            && (agent.turret.is_some()
+                || agent.quarters.as_ref().is_some_and(|q| q.can_fire && q.firing_count != 0))
     }
 
     fn waiting_for_mount_visit(&self, ui: usize, target: u32) -> bool {

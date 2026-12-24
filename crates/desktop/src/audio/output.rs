@@ -178,7 +178,31 @@ impl Capture {
     }
 }
 
+/// One presentation poll per frame. Keep the millisecond clock's fractional
+/// part across polls, but never replay missed polls after a stalled frame.
+#[derive(Default)]
+struct EffectClock {
+    fraction_ms: f64,
+    elapsed_ms: u32,
+    started: bool,
+}
+
+impl EffectClock {
+    fn due(&mut self, dt: f64) -> bool {
+        let ms = self.fraction_ms + dt.max(0.);
+        self.fraction_ms = ms.fract();
+        self.elapsed_ms = self.elapsed_ms.saturating_add(ms as u32);
+        if self.started && self.elapsed_ms <= 1000 / 30 {
+            return false;
+        }
+        self.started = true;
+        self.elapsed_ms = 0;
+        true
+    }
+}
+
 pub(super) struct Output {
+    effects: EffectClock,
     pub tx: Sender<Command>,
     capture: Option<Capture>,
     _device: Option<Device>,
@@ -192,6 +216,7 @@ impl Output {
                 .map_err(|e| eprintln!("Audio capture: {e}"))
                 .ok();
             return Self {
+                effects: EffectClock::default(),
                 tx,
                 capture,
                 _device: None,
@@ -210,6 +235,7 @@ impl Output {
             }
         }
         Self {
+            effects: EffectClock::default(),
             tx,
             capture: None,
             _device: device,
@@ -217,6 +243,9 @@ impl Output {
         }
     }
     pub fn advance(&mut self, dt: f64) {
+        if self.effects.due(dt) {
+            let _ = self.tx.send(Command::ServiceEffects);
+        }
         if let Some(s) = &mut self.capture {
             s.step(dt);
         }
@@ -272,6 +301,19 @@ fn pump(mut mixer: Mixer, rx: Receiver<Command>, sink: Option<(Arc<Ring>, usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn effect_service_is_quantized_to_polls_without_catch_up() {
+        let mut clock = EffectClock::default();
+        assert!(clock.due(0.));
+        assert!(!clock.due(33.6));
+        assert!(clock.due(0.5));
+        assert!(clock.due(1000.));
+        assert!(!clock.due(0.));
+        assert!(!clock.due(16.));
+        assert!(!clock.due(16.));
+        assert!(clock.due(16.));
+    }
+
     #[test]
     fn device_boundary_reads_stereo_wraps_and_silences_underruns() {
         let q = Ring::new(4);

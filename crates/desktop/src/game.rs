@@ -401,7 +401,13 @@ impl Game {
                             Some(Capture::Field)
                         }
                     }
-                    PressOrigin::Hud => self.hud.begin_control(x, y).map(Capture::Hud),
+                    PressOrigin::Hud => {
+                        let press = self.hud.begin_control(x, y);
+                        if press.as_ref().is_some_and(|control| control.on_press()) {
+                            self.hud_pointer(x, y);
+                        }
+                        press.map(Capture::Hud)
+                    }
                     PressOrigin::Bar => Some(Capture::Bar((x, y))),
                 };
             }
@@ -413,7 +419,7 @@ impl Game {
                     if revision!=self.plan.revision() { self.audio.general("addplanningmodecommandsound"); }
                 }
                 Some(Capture::Field) if !block_field => self.field_up(x, y, shift, ctrl),
-                Some(Capture::Hud(press)) if zone == PressOrigin::Hud
+                Some(Capture::Hud(press)) if !press.on_press() && zone == PressOrigin::Hud
                     && self.hud.still_over_control(&press, x, y) => self.hud_pointer(x, y),
                 Some(Capture::Bar((sx, sy))) if zone == PressOrigin::Bar && !block_field
                     && self.bar.as_ref().is_some_and(|bar| bar.hit(sx, sy) == bar.hit(x, y)) => {

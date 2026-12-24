@@ -37,7 +37,8 @@ pub(super) use infiltration::InfiltrateEffects as FacilityInfiltrateEffects;
 struct CashRules {
     startup: u32,
     amount: u32,
-    /// Periodic delay; `0` is illegal and must not spam amount.
+    needs_engineer: bool,
+    /// A payout occurs when the countdown reaches one.
     delay: u32,
 }
 
@@ -80,7 +81,6 @@ struct MobileTraits {
 #[derive(Clone, Copy, Debug)]
 struct Well {
     side: u8,
-    active: bool,
     cooldown: u32,
     rules: CashRules,
     /// Positive startup waiting to grant after a neutral→owner transition.
@@ -192,6 +192,17 @@ impl Default for Facilities {
 }
 
 impl Facilities {
+    pub(super) fn stamp_income(&self, state: &mut rera21_sim::battle::SyncStamp) {
+        state.word(self.wells.len() as u32);
+        for (&id, well) in &self.wells {
+            state.word(id);
+            state.word(u32::from(well.side));
+            state.word(well.cooldown);
+            state.word(well.pending_startup);
+            state.word(u32::from(well.hold_periodic));
+        }
+    }
+
     /// Parse building bonus fields once; seed wells from the opening roster.
     /// Caller should run [`Self::bind_quarters`] once after construction so spy /
     /// hospital / grind marks are live before the first order.
@@ -824,54 +835,27 @@ impl Facilities {
                 continue;
             };
             let side = unit.side;
-            let owned = battle.is_combatant(side);
-            match self.wells.get_mut(&unit.id) {
-                None => {
-                    // Spawn / newly observed: owned wells active, first tick may pay amount.
-                    self.wells.insert(
-                        unit.id,
-                        Well {
-                            side,
-                            active: owned,
-                            cooldown: 0,
-                            rules,
-                            pending_startup: 0,
-                            hold_periodic: false,
-                            epoch,
-                        },
-                    );
+            let well = self.wells.entry(unit.id).or_insert(Well {
+                side,
+                cooldown: rules.delay,
+                rules,
+                pending_startup: 0,
+                hold_periodic: false,
+                epoch,
+            });
+            well.epoch = epoch;
+            if well.side != side {
+                if well.side == SIDE_NEUTRAL && battle.is_combatant(side) && rules.startup > 0 {
+                    well.pending_startup = rules.startup;
+                    well.cooldown = rules.delay;
+                    well.hold_periodic = true;
+                } else {
+                    well.pending_startup = 0;
+                    well.hold_periodic = false;
                 }
-                Some(well) => {
-                    well.epoch = epoch;
-                    let prev = well.side;
-                    if prev == SIDE_NEUTRAL && owned {
-                        // Neutral → combatant: startup + full delay before amount.
-                        well.active = true;
-                        well.cooldown = rules.delay;
-                        well.pending_startup = if rules.startup > 0 { rules.startup } else { 0 };
-                        well.hold_periodic = true;
-                        well.side = side;
-                        well.rules = rules;
-                    } else if !owned {
-                        // Lost to neutral / ally / other: stop rewards.
-                        well.active = false;
-                        well.pending_startup = 0;
-                        well.hold_periodic = false;
-                        well.side = side;
-                        well.rules = rules;
-                    } else if battle.is_combatant(prev) && prev != side {
-                        // Transfer between combatants: keep producing for new owner, no startup.
-                        well.active = true;
-                        well.side = side;
-                        well.rules = rules;
-                        well.pending_startup = 0;
-                        well.hold_periodic = false;
-                    } else {
-                        well.side = side;
-                        well.rules = rules;
-                    }
-                }
+                well.side = side;
             }
+            well.rules = rules;
         }
         self.wells.retain(|_, w| w.epoch == epoch);
         if prune {
@@ -880,42 +864,27 @@ impl Facilities {
     }
 
     fn tick_wells(&mut self, battle: &mut Battle, income: &mut [u32; 256]) {
-        // Stable BTree id order; side already synced — no per-well unit find.
-        for well in self.wells.values_mut() {
-            let side = well.side;
-            if !battle.is_combatant(side) {
-                well.active = false;
-                well.pending_startup = 0;
-                well.hold_periodic = false;
-                continue;
-            }
-            if !well.active {
-                continue;
-            }
-
-            // Startup from neutral capture (positive only).
-            if well.pending_startup > 0 {
-                let startup = well.pending_startup;
-                well.pending_startup = 0;
-                credit_side(battle, income, side, startup);
-            }
-            // Capture frame holds periodic so amount waits a full delay.
+        for (&id, well) in &mut self.wells {
             if well.hold_periodic {
                 well.hold_periodic = false;
+                let startup = std::mem::take(&mut well.pending_startup);
+                credit_side(battle, income, well.side, startup);
                 continue;
             }
-
             let rules = well.rules;
-            // Illegal delay or non-positive amount: never spam periodic income.
-            if rules.amount == 0 || rules.delay == 0 {
+            // Inactive structures still cycle. A missed payout cannot accrue.
+            if well.cooldown <= 1 {
                 continue;
             }
-            if well.cooldown > 0 {
-                well.cooldown -= 1;
-            }
-            if well.cooldown == 0 {
+            well.cooldown -= 1;
+            if well.cooldown == 1 {
                 well.cooldown = rules.delay;
-                credit_side(battle, income, side, rules.amount);
+                if rules.amount != 0
+                    && battle.is_combatant(well.side)
+                    && battle.building_operational(id, rules.needs_engineer) == Some(true)
+                {
+                    credit_side(battle, income, well.side, rules.amount);
+                }
             }
         }
     }
@@ -1199,8 +1168,11 @@ fn parse_type_bonus_indexed(
     let mut infantry_gain = 0u32;
     let mut units_gain = 0u32;
     let mut saw_cash = false;
+    let mut needs_engineer = false;
     for (k, v) in entries {
-        if eq_key(k, "ProduceCashStartup") {
+        if eq_key(k, "NeedsEngineer") {
+            needs_engineer = parse_bool(v, false);
+        } else if eq_key(k, "ProduceCashStartup") {
             saw_cash = true;
             startup = Some(clamp_u32_trunc(v, 0, u32::MAX));
         } else if eq_key(k, "ProduceCashAmount") {
@@ -1218,6 +1190,7 @@ fn parse_type_bonus_indexed(
 
     let cash = if saw_cash {
         Some(CashRules {
+            needs_engineer,
             startup: startup.unwrap_or(0),
             amount: amount.unwrap_or(0),
             delay: delay.unwrap_or(0),
@@ -1478,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_oil_first_tick_pays_amount_without_startup() {
+    fn owned_oil_cycles_before_first_amount_without_startup() {
         let sections = cash_sections("5", "75", "1000");
         let units = vec![
             Unit {
@@ -1505,12 +1478,44 @@ mod tests {
         b.tick();
         let enemy = fac.tick(&mut b, &meta);
         assert_eq!(enemy, 0);
-        assert_eq!(b.credits(), 1075, "first frame periodic only");
+        assert_eq!(b.credits(), 1000);
+        for tick in 2..=8 {
+            b.tick();
+            fac.tick(&mut b, &meta);
+            assert_eq!(b.credits(), 1000 + tick / 4 * 75);
+        }
+    }
+
+    #[test]
+    fn preplaced_owner_requires_commissioning_and_cannot_bank_missed_income() {
+        let mut sections = cash_sections("4", "75", "500");
+        sections.get_mut("OILX").unwrap().push(("NeedsEngineer".into(), "yes".into()));
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 800, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_ENEMY, x: 8, y: 8, hp: 100, kind: KIND_INFANTRY },
+        ]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "OILX");
+        let mut fac = Facilities::new(Some(&sections), &b, &meta);
+        for _ in 0..9 {
+            b.tick();
+            fac.tick(&mut b, &meta);
+        }
+        assert_eq!(b.credits(), 1000);
+        assert_eq!(b.building_operational(1, true), Some(false));
+        assert!(!b.scenario_transfer(&[1], SIDE_ENEMY).is_empty());
+        assert_eq!(b.building_operational(1, true), Some(true));
+        for tick in 1..=3 {
+            b.tick();
+            let income = fac.tick(&mut b, &meta);
+            assert_eq!(income, if tick == 3 { 75 } else { 0 });
+            assert_eq!(b.credits(), 1000);
+        }
     }
 
     #[test]
     fn enemy_oil_returns_income_without_player_grant() {
-        let sections = cash_sections("5", "40", "0");
+        let sections = cash_sections("2", "40", "0");
         let units = vec![
             Unit {
                 id: 1,
@@ -1572,7 +1577,7 @@ mod tests {
     }
 
     #[test]
-    fn neutral_capture_pays_startup_then_amount_after_full_delay() {
+    fn neutral_capture_pays_startup_then_amount_when_one_step_remains() {
         let sections = cash_sections("3", "50", "200");
         let units = vec![
             Unit {
@@ -1613,21 +1618,20 @@ mod tests {
         assert_eq!(fac.tick(&mut b, &meta), 0);
         assert_eq!(b.credits(), 1200, "startup on capture");
 
-        // Full delay (3) ticks before first amount.
-        for step in 0..3 {
+        for step in 0..2 {
             b.tick();
             let _ = fac.tick(&mut b, &meta);
-            if step < 2 {
-                assert_eq!(b.credits(), 1200, "no amount before full delay");
+            if step == 0 {
+                assert_eq!(b.credits(), 1200, "no early payment");
             } else {
-                assert_eq!(b.credits(), 1250, "amount after complete delay");
+                assert_eq!(b.credits(), 1250, "amount on timer reaching one");
             }
         }
     }
 
     #[test]
     fn destroy_stops_oil_income() {
-        let sections = cash_sections("1", "30", "0");
+        let sections = cash_sections("2", "30", "0");
         let units = vec![
             Unit {
                 id: 1,
@@ -1661,7 +1665,7 @@ mod tests {
 
     #[test]
     fn transfer_to_ally_stops_rewards() {
-        let sections = cash_sections("1", "25", "0");
+        let sections = cash_sections("2", "25", "0");
         let units = vec![
             Unit {
                 id: 1,
@@ -1733,7 +1737,12 @@ mod tests {
         insert_meta(&mut meta, 3, "OILX");
         b.tick();
         let _ = fac.tick(&mut b, &meta);
-        assert_eq!(b.credits(), 1015, "new owned well pays first frame");
+        assert_eq!(b.credits(), 1000);
+        for _ in 0..2 {
+            b.tick();
+            fac.tick(&mut b, &meta);
+        }
+        assert_eq!(b.credits(), 1015);
     }
 
     #[test]
@@ -1832,7 +1841,7 @@ mod tests {
 
     #[test]
     fn multi_ai_oil_credits_raw_sides_independently() {
-        let sections = cash_sections("5", "40", "0");
+        let sections = cash_sections("2", "40", "0");
         let units = vec![
             Unit {
                 id: 1,
@@ -1945,7 +1954,7 @@ mod tests {
     fn multi_ai_transfer_keeps_oil_for_new_combatant() {
         // Explicit seats reject campaign scenario_transfer; share one Facilities
         // across two reachable frames that keep oil id=2 with a real new owner.
-        let sections = cash_sections("1", "25", "0");
+        let sections = cash_sections("2", "25", "0");
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 2, "OILX");
         let seats = [(0, 0), (1, 0), (4, 0)];
@@ -2880,7 +2889,7 @@ mod tests {
     /// Legacy `tick` adapter matches `tick_by_side` side-1 slot (test-only path).
     #[test]
     fn legacy_tick_matches_side1_income_slot() {
-        let sections = cash_sections("5", "40", "0");
+        let sections = cash_sections("2", "40", "0");
         let units = vec![
             Unit {
                 id: 1,

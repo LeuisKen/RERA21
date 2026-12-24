@@ -158,6 +158,8 @@ pub struct Ballistics {
     pub edge_1000: u16,
     pub affects_allies: bool,
     pub anim: [u8; 16],
+    /// One-based warhead key carried by the actual weapon, independent of its host.
+    pub payload_id: u32,
     /// Index into the owning match's presentation table. Zero is unconfigured.
     pub impact_id: u32,
     /// One-based index of the weapon's own firing animation list.
@@ -258,6 +260,7 @@ pub struct DamageCue {
 /// In-flight and per-tick impact / hit buffers. Scratch vecs are reused across detonations.
 #[derive(Default)]
 pub(super) struct Projectiles {
+    payloads: Vec<super::WarheadEffects>,
     pub(super) disclosures: Vec<FireSight>,
     /// Only vehicles with an active stride or turn need a pre-movement pose.
     drive_targets: Vec<lead::DriveTarget>,
@@ -359,6 +362,7 @@ struct Flight {
     affects_allies: bool,
     /// Weapon slot used at fire time (warhead / impact profile).
     slot: u8,
+    payload_id: u32,
     infantry_death: u8,
     collision: ImpactCollision,
     wall: bool,
@@ -388,8 +392,38 @@ pub struct FireSight {
 }
 
 impl Battle {
+    /// Bind the match's immutable payload table before any shots are launched.
+    pub fn set_projectile_payloads(&mut self, payloads: &[super::WarheadEffects]) {
+        self.projectiles.payloads.clear();
+        self.projectiles.payloads.extend_from_slice(payloads);
+    }
+
+    /// An occupant, passenger or alternate weapon can fire through a host
+    /// whose own slot differs or changes before impact. Standalone callers
+    /// without a rules table can still bind effects directly to a slot.
+    fn projectile_effects(&self, payload: u32, from: u32, slot: u8) -> super::WarheadEffects {
+        payload.checked_sub(1)
+            .and_then(|i| self.projectiles.payloads.get(i as usize))
+            .copied()
+            .unwrap_or_else(|| self.warhead_effects(from, slot))
+    }
+
+    fn flight_effects(&self, shot: &Flight) -> super::WarheadEffects {
+        self.projectile_effects(shot.payload_id, shot.from_id, shot.slot)
+    }
+
     pub fn fire_sight(&self) -> &[FireSight] {
         &self.projectiles.disclosures
+    }
+
+    pub(super) fn stamp_projectile_payloads(&self, stamp: &mut super::SyncStamp) {
+        stamp.word(self.projectiles.flights.len() as u32);
+        for flight in &self.projectiles.flights {
+            stamp.word(flight.from_id);
+            stamp.word(flight.to_id);
+            stamp.word(flight.due_tick);
+            stamp.word(flight.payload_id);
+        }
     }
 
     pub(super) fn disclose_fire(&mut self, source: usize, target: usize, concealed: bool) {
@@ -1182,7 +1216,8 @@ impl Battle {
             edge_1000: ballistics.edge_1000,
             affects_allies,
             slot,
-            infantry_death: self.warhead_effects(from_id, slot).infantry_death,
+            payload_id: ballistics.payload_id,
+            infantry_death: self.projectile_effects(ballistics.payload_id, from_id, slot).infantry_death,
             collision,
             wall: impact.wall,
             wall_absolute: impact.wall_absolute,
@@ -1782,7 +1817,8 @@ impl Battle {
 
         // The gas payload is a status duration, not damage to a primary
         // victim. A cell detonation also applies when the centre is empty.
-        if flight.spread_256 != 0 && self.warhead_effects(flight.from_id, flight.slot).psychedelic {
+        let effects = self.flight_effects(&flight);
+        if flight.spread_256 != 0 && effects.psychedelic {
             self.resolve_blast(&flight, (impact_x, impact_y), homing_alive, false, Some(impact_index));
             return;
         }
@@ -1799,7 +1835,6 @@ impl Battle {
                     (self.index_of(flight.from_id), self.index_of(primary_id))
                 {
                     if self.units[ai].hp > 0 && self.units[ti].hp > 0 {
-                        let effects = self.warhead_effects(flight.from_id, flight.slot);
                         if effects.any() {
                             let hit =
                                 self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
@@ -1885,7 +1920,7 @@ impl Battle {
         impact_index: Option<usize>,
         power: Option<super::WarheadEffects>,
     ) {
-        let effects = power.unwrap_or_else(|| self.warhead_effects(flight.from_id, flight.slot));
+        let effects = power.unwrap_or_else(|| self.flight_effects(flight));
         let mut receivers = self.blast_receivers(flight, (impact_x, impact_y), homing_alive, effects);
         let base = receivers.start;
         let primary_hurt = self.damage_receivers(
@@ -2669,6 +2704,7 @@ impl Battle {
                 edge_1000: 1000,
                 affects_allies: false,
                 slot: parent.slot,
+                payload_id: parent.payload_id,
                 infantry_death: parent.infantry_death,
                 collision: ImpactCollision::None,
                 wall: false,
@@ -2745,6 +2781,7 @@ impl Battle {
                 edge_1000: 1000,
                 affects_allies: false,
                 slot: parent.slot,
+                payload_id: parent.payload_id,
                 infantry_death: parent.infantry_death,
                 collision: ImpactCollision::None,
                 wall: false,
@@ -3165,6 +3202,41 @@ mod tests {
         let contact = battle.impacts()[0];
         assert_eq!((launch.tx, launch.ty), (contact.tx, contact.ty));
         assert_eq!(hp(&battle, 2), hp_before);
+    }
+
+    #[test]
+    fn delayed_infantry_hit_uses_the_released_weapon_after_a_slot_change() {
+        use crate::battle::{CombatVisualKind, WarheadEffects};
+
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 0)],
+            open_map(6, 1),
+        );
+        let round = WarheadEffects {
+            infantry_death: 2,
+            prone_damage_1000: Some(500),
+            ..Default::default()
+        };
+        b.set_projectile_payloads(&[round, WarheadEffects::default()]);
+        assert!(b.configure(1, gunner(2000, 50)));
+        assert!(b.configure(2, unarmed()));
+        let mut shell = arc_burst(1, [0; 7]);
+        shell.payload_id = 1;
+        assert!(b.configure_ballistics(1, shell, Ballistics::default()));
+        b.attack(&[1], 2);
+        b.tick();
+        let delay = b.shots()[0].flight;
+        assert!(delay > 0);
+        shell.payload_id = 2;
+        assert!(b.configure_ballistics(1, shell, Ballistics::default()));
+        assert_eq!(b.flight_effects(&b.projectiles.flights[0]), round);
+        for _ in 0..delay {
+            b.tick();
+        }
+        assert!(b.combat_visuals().iter().any(|event| event.target == 2
+            && matches!(event.kind, CombatVisualKind::InfantryDeath { code: 2, .. })));
     }
 
     #[test]
@@ -6372,6 +6444,7 @@ mod tests {
             contact_point: None,
             optics: None,
             impact_id: 0,
+            payload_id: 0,
             infantry_death: 1,
             due_tick: 0,
             from_id: 1,
