@@ -283,24 +283,22 @@ pub(super) fn can_make_money(e: EconomyResources) -> bool {
     }
 }
 
-/// Rebuild target cost for economy recovery sales (`NativeSkirmishHouseAi.recoverEconomy`).
+/// Rebuild target for economy recovery sales (`NativeSkirmishHouseAi.recoverEconomy`).
 ///
 /// Returns `None` when economy lists cannot resolve a miner / refinery / war-factory
 /// rebuild — callers must not sell in that case (missing AI.BuildRefinery /
 /// General.HarvesterUnit must not invent a cash need).
-pub(super) fn recovery_rebuild_cost(
-    refinery_cost: Option<u32>,
-    miner_cost: Option<u32>,
-    war_factory_cost: Option<u32>,
+pub(super) fn recovery_rebuild_target<T>(
+    refinery: Option<T>,
+    miner: Option<T>,
+    war_factory: Option<T>,
     has_war_factory: bool,
     has_destination: bool,
-) -> Option<u32> {
-    // baseline: standardMiner && hasWarFactory && (hasDestination || !refinery)
-    //   ? standardMiner : refinery ?? warFactory
-    if miner_cost.is_some() && has_war_factory && (has_destination || refinery_cost.is_none()) {
-        return miner_cost;
+) -> Option<T> {
+    if miner.is_some() && has_war_factory && (has_destination || refinery.is_none()) {
+        return miner;
     }
-    refinery_cost.or(war_factory_cost)
+    refinery.or(war_factory)
 }
 
 /// Opening wallet boost: trunc(credits × coefficient / 100).
@@ -484,7 +482,7 @@ impl AiRuleKit {
 pub(super) struct SellCandidate {
     pub id: u32,
     pub refund: u32,
-    /// Plan index (higher = sold first during recovery); u16::MAX = no plan order.
+    /// Higher indices sell first during recovery. Ignored for liquidation.
     pub plan_order: usize,
 }
 
@@ -615,22 +613,22 @@ mod tests {
     #[test]
     fn recovery_rebuild_skips_when_economy_lists_missing() {
         assert_eq!(
-            recovery_rebuild_cost(None, None, None, false, false),
+            recovery_rebuild_target::<u32>(None, None, None, false, false),
             None,
             "missing economy lists must not invent a sell need"
         );
         assert_eq!(
-            recovery_rebuild_cost(Some(2000), Some(1400), Some(2000), true, true),
+            recovery_rebuild_target(Some(2000), Some(1400), Some(2000), true, true),
             Some(1400),
             "miner rebuild when war factory + destination present"
         );
         assert_eq!(
-            recovery_rebuild_cost(Some(2000), Some(1400), Some(2000), false, false),
+            recovery_rebuild_target(Some(2000), Some(1400), Some(2000), false, false),
             Some(2000),
             "refinery rebuild when war factory absent"
         );
         assert_eq!(
-            recovery_rebuild_cost(None, None, Some(2000), false, false),
+            recovery_rebuild_target(None, None, Some(2000), false, false),
             Some(2000),
             "war factory is the last rebuild fallback"
         );
