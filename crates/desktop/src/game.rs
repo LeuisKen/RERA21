@@ -1064,7 +1064,7 @@ impl Game {
         }
         self.mouse_scroll = pointer::Scroll::new(self.lib.profile_settings().as_ref(), hud.rules_ini());
         self.hud = hud;
-        self.hud.configure_panel(&self.lib, &self.cfg, self.show_action_lines);
+        self.hud.set_panel_lines(self.show_action_lines);
         self.art = Some(art);
         self.bar = Some(bar);
         self.cam_lim = lim;

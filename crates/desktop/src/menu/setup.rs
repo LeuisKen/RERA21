@@ -1238,6 +1238,30 @@ mod tests {
     }
 
     #[test]
+    fn loose_map_title_is_displayed_without_changing_the_load_path() {
+        let root = temp_root("loose-map");
+        let mut cfg = base_cfg(&root);
+        cfg.map = "pass.mpr".into();
+        write_bytes(
+            &root.join(&cfg.map),
+            "[Map]\nSize=0,0,2,3\nLocalSize=0,0,2,3\nTheater=TEMPERATE\n[Basic]\nName=雪山隘口 (4)\n".as_bytes(),
+        );
+        let lib = open_lib(&root);
+        let catalog = crate::menu::maps::Catalog::new(&lib, &cfg);
+        assert_eq!(catalog.name(false), "pass.mpr");
+        assert_eq!(catalog.display_label(false), "雪山隘口 (4)");
+        let (_, _, title) = crate::menu::maps::load_preview(&lib, &cfg.map, None);
+        let label = |cfg: &Config, name| {
+            crate::menu::battlefield_label(&lib, cfg, &Default::default(), name)
+        };
+        assert_eq!(label(&cfg, title.as_deref()), "雪山隘口 (4)");
+        cfg.campaign = true;
+        assert_eq!(label(&cfg, title.as_deref()), label(&cfg, None));
+        assert_eq!(cfg.map, "pass.mpr");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn setup_and_battle_share_the_local_name_without_importing_asset_identity() {
         let root = temp_root("local-name");
         write_bytes(&root.join("ra2md.ini"), b"[MultiPlayer]\nHandle=Imported Asset Player\n");
@@ -1245,7 +1269,7 @@ mod tests {
         let cfg = base_cfg(&root);
         let panel = Panel::new(&lib);
         let mut hud = crate::hud::Hud::default();
-        hud.configure_panel(&lib, &cfg, true);
+        hud.configure_panel(&lib, &cfg, None);
         assert_ne!(panel.local_name, "Imported Asset Player");
         assert_eq!(hud.skirmish_player_name(0), panel.local_name);
         assert_ne!(hud.skirmish_player_name(1), panel.local_name);

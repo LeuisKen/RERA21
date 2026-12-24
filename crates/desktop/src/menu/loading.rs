@@ -182,8 +182,8 @@ impl LoadingScreen {
             pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
         });
         let csf = load_csf(lib, &cfg.profile);
-        let label = super::battlefield_label(lib, cfg, &csf);
-        let (preview, seats) = super::maps::load_preview(lib, &cfg.map, None);
+        let (preview, seats, title) = super::maps::load_preview(lib, &cfg.map, None);
+        let label = super::battlefield_label(lib, cfg, &csf, title.as_deref());
         if cfg.campaign {
             Self::build_campaign(lib, cfg, logic, &csf, label, preview)
         } else {

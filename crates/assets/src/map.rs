@@ -68,6 +68,12 @@ enum PackCodec {
 /// Absent preview yields `width == 0`, `height == 0`, empty `rgb`. Does not decode
 /// IsoMapPack5 or overlays.
 pub fn preview(data: &[u8]) -> Result<Preview, String> {
+    preview_with_name(data).map(|(preview, _)| preview)
+}
+
+/// Decode the preview and optional scenario title in the same pass. Loose
+/// skirmish maps often have no entry in the installation's mission catalog.
+pub fn preview_with_name(data: &[u8]) -> Result<(Preview, Option<String>), String> {
     if data.len() > MAX_INPUT {
         return Err("map input too large".into());
     }
@@ -78,7 +84,13 @@ pub fn preview(data: &[u8]) -> Result<Preview, String> {
         None => BTreeMap::new(),
     };
     let (width, height, rgb) = decode_preview_image(&sections)?;
-    Ok(Preview {
+    let name = section_entries(&sections, "Basic")
+        .and_then(|entries| entry_value(entries, "Name"))
+        .filter(|value| !value.is_empty())
+        // The pack decoder preserves raw bytes as Latin-1. Recover UTF-8
+        // only for this field, leaving all binary sections untouched.
+        .and_then(|value| String::from_utf8(value.chars().map(|c| c as u8).collect()).ok());
+    let preview = Preview {
         width,
         height,
         rgb,
@@ -87,7 +99,8 @@ pub fn preview(data: &[u8]) -> Result<Preview, String> {
         local,
         theater,
         waypoints,
-    })
+    };
+    Ok((preview, name))
 }
 
 impl Map {
@@ -575,7 +588,9 @@ fn parse_ini_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<(String, Strin
     let mut current: Option<String> = None;
 
     for raw_line in text.split('\n') {
-        let line = strip_inline_section_comment(raw_line.trim());
+        // Each character still represents a byte here. In particular 0x85
+        // and 0xA0 may be the last byte of a UTF-8 title, not whitespace.
+        let line = strip_inline_section_comment(raw_line.trim_ascii());
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
@@ -643,7 +658,7 @@ fn split_key_value(line: &str) -> Option<(String, String)> {
 }
 
 fn unescape_ini_token(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_ascii();
     if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
         || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
     {
@@ -671,7 +686,7 @@ fn unescape_ini_token(raw: &str) -> String {
     if escaped {
         out.push('\\');
     }
-    out.trim().to_string()
+    out.trim_ascii().to_string()
 }
 
 fn section_entries<'a>(
@@ -1101,6 +1116,23 @@ mod tests {
         assert_eq!(preview.theater, "TEMPERATE");
         assert_eq!(preview.waypoints.get(&0), Some(&(5, 1)));
         assert_eq!(preview.waypoints.get(&2), Some(&(4, 2)));
+    }
+
+    #[test]
+    fn preview_preserves_utf8_title_bytes_and_skips_invalid_names() {
+        // The final bytes of 沙漠 and 内 are 0xA0 and 0x85 respectively.
+        for title in ["雪山隘口 (4)", "沙漠", "内"] {
+            let data = preview_meta_ini(&format!("[basic]\nname= {title} ; map title\n"));
+            let (image, name) = super::preview_with_name(data.as_bytes()).unwrap();
+            assert_eq!(name.as_deref(), Some(title));
+            assert_eq!(image, preview(data.as_bytes()).unwrap());
+        }
+        for title in [b"".as_slice(), b"\xff", b"\xe6\xbc"] {
+            let mut data = preview_meta_ini("").into_bytes();
+            data.extend_from_slice(b"\n[Basic]\nName=");
+            data.extend_from_slice(title);
+            assert_eq!(super::preview_with_name(&data).unwrap().1, None);
+        }
     }
 
     #[test]
