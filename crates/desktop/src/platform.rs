@@ -22,6 +22,9 @@ use crate::game::Game;
 use crate::menu::font::Overlay;
 use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
 
+#[cfg(target_os = "macos")]
+mod mac_mouse;
+
 // Pace the surface independently. A simulation wake does not imply a repaint.
 const PAINT_PERIOD: Duration = Duration::from_millis(15);
 // Yield to queued input between slices even when simulation is always due.
@@ -86,6 +89,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
         focused: true,
         visibility: Visibility::default(),
         dragging: false,
+        #[cfg(target_os = "macos")]
+        mouse: mac_mouse::Mouse::default(),
         cursor_physical: None,
         cursor_hidden: false,
         pointer_logical: None,
@@ -200,6 +205,8 @@ struct App {
     focused: bool,
     visibility: Visibility,
     dragging: bool,
+    #[cfg(target_os = "macos")]
+    mouse: mac_mouse::Mouse,
     cursor_physical: Option<(f64, f64)>,
     cursor_hidden: bool,
     pointer_logical: Option<(i32, i32)>,
@@ -379,6 +386,11 @@ impl App {
     }
 
     fn resize_surface(&mut self, size: PhysicalSize<u32>) {
+        #[cfg(target_os = "macos")]
+        if self.mouse.locked() && (size.width, size.height) != (self.surface_w, self.surface_h) {
+            self.mouse.release(None);
+            self.clear_presses();
+        }
         self.surface_w = size.width;
         self.surface_h = size.height;
         self.update_visibility();
@@ -773,6 +785,16 @@ impl App {
         if !self.live_input() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.modifiers.super_key()
+            && event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::KeyG)
+            && self.game.running()
+        {
+            if event.state == ElementState::Pressed && !event.repeat {
+                self.mouse.toggle();
+            }
+            return;
+        }
         if event.state == ElementState::Pressed && self.game.wants_save_text() {
             if self.modifiers.super_key() {
                 if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::KeyA)) {
@@ -855,6 +877,8 @@ impl App {
 
 impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.mouse.release(None);
         self.visibility.suspended = true;
         self.update_visibility();
     }
@@ -904,6 +928,35 @@ impl ApplicationHandler for App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
+            && self.mouse.locked()
+            && self.live_input()
+            && let (Some(window), Some(at)) = (&self.window, self.cursor_physical)
+            && let Some((x, y)) = mac_mouse::advance(
+                (self.surface_w, self.surface_h),
+                window.scale_factor(),
+                at,
+                delta,
+            )
+        {
+            self.game.discard_prepared_view();
+            self.on_cursor(x, y);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.mouse.release(None);
+        self.set_cursor_hidden(false);
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -945,6 +998,12 @@ impl ApplicationHandler for App {
                 self.game.pointer_modifiers(self.shift(), self.ctrl(), self.modifiers.alt_key());
             }
             WindowEvent::CursorMoved { position, .. } => {
+                // When locked the OS reports the stationary anchor. Only relative
+                // device motion updates the software cursor in that mode.
+                #[cfg(target_os = "macos")]
+                if self.mouse.locked() {
+                    return;
+                }
                 self.on_cursor(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
@@ -978,6 +1037,8 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+        #[cfg(target_os = "macos")]
+        self.sync_mouse();
         let edit_now = self.game.wants_save_text();
         if edit_now != editing && let Some(window) = &self.window {
             window.set_ime_allowed(edit_now);

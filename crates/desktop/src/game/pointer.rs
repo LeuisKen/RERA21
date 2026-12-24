@@ -19,13 +19,18 @@ pub(crate) fn field_endpoint((x, y): Point) -> Point {
 
 const WIDTH: i32 = CONTENT_WIDTH as i32;
 
-/// Only the outermost canvas pixel is an active edge. The corners start
-/// further in along the edges, so a push close to a corner moves diagonally.
+// Leave a small target on scaled macOS windows even when capture is disabled.
+const EDGE_WIDTH: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
+
+/// The corners start further in along the edges, so a push close to a
+/// corner moves diagonally. The sidebar seam is not a window edge.
 pub(super) fn edge((x, y): Point) -> Option<Point> {
     if !(0..WIDTH).contains(&x) || !(0..BATTLE_H).contains(&y) {
         return None;
     }
-    if x != 0 && x != WIDTH - 1 && y != 0 && y != BATTLE_H - 1 {
+    if (EDGE_WIDTH..WIDTH - EDGE_WIDTH).contains(&x)
+        && (EDGE_WIDTH..BATTLE_H - EDGE_WIDTH).contains(&y)
+    {
         return None;
     }
     fn zone(at: i32, length: i32, percent: i32) -> i32 {
@@ -148,15 +153,31 @@ mod tests {
     #[test]
     fn canvas_perimeter_excludes_field_seam_and_interior_rows() {
         assert_eq!(edge((BATTLE_W - 1, 520)), None);
-        assert_eq!(edge((WIDTH - 2, 520)), None);
+        assert_eq!(edge((WIDTH - EDGE_WIDTH - 1, 520)), None);
+        assert_eq!(edge((WIDTH - EDGE_WIDTH, 520)), Some((1, 0)));
+        assert_eq!(edge((EDGE_WIDTH - 1, 540)), Some((-1, 0)));
+        assert_eq!(edge((EDGE_WIDTH, 540)), None);
+        assert_eq!(edge((600, EDGE_WIDTH - 1)), Some((0, -1)));
+        assert_eq!(edge((600, EDGE_WIDTH)), None);
         assert_eq!(edge((WIDTH - 1, 520)), Some((1, 0)));
         assert_eq!(edge((WIDTH - 1, 200)), Some((1, -1)));
         assert_eq!(edge((WIDTH - 1, 202)), Some((1, 0)));
         assert_eq!(edge((WIDTH - 1, BATTLE_H - 1)), Some((1, 1)));
-        assert_eq!(edge((40, BATTLE_H - 2)), None);
+        assert_eq!(edge((40, BATTLE_H - EDGE_WIDTH - 1)), None);
+        assert_eq!(edge((40, BATTLE_H - EDGE_WIDTH)), Some((-1, 1)));
         assert_eq!(edge((40, BATTLE_H - 1)), Some((-1, 1)));
         assert_eq!(edge((0, 320)), Some((-1, 0)));
         assert_eq!(edge((-1, -1)), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scaled_window_scrolls_near_the_edge_but_not_past_the_inset() {
+        let step = |p| Scroll::new(None, None).step(p, 16.0, |_| true);
+        assert_eq!(step((3, 480)), (-1, 0));
+        assert_eq!(step((WIDTH - 4, 3)), (1, -1));
+        assert_eq!(step((6, 480)), (0, 0));
+        assert_eq!(step((-1, 480)), (0, 0));
     }
 
     #[test]
