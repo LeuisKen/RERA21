@@ -173,7 +173,7 @@ mod tests {
         assert!(b.has_clear_shot(1, 0, gun));
         assert!(b.has_clear_shot(0, 1, Ballistics::default()));
         for (x, level) in [6, 5, 4, 3, 2, 2].into_iter().enumerate() {
-            b.terrain_grid_mut().unwrap().cells_mut()[x].z = level;
+            b.terrain_grid_mut().unwrap().cell_mut(x).unwrap().z = level;
         }
         assert!(b.has_clear_shot(0, 1, gun));
     }

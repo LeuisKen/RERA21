@@ -34,6 +34,8 @@
 
 mod corridor;
 mod detour;
+mod edit;
+pub use edit::{CellEdit, TerrainEdit};
 mod idle;
 mod regions;
 mod smoothing;
@@ -138,10 +140,6 @@ impl Scratch {
 
     pub(super) fn discard_detour(&mut self, id: u32) {
         self.detours.remove(&id);
-    }
-
-    pub(super) fn clear_detours(&mut self) {
-        self.detours.clear();
     }
 
     fn invalidate_caches(&mut self) {
@@ -374,12 +372,10 @@ impl Battle {
         self.ground_path.terrain.as_ref()
     }
 
-    /// Borrow the bound terrain grid mutably (wall / bridge edits).
-    pub fn terrain_grid_mut(&mut self) -> Option<&mut TerrainGrid> {
-        // Direct cell writes through this reference need not bump generation.
-        self.ground_path.regions.clear();
-        self.ground_path.detours.clear();
-        self.ground_path.terrain.as_mut()
+    /// Edit bound terrain without exposing untracked writes to the backing slice.
+    pub fn terrain_grid_mut(&mut self) -> Option<TerrainEdit<'_>> {
+        self.ground_path.terrain.as_ref()?;
+        Some(TerrainEdit(self))
     }
 
     /// Place / refresh a wall cell via the bound terrain grid.
@@ -1947,7 +1943,7 @@ mod tests {
         assert!(!b.ground_drive_edge_open(0, exit));
         // Opposing transverse slopes share the midpoint but leave a
         // discontinuity to either side of it.
-        let grid = b.terrain_grid_mut().unwrap();
+        let mut grid = b.terrain_grid_mut().unwrap();
         grid.get_mut(4, 4).unwrap().ramp = 2;
         grid.get_mut(3, 4).unwrap().z = 3;
         grid.get_mut(3, 4).unwrap().ramp = 4;
@@ -2589,7 +2585,7 @@ mod tests {
         assert!(b.set_unit_on_bridge(1, true));
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
         // Unequal deck elev: seal the middle link.
-        b.terrain_grid_mut().unwrap().cells_mut()[1].bridge_elev = 6;
+        b.terrain_grid_mut().unwrap().cell_mut(1).unwrap().bridge_elev = 6;
         assert!(b.ground_step((0, 0), (2, 0), 1).is_none());
     }
 
@@ -2717,7 +2713,7 @@ mod tests {
         assert!(!b.can_crush_wall_at(0, 1, 0));
         // While a stride reserves the destination, the overlay may still
         // be present. Travel uses the same beach speed as the search.
-        b.terrain_grid_mut().unwrap().cells_mut()[0].terrain = 10;
+        b.terrain_grid_mut().unwrap().cell_mut(0).unwrap().terrain = 10;
         assert!(b.set_terrain_wall_with_crushability(0, 0, 50, true));
         assert_eq!(b.tile_speed_permille(0), 800);
     }
@@ -3159,7 +3155,7 @@ mod tests {
         assert!(b.damage_terrain_wall(1, 0, 40));
         // Rough replaces Road: clear-line must refuse and A* may still step east
         // when no faster paved detour exists on a 1-row map.
-        b.terrain_grid_mut().unwrap().cells_mut()[1].land = LandKind::Rough;
+        b.terrain_grid_mut().unwrap().cell_mut(1).unwrap().land = LandKind::Rough;
         b.invalidate_path_caches();
         let step = b.ground_step((0, 0), (3, 0), 1).expect("rough corridor");
         assert_eq!(step, (1, 0));

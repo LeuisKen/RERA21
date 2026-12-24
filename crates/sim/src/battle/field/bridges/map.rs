@@ -178,7 +178,8 @@ impl Battle {
                 .bridges
                 .cover
                 .insert((x as i16, y as i16), i as u16);
-            if let Some(grid) = self.terrain_grid_mut() {
+            // The entire span is committed and invalidated together below.
+            if let Some(grid) = self.ground_path.terrain.as_mut() {
                 let rise = if p.high { HIGH_DECK_LEVELS } else { 0 };
                 grid.set_bridge(x, y, deck, rise, Some(LandKind::Road));
                 if let Some(cell) = grid.get_mut(x, y) {

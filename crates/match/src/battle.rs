@@ -2863,12 +2863,12 @@ impl BattleSession {
                 req.width,
                 req.height,
             );
-            if let Some(grid) = prepared.terrain_grid_mut() {
+            if let Some(mut grid) = prepared.terrain_grid_mut() {
                 if let Some(rules) = &rules {
                     grid.set_land_speeds(rules.land_speeds);
                 }
                 for (x,y,shape) in ramps {
-                    if let Some(cell) = grid.get_mut(x,y) { cell.ramp = shape; }
+                    if let Some(mut cell) = grid.get_mut(x,y) { cell.ramp = shape; }
                 }
                 let tree_hp = rules.as_ref().map_or(0, |r| r.general.tree_strength);
                 for mut piece in terrain_objects {

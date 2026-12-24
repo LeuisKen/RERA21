@@ -450,6 +450,24 @@ impl Grid {
         Some(&mut self.cells[i])
     }
 
+    /// Commit an edit on a bound battle grid and keep the wall index current.
+    pub(crate) fn replace_cell(&mut self, index: usize, cell: Cell) -> bool {
+        let old = self.cells[index];
+        if old == cell {
+            return false;
+        }
+        self.cells[index] = cell;
+        if old.wall_crushable != cell.wall_crushable {
+            if cell.wall_crushable {
+                self.crushable_walls += 1;
+            } else {
+                self.crushable_walls = self.crushable_walls.saturating_sub(1);
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     /// Bind theater terrain bytes + heights (row-major). Length must match.
     ///
     /// Initial surface only: does not clear bridge decks or walls already stamped

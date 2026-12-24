@@ -37,6 +37,7 @@ pub use group::MemberAction;
 mod gattling;
 mod bridge_path;
 mod ground_path;
+pub use ground_path::{CellEdit, TerrainEdit};
 mod idle;
 mod infantry_fire;
 mod infantry_scatter;
@@ -1171,8 +1172,10 @@ impl Battle {
         if levels.len() != self.cell_count() {
             return false;
         }
-        self.ground_path.clear_detours();
-        self.ground_levels = levels;
+        if self.ground_levels != levels {
+            self.ground_levels = levels;
+            self.invalidate_path_caches();
+        }
         true
     }
 
@@ -1769,6 +1772,7 @@ impl Battle {
             }
         }
         self.stamp_rockets(&mut mix);
+        self.stamp_detours(&mut mix);
         if let Some(grid) = self.terrain_grid() {
             for piece in grid.objects() {
                 mix(piece.x as u32);

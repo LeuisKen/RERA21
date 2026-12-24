@@ -2576,7 +2576,8 @@ impl Battle {
                 }
                 let verse = flight.verses[usize::from(piece.armor.min(10))];
                 let damage = scatter::damage(flight.damage, dist, flight.spread_256, flight.edge_1000, verse);
-                if damage > 0 && let Some(grid) = self.terrain_grid_mut() {
+                // Only a destroyed object changes traversal. Invalidate once per blast.
+                if damage > 0 && let Some(grid) = self.ground_path.terrain.as_mut() {
                     opened |= grid.hurt_object(cx, cy, damage);
                 }
             }

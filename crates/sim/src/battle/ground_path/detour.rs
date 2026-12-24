@@ -21,6 +21,27 @@ pub(super) struct Plan {
 }
 
 impl Battle {
+    /// Plans affect later choices even if the next two cells remain free.
+    /// Hash logical order only, independent of deque layout and allocation.
+    pub(in crate::battle) fn stamp_detours(&self, mix: &mut impl FnMut(u32)) {
+        let plans = &self.ground_path.detours;
+        if plans.is_empty() {
+            return;
+        }
+        mix(plans.len() as u32);
+        for (&id, plan) in plans {
+            mix(id);
+            mix(plan.goal as u32);
+            mix(u32::from(plan.gated));
+            mix(plan.speed as u32);
+            mix(plan.walls as u32);
+            mix(plan.cells.len() as u32);
+            for &cell in &plan.cells {
+                mix(cell);
+            }
+        }
+    }
+
     pub(super) fn detour_move(&self, i: usize, start: Point, goal: Point) -> bool {
         self.is_ground_drive(i)
             && !self.is_ship_drive(i)
@@ -207,6 +228,67 @@ mod tests {
         b.move_to(&[1], GOAL.0, GOAL.1);
         b.ensure_occupancy();
         b
+    }
+
+    #[test]
+    fn borrowing_terrain_and_no_op_writes_do_not_change_plans_or_stamps() {
+        let mut b = vehicle(true);
+        let before = (b.save_stamp(), b.sync_stamp());
+        let first = b.ground_step(START, GOAL, 1).unwrap();
+        let planned = (b.save_stamp(), b.sync_stamp());
+        assert_ne!(before.0, planned.0);
+        assert_ne!(before.1, planned.1);
+        let searches = b.ground_path.stamp;
+        let generation = b.terrain_grid().unwrap().generation();
+        let _ = b.terrain_grid_mut().unwrap();
+        {
+            let mut grid = b.terrain_grid_mut().unwrap();
+            assert!(grid.get_mut(-1, 0).is_none());
+            let mut cell = grid.get_mut(0, 0).unwrap();
+            cell.land = LandKind::Water;
+            cell.land = LandKind::Road;
+        }
+        assert!(b.set_ground_levels(b.ground_levels.clone()));
+        assert_eq!(generation, b.terrain_grid().unwrap().generation());
+        assert_eq!(planned, (b.save_stamp(), b.sync_stamp()));
+        assert_eq!(b.ground_step(START, GOAL, 1), Some(first));
+        assert_eq!(searches, b.ground_path.stamp);
+        b.terrain_grid_mut().unwrap().cell_mut(0).unwrap().z = 3;
+        assert_eq!(b.ground_levels[0], 3);
+        assert_eq!(b.terrain_grid().unwrap().generation(), generation + 1);
+        assert!(b.ground_path.detours.is_empty());
+    }
+
+    #[test]
+    fn blast_replans_only_when_scenery_opens() {
+        use crate::combat::debris::Blast;
+        use crate::map::terrain::TerrainObject;
+        let mut b = vehicle(true);
+        let tree = TerrainObject {
+            x: 40,
+            y: 32,
+            width: 1,
+            height: 1,
+            mask: 4,
+            hp: 40,
+            armor: 6,
+            immune: false,
+        };
+        assert!(b.terrain_grid_mut().unwrap().place_object(tree));
+        b.ground_step(START, GOAL, 1).unwrap();
+        assert!(!b.terrain_grid_mut().unwrap().place_object(tree));
+        let mut blast = Blast {
+            damage: 40,
+            wood: true,
+            ..Blast::default()
+        };
+        blast.verses[6] = 500;
+        b.detonate_power(0, 1, (40, 32), blast, Default::default());
+        assert_eq!(b.terrain_grid().unwrap().object_at(40, 32).unwrap().hp, 20);
+        assert!(b.ground_path.detours.contains_key(&1));
+        b.detonate_power(0, 1, (40, 32), blast, Default::default());
+        assert!(b.terrain_grid().unwrap().object_destroyed(40, 32));
+        assert!(b.ground_path.detours.is_empty());
     }
 
     #[test]
