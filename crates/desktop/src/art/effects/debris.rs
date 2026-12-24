@@ -1,5 +1,7 @@
 //! Vehicle and building destruction is a combat event, independent of the last hit.
 //! Keep the explosion and any thrown parts on the simulation timeline.
+mod scatter;
+
 use super::{Art, Canvas, Clip, CombatVisual, Image, Ini, Library, Terrain, flag_yes, paint};
 use crate::art::{KIND_VEHICLE, SpritePose, in_type_list};
 use rera21_match::battle::debris::{Blast, Effect, Launch, Loss, Material, Profile, SCALE};
@@ -13,6 +15,7 @@ pub(super) struct Debris {
     metallic: Option<Rc<Plan>>,
     parts: HashMap<String, Option<Rc<Part>>>,
     flying: Vec<Fragment>,
+    scrap: Vec<scatter::Scrap>,
 }
 
 struct Plan {
@@ -371,6 +374,17 @@ impl Art {
         loss: &Loss,
     ) -> Option<Rc<Clip>> {
         let plan = self.loss_plan(lib, tid);
+        if loss.pieces.is_empty() {
+            // An unfolded yard can still carry the MCV's empty parts table.
+            // Only fill a guaranteed shortfall. An empty random roll or a
+            // voxel budget is authoritative even when art is available.
+            let missing_minimum = matches!(event.kind, super::CombatVisualKind::BuildingDeath)
+                && number(&self.rules, tid, "MinDebris", 0.) >= 1.
+                && names(self.rules.get(tid, "DebrisTypes")).next().is_none();
+            if plan.pieces.is_empty() || missing_minimum {
+                self.scatter_scrap(lib, event, tid, loss.origin);
+            }
+        }
         self.queue_combat_loss(&plan, event, loss)
     }
 
@@ -420,6 +434,19 @@ impl Art {
         });
     }
 
+    // Small stock fragments request TWLT024. If the pack only supplies
+    // TWLT026, use that flash on its own clock. A missing animation has
+    // no simulation lifetime to follow. Preserve custom art when present.
+    fn fragment_clip(&mut self, lib: &Library, name: &str, id: u64) -> Option<(Rc<Clip>, u64)> {
+        if let Some(clip) = self.clip(lib, name) {
+            return Some((clip, id));
+        }
+        if name.eq_ignore_ascii_case("TWLT024") {
+            return self.clip(lib, "TWLT026").map(|clip| (clip, 0));
+        }
+        None
+    }
+
     pub(crate) fn note_fragment_effect(
         &mut self,
         lib: &Library,
@@ -429,7 +456,8 @@ impl Art {
         let Ok(name) = std::str::from_utf8(&event.name) else {
             return;
         };
-        let Some(clip) = self.clip(lib, name.trim_end_matches(char::from(0))) else {
+        let name = name.trim_end_matches(char::from(0));
+        let Some((clip, clock)) = self.fragment_clip(lib, name, event.animation_id) else {
             return;
         };
         let [x, y, _] = event.position;
@@ -439,24 +467,27 @@ impl Art {
             project(event.position),
             (x, y, land.z_at(x, y)),
             event.tick,
-            event.animation_id,
+            clock,
             &clip,
         );
     }
 
     pub(crate) fn paint_debris(&mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32)) {
         let flying = std::mem::take(&mut self.effects.debris.flying);
-        for piece in &flying {
-            let e = piece.event;
-            let Some(sample) = piece.sample else { continue };
+        let scrap = std::mem::take(&mut self.effects.debris.scrap);
+        let simulated = flying
+            .iter()
+            .filter_map(|p| Some((&p.part, p.event, p.sample?)));
+        for (part, e, sample) in simulated.chain(scrap.iter().map(|p| (&p.part, p.event, p.sample)))
+        {
             let mut position = sample.position;
             // The initial SHP image is ten leptons below the bounce origin.
-            if !sample.stationary && sample.age == 0 && matches!(piece.part.body, Body::Frames(..)) {
+            if !sample.stationary && sample.age == 0 && matches!(part.body, Body::Frames(..)) {
                 position[2] -= 10;
             }
             let pos = project(position);
             let (x, y) = (556 + pos.0 - cam.0, 480 + pos.1 - cam.1);
-            match &piece.part.body {
+            match &part.body {
                 Body::Frames(clip, cycle, shadows) => {
                     let i = cycle.image_at(sample.age, sample.delay);
                     let shadow_y = y + lift(position[2] - sample.floor);
@@ -506,6 +537,7 @@ impl Art {
             }
         }
         self.effects.debris.flying = flying;
+        self.effects.debris.scrap = scrap;
     }
 }
 
@@ -813,6 +845,96 @@ mod tests {
         art.reset_effect_report();
         art.paint_impacts(&mut canvas, (0, 0), e.tick + 7, Default::default());
         assert!(art.effect_report().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires mounted RA2 resources in RERA21_ASSETS"]
+    fn mounted_ra2_tank_scrap_lands_once_on_land_or_water_without_combat_materials() {
+        let root = std::env::var_os("RERA21_ASSETS").unwrap();
+        let lib = Library::open(&[root.into()], "ra2").unwrap();
+        let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
+        let mut art = Art::new(&lib, "ra2", "temperate", rules);
+        art.enable_effect_report();
+        let mut session = rera21_match::battle::BattleSession::new();
+        session.handle(
+            br#"{"op":"start","profileId":"ra2","width":32,"height":32,
+            "blocked":[],"shroud":false,"units":[
+                {"id":1,"side":0,"kind":0,"x":2,"y":2,"hp":100},
+                {"id":2,"side":1,"kind":0,"x":28,"y":28,"hp":100}]}"#,
+        );
+        let mut canvas = Canvas::new();
+        let e = CombatVisual {
+            tick: 266,
+            target: 4,
+            x: 16,
+            y: 16,
+            ..event()
+        };
+        let loss = Loss {
+            origin: [4096, 4096, 0],
+            ..Loss::default()
+        };
+        let cam = project(loss.origin);
+        let profile = Art::combat_loss_profile(
+            &art.rules,
+            &art.art_ini,
+            "MTNK",
+            None,
+            &LossArt::default(),
+            |_| 1,
+        );
+        assert!(profile.materials.is_empty());
+        assert_eq!(art.fragment_clip(&lib, "TWLT036", 99).unwrap().1, 99);
+        let (small, timer) = art.fragment_clip(&lib, "TWLT024", 99).unwrap();
+        assert_eq!((small.name.as_str(), timer), ("TWLT026", 0));
+        for terrain in [13, 9] {
+            let cells = (0..32)
+                .flat_map(|x| (0..32).map(move |y| (x, y, 0, terrain)))
+                .collect();
+            let land = test_terrain_with_map(32, 32, [0, 0, 32, 32], cells);
+            art.combat_loss_prepared(&lib, e, "MTNK", &loss);
+            assert_eq!(art.effects.debris.scrap.len(), 2);
+            assert!(art.effects.debris.flying.is_empty());
+            // A redraw and a skipped range both follow the original loss tick.
+            for _ in 0..2 {
+                art.advance_scrap(&land, &session, e.tick + 20);
+                art.reset_effect_report();
+                art.paint_debris(&mut canvas, &lib, cam);
+                assert_eq!(art.effect_report().len(), 2);
+                assert_eq!(art.effects.debris.scrap[0].sample.age, 20);
+            }
+            art.advance_scrap(&land, &session, e.tick + 56);
+            assert!(art.effects.debris.scrap.is_empty());
+            art.sync_impact_clocks(|_| None);
+            art.reset_effect_report();
+            art.paint_impacts(&mut canvas, cam, e.tick + 56, Default::default());
+            if terrain == 9 {
+                assert!(art.drew_effect("H2O_EXP3", 0));
+                assert!(!art.drew_effect("TWLT026", 0) && !art.drew_effect("TWLT036", 0));
+            } else {
+                assert!(art.drew_effect("TWLT026", 0) && art.drew_effect("TWLT036", 0));
+            }
+            art.reset_effect_report();
+            art.paint_impacts(&mut canvas, cam, e.tick + 150, Default::default());
+            assert!(art.effect_report().is_empty());
+        }
+        let building = CombatVisual {
+            kind: CombatVisualKind::BuildingDeath,
+            ..e
+        };
+        // A structure with its own simulated pieces never gets a second set.
+        let simulated = Loss {
+            origin: loss.origin,
+            pieces: vec![(0, Motion::default())],
+            first_piece_id: 1,
+            ..Loss::default()
+        };
+        art.combat_loss_prepared(&lib, building, "GAPOWR", &simulated);
+        assert!(art.effects.debris.scrap.is_empty());
+        assert_eq!(art.effects.debris.flying.len(), 1);
+        // A deployed MCV can arrive with no pieces despite the yard's minimum.
+        art.combat_loss_prepared(&lib, building, "GACNST", &loss);
+        assert!((7..=15).contains(&art.effects.debris.scrap.len()));
     }
 
     #[test]

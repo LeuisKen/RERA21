@@ -1695,6 +1695,9 @@ impl Game {
                         }
                         self.audio.sync_wrecks(session, land, self.cam);
                         art.sync_fragments(|id| session.fragment_sample(id));
+                        if let BattleResponse::State { tick, .. } = &resp {
+                            art.advance_scrap(land, session, *tick);
+                        }
                         art.sync_impact_clocks(|id| session.impact_age(id));
                         self.audio.sync_impact_sounds(|id| session.impact_age(id), land, self.cam);
                     }
