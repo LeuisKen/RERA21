@@ -109,12 +109,7 @@ impl Battle {
     }
 
     pub(super) fn ramp_height(&self, ui: usize) -> i32 {
-        self.ramp_at(ui).map_or(
-            0,
-            |(_, r)| {
-                if r.paid == 0 { i32::from(r.rest[2]) } else { 0 }
-            },
-        )
+        self.ramp_at(ui).map_or(0, |(_, r)| i32::from(r.rest[2]))
     }
 
     pub(super) fn ramp_offsets(&self, ui: usize) -> Option<[(i16, i16); 2]> {
@@ -656,6 +651,11 @@ impl Battle {
             self.units[vi].y = e.lane_y;
             self.note_turret_body_step(vi, 1, 0);
             self.finish_cell_step(vi);
+        }
+        // The handoff to the track keeps the producer's elevation. Ground
+        // following starts with the first advance from a track position.
+        if ramp.paid != 0 {
+            ramp.rest[2] = 0;
         }
         ramp.pace = pace;
         ramp.paid = paid;
@@ -1298,10 +1298,10 @@ mod tests {
             for b in &mut parked {
                 b.tick();
             }
-            let pos = parked[0].surface_position(2).unwrap().0;
-            assert_eq!(pos[2], 0);
-            for b in &parked {
-                assert_eq!(b.surface_position(2).unwrap().0, pos);
+            let pos = parked[1].surface_position(2).unwrap().0;
+            for (index, b) in parked.iter().enumerate() {
+                let z = if index == 0 && last.is_none() { 15 } else { 0 };
+                assert_eq!(b.surface_position(2).unwrap().0, [pos[0], pos[1], z]);
             }
             if let Some(x) = last {
                 assert!(pos[0] >= x);
