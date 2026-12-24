@@ -1,7 +1,7 @@
 //! Unit/building artwork: SHP frames and VXL+HVA isometric soft-raster.
 
 mod building;
-pub(crate) use building::depth::Profile as StructureDepth;
+pub(crate) use building::depth::{Profile as StructureDepth, Sheets as StructureSheets};
 mod effects;
 pub(crate) use effects::{Attachment, LossArt, death_name};
 pub(crate) use effects::hidden::Cover;
@@ -370,7 +370,7 @@ pub struct Art {
     /// Building overlay / buildup metadata (independent of sprite RGBA cache).
     building_plans: RefCell<building::BuildingPlanCache>,
     pub(crate) animation_speed: u32,
-    building_relief: Option<rera21_assets::shp::Frame>,
+    building_relief: StructureSheets,
     pub(super) cache: HashMap<String, CachedSprite>,
     order: VecDeque<String>,
     cache_bytes: usize,
@@ -410,7 +410,7 @@ impl Art {
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
             animation_speed: 3,
-            building_relief: None,
+            building_relief: Default::default(),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
@@ -465,8 +465,7 @@ impl Art {
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
             animation_speed: 3,
-            building_relief: lib.read("buildngz.sha").ok()
-                .and_then(|data| Shp::parse(&data).ok()?.frame(0).ok()),
+            building_relief: StructureSheets::load(lib, profile),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
@@ -4757,7 +4756,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
             animation_speed: 3,
-            building_relief: None,
+            building_relief: Default::default(),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,

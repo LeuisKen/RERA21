@@ -493,7 +493,8 @@ impl Art {
                 self, lib, &plan, side, team, clock, buildup, damaged, delivery, occupied, turret, special, berth,
             )?;
             if !rendered.image.has_relief() {
-                plan.depth.bake(&mut rendered, self.building_relief.as_ref(), buildup.is_some());
+                plan.depth
+                    .bake(&mut rendered, &self.building_relief, buildup.is_some());
             }
             self.insert_cache(key.clone(), rendered);
         }
@@ -586,12 +587,12 @@ impl Art {
             match (under, face) {
                 (Some(mut u), Some(mut f)) => {
                     if need_under {
-                        plan.depth.bake(&mut u, self.building_relief.as_ref(), false);
+                        plan.depth.bake(&mut u, &self.building_relief, false);
                         self.insert_cache(under_key.clone(), u);
                     }
                     if need_front {
                         if !f.image.has_relief() {
-                            plan.depth.bake(&mut f, self.building_relief.as_ref(), false);
+                            plan.depth.bake(&mut f, &self.building_relief, false);
                         }
                         self.insert_cache(front_key.clone(), f);
                     }
@@ -1078,7 +1079,7 @@ fn composite_structure(mut parts: Vec<LayerBlit>, art: &Art, plan: &BuildingPlan
     }
     order_attachments(&mut parts[1..]);
     let mut sprite = merge_layers(&parts);
-    plan.depth.bake(&mut sprite, art.building_relief.as_ref(), false);
+    plan.depth.bake(&mut sprite, &art.building_relief, false);
     let offset = |p: &LayerBlit| (p.ox - sprite.ox, p.oy - sprite.oy);
     for layer in &parts[1..] {
         sprite.image.cache_layer_depth(
@@ -1264,7 +1265,7 @@ fn load_building_plan(
 
     let (w, h, _) = super::resolve_building_shape(rules, art_ini, raw);
     Some(BuildingPlan {
-        depth: depth::Profile::read(section, (w, h)),
+        depth: depth::Profile::read(section, (w, h), rules.get(raw, "Factory")),
         body_shp,
         body_shadow,
         body_frames,
@@ -4326,7 +4327,7 @@ ActiveAnim=GLOW\n\
             shapes: std::cell::RefCell::new(HashMap::new()),
             building_plans: std::cell::RefCell::new(HashMap::new()),
             animation_speed: 3,
-            building_relief: None,
+            building_relief: Default::default(),
             cache: HashMap::new(),
             order: std::collections::VecDeque::new(),
             cache_bytes: 0,
@@ -4334,6 +4335,25 @@ ActiveAnim=GLOW\n\
             idle_action_ticks: 0,
             shovel: Default::default(),
         }
+    }
+
+    #[test]
+    fn barracks_relief_prefers_the_profile_and_skips_corrupt_sheets() {
+        let base = raw_shp(1, 1, &[&[64]]);
+        let expansion = raw_shp(1, 1, &[&[66]]);
+        let (_root, lib) =
+            bib_fixture_lib(&[("buildngz.shp", &base), ("buildngz.sha", &expansion)]);
+        let ra2 = depth::Sheets::load(&lib, "ra2");
+        assert_eq!(ra2.get(true).unwrap().pixels, [64]);
+        assert_eq!(ra2.get(false).unwrap().pixels, [66]);
+        let yuri = depth::Sheets::load(&lib, "yuri");
+        assert_eq!(yuri.get(true).unwrap().pixels, [66]);
+        let (_root, lib) = bib_fixture_lib(&[("buildngz.shp", &base), ("buildngz.sha", b"bad")]);
+        let yuri = depth::Sheets::load(&lib, "yuri");
+        assert_eq!(yuri.get(true).unwrap().pixels, [64]);
+        assert!(yuri.get(false).is_none());
+        let (_root, lib) = bib_fixture_lib(&[("buildngz.shp", b"bad")]);
+        assert!(depth::Sheets::load(&lib, "ra2").get(true).is_none());
     }
 
     fn raw_shp(w: i16, h: i16, frames: &[&[u8]]) -> Vec<u8> {
