@@ -84,12 +84,7 @@ pub fn preview_with_name(data: &[u8]) -> Result<(Preview, Option<String>), Strin
         None => BTreeMap::new(),
     };
     let (width, height, rgb) = decode_preview_image(&sections)?;
-    let name = section_entries(&sections, "Basic")
-        .and_then(|entries| entry_value(entries, "Name"))
-        .filter(|value| !value.is_empty())
-        // The pack decoder preserves raw bytes as Latin-1. Recover UTF-8
-        // only for this field, leaving all binary sections untouched.
-        .and_then(|value| String::from_utf8(value.chars().map(|c| c as u8).collect()).ok());
+    let name = scenario_title(&sections);
     let preview = Preview {
         width,
         height,
@@ -103,9 +98,28 @@ pub fn preview_with_name(data: &[u8]) -> Result<(Preview, Option<String>), Strin
     Ok((preview, name))
 }
 
+/// Legacy maps widen each byte independently. Keep readable UTF-8 when
+/// possible, without changing any other INI fields or binary sections.
+fn scenario_title(sections: &BTreeMap<String, Vec<(String, String)>>) -> Option<String> {
+    let value = entry_value(section_entries(sections, "Basic")?, "Name")?;
+    if value.is_empty() {
+        return None;
+    }
+    if value.is_ascii() {
+        return Some(value.to_owned());
+    }
+    let bytes = value.chars().map(|c| c as u8).collect();
+    Some(String::from_utf8(bytes).unwrap_or_else(|_| value.to_owned()))
+}
+
 impl Map {
     /// Parse a scenario buffer. Non-UTF8 bytes are kept as Latin-1 so ASCII structure survives.
     pub fn parse(data: &[u8]) -> Result<Self, String> {
+        Self::parse_with_name(data).map(|(map, _)| map)
+    }
+
+    /// Read the same display title used by the preview while loading the battlefield.
+    pub fn parse_with_name(data: &[u8]) -> Result<(Self, Option<String>), String> {
         if data.len() > MAX_INPUT {
             return Err("map input too large".into());
         }
@@ -131,7 +145,7 @@ impl Map {
             }
         };
 
-        Ok(Self {
+        let map = Self {
             width,
             height,
             theater,
@@ -139,7 +153,8 @@ impl Map {
             tiles,
             waypoints,
             overlays,
-        })
+        };
+        Ok((map, scenario_title(&sections)))
     }
 }
 
@@ -1119,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_preserves_utf8_title_bytes_and_skips_invalid_names() {
+    fn preview_preserves_utf8_and_legacy_title_bytes() {
         // The final bytes of 沙漠 and 内 are 0xA0 and 0x85 respectively.
         for title in ["雪山隘口 (4)", "沙漠", "内"] {
             let data = preview_meta_ini(&format!("[basic]\nname= {title} ; map title\n"));
@@ -1127,11 +1142,11 @@ mod tests {
             assert_eq!(name.as_deref(), Some(title));
             assert_eq!(image, preview(data.as_bytes()).unwrap());
         }
-        for title in [b"".as_slice(), b"\xff", b"\xe6\xbc"] {
+        for (title, expected) in [(b"".as_slice(), None), (b"Caf\xe9", Some("Café"))] {
             let mut data = preview_meta_ini("").into_bytes();
             data.extend_from_slice(b"\n[Basic]\nName=");
             data.extend_from_slice(title);
-            assert_eq!(super::preview_with_name(&data).unwrap().1, None);
+            assert_eq!(super::preview_with_name(&data).unwrap().1.as_deref(), expected);
         }
     }
 

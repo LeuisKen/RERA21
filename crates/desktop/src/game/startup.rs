@@ -227,7 +227,7 @@ pub(super) fn load_art_hud(
     // Sidebar chrome / cameo sort follow the opening local faction (same as mount_side).
     hud.set_side(cfg.faction);
     hud.load_assets(lib, hud_rules);
-    hud.configure_panel(lib, cfg, map.get("Basic", "Name"));
+    hud.configure_panel(lib, cfg, land.scenario_title.as_deref());
     if cfg.campaign {
         if let Some(ink) = art.bind_campaign_colors(map, session) {
             hud.set_campaign_ink(ink);

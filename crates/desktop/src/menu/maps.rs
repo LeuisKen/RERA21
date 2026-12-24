@@ -673,8 +673,7 @@ fn collect_skirmish(
                 if is_coop_only_modes(&modes) || is_coop_map(&path) {
                     continue;
                 }
-                let desc = pkt.get(stem, "Description").unwrap_or("").trim();
-                let label = resolve_label(desc, &path, csf, false);
+                let label = catalog_title(&pkt, stem, &path, csf);
                 let players = pkt
                     .get(stem, "MaxPlayers")
                     .and_then(|v| v.trim().parse::<usize>().ok())
@@ -702,7 +701,7 @@ fn collect_skirmish(
         order.push(name.clone());
         meta.insert(
             name.clone(),
-            (skirmish_fallback_label(&name, csf), Vec::new(), 0),
+            (String::new(), Vec::new(), 0),
         );
     }
 
@@ -713,7 +712,11 @@ fn collect_skirmish(
         .filter_map(|name| {
             let (label, modes, mut players) = meta.remove(&name)?;
             let (preview, seats, embedded) = load_preview(lib, &name, Some(&mut *dialogs));
-            let label = skirmish_title(label, &name, embedded.as_deref(), csf);
+            let label = if label.is_empty() {
+                loose_title(&name, embedded.as_deref(), csf)
+            } else {
+                label
+            };
             if seats > 0 {
                 players = seats;
             }
@@ -1074,38 +1077,55 @@ pub(crate) fn battlefield_label(
 ) -> String {
     let pkt = read_missions(lib, &cfg.profile);
     let stem = stem_of(&cfg.map);
-    let description = pkt.as_ref().and_then(|ini| ini.get(&stem, "Description")).unwrap_or("");
-    let label = resolve_label(description, &cfg.map, csf, cfg.campaign);
     if cfg.campaign {
-        label
-    } else {
-        skirmish_title(label, &cfg.map, embedded, csf)
+        let desc = pkt.as_ref().and_then(|ini| ini.get(&stem, "Description")).unwrap_or("");
+        return resolve_label(desc, &cfg.map, csf, true);
     }
+    if let Some(pkt) = pkt.as_ref()
+        && pkt.section("MultiMaps").is_some_and(|entries| {
+            entries.iter().any(|(index, value)| {
+                index.parse::<u32>().is_ok() && value.trim().eq_ignore_ascii_case(&stem)
+            })
+        })
+        && resolve_stem(lib, &stem, map_exts(&cfg.profile))
+            .is_some_and(|name| basename_key(&name) == basename_key(&cfg.map))
+    {
+        return catalog_title(pkt, &stem, &cfg.map, csf);
+    }
+    loose_title(&cfg.map, embedded, csf)
 }
 
-/// Preserve localized catalog names. Only replace a filename fallback, and
-/// never use the display title to look up or save a scenario.
-fn skirmish_title(
-    label: String,
-    path: &str,
-    embedded: Option<&str>,
-    csf: &HashMap<String, String>,
-) -> String {
-    let Some(title) = embedded.map(str::trim).filter(|t| !t.is_empty()) else {
-        return label;
-    };
-    if !label.eq_ignore_ascii_case(&basename_display(path))
-        || title.contains(char::is_control)
-        || title.contains(char::REPLACEMENT_CHARACTER)
-        || title.eq_ignore_ascii_case("New Map")
-    {
-        return label;
+fn display_text(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()
+        && !value.contains(char::is_control)
+        && !value.contains(char::REPLACEMENT_CHARACTER))
+        .then_some(value)
+}
+
+fn catalog_title(pkt: &Ini, stem: &str, path: &str, csf: &HashMap<String, String>) -> String {
+    if let Some(title) = pkt.get(stem, "DescriptionText").and_then(display_text) {
+        return title.to_owned();
     }
-    let key = title.trim_start_matches('$');
-    if title.starts_with('$') || key.to_ascii_lowercase().starts_with("name:") {
-        return lookup_csf(csf, key).unwrap_or(label);
+    resolve_label(pkt.get(stem, "Description").unwrap_or(""), path, csf, false)
+}
+
+/// Loose maps carry a literal title. The display name is never used as a path.
+fn loose_title(path: &str, embedded: Option<&str>, csf: &HashMap<String, String>) -> String {
+    match embedded.and_then(display_text) {
+        Some(title) => title.to_owned(),
+        None => {
+            let fallback = skirmish_fallback_label(path, csf);
+            if fallback == basename_display(path)
+                && path.rsplit_once('.').is_some_and(|(_, ext)| {
+                    ext.eq_ignore_ascii_case("yrm") || ext.eq_ignore_ascii_case("mpr")
+                })
+            {
+                return "No Name".to_owned();
+            }
+            fallback
+        }
     }
-    title.to_owned()
 }
 
 fn read_missions(lib: &Library, profile: &str) -> Option<Ini> {
@@ -1575,25 +1595,20 @@ mod tests {
     }
 
     #[test]
-    fn custom_map_title_only_replaces_a_filename_and_respects_localization() {
+    fn loose_titles_are_literals_and_catalog_descriptions_are_localized() {
         let csf = HashMap::from([("name:snow".to_owned(), "雪山".to_owned())]);
-        let title = |base: &str, name| skirmish_title(base.to_owned(), "maps/test.mpr", name, &csf);
-        assert_eq!(
-            title("test.mpr", Some(" Wide Open Spaces ")),
-            "Wide Open Spaces"
-        );
-        assert_eq!(title("test.mpr", Some("Tributaries")), "Tributaries");
-        assert_eq!(title("test.mpr", Some("$Name:Snow")), "雪山");
-        assert_eq!(title("本地化地图", Some("Name:Snow")), "本地化地图");
-        for name in [
-            None,
-            Some("Name:Missing"),
-            Some("new map"),
-            Some("x\ny"),
-            Some("�"),
-        ] {
-            assert_eq!(title("test.mpr", name), "test.mpr");
+        for title in ["Wide Open Spaces", "Tributaries", "Name:Snow", "$Name:Snow", "New Map"] {
+            assert_eq!(loose_title("test.yrm", Some(title), &csf), title);
         }
+        for name in [None, Some(""), Some("x\ny"), Some("�")] {
+            assert_eq!(loose_title("test.mpr", name, &csf), "No Name");
+        }
+        assert_eq!(loose_title("snow.yrm", None, &csf), "雪山");
+        let pkt = Ini::parse(
+            b"[A]\nDescription=$Name:Snow\nDescriptionText=Literal\n[B]\nDescription=Name:Snow\n",
+        ).unwrap();
+        assert_eq!(catalog_title(&pkt, "A", "A.map", &csf), "Literal");
+        assert_eq!(catalog_title(&pkt, "B", "B.map", &csf), "雪山");
     }
 
     #[test]

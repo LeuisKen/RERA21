@@ -156,6 +156,7 @@ pub(crate) struct SurfaceCell {
 /// Loaded isometric terrain for one map.
 pub struct Terrain {
     pub map: Map,
+    pub(crate) scenario_title: Option<String>,
     pub(crate) ground_palette: Palette,
     /// Empty TMP sub-slots and similar soft misses (never fabricated).
     pub missing: u32,
@@ -331,6 +332,7 @@ impl Terrain {
 
         let out = Self {
             map,
+            scenario_title: None,
             ground_palette: palette,
             missing,
             cells,
@@ -1357,6 +1359,7 @@ pub(crate) fn test_terrain_with_map(
         build_radar_image(&out_cells, &arts, map.width, map.height);
     Terrain {
         map,
+        scenario_title: None,
         ground_palette: Palette { colors: [[0; 3]; 256] },
         missing: 0,
         cells: out_cells,

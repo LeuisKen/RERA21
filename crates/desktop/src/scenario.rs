@@ -112,7 +112,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     }
 
     let map_bytes = lib.read(map_name)?;
-    let map = Map::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
+    let (map, title) = Map::parse_with_name(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
     let map_ini = Ini::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
     let mut rules = load_rules_sections(lib, profile)?;
     let map_sections = ini_to_sections(&map_ini);
@@ -127,6 +127,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         cfg.faction = side;
     }
     let mut land = Terrain::load(lib, profile, map)?;
+    land.scenario_title = title;
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
         .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or_default();
     land.apply_cliff_back(cliff_back);
