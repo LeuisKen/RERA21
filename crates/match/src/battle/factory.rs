@@ -1806,7 +1806,8 @@ pub(super) fn deliver_free_unit(
     // queries not yet exposed to match; when levels/overlays are unbound the ring
     // walk matches the no-overlay / no-height baseline path. Replace when those
     // reads are available on Battle.
-    let cell = radial_back_first_tile(b, (unit.x, unit.y), foundation, mode);
+    let prefer_exit = free.harvester && b.skirmish_configured();
+    let cell = radial_back_first_tile(b, (unit.x, unit.y), foundation, mode, prefer_exit);
     let placed = cell
         .map(|at| spawn_named_exact_side(b, rules, meta, next_id, &free.id, at, unit.side).is_ok())
         .unwrap_or(false);
@@ -1824,6 +1825,7 @@ fn radial_back_first_tile(
     anchor: (i32, i32),
     foundation: (i32, i32),
     mode: u8,
+    prefer_exit: bool,
 ) -> Option<(i32, i32)> {
     let (sx, sy) = anchor;
     let (fw, fh) = foundation;
@@ -1844,7 +1846,21 @@ fn radial_back_first_tile(
         if fallback.is_none() {
             fallback = Some((x, y));
         }
-        // Prefer first legal cell; overlay filter is TODO(compat) above.
+        // A single empty tile between the refinery and the starting guard
+        // can be a sealed pocket. Prefer a ring tile with a clear step out.
+        // Keep the first legal fallback for temporarily crowded bases.
+        if prefer_exit
+            && (!battle.cell_playable(x, y)
+                || ![(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                    .into_iter()
+                    .any(|(nx, ny)| {
+                        (nx < min_rx || nx > max_rx || ny < min_ry || ny > max_ry)
+                            && battle.cell_playable(nx, ny)
+                            && battle.spawn_cell_open_ready(nx, ny, mode)
+                    }))
+        {
+            return None;
+        }
         Some((x, y))
     };
     // Left edge (skip corners owned by top/bottom walks).
@@ -8730,6 +8746,52 @@ mod tests {
         let miner = miner.expect("FreeUnit after capture");
         assert_eq!(miner.side, 1, "spawn follows new owner");
         assert_eq!(count_type(&meta, "CMIN"), 1);
+    }
+
+    #[test]
+    fn free_miner_prefers_an_exit_to_an_empty_pocket_without_leaving_the_ring() {
+        let mut blocked = vec![false; 49];
+        // The west slot (2,3) is clear but enclosed. The next slot (3,2)
+        // opens to the north. Non-mining grants retain their normal order.
+        for (x, y) in [(1, 3), (2, 2), (2, 4), (3, 3)] {
+            blocked[y * 7 + x] = true;
+        }
+        let mut b = Battle::new(7, 7, vec![], blocked);
+        assert_eq!(
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, false),
+            Some((2, 3))
+        );
+        assert_eq!(
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            Some((3, 2))
+        );
+        let mut blocked = vec![true; 49];
+        blocked[3 * 7 + 2] = false;
+        let mut b = Battle::new(7, 7, vec![], blocked);
+        assert_eq!(
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            Some((2, 3))
+        );
+    }
+
+    #[test]
+    fn free_miner_exit_respects_the_playable_mask_and_keeps_the_first_fallback() {
+        let mut b = Battle::new(7, 7, vec![], vec![false; 49]);
+        let mut mask = vec![false; 49];
+        for (x, y) in [(2, 3), (3, 2), (3, 1)] {
+            mask[y * 7 + x] = true;
+        }
+        assert!(b.set_playable(mask.clone()));
+        assert_eq!(
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            Some((3, 2))
+        );
+        mask[7 + 3] = false;
+        assert!(b.set_playable(mask));
+        assert_eq!(
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            Some((2, 3))
+        );
     }
 
     #[test]
