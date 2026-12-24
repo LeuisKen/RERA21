@@ -1473,6 +1473,31 @@ impl Harvest {
             return false;
         }
 
+        // Releasing the reservation still leaves the empty truck on the
+        // unloading cell when there is no ore left to seek. Yield only to a
+        // loaded peer returning to this dock, without interrupting orders.
+        if b.skirmish_configured()
+            && !b.worker_order_active(step.id)
+            && let Some((rx, ry)) = self.docks.find_pad(
+                rules, meta, step.pos.0, step.pos.1, step.side, step.id, None,
+            )
+            && self.docks.exact_dock((rx, ry))
+        {
+            let (w, h) = self
+                .docks
+                .footprint_at(rules, meta, rx, ry, step.side, step.id);
+            if step.pos == docking_tile(rx, ry, w, h)
+                && self.miners.values().any(|other| {
+                    other.side == step.side
+                        && !other.is_empty()
+                        && other.target_ref == Some((rx, ry))
+                })
+                && let Some((x, y)) =
+                    find_queue_cell(b, rx, ry, w, h, step.id, step.pos.0, step.pos.1)
+            {
+                self.maybe_move(b, step.id, step.tick, x, y);
+            }
+        }
         false
     }
 
@@ -5030,6 +5055,72 @@ mod tests {
             }
             assert_eq!(h.miners[&1].phase, Phase::Unloading);
         }
+    }
+
+    #[test]
+    fn exhausted_field_does_not_park_an_empty_truck_on_a_busy_berth() {
+        let rules = profile_rules("12");
+        let meta = HashMap::from([
+            meta_entry(1, "CMIN"),
+            meta_entry(2, "GAREFN"),
+            meta_entry(3, "CMIN"),
+        ]);
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 8,
+                y: 3,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 8,
+                y: 6,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 4,
+                side: SIDE_ENEMY,
+                x: 11,
+                y: 11,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ]);
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        assert!(b.reserve_structure(2, 4, 3));
+        assert!(b.set_refinery_access(2, true));
+        let mut h = Harvest::default();
+        let before = b.credits();
+        for (id, y) in [(1, 3), (3, 6)] {
+            let mut m = Miner::new(8, y, 0, SIDE_PLAYER, rules.miner_profile("CMIN"));
+            m.add_portion(ResourceKind::Gem, 50);
+            m.phase = Phase::MovingToRefinery;
+            m.target_ref = Some((2, 2));
+            h.miners.insert(id, m);
+        }
+        for _ in 0..600 {
+            h.tick(&mut b, &rules, &meta);
+            b.tick();
+        }
+        assert_eq!(b.credits(), before + 100);
+        assert!(h.miners[&1].is_empty() && h.miners[&3].is_empty());
+        assert!(h.docks.holders.is_empty());
+        // The last truck has no waiting peer and should stay put.
+        let last = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_eq!((last.x, last.y), docking_tile(2, 2, 4, 3));
     }
 
     #[test]
