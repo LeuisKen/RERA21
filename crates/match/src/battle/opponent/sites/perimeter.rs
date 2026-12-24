@@ -54,6 +54,7 @@ pub(super) fn perimeter_site(
     h: i32,
     policy: Spacing,
     defenses: &[DefenseBuilding],
+    lanes: &[(i32, i32, i32)],
 ) -> Option<(i32, i32)> {
     let &(ax, ay, aw, ah) = anchors.first()?;
     let (cx, cy) = policy.center.unwrap_or((ax + aw / 2, ay + ah / 2));
@@ -111,17 +112,17 @@ pub(super) fn perimeter_site(
                     && level.abs_diff(height(tx, ty)) < 3
                 {
                     let cell = (tx, ty);
-                    let Some(choice) = policy.defense else {
-                        return Some(cell);
-                    };
-                    // Score the actual foundation, including clearance and tangent offsets.
-                    let coverage = coverage_influence(defenses, cell, choice.category);
-                    let score = site_weight(cell, (cx, cy), coverage, choice.quadrant);
-                    if score == 0 {
+                    let penalty = super::lane_penalty(b, lanes, tx, ty, w, h);
+                    let score = policy.defense.map_or(0, |choice| {
+                        let coverage = coverage_influence(defenses, cell, choice.category);
+                        site_weight(cell, (cx, cy), coverage, choice.quadrant)
+                    });
+                    let rank = (penalty, score);
+                    if rank == (0, 0) {
                         return Some(cell);
                     }
-                    if best.is_none_or(|(weight, _)| score < weight) {
-                        best = Some((score, cell));
+                    if best.is_none_or(|(weight, _)| rank < weight) {
+                        best = Some((rank, cell));
                     }
                 }
             }

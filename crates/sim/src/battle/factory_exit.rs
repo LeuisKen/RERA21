@@ -1076,6 +1076,64 @@ impl Battle {
         true
     }
 
+    /// (Door column, last approach column, centre row) for a computer
+    /// house. A returning miner needs one more cell to turn than a product
+    /// driving out of a factory. Never reserve these cells in occupancy.
+    pub fn skirmish_exit_lanes(&self, side: u8) -> alloc::vec::Vec<(i32, i32, i32)> {
+        self.factory_aprons
+            .iter()
+            .filter_map(|&id| {
+                let i = self.index_of(id)?;
+                let u = self.units[i];
+                if u.side != side
+                    || u.hp <= 0
+                    || !self.skirmish_configured()
+                    || !self.computer_controlled(i)
+                {
+                    return None;
+                }
+                let (w, h) = self.structure_size(id)?;
+                let door = u.x + w - 1;
+                let reach = if self.has_refinery_dock(id) { 2 } else { 1 };
+                Some((door, door + reach, u.y + h / 2))
+            })
+            .collect()
+    }
+
+    /// Ask at most one idle guard to step off the loading row per plan.
+    /// Recheck occupancy on the next visit and keep other lanes clear.
+    pub fn clear_skirmish_exit(&mut self, side: u8) {
+        let lanes = self.skirmish_exit_lanes(side);
+        if lanes.is_empty() {
+            return;
+        }
+        self.ensure_occupancy();
+        let in_lane = |x, y| {
+            lanes
+                .iter()
+                .any(|&(a, b, row)| y == row && (a..=b).contains(&x))
+        };
+        for &(door, end, row) in &lanes {
+            for x in door..=end {
+                let Some(cell) = self.cell_index(x, row) else {
+                    continue;
+                };
+                let Some(mark) = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1) else {
+                    continue;
+                };
+                let i = mark as usize;
+                let Some(u) = self.units.get(i) else { continue };
+                if (u.x, u.y) == (x, row)
+                    && self.can_ai_attack_move(side, u.id)
+                    && self.can_yield_to_factory(i, side)
+                    && self.clear_production_lane(i, in_lane)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     /// A congested exit first needs room in the outer rank. Do not
     /// redirect a group while a blocker is already walking away.
     pub fn request_exit_clearance(&mut self, producer: u32, door: (i32, i32)) {

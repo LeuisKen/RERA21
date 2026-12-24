@@ -57,7 +57,15 @@ pub(super) fn find_site(
         return None;
     }
     let found = match policy {
-        Some((_, spacing)) => perimeter_site(b, &anchors, w, h, spacing, &defenses),
+        Some((_, spacing)) => perimeter_site(
+            b,
+            &anchors,
+            w,
+            h,
+            spacing,
+            &defenses,
+            &b.skirmish_exit_lanes(side),
+        ),
         None => search_site(b, meta, &anchors, w, h, side),
     };
     if found.is_some() {
@@ -143,6 +151,46 @@ pub(super) struct Spacing {
 mod perimeter;
 use perimeter::perimeter_site;
 
+/// Rank only legal candidates. Keep the original search order within
+/// each class and retain a legal fallback for boxed-in bases.
+fn lane_penalty(b: &Battle, lanes: &[(i32, i32, i32)], x: i32, y: i32, w: i32, h: i32) -> u8 {
+    if lanes.is_empty() {
+        return 0;
+    }
+    if lanes
+        .iter()
+        .any(|&(door, end, row)| x <= end && x + w > door && y <= row && y + h > row)
+    {
+        return 2;
+    }
+    u8::from(cuts_lane(b, x, y, w, h))
+}
+
+/// Count separate openings around a proposed foundation. Placing between a
+/// cliff and a building can close the only route back from the ore field.
+/// Walk the perimeter once, ignoring temporary traffic. Three transitions
+/// imply at least two openings even without visiting the first cell twice.
+fn cuts_lane(b: &Battle, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let (left, right, top, bottom) = (x - 1, x + w, y - 1, y + h);
+    let ring = (left..right)
+        .map(|i| (i, top))
+        .chain((top..bottom).map(|j| (right, j)))
+        .chain((left + 1..=right).rev().map(|i| (i, bottom)))
+        .chain((top + 1..=bottom).rev().map(|j| (left, j)));
+    let mut previous = None;
+    let mut changes = 0;
+    for (cx, cy) in ring {
+        let open = b.placement_cell_clear(cx, cy, false, |u| u.kind == KIND_BUILDING);
+        if previous.replace(open).is_some_and(|prev| prev != open) {
+            changes += 1;
+            if changes >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn search_site(
     b: &Battle,
     meta: &HashMap<u32, UnitMeta>,
@@ -151,11 +199,21 @@ fn search_site(
     h: i32,
     side: u8,
 ) -> Option<(i32, i32)> {
+    let lanes = b.skirmish_exit_lanes(side);
+    let mut fallback = None;
     for r in 1..=PLACE_RADIUS {
         let mut best: Option<(i32, i32)> = None;
         for &(ax, ay, ow, oh) in anchors {
             visit_expansion_band(ax, ay, ow, oh, r, |x, y| {
                 if b.can_build(x, y, w, h) && adjacent_to_own(b, meta, x, y, w, h, side) {
+                    let penalty = lane_penalty(b, &lanes, x, y, w, h);
+                    if penalty != 0 {
+                        let key = (penalty, r, y, x);
+                        if fallback.is_none_or(|old| key < old) {
+                            fallback = Some(key);
+                        }
+                        return;
+                    }
                     match best {
                         Some((bx, by)) if (y, x) >= (by, bx) => {}
                         _ => best = Some((x, y)),
@@ -167,7 +225,7 @@ fn search_site(
             return best;
         }
     }
-    None
+    fallback.map(|(_, _, y, x)| (x, y))
 }
 
 /// Cells in the r-expanded box that were not covered at r−1 (full box when r==1).
@@ -369,6 +427,114 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_cliff_and_foundation_must_not_close_the_mine_road() {
+        let mut blocked = open_map(15, 15);
+        for y in 2..12 {
+            blocked[y * 15 + 8] = true;
+        }
+        let mut b = Battle::new(
+            15,
+            15,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 6),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 6, 5),
+            ],
+            blocked,
+        );
+        assert!(b.reserve_structure(2, 2, 2));
+        assert!(cuts_lane(&b, 5, 6, 3, 2), "road is fully sealed");
+        assert!(
+            !cuts_lane(&b, 5, 6, 2, 2),
+            "one free column, mobile traffic ignored"
+        );
+    }
+
+    #[test]
+    fn keep_the_refinery_approach_open_unless_it_is_the_only_site() {
+        let mut blocked = vec![true; 16 * 16];
+        for y in 5..8 {
+            for x in 4..7 {
+                blocked[y * 16 + x] = false;
+            }
+        }
+        blocked[6 * 16 + 7] = false;
+        blocked[8 * 16 + 5] = false;
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 5),
+            ],
+            blocked,
+        );
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        assert!(b.reserve_structure(2, 3, 3));
+        assert!(b.set_factory_apron(2));
+        assert_eq!(b.skirmish_exit_lanes(SIDE_ENEMY), [(6, 7, 6)]);
+        assert!(b.set_refinery_access(2, true));
+        let meta = meta_yard(2, "GAREFN");
+        let anchors = [(4, 5, 3, 3)];
+        let policy = Spacing {
+            center: Some((6, 6)),
+            gap: 0,
+            extra: false,
+            defense: None,
+        };
+        let lanes = b.skirmish_exit_lanes(SIDE_ENEMY);
+        assert_eq!(lanes, [(6, 8, 6)]);
+        assert!(b.skirmish_exit_lanes(SIDE_PLAYER).is_empty());
+        for site in [(5, 8), (7, 6)] {
+            let mut miss = SiteMiss::default();
+            assert_eq!(
+                find_site(&b, &meta, 1, 1, SIDE_ENEMY, 0, &mut miss, None),
+                Some(site)
+            );
+            assert_eq!(
+                perimeter_site(&b, &anchors, 1, 1, policy, &[], &lanes),
+                Some(site)
+            );
+            b.set_mineral_present(5, 8, true);
+        }
+    }
+
+    #[test]
+    fn only_idle_computer_guards_step_off_the_loading_row() {
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 5),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 6),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 8, 6),
+            ],
+            open_map(16, 16),
+        );
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        assert!(b.reserve_structure(2, 3, 3));
+        assert!(b.set_refinery_access(2, true));
+        assert_eq!(b.ai_team_attack(SIDE_ENEMY, &[3], 4), 1);
+        b.clear_skirmish_exit(SIDE_ENEMY);
+        assert!(b.ai_team_attacking(SIDE_ENEMY, 3, 4));
+        b.ai_team_stop(SIDE_ENEMY, &[3]);
+        b.set_worker(3, true);
+        b.clear_skirmish_exit(SIDE_ENEMY);
+        assert!(b.order_idle(3) && b.order_idle(4));
+        b.set_worker(3, false);
+        b.clear_skirmish_exit(SIDE_ENEMY);
+        assert!(!b.order_idle(3) && b.order_idle(4));
+        assert!(!b.can_build(7, 6, 1, 1));
+        for _ in 0..15 {
+            b.tick();
+        }
+        assert!(b.can_build(7, 6, 1, 1));
+        let guard = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_ne!(guard.y, 6);
+    }
+
+    #[test]
     fn band_search_matches_legacy_full_rect_order() {
         let mut b = Battle::new(
             16,
@@ -471,17 +637,17 @@ mod tests {
             center: Some((20, 20)), gap: 0, extra: false,
             defense: Some(DefenseChoice { index: 4, category: 1, quadrant: 0 }),
         };
-        let north = perimeter_site(&b, &anchors, 1, 1, policy, &[]).unwrap();
+        let north = perimeter_site(&b, &anchors, 1, 1, policy, &[], &[]).unwrap();
         assert_eq!(north, (20, 16));
         policy.defense.as_mut().unwrap().quadrant = 1;
-        let east = perimeter_site(&b, &anchors, 1, 1, policy, &[]).unwrap();
+        let east = perimeter_site(&b, &anchors, 1, 1, policy, &[], &[]).unwrap();
         assert_eq!(east, (24, 20));
         let covered = [DefenseBuilding { cell: east, values: [0, 20, 10] }];
-        let other = perimeter_site(&b, &anchors, 1, 1, policy, &covered).unwrap();
+        let other = perimeter_site(&b, &anchors, 1, 1, policy, &covered, &[]).unwrap();
         assert_ne!(other, east);
-        let (x, y) = perimeter_site(&b, &anchors, 2, 2, policy, &[]).unwrap();
+        let (x, y) = perimeter_site(&b, &anchors, 2, 2, policy, &[], &[]).unwrap();
         b.set_mineral_present(x + 1, y + 1, true);
-        let alternative = perimeter_site(&b, &anchors, 2, 2, policy, &[]).unwrap();
+        let alternative = perimeter_site(&b, &anchors, 2, 2, policy, &[], &[]).unwrap();
         assert_ne!(alternative, (x, y));
         assert!(b.can_build(alternative.0, alternative.1, 2, 2));
     }
@@ -499,11 +665,14 @@ mod tests {
         for (gap, extra) in [(0, false), (1, false), (1, true), (3, false)] {
             let anchors = [(15-gap,15-gap,4+2*gap,4+2*gap)];
             let policy = Spacing { center: Some((17, 17)), gap, extra, defense: None };
-            let (x, y) = perimeter_site(&b, &anchors, 4, 3, policy, &[]).unwrap();
+            let (x, y) = perimeter_site(&b, &anchors, 4, 3, policy, &[], &[]).unwrap();
             let margin = gap + i32::from(extra);
             assert!(b.can_place(x-margin, y-margin, 4+2*margin, 3+2*margin));
             assert!(x+4 <= 15-gap || y+3 <= 15-gap || x >= 19+gap || y >= 19+gap);
-            assert_eq!(perimeter_site(&b, &anchors, 4, 3, policy, &[]), Some((x, y)));
+            assert_eq!(
+                perimeter_site(&b, &anchors, 4, 3, policy, &[], &[]),
+                Some((x, y))
+            );
         }
     }
 

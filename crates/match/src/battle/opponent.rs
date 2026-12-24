@@ -354,6 +354,7 @@ impl Opponent {
         if b.skirmish_configured() {
             // Real battle clock only — do not advance a local counter past the gate.
             if b.tick_count() % SKIRMISH_PLAN_MOD == 0 {
+                b.clear_skirmish_exit(self.side);
                 self.plan(b, rules, meta, share);
             }
         } else {
