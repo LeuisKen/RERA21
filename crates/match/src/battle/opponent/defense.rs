@@ -14,9 +14,8 @@ const STRONGEST_EMPTY_FALLBACK: [usize; 3] = [ARMOR, INFANTRY, AIR];
 /// Default `AI.ComputerBaseDefenseResponse` over-response factor.
 pub(super) const DEFAULT_RESPONSE_FACTOR: i32 = 3;
 
-/// Retained six-slot responder list (retail starts with minimum 0).
+/// Retained six-slot responder list, best first. Ties keep roster order.
 pub(super) struct DefenseSelection {
-    minimum: i32,
     budget: i32,
     slots: [(u32, i32); 6],
     len: u8,
@@ -25,7 +24,6 @@ pub(super) struct DefenseSelection {
 impl DefenseSelection {
     pub(super) fn new(budget: i32) -> Self {
         Self {
-            minimum: 0,
             budget,
             slots: [(0, 0); 6],
             len: 0,
@@ -53,38 +51,20 @@ impl DefenseSelection {
             self.budget = self.budget.saturating_add(score);
             return;
         }
-        let len = self.len as usize;
-        if len < 6 {
-            self.slots[len] = (member, score);
-            self.len = self.len.saturating_add(1);
+        let len = usize::from(self.len);
+        let at = self.slots[..len].partition_point(|&(_, prior)| prior >= score);
+        if at == self.slots.len() {
             return;
         }
-        if score <= self.minimum {
-            return;
-        }
-        let previous_minimum = self.minimum;
-        self.minimum = score;
-        for slot in self.slots.iter_mut() {
-            if slot.1 == previous_minimum {
-                *slot = (member, score);
-            } else if slot.1 < self.minimum {
-                self.minimum = slot.1;
-            }
-        }
+        // Evict just the last member, even when all six have the same score.
+        let end = (len + 1).min(self.slots.len());
+        self.slots.copy_within(at..end - 1, at + 1);
+        self.slots[at] = (member, score);
+        self.len = end as u8;
     }
 
-    /// Highest score first (stable bubble, fixed six).
     pub(super) fn ranked(&self) -> [(u32, i32); 6] {
-        let mut ranked = self.slots;
-        let n = self.len as usize;
-        for i in 0..n {
-            for later in (i + 1)..n {
-                if ranked[i].1 < ranked[later].1 {
-                    ranked.swap(i, later);
-                }
-            }
-        }
-        ranked
+        self.slots
     }
 
     pub(super) fn len(&self) -> u8 {
@@ -382,8 +362,18 @@ mod tests {
         }
         assert_eq!(sel.len(), 6);
         let ranked = sel.ranked();
-        assert_eq!(ranked[0].0, 8);
-        assert!(ranked[0].1 >= ranked[1].1);
+        assert_eq!(ranked.map(|(id, _)| id), [8, 7, 6, 5, 4, 3]);
+    }
+
+    #[test]
+    fn a_better_responder_displaces_only_one_member_of_a_tie() {
+        let mut sel = DefenseSelection::new(100);
+        for id in 1..=7 {
+            sel.consider(id, 20, false, false);
+        }
+        sel.consider(8, 80, false, false);
+        sel.consider(9, 40, false, false);
+        assert_eq!(sel.ranked().map(|(id, _)| id), [8, 9, 1, 2, 3, 4]);
     }
 
     #[test]
