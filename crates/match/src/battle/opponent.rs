@@ -4571,6 +4571,65 @@ mod tests {
     }
 
     #[test]
+    fn busy_factory_keeps_producing_while_a_guard_defends_an_outlying_refinery() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+        seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
+        let refinery = next;
+        seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAREFN", (18, 14));
+        let mut tank = |side, cell, range| {
+            let id =
+                spawn_named_near(&mut b, &rules, &mut meta, &mut next, "MTNK", cell, side).unwrap();
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: 300,
+                    range_256: range * 256,
+                    damage: 1,
+                    rof: 30,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    targets: 1,
+                    secondary: None,
+                }
+            ));
+            id
+        };
+        let guard = tank(SIDE_ENEMY, (15, 13), 1);
+        let air = tank(SIDE_PLAYER, (19, 12), 7);
+        let raider = tank(SIDE_PLAYER, (23, 13), 7);
+        assert!(b.set_mobility(air, rera21_sim::battle::MOBILITY_FLY));
+        assert!(b.set_air_height(air, 512));
+        assert_eq!(b.response_distance(SIDE_ENEMY, guard, air), None);
+        let mut ai = Opponent::new(5000);
+        ai.refresh(&b, &rules, &meta);
+        assert!(ai.try_start(&rules, "MTNK"));
+        let remaining = ai.job.as_ref().unwrap().remaining;
+        b.attack(&[air, raider], refinery);
+        let mut fired = [false; 2];
+        for _ in 0..90 {
+            b.tick();
+            for &(victim, _, _, source, _, damage) in b.settled_wounds() {
+                if victim == refinery && damage > 0 {
+                    fired[0] |= source == air;
+                    fired[1] |= source == raider;
+                }
+            }
+            ai.tick(&mut b, &rules, &mut meta, &mut next, 0);
+            if fired == [true, true] {
+                break;
+            }
+        }
+        assert_eq!(fired, [true, true]);
+        assert!(b.ai_team_attacking(SIDE_ENEMY, guard, raider));
+        let job = ai.job.as_ref().unwrap();
+        assert_eq!(job.type_id, "MTNK");
+        assert!(job.remaining < remaining);
+    }
+
+    #[test]
     fn base_defense_tracks_the_actual_firer_independently_of_wave_planning() {
         let rules = allied_rules();
         let units = vec![
