@@ -4046,6 +4046,69 @@ mod tests {
     }
 
     #[test]
+    fn ra2_scalar_quota_replaces_and_tops_up_without_bypassing_iq_or_busy_miners() {
+        let mut input = training_sections();
+        let general = input.get_mut("General").unwrap();
+        general
+            .iter_mut()
+            .find(|(k, _)| k == "HarvestersPerRefinery")
+            .unwrap()
+            .1 = "2".into();
+        input.insert("IQ".into(), vec![("Harvester".into(), "2".into())]);
+        let rules = Rules::new(&input);
+        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+        seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
+        let can_queue = |b: &Battle, meta: &HashMap<u32, UnitMeta>, level| {
+            let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, level);
+            ai.bind_rules(&rules);
+            ai.refresh(b, &rules, meta);
+            ai.try_queue_economy_harvester(b, &rules, meta)
+        };
+        assert!(can_queue(&b, &meta, 2), "replace a destroyed miner");
+        let first = spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "CMIN",
+            (14, 8),
+            SIDE_ENEMY,
+        )
+        .unwrap();
+        assert!(!can_queue(&b, &meta, 1), "easy IQ remains below 2");
+        assert!(
+            can_queue(&b, &meta, 2),
+            "one free miner does not fill the quota"
+        );
+        assert!(can_queue(&b, &meta, 3));
+        b.ai_move_for(SIDE_ENEMY, &[first], 20, 8);
+        assert!(
+            !can_queue(&b, &meta, 2),
+            "busy miner still delays production"
+        );
+        for _ in 0..400 {
+            b.tick();
+            if b.order_idle(first) {
+                break;
+            }
+        }
+        assert!(b.order_idle(first));
+        assert!(can_queue(&b, &meta, 2));
+        spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "CMIN",
+            (14, 9),
+            SIDE_ENEMY,
+        )
+        .unwrap();
+        assert!(!can_queue(&b, &meta, 2), "two already serve this refinery");
+    }
+
+    #[test]
     fn configured_skirmish_queues_harvesters_to_difficulty_quota() {
         // Same General defaults as difficulty_scales_harvester_quota_from_rules_arrays.
         const PER: [u32; 3] = [2, 2, 1];
