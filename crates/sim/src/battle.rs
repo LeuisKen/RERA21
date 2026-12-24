@@ -3229,8 +3229,9 @@ impl Battle {
     }
 
     fn cull_dead(&mut self) {
+        // Resolve splash deaths while every unit still owns its cells.
+        self.resolve_lost_attachments();
         self.prune_building_fires();
-        self.release_lost_hosts();
         if self.occ_dirty {
             // Dirty grid: compact first, then one full paint (indices may be stale).
             self.prune_dead_structures();

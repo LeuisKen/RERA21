@@ -911,6 +911,62 @@ mod tests {
     }
 
     #[test]
+    fn charged_deaths_clear_all_secondary_occupants_before_compaction() {
+        // The dying tank sets off another, lower-id charge. The splash
+        // reaches a building on one side and the last infantry row on the other.
+        let mut b = Battle::new(
+            10,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 1),
+                u(3, SIDE_ENEMY, KIND_TANK, 4, 1),
+                u(4, SIDE_ENEMY, KIND_TANK, 5, 1),
+                u(5, SIDE_PLAYER, KIND_TANK, 9, 1),
+                u(6, SIDE_PLAYER, KIND_INFANTRY, 6, 1),
+            ],
+            open(10, 5),
+        );
+        assert!(b.reserve_structure(2, 1, 2));
+        b.set_combat_damage(CombatDamage {
+            ivan_timed_delay: 99,
+            ivan_damage: 5000,
+            ..CombatDamage::default()
+        });
+        b.set_ivan_detonation([1000; 11], 256, 1000);
+        for target in [3, 4, 5] {
+            let bomb = WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            };
+            let ti = b.index_of(target).unwrap();
+            assert!(b.warhead_hit(0, ti, 0, 0, Some(bomb)).applied_special);
+        }
+        b.units[3].hp = 0;
+        b.cull_dead();
+
+        assert_eq!(
+            b.units.iter().map(|u| u.id).collect::<alloc::vec::Vec<_>>(),
+            [1, 5]
+        );
+        assert_eq!(b.structure_size(2), None);
+        assert!(!b.has_ivan_charge(3) && !b.has_ivan_charge(4));
+        assert_eq!(
+            b.ivan_ticks_left(5),
+            Some(99),
+            "living fuses must not advance"
+        );
+        for (x, y) in [(3, 1), (3, 2), (4, 1), (5, 1), (6, 1)] {
+            assert_eq!(b.occ[b.cell_index(x, y).unwrap()], 0, "occupied at {x},{y}");
+        }
+        assert_eq!(b.occ[b.cell_index(9, 1).unwrap()], 2);
+        assert!(b.reinforce_exact(u(7, SIDE_PLAYER, KIND_TANK, 6, 1), 0));
+        let marks = b.occ.clone();
+        b.rebuild_occupancy();
+        assert_eq!(b.occ, marks);
+    }
+
+    #[test]
     fn charged_unit_death_detonates_on_forget() {
         let mut b = Battle::new(
             8,
