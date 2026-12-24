@@ -2925,6 +2925,9 @@ impl BattleSession {
             mission.houses = campaign_houses;
             // Campaign only: one script-RNG reset per mission load / replay.
             mission.set_script_seed(req.simulation_seed);
+            if let (Some(sections), Some(catalog)) = (req.rules.as_ref(), rules.as_ref()) {
+                mission.bind_patrol(sections, catalog);
+            }
             seed_mission_owners(
                 mission,
                 &prepared,
@@ -8060,6 +8063,11 @@ fn spin_stages(stages: &[(u32, crate::rules::Weapon, crate::rules::Weapon)]) -> 
 /// Promote lone secondary into the primary slot; never duplicate it as secondary.
 /// Mind-control primary (`special.capacity > 0`) drops secondary to block attack bypass.
 fn weapon_pair(techno: &Techno) -> (Option<&crate::rules::Weapon>, Option<&crate::rules::Weapon>) {
+    // Shelter guns belong to the firing seats. The first occupant supplies
+    // the live weapon through the port, and the last departure removes it.
+    if techno.quarters.capacity != 0 {
+        return (None, None);
+    }
     let pair = match (&techno.primary, &techno.secondary) {
         (Some(primary), secondary) => (Some(primary), secondary.as_ref()),
         (None, Some(secondary)) => (Some(secondary), None),
@@ -12112,6 +12120,42 @@ mod tests {
         let b = session.battle.as_ref().unwrap();
         assert!(unit_by_sorted_id(b.units(), 1).is_some_and(|u| u.side == 0 && u.hp > 0));
         assert_eq!(b.units().len(), 3);
+    }
+
+    #[test]
+    fn shelter_guns_are_bound_only_while_a_firing_seat_is_occupied() {
+        let mut body = start_body();
+        body["rules"] = garrison_rules();
+        body["rules"]["CombatDamage"] = json!([["OccupyWeaponRange", "6"]]);
+        body["rules"]["CIVH"].as_array_mut().unwrap().extend([
+            json!(["Primary", "105mm"]),
+            json!(["Secondary", "M1Carbine"]),
+        ]);
+        body["types"] = json!({ "1": "GI", "2": "HTK", "3": "CIVH" });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
+            {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
+            {"id": 3, "side": 3, "kind": 2, "x": 3, "y": 2, "hp": 400}
+        ]);
+        let reach = |s: &BattleSession| s.battle.as_ref().unwrap().current_weapon_range_256(3);
+        for (profile, cells) in [("ra2", 4), ("yuri", 6)] {
+            body["profileId"] = json!(profile);
+            let mut session = BattleSession::new();
+            assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+            assert_eq!(reach(&session), Some(0));
+            let order = json!({"op": "garrison", "ids": [1], "target": 3});
+            assert!(matches!(handle(&mut session, &order), BattleResponse::State { .. }));
+            for _ in 0..8 {
+                handle(&mut session, &json!({"op": "step", "ticks": 1}));
+                if session.occupied_shelter(3) {
+                    break;
+                }
+            }
+            assert_eq!(reach(&session), Some(cells * 256));
+            let unload = json!({"op": "unload", "id": 3});
+            assert!(matches!(handle(&mut session, &unload), BattleResponse::State { .. }));
+            assert_eq!(reach(&session), Some(0));
+        }
     }
 
     #[test]

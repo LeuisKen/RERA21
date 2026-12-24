@@ -119,6 +119,33 @@ impl Battle {
         self.cull_dead();
     }
 
+    /// Resolve the occupied layer once, when the team starts attacking a waypoint.
+    /// The same index records each foundation cell and keeps bridge traffic separate.
+    pub fn script_waypoint_target(
+        &mut self, side: u8, members: &[u32], x: i32, y: i32,
+    ) -> Option<u32> {
+        let cell = self.cell_index(x, y)?;
+        self.ensure_occupancy();
+        let mark = self.deck_mark(cell, self.high_deck_at(cell));
+        let target = self.units.get(mark.checked_sub(1)? as usize)?.id;
+        self.script_can_attack(side, members, target).then_some(target)
+    }
+
+    /// Team membership does not make a tactical side a diplomatic identity.
+    pub fn script_can_attack(&self, side: u8, members: &[u32], target: u32) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
+        }
+        let Some(ti) = self.index_of(target) else { return false };
+        self.units[ti].hp > 0 && members.iter().any(|&id| {
+            self.index_of(id).is_some_and(|i| {
+                let u = self.units[i];
+                u.side == side && u.hp > 0 && self.hostile_contact(i, ti)
+                    && (self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+            })
+        })
+    }
+
     /// Whether cell `(x, y)` lies on the reserved footprint of living building `id`.
     /// Without a reserved footprint, only the anchor cell counts.
     pub fn building_covers(&self, id: u32, x: i32, y: i32) -> bool {

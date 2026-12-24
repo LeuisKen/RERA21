@@ -39,6 +39,13 @@ struct Contact {
     index: usize,
 }
 
+enum ContactSource<'a> {
+    Spatial,
+    Roster,
+    /// The team interpreter runs outside the shared spatial-index pass.
+    Patrol(&'a mut Vec<u32>),
+}
+
 /// Reusable spatial targeting buffers owned by [`Battle`].
 pub(super) struct TargetingState {
     grid: SpatialIndex,
@@ -214,7 +221,9 @@ impl Battle {
             return true;
         }
         if self.campaign {
-            return self.units[candidate].side == side_filter && self.hostile_contact(attacker, candidate);
+            // Display-side hints cannot identify a scenario house or its
+            // current treaties. Unbound actors use the legacy side relation.
+            return self.hostile_contact(attacker, candidate);
         }
         self.targeting_side_ok(attacker, self.units[candidate].side, side_filter)
     }
@@ -231,7 +240,7 @@ impl Battle {
     }
 
     fn scan_guard_contacts(
-        &self, attacker: usize, side: u8, contacts: &mut Vec<Contact>, indexed: bool,
+        &self, attacker: usize, side: u8, contacts: &mut Vec<Contact>, source: ContactSource<'_>,
         area: Option<area::Search>,
     ) -> Option<Option<u32>> {
         if self.refuses_passive_acquire(attacker) {
@@ -273,7 +282,26 @@ impl Battle {
                 index: i,
             });
         };
-        if indexed {
+        if let ContactSource::Patrol(cell) = source {
+            // Occupancy includes foundations, sub-cells and air traffic. Allow
+            // for the reserved cell of a vehicle crossing a cell boundary.
+            let r = i32::from(radius?) + 1;
+            for y in ay.saturating_sub(r).max(0)..=ay.saturating_add(r).min(self.height - 1) {
+                for x in ax.saturating_sub(r).max(0)..=ax.saturating_add(r).min(self.width - 1) {
+                    self.collect_layers_at_cell(x, y, cell);
+                    if let Some(deck) = self.cell_index(x, y).and_then(|c| self.deck_traffic.get(&c)) {
+                        cell.push(deck.id);
+                        cell.push(deck.covered);
+                        cell.extend_from_slice(deck.slots.slots());
+                    }
+                    for &id in cell.iter() {
+                        if id != 0 && let Some(i) = self.index_of(id) {
+                            collect(i);
+                        }
+                    }
+                }
+            }
+        } else if matches!(source, ContactSource::Spatial) {
             let state = self.targeting.as_ref().filter(|s| s.ready)?;
             if origin.x < 0 || origin.y < 0 || origin.x >= self.width || origin.y >= self.height {
                 return None;
@@ -365,16 +393,52 @@ impl Battle {
         Some(best.map(|(_, id)| id))
     }
 
+    /// A patrol takes one representative's in-range contact for the whole
+    /// group. Members arrive in stable order, which also breaks rating ties.
+    pub fn script_patrol_target(
+        &mut self, side: u8, members: &[u32], ratings: &[i32], cell: &mut Vec<u32>,
+    ) -> Option<u32> {
+        if !self.campaign || self.winner.is_some() {
+            return None;
+        }
+        let mut leader = None;
+        let mut best = -1;
+        for &id in members {
+            let Some(i) = self.index_of(id) else { continue };
+            let u = self.units[i];
+            if u.hp <= 0 || u.side != side || u.in_parasite_limbo() {
+                continue;
+            }
+            let rating = self.agents[i].catalog_index
+                .and_then(|k| ratings.get(usize::from(k))).copied().unwrap_or(5);
+            if rating > best {
+                leader = Some(i);
+                best = rating;
+            }
+        }
+        let leader = leader?;
+        self.ensure_occupancy();
+        let mut contacts = self.targeting.as_mut()
+            .map(|s| core::mem::take(&mut s.contacts)).unwrap_or_default();
+        let target = self.scan_guard_contacts(
+            leader, side, &mut contacts, ContactSource::Patrol(cell), None,
+        ).flatten();
+        if let Some(state) = self.targeting.as_mut() {
+            state.contacts = contacts;
+        }
+        target
+    }
+
     #[cfg(test)]
     fn nearest_living_in_weapon_range_scan(&self, attacker: usize, side: u8) -> Option<u32> {
-        self.scan_guard_contacts(attacker, side, &mut Vec::new(), false, None).flatten()
+        self.scan_guard_contacts(attacker, side, &mut Vec::new(), ContactSource::Roster, None).flatten()
     }
 
     #[cfg(test)]
     fn try_nearest_living_in_weapon_range_spatial(
         &self, attacker: usize, side: u8,
     ) -> Option<Option<u32>> {
-        self.scan_guard_contacts(attacker, side, &mut Vec::new(), true, None)
+        self.scan_guard_contacts(attacker, side, &mut Vec::new(), ContactSource::Spatial, None)
     }
 
     /// Keep the best eligible contact, including its chosen weapon. Indexed
@@ -501,8 +565,8 @@ pub(super) fn acquire_in_range(battle: &mut Battle, attacker: usize, side: u8) -
 fn acquire(battle: &mut Battle, attacker: usize, side: u8, area: Option<area::Search>) -> Option<u32> {
     let mut contacts = battle.targeting.as_mut()
         .map(|s| core::mem::take(&mut s.contacts)).unwrap_or_default();
-    let found = battle.scan_guard_contacts(attacker, side, &mut contacts, true, area)
-        .or_else(|| battle.scan_guard_contacts(attacker, side, &mut contacts, false, area));
+    let found = battle.scan_guard_contacts(attacker, side, &mut contacts, ContactSource::Spatial, area)
+        .or_else(|| battle.scan_guard_contacts(attacker, side, &mut contacts, ContactSource::Roster, area));
     if let Some(state) = battle.targeting.as_mut() {
         state.contacts = contacts;
     }

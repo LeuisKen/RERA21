@@ -2282,7 +2282,11 @@ impl Battle {
                 continue;
             }
             let side = self.units[ui].side;
-            if !self.is_combatant(side) {
+            // A campaign house can operate its own defenses while sharing
+            // the allied display side. Unowned scenery stays passive.
+            let house_defense = self.campaign && side == SIDE_ALLY
+                && self.units[ui].kind == KIND_BASE && self.controlling_house(ui).is_some();
+            if !self.is_combatant(side) && !house_defense {
                 continue;
             }
             if self.units[ui].hp <= 0 || self.agents[ui].worker {
@@ -2307,13 +2311,13 @@ impl Battle {
                 // full mission / target gates (including default ThreatPosed) before
                 // joining this passive path; current KIND_TANK+turret filter is a
                 // temporary turret-chain slice, not the complete mechanism.
-                let player_local = side == SIDE_PLAYER
+                let local_guard = (side == SIDE_PLAYER || house_defense)
                     && (self.is_braced(ui)
                         || (self.units[ui].kind == KIND_BASE
                             && (self.agents[ui].special.capacity > 0
                                 || self.agents[ui].spec.is_some()))
                         || self.player_bound_ground_guard(ui));
-                if !player_local {
+                if !local_guard {
                     continue;
                 }
             }

@@ -3734,6 +3734,84 @@ mod tests {
     }
 
     #[test]
+    fn campaign_defense_needs_an_owner_hostility_power_reach_and_a_lethal_intercept() {
+        use crate::battle::Special;
+
+        // The defended building and the battery share a display side but
+        // have distinct owners. Only the battery's declaration controls fire.
+        let run = |owner: Option<u32>, friendly: bool, balance: i32, range: i32, damage: i32| {
+            let mut b = Battle::new(24, 7, vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 2, 2),
+                u(2, SIDE_ALLY, KIND_BASE, 18, 2),
+                u(3, SIDE_ALLY, KIND_BASE, 12, 4),
+            ], open_map(24, 7));
+            b.set_campaign(true);
+            b.configure_mission_houses(Some(0), [(1, 3)]);
+            b.assign_mission_house(1, 1);
+            b.assign_mission_house(2, 2);
+            if let Some(slot) = owner {
+                b.assign_mission_house(3, slot);
+            }
+            if friendly {
+                b.set_house_alliance(3, 1, true);
+            }
+            b.begin_house_grid();
+            b.add_house_power(2, 200);
+            b.add_house_power(3, balance);
+            b.set_passive_search(27, Some(5));
+            let mut next = 30;
+            b.sync_flight_ids(&mut next);
+            assert!(b.configure(1, UnitSpec { range_256: 20 * 256, ..gunner(200, 500) }));
+            assert!(b.configure_guard(1, 0, true));
+            assert!(b.configure(2, unarmed()));
+            assert!(b.configure(3, UnitSpec {
+                targets: TARGETS_AIR, range_256: range * 256, damage, rof: 55,
+                verses: [1000; 11], ..unarmed()
+            }));
+            assert!(b.configure_special(3, Special { powered: true, ..Special::default() }));
+            assert!(b.configure_ballistics(3, Ballistics {
+                style: 2, turn: 80, speed_256: 255, arm: 2, spread_256: 76, edge_1000: 1000,
+                mount: GunMount { flh: [0, 0, 180], ..Default::default() },
+                ..Default::default()
+            }, Ballistics::default()));
+            assert!(b.configure_ballistics(1, Ballistics {
+                style: 1, speed_256: 51, acceleration_q8: 256, spread_256: 384, edge_1000: 250,
+                launch_ticks: 120,
+                rocket: Some(RocketRules {
+                    strength: 75, armor: 10, count: 1, regen: 80, release: 80,
+                    initial: 2048, final_pitch: 2048, turn: 130, altitude: 768, body: 128,
+                    raise: 1, pause: 20, tilt: 100, ..Default::default()
+                }),
+                ..Default::default()
+            }, Ballistics::default()));
+            for _ in 0..40 { b.tick(); }
+            let health = hp(&b, 2);
+            b.script_attack(SIDE_ENEMY, &[1], 2);
+            b.tick();
+            assert!(b.missile_samples().next().is_some());
+            b.script_stop(SIDE_ENEMY, &[1]);
+            let mut launched = false;
+            let mut hit = false;
+            for _ in 0..400 {
+                b.tick();
+                launched |= b.shots().iter().any(|s| s.from == 3 && s.to == 30);
+                hit |= b.combat_wounds().iter().any(|w| w.0 == 30 && w.3 == 3 && w.5 > 0);
+                if let Some(payload) = b.impacts().iter().find(|s| s.from == 1) {
+                    assert_eq!(payload.to == 2, hp(&b, 2) < health);
+                    return (launched, hit, payload.to == 2);
+                }
+            }
+            panic!("missing payload detonation");
+        };
+        assert_eq!(run(Some(3), false, 0, 12, 75), (true, true, false));
+        assert_eq!(run(Some(3), false, 0, 12, 1), (true, true, true));
+        assert_eq!(run(Some(3), true, 0, 12, 75), (false, false, true));
+        assert_eq!(run(None, false, 0, 12, 75), (false, false, true));
+        assert_eq!(run(Some(3), false, -1, 12, 75), (false, false, true));
+        assert_eq!(run(Some(3), false, 0, 1, 75), (false, false, true));
+    }
+
+    #[test]
     fn missile_pod_prep_plus_flight_hits_after_94_ticks() {
         // Type=Pod Speed=32, distance 8, Pause+Tilt 20+10 → 64 travel + 30 prep = 94.
         // Damage 200 × 50% verses → 100 HP.
