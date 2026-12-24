@@ -107,8 +107,6 @@ pub struct Mission {
     by_id: HashMap<String, usize>,
     /// Discrete event triggers (incl. 25/26 / 38..=43) before state polls; INI order within each group.
     run_order: Vec<usize>,
-    /// Reused each `advance` so candidate filtering does not allocate or re-sort.
-    candidates: Vec<usize>,
     teams: HashMap<String, TeamDef>,
     task_forces: HashMap<String, Vec<TaskEntry>>,
     waypoints: HashMap<u32, (i32, i32)>,
@@ -553,7 +551,6 @@ impl Mission {
                 run_order.push(i);
             }
         }
-        let candidates = Vec::with_capacity(triggers.len());
 
         let world = world::WorldEvents::new(sections, &by_id);
 
@@ -603,7 +600,6 @@ impl Mission {
             triggers,
             by_id,
             run_order,
-            candidates,
             teams,
             task_forces,
             waypoints,
@@ -1400,22 +1396,11 @@ impl Mission {
         // Enter → actions → OwnerChanged) before the ordinary candidate walk.
         let mut arrivals = self.deliver_immediate_entries(tick);
 
-        // Snapshot runnable ids in precomputed order so EnableTrigger cannot run a
-        // later entry this tick; discrete destroy/entry pulses still outrank state polls.
-        self.candidates.clear();
-        for &idx in &self.run_order {
-            let t = &self.triggers[idx];
-            if !t.finished
-                && !t.disabled
-                && !t.destroyed
-                && (t.difficulty_bits & self.difficulty_mask) != 0
-            {
-                self.candidates.push(idx);
-            }
-        }
-        let candidates = mem::take(&mut self.candidates);
-
-        for idx in candidates.iter().copied() {
+        // Evaluate each slot once, against the state left by previous actions.
+        // Enabling a later slot can satisfy a zero delay immediately. An earlier
+        // slot has already had its turn and waits for the next pass.
+        for slot in 0..self.run_order.len() {
+            let idx = self.run_order[slot];
             if !self.conditions_met(idx, tick) {
                 continue;
             }
@@ -1426,7 +1411,6 @@ impl Mission {
             self.fire_trigger(idx, tick, &mut arrivals);
         }
 
-        self.candidates = candidates;
         self.timer_expire_pulse = false;
         self.world.clear();
         self.clear_condition_pulses();
@@ -2576,6 +2560,55 @@ mod tests {
         assert!(mission.advance(16).is_empty());
         assert!(mission.advance(29).is_empty());
         assert_eq!(mission.advance(30).len(), 1);
+    }
+
+    #[test]
+    fn enabled_triggers_observe_their_turn_in_the_current_pass() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            (
+                "Triggers",
+                &[
+                    ("early", "Greece,<none>,n,1,1,1,1,0"),
+                    ("start", "Greece,<none>,n,0,1,1,1,0"),
+                    ("relay", "Greece,<none>,n,1,1,1,1,0"),
+                    ("late", "Greece,<none>,n,1,1,1,1,0"),
+                    ("cancel", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("early", "1,13,0,0"),
+                    ("start", "1,13,0,0"),
+                    ("relay", "1,13,0,0"),
+                    ("late", "1,13,0,0"),
+                    ("cancel", "1,13,0,0"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("early", "1,47,0,0,0,0,0,0,A"),
+                    ("start", "2,53,0,early,0,0,0,0,A,53,0,relay,0,0,0,0,A"),
+                    ("relay", "1,53,0,late,0,0,0,0,A"),
+                    ("late", "1,54,0,cancel,0,0,0,0,A"),
+                    ("cancel", "1,46,0,0,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.advance(0);
+        let last = |m: &Mission, id: &str| m.triggers[m.find_trigger(id).unwrap()].last_executed_tick;
+        assert_eq!(last(&mission, "early"), None);
+        assert_eq!(last(&mission, "relay"), Some(0));
+        assert_eq!(last(&mission, "late"), Some(0));
+        assert_eq!(last(&mission, "cancel"), None);
+        mission.advance(1);
+        assert_eq!(last(&mission, "early"), Some(1));
+        assert_eq!(last(&mission, "late"), Some(0));
+        assert_eq!(last(&mission, "cancel"), None);
     }
 
     #[test]
