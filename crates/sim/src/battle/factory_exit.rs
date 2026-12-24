@@ -28,6 +28,7 @@ pub(super) struct FactoryExit {
     pub unload_rate: u32,
     pub visit: u32,
     stage: LaneStage,
+    ramp: Option<Ramp>,
     /// Initial roof heading or a parking destination awaiting a clear path.
     /// A direct player order cancels this transfer.
     pending_goal: Option<(i32, i32)>,
@@ -36,7 +37,91 @@ pub(super) struct FactoryExit {
     pub rally_y: i32,
 }
 
+/// The forced drive follows the producer, independently of the holding pose.
+/// Longitudinal and lateral travel in leptons, measured back from the door.
+/// One track sample advances ten leptons out and one across. The final
+/// alignment sample straightens the hull before regular movement takes over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Ramp {
+    rest: [i16; 3],
+    paid: u16,
+    pace: u16,
+}
+
+impl Ramp {
+    const RUN: i32 = 680;
+    const STEP: i32 = 10;
+    const COST: i32 = 7;
+    const ALIGN: i32 = Self::RUN / Self::STEP + 1;
+
+    fn complete(paid: u16) -> bool {
+        i32::from(paid) > Self::ALIGN * Self::COST
+    }
+
+    fn position(paid: u16) -> (i32, i32) {
+        if Self::complete(paid) {
+            return (0, 0);
+        }
+        let travel = i32::from(paid);
+        let x = (travel * Self::STEP / Self::COST - Self::RUN).min(0);
+        let y = (travel / Self::COST - Self::ALIGN).min(-1);
+        (x, y)
+    }
+}
+
 impl Battle {
+    pub(super) fn stamp_factory_exits(&self, stamp: &mut super::SyncStamp) {
+        stamp.word(self.factory_exits.len() as u32);
+        for e in &self.factory_exits {
+            for n in [e.producer, e.vehicle, e.start_tick, e.delay, e.unload_rate, e.visit,
+                u32::from(e.mode), e.stage as u32] {
+                stamp.word(n);
+            }
+            stamp.point((e.start_x, e.lane_y));
+            stamp.word(e.end_x as u32);
+            stamp.point((e.rally_x, e.rally_y));
+            stamp.word(u32::from(e.pending_goal.is_some()));
+            if let Some(goal) = e.pending_goal {
+                stamp.point(goal);
+            }
+            stamp.word(u32::from(e.ramp.is_some()));
+            if let Some(ramp) = e.ramp {
+                for n in ramp.rest {
+                    stamp.word(n as u32);
+                }
+                stamp.word(u32::from(ramp.paid));
+            }
+        }
+    }
+
+    fn ramp_at(&self, ui: usize) -> Option<(&FactoryExit, Ramp)> {
+        let producer = self.agents[ui].factory_producer?;
+        let e = self.factory_exit_by_producer(producer)?;
+        Some((e, e.ramp?))
+    }
+
+    pub(super) fn ramp_height(&self, ui: usize) -> i32 {
+        self.ramp_at(ui).map_or(0, |(_, r)| {
+            if r.paid == 0 { i32::from(r.rest[2]) } else { 0 }
+        })
+    }
+
+    pub(super) fn ramp_offsets(&self, ui: usize) -> Option<[(i16, i16); 2]> {
+        let (e, r) = self.ramp_at(ui)?;
+        if r.paid == 0 {
+            return Some([(r.rest[0], r.rest[1]); 2]);
+        }
+        let u = self.units[ui];
+        let at = |paid| {
+            let (x, y) = Ramp::position(paid);
+            let x = x.max((e.start_x - e.end_x) * 256 - 128);
+            ((x + (e.end_x - u.x) * 256) as i16, y as i16)
+        };
+        let now = at(r.paid);
+        let next = at(r.paid.saturating_add(r.pace));
+        Some([now, next])
+    }
+
     /// Mark a reserved living kind-2 footprint as a bib apron factory.
     /// Easternmost column stays clear of structure occupancy (vehicles may pass)
     /// while placement still rejects that column via footprint / apron checks.
@@ -93,7 +178,28 @@ impl Battle {
         if !self.factory_spawn_mode_ok(mode) {
             return false;
         }
-        self.spawn_factory_product(unit, mode, producer, end_x, delay, rally, unload_rate)
+        self.spawn_factory_product(unit, mode, producer, end_x, (delay, unload_rate), rally, None)
+    }
+
+    /// A configured ground producer holds its product at ExitCoord. Its exit
+    /// track ends at the middle of the last foundation column. Bib controls
+    /// passability of that column, not the direction of travel.
+    pub fn spawn_factory_vehicle_on_ramp(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        producer: u32,
+        rest: [i16; 3],
+        timing: (u32, u32),
+        rally: Option<(i32, i32)>,
+    ) -> bool {
+        let Some(pi) = self.index_of(producer) else { return false };
+        let Some(fp) = self.footprint(producer) else { return false };
+        if !self.factory_spawn_mode_ok(mode) {
+            return false;
+        }
+        let end = self.units[pi].x + fp.w - 1;
+        self.spawn_factory_product(unit, mode, producer, end, timing, rally, Some(rest))
     }
 
     /// Reserve the launch cell inside the producer. The aircraft starts
@@ -110,14 +216,13 @@ impl Battle {
             return false;
         }
         self.spawn_factory_product(
-            unit, super::MOBILITY_FLY, producer, unit.x, delay, Some(destination),
-            unload_rate,
+            unit, super::MOBILITY_FLY, producer, unit.x, (delay, unload_rate), Some(destination), None,
         )
     }
 
     fn spawn_factory_product(
-        &mut self, unit: Unit, mode: u8, producer: u32, end_x: i32, delay: u32,
-        rally: Option<(i32, i32)>, unload_rate: u32,
+        &mut self, unit: Unit, mode: u8, producer: u32, end_x: i32, (delay, unload_rate): (u32, u32),
+        rally: Option<(i32, i32)>, rest: Option<[i16; 3]>,
     ) -> bool {
         let roof = mode == super::MOBILITY_FLY;
         if unit.hp <= 0 || unit.kind == KIND_BASE {
@@ -179,7 +284,7 @@ impl Battle {
             return false;
         }
         let door_x = factory_door_x(factory.x, fp.w, self.has_factory_apron(producer));
-        if !roof && end_x != door_x {
+        if !roof && rest.is_none() && end_x != door_x {
             return false;
         }
 
@@ -190,14 +295,21 @@ impl Battle {
         let sx = unit.x;
         let sy = unit.y;
         let (rally_x, rally_y) = rally.unwrap_or((i32::MIN, i32::MIN));
+        let (start_x, lane_y) = if rest.is_some() {
+            let back = (Ramp::RUN + 128) / 256;
+            ((end_x - back).max(factory.x), factory.y + fp.h / 2)
+        } else {
+            (sx, sy)
+        };
         let exit = FactoryExit {
             producer,
             vehicle: id,
             start_tick: self.tick,
             delay,
             end_x,
-            lane_y: sy,
-            start_x: sx,
+            lane_y,
+            start_x,
+            ramp: rest.map(|rest| Ramp { rest, paid: 0, pace: 0 }),
             mode,
             unload_rate,
             visit: 1,
@@ -219,7 +331,10 @@ impl Battle {
             {
                 return false;
             }
-        } else if !self.factory_lane_clear(&exit, sx, unload_rate == 0) {
+        } else if !self.factory_lane_clear(&exit, start_x, unload_rate == 0)
+            || (rest.is_some() && (!self.factory_cell_passable(sx, sy, mode)
+                || self.factory_lane_blocker(sx, sy, mode, producer, id).is_some()))
+        {
             return false;
         }
 
@@ -441,6 +556,10 @@ impl Battle {
         if self.agents[vi].move_cooldown > 0 {
             return;
         }
+        if let Some(ramp) = exit.ramp {
+            self.drive_factory_ramp(slot, vi, exit, ramp);
+            return;
+        }
         let ux = self.units[vi].x;
         let uy = self.units[vi].y;
         if uy != exit.lane_y {
@@ -465,6 +584,42 @@ impl Battle {
         self.agents[vi].move_cooldown = self.commit_move_stride(vi, false);
     }
 
+    fn drive_factory_ramp(&mut self, slot: usize, vi: usize, e: FactoryExit, mut ramp: Ramp) {
+        let speed = self.agents[vi].spec.map_or(0, |s| s.speed);
+        if Ramp::complete(ramp.paid) {
+            return;
+        }
+        let pace = self.ground_track_pace(vi, speed);
+        let paid = ramp.paid.saturating_add(pace);
+        let (dx, _) = Ramp::position(paid);
+        let nx = (e.end_x + (dx + 128).div_euclid(256)).max(e.start_x);
+        let (ux, uy) = (self.units[vi].x, self.units[vi].y);
+        if ramp.paid == 0 && !self.factory_lane_clear(&e, e.start_x, true) {
+            return;
+        }
+        if (nx, e.lane_y) != (ux, uy) {
+            if ramp.paid != 0 {
+                for x in ux + 1..=nx {
+                    if !self.factory_step_ok(&e, x - 1, uy, x, uy) {
+                        let _ = self.factory_lane_clear(&e, ux, true);
+                        ramp.pace = 0;
+                        self.factory_exits[slot].ramp = Some(ramp);
+                        return;
+                    }
+                }
+            }
+            self.delivery_vacate_cell(vi, ux, uy);
+            self.delivery_claim_cell(vi, nx, e.lane_y);
+            self.units[vi].x = nx;
+            self.units[vi].y = e.lane_y;
+            self.note_turret_body_step(vi, 1, 0);
+            self.finish_cell_step(vi);
+        }
+        ramp.pace = pace;
+        ramp.paid = paid;
+        self.factory_exits[slot].ramp = Some(ramp);
+    }
+
     /// A stride into the door and a step out of it cannot share a movement
     /// turn. Pick a destination after all movers have updated their occupancy.
     pub(super) fn finish_factory_arrivals(&mut self) {
@@ -473,6 +628,7 @@ impl Battle {
             let exit = self.factory_exits[slot];
             if exit.mode != super::MOBILITY_FLY
                 && exit.stage == LaneStage::Drive
+                && exit.ramp.is_none_or(|r| Ramp::complete(r.paid))
                 && self.tick.saturating_sub(exit.start_tick) >= exit.delay
                 && let Some(vi) = self.index_of(exit.vehicle)
                 && self.units[vi].x == exit.end_x
@@ -1046,6 +1202,72 @@ mod tests {
         assert!(b.reserve_structure(1, 5, 3));
         b.set_campaign(true);
         b
+    }
+
+    #[test]
+    fn factory_ramp_preserves_the_held_pose_then_uses_one_synchronized_track() {
+        let mut parked = Vec::new();
+        for (x, y, rest) in [
+            (3, 1, [-128, 96, 15]),
+            (2, 2, [0; 3]),
+            (3, 3, [0; 3]),
+            (5, 2, [0; 3]),
+        ] {
+            let mut b = factory_battle();
+            assert!(b.spawn_factory_vehicle_on_ramp(
+                u(2, SIDE_PLAYER, KIND_TANK, x, y), MOBILITY_LAND, 1, rest, (2, 0), None,
+            ));
+            assert!(b.configure(2, crate::battle::UnitSpec {
+                max_hp: default_hp(KIND_TANK), targets: 1, range_256: 0,
+                damage: 0, rof: 10, speed: 3, armor: 0, verses: [1000; 11], secondary: None,
+            }));
+            b.tick();
+            assert!(b.awaiting_factory_exit(2));
+            assert_eq!(b.surface_position(2).unwrap().0, [
+                x * 256 + i32::from(rest[0]), y * 256 + i32::from(rest[1]), i32::from(rest[2]),
+            ]);
+            let stamp = b.sync_stamp();
+            b.drive_samples(2);
+            assert_eq!(stamp, b.sync_stamp());
+            parked.push(b);
+        }
+        let mut last = None;
+        for _ in 0..128 {
+            for b in &mut parked {
+                b.tick();
+            }
+            let pos = parked[0].surface_position(2).unwrap().0;
+            assert_eq!(pos[2], 0);
+            for b in &parked {
+                assert_eq!(b.surface_position(2).unwrap().0, pos);
+            }
+            if let Some(x) = last {
+                assert!(pos[0] >= x);
+            } else {
+                assert_eq!(pos, [5 * 256 - 670, 2 * 256 - 68, 0]);
+                let ([from, to], _) = parked[0].drive_samples(2).unwrap();
+                assert!(to.0 > from.0);
+            }
+            if !parked[0].awaiting_factory_exit(2) {
+                assert_eq!(pos, [5 * 256, 2 * 256, 0]);
+                return;
+            }
+            last = Some(pos[0]);
+        }
+        panic!("ramp did not release its vehicle");
+    }
+
+    #[test]
+    fn factory_ramp_uses_fractional_track_speed_and_handles_blocked_staging() {
+        assert_eq!(Ramp::position(15), (-659, -67));
+        assert_eq!(Ramp::position(30), (-638, -65));
+        let mut b = factory_battle();
+        assert!(b.reinforce_exact(u(2, SIDE_PLAYER, KIND_TANK, 5, 1), MOBILITY_LAND));
+        assert!(!b.spawn_factory_vehicle_on_ramp(
+            u(3, SIDE_PLAYER, KIND_TANK, 5, 1), MOBILITY_LAND, 1, [0; 3], (1, 0), None,
+        ));
+        assert!(b.index_of(3).is_none());
+        assert!(b.factory_delivery(1).is_none());
     }
 
     #[test]

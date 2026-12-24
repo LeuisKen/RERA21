@@ -135,8 +135,8 @@ pub(in crate::battle) fn spawn_via_war_factory(
                 });
                 b.spawn_factory_aircraft(unit, id, cand.delay, lane.unload_rate, destination)
             } else {
-                b.spawn_factory_vehicle_timed(
-                    unit, product.mobility, id, cand.end_x, (cand.delay, lane.unload_rate), rally,
+                b.spawn_factory_vehicle_on_ramp(
+                    unit, product.mobility, id, lane.rest, (cand.delay, lane.unload_rate), rally,
                 )
             };
             if !admitted {

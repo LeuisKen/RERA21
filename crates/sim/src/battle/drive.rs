@@ -455,7 +455,7 @@ impl Battle {
         let u = self.units[i];
         let TravelSample { offset, contact } = self.surface_sample(i);
         let (z, deck) = self.floor_at_offset(i, contact);
-        let height = z + i32::from(self.agents[i].motion.bridge_fall);
+        let height = z + i32::from(self.agents[i].motion.bridge_fall) + self.ramp_height(i);
         ([u.x * 256 + i32::from(offset.0), u.y * 256 + i32::from(offset.1), height], deck)
     }
 
@@ -464,7 +464,10 @@ impl Battle {
         let i = self.index_of(id)?;
         let samples = self.travel_samples(i)?;
         let heights = (self.agents[i].mobility != super::MOBILITY_FLY && self.terrain_grid().is_some())
-            .then(|| samples.map(|p| self.floor_at_offset(i, p.contact).0));
+            .then(|| {
+                let lift = self.ramp_height(i);
+                samples.map(|p| self.floor_at_offset(i, p.contact).0 + lift)
+            });
         Some((samples.map(|p| p.offset), heights))
     }
 
@@ -472,6 +475,9 @@ impl Battle {
         let id = self.units[i].id;
         let u = self.units[i];
         let a = &self.agents[i];
+        if a.factory_producer.is_some() && let Some(pair) = self.ramp_offsets(i) {
+            return Some(pair.map(TravelSample::at));
+        }
         // A placed flight infantryman keeps the same quarter-cell aim
         // point across the ground-to-air layer switch.
         if a.motion.jet != 0 {

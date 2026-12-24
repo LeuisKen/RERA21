@@ -514,7 +514,7 @@ impl Battle {
         ticks
     }
 
-    fn finish_cell_step(&mut self, ui: usize) {
+    pub(super) fn finish_cell_step(&mut self, ui: usize) {
         self.abilities.rows[ui].entered_cell_at = self.tick;
         // Crush / sub-cell / drive carry — real resolve_movement entry.
         let to = (self.units[ui].x, self.units[ui].y);
@@ -529,6 +529,11 @@ impl Battle {
         };
         self.on_cell_entered(ui, from, to);
         self.advance_waypoint_after_commit(ui, to);
+    }
+
+    pub(super) fn ground_track_pace(&self, ui: usize, speed: u16) -> u16 {
+        let base = (speed.min(100) * 256 / 100).min(255);
+        self.drive_track_pace(ui, self.veteran_speed_at(ui).apply_u16(base))
     }
 
     /// Account for one step at the destination. A restored passenger already
@@ -547,9 +552,7 @@ impl Battle {
         if track_clock {
             // Convert the type speed first. Rank and terrain act on the
             // resulting per-tick value, never on a rounded cell interval.
-            let base = (raw_speed.min(100) * 256 / 100).min(255);
-            let veteran = self.veteran_speed_at(ui).apply_u16(base);
-            let pace = self.drive_track_pace(ui, veteran);
+            let pace = self.ground_track_pace(ui, raw_speed);
             let motion = &mut self.agents[ui].motion;
             // A successful admission spends the current tick immediately,
             // including the tick on which a pivot finishes. Consecutive
