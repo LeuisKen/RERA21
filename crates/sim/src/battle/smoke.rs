@@ -322,6 +322,11 @@ impl Battle {
         !alive
     }
 
+    /// Includes the gap between emissions, when there may be no live particles.
+    pub fn has_damage_smoke(&self, id: u32) -> bool {
+        self.damage_smoke.attached.contains(&id)
+    }
+
     pub fn damage_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
         self.damage_smoke.active.iter().flat_map(|o| {
             o.emitter.particles().iter().map(move |p| DamageSample {
