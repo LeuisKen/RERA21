@@ -2585,7 +2585,11 @@ mod tests {
         assert!(b.set_unit_on_bridge(1, true));
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
         // Unequal deck elev: seal the middle link.
-        b.terrain_grid_mut().unwrap().cell_mut(1).unwrap().bridge_elev = 6;
+        b.terrain_grid_mut()
+            .unwrap()
+            .cell_mut(1)
+            .unwrap()
+            .bridge_elev = 6;
         assert!(b.ground_step((0, 0), (2, 0), 1).is_none());
     }
 

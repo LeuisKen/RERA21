@@ -599,7 +599,11 @@ mod tests {
     #[test]
     fn bridge_structure_without_a_lane_is_not_a_destination() {
         let mut b = crossing(vec![unit(1, 0, KIND_TANK)], BridgeDeck::High);
-        b.terrain_grid_mut().unwrap().cell_mut(1).unwrap().bridge_land = None;
+        b.terrain_grid_mut()
+            .unwrap()
+            .cell_mut(1)
+            .unwrap()
+            .bridge_land = None;
         assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), None);
         assert_eq!(b.ground_step((0, 0), (3, 0), 1), None);
     }
