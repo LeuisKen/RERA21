@@ -637,6 +637,22 @@ fn promote_default_map(order: &mut [String], profile: &str) {
     }
 }
 
+fn catalog_entries(pkt: &Ini) -> impl Iterator<Item = (u32, &str)> {
+    pkt.section("MultiMaps")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(index, value)| {
+            let n = index.parse().ok()?;
+            let stem = value.trim();
+            is_valid_multimap_stem(stem).then_some((n, stem))
+        })
+}
+
+fn skirmish_modes(pkt: &Ini, stem: &str, path: &str) -> Option<Vec<String>> {
+    let modes = parse_modes(pkt.get(stem, "GameMode").unwrap_or(""));
+    (!is_coop_only_modes(&modes) && !is_coop_map(path)).then_some(modes)
+}
+
 fn collect_skirmish(
     lib: &Library,
     profile: &str,
@@ -649,40 +665,28 @@ fn collect_skirmish(
     let mut meta: HashMap<String, (String, Vec<String>, usize)> = HashMap::new();
 
     if let Some(pkt) = read_missions(lib, profile) {
-        if let Some(pairs) = pkt.section("MultiMaps") {
-            let mut keys: Vec<(u32, &str)> = Vec::new();
-            for (key, value) in pairs {
-                if let Ok(n) = key.parse::<u32>() {
-                    keys.push((n, value.as_str()));
-                }
+        let mut keys: Vec<_> = catalog_entries(&pkt).collect();
+        keys.sort_by_key(|(n, _)| *n);
+        for (_, stem) in keys {
+            let Some(path) = resolve_stem(lib, stem, exts) else {
+                continue;
+            };
+            let key = basename_key(&path);
+            if seen.contains(&key) {
+                continue;
             }
-            keys.sort_by_key(|(n, _)| *n);
-            for (_, raw) in keys {
-                let stem = raw.trim();
-                if !is_valid_multimap_stem(stem) {
-                    continue;
-                }
-                let Some(path) = resolve_stem(lib, stem, exts) else {
-                    continue;
-                };
-                let key = basename_key(&path);
-                if seen.contains(&key) {
-                    continue;
-                }
-                let modes = parse_modes(pkt.get(stem, "GameMode").unwrap_or(""));
-                if is_coop_only_modes(&modes) || is_coop_map(&path) {
-                    continue;
-                }
-                let label = catalog_title(&pkt, stem, &path, csf);
-                let players = pkt
-                    .get(stem, "MaxPlayers")
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0)
-                    .min(8);
-                seen.insert(key.clone());
-                order.push(path.clone());
-                meta.insert(path, (label, modes, players));
-            }
+            let Some(modes) = skirmish_modes(&pkt, stem, &path) else {
+                continue;
+            };
+            let label = catalog_title(&pkt, stem, &path, csf);
+            let players = pkt
+                .get(stem, "MaxPlayers")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(8);
+            seen.insert(key.clone());
+            order.push(path.clone());
+            meta.insert(path, (label, modes, players));
         }
     }
 
@@ -1082,11 +1086,8 @@ pub(crate) fn battlefield_label(
         return resolve_label(desc, &cfg.map, csf, true);
     }
     if let Some(pkt) = pkt.as_ref()
-        && pkt.section("MultiMaps").is_some_and(|entries| {
-            entries.iter().any(|(index, value)| {
-                index.parse::<u32>().is_ok() && value.trim().eq_ignore_ascii_case(&stem)
-            })
-        })
+        && catalog_entries(pkt).any(|(_, name)| name.eq_ignore_ascii_case(&stem))
+        && skirmish_modes(pkt, &stem, &cfg.map).is_some()
         && resolve_stem(lib, &stem, map_exts(&cfg.profile))
             .is_some_and(|name| basename_key(&name) == basename_key(&cfg.map))
     {
@@ -1592,6 +1593,16 @@ mod tests {
             script: None,
             setup: Default::default(),
         }
+    }
+
+    #[test]
+    fn catalog_skips_invalid_indices_stems_and_coop_only_modes() {
+        let pkt = Ini::parse(
+            b"[MultiMaps]\n1= A \n7=B\nkey=C\n8=map.yrm\n9=../B\n[A]\nGameMode=coop,standard\n[B]\nGameMode=cooperative\n",
+        ).unwrap();
+        assert_eq!(catalog_entries(&pkt).collect::<Vec<_>>(), [(1, "A"), (7, "B")]);
+        assert!(skirmish_modes(&pkt, "A", "A.yrm").is_some());
+        assert!(skirmish_modes(&pkt, "B", "B.yrm").is_none());
     }
 
     #[test]
