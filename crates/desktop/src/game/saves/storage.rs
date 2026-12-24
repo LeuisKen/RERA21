@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"R21SAVE\0";
-const VERSION: u32 = 1;
+// Journals replay orders, so changes to deterministic routing also change
+// the version even when the container layout stays the same.
+const VERSION: u32 = 2;
 const PREFIX: u64 = 32;
 const MAX_HEADER: u32 = 32 * 1024;
 // Cap deserialization of corrupt files independently of the map / actor count.
@@ -377,6 +379,21 @@ mod tests {
         header.setup = Setup::default();
         header.map = "../outside.map".into();
         assert!(store.write(&header, &body, None).is_err());
+    }
+
+    #[test]
+    fn prior_route_journals_remain_on_disk_but_are_not_offered_for_replay() {
+        let dir = Directory::new();
+        let store = dir.store("yuri");
+        let (header, body) = fixture();
+        let id = store.write(&header, &body, None).unwrap();
+        let path = store.path(&id).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(store.read(&id), Err(err) if err == VERSION_MISMATCH));
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]
