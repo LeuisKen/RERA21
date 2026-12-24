@@ -1171,6 +1171,7 @@ impl Battle {
         if levels.len() != self.cell_count() {
             return false;
         }
+        self.ground_path.clear_detours();
         self.ground_levels = levels;
         true
     }

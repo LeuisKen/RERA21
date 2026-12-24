@@ -5,6 +5,7 @@ use super::{Battle, Order, maneuvers::Maneuver};
 
 impl Battle {
     pub(super) fn start_move_maneuver(&mut self, ui: usize, ordinary: bool) {
+        self.ground_path.discard_detour(self.units[ui].id);
         // Vehicles, workers, approaches and unscaled simulations have separate
         // mission owners. Only a typed ground walk takes over the visit clock.
         let timed = ordinary

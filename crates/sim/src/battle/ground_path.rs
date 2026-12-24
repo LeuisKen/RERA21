@@ -11,7 +11,8 @@
 //! not re-resolve unit id on every edge. Neighbour standability and land-speed
 //! share a stamp-gated fact table on [`Scratch`] (filled once per cell/deck
 //! within a `ground_step`); dynamic occupancy and map edits never reuse facts
-//! across searches.
+//! across searches. Ordinary vehicles may reuse up to 32 cells of a costly
+//! completed detour. Each requested stride is checked against live occupancy.
 //!
 //! Optional [`crate::map::terrain::Grid`] (bound on [`Scratch`]) adds bridge
 //! upper/lower decks, wall crush, terrain-weighted edge costs (land speed
@@ -32,6 +33,7 @@
 //! | [`Battle::field_add_bridge`] / [`Battle::field_damage_bridge_cell`] / [`Battle::field_destroy_bridge_at`] / [`Battle::field_repair_bridge`] | Piece chain + collapse → lower layer |
 
 mod corridor;
+mod detour;
 mod idle;
 mod regions;
 mod smoothing;
@@ -115,6 +117,8 @@ pub(super) struct Scratch {
     pub(super) next_floor: Option<(i32, i32)>,
     /// Only movers with a retained path pay for a cell queue.
     routes: BTreeMap<u32, Vec<u32>>,
+    /// Bounded prefixes from expensive, successful ground vehicle searches.
+    detours: BTreeMap<u32, detour::Plan>,
     sectors: corridor::SectorChain,
     /// Per-search cell/deck fact generation (standable + land speed).
     fact_gen: u32,
@@ -129,12 +133,22 @@ pub(super) struct Scratch {
 impl Scratch {
     pub(super) fn discard_route(&mut self, id: u32) {
         self.routes.remove(&id);
+        self.detours.remove(&id);
+    }
+
+    pub(super) fn discard_detour(&mut self, id: u32) {
+        self.detours.remove(&id);
+    }
+
+    pub(super) fn clear_detours(&mut self) {
+        self.detours.clear();
     }
 
     fn invalidate_caches(&mut self) {
         self.following = None;
         self.next_floor = None;
         self.routes.clear();
+        self.detours.clear();
         self.islands.invalidate();
         self.regions.clear();
         // Drop fact generation so a later search cannot read pre-edit standability.
@@ -362,7 +376,9 @@ impl Battle {
 
     /// Borrow the bound terrain grid mutably (wall / bridge edits).
     pub fn terrain_grid_mut(&mut self) -> Option<&mut TerrainGrid> {
+        // Direct cell writes through this reference need not bump generation.
         self.ground_path.regions.clear();
+        self.ground_path.detours.clear();
         self.ground_path.terrain.as_mut()
     }
 
@@ -596,6 +612,17 @@ impl Battle {
                 && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
         });
         if retain && let Some(step) = self.retained_ground_step(start, goal, &mover) {
+            return Some(step);
+        }
+        if dual
+            && facility == 0
+            && !retain
+            && best_effort
+            && !self.ground_path.detours.is_empty()
+            && let Some(i) = ui
+            && self.detour_move(i, start, goal)
+            && let Some(step) = self.detour_step(start, goal, &mover)
+        {
             return Some(step);
         }
         // Island gate: sealed opposite shore → no step (strict); Move best-effort
@@ -1008,6 +1035,7 @@ impl Battle {
         let mut best_h = h0;
         let mut found = false;
         let mut found_node = start_node;
+        let mut expanded = 0usize;
 
         while let Some(Open { g, cell, .. }) = self.ground_path.heap.pop() {
             let cur = cell as usize;
@@ -1031,6 +1059,7 @@ impl Battle {
                 found_node = cur;
                 break;
             }
+            expanded += 1;
             let (cx, cy) = self.cell_xy(cur_cell);
             for (direction, &(ox, oy)) in NEIGH8.iter().enumerate() {
                 let nx = cx + ox;
@@ -1158,6 +1187,21 @@ impl Battle {
         } else {
             return None;
         };
+        // Skip cheap, direct, partial and multi-deck routes. Both thresholds
+        // are admission policy only: they never truncate a running search.
+        if dual
+            && found
+            && best_effort
+            && !start_bridge
+            && mover.facility == 0
+            && !mover.infantry
+            && expanded >= detour::MIN_EXPANDED
+            && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)
+            && let Some(i) = self.index_of(mover.id)
+            && self.detour_move(i, start, goal)
+        {
+            self.remember_detour(start_node, end_node, mover);
+        }
         // Keep the child of the first step as we backtrack. No additional
         // search or path allocation is needed to look ahead one turn.
         let mut second = None;
@@ -1195,25 +1239,31 @@ impl Battle {
                 } else {
                     (node, false)
                 };
-                let next = self.cell_xy(exit);
                 if !bridge {
-                    self.ground_path.next_floor = Some(next);
-                }
-                let a = (first.0 - start.0, first.1 - start.1);
-                let b = (next.0 - first.0, next.1 - first.1);
-                // Preserve the two admitted edges. A straight shortcut from
-                // start to exit can cut across the rock beside a ramp.
-                if !bridge
-                    && a != b
-                    && a.0 * b.0 + a.1 * b.1 >= 0
-                    && self.drive_floor_joins(start_i, step_cell, a)
-                    && self.drive_floor_joins(step_cell, exit, b)
-                {
-                    self.ground_path.following = Some(next);
+                    self.ground_lookahead(start_i, step_cell, exit);
                 }
             }
         }
         Some(first)
+    }
+
+    /// The same wall and bend rules apply to searched and retained edges.
+    fn ground_lookahead(&mut self, from: usize, step: usize, exit: usize) {
+        let start = self.cell_xy(from);
+        let first = self.cell_xy(step);
+        let next = self.cell_xy(exit);
+        self.ground_path.next_floor = Some(next);
+        let a = (first.0 - start.0, first.1 - start.1);
+        let b = (next.0 - first.0, next.1 - first.1);
+        // Preserve the two admitted edges. A straight shortcut from start
+        // to exit can cut across the rock beside a ramp.
+        if a != b
+            && a.0 * b.0 + a.1 * b.1 >= 0
+            && self.drive_floor_joins(from, step, a)
+            && self.drive_floor_joins(step, exit, b)
+        {
+            self.ground_path.following = Some(next);
+        }
     }
 
     /// Legacy single-deck edge probe (tests / callers without deck state).
