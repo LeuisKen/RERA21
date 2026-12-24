@@ -141,7 +141,7 @@ pub struct Rules {
     pub harvester_too_far: u32,
     /// General.BaseUnit comma list; empty → three-faction MCV fallback.
     pub base_units: Vec<String>,
-    /// General.HarvestersPerRefinery hard/medium/easy (default [2,2,1]).
+    /// General.HarvestersPerRefinery shared value or hard/medium/easy list (default [2,2,1]).
     pub harvesters_per_refinery: [u32; 3],
     /// General.AISlaveMinerNumber hard/medium/easy (default [4,3,2]).
     pub ai_slave_miner_number: [u32; 3],
@@ -7186,6 +7186,34 @@ mod tests {
             &[("HarvesterTooFarDistance", "-3")],
         )]));
         assert_eq!(neg.harvester_too_far, DEFAULT_HARVESTER_TOO_FAR);
+    }
+
+    #[test]
+    fn scalar_refinery_quota_applies_to_all_levels_without_broadcasting_other_keys() {
+        for (raw, expected) in [
+            ("2", [2, 2, 2]),
+            (" 4 ", [4, 4, 4]),
+            ("0", [0, 0, 0]),
+            ("bad", [0, 0, 0]),
+            ("2,2,1", [2, 2, 1]),
+            ("2,", [2, 0, 0]),
+            ("3,0,1", [3, 0, 1]),
+        ] {
+            let rules = Rules::new(&sections(&[(
+                "General",
+                &[
+                    ("HarvestersPerRefinery", raw),
+                    ("AISlaveMinerNumber", "4"),
+                    ("MultiplayerAICM", "400"),
+                    ("AIVirtualPurifiers", "3"),
+                ],
+            )]));
+            assert_eq!(rules.harvesters_per_refinery, expected, "{raw}");
+            assert_eq!(rules.general.harvesters_per_refinery, expected);
+            assert_eq!(rules.ai_slave_miner_number, [4, 0, 0]);
+            assert_eq!(rules.general.multiplayer_aicm, [400, 0, 0]);
+            assert_eq!(rules.general.ai_virtual_purifiers, [3, 0, 0]);
+        }
     }
 
     #[test]

@@ -932,10 +932,15 @@ impl General {
         g.attack_cursor_on_disguise = parse_bool(
             lookup.value("General", "AttackCursorOnDisguise").unwrap_or(""), false,
         );
-        g.harvesters_per_refinery = parse_difficulty_triple(
-            lookup.value("General", "HarvestersPerRefinery"),
-            DEFAULT_HARVESTERS_PER_REFINERY,
-        );
+        // A single HarvestersPerRefinery value sets one shared quota.
+        // Explicit lists (including sparse ones) keep their positional meaning.
+        let quota = lookup.value("General", "HarvestersPerRefinery");
+        let rows = parse_difficulty_triple(quota, DEFAULT_HARVESTERS_PER_REFINERY);
+        g.harvesters_per_refinery = if quota.is_some_and(|s| !s.contains(',')) {
+            [rows[0]; 3]
+        } else {
+            rows
+        };
         g.ai_slave_miner_number = parse_difficulty_triple(
             lookup.value("General", "AISlaveMinerNumber"),
             DEFAULT_AI_SLAVE_MINER_NUMBER,
