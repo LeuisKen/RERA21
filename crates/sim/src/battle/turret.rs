@@ -591,6 +591,13 @@ impl Battle {
     pub fn render_body_yaw32(&self, id: u32) -> Option<u16> {
         let i = self.index_of(id)?;
         let agent = &self.agents[i];
+        if agent.worker
+            && agent.motion.sail.underway()
+            && self.is_ground_drive(i)
+            && let Some(bend) = agent.motion.track.bend
+        {
+            return Some(bend.chassis_yaw(agent.motion.sail.sample));
+        }
         if let Some(body) = agent.body
             && body.turning && body.drive.remaining != 0 && !body.scripted
             && agent.move_cooldown == 0 && self.is_ground_drive(i)

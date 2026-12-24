@@ -46,7 +46,15 @@ impl Battle {
             self.route_floor(to, b, mover) == Some(floor)
                 && self.ground_edge_arrive(a, b, false, mover) == Some(false)
         };
-        if !shortcut_turns(steps, start, open) {
+        let mut changed = shortcut_turns(steps, start, open);
+        if !mover.infantry
+            && self
+                .index_of(mover.id)
+                .is_some_and(|i| self.agents[i].worker && self.is_ground_drive(i))
+        {
+            changed |= straighten_miner(steps, start, open);
+        }
+        if !changed {
             return;
         }
         // Rebuild toward the origin in place. All original cells and
@@ -66,6 +74,81 @@ impl Battle {
 
 fn shortcut_distance((x, y): Point) -> i32 {
     x.abs().max(y.abs())
+}
+
+/// The sector path can sidestep and return to the same lane, or alternate
+/// two headings on a clear road. Only reorder equal-length stretches
+/// with fewer turns and check every replacement edge with the normal gate.
+fn straighten_miner(
+    steps: &mut [Point],
+    mut at: Point,
+    open: impl Fn(Point, Point) -> bool,
+) -> bool {
+    let mut len = 0;
+    for i in 0..steps.len() {
+        if steps[i] != (0, 0) {
+            steps[len] = steps[i];
+            len += 1;
+        }
+    }
+    steps[len..].fill((0, 0));
+    let mut changed = false;
+    let mut i = 0;
+    while i + 2 < len {
+        // Count steering at both joins as well as inside the replacement.
+        // A sharp turn costs more than a pair of gentle turns.
+        let cost = |a, b| i32::from(crate::battle::motion::loco::step_turn_degrees(a, b)).pow(2);
+        let mut end = at;
+        let mut before = 0;
+        let mut best = None;
+        let mut saving = 0;
+        for j in i..len {
+            end = (end.0 + steps[j].0, end.1 + steps[j].1);
+            if j > 0 {
+                before += cost(steps[j - 1], steps[j]);
+            }
+            if j < i + 2 {
+                continue;
+            }
+            let old = before
+                + if j + 1 < len {
+                    cost(steps[j], steps[j + 1])
+                } else {
+                    0
+                };
+            if old <= saving {
+                continue;
+            }
+            let [diag, axis] = direct_runs((end.0 - at.0, end.1 - at.1));
+            for [(a, n), (b, m)] in [[diag, axis], [axis, diag]] {
+                if n == 0 || n + m != j + 1 - i {
+                    continue;
+                }
+                let last = if m == 0 { a } else { b };
+                // At the window ends preserve the original approach unless
+                // eliminating other turns pays for changing that heading.
+                let incoming = steps[i.saturating_sub(1)];
+                let outgoing = steps[(j + 1).min(len - 1)];
+                let after = cost(incoming, a) + cost(a, last) + cost(last, outgoing);
+                if old - after <= saving {
+                    continue;
+                }
+                if runs_open(at, [(a, n), (b, m)], &open) {
+                    saving = old - after;
+                    best = Some((j, a, n, b, m));
+                }
+            }
+        }
+        if let Some((j, a, n, b, m)) = best {
+            steps[i..i + n].fill(a);
+            steps[i + n..i + n + m].fill(b);
+            debug_assert_eq!(i + n + m, j + 1);
+            changed = true;
+        }
+        at = (at.0 + steps[i].0, at.1 + steps[i].1);
+        i += 1;
+    }
+    changed
 }
 
 /// Detect turns in the unmodified path. Keep deleted steps as zeroes
@@ -135,32 +218,14 @@ fn shortcut_span(steps: &mut [Point], end: Point, open: &impl Fn(Point, Point) -
         }
         delta = next;
     }
-    let (x, y) = delta;
-    let across = x.abs().min(y.abs()) as usize;
-    let straight = x.abs().abs_diff(y.abs()) as usize;
-    if across + straight == 0 {
-        return false;
-    }
-    let diagonal = ((x.signum(), y.signum()), across);
-    let axis = if x.abs() > y.abs() {
-        ((x.signum(), 0), straight)
-    } else {
-        ((0, y.signum()), straight)
-    };
+    let [diagonal, axis] = direct_runs(delta);
     let slice = &mut steps[first..];
     for [(a, n), (b, m)] in [[diagonal, axis], [axis, diagonal]] {
         if n == 0 {
             continue;
         }
-        let mut at = (end.0 - x, end.1 - y);
-        if (0..n + m).all(|k| {
-            let (dx, dy) = if k < n { a } else { b };
-            let next = (at.0 + dx, at.1 + dy);
-            let ok = open(at, next);
-            at = next;
-            ok
-        }) {
-            debug_assert_eq!(at, end);
+        let at = (end.0 - delta.0, end.1 - delta.1);
+        if runs_open(at, [(a, n), (b, m)], open) {
             slice[..n].fill(a);
             slice[n..n + m].fill(b);
             slice[n + m..].fill((0, 0));
@@ -168,6 +233,35 @@ fn shortcut_span(steps: &mut [Point], end: Point, open: &impl Fn(Point, Point) -
         }
     }
     false
+}
+
+fn direct_runs((x, y): Point) -> [(Point, usize); 2] {
+    let across = x.abs().min(y.abs()) as usize;
+    let straight = x.abs().abs_diff(y.abs()) as usize;
+    let diagonal = ((x.signum(), y.signum()), across);
+    let axis = if x.abs() > y.abs() {
+        ((x.signum(), 0), straight)
+    } else {
+        ((0, y.signum()), straight)
+    };
+    [diagonal, axis]
+}
+
+fn runs_open(
+    mut at: Point,
+    runs: [(Point, usize); 2],
+    open: &impl Fn(Point, Point) -> bool,
+) -> bool {
+    for ((dx, dy), count) in runs {
+        for _ in 0..count {
+            let next = (at.0 + dx, at.1 + dy);
+            if !open(at, next) {
+                return false;
+            }
+            at = next;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -213,6 +307,22 @@ mod shortcut_tests {
         let mut actual = route(b, input);
         b.shortcut_ground_route(&mut actual, &b.ground_mover_facts(1, MOBILITY_LAND));
         assert_eq!(actual, route(b, expected), "input {input}");
+    }
+
+    #[test]
+    fn miners_keep_one_lane_and_leave_obstacles_in_place() {
+        let mut b = field();
+        b.units[0].kind = crate::battle::KIND_TANK;
+        b.set_worker(1, true);
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        // Diagonal sidestep, straight run, opposite diagonal back to lane.
+        check(&b, "DSSLS", "SSSSS");
+        check(&b, "SDDSD", "SSDDD");
+        let mut levels = vec![0; 1600];
+        levels[7 * 40 + 5] = 1;
+        assert!(b.set_ground_levels(levels));
+        check(&b, "DSSL", "DSSL");
     }
 
     #[test]

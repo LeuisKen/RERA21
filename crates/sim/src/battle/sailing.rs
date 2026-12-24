@@ -65,7 +65,7 @@ pub(super) struct Sailing {
     balance: i32,
     distance: u16,
     curve_offset: (i16, i16),
-    sample: u8,
+    pub(super) sample: u8,
     phase: Phase,
 }
 

@@ -98,6 +98,16 @@ impl Bend {
         self.yaw(i32::from(paid) * 7 + 1)
     }
 
+    /// A miner's steering clock can reach the next heading well before
+    /// the rear tracks leave a bend. Use the chord under the chassis for
+    /// drawing, spanning both reservations and averaging out sample rounding.
+    pub(super) fn chassis_yaw(self, sample: u8) -> u16 {
+        let n = i32::from(sample);
+        let back = self.point((n - 6).max(0));
+        let front = self.point((n + 6).min(self.profile().samples));
+        yaw32_from_delta(i32::from(front.0 - back.0), i32::from(front.1 - back.1))
+    }
+
     fn profile(self) -> Profile {
         // Paid samples up to the occupancy handoff and through the exit,
         // terminal budget adjustment, and bounds of the steering interval.
@@ -600,6 +610,24 @@ mod tests {
         assert_eq!(b.offset, (69, 0));
         assert_eq!(b.contact, (80, 0));
         assert_eq!(ramp.surface_z(false, i32::from(b.contact.0), 0), 227);
+    }
+
+    #[test]
+    fn miner_chassis_follows_the_curve_across_the_reservation_change() {
+        let mut bend = Bend {
+            entry: (-1, -1),
+            exit: (0, -1),
+            second: false,
+            entry_on_bridge: false,
+        };
+        assert_eq!(bend.chassis_yaw(1), 45 * 32);
+        let handoff = bend.leg_end();
+        let yaw = bend.chassis_yaw(handoff);
+        bend.second = true;
+        assert_eq!(bend.chassis_yaw(handoff), yaw);
+        assert_eq!(bend.heading(36), 0);
+        assert!((0..yaw).contains(&bend.chassis_yaw(36)) && bend.chassis_yaw(36) > 0);
+        assert_eq!(bend.chassis_yaw(bend.leg_end()), 0);
     }
 
     #[test]
