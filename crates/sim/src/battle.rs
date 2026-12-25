@@ -1351,8 +1351,16 @@ impl Battle {
         if spec.armor > 10 {
             spec.armor = 10;
         }
-        if index.is_some() {
-            self.agents[i].catalog_index = index;
+        if let Some(index) = index {
+            self.agents[i].catalog_index = Some(index);
+            // A deployed unit keeps its object id. Keep the existing packed
+            // type key (catalog index + 1) in sync with the new form, so a
+            // later hit uses its own fire and destruction profiles.
+            if let Some(row) = self.abilities.rows.get_mut(i)
+                && row.type_key != 0
+            {
+                row.type_key = index.saturating_add(1);
+            }
         }
         self.agents[i].spec = Some(spec);
         // Rebinding weapons drops prior ballistics until configure_ballistics.

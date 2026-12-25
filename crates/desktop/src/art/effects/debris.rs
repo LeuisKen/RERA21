@@ -109,12 +109,20 @@ fn names(raw: Option<&str>) -> impl Iterator<Item = &str> {
 }
 
 fn list(rules: &Ini, id: &str, key: &str) -> Vec<String> {
-    let raw = rules.get(id, key);
-    if id.eq_ignore_ascii_case("General") {
-        return rera21_match::rules::general_animations(key, raw.unwrap_or_default())
-            .filter(|name| valid(name)).map(str::to_owned).collect();
-    }
-    names(raw).map(str::to_owned).collect()
+    names(rules.get(id, key)).map(str::to_owned).collect()
+}
+
+// The global catalog uses the same bounded field and slot order for
+// destruction, surface impacts and the matching visual plans.
+fn metallic_debris(rules: &Ini) -> Vec<String> {
+    let raw = rules
+        .get("General", "MetallicDebris")
+        .or_else(|| rules.get("AudioVisual", "MetallicDebris"))
+        .unwrap_or_default();
+    rera21_match::rules::general_animations("MetallicDebris", raw)
+        .filter(|name| valid(name))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn number(ini: &Ini, name: &str, key: &str, default: f64) -> f64 {
@@ -152,17 +160,19 @@ fn launch(ini: &Ini, name: &str, voxel: bool) -> Launch {
 }
 
 fn debris_names(rules: &Ini, tid: &str) -> Vec<String> {
-    for (section, key) in [
-        (tid, "DebrisTypes"),
-        (tid, "DebrisAnims"),
-        ("General", "MetallicDebris"),
-    ] {
-        let entries = list(rules, section, key);
-        if !entries.is_empty() {
-            return entries;
-        }
+    let types = list(rules, tid, "DebrisTypes");
+    if !types.is_empty() {
+        return types;
     }
-    Vec::new()
+    // Both spellings occur in building definitions. A local empty list
+    // disables the default; it must not pick up global combat materials.
+    let anims = rules
+        .get(tid, "DebrisAnims")
+        .or_else(|| rules.get(tid, "DebrisAnim"));
+    if anims.is_some() || rules.get(tid, "DebrisTypes").is_some() {
+        return names(anims).map(str::to_owned).collect();
+    }
+    metallic_debris(rules)
 }
 
 /// A named explosion retains its random slot even if its image was never
@@ -234,8 +244,15 @@ impl Art {
         rules: &Ini, art_ini: &Ini, combat: &rera21_match::rules::Rules, ticks: impl FnMut(&str) -> u32,
     ) -> Profile {
         let mut profile = Profile::default();
-        Self::bind_materials(rules, art_ini, Some(combat), list(rules, "General", "MetallicDebris"),
-            false, &mut profile, ticks);
+        Self::bind_materials(
+            rules,
+            art_ini,
+            Some(combat),
+            metallic_debris(rules),
+            false,
+            &mut profile,
+            ticks,
+        );
         profile
     }
 
@@ -286,8 +303,10 @@ impl Art {
 
     pub(super) fn note_metallic(&mut self, lib: &Library, event: CombatVisual, loss: &Loss) {
         if self.effects.debris.metallic.is_none() {
-            let pieces = list(&self.rules, "General", "MetallicDebris").iter()
-                .map(|name| self.fragment_art(lib, name)).collect();
+            let pieces = metallic_debris(&self.rules)
+                .iter()
+                .map(|name| self.fragment_art(lib, name))
+                .collect();
             self.effects.debris.metallic = Some(Rc::new(Plan { explosions: Vec::new(), pieces }));
         }
         if let Some(plan) = self.effects.debris.metallic.clone() {
@@ -594,6 +613,53 @@ mod tests {
     }
 
     #[test]
+    fn visual_defaults_bind_real_materials_without_forcing_a_fragment() {
+        let rules = Ini::parse(
+            b"[AudioVisual]\nMetallicDebris=Hull,Panel\n[Tank]\nMaxDebris=2\n\
+              [Building]\nDebrisAnim=Sheet\n[Local]\nDebrisAnims=Plate\nDebrisAnim=Sheet\n\
+              [Empty]\nDebrisAnims=\n[Disabled]\nDebrisTypes=<none>\n",
+        )
+        .unwrap();
+        let art = Ini::parse(b"[Hull]\nBouncer=yes\n[Panel]\nBouncer=yes\n").unwrap();
+        let profile =
+            Art::combat_loss_profile(&rules, &art, "Tank", None, &LossArt::default(), |_| 1);
+        assert_eq!(debris_names(&rules, "Tank"), ["Hull", "Panel"]);
+        assert_eq!(debris_names(&rules, "Building"), ["Sheet"]);
+        assert_eq!(debris_names(&rules, "Local"), ["Plate"]);
+        assert!(debris_names(&rules, "Empty").is_empty());
+        assert!(debris_names(&rules, "Disabled").is_empty());
+        assert_eq!(profile.materials.len(), 2);
+        assert!(
+            profile
+                .materials
+                .iter()
+                .all(|material| !material.stationary)
+        );
+        assert!(profile.roll(&mut || 0).pieces.is_empty());
+        let mut draws = [1, 1].into_iter();
+        let loss = profile.roll(&mut || draws.next().unwrap_or(0));
+        assert_eq!(loss.pieces.len(), 1);
+        assert_eq!(loss.pieces[0].0, 1);
+    }
+
+    #[test]
+    fn metallic_override_keeps_the_original_slot_boundaries() {
+        let raw = "Part,".repeat(30);
+        let ini = format!("[AudioVisual]\nMetallicDebris={raw}\n");
+        let defaults = Ini::parse(ini.as_bytes()).unwrap();
+        let slots = metallic_debris(&defaults);
+        assert_eq!(slots.len(), 26);
+        assert_eq!(slots.last().unwrap(), "Pa");
+        let local = format!("{ini}[General]\nMetallicDebris=Custom\n");
+        assert_eq!(
+            metallic_debris(&Ini::parse(local.as_bytes()).unwrap()),
+            ["Custom"]
+        );
+        let empty = format!("{ini}[General]\nMetallicDebris=\n");
+        assert!(metallic_debris(&Ini::parse(empty.as_bytes()).unwrap()).is_empty());
+    }
+
+    #[test]
     fn loss_registry_and_art_bind_before_rolls_without_renumbering() {
         let rules = Ini::parse(
             b"[Animations]\n1=Spark\n2=Smoke\n[Plant]\nExplosion=Late,SPARK,Smoke\n"
@@ -818,8 +884,18 @@ mod tests {
     #[test]
     #[ignore = "requires RERA21_GAME_ROOT with the player's mounted game data"]
     fn mounted_tank_loss_uses_an_explosion_and_real_debris_frames() {
+        check_tank_debris("yuri");
+    }
+
+    #[test]
+    #[ignore = "requires RERA21_GAME_ROOT with the player's mounted RA2 data"]
+    fn mounted_ra2_tank_debris() {
+        check_tank_debris("ra2");
+    }
+
+    fn check_tank_debris(profile: &str) {
         let root = std::env::var_os("RERA21_GAME_ROOT").expect("set RERA21_GAME_ROOT");
-        let lib = Library::open(&[root.into()], "yuri").unwrap();
+        let lib = Library::open(&[root.into()], profile).unwrap();
         let mut art = Art::bare_beams_host();
         art.enable_effect_report();
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
