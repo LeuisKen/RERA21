@@ -1710,7 +1710,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rera21-assets"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "blowfish",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "rera21-client"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "glam",
  "rera21-render-api",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "rera21-desktop"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "chrono",
@@ -1757,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "rera21-match"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "http",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "rera21-media"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rera21-assets",
  "serde_json",
@@ -1778,22 +1778,22 @@ dependencies = [
 
 [[package]]
 name = "rera21-probe"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rera21-trace",
 ]
 
 [[package]]
 name = "rera21-profiles"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "rera21-render-api"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "rera21-render-wgpu"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1807,11 +1807,11 @@ dependencies = [
 
 [[package]]
 name = "rera21-sim"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "rera21-trace"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "rustc-hash"

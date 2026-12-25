@@ -338,7 +338,9 @@ impl Config {
         parse_with_profile(
             env::args().skip(1),
             env::var_os("RERA21_ASSETS"),
-            env::var("RERA21_PROFILE").ok().as_deref(),
+            env::var("RERA21_PROFILE").ok().as_deref().or_else(|| {
+                env::current_exe().ok().as_deref().and_then(launcher_profile)
+            }),
         )
     }
 
@@ -570,6 +572,18 @@ fn resolve_roots(
     Ok(defaults)
 }
 
+// Packaged launchers share the same binary. CLI and environment take precedence.
+fn launcher_profile(exe: &Path) -> Option<&'static str> {
+    let stem = exe.file_stem()?.to_str()?;
+    if stem.eq_ignore_ascii_case("RERA21-RA2") {
+        Some("ra2")
+    } else if stem.eq_ignore_ascii_case("RERA21-Yuri") {
+        Some("yuri")
+    } else {
+        None
+    }
+}
+
 fn default_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |path: PathBuf| {
@@ -577,13 +591,22 @@ fn default_roots() -> Vec<PathBuf> {
             roots.push(path);
         }
     };
-    // Relative cwd probes from the card; never hard-code machine-absolute paths.
     push(PathBuf::from("./assets"));
     push(PathBuf::from("./game"));
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             push(dir.join("assets"));
             push(dir.join("game"));
+            // Keep imported data outside the signed application bundle.
+            #[cfg(target_os = "macos")]
+            if dir.ends_with("Contents/MacOS")
+                && let Some(bundle) = dir.ancestors().nth(2)
+                && bundle.extension().is_some_and(|ext| ext == "app")
+                && let Some(parent) = bundle.parent()
+            {
+                push(parent.join("assets"));
+                push(parent.join("game"));
+            }
         }
     }
     roots
