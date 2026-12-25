@@ -31,7 +31,7 @@ fn names(stem: &str, override_name: Option<&str>) -> (Option<String>, String) {
     }
 }
 
-fn elevation(angle: u8, age: u32) -> i8 {
+pub(in crate::art) fn elevation(angle: u8, age: u32) -> i8 {
     // One revolution is 256 angle units. Interpolate the shortest arc
     // from horizontal at three units per step in 16-bit facing space.
     let delta = i32::from(angle.wrapping_neg() as i8) * 256;

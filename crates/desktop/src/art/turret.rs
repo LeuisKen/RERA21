@@ -1,0 +1,261 @@
+//! How a turret sits on its hull. `TurretOffset` moves the axis of rotation
+//! along the hull, so its map direction follows the hull instead of the gun.
+//! `FireAngle` raises the barrel only.
+
+use super::{
+    Incline, Ini, UNIT_SCALE, YAW32_CIRCLE, building::mount::elevation, flag_yes,
+    parse_turret_offset, voxel_display_yaw,
+};
+use std::cell::RefCell;
+
+/// Authored per vehicle type, shared by every pose of that type.
+#[derive(Debug, Default)]
+pub(super) struct Rig {
+    /// Without `Turret=yes` a type is one model, even where the archives
+    /// hold turret or barrel files under its name.
+    pub(super) turreted: bool,
+    /// Distance from the hull centre to the turret axis, in voxels.
+    forward: f32,
+    angle: u8,
+    // A barrel needs a few steps to reach its angle. An attitude that is
+    // first drawn earlier keeps that sample, so a mission that opens on a
+    // tank shows the lower barrel whenever its gun returns to that heading.
+    opening: RefCell<Vec<(Attitude, i8)>>,
+}
+
+/// Gun and hull headings in 32nds of a turn, and the ground under the hull.
+/// The hull only counts where it moves the turret axis.
+type Attitude = (u8, u8, u64);
+
+/// One pose of the parts that turn on the hull.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Pose {
+    /// Absolute heading in radians. `None` follows the hull.
+    pub(super) yaw: Option<f32>,
+    pub(super) forward: f32,
+    /// Barrel elevation in 32nds of a turn.
+    pub(super) steps: i8,
+}
+
+fn step(yaw: u16) -> u8 {
+    ((yaw % YAW32_CIRCLE + 180) / 360 % 32) as u8
+}
+
+/// Headings from 45 up to 225 degrees clockwise point towards the viewer.
+pub(super) fn barrel_in_front(yaw: f32) -> bool {
+    let (sin, cos) = yaw.sin_cos();
+    let towards = cos + sin;
+    towards > 1e-4 || towards > -1e-4 && cos > 0.
+}
+
+/// Two of the drawn steps lie on the border where the barrel passes behind
+/// the turret. The exact heading decides the side, so keep it as the smallest
+/// possible turn away from the step.
+pub(super) fn display_yaw(yaw: u16) -> u16 {
+    let shown = voxel_display_yaw(yaw);
+    let border = matches!(shown, 4320 | 10080) && yaw % YAW32_CIRCLE > shown;
+    shown + u16::from(border)
+}
+
+impl Rig {
+    pub(super) fn read(rules: &Ini, art: &Ini, id: &str, section: &str) -> Self {
+        if !flag_yes(rules.get(id, "Turret")) {
+            return Self::default();
+        }
+        // The offset is authored in leptons, 256 to a cell.
+        let leptons = parse_turret_offset(art.get(section, "TurretOffset"));
+        let angle = rules
+            .get(id, "FireAngle")
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        Self {
+            turreted: true,
+            forward: leptons as f32 / (256. * UNIT_SCALE),
+            angle: angle.unwrap_or(8) as u8,
+            opening: Default::default(),
+        }
+    }
+
+    fn attitude(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline) -> Option<Attitude> {
+        let hull = step(hull?);
+        Some((
+            gun.map_or(hull, step),
+            if self.forward == 0. { 0 } else { hull },
+            incline.key(),
+        ))
+    }
+
+    /// Record the first sample of an attitude while barrels are still rising.
+    pub(super) fn open(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline, tick: u32) {
+        let steps = elevation(self.angle, tick);
+        if steps == self.settled() {
+            return;
+        }
+        let Some(attitude) = self.attitude(hull, gun, incline) else {
+            return;
+        };
+        let mut opening = self.opening.borrow_mut();
+        if !opening.iter().any(|(a, _)| *a == attitude) {
+            opening.push((attitude, steps));
+        }
+    }
+
+    pub(super) fn elevation(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline) -> i8 {
+        let opening = self.opening.borrow();
+        (!opening.is_empty())
+            .then(|| self.attitude(hull, gun, incline))
+            .flatten()
+            .and_then(|attitude| opening.iter().find(|(a, _)| *a == attitude))
+            .map_or_else(|| self.settled(), |(_, steps)| *steps)
+    }
+
+    pub(super) fn settled(&self) -> i8 {
+        elevation(self.angle, u32::MAX)
+    }
+
+    pub(super) fn mount(&self, yaw: Option<f32>, steps: i8) -> Pose {
+        Pose {
+            yaw,
+            forward: self.forward,
+            steps,
+        }
+    }
+}
+
+impl Pose {
+    /// Turret axis on the hull deck, in voxels along the map axes.
+    pub(super) fn socket(self, hull: f32) -> [f32; 3] {
+        let (y, x) = hull.sin_cos();
+        [self.forward * x, self.forward * y, 0.]
+    }
+
+    pub(super) fn pitch(self) -> f32 {
+        f32::from(self.steps) * std::f32::consts::TAU / 32.
+    }
+}
+
+/// Raise a barrel in model space. The fulcrum is the model origin displaced
+/// by the socket, with the displacement still in map axes. A barrel on an
+/// offset turret therefore rides higher or lower as the hull turns.
+pub(super) fn raise(matrix: &mut [f32; 12], pitch: f32, socket: [f32; 3]) {
+    let (s, c) = pitch.sin_cos();
+    let [ox, _, oz] = socket;
+    matrix[3] += ox;
+    matrix[11] += oz;
+    for col in 0..4 {
+        let (x, z) = (matrix[col], matrix[8 + col]);
+        matrix[col] = c * x - s * z;
+        matrix[8 + col] = s * x + c * z;
+    }
+    matrix[3] -= ox;
+    matrix[11] -= oz;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::yaw32_to_rad;
+    use super::*;
+
+    fn rig(rules: &str, art: &str) -> Rig {
+        let ini = |text: &str| Ini::parse(text.as_bytes()).unwrap();
+        Rig::read(&ini(rules), &ini(art), "Track", "Track")
+    }
+
+    #[test]
+    fn the_socket_follows_the_hull_in_leptons_and_needs_a_turret() {
+        let track = rig("[Track]\nTurret=yes\n", "[Track]\nTurretOffset=-80\n");
+        // Headings run counter-clockwise from north, which is map -Y.
+        for (hull, x, y) in [
+            (0, 0., 80.),
+            (90, 80., 0.),
+            (180, 0., -80.),
+            (270, -80., 0.),
+        ] {
+            let hull = yaw32_to_rad(hull * 32);
+            for gun in [None, Some(0.), Some(2.)] {
+                let [sx, sy, sz] = track
+                    .mount(gun, 1)
+                    .socket(hull)
+                    .map(|v| v * UNIT_SCALE * 256.);
+                assert!(
+                    (sx - x).abs() < 1e-3 && (sy - y).abs() < 1e-3 && sz == 0.,
+                    "{sx} {sy}"
+                );
+            }
+        }
+        for rules in ["[Track]\n", "[Track]\nTurret=no\n"] {
+            let fixed = rig(rules, "[Track]\nTurretOffset=-80\n");
+            assert!(!fixed.turreted);
+            assert_eq!(fixed.mount(None, fixed.settled()), Pose::default());
+        }
+    }
+
+    #[test]
+    fn the_exact_heading_decides_the_side_of_the_border_steps() {
+        let front = |yaw| barrel_in_front(yaw32_to_rad(display_yaw(yaw)));
+        // Counter-clockwise from north: 135 degrees is excluded, 315 is not.
+        for (yaw, expected) in [
+            (0, false),
+            (4320 - 100, false),
+            (4320, false),
+            (4320 + 100, true),
+            (7200, true),
+            (10080 - 100, true),
+            (10080, true),
+            (10080 + 100, false),
+        ] {
+            assert_eq!(front(yaw), expected, "{yaw}");
+            assert_eq!(step(display_yaw(yaw)), step(yaw));
+        }
+        assert_eq!(display_yaw(3000), voxel_display_yaw(3000));
+    }
+
+    #[test]
+    fn barrels_rise_once_and_an_attitude_drawn_before_that_stays_low() {
+        let flat = Incline::default();
+        let ramp = Incline::sample([3; 4]);
+        let tank = rig("[Track]\nTurret=yes\n", "[Track]\n");
+        assert_eq!(tank.settled(), 1);
+        tank.open(Some(0), Some(0), flat, 1);
+        tank.open(Some(2880), Some(2880), flat, 2);
+        assert_eq!(tank.elevation(Some(0), Some(0), flat), 0);
+        // The hull is irrelevant while the turret sits on its centre.
+        assert_eq!(tank.elevation(Some(720), Some(0), flat), 0);
+        assert_eq!(tank.elevation(Some(0), Some(0), ramp), 1);
+        assert_eq!(tank.elevation(Some(0), Some(360), flat), 1);
+        assert_eq!(tank.elevation(Some(2880), Some(2880), flat), 1);
+        assert_eq!(tank.elevation(None, None, flat), 1);
+
+        let track = rig(
+            "[Track]\nTurret=yes\nFireAngle=16\n",
+            "[Track]\nTurretOffset=-80\n",
+        );
+        track.open(Some(0), Some(0), ramp, 0);
+        track.open(Some(0), Some(0), ramp, 5);
+        assert_eq!(track.settled(), 2);
+        assert_eq!(track.elevation(Some(0), Some(0), ramp), 0);
+        assert_eq!(track.elevation(Some(720), Some(0), ramp), 2);
+    }
+
+    #[test]
+    fn an_offset_barrel_rides_with_the_hull_heading() {
+        let identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+        let pitch = std::f32::consts::FRAC_PI_6;
+        let tip = |socket| {
+            let mut m = identity;
+            raise(&mut m, pitch, socket);
+            super::super::mul_mat_point(&m, 10., 0., 0.)
+        };
+        let [x, y, z] = tip([0.; 3]);
+        assert!((x - 8.6603).abs() < 1e-3 && y == 0. && (z - 5.).abs() < 1e-3);
+        let height = |yaw: u16| {
+            tip(Pose {
+                forward: -12.,
+                ..Pose::default()
+            }
+            .socket(yaw32_to_rad(yaw * 32)))[2]
+        };
+        assert!((height(270) - (z - 6.)).abs() < 1e-3);
+        assert!((height(90) - (z + 6.)).abs() < 1e-3);
+        assert!((height(0) - z).abs() < 1e-3 && (height(180) - z).abs() < 1e-3);
+    }
+}

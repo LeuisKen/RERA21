@@ -1,11 +1,11 @@
 //! Projected vehicle parts. Angles remain at their original precision.
-use super::{rasterize_vxl, CachedSprite, Image, VoxelPalette, VxlPart, MAX_CANVAS};
+use super::{CachedSprite, Image, MAX_CANVAS, VoxelPalette, VxlPart, rasterize_vxl, turret::Pose};
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
 };
 
-/// Charged against the shared sprite budget, including depth and material.
+/// Charged against the shared sprite budget, including material.
 const LAYER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -14,6 +14,9 @@ struct Key {
     team: super::Paint,
     frame: usize,
     angle: u32,
+    /// Socket on the hull deck. Only an offset turret depends on hull yaw.
+    socket: [u32; 2],
+    elevation: i8,
     rotating: bool,
     incline: super::Incline,
 }
@@ -32,16 +35,13 @@ pub(super) struct Plane {
     pub(super) h: usize,
     pub(super) rgba: Vec<u8>,
     pub(super) material: Vec<u8>,
-    pub(super) depth: Vec<f32>,
     pub(super) model_top: i32,
     pub(super) model_bottom: Option<i32>,
 }
 
 impl Plane {
     fn bytes(&self) -> usize {
-        self.rgba.capacity()
-            + self.material.capacity()
-            + self.depth.capacity() * std::mem::size_of::<f32>()
+        self.rgba.capacity() + self.material.capacity()
     }
 
     pub(super) fn sprite(self) -> CachedSprite {
@@ -57,8 +57,7 @@ impl Plane {
         }
     }
 
-    // Copy the chassis in runs. Compare depth only for coverage shared
-    // with the rotating assembly, where draw order resolves equal depths.
+    // Copy the chassis in runs. The rotating assembly covers it.
     fn compose(&self, top: &Self) -> Option<CachedSprite> {
         let x = self.x.min(top.x);
         let y = self.y.min(top.y);
@@ -81,23 +80,12 @@ impl Plane {
         }
         for row in 0..top.h {
             let y = row + ty;
-            let dst = y * w + tx;
             for col in 0..top.w {
                 let i = row * top.w + col;
-                let z = top.depth[i];
-                if z == f32::NEG_INFINITY {
+                if top.rgba[4 * i + 3] == 0 {
                     continue;
                 }
-                let x = tx + col;
-                if (left..left + self.w).contains(&x) && (up..up + self.h).contains(&y) {
-                    let b = (y - up) * self.w + (x - left);
-                    if z < self.depth[b]
-                        || (z == self.depth[b] && top.rgba[4 * i + 3] < self.rgba[4 * b + 3])
-                    {
-                        continue;
-                    }
-                }
-                let j = dst + col;
+                let j = y * w + tx + col;
                 rgba[4 * j..4 * j + 4].copy_from_slice(&top.rgba[4 * i..4 * i + 4]);
                 material[j] = top.material[i];
             }
@@ -121,15 +109,22 @@ impl Layers {
         self.entries.len()
     }
 
-    fn project(&mut self, key: Key, parts: &[VxlPart], pal: VoxelPalette<'_>) -> Option<Rc<Plane>> {
+    fn project(
+        &mut self,
+        key: Key,
+        parts: &[VxlPart],
+        pal: VoxelPalette<'_>,
+        hull: f32,
+        mount: Pose,
+    ) -> Option<Rc<Plane>> {
         if let Some(hit) = self.entries.get(&key) {
             return Some(Rc::clone(hit));
         }
         let layer = Rc::new(rasterize_vxl(
             parts,
             pal,
-            f32::from_bits(key.angle),
-            None,
+            hull,
+            mount,
             key.frame,
             key.incline,
         )?);
@@ -152,7 +147,8 @@ impl Layers {
         parts: &[VxlPart],
         pal: VoxelPalette<'_>,
         team: super::Paint,
-        angles: (f32, f32),
+        hull: f32,
+        mount: Pose,
         frame: usize,
         incline: super::Incline,
     ) -> Option<CachedSprite> {
@@ -160,17 +156,23 @@ impl Layers {
             stem: Rc::from(stem),
             team,
             frame,
-            angle: angles.0.to_bits(),
+            angle: hull.to_bits(),
+            socket: [0; 2],
+            elevation: 0,
             rotating: false,
             incline,
         };
+        let [x, y, _] = mount.socket(hull);
         let top_key = Key {
-            angle: angles.1.to_bits(),
+            angle: mount.yaw.unwrap_or(hull).to_bits(),
+            // Zero has two signs, and both describe the hull axis.
+            socket: [x + 0., y + 0.].map(f32::to_bits),
+            elevation: mount.steps,
             rotating: true,
             ..key.clone()
         };
-        let body = self.project(key, &parts[..1], pal)?;
-        let rotating = self.project(top_key, &parts[1..], pal)?;
+        let body = self.project(key, &parts[..1], pal, hull, mount)?;
+        let rotating = self.project(top_key, &parts[1..], pal, hull, mount)?;
         body.compose(&rotating)
     }
 }

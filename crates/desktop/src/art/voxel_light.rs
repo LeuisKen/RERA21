@@ -67,7 +67,9 @@ pub(super) fn light_pages(
         // individual part yaw and the model's reflected lateral axis.
         let [x, y, z] = key(1., 0., 0.);
         let [x, y, z] = rotation.inverse([x, -y, z]);
-        [x*cos + y*sin, x*sin - y*cos, z]
+        let [x, y] = [x * cos + y * sin, x * sin - y * cos];
+        let (s, c) = pitch.sin_cos();
+        [c * x + s * z, y, c * z - s * x]
     } else {
         key(cos, sin, pitch)
     };
