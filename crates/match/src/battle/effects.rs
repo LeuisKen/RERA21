@@ -10,12 +10,37 @@ use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
 use crate::mission::{Mission, WorldEffect};
 use rera21_sim::battle::CampaignEvent;
+use rera21_sim::combat::debris::Blast;
 
 const KIND_INFANTRY: u8 = 0;
 const KIND_BUILDING: u8 = 2;
 const MOBILITY_WATER: u8 = 1;
 const MOBILITY_FLY: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
+
+/// Scripted damage uses `[CombatDamage] C4Warhead`, or absolute damage
+/// without CellSpread if the rules do not define that warhead.
+fn scripted_blast(rules: Option<&Rules>, damage: i32) -> (Blast, Option<u16>) {
+    let mut blast = Blast {
+        damage,
+        verses: [1000; 11],
+        edge_1000: 1000,
+        affects_allies: true,
+        ..Blast::default()
+    };
+    let Some(warhead) = rules.and_then(|r| r.warhead(&r.general.combat.c4_warhead)) else {
+        return (blast, None);
+    };
+    for (v, &value) in blast.verses.iter_mut().zip(&warhead.verses) {
+        *v = value;
+    }
+    blast.spread_256 = warhead.spread_256;
+    blast.edge_1000 = warhead.edge_1000;
+    blast.wall = warhead.wall;
+    blast.wall_absolute = warhead.wall_absolute_destroyer;
+    blast.wood = warhead.wood;
+    (blast, Some(warhead.prone_damage_1000))
+}
 
 /// Drain and apply queued mission effects in order.
 /// Returns true when at least one action-106 tech level actually changed.
@@ -47,7 +72,8 @@ pub(super) fn apply(
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
             }
             WorldEffect::Damage { x, y, amount } => {
-                battle.scenario_blast(x, y, amount);
+                let (blast, prone) = scripted_blast(rules.as_deref(), amount);
+                battle.scenario_blast(x, y, blast, prone);
             }
             WorldEffect::Create {
                 type_id,

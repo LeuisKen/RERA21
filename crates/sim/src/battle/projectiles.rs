@@ -1941,14 +1941,7 @@ impl Battle {
         &mut self, flight: &Flight, (impact_x, impact_y): (i32, i32), homing_alive: bool,
         effects: super::WarheadEffects,
     ) -> core::ops::Range<usize> {
-        if !effects.psychedelic && flight.wood && flight.damage > 0 {
-            self.scenery_blast(flight, impact_x, impact_y);
-        }
-        if !effects.psychedelic && (flight.wall || flight.wall_absolute || flight.wood) {
-            let damage = if flight.wall_absolute { -1 } else { flight.damage };
-            self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
-                !flight.wall && !flight.wall_absolute);
-        }
+        self.blast_scenery(flight, (impact_x, impact_y), effects);
         let base = self.projectiles.candidates.len();
         if flight.collision == ImpactCollision::Wall && flight.spread_256 == 0 {
             // Wall clip with no CellSpread: no phantom unit hit beyond the wall.
@@ -1961,42 +1954,102 @@ impl Battle {
                 });
             }
         } else {
-            self.collect_spread_candidates(flight, impact_x, impact_y);
-            // During a stride the reserved cell can be one cell ahead of the
-            // target. A confirmed physical contact still receives full damage.
-            if homing_alive && (flight.missile.is_some() || flight.live_shell())
-                && self.index_of(flight.to_id).is_some_and(|i| self.units[i].kind != super::KIND_BASE)
-            {
-                if let Some(hit) = self.projectiles.candidates[base..].iter_mut().find(|r| r.id == flight.to_id) {
-                    hit.distance = 0;
-                } else {
-                    self.projectiles.candidates.push(BlastReceiver {
-                        id: flight.to_id, ..Default::default()
-                    });
-                }
+            self.area_receivers(flight, (impact_x, impact_y), homing_alive);
+        }
+        base..self.projectiles.candidates.len()
+    }
+
+    /// Hits of a scripted detonation at a physical point, in visit order.
+    /// Without CellSpread it reaches the structure in that cell and actors
+    /// that stand exactly on the point.
+    pub(super) fn scripted_hits(
+        &mut self, point: [i32; 3], blast: crate::combat::debris::Blast, prone: Option<u16>,
+    ) -> alloc::vec::Vec<(u32, i32)> {
+        let cell = ((point[0] + 128).div_euclid(256), (point[1] + 128).div_euclid(256));
+        let flight = Flight {
+            contact_point: Some(point),
+            targets: TARGETS_ALL,
+            damage: blast.damage,
+            verses: blast.verses,
+            spread_256: blast.spread_256,
+            edge_1000: blast.edge_1000,
+            affects_allies: true,
+            wall: blast.wall,
+            wall_absolute: blast.wall_absolute,
+            wood: blast.wood,
+            ..Flight::default()
+        };
+        self.blast_scenery(&flight, cell, super::WarheadEffects::default());
+        let base = self.projectiles.candidates.len();
+        self.area_receivers(&flight, cell, false);
+        let mut hits = alloc::vec::Vec::new();
+        for i in base..self.projectiles.candidates.len() {
+            let BlastReceiver { id, distance, .. } = self.projectiles.candidates[i];
+            let Some(vi) = self.index_of(id) else { continue };
+            if !self.splash_eligible(&flight, vi, false) || self.status_invulnerable(id) {
+                continue;
             }
-            // Preserve spread order for casualties, follow-up animations
-            // and their random draws. Duplicate reservations share one key.
-            let rows = &mut self.projectiles.candidates;
-            rows[base..].sort_unstable();
-            if base == 0 {
-                rows.dedup_by_key(|r| (r.cell, r.id));
-            } else {
-                // A child blast must leave its caller's receiver list untouched.
-                let mut write = base;
-                for read in base..rows.len() {
-                    let row = rows[read];
-                    if write > base && (rows[write - 1].cell, rows[write - 1].id) == (row.cell, row.id) {
-                        continue;
-                    }
-                    rows[write] = row;
-                    write += 1;
-                }
-                rows.truncate(write);
+            let armor = self.agents[vi].spec.map_or(0, |s| s.armor.min(10));
+            let raw = self.infantry_raw_damage(vi, flight.damage, prone);
+            let applied = self.veteran_armor_at(vi).absorb(scatter::damage(
+                raw, distance, flight.spread_256, flight.edge_1000, flight.verses[usize::from(armor)],
+            ));
+            if applied > 0 {
+                hits.push((id, applied));
             }
         }
+        self.projectiles.candidates.truncate(base);
+        hits
+    }
 
-        base..self.projectiles.candidates.len()
+    fn blast_scenery(
+        &mut self, flight: &Flight, (impact_x, impact_y): (i32, i32), effects: super::WarheadEffects,
+    ) {
+        if !effects.psychedelic && flight.wood && flight.damage > 0 {
+            self.scenery_blast(flight, impact_x, impact_y);
+        }
+        if !effects.psychedelic && (flight.wall || flight.wall_absolute || flight.wood) {
+            let damage = if flight.wall_absolute { -1 } else { flight.damage };
+            self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
+                !flight.wall && !flight.wall_absolute);
+        }
+    }
+
+    fn area_receivers(&mut self, flight: &Flight, (impact_x, impact_y): (i32, i32), homing_alive: bool) {
+        let base = self.projectiles.candidates.len();
+        self.collect_spread_candidates(flight, impact_x, impact_y);
+        // During a stride the reserved cell can be one cell ahead of the
+        // target. A confirmed physical contact still receives full damage.
+        if homing_alive && (flight.missile.is_some() || flight.live_shell())
+            && self.index_of(flight.to_id).is_some_and(|i| self.units[i].kind != super::KIND_BASE)
+        {
+            if let Some(hit) = self.projectiles.candidates[base..].iter_mut().find(|r| r.id == flight.to_id) {
+                hit.distance = 0;
+            } else {
+                self.projectiles.candidates.push(BlastReceiver {
+                    id: flight.to_id, ..Default::default()
+                });
+            }
+        }
+        // Preserve spread order for casualties, follow-up animations
+        // and their random draws. Duplicate reservations share one key.
+        let rows = &mut self.projectiles.candidates;
+        rows[base..].sort_unstable();
+        if base == 0 {
+            rows.dedup_by_key(|r| (r.cell, r.id));
+        } else {
+            // A child blast must leave its caller's receiver list untouched.
+            let mut write = base;
+            for read in base..rows.len() {
+                let row = rows[read];
+                if write > base && (rows[write - 1].cell, rows[write - 1].id) == (row.cell, row.id) {
+                    continue;
+                }
+                rows[write] = row;
+                write += 1;
+            }
+            rows.truncate(write);
+        }
     }
 
     fn damage_receivers(
@@ -2199,7 +2252,7 @@ impl Battle {
 
     fn collect_spread_candidates(&mut self, flight: &Flight, impact_x: i32, impact_y: i32) {
         let radius_cells = spread_scan_radius(flight.spread_256);
-        if radius_cells == 0 {
+        if radius_cells == 0 && flight.contact_point.is_none() {
             return;
         }
         let point = flight.missile.map(|m| m.position).or(flight.contact_point);
