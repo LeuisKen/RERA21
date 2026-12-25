@@ -84,6 +84,11 @@ impl Thrust {
         self.advance_toward(speed, target)
     }
 
+    /// Current distance per step, without accelerating or braking.
+    pub(super) fn pace(self, speed: i32) -> i32 {
+        (Self::round(self.0 * speed.clamp(0, 255) as u64) / Self::FULL) as i32
+    }
+
     /// A turn onto final approach cuts existing thrust once. Subsequent
     /// motion uses the ordinary coast rate, including any residual drift.
     pub(super) fn reduce_for_approach(&mut self) {
@@ -96,7 +101,28 @@ impl Thrust {
 
     fn advance_toward(&mut self, speed: i32, target: u64) -> i32 {
         self.0 = Self::round(target.clamp(self.0.saturating_sub(Self::STEP), self.0 + Self::STEP));
-        (Self::round(self.0 * speed.clamp(0, 255) as u64) / Self::FULL) as i32
+        self.pace(speed)
+    }
+}
+
+/// Unpowered flight after the loss of the aircraft. Speed stays constant,
+/// and turns that were already under way still finish.
+#[derive(Clone, Copy)]
+pub(in crate::battle) struct Glide {
+    pub(super) course: Heading,
+    pub(super) mount: Heading,
+    pub(super) pace: i32,
+}
+
+impl Glide {
+    pub(in crate::battle) fn advance(&mut self) -> (i32, i32) {
+        self.course.advance();
+        self.mount.advance();
+        displacement(self.course.raw(), self.pace)
+    }
+
+    pub(in crate::battle) fn yaw(&self) -> u16 {
+        self.mount.yaw()
     }
 }
 

@@ -235,6 +235,22 @@ impl AirTraffic {
         Some(self.aircraft.get(&id)?.state.course.yaw())
     }
 
+    /// Motion that a destroyed aircraft keeps. One that stands on its pad
+    /// or deck has none.
+    pub(super) fn glide(&self, id: u32) -> Option<steering::Glide> {
+        let craft = self.aircraft.get(&id)?;
+        let state = &craft.state;
+        if matches!(state.leg, Leg::Parked | Leg::Deck(DeckPhase::Docked)) {
+            return None;
+        }
+        let speed = (i32::from(craft.rule.speed) * CELL / 100).clamp(1, 255);
+        Some(steering::Glide {
+            course: state.course,
+            mount: state.mount,
+            pace: state.thrust.pace(speed),
+        })
+    }
+
     /// The mount can already be tracking a target while the airframe
     /// continues around its approach point.
     pub(super) fn previous_launch(&self, id: u32) -> Option<([i32; 3], u16, LaunchAttitude)> {

@@ -464,7 +464,7 @@ fn draw_units<'a>(
 
     // Detached shadows are painted onto the surface, never on top of a body.
     art.paint_falling_shadows(c, land, cam, snap.tick);
-    paint_wrecks(c, lib, art, session, cam, snap.tick, light, true);
+    paint_wrecks(c, lib, art, session, cam, snap.tick, light, None);
     // Submerged hulls participate in pointer feedback only, below the bridge deck.
     art.paint_sinking(c, lib, session, cam, light, &mut decks.scenery);
     let hover_shadows = session.into_iter().flat_map(|s| s.visible_hover_clearances())
@@ -796,7 +796,8 @@ fn draw_units<'a>(
     if air_pending {
         art.paint_air_impacts(c, cam, snap.tick, light);
     }
-    paint_wrecks(c, lib, art, session, cam, snap.tick, light, false);
+    art.paint_behind_wrecks(c, land, cam, snap.tick, light, &walls, decks.scroll_y);
+    paint_wrecks(c, lib, art, session, cam, snap.tick, light, Some((&walls, decks.scroll_y)));
     markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
@@ -807,16 +808,23 @@ fn draw_units<'a>(
     markers
 }
 
+/// Paint the bodies against the structures around them, or without
+/// `structures` only their shadows.
 fn paint_wrecks(
     c: &mut Canvas, lib: &Library, art: &mut Art, session: Option<&BattleSession>,
-    cam: (i32, i32), tick: u32, light: crate::lighting::FrameLight<'_>, shadow: bool,
+    cam: (i32, i32), tick: u32, light: crate::lighting::FrameLight<'_>,
+    structures: Option<(&crate::canvas::depth::Walls, i32)>,
 ) {
+    let shadow = structures.is_none();
     let Some(session) = session else { return };
     for (body, tid) in session.visible_wrecks() {
         let [x, y, z] = body.position;
         let lift = if shadow { body.floor } else { z };
         let at = world_to_screen(cam, crate::motion::project_leptons(x.into(), y.into(), lift.into()));
         if !unit_near_view(at.0, at.1) { continue; }
+        let incline = crate::art::Incline::default()
+            .with_roll(-body.roll_mrad)
+            .with_pitch(body.pitch_mrad);
         let pose = SpritePose {
             kind: KIND_VEHICLE,
             owner: art.owner_for_slot(body.side, body.house),
@@ -825,7 +833,7 @@ fn paint_wrecks(
             chassis_yaw32: Some(body.yaw),
             turret_yaw32: body.turret,
             turret_model: 0,
-            incline: crate::art::Incline::default().with_roll(-body.roll_mrad).with_pitch(body.pitch_mrad),
+            incline: if body.aircraft { incline.airborne() } else { incline },
             panicked: false,
             stance: None,
             idle: None,
@@ -836,7 +844,13 @@ fn paint_wrecks(
             } else {
                 let cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256),
                     (body.floor / 104).clamp(0, 255) as u8);
-                c.blit_gain(image, at.0 + ox, at.1 + oy, light.falling_vehicle(cell, body.aircraft));
+                let mut visible = Cow::Borrowed(image);
+                if body.aircraft && let Some((walls, scroll)) = structures {
+                    walls.clip_from(&mut visible, (at.0 + ox, at.1 + oy), at.1, scroll, || {
+                        crate::motion::height_pixels(z.into())
+                    });
+                }
+                c.blit_gain(&visible, at.0 + ox, at.1 + oy, light.falling_vehicle(cell, body.aircraft));
             }
         }
     }

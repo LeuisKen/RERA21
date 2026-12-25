@@ -599,6 +599,20 @@ impl Walls {
         else {
             return;
         };
+        self.clip_from(sprite, (x, y), bottom, scroll, lift);
+    }
+
+    /// `bottom` is the screen row of the point that stands at height `lift`.
+    /// A body in the air passes its own height, so its place on the ground
+    /// decides which structures are in front of it.
+    pub(crate) fn clip_from(
+        &self,
+        sprite: &mut Cow<'_, Image>,
+        (x, y): (i32, i32),
+        bottom: i32,
+        scroll: i32,
+        lift: impl FnOnce() -> i32,
+    ) {
         let lift = std::cell::LazyCell::new(lift);
         let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, scroll));
         let w = sprite.w;
@@ -854,6 +868,22 @@ mod tests {
             [0, 0, 0, 255, 0, 255]
         );
         walls.clip(&mut shown, (70, 24), 24, 0, || panic!("empty margin"));
+    }
+
+    #[test]
+    fn body_in_the_air_is_hidden_by_its_place_on_the_ground() {
+        let mut wall = Image::new(1, 1, vec![255; 4]);
+        wall.cache_relief(0, None, |_, _| 0);
+        let mut walls = Walls::default();
+        walls.register(&wall, (10, 60), 0);
+        let body = Image::new(1, 1, vec![200; 4]);
+        // The same screen pixel shows a body behind the wall, or one that
+        // stands in front of it and is higher up.
+        for (lift, visible) in [(0, false), (30, true), (150, true)] {
+            let mut shown = Cow::Borrowed(&body);
+            walls.clip_from(&mut shown, (10, 60), 50, 0, || lift);
+            assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
+        }
     }
 
     #[test]

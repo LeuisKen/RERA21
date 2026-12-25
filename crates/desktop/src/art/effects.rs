@@ -281,6 +281,41 @@ impl Playing {
         );
         true
     }
+
+    /// Smoke in the air passes behind the structures in front of it.
+    fn paint_smoke(
+        &self,
+        c: &mut Canvas,
+        drawn: &mut Option<Vec<Drawn>>,
+        [x, y, z]: [i32; 3],
+        cam: (i32, i32),
+        now: u32,
+        (light, land): (FrameLight<'_>, &Terrain),
+        (walls, scroll): (&crate::canvas::depth::Walls, i32),
+    ) -> bool {
+        let Some(age) = self.age(now) else {
+            return true;
+        };
+        let Some(frame) = self.frame(age) else {
+            return false;
+        };
+        let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
+        let at = (556 + wx - cam.0, 480 + wy - cam.1);
+        let e = self.event;
+        paint_frame(drawn, &self.clip, e.target, frame, at, |image, left, top| {
+            let mut shown = std::borrow::Cow::Borrowed(image);
+            walls.clip_from(&mut shown, (left, top), at.1, scroll, || {
+                crate::motion::height_pixels(f64::from(z))
+            });
+            let gain = if self.clip.full_light {
+                4096
+            } else {
+                light.animation_gain((e.x, e.y, land.z_at(e.x, e.y)))
+            };
+            c.blit_animation(&shown, left, top, gain);
+        });
+        true
+    }
 }
 
 struct Drawn {
@@ -438,6 +473,8 @@ pub(super) struct Effects {
     grips: HashMap<usize, Option<Rc<Clip>>>,
     nuclear: nuclear::Missiles,
     vehicle_blasts: Vec<Playing>,
+    /// Drawn before the falling wrecks, which stay visible in front.
+    behind_wrecks: Vec<Playing>,
     ground: Vec<Playing>,
     infantry_bodies: Vec<Playing>,
     runners: Vec<running::Runner>,
@@ -595,6 +632,7 @@ impl Art {
                 .is_none_or(|age| p.frame(age).is_some())
         };
         self.effects.vehicle_blasts.retain(keep);
+        self.effects.behind_wrecks.retain(keep);
         self.effects.ground.retain(keep);
         self.effects.infantry_bodies.retain(keep);
         self.effects.runners.retain(|r| r.alive(now));
@@ -876,6 +914,7 @@ impl Art {
             | CombatVisualKind::Promoted { .. }
             | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
+            CombatVisualKind::WreckSmoke(_) => self.clip(lib, "SGRYSMK1"),
             CombatVisualKind::ChronoBlast { destination } =>
                 self.chrono_clip(lib, if destination { "ChronoBlastDest" } else { "ChronoBlast" }),
             CombatVisualKind::AirborneInfantryDeath(fall) => {
@@ -919,6 +958,7 @@ impl Art {
                 clip,
                 origin: match event.kind {
                     CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
+                    | CombatVisualKind::WreckSmoke(position)
                     | CombatVisualKind::InfantryDeath { position, .. }
                     | CombatVisualKind::InfantryDeathClip { position, .. }
                     | CombatVisualKind::InfantryMutation { position, .. }
@@ -948,6 +988,10 @@ impl Art {
                 return;
             }
             match event.kind {
+                CombatVisualKind::WreckSmoke(_) => self.effects.behind_wrecks.push(playing),
+                CombatVisualKind::AirLoss { .. } if !tid.is_some_and(|id| self.hovers(id)) => {
+                    self.effects.behind_wrecks.push(playing);
+                }
                 CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
                 | CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
                     self.effects.vehicle_blasts.push(playing);
@@ -1033,6 +1077,26 @@ impl Art {
         fx.runners.retain(|r| r.paint(c, &mut fx.drawn, land, cam, now, light));
         fx.active
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+    }
+
+    fn hovers(&self, id: &str) -> bool {
+        self.rules.get(id, "JumpJet").is_some_and(|v| {
+            matches!(v.trim().as_bytes().first(), Some(b'y' | b'Y' | b't' | b'T' | b'1'))
+        })
+    }
+
+    pub(crate) fn paint_behind_wrecks(
+        &mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32, light: FrameLight<'_>,
+        walls: &crate::canvas::depth::Walls, scroll: i32,
+    ) {
+        let fx = &mut self.effects;
+        fx.behind_wrecks.retain(|p| {
+            if let CombatVisualKind::WreckSmoke(position) = p.event.kind {
+                p.paint_smoke(c, &mut fx.drawn, position, cam, now, (light, land), (walls, scroll))
+            } else {
+                p.paint(c, &mut fx.drawn, land, cam, now, light)
+            }
+        });
     }
 
     pub(crate) fn paint_top_effects(
