@@ -112,9 +112,10 @@ pub(super) struct Recruiter {
     team_defense_scratch: Vec<u32>,
     /// Reused pick / autocreate buffers (capacity preserved).
     scratch_picks: Vec<u32>,
-    /// Live roster buckets `(id, lepton position)`, ordered by id and reused
-    /// across simulation steps.
-    candidates: HashMap<(usize, u32), Vec<(u32, [i32; 2])>>,
+    /// Live roster buckets, ordered by id and reused across simulation steps.
+    candidates: HashMap<(usize, u32), Vec<u32>>,
+    /// Reused `(distance, id)` ranking buffer for waypoint teams.
+    scratch_ranked: Vec<(u64, u32)>,
     scratch_queue: Vec<String>,
     /// Aggregated missing TaskForce `(type_idx, count)` for production houses.
     production_needs: Vec<(u32, u16)>,
@@ -248,6 +249,7 @@ impl Recruiter {
             team_total_scratch: Vec::new(),
             team_defense_scratch: Vec::new(),
             scratch_picks: Vec::new(),
+            scratch_ranked: Vec::new(),
             candidates: HashMap::new(),
             scratch_queue: Vec::new(),
             production_needs: Vec::new(),
@@ -1124,14 +1126,17 @@ impl Recruiter {
             let mut remaining = remaining_from_task_force(&spec.task_force);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
+            let mut ranked = std::mem::take(&mut self.scratch_ranked);
             picks.clear();
             self.pick_candidates(
+                battle,
                 scripted,
                 house_slot,
                 origin,
                 (&remaining, &[]),
-                &mut picks,
+                (&mut picks, &mut ranked),
             );
+            self.scratch_ranked = ranked;
             apply_picks_to_remaining(&mut remaining, &picks, &self.unit_types);
             let complete = remaining.iter().all(|&(_, c)| c == 0);
             let can_start_now = complete || (!full && !picks.is_empty());
@@ -1213,14 +1218,17 @@ impl Recruiter {
             let (full, recruiter, origin) = (spec.full, spec.recruiter, spec.origin);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
+            let mut ranked = std::mem::take(&mut self.scratch_ranked);
             picks.clear();
             self.pick_candidates(
+                battle,
                 scripted,
                 house_slot,
                 origin,
                 (&self.requests[idx].remaining, &self.requests[idx].pending),
-                &mut picks,
+                (&mut picks, &mut ranked),
             );
+            self.scratch_ranked = ranked;
             for i in 0..picks.len() {
                 let id = picks[i];
                 let Some(&type_idx) = self.unit_types.get(&id) else {
@@ -1301,47 +1309,51 @@ impl Recruiter {
             let Some(&kind) = self.unit_types.get(&unit.id) else { continue };
             let Some(&owner) = owners.get(&unit.id) else { continue };
             if !battle.is_carried(unit.id) && !self.air_claims.contains_key(&unit.id) {
-                let at = battle
-                    .surface_position(unit.id)
-                    .map_or([unit.x * 256, unit.y * 256], |(p, _)| [p[0], p[1]]);
-                self.candidates.entry((owner, kind)).or_default().push((unit.id, at));
+                self.candidates.entry((owner, kind)).or_default().push(unit.id);
             }
         }
     }
 
     fn pick_candidates(
         &self,
+        battle: &Battle,
         scripted: &Teams,
         house_slot: usize,
         origin: Option<[i32; 2]>,
         slots: (&[(u32, u16)], &[u32]),
-        out: &mut Vec<u32>,
+        buffers: (&mut Vec<u32>, &mut Vec<(u64, u32)>),
     ) {
         let (remaining, already) = slots;
+        let (out, ranked) = buffers;
         // TaskForce slots are already merged by type. Each bucket is in
         // roster order. Reservations may change between consecutive claims.
         for &(kind, count) in remaining {
             if count == 0 { continue; }
             let Some(bucket) = self.candidates.get(&(house_slot, kind)) else { continue };
-            let eligible = |id: u32| {
-                !self.reserved.contains_key(&id) && !scripted.busy(id) && !already.contains(&id)
-            };
+            let eligible = bucket.iter().copied().filter(|id| {
+                !self.reserved.contains_key(id) && !scripted.busy(*id) && !already.contains(id)
+            });
+            let want = usize::from(count);
             let Some(center) = origin else {
-                let ids = bucket.iter().map(|&(id, _)| id).filter(|&id| eligible(id));
-                out.extend(ids.take(usize::from(count)));
+                out.extend(eligible.take(want));
                 continue;
             };
-            // Each slot takes the closest remaining member; equal distances
-            // keep roster order.
-            let first = out.len();
-            for _ in 0..count {
-                let nearest = bucket
-                    .iter()
-                    .filter(|&&(id, _)| eligible(id) && !out[first..].contains(&id))
-                    .min_by_key(|&&(_, at)| distance_squared(at, center));
-                let Some(&(id, _)) = nearest else { break };
-                out.push(id);
+            // A waypoint team takes the members closest to it. Positions are
+            // read only here, and equal distances fall back to roster order.
+            ranked.clear();
+            ranked.extend(eligible.map(|id| {
+                let at = battle.surface_position(id).map(|(p, _)| [p[0], p[1]]);
+                (at.map_or(u64::MAX, |at| distance_squared(at, center)), id)
+            }));
+            let take = want.min(ranked.len());
+            if take == 0 {
+                continue;
             }
+            if take < ranked.len() {
+                ranked.select_nth_unstable(take - 1);
+            }
+            ranked[..take].sort_unstable();
+            out.extend(ranked[..take].iter().map(|&(_, id)| id));
         }
         if remaining.len() > 1 || origin.is_some() {
             out.sort_unstable();
