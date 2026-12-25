@@ -26,7 +26,7 @@ impl Library {
         if dir.as_os_str().is_empty() {
             return Err(io::Error::other("Missing settings folder"));
         }
-        save_override(&dir, self.settings_file(), &name)?;
+        let name = save_override(&dir, self.settings_file(), &name)?;
         // A blank edit restores the inherited profile or shared name.
         if name.is_empty() {
             self.player_name.take();
@@ -54,10 +54,11 @@ impl Library {
 
 // A separate, plain UTF-8 file avoids rewriting imported INI files or
 // interpreting literal names such as "ABC,DEF" as legacy UTF-16 handles.
-fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<()> {
+fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<String> {
+    let name = normalize_override(name);
     fs::create_dir_all(dir)?;
     let target = dir.join(profile).with_extension("player-name.txt");
-    let temp = target.with_extension(format!("{}.tmp", RandomState::new().hash_one(name)));
+    let temp = target.with_extension(format!("{}.tmp", RandomState::new().hash_one(&name)));
     let mut file = File::create_new(&temp)?;
     let result = file.write_all(name.as_bytes()).and_then(|()| {
         drop(file);
@@ -66,14 +67,20 @@ fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
-    result
+    result.map(|()| name)
+}
+
+fn normalize_override(name: &str) -> String {
+    let mut name: String = name.trim().chars().take(PLAYER_NAME_LIMIT).collect();
+    name.truncate(name.trim_end().len());
+    name
 }
 
 fn resolve(dir: &Path, profile: &str) -> String {
     if let Ok(text) = fs::read_to_string(dir.join(profile).with_extension("player-name.txt")) {
         let name = text.trim();
         if !name.is_empty() && !name.chars().any(char::is_control) {
-            return name.chars().take(PLAYER_NAME_LIMIT).collect();
+            return normalize_override(name);
         }
     }
     let shared = dir.join("player.ini");
@@ -178,6 +185,28 @@ mod tests {
         assert_eq!(resolve(&dir, "ra2.ini"), "Pilot");
         assert_eq!(fs::read_to_string(dir.join("ra2.ini")).unwrap(), ini);
         assert_eq!(fs::read_to_string(dir.join("player.ini")).unwrap(), ini);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn edited_long_names_match_the_value_reloaded_from_disk() {
+        let dir = temp_root("long-edited-handle");
+        let profile = "ra2md.ini";
+        let legacy_handle = "指".repeat(40);
+        let ini = format!("[MultiPlayer]\nHandle={legacy_handle}\n");
+        fs::write(dir.join(profile), &ini).unwrap();
+        assert_eq!(resolve(&dir, profile), legacy_handle);
+
+        let with_space_at_limit = format!("{} 挥官", "指".repeat(PLAYER_NAME_LIMIT - 1));
+        for (entered, expected) in [
+            ("指".repeat(39), "指".repeat(PLAYER_NAME_LIMIT)),
+            (with_space_at_limit, "指".repeat(PLAYER_NAME_LIMIT - 1)),
+        ] {
+            let saved = save_override(&dir, profile, &entered).unwrap();
+            assert_eq!(saved, expected);
+            assert_eq!(resolve(&dir, profile), saved);
+        }
+        assert_eq!(fs::read_to_string(dir.join(profile)).unwrap(), ini);
         fs::remove_dir_all(dir).unwrap();
     }
 
