@@ -7,22 +7,53 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  format:
+    name: Format
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: ./tools/check.sh format
+
+  # Lint and tests are separate jobs so that a lint failure cannot hide a test result.
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Tests and native/Wasm output
+            stages: test test-release bench compare-probe compare-match
+            timeout: 20
+          - name: Lint
+            stages: lint lint-wasm lint-preview
+            timeout: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The desktop client links ALSA through cpal. One of its text layout tests
+      # measures Chinese text and fails if DejaVu Sans is the only font it finds.
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libasound2-dev pkg-config fonts-wqy-microhei
       - run: cargo fetch --locked
-      - name: Check Rust and native/Wasm output
+      - name: Run ${{ matrix.stages }}
         shell: bash
         env:
+          CARGO_BUILD_JOBS: 4
           CARGO_TERM_COLOR: never
+          STAGES: ${{ matrix.stages }}
         run: |
           set -o pipefail
-          if ./tools/check.sh 2>&1 | tee "$RUNNER_TEMP/check.log"; then
+          read -ra stages <<<"$STAGES"
+          if ./tools/check.sh "${stages[@]}" 2>&1 | tee "$RUNNER_TEMP/check.log"; then
             exit 0
           else
             status=$?
@@ -36,16 +67,15 @@ jobs:
               print("::error::" + message.replace("%", "%25"))
           PY
           exit "$status"
-      - name: Compile the optional GPU preview without a display
-        run: cargo clippy --locked --offline -p rera21-render-wgpu --features preview --all-targets -- -D warnings
 
-  windows-match:
+  windows:
+    name: Windows match and desktop tests
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - run: cargo test --locked --release -p rera21-match
+      - run: cargo test --locked --release --no-fail-fast -p rera21-match -p rera21-desktop
       - run: cargo build --locked --release -p rera21-match --bin rera21-match
       - run: ./target/release/rera21-match.exe --launch examples/platform.json
