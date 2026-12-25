@@ -395,6 +395,16 @@ impl Terrain {
             rera21_match::battle::ramp_rise(self.cells[i].ramp,dx,dy))
     }
 
+    /// Centre of the cell at its base level, and the pixel lift of its top,
+    /// right, bottom and left corners above that level.
+    pub(crate) fn surface_corners(&self, x: i32, y: i32) -> ((i32, i32), [i32; 4]) {
+        let corners = [(-128, -128), (127, -128), (127, 127), (-128, 127)];
+        (
+            world_point(x, y, i32::from(self.z_at(x, y))),
+            corners.map(|(dx, dy)| (self.rise(x, y, dx, dy) * HALF_H + 52) / 104),
+        )
+    }
+
     pub(crate) fn pick_surface(
         &self,
         wx: i32,
@@ -1501,6 +1511,25 @@ mod tests {
             let floor = 208 + land.rise(5, 5, dx, 0);
             let contact = crate::motion::project_leptons(1280. + offset.0, 1280., f64::from(floor));
             assert_eq!((x, y + drop), contact);
+        }
+    }
+
+    #[test]
+    fn cell_corners_follow_the_ramp_direction_and_height() {
+        let mut land = test_terrain_with_map(12, 12, [0, 0, 12, 12], vec![(5, 5, 2, 0)]);
+        let i = land.by_cell[&(5, 5)];
+        let base = (0, (10 - 2) * HALF_H);
+        for (ramp, lifts) in [
+            (0, [0, 0, 0, 0]),
+            (1, [0, 15, 15, 0]),
+            (2, [0, 0, 15, 15]),
+            (3, [15, 0, 0, 15]),
+            (4, [15, 15, 0, 0]),
+            (5, [0, 0, 15, 0]),
+            (15, [30, 15, 0, 15]),
+        ] {
+            land.cells[i].ramp = ramp;
+            assert_eq!(land.surface_corners(5, 5), (base, lifts), "ramp {ramp}");
         }
     }
 
