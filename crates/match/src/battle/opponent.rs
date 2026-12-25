@@ -1272,12 +1272,37 @@ impl Opponent {
         meta: &HashMap<u32, UnitMeta>,
         share: &StrategyShare,
     ) -> bool {
-        if self.issue_attack(b, rules, meta, share) == 0 {
+        let moving = self.issue_attack(b, rules, meta, share);
+        // Keep manual weapons out of the formation and its target scoring.
+        // Only the recruits of this team may receive a direct order.
+        self.dispatch_ids.clear();
+        for id in self.triggers.recruits() {
+            let Some(unit) = meta
+                .get(&id)
+                .and_then(|m| m.type_id.as_deref())
+                .and_then(|t| rules.get(t))
+            else {
+                continue;
+            };
+            if !unit.harvester
+                && b.direct_assault_member(
+                    self.side,
+                    id,
+                    unit.sight,
+                    self.candidates.iter().map(|c| c.0),
+                )
+            {
+                self.dispatch_ids.push(id);
+            }
+        }
+        if moving == 0 && self.dispatch_ids.is_empty() {
             return false;
         }
+        self.dispatch_ids.sort_unstable();
         // Only actual recipients keep the team's active slot occupied.
         self.triggers.retain_dispatched(|id| {
-            self.shooters.binary_search_by_key(&id, |s| s.0).is_ok() && !b.order_idle(id)
+            self.dispatch_ids.binary_search(&id).is_ok()
+                || (self.shooters.binary_search_by_key(&id, |s| s.0).is_ok() && !b.order_idle(id))
         });
         self.triggers.record_outcome(true);
         self.produced_inf = 0;
@@ -1293,13 +1318,13 @@ impl Opponent {
         meta: &HashMap<u32, UnitMeta>,
         _share: &StrategyShare,
     ) -> usize {
+        self.shooters.clear();
+        self.candidates.clear();
         let Some(enemy) = self.threat.enemy() else { return 0 };
         if enemy == self.side || b.allied(self.side, enemy) {
             return 0;
         }
         let Some((ox, oy)) = self.own_base_cell(b) else { return 0 };
-        self.shooters.clear();
-        self.candidates.clear();
         // Read the current roster, including transfers since the last strategy
         // sample. Each id occurs once. Score ties retain distance and id order.
         for (index, u) in b.units().iter().enumerate() {
@@ -1319,12 +1344,15 @@ impl Opponent {
                 self.candidates.push((u.id, u.x, u.y, threat));
             }
         }
-        if self.shooters.is_empty() || self.candidates.is_empty() {
+        if self.candidates.is_empty() {
             return 0;
         }
         self.candidates.sort_unstable_by_key(|&(id, x, y, _)| {
             (x.abs_diff(ox).max(y.abs_diff(oy)), id)
         });
+        if self.shooters.is_empty() {
+            return 0;
+        }
         assign_fire_targets(&self.shooters, &self.candidates, &mut self.fire_out, &mut self.assigned_round);
         if self.fire_out.is_empty() {
             let (_, x, y, _) = self.candidates[0];
@@ -3368,6 +3396,74 @@ mod tests {
         assert!(ai.triggers.is_authored());
         assert!(!ai.triggers.has_catalog());
         assert!(ai.triggers.active_desired().is_none());
+    }
+
+    #[test]
+    fn mixed_team_dispatches_its_manual_weapons_without_recruiting_idle_guards() {
+        let mut input = training_sections();
+        input
+            .get_mut("E1")
+            .unwrap()
+            .push(("CanPassiveAcquire".into(), "no".into()));
+        let condition = format!("0100000003000000{}", "00".repeat(24));
+        input.insert(
+            "AITriggerTypes".into(),
+            vec![(
+                "patrol".into(),
+                format!(
+                    "Patrol,Alpha,British,1,1,GAPILE,{condition},70,1,100,1,0,1,0,<none>,0,1,0"
+                ),
+            )],
+        );
+        input.insert("Alpha".into(), vec![("TaskForce".into(), "Crew".into())]);
+        input.insert(
+            "Crew".into(),
+            vec![("0".into(), "2,MTNK".into()), ("1".into(), "3,E1".into())],
+        );
+        let rules = Rules::new(&input);
+        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
+        let mut ai = Opponent::new(2000);
+        ai.set_country("British");
+        ai.refresh(&b, &rules, &meta);
+        select_rival(&mut ai, &b);
+        ai.advance_triggers(&mut b, &rules, &meta);
+        assert!(ai.triggers.is_authored());
+        let reserve = spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "E1",
+            (13, 9),
+            SIDE_ENEMY,
+        )
+        .unwrap();
+        let mut team = vec![];
+        for tid in ["MTNK", "MTNK", "E1", "E1", "E1"] {
+            let id = spawn_named_near(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next,
+                tid,
+                (13, 12),
+                SIDE_ENEMY,
+            )
+            .unwrap();
+            ai.triggers.accept_delivery(tid, false, id);
+            team.push(id);
+        }
+        assert!(ai.triggers.team_ready_to_attack(5));
+        let mut share = StrategyShare::default();
+        Opponent::prepare_strategy_share(&mut share, &b);
+        assert!(ai.release_assault(&mut b, &rules, &meta, &share));
+        assert!(b.order_idle(reserve));
+        assert!(team.iter().all(|&id| !b.order_idle(id)));
+        for &id in &team[2..] {
+            assert!(b.ai_team_attacking(SIDE_ENEMY, id, 1));
+        }
     }
 
     #[test]

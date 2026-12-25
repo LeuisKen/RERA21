@@ -206,6 +206,20 @@ struct TerrainSprite {
     light: crate::lighting::Mode,
 }
 
+/// Body and shadow share this origin. Only the body accepts clicks.
+fn crate_origin(image: &Image, (x, y): (i32, i32)) -> (i32, i32) {
+    (
+        x - image.w as i32 / 2,
+        Anchor::CELL_OBJECT.top(y, image.h as i32),
+    )
+}
+
+fn crate_hit(image: &Image, center: (i32, i32), (x, y): (i32, i32)) -> bool {
+    let (left, top) = crate_origin(image, center);
+    let (dx, dy) = ((x - left) as usize, (y - top) as usize);
+    dx < image.w && dy < image.h && image.pixels[4 * (dy * image.w + dx) + 3] != 0
+}
+
 /// Pre-loaded map decor sprites (ore/gems, trees/rocks, neutral buildings).
 #[derive(Default)]
 pub struct Decor {
@@ -745,6 +759,24 @@ impl Decor {
         }
     }
 
+    pub(crate) fn crate_at(
+        &self,
+        land: &Terrain,
+        session: &BattleSession,
+        world: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        // Read front to back, opposite the paint order, including water crates.
+        session.live_crates().iter().rev().find_map(|row| {
+            let sprite = self.crates[usize::from(row.water)].as_ref()?;
+            let (x, y) = (i32::from(row.x), i32::from(row.y));
+            let center = land.world_lifted(x, y, 0);
+            (crate_hit(&self.frames[sprite.body], center, world)
+                && land.in_playable(x, y)
+                && session.explored_cell(x, y))
+            .then_some((x, y))
+        })
+    }
+
     pub(crate) fn paint_crates(
         &self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), session: &BattleSession,
         light: crate::lighting::FrameLight<'_>,
@@ -754,8 +786,7 @@ impl Decor {
             let (x, y) = (i32::from(row.x), i32::from(row.y));
             let (wx, wy) = land.world_lifted(x, y, 0);
             let image = &self.frames[sprite.body];
-            let left = 556 + wx - cam.0 - image.w as i32 / 2;
-            let top = Anchor::CELL_OBJECT.top(480 + wy - cam.1, image.h as i32);
+            let (left, top) = crate_origin(image, (ORIGIN_X + wx - cam.0, ORIGIN_Y + wy - cam.1));
             if let Some(shadow) = sprite.shadow {
                 blit_shadow(c, &self.frames[shadow], left, top, None);
             }
@@ -4564,6 +4595,20 @@ ActiveAnim=GAPOLE_A\n\
         assert!(decor.paint_disguise(&mut canvas, &land, Default::default(), form, (60, 50), 255));
         assert!(canvas.pixels.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crate_lid_picks_the_body_without_its_padding_or_shadow() {
+        let mut pixels = vec![0; 4 * 5 * 12];
+        pixels[4 * 2 + 3] = 255;
+        let image = Image::new(5, 12, pixels);
+        let center = (100, 90);
+        // The top row is already outside the 15-pixel ground diamond.
+        assert!(crate_hit(&image, center, (100, 72)));
+        assert!(!crate_hit(&image, center, (99, 72)));
+        assert!(!crate_hit(&image, center, (97, 72)));
+        assert!(!crate_hit(&image, center, (100, 84)));
+        assert!(!crate_hit(&image, center, (100, 90)));
     }
 
     #[test]
