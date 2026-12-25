@@ -822,9 +822,10 @@ fn paint_wrecks(
         let lift = if shadow { body.floor } else { z };
         let at = world_to_screen(cam, crate::motion::project_leptons(x.into(), y.into(), lift.into()));
         if !unit_near_view(at.0, at.1) { continue; }
-        let incline = crate::art::Incline::default()
-            .with_roll(-body.roll_mrad)
-            .with_pitch(body.pitch_mrad);
+        let mut incline = crate::art::Incline::default();
+        if body.aircraft || art.tilts_in_fall(tid) {
+            incline = incline.with_roll(-body.roll_mrad).with_pitch(body.pitch_mrad);
+        }
         let pose = SpritePose {
             kind: KIND_VEHICLE,
             owner: art.owner_for_slot(body.side, body.house),

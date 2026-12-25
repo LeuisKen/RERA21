@@ -181,12 +181,10 @@ impl Battle {
             let mut row = self.wrecks[index];
             let age = self.tick.saturating_sub(row.start);
             if age > 0 {
-                if row.pose.aircraft {
-                    self.trail_smoke(&row.pose);
-                }
                 if let Some(glide) = row.glide {
                     match self.glide_wreck(&mut row, glide, age) {
                         Some(None) => {
+                            self.trail_smoke(&row.pose);
                             self.wrecks[live] = row;
                             live += 1;
                         }
@@ -207,6 +205,9 @@ impl Battle {
                     continue;
                 }
                 row.pose.floor = floor;
+                if row.pose.aircraft {
+                    self.trail_smoke(&row.pose);
+                }
             }
             self.wrecks[live] = row;
             live += 1;
@@ -240,7 +241,7 @@ impl Battle {
         Some(None)
     }
 
-    /// Four steps in five leave a puff behind.
+    /// Four steps in five leave a puff at the place the wreck has reached.
     fn trail_smoke(&mut self, pose: &WreckPose) {
         if self.scenario_rng.range(0..=DRAW_LIMIT) >= DRAW_LIMIT / 5 * 4 {
             return;
@@ -391,8 +392,11 @@ mod tests {
         let grid = crate::map::Grid::from_surface(100, 40, &[1; 4000], &heights).unwrap();
         assert!(b.bind_terrain(grid));
         let altitude = |b: &Battle| {
+            // The picture moves between two samples, but not to another floor.
             let (_, floors) = b.drive_samples(1).unwrap();
-            floors.unwrap()[0] + b.air_height(1) as i32
+            let [now, next] = floors.unwrap();
+            assert_eq!(now, next);
+            now + b.air_height(1) as i32
         };
         let mut last = altitude(&b);
         assert_eq!(last, 1500);
@@ -427,6 +431,13 @@ mod tests {
         lose(&mut b);
         let poses = fall(&mut b);
         assert!(poses.iter().any(|p| p.roll_mrad.unsigned_abs() > 1571));
+        // Smoke appears where the wreck has moved to, not where it was.
+        for puff in b.combat_visuals() {
+            if let CombatVisualKind::WreckSmoke(position) = puff.kind {
+                let age = puff.tick - (b.tick - poses.len() as u32);
+                assert_eq!(position, poses[age as usize].position);
+            }
+        }
         let mut last = 0;
         let mut turned = 0;
         for pose in &poses[1..] {

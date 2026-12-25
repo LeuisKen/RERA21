@@ -468,6 +468,11 @@ impl Battle {
         let heights = ((self.agents[i].mobility != super::MOBILITY_FLY || self.aircraft_airborne(id))
             && self.terrain_grid().is_some())
         .then(|| {
+            // The height above the floor belongs to the current step. An aircraft
+            // keeps this floor until the next one, or a ledge would lift it early.
+            if self.agents[i].mobility == super::MOBILITY_FLY {
+                return [self.floor_at_offset(i, samples[0].contact).0; 2];
+            }
             let lift = self.ramp_height(i);
             samples.map(|p| self.floor_at_offset(i, p.contact).0 + lift)
         });

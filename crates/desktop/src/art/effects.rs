@@ -988,11 +988,9 @@ impl Art {
                 return;
             }
             match event.kind {
-                CombatVisualKind::WreckSmoke(_) => self.effects.behind_wrecks.push(playing),
-                CombatVisualKind::AirLoss { .. } if !tid.is_some_and(|id| self.hovers(id)) => {
-                    self.effects.behind_wrecks.push(playing);
-                }
-                CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
+                CombatVisualKind::WreckSmoke(_) | CombatVisualKind::AirLoss { .. } =>
+                    self.effects.behind_wrecks.push(playing),
+                CombatVisualKind::WreckImpact { .. }
                 | CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
                     self.effects.vehicle_blasts.push(playing);
                 }
@@ -1079,10 +1077,9 @@ impl Art {
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }
 
-    fn hovers(&self, id: &str) -> bool {
-        self.rules.get(id, "JumpJet").is_some_and(|v| {
-            matches!(v.trim().as_bytes().first(), Some(b'y' | b'Y' | b't' | b'T' | b'1'))
-        })
+    /// The body of a hovering unit falls level unless its type allows it to tilt.
+    pub(crate) fn tilts_in_fall(&self, id: &str) -> bool {
+        super::flag_yes(self.rules.get(id, "TiltCrashJumpjet"))
     }
 
     pub(crate) fn paint_behind_wrecks(
