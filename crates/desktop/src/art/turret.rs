@@ -3,8 +3,9 @@
 //! `FireAngle` raises the barrel only.
 
 use super::{
-    Incline, Ini, UNIT_SCALE, YAW32_CIRCLE, building::mount::elevation, flag_yes,
-    parse_turret_offset, voxel_display_yaw,
+    Art, HALF_H, HALF_W, HEIGHT, Incline, Ini, TypeKind, UNIT_SCALE, YAW32_CIRCLE,
+    building::mount::elevation, flag_yes, normalize_id, parse_turret_offset, voxel_display_yaw,
+    yaw32_to_rad,
 };
 use std::cell::RefCell;
 
@@ -133,6 +134,38 @@ impl Pose {
     }
 }
 
+impl Art {
+    /// Projected distance from the hull centre to the turret axis, with the
+    /// same heading steps and ground slope as the drawn hull. `None` until
+    /// the vehicle has been drawn once.
+    pub(crate) fn turret_anchor(
+        &self,
+        tid: &str,
+        hull: u16,
+        incline: Incline,
+    ) -> Option<(i32, i32)> {
+        let entry = self
+            .types
+            .get(tid)
+            .or_else(|| self.types.get(&normalize_id(tid)))?;
+        let TypeKind::VehicleVxl { rig, .. } = &entry.as_ref()?.kind else {
+            return None;
+        };
+        if rig.forward == 0. {
+            return None;
+        }
+        let yaw = yaw32_to_rad(voxel_display_yaw(hull));
+        let socket = rig.mount(None, 0).socket(yaw);
+        let [x, y, z] = incline
+            .transform(yaw, 0, 0)
+            .map_or(socket, |t| t.point(socket));
+        Some((
+            (HALF_W * (x - y) * UNIT_SCALE).round() as i32,
+            ((HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE).round() as i32,
+        ))
+    }
+}
+
 /// Raise a barrel in model space. The fulcrum is the model origin displaced
 /// by the socket, with the displacement still in map axes. A barrel on an
 /// offset turret therefore rides higher or lower as the hull turns.
@@ -152,7 +185,6 @@ pub(super) fn raise(matrix: &mut [f32; 12], pitch: f32, socket: [f32; 3]) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::yaw32_to_rad;
     use super::*;
 
     fn rig(rules: &str, art: &str) -> Rig {
