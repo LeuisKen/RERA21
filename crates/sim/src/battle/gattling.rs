@@ -182,7 +182,7 @@ impl Battle {
         let as_side = self.units[ui].side;
         let ts = self.units[ti].side;
         if self.skirmish_configured() {
-            if !self.hostile(as_side, ts) {
+            if !self.hostile(as_side, ts) && !self.directed_fire(ui, ti) {
                 return false;
             }
         } else if ts == as_side || (as_side == SIDE_PLAYER && ts == SIDE_ALLY) {

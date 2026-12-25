@@ -377,6 +377,20 @@ impl Battle {
         true
     }
 
+    /// Friendly structures, neutral shelters and bridge huts use the service
+    /// cursor even when nothing needs repair.
+    pub fn engineer_service_site(&self, target: u32) -> bool {
+        self.index_of(target).is_some_and(|ti| {
+            let u = self.units[ti];
+            u.kind == KIND_BASE && u.hp > 0
+                && (self.agents[ti].common_ally && u.side == SIDE_NEUTRAL
+                    || self.considers_friendly(
+                        SIDE_PLAYER, self.viewer_house(SIDE_PLAYER), u.side, self.controlling_house(ti),
+                    )
+                    || (u.side == SIDE_NEUTRAL && (self.is_shelter_unit(ti) || self.is_bridge_hut(ti))))
+        })
+    }
+
     /// A damaged friendly building or a neutral shelter the engineer may service.
     fn repair_building_ok(&self, ui: usize, ti: usize) -> bool {
         if ti >= self.units.len() || ui >= self.units.len() {

@@ -1918,7 +1918,9 @@ impl Battle {
         &self, ci: usize, ui: usize, vi: usize,
     ) -> Option<(u8, WeaponSpec, Ballistics)> {
         let target = self.units[vi];
-        if target.hp <= 0 || !self.hostile(self.units[ui].side, target.side)
+        // Riders share an explicit shot of their carrier at a civilian object.
+        if target.hp <= 0
+            || !(self.hostile(self.units[ui].side, target.side) || self.directed_fire(ui, vi))
             || !self.auto_target_visible(ui, vi)
         {
             return None;

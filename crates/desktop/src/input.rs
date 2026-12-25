@@ -91,6 +91,8 @@ pub(crate) enum TargetAction {
     Inspect,
     Blocked(crate::cursor::Icon),
     Ground,
+    /// The object offers nothing itself. The click only brings the selection to it.
+    Beside,
 }
 
 impl TargetAction {
@@ -107,6 +109,7 @@ impl TargetAction {
             Self::Group(icon) | Self::Blocked(icon) => *icon,
             Self::Select | Self::Inspect => Icon::Select,
             Self::Ground => Icon::Move,
+            Self::Beside => Icon::Blocked,
         }
     }
 }
@@ -550,8 +553,14 @@ impl Input {
         &self, t: &UnitDto, session: &BattleSession, cargo: Option<&[CargoDto]>,
     ) -> TargetAction {
         let ids = self.selected.as_slice();
+        let civilian = t.side == SIDE_NEUTRAL;
         if !ids.is_empty() {
-            if ids.len() > 1 && (t.kind == KIND_BASE || self.is_hostile(t.side))
+            if t.kind == KIND_VEHICLE && !self.is_hostile(t.side)
+                && session.can_sonic_rescue(ids, t.id)
+            {
+                return TargetAction::Rescue;
+            }
+            if ids.len() > 1 && (t.kind == KIND_BASE || civilian || self.is_hostile(t.side))
                 && let Some(action) = session.group_pointer(ids, t.id)
             {
                 use crate::cursor::Icon;
@@ -568,11 +577,6 @@ impl Input {
                     Demolish => Icon::Demolish,
                     Occupy | Capture | Infiltrate => Icon::Enter,
                 });
-            }
-            if t.kind == KIND_VEHICLE && !self.is_hostile(t.side)
-                && session.can_sonic_rescue(ids, t.id)
-            {
-                return TargetAction::Rescue;
             }
             if let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
@@ -597,12 +601,16 @@ impl Input {
             if t.kind == KIND_BASE && session.can_garrison(ids, t.id) {
                 return TargetAction::Garrison;
             }
-            if t.side == SIDE_NEUTRAL && t.kind == KIND_BASE {
+            // Map owners are no combatants, so the house treaties and the
+            // weapon decide what a direct click does to their objects.
+            if civilian {
                 use rera21_match::battle::MemberAction;
                 match session.group_pointer(ids, t.id) {
                     Some(MemberAction::Sabotage) => return TargetAction::Group(crate::cursor::Icon::Demolish),
                     Some(MemberAction::Fire) => return TargetAction::Group(crate::cursor::Icon::Attack),
-                    Some(MemberAction::Approach) => return TargetAction::Group(crate::cursor::Icon::Blocked),
+                    Some(MemberAction::Approach | MemberAction::NoFire) => {
+                        return TargetAction::Group(crate::cursor::Icon::Blocked);
+                    }
                     _ => {}
                 }
             }
@@ -671,7 +679,15 @@ impl Input {
                 };
             }
         }
-        if t.player_commands() { TargetAction::Select } else { TargetAction::Inspect }
+        if t.player_commands() {
+            TargetAction::Select
+        } else if !civilian || session.inspectable(t.id) {
+            TargetAction::Inspect
+        } else if session.mobile_selection(ids) {
+            TargetAction::Beside
+        } else {
+            TargetAction::Blocked(crate::cursor::Icon::Arrow)
+        }
     }
 
     pub(crate) fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool) {
@@ -782,7 +798,8 @@ impl Input {
                 // A direct hostile hit still names the object. Only an area
                 // command should discard that identity in favor of a cell.
                 let directed = attack_move && !self.selected.is_empty()
-                    && (self.is_hostile(t.side) || (t.side == SIDE_PLAYER && t.kind == KIND_BASE));
+                    && (self.is_hostile(t.side) || t.side == SIDE_NEUTRAL
+                        || (t.side == SIDE_PLAYER && t.kind == KIND_BASE));
                 if (!shift && !ctrl) || directed {
                     match self.target_action(t, session, world.cargo) {
                         TargetAction::Command(req) => return Some(req),
@@ -805,7 +822,9 @@ impl Input {
                             return None;
                         }
                         TargetAction::Select => return self.click_select(t, false, world.cargo, world.deployed),
-                        TargetAction::Ground => return self.ground_order(cell, false, world),
+                        TargetAction::Ground | TargetAction::Beside => {
+                            return self.ground_order(cell, false, world);
+                        }
                     }
                 }
             }
@@ -3577,6 +3596,81 @@ mod tests {
         );
         assert!(matches!(order, Some(Request::AttackMove { ids, x: 5, y: 6 }) if ids == [1]));
         assert_eq!(input.selected, [1]);
+    }
+
+    #[test]
+    fn a_plain_click_attacks_civilians_unless_nobody_carries_a_weapon() {
+        use crate::cursor::Icon;
+        use rera21_match::battle::OrderTarget;
+        let body = serde_json::json!({
+            "op": "start", "profileId": "yuri", "width": 24, "height": 12,
+            "blocked": [], "credits": 10000,
+            "rules": {
+                "VehicleTypes": [["0", "TANK"], ["1", "VAN"], ["2", "CAR"]],
+                "BuildingTypes": [["0", "DRUM"]],
+                "TANK": [["Strength", "300"], ["Speed", "6"], ["Sight", "9"], ["Primary", "Gun"]],
+                "VAN": [["Strength", "300"], ["Speed", "6"], ["Sight", "9"]],
+                "CAR": [["Strength", "100"], ["Speed", "6"], ["Insignificant", "yes"], ["TechLevel", "-1"]],
+                "DRUM": [["Strength", "10"], ["Insignificant", "yes"], ["TechLevel", "-1"], ["Selectable", "no"]],
+                "Gun": [["Damage", "40"], ["Range", "5"], ["ROF", "40"], ["Warhead", "AP"]],
+                "AP": [["Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"]]
+            },
+            "types": { "1": "TANK", "2": "VAN", "3": "CAR", "4": "CAR", "5": "DRUM", "9": "TANK" },
+            "owners": { "3": "Neutral", "4": "Special", "5": "Neutral" },
+            "foundations": { "5": [1, 1] },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 2, "y": 2, "hp": 300},
+                {"id": 2, "side": 0, "kind": 1, "x": 2, "y": 4, "hp": 300},
+                {"id": 3, "side": 3, "kind": 1, "x": 5, "y": 2, "hp": 100},
+                {"id": 4, "side": 3, "kind": 1, "x": 5, "y": 4, "hp": 100},
+                {"id": 5, "side": 3, "kind": 2, "x": 5, "y": 6, "hp": 10},
+                {"id": 9, "side": 1, "kind": 1, "x": 23, "y": 11, "hp": 300}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else { panic!("{state:?}") };
+        let poses = [pose(3, 300, 100), pose(4, 300, 200), pose(5, 300, 300)];
+        let icon = |ids: &[u32], id: u32| {
+            let input = Input { selected: ids.to_vec(), ..Default::default() };
+            input.target_action(units.iter().find(|u| u.id == id).unwrap(), &session, None).icon()
+        };
+        // The gun, the unarmed van, both together, and no selection.
+        for (id, icons) in [
+            (3, [Icon::Attack, Icon::Select, Icon::Attack, Icon::Select]),
+            (4, [Icon::Blocked, Icon::Select, Icon::Blocked, Icon::Select]),
+            (5, [Icon::Attack, Icon::Blocked, Icon::Attack, Icon::Arrow]),
+        ] {
+            let groups: [&[u32]; 4] = [&[1], &[2], &[1, 2], &[]];
+            for (ids, expected) in groups.into_iter().zip(icons) {
+                assert_eq!(icon(ids, id), expected, "{ids:?} over {id}");
+            }
+        }
+        let click = |input: &mut Input, y, chase| {
+            input.down(300, y);
+            input.release_gated(
+                300, y, chase, chase, &state, &poses, Some((5, 6)), Some(&session), &|_, _| true,
+            )
+        };
+        for chase in [false, true] {
+            let mut input = Input { selected: vec![1], ..Default::default() };
+            let order = click(&mut input, 100, chase);
+            assert!(matches!(&order, Some(Request::GroupTarget { ids, target: 3 }) if ids == &[1]), "{order:?}");
+            assert_eq!((input.selected, input.inspected), (vec![1], None));
+        }
+        let mut input = Input { selected: vec![2], ..Default::default() };
+        assert!(click(&mut input, 100, false).is_none());
+        assert_eq!((input.selected, input.inspected), (vec![], Some(3)));
+        let mut input = Input { selected: vec![2], ..Default::default() };
+        assert!(matches!(click(&mut input, 300, false), Some(Request::Move { ids, .. }) if ids == [2]));
+        let mut input = Input::default();
+        assert!(click(&mut input, 300, false).is_none());
+        assert_eq!(input.inspected, None);
+
+        session.dispatch(Request::GroupTarget { ids: vec![1], target: 3 });
+        assert_eq!(session.player_order_target(1), Some(OrderTarget::Attack { target: 3 }));
+        session.dispatch(Request::GroupTarget { ids: vec![1], target: 4 });
+        assert!(matches!(session.player_order_target(1), Some(OrderTarget::Move { .. })));
     }
 
     #[test]

@@ -591,6 +591,8 @@ struct Agent {
     /// Map house and the control side at the time of the permanent assignment.
     /// This moves with the unit, including while it is in transport cargo.
     house: Option<(u32, u8)>,
+    /// This map owner is allied with every seat of a skirmish.
+    common_ally: bool,
     /// Map ownership alone does not commission a facility requiring an engineer.
     commissioned: bool,
     scan: targeting::PassiveScan,
@@ -728,6 +730,7 @@ fn idle_agent() -> Agent {
     Agent {
         activation: 0,
         house: None,
+        common_ally: false,
         commissioned: false,
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,

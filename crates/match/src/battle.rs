@@ -2094,16 +2094,27 @@ impl BattleSession {
         self.battle.as_ref().is_some_and(|b| b.is_player_engineer(id))
     }
 
-    /// Friendly structures and neutral shelters use the service cursor even
-    /// when at full health. Other houses use the capture cursor.
+    /// Friendly structures, neutral shelters and bridge huts use the service
+    /// cursor even when at full health. Other houses use the capture cursor.
     pub fn engineer_service_site(&self, target: u32) -> bool {
         self.battle.as_ref().is_some_and(|battle| {
-            unit_by_sorted_id(battle.units(), target).is_some_and(|u| {
-                u.kind == KIND_BASE && u.hp > 0 && unit_visible(u, self.vision.as_ref(), battle)
-                    && (battle.allied(SIDE_PLAYER, u.side)
-                        || (u.side == SIDE_NEUTRAL && battle.is_shelter(target)))
-            })
+            battle.engineer_service_site(target)
+                && unit_by_sorted_id(battle.units(), target)
+                    .is_some_and(|u| unit_visible(u, self.vision.as_ref(), battle))
         })
+    }
+
+    /// Scenery with `Selectable=no` can be a target but never an inspected object.
+    pub fn inspectable(&self, target: u32) -> bool {
+        self.rules.as_ref()
+            .and_then(|rules| techno_for(&self.unit_meta, rules, target))
+            .is_none_or(|techno| techno.marquee != Some(false))
+    }
+
+    pub fn mobile_selection(&self, ids: &[u32]) -> bool {
+        self.battle.as_ref().is_some_and(|b| ids.iter().any(|&id| {
+            unit_by_sorted_id(b.units(), id).is_some_and(|u| u.kind != KIND_BASE && u.hp > 0)
+        }))
     }
 
     pub fn boarding_approach(&self, ids: &[u32], target: u32) -> bool {
@@ -2980,6 +2991,17 @@ impl BattleSession {
                 abilities.bind_campaign_crew(
                     &mut prepared, rules, mission, player_house.as_deref(),
                 );
+            }
+        }
+        if !req.campaign {
+            // Every skirmish seat starts allied with this one of the passive
+            // map owners. The other stays open to direct attacks.
+            for (id, _) in req.owners.iter()
+                .filter(|(_, owner)| owner.trim().eq_ignore_ascii_case("Special"))
+            {
+                if let Ok(id) = id.parse() {
+                    prepared.set_common_ally(id);
+                }
             }
         }
         let mut session_bindings = bindings::SessionBindings::default();

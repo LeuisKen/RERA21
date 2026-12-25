@@ -62,7 +62,7 @@ impl Battle {
         &self.demolitions
     }
 
-    /// Targeting for a neutral shelter or bridge control hut.
+    /// Targeting for a neutral structure or bridge control hut.
     pub fn can_demolish(&self, id: u32, target: u32) -> bool {
         if self.winner.is_some() {
             return false;
@@ -79,7 +79,7 @@ impl Battle {
         self.units[ti].side == SIDE_NEUTRAL && self.c4_pair(ui, ti) && !self.is_controlled(id)
     }
 
-    /// Explicit player C4 order against a neutral shelter or bridge control hut.
+    /// Explicit player C4 order against a neutral structure or bridge control hut.
     /// Sets [`Order::Attack`]; cancels boarding / garrison / capture / maneuver.
     /// Does not relax ordinary [`Battle::attack`], script attack, or Guard.
     pub fn demolish(&mut self, id: u32, target: u32) -> bool {
@@ -102,7 +102,7 @@ impl Battle {
     }
 
     /// Living hostile C4 infantry → C4-vulnerable building (0/2↔1), or player →
-    /// empty SIDE_NEUTRAL shelter with garrison capacity.
+    /// empty SIDE_NEUTRAL structure outside the player's alliances.
     pub(super) fn c4_pair(&self, ui: usize, ti: usize) -> bool {
         if ui >= self.units.len() || ti >= self.units.len() {
             return false;
@@ -129,13 +129,9 @@ impl Battle {
                 (SIDE_PLAYER | SIDE_ALLY, SIDE_ENEMY) | (SIDE_ENEMY, SIDE_PLAYER | SIDE_ALLY)
             )
         };
-        // Explicit empty-neutral shelter demolish stays legal (player only).
+        // Explicit demolition of an empty neutral structure is legal (player only).
         let neutral_ok = u.side == SIDE_PLAYER
-            && t.side == SIDE_NEUTRAL
-            && self.agents[ti]
-                .quarters
-                .as_ref()
-                .is_some_and(|q| q.capacity > 0)
+            && self.civilian_contact(ui, ti)
             && self.shelter_cargo_count(t.id) == 0;
         if !sides_ok && !neutral_ok {
             return false;
@@ -1122,7 +1118,6 @@ mod tests {
         assert!(b.configure_c4(3, None, true));
         assert!(b.configure_quarters(3, shelter(4)));
         assert!(b.configure_c4(4, None, true));
-        // capacity 0 → not a shelter pair
         assert!(b.configure_quarters(4, shelter(0)));
         assert!(b.configure_c4(6, None, true));
         assert!(b.configure_quarters(6, shelter(2)));
@@ -1131,8 +1126,7 @@ mod tests {
 
         assert!(!b.demolish(2, 3), "non-C4 infantry");
         assert!(!b.demolish(8, 3), "tank cannot demolish");
-        assert!(!b.demolish(1, 4), "zero-capacity building");
-        assert!(!b.demolish(1, 5), "civilian mobile is not a shelter");
+        assert!(!b.demolish(1, 5), "civilian mobile is not a structure");
         assert!(
             !b.demolish(1, 6),
             "enemy building uses attack, not demolish"
@@ -1140,6 +1134,7 @@ mod tests {
         assert!(!b.demolish(1, 7), "ally building");
         assert!(!b.demolish(1, 99), "missing target");
         assert!(!b.demolish(99, 3), "missing planter");
+        assert!(b.demolish(1, 4), "a structure without quarters takes charges too");
 
         // Ordinary attack must not latch onto neutrals.
         b.attack(&[1], 3);

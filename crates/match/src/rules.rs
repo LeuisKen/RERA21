@@ -1323,7 +1323,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             fire_frames: 0,
         }
     });
-    let special = parse_special(lookup, section);
+    let special = parse_special(lookup, section, kind);
     let mut quarters = parse_quarters(lookup, section, kind, &burst_delays);
     if kind == 2 && !undeploys_into.is_empty() {
         quarters.undeploys_to_vehicle = lookup.get("VehicleTypes").is_some_and(|types| {
@@ -1947,11 +1947,12 @@ fn weapon_has_mind_control(lookup: &SectionIndex<'_>, raw: &str) -> bool {
 }
 
 /// Mind-control capacity only when Primary warhead has MindControl=yes.
-fn parse_special(lookup: &SectionIndex<'_>, section: &str) -> Special {
+fn parse_special(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Special {
     let mut special = Special {
+        // Structures resist mind control unless their rules lift the immunity.
         immune: parse_bool(
             lookup.value(section, "ImmuneToPsionics").unwrap_or(""),
-            false,
+            kind == rera21_sim::battle::KIND_BASE,
         ),
         powered: parse_bool(lookup.value(section, "Powered").unwrap_or(""), false),
         engineer: parse_bool(lookup.value(section, "Engineer").unwrap_or(""), false),
@@ -4783,7 +4784,8 @@ mod tests {
                     ("5", "STRONG"),
                 ],
             ),
-            ("BuildingTypes", &[("0", "GAGAP")]),
+            ("BuildingTypes", &[("0", "GAGAP"), ("1", "SHED"), ("2", "PLANT")]),
+            ("PLANT", &[("ImmuneToPsionics", "no")]),
             (
                 "YURI",
                 &[
@@ -4903,6 +4905,9 @@ mod tests {
         assert!(gap.special.powered);
         assert!(gap.special.immune);
         assert_eq!(gap.special.capacity, 0);
+        assert!(rules.get("SHED").unwrap().special.immune, "structures default to immune");
+        assert!(!rules.get("PLANT").unwrap().special.immune);
+        assert!(!rules.get("GI").unwrap().special.immune);
     }
 
     #[test]

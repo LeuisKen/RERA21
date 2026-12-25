@@ -35,6 +35,9 @@ impl Battle {
                         self.player_controls_at(ui)
                             && !self.is_berserk(id)
                             && self.can_engage_target(ui, ti)
+                            // No weapon harms a bridge hut. A charge there
+                            // brings down its span.
+                            && (!self.is_bridge_hut(ti) || self.c4_pair(ui, ti))
                             && self.berth_allows_attack(ui, ti)
                             && self.tracked_target_visible(ui, ti)
                             && self.hit_damage(ui, ti) > 0

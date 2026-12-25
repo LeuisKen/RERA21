@@ -453,10 +453,29 @@ impl Battle {
     /// Explicit orders use the issuing house's declaration. A neutral map
     /// owner can be an ally without being an active combatant.
     pub(super) fn declared_ally(&self, actor: usize, target: usize) -> bool {
-        self.considers_friendly(
-            self.units[actor].side, self.controlling_house(actor),
-            self.units[target].side, self.controlling_house(target),
-        )
+        (self.agents[target].common_ally && self.units[target].side == SIDE_NEUTRAL)
+            || self.considers_friendly(
+                self.units[actor].side, self.controlling_house(actor),
+                self.units[target].side, self.controlling_house(target),
+            )
+    }
+
+    /// An object of a map owner outside the acting house's alliances. Direct
+    /// orders and heavy hulls treat it as an enemy. It is still no combatant:
+    /// automatic searches follow [`Self::hostile_contact`] and pass it over.
+    #[inline]
+    pub(super) fn civilian_contact(&self, actor: usize, target: usize) -> bool {
+        self.units[target].side == SIDE_NEUTRAL
+            && self.units[actor].side != SIDE_NEUTRAL
+            && !self.declared_ally(actor, target)
+    }
+
+    /// Skirmish seats share an alliance with one of the passive map owners.
+    /// The bond ends for them when the object changes hands.
+    pub fn set_common_ally(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].common_ally = true;
+        }
     }
 
     /// Retaliation consults the receiver's declaration only. A change of
