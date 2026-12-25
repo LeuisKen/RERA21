@@ -118,7 +118,7 @@ Tell us the name or handle you want us to use in the PR or issue. If your contri
 
 ### How do I check Rust changes quickly?
 
-The first command scans Rust source without building. It returns a nonzero status on patterns that need review, including long numeric literals. The second command runs Clippy and may compile dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer.
+The first command scans Rust source without building. It returns a nonzero status on patterns that need review, including long numeric literals. The second command runs Clippy and may compile dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer. On Linux, building the desktop client requires `libasound2-dev` and `pkg-config`, and one of its tests fails if DejaVu Sans is the only font it finds, so also install a Chinese font such as `fonts-wqy-microhei`. To run part of the suite, pass stage names, for example `./tools/check.sh test compare-match`.
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
