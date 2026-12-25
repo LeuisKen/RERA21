@@ -1510,12 +1510,12 @@ fn draw_cursors(
                     };
                     all_clear &= clear;
                     let color = if clear { PLACE_OK } else { PLACE_BAD };
-                    draw_iso_cell(c, world_to_screen(cam, land.world(x, y)), color);
+                    draw_iso_cell(c, land, cam, (x, y), color);
                 }
             }
             if all_clear && let Some(s) = wall {
                 s.wall_preview(type_id, cx, cy, |x, y| {
-                    draw_iso_cell(c, world_to_screen(cam, land.world(x, y)), WALL_LINK);
+                    draw_iso_cell(c, land, cam, (x, y), WALL_LINK);
                 });
             }
         }
@@ -1707,17 +1707,50 @@ fn is_construction_yard(type_id: &str) -> bool {
 
 /// A tile owns its altitude. Use one half-open span per scanline so that
 /// neighbouring tiles meet exactly, including translucent wall connections.
-fn draw_iso_cell(c: &mut Canvas, (cx, cy): (i32, i32), color: [u8; 4]) {
-    for dy in (1 - HALF_H)..HALF_H {
-        let y = cy - 1 + dy;
-        if !(0..VIEW_H).contains(&y) {
-            continue;
+fn draw_iso_cell(
+    c: &mut Canvas,
+    land: &Terrain,
+    cam: (i32, i32),
+    (x, y): (i32, i32),
+    color: [u8; 4],
+) {
+    let (base, lifts) = land.surface_corners(x, y);
+    fill_iso_cell(c, world_to_screen(cam, base), lifts, color);
+}
+
+/// Fill one cell. `lifts` raises the top, right, bottom and left corners.
+/// Neighbouring cells round a shared edge in the same way, so they leave no
+/// gap and do not overlap, on slopes and on flat ground.
+fn fill_iso_cell(
+    c: &mut Canvas,
+    (cx, cy): (i32, i32),
+    [top, right, bottom, left]: [i32; 4],
+    color: [u8; 4],
+) {
+    // The steepest ramp raises a corner by two levels of `HALF_H` pixels.
+    const ROWS: usize = 4 * HALF_H as usize;
+    let first = cy - 3 * HALF_H;
+    let left_y = 3 * HALF_H - left;
+    let top_y = 2 * HALF_H - top;
+    let right_y = 3 * HALF_H - right;
+    let bottom_y = 4 * HALF_H - bottom;
+    // The outline is convex, so the edges give one span for each row.
+    let mut spans = [(HALF_W, -HALF_W); ROWS];
+    for step in 0..HALF_W {
+        let edge = |from: i32, to: i32| from + (to - from) * step / HALF_W;
+        for (dx, y0, y1) in [
+            (step - HALF_W, edge(left_y - 1, top_y - 1), edge(left_y, bottom_y)),
+            (step, edge(top_y, right_y), edge(bottom_y - 1, right_y - 1)),
+        ] {
+            for span in &mut spans[y0 as usize..y1.max(y0) as usize] {
+                *span = (span.0.min(dx), span.1.max(dx + 1));
+            }
         }
-        let radius = HALF_W - dy.abs() * (HALF_W / HALF_H);
-        let left = (cx - radius).max(0);
-        let right = (cx + radius).min(VIEW_W);
-        if left < right {
-            c.rect(left, y, right - left, 1, color);
+    }
+    for (y, (from, to)) in (first..).zip(spans) {
+        let (x0, x1) = ((cx + from).max(0), (cx + to).min(VIEW_W));
+        if (0..VIEW_H).contains(&y) && x0 < x1 {
+            c.rect(x0, y, x1 - x0, 1, color);
         }
     }
 }
@@ -2884,10 +2917,55 @@ mod tests {
         let pixels = |c: &Canvas, color: [u8; 4]| {
             c.pixels.chunks_exact(4).filter(|p| *p == color.as_slice()).count()
         };
-        draw_iso_cell(&mut canvas, (70, 70), PLACE_BAD);
-        draw_iso_cell(&mut canvas, (70 + HALF_W, 70 + HALF_H), PLACE_OK);
+        fill_iso_cell(&mut canvas, (70, 70), [0; 4], PLACE_BAD);
+        fill_iso_cell(&mut canvas, (70 + HALF_W, 70 + HALF_H), [0; 4], PLACE_OK);
         assert_eq!(pixels(&canvas, PLACE_BAD), 900);
         assert_eq!(pixels(&canvas, PLACE_OK), 900);
+    }
+
+    #[test]
+    fn sloped_placement_cells_join_flat_neighbours_without_gaps_or_overlap() {
+        // Three cells in a row: ground level, a ramp, and one level higher.
+        let row = |lifts: [i32; 4], top: i32| {
+            [
+                ((200, 200), [0; 4]),
+                ((200 + HALF_W, 200 + HALF_H), lifts),
+                ((200 + 2 * HALF_W, 200 + 2 * HALF_H - top), [0; 4]),
+            ]
+        };
+        // Two ramps side by side, which share an edge that runs up the slope.
+        let pair = |lifts: [i32; 4]| {
+            let next = (200 - HALF_W, 200 + HALF_H);
+            [((200, 200), lifts), (next, lifts), ((900, 500), [0; 4])]
+        };
+        for cells in [
+            row([0, HALF_H, HALF_H, 0], HALF_H),
+            row([0; 4], 0),
+            pair([0, HALF_H, HALF_H, 0]),
+            pair([HALF_H, 0, 0, HALF_H]),
+        ] {
+            let mut canvas = Canvas::new();
+            canvas.clear([0, 0, 0, 255]);
+            for (center, lifts) in cells {
+                fill_iso_cell(&mut canvas, center, lifts, WALL_LINK);
+            }
+            let painted = |x: i32, y: i32| {
+                let i = (y as usize * canvas.w + x as usize) * 4;
+                canvas.pixels[i + 1]
+            };
+            // The colour is translucent, so a pixel drawn twice is brighter.
+            let single = painted(200, 195);
+            assert_ne!(single, 0);
+            for x in 200 - 2 * HALF_W..200 + 3 * HALF_W {
+                let rows: Vec<i32> = (100..300).filter(|&y| painted(x, y) != 0).collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                assert!(rows.iter().all(|&y| painted(x, y) == single), "overlap at {x}");
+                let span = rows[rows.len() - 1] - rows[0] + 1;
+                assert_eq!(rows.len() as i32, span, "gap at {x}");
+            }
+        }
     }
 
     #[test]
