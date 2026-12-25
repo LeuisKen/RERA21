@@ -7,15 +7,27 @@ fn threshold(raw: Option<&str>, default: u16) -> u16 {
         .map_or(default, |v| v as u16)
 }
 
-/// Resolve one catalog for both simulation slots and the matching sprites.
-/// An explicit General entry (even an empty one) overrides the visual defaults.
-pub fn damage_fire_types<'a>(get: impl Fn(&str, &str) -> Option<&'a str>) -> &'a str {
-    get("General", "DamageFireTypes")
-        .or_else(|| get("AudioVisual", "DamageFireTypes"))
-        .unwrap_or_default()
+/// Resolve each slot once, preserving duplicates and missing sprite positions.
+pub(super) fn catalog(
+    section: &str,
+    scenario: Option<&super::MissionSections>,
+    rules: Option<&super::MissionSections>,
+) -> Vec<String> {
+    let lookup = |data| super::section_entry(data, section, "DamageFireTypes");
+    let raw = scenario
+        .and_then(lookup)
+        .filter(|list| !list.trim().is_empty())
+        .or_else(|| rules.and_then(lookup));
+    general_animations("DamageFireTypes", raw.unwrap_or_default())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl BattleSession {
+    pub fn damage_fire_types(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.damage_fire_types.iter().map(String::as_str)
+    }
+
     /// Install the merged scenario's fire catalog and damage bands once.
     /// Both display and sound query the same live animation samples.
     pub fn configure_damage_fires<'a>(
@@ -27,13 +39,14 @@ impl BattleSession {
         let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) else {
             return;
         };
-        let raw = damage_fire_types(&get);
         battle.set_damage_fire_clips(
-            general_animations("DamageFireTypes", raw)
+            self.damage_fire_types
+                .iter()
+                .map(String::as_str)
                 .map(clip)
                 .collect(),
         );
-        if raw.trim().is_empty() {
+        if self.damage_fire_types.is_empty() {
             return;
         }
         let yellow = threshold(get("AudioVisual", "ConditionYellow"), 500);
@@ -61,18 +74,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fire_catalog_respects_overrides_and_explicit_empty_values() {
-        let read = |override_value| {
-            damage_fire_types(|section, key| match (section, key) {
-                ("General", "DamageFireTypes") => override_value,
-                ("AudioVisual", "DamageFireTypes") => Some("FireA,FireB"),
-                _ => None,
-            })
-        };
-        assert_eq!(read(None), "FireA,FireB");
-        assert_eq!(read(Some("Other")), "Other");
-        assert_eq!(read(Some("")), "");
-        assert_eq!(damage_fire_types(|_, _| None), "");
+    fn fire_catalog_inherits_blank_overrides_only_within_the_selected_section() {
+        use rera21_profiles::classic::{RA2, YURI};
+        let ra2 = RA2.module.damage_fire_section;
+        let yuri = YURI.module.damage_fire_section;
+        let entries = |name: &str| vec![("DamageFireTypes".to_owned(), name.to_owned())];
+        let rules = [("AudioVisual".to_owned(), entries("FireA,FireB"))].into();
+        let mut map = super::super::MissionSections::new();
+        map.insert("General".into(), entries(""));
+        assert_eq!(catalog(ra2, Some(&map), Some(&rules)), ["FireA", "FireB"]);
+        assert!(catalog(yuri, None, Some(&rules)).is_empty());
+        map.insert("General".into(), entries("Other"));
+        map.insert("audiovisual".into(), entries("MapFire"));
+        assert_eq!(catalog(ra2, Some(&map), Some(&rules)), ["MapFire"]);
+        assert_eq!(catalog(yuri, Some(&map), Some(&rules)), ["Other"]);
+        map.insert("audiovisual".into(), entries(""));
+        assert_eq!(catalog(ra2, Some(&map), Some(&rules)), ["FireA", "FireB"]);
+        let defaults = [("General".to_owned(), entries("FireC"))].into();
+        map.insert("General".into(), entries(" "));
+        assert_eq!(catalog(yuri, Some(&map), Some(&defaults)), ["FireC"]);
+        assert!(catalog(ra2, Some(&map), Some(&defaults)).is_empty());
     }
 
     #[test]

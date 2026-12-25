@@ -14,7 +14,6 @@ pub(super) struct Clouds {
     puffs: Vec<Puff>,
     surface_puffs: Vec<Puff>,
     sparks: Vec<Spark>,
-    levels: Option<(f64, f64)>,
     tick: Option<u32>,
 }
 
@@ -51,17 +50,13 @@ fn smoke_cell((x, y): (i32, i32), [dx, dy, _]: [i32; 3]) -> (i32, i32) {
 }
 
 struct DamagePlan {
-    strength: i32,
     offset: (i32, i32),
-    smoke: Vec<Rc<Source>>,
     sparks: Vec<Rc<SparkStyle>>,
 }
 
 struct Emitter {
     hp: i32,
     seen: u32,
-    started: u32,
-    band: Option<usize>,
 }
 
 struct Source {
@@ -75,8 +70,6 @@ struct Source {
 struct Smoke {
     damaging: bool,
     life: u32,
-    interval: u32,
-    cap: u32,
     radius: f64,
     advance: u32,
     states: u32,
@@ -189,8 +182,6 @@ impl Smoke {
             life,
             advance,
             states,
-            interval: number(rules, system, "SpawnFrames", 1u32).max(1),
-            cap: number(rules, system, "ParticleCap", u32::MAX),
             radius: number(rules, system, "SpawnRadius", 0.),
             velocity: number(rules, kind, "Velocity", 0.),
             deceleration: number(rules, kind, "Deacc", 0.),
@@ -207,18 +198,6 @@ impl Smoke {
             t = t.min(self.velocity.max(0.) / self.deceleration);
         }
         project(0., 0., t * (self.velocity - 0.5 * self.deceleration * t)).1
-    }
-
-    // For a fixed cadence, each slot becomes available again at the first
-    // emission boundary at or after its previous particle's expiry.
-    fn births(&self, start: u32, first: u32, now: u32) -> impl Iterator<Item = u32> + '_ {
-        let first = first.max(now.saturating_sub(self.life - 1));
-        let from = first.saturating_sub(start).div_ceil(self.interval);
-        let through = (now - start) / self.interval;
-        let reuse = self.life.div_ceil(self.interval);
-        (from..=through)
-            .filter(move |n| n % reuse < self.cap)
-            .map(move |n| start + n * self.interval)
     }
 }
 
@@ -363,28 +342,12 @@ impl Clouds {
         let Some(Some(plan)) = self.plans.get(tid) else {
             return;
         };
-        let maximum = unit.max_hp.filter(|v| *v > 0).unwrap_or(plan.strength);
-        let Some((yellow, red)) = self.levels else {
-            return;
-        };
-        let fraction = f64::from(unit.hp) / f64::from(maximum);
-        // Local mapping for multiple damage smoke entries: the lighter type
-        // starts at yellow, the last authored type is reserved for red.
-        let band = (maximum > 0 && fraction <= yellow && !plan.smoke.is_empty()).then(|| {
-            if fraction <= red {
-                plan.smoke.len() - 1
-            } else {
-                0
-            }
-        });
+        // The battle owns damage smoke, including the hit that starts it.
+        // Only transient sparks depend on the last observed health here.
         let state = self.emitters.entry(unit.id).or_insert(Emitter {
             hp: unit.hp,
             seen: now,
-            started: now,
-            band: None,
         });
-        // Building smoke follows the current band, including on first sight.
-        // Sparks still require an observed hit. Vehicle smoke lives in the battle.
         let mut offset = plan.offset;
         if unit.kind == KIND_BUILDING {
             offset.1 -= 15;
@@ -394,27 +357,8 @@ impl Clouds {
                 style.burst(&mut self.sparks, unit, offset, now);
             }
         }
-        let first = if state.band == band {
-            state.seen.saturating_add(1)
-        } else {
-            state.started = now;
-            state.band = band;
-            now
-        };
         state.hp = unit.hp;
         state.seen = now;
-        let Some(index) = band else { return };
-        let source = &plan.smoke[index];
-        let Some(smoke) = &source.state else { return };
-        for born in smoke.births(state.started, first, now) {
-            self.puffs.push(Puff::new(
-                source,
-                unit.id,
-                born,
-                Anchor::Cell(unit.x, unit.y),
-                offset,
-            ));
-        }
     }
 }
 
@@ -467,14 +411,12 @@ impl Art {
         source
     }
 
-    fn damage_plan(&mut self, lib: &Library, tid: &str, unit_kind: u8) -> Option<DamagePlan> {
-        let systems = self.rules.get(tid, "DamageParticleSystems")?.to_owned();
+    fn damage_plan(&self, tid: &str) -> Option<DamagePlan> {
+        let systems = self.rules.get(tid, "DamageParticleSystems")?;
         let (x, y, z) =
             parse_fire_flh(self.rules.get(tid, "DamageSmokeOffset")).unwrap_or_default();
         let mut plan = DamagePlan {
-            strength: number(&self.rules, tid, "Strength", 0),
             offset: project(f64::from(x), f64::from(y), f64::from(z)),
-            smoke: Vec::new(),
             sparks: Vec::new(),
         };
         for system in systems.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -486,29 +428,16 @@ impl Art {
                 if let Some(style) = SparkStyle::read(&self.rules, system, kind) {
                     plan.sparks.push(Rc::new(style));
                 }
-            } else if unit_kind == KIND_BUILDING
-                && behavior.eq_ignore_ascii_case("Smoke")
-                && flag_yes(self.rules.get(system, "Spawns"))
-            {
-                if let Some(source) = self.particle_source(lib, system) {
-                    plan.smoke.push(source);
-                }
             }
         }
-        (!plan.smoke.is_empty() || !plan.sparks.is_empty()).then_some(plan)
+        (!plan.sparks.is_empty()).then_some(plan)
     }
 
-    pub(crate) fn update_damage_particles(&mut self, lib: &Library, units: &[UnitDto], now: u32) {
+    pub(crate) fn update_damage_sparks(&mut self, units: &[UnitDto], now: u32) {
         let clouds = &mut self.effects.particles;
         if !clouds.begin_step(now) {
             return;
         }
-        clouds.levels.get_or_insert_with(|| {
-            (
-                ratio(self.rules.get("AudioVisual", "ConditionYellow"), 0.5),
-                ratio(self.rules.get("AudioVisual", "ConditionRed"), 0.25),
-            )
-        });
         for unit in units {
             if unit.hp <= 0 || !matches!(unit.kind, KIND_VEHICLE | KIND_BUILDING) {
                 continue;
@@ -517,7 +446,7 @@ impl Art {
                 continue;
             };
             if !self.effects.particles.plans.contains_key(tid) {
-                let plan = self.damage_plan(lib, tid, unit.kind);
+                let plan = self.damage_plan(tid);
                 self.effects.particles.plans.insert(tid.to_owned(), plan);
             }
             self.effects.particles.observe(unit, tid, now);
@@ -590,10 +519,10 @@ impl Art {
             let position = [(x * 256).saturating_add(dx), (y * 256).saturating_add(dy), floor.saturating_add(dz)];
             Some((particle.owner, particle.image, particle.damaging, position, particle.frame, particle.translucency))
         });
-        let vehicles = session.vehicle_smoke().map(|p| {
+        let damage = session.damage_smoke().map(|p| {
             (p.owner, p.image, p.damaging, p.position, p.frame, p.translucency)
         });
-        for (owner, name, damaging, [x, y, z], frame, translucency) in refinery.chain(vehicles) {
+        for (owner, name, damaging, [x, y, z], frame, translucency) in refinery.chain(damage) {
             if !self.effects.detail.admits(damaging) {
                 continue;
             }
@@ -728,33 +657,16 @@ mod tests {
     }
 
     #[test]
-    fn emitter_cap_and_skipped_steps_are_local_to_each_source() {
-        let smoke = damage_smoke();
-        let between = |start, first, last| smoke.births(start, first, last).collect::<Vec<_>>();
-        assert_eq!(between(0, 0, 70), [0, 10, 20, 30, 40, 50, 60]);
-        assert_eq!(between(0, 71, 80), [80]);
-        assert_eq!(between(70, 70, 80), [70, 80]);
-        assert_eq!(between(0, 0, 1000), [930, 940, 960, 970, 980, 990, 1000]);
-        assert!(between(20, 21, 20).is_empty());
-    }
-
-    #[test]
     fn damage_sparks_require_a_health_drop_and_age_without_paint() {
         let rules = Ini::parse(b"[AudioVisual]\nGravity=6\n[System]\nParticleCap=6\nSpawnSparkPercentage=1\n[Spark]\nColorList=(200,50,0),(0,0,0)\nMaxEC=500\nMinZVelocity=40\nColorSpeed=.25\n").unwrap();
         let style = SparkStyle::read(&rules, "System", "Spark").unwrap();
         assert_eq!(style.color(2), Some([100, 25, 0, 255]));
         assert_eq!(style.color(4), None);
-        let mut clouds = Clouds {
-            levels: Some((ratio(Some("50%"), 1.), ratio(Some(".25"), 1.))),
-            ..Clouds::default()
-        };
-        assert_eq!(clouds.levels, Some((0.5, 0.25)));
+        let mut clouds = Clouds::default();
         clouds.plans.insert(
             "NAPOWR".into(),
             Some(DamagePlan {
-                strength: 750,
                 offset: (0, 0),
-                smoke: Vec::new(),
                 sparks: vec![Rc::new(style)],
             }),
         );
@@ -797,24 +709,27 @@ mod tests {
         let land =
             crate::terrain::test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
         let mut canvas = Canvas::new();
+        for name in ["SGRYSMK1", "LGRYSMK1"] {
+            assert!(art.clip(&lib, name).is_some());
+        }
         let mut unit = power_plant();
         unit.hp = 350;
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 0);
-        assert_eq!(art.effects.particles.puffs.len(), 1);
+        art.update_damage_sparks(std::slice::from_ref(&unit), 0);
+        assert!(art.effects.particles.puffs.is_empty());
         assert!(art.effects.particles.sparks.is_empty());
         unit.hp = 300;
         for _ in 0..2 {
-            art.update_damage_particles(&lib, std::slice::from_ref(&unit), 1);
+            art.update_damage_sparks(std::slice::from_ref(&unit), 1);
         }
-        assert_eq!(art.effects.particles.puffs.len(), 1);
+        assert!(art.effects.particles.puffs.is_empty());
         for x in [0, 120] {
             art.trail_particle(&lib, "SMOKEY2", (x, 0), 1, unit.id);
         }
-        assert_eq!(art.effects.particles.puffs.len(), 3);
+        assert_eq!(art.effects.particles.puffs.len(), 2);
         for _ in 0..2 {
             art.reset_effect_report();
             art.paint_particles(&mut canvas, &land, (0, 0), 9);
-            assert!(art.drew_effect("SGRYSMK1", 2));
+            assert!(!art.drew_effect("SGRYSMK1", 2));
             assert_eq!(
                 art.effect_report()
                     .iter()
@@ -824,13 +739,13 @@ mod tests {
             );
         }
         unit.hp = 100;
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 10);
+        art.update_damage_sparks(std::slice::from_ref(&unit), 10);
         art.reset_effect_report();
         art.paint_particles(&mut canvas, &land, (0, 0), 18);
-        assert!(art.drew_effect("LGRYSMK1", 2));
+        assert!(!art.drew_effect("LGRYSMK1", 2));
         unit.hp = 750;
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 19);
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 120);
+        art.update_damage_sparks(std::slice::from_ref(&unit), 19);
+        art.update_damage_sparks(std::slice::from_ref(&unit), 120);
         assert!(art.effects.particles.puffs.is_empty());
     }
 }

@@ -110,6 +110,8 @@ pub struct ClassicRts {
     pub extended_cell_entry: bool,
     /// Rules section that binds the canopy animation for a paradrop passenger.
     pub parachute_section: &'static str,
+    /// Section that supplies the ordered building damage animation list.
+    pub damage_fire_section: &'static str,
     /// Opening / lobby policy for this classic-rts profile.
     pub opening: OpeningDefaults,
 }
@@ -185,6 +187,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         require_both_defense_teams: true,
         extended_cell_entry: false,
         parachute_section: "AudioVisual",
+        damage_fire_section: "AudioVisual",
         opening: RA2_OPENING,
     },
 };
@@ -213,6 +216,7 @@ pub const YURI: Profile<ClassicRts> = Profile {
         require_both_defense_teams: false,
         extended_cell_entry: true,
         parachute_section: "General",
+        damage_fire_section: "General",
         opening: YURI_OPENING,
     },
 };

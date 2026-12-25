@@ -1,4 +1,4 @@
-//! Shared physical smoke rules for refinery vents and damaged vehicles.
+//! Shared physical smoke rules for refinery vents and damage particles.
 //! A smoke tick does not depend on the camera or on a renderer being present.
 use super::super::{BattleSession, MissionSections, RefinerySmoke, section_entry};
 use super::{Battle, Harvest};
@@ -81,7 +81,7 @@ impl BattleSession {
         self.harvest.smoke.particles()
     }
 
-    pub fn vehicle_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
+    pub fn damage_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
         self.battle
             .iter()
             .flat_map(Battle::damage_smoke)
@@ -105,7 +105,7 @@ impl Harvest {
         &mut self,
         map: Option<&MissionSections>,
         rules: Option<&MissionSections>,
-        vehicles: impl Iterator<Item = &'a str>,
+        types: impl Iterator<Item = &'a str>,
     ) -> Vec<(&'a str, DamageVent)> {
         let get = |section: &str, key: &str| {
             map.and_then(|m| section_entry(m, section, key))
@@ -140,6 +140,16 @@ impl Harvest {
             .unwrap_or((0_i32, 0_i32));
         let smoke =
             |id: &str| get(id, "BehavesLike").is_some_and(|s| s.eq_ignore_ascii_case("Smoke"));
+        // A scenario can also be supplied separately from the merged rules.
+        // Re-reading a system replaces its identifiers even when omitted.
+        let smoke_particle = |system: &str| {
+            let data = map
+                .filter(|m| m.keys().any(|id| id.eq_ignore_ascii_case(system)))
+                .or(rules)?;
+            let behavior = section_entry(data, system, "BehavesLike")?.trim();
+            let particle = section_entry(data, system, "HoldsWhat")?.trim();
+            (behavior.eq_ignore_ascii_case("Smoke") && smoke(particle)).then_some(particle)
+        };
         let profile = |system: &str, particle: &str, lifetime: u32| {
             let wind = number(particle, "WindEffect", 0);
             let interval = number(system, "SpawnFrames", 0);
@@ -186,12 +196,9 @@ impl Harvest {
             let Some(system) = get(name, "RefinerySmokeParticleSystem") else {
                 continue;
             };
-            let Some(particle) = get(system, "HoldsWhat") else {
+            let Some(particle) = smoke_particle(system) else {
                 continue;
             };
-            if !smoke(system) || !smoke(particle) {
-                continue;
-            }
             let offsets: Vec<_> = [
                 "RefinerySmokeOffsetOne",
                 "RefinerySmokeOffsetTwo",
@@ -228,13 +235,8 @@ impl Harvest {
         let yellow = threshold("ConditionYellow", 500);
         let red = threshold("ConditionRed", 250);
         let source = |system: &str| {
-            if !smoke(system)
-                || !get(system, "Spawns").is_some_and(|s| crate::rules::parse_bool(s, false))
-            {
-                return None;
-            }
-            let particle = get(system, "HoldsWhat")?;
-            if !smoke(particle) {
+            let particle = smoke_particle(system)?;
+            if !get(system, "Spawns").is_some_and(|s| crate::rules::parse_bool(s, false)) {
                 return None;
             }
             let lifetime = u32::try_from(number(system, "Lifetime", -1)).unwrap_or(u32::MAX);
@@ -246,7 +248,7 @@ impl Harvest {
         };
         let mut cache = std::collections::BTreeMap::new();
         let mut vents = Vec::new();
-        for name in vehicles {
+        for name in types {
             let Some(systems) = get(name, "DamageParticleSystems") else {
                 continue;
             };
@@ -379,6 +381,21 @@ mod tests {
         let scout = &vents[1].1;
         assert_eq!(scout.sources[0].profile.lifetime, 5);
         assert!(Arc::ptr_eq(&scout.sources[1], &tank.sources[0]));
+
+        let partial = sections(&[("smallgreyssys", &[("ParticleCap", "7")])]);
+        let full = sections(&[(
+            "SmallGreySSys",
+            &[
+                ("ParticleCap", "1"),
+                ("BehavesLike", "Smoke"),
+                ("HoldsWhat", "SmallGreySmoke"),
+            ],
+        )]);
+        let mut reload = |map| {
+            session.harvest.read_smoke(Some(map), Some(&rules), ["Tank"].into_iter())
+        };
+        assert!(reload(&partial).is_empty());
+        assert_eq!(reload(&full)[0].1.sources[0].profile.interval, 10);
     }
 
     #[test]

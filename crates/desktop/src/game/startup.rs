@@ -212,7 +212,7 @@ pub(super) fn load_art_hud(
     art.pips.apply_passenger_map(map);
     art.configure_particle_detail(map);
     if let BattleResponse::State { units, tick, .. } = state {
-        art.update_damage_particles(lib, units, *tick);
+        art.update_damage_sparks(units, *tick);
     }
     if cfg.frames.is_some() {
         art.enable_effect_report();

@@ -1,6 +1,6 @@
 //! Drifting smoke. The emitter runs on the scenario frame grid and its
 //! particles continue moving after the source has stopped producing smoke.
-use super::{Battle, KIND_TANK};
+use super::{Battle, KIND_BASE, KIND_TANK};
 use crate::time::scenario::ScenarioRng;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -159,7 +159,7 @@ impl SmokeEmitter {
     }
 }
 
-/// Shared by vehicle types using the same particle system.
+/// Shared by types using the same particle system.
 pub struct DamageSource {
     pub image: Box<str>,
     pub damaging: bool,
@@ -237,39 +237,16 @@ impl Battle {
         }
     }
 
-    /// Initialize pre-damaged vehicles once after placement, type binding and
-    /// tick-zero arrivals. No damage event or camera visit is needed.
-    pub fn seed_damage_smoke(&mut self) {
-        if self.damage_smoke.vents.is_empty() {
-            return;
-        }
-        let mut damaged: Vec<_> = self
-            .units
-            .iter()
-            .enumerate()
-            .filter(|(ui, unit)| {
-                unit.kind == KIND_TANK && unit.hp > 0 && unit.hp < self.unit_max_hp(*ui)
-            })
-            .map(|(ui, _)| (self.agents[ui].activation, ui))
-            .collect();
-        damaged.sort_unstable();
-        for (_, ui) in damaged {
-            self.start_damage_smoke(ui, None, self.units[ui].hp);
-        }
-    }
-
-    /// A hit may cross both thresholds, but a vehicle has one smoke slot.
+    /// A hit may cross both thresholds, but each owner has one smoke slot.
     /// Spark bursts have their own independent trigger.
     pub(super) fn observe_damage_smoke(&mut self, ui: usize, before: i32, after: i32) {
         if after <= 0 || after >= before || self.damage_smoke.vents.is_empty() {
             return;
         }
-        self.start_damage_smoke(ui, Some(before), after);
-    }
-
-    fn start_damage_smoke(&mut self, ui: usize, before: Option<i32>, after: i32) {
         let unit = self.units[ui];
-        if unit.kind != KIND_TANK || self.damage_smoke.attached.contains(&unit.id) {
+        if !matches!(unit.kind, KIND_TANK | KIND_BASE)
+            || self.damage_smoke.attached.contains(&unit.id)
+        {
             return;
         }
         let Some(kind) = self.abilities.rows.get(ui).map(|r| r.type_key) else {
@@ -281,7 +258,7 @@ impl Battle {
         let max = i64::from(self.unit_max_hp(ui));
         let crosses = |level: u16| {
             let limit = i64::from(level) * max;
-            i64::from(after) * 1000 <= limit && before.is_none_or(|hp| i64::from(hp) * 1000 > limit)
+            i64::from(before) * 1000 > limit && i64::from(after) * 1000 <= limit
         };
         if !(crosses(vent.yellow) || crosses(vent.red)) || self.is_submerged(unit.id) {
             return;
@@ -311,12 +288,13 @@ impl Battle {
     fn visit_damage_smoke(&mut self, index: usize) -> bool {
         let frame = self.tick_count().saturating_sub(1);
         let outlet = &self.damage_smoke.active[index];
-        if outlet.emitter.remaining != 0 {
+        let was_emitting = outlet.emitter.remaining != 0;
+        if was_emitting {
             let vent = &self.damage_smoke.vents[&outlet.kind];
             let owner = self.index_of(outlet.owner).filter(|&ui| {
                 let unit = self.units[ui];
                 unit.hp > 0
-                    && unit.kind == KIND_TANK
+                    && matches!(unit.kind, KIND_TANK | KIND_BASE)
                     && i64::from(unit.hp) * 1000
                         <= i64::from(vent.yellow) * i64::from(self.unit_max_hp(ui))
                     && self
@@ -341,7 +319,9 @@ impl Battle {
             &outlet.source.profile,
             &mut smoke.serial,
         );
-        if !alive {
+        // Release the owner when emission stops. Older puffs may still drift
+        // after a new hit starts another emitter for the same owner.
+        if was_emitting && outlet.emitter.remaining == 0 {
             smoke.attached.remove(&outlet.owner);
         }
         !alive
@@ -429,27 +409,58 @@ mod tests {
     }
 
     #[test]
-    fn starting_damage_uses_one_regular_emitter_without_a_hit() {
+    fn initial_health_does_not_emit_until_a_hit_crosses_a_band() {
+        for kind in [KIND_BASE, KIND_TANK] {
+            let mut b = vehicle();
+            b.units[0].kind = kind;
+            let max = b.unit_max_hp(0);
+            b.units[0].hp = max / 2;
+            let rng = b.scenario_rng.clone();
+            b.tick = 1;
+            b.visit_projectiles(0);
+            assert_eq!(b.scenario_rng, rng);
+            assert!(b.damage_smoke.active.is_empty());
+            assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
+            assert!(b.damage_smoke.active.is_empty());
+            let hit = b.units[0].hp - max / 4;
+            assert_eq!(b.power_damage(1, hit, 0, SIDE_ENEMY, true), hit);
+            assert_eq!(b.damage_smoke.active.len(), 1);
+            b.tick = 11;
+            b.visit_projectiles(0);
+            assert_eq!(b.damage_smoke().next().unwrap().owner, 1);
+        }
+    }
+
+    #[test]
+    fn repair_then_another_hit_restarts_smoke_while_previous_puffs_drift() {
         let mut b = vehicle();
-        let max = b.unit_max_hp(0);
-        let rng = b.scenario_rng.clone();
-        b.units[0].hp = max / 2 + 1;
-        b.seed_damage_smoke();
-        assert!(b.damage_smoke.active.is_empty());
-        assert_eq!(b.scenario_rng, rng);
-        b.units[0].hp = max / 2;
-        b.seed_damage_smoke();
-        b.seed_damage_smoke();
-        assert_eq!(b.damage_smoke.active.len(), 1);
-        assert!(b.damage_smoke().next().is_none());
+        let half = b.unit_max_hp(0) / 2;
+        assert_eq!(b.power_damage(1, half, 0, SIDE_ENEMY, true), half);
         b.tick = 1;
         b.visit_projectiles(0);
-        assert_eq!(b.damage_smoke().next().unwrap().owner, 1);
-        b.units[0].hp = max;
+        assert_eq!(b.damage_smoke().count(), 1);
+        assert!(b.heal_mobile(1, 1));
         b.tick = 2;
         b.visit_projectiles(0);
-        assert_eq!(b.damage_smoke.active[0].emitter.remaining, 0);
+        assert!(b.damage_smoke.attached.is_empty());
+        assert_eq!(b.damage_smoke().count(), 1);
+        b.tick = 3;
+        assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
+        assert_eq!(b.damage_smoke.active.len(), 2);
+        for tick in 3..=11 {
+            b.tick = tick;
+            b.visit_projectiles(0);
+        }
+        assert_eq!(b.damage_smoke().count(), 2);
+        for tick in 12..=220 {
+            b.tick = tick;
+            b.visit_projectiles(0);
+        }
+        assert_eq!(b.damage_smoke.active.len(), 1);
+        assert!(b.damage_smoke.attached.contains(&1));
         assert!(b.damage_smoke().next().is_some());
+        b.power_damage(1, half / 2, 0, SIDE_ENEMY, true);
+        assert_eq!(b.damage_smoke.active.len(), 1);
     }
 
     #[test]

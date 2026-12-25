@@ -9,7 +9,6 @@ mod bindings;
 pub(crate) use bindings::warhead_effects;
 mod construction;
 mod damage_fire;
-pub use damage_fire::damage_fire_types;
 pub use rera21_sim::battle::damage_fire::{DamageFireClip, DamageFireSample};
 mod sale;
 pub use sale::SaleCue;
@@ -857,6 +856,7 @@ pub struct BattleSession {
     sale_cues: Vec<SaleCue>,
     visuals: Vec<(CombatVisual, Option<String>, Option<debris::Loss>)>,
     damage_cues: Vec<DamageCue>,
+    damage_fire_types: Vec<String>,
     deployment_cues: Vec<DeploymentCue>,
     facility_cues: Vec<FacilityCue>,
     infiltration_cues: Vec<InfiltrationCue>,
@@ -951,6 +951,7 @@ impl Default for BattleSession {
             sale_cues: Vec::new(),
             visuals: Vec::new(),
             damage_cues: Vec::new(),
+            damage_fire_types: Vec::new(),
             deployment_cues: Vec::new(),
             facility_cues: Vec::new(),
             infiltration_cues: Vec::new(),
@@ -2722,11 +2723,16 @@ impl BattleSession {
         let mut harvest = Harvest::new(&req.ore).with_gems(&req.gem_cells);
         harvest.read_minerals(req.scenario.as_ref(), req.rules.as_ref(), req.campaign);
         harvest.bind_land(&mut prepared, req.scenario.as_ref(), req.rules.as_ref());
-        let vehicle_smoke = harvest.read_smoke(
+        let damage_fire_types = damage_fire::catalog(
+            profile.module.damage_fire_section,
+            req.scenario.as_ref(),
+            req.rules.as_ref(),
+        );
+        let damage_smoke = harvest.read_smoke(
             req.scenario.as_ref(),
             req.rules.as_ref(),
             rules.iter().flat_map(|r| r.iter())
-                .filter(|unit| unit.kind == rera21_sim::battle::KIND_TANK)
+                .filter(|unit| matches!(unit.kind, rera21_sim::battle::KIND_TANK | KIND_BASE))
                 .map(|unit| unit.id.as_str()),
         );
 
@@ -2960,7 +2966,7 @@ impl BattleSession {
                 }
             }
         }
-        for (name, vent) in vehicle_smoke {
+        for (name, vent) in damage_smoke {
             prepared.bind_damage_smoke(session_bindings.abilities.type_key_of(name), vent);
         }
         prepared.field_set_lighting(environment.map.state());
@@ -3154,7 +3160,6 @@ impl BattleSession {
 
         // Tick-0 arrivals may have added units — rebind sensors / rad flags once.
         session_bindings.rebind_roster(&mut prepared, rules.as_ref(), &unit_meta);
-        prepared.seed_damage_smoke();
         let (grow_tib, grow_vein) = if let Some(ref m) = mission {
             (m.tiberium_growth(), m.vein_growth())
         } else {
@@ -3192,6 +3197,7 @@ impl BattleSession {
         self.chute_cues.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
+        self.damage_fire_types = damage_fire_types;
         self.stock = stock;
         self.width = req.width;
         self.height = req.height;
@@ -9539,6 +9545,38 @@ mod tests {
             assert!(session.terrain_images().next().is_none());
             assert!(!session.can_attack_terrain(&[1], 4, 1, true));
             assert_eq!(session.terrain_attack_endpoint(1), None);
+        }
+    }
+
+    #[test]
+    fn fire_slots_follow_the_profile_across_restarts_and_failed_starts() {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["rules"] = rules_sections();
+        body["rules"]["AudioVisual"] = json!([["DamageFireTypes", "A, B,A"]]);
+        body["rules"]["General"] = json!([["DamageFireTypes", "C"]]);
+        for (id, expected) in [("ra2", vec!["A", "B", "A"]), ("yuri", vec!["C"])] {
+            body["profileId"] = json!(id);
+            assert!(matches!(
+                handle(&mut session, &body),
+                BattleResponse::State { .. }
+            ));
+            let mut clips = Vec::new();
+            session.configure_damage_fires(
+                |_, _| None,
+                |name| {
+                    clips.push(name.to_owned());
+                    DamageFireClip::default()
+                },
+                |_| Vec::new(),
+            );
+            assert_eq!(clips, expected);
+            body["profileId"] = json!("invalid");
+            assert!(matches!(
+                handle(&mut session, &body),
+                BattleResponse::Error { .. }
+            ));
+            assert!(session.damage_fire_types().eq(expected));
         }
     }
 

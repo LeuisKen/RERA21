@@ -1032,6 +1032,10 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
         index.insert(key.to_ascii_lowercase(), i);
     }
     for (key, value) in overlay {
+        // A zero-length fire list keeps the previously loaded vector.
+        if value.trim().is_empty() && key.eq_ignore_ascii_case("DamageFireTypes") {
+            continue;
+        }
         let lower = key.to_ascii_lowercase();
         if let Some(&at) = index.get(&lower) {
             target[at].1 = value.clone();
@@ -1093,6 +1097,11 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         base_index.insert(key.to_ascii_lowercase(), key.clone());
     }
 
+    let particle_systems = base_index
+        .get("particlesystems")
+        .and_then(|id| out.get(id))
+        .map(|entries| type_names_from_entries(entries))
+        .unwrap_or_default();
     let mut new_type_ids: HashSet<String> = HashSet::new();
 
     for (map_key, map_entries) in map {
@@ -1124,6 +1133,14 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
                 }
             }
         } else {
+            // A reloaded system reads its two identifiers from this layer.
+            // Numeric parameters still default to the previous values.
+            if particle_systems.contains(&lower) {
+                target.retain(|(key, _)| {
+                    !key.eq_ignore_ascii_case("HoldsWhat")
+                        && !key.eq_ignore_ascii_case("BehavesLike")
+                });
+            }
             merge_section_entries(target, map_entries);
         }
     }
@@ -2393,6 +2410,35 @@ mod tests {
         let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
         assert!(gems.is_empty());
         assert_eq!(ore, vec![[1, 1, 2, 15], [2, 1, 3, 15]]);
+    }
+
+    #[test]
+    fn map_system_sections_rebind_identifiers_but_keep_numeric_defaults() {
+        let base = ini_to_sections(&Ini::parse(
+            b"[ParticleSystems]\n0=Vent\n[Vent]\nHoldsWhat=Puff\nBehavesLike=Smoke\nSpawnFrames=10\n",
+        ).unwrap());
+        let map = ini_to_sections(&Ini::parse(b"[vent]\nParticleCap=7\n").unwrap());
+        let rules = apply_map_rules_overlay(base, &map);
+        assert_eq!(section_field(Some(&rules), "Vent", "SpawnFrames"), Some("10"));
+        assert_eq!(section_field(Some(&rules), "Vent", "ParticleCap"), Some("7"));
+        assert_eq!(section_field(Some(&rules), "Vent", "BehavesLike"), None);
+        assert_eq!(section_field(Some(&rules), "Vent", "HoldsWhat"), None);
+    }
+
+    #[test]
+    fn blank_fire_override_preserves_the_loaded_list_only() {
+        let mut entries = vec![
+            ("DamageFireTypes".into(), "A,B".into()),
+            ("Other".into(), "C".into()),
+        ];
+        merge_section_entries(&mut entries, &[
+            ("damagefiretypes".into(), " ".into()),
+            ("Other".into(), "".into()),
+        ]);
+        assert_eq!(entries[0].1, "A,B");
+        assert!(entries[1].1.is_empty());
+        merge_section_entries(&mut entries, &[("DamageFireTypes".into(), "D".into())]);
+        assert_eq!(entries[0].1, "D");
     }
 
     #[test]

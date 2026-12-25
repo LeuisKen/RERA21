@@ -115,7 +115,7 @@ pub fn accept_effects(
     for hit in snap.impacts {
         art.note_impact(lib, land, hit);
     }
-    art.update_damage_particles(lib, snap.units, snap.tick);
+    art.update_damage_sparks(snap.units, snap.tick);
 }
 
 /// Admit pulsed beams from a step snapshot without painting (fast-forward batches).
