@@ -1007,8 +1007,10 @@ fn compose_art(bw: usize, bh: usize, tile: &TmpTile, palette: &Palette) -> Resul
         );
     }
     let (color_left, color_right) = resolve_radar_colors(tile, &tile.pixels[..main_len], palette);
+    let mut image = Image::new(cw, ch, pixels);
+    image.index_coverage();
     Ok(Art {
-        image: Image::new(cw, ch, pixels),
+        image,
         depth: depth.into_boxed_slice(),
         ox,
         oy,

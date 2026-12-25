@@ -682,6 +682,44 @@ mod tests {
     }
 
     #[test]
+    fn cropped_map_rows_match_full_padding_for_clipping_lighting_and_fades() {
+        let mut raw = Image::new(17, 9, vec![]);
+        for y in 1..8 {
+            for x in y..17 - y {
+                let offset = (y * 17 + x) * 4;
+                let a = match y {
+                    3 if x != 8 => 0,
+                    5 => 255,
+                    _ => [0, 255, 82, 255][(x + y) % 4],
+                };
+                raw.pixels[offset..offset + 4].copy_from_slice(&[93, 112, 67, a]);
+            }
+        }
+        let mut cached = raw.clone();
+        cached.index_coverage();
+        assert_eq!(cached.covered_span(0, 0, 17), (0, 0));
+        assert_eq!(cached.covered_span(3, 0, 17), (8, 9));
+        for x in -17..22 {
+            for y in [-7, -1, 0, 6, 10] {
+                let render = |image: &Image| {
+                    let mut c = Canvas {
+                        labels: Default::default(),
+                        w: 22,
+                        h: 11,
+                        pixels: [45, 73, 151, 255].repeat(22 * 11),
+                    };
+                    c.blit(image, x, y);
+                    c.blit_gain(image, x - 1, y, [4000, 5070, 1040]);
+                    c.blit_gain(image, x + 1, y - 2, [5070, 4096, 1800]);
+                    c.blit_faded(image, x + 1, y + 1, [4096; 3], 127);
+                    c.pixels
+                };
+                assert_eq!(render(&cached), render(&raw), "clipped at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn indexed_transparency_preserves_empty_rows_single_pixels_and_clipped_edges() {
         let mut image = Image::new(7, 4, vec![]);
         for (i, alpha) in [(7, 255), (10, 128), (13, 1), (19, 255), (21, 33), (26, 128)] {
