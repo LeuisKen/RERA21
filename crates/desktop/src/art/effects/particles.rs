@@ -383,9 +383,8 @@ impl Clouds {
             started: now,
             band: None,
         });
-        // Loading a map with reduced Strength is not a damage event. Admit
-        // the emitter on a hit and keep it alive through the damaged band.
-        let band = band.filter(|_| unit.hp < state.hp || state.band.is_some());
+        // Building smoke follows the current band, including on first sight.
+        // Sparks still require an observed hit. Vehicle smoke lives in the battle.
         let mut offset = plan.offset;
         if unit.kind == KIND_BUILDING {
             offset.1 -= 15;
@@ -779,8 +778,18 @@ mod tests {
     #[test]
     #[ignore = "requires RERA21_GAME_ROOT with the player's mounted game data"]
     fn mounted_damage_and_trails_use_real_sheets_and_survive_redraw() {
+        check_damage_particles("yuri");
+    }
+
+    #[test]
+    #[ignore = "requires RERA21_GAME_ROOT with the player's mounted RA2 data"]
+    fn mounted_ra2_damage_particles() {
+        check_damage_particles("ra2");
+    }
+
+    fn check_damage_particles(profile: &str) {
         let root = std::env::var_os("RERA21_GAME_ROOT").expect("set RERA21_GAME_ROOT");
-        let lib = Library::open(&[root.into()], "yuri").unwrap();
+        let lib = Library::open(&[root.into()], profile).unwrap();
         let mut art = Art::bare_beams_host();
         art.enable_effect_report();
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
@@ -791,7 +800,8 @@ mod tests {
         let mut unit = power_plant();
         unit.hp = 350;
         art.update_damage_particles(&lib, std::slice::from_ref(&unit), 0);
-        assert!(art.effects.particles.puffs.is_empty());
+        assert_eq!(art.effects.particles.puffs.len(), 1);
+        assert!(art.effects.particles.sparks.is_empty());
         unit.hp = 300;
         for _ in 0..2 {
             art.update_damage_particles(&lib, std::slice::from_ref(&unit), 1);

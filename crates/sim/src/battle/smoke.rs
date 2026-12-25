@@ -237,12 +237,37 @@ impl Battle {
         }
     }
 
+    /// Initialize pre-damaged vehicles once after placement, type binding and
+    /// tick-zero arrivals. No damage event or camera visit is needed.
+    pub fn seed_damage_smoke(&mut self) {
+        if self.damage_smoke.vents.is_empty() {
+            return;
+        }
+        let mut damaged: Vec<_> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(ui, unit)| {
+                unit.kind == KIND_TANK && unit.hp > 0 && unit.hp < self.unit_max_hp(*ui)
+            })
+            .map(|(ui, _)| (self.agents[ui].activation, ui))
+            .collect();
+        damaged.sort_unstable();
+        for (_, ui) in damaged {
+            self.start_damage_smoke(ui, None, self.units[ui].hp);
+        }
+    }
+
     /// A hit may cross both thresholds, but a vehicle has one smoke slot.
     /// Spark bursts have their own independent trigger.
     pub(super) fn observe_damage_smoke(&mut self, ui: usize, before: i32, after: i32) {
         if after <= 0 || after >= before || self.damage_smoke.vents.is_empty() {
             return;
         }
+        self.start_damage_smoke(ui, Some(before), after);
+    }
+
+    fn start_damage_smoke(&mut self, ui: usize, before: Option<i32>, after: i32) {
         let unit = self.units[ui];
         if unit.kind != KIND_TANK || self.damage_smoke.attached.contains(&unit.id) {
             return;
@@ -256,7 +281,7 @@ impl Battle {
         let max = i64::from(self.unit_max_hp(ui));
         let crosses = |level: u16| {
             let limit = i64::from(level) * max;
-            i64::from(before) * 1000 > limit && i64::from(after) * 1000 <= limit
+            i64::from(after) * 1000 <= limit && before.is_none_or(|hp| i64::from(hp) * 1000 > limit)
         };
         if !(crosses(vent.yellow) || crosses(vent.red)) || self.is_submerged(unit.id) {
             return;
@@ -401,6 +426,30 @@ mod tests {
             },
         );
         battle
+    }
+
+    #[test]
+    fn starting_damage_uses_one_regular_emitter_without_a_hit() {
+        let mut b = vehicle();
+        let max = b.unit_max_hp(0);
+        let rng = b.scenario_rng.clone();
+        b.units[0].hp = max / 2 + 1;
+        b.seed_damage_smoke();
+        assert!(b.damage_smoke.active.is_empty());
+        assert_eq!(b.scenario_rng, rng);
+        b.units[0].hp = max / 2;
+        b.seed_damage_smoke();
+        b.seed_damage_smoke();
+        assert_eq!(b.damage_smoke.active.len(), 1);
+        assert!(b.damage_smoke().next().is_none());
+        b.tick = 1;
+        b.visit_projectiles(0);
+        assert_eq!(b.damage_smoke().next().unwrap().owner, 1);
+        b.units[0].hp = max;
+        b.tick = 2;
+        b.visit_projectiles(0);
+        assert_eq!(b.damage_smoke.active[0].emitter.remaining, 0);
+        assert!(b.damage_smoke().next().is_some());
     }
 
     #[test]

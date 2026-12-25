@@ -1139,11 +1139,10 @@ impl Art {
             return;
         }
         if self.effects.fires.is_none() {
-            let names = self
-                .rules
-                .get("General", "DamageFireTypes")
-                .unwrap_or("")
-                .to_owned();
+            let names = rera21_match::battle::damage_fire_types(|section, key| {
+                self.rules.get(section, key)
+            })
+            .to_owned();
             let sprites = rera21_match::rules::general_animations("DamageFireTypes", &names)
                 .map(|name| self.clip(lib, name))
                 .collect();
