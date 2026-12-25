@@ -981,6 +981,69 @@ mod tests {
     }
 
     #[test]
+    fn deployed_unit_uses_the_destination_loss_profile() {
+        let mut start = start_with_mcv(240);
+        start["units"][0]["side"] = json!(1);
+        start["units"][1] = json!({"id":2,"side":0,"kind":1,"x":7,"y":3,"hp":240});
+        start["rules"]["HTK"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["Primary", "Cannon"]));
+        start["rules"]["Cannon"] = json!([
+            ["Damage", "2000"],
+            ["Range", "8"],
+            ["ROF", "80"],
+            ["Projectile", "Shell"],
+            ["Warhead", "Payload"]
+        ]);
+        start["rules"]["Shell"] = json!([["Arcing", "no"]]);
+        start["rules"]["Payload"] = json!([[
+            "Verses",
+            "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"
+        ]]);
+        let mut session = BattleSession::new();
+        assert!(matches!(
+            handle(&mut session, &start),
+            BattleResponse::State { .. }
+        ));
+        session.configure_combat_losses(|id, _| {
+            let mut profile = rera21_sim::combat::debris::Profile::default();
+            if id == "GACNST" {
+                profile.explosions = 1;
+                profile.explosions_ticks = vec![1];
+                profile.min = 1;
+                profile.max = 2;
+                profile.pieces.push(rera21_sim::combat::debris::Launch::shp(
+                    15000, 3500, 900, None,
+                ));
+            }
+            profile
+        });
+        let battle = session.battle.as_mut().unwrap();
+        assert!(battle.set_skirmish_teams(&[(0, 0), (1, 1)]));
+        deploy_ai_vehicle(
+            battle,
+            session.rules.as_ref().unwrap(),
+            &mut session.unit_meta,
+            1,
+            1,
+        );
+        assert_eq!(battle.structure_size(1), Some((4, 4)));
+        handle(&mut session, &json!({"op":"attack","ids":[2],"target":1}));
+        handle(&mut session, &json!({"op":"step","ticks":8}));
+        let (_, kind, loss) = session
+            .drain_combat_effects()
+            .find(|(e, _, _)| {
+                e.target == 1 && e.kind == rera21_sim::battle::CombatVisualKind::BuildingDeath
+            })
+            .expect("yard destruction");
+        assert_eq!(kind.as_deref(), Some("GACNST"));
+        let loss = loss.unwrap();
+        assert_eq!(loss.bursts.len(), 16);
+        assert_eq!(loss.pieces.len(), 1);
+    }
+
+    #[test]
     fn unfold_reads_the_destination_structure_octant_for_immediate_and_delayed_orders() {
         for (initial, delay) in [(32, 0), (0, 6), (160, 25)] {
             let mut start = start_with_mcv(240);
