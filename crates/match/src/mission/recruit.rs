@@ -41,6 +41,9 @@ struct TeamSpec {
     base_defense: bool,
     /// TeamType.Autocreate=yes — factory/recruit path after action 13.
     autocreate: bool,
+    /// TeamType `Waypoint` center in leptons. Recruitment takes the nearest
+    /// eligible member for each TaskForce slot.
+    origin: Option<[i32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +114,8 @@ pub(super) struct Recruiter {
     scratch_picks: Vec<u32>,
     /// Live roster buckets, ordered by id and reused across simulation steps.
     candidates: HashMap<(usize, u32), Vec<u32>>,
+    /// Reused `(distance, id)` ranking buffer for waypoint teams.
+    scratch_ranked: Vec<(u64, u32)>,
     scratch_queue: Vec<String>,
     /// Aggregated missing TaskForce `(type_idx, count)` for production houses.
     production_needs: Vec<(u32, u16)>,
@@ -160,6 +165,7 @@ impl Recruiter {
         // House AI loads triggers next so condition objects share this type_index.
         let ai = HouseAi::new(sections, rule_sections, &mut type_index, &mut type_names);
 
+        let waypoints = read_waypoint_cells(&index);
         let mut teams = HashMap::new();
         if let Some(list) = index.get("TeamTypes") {
             for (_, id) in list {
@@ -203,6 +209,10 @@ impl Recruiter {
                 let autocreate = entry(entries, "Autocreate")
                     .map(parse_bool_flag)
                     .unwrap_or(false);
+                let origin = entry(entries, "Waypoint")
+                    .and_then(super::parse_alpha_waypoint)
+                    .and_then(|wp| waypoints.get(&wp))
+                    .map(|&(x, y)| [x.saturating_mul(256), y.saturating_mul(256)]);
                 teams.insert(
                     key,
                     TeamSpec {
@@ -214,6 +224,7 @@ impl Recruiter {
                         recruiter,
                         base_defense,
                         autocreate,
+                        origin,
                     },
                 );
             }
@@ -238,6 +249,7 @@ impl Recruiter {
             team_total_scratch: Vec::new(),
             team_defense_scratch: Vec::new(),
             scratch_picks: Vec::new(),
+            scratch_ranked: Vec::new(),
             candidates: HashMap::new(),
             scratch_queue: Vec::new(),
             production_needs: Vec::new(),
@@ -1110,17 +1122,21 @@ impl Recruiter {
                 let _ = self.pop_waiting_front();
                 continue;
             };
-            let (full, recruiter) = (spec.full, spec.recruiter);
+            let (full, recruiter, origin) = (spec.full, spec.recruiter, spec.origin);
             let mut remaining = remaining_from_task_force(&spec.task_force);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
+            let mut ranked = std::mem::take(&mut self.scratch_ranked);
             picks.clear();
             self.pick_candidates(
+                battle,
                 scripted,
                 house_slot,
+                origin,
                 (&remaining, &[]),
-                &mut picks,
+                (&mut picks, &mut ranked),
             );
+            self.scratch_ranked = ranked;
             apply_picks_to_remaining(&mut remaining, &picks, &self.unit_types);
             let complete = remaining.iter().all(|&(_, c)| c == 0);
             let can_start_now = complete || (!full && !picks.is_empty());
@@ -1199,16 +1215,20 @@ impl Recruiter {
                 self.remove_request(idx);
                 continue;
             };
-            let (full, recruiter) = (spec.full, spec.recruiter);
+            let (full, recruiter, origin) = (spec.full, spec.recruiter, spec.origin);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
+            let mut ranked = std::mem::take(&mut self.scratch_ranked);
             picks.clear();
             self.pick_candidates(
+                battle,
                 scripted,
                 house_slot,
+                origin,
                 (&self.requests[idx].remaining, &self.requests[idx].pending),
-                &mut picks,
+                (&mut picks, &mut ranked),
             );
+            self.scratch_ranked = ranked;
             for i in 0..picks.len() {
                 let id = picks[i];
                 let Some(&type_idx) = self.unit_types.get(&id) else {
@@ -1296,23 +1316,46 @@ impl Recruiter {
 
     fn pick_candidates(
         &self,
+        battle: &Battle,
         scripted: &Teams,
         house_slot: usize,
+        origin: Option<[i32; 2]>,
         slots: (&[(u32, u16)], &[u32]),
-        out: &mut Vec<u32>,
+        buffers: (&mut Vec<u32>, &mut Vec<(u64, u32)>),
     ) {
         let (remaining, already) = slots;
+        let (out, ranked) = buffers;
         // TaskForce slots are already merged by type. Each bucket is in
         // roster order. Reservations may change between consecutive claims.
         for &(kind, count) in remaining {
             if count == 0 { continue; }
-            let Some(ids) = self.candidates.get(&(house_slot, kind)) else { continue };
-            let eligible = ids.iter().copied().filter(|id| {
+            let Some(bucket) = self.candidates.get(&(house_slot, kind)) else { continue };
+            let eligible = bucket.iter().copied().filter(|id| {
                 !self.reserved.contains_key(id) && !scripted.busy(*id) && !already.contains(id)
             });
-            out.extend(eligible.take(usize::from(count)));
+            let want = usize::from(count);
+            let Some(center) = origin else {
+                out.extend(eligible.take(want));
+                continue;
+            };
+            // A waypoint team takes the members closest to it. Positions are
+            // read only here, and equal distances fall back to roster order.
+            ranked.clear();
+            ranked.extend(eligible.map(|id| {
+                let at = battle.surface_position(id).map(|(p, _)| [p[0], p[1]]);
+                (at.map_or(u64::MAX, |at| distance_squared(at, center)), id)
+            }));
+            let take = want.min(ranked.len());
+            if take == 0 {
+                continue;
+            }
+            if take < ranked.len() {
+                ranked.select_nth_unstable(take - 1);
+            }
+            ranked[..take].sort_unstable();
+            out.extend(ranked[..take].iter().map(|&(_, id)| id));
         }
-        if remaining.len() > 1 {
+        if remaining.len() > 1 || origin.is_some() {
             out.sort_unstable();
         }
     }
@@ -1363,6 +1406,28 @@ impl Recruiter {
         self.type_index.insert(key, idx);
         Some(idx)
     }
+}
+
+fn distance_squared(a: [i32; 2], b: [i32; 2]) -> u64 {
+    let dx = u64::from(a[0].abs_diff(b[0]));
+    let dy = u64::from(a[1].abs_diff(b[1]));
+    dx * dx + dy * dy
+}
+
+/// `[Waypoints]` number → cell, with the same `y * 1000 + x` encoding as the
+/// trigger scheduler.
+fn read_waypoint_cells(index: &SectionIndex<'_>) -> HashMap<u32, (i32, i32)> {
+    let mut cells = HashMap::new();
+    for (k, v) in index.get("Waypoints").unwrap_or_default() {
+        let (Ok(number), Ok(cell)) = (k.trim().parse::<u32>(), v.trim().parse::<i32>()) else {
+            continue;
+        };
+        if cell < 0 {
+            continue;
+        }
+        cells.insert(number, (cell % 1000, cell / 1000));
+    }
+    cells
 }
 
 fn remaining_from_task_force(entries: &[TaskEntry]) -> Vec<(u32, u16)> {
@@ -1735,6 +1800,38 @@ mod tests {
         rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
         assert_eq!(teams.members_for_flash("allyTeam"), [1, 2, 3]);
         assert!(!teams.busy(4));
+    }
+
+    /// An opening team made by CreateTeam must take the members standing at its
+    /// waypoint. Taking the lowest ids instead scripts units elsewhere on the map,
+    /// so the guards at the gate never deploy.
+    #[test]
+    fn waypoint_teams_recruit_the_nearest_members_and_keep_roster_order_on_ties() {
+        let mut secs = catalog_two_houses(false, 1);
+        secs.insert("Waypoints".into(), vec![("1".into(), "3010".into())]);
+        secs.get_mut("allyTeam").unwrap().push(("Waypoint".into(), "B".into()));
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        for id in 3..=5 {
+            owners.insert(id, 0);
+        }
+        // Waypoint B is cell (10, 3). Ids 1 and 2 are far away; 3 and 5 are
+        // equally close (one cell west / east), and 4 is the closest.
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 9, 3),
+            unit(4, SIDE_PLAYER, KIND_INFANTRY, 10, 3),
+            unit(5, SIDE_PLAYER, KIND_INFANTRY, 11, 3),
+        ]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.members_for_flash("allyTeam"), [3, 4]);
+        for id in [1, 2, 5] {
+            assert!(!teams.busy(id), "unit {id} should stay out of the team");
+        }
     }
 
     #[test]
