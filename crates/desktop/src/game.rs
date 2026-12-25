@@ -1449,6 +1449,25 @@ impl Game {
         self.handle_return_to_menu();
     }
 
+    fn crate_destination(
+        &self,
+        land: &Terrain,
+        session: &BattleSession,
+        cam: (i32, i32),
+        point: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        if self.input.mode != crate::input::Mode::Normal
+            || self.input.has_pointer_override()
+            || session.live_crates().is_empty()
+            || field_endpoint(point) != point
+            || self.fog.opaque_at(point.0, point.1)
+        {
+            return None;
+        }
+        let world = screen_to_world(cam, point.0, point.1);
+        self.decor.as_ref()?.crate_at(land, session, world)
+    }
+
     fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
         self.nav.interrupt();
         let input_at = self.cfg.frames.map(|_| std::time::Instant::now());
@@ -1477,14 +1496,23 @@ impl Game {
             };
             // Ground orders stay on playable cells; unit/building picks use feet
             // via Input::release (roof in view with foundation in B still hits).
-            let surface = if field_endpoint((px, py)) == (px, py) {
+            let sprite_hit = self.painted_at(x, y);
+            let surface = if field_endpoint((px, py)) != (px, py) {
+                None
+            } else if !ctrl
+                && !self.input.selected.is_empty()
+                && let Some(xy) = self.crate_destination(land, session, cam, (x, y))
+                && let BattleResponse::State { units, .. } = state
+                && scene::selection_has_mobile(&self.input.selected, units)
+                && crate::input::press_target((x, y), state, poses, session, land, sprite_hit, cam)
+                    .is_none()
+            {
+                Some(crate::terrain::SurfaceCell { xy, lift: 0 })
+            } else {
                 land.pointer_cell(wx, wy, session)
                     .filter(|c| land.in_playable(c.xy.0, c.xy.1))
-            } else {
-                None
             };
             let cell = surface.map(|c| c.xy);
-            let sprite_hit = self.painted_at(x, y);
             let intent = self.input.release(x, y, shift, ctrl, state, poses, surface, session, land, sprite_hit);
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
@@ -1866,7 +1894,10 @@ impl Game {
             return Icon::Blocked;
         }
         let (wx, wy) = screen_to_world(cam, x, y);
-        match land.pick_surface(wx, wy, session) {
+        let cell = self
+            .crate_destination(land, session, cam, (x, y))
+            .or_else(|| land.pick_surface(wx, wy, session));
+        match cell {
             Some((cx,cy)) if land.in_playable(cx,cy) => {
                 if let Some(in_reach) = session.terrain_attack_reach(&self.input.selected, cx, cy) {
                     Icon::attack(in_reach)
