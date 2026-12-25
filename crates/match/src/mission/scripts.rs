@@ -24,6 +24,8 @@ const LOAD_TIMEOUT_TICKS: u32 = TICKS_PER_SECOND.saturating_mul(30);
 /// TODO(compat): when house aiTriggerDifficulty is visible here, lobby native uses 1 tick.
 const DEPLOY_RETRY_TICKS: u32 = 15;
 const ATTACK_MISS_WAIT: u32 = 1;
+/// Pause before looking again for a way into, or a shot at, the named building.
+const ENGAGE_RETRY_TICKS: u32 = TICKS_PER_SECOND;
 /// AssignMission refresh interval (native TeamClass ~15 ticks).
 const ASSIGN_REFRESH_TICKS: u32 = TICKS_PER_SECOND;
 
@@ -207,6 +209,9 @@ enum Phase {
         waited: u32,
         issued: bool,
     },
+    /// Enter or attack one building until it is gone or nobody is left outside.
+    /// `rest` spaces out retries for members that found nothing to do there.
+    Engaging { target: u32, rest: u32 },
     /// AssignMission (11): terminal line; refresh idle bound members every 15 ticks.
     Assigning { mission: i32, waited: u32 },
     /// Unload (8): retry until cabins empty, then apply snapshotted policy.
@@ -1290,6 +1295,29 @@ impl Teams {
                     return false;
                 }
             },
+            Phase::Engaging { target, rest } => {
+                // Members in their seats stay on the team for the lines that follow.
+                let more = target_alive(battle, target)
+                    && self.load_members(group_id)
+                    && team_leader(battle, &self.scratch_members).is_some();
+                let rest = if !more || rest > 0 {
+                    rest.saturating_sub(1)
+                } else if battle.script_engage_structure(side, &self.scratch_members, target) {
+                    0
+                } else {
+                    ENGAGE_RETRY_TICKS
+                };
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.phase = if more {
+                        Phase::Engaging { target, rest }
+                    } else {
+                        Phase::JumpPending {
+                            index: index.saturating_add(1),
+                        }
+                    };
+                }
+                return false;
+            }
             Phase::Assigning { mission, waited } => {
                 let next = waited.saturating_add(1);
                 if next >= ASSIGN_REFRESH_TICKS {
@@ -1826,13 +1854,15 @@ impl Teams {
                 .map(|(id, _, _)| id);
                 self.scratch_members = members;
                 if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Attacking {
-                        target,
-                        waited: 0,
-                        issued: false,
+                    // A line without a target still takes its visit.
+                    g.phase = match target {
+                        Some(target) => Phase::Engaging { target, rest: 0 },
+                        None => Phase::JumpPending {
+                            index: index.saturating_add(1),
+                        },
                     };
                 }
-                true
+                target.is_some()
             }
             ACT_FOLLOW_FRIENDLIES | ACT_SCOUT => {
                 // Per-member destinations (native Follow/Scout MoveTask per unit).
@@ -3008,8 +3038,13 @@ pub(super) fn team_anchor(battle: &Battle, members: &[u32]) -> (i32, i32) {
     first_living_cell(battle, members).unwrap_or((0, 0))
 }
 
-/// First living on-map member cell (CenterViewOnTeam leader tile).
+/// Cell of the first living on-map member (CenterViewOnTeam leader tile).
 fn first_living_cell(battle: &Battle, members: &[u32]) -> Option<(i32, i32)> {
+    team_leader(battle, members).map(|(_, x, y)| (x, y))
+}
+
+/// First living on-map member, as `(id, x, y)`. The team acts for its house.
+pub(super) fn team_leader(battle: &Battle, members: &[u32]) -> Option<(u32, i32, i32)> {
     let units = battle.units();
     for &id in members {
         if battle.is_carried(id) {
@@ -3017,7 +3052,7 @@ fn first_living_cell(battle: &Battle, members: &[u32]) -> Option<(i32, i32)> {
         }
         if let Ok(i) = units.binary_search_by_key(&id, |u| u.id) {
             if units[i].hp > 0 {
-                return Some((units[i].x, units[i].y));
+                return Some((id, units[i].x, units[i].y));
             }
         }
     }
@@ -5109,6 +5144,127 @@ mod tests {
             occupier: true,
             ..rera21_sim::battle::Quarters::default()
         }
+    }
+
+    /// Building 10 belongs to the civilian house 7, on the neutral side.
+    fn named_building(side: u8, kind: u8, members: u32) -> (Teams, u32, Battle) {
+        let mut teams = Teams::new(&sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "46,131072"), ("1", "39,2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]));
+        let group = teams.start("tm", side);
+        let mut units: Vec<_> = (1..=members)
+            .map(|id| unit(id, side, kind, 1 + id as i32, 8))
+            .collect();
+        units.push(unit(10, SIDE_NEUTRAL, KIND_BASE, 4, 4));
+        units.push(unit(20, SIDE_PLAYER, KIND_INFANTRY, 30, 30));
+        let mut battle = campaign_battle(units);
+        battle.configure_mission_houses(Some(0), [(7, 7), (7, 5)]);
+        battle.configure_mission_sight(false, [7]);
+        battle.assign_mission_house(10, 7);
+        assert!(battle.configure_quarters(10, quarters_building(2)));
+        for id in 1..=members {
+            teams.attach(group, id);
+        }
+        (teams, group, battle)
+    }
+
+    fn step_named(teams: &mut Teams, battle: &mut Battle, locals: &mut HashMap<u32, bool>) {
+        let (by_id, pop, keys) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (mut owners, mut cues, mut cue_seq) = (HashMap::new(), Vec::new(), 0);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut fx = ScriptFx {
+            owner_by_unit: &mut owners,
+            flashes: &mut flashes,
+            cues: &mut cues,
+            cue_seq: &mut cue_seq,
+            tick: battle.tick_count(),
+            house_by_id: &by_id,
+            house_pop_index: &pop,
+            player_keys: &keys,
+            ally_keys: &keys,
+            deploy: None,
+            support: None,
+        };
+        teams.tick_with_targets(battle, locals, &HashMap::from([(10, 0)]), &mut fx);
+        battle.tick();
+    }
+
+    #[test]
+    fn a_house_seats_its_own_people_in_the_building_its_script_names() {
+        // The civilians are declared allies of the player and stand on that
+        // side. Their building does not.
+        let (mut teams, group, mut battle) = named_building(SIDE_ALLY, KIND_INFANTRY, 3);
+        for id in 1..=3 {
+            battle.assign_mission_house(id, 7);
+            assert!(battle.configure_quarters(id, quarters_occupier()));
+        }
+        let mut locals = HashMap::new();
+        for _ in 0..200 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        // Two seats, so one member waits outside with the line still open.
+        assert_eq!(battle.passengers().filter(|p| p.0 == 10).count(), 2);
+        assert!(teams.group_alive(group) && !locals.contains_key(&2));
+        let building = battle.units().iter().find(|u| u.id == 10).unwrap();
+        assert_eq!(building.side, SIDE_NEUTRAL);
+        assert_eq!(battle.mission_house(10), Some(7));
+
+        // Losing the building ends the line for whoever is left.
+        battle.scenario_damage(4, 4, i32::MAX);
+        for _ in 0..4 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert_eq!(locals.get(&2), Some(&true));
+        assert!(!teams.groups.contains_key(&group));
+    }
+
+    #[test]
+    fn an_interrupted_member_goes_back_to_the_named_building() {
+        let (mut teams, _, mut battle) = named_building(SIDE_ALLY, KIND_INFANTRY, 1);
+        battle.assign_mission_house(1, 7);
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        let mut locals = HashMap::new();
+        step_named(&mut teams, &mut battle, &mut locals);
+        assert_eq!(battle.garrison_target_of(1), Some(10));
+        battle.script_stop(SIDE_ALLY, &[1]);
+        assert_eq!(battle.garrison_target_of(1), None);
+        for _ in 0..200 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert!(battle.is_carried(1));
+        assert_eq!(locals.get(&2), Some(&true));
+    }
+
+    #[test]
+    fn a_hostile_team_attacks_the_civilian_building_its_script_names() {
+        let (mut teams, _, mut battle) = named_building(SIDE_ENEMY, KIND_TANK, 2);
+        for id in 1..=2 {
+            battle.assign_mission_house(id, 5);
+        }
+        let full = battle.units().iter().find(|u| u.id == 10).unwrap().hp;
+        let mut locals = HashMap::new();
+        for _ in 0..200 {
+            battle.tick();
+        }
+        let hp = |b: &Battle| b.units().iter().find(|u| u.id == 10).map_or(0, |u| u.hp);
+        assert_eq!(hp(&battle), full, "no unit picks a civilian target");
+        for _ in 0..200 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert!(hp(&battle) < full);
+        // An alliance declared by the attackers ends it.
+        battle.set_house_alliance(5, 7, true);
+        for _ in 0..5 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        let held = hp(&battle);
+        for _ in 0..100 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert_eq!(hp(&battle), held);
     }
 
     #[test]

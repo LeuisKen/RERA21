@@ -97,7 +97,9 @@ impl Battle {
                     self.units[ui].side == self.units[hi].side && self.wing_designation(hi, ti)
                 });
         }
-        self.forced_designation(ui, ti) || self.answers_fire(ui, ti)
+        self.forced_designation(ui, ti)
+            || self.answers_fire(ui, ti)
+            || self.objective_designation(ui, ti)
     }
 
     /// Return fire names one attacker. It never extends to its neighbors.
@@ -107,6 +109,16 @@ impl Battle {
             && self.units[ti].hp > 0
             && matches!(self.agents[ui].order, Order::Attack { target } | Order::Guard { target }
                 if target == self.units[ti].id)
+    }
+
+    /// Holds for the ordered building alone, and only while the team's house
+    /// has not declared its owner an ally.
+    fn objective_designation(&self, ui: usize, ti: usize) -> bool {
+        self.agents[ui].explicit_fire == Some(super::ExplicitFire::Objective)
+            && !self.agents[ui].retaliate
+            && matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
+            && self.units[ti].hp > 0
+            && !self.declared_ally(ui, ti)
     }
 
     pub(super) fn forced_designation(&self, ui: usize, ti: usize) -> bool {

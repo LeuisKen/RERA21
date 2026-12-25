@@ -105,8 +105,17 @@ impl Battle {
     fn infiltration_pair(&self, id: u32, target: u32) -> Option<(usize, usize)> {
         let ui = self.index_of(id)?;
         let ti = self.index_of(target)?;
-        (self.winner.is_none() && self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti))
-            .then_some((ui, ti))
+        (self.player_controls_at(ui) && self.can_spy_on(ui, ti)).then_some((ui, ti))
+    }
+
+    fn can_spy_on(&self, ui: usize, ti: usize) -> bool {
+        self.winner.is_none() && self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti)
+    }
+
+    /// A team's spy uses the same visit as one sent by the player.
+    pub(super) fn begin_spy_visit(&mut self, ui: usize, ti: usize) -> bool {
+        self.can_spy_on(ui, ti)
+            && self.commit_engineer_approach(self.units[ui].id, self.units[ti].id, ui, ti)
     }
 
     /// Order a living player spy to infiltrate a hostile spyable building.
@@ -353,12 +362,9 @@ impl Battle {
         true
     }
 
-    fn infiltrate_spy_ok(&self, ui: usize) -> bool {
-        if !self.player_controls_at(ui) {
-            return false;
-        }
+    pub(super) fn infiltrate_spy_ok(&self, ui: usize) -> bool {
         let u = self.units[ui];
-        if u.kind != KIND_INFANTRY {
+        if u.hp <= 0 || u.kind != KIND_INFANTRY {
             return false;
         }
         if !self.agents[ui]
@@ -1805,6 +1811,49 @@ mod tests {
             .building_pulses()
             .iter()
             .any(|p| matches!(p, BuildingPulse::Repaired { building: 2, actor: 1 })));
+    }
+
+    #[test]
+    fn a_team_sends_its_spy_in_and_its_engineer_to_claim() {
+        let quarters = |infiltrate, spyable| crate::battle::Quarters {
+            infiltrate,
+            spyable,
+            ..Default::default()
+        };
+        let mut b = Battle::new(
+            12,
+            6,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_BASE, 2, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 3),
+                u(4, SIDE_NEUTRAL, KIND_BASE, 8, 3),
+            ],
+            open_map(12, 6),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters(true, false)));
+        assert!(b.configure_quarters(2, quarters(false, true)));
+        mark_engineer(&mut b, 3);
+        mark_capturable(&mut b, 4);
+        assert!(!b.can_infiltrate(1, 2), "only its own house commands it");
+        assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
+        assert!(b.script_engage_structure(SIDE_ENEMY, &[3], 4));
+        b.tick_engineers();
+        assert!(b.building_pulses().iter().any(|p| matches!(
+            p,
+            BuildingPulse::Infiltrated {
+                building: 2,
+                actor: 1,
+                side: SIDE_ENEMY
+            }
+        )));
+        assert_eq!(
+            b.units().iter().find(|u| u.id == 4).unwrap().side,
+            SIDE_ENEMY
+        );
+        let mut sent = b.units().iter().filter(|u| u.id % 2 == 1);
+        assert!(sent.all(|u| u.hp <= 0));
     }
 
     #[test]

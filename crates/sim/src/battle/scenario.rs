@@ -283,6 +283,76 @@ impl Battle {
         })
     }
 
+    /// Whether a script line that names a building type may send `member`'s team
+    /// to `target`. Declared allies are left out, except passive owners: that is
+    /// how a map sends its own civilians indoors.
+    pub fn script_structure_open(&self, member: u32, target: u32) -> bool {
+        let (Some(i), Some(ti)) = (self.index_of(member), self.index_of(target)) else {
+            return false;
+        };
+        self.units[ti].hp > 0
+            && self.units[ti].kind == KIND_BASE
+            && (self.passive_owner(ti) || !self.declared_ally(i, ti))
+    }
+
+    /// Send a team at one building. Occupiers take a free seat, spies slip in,
+    /// engineers claim it, and the others attack it unless their house is
+    /// allied to the owner. Members already under way keep their orders, so
+    /// this can run every step.
+    /// Returns whether everyone on the field has something to do.
+    pub fn script_engage_structure(&mut self, side: u8, ids: &[u32], target: u32) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
+        }
+        let mut all = true;
+        for &id in ids {
+            let Some(ti) = self.index_of(target).filter(|&ti| self.units[ti].hp > 0) else {
+                return false;
+            };
+            let Some(i) = self.index_of(id) else { continue };
+            let u = self.units[i];
+            if u.side != side || u.hp <= 0 {
+                continue;
+            }
+            let a = &self.agents[i];
+            if matches!(a.order, Order::Attack { .. })
+                || a.garrison_target == Some(target)
+                || a.engineer_target == Some(target)
+            {
+                continue;
+            }
+            all &= (!self.player_controls_at(i) && self.enter_objective(i, ti))
+                || self.attack_objective(i, ti);
+        }
+        all
+    }
+
+    fn enter_objective(&mut self, i: usize, ti: usize) -> bool {
+        let target = self.units[ti].id;
+        if (self.same_owner(i, ti) || self.passive_owner(ti))
+            && self.script_garrison(self.units[i].id, target)
+        {
+            return true;
+        }
+        self.begin_spy_visit(i, ti)
+            || (self.engineer_can_claim(i, ti) && self.begin_engineer_contact(i, ti, true))
+    }
+
+    fn attack_objective(&mut self, i: usize, ti: usize) -> bool {
+        if self.declared_ally(i, ti) || !(self.can_engage_target(i, ti) || self.c4_pair(i, ti)) {
+            return false;
+        }
+        self.order_ids.clear();
+        self.order_ids.push(self.units[i].id);
+        self.cancel_boarding_for_orders();
+        super::turret::cancel_body_turning(&mut self.agents[i].body);
+        self.assign_explicit_attack(i, self.units[ti].id);
+        if !self.hostile_contact(i, ti) {
+            self.agents[i].explicit_fire = Some(super::ExplicitFire::Objective);
+        }
+        true
+    }
+
     /// Whether cell `(x, y)` lies on the reserved footprint of living building `id`.
     /// Without a reserved footprint, only the anchor cell counts.
     pub fn building_covers(&self, id: u32, x: i32, y: i32) -> bool {
