@@ -20,6 +20,27 @@ mod flashes;
 mod grid;
 mod losses;
 mod recruit;
+
+/// Recruitment state travels with the mobile object, independent of ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Recruitment {
+    pub group: i32,
+    pub scripted: bool,
+    pub automatic: bool,
+}
+
+impl Default for Recruitment {
+    fn default() -> Self {
+        Self { group: -1, scripted: true, automatic: true }
+    }
+}
+
+impl Mission {
+    pub(crate) fn seed_recruitment(&mut self, rows: &[(u32, Recruitment)]) {
+        self.scripted.seed_recruitment(rows);
+    }
+}
+
 mod script_rng;
 mod scripts;
 pub(crate) use scripts::{Action as TeamAction, read_script_actions};
@@ -412,24 +433,7 @@ impl Mission {
             }
         });
 
-        let mut waypoints = HashMap::new();
-        if let Some(entries) = index.get("Waypoints") {
-            for (k, v) in entries {
-                let Ok(number) = k.trim().parse::<u32>() else {
-                    continue;
-                };
-                let Ok(cell) = v.trim().parse::<i64>() else {
-                    continue;
-                };
-                if !(0..i64::from(i32::MAX)).contains(&cell) {
-                    continue;
-                };
-                let cell = cell as i32;
-                let ry = cell / 1000;
-                let rx = cell - ry * 1000;
-                waypoints.insert(number, (rx, ry));
-            }
-        }
+        let waypoints = waypoint_cells(index.get("Waypoints"));
 
         let mut task_forces = HashMap::new();
         if let Some(list) = index.get("TaskForces") {
@@ -2133,6 +2137,19 @@ fn parse_actions(value: &str) -> Option<Vec<TriggerAction>> {
         out.push(TriggerAction { kind, params });
     }
     Some(out)
+}
+
+fn waypoint_cells(entries: Option<&[(String, String)]>) -> HashMap<u32, (i32, i32)> {
+    let mut cells = HashMap::new();
+    for (k, v) in entries.unwrap_or_default() {
+        let (Ok(number), Ok(cell)) = (k.trim().parse::<u32>(), v.trim().parse::<i32>()) else {
+            continue;
+        };
+        if (0..i32::MAX).contains(&cell) {
+            cells.insert(number, (cell % 1000, cell / 1000));
+        }
+    }
+    cells
 }
 
 fn parse_alpha_waypoint(raw: &str) -> Option<u32> {

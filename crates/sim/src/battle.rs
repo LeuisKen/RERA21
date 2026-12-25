@@ -68,6 +68,7 @@ mod repair_fire;
 mod rings;
 mod routes;
 mod scenario;
+pub use scenario::RecruitMission;
 mod sailing;
 mod score;
 mod sinking;

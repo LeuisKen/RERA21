@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rera21_sim::battle::{Battle, KIND_BASE};
+use rera21_sim::battle::{Battle, KIND_BASE, RecruitMission};
 
 use super::Sections;
 use super::scripts::Teams;
@@ -20,6 +20,30 @@ pub(super) use house_ai::{HouseAi, TeamPick};
 
 const ACT_CREATE_TEAM: u32 = 4;
 const ACT_DESTROY_TEAM: u32 = 5;
+
+/// Additive ranking cost, in squared leptons. An allowed mismatch does not
+/// automatically lose to a distant member of the same group.
+const OTHER_GROUP_COST: u64 = 12_800;
+
+fn blocked_missions(map: &Sections, rules: Option<&Sections>) -> u32 {
+    use RecruitMission::*;
+    let mut blocked = 0;
+    for source in rules.into_iter().chain([map]) {
+        for (name, entries) in source {
+            let Some(raw) = entries.iter().rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case("Recruitable"))
+                .map(|(_, value)| value) else { continue };
+            let Some((_, mission)) = [
+                ("Sleep", Sleep), ("Hunt", Hunt), ("Sticky", Sticky), ("Area Guard", AreaGuard),
+                ("Guard", Guard), ("Enter", Enter), ("Move", Move), ("Attack", Attack),
+                ("Unload", Unload), ("Harvest", Harvest),
+            ].into_iter().find(|(key, _)| key.eq_ignore_ascii_case(name)) else { continue };
+            let bit = 1 << (mission as u32);
+            if parse_bool_flag(raw) { blocked &= !bit; } else { blocked |= bit; }
+        }
+    }
+    blocked
+}
 
 #[derive(Clone)]
 struct TaskEntry {
@@ -80,6 +104,9 @@ enum AirClaim {
 
 /// Pending CreateTeam / DestroyTeam scheduler over existing battle units.
 pub(super) struct Recruiter {
+    pub(super) exclude_engaged: bool,
+    blocked_missions: u32,
+    aircraft_types: HashSet<u32>,
     teams: HashMap<String, TeamSpec>,
     /// Living unit id → interned type name index (filled by `observe`).
     unit_types: HashMap<u32, u32>,
@@ -165,7 +192,17 @@ impl Recruiter {
         // House AI loads triggers next so condition objects share this type_index.
         let ai = HouseAi::new(sections, rule_sections, &mut type_index, &mut type_names);
 
-        let waypoints = read_waypoint_cells(&index);
+        let waypoints = super::waypoint_cells(index.get("Waypoints"));
+        let mut aircraft_types = HashSet::new();
+        for source in rule_sections.into_iter().chain([sections]) {
+            for (_, rows) in source.iter().filter(|(key, _)| key.eq_ignore_ascii_case("AircraftTypes")) {
+                for (_, name) in rows {
+                    if let Some(&idx) = type_index.get(&normalize(name)) {
+                        aircraft_types.insert(idx);
+                    }
+                }
+            }
+        }
         let mut teams = HashMap::new();
         if let Some(list) = index.get("TeamTypes") {
             for (_, id) in list {
@@ -212,6 +249,7 @@ impl Recruiter {
                 let origin = entry(entries, "Waypoint")
                     .and_then(super::parse_alpha_waypoint)
                     .and_then(|wp| waypoints.get(&wp))
+                    .filter(|&&cell| cell != (0, 0))
                     .map(|&(x, y)| [x.saturating_mul(256), y.saturating_mul(256)]);
                 teams.insert(
                     key,
@@ -231,6 +269,9 @@ impl Recruiter {
         }
 
         Self {
+            exclude_engaged: false,
+            blocked_missions: blocked_missions(sections, rule_sections),
+            aircraft_types,
             teams,
             unit_types: HashMap::new(),
             type_index,
@@ -1122,7 +1163,7 @@ impl Recruiter {
                 let _ = self.pop_waiting_front();
                 continue;
             };
-            let (full, recruiter, origin) = (spec.full, spec.recruiter, spec.origin);
+            let full = spec.full;
             let mut remaining = remaining_from_task_force(&spec.task_force);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
@@ -1132,7 +1173,7 @@ impl Recruiter {
                 battle,
                 scripted,
                 house_slot,
-                origin,
+                (&team_key, spec, Mode::Forming),
                 (&remaining, &[]),
                 (&mut picks, &mut ranked),
             );
@@ -1157,7 +1198,8 @@ impl Recruiter {
                 for &id in &picks {
                     scripted.attach(group, id);
                 }
-                let keep_augment = !complete && recruiter && !full && group != 0;
+                scripted.set_assembly(group, complete);
+                let keep_augment = !complete && group != 0;
                 if keep_augment {
                     self.requests.push(Request {
                         team_key,
@@ -1215,7 +1257,19 @@ impl Recruiter {
                 self.remove_request(idx);
                 continue;
             };
-            let (full, recruiter, origin) = (spec.full, spec.recruiter, spec.origin);
+            let full = spec.full;
+            if let Mode::Augment { group } = self.requests[idx].mode {
+                if !scripted.group_alive(group) {
+                    self.remove_request(idx);
+                    continue;
+                }
+                let remaining = &mut self.requests[idx].remaining;
+                for (kind, count) in remaining.iter_mut() {
+                    *count = spec.task_force.iter().filter(|e| e.type_idx == *kind)
+                        .fold(0u16, |n, e| n.saturating_add(e.count));
+                }
+                apply_picks_to_remaining(remaining, scripted.forming_members(group), &self.unit_types);
+            }
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
             let mut picks = std::mem::take(&mut self.scratch_picks);
             let mut ranked = std::mem::take(&mut self.scratch_ranked);
@@ -1224,7 +1278,7 @@ impl Recruiter {
                 battle,
                 scripted,
                 house_slot,
-                origin,
+                (&self.requests[idx].team_key, spec, self.requests[idx].mode),
                 (&self.requests[idx].remaining, &self.requests[idx].pending),
                 (&mut picks, &mut ranked),
             );
@@ -1269,7 +1323,8 @@ impl Recruiter {
                     for &id in &members {
                         scripted.attach(group, id);
                     }
-                    let keep_augment = !complete && recruiter && !full && group != 0;
+                    scripted.set_assembly(group, complete);
+                    let keep_augment = !complete && group != 0;
                     if keep_augment {
                         self.requests[idx].mode = Mode::Augment { group };
                         self.requests[idx].born_seq = born;
@@ -1288,6 +1343,7 @@ impl Recruiter {
                         self.reserved.remove(&id);
                         scripted.attach(group, id);
                     }
+                    scripted.set_assembly(group, complete);
                     if complete {
                         self.remove_request(idx);
                     } else {
@@ -1319,45 +1375,84 @@ impl Recruiter {
         battle: &Battle,
         scripted: &Teams,
         house_slot: usize,
-        origin: Option<[i32; 2]>,
+        team: (&str, &TeamSpec, Mode),
         slots: (&[(u32, u16)], &[u32]),
         buffers: (&mut Vec<u32>, &mut Vec<(u64, u32)>),
     ) {
-        let (remaining, already) = slots;
+        let (name, spec, mode) = team;
+        let active = match mode {
+            Mode::Forming => None,
+            Mode::Augment { group } => Some(group),
+        };
+        let (group, priority, unloading) = scripted.recruit_policy(name, active);
+        let (remaining, pending) = slots;
         let (out, ranked) = buffers;
-        // TaskForce slots are already merged by type. Each bucket is in
-        // roster order. Reservations may change between consecutive claims.
+        let position = |id| battle.surface_position(id).map(|(p, _)| [p[0], p[1]]);
+        let mut center = spec.origin.or_else(|| {
+            battle.script_team_center(active.map_or(pending, |g| scripted.forming_members(g)))
+        });
+
+        // Slots of the same type are merged. Pending members are reserved.
         for &(kind, count) in remaining {
             if count == 0 { continue; }
             let Some(bucket) = self.candidates.get(&(house_slot, kind)) else { continue };
-            let eligible = bucket.iter().copied().filter(|id| {
-                !self.reserved.contains_key(id) && !scripted.busy(*id) && !already.contains(id)
-            });
-            let want = usize::from(count);
-            let Some(center) = origin else {
-                out.extend(eligible.take(want));
-                continue;
+            let aircraft = self.aircraft_types.contains(&kind);
+            let eligible = |id: u32| {
+                if self.reserved.contains_key(&id) { return None; }
+                let state = scripted.recruit_state(id, priority)?;
+                let mismatch = state.group != group;
+                if mismatch && group != -2 && !spec.recruiter { return None; }
+                if spec.autocreate {
+                    if !state.automatic && !unloading && !aircraft { return None; }
+                } else if !state.scripted {
+                    return None;
+                }
+                let mission = battle.recruit_mission(id, self.exclude_engaged)?;
+                if self.blocked_missions & (1 << mission as u32) != 0 { return None; }
+                let penalty = if mismatch { OTHER_GROUP_COST } else { 0 };
+                Some((position(id)?, penalty))
             };
-            // A waypoint team takes the members closest to it. Positions are
-            // read only here, and equal distances fall back to roster order.
-            ranked.clear();
-            ranked.extend(eligible.map(|id| {
-                let at = battle.surface_position(id).map(|(p, _)| [p[0], p[1]]);
-                (at.map_or(u64::MAX, |at| distance_squared(at, center)), id)
-            }));
-            let take = want.min(ranked.len());
-            if take == 0 {
+            // Each deficient TaskForce entry has one recruitment opportunity per
+            // team visit. Multiple entries for the same type share a bucket.
+            let entries = spec.task_force.iter().filter(|e| e.type_idx == kind).count();
+            let mut want = usize::from(count).min(entries);
+            let mut first = None;
+            if center.is_none() {
+                // The simulation puts the centre of cell zero at (0, 0).
+                // The world origin is half a cell before it on both axes.
+                let Some((_, id, at)) = bucket.iter().filter_map(|&id| {
+                    let (at, penalty) = eligible(id)?;
+                    Some((distance_squared(at, [-128, -128]) + penalty, id, at))
+                }).min() else { continue };
+                center = Some(at);
+                first = Some(id);
+                out.push(id);
+                want -= 1;
+            }
+            if want == 0 { continue; }
+            let Some(at) = center else { continue };
+            let scores = bucket.iter().filter_map(|&id| {
+                if Some(id) == first { return None; }
+                let (point, penalty) = eligible(id)?;
+                Some((distance_squared(point, at) + penalty, id))
+            });
+            if want == 1 {
+                if let Some((_, id)) = scores.min() {
+                    out.push(id);
+                }
                 continue;
             }
+            ranked.clear();
+            ranked.extend(scores);
+            let take = want.min(ranked.len());
+            if take == 0 { continue; }
             if take < ranked.len() {
                 ranked.select_nth_unstable(take - 1);
             }
-            ranked[..take].sort_unstable();
             out.extend(ranked[..take].iter().map(|&(_, id)| id));
         }
-        if remaining.len() > 1 || origin.is_some() {
-            out.sort_unstable();
-        }
+        // Stable attachment order is independent of the partition algorithm.
+        out.sort_unstable();
     }
 
     fn has_automatic_capacity(&self, team_key: &str, spec: &TeamSpec, scripted: &Teams) -> bool {
@@ -1412,22 +1507,6 @@ fn distance_squared(a: [i32; 2], b: [i32; 2]) -> u64 {
     let dx = u64::from(a[0].abs_diff(b[0]));
     let dy = u64::from(a[1].abs_diff(b[1]));
     dx * dx + dy * dy
-}
-
-/// `[Waypoints]` number → cell, with the same `y * 1000 + x` encoding as the
-/// trigger scheduler.
-fn read_waypoint_cells(index: &SectionIndex<'_>) -> HashMap<u32, (i32, i32)> {
-    let mut cells = HashMap::new();
-    for (k, v) in index.get("Waypoints").unwrap_or_default() {
-        let (Ok(number), Ok(cell)) = (k.trim().parse::<u32>(), v.trim().parse::<i32>()) else {
-            continue;
-        };
-        if cell < 0 {
-            continue;
-        }
-        cells.insert(number, (cell % 1000, cell / 1000));
-    }
-    cells
 }
 
 fn remaining_from_task_force(entries: &[TaskEntry]) -> Vec<(u32, u16)> {
@@ -1742,6 +1821,11 @@ mod tests {
         assert!(rec.reserved.is_empty() && rec.requests.is_empty());
 
         let mut flashes = Flashes::new();
+        for _ in 0..2 {
+            teams.tick(&mut battle, &mut HashMap::new());
+            assert_eq!(teams.members_for_flash("allyTeam"), [1, 2, 3]);
+            assert!((1..=3).all(|id| battle.units()[(id - 1) as usize].side == SIDE_PLAYER));
+        }
         let tick = battle.tick_count();
         teams.tick_with_targets(
             &mut battle,
@@ -1802,6 +1886,175 @@ mod tests {
         assert!(!teams.busy(4));
     }
 
+    fn pick_for_test(
+        rows: &[(&str, &str)],
+        fields: &[(u32, super::super::Recruitment)],
+        coords: &[(i32, i32)],
+        force: &[(&str, &str)],
+    ) -> Vec<u32> {
+        let mut secs = catalog_two_houses(false, 1);
+        for (name, values) in [("allyTeam", rows), ("tf", force)] {
+            let entries = secs.get_mut(name).unwrap();
+            for &(field, value) in values {
+                entries.retain(|(key, _)| key != field);
+                entries.push((field.into(), value.into()));
+            }
+        }
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        teams.seed_recruitment(fields);
+        let (mut owners, houses) = owners_two_houses();
+        let mut battle = campaign_battle(coords.iter().enumerate().map(|(i, &(x, y))| {
+            let id = i as u32 + 1;
+            owners.insert(id, 0);
+            unit(id, SIDE_PLAYER, KIND_INFANTRY, x, y)
+        }).collect());
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        teams.members_for_flash("allyTeam")
+    }
+
+    #[test]
+    fn group_inheritance_wildcard_and_recruiter_use_distance_after_admission() {
+        use super::super::Recruitment;
+        let rows = [(1, Recruitment { group: 7, ..Default::default() })];
+        let coords = [(1, 1), (8, 1)];
+        let tf = [("0", "1,E1"), ("Group", "7")];
+        let select = |config: &[(&str, &str)]| pick_for_test(config, &rows, &coords, &tf);
+        assert_eq!(select(&[("Group", "-1")]), [1]);
+        assert!(select(&[("Group", "8")]).is_empty());
+        assert_eq!(select(&[("Group", "-2")]), [1]);
+        assert_eq!(select(&[("Group", "8"), ("Recruiter", "yes")]), [1]);
+        let cfg = [("Group", "7"), ("Recruiter", "yes"), ("Waypoint", "A")];
+        assert_eq!(pick_for_test(&cfg, &rows, &[(2, 1), (1, 1)], &tf), [2]);
+        assert_eq!(pick_for_test(&cfg, &rows, &[(2, 1), (1, 2)], &tf), [1]);
+    }
+
+    #[test]
+    fn team_type_selects_its_own_admission_flag_even_for_explicit_requests() {
+        use super::super::Recruitment;
+        let fields = [
+            (1, Recruitment { scripted: false, ..Default::default() }),
+            (2, Recruitment { automatic: false, ..Default::default() }),
+        ];
+        let coords = [(2, 1), (3, 1), (4, 1)];
+        assert_eq!(pick_for_test(&[], &fields, &coords, &[]), [2, 3]);
+        assert_eq!(pick_for_test(&[("Autocreate", "yes")], &fields, &coords, &[]), [1, 3]);
+    }
+
+    #[test]
+    fn no_waypoint_uses_world_origin_then_the_first_member() {
+        let coords = [(19, 20), (1, 9), (3, 9), (9, 2)];
+        for fields in [&[][..], &[("Waypoint", "<none>")], &[("Waypoint", "B")]] {
+            assert_eq!(pick_for_test(fields, &[], &coords, &[]), [2, 3]);
+        }
+    }
+
+    #[test]
+    fn mission_policy_uses_live_orders_and_map_overrides() {
+        let rules = sections(&[("Sleep", &[("Recruitable", "no")]), ("Guard", &[("Recruitable", "no")])]);
+        let mut secs = catalog_two_houses(true, 1);
+        secs.insert("Guard".into(), vec![("Recruitable".into(), "yes".into())]);
+        let mut rec = Recruiter::with_rules(&secs, Some(&rules));
+        let mut teams = Teams::new(&secs);
+        let (owners, houses) = owners_two_houses();
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 2),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+        ]);
+        battle.scenario_sleep(&[1]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(rec.requests[0].pending, [2]);
+        battle.scenario_wake(&[1]);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.members_for_flash("allyTeam"), [1, 2]);
+    }
+
+    #[test]
+    fn team_priority_and_persistent_group_survive_release() {
+        let mut secs = catalog_two_houses(false, 1);
+        secs.get_mut("allyTeam").unwrap().extend([
+            ("Group".into(), "4".into()), ("Priority".into(), "8".into()),
+            ("AreTeamMembersRecruitable".into(), "no".into()),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("allyTeam", SIDE_PLAYER);
+        teams.attach(group, 1);
+        assert!(teams.recruit_state(1, 8).is_none());
+        assert!(teams.recruit_state(1, 9).is_some());
+        teams.detach(&[1]);
+        let state = teams.recruit_state(1, 1).unwrap();
+        assert_eq!(state.group, 4);
+        assert!(state.scripted && !state.automatic);
+    }
+
+    #[test]
+    fn incomplete_team_waits_for_eligible_replacement_before_running_line_zero() {
+        let mut secs = catalog_two_houses(false, 1);
+        secs.insert("sc".into(), vec![("0".into(), "39,6".into())]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (owners, houses) = owners_two_houses();
+        let mut locals = HashMap::new();
+        let mut battle = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 3, 2)]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        for _ in 0..3 {
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            teams.tick(&mut battle, &mut locals);
+            assert!(teams.busy(1));
+            assert!(!locals.contains_key(&6));
+        }
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 3, 2),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 4, 2),
+        ]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        teams.tick(&mut battle, &mut locals);
+        assert!(!locals.contains_key(&6), "membership changed");
+        teams.tick(&mut battle, &mut locals);
+        assert!(!locals.contains_key(&6), "regrouping");
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(locals.get(&6), Some(&true));
+    }
+
+    #[test]
+    fn two_rally_points_release_their_own_rosters_in_sequence() {
+        let mut secs = catalog_two_houses(false, 1);
+        secs.get_mut("Waypoints").unwrap().push(("1".into(), "1016".into()));
+        let a = secs.get_mut("allyTeam").unwrap();
+        a.push(("Waypoint".into(), "B".into()));
+        let b = secs.get_mut("enemyTeam").unwrap();
+        b.retain(|(k, _)| k != "House");
+        b.extend([("House".into(), "Greece".into()), ("Waypoint".into(), "A".into())]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        owners.extend([(3, 0), (4, 0)]);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 15, 1),
+            unit(4, SIDE_PLAYER, KIND_INFANTRY, 16, 1),
+        ]);
+        rec.observe(&battle, |_| Some(("E1", false)));
+        for (team, ids) in [("allyTeam", [3, 4]), ("enemyTeam", [1, 2])] {
+            rec.queue(ACT_CREATE_TEAM, team);
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            assert_eq!(teams.members_for_flash(team).len(), 1);
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            assert_eq!(teams.members_for_flash(team), ids);
+            rec.queue(ACT_DESTROY_TEAM, team);
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            assert!(teams.members_for_flash(team).is_empty());
+        }
+    }
+
     /// An opening team made by CreateTeam must take the members standing at its
     /// waypoint. Taking the lowest ids instead scripts units elsewhere on the map,
     /// so the guards at the gate never deploy.
@@ -1827,6 +2080,8 @@ mod tests {
         ]);
         rec.observe(&battle, |_| Some(("E1", false)));
         rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.members_for_flash("allyTeam"), [4]);
         rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
         assert_eq!(teams.members_for_flash("allyTeam"), [3, 4]);
         for id in [1, 2, 5] {
@@ -1854,8 +2109,8 @@ mod tests {
         rec.queue_automatic("ALLYTEAM".into(), &teams);
         assert!(rec.waiting.is_empty());
 
-        // Lost reservations return their slot. Two replacements fill the
-        // first team, and the third remains reserved by the second team.
+        // Lost reservations return their slot. Both instances claim one replacement per visit.
+        // The first finishes on its next visit while the second keeps its member.
         let mut battle = campaign_battle(vec![
             unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
             unit(3, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
@@ -1863,9 +2118,11 @@ mod tests {
         ]);
         rec.observe(&battle, |_| Some(("E1", false)));
         rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.active_count("allyTeam"), 0);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
         assert_eq!(teams.active_count("allyTeam"), 1);
-        assert_eq!(teams.members_for_flash("allyTeam"), [2, 3]);
-        assert_eq!(rec.reserved, HashMap::from([(4, 0)]));
+        assert_eq!(teams.members_for_flash("allyTeam"), [2, 4]);
+        assert_eq!(rec.reserved, HashMap::from([(3, 0)]));
         assert_eq!(rec.production_needs(), &[(rec.type_index["E1"], 1)]);
 
         rec.queue(ACT_CREATE_TEAM, "allyTeam");
@@ -1874,6 +2131,8 @@ mod tests {
         rec.queue_automatic("ALLYTEAM".into(), &teams);
         assert_eq!(rec.waiting.len(), 1);
         assert_eq!(rec.waiting_born.len(), 1);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.active_count("allyTeam"), 0);
         rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
         assert_eq!(teams.active_count("allyTeam"), 1);
         assert_eq!(teams.members_for_flash("allyTeam"), [2, 3]);
@@ -2177,6 +2436,8 @@ mod tests {
             unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
         ]);
         rec.observe(&battle, resolve_map(&names));
+        rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
+        assert_eq!(rec.reserved.len(), 1);
         rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
         assert_eq!(scripted.active_count("allyTeam"), 1);
         assert!(scripted.busy(1));

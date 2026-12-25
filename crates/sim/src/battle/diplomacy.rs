@@ -762,7 +762,7 @@ impl Battle {
         self.agents[ui].hunting = false;
     }
 
-    fn rally_point(&self, x: i32, y: i32) -> [i32; 3] {
+    pub(super) fn rally_point(&self, x: i32, y: i32) -> [i32; 3] {
         let height = self.terrain_grid().and_then(|g| g.get(x, y))
             .map_or(0, |cell| cell.surface_z(cell.has_bridge(), 0, 0));
         [x * 256, y * 256, height]

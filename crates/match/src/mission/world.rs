@@ -1306,6 +1306,7 @@ impl Mission {
     pub(crate) fn bind_campaign_profile(&mut self, module: &rera21_profiles::classic::ClassicRts) {
         self.recruits.set_require_both_defense_teams(module.require_both_defense_teams);
         self.world.extended_cell_entry = module.extended_cell_entry;
+        self.recruits.exclude_engaged = module.exclude_engaged_recruits;
     }
 
     /// Diff real field bridge pieces for event 31, then mirror collapse into

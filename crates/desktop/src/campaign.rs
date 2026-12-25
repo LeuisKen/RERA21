@@ -6,7 +6,7 @@
 use crate::terrain::{SURFACE_BLOCKED, SURFACE_LAND, SURFACE_VOID, SURFACE_WATER, Terrain};
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{StartRequest, UnitDto};
-use rera21_match::mission::Sections;
+use rera21_match::mission::{Recruitment, Sections};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const KIND_INFANTRY: u8 = 0;
@@ -163,6 +163,7 @@ where
             fields.get(9).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(8).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
+            recruitment(&fields, 10, 12),
             houses.as_ref(),
             &known_tags,
             &rules_kind,
@@ -191,6 +192,7 @@ where
             fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
+            recruitment(&fields, 9, 12),
             houses.as_ref(),
             &known_tags,
             &rules_kind,
@@ -219,6 +221,7 @@ where
             fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
+            recruitment(&fields, 9, 10),
             houses.as_ref(),
             &known_tags,
             &rules_kind,
@@ -250,6 +253,7 @@ where
             0,
             fields.get(6).map(String::as_str).unwrap_or(""),
             "",
+            Recruitment::default(),
             houses.as_ref(),
             &known_tags,
             &rules_kind,
@@ -273,6 +277,7 @@ where
     let mut bridge_units = Vec::new();
     let mut map_health = HashMap::new();
     let mut map_veterancy = Vec::new();
+    let mut map_recruitment = Vec::new();
     let mut placements = Vec::with_capacity(candidates.len());
     let mut occupied_air: HashSet<(i32, i32)> = HashSet::new();
     let mut units: Vec<UnitDto> = Vec::new();
@@ -411,6 +416,9 @@ where
             flash_until: 0,
         });
         placements.push((c.section, c.order, id, c.facing));
+        if campaign && c.recruitment != Recruitment::default() {
+            map_recruitment.push((id, c.recruitment));
+        }
         if c.experience != 0 {
             map_veterancy.push((id, c.experience));
         }
@@ -469,6 +477,7 @@ where
     req.bridge_units = bridge_units;
     req.map_health = map_health;
     req.map_veterancy = map_veterancy;
+    req.map_recruitment = map_recruitment;
     req.foundations = foundations;
     if campaign {
         req.skirmish_ai = false;
@@ -498,6 +507,7 @@ struct Candidate {
     order: usize,
     tag: Option<String>,
     mission: PlacedMission,
+    recruitment: Recruitment,
     infantry_spot: Option<u8>,
     /// Map-authored facing in `0..255` (raw field mod 256).
     facing: u8,
@@ -531,6 +541,7 @@ fn consider(
     experience: u32,
     tag_raw: &str,
     mission_raw: &str,
+    recruitment: Recruitment,
     houses: Option<&(HashSet<String>, HashSet<String>)>,
     known_tags: &HashSet<String>,
     rules_kind: &HashMap<String, u8>,
@@ -598,6 +609,7 @@ fn consider(
         order: seq,
         experience,
         tag: resolve_object_tag(tag_raw, known_tags),
+        recruitment,
         mission: match mission_raw.trim() {
             v if is_sleep_or_harmless(v) => PlacedMission::Sleep,
             v if v.eq_ignore_ascii_case("hunt") => PlacedMission::Hunt,
@@ -756,6 +768,15 @@ fn rules_values(rules: Option<&Sections>, list: &str) -> Vec<String> {
             .filter(|v| !v.is_empty())
             .collect(),
         None => Vec::new(),
+    }
+}
+
+fn recruitment(fields: &[String], group_col: usize, flags_col: usize) -> Recruitment {
+    let allowed = |col: usize| fields.get(col).is_none_or(|raw| parse_i32(raw) != 0);
+    Recruitment {
+        group: fields.get(group_col).map_or(-1, |raw| parse_i32(raw)),
+        scripted: allowed(flags_col),
+        automatic: allowed(flags_col + 1),
     }
 }
 
@@ -1250,6 +1271,35 @@ mod tests {
         assert_eq!(scale_hp(KIND_BASE, 256), 800);
         assert_eq!(scale_hp(KIND_INFANTRY, 128), 50);
         assert_eq!(scale_hp(KIND_BASE, 0), 0);
+    }
+
+    #[test]
+    fn recruitment_fields_follow_accepted_objects_across_section_reordering() {
+        let map = ini(r#"
+[Basic]
+Player=Greece
+[Greece]
+Country=Americans
+[Infantry]
+3=Greece,E1,0,1,2,1,Guard,0,None,0,4,0,0,0
+7=Greece,E1,256,3,2,1,Guard,0,None,0,6,0,0,1
+8=Greece,E1,256,4,2,1,Guard,0,None
+[Units]
+1=Greece,MTNK,256,6,2,0,Guard,None,0,7,0,-1,1,0
+[Aircraft]
+5=Greece,ORCA,256,8,2,0,Guard,None,0,8,0,0
+"#);
+        let cells = (0..16).map(|x| ((x,2), SURFACE_LAND)).collect();
+        let mut req = base_req(tiny_rules());
+        populate_core(&mut req, &map, 16, 16, land_surface(&cells)).unwrap();
+        let policy = |x| {
+            let id = req.units.iter().find(|u| u.x == x).unwrap().id;
+            req.map_recruitment.iter().find(|r| r.0 == id).map(|r| r.1)
+        };
+        assert_eq!(policy(3), Some(Recruitment { group: 6, scripted: false, automatic: true }));
+        assert_eq!(policy(4), None);
+        assert_eq!(policy(6), Some(Recruitment { group: 7, scripted: true, automatic: false }));
+        assert_eq!(policy(8), Some(Recruitment { group: 8, scripted: false, automatic: false }));
     }
 
     #[test]

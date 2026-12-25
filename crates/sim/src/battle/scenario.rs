@@ -8,6 +8,101 @@ use super::{
     SIDE_NEUTRAL, SIDE_PLAYER, kind_stats, maneuvers::Maneuver,
 };
 
+/// Current mobile missions that affect team admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RecruitMission {
+    Sleep, Hunt, Sticky, AreaGuard, Guard, Enter, Move, Attack, Unload, Harvest,
+}
+
+impl Battle {
+    /// Mean field position, snapped to the centre of the containing cell.
+    /// Cargo stays in the team but contributes no independent position.
+    pub fn script_team_center(&self, members: &[u32]) -> Option<[i32; 2]> {
+        let (mut x, mut y, mut n) = (0_i64, 0_i64, 0_i64);
+        for &id in members {
+            let Some(i) = self.index_of(id) else { continue };
+            if self.units[i].hp <= 0 || self.is_carried(id) { continue; }
+            let [px, py, _] = self.surface_position_at(i).0;
+            x += i64::from(px);
+            y += i64::from(py);
+            n += 1;
+        }
+        if n == 0 { return None; }
+        let cell = |sum: i64| ((sum / n + 128).div_euclid(256) * 256) as i32;
+        Some([cell(x), cell(y)])
+    }
+
+    pub fn script_regroup(&mut self, side: u8, members: &[u32], stray: u32) -> bool {
+        if members.len() < 2 { return true; }
+        let Some([x, y]) = self.script_team_center(members) else { return false };
+        let zone = self.rally_point(x / 256, y / 256);
+        let limit = (u64::from(stray) + 1).saturating_pow(2);
+        let mut together = true;
+        for &id in members {
+            let Some(i) = self.index_of(id) else { continue };
+            if self.units[i].hp <= 0 || self.units[i].side != side || self.is_carried(id) {
+                continue;
+            }
+            let pos = self.object_center_256(i);
+            let distance = (0..3).fold(0u64, |sum, axis| {
+                sum.saturating_add(u64::from(pos[axis].abs_diff(zone[axis])).pow(2))
+            });
+            let moving = matches!(self.agents[i].order, Order::Move { .. });
+            let watching = self.is_area_watch(i);
+            if super::range_square(distance) < limit || (watching && matches!(self.agents[i].order, Order::Guard { .. })) {
+                if !watching && moving {
+                    self.script_stop(side, &[id]);
+                }
+                continue;
+            }
+            // Only a new destination request holds the group in this phase.
+            // Do not replace a live route or force a braced member to pack up.
+            if !moving {
+                together = false;
+                if !self.is_deployed(id) && !self.deployment_blocks_move(i) {
+                    self.script_move(side, &[id], x / 256, y / 256);
+                }
+            }
+        }
+        together
+    }
+
+    /// Only used while filling a team slot. Read live orders so a wake, cancel
+    /// or new command can restore eligibility without a second mission clock.
+    pub fn recruit_mission(&self, id: u32, exclude_engaged: bool) -> Option<RecruitMission> {
+        let i = self.index_of(id)?;
+        let a = &self.agents[i];
+        let entering = self.entry_pending_unit(id);
+        if exclude_engaged && (entering || self.bunker_vehicle_link(i).is_some()
+            || self.is_draining(id) || self.is_magnet_lifted(id))
+        {
+            return None;
+        }
+        if self.aircraft_ammo(id).is_some_and(|(left, _)| left == 0)
+            && a.spec.is_some_and(|s| s.damage != 0)
+        {
+            return None;
+        }
+        Some(if a.sleeping {
+            RecruitMission::Sleep
+        } else if entering || self.scenario_pending(id) {
+            RecruitMission::Enter
+        } else if a.hunting {
+            RecruitMission::Hunt
+        } else {
+            match a.order {
+                Order::AreaUnload => RecruitMission::Unload,
+                Order::Attack { .. } | Order::AttackGround { .. } => RecruitMission::Attack,
+                Order::Move { .. } | Order::Repair { .. } => RecruitMission::Move,
+                _ if self.is_sticky_watch(i) => RecruitMission::Sticky,
+                _ if self.is_area_watch(i) => RecruitMission::AreaGuard,
+                _ if a.worker && a.ground_guard.is_none() => RecruitMission::Harvest,
+                _ => RecruitMission::Guard,
+            }
+        })
+    }
+}
+
 /// ScenarioMissionType::Sleep
 const MISSION_SLEEP: i32 = 0;
 /// ScenarioMissionType::Attack

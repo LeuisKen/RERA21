@@ -157,8 +157,26 @@ struct TeamScriptRef {
     /// Index into `scripts` catalog; absent / empty → group 0.
     script: Option<usize>,
     capture_decision: u8,
+    group: i32,
+    priority: i32,
+    members_recruitable: bool,
     /// TeamTypes `Full=yes` — reinforcement preload only (not recruit).
     full: bool,
+}
+
+impl TeamScriptRef {
+    fn assign(&self, states: &mut HashMap<u32, super::Recruitment>, id: u32) {
+        if self.group == -1 && self.members_recruitable {
+            if let Some(state) = states.get_mut(&id) {
+                state.group = -1;
+                state.automatic = true;
+            }
+        } else {
+            let state = states.entry(id).or_default();
+            state.group = self.group;
+            state.automatic = self.members_recruitable;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -215,7 +233,16 @@ enum Phase {
     ChronoPending { advance_at: u32 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Assembly {
+    Filling,
+    Joined,
+    Regroup,
+    Ready,
+}
+
 struct Group {
+    assembly: Assembly,
     /// Normalized TeamType id — not ScriptType; shared scripts stay distinct.
     team: String,
     /// Dense TeamType index for O(1) active counts (House×TeamType key).
@@ -263,11 +290,14 @@ pub(super) struct Teams {
     /// Live non-done group counts by dense TeamType index (capacity reused).
     active_by_team: Vec<u32>,
     waypoints: HashMap<u32, (i32, i32)>,
+    stray: u32,
     patrol_scan: u32,
     leadership: Vec<i32>,
     patrol_cell: Vec<u32>,
     groups: BTreeMap<u32, Group>,
     unit_group: HashMap<u32, u32>,
+    /// Object attributes persist after a group releases its members.
+    recruitment: HashMap<u32, super::Recruitment>,
     next_group: u32,
     /// Reused across ticks / in-frame steps to avoid per-step Vec allocs.
     scratch_ids: Vec<u32>,
@@ -327,6 +357,9 @@ impl Teams {
     /// Read the final rules overlay once. Catalog ordinals stay valid across
     /// reinforcements and changes of ownership.
     pub(super) fn bind_patrol(&mut self, sections: &super::Sections, rules: &crate::rules::Rules) {
+        if let Some(plan) = &rules.ai_plan {
+            self.stray = plan.programs.stray_256;
+        }
         self.leadership.clear();
         self.leadership.resize(rules.iter().count(), 5);
         for (section, entries) in sections {
@@ -345,7 +378,7 @@ impl Teams {
 
     pub(super) fn new(sections: &super::Sections) -> Self {
         let index = SectionIndex::new(sections);
-        let waypoints = read_waypoints(&index);
+        let waypoints = super::waypoint_cells(index.get("Waypoints"));
         let (scripts, script_ids) = read_scripts(&index);
         let (teams, team_order) = read_team_scripts(&index, &script_ids);
         let active_by_team = vec![0u32; team_order.len()];
@@ -355,11 +388,13 @@ impl Teams {
             team_order,
             active_by_team,
             waypoints,
+            stray: 2 * 256,
             patrol_scan: patrol_interval(None),
             leadership: Vec::new(),
             patrol_cell: Vec::new(),
             groups: BTreeMap::new(),
             unit_group: HashMap::new(),
+            recruitment: HashMap::new(),
             next_group: 1,
             scratch_ids: Vec::new(),
             scratch_members: Vec::new(),
@@ -455,6 +490,7 @@ impl Teams {
         self.groups.insert(
             id,
             Group {
+                assembly: Assembly::Ready,
                 team: key,
                 team_idx,
                 side,
@@ -552,6 +588,39 @@ impl Teams {
             group.phase = Phase::Ready;
         }
         true
+    }
+
+    pub(super) fn seed_recruitment(&mut self, rows: &[(u32, super::Recruitment)]) {
+        self.recruitment.extend(rows.iter().copied());
+    }
+
+    pub(super) fn recruit_policy(&self, key: &str, active: Option<u32>) -> (i32, i32, bool) {
+        let Some(spec) = self.teams.get(key) else { return (-1, 7, false) };
+        // A team that has yet to form has no current action, even if
+        // its script starts with Unload.
+        let action = active.and_then(|id| self.groups.get(&id))
+            .filter(|g| g.assembly == Assembly::Ready)
+            .and_then(|g| self.scripts[g.script].actions.get(g.index));
+        (spec.group, spec.priority, action.is_some_and(|line| line.kind == ACT_UNLOAD))
+    }
+
+    pub(super) fn recruit_state(&self, id: u32, priority: i32) -> Option<super::Recruitment> {
+        if let Some(current) = self.unit_group.get(&id).and_then(|g| self.groups.get(g))
+            && self.teams.get(&current.team).is_none_or(|old| old.priority >= priority)
+        {
+            return None;
+        }
+        Some(self.recruitment.get(&id).copied().unwrap_or_default())
+    }
+
+    pub(super) fn forming_members(&self, group: u32) -> &[u32] {
+        self.groups.get(&group).map_or(&[], |g| g.members.as_slice())
+    }
+
+    pub(super) fn set_assembly(&mut self, group: u32, complete: bool) {
+        if let Some(g) = self.groups.get_mut(&group) {
+            g.assembly = if complete { Assembly::Joined } else { Assembly::Filling };
+        }
     }
 
     /// Whether `id` is still bound to a live script group.
@@ -746,6 +815,9 @@ impl Teams {
         if g.done {
             return;
         }
+        if let Some(spec) = self.teams.get(&g.team) {
+            spec.assign(&mut self.recruitment, id);
+        }
         if let Some(prev) = self.unit_group.insert(id, group) {
             if prev == group {
                 return;
@@ -929,6 +1001,26 @@ impl Teams {
         ordinals: &HashMap<u32, usize>,
         fx: &mut ScriptFx<'_>,
     ) -> bool {
+        // Arrivals already have a manifest. Recruited teams first fill their
+        // roster, then gather within the configured radius before line zero.
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            match g.assembly {
+                Assembly::Filling => return false,
+                // Membership changed during this visit. Recount before the
+                // next visit's gathering orders. The script has its own turn.
+                Assembly::Joined => {
+                    g.assembly = Assembly::Regroup;
+                    return false;
+                }
+                Assembly::Regroup => {
+                    if battle.script_regroup(g.side, &g.members, self.stray) {
+                        g.assembly = Assembly::Ready;
+                    }
+                    return false;
+                }
+                Assembly::Ready => {}
+            }
+        }
         // Full reinforcement: one instant load once members exist, before any line.
         let (preload, preload_side) = {
             let Some(g) = self.groups.get(&group_id) else {
@@ -2489,11 +2581,13 @@ impl Teams {
         members.sort_unstable();
         for &uid in &members {
             self.unit_group.insert(uid, new_id);
+            team_ref.assign(&mut self.recruitment, uid);
         }
         let team_idx = team_ref.idx;
         self.groups.insert(
             new_id,
             Group {
+                assembly: Assembly::Ready,
                 team: team_key,
                 team_idx,
                 side,
@@ -2908,29 +3002,6 @@ impl<'a> SectionIndex<'a> {
     }
 }
 
-fn read_waypoints(index: &SectionIndex<'_>) -> HashMap<u32, (i32, i32)> {
-    let mut waypoints = HashMap::new();
-    let Some(entries) = index.get("Waypoints") else {
-        return waypoints;
-    };
-    for (k, v) in entries {
-        let Ok(number) = k.trim().parse::<u32>() else {
-            continue;
-        };
-        let Ok(cell) = v.trim().parse::<i64>() else {
-            continue;
-        };
-        if !(0..i64::from(i32::MAX)).contains(&cell) {
-            continue;
-        }
-        let cell = cell as i32;
-        let ry = cell / 1000;
-        let rx = cell - ry * 1000;
-        waypoints.insert(number, (rx, ry));
-    }
-    waypoints
-}
-
 fn read_scripts(index: &SectionIndex<'_>) -> (Vec<ScriptDef>, HashMap<String, usize>) {
     let mut scripts = Vec::new();
     let mut ids = HashMap::new();
@@ -3004,7 +3075,18 @@ fn read_team_scripts(
         team_order.push(key.clone());
         let capture_decision = entries.and_then(|fields| entry(fields, "MindControlDecision"))
             .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        teams.insert(key, TeamScriptRef { idx, script, full, capture_decision });
+        let field = |name: &str| entries.and_then(|rows| entry(rows, name));
+        let mut group = field("Group").and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
+        if group == -1 {
+            group = field("TaskForce").and_then(|tf| index.get(tf))
+                .and_then(|rows| entry(rows, "Group"))
+                .and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
+        }
+        let priority = field("Priority").and_then(|v| v.trim().parse().ok()).unwrap_or(7);
+        let members_recruitable = field("AreTeamMembersRecruitable").is_none_or(parse_bool_flag);
+        teams.insert(key, TeamScriptRef {
+            idx, script, full, capture_decision, group, priority, members_recruitable,
+        });
     }
     (teams, team_order)
 }

@@ -555,6 +555,9 @@ pub struct StartRequest {
     /// Sparse scenario experience, in hundredths of a rank per final unit id.
     #[serde(default, rename = "mapVeterancy", skip_serializing_if = "Vec::is_empty")]
     pub map_veterancy: Vec<(u32, u32)>,
+    /// Non-default campaign recruitment fields, keyed by final placement id.
+    #[serde(default, rename = "mapRecruitment", skip_serializing_if = "Vec::is_empty")]
+    pub map_recruitment: Vec<(u32, crate::mission::Recruitment)>,
     /// Final ids and raw facings in map object creation order.
     #[serde(skip)]
     pub placement_order: Vec<(u32, u8)>,
@@ -620,6 +623,7 @@ impl Default for StartRequest {
             bridge_units: Vec::new(),
             map_health: HashMap::new(),
             map_veterancy: Vec::new(),
+            map_recruitment: Vec::new(),
             placement_order: Vec::new(),
             skirmish_ai: false,
             difficulty: default_start_difficulty(),
@@ -2812,6 +2816,7 @@ impl BattleSession {
                     difficulty,
                 );
                 mission.bind_campaign_profile(&profile.module);
+                mission.seed_recruitment(&req.map_recruitment);
                 mission
             })
         } else {
@@ -16015,7 +16020,7 @@ mod tests {
     /// Real native t0: E/W seeds before CreateTeam ForceFacing; ROT0 snap + slow turn.
     #[test]
     fn native_opening_t0_non_north_force_facing_ew_asymmetric() {
-        let req: StartRequest = serde_json::from_value(json!({
+        let body = json!({
             "profileId": "ra2",
             "width": 8,
             "height": 6,
@@ -16079,8 +16084,8 @@ mod tests {
                 "Events": [["faceTrig", "1,8,0,0"]],
                 "Actions": [["faceTrig", "1,4,0,teamFace,0,0,0,0,A"]]
             }
-        }))
-        .expect("native campaign start");
+        });
+        let req: StartRequest = serde_json::from_value(body.clone()).expect("native campaign start");
 
         let mut facings = HashMap::new();
         // raw 64 = east, raw 192 = west (map-forward owned in sim).
@@ -16089,24 +16094,47 @@ mod tests {
         facings.insert(3, 64u8);
 
         let mut session = BattleSession::new();
-        let started = session.start_native(
-            req,
-            NativeOpening {
-                playable: vec![true; 48],
-                ground_levels: vec![1; 48],
-                facings: &facings,
-                terrain: Vec::new(),
-                overlays: Vec::new(),
-                smudges: Vec::new(),
-                ramps: Vec::new(),
-                terrain_objects: Vec::new(),
-                bridges: Vec::new(),
-            },
-        );
+        let opening = NativeOpening {
+            playable: vec![true; 48],
+            ground_levels: vec![1; 48],
+            facings: &facings,
+            terrain: Vec::new(),
+            overlays: Vec::new(),
+            smudges: Vec::new(),
+            ramps: Vec::new(),
+            terrain_objects: Vec::new(),
+            bridges: Vec::new(),
+        };
+        let started = session.start_native(req, opening.clone());
         assert!(
             matches!(started, BattleResponse::State { tick: 0, .. }),
             "expected tick-0 state, got {started:?}"
         );
+
+        // Fog enemy: CreateTeam is Greece-only; seed still applied, session withholds yaw.
+        assert_eq!(session.turret_yaw32(3), None);
+        assert_eq!(
+            session.battle.as_ref().unwrap().turret_yaw32(3),
+            Some(270 * 32),
+            "native opening must seed fog enemy east (raw 64) before scripts"
+        );
+
+        // A turret can track independently between recruitment and the first line.
+        // Run the same opening without the trigger to isolate that movement.
+        let mut control = BattleSession::new();
+        let mut baseline = body;
+        baseline["scenario"]["Triggers"] = json!([]);
+        let baseline = serde_json::from_value(baseline).expect("control opening");
+        let result = control.start_native(baseline, opening);
+        assert!(matches!(result, BattleResponse::State { tick: 0, .. }));
+        control.step(2, &[]);
+        assert_eq!(control.scripted_body_yaw32(2), None);
+
+        assert_eq!(session.scripted_body_yaw32(2), None, "just recruited");
+        assert_eq!(session.turret_yaw32(2), Some(90 * 32));
+        session.step(1, &[]);
+        assert_eq!(session.scripted_body_yaw32(2), None, "regroup before ForceFacing");
+        session.step(1, &[]);
 
         // ROT 0 infantry: seed already east → ForceFacing east is same-dir (no scripted overlay).
         // If seeds had run after scripts (or never), ForceFacing from north would set scripted.
@@ -16125,16 +16153,8 @@ mod tests {
         assert!(!session.battle.as_ref().unwrap().body_turn_idle(2));
         assert_eq!(
             session.turret_yaw32(2),
-            Some(90 * 32),
-            "ForceFacing must not overwrite the seeded west barrel"
-        );
-
-        // Fog enemy: CreateTeam is Greece-only; seed still applied, session withholds yaw.
-        assert_eq!(session.turret_yaw32(3), None);
-        assert_eq!(
-            session.battle.as_ref().unwrap().turret_yaw32(3),
-            Some(270 * 32),
-            "native opening must seed fog enemy east (raw 64) before scripts"
+            control.turret_yaw32(2),
+            "ForceFacing must not overwrite the independently tracking barrel"
         );
 
         // JSON start ABI unchanged: dispatch Start still works without NativeOpening.
@@ -17827,8 +17847,21 @@ mod tests {
         let BattleResponse::State { units, .. } = started else {
             panic!("expected state, got {started:?}");
         };
+        let mobile = |units: &[UnitDto]| {
+            let unit = units.iter().find(|u| u.id == 1).expect("recruited vehicle");
+            assert_eq!(unit.kind, 1);
+            assert_eq!(unit.type_id.as_deref(), Some("AMCV"));
+        };
+        mobile(&units);
+        let BattleResponse::State { units, tick: 1, .. } = session.step(1, &[]) else {
+            panic!("expected regroup visit");
+        };
+        mobile(&units);
+        let BattleResponse::State { units, tick: 2, .. } = session.step(1, &[]) else {
+            panic!("expected first script visit");
+        };
         let yard = units.iter().find(|u| u.id == 1).expect("amcv id survives");
-        assert_eq!(yard.kind, 2, "tick0 ScriptDeploy must expand AMCV");
+        assert_eq!(yard.kind, 2, "ScriptDeploy must expand AMCV after assembly");
         assert_eq!(yard.type_id.as_deref(), Some("GACNST"));
         assert_eq!((yard.x, yard.y), (4, 4), "expand origin is live cell − 1");
 
@@ -17837,7 +17870,7 @@ mod tests {
         let BattleResponse::State { units, tick, .. } = stepped else {
             panic!("expected state after step, got {stepped:?}");
         };
-        assert_eq!(tick, 1);
+        assert_eq!(tick, 3);
         let yard = units.iter().find(|u| u.id == 1).expect("yard remains");
         assert_eq!(yard.type_id.as_deref(), Some("GACNST"));
         assert_eq!(yard.kind, 2);

@@ -172,10 +172,13 @@ impl Battle {
     }
 
     /// Scenario / team-script toggle for the real owning `side`.
-    /// Same cancel + swap / rad-deploy path as [`Self::toggle_stance`]; exact side
-    /// match only (allies are not owners). Rejects mind-controlled / missing / dead /
-    /// unconfigured without partial mutation.
+    /// Unlike a direct player order, a team Deploy does not clear the
+    /// destination of infantry still on their way to the assembly cell.
     pub fn script_toggle_stance(&mut self, side: u8, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        if matches!(self.agents[i].order, Order::Move { .. }) {
+            return false;
+        }
         self.toggle_stance_for(side, id)
     }
 
@@ -1508,6 +1511,25 @@ mod tests {
         assert!(!b.is_deployed(1));
         assert!(!b.can_toggle_stance(1));
         assert!(!b.toggle_stance(1));
+    }
+
+    #[test]
+    fn regroup_preserves_routes_and_only_stationary_members_brace() {
+        let mut b = Battle::new(16, 4, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 7, 1),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 13, 1),
+        ], open_map(16, 4));
+        b.set_campaign(true);
+        for id in 1..=3 { ready_brace(&mut b, id); }
+        assert!(!b.script_regroup(SIDE_PLAYER, &[1, 2, 3], 2 * 256));
+        assert!(b.script_regroup(SIDE_PLAYER, &[1, 2, 3], 2 * 256));
+        for id in 1..=3 {
+            assert_eq!(b.script_toggle_stance(SIDE_PLAYER, id), id == 2);
+            assert_eq!(b.order_idle(id), id == 2);
+        }
+        assert!(b.toggle_stance(1));
+        assert!(b.is_deployed(1));
     }
 
     #[test]

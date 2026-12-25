@@ -579,7 +579,7 @@ impl Battle {
             .map(|p| p.building)
     }
 
-    fn entry_pending_unit(&self, id: u32) -> bool {
+    pub(super) fn entry_pending_unit(&self, id: u32) -> bool {
         self.entries.pending.iter().any(|p| p.unit == id)
     }
 
