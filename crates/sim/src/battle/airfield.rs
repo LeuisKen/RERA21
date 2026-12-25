@@ -236,7 +236,8 @@ impl AirTraffic {
     }
 
     /// Motion that a destroyed aircraft keeps. One that stands on its pad
-    /// or deck has none.
+    /// or deck has none. One that descends to its pad still has the thrust that
+    /// was left when it began to land, although it only steps to the center.
     pub(super) fn glide(&self, id: u32) -> Option<steering::Glide> {
         let craft = self.aircraft.get(&id)?;
         let state = &craft.state;

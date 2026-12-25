@@ -229,7 +229,7 @@ pub fn draw(
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
-    art.paint_debris(c, lib, cam);
+    art.paint_debris(c, lib, cam, false);
     let placement = match &input.mode {
         Mode::ChronoTarget { source, tick, .. } => Some((*source, *tick)),
         _ => None,
@@ -796,6 +796,7 @@ fn draw_units<'a>(
     if air_pending {
         art.paint_air_impacts(c, cam, snap.tick, light);
     }
+    art.paint_debris(c, lib, cam, true);
     art.paint_behind_wrecks(c, land, cam, snap.tick, light, &walls, decks.scroll_y);
     paint_wrecks(c, lib, art, session, cam, snap.tick, light, Some((&walls, decks.scroll_y)));
     markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {

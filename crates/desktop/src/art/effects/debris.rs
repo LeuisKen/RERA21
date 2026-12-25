@@ -463,10 +463,15 @@ impl Art {
         );
     }
 
-    pub(crate) fn paint_debris(&mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32)) {
+    /// The pieces of a unit lost in the air (`airborne`) come before its blast,
+    /// which is already behind the wreck. All others come before the blasts on the ground.
+    pub(crate) fn paint_debris(&mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32), airborne: bool) {
         let flying = std::mem::take(&mut self.effects.debris.flying);
         for piece in &flying {
             let e = piece.event;
+            if matches!(e.kind, super::CombatVisualKind::AirLoss { .. }) != airborne {
+                continue;
+            }
             let Some(sample) = piece.sample else { continue };
             let mut position = sample.position;
             // The initial SHP image is ten leptons below the bounce origin.
@@ -1015,7 +1020,10 @@ mod tests {
             );
         }
         art.reset_effect_report();
-        art.paint_debris(&mut canvas, &lib, (0, 0));
+        // The pass of units lost in the air leaves these pieces to the later one.
+        art.paint_debris(&mut canvas, &lib, (0, 0), true);
+        assert!(art.effect_report().is_empty());
+        art.paint_debris(&mut canvas, &lib, (0, 0), false);
         let report = art.effect_report();
         assert_eq!(report.len(), n);
         for (piece, &(id, name, ..)) in art.effects.debris.flying.iter().zip(&report) {
