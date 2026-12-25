@@ -6,8 +6,10 @@ pub mod damage_fire;
 pub mod smoke;
 pub mod houses;
 mod alert;
+mod barracks;
 mod bindings;
 mod body_frames;
+pub use barracks::{BarracksDoor, BarracksExit, ExitRefusal, Trainee};
 pub use body_frames::BodyRates;
 mod buildup;
 mod control;
@@ -991,6 +993,8 @@ pub struct Battle {
     apron_cells: BTreeMap<usize, u32>,
     /// Sparse in-progress factory vehicle exits (sorted by producer id).
     factory_exits: Vec<factory_exit::FactoryExit>,
+    /// Trainees that still hold their producer, in order of birth.
+    recruits: barracks::Recruits,
     /// Sparse active C4 building ids (sorted). Empty → O(1) [`Battle::tick_charges`].
     charges: Vec<u32>,
     /// Fuse-expiry demolitions from the latest tick (compact reuse buffer).
@@ -1128,6 +1132,7 @@ impl Battle {
             factory_aprons: Vec::new(),
             apron_cells: BTreeMap::new(),
             factory_exits: Vec::new(),
+            recruits: Vec::new(),
             charges: Vec::new(),
             demolitions: Vec::new(),
             abilities: abilities::Abilities::default(),

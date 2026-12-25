@@ -89,11 +89,13 @@ impl Profile {
         };
         // The two front sides of a foundation recede one row per two
         // columns. An infantry factory's floor extends past the doorway.
-        // Keep that apron behind troops once they cross either front edge.
+        // Keep that apron behind troops once they cross either front edge,
+        // but let it cover a recruit that is still walking out from inside.
+        const TROOPS: i32 = crate::art::SHP_BODY_BIAS + crate::art::INFANTRY_BODY_BIAS;
         let (cx, cy) = self.last_cell();
         let nearest = |x: i32, y: i32| {
             let edge = cy + BUILDING_TOP_DY - oy - (x + ox - cx).abs() / 2;
-            -edge - 1 + (y - edge).div_euclid(3)
+            -edge - 1 - TROOPS + (y - edge).div_euclid(3)
         };
         // The shared template supports up to seven columns. The upright
         // fallback stores its bottom separately for scroll quantization.
@@ -185,7 +187,9 @@ mod tests {
                     for dy in [0, -25] {
                         let foot = top + y + dy;
                         let mut shown = Cow::Borrowed(&soldier);
-                        walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || lift);
+                        walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || {
+                            lift + crate::art::SHP_BODY_BIAS + crate::art::INFANTRY_BODY_BIAS
+                        });
                         let alpha = if dy == 0 { 255 } else { 0 };
                         assert!(shown.pixels.chunks_exact(4).all(|p| p[3] == alpha));
                     }

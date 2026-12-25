@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rera21_sim::battle::BarracksDoor;
+
 use super::{
     SectionIndex, Techno, eq_key, parse_bool, parse_nonneg_minutes_ticks_900, parse_number,
 };
@@ -27,7 +29,7 @@ pub(super) struct FactoryTables {
     pub lanes: BTreeMap<u16, FactoryLane>,
     pub roof_levels: BTreeMap<u16, u8>,
     pub refinery_aprons: BTreeSet<u16>,
-    pub barracks: BTreeMap<u16, super::BarracksDoor>,
+    pub barracks: BTreeMap<u16, BarracksDoor>,
     pub considered_aircraft: BTreeSet<u16>,
     /// Building `Techno.index` values with `BaseNormal=no` (default is yes).
     pub non_base_normal: BTreeSet<u16>,
@@ -64,13 +66,10 @@ pub(super) fn build_tables(
         {
             non_base_normal.insert(techno.index);
         }
-        if eq_key(&techno.factory, "InfantryType") {
-            let enabled = |key| parse_bool(lookup.value(&techno.id, key).unwrap_or(""), false);
-            if enabled("GDIBarracks") {
-                barracks.insert(techno.index, super::BarracksDoor::South);
-            } else if enabled("NODBarracks") {
-                barracks.insert(techno.index, super::BarracksDoor::Corner);
-            }
+        if techno.kind == 2
+            && let Some(door) = parse_barracks_door(lookup, &techno.id)
+        {
+            barracks.insert(techno.index, door);
         }
         if techno.kind == 2 && techno.refinery
             && parse_bool(lookup.value(&techno.id, "Bib").unwrap_or(""), false)
@@ -92,6 +91,31 @@ pub(super) fn build_tables(
         considered_aircraft,
         non_base_normal,
     }
+}
+
+/// Each family tag stands for one exit cell fixed by the engine. A cloning
+/// facility has a tag without being a factory. `ExitCoord` only places the
+/// recruit behind that exit. It does not move the exit itself.
+fn parse_barracks_door(lookup: &SectionIndex<'_>, section: &str) -> Option<BarracksDoor> {
+    let exit =
+        |key, cell| parse_bool(lookup.value(section, key).unwrap_or(""), false).then_some(cell);
+    let exits = [
+        exit("GDIBarracks", (1, 2)),
+        exit("NODBarracks", (2, 2)),
+        exit("YuriBarracks", (2, 1)),
+    ];
+    exits.iter().any(Option::is_some).then(|| BarracksDoor {
+        exits,
+        stand: parse_exit_coord_cells(lookup.value(section, "ExitCoord").unwrap_or("")).map_or(
+            (0, 0),
+            |((x, y), [dx, dy, _])| {
+                let point =
+                    |cell: i32, rest| cell.saturating_mul(256).saturating_add(i32::from(rest));
+                let bound = |n: i32| n.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                (bound(point(x, dx)), bound(point(y, dy)))
+            },
+        ),
+    })
 }
 
 fn ground_factory(factory: &str, weapons_factory: Option<&str>, naval: bool) -> bool {
@@ -203,6 +227,64 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn each_family_tag_fixes_one_exit_and_keeps_the_authored_standing_point() {
+        let rules = Rules::new(&sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "PILE"),
+                    ("1", "HAND"),
+                    ("2", "BRCK"),
+                    ("3", "VATS"),
+                    ("4", "BARE"),
+                ],
+            ),
+            (
+                "PILE",
+                &[
+                    ("Factory", "InfantryType"),
+                    ("GDIBarracks", "yes"),
+                    ("ExitCoord", "-64,64,0"),
+                ],
+            ),
+            (
+                "HAND",
+                &[
+                    ("Factory", "InfantryType"),
+                    ("NODBarracks", "yes"),
+                    ("ExitCoord", "0,0,0"),
+                ],
+            ),
+            (
+                "BRCK",
+                &[
+                    ("Factory", "InfantryType"),
+                    ("YuriBarracks", "yes"),
+                    ("ExitCoord", "-64,64,0"),
+                ],
+            ),
+            ("VATS", &[("Cloning", "yes"), ("YuriBarracks", "yes")]),
+            (
+                "BARE",
+                &[("Factory", "InfantryType"), ("ExitCoord", "-64,64,0")],
+            ),
+        ]));
+        let door = |id| rules.barracks_door(rules.get(id).unwrap().index);
+        let first = |id| door(id).exits.into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(
+            (first("PILE"), door("PILE").stand),
+            (vec![(1, 2)], (-64, 64))
+        );
+        assert_eq!((first("HAND"), door("HAND").stand), (vec![(2, 2)], (0, 0)));
+        assert_eq!(
+            (first("BRCK"), door("BRCK").stand),
+            (vec![(2, 1)], (-64, 64))
+        );
+        assert_eq!((first("VATS"), door("VATS").stand), (vec![(2, 1)], (0, 0)));
+        assert_eq!(door("BARE"), Default::default());
     }
 
     #[test]

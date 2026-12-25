@@ -85,6 +85,24 @@ pub(super) fn shipyard_anchor(
     })
 }
 
+/// Why no yard can launch a ship. A finished yard without open water in reach
+/// refuses it. One that is still under construction keeps it waiting.
+pub(super) fn launch_refusal(
+    b: &Battle,
+    meta: &HashMap<u32, UnitMeta>,
+    rules: &Rules,
+    side: u8,
+) -> &'static str {
+    let open = find_preferred_anchor(b, meta, rules, side, None, is_shipyard, |u, _, _| {
+        Some((u.x, u.y))
+    });
+    if open.is_some() {
+        super::EXIT_SEALED
+    } else {
+        "cannot_place"
+    }
+}
+
 /// Factory exit / reinforce origin `(x, y, producer_id)`.
 /// Naval products require a shipyard with a free water exit; never falls back to `(0,0)`.
 /// Prefers the crowned primary when it still qualifies.

@@ -73,6 +73,8 @@ const HEIGHT: f32 = HALF_W * 1.224_744_9; // 30 * sqrt(1.5)
 pub(crate) const BUILDING_TOP_DY: i32 = 15;
 /// Depth bias of an opaque SHP body, measured in projected rows.
 pub(crate) const SHP_BODY_BIAS: i32 = 2;
+/// Infantry draws this much nearer than its standing point.
+pub(crate) const INFANTRY_BODY_BIAS: i32 = 10;
 /// Ground / amplitude space for pulsed combat beams (one map tile).
 pub(crate) const BEAM_LEPTONS_PER_TILE: f64 = 256.0;
 /// Beam lifetime in simulation ticks (1s at base 15 Hz).

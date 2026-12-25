@@ -312,20 +312,6 @@ impl Battle {
         }
     }
 
-    /// A trainee walks off its producer, so allied foot traffic may share
-    /// the landing cell. The door itself still requires exclusive admission.
-    pub fn barracks_step_open(&mut self, x: i32, y: i32, mode: u8, side: u8) -> bool {
-        let Some(cell) = self.cell_index(x, y) else { return false };
-        if mode == super::MOBILITY_FLY || mode > super::MOBILITY_AMPHIBIOUS
-            || !self.cell_playable(x, y) || !self.terrain_passable(x, y, mode)
-        {
-            return false;
-        }
-        self.ensure_occupancy();
-        // No occupant or reservation belongs to this pending recruit.
-        self.walk_cell_open(cell, false, 0, side)
-    }
-
     /// Place `unit` exactly at its `(x,y)` when open for `mode`. No spiral search.
     /// Same id / cap / bounds gates as [`Battle::reinforce_as`]; leaves reinforce defaults alone.
     pub fn reinforce_exact(&mut self, unit: Unit, mode: u8) -> bool {
@@ -448,23 +434,15 @@ impl Battle {
         self.agents.get(index).is_some_and(|a| a.motion.descent.is_some())
     }
 
-    /// An unassigned recruit clears the doorway onto the nearest open ring.
-    /// Use the delivery frame for all the houses' exits, without a random draw.
-    pub fn recruit_destination(&self, id: u32, producer: u32) -> Option<(i32, i32)> {
-        let ui = self.index_of(id)?;
-        let ti = self.index_of(producer)?;
-        if !self.is_walking_infantry(ui) || !self.on_shelter_footprint(ui, ti) {
-            return None;
-        }
-        self.nearby_ground_destination(ui, self.tick, |x, y| {
-            !self.cell_on_shelter(ti, x, y) && self.open_scatter_step(ui, x, y)
-        })
-    }
-
     /// A freshly trained infantryman may take the doorway cell of its own producer.
     /// The first ordinary movement step restores the structure's occupancy.
-    pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32) -> bool {
-        self.reinforce_at(unit, mode, Some(Interior::Barracks(producer)), None)
+    pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32, spot: u8) -> bool {
+        let Unit { id, x, y, .. } = unit;
+        if !self.reinforce_at(unit, mode, Some(Interior::Barracks(producer)), None) {
+            return false;
+        }
+        self.infantry_release_at(id, x, y);
+        self.infantry_claim_at(id, x, y, Some(spot)).is_some()
     }
 
     /// A recruit counts toward its task force as soon as it is produced.

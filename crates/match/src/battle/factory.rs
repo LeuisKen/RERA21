@@ -18,7 +18,7 @@ use self::billing::Billing;
 pub(super) use self::catalog::veteran_bit_for_factory_kind;
 use self::catalog::{
     DEFAULT_MAX_TECH, PadBook, PrimaryState, RallyBook, admits_build_limit, air_slot_capacity,
-    barracks_route, default_rally_for, find_air_pad, has_factory_for, is_aircraft_factory,
+    default_rally_for, find_air_pad, has_factory_for, is_aircraft_factory,
     is_aircraft_product, is_pad_aircraft, limit_needs_roster_tally, meets_prerequisites_with_proc,
     producer_slot, rebuild_cards, veteran_covers,
 };
@@ -33,6 +33,8 @@ use self::queues::{
     QUEUE_COUNT, TabQueue, for_each_job, hud_tab, job_to_current, project_current,
     queue_capacity as fifo_capacity,
 };
+use rera21_sim::battle::{ExitRefusal, Trainee};
+
 use super::abilities::SessionAbilities;
 use super::{Battle, Rules, Techno, Unit, UnitMeta, configure_techno};
 
@@ -941,14 +943,26 @@ impl Factory {
                 return;
             }
         }
-        // Mobile units exit beside their factory; keep the head on failure for retry.
-        // Only the type id is needed — do not clone the whole Job on each attempt.
         let type_id = match self.tabs[tab].head() {
             Some(job) => job.type_id.clone(),
             None => return,
         };
-        let veteran = self.veteran_types;
-        if spawn_mobile(
+        self.deliver_head(b, rules, meta, next_id, tab, type_id);
+    }
+
+    /// Hand a finished mobile to its producer. The producer makes one attempt.
+    /// Money comes back at once for a product that cannot leave, and the next
+    /// item takes its place. A producer that has yet to open keeps the item.
+    fn deliver_head(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        tab: usize,
+        type_id: String,
+    ) {
+        let outcome = spawn_mobile(
             b,
             rules,
             meta,
@@ -959,20 +973,27 @@ impl Factory {
             &mut self.pads,
             &mut self.launch_ticks,
             &mut self.doorway_births,
-            veteran,
-        )
-        .is_ok()
-        {
-            if let Some(techno) = rules.get(&type_id) {
-                b.score_production(SIDE_PLAYER, techno.kind);
+            self.veteran_types,
+        );
+        match outcome {
+            Ok(()) => {
+                if let Some(techno) = rules.get(&type_id) {
+                    b.score_production(SIDE_PLAYER, techno.kind);
+                }
+                *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             }
-            *self.lifetime_built.entry(type_id).or_insert(0) += 1;
-            let _ = self.tabs[tab].items.pop_front();
-            self.tabs[tab].paused = false;
-            // Exit changed owned + queue: one roster pass, not per-card rescans.
-            self.recompute_limits(b, rules, meta);
-            self.apply_enabled(b);
+            Err(EXIT_BUSY | EXIT_SEALED) => {
+                if let Some(job) = self.tabs[tab].head() {
+                    Self::settle(b, self.refund_for(job, true));
+                }
+            }
+            Err(_) => return,
         }
+        let _ = self.tabs[tab].items.pop_front();
+        self.tabs[tab].paused = false;
+        // Exit changed owned + queue: one roster pass, not per-card rescans.
+        self.recompute_limits(b, rules, meta);
+        self.apply_enabled(b);
     }
 
     /// Progressive path: charge from live credits each tick; ready only when fully paid.
@@ -1013,33 +1034,7 @@ impl Factory {
             }
             job.type_id.clone()
         };
-        // Mobile units exit beside their factory; keep the head on failure for retry.
-        // Billing already complete — retry must not charge again (advance no-ops when ready).
-        let veteran = self.veteran_types;
-        if spawn_mobile(
-            b,
-            rules,
-            meta,
-            next_id,
-            &type_id,
-            &self.primary,
-            &self.rallies,
-            &mut self.pads,
-            &mut self.launch_ticks,
-            &mut self.doorway_births,
-            veteran,
-        )
-        .is_ok()
-        {
-            if let Some(techno) = rules.get(&type_id) {
-                b.score_production(SIDE_PLAYER, techno.kind);
-            }
-            *self.lifetime_built.entry(type_id).or_insert(0) += 1;
-            let _ = self.tabs[tab].items.pop_front();
-            self.tabs[tab].paused = false;
-            self.recompute_limits(b, rules, meta);
-            self.apply_enabled(b);
-        }
+        self.deliver_head(b, rules, meta, next_id, tab, type_id);
     }
 
     fn refund_for(&self, job: &Job, active: bool) -> i64 {
@@ -2073,7 +2068,11 @@ pub(super) fn release_computer_product(
                 Some((unit.x, unit.y))
             }
         },
-    ).ok_or("cannot_place")?;
+    )
+    .ok_or_else(|| match slot {
+        catalog::P_SHIP => naval::launch_refusal(b, meta, rules, side),
+        _ => "cannot_place",
+    })?;
     if slot == catalog::P_SHIP {
         let (x, y, producer) = factory;
         let yard = live_unit(b, producer).ok_or("no_factory")?;
@@ -2083,10 +2082,13 @@ pub(super) fn release_computer_product(
         return Ok(id);
     }
     if product.kind == KIND_INFANTRY {
-        return barracks_release(b, rules, meta, next_id, product, factory, side, None, births);
+        return barracks_release(
+            b, rules, meta, next_id, product, factory.2, side, None, births,
+        );
     }
     match spawn_via_war_factory(b, rules, meta, next_id, product, side, Some(factory.2), None) {
         WarExit::Spawned { vehicle } => Ok(vehicle),
+        WarExit::Busy => Err(EXIT_BUSY),
         WarExit::Blocked => Err("cannot_place"),
         WarExit::Compat => spawn_named_near_side(b, rules, meta, next_id, &product.id,
             (factory.0, factory.1), side),
@@ -2095,96 +2097,86 @@ pub(super) fn release_computer_product(
 
 fn barracks_release(
     b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    techno: &Techno, factory: (i32, i32, u32), side: u8,
+    techno: &Techno, producer: u32, side: u8,
     rallies: Option<&RallyBook>, doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
     // Only the purchased recruit completes a queue or satisfies an AI request.
-    // Commit its door first so retries cannot mint another set of copies.
-    let recruit = release_infantry(b, rules, meta, next_id, techno, factory, side, rallies, doorway_births)?;
-    let producer = meta.get(&factory.2).and_then(|m| m.type_id.as_deref()).and_then(|id| rules.get(id));
-    if producer.is_some_and(|t| producer_slot(t) == Some(catalog::P_INFANTRY)
+    // Commit its door first so a refusal cannot mint a set of copies.
+    let recruit = release_infantry(b, rules, meta, next_id, techno, producer, side, rallies, doorway_births)?;
+    let source = meta.get(&producer).and_then(|m| m.type_id.as_deref()).and_then(|id| rules.get(id));
+    if source.is_some_and(|t| producer_slot(t) == Some(catalog::P_INFANTRY)
         && !rules.abilities(t.index).is_some_and(|a| a.cloning))
     {
         let mut cursor = 0;
         while let Some(site) = b.next_cloning_site(side, &mut cursor) {
             // A refused copy has no paid queue to hold or retry.
-            let _ = release_infantry(b, rules, meta, next_id, techno, (site.x, site.y, site.id),
-                side, rallies, doorway_births);
+            let _ = release_infantry(
+                b,
+                rules,
+                meta,
+                next_id,
+                techno,
+                site.id,
+                side,
+                rallies,
+                doorway_births,
+            );
         }
     }
     Ok(recruit)
 }
 
+/// The producer is still seeing off its previous product.
+pub(super) const EXIT_BUSY: &str = "exit_busy";
+/// Every cell around the producer is closed to the product.
+pub(super) const EXIT_SEALED: &str = "exit_sealed";
+
 fn release_infantry(
     b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    techno: &Techno, (fx, fy, producer): (i32, i32, u32), side: u8,
+    techno: &Techno, producer: u32, side: u8,
     rallies: Option<&RallyBook>, doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
-    let type_id = &techno.id;
-    let send_out = |b: &mut Battle, id, x, y| {
-        if side == SIDE_PLAYER {
-            b.move_to(&[id], x, y);
-        } else {
-            b.ai_move_for(side, &[id], x, y);
-        }
+    let source = meta
+        .get(&producer)
+        .and_then(|m| m.type_id.as_deref())
+        .and_then(|id| rules.get(id));
+    let door = source
+        .map(|t| rules.barracks_door(t.index))
+        .unwrap_or_default();
+    let trainee = Trainee {
+        mobility: techno.mobility,
+        speed: techno.speed_class,
     };
-    let source = meta.get(&producer).and_then(|m| m.type_id.as_deref());
-    let (w, h) = live_foundation(b, producer, source);
-    let door = source.and_then(|id| rules.get(id)).and_then(|t| rules.barracks_door(t.index));
-    let (start, preferred) = barracks_route(fx, fy, w, h, door);
+    let way = b
+        .barracks_exit(producer, door, trainee)
+        .map_err(|refusal| match refusal {
+            ExitRefusal::Busy => EXIT_BUSY,
+            ExitRefusal::Sealed => EXIT_SEALED,
+        })?;
+    // A trainee is born inside and walks out. It never appears on the rim.
+    let id = spawn_named_at(
+        b,
+        rules,
+        meta,
+        next_id,
+        &techno.id,
+        way.doorway,
+        (side, Placement::Door(producer, way.spot)),
+    )?;
+    let rally = rallies.and_then(|book| book.assigned(producer));
     if techno.jumpjet.is_some() {
-        // A flight trainee starts on the producer's ground slot. Its
-        // first climb restores the building underneath it. There is no
-        // pedestrian exit order or scripted walking pose before flight.
-        let origin = if b.structure_size(producer).is_some() { start } else { (fx, fy) };
-        let (x, y) = b
-            .barracks_flight_destination(origin, rallies.and_then(|book| book.assigned(producer)))
-            .ok_or("cannot_place")?;
-        let id = spawn_named_at(
-            b, rules, meta, next_id, type_id, origin, (side, Placement::Door(producer)),
-        )?;
-        send_out(b, id, x, y);
+        // A flier climbs from the doorway straight towards an assigned rally.
+        b.send_recruit(id, producer, rally);
         return Ok(id);
     }
-    let live = b.structure_size(producer).is_some();
-    let Some(cell) = infantry_exit_cell(
-        b, (fx, fy), (w, h), start, preferred, techno, live.then_some(side),
-    ) else {
-        if live {
-            b.request_exit_clearance(producer, start);
-        }
-        return Err("cannot_place");
-    };
-    // Real barracks: always birth on the door and walk to preferred / ring cell so a
-    // unit parked outside the door cannot make the next trainees flash onto the ring.
-    // Door occupied → cannot_place (queue head retries) — never Exact-teleport onto the rim.
-    // Without a live footprint, land on the free cell (no door stack available).
-    let rally = rallies.and_then(|book| book.assigned(producer));
-    let (id, walk_out, cell) = if live {
-        let id = spawn_named_at(
-            b, rules, meta, next_id, type_id, start, (side, Placement::Door(producer)),
-        )?;
-        doorway_births.push((id, start.0, start.1));
-        let cell = if side == SIDE_PLAYER && rally.is_none() {
-            b.recruit_destination(id, producer).unwrap_or(cell)
-        } else {
-            cell
-        };
-        send_out(b, id, cell.0, cell.1);
-        (id, true, cell)
-    } else {
-        (
-            spawn_named_exact_side(b, rules, meta, next_id, type_id, cell, side)?,
-            false,
-            cell,
-        )
-    };
-    if let Some((rx, ry)) = rally {
-        if (rx, ry) != cell && (rx, ry) != preferred {
-            b.order_move(&[id], rx, ry, walk_out);
-        }
+    b.face_recruit(id, producer, way);
+    doorway_births.push((id, way.doorway.0, way.doorway.1));
+    // An assigned rally is reached through the exit. Other recruits scatter.
+    let first = (rally.is_some() || side != SIDE_PLAYER).then_some(way.outside);
+    b.send_recruit(id, producer, first);
+    if let Some((x, y)) = rally.filter(|&cell| cell != way.outside) {
+        b.order_move(&[id], x, y, true);
     }
-    b.face_exiting_infantry(id, cell.0 - start.0, cell.1 - start.1);
     Ok(id)
 }
 
@@ -2222,12 +2214,12 @@ fn spawn_mobile(
             }
         }
     } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
-        // Both routes retry a blocked door without consuming another product.
         match spawn_via_war_factory(b, rules, meta, next_id, techno, SIDE_PLAYER, primary.get(catalog::P_WAR), Some(rallies)) {
             WarExit::Spawned { vehicle } => {
                 promote_if_veteran(b, rules, techno, vehicle, veteran_types);
                 Ok(())
             }
+            WarExit::Busy => Err(EXIT_BUSY),
             WarExit::Blocked => Err("cannot_place"),
             // Non-weapons producers have no authored exit lane.
             WarExit::Compat => {
@@ -2243,9 +2235,9 @@ fn spawn_mobile(
             }
         }
     } else if techno.kind == KIND_INFANTRY {
-        let (fx, fy, producer) =
+        let (_, _, producer) =
             find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
-        let id = barracks_release(b, rules, meta, next_id, techno, (fx, fy, producer),
+        let id = barracks_release(b, rules, meta, next_id, techno, producer,
             SIDE_PLAYER, Some(rallies), doorway_births)?;
         promote_if_veteran(b, rules, techno, id, veteran_types);
         Ok(())
@@ -2253,160 +2245,14 @@ fn spawn_mobile(
         // A directed launch and a rendezvous are separate decisions.
         // An automatic point can be inside the completed yard.
         let (fx, fy, producer) =
-            naval::shipyard_anchor(b, meta, rules, primary, Some(rallies)).ok_or("cannot_place")?;
+            naval::shipyard_anchor(b, meta, rules, primary, Some(rallies))
+                .ok_or_else(|| naval::launch_refusal(b, meta, rules, SIDE_PLAYER))?;
         let id = launch_vessel(b, rules, meta, next_id, techno, SIDE_PLAYER, (fx, fy),
             rallies.assigned(producer), rallies.get(producer))?;
         launch_ticks.insert(producer, b.tick_count().saturating_add(1));
         promote_if_veteran(b, rules, techno, id, veteran_types);
         Ok(())
     }
-}
-
-/// Prefer the barracks exterior cell; if blocked, take a free door-adjacent tile
-/// (south-first) so walk-out / doorway lerp never jumps a wall cell; else the
-/// south-first foundation ring.
-fn infantry_exit_cell(
-    b: &mut Battle,
-    anchor: (i32, i32),
-    foundation: (i32, i32),
-    door: (i32, i32),
-    preferred: (i32, i32),
-    trainee: &Techno,
-    walk_side: Option<u8>,
-) -> Option<(i32, i32)> {
-    use rera21_sim::battle::LocomotorKind;
-    let mode = trainee.mobility;
-    if b.spawn_cell_open(preferred.0, preferred.1, mode) && b.cell_playable(preferred.0, preferred.1) {
-        return Some(preferred);
-    }
-    // Warm occ once, then probe door neighbors with the ready path.
-    let _ = b.spawn_cell_open(door.0, door.1, mode);
-    // South / SE / SW before lateral or behind — matches the exterior bias.
-    const NEAR: [(i32, i32); 8] = [
-        (0, 1),
-        (1, 1),
-        (-1, 1),
-        (1, 0),
-        (-1, 0),
-        (0, -1),
-        (1, -1),
-        (-1, -1),
-    ];
-    for (dx, dy) in NEAR {
-        let x = door.0.saturating_add(dx);
-        let y = door.1.saturating_add(dy);
-        if (x, y) == preferred {
-            continue;
-        }
-        if b.cell_playable(x, y) && b.spawn_cell_open_ready(x, y, mode) {
-            return Some((x, y));
-        }
-    }
-    // Keep the doorway walk local when there is a vacant infantry spot.
-    if let Some(side) = walk_side {
-        let shared = match trainee.locomotor {
-            Some(LocomotorKind::Chrono) => true,
-            Some(LocomotorKind::Foot) => trainee.speed != 0 && trainee.movement_scale != 0,
-            _ => false,
-        };
-        if !shared {
-            return None;
-        }
-        for (dx, dy) in NEAR {
-            let x = door.0.saturating_add(dx);
-            let y = door.1.saturating_add(dy);
-            if b.barracks_step_open(x, y, mode, side) {
-                return Some((x, y));
-            }
-        }
-        // A walking product cannot reach an empty square behind the
-        // building if every step off its door is already occupied.
-        return None;
-    }
-    radial_front_first_tile(b, anchor, foundation, mode)
-}
-
-/// Foundation ring at distance 1, south-first edge order (RadialTileFinder).
-fn radial_front_first_tile(
-    b: &mut Battle,
-    anchor: (i32, i32),
-    foundation: (i32, i32),
-    mode: u8,
-) -> Option<(i32, i32)> {
-    let (sx, sy) = anchor;
-    let (fw, fh) = foundation;
-    if fw <= 0 || fh <= 0 {
-        return None;
-    }
-    let _ = b.spawn_cell_open(sx, sy, mode);
-    let min_rx = sx.saturating_sub(1);
-    let min_ry = sy.saturating_sub(1);
-    let max_rx = sx.saturating_add(fw);
-    let max_ry = sy.saturating_add(fh);
-    let consider = |battle: &Battle, x: i32, y: i32| -> Option<(i32, i32)> {
-        if battle.cell_playable(x, y) && battle.spawn_cell_open_ready(x, y, mode) {
-            Some((x, y))
-        } else {
-            None
-        }
-    };
-    // Bottom edge (east → west), includes both corners.
-    let mut rx = max_rx;
-    loop {
-        if let Some(cell) = consider(b, rx, max_ry) {
-            return Some(cell);
-        }
-        if rx <= min_rx {
-            break;
-        }
-        let next = rx.saturating_sub(1);
-        if next == rx {
-            break;
-        }
-        rx = next;
-    }
-    // Right edge (south → north), skip bottom corner already tried.
-    if max_ry > min_ry {
-        let mut ry = max_ry.saturating_sub(1);
-        loop {
-            if let Some(cell) = consider(b, max_rx, ry) {
-                return Some(cell);
-            }
-            if ry <= min_ry {
-                break;
-            }
-            let next = ry.saturating_sub(1);
-            if next == ry {
-                break;
-            }
-            ry = next;
-        }
-    }
-    // Top edge (west → east), skip right corner.
-    rx = min_rx;
-    while rx < max_rx {
-        if let Some(cell) = consider(b, rx, min_ry) {
-            return Some(cell);
-        }
-        let next = rx.saturating_add(1);
-        if next == rx {
-            break;
-        }
-        rx = next;
-    }
-    // Left edge (north → south), skip both corners owned by top/bottom.
-    let mut ry = min_ry.saturating_add(1);
-    while ry < max_ry {
-        if let Some(cell) = consider(b, min_rx, ry) {
-            return Some(cell);
-        }
-        let next = ry.saturating_add(1);
-        if next == ry {
-            break;
-        }
-        ry = next;
-    }
-    None
 }
 
 /// Apply a factory grant without disturbing the newly configured unit.
@@ -2464,7 +2310,8 @@ fn spawn_named_exact_side(
 enum Placement {
     Near,
     Exact,
-    Door(u32),
+    /// Inside this producer, on an infantry spot of the doorway cell.
+    Door(u32, u8),
 }
 
 fn spawn_named_at(
@@ -2495,13 +2342,13 @@ fn spawn_named_at(
     let placed = match placement {
         Placement::Exact => b.reinforce_exact(unit, techno.mobility),
         Placement::Near => b.reinforce_as(unit, techno.mobility),
-        Placement::Door(producer) => {
+        Placement::Door(producer, spot) => {
             let layer = if techno.jumpjet.is_some() {
                 rera21_sim::battle::MOBILITY_LAND
             } else {
                 techno.mobility
             };
-            b.spawn_barracks_infantry(unit, layer, producer)
+            b.spawn_barracks_infantry(unit, layer, producer, spot)
         }
     };
     if !placed {
@@ -2605,6 +2452,8 @@ mod tests {
                     ("Power", "-20"),
                     ("Prerequisite", "POWER"),
                     ("Factory", "InfantryType"),
+                    ("GDIBarracks", "yes"),
+                    ("ExitCoord", "-64,64,0"),
                     ("Owner", "British,French,Germans,Americans,Alliance"),
                     ("TechLevel", "1"),
                     ("Sight", "4"),
@@ -2962,9 +2811,14 @@ mod tests {
                 assert!(b.reserve_structure(producer, w, 2));
                 assert!(b.spawn_barracks_infantry(Unit {
                     id, side: SIDE_PLAYER, x: x + 1, y: y + 1, hp: 100, kind: KIND_INFANTRY,
-                }, 0, producer));
+                }, 0, producer, 0));
                 configure_techno(&mut b, id, rules.get("E1").unwrap());
-                assert_eq!(b.recruit_destination(id, producer), Some(expected[i]));
+                b.send_recruit(id, producer, None);
+                let (x, y) = expected[i];
+                assert_eq!(
+                    b.player_order_target(id),
+                    Some(rera21_sim::battle::OrderTarget::Move { x, y })
+                );
             }
         }
     }
@@ -2975,7 +2829,8 @@ mod tests {
             let mut sections = allied_rules_sections();
             sections.get_mut("BuildingTypes").unwrap().push(("6".into(), "VAT".into()));
             sections.insert("VAT".into(), vec![("Strength".into(), "500".into()),
-                ("Cloning".into(), "yes".into()), ("Power".into(), "-200".into())]);
+                ("Cloning".into(), "yes".into()), ("YuriBarracks".into(), "yes".into()),
+                ("Power".into(), "-200".into())]);
             let rules = Rules::new(&sections);
             let (mut b, mut meta, mut next_id) = yard_battle();
             b.set_campaign(true);
@@ -2997,8 +2852,17 @@ mod tests {
             let mut births = Vec::new();
             let t = rules.get("E1").unwrap();
             let paid = if side == SIDE_PLAYER {
-                barracks_release(&mut b, &rules, &mut meta, &mut next_id, t,
-                    (6, 2, 2), side, None, &mut births)
+                barracks_release(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                    t,
+                    2,
+                    side,
+                    None,
+                    &mut births,
+                )
             } else {
                 release_computer_product(&mut b, &rules, &mut meta, &mut next_id, t,
                     side, &mut births, &mut None)
@@ -3014,12 +2878,114 @@ mod tests {
     }
 
     #[test]
-    fn barracks_exit_geometry_and_blocked_prefers_south_ring() {
-        // Compact 2×2 → SE exterior; wide-short 3×2 → mid-south; large → SW south.
-        assert_eq!(super::catalog::barracks_route(10, 10, 2, 2, None).1, (12, 12));
-        assert_eq!(super::catalog::barracks_route(6, 4, 3, 2, None).1, (7, 6));
-        assert_eq!(super::catalog::barracks_route(2, 2, 4, 4, None).1, (2, 6));
+    fn a_walled_in_producer_refunds_each_trainee_without_stopping_its_queue() {
+        for side in [SIDE_PLAYER, 1] {
+            let rules = allied_rules();
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            b.set_campaign(true);
+            let pile = rules.get("GAPILE").unwrap();
+            assert!(b.reinforce_exact(
+                Unit {
+                    id: 11,
+                    side,
+                    x: 6,
+                    y: 4,
+                    hp: 500,
+                    kind: KIND_BUILDING
+                },
+                0
+            ));
+            assert!(b.reserve_structure(11, 3, 2));
+            meta.insert(
+                11,
+                UnitMeta {
+                    type_id: Some(pile.id.clone()),
+                    max_hp: Some(500),
+                    sight: Some(4),
+                },
+            );
+            next_id = next_id.max(12);
+            // The yard and parked vehicles close every neighbour. None of the
+            // vehicles is asked to move.
+            let mut ring: Vec<_> = (3..=6).flat_map(|y| (5..=9).map(move |x| (x, y))).collect();
+            ring.retain(|&(x, y)| b.spawn_cell_open(x, y, 0));
+            for &(x, y) in &ring {
+                assert!(b.reinforce_exact(
+                    Unit {
+                        id: next_id,
+                        side,
+                        x,
+                        y,
+                        hp: 300,
+                        kind: KIND_VEHICLE
+                    },
+                    0
+                ));
+                next_id += 1;
+            }
+            let e1 = rules.get("E1").unwrap();
+            let mut births = Vec::new();
+            if side != SIDE_PLAYER {
+                assert_eq!(
+                    release_computer_product(
+                        &mut b,
+                        &rules,
+                        &mut meta,
+                        &mut next_id,
+                        e1,
+                        side,
+                        &mut births,
+                        &mut None
+                    ),
+                    Err(EXIT_SEALED)
+                );
+                continue;
+            }
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                90,
+                "GAPOWR",
+                (12, 10),
+            );
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            let credits = b.credits();
+            for _ in 0..3 {
+                factory.build(&mut b, "E1").unwrap();
+            }
+            let total = factory.view().1.unwrap().total;
+            for left in [2, 1] {
+                for _ in 0..total {
+                    factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+                }
+                assert_eq!(factory.tabs[Q_INFANTRY].len(), left);
+                assert_eq!(b.credits(), credits - e1.cost * left as u32);
+                assert!(ring.iter().all(|&(x, y)| {
+                    b.units()
+                        .iter()
+                        .any(|u| (u.x, u.y) == (x, y) && b.order_idle(u.id))
+                }));
+            }
+            // A side that opens before the last one is finished lets it out.
+            let gate = b.units().iter().find(|u| (u.x, u.y) == (9, 3)).unwrap().id;
+            b.move_to(&[gate], 12, 1);
+            for _ in 0..40 {
+                b.tick();
+            }
+            for _ in 0..total {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            assert!(factory.tabs[Q_INFANTRY].is_empty());
+            assert_eq!(b.credits(), credits - e1.cost);
+            assert_eq!(factory.doorway_births, [(next_id - 1, 8, 4)]);
+        }
+    }
 
+    #[test]
+    fn blocked_front_exit_still_uses_the_real_door() {
         let rules = allied_rules();
         let (mut b, mut meta, mut next_id) = yard_battle();
         // Keep motion ticking while the trainee walks from the door to the ring.
@@ -3180,7 +3146,8 @@ mod tests {
             births.push(born_id);
             // Clear noted births between exits so the next spawn's note is visible.
             factory.doorway_births.clear();
-            for _ in 0..16 {
+            // The next one is admitted once this recruit has finished its step out.
+            for _ in 0..40 {
                 b.tick();
             }
             let settled = b.units().iter().find(|u| u.id == born_id).unwrap();
@@ -3230,7 +3197,7 @@ mod tests {
         seed_building(&mut b, &rules, &mut meta, &mut next_id, 11, "GAPILE", (6, 4));
         let mut factory = Factory::new(0);
         factory.refresh(&b, &rules, &meta);
-        for tid in ["AIRFOOT", "AIRFOOT", "E1"] {
+        for tid in ["AIRFOOT", "AIRFOOT", "AIRFOOT", "E1"] {
             factory.build(&mut b, tid).unwrap();
         }
         let first = next_id;
@@ -3245,13 +3212,13 @@ mod tests {
         assert!(b.spawn_cell_open(7, 5, MOBILITY_FLY));
         assert!(factory.doorway_births.is_empty());
         assert!(factory.set_rally(11, 12, 12));
-        // Without a movement pass the first trainee still occupies the door.
-        let paid = b.credits();
-        for _ in 0..=ticks {
+        // Without a movement pass the first trainee still holds the producer.
+        let paid = b.credits() + 600;
+        for _ in 0..ticks {
             factory.tick(&mut b, &rules, &mut meta, &mut next_id);
         }
         assert_eq!(next_id, first + 1);
-        assert_eq!(b.credits(), paid);
+        assert_eq!(b.credits(), paid, "the refused trainee is refunded");
         for _ in 0..4 {
             b.tick();
         }
@@ -3265,7 +3232,9 @@ mod tests {
         assert_eq!(hover.x.abs_diff(7).max(hover.y.abs_diff(5)), 1);
         assert!(!b.spawn_cell_open(7, 5, MOBILITY_LAND));
         assert!(b.spawn_cell_open(7, 5, MOBILITY_FLY));
-        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        for _ in 0..ticks {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
         let second = first + 1;
         assert_eq!(next_id, second + 1);
         assert_eq!(b.credits(), paid);
@@ -3287,9 +3256,9 @@ mod tests {
     }
 
     #[test]
-    fn occupied_door_keeps_ready_job_without_rim_teleport() {
-        // Trainee still stacked on the door: next ready head must retry, not Exact-spawn
-        // onto a south-ring cell (presentation would read as a flash).
+    fn occupied_door_refunds_the_next_trainee_without_rim_teleport() {
+        // Trainee still stacked on the door: the next one must not Exact-spawn onto
+        // a south-ring cell (presentation would read as a flash). Its cost returns.
         let rules = allied_rules();
         let (mut b, mut meta, mut next_id) = yard_battle();
         b.set_campaign(true);
@@ -3347,12 +3316,11 @@ mod tests {
             job.remaining = 0;
         }
         let before = b.units().len();
+        let credits = b.credits();
         factory.tick(&mut b, &rules, &mut meta, &mut next_id);
         assert_eq!(b.units().len(), before, "blocked door must not spawn a rim twin");
-        assert!(
-            factory.view().1.is_some(),
-            "ready head stays until the door clears"
-        );
+        assert!(factory.view().1.is_none(), "the producer makes a single attempt");
+        assert_eq!(b.credits(), credits + rules.get("E1").unwrap().cost);
         assert!(
             !b.units()
                 .iter()
@@ -5380,7 +5348,7 @@ mod tests {
     }
 
     #[test]
-    fn ship_exits_water_ring_and_waits_when_sealed() {
+    fn ship_exits_water_ring_and_passes_moored_ships() {
         let rules = naval_rules();
         let (mut b, mut meta, mut next_id) = naval_battle();
         seed_building(
@@ -5440,7 +5408,7 @@ mod tests {
         assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count() + 1), Some(0));
         assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count() + 9), Some(8));
 
-        // Seal the exit ring so the next DEST stays queued (no (0,0) teleport).
+        // Moored ships fill the ring, so the next DEST starts beyond them.
         assert!(factory.build(&mut b, "DEST").is_ok());
         let total = factory.view().1.unwrap().total;
         seal_water_ring(&mut b, &mut meta, &mut next_id, (fx, fy, fw, fh));
@@ -5448,10 +5416,10 @@ mod tests {
         for _ in 0..total {
             factory.tick(&mut b, &rules, &mut meta, &mut next_id);
         }
-        let cur = factory.view().1.expect("must wait without teleport");
-        assert_eq!(cur.type_id, "DEST");
-        assert_eq!(cur.remaining, 0);
-        assert!(!cur.ready);
+        assert!(factory.view().1.is_none());
+        let ship = b.units().last().unwrap();
+        assert_eq!(ship.id, next_id - 1);
+        assert_eq!((ship.x, ship.y), (fx - 1, fy + fh + 1), "first cell of the next ring");
     }
 
     #[test]
@@ -5725,7 +5693,7 @@ mod tests {
     }
 
     #[test]
-    fn shipyard_falls_back_to_larger_id_when_min_exit_sealed() {
+    fn the_first_shipyard_keeps_launching_behind_moored_ships() {
         let rules = naval_rules();
         let (mut b, mut meta, mut next_id) = naval_battle();
         seed_building(
@@ -5765,11 +5733,8 @@ mod tests {
         );
         let dest = rules.get("DEST").unwrap();
         let primary = PrimaryState::default();
-        let exit = find_factory_anchor(&b, &meta, &rules, dest, &primary).expect("fallback exit");
-        assert!(
-            rects_within((exit.0, exit.1, 1, 1), (16, 2, 4, 4), 1),
-            "expected exit near yard 40, got {exit:?}"
-        );
+        let exit = find_factory_anchor(&b, &meta, &rules, dest, &primary).expect("outer berth");
+        assert_eq!(exit, (9, 7, 30), "the primary yard launches beyond its ring");
     }
 
     #[test]
@@ -7602,7 +7567,7 @@ mod tests {
         assert_eq!(factory.tabs[Q_LAND].len(), 1);
         assert_eq!(b.credits(), credits + 500 + 1000); // half yard + DEST
 
-        // Rebuild yard, requeue ship, seal exit — land still exits while ship waits.
+        // Rebuild yard, requeue ship, fill the exit ring — both products still exit.
         seed_building(
             &mut b,
             &rules,
@@ -7636,12 +7601,8 @@ mod tests {
             b.units().len() > units_before,
             "land spawn increases unit count"
         );
-        let ship_head = factory.tabs[Q_NAVAL]
-            .head()
-            .expect("ship waits on sealed exit");
-        assert_eq!(ship_head.type_id, "DEST");
-        assert_eq!(ship_head.remaining, 0);
-        assert!(!ship_head.ready);
+        assert!(factory.tabs[Q_NAVAL].is_empty());
+        assert_eq!(b.units().len(), units_before + 2);
     }
 
     /// Ground WeaponsFactory rules: 5×3, ExitCoord→(2,1), Bib door, DeployTime=.044→39.
@@ -8011,6 +7972,48 @@ mod tests {
         assert!(b.factory_delivery(20).is_none());
         let tank = b.units().iter().find(|u| u.id == vid).unwrap();
         assert_eq!((tank.x, tank.y), (10, 9), "spawn on factory 30 ExitCoord");
+    }
+
+    #[test]
+    fn a_vehicle_held_behind_a_blocked_apron_refunds_the_next_one() {
+        let mut map = war_lane_rules_sections();
+        map.insert("Unload".into(), vec![("Rate".into(), ".016".into())]);
+        let rules = Rules::new(&map);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+        assert!(b.reinforce_exact(
+            Unit {
+                id: 98,
+                side: 1,
+                x: 6,
+                y: 9,
+                hp: 200,
+                kind: KIND_VEHICLE
+            },
+            0
+        ));
+        next_id = 99;
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let credits = b.credits();
+        for _ in 0..3 {
+            factory.build(&mut b, "MTNK").unwrap();
+        }
+        let (total, cost) = (
+            factory.view().1.unwrap().total,
+            rules.get("MTNK").unwrap().cost,
+        );
+        for (left, paid) in [(2, 3), (1, 2), (0, 1)] {
+            for _ in 0..total {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            assert_eq!(factory.tabs[Q_LAND].len(), left);
+            assert_eq!(b.credits(), credits - paid * cost);
+            assert_eq!(b.factory_delivery(20).unwrap().0, 99);
+        }
+        assert_eq!(next_id, 100);
     }
 
     #[test]

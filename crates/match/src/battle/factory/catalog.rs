@@ -728,7 +728,9 @@ pub(super) fn default_rally_for(
     // Infantry factories use the barracks exterior rally (south / SE of exit), not the
     // war-factory door-east default — that lands units behind the pad or through walls.
     if eq_id(&factory_t.factory, FACTORY_INFANTRY) {
-        return Some(barracks_route(fx, fy, w, h, rules.barracks_door(factory_t.index)).1);
+        let door = rules.barracks_door(factory_t.index);
+        let (dx, dy) = door.exits.into_iter().flatten().next().unwrap_or((0, h));
+        return Some((fx.saturating_add(dx), fy.saturating_add(dy)));
     }
     // Ground war factory: one cell east of the factory door (Bib apron → door at x+w−1).
     let apron = rules
@@ -739,40 +741,6 @@ pub(super) fn default_rally_for(
         .saturating_sub(i32::from(apron));
     let lane_y = fy.saturating_add(h / 2);
     Some((door_x.saturating_add(1), lane_y))
-}
-
-/// Relative exit cell inside an infantry-factory footprint.
-///
-/// Compact / short footprints park on the south edge (mid-south when wider than 2);
-/// larger footprints use the south-west corner.
-fn barracks_exit_rel(w: i32, h: i32, south: bool) -> (i32, i32) {
-    let w = w.max(1);
-    let h = h.max(1);
-    if w <= 2 || h <= 2 {
-        let mut rx = w.saturating_sub(1);
-        let ry = h.saturating_sub(1);
-        if south && w > 2 {
-            rx = w / 2;
-        }
-        (rx, ry)
-    } else {
-        (0, h.saturating_sub(1))
-    }
-}
-
-/// Door and first exterior waypoint. Untagged producers use the open edge of the footprint.
-pub(super) fn barracks_route(
-    fx: i32, fy: i32, w: i32, h: i32, door: Option<crate::rules::BarracksDoor>,
-) -> ((i32, i32), (i32, i32)) {
-    let south = (w > 2 && h > 2)
-        || door.map_or(w > 2, |kind| kind == crate::rules::BarracksDoor::South);
-    let (dx, dy) = barracks_exit_rel(w, h, south);
-    let start = (fx.saturating_add(dx), fy.saturating_add(dy));
-    let end = (
-        start.0.saturating_add(i32::from(!south && w <= 2)),
-        start.1.saturating_add(i32::from(south || h <= 2)),
-    );
-    (start, end)
 }
 
 /// Production, landing and dock accounting use the same authored offset.

@@ -716,12 +716,12 @@ impl Opponent {
                 self.triggers.accept_delivery(&finished.type_id, harvester, id);
                 self.note_production_exit(b, rules, false);
             }
-            Err("cannot_place") => {
+            Err("cannot_place" | super::factory::EXIT_BUSY) => {
                 let slot = self.product_slot(rules, finished.factory_slot);
                 *slot = Some(finished);
             }
             Err(_) => {
-                // The producer or product is no longer available.
+                // The producer is walled in, or it is no longer available.
                 self.credits = self.credits.saturating_add(finished.paid.min(finished.cost));
             }
         }
