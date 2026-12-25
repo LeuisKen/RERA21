@@ -974,6 +974,11 @@ fn walk_dir(
         if size as usize > MAX_BYTES {
             continue;
         }
+        // Trimmed installs keep zero-byte placeholders such as maps01.mix. They
+        // hold no index and must not hide a real pack found in a later root.
+        if size == 0 && file_extension(&key) == Some("mix") {
+            continue;
+        }
 
         // First root / first discovery wins (case-insensitive).
         if by_name.contains_key(&key) {
@@ -1391,6 +1396,33 @@ mod tests {
         assert!(!lib.has("../etc/passwd"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_mix_placeholders_are_skipped_and_do_not_hide_later_roots() {
+        let first = temp_root("empty-mix-first");
+        let second = temp_root("empty-mix-second");
+        write_bytes(&first.join("language.mix"), &td_mix(&[("l.ini", b"1")]));
+        write_bytes(&first.join("ra2.mix"), &td_mix(&[("r.ini", b"1")]));
+        write_bytes(&first.join("maps01.mix"), b"");
+        write_bytes(&first.join("multi.mix"), b"");
+
+        // An empty required pack counts as missing.
+        let err = Library::open(std::slice::from_ref(&first), "ra2").err();
+        assert_eq!(err.as_deref(), Some("missing required pack: multi.mix"));
+
+        write_bytes(&second.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
+        let lib = Library::open(&[first.clone(), second.clone()], "ra2").expect("open ra2");
+        assert!(lib.has("m.ini"));
+        assert!(!lib.mounted.contains("maps01.mix"));
+
+        // Nonempty damaged packs are still reported.
+        write_bytes(&second.join("maps02.mix"), b"\x01");
+        let err = Library::open(&[first.clone(), second.clone()], "ra2").err();
+        assert_eq!(err.as_deref(), Some("failed to mount maps02.mix: mix truncated"));
+
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
     }
 
     #[test]
