@@ -2,6 +2,8 @@
 
 <img width="536" alt="RERA21 开源即时战略游戏引擎" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee">
 
+[![加入 WannaFire Discord 社区](https://img.shields.io/badge/Discord-WannaFire-5865F2?logo=discord&logoColor=white)](https://discord.gg/FXsCHWu8x8)
+
 [English](README.md) · **简体中文** · [在 macOS 上试玩](#在-macos-上试玩) · [MIT 许可证](LICENSE) · [提交问题](https://github.com/ra2web/RERA21/issues/new) · [发起 PR](https://github.com/ra2web/RERA21/compare)
 
 **RERA21 是 RA2WEB 团队用 Rust 独立开发的开源即时战略（RTS）游戏引擎。** 引擎采用 MIT 许可证，支持《命令与征服：红色警戒2》（红警2，RA2）与《尤里的复仇》（Yuri’s Revenge，YR）两套游戏配置。
