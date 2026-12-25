@@ -259,6 +259,16 @@ impl AirTraffic {
     }
 }
 
+/// One vertical step toward a level above the map.
+fn approach_level(altitude: i32, goal: i32) -> i32 {
+    if altitude > goal {
+        let sink = ((altitude - goal) / 20).clamp(CLIMB as i32, DESCENT as i32);
+        (altitude - sink).max(goal)
+    } else {
+        (altitude + CLIMB as i32).min(goal)
+    }
+}
+
 pub(super) fn separation(dx: i32, dy: i32) -> i32 {
     // The same 13 fractional bits used for ballistic ranges also govern
     // when an approaching fighter changes speed.
@@ -744,6 +754,8 @@ impl Battle {
         let px = unit.x * CELL + i32::from(f.offset.0);
         let py = unit.y * CELL + i32::from(f.offset.1);
         f.previous_position = [px, py, f.height as i32];
+        let altitude = self.floor_at_offset(i, f.offset).0 + f.height as i32;
+        let mut cruising = false;
         let mut nx = px;
         let mut ny = py;
         let mut dest = None;
@@ -884,10 +896,7 @@ impl Battle {
                     }
                 }
             } else {
-                f.height = f
-                    .height
-                    .saturating_add(CLIMB)
-                    .min(u32::from(rule.flight_level));
+                cruising = true;
                 f.lift = f.lift.saturating_add(1);
                 steering = f.lift >= 2;
                 if f.lift > 2 {
@@ -983,6 +992,12 @@ impl Battle {
             (ny - self.units[i].y * CELL) as i16,
         );
         f.delta = ((nx - px) as i16, (ny - py) as i16);
+        if cruising {
+            // Rising or falling ground does not move the aircraft. It
+            // returns to its clearance at the ordinary climb or sink rate.
+            let floor = self.floor_at_offset(i, f.offset).0;
+            f.height = (approach_level(altitude, floor + i32::from(rule.flight_level)) - floor).max(0) as u32;
+        }
         self.agents[i].motion.air_height = f.height;
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
         true

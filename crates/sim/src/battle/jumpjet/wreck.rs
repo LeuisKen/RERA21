@@ -383,6 +383,33 @@ mod tests {
     }
 
     #[test]
+    fn aircraft_climbs_gradually_over_a_ledge_and_its_wreck_starts_where_it_was_drawn() {
+        let mut b = fighter(1500, true);
+        // The ground rises by two levels a few cells ahead of the aircraft.
+        let ledge = b.units[0].x + 3;
+        let heights: Vec<u8> = (0..4000).map(|i| if i % 100 >= ledge { 2 } else { 0 }).collect();
+        let grid = crate::map::Grid::from_surface(100, 40, &[1; 4000], &heights).unwrap();
+        assert!(b.bind_terrain(grid));
+        let altitude = |b: &Battle| {
+            let (_, floors) = b.drive_samples(1).unwrap();
+            floors.unwrap()[0] + b.air_height(1) as i32
+        };
+        let mut last = altitude(&b);
+        assert_eq!(last, 1500);
+        let mut steps = 0;
+        while last < 1708 {
+            b.tick();
+            let now = altitude(&b);
+            assert!((0..=20).contains(&(now - last)), "{last} to {now}");
+            steps += i32::from(now != last);
+            last = now;
+        }
+        assert_eq!(steps, 11);
+        lose(&mut b);
+        assert_eq!(b.wreck_poses().next().unwrap().position[2], 1708);
+    }
+
+    #[test]
     fn stationary_aircraft_falls_straight_down() {
         let mut b = fighter(100, false);
         lose(&mut b);
