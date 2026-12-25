@@ -8,6 +8,7 @@ pub(crate) struct Incline {
     elapsed: u8,
     pitch_mrad: i16,
     roll_mrad: i16,
+    airborne: bool,
 }
 
 impl Incline {
@@ -48,7 +49,14 @@ impl Incline {
 
     /// Positive roll lifts the starboard edge. The hull pivots at its waterline.
     pub(crate) fn with_roll(mut self, mrad: i16) -> Self {
-        self.roll_mrad = mrad.clamp(-785, 785);
+        self.roll_mrad = mrad;
+        self
+    }
+
+    /// A body in the air turns about its own centre. One on the ground
+    /// tips over its lower edge, which also lifts and shifts it.
+    pub(crate) fn airborne(mut self) -> Self {
+        self.airborne = true;
         self
     }
 
@@ -62,6 +70,7 @@ impl Incline {
             | (u64::from(self.elapsed) << 10)
             | (u64::from(self.pitch_mrad as u16) << 12)
             | (u64::from(self.roll_mrad as u16) << 28)
+            | (u64::from(self.airborne) << 44)
     }
 
     /// All sections share the first hull section's support edges. Resolve the
@@ -100,6 +109,13 @@ impl Incline {
             body = body.with_local_rotation(-y, x, s, c);
             forward = shift;
             lift += rise;
+        }
+        if self.airborne {
+            return Some(Transform {
+                body,
+                ground,
+                offset: [0.; 3],
+            });
         }
         let mut offset = slope.apply([x * forward + y * lateral, y * forward - x * lateral, 0.]);
         offset[2] += lift.trunc();
@@ -252,8 +268,8 @@ mod tests {
         let flat = Incline::default();
         assert!(flat.with_roll(0).transform(0., 40, 31).is_none());
         assert_ne!(flat.with_roll(785).key(), flat.with_roll(-785).key());
-        assert_eq!(flat.with_roll(785), flat.with_roll(900));
-        assert_eq!(flat.with_roll(-785), flat.with_roll(-900));
+        assert_ne!(flat.with_roll(785), flat.with_roll(900));
+        assert_ne!(flat.with_roll(-785), flat.with_roll(-900));
         for heading in 0..32 {
             let yaw = heading as f32 * std::f32::consts::TAU / 32.;
             let (y, x) = yaw.sin_cos();
@@ -273,6 +289,22 @@ mod tests {
                 let edge = t.body.apply(starboard);
                 assert!((edge[2] * sign - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.001);
                 assert!((dot(edge, edge) - 1.).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn airborne_body_turns_about_its_centre_with_the_same_attitude() {
+        let tilted = Incline::default().with_roll(2400).with_pitch(-700);
+        let flying = tilted.airborne();
+        assert_ne!(tilted.key(), flying.key());
+        for yaw in [0., 1., 4.] {
+            let ground = tilted.transform(yaw, 40, 31).unwrap();
+            let air = flying.transform(yaw, 40, 31).unwrap();
+            assert_ne!(ground.offset, [0.; 3]);
+            assert_eq!(air.offset, [0.; 3]);
+            for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
+                assert_eq!(air.body.apply(axis), ground.body.apply(axis));
             }
         }
     }

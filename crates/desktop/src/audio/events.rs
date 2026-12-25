@@ -1200,7 +1200,8 @@ impl Audio {
                 self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
                 return;
             }
-            CombatVisualKind::ImpactDebris | CombatVisualKind::ChronoSparkle(_) => return,
+            CombatVisualKind::ImpactDebris | CombatVisualKind::ChronoSparkle(_)
+            | CombatVisualKind::WreckSmoke(_) => return,
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
             | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {
                 let actor = self.cues.actors.get(&event.target);

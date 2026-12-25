@@ -7,6 +7,7 @@ use super::{
     Battle, CombatVisualKind, KIND_BASE, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
     SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
 };
+use crate::combat::debris::Blast;
 
 impl Battle {
     /// Remove living units by id. Campaign only; clears occupancy, control, and cargo.
@@ -92,6 +93,30 @@ impl Battle {
         out
     }
 
+    /// The scripted blast of a trigger. The warhead goes off five times: at the
+    /// centre of the cell and a third of a cell away from it on both axes.
+    /// A structure fills the cell and is in all five. Without CellSpread, a
+    /// vehicle at the centre is in one, and infantry stand between them.
+    pub fn scenario_blast(&mut self, x: i32, y: i32, blast: Blast, prone: Option<u16>) {
+        const THIRD: i32 = 256 / 3;
+        if !self.campaign || self.winner.is_some() || blast.damage <= 0 || !self.in_bounds(x, y) {
+            return;
+        }
+        self.ensure_occupancy();
+        let floor = self.terrain_grid().and_then(|g| g.get(x, y))
+            .map_or(0, |c| c.surface_z(false, 0, 0));
+        // An empty cell passes the damage on to a bridge deck.
+        if self.cell_index(x, y).is_some_and(|cell| self.layer_mark(cell, MOBILITY_LAND) == 0) {
+            let _ = self.scenario_bridge_cell_damage(x, y);
+        }
+        for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let point = [x * 256 + dx * THIRD, y * 256 + dy * THIRD, floor];
+            for (id, applied) in self.scripted_hits(point, blast, prone) {
+                self.scenario_wound(id, applied);
+            }
+        }
+    }
+
     /// Apply positive damage to the living unit or building footprint covering `(x, y)`.
     /// Does not record shots or invent an attacker.
     pub fn scenario_damage(&mut self, x: i32, y: i32, amount: i32) {
@@ -121,8 +146,15 @@ impl Battle {
             let _ = self.scenario_bridge_cell_damage(x, y);
             return;
         }
-        let id = self.units[ui].id;
+        self.scenario_wound(self.units[ui].id, amount);
+    }
+
+    fn scenario_wound(&mut self, id: u32, amount: i32) {
+        let Some(ui) = self.index_of(id) else { return };
         let before = self.units[ui].hp;
+        if before <= 0 {
+            return;
+        }
         let after = before.saturating_sub(amount);
         // Script damage is attacker-less (`is_combat=false`); defer to pending so
         // post-observe calls survive until the next advance_projectiles cleanup.
@@ -527,6 +559,7 @@ mod tests {
         Special, Unit, UnitSpec, default_hp,
     };
     use crate::battle::Battle;
+    use crate::combat::debris::Blast;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -543,6 +576,70 @@ mod tests {
 
     fn open_map(w: i32, h: i32) -> Vec<bool> {
         vec![false; (w as usize).saturating_mul(h as usize)]
+    }
+
+    fn absolute(damage: i32, spread_256: u16, edge_1000: u16) -> Blast {
+        Blast { damage, verses: [1000; 11], spread_256, edge_1000, ..Blast::default() }
+    }
+
+    /// Damage by CellSpread=2 and PercentAtMax=0 around a blast at (4, 4). The
+    /// values are the health that the original game took from infantry there.
+    #[test]
+    fn scripted_blast_goes_off_at_the_centre_and_four_diagonal_points() {
+        // Offsets from the centre of the cell, in leptons.
+        for (dx, dy, expected) in [
+            (64, -64, 374), (-64, 64, 374), (64, 64, 374),
+            (-192, -64, 285), (-64, -192, 285), (192, 64, 285),
+            (-320, 64, 170), (64, -320, 170), (320, -64, 170),
+            (-192, -192, 224), (-192, -320, 127), (320, 192, 127),
+            (320, -320, 62), (-320, 320, 62),
+        ] {
+            let units = vec![u(1, SIDE_PLAYER, KIND_TANK, 4, 4), u(2, SIDE_ENEMY, KIND_TANK, 11, 11)];
+            let mut b = Battle::new(12, 12, units, open_map(12, 12));
+            b.set_campaign(true);
+            b.ensure_occupancy();
+            // Move the blast instead of the target, which stands on (4, 4).
+            let total: i32 = [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter()
+                .flat_map(|(ox, oy)| {
+                    let point = [1024 - dx + ox * 85, 1024 - dy + oy * 85, 0];
+                    b.scripted_hits(point, absolute(100, 512, 0), None)
+                })
+                .map(|(id, hit)| { assert_eq!(id, 1); hit })
+                .sum();
+            assert!((total - expected).abs() <= 1, "({dx}, {dy}): {total} instead of {expected}");
+        }
+    }
+
+    #[test]
+    fn scripted_blast_hits_structures_five_times_vehicles_once_and_spares_infantry() {
+        let units = vec![
+            u(1, SIDE_ENEMY, KIND_BASE, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 4, 0),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            u(4, SIDE_PLAYER, KIND_BASE, 8, 0),
+        ];
+        let mut b = Battle::new(10, 4, units, open_map(10, 4));
+        b.set_campaign(true);
+        assert!(b.reserve_structure(1, 3, 3));
+        for unit in &mut b.units {
+            unit.hp = 1000;
+        }
+        // Walking infantry stand on a spot beside the centre of the cell.
+        assert!(b.configure_locomotor(3, crate::battle::LocomotorKind::Foot));
+        let agent = &mut b.agents[2];
+        agent.motion.walk = Some(Default::default());
+        agent.motion.scale = 1;
+        agent.spec = Some(UnitSpec {
+            max_hp: 1000, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 1, armor: 0,
+            verses: [1000; 11], secondary: None,
+        });
+        assert!(b.set_unit_sub_cell(3, 2));
+        // Any cell of the foundation counts once. Its neighbour does not.
+        for (x, y) in [(2, 2), (3, 0), (4, 0), (5, 0)] {
+            b.scenario_blast(x, y, absolute(100, 0, 1000), None);
+        }
+        let hp: Vec<_> = b.units().iter().map(|unit| unit.hp).collect();
+        assert_eq!(hp, [500, 900, 1000, 1000]);
     }
 
     #[test]

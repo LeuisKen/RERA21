@@ -154,6 +154,7 @@ impl Art {
             true
         };
         self.effects.vehicle_blasts.retain_mut(&mut sync);
+        self.effects.behind_wrecks.retain_mut(&mut sync);
         self.effects.top.retain_mut(&mut sync);
         self.effects.active.retain_mut(sync);
         let bursts = &mut self.effects.bursts;

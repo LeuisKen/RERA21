@@ -235,11 +235,38 @@ impl AirTraffic {
         Some(self.aircraft.get(&id)?.state.course.yaw())
     }
 
+    /// Motion that a destroyed aircraft keeps. One that stands on its pad
+    /// or deck has none. One that descends to its pad still has the thrust that
+    /// was left when it began to land, although it only steps to the center.
+    pub(super) fn glide(&self, id: u32) -> Option<steering::Glide> {
+        let craft = self.aircraft.get(&id)?;
+        let state = &craft.state;
+        if matches!(state.leg, Leg::Parked | Leg::Deck(DeckPhase::Docked)) {
+            return None;
+        }
+        let speed = (i32::from(craft.rule.speed) * CELL / 100).clamp(1, 255);
+        Some(steering::Glide {
+            course: state.course,
+            mount: state.mount,
+            pace: state.thrust.pace(speed),
+        })
+    }
+
     /// The mount can already be tracking a target while the airframe
     /// continues around its approach point.
     pub(super) fn previous_launch(&self, id: u32) -> Option<([i32; 3], u16, LaunchAttitude)> {
         let state = &self.aircraft.get(&id)?.state;
         Some((state.previous_position, state.previous_yaw, state.launch_attitude))
+    }
+}
+
+/// One vertical step toward a level above the map.
+fn approach_level(altitude: i32, goal: i32) -> i32 {
+    if altitude > goal {
+        let sink = ((altitude - goal) / 20).clamp(CLIMB as i32, DESCENT as i32);
+        (altitude - sink).max(goal)
+    } else {
+        (altitude + CLIMB as i32).min(goal)
     }
 }
 
@@ -728,6 +755,8 @@ impl Battle {
         let px = unit.x * CELL + i32::from(f.offset.0);
         let py = unit.y * CELL + i32::from(f.offset.1);
         f.previous_position = [px, py, f.height as i32];
+        let altitude = self.floor_at_offset(i, f.offset).0 + f.height as i32;
+        let mut cruising = false;
         let mut nx = px;
         let mut ny = py;
         let mut dest = None;
@@ -868,10 +897,7 @@ impl Battle {
                     }
                 }
             } else {
-                f.height = f
-                    .height
-                    .saturating_add(CLIMB)
-                    .min(u32::from(rule.flight_level));
+                cruising = true;
                 f.lift = f.lift.saturating_add(1);
                 steering = f.lift >= 2;
                 if f.lift > 2 {
@@ -967,6 +993,12 @@ impl Battle {
             (ny - self.units[i].y * CELL) as i16,
         );
         f.delta = ((nx - px) as i16, (ny - py) as i16);
+        if cruising {
+            // Rising or falling ground does not move the aircraft. It
+            // returns to its clearance at the ordinary climb or sink rate.
+            let floor = self.floor_at_offset(i, f.offset).0;
+            f.height = (approach_level(altitude, floor + i32::from(rule.flight_level)) - floor).max(0) as u32;
+        }
         self.agents[i].motion.air_height = f.height;
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
         true

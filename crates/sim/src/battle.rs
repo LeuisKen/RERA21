@@ -197,6 +197,8 @@ pub enum CombatVisualKind {
     AirLoss { type_key: u16 },
     /// Touchdown after the combatant and its metadata have been retired.
     WreckImpact { type_key: u16 },
+    /// One puff of the trail behind a falling aircraft.
+    WreckSmoke([i32; 3]),
     /// A projectile can eject fragments without destroying its target.
     ImpactDebris,
     BuildingDeath,

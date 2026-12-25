@@ -1,7 +1,7 @@
 //! Carrier aircraft share fixed-wing motion and ballistic launch samples.
 //! A carrier's berth follows the ship. It never reserves an airport pad.
 use super::{
-    Battle, CELL, CLIMB, DESCENT, FINAL_APPROACH, FixedWingProfile, Heading, Leg,
+    Battle, CELL, CLIMB, FINAL_APPROACH, FixedWingProfile, Heading, Leg,
     Order, bearing, displacement, separation, turret,
 };
 use crate::battle::{MOBILITY_FLY, MOBILITY_LAND};
@@ -551,11 +551,7 @@ impl Battle {
         f.mount.advance();
         let floor = self.floor_at_offset(i, f.offset).0;
         let goal = if settling { floor } else if descending { hz } else { floor + i32::from(rule.flight_level) };
-        let altitude = if world > goal {
-            world - (world - goal).min(((world - goal) / 20).clamp(CLIMB as i32, DESCENT as i32))
-        } else {
-            (world + CLIMB as i32).min(goal)
-        };
+        let altitude = super::approach_level(world, goal);
         f.height = (altitude - floor).max(0) as u32;
         if descending && phase == DeckPhase::Returning && altitude == hz && (px + i32::from(f.delta.0), py + i32::from(f.delta.1)) == (hx, hy) {
             phase = DeckPhase::Docked;
