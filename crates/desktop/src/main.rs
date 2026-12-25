@@ -46,6 +46,8 @@ mod scenario;
 #[cfg(not(target_arch = "wasm32"))]
 mod scene;
 #[cfg(not(target_arch = "wasm32"))]
+mod settings;
+#[cfg(not(target_arch = "wasm32"))]
 mod terrain;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -21,9 +21,6 @@ fn format_name(entropy: u64) -> String {
 impl Library {
     pub(crate) fn set_player_name(&mut self, name: String) -> io::Result<()> {
         let dir = Self::settings_directory()?;
-        if dir.as_os_str().is_empty() {
-            return Err(io::Error::other("Missing settings folder"));
-        }
         let name = save_override(&dir, self.settings_file(), &name)?;
         // A blank edit restores the inherited profile or shared name.
         if name.is_empty() {
@@ -39,12 +36,6 @@ impl Library {
             let Ok(dir) = Self::settings_directory() else {
                 return SESSION_NAME.clone();
             };
-            // Standalone unit tests must not initialize the user's settings.
-            if dir.as_os_str().is_empty()
-                || (cfg!(test) && std::env::var_os("RERA21_CONFIG_DIR").is_none())
-            {
-                return SESSION_NAME.clone();
-            }
             resolve(&dir, self.settings_file())
         })
     }

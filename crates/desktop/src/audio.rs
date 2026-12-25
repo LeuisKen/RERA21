@@ -158,16 +158,13 @@ pub(crate) struct Audio {
 }
 impl Audio {
     pub(crate) fn open(lib: &mut Library, profile: &str, offscreen: bool) -> Self {
-        let path = std::env::var_os("RERA21_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config/rera21")))
-            .map(|d| {
-                d.join(if profile == "ra2" {
-                    "audio.ini"
-                } else {
-                    "audiomd.ini"
-                })
-            });
+        let path = crate::settings::directory().map(|d| {
+            d.join(if profile == "ra2" {
+                "audio.ini"
+            } else {
+                "audiomd.ini"
+            })
+        });
         let mut settings = Settings::default();
         let mut music_enabled = true;
         if let Some(ini) = lib.profile_settings() {

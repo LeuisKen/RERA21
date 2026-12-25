@@ -525,13 +525,7 @@ impl Bindings {
         }
     }
     fn settings_path(lib: &Library) -> Result<std::path::PathBuf, String> {
-        let dir = std::env::var_os("RERA21_CONFIG_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|root| std::path::PathBuf::from(root).join(".config/rera21"))
-            })
-            .ok_or("Missing settings folder")?;
+        let dir = crate::settings::directory().ok_or("Missing settings folder")?;
         Ok(dir.join(lib.keyboard_file()))
     }
     fn diff(&self, base: &Self) -> String {
