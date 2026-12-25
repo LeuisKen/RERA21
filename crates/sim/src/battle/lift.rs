@@ -576,6 +576,42 @@ mod tests {
     }
 
     #[test]
+    fn a_team_vehicle_lets_its_riders_out_one_per_mission_visit() {
+        let mut b = with_enemy(vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 5, 6),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 6, 6),
+            u(3, SIDE_PLAYER, KIND_TANK, 5, 5),
+            // A target in range does not keep an armed car from opening its door.
+            u(4, SIDE_ENEMY, KIND_BASE, 7, 5),
+        ]);
+        b.set_unload_ticks(14);
+        for id in 1..=3 {
+            assert!(b.configure_motion(id, 100));
+        }
+        assert!(b.configure_body_turn(3, 180));
+        assert!(b.configure_lift(1, 0, 1, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.configure_lift(3, 2, 1, 1));
+        let ids = [1, 2, 3];
+        assert!(b.script_load(SIDE_PLAYER, &ids, true));
+        let mut out = Vec::new();
+        for _ in 0..80 {
+            // The team asks on every step without hurrying the driver.
+            let empty = b.script_unload(SIDE_PLAYER, &ids);
+            assert_eq!(empty, out.len() == 2);
+            b.tick();
+            for id in [1, 2] {
+                if !b.is_carried(id) && !out.iter().any(|&(seen, _)| seen == id) {
+                    out.push((id, b.tick_count()));
+                }
+            }
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, 2, "the last one in is the first one out");
+        assert!((14..=16).contains(&(out[1].1 - out[0].1)), "{out:?}");
+    }
+
+    #[test]
     fn unload_retries_when_adjacent_blocked() {
         let mut b = with_enemy(vec![
             u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),

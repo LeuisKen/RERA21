@@ -87,7 +87,7 @@ impl Battle {
             RecruitMission::Sleep
         } else if entering || self.scenario_pending(id) {
             RecruitMission::Enter
-        } else if a.motion.jet != 0 && self.landed_unload_active(i) {
+        } else if self.landed_unload_active(i) {
             RecruitMission::Unload
         } else if a.hunting {
             RecruitMission::Hunt

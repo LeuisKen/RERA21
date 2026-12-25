@@ -1,4 +1,4 @@
-//! A landed transport owns its unload mission. Team scripts only observe the
+//! A landed or parked transport owns its unload mission. Team scripts only observe the
 //! hold, so polling it again cannot accelerate the next passenger's exit.
 use super::{Battle, KIND_INFANTRY, MOBILITY_FLY, Order, Unit};
 use crate::battle::{
@@ -27,8 +27,10 @@ pub(super) struct Unload {
 impl Battle {
     fn landed_for_unload(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.motion.jet != 0 && a.mobility != MOBILITY_FLY && a.motion.air_height == 0
-            && a.order == Order::Idle && self.transport_carrier_idle(i)
+        // An armed car may answer a contact while its riders step out, as long
+        // as it stays parked.
+        a.mobility != MOBILITY_FLY && a.motion.air_height == 0
+            && (a.order == Order::Idle || a.motion.jet == 0) && self.transport_carrier_idle(i)
     }
 
     /// The cabin can already be empty while the carrier still owns Unload.
