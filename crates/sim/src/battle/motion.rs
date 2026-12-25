@@ -562,6 +562,7 @@ impl Battle {
             let entering = motion.flags & loco::FLAG_STEP_PENDING != 0;
             let fresh = entering && motion.track.handoff_tick != self.tick;
             let (ticks, balance) = motion.track.start_leg(motion.carry as i16, pace, diagonal);
+            motion.track.paid_on_entry = fresh;
             let remaining = ticks - u16::from(fresh);
             motion.track.handoff_tick = if entering {
                 self.tick.saturating_add(u32::from(remaining))
@@ -1067,6 +1068,32 @@ mod tests {
             // Six cells paid at speed 17, including the terminal adjustment.
             assert_eq!(b.agents[0].motion.carry as i16, if dy == 0 { 8 } else { -2 });
             assert_eq!(b.agents[0].motion.pace, 0);
+        }
+    }
+
+    #[test]
+    fn rendered_drive_joins_consecutive_cells_without_pauses_or_jumps() {
+        for dy in [0, 1] {
+            let mut b = ground_vehicle(7, 100);
+            b.move_to(&[1], 7, 1 + 6 * dy);
+            let mut previous = (256, 256);
+            for _ in 0..100 {
+                b.tick();
+                let Some((pair, _)) = b.drive_samples(1) else {
+                    break;
+                };
+                let u = b.units()[0];
+                let [from, to] =
+                    pair.map(|(x, y)| (u.x * 256 + i32::from(x), u.y * 256 + i32::from(y)));
+                assert_eq!(from, previous, "discontinuity at tick {}", b.tick_count());
+                let distance = to.0 - from.0;
+                assert_eq!(to.1 - from.1, dy * distance);
+                let ticks = b.stride_ticks(1) - u16::from(u.x == 2);
+                let ideal = 256 / i32::from(ticks);
+                assert!((ideal..=ideal + 1).contains(&distance));
+                previous = to;
+            }
+            assert_eq!(previous, (7 * 256, (1 + 6 * dy) * 256));
         }
     }
 
