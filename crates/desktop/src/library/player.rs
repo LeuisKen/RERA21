@@ -18,8 +18,6 @@ fn format_name(entropy: u64) -> String {
     format!("RERA21{:05}", entropy % 100_000)
 }
 
-pub(crate) const PLAYER_NAME_LIMIT: usize = 24;
-
 impl Library {
     pub(crate) fn set_player_name(&mut self, name: String) -> io::Result<()> {
         let dir = Self::settings_directory()?;
@@ -55,10 +53,11 @@ impl Library {
 // A separate, plain UTF-8 file avoids rewriting imported INI files or
 // interpreting literal names such as "ABC,DEF" as legacy UTF-16 handles.
 fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<String> {
-    let name = normalize_override(name);
+    let name = normalize_override(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid player name"))?;
     fs::create_dir_all(dir)?;
     let target = dir.join(profile).with_extension("player-name.txt");
-    let temp = target.with_extension(format!("{}.tmp", RandomState::new().hash_one(&name)));
+    let temp = target.with_extension(format!("{}.tmp", RandomState::new().hash_one(name)));
     let mut file = File::create_new(&temp)?;
     let result = file.write_all(name.as_bytes()).and_then(|()| {
         drop(file);
@@ -67,21 +66,21 @@ fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<String> {
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
-    result.map(|()| name)
+    result.map(|()| name.to_owned())
 }
 
-fn normalize_override(name: &str) -> String {
-    let mut name: String = name.trim().chars().take(PLAYER_NAME_LIMIT).collect();
-    name.truncate(name.trim_end().len());
-    name
+// Display width belongs to the UI. Never shorten a persisted name to fit a label.
+fn normalize_override(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.chars().any(char::is_control)).then_some(name)
 }
 
 fn resolve(dir: &Path, profile: &str) -> String {
-    if let Ok(text) = fs::read_to_string(dir.join(profile).with_extension("player-name.txt")) {
-        let name = text.trim();
-        if !name.is_empty() && !name.chars().any(char::is_control) {
-            return normalize_override(name);
-        }
+    if let Ok(text) = fs::read_to_string(dir.join(profile).with_extension("player-name.txt"))
+        && let Some(name) = normalize_override(&text)
+        && !name.is_empty()
+    {
+        return name.to_owned();
     }
     let shared = dir.join("player.ini");
     if let Some(name) = read_name(&dir.join(profile)).or_else(|| read_name(&shared)) {
@@ -107,13 +106,13 @@ fn read_name(path: &Path) -> Option<String> {
         // Older settings encode the handle as hexadecimal UTF-16 words.
         let words = raw
             .split(',')
-            .take(32)
             .map(str::trim)
-            .take_while(|part| !part.is_empty() && *part != "0")
-            .map(|part| u16::from_str_radix(part, 16))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        String::from_utf16(&words).ok()?
+            .take_while(|part| !part.is_empty())
+            .map_while(|part| u16::from_str_radix(part, 16).ok())
+            .take_while(|&word| word != 0);
+        char::decode_utf16(words)
+            .collect::<Result<String, _>>()
+            .ok()?
     } else {
         raw.to_owned()
     };
@@ -197,16 +196,38 @@ mod tests {
         fs::write(dir.join(profile), &ini).unwrap();
         assert_eq!(resolve(&dir, profile), legacy_handle);
 
-        let with_space_at_limit = format!("{} 挥官", "指".repeat(PLAYER_NAME_LIMIT - 1));
-        for (entered, expected) in [
-            ("指".repeat(39), "指".repeat(PLAYER_NAME_LIMIT)),
-            (with_space_at_limit, "指".repeat(PLAYER_NAME_LIMIT - 1)),
+        let file = dir.join("ra2md.player-name.txt");
+        for entered in [
+            "指".repeat(39),
+            format!("  {} 挥官  ", "指".repeat(23)),
+            format!("{}👩‍💻e\u{301}", "指".repeat(23)),
         ] {
             let saved = save_override(&dir, profile, &entered).unwrap();
-            assert_eq!(saved, expected);
+            assert_eq!(saved, entered.trim());
+            assert_eq!(fs::read_to_string(&file).unwrap(), saved);
             assert_eq!(resolve(&dir, profile), saved);
         }
+        let last = resolve(&dir, profile);
+        assert!(save_override(&dir, profile, "bad\nname").is_err());
+        assert_eq!(resolve(&dir, profile), last);
+        assert_eq!(save_override(&dir, profile, "  ").unwrap(), "");
+        assert_eq!(resolve(&dir, profile), legacy_handle);
         assert_eq!(fs::read_to_string(dir.join(profile)).unwrap(), ini);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn encoded_handles_decode_complete_surrogate_pairs_until_the_first_nul() {
+        let dir = temp_root("encoded-handle");
+        let name = format!("{}🦊 Pilot", "指".repeat(31));
+        let mut encoded = String::new();
+        for word in name.encode_utf16() {
+            use std::fmt::Write;
+            write!(encoded, "{word:04X},").unwrap();
+        }
+        let ini = format!("[MultiPlayer]\nHandle={encoded}0000,0041,\n");
+        fs::write(dir.join("ra2.ini"), ini).unwrap();
+        assert_eq!(resolve(&dir, "ra2.ini"), name);
         fs::remove_dir_all(dir).unwrap();
     }
 

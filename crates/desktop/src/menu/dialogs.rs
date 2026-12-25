@@ -310,17 +310,17 @@ pub(super) struct Name {
     all: bool,
     rect: Rect,
     size: u32,
-    limit: usize,
+    limit: Option<usize>,
 }
 
 impl Default for Name {
     fn default() -> Self {
-        Self::new(EDIT, 16, 128)
+        Self::new(EDIT, 16, Some(128))
     }
 }
 
 impl Name {
-    pub(super) fn new(rect: Rect, size: u32, limit: usize) -> Self {
+    pub(super) fn new(rect: Rect, size: u32, limit: Option<usize>) -> Self {
         Self {
             value: String::new(),
             at: 0,
@@ -337,10 +337,7 @@ impl Name {
     }
 
     pub(super) fn select_initial(&mut self, text: &str) {
-        let limit = self.limit;
-        self.limit = limit.max(text.chars().count());
         self.fill(text);
-        self.limit = limit;
         self.key("Ctrl+KeyA");
     }
 
@@ -352,7 +349,14 @@ impl Name {
         self.insert(text);
     }
     pub(super) fn insert(&mut self, text: &str) {
-        if !text.chars().any(|ch| !ch.is_control()) {
+        let filtered: String;
+        let mut text = if text.chars().any(char::is_control) {
+            filtered = text.chars().filter(|ch| !ch.is_control()).collect();
+            filtered.as_str()
+        } else {
+            text
+        };
+        if text.is_empty() {
             return;
         }
         if self.all {
@@ -361,11 +365,14 @@ impl Name {
             self.first = 0;
             self.all = false
         }
-        let left = self.limit.saturating_sub(self.value.chars().count());
-        for ch in text.chars().filter(|v| !v.is_control()).take(left) {
-            self.value.insert(self.at, ch);
-            self.at += ch.len_utf8();
+        if let Some(limit) = self.limit {
+            let left = limit.saturating_sub(self.value.chars().count());
+            if let Some((end, _)) = text.char_indices().nth(left) {
+                text = &text[..end];
+            }
         }
+        self.value.insert_str(self.at, text);
+        self.at += text.len();
         self.reveal();
     }
     pub(super) fn key(&mut self, key: &str) -> bool {
@@ -416,15 +423,14 @@ impl Name {
     // Scroll on edits rather than remeasuring every prefix while the dialog
     // is idle. Both byte offsets always land on UTF-8 boundaries.
     fn reveal(&mut self) {
-        self.first = self.first.min(self.at);
-        let mut width = font::line_width(&self.value[self.first..self.at], self.size);
-        for ch in self.value[self.first..self.at].chars() {
-            if width <= self.rect.2 - 12 {
+        let mut remaining = self.rect.2 - 12;
+        self.first = self.at;
+        for (i, ch) in self.value[..self.at].char_indices().rev() {
+            remaining -= font::line_width(&self.value[i..i + ch.len_utf8()], self.size);
+            if remaining < 0 {
                 break;
             }
-            let n = ch.len_utf8();
-            width -= font::line_width(&self.value[self.first..self.first + n], self.size);
-            self.first += n;
+            self.first = i;
         }
     }
     pub(super) fn click(&mut self, x: i32) {

@@ -549,7 +549,7 @@ impl Panel {
             if let Some(name) = &mut self.name {
                 name.click(x);
             } else {
-                let mut name = Name::new(NAME_RECT, TEXT_SIZE, crate::library::PLAYER_NAME_LIMIT);
+                let mut name = Name::new(NAME_RECT, TEXT_SIZE, None);
                 name.select_initial(&self.local_name);
                 self.name = Some(name);
             }

@@ -1853,6 +1853,21 @@ mod tests {
     }
 
     #[test]
+    fn player_edits_preserve_the_suffix_and_keep_save_title_limits_separate() {
+        let mut name = dialogs::Name::new(setup::NAME_RECT, 16, None);
+        let tail = "中".repeat(160);
+        name.select_initial(&tail);
+        name.insert("\r\n");
+        assert_eq!(name.text(), tail);
+        assert!(name.key("Home"));
+        name.insert("指\n挥官🦊");
+        assert_eq!(name.text(), format!("指挥官🦊{tail}"));
+        let mut title = dialogs::Name::default();
+        title.insert(&tail);
+        assert_eq!(title.text(), "中".repeat(128));
+    }
+
+    #[test]
     fn player_name_edits_are_local_until_accepted_and_enter_never_starts_a_match() {
         let root = temp_root("skirmish-name");
         write_bytes(&root.join("xmp29u2.map"), map_skirmish("XMP").as_bytes());
@@ -1886,10 +1901,7 @@ mod tests {
         edit(&mut menu, &mut cfg);
         menu.input_player_name(&"中".repeat(60));
         click_logic(&mut menu, &mut cfg, &lib, 100, 296);
-        assert_eq!(
-            menu.panel.local_name.chars().count(),
-            crate::library::PLAYER_NAME_LIMIT
-        );
+        assert_eq!(menu.panel.local_name, "中".repeat(60));
         assert!(matches!(
             menu.take_action(),
             Some(MenuAction::SavePlayerName(_))
@@ -1904,10 +1916,20 @@ mod tests {
         assert_eq!(menu.panel.local_name, lib.local_player_name());
 
         // Clicking into a legacy name and leaving it alone must not truncate it.
-        menu.panel.local_name = "X".repeat(40);
+        menu.panel.local_name = "指".repeat(40);
         edit(&mut menu, &mut cfg);
         assert!(!menu.key("Tab", &mut cfg));
         assert!(menu.take_action().is_none());
+
+        edit(&mut menu, &mut cfg);
+        assert!(!menu.key("End", &mut cfg));
+        assert!(!menu.key("Backspace", &mut cfg));
+        assert!(!menu.key("Tab", &mut cfg));
+        assert_eq!(menu.panel.local_name, "指".repeat(39));
+        assert!(matches!(
+            menu.take_action(),
+            Some(MenuAction::SavePlayerName(value)) if value == menu.panel.local_name
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 
