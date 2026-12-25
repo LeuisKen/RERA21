@@ -4,7 +4,8 @@
 
 use alloc::vec::Vec;
 
-use super::infantry_scatter::{scatter_delta, scatter_octant};
+use super::infantry_scatter::scatter_delta;
+use super::turret::{YAW_CIRCLE, yaw32_from_delta};
 use super::{Battle, KIND_BASE, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order};
 use crate::map::terrain::SpeedClass;
 
@@ -131,19 +132,23 @@ impl Battle {
     }
 
     /// Face the way out from the middle of the foundation, in eighth turns.
+    /// The pose lasts until the first stride or lift-off sets a heading.
     pub fn face_recruit(&mut self, id: u32, producer: u32, way: BarracksExit) {
         let Some((w, h)) = self.structure_size(producer) else {
             return;
         };
-        let Some(pi) = self.index_of(producer) else {
+        let (Some(ui), Some(pi)) = (self.index_of(id), self.index_of(producer)) else {
             return;
         };
         let base = self.units[pi];
         let dx = 2 * (way.outside.0 - base.x) + 1 - w;
         let dy = 2 * (way.outside.1 - base.y) + 1 - h;
-        let octant = scatter_octant(super::turret::yaw32_from_delta(dx, dy));
-        let (dx, dy) = scatter_delta(octant, 0);
-        self.face_exiting_infantry(id, dx, dy);
+        // Infantry art rounds to 32 headings, then shows one row for four of
+        // them. A way out between two rows needs the same rounding here.
+        let yaw = yaw32_from_delta(dx, dy);
+        let heading = usize::from((YAW_CIRCLE - yaw + YAW_CIRCLE / 64) / (YAW_CIRCLE / 32));
+        let (dx, dy) = scatter_delta((heading + 2) / 4 % 8, 0);
+        self.set_landed_heading(ui, yaw32_from_delta(dx, dy));
     }
 
     /// Send a new recruit out and hold its producer until it is clear. Without
@@ -455,6 +460,32 @@ mod tests {
         assert!(x == 4 && (5..=6).contains(&y), "west side, got {x},{y}");
         assert!(held > 4 && b.agents[b.index_of(20).unwrap()].move_cooldown == 0);
         assert!(b.barracks_exit(1, FRONT, FOOT).is_ok());
+    }
+
+    #[test]
+    fn a_recruit_is_born_facing_its_way_out() {
+        // Producer size, exit cell and the drawn direction in degrees.
+        for (size, outside, degrees) in [
+            ((3, 2), (6, 7), 180),
+            ((3, 2), (4, 6), 90),
+            ((3, 2), (8, 5), 270),
+            ((3, 2), (8, 4), 315),
+            ((2, 2), (7, 7), 225),
+            ((2, 2), (7, 6), 225),
+            ((2, 3), (7, 6), 270),
+        ] {
+            let mut b = yard(vec![], &[]);
+            assert!(b.reserve_structure(1, size.0, size.1));
+            let way = BarracksExit {
+                doorway: (6, 6),
+                outside,
+                spot: 0,
+            };
+            train(&mut b, 20, way);
+            assert!(b.configure_body_turn(20, 0));
+            b.face_recruit(20, 1, way);
+            assert_eq!(b.infantry_body_yaw32(20), Some(degrees * 32), "{outside:?}");
+        }
     }
 
     #[test]

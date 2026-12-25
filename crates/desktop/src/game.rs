@@ -1065,9 +1065,7 @@ impl Game {
             .or_else(|| opening_unit(&state).map(|u| land.world(u.x, u.y)))
             .unwrap_or_default();
         let cam = clamp_cam(lim, field_centered_camera(focus));
-        // Input and the framebuffer use the full canvas. The initial depth
-        // plane is centred in the usable field above the command strip.
-        decor.set_depth_origin(cam.1 - BAR_Y0 / 2);
+        decor.set_depth_origin(cam);
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
         self.match_time = MatchTime::default();

@@ -2,6 +2,7 @@
 use super::general::parse_difficulty_triple;
 use super::{
     PrereqCategory, SectionIndex, Techno, map_get_normalized, parse_bool, parse_i32_floor,
+    parse_nonneg_minutes_ticks_900,
 };
 use std::collections::BTreeMap;
 
@@ -47,6 +48,8 @@ pub(crate) struct PlanRules {
     pub(crate) advanced_power: Option<u16>,
     pub(crate) surplus: i32,
     pub(crate) spacing: i32,
+    /// Ticks before a computer player offers a held product again.
+    pub(crate) placement_delay: u32,
 }
 
 impl PlanRules {
@@ -145,6 +148,10 @@ impl PlanRules {
                 .and_then(parse_i32_floor)
                 .unwrap_or(1)
                 .max(0),
+            placement_delay: lookup
+                .value("General", "PlacementDelay")
+                .and_then(parse_nonneg_minutes_ticks_900)
+                .unwrap_or(45),
             surplus: lookup
                 .value("AI", "PowerSurplus")
                 .and_then(parse_i32_floor)

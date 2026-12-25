@@ -10,7 +10,9 @@ pub(super) fn separate_lanes(rules: &Rules) -> bool {
 impl Job {
     fn advance(&mut self, credits: &mut u32, skip: bool) -> bool {
         if self.ready {
-            return self.kind != KIND_BUILDING;
+            let waiting = self.retry != 0;
+            self.retry = self.retry.saturating_sub(1);
+            return !waiting && self.kind != KIND_BUILDING;
         }
         if skip {
             return false;

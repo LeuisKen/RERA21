@@ -252,10 +252,15 @@ pub struct Decor {
     alpha_recipes: HashMap<String, AlphaRecipe>,
 }
 
+/// World row at the top of the canvas for this camera.
+fn viewport_top(cam: (i32, i32)) -> i32 {
+    cam.1 - ORIGIN_Y
+}
+
 impl Decor {
-    /// Align the depth buffer with the playfield before the first scroll.
-    pub(crate) fn set_depth_origin(&mut self, viewport_top: i32) {
-        self.bridges.depth_origin = viewport_top;
+    /// The top row of the opening view is row zero of the depth plane.
+    pub(crate) fn set_depth_origin(&mut self, cam: (i32, i32)) {
+        self.bridges.depth_origin = viewport_top(cam);
     }
 
     /// Resolve OverlayTypes / Terrain / neutral Structures into cached frames.
@@ -673,11 +678,8 @@ impl Decor {
                 cover.insert(&art_ini, &section, (rx, ry), foundation);
                 let frame = &mut frames[body];
                 if !frame.has_relief() {
-                    let profile = crate::art::StructureDepth::read(
-                        art_ini.section(&section),
-                        foundation,
-                        lighting::rules_get(&rules_fields, "Factory").map(String::as_str),
-                    );
+                    let profile =
+                        crate::art::StructureDepth::read(art_ini.section(&section), foundation);
                     let offset = crate::art::building_sprite_offset(frame.w, frame.h);
                     profile.bake_image(frame, offset, sheet.as_ref(), false);
                 }
@@ -992,7 +994,7 @@ impl Decor {
         visible_rows: &[(u16, u16)],
     ) -> Decks<'_> {
         let mut decks = Decks::default();
-        decks.origin = cam.1 - ORIGIN_Y;
+        decks.origin = viewport_top(cam);
         decks.scroll_y = decks.origin - self.bridges.depth_origin;
         decks.scenery.begin_scene(decks.scroll_y);
         decks.scenery.surface = surface.cloned();
@@ -5252,7 +5254,7 @@ UseNormalLight=yes\nShadow=no\n",
             };
             Terrain::load(&lib, "ra2", map).expect("land")
         };
-        let decor = Decor::load(&lib, "ra2", &land, &Ini::parse(b"").expect("ini"));
+        let mut decor = Decor::load(&lib, "ra2", &land, &Ini::parse(b"").expect("ini"));
         let high = decor
             .items
             .iter()
@@ -5308,6 +5310,15 @@ UseNormalLight=yes\nShadow=no\n",
         c.blit(&vehicle, sx, sy);
         assert!(!decks.paint_before(&mut c, i32::MAX, Some((sx, sy))));
         assert_eq!(pixel_at(&c, sx, sy), [30, 60, 90, 255]);
+
+        // The depth plane counts its rows from the top of the opening view.
+        decor.set_depth_origin(cam);
+        for scroll in [0, 7, -13] {
+            let cam = (cam.0, cam.1 + scroll);
+            let state = state_depleted(vec![]);
+            let decks = decor.paint_items(&mut c, &land, cam, &state, None, None, None, &[]);
+            assert_eq!(decks.scroll_y, scroll);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

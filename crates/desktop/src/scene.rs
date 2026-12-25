@@ -952,8 +952,9 @@ fn building_view_pad(fw: i32, fh: i32, height: i32) -> i32 {
 /// The exclusive crop bottom already includes the one-row ground offset.
 /// Screen position, cast shadows and pointer anchors stay on the surface.
 fn ground_depth_lift(kind: u8, surface: i32) -> i32 {
+    const INFANTRY_BODY_BIAS: i32 = 10;
     if kind == KIND_INFANTRY {
-        surface + crate::art::SHP_BODY_BIAS + crate::art::INFANTRY_BODY_BIAS
+        surface + crate::art::SHP_BODY_BIAS + INFANTRY_BODY_BIAS
     } else {
         surface
     }

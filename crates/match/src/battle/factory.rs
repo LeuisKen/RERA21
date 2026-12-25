@@ -2163,13 +2163,13 @@ fn release_infantry(
         way.doorway,
         (side, Placement::Door(producer, way.spot)),
     )?;
+    b.face_recruit(id, producer, way);
     let rally = rallies.and_then(|book| book.assigned(producer));
     if techno.jumpjet.is_some() {
         // A flier climbs from the doorway straight towards an assigned rally.
         b.send_recruit(id, producer, rally);
         return Ok(id);
     }
-    b.face_recruit(id, producer, way);
     doorway_births.push((id, way.doorway.0, way.doorway.1));
     // An assigned rally is reached through the exit. Other recruits scatter.
     let first = (rally.is_some() || side != SIDE_PLAYER).then_some(way.outside);
@@ -2767,7 +2767,11 @@ mod tests {
         // GAPILE@(6,4) 3×2 → mid-south exit then one south → (7,6), not NW spiral.
         let id = spawned.id;
         assert_eq!((spawned.x, spawned.y), (7, 5), "appear at the barracks door");
-        for _ in 0..16 {
+        // It faces the way out until its first step sets the heading.
+        assert_eq!(b.infantry_body_yaw32(id), Some(180 * 32));
+        b.tick();
+        assert_eq!(b.infantry_body_yaw32(id), None);
+        for _ in 0..15 {
             b.tick();
         }
         let outside = b.units().iter().find(|u| u.id == id).unwrap();

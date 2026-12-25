@@ -87,6 +87,8 @@ struct Job {
     paid: u32,
     remaining: u32,
     ready: bool,
+    /// Ticks to wait before a blocked producer is asked again.
+    retry: u32,
     w: i32,
     h: i32,
 }
@@ -674,6 +676,7 @@ impl Opponent {
             paid,
             remaining: ticks,
             ready: false,
+            retry: 0,
             w,
             h,
         });
@@ -696,7 +699,7 @@ impl Opponent {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
-        finished: Job,
+        mut finished: Job,
     ) {
         match spawn_mobile(b, rules, meta, next_id, &finished, self.side, &mut self.doorway_births, &mut self.ship_launch) {
             Ok(id) => {
@@ -717,6 +720,12 @@ impl Opponent {
                 self.note_production_exit(b, rules, false);
             }
             Err("cannot_place" | super::factory::EXIT_BUSY) => {
+                // A passing obstacle. The product waits before the next attempt.
+                let delay = rules
+                    .ai_plan
+                    .as_ref()
+                    .map_or(0, |plan| plan.placement_delay);
+                finished.retry = delay.saturating_sub(1);
                 let slot = self.product_slot(rules, finished.factory_slot);
                 *slot = Some(finished);
             }

@@ -29,15 +29,10 @@ pub(crate) struct Profile {
     foundation: (i32, i32),
     shift: (i32, i32),
     adjust: i32,
-    barracks: bool,
 }
 
 impl Profile {
-    pub(crate) fn read(
-        section: Option<&[(String, String)]>,
-        foundation: (i32, i32),
-        factory: Option<&str>,
-    ) -> Self {
+    pub(crate) fn read(section: Option<&[(String, String)]>, foundation: (i32, i32)) -> Self {
         let shift = section_get(section, "ZShapePointMove")
             .and_then(|s| s.split_once(','))
             .map(|(x, y)| (bounded_i32(Some(x), 0), bounded_i32(Some(y), 0)))
@@ -47,7 +42,6 @@ impl Profile {
             foundation,
             shift,
             adjust,
-            barracks: factory.is_some_and(|f| f.trim().eq_ignore_ascii_case("InfantryType")),
         }
     }
 
@@ -87,27 +81,10 @@ impl Profile {
         let Some(bottom) = image.shp_bottom else {
             return;
         };
-        // The two front sides of a foundation recede one row per two
-        // columns. An infantry factory's floor extends past the doorway.
-        // Keep that apron behind troops once they cross either front edge,
-        // but let it cover a recruit that is still walking out from inside.
-        const TROOPS: i32 = crate::art::SHP_BODY_BIAS + crate::art::INFANTRY_BODY_BIAS;
-        let (cx, cy) = self.last_cell();
-        let nearest = |x: i32, y: i32| {
-            let edge = cy + BUILDING_TOP_DY - oy - (x + ox - cx).abs() / 2;
-            -edge - 1 - TROOPS + (y - edge).div_euclid(3)
-        };
         // The shared template supports up to seven columns. The upright
         // fallback stores its bottom separately for scroll quantization.
         let Some(frame) = sheet.filter(|_| self.foundation.0 < 8) else {
-            image.cache_relief(self.adjust, Some(bottom), |x, y| {
-                let depth = (y - bottom).div_euclid(3);
-                if self.barracks {
-                    depth.max(bottom + nearest(x, y))
-                } else {
-                    depth
-                }
-            });
+            image.cache_relief(self.adjust, Some(bottom), |_, y| (y - bottom).div_euclid(3));
             return;
         };
         let (dx, dy) = self.offset(frame, building_up);
@@ -117,12 +94,7 @@ impl Profile {
         // foreground bias. Neither sheet padding nor shadow bounds affect it.
         let seed = -(bottom - 1) - crate::art::SHP_BODY_BIAS;
         image.cache_relief(self.adjust, None, |x, y| {
-            let depth = seed - sample(frame, left + x, top + y);
-            if self.barracks {
-                depth.max(nearest(x, y))
-            } else {
-                depth
-            }
+            seed - sample(frame, left + x, top + y)
         });
     }
 }
@@ -162,39 +134,53 @@ mod tests {
     }
 
     #[test]
-    fn apron_relief_leaves_both_exit_flanks_visible_but_hides_units_inside() {
-        let profile = Profile::read(None, (3, 2), Some(" InfantryType "));
+    fn relief_covers_a_recruit_inside_and_clears_troops_on_both_flanks() {
+        let profile = Profile::read(None, (3, 2));
+        // The relief rises one level per three rows above the front corner of
+        // the foundation, and falls one level per three columns to either side.
+        let level = |x: i32, y: i32| (476 - y - (x - 198).abs()).div_euclid(3);
         let sheet = Frame {
             x: 0,
             y: 0,
             width: 396,
             height: 477,
-            pixels: vec![65; 396 * 477],
+            pixels: (0..396 * 477)
+                .map(|i| (65 + level(i % 396, i / 396).clamp(-64, 127)) as u8)
+                .collect(),
         };
         let mut building = Image::new(170, 110, vec![255; 170 * 110 * 4]);
         building.shp_bottom = Some(104);
+        profile.bake_image(&mut building, (-70, -50), Some(&sheet), false);
         let mut soldier = Image::new(9, 26, vec![255; 9 * 26 * 4]);
         soldier.shp_bottom = Some(26);
-        for relief in [Some(&sheet), None] {
-            profile.bake_image(&mut building, (-70, -50), relief, false);
-            for (lift, scroll) in [(0, 0), (15, 7), (45, -13)] {
-                let top = 100 - lift - scroll;
-                let mut walls = Walls::default();
-                walls.register(&building, (100 - 70, top - 50), lift);
-                // The three units on either flank are in front of the
-                // apron. Move them back to check occlusion inside.
-                for (x, y) in [(-45, 30), (-15, 45), (75, 45)] {
-                    for dy in [0, -25] {
-                        let foot = top + y + dy;
-                        let mut shown = Cow::Borrowed(&soldier);
-                        walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || {
-                            lift + crate::art::SHP_BODY_BIAS + crate::art::INFANTRY_BODY_BIAS
-                        });
-                        let alpha = if dy == 0 { 255 } else { 0 };
-                        assert!(shown.pixels.chunks_exact(4).all(|p| p[3] == alpha));
-                    }
-                }
+        for (lift, scroll) in [(0, 0), (15, 7), (45, -13)] {
+            let top = 100 - lift - scroll;
+            let mut walls = Walls::default();
+            walls.register(&building, (100 - 70, top - 50), lift);
+            let shown = |x: i32, y: i32| {
+                let foot = top + y;
+                let mut shown = Cow::Borrowed(&soldier);
+                walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || {
+                    lift + crate::art::SHP_BODY_BIAS + 10
+                });
+                shown.pixels.chunks_exact(4).filter(|p| p[3] != 0).count()
+            };
+            // Standing points of the cells around the two front edges.
+            for (x, y) in [
+                (-75, 30),
+                (-45, 45),
+                (-15, 60),
+                (15, 75),
+                (45, 75),
+                (75, 60),
+            ] {
+                assert_eq!(shown(x, y), 9 * 26, "outside at {x},{y}");
             }
+            for (x, y) in [(0, 0), (0, 30), (30, 15)] {
+                assert_eq!(shown(x, y), 0, "inside at {x},{y}");
+            }
+            // The authored point behind the left edge is covered in part.
+            assert!((1..9 * 26).contains(&shown(-15, 30)));
         }
     }
 
@@ -204,7 +190,7 @@ mod tests {
             ("ZShapePointMove".into(), "30,15".into()),
             ("NormalZAdjust".into(), "2".into()),
         ];
-        let profile = Profile::read(Some(&entries), (3, 2), None);
+        let profile = Profile::read(Some(&entries), (3, 2));
         let mut frame = Frame {
             x: 0,
             y: 0,
