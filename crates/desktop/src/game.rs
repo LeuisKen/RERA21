@@ -1672,9 +1672,6 @@ impl Game {
                         let batch = session.round_batch();
                         self.audio.shots(self.state.as_ref(), &batch, land, self.cam);
                         scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), batch);
-                        if let BattleResponse::State { units, tick, .. } = &resp {
-                            art.update_damage_particles(&self.lib, units, *tick, Some(session));
-                        }
                     } else {
                         scene::retain_combat_beams(art, land, &resp);
                     }

@@ -2,7 +2,7 @@
 //! particles stay at their world positions independently of the source unit.
 use super::{Art, Canvas, Clip, Ini, Library, Terrain, flag_yes, paint};
 use crate::art::{KIND_BUILDING, KIND_VEHICLE, beam_world3_to_iso, parse_fire_flh};
-use rera21_match::battle::{BattleSession, UnitDto};
+use rera21_match::battle::UnitDto;
 use std::{collections::HashMap, f64::consts::FRAC_1_SQRT_2, rc::Rc, str::FromStr};
 
 #[derive(Default)]
@@ -90,20 +90,12 @@ enum Anchor {
     Cell(i32, i32),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Plume {
-    Trail,
-    Damaged,
-    Critical,
-}
-
 struct Puff {
     anchor: Anchor,
     offset: (i32, i32),
     source: Rc<Source>,
     owner: u32,
     born: u32,
-    plume: Plume,
 }
 
 struct SparkStyle {
@@ -162,20 +154,6 @@ fn project(x: f64, y: f64, z: f64) -> (i32, i32) {
 }
 
 impl Anchor {
-    fn damage(unit: &UnitDto, session: Option<&BattleSession>) -> Self {
-        if unit.kind == KIND_VEHICLE
-            && let Some(([x, y, z], _)) = session.and_then(|s| s.surface_position(unit.id))
-        {
-            let (wx, wy) = crate::motion::project_leptons(
-                f64::from(x),
-                f64::from(y),
-                f64::from(z) + f64::from(unit.air_height),
-            );
-            return Self::Projected(wx, wy);
-        }
-        Self::Cell(unit.x, unit.y)
-    }
-
     fn screen(self, land: &Terrain, cam: (i32, i32), offset: (i32, i32)) -> (i32, i32) {
         let (wx, wy) = match self {
             Self::Projected(x, y) => (x, y),
@@ -185,8 +163,13 @@ impl Anchor {
     }
 }
 
+// Visual variation is stable across redraws and consumes no gameplay randomness.
 fn variation(id: u32, tick: u32, slot: u32) -> f64 {
-    f64::from(super::visual_word(id, tick, slot)) / (f64::from(u32::MAX) + 1.)
+    let mut value = id.wrapping_mul(2654435761) ^ tick.rotate_left(13) ^ slot;
+    value ^= value >> 16;
+    value = value.wrapping_mul(2246822519);
+    value ^= value >> 13;
+    f64::from(value) / (f64::from(u32::MAX) + 1.)
 }
 
 impl Smoke {
@@ -224,22 +207,6 @@ impl Smoke {
             t = t.min(self.velocity.max(0.) / self.deceleration);
         }
         project(0., 0., t * (self.velocity - 0.5 * self.deceleration * t)).1
-    }
-
-    // The same breeze carries the column sideways, with a little variation
-    // between puffs. Fade out over the last third, even in reduced detail.
-    fn drift_and_opacity(&self, age: u32, full: bool, gust: f64) -> Option<(i32, u8)> {
-        let life = if full {
-            self.life
-        } else {
-            (self.life / 2).max(self.interval).min(self.life)
-        };
-        if age >= life {
-            return None;
-        }
-        let drift = f64::from(age) / f64::from(self.life) * (6. + 10. * gust);
-        let opacity = (f64::from(life - age) * 3. / f64::from(life)).min(1.);
-        Some((drift.round() as i32, (255. * opacity).round() as u8))
     }
 
     // For a fixed cadence, each slot becomes available again at the first
@@ -308,21 +275,14 @@ impl SparkStyle {
         Some([mix(0), mix(1), mix(2), 255])
     }
 
-    fn burst(
-        self: &Rc<Self>,
-        into: &mut Vec<Spark>,
-        id: u32,
-        anchor: Anchor,
-        offset: (i32, i32),
-        now: u32,
-    ) {
+    fn burst(self: &Rc<Self>, into: &mut Vec<Spark>, unit: &UnitDto, offset: (i32, i32), now: u32) {
         for index in 0..self.count {
-            let draw = |slot: u32| variation(id, now, u32::from(index) * 4 + slot);
+            let draw = |slot: u32| variation(unit.id, now, u32::from(index) * 4 + slot);
             if draw(0) >= self.chance {
                 continue;
             }
             into.push(Spark {
-                anchor,
+                anchor: Anchor::Cell(unit.x, unit.y),
                 offset,
                 style: self.clone(),
                 velocity: (
@@ -343,7 +303,6 @@ impl Puff {
         born: u32,
         anchor: Anchor,
         mut offset: (i32, i32),
-        plume: Plume,
     ) -> Self {
         if let Some(smoke) = &source.state {
             let shift = |slot| (variation(owner, born, slot) * 2. - 1.) * smoke.radius;
@@ -357,7 +316,6 @@ impl Puff {
             owner,
             born,
             source: source.clone(),
-            plume,
         }
     }
 
@@ -370,12 +328,6 @@ impl Puff {
 }
 
 impl Clouds {
-    pub(super) fn critical(&self, unit: &UnitDto) -> bool {
-        let red = self.levels.map_or(0.25, |(_, red)| red);
-        unit.max_hp
-            .is_some_and(|max| max > 0 && f64::from(unit.hp) <= red * f64::from(max))
-    }
-
     // Keep the queues bounded by the authored lifetimes even when a replay
     // advances many steps with drawing disabled.
     fn begin_step(&mut self, now: u32) -> bool {
@@ -407,7 +359,7 @@ impl Clouds {
         true
     }
 
-    fn observe(&mut self, unit: &UnitDto, tid: &str, now: u32, session: Option<&BattleSession>) {
+    fn observe(&mut self, unit: &UnitDto, tid: &str, now: u32) {
         let Some(Some(plan)) = self.plans.get(tid) else {
             return;
         };
@@ -431,31 +383,16 @@ impl Clouds {
             started: now,
             band: None,
         });
-        // Smoke describes current health, including after a load or fog reveal.
-        // Sparks describe a new impact and must not replay on first sight.
+        // Building smoke follows the current band, including on first sight.
+        // Sparks still require an observed hit. Vehicle smoke lives in the battle.
         let mut offset = plan.offset;
         if unit.kind == KIND_BUILDING {
             offset.1 -= 15;
         }
         if unit.hp < state.hp {
-            let anchor = Anchor::damage(unit, session);
             for style in &plan.sparks {
-                style.burst(&mut self.sparks, unit.id, anchor, offset, now);
+                style.burst(&mut self.sparks, unit, offset, now);
             }
-        }
-        // Never overlay a second column on the simulation's damage emitter.
-        // On handoff discard our own smoke, keeping unrelated trailers.
-        if band.is_some()
-            && unit.kind == KIND_VEHICLE
-            && session.is_some_and(|s| !s.needs_vehicle_smoke(unit.id))
-        {
-            if state.band.take().is_some() {
-                self.puffs
-                    .retain(|p| p.owner != unit.id || p.plume == Plume::Trail);
-            }
-            state.hp = unit.hp;
-            state.seen = now;
-            return;
         }
         let first = if state.band == band {
             state.seen.saturating_add(1)
@@ -469,19 +406,13 @@ impl Clouds {
         let Some(index) = band else { return };
         let source = &plan.smoke[index];
         let Some(smoke) = &source.state else { return };
-        let plume = if fraction <= red {
-            Plume::Critical
-        } else {
-            Plume::Damaged
-        };
         for born in smoke.births(state.started, first, now) {
             self.puffs.push(Puff::new(
                 source,
                 unit.id,
                 born,
-                Anchor::damage(unit, session),
+                Anchor::Cell(unit.x, unit.y),
                 offset,
-                plume,
             ));
         }
     }
@@ -537,31 +468,12 @@ impl Art {
     }
 
     fn damage_plan(&mut self, lib: &Library, tid: &str, unit_kind: u8) -> Option<DamagePlan> {
-        let offset = parse_fire_flh(self.rules.get(tid, "DamageSmokeOffset"));
-        let systems = self.rules.get(tid, "DamageParticleSystems");
-        // Several stock buildings specify an outlet without listing systems.
-        // Leave walls and scenery with no damage settings alone.
-        if systems.is_none() && offset.is_none() {
-            return None;
-        }
-        let small = self
-            .rules
-            .get("CombatDamage", "DefaultSmallGreySmokeSystem")
-            .unwrap_or("");
-        let systems = systems.unwrap_or(small).to_owned();
-        let use_large = systems
-            .split(',')
-            .any(|s| !small.is_empty() && s.trim().eq_ignore_ascii_case(small));
-        let offset = offset
-            .map(|(x, y, z)| project(f64::from(x), f64::from(y), f64::from(z)))
-            .unwrap_or(if unit_kind == KIND_VEHICLE {
-                (0, -10)
-            } else {
-                (0, 0)
-            });
+        let systems = self.rules.get(tid, "DamageParticleSystems")?.to_owned();
+        let (x, y, z) =
+            parse_fire_flh(self.rules.get(tid, "DamageSmokeOffset")).unwrap_or_default();
         let mut plan = DamagePlan {
             strength: number(&self.rules, tid, "Strength", 0),
-            offset,
+            offset: project(f64::from(x), f64::from(y), f64::from(z)),
             smoke: Vec::new(),
             sparks: Vec::new(),
         };
@@ -574,7 +486,8 @@ impl Art {
                 if let Some(style) = SparkStyle::read(&self.rules, system, kind) {
                     plan.sparks.push(Rc::new(style));
                 }
-            } else if behavior.eq_ignore_ascii_case("Smoke")
+            } else if unit_kind == KIND_BUILDING
+                && behavior.eq_ignore_ascii_case("Smoke")
                 && flag_yes(self.rules.get(system, "Spawns"))
             {
                 if let Some(source) = self.particle_source(lib, system) {
@@ -582,31 +495,10 @@ impl Art {
                 }
             }
         }
-        // Most ground vehicles list only the light system. Prefer a type's
-        // own second system when one was supplied.
-        if use_large
-            && plan.smoke.len() == 1
-            && let Some(name) = self
-                .rules
-                .get("CombatDamage", "DefaultLargeGreySmokeSystem")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-            && let Some(large) = self.particle_source(lib, &name)
-            && large.state.is_some()
-        {
-            plan.smoke.push(large);
-        }
         (!plan.smoke.is_empty() || !plan.sparks.is_empty()).then_some(plan)
     }
 
-    pub(crate) fn update_damage_particles(
-        &mut self,
-        lib: &Library,
-        units: &[UnitDto],
-        now: u32,
-        session: Option<&BattleSession>,
-    ) {
+    pub(crate) fn update_damage_particles(&mut self, lib: &Library, units: &[UnitDto], now: u32) {
         let clouds = &mut self.effects.particles;
         if !clouds.begin_step(now) {
             return;
@@ -628,7 +520,7 @@ impl Art {
                 let plan = self.damage_plan(lib, tid, unit.kind);
                 self.effects.particles.plans.insert(tid.to_owned(), plan);
             }
-            self.effects.particles.observe(unit, tid, now, session);
+            self.effects.particles.observe(unit, tid, now);
         }
         self.effects
             .particles
@@ -657,7 +549,6 @@ impl Art {
                 tick,
                 Anchor::Projected(at.0, at.1),
                 (0, 0),
-                Plume::Trail,
             ));
         }
     }
@@ -735,6 +626,10 @@ impl Art {
         let fx = &mut self.effects;
         let queue = if surface { &fx.particles.surface_puffs } else { &fx.particles.puffs };
         for p in queue {
+            // A direct animation trailer has no particle type or particle gate.
+            if p.source.state.as_ref().is_some_and(|s| !fx.detail.admits(s.damaging)) {
+                continue;
+            }
             let Some(age) = now.checked_sub(p.born) else {
                 continue;
             };
@@ -742,47 +637,14 @@ impl Art {
                 continue;
             };
             let (x, y) = p.anchor.screen(land, cam, p.offset);
-            let full = p
-                .source
-                .state
-                .as_ref()
-                .is_none_or(|s| fx.detail.admits(s.damaging));
-            if p.plume == Plume::Trail {
-                if full {
-                    paint(
-                        c,
-                        &mut fx.drawn,
-                        &p.source.clip,
-                        p.owner,
-                        frame,
-                        x,
-                        y + rise,
-                    );
-                }
-                continue;
-            }
-            // At slow game speeds the detail controller may suppress optional
-            // effects. Shorten smoke columns while keeping the damage visible.
-            let Some(smoke) = &p.source.state else {
-                continue;
-            };
-            let Some((dx, alpha)) =
-                smoke.drift_and_opacity(age, full, variation(p.owner, p.born, 2))
-            else {
-                continue;
-            };
-            let gain = if p.plume == Plume::Critical {
-                2400
-            } else {
-                4096
-            };
-            super::paint_frame(
+            paint(
+                c,
                 &mut fx.drawn,
                 &p.source.clip,
                 p.owner,
                 frame,
-                (x + dx, y + rise),
-                |image, left, top| c.blit_faded(image, left, top, [gain; 3], alpha),
+                x,
+                y + rise,
             );
         }
     }
@@ -866,19 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn reduced_detail_shortens_damage_smoke_without_erasing_the_source() {
-        let smoke = damage_smoke();
-        for (full, end) in [(true, 80), (false, 40)] {
-            let sample = |age| smoke.drift_and_opacity(age, full, 0.5);
-            assert_eq!(sample(0), Some((0, 255)));
-            assert_eq!(sample(end / 2).unwrap().1, 255);
-            let (dx, alpha) = sample(end - 1).unwrap();
-            assert!(dx > 0 && alpha < 32);
-            assert_eq!(sample(end), None);
-        }
-    }
-
-    #[test]
     fn emitter_cap_and_skipped_steps_are_local_to_each_source() {
         let smoke = damage_smoke();
         let between = |start, first, last| smoke.births(start, first, last).collect::<Vec<_>>();
@@ -911,93 +760,36 @@ mod tests {
         );
         let mut unit = power_plant();
         assert!(clouds.begin_step(3));
-        clouds.observe(&unit, "NAPOWR", 3, None);
+        clouds.observe(&unit, "NAPOWR", 3);
         assert!(clouds.sparks.is_empty());
         unit.hp = 300;
         assert!(clouds.begin_step(4));
-        clouds.observe(&unit, "NAPOWR", 4, None);
+        clouds.observe(&unit, "NAPOWR", 4);
         assert_eq!(clouds.sparks.len(), 6);
         assert!(!clouds.begin_step(4));
         unit.hp = 600;
         assert!(clouds.begin_step(8));
-        clouds.observe(&unit, "NAPOWR", 8, None);
+        clouds.observe(&unit, "NAPOWR", 8);
         assert!(clouds.sparks.is_empty());
         assert!(clouds.begin_step(0));
         assert!(clouds.emitters.is_empty());
     }
 
     #[test]
-    #[ignore = "requires mounted RA2 resources in RERA21_ASSETS"]
-    fn mounted_ra2_wounded_units_smoke_on_first_sight_and_clear_after_repair() {
-        use std::time::{Duration, Instant};
-        let root = std::env::var_os("RERA21_ASSETS").unwrap();
-        let lib = Library::open(&[root.into()], "ra2").unwrap();
-        let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
-        let mut art = Art::new(&lib, "ra2", "temperate", rules);
-        art.enable_effect_report();
-        art.configure_particle_detail(&Ini::default());
-        let now = Instant::now();
-        art.observe_logic_rate(0, now);
-        art.observe_logic_rate(8, now + Duration::from_secs(1));
-        assert!(!art.effects.detail.admits(false));
-        let land =
-            crate::terrain::test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
-        let mut canvas = Canvas::new();
-        let mut units = [power_plant(), power_plant()];
-        units[0].type_id = Some("GAPOWR".into()); // Offset only, no particle list.
-        units[0].max_hp = Some(750);
-        units[0].hp = 375;
-        units[1].id = 8;
-        units[1].type_id = Some("MTNK".into()); // One small smoke system.
-        units[1].kind = KIND_VEHICLE;
-        units[1].max_hp = Some(300);
-        units[1].hp = 75;
-        for _ in 0..2 {
-            art.update_damage_particles(&lib, &units, 40, None);
-            assert_eq!(art.effects.particles.puffs.len(), 2);
-            assert!(art.effects.particles.sparks.is_empty());
-            art.reset_effect_report();
-            art.paint_particles(&mut canvas, &land, (0, 0), 48);
-            assert!(art.drew_effect("SGRYSMK1", 1));
-            assert!(art.drew_effect("LGRYSMK1", 1));
-        }
-        for (hp, count) in [(375, 1), (180, 2), (250, 1)] {
-            units[0].hp = hp;
-            art.reset_effect_report();
-            art.paint_damage_fires(
-                &mut canvas,
-                &lib,
-                &units[0],
-                &BattleSession::new(),
-                48,
-                (550, 420),
-            );
-            assert_eq!(
-                art.effect_report()
-                    .iter()
-                    .filter(|e| e.1.starts_with("FIRE"))
-                    .count(),
-                count
-            );
-        }
-        units[0].hp = 376;
-        units[1].hp = 151;
-        art.update_damage_particles(&lib, &units, 49, None);
-        assert!(!art.effects.particles.puffs.is_empty());
-        art.update_damage_particles(&lib, &units, 160, None);
-        assert!(art.effects.particles.puffs.is_empty());
-        art.update_damage_particles(&lib, &[], 161, None);
-        units[1].hp = 100;
-        art.update_damage_particles(&lib, &units, 162, None);
-        assert_eq!(art.effects.particles.puffs.len(), 1);
-        assert!(art.effects.particles.sparks.is_empty());
+    #[ignore = "requires RERA21_GAME_ROOT with the player's mounted game data"]
+    fn mounted_damage_and_trails_use_real_sheets_and_survive_redraw() {
+        check_damage_particles("yuri");
     }
 
     #[test]
-    #[ignore = "requires RERA21_GAME_ROOT with the player's mounted game data"]
-    fn mounted_damage_and_trails_use_real_sheets_and_survive_redraw() {
+    #[ignore = "requires RERA21_GAME_ROOT with the player's mounted RA2 data"]
+    fn mounted_ra2_damage_particles() {
+        check_damage_particles("ra2");
+    }
+
+    fn check_damage_particles(profile: &str) {
         let root = std::env::var_os("RERA21_GAME_ROOT").expect("set RERA21_GAME_ROOT");
-        let lib = Library::open(&[root.into()], "yuri").unwrap();
+        let lib = Library::open(&[root.into()], profile).unwrap();
         let mut art = Art::bare_beams_host();
         art.enable_effect_report();
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
@@ -1007,12 +799,12 @@ mod tests {
         let mut canvas = Canvas::new();
         let mut unit = power_plant();
         unit.hp = 350;
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 0, None);
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 0);
         assert_eq!(art.effects.particles.puffs.len(), 1);
         assert!(art.effects.particles.sparks.is_empty());
         unit.hp = 300;
         for _ in 0..2 {
-            art.update_damage_particles(&lib, std::slice::from_ref(&unit), 1, None);
+            art.update_damage_particles(&lib, std::slice::from_ref(&unit), 1);
         }
         assert_eq!(art.effects.particles.puffs.len(), 1);
         for x in [0, 120] {
@@ -1032,13 +824,13 @@ mod tests {
             );
         }
         unit.hp = 100;
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 10, None);
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 10);
         art.reset_effect_report();
         art.paint_particles(&mut canvas, &land, (0, 0), 18);
         assert!(art.drew_effect("LGRYSMK1", 2));
         unit.hp = 750;
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 19, None);
-        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 120, None);
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 19);
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 120);
         assert!(art.effects.particles.puffs.is_empty());
     }
 }

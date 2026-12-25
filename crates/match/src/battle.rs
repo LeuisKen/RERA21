@@ -9,6 +9,7 @@ mod bindings;
 pub(crate) use bindings::warhead_effects;
 mod construction;
 mod damage_fire;
+pub use damage_fire::damage_fire_types;
 pub use rera21_sim::battle::damage_fire::{DamageFireClip, DamageFireSample};
 mod sale;
 pub use sale::SaleCue;
@@ -3153,6 +3154,7 @@ impl BattleSession {
 
         // Tick-0 arrivals may have added units — rebind sensors / rad flags once.
         session_bindings.rebind_roster(&mut prepared, rules.as_ref(), &unit_meta);
+        prepared.seed_damage_smoke();
         let (grow_tib, grow_vein) = if let Some(ref m) = mission {
             (m.tiberium_growth(), m.vein_growth())
         } else {

@@ -50,14 +50,6 @@ struct Clip {
     frames: Vec<OnceCell<Option<Cel>>>,
 }
 
-/// Stable per-event variation without consuming the scenario random stream.
-fn visual_word(id: u32, tick: u32, slot: u32) -> u32 {
-    let mut value = id.wrapping_mul(2654435761) ^ tick.rotate_left(13) ^ slot;
-    value ^= value >> 16;
-    value = value.wrapping_mul(2246822519);
-    value ^ (value >> 13)
-}
-
 fn fixed_alpha(value: Option<&str>) -> u8 {
     let translucency = value
         .and_then(|v| v.trim().trim_end_matches('%').parse::<u16>().ok())
@@ -453,7 +445,6 @@ pub(super) struct Effects {
     top: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
     fires: Option<Vec<Option<Rc<Clip>>>>,
-    fire_points: HashMap<String, Vec<(i32, i32)>>,
     bomb: Option<Option<Rc<Clip>>>,
     attached: [Option<Option<Rc<Clip>>>; 3],
     link_frames: Option<u32>,
@@ -1141,25 +1132,17 @@ impl Art {
         lib: &Library,
         unit: &UnitDto,
         session: &BattleSession,
-        tick: u32,
         pos: (i32, i32),
     ) {
         let mut flames = session.damage_fires(unit.id).peekable();
-        let fallback = flames.peek().is_none();
-        if fallback
-            && !unit
-                .max_hp
-                .is_some_and(|max| max > 0 && unit.hp > 0 && self.building_damaged(unit.hp, max))
-        {
+        if flames.peek().is_none() {
             return;
         }
         if self.effects.fires.is_none() {
-            let names = self
-                .rules
-                .get("General", "DamageFireTypes")
-                .or_else(|| self.rules.get("AudioVisual", "DamageFireTypes"))
-                .unwrap_or("")
-                .to_owned();
+            let names = rera21_match::battle::damage_fire_types(|section, key| {
+                self.rules.get(section, key)
+            })
+            .to_owned();
             let sprites = rera21_match::rules::general_animations("DamageFireTypes", &names)
                 .map(|name| self.clip(lib, name))
                 .collect();
@@ -1169,44 +1152,6 @@ impl Art {
         let Some(fires) = fx.fires.as_ref().filter(|v| !v.is_empty()) else {
             return;
         };
-        // A structure can already be damaged on first sight. Keep these
-        // visual-only flames off the combat and sound clocks. Live samples win.
-        if fallback {
-            let Some(tid) = unit.type_id.as_deref() else {
-                return;
-            };
-            if !fx.fire_points.contains_key(tid) {
-                let name =
-                    resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
-                fx.fire_points
-                    .insert(tid.to_owned(), fire_offsets(&self.art_ini, &name));
-            }
-            let points = &fx.fire_points[tid];
-            let count = if fx.particles.critical(unit) {
-                points.len()
-            } else {
-                points.len().div_ceil(2)
-            };
-            for (i, &offset) in points.iter().take(count).enumerate() {
-                let Some(clip) = &fires[(unit.id as usize).wrapping_add(i) % fires.len()] else {
-                    continue;
-                };
-                let phase = visual_word(unit.id, 0, i as u32) % 120;
-                if let Some(frame) = clip.index(tick.wrapping_add(phase), true) {
-                    let (dx, dy) = fire_position((unit.x, unit.y), offset);
-                    paint(
-                        c,
-                        &mut fx.drawn,
-                        clip,
-                        unit.id,
-                        frame,
-                        pos.0 + dx,
-                        pos.1 + dy,
-                    );
-                }
-            }
-            return;
-        }
         for flame in flames {
             let Some(Some(clip)) = fires.get(flame.style) else { continue };
             let (dx, dy) = fire_position((unit.x, unit.y), flame.offset);

@@ -115,6 +115,7 @@ pub fn accept_effects(
     for hit in snap.impacts {
         art.note_impact(lib, land, hit);
     }
+    art.update_damage_particles(lib, snap.units, snap.tick);
 }
 
 /// Admit pulsed beams from a step snapshot without painting (fast-forward batches).
@@ -765,7 +766,7 @@ fn draw_units<'a>(
             && let Some(game) = session
             && unit_buildup(session, unit).is_none()
         {
-            art.paint_damage_fires(c, lib, unit, game, snap.tick, (pose.x, pose.y));
+            art.paint_damage_fires(c, lib, unit, game, (pose.x, pose.y));
             if game.repairing_structure(unit.id) {
                 // The marker belongs to the north corner of the anchor cell.
                 markers.status.push(StatusMark::Wrench {

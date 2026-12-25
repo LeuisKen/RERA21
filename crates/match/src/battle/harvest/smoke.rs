@@ -81,13 +81,6 @@ impl BattleSession {
         self.harvest.smoke.particles()
     }
 
-    /// A visible damaged vehicle may already have its own simulation emitter.
-    pub fn needs_vehicle_smoke(&self, id: u32) -> bool {
-        self.battle
-            .as_ref()
-            .is_some_and(|b| !b.is_submerged(id) && !b.has_damage_smoke(id))
-    }
-
     pub fn vehicle_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
         self.battle
             .iter()
