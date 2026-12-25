@@ -1,0 +1,622 @@
+//! Clocks of the animations attached to finished structures.
+//!
+//! Each layer holds a cel for a whole number of simulation ticks. Its clock
+//! starts when the structure is completed and survives a change of artwork.
+//! A layer fed by the power supply keeps its cel while the supply is cut.
+//! The clocks read the match and never write to it, so neither the display
+//! rate nor the camera can move them.
+
+use rera21_match::battle::{BattleResponse, BattleSession, FacilityPose, PrismHead};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Art, BuildingPlan, KIND_BUILDING, Library, OverlayLayer, is_damaged_at, overlay_draw_variant,
+};
+
+/// Idle and the four Active layers. Other keys belong to one-shot sequences.
+const SLOTS: [&str; 5] = [
+    "IdleAnim",
+    "ActiveAnim",
+    "ActiveAnimTwo",
+    "ActiveAnimThree",
+    "ActiveAnimFour",
+];
+/// Layers replaced as a whole when a tower fires or a reactor is loaded.
+const RESTARTED: core::ops::RangeInclusive<usize> = 1..=2;
+/// Scenario structures are complete before the first step.
+const FIRST_STEP: u32 = 1;
+
+pub(super) type Steps = [Option<u32>; SLOTS.len()];
+
+pub(super) fn slot_of(layer: &OverlayLayer) -> Option<usize> {
+    SLOTS.iter().position(|key| *key == layer.key)
+}
+
+/// Battle time of one structure. Previews have no clock of their own.
+#[derive(Clone, Copy)]
+pub(crate) struct Playback {
+    pub(super) tick: u32,
+    pub(super) id: Option<u32>,
+}
+
+impl Playback {
+    pub(crate) fn of(tick: u32, id: u32) -> Self {
+        Self { tick, id: Some(id) }
+    }
+}
+
+impl From<u32> for Playback {
+    fn from(tick: u32) -> Self {
+        Self { tick, id: None }
+    }
+}
+
+/// What can stop the powered layers of a type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Supply {
+    #[default]
+    Constant,
+    /// Draws power without depending on it. Only a scenario switch stops it.
+    Switched,
+    /// Waits for its first capture.
+    Commissioned,
+    Grid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Look {
+    #[default]
+    Normal,
+    Damaged,
+    Garrisoned,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Phase {
+    #[default]
+    Absent,
+    Playing,
+    Held,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Clock {
+    phase: Phase,
+    /// Position in the sequence when the current cel began.
+    step: u32,
+    since: u32,
+    /// Fixed when the layer is attached. Zero keeps the first cel.
+    interval: u32,
+}
+
+impl Clock {
+    fn start(since: u32, interval: u32, running: bool) -> Self {
+        Self {
+            phase: if running { Phase::Playing } else { Phase::Held },
+            step: 0,
+            since,
+            interval,
+        }
+    }
+
+    fn step(&self, now: u32) -> Option<u32> {
+        match self.phase {
+            Phase::Absent => None,
+            Phase::Held => Some(self.step),
+            Phase::Playing => Some(
+                self.step
+                    + now
+                        .saturating_sub(self.since)
+                        .checked_div(self.interval)
+                        .unwrap_or(0),
+            ),
+        }
+    }
+
+    /// The supply is checked before the layers advance. A cel due on the
+    /// same tick is not shown until the supply returns.
+    fn hold(&mut self, now: u32) {
+        if self.phase != Phase::Playing {
+            return;
+        }
+        let steps = now
+            .saturating_sub(1)
+            .saturating_sub(self.since)
+            .checked_div(self.interval)
+            .unwrap_or(0);
+        self.step += steps;
+        self.since += steps * self.interval;
+        self.phase = Phase::Held;
+    }
+
+    /// The cel's own timer runs through the outage, so an expired one
+    /// advances on the tick that restores the supply.
+    fn resume(&mut self, now: u32) {
+        if self.phase == Phase::Held {
+            self.phase = Phase::Playing;
+            self.since = self.since.max(now.saturating_sub(self.interval));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Traits {
+    supply: Supply,
+    garrison: bool,
+    restarts: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Row {
+    id: u32,
+    traits: Traits,
+    look: Look,
+    online: bool,
+    restart: u32,
+    clocks: [Clock; SLOTS.len()],
+}
+
+/// One row per finished structure in ascending id order.
+#[derive(Default)]
+pub(crate) struct Attachments {
+    rows: Vec<Row>,
+    next: Vec<Row>,
+}
+
+/// Saved positions. They cannot be derived again from the final match state.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SavedAttachments(Vec<Row>);
+
+impl Attachments {
+    pub(super) fn steps(&self, at: Playback) -> Option<Steps> {
+        let row = self.rows.binary_search_by_key(&at.id?, |row| row.id).ok()?;
+        Some(self.rows[row].clocks.map(|clock| clock.step(at.tick)))
+    }
+
+    pub(crate) fn saved(&self) -> SavedAttachments {
+        SavedAttachments(self.rows.clone())
+    }
+
+    pub(crate) fn restore(&mut self, saved: SavedAttachments) {
+        self.rows = saved.0;
+        self.rows.sort_unstable_by_key(|row| row.id);
+    }
+}
+
+impl Row {
+    fn attach(
+        id: u32,
+        since: u32,
+        online: bool,
+        look: Look,
+        plan: Option<&BuildingPlan>,
+        speed: u32,
+    ) -> Self {
+        let mut row = Self {
+            id,
+            look,
+            online,
+            restart: since,
+            ..Self::default()
+        };
+        let Some(plan) = plan else { return row };
+        row.traits = Traits {
+            supply: plan.supply,
+            garrison: garrison_art(plan),
+            restarts: plan.special.is_some() || plan.absorbs,
+        };
+        for (slot, layer) in slots(plan) {
+            if online || !row.unlit(layer) {
+                let interval = variant(layer, look).interval(speed);
+                row.clocks[slot] = Clock::start(since, interval, online || !layer.pause_unpowered);
+            }
+        }
+        row
+    }
+
+    fn unlit(&self, layer: &OverlayLayer) -> bool {
+        layer.hide_unpowered && self.traits.supply == Supply::Grid
+    }
+
+    fn switch(&mut self, plan: &BuildingPlan, online: bool, now: u32, speed: u32) {
+        self.online = online;
+        for (slot, layer) in slots(plan) {
+            let clock = &mut self.clocks[slot];
+            if layer.pause_unpowered {
+                if online {
+                    clock.resume(now)
+                } else {
+                    clock.hold(now)
+                }
+            } else if layer.hide_unpowered && self.traits.supply == Supply::Grid {
+                *clock = if online {
+                    Clock::start(now, variant(layer, self.look).interval(speed), true)
+                } else {
+                    Clock::default()
+                };
+            }
+        }
+    }
+
+    /// New artwork continues from the same position with a fresh timer. Only
+    /// the grid can keep it still: a structure waiting for its first capture
+    /// starts moving once it is damaged.
+    fn refit(&mut self, plan: &BuildingPlan, look: Look, now: u32, speed: u32) {
+        let running = self.online || self.traits.supply != Supply::Grid;
+        for (slot, layer) in slots(plan) {
+            let clock = &mut self.clocks[slot];
+            let Some(step) = clock.step(now) else {
+                continue;
+            };
+            *clock = Clock {
+                step: variant(layer, self.look).settle(step),
+                ..Clock::start(
+                    now,
+                    variant(layer, look).interval(speed),
+                    running || !layer.pause_unpowered,
+                )
+            };
+        }
+        self.look = look;
+    }
+
+    fn restart(&mut self, plan: &BuildingPlan, since: u32, speed: u32) {
+        self.restart = since;
+        for (slot, layer) in slots(plan).filter(|(slot, _)| RESTARTED.contains(slot)) {
+            if self.clocks[slot].phase != Phase::Absent {
+                self.clocks[slot] = Clock::start(
+                    since,
+                    variant(layer, self.look).interval(speed),
+                    self.online || !layer.pause_unpowered,
+                );
+            }
+        }
+    }
+}
+
+fn slots(plan: &BuildingPlan) -> impl Iterator<Item = (usize, &OverlayLayer)> {
+    plan.overlays
+        .iter()
+        .filter_map(|layer| Some((slot_of(layer)?, layer)))
+}
+
+fn garrison_art(plan: &BuildingPlan) -> bool {
+    plan.overlays.iter().any(|layer| layer.garrisoned.is_some())
+}
+
+fn variant(layer: &OverlayLayer, look: Look) -> &super::AnimVariant {
+    overlay_draw_variant(layer, look == Look::Damaged, look == Look::Garrisoned)
+}
+
+fn online(session: &BattleSession, id: u32, supply: Supply) -> Option<bool> {
+    match supply {
+        Supply::Constant => Some(true),
+        Supply::Switched => session.structure_switched_on(id),
+        Supply::Commissioned | Supply::Grid => {
+            session.building_operational(id, supply == Supply::Commissioned)
+        }
+    }
+}
+
+/// Tick of the latest replacement of the tower head or the reactor fluid.
+fn replaced_at(session: &BattleSession, id: u32, now: u32) -> Option<u32> {
+    let age = match (session.prism_head(id), session.facility_pose(id)) {
+        (Some(PrismHead::Rotating(age)), _) => age,
+        (
+            _,
+            Some(FacilityPose::Absorber {
+                elapsed: Some(age), ..
+            }),
+        ) => age,
+        _ => return None,
+    };
+    now.checked_sub(age)
+}
+
+impl Art {
+    /// Bring every clock up to the state produced by the latest step.
+    /// Both lists are ordered by id, so one pass pairs them without lookups.
+    pub(crate) fn sync_attachments(
+        &mut self,
+        lib: &Library,
+        state: &BattleResponse,
+        session: &BattleSession,
+    ) {
+        let BattleResponse::State {
+            tick, units, cargo, ..
+        } = state
+        else {
+            return;
+        };
+        let (now, speed) = (*tick, self.animation_speed);
+        let cargo = cargo.as_deref().unwrap_or_default();
+        let yellow = super::condition_yellow(&self.rules);
+        let rows = core::mem::take(&mut self.attachments.rows);
+        let mut next = core::mem::take(&mut self.attachments.next);
+        next.clear();
+        let mut known = rows.iter().peekable();
+        for unit in units
+            .iter()
+            .filter(|unit| unit.kind == KIND_BUILDING && unit.hp > 0)
+        {
+            while known.next_if(|row| row.id < unit.id).is_some() {}
+            let previous = known.next_if(|row| row.id == unit.id).copied();
+            let type_id = unit.type_id.as_deref().unwrap_or("");
+            let damaged = is_damaged_at(yellow, unit.hp, unit.max_hp.unwrap_or(unit.hp));
+            let look = |garrison: bool| match damaged {
+                true => Look::Damaged,
+                false
+                    if garrison
+                        && cargo
+                            .binary_search_by_key(&unit.id, |row| row.carrier)
+                            .is_ok() =>
+                {
+                    Look::Garrisoned
+                }
+                false => Look::Normal,
+            };
+            let Some(mut row) = previous else {
+                if session.buildup(unit.id).is_some() {
+                    continue;
+                }
+                let plan = self.building_plan(lib, type_id);
+                let supply = plan.as_deref().map_or(Supply::Constant, |plan| plan.supply);
+                let online = online(session, unit.id, supply).unwrap_or(true);
+                let since = session
+                    .structure_completed_at(unit.id)
+                    .unwrap_or(FIRST_STEP)
+                    .min(now);
+                let look = look(plan.as_deref().is_some_and(garrison_art));
+                next.push(Row::attach(
+                    unit.id,
+                    since,
+                    online,
+                    look,
+                    plan.as_deref(),
+                    speed,
+                ));
+                continue;
+            };
+            let online = online(session, unit.id, row.traits.supply).unwrap_or(row.online);
+            let look = look(row.traits.garrison);
+            let replaced = row
+                .traits
+                .restarts
+                .then(|| replaced_at(session, unit.id, now))
+                .flatten()
+                .filter(|&since| since > row.restart);
+            if (online != row.online || look != row.look || replaced.is_some())
+                && let Some(plan) = self.building_plan(lib, type_id)
+            {
+                if online != row.online {
+                    row.switch(&plan, online, now, speed);
+                }
+                if look != row.look {
+                    row.refit(&plan, look, now, speed);
+                }
+                if let Some(since) = replaced {
+                    row.restart(&plan, since, speed);
+                }
+            }
+            next.push(row);
+        }
+        self.attachments = Attachments {
+            rows: next,
+            next: rows,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{BibFixtureRoot, bib_fixture_lib, raw_shp, test_art_with_palette};
+    use super::*;
+    use rera21_assets::ini::Ini;
+
+    const SPEED: u32 = 3;
+    const FIRST: usize = 1;
+    const SECOND: usize = 2;
+
+    /// A crane that needs power, a cloth that does not, and a light.
+    fn yard() -> (BibFixtureRoot, Library, Art) {
+        let px = [1u8; 16];
+        let (root, lib) = bib_fixture_lib(&[
+            ("body.shp", &raw_shp(4, 4, &[&px])),
+            ("lamp.shp", &raw_shp(4, 4, &[&px])),
+            ("crane.shp", &raw_shp(4, 4, &[px.as_slice(); 16])),
+            ("cloth.shp", &raw_shp(4, 4, &[px.as_slice(); 15])),
+        ]);
+        let art = Ini::parse(
+            b"[BODY]\nShadow=no\nActiveAnim=CRANE\nActiveAnimDamaged=CRANED\n\
+              ActiveAnimTwo=CLOTH\nActiveAnimTwoPowered=no\n\
+              [LAMP]\nShadow=no\nActiveAnim=CRANE\nActiveAnimPowered=no\nActiveAnimPoweredLight=yes\n\
+              [CRANE]\nLoopEnd=8\nLoopCount=-1\nRate=220\n\
+              [CRANED]\nImage=CRANE\nStart=8\nLoopStart=8\nLoopEnd=16\nLoopCount=-1\nRate=220\n\
+              [CLOTH]\nLoopEnd=15\nLoopCount=-1\nRate=250\n",
+        ).unwrap();
+        let rules = Ini::parse(
+            b"[POLE]\nImage=BODY\n[WELL]\nImage=BODY\nNeedsEngineer=yes\n\
+              [DISH]\nImage=BODY\nPowered=yes\nPower=-50\n[MILL]\nImage=BODY\nPower=-50\n\
+              [COIL]\nImage=LAMP\nPowered=yes\nPower=-75\n",
+        )
+        .unwrap();
+        (root, lib, test_art_with_palette(rules, art))
+    }
+
+    fn cels(row: &Row, plan: &BuildingPlan, now: u32) -> Vec<Option<usize>> {
+        slots(plan)
+            .map(|(slot, layer)| Some(variant(layer, row.look).cel(row.clocks[slot].step(now)?)))
+            .collect()
+    }
+
+    #[test]
+    fn supply_follows_the_type_and_never_its_owner() {
+        let (_root, lib, mut art) = yard();
+        for (id, supply) in [
+            ("POLE", Supply::Constant),
+            ("WELL", Supply::Commissioned),
+            ("DISH", Supply::Grid),
+            ("MILL", Supply::Switched),
+        ] {
+            assert_eq!(art.building_plan(&lib, id).unwrap().supply, supply, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_outage_keeps_the_cel_and_its_timer() {
+        let (_root, lib, mut art) = yard();
+        let plan = art.building_plan(&lib, "DISH").unwrap();
+        let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);
+        assert_eq!(cels(&row, &plan, 12), [Some(2), Some(3)]);
+        // The crane is due on tick 13, but the supply is checked first.
+        row.switch(&plan, false, 13, SPEED);
+        assert_eq!(cels(&row, &plan, 13), [Some(2), Some(4)]);
+        assert_eq!(cels(&row, &plan, 90), [Some(2), Some(14)]);
+        // The timer expired meanwhile. The next cel follows at once.
+        row.switch(&plan, true, 91, SPEED);
+        assert_eq!(cels(&row, &plan, 91)[0], Some(3));
+        assert_eq!(cels(&row, &plan, 94)[0], Some(3));
+        assert_eq!(cels(&row, &plan, 95)[0], Some(4));
+        // A short outage does not restart an unfinished cel.
+        row.switch(&plan, false, 96, SPEED);
+        row.switch(&plan, true, 97, SPEED);
+        assert_eq!(cels(&row, &plan, 98)[0], Some(4));
+        assert_eq!(cels(&row, &plan, 99)[0], Some(5));
+    }
+
+    #[test]
+    fn lights_leave_with_the_grid_and_return_from_their_first_cel() {
+        let (_root, lib, mut art) = yard();
+        let plan = art.building_plan(&lib, "COIL").unwrap();
+        let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);
+        assert_eq!(cels(&row, &plan, 9), [Some(2)]);
+        row.switch(&plan, false, 10, SPEED);
+        assert_eq!(cels(&row, &plan, 10), [None]);
+        // Damage does not attach a layer that is not there.
+        row.refit(&plan, Look::Damaged, 11, SPEED);
+        assert_eq!(cels(&row, &plan, 11), [None]);
+        row.switch(&plan, true, 20, SPEED);
+        assert_eq!(cels(&row, &plan, 20), [Some(0)]);
+        assert_eq!(cels(&row, &plan, 24), [Some(1)]);
+        assert_eq!(
+            cels(
+                &Row::attach(7, 1, false, Look::Normal, Some(&plan), SPEED),
+                &plan,
+                9
+            ),
+            [None]
+        );
+    }
+
+    #[test]
+    fn new_artwork_continues_the_position_with_a_fresh_timer() {
+        let (_root, lib, mut art) = yard();
+        let plan = art.building_plan(&lib, "POLE").unwrap();
+        let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);
+        // Eleven crane steps leave three after the completed repetition.
+        assert_eq!(cels(&row, &plan, 47), [Some(3), Some(0)]);
+        row.refit(&plan, Look::Damaged, 47, SPEED);
+        assert_eq!(cels(&row, &plan, 47), [Some(11), Some(0)]);
+        assert_eq!(cels(&row, &plan, 49), [Some(11), Some(0)]);
+        assert_eq!(cels(&row, &plan, 50), [Some(11), Some(1)]);
+        assert_eq!(cels(&row, &plan, 51), [Some(12), Some(1)]);
+    }
+
+    #[test]
+    fn an_uncaptured_site_waits_until_it_is_captured_or_damaged() {
+        let (_root, lib, mut art) = yard();
+        let plan = art.building_plan(&lib, "WELL").unwrap();
+        let idle = Row::attach(7, 1, false, Look::Normal, Some(&plan), SPEED);
+        assert_eq!(cels(&idle, &plan, 100), [Some(0), Some(3)]);
+        let mut captured = idle;
+        captured.switch(&plan, true, 100, SPEED);
+        assert_eq!(cels(&captured, &plan, 100)[0], Some(1));
+        let mut damaged = idle;
+        damaged.refit(&plan, Look::Damaged, 100, SPEED);
+        assert_eq!(cels(&damaged, &plan, 103)[0], Some(8));
+        assert_eq!(cels(&damaged, &plan, 104)[0], Some(9));
+        // The grid does hold a damaged layer.
+        let plan = art.building_plan(&lib, "DISH").unwrap();
+        let mut offline = Row::attach(7, 1, false, Look::Normal, Some(&plan), SPEED);
+        offline.refit(&plan, Look::Damaged, 100, SPEED);
+        assert_eq!(cels(&offline, &plan, 200)[0], Some(8));
+    }
+
+    #[test]
+    fn a_replaced_head_starts_over_without_touching_other_layers() {
+        let (_root, lib, mut art) = yard();
+        let plan = art.building_plan(&lib, "POLE").unwrap();
+        let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);
+        row.clocks[0] = row.clocks[FIRST];
+        let idle = row.clocks[0];
+        row.restart(&plan, 30, SPEED);
+        assert_eq!(row.clocks[FIRST].step(33), Some(0));
+        assert_eq!(row.clocks[FIRST].step(34), Some(1));
+        assert_eq!(row.clocks[SECOND].since, 30);
+        assert_eq!(row.clocks[0], idle);
+    }
+
+    #[test]
+    fn match_steps_drive_every_owner_and_saved_clocks_resume() {
+        let (_root, lib, mut art) = yard();
+        let mut session = BattleSession::new();
+        let mut send =
+            |value: serde_json::Value| session.handle(&serde_json::to_vec(&value).unwrap());
+        let mut state = send(serde_json::json!({
+            "op": "start", "profileId": "ra2", "width": 16, "height": 16, "blocked": [],
+            "rules": {
+                "BuildingTypes": [["0", "POLE"], ["1", "WELL"], ["2", "DISH"], ["3", "MILL"]],
+                "POLE": [["Strength", "20"], ["Insignificant", "yes"]],
+                "WELL": [["Strength", "1000"], ["NeedsEngineer", "yes"], ["Capturable", "yes"]],
+                "DISH": [["Strength", "1000"], ["Powered", "yes"], ["Power", "-50"]],
+                "MILL": [["Strength", "1000"], ["Power", "-50"]],
+            },
+            "types": {"1": "POLE", "2": "WELL", "3": "DISH", "4": "MILL"},
+            "units": [
+                {"id": 1, "side": 3, "kind": 2, "x": 1, "y": 1, "hp": 20},
+                {"id": 2, "side": 3, "kind": 2, "x": 4, "y": 1, "hp": 1000},
+                {"id": 3, "side": 1, "kind": 2, "x": 7, "y": 1, "hp": 1000},
+                {"id": 4, "side": 1, "kind": 2, "x": 10, "y": 1, "hp": 1000},
+                {"id": 5, "side": 0, "kind": 1, "x": 1, "y": 12, "hp": 240},
+            ],
+        }));
+        assert!(
+            matches!(state, BattleResponse::State { tick: 0, .. }),
+            "{state:?}"
+        );
+        for _ in 0..13 {
+            state = session.handle(br#"{"op":"step","ticks":1}"#);
+            art.sync_attachments(&lib, &state, &session);
+        }
+        let steps = |art: &Art, id| {
+            let steps = art.attachments.steps(Playback::of(13, id)).unwrap();
+            (steps[FIRST], steps[SECOND])
+        };
+        // Twelve ticks after the first step: four-tick crane, three-tick cloth.
+        assert_eq!(steps(&art, 1), (Some(3), Some(4)), "neutral pole");
+        assert_eq!(
+            steps(&art, 2),
+            (Some(0), Some(4)),
+            "waiting for its first capture"
+        );
+        assert_eq!(
+            steps(&art, 3),
+            (Some(0), Some(4)),
+            "grid without a generator"
+        );
+        assert_eq!(
+            steps(&art, 4),
+            (Some(3), Some(4)),
+            "draws power without needing it"
+        );
+        assert!(
+            art.attachments.steps(Playback::of(13, 5)).is_none(),
+            "not a structure"
+        );
+
+        let saved = serde_json::to_vec(&art.attachments.saved()).unwrap();
+        let mut loaded = Attachments::default();
+        loaded.restore(serde_json::from_slice(&saved).unwrap());
+        assert_eq!(loaded.rows, art.attachments.rows);
+    }
+}

@@ -320,6 +320,7 @@ mod tests {
             inspected: None,
             lines: None,
             sidebar: Default::default(),
+            attachments: Default::default(),
             lobby_countries: None,
             lobby_faction: None,
             lobby_seed: None,

@@ -38,12 +38,14 @@ const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 const VIEW_PAD: i32 = 160;
 const CELL_BUCKET: i32 = 16;
-/// Soft black shadow cover over terrain (~0.55 of 255).
-const SHADOW_COVER: u8 = 140;
+/// Scenery and unit shadows darken the ground alike.
+const SHADOW_COVER: u8 = crate::canvas::SHADOW_A;
 /// Standard ore/gem body frames prewarmed per SHP+palette (0..=11).
 const ORE_PREWARM_LAST: usize = 11;
 /// Frames/minute default: rate 900 advances one frame per battle tick.
 const DEFAULT_ANIM_RATE: u32 = 900;
+/// Whole-tick delays of normalized layers follow the match speed.
+const DEFAULT_ANIM_SPEED: u32 = 3;
 /// Diamond-top lift for building body + Idle/Active layers (tile-center pose).
 const BUILDING_TOP_DY: i32 = 15;
 const NUM_BOUND: i32 = 1_000_000;
@@ -183,13 +185,25 @@ struct AnimLayer {
     bodies: Vec<usize>,
     /// Parallel soft-shadow ids (`usize::MAX` = none).
     shadows: Vec<usize>,
-    rate: u32,
+    /// Whole battle ticks per frame before normalization. Zero keeps the first frame.
+    delay: u32,
+    normalized: bool,
     reverse: bool,
     loop_count: i32,
     x: i32,
     y: i32,
     /// Art `UseNormalLight` → sample Mode::None instead of the parent building mode.
     normal_light: bool,
+}
+
+impl AnimLayer {
+    fn interval(&self, speed: u32) -> u32 {
+        match self.delay {
+            0 => 0,
+            delay if self.normalized => crate::art::normalized_delay(delay, speed),
+            delay => delay,
+        }
+    }
 }
 
 /// Both light layers share the same building lifetime and projection.
@@ -236,6 +250,7 @@ pub struct Decor {
     minerals: Minerals,
     /// Looping Idle/Active layers referenced by `DrawItem::anims`.
     anim_layers: Vec<AnimLayer>,
+    pub(crate) animation_speed: u32,
     max_z: u8,
     /// Independent / decor-only ground lamps (not tied to a living building).
     lamps: Lamps,
@@ -747,6 +762,7 @@ impl Decor {
             ore_sheets,
             minerals,
             anim_layers,
+            animation_speed: DEFAULT_ANIM_SPEED,
             max_z,
             lamps,
             lamp_recipes,
@@ -1145,7 +1161,7 @@ impl Decor {
                 }
                 let rel = anim_rel_frame(
                     layer.bodies.len(),
-                    layer.rate,
+                    layer.interval(self.animation_speed),
                     layer.reverse,
                     layer.loop_count,
                     tick,
@@ -1697,7 +1713,11 @@ fn load_one_anim_layer(
     Some(AnimLayer {
         bodies,
         shadows,
-        rate: cfg.rate,
+        delay: DEFAULT_ANIM_RATE.checked_div(cfg.rate).unwrap_or(0),
+        normalized: flag_yes(section_ci(
+            &section_map(art_ini, active_name.trim()),
+            "Normalized",
+        )),
         reverse: cfg.reverse,
         loop_count: cfg.loop_count,
         x,
@@ -1810,9 +1830,7 @@ fn resolve_anim_art_config(art_ini: &Ini, active_name: &str) -> AnimArtConfig {
             loop_count = v;
         }
         if let Some(r) = parse_optional_i32(section_ci(&section, "Rate")) {
-            if r > 0 {
-                rate = r as u32;
-            }
+            rate = r.max(0) as u32;
         }
 
         if flag_yes(section_ci(&section, "AnimPalette")) {
@@ -1969,13 +1987,10 @@ fn resolve_anim_shp(lib: &Library, cfg: &AnimArtConfig, theater: &TheaterSpec) -
 }
 
 /// Relative frame inside a prewarmed Idle/Active sheet from battle `tick`.
-fn anim_rel_frame(count: usize, rate: u32, reverse: bool, loop_count: i32, tick: u32) -> usize {
+/// Map structures are complete before the first step.
+fn anim_rel_frame(count: usize, interval: u32, reverse: bool, loop_count: i32, tick: u32) -> usize {
     let count = count.max(1);
-    let steps = if rate == 0 {
-        0u32
-    } else {
-        ((tick as u64).saturating_mul(rate as u64) / 900) as u32
-    };
+    let steps = tick.saturating_sub(1).checked_div(interval).unwrap_or(0);
     let rel = if loop_count < 0 {
         (steps as usize) % count
     } else if loop_count == 0 {
@@ -4682,7 +4697,7 @@ ActiveAnim=GAPOLE_A\n\
         );
         let layer = &decor.anim_layers[item.anims[0]];
         assert_eq!(layer.bodies.len(), 4, "LoopEnd=4 yields four playable frames");
-        assert_eq!(layer.rate, 900);
+        assert_eq!(layer.interval(3), 1);
         assert!(!layer.normal_light);
         // Body NewTheater=no must still draw; anim NewTheater=yes resolved ctwave.
         assert!(item.body < decor.frames.len());
@@ -4697,13 +4712,18 @@ ActiveAnim=GAPOLE_A\n\
             Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,2,2,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         let layer = &decor.anim_layers[decor.items[0].anims[0]];
-        assert_eq!(anim_rel_frame(layer.bodies.len(), layer.rate, false, -1, 0), 0);
-        assert_eq!(anim_rel_frame(layer.bodies.len(), layer.rate, false, -1, 1), 1);
-        assert_eq!(anim_rel_frame(layer.bodies.len(), layer.rate, false, -1, 4), 0);
-        // Rate 450 → one frame every two ticks.
-        assert_eq!(anim_rel_frame(2, 450, false, -1, 0), 0);
-        assert_eq!(anim_rel_frame(2, 450, false, -1, 1), 0);
-        assert_eq!(anim_rel_frame(2, 450, false, -1, 2), 1);
+        // The first step shows the first frame.
+        for (tick, frame) in [(0, 0), (1, 0), (2, 1), (4, 3), (5, 0)] {
+            assert_eq!(
+                anim_rel_frame(layer.bodies.len(), layer.interval(3), false, -1, tick),
+                frame
+            );
+        }
+        // Two ticks per frame, and a zero delay that never advances.
+        for (tick, frame) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 0)] {
+            assert_eq!(anim_rel_frame(2, 2, false, -1, tick), frame);
+        }
+        assert_eq!(anim_rel_frame(2, 0, false, -1, 99), 0);
 
         let cam = land.world(2, 2);
         let mut c0 = Canvas::new();
@@ -4711,7 +4731,7 @@ ActiveAnim=GAPOLE_A\n\
         decor.draw(&mut c0, &land, cam, &state_at_tick(0, vec![]));
         let mut c1 = Canvas::new();
         c1.clear([0, 0, 0, 255]);
-        decor.draw(&mut c1, &land, cam, &state_at_tick(1, vec![]));
+        decor.draw(&mut c1, &land, cam, &state_at_tick(2, vec![]));
         assert!(
             c0.pixels != c1.pixels,
             "tick must pick a different ActiveAnim frame"
@@ -4730,7 +4750,7 @@ ActiveAnim=GAPOLE_A\n\
         let layer = &decor.anim_layers[decor.items[0].anims[0]];
         assert_eq!(layer.x, 3);
         assert_eq!(layer.y, -5);
-        assert_eq!(layer.rate, 450);
+        assert_eq!(layer.interval(3), 2);
         assert!(
             layer.normal_light,
             "UseNormalLight=yes must opt the layer out of building ambient"

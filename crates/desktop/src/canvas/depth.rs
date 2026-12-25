@@ -256,6 +256,8 @@ pub(crate) struct Walls {
     // Ground scenery precedes the unit pass. Later structures must not
     // compete with their own factory underlay or delivery layers.
     scenery_end: usize,
+    // First layer of the structure being drawn.
+    owned: usize,
     scroll: i32,
     mask: Occlusion,
     // Horizontal bands in logical canvas coordinates. Edge bands include
@@ -379,6 +381,23 @@ impl Structure<'_> {
     }
 }
 
+/// A shadow lies on the ground, below every body painted before it.
+fn hide_shadow(mask: &mut Occlusion, image: &Image, first: usize, samples: &[i16]) {
+    let pixels = &image.pixels[4 * first..4 * (first + samples.len())];
+    let mut start = None;
+    for (offset, (pixel, &sample)) in pixels.chunks_exact(4).zip(samples).enumerate() {
+        let byte = 4 * (first + offset);
+        if pixel[3] != 0 && pixel[3] <= SHADOW_A && sample != CLEAR {
+            start.get_or_insert(byte);
+        } else if let Some(from) = start.take() {
+            mask.hide(from, byte);
+        }
+    }
+    if let Some(from) = start {
+        mask.hide(from, 4 * (first + samples.len()));
+    }
+}
+
 impl Walls {
     pub(crate) fn begin_scene(&mut self, scroll: i32) {
         self.scroll = scroll;
@@ -387,6 +406,13 @@ impl Walls {
     pub(crate) fn register_scenery(&mut self, img: &Image, at: (i32, i32), lift: i32) {
         self.register(img, at, lift);
         self.scenery_end = self.painted.len();
+        self.owned = self.scenery_end;
+    }
+
+    /// Layers registered from here on belong to one structure. Its shadows
+    /// stop at the bodies registered before, but not at its own layers.
+    pub(crate) fn begin_structure(&mut self) {
+        self.owned = self.painted.len();
     }
 
     /// The clipped hull rectangle seeds the upright depth walk. As the
@@ -475,9 +501,10 @@ impl Walls {
         }
         for column in band(x)..=band(x + img.w as i32 - 1) {
             for &idx in &self.bands[column] {
-                if idx >= self.scenery_end {
+                if idx >= self.owned {
                     break;
                 }
+                let scenery = idx < self.scenery_end;
                 let other = &self.painted[idx];
                 let left = x.max(other.x);
                 if band(left) != column {
@@ -501,6 +528,10 @@ impl Walls {
                     let start = span.start + (first - origin) as usize;
                     let old = &other.relief.samples[start..start + (last - first) as usize];
                     let src = (row - y) as usize * img.w + (first - x) as usize;
+                    if !scenery {
+                        hide_shadow(mask, img, src, old);
+                        continue;
+                    }
                     layer.compare(mask, row, src, old, |z, shadow| {
                         (z != CLEAR).then_some(if shadow {
                             i32::MIN
@@ -536,7 +567,7 @@ impl Walls {
                     .surface
                     .as_ref()
                     .is_some_and(|s| s.above(col, row, lift))
-                    || self.scenery_at(col, row)
+                    || self.body_at(col, row)
                 {
                     continue;
                 }
@@ -548,9 +579,9 @@ impl Walls {
         }
     }
 
-    fn scenery_at(&self, x: i32, y: i32) -> bool {
+    fn body_at(&self, x: i32, y: i32) -> bool {
         for &idx in &self.bands[band(x)] {
-            if idx >= self.scenery_end {
+            if idx >= self.owned {
                 break;
             }
             let wall = &self.painted[idx];
@@ -713,6 +744,44 @@ mod tests {
         assert_eq!(pixel(&c, 126, 10), BODY);
         assert_eq!(pixel(&c, 130, 10), WALL);
         assert_eq!(building, cached);
+    }
+
+    #[test]
+    fn a_structure_shadow_darkens_the_ground_but_no_earlier_structure() {
+        const GROUND: [u8; 4] = [200, 100, 50, 255];
+        let shaded = |c: &Canvas, x| pixel(c, x, 10);
+        let half = [99, 49, 24, 255];
+        let mut hangar = Image::new(3, 1, WALL.repeat(3));
+        hangar.pixels[7] = 0;
+        hangar.cache_relief(0, None, |_, _| -10);
+        // One body pixel casts a shadow over four columns.
+        let mut pole = Image::new(5, 1, BODY.to_vec());
+        for pixel in pole.pixels.chunks_exact_mut(4).skip(1) {
+            pixel.copy_from_slice(&[0, 0, 0, SHADOW_A]);
+        }
+        pole.cache_relief(0, None, |_, _| -20);
+        let draw = |own_layer: bool| {
+            let mut c = Canvas::new();
+            c.clear(GROUND);
+            let mut walls = Walls::default();
+            walls.begin_structure();
+            walls.blit_structure(&mut c, &hangar, (127, 10), 0, [4096; 3], 255);
+            walls.register(&hangar, (127, 10), 0);
+            if !own_layer {
+                walls.begin_structure();
+            }
+            walls.blit_structure(&mut c, &pole, (126, 10), 0, [4096; 3], 255);
+            c
+        };
+        let c = draw(false);
+        assert_eq!(
+            [126, 127, 128, 129, 130].map(|x| shaded(&c, x)),
+            [BODY, WALL, half, WALL, half]
+        );
+        // Layers of one structure are composed without this test.
+        let c = draw(true);
+        assert_ne!(shaded(&c, 127), WALL);
+        assert_eq!(shaded(&c, 130), half);
     }
 
     #[test]

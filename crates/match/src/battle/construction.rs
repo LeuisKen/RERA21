@@ -46,6 +46,16 @@ impl Placement {
 }
 
 impl BattleSession {
+    /// Tick on which a visible structure finished construction in this match.
+    pub fn structure_completed_at(&self, id: u32) -> Option<u32> {
+        self.visible_body(id)?.structure_completed_at(id)
+    }
+
+    /// State of the scenario switch of a visible structure, apart from its house grid.
+    pub fn structure_switched_on(&self, id: u32) -> Option<bool> {
+        Some(self.visible_body(id)?.is_building_turned_on(id))
+    }
+
     /// Age of the active body sequence and the length of one full cycle.
     /// The visible first frame is held while the mission is still queued.
     pub fn buildup_animation(&self, id: u32) -> Option<(u32, u32)> {

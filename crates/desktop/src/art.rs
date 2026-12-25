@@ -2,6 +2,7 @@
 
 mod building;
 pub(crate) use building::depth::{Profile as StructureDepth, load_relief};
+pub(crate) use building::{Playback, SavedAttachments};
 mod effects;
 pub(crate) use effects::{Attachment, LossArt, death_name};
 pub(crate) use effects::hidden::Cover;
@@ -30,7 +31,7 @@ use rera21_assets::shp::Shp;
 use rera21_assets::voxel::{Hva, Section, Vxl};
 use rera21_match::battle::InfantryStance;
 
-use crate::canvas::Image;
+use crate::canvas::{Image, SHADOW_A};
 use crate::library::Library;
 
 const KIND_INFANTRY: u8 = 0;
@@ -47,7 +48,6 @@ const TICKS_PER_SECOND: u32 = 15;
 const IDLE_TICKS_PER_FRAME: u32 = 2;
 /// `[AudioVisual] IdleActionFrequency` default (minutes) as thousandths.
 const IDLE_ACTION_FREQ_MILLI_DEFAULT: u32 = 150;
-const SHADOW_A: u8 = 96;
 /// Source DirectionalLight position in world (X, Y-up, Z).
 const LIGHT_WORLD: [f32; 3] = [-87.012, 204.338, 195.409];
 /// Missing-rule defaults. The persisted seat order starts with blue.
@@ -82,7 +82,8 @@ const PAD: i32 = 2;
 pub(super) const MAX_CANVAS: usize = 512;
 const COVER_CAP: f32 = 4.0;
 const CACHE_BYTE_LIMIT: usize = 48 * 1024 * 1024;
-const CACHE_ENTRY_LIMIT: usize = 256;
+/// Every visible cel of an attached animation is one composite and one layer.
+const CACHE_ENTRY_LIMIT: usize = 1024;
 const TYPE_CACHE_LIMIT: usize = 128;
 const SHAPE_CACHE_LIMIT: usize = 128;
 /// Soft cap on total resident parsed VXL+HVA geometry for one [`Art`].
@@ -343,6 +344,7 @@ pub struct Art {
     infantry_fire: infantry_fire::Tracks,
     vehicle_fire: HashMap<u32, vehicle_sheet::Release>,
     recoil: building::RecoilTracks,
+    pub(crate) attachments: building::Attachments,
     vehicle_layers: voxel_layers::Layers,
     deployments: HashMap<String, Rc<flight::Deployment>>,
     voxel_pages: Option<VoxelPages>,
@@ -391,6 +393,7 @@ impl Art {
             infantry_fire: Default::default(),
             vehicle_fire: Default::default(),
             recoil: Default::default(),
+            attachments: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
             campaign_paints: Vec::new(),
@@ -446,6 +449,7 @@ impl Art {
             infantry_fire: Default::default(),
             vehicle_fire: Default::default(),
             recoil: Default::default(),
+            attachments: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
             campaign_paints: Vec::new(),
@@ -1036,19 +1040,30 @@ impl Art {
         let shp = Shp::parse(&bytes).ok()?;
         let sheet_w = shp.width.max(1);
         let sheet_h = shp.height.max(1);
-        let mut image = Image::new(sheet_w, sheet_h, Vec::new());
-
-        if shadow_start > 0 {
-            if let Ok(fr) = shp.frame(shadow_start + body) {
-                blit_frame_indices(&mut image, &fr, pal, FrameKind::Shadow);
+        // Fixed sheet-size anchor (not per-frame opaque bounds) so walk frames stay steady.
+        let (mut ox, mut oy) = shp_sprite_offset(anchor, sheet_w, sheet_h);
+        let mut fr = shp.frame(body).ok()?;
+        let mut shadow = (shadow_start > 0)
+            .then(|| shp.frame(shadow_start + body).ok())
+            .flatten();
+        let mut size = (sheet_w, sheet_h);
+        if matches!(anchor, ShpAnchor::Building) {
+            // A looping layer keeps every cel. Store only the covered part of the sheet.
+            let (left, top, w, h) = covered_area([Some(&fr), shadow.as_ref()], size);
+            for cel in [Some(&mut fr), shadow.as_mut()].into_iter().flatten() {
+                cel.x -= left;
+                cel.y -= top;
             }
+            (ox, oy, size) = (ox + left, oy + top, (w, h));
         }
-        let fr = shp.frame(body).ok()?;
+        let mut image = Image::new(size.0, size.1, Vec::new());
+
+        if let Some(shadow) = &shadow {
+            blit_frame_indices(&mut image, shadow, pal, FrameKind::Shadow);
+        }
         image.shp_bottom = Some(fr.y + fr.height as i32);
         blit_frame_indices(&mut image, &fr, pal, FrameKind::Unit);
 
-        // Fixed sheet-size anchor (not per-frame opaque bounds) so walk frames stay steady.
-        let (ox, oy) = shp_sprite_offset(anchor, sheet_w, sheet_h);
         let bytes = image.storage_bytes();
         Some(CachedSprite {
             image,
@@ -1851,6 +1866,29 @@ enum FrameKind {
 
 fn indexed_material(index: u8) -> u8 {
     if (240..=254).contains(&index) { crate::canvas::EMISSIVE } else { 0 }
+}
+
+/// Union of the frame rectangles inside the sheet, as left, top, width and height.
+fn covered_area(
+    frames: [Option<&rera21_assets::shp::Frame>; 2],
+    (w, h): (usize, usize),
+) -> (i32, i32, usize, usize) {
+    let (mut x0, mut y0, mut x1, mut y1) = (w as i32, h as i32, 0, 0);
+    for fr in frames
+        .into_iter()
+        .flatten()
+        .filter(|fr| fr.width != 0 && fr.height != 0)
+    {
+        x0 = x0.min(fr.x);
+        y0 = y0.min(fr.y);
+        x1 = x1.max(fr.x + fr.width as i32);
+        y1 = y1.max(fr.y + fr.height as i32);
+    }
+    let (x0, y0, x1, y1) = (x0.max(0), y0.max(0), x1.min(w as i32), y1.min(h as i32));
+    if x0 >= x1 || y0 >= y1 {
+        return (0, 0, 1, 1);
+    }
+    (x0, y0, (x1 - x0) as usize, (y1 - y0) as usize)
 }
 
 fn blit_frame_indices(
@@ -3652,8 +3690,8 @@ mod tests {
         assert!(!a.contains("|IdleAnim"));
         assert!(!a.starts_with("b|"));
         assert!(!a.starts_with("L|"));
-        // Entry / byte caps stay the historical ceilings.
-        assert_eq!(CACHE_ENTRY_LIMIT, 256);
+        // Memory stays under the byte cap. The entry cap leaves room for looping structures.
+        assert_eq!(CACHE_ENTRY_LIMIT, 1024);
         assert_eq!(CACHE_BYTE_LIMIT, 48 * 1024 * 1024);
     }
 
@@ -4750,6 +4788,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             infantry_fire: Default::default(),
             vehicle_fire: Default::default(),
             recoil: Default::default(),
+            attachments: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
             campaign_paints: Vec::new(),
@@ -5359,6 +5398,29 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(building_sprite_offset(40, 48), (-20, -24 - BUILDING_TOP_DY));
         assert_eq!(building_sprite_offset(1, 1), (0, 0 - BUILDING_TOP_DY));
         assert_eq!(BUILDING_TOP_DY, 15);
+    }
+
+    #[test]
+    fn covered_area_joins_body_and_shadow_inside_the_sheet() {
+        let frame = |x, y, width, height| rera21_assets::shp::Frame {
+            x,
+            y,
+            width,
+            height,
+            pixels: vec![1; width * height],
+        };
+        let sheet = (40, 48);
+        let (body, shadow) = (frame(12, 4, 6, 20), frame(14, 20, 30, 8));
+        assert_eq!(covered_area([Some(&body), None], sheet), (12, 4, 6, 20));
+        assert_eq!(
+            covered_area([Some(&body), Some(&shadow)], sheet),
+            (12, 4, 28, 24)
+        );
+        // An empty cel still needs a valid image.
+        assert_eq!(
+            covered_area([Some(&frame(0, 0, 0, 0)), None], sheet),
+            (0, 0, 1, 1)
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use rera21_match::battle::{BattleSession, UnitDto};
 
-use crate::art::Art;
+use crate::art::{Art, Playback};
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::motion::Pose;
@@ -128,7 +128,7 @@ pub(super) fn plan_factory_door(
         return;
     };
     let damaged = art.building_damaged(ctx.unit.hp, unit_hp_max(ctx.unit));
-    let time = (ctx.tick, elapsed);
+    let time = (Playback::of(ctx.tick, ctx.unit.id), elapsed);
     let owner = art.unit_owner(Some(ctx.session), ctx.unit);
     // Short-lived probe — borrow ends before maps are updated.
     // Either layer missing → Art returns None for both; fall back to body sprite.
@@ -198,7 +198,7 @@ pub(super) fn blit_factory_door_sandwich(
 ) -> bool {
     let light = ctx.light;
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
-    let time = (ctx.tick, ctx.plan.elapsed);
+    let time = (Playback::of(ctx.tick, ctx.factory.id), ctx.plan.elapsed);
     let owner = art.unit_owner(ctx.session, ctx.factory);
     let roof = ctx.session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));
 
@@ -210,6 +210,7 @@ pub(super) fn blit_factory_door_sandwich(
     let lift = i32::from(ctx.land.z_at(ctx.factory.x, ctx.factory.y)) * super::HALF_H;
     // These layers occlude neighbours. Our own product stays between them.
     let at = (ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy);
+    walls.begin_structure();
     walls.blit_structure(c, under, at, lift,
         light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8), 255);
     walls.register(under, at, lift);
