@@ -47,7 +47,7 @@ pub(super) fn apply(
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
             }
             WorldEffect::Damage { x, y, amount } => {
-                battle.scenario_damage(x, y, amount);
+                battle.scenario_blast(x, y, amount);
             }
             WorldEffect::Create {
                 type_id,

@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::{
-    Battle, CombatVisualKind, KIND_BASE, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
+    Battle, CombatVisualKind, KIND_BASE, KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
     SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
 };
 
@@ -90,6 +90,22 @@ impl Battle {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The scripted blast of a trigger, centred on the cell. A structure takes
+    /// five times the amount. Infantry stand away from the centre and are not hit.
+    pub fn scenario_blast(&mut self, x: i32, y: i32, amount: i32) {
+        self.ensure_occupancy();
+        let kind = self
+            .cell_index(x, y)
+            .map(|cell| self.layer_mark(cell, MOBILITY_LAND))
+            .and_then(|mark| self.units.get((mark as usize).checked_sub(1)?))
+            .map(|unit| unit.kind);
+        match kind {
+            Some(KIND_INFANTRY) => {}
+            Some(KIND_BASE) => self.scenario_damage(x, y, amount.saturating_mul(5)),
+            _ => self.scenario_damage(x, y, amount),
+        }
     }
 
     /// Apply positive damage to the living unit or building footprint covering `(x, y)`.
@@ -543,6 +559,28 @@ mod tests {
 
     fn open_map(w: i32, h: i32) -> Vec<bool> {
         vec![false; (w as usize).saturating_mul(h as usize)]
+    }
+
+    #[test]
+    fn scripted_blast_hits_structures_five_times_as_hard_and_spares_infantry() {
+        let units = vec![
+            u(1, SIDE_ENEMY, KIND_BASE, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 4, 0),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            u(4, SIDE_PLAYER, KIND_BASE, 8, 0),
+        ];
+        let mut b = Battle::new(10, 4, units, open_map(10, 4));
+        b.set_campaign(true);
+        assert!(b.reserve_structure(1, 3, 3));
+        for unit in &mut b.units {
+            unit.hp = 1000;
+        }
+        // Any cell of the foundation counts once. Its neighbour does not.
+        for (x, y) in [(2, 2), (3, 0), (4, 0), (5, 0)] {
+            b.scenario_blast(x, y, 100);
+        }
+        let hp: Vec<_> = b.units().iter().map(|unit| unit.hp).collect();
+        assert_eq!(hp, [500, 900, 1000, 1000]);
     }
 
     #[test]
