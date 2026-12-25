@@ -116,7 +116,7 @@ cargo fetch --locked
 
 ### 怎样快速检查 Rust 代码？
 
-第一条命令只扫描 Rust 源码，不触发编译。遇到较长的数字常量等需人工复核的写法时，脚本会以非零状态退出。第二条命令运行 Clippy，可能需要编译依赖。完整检查用 `./tools/check.sh`，需要 Node.js 22 或更新版本。
+第一条命令只扫描 Rust 源码，不触发编译。遇到较长的数字常量等需人工复核的写法时，脚本会以非零状态退出。第二条命令运行 Clippy，可能需要编译依赖。完整检查用 `./tools/check.sh`，需要 Node.js 22 或更新版本。在 Linux 上编译桌面客户端需要安装 `libasound2-dev` 和 `pkg-config`，另外有一项测试需要中文字体，请安装 `fonts-wqy-microhei` 或 `fonts-noto-cjk`，或者把环境变量 `RERA21_FONT` 设为中文字体文件的路径。客户端不会查找系统里安装的其他字体。只运行部分检查时，把阶段名作为参数传入，例如 `./tools/check.sh test compare-match`。
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
