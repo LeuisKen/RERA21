@@ -1262,6 +1262,28 @@ impl Battle {
         }
     }
 
+    /// Test a prospective ground vehicle before it has an id or a reserved
+    /// cell. The caller has refreshed occupancy for the spawn search.
+    pub fn ground_spawn_has_exit_ready(&self, x: i32, y: i32, speed: SpeedClass) -> bool {
+        let Some(from) = self.cell_index(x, y) else {
+            return false;
+        };
+        let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
+        mover.speed = speed;
+        if !self.cell_playable(x, y) || !self.ground_cell_ok_at(from, false, &mover) {
+            return false;
+        }
+        // A step along the foundation also counts. The nearest usable
+        // opening need not be directly opposite the spawn cell.
+        NEIGH8[..4].iter().any(|&(dx, dy)| {
+            let (nx, ny) = (x + dx, y + dy);
+            self.cell_playable(nx, ny)
+                && self
+                    .cell_index(nx, ny)
+                    .is_some_and(|to| self.ground_edge_arrive(from, to, false, &mover).is_some())
+        })
+    }
+
     /// Legacy single-deck edge probe (tests / callers without deck state).
     #[inline]
     pub(super) fn ground_edge_ok(&self, from: usize, to: usize, mode: u8, id: u32) -> bool {

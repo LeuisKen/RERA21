@@ -10,6 +10,7 @@ mod queues;
 
 pub(super) use pricing::PriceBook;
 
+use rera21_sim::map::terrain::SpeedClass;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 
@@ -1802,12 +1803,15 @@ pub(super) fn deliver_free_unit(
     };
     let foundation = live_foundation(b, building_id, Some(tid));
     let mode = free.mobility;
-    // TODO(compat): overlay preference and ground-height gap need Battle/Harvest
-    // queries not yet exposed to match; when levels/overlays are unbound the ring
-    // walk matches the no-overlay / no-height baseline path. Replace when those
-    // reads are available on Battle.
-    let prefer_exit = free.harvester && b.skirmish_configured();
-    let cell = radial_back_first_tile(b, (unit.x, unit.y), foundation, mode, prefer_exit);
+    let exit_speed =
+        (free.harvester && b.skirmish_configured() && mode == rera21_sim::battle::MOBILITY_LAND)
+            .then(|| {
+                free.speed_class.unwrap_or(match free.locomotor {
+                    Some(rera21_sim::battle::LocomotorKind::Drive) => SpeedClass::Track,
+                    _ => SpeedClass::Wheel,
+                })
+            });
+    let cell = radial_back_first_tile(b, (unit.x, unit.y), foundation, mode, exit_speed);
     let placed = cell
         .map(|at| spawn_named_exact_side(b, rules, meta, next_id, &free.id, at, unit.side).is_ok())
         .unwrap_or(false);
@@ -1825,7 +1829,7 @@ fn radial_back_first_tile(
     anchor: (i32, i32),
     foundation: (i32, i32),
     mode: u8,
-    prefer_exit: bool,
+    exit_speed: Option<SpeedClass>,
 ) -> Option<(i32, i32)> {
     let (sx, sy) = anchor;
     let (fw, fh) = foundation;
@@ -1846,19 +1850,7 @@ fn radial_back_first_tile(
         if fallback.is_none() {
             fallback = Some((x, y));
         }
-        // A single empty tile between the refinery and the starting guard
-        // can be a sealed pocket. Prefer a ring tile with a clear step out.
-        // Keep the first legal fallback for temporarily crowded bases.
-        if prefer_exit
-            && (!battle.cell_playable(x, y)
-                || ![(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
-                    .into_iter()
-                    .any(|(nx, ny)| {
-                        (nx < min_rx || nx > max_rx || ny < min_ry || ny > max_ry)
-                            && battle.cell_playable(nx, ny)
-                            && battle.spawn_cell_open_ready(nx, ny, mode)
-                    }))
-        {
+        if exit_speed.is_some_and(|speed| !battle.ground_spawn_has_exit_ready(x, y, speed)) {
             return None;
         }
         Some((x, y))
@@ -8749,6 +8741,98 @@ mod tests {
     }
 
     #[test]
+    fn free_miner_can_drive_along_the_foundation_instead_of_spawning_on_a_cliff() {
+        use rera21_sim::map::terrain::Grid;
+        let rules = allied_rules();
+        // The first west cell has a clear route north, but no straight
+        // exit to the west. The next west cell can be an isolated ledge.
+        for elevation in [0, 2] {
+            let mut blocked = vec![false; 12 * 12];
+            blocked[4 * 12 + 2] = true;
+            let refinery = Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind: KIND_BUILDING,
+                x: 4,
+                y: 4,
+                hp: 1000,
+            };
+            let enemy = Unit {
+                id: 2,
+                side: 1,
+                x: 11,
+                y: 11,
+                ..refinery
+            };
+            let mut b = Battle::new(12, 12, vec![refinery, enemy], blocked);
+            let mut grid = Grid::default();
+            grid.resize(12, 12);
+            grid.cells_mut()[5 * 12 + 3].z = elevation;
+            assert!(b.bind_terrain(grid));
+            assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+            assert!(b.reserve_structure(1, 4, 3));
+            let mut meta = HashMap::new();
+            meta.insert(
+                1,
+                UnitMeta {
+                    type_id: Some("GAREFN".into()),
+                    max_hp: Some(1000),
+                    sight: Some(1),
+                },
+            );
+            let mut next = 3;
+            deliver_free_unit(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next,
+                1,
+                &mut FreeCredit::player(),
+            );
+            assert_eq!(count_type(&meta, "CMIN"), 1);
+            let pos = |b: &Battle| {
+                let m = live_unit(b, 3).unwrap();
+                (m.x, m.y)
+            };
+            assert_eq!(pos(&b), (3, 4));
+            assert_eq!(b.order_move(&[3], 3, 2, false), 1);
+            for _ in 0..150 {
+                b.tick();
+                if pos(&b) == (3, 2) {
+                    break;
+                }
+            }
+            assert_eq!(pos(&b), (3, 2));
+        }
+    }
+
+    #[test]
+    fn free_miner_checks_the_step_onto_a_bridge_and_changes_in_height() {
+        use rera21_sim::map::terrain::{BridgeDeck, Grid, LandKind};
+        let mut blocked = vec![true; 49];
+        for (x, y) in [(2, 3), (1, 3), (3, 2), (3, 1)] {
+            blocked[y * 7 + x] = false;
+        }
+        let mut b = Battle::new(7, 7, vec![], blocked);
+        let pick =
+            |b: &mut Battle| radial_back_first_tile(b, (3, 3), (1, 1), 0, Some(SpeedClass::Track));
+        let mut levels = vec![0; 49];
+        levels[3 * 7 + 1] = 2;
+        assert!(b.set_ground_levels(levels));
+        assert_eq!(pick(&mut b), Some((3, 2)));
+        let mut grid = Grid::default();
+        grid.resize(7, 7);
+        assert!(b.bind_terrain(grid));
+        assert_eq!(pick(&mut b), Some((2, 3)));
+        // A raised low span replaces the floor. A high span leaves it open.
+        assert!(b.set_terrain_bridge(1, 3, BridgeDeck::Low, 1, Some(LandKind::Road)));
+        assert_eq!(pick(&mut b), Some((3, 2)));
+        assert!(b.destroy_terrain_bridge(1, 3));
+        assert!(b.set_terrain_bridge(1, 3, BridgeDeck::High, 4, Some(LandKind::Road)));
+        assert_eq!(pick(&mut b), Some((2, 3)));
+    }
+
+    #[test]
     fn free_miner_prefers_an_exit_to_an_empty_pocket_without_leaving_the_ring() {
         let mut blocked = vec![false; 49];
         // The west slot (2,3) is clear but enclosed. The next slot (3,2)
@@ -8758,18 +8842,18 @@ mod tests {
         }
         let mut b = Battle::new(7, 7, vec![], blocked);
         assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, false),
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, None),
             Some((2, 3))
         );
         assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
             Some((3, 2))
         );
         let mut blocked = vec![true; 49];
         blocked[3 * 7 + 2] = false;
         let mut b = Battle::new(7, 7, vec![], blocked);
         assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
             Some((2, 3))
         );
     }
@@ -8783,13 +8867,13 @@ mod tests {
         }
         assert!(b.set_playable(mask.clone()));
         assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
             Some((3, 2))
         );
         mask[7 + 3] = false;
         assert!(b.set_playable(mask));
         assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, true),
+            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
             Some((2, 3))
         );
     }
