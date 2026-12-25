@@ -846,7 +846,7 @@ mod tests {
         let mut expect = [10, 10, 10, 255];
         blend_over(&mut expect, &[lit_r, lit_g, lit_b, 128]);
         assert_eq!(px(&c, 1, 2), expect);
-        // Shadow unchanged RGB/A path (blended as original black@96).
+        // Shadow unchanged RGB/A path (blended as original black).
         let mut shadow_dst = [10, 10, 10, 255];
         blend_over(&mut shadow_dst, &[0, 0, 0, SHADOW_A]);
         assert_eq!(px(&c, 2, 2), shadow_dst);
