@@ -409,6 +409,10 @@ impl TriggerEngine {
         self.active.is_none() || self.assigned.iter().any(|&(unit, _)| unit == id)
     }
 
+    pub(super) fn recruits(&self) -> impl Iterator<Item = u32> + '_ {
+        self.assigned.iter().map(|&(id, _)| id)
+    }
+
     pub(super) fn retain_dispatched(&mut self, sent: impl Fn(u32) -> bool) {
         self.assigned.retain(|&(id, _)| sent(id));
     }

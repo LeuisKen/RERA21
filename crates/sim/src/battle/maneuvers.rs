@@ -48,16 +48,19 @@ impl Battle {
     /// particular, a unit waiting to resume an advance can briefly be Idle.
     #[must_use]
     pub fn can_ai_attack_move(&self, side: u8, id: u32) -> bool {
+        self.idle_assault_member(side, id)
+            .is_some_and(|i| !self.agents[i].no_passive)
+    }
+
+    fn idle_assault_member(&self, side: u8, id: u32) -> Option<usize> {
         if self.campaign || self.winner.is_some() || side == SIDE_PLAYER || !self.is_combatant(side)
         {
-            return false;
+            return None;
         }
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
+        let i = self.index_of(id)?;
         let u = self.units[i];
         let agent = &self.agents[i];
-        u.side == side
+        (u.side == side
             && u.hp > 0
             && u.kind != KIND_BASE
             && !agent.worker
@@ -70,9 +73,44 @@ impl Battle {
             && !self.in_factory_exit(i)
             && self.unit_mobile(i)
             && self.has_weapon(i)
-            && !agent.no_passive
             && (agent.special.capacity == 0 || self.control_can_auto_acquire(i))
-            && (!self.is_deployed(id) || self.can_pack_for_mission(i))
+            && (!self.is_deployed(id) || self.can_pack_for_mission(i)))
+        .then_some(i)
+    }
+
+    /// A recruited weapon without passive acquisition needs a specific order.
+    /// The team can name a base objective, but only pursue local mobile contacts.
+    pub fn direct_assault_member(
+        &mut self,
+        side: u8,
+        id: u32,
+        sight: u16,
+        targets: impl Iterator<Item = u32>,
+    ) -> bool {
+        let Some(i) = self.idle_assault_member(side, id) else {
+            return false;
+        };
+        if !self.agents[i].no_passive || !self.ai_team_active(side) {
+            return false;
+        }
+        let source = self.units[i];
+        let sight = i32::from(self.effective_sight_cells(id, sight));
+        for target in targets {
+            let Some(t) = self.index_of(target) else {
+                continue;
+            };
+            let u = self.units[t];
+            if (u.kind != KIND_BASE && chebyshev(source.x, source.y, u.x, u.y) > sight)
+                || !self.acquisition_candidate(i, t)
+                || !self.auto_target_visible(i, t)
+            {
+                continue;
+            }
+            if self.ai_team_attack(side, &[id], target) != 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Commit idle combatants to an assault. The return value counts distinct
@@ -912,6 +950,35 @@ mod tests {
         let i = b.index_of(2).unwrap();
         assert_eq!((b.units[i].x, b.units[i].y), (8, 0));
         assert_eq!(b.agents[i].maneuver, Maneuver::None);
+    }
+
+    #[test]
+    fn direct_assault_respects_manual_weapon_and_contact_limits() {
+        let mut b = Battle::new(
+            24,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 17, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(3, 4, KIND_TANK, 3, 0),
+                u(4, SIDE_PLAYER, KIND_TANK, 4, 0),
+                u(5, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+            ],
+            open_map(24, 2),
+        );
+        assert!(b.set_skirmish_teams(&[(0, 1), (1, 2), (4, 2)]));
+        for id in [2, 5] {
+            assert!(b.configure(id, armed(3, 10, 4)));
+        }
+        assert!(b.configure_guard(2, 0, true));
+        assert!(!b.can_ai_attack_move(SIDE_ENEMY, 2));
+        assert!(!b.direct_assault_member(SIDE_ENEMY, 5, 5, [4].into_iter()));
+        assert!(!b.direct_assault_member(SIDE_ENEMY, 2, 5, [1, 3].into_iter()));
+        assert!(b.direct_assault_member(SIDE_ENEMY, 2, 5, [1, 3, 4].into_iter()));
+        assert!(b.ai_team_attacking(SIDE_ENEMY, 2, 4));
+        assert!(!b.direct_assault_member(SIDE_ENEMY, 2, 20, [1].into_iter()));
+        assert!(b.ai_team_attacking(SIDE_ENEMY, 2, 4));
+        assert!(b.agents[1].no_passive);
     }
 
     #[test]
