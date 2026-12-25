@@ -440,7 +440,9 @@ impl App {
                     }
                 }
                 ScriptKind::Wheel(up) => self.game.wheel(up),
-                ScriptKind::Text(value) => { self.game.save_text(&value); }
+                ScriptKind::Text(value) => {
+                    self.game.input_text(&value);
+                }
                 ScriptKind::Key(key) => {
                     self.game.key(&key);
                 }
@@ -795,18 +797,17 @@ impl App {
             }
             return;
         }
-        if event.state == ElementState::Pressed && self.game.wants_save_text() {
-            if self.modifiers.super_key() {
+        if event.state == ElementState::Pressed && self.game.text_input_area().is_some() {
+            if self.modifiers.super_key() || self.modifiers.control_key() {
                 if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::KeyA)) {
-                    self.game.select_save_text();
+                    self.game.select_all_text();
                 }
                 return;
             }
-            if !self.modifiers.control_key()
-                && let Some(text) = event.text.as_deref()
+            if let Some(text) = event.text.as_deref()
                 && text.chars().any(|ch| !ch.is_control())
             {
-                self.game.save_text(text);
+                self.game.input_text(text);
                 return;
             }
         }
@@ -968,7 +969,7 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let editing = self.game.wants_save_text();
+        let editing = self.game.text_input_area();
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.game.discard_prepared_view();
         }
@@ -1020,8 +1021,10 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 self.on_wheel(delta);
             }
-            WindowEvent::Ime(winit::event::Ime::Commit(text)) if editing && self.live_input() => {
-                self.game.save_text(&text);
+            WindowEvent::Ime(winit::event::Ime::Commit(text))
+                if editing.is_some() && self.live_input() =>
+            {
+                self.game.input_text(&text);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event);
@@ -1040,13 +1043,18 @@ impl ApplicationHandler for App {
         }
         #[cfg(target_os = "macos")]
         self.sync_mouse();
-        let edit_now = self.game.wants_save_text();
+        let edit_now = self.game.text_input_area();
         if edit_now != editing && let Some(window) = &self.window {
-            window.set_ime_allowed(edit_now);
-            if edit_now && let Some((x, y, w, h)) = crate::present::fit(self.surface_w, self.surface_h) {
+            window.set_ime_allowed(edit_now.is_some());
+            if let Some((left, top, width, height)) = edit_now
+                && let Some((x, y, w, h)) = crate::present::fit(self.surface_w, self.surface_h)
+            {
                 window.set_ime_cursor_area(
-                    winit::dpi::PhysicalPosition::new((x + 363 * w / 1280) as i32, (y + 592 * h / 960) as i32),
-                    PhysicalSize::new(396 * w / 1280, 26 * h / 960),
+                    winit::dpi::PhysicalPosition::new(
+                        (x + left as u32 * w / 1280) as i32,
+                        (y + top as u32 * h / 960) as i32,
+                    ),
+                    PhysicalSize::new(width as u32 * w / 1280, height as u32 * h / 960),
                 );
             }
         }

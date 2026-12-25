@@ -5,6 +5,7 @@
 //! are never loaded whole into memory.
 
 mod player;
+pub(crate) use player::PLAYER_NAME_LIMIT;
 
 use rera21_assets::archive::{Archive, Location};
 use rera21_assets::ini::Ini;

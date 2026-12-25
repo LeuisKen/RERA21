@@ -77,18 +77,38 @@ impl Game {
         }
     }
 
-    pub(crate) fn wants_save_text(&self) -> bool {
-        self.hud.editing_save() && !self.is_loading() && !self.in_shell()
-    }
-
-    pub(crate) fn save_text(&mut self, text: &str) {
-        if self.wants_save_text() {
-            self.hud.input_name(text)
+    pub(crate) fn text_input_area(&self) -> Option<crate::menu::dialogs::Rect> {
+        if self.is_loading() {
+            None
+        } else if self.in_shell() {
+            self.menu.as_ref()?.player_name_area()
+        } else {
+            self.hud
+                .editing_save()
+                .then_some(crate::menu::dialogs::EDIT)
         }
     }
 
-    pub(crate) fn select_save_text(&mut self) {
-        if self.wants_save_text() {
+    pub(crate) fn input_text(&mut self, text: &str) {
+        if self.text_input_area().is_none() {
+            return;
+        }
+        if self.in_shell() {
+            if let Some(menu) = self.menu.as_mut() {
+                menu.input_player_name(text);
+            }
+        } else {
+            self.hud.input_name(text);
+        }
+    }
+
+    pub(crate) fn select_all_text(&mut self) {
+        if self.text_input_area().is_none() {
+            return;
+        }
+        if self.in_shell() {
+            self.shell_key("Ctrl+KeyA");
+        } else {
             let _ = self.hud.dialog_key("Ctrl+KeyA");
         }
     }
@@ -106,6 +126,14 @@ impl Game {
             return;
         };
         match action {
+            MenuAction::SavePlayerName(name) => {
+                if let Err(error) = self.lib.set_player_name(name) {
+                    self.show_load_error(error.to_string());
+                }
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.refresh_player_name(&self.lib);
+                }
+            }
             MenuAction::List => {
                 let rows = self.list_saves();
                 if let Some(menu) = self.menu.as_mut() {
