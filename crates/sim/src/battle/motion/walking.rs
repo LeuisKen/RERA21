@@ -220,14 +220,15 @@ impl Battle {
     ) -> u16 {
         let agent = &self.agents[ui];
         let speed = agent.spec.map_or(0, |spec| spec.speed);
-        let veteran = self.veteran_speed_at(ui);
-        let speed = veteran.apply_u16(speed);
-        let speed = if agent.motion.panic { speed.saturating_mul(2) } else { speed };
-        let scale = u64::from(agent.motion.scale);
+        // Apply the combined rate in leptons. Rounding a speed of 4 boosted
+        // by 20% to a whole speed point first would discard the entire boost.
+        let distance = i32::from(speed) * 256 * if agent.motion.panic { 2 } else { 1 };
+        let distance = self.veteran_speed_at(ui).apply(distance);
+        let scale = i32::from(agent.motion.scale);
         // The surface class decides whether the walker can enter. Once a
         // spot is reserved, the foot locomotor walks at unit speed, even
         // when the unit uses amphibious terrain costs for path selection.
-        let pace = (u64::from(speed) * 256 / scale).clamp(1, u64::from(u16::MAX)) as i32;
+        let pace = (distance / scale).clamp(1, i32::from(u16::MAX));
         // Reduce the integer lepton step, after converting the type speed.
         let pace = if agent.motion.posture.prone { pace - pace / 3 } else { pace };
         let ticks = walk_ticks(leg.dx, leg.dy, pace);

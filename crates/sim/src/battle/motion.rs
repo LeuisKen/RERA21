@@ -1457,6 +1457,41 @@ mod tests {
     }
 
     #[test]
+    fn speed_crate_reduces_walk_time_even_below_one_whole_speed_point() {
+        let travel = |bonus| {
+            let mut b = foot_at_center();
+            if bonus {
+                assert!(b.field_spawn_crate(
+                    5,
+                    0,
+                    crate::battle::PowerupKind::Speed,
+                    1200,
+                    false,
+                    false
+                ));
+            }
+            b.move_to(&[1], 1, 0);
+            for tick in 1..200 {
+                b.tick();
+                if b.units[0].x == 1 {
+                    assert_eq!(
+                        b.field_crate_bonuses(1).speed_1000,
+                        if bonus { 1200 } else { 1000 }
+                    );
+                    return tick;
+                }
+            }
+            panic!("infantry did not reach the destination");
+        };
+        let normal = travel(false);
+        let boosted = travel(true);
+        assert!(
+            boosted < normal,
+            "{boosted} ticks with the crate, {normal} without"
+        );
+    }
+
+    #[test]
     fn water_pose_follows_the_current_foot_contact_in_both_directions() {
         let mut b = foot_at_center();
         b.move_to(&[1], 2, 0);
