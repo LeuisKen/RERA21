@@ -1,0 +1,361 @@
+use super::{
+    campaign_catalog,
+    dialogs::{Rect, contains},
+    font,
+    maps::Catalog,
+    skin,
+};
+use crate::{
+    canvas::{Canvas, Image},
+    config::Difficulty,
+    library::Library,
+};
+
+const INK: [u8; 4] = [255, 255, 0, 255];
+const ROWS: usize = 14;
+const PAGE: usize = ROWS * 2;
+struct Emblem {
+    frames: Vec<Image>,
+    bounds: Rect,
+    entry: Option<usize>,
+}
+
+#[derive(Default)]
+struct Hover {
+    slot: Option<usize>,
+    due: u128,
+    next: usize,
+    frame: usize,
+}
+impl Hover {
+    fn advance(&mut self, slot: Option<usize>, now: u128, count: usize, looping: bool) -> usize {
+        const PERIOD: u128 = 100;
+        if slot != self.slot {
+            *self = Self {
+                slot,
+                due: now + PERIOD,
+                ..Self::default()
+            };
+        }
+        if self.next < count && now >= self.due {
+            self.frame = self.next;
+            self.next += 1;
+            if looping && self.next == count {
+                self.next = 0;
+            }
+            self.due = now + PERIOD - (now - self.due) % PERIOD;
+        }
+        self.frame
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Map(usize),
+    Slider,
+    Previous,
+    Next,
+}
+
+pub(super) struct Page {
+    backdrop: Option<Image>,
+    emblems: [Emblem; 3],
+    yr: bool,
+    hover: Hover,
+    press: Option<Pick>,
+    pub levels: bool,
+    offset: usize,
+    count: usize,
+}
+impl Page {
+    pub fn new(lib: &Library, profile: &str, maps: &Catalog) -> Self {
+        let yr = profile == "yuri";
+        let load = |name: &str| {
+            let palette = format!("{name}.pal");
+            let pal = skin::load_pal(lib, if yr { &palette } else { "fsscrn.pal" });
+            skin::load_frames(lib, &format!("{name}.shp"), pal.as_ref())
+        };
+        let starts = campaign_catalog::openings(lib, profile);
+        let emblems = std::array::from_fn(|slot| {
+            let entry = starts[slot].as_ref().and_then(|name| {
+                maps.campaigns
+                    .iter()
+                    .position(|row| row.name.eq_ignore_ascii_case(name))
+                    .or_else(|| {
+                        maps.campaigns
+                            .iter()
+                            .position(|row| campaign_catalog::matches_registration(&row.name, name))
+                    })
+            });
+            let frames = if slot == 1 && yr {
+                Vec::new()
+            } else {
+                load(["fsalg", "fsbclg", "fsslg"][slot])
+            };
+            let y = if yr { [58, 0, 365] } else { [25, 187, 301] }[slot];
+            let bounds = frames.first().map_or((0, 0, 0, 0), |img| {
+                ((632 - img.w as i32) / 2, y, img.w as i32, img.h as i32)
+            });
+            Emblem {
+                frames,
+                bounds,
+                entry,
+            }
+        });
+        Self {
+            backdrop: load("fsbkgdlg").pop(),
+            emblems,
+            yr,
+            hover: Hover::default(),
+            press: None,
+            levels: false,
+            offset: 0,
+            count: maps.campaigns.len(),
+        }
+    }
+    pub fn cancel_press(&mut self) {
+        self.press = None;
+    }
+
+    pub fn adjust(&mut self, difficulty: &mut Difficulty, up: bool) {
+        use Difficulty::*;
+        *difficulty = match (*difficulty, up) {
+            (Easy, true) | (Hard, false) => Normal,
+            (_, true) => Hard,
+            (_, false) => Easy,
+        }
+    }
+
+    pub fn switch(&mut self, levels: bool) {
+        self.press = None;
+        self.hover = Hover::default();
+        self.levels = levels;
+        self.offset = 0;
+    }
+    fn bar(&self) -> Rect {
+        if self.levels {
+            (176, 502, 274, 24)
+        } else if self.yr {
+            (175, 263, 276, 26)
+        } else {
+            (176, 508, 274, 23)
+        }
+    }
+    fn cell(&self, i: usize) -> Rect {
+        let rows = (self.count - self.offset).min(PAGE).div_ceil(2).max(1);
+        (
+            21 + (i / rows) as i32 * 298,
+            50 + (i % rows) as i32 * 30,
+            292,
+            28,
+        )
+    }
+    fn hit(&self, p: (i32, i32)) -> Option<Pick> {
+        if contains(p, self.bar()) {
+            return Some(Pick::Slider);
+        }
+        if self.levels {
+            if self.offset > 0 && contains(p, (28, 477, 90, 32)) {
+                return Some(Pick::Previous);
+            }
+            if self.offset + PAGE < self.count && contains(p, (516, 477, 90, 32)) {
+                return Some(Pick::Next);
+            }
+            return (0..PAGE.min(self.count.saturating_sub(self.offset)))
+                .find(|&i| contains(p, self.cell(i)))
+                .map(|i| Pick::Map(i + self.offset));
+        }
+        self.emblems
+            .iter()
+            .find(|e| contains(p, e.bounds))
+            .and_then(|e| e.entry.map(Pick::Map))
+    }
+    pub fn pointer(
+        &mut self,
+        action: &str,
+        p: (i32, i32),
+        difficulty: &mut Difficulty,
+    ) -> Option<usize> {
+        let pick = self.hit(p);
+        if action == "down" {
+            self.press = pick
+        }
+        if self.press == Some(Pick::Slider) && matches!(action, "down" | "move" | "up") {
+            let (x, _, w, _) = self.bar();
+            *difficulty = match ((p.0 - x) * 4 / w).clamp(0, 3) {
+                0 => Difficulty::Easy,
+                3 => Difficulty::Hard,
+                _ => Difficulty::Normal,
+            };
+        }
+        if action == "right" {
+            self.press = None
+        }
+        if action == "up" && self.press.take() == pick {
+            match pick? {
+                Pick::Map(i) => return Some(i),
+                Pick::Previous => self.offset = self.offset.saturating_sub(PAGE),
+                Pick::Next => self.offset += PAGE,
+                Pick::Slider => {}
+            }
+        }
+        None
+    }
+    pub fn hint<'a>(&self, p: (i32, i32), maps: &'a Catalog) -> Option<&'a str> {
+        if contains(p, self.bar()) {
+            return Some(maps.caption("stt:campaignsliderdifficulty", ""));
+        }
+        if self.levels {
+            return None;
+        }
+        let key = match (self.yr, self.hover.slot?) {
+            (false, 0) => "stt:campaignanimallied",
+            (false, 1) => "stt:campaignanimtutorial",
+            (false, 2) => "stt:campaignanimsoviet",
+            (true, 0) => "stt:alliedcampaignicon",
+            (true, 2) => "stt:sovietcampaignicon",
+            _ => return None,
+        };
+        Some(maps.caption(key, ""))
+    }
+    pub fn draw(
+        &mut self,
+        c: &mut Canvas,
+        maps: &Catalog,
+        p: (i32, i32),
+        now: u128,
+        difficulty: Difficulty,
+        grip: Option<&Image>,
+    ) {
+        if let Some(img) = &self.backdrop {
+            c.blit(img, 0, 0)
+        }
+        if self.levels {
+            c.rect(14, 14, 604, 540, [0, 0, 0, 196]);
+            font::label(c, "選擇任務", 20, 21, 592, 18, true, INK);
+            for (i, m) in maps
+                .campaigns
+                .iter()
+                .skip(self.offset)
+                .take(PAGE)
+                .enumerate()
+            {
+                let r = self.cell(i);
+                let (x, y, w, h) = r;
+                if contains(p, r) {
+                    c.rect(x, y, w, h, [150, 12, 0, 255])
+                }
+                font::label(c, &m.label, x + 6, y + 5, w - 12, 15, false, INK);
+            }
+            if self.offset > 0 {
+                font::label(c, "上一頁", 28, 484, 90, 16, true, INK)
+            }
+            if self.offset + PAGE < self.count {
+                font::label(c, "下一頁", 516, 484, 90, 16, true, INK)
+            }
+        } else {
+            let active = self
+                .emblems
+                .iter()
+                .position(|e| e.entry.is_some() && contains(p, e.bounds));
+            let frame = self.hover.advance(
+                active,
+                now,
+                active.map_or(0, |i| self.emblems[i].frames.len()),
+                !self.yr,
+            );
+            for (i, e) in self.emblems.iter().enumerate() {
+                if let Some(img) = e.frames.get(if Some(i) == active { frame } else { 0 }) {
+                    c.blit(img, e.bounds.0, e.bounds.1);
+                    if e.entry.is_none() {
+                        c.rect(
+                            e.bounds.0,
+                            e.bounds.1,
+                            e.bounds.2,
+                            e.bounds.3,
+                            [0, 0, 0, 170],
+                        )
+                    }
+                }
+            }
+            if self.yr {
+                for (key, y) in [
+                    ("stt:alliedcampaignicon", 199),
+                    ("stt:sovietcampaignicon", 506),
+                ] {
+                    font::label(c, maps.caption(key, ""), 10, y, 610, 16, true, INK);
+                }
+            }
+        }
+        let (x, y, w, h) = self.bar();
+        c.rect(x, y, w, h, [0, 0, 0, 160]);
+        c.outline(
+            x,
+            y,
+            w,
+            h,
+            if self.yr {
+                [119, 131, 135, 255]
+            } else {
+                [173, 0, 0, 255]
+            },
+        );
+        let n = difficulty as i32;
+        if let Some(img) = grip {
+            c.blit(
+                img,
+                x + 2 + (w - 4 - img.w as i32) * n / 2,
+                y + (h - img.h as i32) / 2,
+            );
+        }
+        let label_y = if self.yr || self.levels {
+            y + h + 3
+        } else {
+            y - 31
+        };
+        font::label(
+            c,
+            maps.caption("gui:difficulty", "困難度"),
+            x,
+            label_y,
+            130,
+            16,
+            false,
+            INK,
+        );
+        let label = maps.caption(
+            ["txt_easy", "txt_normal", "txt_hard"][n as usize],
+            difficulty.key(),
+        );
+        font::label(
+            c,
+            label,
+            x + w - font::line_width(label, 16),
+            label_y,
+            130,
+            16,
+            false,
+            INK,
+        );
+    }
+}
+
+#[test]
+fn hover_coalesces_stalls_holds_last_frame_and_resets_on_leave() {
+    let mut h = Hover::default();
+    for (t, expected) in [(0, 0), (100, 0), (200, 1), (900, 2), (1000, 2)] {
+        assert_eq!(h.advance(Some(0), t, 3, false), expected);
+    }
+    assert_eq!(h.advance(None, 1001, 0, false), 0);
+    assert_eq!(h.advance(Some(0), 1002, 3, false), 0);
+}
+
+#[test]
+fn classic_hover_loops_the_asset_and_restarts_when_crossing_emblems() {
+    let mut h = Hover::default();
+    for (t, expected) in [(0, 0), (100, 0), (200, 1), (300, 2), (400, 0), (500, 1)] {
+        assert_eq!(h.advance(Some(0), t, 3, true), expected);
+    }
+    assert_eq!(h.advance(Some(2), 501, 3, true), 0);
+    assert_eq!(h.advance(None, 700, 0, true), 0);
+}

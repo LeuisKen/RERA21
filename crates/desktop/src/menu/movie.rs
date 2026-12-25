@@ -8,6 +8,8 @@
 //! size / rate, letterboxed onto the canvas, PCM audio via the same
 //! ffmpeg process, and Drop/stop reclaim without touching the looping backdrop.
 
+mod subtitles;
+
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use crate::audio::MoviePort;
@@ -51,6 +53,7 @@ pub struct Movie {
 
 /// One-shot local BIK clip: centered, aspect-correct, non-blocking draw.
 pub struct Clip {
+    subtitles: subtitles::Track,
     meta: ClipMeta,
     current: Option<Image>,
     session: Option<Session>,
@@ -218,6 +221,7 @@ impl Clip {
         let audio = lib.movie_audio.clone().filter(|_|bik.get(40..44).is_some_and(|t|t!=[0;4]));
         let session = spawn_session(ffmpeg, bik, LoopMode::Once(audio), meta)?;
         Ok(Self {
+            subtitles: subtitles::Track::load(lib, name, meta.fps_num, meta.fps_den),
             meta,
             current: None,
             session: Some(session),
@@ -230,24 +234,47 @@ impl Clip {
     /// Draw the current frame centered. Returns `true` while playing, `false` when
     /// finished or failed. Drop (or a false return that stops) reclaims the decoder.
     pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) -> bool {
-        if !self.playing {
+        if !self.advance(now_ms, |_, _| {}) {
             return false;
         }
-        self.pump_errors();
-        if !self.playing {
-            return false;
-        }
-        self.pump_frames(now_ms);
-
         if let Some(img) = &self.current {
             blit_fit_center(c, img);
-        }
-
-        if !self.playing {
-            self.stop();
-            return false;
+            self.subtitles.overlay(c);
         }
         true
+    }
+
+    /// Radar playback sends caption lines to the tactical message list.
+    pub(crate) fn draw_radar(
+        &mut self,
+        c: &mut Canvas,
+        now_ms: u128,
+        rect: (i32, i32, i32, i32),
+        post: impl FnMut(&str, u32),
+    ) -> bool {
+        if !self.advance(now_ms, post) {
+            return false;
+        }
+        if let Some(img) = &self.current {
+            let (x, y, w, h) = rect;
+            let (dw, dh, dx, dy) = fit_center(img.w, img.h, w.max(0) as usize, h.max(0) as usize);
+            c.rect(x, y, w, h, [0, 0, 0, 255]);
+            blit_scaled(c, img, dw, dh, x + dx, y + dy);
+        }
+        true
+    }
+
+    fn advance(&mut self, now_ms: u128, post: impl FnMut(&str, u32)) -> bool {
+        if self.playing {
+            self.pump_errors();
+            if self.playing {
+                self.pump_frames(now_ms, post);
+            }
+            if !self.playing {
+                self.stop();
+            }
+        }
+        self.playing
     }
 
     fn stop(&mut self) {
@@ -270,12 +297,15 @@ impl Clip {
         }
     }
 
-    fn pump_frames(&mut self, now_ms: u128) {
+    fn pump_frames(&mut self, now_ms: u128, post: impl FnMut(&str, u32)) {
         let Some(session) = &self.session else {
             return;
         };
         match self.cadence.poll(&session.rx, now_ms, self.meta.fps()) {
-            Ok(img) => self.current = Some(img),
+            Ok(img) => {
+                self.subtitles.picture(post);
+                self.current = Some(img);
+            }
             Err(TryRecvError::Empty) => {}
             // The queue is checked only when the last displayed frame is due to end.
             Err(TryRecvError::Disconnected) => {
@@ -840,6 +870,10 @@ fn fit_center(src_w: usize, src_h: usize, cw: usize, ch: usize) -> (usize, usize
 
 fn blit_fit_center(c: &mut Canvas, img: &Image) {
     let (dw, dh, dx, dy) = fit_center(img.w, img.h, c.w, c.h);
+    blit_scaled(c, img, dw, dh, dx, dy);
+}
+
+fn blit_scaled(c: &mut Canvas, img: &Image, dw: usize, dh: usize, dx: i32, dy: i32) {
     if dw == 0 || dh == 0 {
         return;
     }

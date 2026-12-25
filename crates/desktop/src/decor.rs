@@ -12,6 +12,8 @@ mod bridges;
 mod walls;
 pub(crate) use bridges::Decks;
 mod lighting;
+mod cell_lights;
+pub(crate) use cell_lights::CellLights;
 
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
@@ -227,6 +229,9 @@ pub struct Decor {
     lamp_recipes: HashMap<String, LampRecipe>,
     /// Living KIND_BASE lamps synced from battle state (create / destroy / sell).
     live_lamps: RefCell<LiveLamps>,
+    next_lamps: Vec<Lamp>,
+    static_emitters: HashMap<(i32, i32), String>,
+    cell_lights: CellLights,
     /// Independent AlphaImage sprites (terrain + static structures).
     alphas: Alphas,
     /// Type id (lower) → pre-baked AlphaImage recipe; sheets live in `alphas`.
@@ -513,6 +518,7 @@ impl Decor {
         }
 
         let mut lamps = Lamps::default();
+        let mut static_emitters = HashMap::new();
         let mut lamp_recipes: HashMap<String, LampRecipe> = HashMap::new();
         // Pre-bake every BuildingTypes light / AlphaImage (with map overlays) so
         // mid-game construction can light without rescanning rules or rebuilding sheets.
@@ -575,6 +581,7 @@ impl Decor {
                         // — never leave an orphan glow after destroy / sell.
                         let keep_static = independent || (!entityized && !live_owner);
                         if keep_static {
+                            static_emitters.insert((rx, ry), recipe_key.clone());
                             lamps.push_recipe(recipe, frx, fry);
                         }
                     }
@@ -591,6 +598,7 @@ impl Decor {
                         alpha_recipes.insert(recipe_key.clone(), recipe);
                         let keep_static = independent || (!entityized && !live_owner);
                         if keep_static {
+                            static_emitters.insert((rx, ry), recipe_key.clone());
                             alphas.push_recipe(recipe, frx, fry);
                         }
                     }
@@ -614,13 +622,20 @@ impl Decor {
                 let Some(shp) = resolve_shp(lib, &art, theater) else {
                     continue;
                 };
-                let pal_name = resolve_palette_name(
+                let mut pal_name = resolve_palette_name(
                     theater,
                     &unit_pal_name,
                     &art,
                     &rules_fields,
                     Kind::Building,
                 );
+                // A missing theater group leaves the body on the unit palette.
+                if art.custom_palette.is_some()
+                    && !art.terrain_palette && !art.anim_palette && !art.should_use_cell_drawer
+                    && cached_palette(lib, &pal_name, &mut palettes).is_none()
+                {
+                    pal_name.clone_from(&unit_pal_name);
+                }
                 let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
                     continue;
                 };
@@ -702,6 +717,9 @@ impl Decor {
                 .push(i);
         }
 
+        for frame in &mut frames {
+            frame.index_coverage();
+        }
         let max_z = land_max_z(land);
         Self {
             cover,
@@ -719,6 +737,9 @@ impl Decor {
             lamps,
             lamp_recipes,
             live_lamps: RefCell::new(LiveLamps::default()),
+            next_lamps: Vec::new(),
+            static_emitters,
+            cell_lights: CellLights::default(),
             alphas,
             alpha_recipes,
         }
@@ -804,9 +825,8 @@ impl Decor {
     /// Lit decor bodies via shared [`crate::lighting::FrameLight`].
     ///
     /// Shadows stay unmodulated. Building layers with `UseNormalLight` sample
-    /// [`crate::lighting::Mode::None`]. Static ground lamps are **not** painted
-    /// here — they are an independent additive layer (`draw_visible_lights`) and must
-    /// not receive FrameLight gain (would double-tint the glow).
+    /// [`crate::lighting::Mode::None`]. The battle already includes
+    /// building lights in the cell samples supplied here.
     pub fn draw_lit(
         &self,
         c: &mut Canvas,
@@ -816,6 +836,13 @@ impl Decor {
         light: crate::lighting::FrameLight<'_>,
     ) {
         self.paint_items(c, land, cam, state, Some(light), None, None).paint_before(c, i32::MAX, None);
+    }
+
+    pub(crate) fn draw_alpha_layer(
+        &self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), session: Option<&BattleSession>,
+    ) {
+        draw_alpha_items(&self.alphas, &self.alphas.items, c, land, cam, session);
+        draw_alpha_items(&self.alphas, &self.live_lamps.borrow().alphas, c, land, cam, session);
     }
 
     /// Draw a view with no shroud, including previews outside a battle.
@@ -2090,6 +2117,9 @@ fn resolve_palette_name(
         Choice::Overlay => theater.overlay.to_string(),
         Choice::Unit => unit_pal.to_string(),
         Choice::Anim => "anim.pal".to_string(),
+        Choice::Custom(name) if matches!(kind, Kind::Building) => {
+            crate::art::building_palette_file(&name, theater.ext)
+        }
         Choice::Custom(name) => {
             if eq_ignore(&name, "lib") {
                 theater.lib.to_string()
@@ -2421,9 +2451,9 @@ fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32, bank: Option<&bridge
     for row in 0..(dst_y1 - dst_y0) {
         let sy = (src_y0 + row) as usize;
         let dy = (dst_y0 + row) as usize;
-        for col in 0..(dst_x1 - dst_x0) {
-            let sx = (src_x0 + col) as usize;
-            let dx = (dst_x0 + col) as usize;
+        let (left, right) = img.covered_span(sy, src_x0 as usize, (dst_x1 - x) as usize);
+        for sx in left..right {
+            let dx = dst_x0 as usize + (sx - src_x0 as usize);
             let si = (sy * img.w + sx) * 4;
             let cover = img.pixels[si + 3];
             if cover == 0 || bank.is_some_and(|mask| mask.blocks(si / 4)) {
@@ -3182,6 +3212,10 @@ mod tests {
         assert_eq!(
             resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
             "custom.pal"
+        );
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Building),
+            "customtem.pal"
         );
 
         art = bare_art();

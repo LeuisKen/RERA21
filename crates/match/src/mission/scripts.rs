@@ -182,6 +182,8 @@ impl TeamScriptRef {
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum Phase {
+    /// The placement visit binds members and preloads cargo before the script runs.
+    Placed,
     /// Evaluate / dispatch the current script line.
     Ready,
     /// The current order needs a field member. Resume on a real touchdown.
@@ -266,6 +268,8 @@ struct Group {
     scatter_movers: Vec<u32>,
     /// Vehicles awaiting Deploy retry after Some(false); never holds infantry.
     deploy_retry: Vec<u32>,
+    /// Interrupted movers still owe this script line a visit to the waypoint.
+    suspended_movers: Vec<u32>,
     /// Success (49) latch; weight feedback fires once on release / cleanup.
     succeeded: bool,
     /// When false, drop skips AITrigger weight (ChangeTeam handoff).
@@ -505,6 +509,7 @@ impl Teams {
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
                 deploy_retry: Vec::new(),
+                suspended_movers: Vec::new(),
                 succeeded: false,
                 weight_on_drop: true,
                 born_seq: 0,
@@ -537,6 +542,7 @@ impl Teams {
         }
         if let Some(g) = self.groups.get_mut(&id) {
             g.preload = full;
+            g.phase = Phase::Placed;
         }
         id
     }
@@ -1077,6 +1083,12 @@ impl Teams {
         }
 
         match phase {
+            Phase::Placed => {
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.phase = Phase::Ready;
+                }
+                return false;
+            }
             Phase::JumpPending { index: jump_to } => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = jump_to;
@@ -1118,7 +1130,47 @@ impl Teams {
                     }
                     return false;
                 }
+                if self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT
+                    && !battle.cell_playable(x, y)
+                {
+                    battle.script_departures(side, &self.scratch_members, (x, y), &mut self.scratch_ids);
+                    if !self.scratch_ids.is_empty() {
+                        let departed = std::mem::take(&mut self.scratch_ids);
+                        self.detach(&departed);
+                        self.scratch_ids = departed;
+                        if !self.load_members(group_id) {
+                            return false;
+                        }
+                    }
+                }
+                // A held member may lose an order in flight or reject it at
+                // dispatch. Resume only that member, leaving other paths intact.
+                let Some(g) = self.groups.get_mut(&group_id) else { return false };
+                if issued {
+                    for &id in &g.suspended_movers {
+                        if g.members.binary_search(&id).is_ok() && !battle.script_move_suspended(id) {
+                            battle.script_move(side, &[id], x, y);
+                        }
+                    }
+                }
+                g.suspended_movers.clear();
+                g.suspended_movers.extend(
+                    g.members.iter().copied().filter(|&id| battle.script_move_suspended(id)),
+                );
+                if issued && !g.suspended_movers.is_empty() {
+                    return false;
+                }
                 let members = std::mem::take(&mut self.scratch_members);
+                let waypoint = self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT;
+                if !issued && waypoint && !in_transit && members.iter().all(|&id| {
+                    battle.is_carried(id) || (battle.script_move_settled(id)
+                        && !battle.script_move_suspended(id)
+                        && first_living_cell(battle, &[id]) == Some((x, y)))
+                }) {
+                    self.scratch_members = members;
+                    g.phase = Phase::JumpPending { index: index.saturating_add(1) };
+                    return false;
+                }
                 if !issued {
                     battle.script_move(side, &members, x, y);
                     self.scratch_members = members;
@@ -1138,7 +1190,9 @@ impl Teams {
                         g.index = index.saturating_add(1);
                         g.phase = Phase::Ready;
                     }
-                    return true;
+                    // Completing a waypoint consumes this visit. Fetch the
+                    // successor on the next visit, even for a passive action.
+                    return !waypoint;
                 }
                 self.scratch_members = members;
                 if let Some(g) = self.groups.get_mut(&group_id) {
@@ -1486,23 +1540,17 @@ impl Teams {
                 }
                 false
             }
-            ACT_SET_LOCAL => {
+            ACT_SET_LOCAL | ACT_CLEAR_LOCAL => {
                 let id = action.param.max(0) as u32;
-                locals.insert(id, true);
+                locals.insert(id, action.kind == ACT_SET_LOCAL);
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
+                    // A local change must remain observable by triggers before
+                    // another line can change it. Retire completed scripts now.
+                    g.done = g.index >= self.scripts[script_idx].actions.len();
                 }
-                true
-            }
-            ACT_CLEAR_LOCAL => {
-                let id = action.param.max(0) as u32;
-                locals.insert(id, false);
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.index = index.saturating_add(1);
-                    g.phase = Phase::Ready;
-                }
-                true
+                false
             }
             ACT_PANIC => self.dispatch_scatter(group_id, battle, side, index, true),
             ACT_SCATTER => self.dispatch_scatter(group_id, battle, side, index, false),
@@ -1681,7 +1729,7 @@ impl Teams {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
                 }
-                true
+                false
             }
             ACT_CHANGE_SCRIPT => {
                 self.apply_change_script(group_id, action.param, battle, side);
@@ -2602,6 +2650,7 @@ impl Teams {
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
                 deploy_retry: Vec::new(),
+                suspended_movers: Vec::new(),
                 succeeded: false,
                 weight_on_drop: true,
                 born_seq: 0,
@@ -2918,15 +2967,6 @@ fn target_alive(battle: &Battle, id: u32) -> bool {
     units.binary_search_by_key(&id, |u| u.id).is_ok_and(|i| units[i].hp > 0)
 }
 
-fn opposing_side(side: u8) -> Option<u8> {
-    match side {
-        SIDE_PLAYER => Some(SIDE_ENEMY),
-        SIDE_ENEMY => Some(SIDE_PLAYER),
-        SIDE_ALLY => None,
-        _ => None,
-    }
-}
-
 fn quarry_matches(kind: u8, quarry: i32) -> bool {
     match quarry {
         0 | 1 | 8 => true,
@@ -2943,22 +2983,22 @@ pub(super) fn pick_quarry_target(
     members: &[u32],
     quarry: i32,
 ) -> Option<u32> {
-    let foe = opposing_side(side)?;
     let (ox, oy) = team_anchor(battle, members);
     let mut best: Option<(i64, u32)> = None;
     for u in battle.units() {
-        if u.hp <= 0 || u.side != foe || !quarry_matches(u.kind, quarry) {
+        if u.hp <= 0 || !quarry_matches(u.kind, quarry) {
             continue;
         }
         let dx = i64::from(u.x) - i64::from(ox);
         let dy = i64::from(u.y) - i64::from(oy);
         let dist = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
-        match best {
-            None => best = Some((dist, u.id)),
-            Some((bd, bid)) if dist < bd || (dist == bd && u.id < bid) => {
-                best = Some((dist, u.id));
-            }
-            _ => {}
+        // Display sides can group unrelated houses. Check the same directed
+        // relations and weapon eligibility that issuing the order will use.
+        let rank = (dist, u.id);
+        if best.is_none_or(|current| rank < current)
+            && battle.script_can_attack(side, members, u.id)
+        {
+            best = Some(rank);
         }
     }
     best.map(|(_, id)| id)
@@ -3256,6 +3296,7 @@ mod tests {
         let mut locals = HashMap::new();
         let mut descending = false;
         let mut first_exit = None;
+        let mut landed = None;
         let mut returning = false;
         for _ in 0..MOVE_TIMEOUT_TICKS {
             teams.tick(&mut b, &mut locals);
@@ -3267,7 +3308,13 @@ mod tests {
                 assert_eq!(b.cargo_count(3), 2);
             } else if b.cargo_count(3) != 0 {
                 assert_eq!(b.air_height(3), 0);
-                assert!(matches!(teams.groups[&group].phase, Phase::Unloading { .. }));
+                if landed.is_none() {
+                    landed = Some(b.tick_count());
+                    assert_eq!(teams.groups[&group].phase, Phase::Ready);
+                    assert_eq!(b.cargo_count(3), 2);
+                } else {
+                    assert!(matches!(teams.groups[&group].phase, Phase::Unloading { .. }));
+                }
                 if b.cargo_count(3) == 1 {
                     first_exit.get_or_insert(b.tick_count());
                     assert!(!b.is_carried(2));
@@ -3294,6 +3341,71 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_waypoint_resumes_after_release_instead_of_advancing() {
+        use rera21_sim::battle::WarheadEffects;
+        for already_moving in [false, true] {
+            let mut teams = Teams::new(&sections(&[
+                ("Waypoints", &[("0", "1010")]),
+                ("ScriptTypes", &[("0", "route")]),
+                ("route", &[("0", "3,0"), ("1", "39,2")]),
+                ("TeamTypes", &[("0", "team")]),
+                ("team", &[("Script", "route")]),
+            ]));
+            let mut b = campaign_battle(vec![
+                unit(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                unit(2, SIDE_ENEMY, KIND_TANK, 1, 2),
+                unit(3, SIDE_PLAYER, KIND_TANK, 1, 3),
+            ]);
+            let group = teams.start("team", SIDE_PLAYER);
+            teams.attach(group, 1);
+            let mut locals = HashMap::new();
+            if already_moving {
+                teams.tick(&mut b, &mut locals);
+                assert!(!b.order_idle(1));
+            }
+            b.warhead_hit(1, 0, 1, 0, Some(WarheadEffects {
+                parasite: true, paralyzes: 1, ..Default::default()
+            }));
+            assert!(b.script_move_suspended(1));
+            for _ in 0..5 {
+                teams.tick(&mut b, &mut locals);
+                b.tick();
+            }
+            assert!(locals.is_empty());
+            b.warhead_hit(2, 0, 0, 0, Some(WarheadEffects { sonic: true, ..Default::default() }));
+            assert!(!b.script_move_suspended(1));
+            teams.tick(&mut b, &mut locals);
+            assert!(!b.order_idle(1));
+            assert!(locals.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_outgoing_team_exits_before_the_next_script_line() {
+        for (start, goal, should_finish) in [(1, 7, false), (1, 5, true), (7, 3, true)] {
+            let dest = (1000 + goal).to_string();
+            let mut teams = Teams::new(&sections(&[
+                ("Waypoints", &[("0", &dest)]),
+                ("ScriptTypes", &[("0", "route")]),
+                ("route", &[("0", "3,0"), ("1", "39,2")]),
+                ("TeamTypes", &[("0", "team")]),
+                ("team", &[("Script", "route")]),
+            ]));
+            let mut battle = campaign_battle(vec![unit(1, SIDE_ALLY, KIND_TANK, start, 1)]);
+            assert!(battle.set_playable((0..1600).map(|i| i % 40 <= 5).collect()));
+            let group = teams.start("team", SIDE_ALLY);
+            teams.attach(group, 1);
+            let mut locals = HashMap::new();
+            for _ in 0..128 {
+                teams.tick(&mut battle, &mut locals);
+                battle.tick();
+            }
+            assert_eq!(battle.units().is_empty(), !should_finish);
+            assert_eq!(locals.contains_key(&2), should_finish);
+        }
+    }
+
+    #[test]
     fn move_large_waypoint_issues_once_then_advances_when_idle() {
         let secs = catalog_move_patrol_jump();
         let mut teams = Teams::new(&secs);
@@ -3309,8 +3421,7 @@ mod tests {
         // at the start cell (would mean a cancelled / re-targeted order).
         teams.tick(&mut battle, &mut locals);
         assert!(!battle.order_idle(1));
-        // First landing is (8,5); same-frame script advance issues the next order,
-        // so do not wait for a later idle at the second waypoint.
+        // Completing a waypoint and issuing its successor are separate visits.
         for _ in 0..MOVE_TIMEOUT_TICKS {
             battle.tick();
             let u = battle.units().iter().find(|u| u.id == 1).unwrap();
@@ -3319,6 +3430,9 @@ mod tests {
                     battle.order_idle(1),
                     "first waypoint must be idle before the next script order"
                 );
+                teams.tick(&mut battle, &mut locals);
+                assert!(battle.order_idle(1));
+                battle.tick();
                 teams.tick(&mut battle, &mut locals);
                 assert!(
                     !battle.order_idle(1),
@@ -3476,6 +3590,10 @@ mod tests {
         battle.script_stop(SIDE_ENEMY, &[2]);
         battle.tick();
         teams.tick(&mut battle, &mut locals);
+        assert!(!locals.contains_key(&1));
+        assert_eq!(teams.groups[&group].phase, Phase::Ready);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&1), Some(&true));
         assert!(!teams.busy(1) && !teams.busy(2));
     }
@@ -3522,6 +3640,24 @@ mod tests {
         battle.tick();
         teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&8), Some(&true));
+    }
+
+    #[test]
+    fn quarry_checks_directed_house_ties_even_for_shared_display_sides() {
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+        ]);
+        b.configure_mission_houses(Some(3), [(1, 3), (2, 1)]);
+        for id in 1..=3 {
+            b.assign_mission_house(id, id);
+        }
+        assert_eq!(pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(2));
+        b.set_house_alliance(1, 2, true);
+        assert_eq!(pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), None);
+        b.set_house_alliance(1, 3, false);
+        assert_eq!(pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(3));
     }
 
     #[test]
@@ -3761,7 +3897,9 @@ mod tests {
         teams.attach(group, 2);
         let mut locals = HashMap::new();
         teams.tick(&mut battle, &mut locals);
-        // Both set and clear may fit in one tick's step budget.
+        assert_eq!(locals.get(&2), Some(&true));
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&2), Some(&false));
     }
 
@@ -3832,6 +3970,30 @@ mod tests {
         teams.detach(&[1]);
         assert!(!teams.group_alive(g1));
         assert!(teams.group_alive(g2));
+    }
+
+    #[test]
+    fn arrival_waypoint_success_and_local_use_separate_visits() {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "3004")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "3,0"), ("1", "49,0"), ("2", "39,2")]),
+            ("TeamTypes", &[("0", "team")]),
+            ("team", &[("Script", "route")]),
+        ]));
+        let mut b = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_TANK, 4, 3)]);
+        let group = teams.start_arrival("team", SIDE_PLAYER);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        for visit in 0..4 {
+            teams.tick(&mut b, &mut locals);
+            assert_eq!(locals.contains_key(&2), visit == 3);
+            if visit < 3 {
+                assert_eq!(teams.groups[&group].succeeded, visit == 2);
+            }
+            assert!(b.order_idle(1));
+            b.tick();
+        }
     }
 
     #[test]
@@ -4031,11 +4193,14 @@ mod tests {
         teams.attach(group, 1);
         let mut locals = HashMap::new();
 
-        // One tick: set local 1, ChangeScript to scNew, stop — no line-0 of scNew.
+        // The local change and ChangeScript consume separate visits.
         teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&1), Some(&true));
         assert!(!locals.contains_key(&2));
         assert!(!locals.contains_key(&9));
+        assert_eq!(teams.groups[&group].phase, Phase::Ready);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert_eq!(teams.groups.get(&group).unwrap().phase, Phase::ScriptHold);
         assert_eq!(teams.groups.get(&group).unwrap().script, 1);
 
@@ -4047,6 +4212,9 @@ mod tests {
 
         // Independent activation (upper Advance / runScript not wired) starts line 0.
         assert!(activate_held_script(&mut teams, group));
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(locals.get(&2), Some(&true));
+        battle.tick();
         teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&2), Some(&false));
     }
@@ -4101,7 +4269,13 @@ mod tests {
         let mut locals = HashMap::new();
         teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&1), Some(&true));
+        assert!(!locals.contains_key(&2));
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&2), Some(&true));
+        assert_eq!(teams.groups[&group].phase, Phase::Ready);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert!(
             !locals.contains_key(&7),
             "replacement must not run same tick"
@@ -4150,12 +4324,15 @@ mod tests {
         assert_eq!(g.phase, Phase::ResumePending);
         assert_eq!(g.members, vec![1, 2]);
 
-        // Next tick: ResumePending → Ready → set local 4 → same-tick guard(5).
+        // Resume sets the local. Guard begins on the following visit.
         teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&4), Some(&true));
         assert!(teams.busy(1));
         assert!(teams.busy(2));
         assert_eq!(teams.members_for_flash("tmNew"), vec![1, 2]);
+        assert_eq!(teams.groups[&new_id].phase, Phase::Ready);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
         assert!(matches!(
             teams.groups.get(&new_id).unwrap().phase,
             Phase::Guarding { .. }
@@ -4348,8 +4525,9 @@ mod tests {
         assert!(teams.busy(1));
         assert_eq!(teams.groups.get(&group).unwrap().side, SIDE_ENEMY);
 
-        // The expiry visit completes Guard. The next fetch releases the group.
-        for _ in 0..TICKS_PER_SECOND {
+        // The visit after the local change starts Guard, then a full second elapses.
+        assert_eq!(teams.groups[&group].phase, Phase::Ready);
+        for _ in 0..=TICKS_PER_SECOND {
             battle.tick();
             let mut fx = ScriptFx {
                 owner_by_unit: &mut owner_by_unit,
@@ -4443,8 +4621,9 @@ mod tests {
         assert_eq!(locals.get(&3), Some(&true));
         assert!(teams.busy(1), "script must stay bound");
 
-        // The expiry visit completes Guard. The next fetch releases the group.
-        for _ in 0..TICKS_PER_SECOND {
+        // The visit after the local change starts Guard, then a full second elapses.
+        assert_eq!(teams.groups[&group].phase, Phase::Ready);
+        for _ in 0..=TICKS_PER_SECOND {
             battle.tick();
             let mut fx = ScriptFx {
                 owner_by_unit: &mut owner_by_unit,

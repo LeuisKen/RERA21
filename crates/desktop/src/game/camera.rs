@@ -246,6 +246,7 @@ mod tests {
             timer_label: None,
             texts: Vec::new(),
             revision: 0,
+            draw_revision: 0,
             cues,
             input_locked: false,
             chrono_white: 0,

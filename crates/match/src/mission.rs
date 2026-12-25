@@ -58,6 +58,37 @@ use rera21_sim::battle::{KIND_BASE, SIDE_PLAYER, Unit};
 /// Pre-parsed INI sections: name → ordered `(key, value)` pairs.
 pub type Sections = BTreeMap<String, Vec<(String, String)>>;
 
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub(crate) enum Edge {
+    #[default]
+    North,
+    East,
+    South,
+    West,
+}
+
+impl Edge {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "east" => Some(Self::East),
+            "south" => Some(Self::South),
+            "west" => Some(Self::West),
+            "north" => Some(Self::North),
+            _ => None,
+        }
+    }
+
+    // Map edge order follows the clockwise movement circle.
+    fn heading(self) -> u8 {
+        match self {
+            Self::North => 0,
+            Self::East => 64,
+            Self::South => 128,
+            Self::West => 192,
+        }
+    }
+}
+
 /// One TaskForce line ready to spawn at a map cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arrival {
@@ -67,6 +98,8 @@ pub struct Arrival {
     pub x: i32,
     pub y: i32,
     pub count: u16,
+    /// Initial vehicle heading, in clockwise 256ths of a turn.
+    pub heading: u8,
     /// Scripted team instance from `Teams::start_arrival`; `0` means no script.
     pub group: u32,
     /// An airborne task force stays together on one transport until release.
@@ -78,6 +111,7 @@ pub struct Arrival {
 pub enum SightEffect {
     RevealAll,
     Reset,
+    Waypoint { x: i32, y: i32, radius: i32 },
     Reveal { x: i32, y: i32, radius: i32 },
     Hide { x: i32, y: i32, radius: i32 },
 }
@@ -108,6 +142,10 @@ pub struct MissionStatus {
     pub timer_label: Option<String>,
     pub texts: Vec<String>,
     pub revision: u32,
+    /// End of the text history available at the start of this simulation step.
+    /// Kept separate from the action log so painting never consumes a trigger.
+    #[serde(skip)]
+    pub draw_revision: u32,
     /// Recent presentation cues; omitted from JSON when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cues: Vec<MissionCue>,
@@ -124,6 +162,7 @@ pub struct MissionStatus {
 
 /// Absolute 15 Hz campaign trigger clock over map INI sections.
 pub struct Mission {
+    trigger_radius: i32,
     triggers: Vec<TriggerInst>,
     by_id: HashMap<String, usize>,
     /// Discrete event triggers (incl. 25/26 / 38..=43) before state polls; INI order within each group.
@@ -164,6 +203,7 @@ pub struct Mission {
     winner: Option<u8>,
     texts: Vec<String>,
     text_revision: u32,
+    draw_revision: u32,
     /// Presentation cues (actions 19/21/48/55/99/112/116), pending until presentation, seq from 1.
     cues: Vec<MissionCue>,
     /// Last issued cue seq within this mission instance (0 = none yet).
@@ -242,6 +282,7 @@ struct TechTypeObs {
 
 #[derive(Clone, Copy, Default)]
 struct HousePop {
+    edge: Edge,
     units: u32,
     buildings: u32,
     ever_seen: bool,
@@ -328,18 +369,24 @@ const MAX_STATUS_TEXTS: usize = 6;
 const DIFF_EASY: u8 = 1 << 0;
 const DIFF_NORMAL: u8 = 1 << 1;
 const DIFF_HARD: u8 = 1 << 2;
-/// Stock GeneralRules fallback when rules INI omits RevealTriggerRadius (capped at 10 there).
-const DEFAULT_REVEAL_TRIGGER_RADIUS: i32 = 9;
-
 impl Mission {
     /// Build with default campaign difficulty `normal`.
     pub fn new(sections: &Sections) -> Self {
-        Self::from_sections(sections, "normal")
+        Self::from_sections(sections, None, "normal")
     }
 
-    fn from_sections(sections: &Sections, difficulty: &str) -> Self {
+    fn from_sections(sections: &Sections, rules: Option<&Sections>, difficulty: &str) -> Self {
         let difficulty_mask = parse_difficulty_mask(difficulty);
         let index = SectionIndex::new(sections);
+        let read_radius = |fields: &[(String, String)]| {
+            entry(fields, "RevealTriggerRadius").and_then(crate::rules::General::trigger_radius)
+        };
+        let trigger_radius = index.get("General").and_then(read_radius)
+            .or_else(|| {
+                let (_, fields) = rules?.iter().find(|(name, _)| name.eq_ignore_ascii_case("General"))?;
+                read_radius(fields)
+            })
+            .unwrap_or(crate::rules::General::DEFAULT_TRIGGER_RADIUS);
         let player_house = index
             .get("Basic")
             .and_then(|e| entry(e, "Player"))
@@ -416,6 +463,9 @@ impl Mission {
         for key in house_keys {
             let idx = house_pop_index[key];
             if let Some(meta) = house_meta.get(key) {
+                house_pops[idx].edge = index.get(key)
+                    .and_then(|entries| entry(entries, "Edge"))
+                    .and_then(Edge::parse).unwrap_or_default();
                 if meta.player_control {
                     controlled_house_slots.push(idx as u32);
                 }
@@ -604,6 +654,7 @@ impl Mission {
             triggers,
             by_id,
             run_order,
+            trigger_radius: i32::from(trigger_radius),
             teams,
             task_forces,
             waypoints,
@@ -627,6 +678,7 @@ impl Mission {
             winner: None,
             texts: Vec::new(),
             text_revision: 0,
+            draw_revision: 0,
             cues: Vec::new(),
             cue_seq: 0,
             timer_remaining_ticks: None,
@@ -669,7 +721,7 @@ impl Mission {
         rule_sections: Option<&Sections>,
         difficulty: &str,
     ) -> Self {
-        let mut mission = Self::from_sections(sections, difficulty);
+        let mut mission = Self::from_sections(sections, rule_sections, difficulty);
         if let Some(index) = countries::resolve(sections, rule_sections) {
             mission.house_by_id = index;
         }
@@ -1053,11 +1105,50 @@ impl Mission {
         out
     }
 
-    /// Refresh discovery / selection / new-building focus pulses (events 4 / 33 / 19).
-    ///
-    /// Call after `observe_world` and before `advance`, using the prior frame's shroud.
-    pub(crate) fn observe_focus(&mut self, selected: &[u32], explored: impl Fn(i32, i32) -> bool) {
-        self.world.observe_focus(selected, explored);
+    pub(crate) fn seed_discovery(&mut self, visible: impl Fn(i32, i32) -> bool) {
+        let player = self.basic_player_idx;
+        let owners = &self.owner_by_unit;
+        self.world.discover_objects(true, |id, x, y| {
+            player.is_some_and(|p| owners.get(&id) == Some(&p)) || visible(x, y)
+        });
+    }
+
+    pub(crate) fn observe_focus(
+        &mut self,
+        selected: &[u32],
+        visible: impl Fn(i32, i32) -> bool,
+        explored: impl Fn(i32, i32) -> bool,
+    ) {
+        self.world.discover_objects(false, |_, x, y| visible(x, y));
+        self.world.observe_selection_and_cells(selected, explored);
+    }
+
+    /// A scripted reveal can raise object discovery inside the current
+    /// logic step. Do not run the mission clock or unrelated triggers again.
+    pub(crate) fn discover_revealed(
+        &mut self,
+        tick: u32,
+        visible: impl Fn(i32, i32) -> bool,
+        arrivals: &mut Vec<Arrival>,
+    ) -> bool {
+        if !self.world.discover_objects(false, |_, x, y| visible(x, y)) {
+            return false;
+        }
+        let mut fired = false;
+        for slot in 0..self.run_order.len() {
+            let idx = self.run_order[slot];
+            let trigger = &self.triggers[idx];
+            if trigger.last_executed_tick != Some(tick)
+                && trigger.events.iter().any(|event| event.kind == 4)
+                && self.conditions_met(idx, tick)
+                && self.world.consume(idx, &trigger.events)
+            {
+                self.fire_trigger(idx, tick, arrivals);
+                fired = true;
+            }
+        }
+        self.world.clear_discovery();
+        fired
     }
 
     /// Attach a spawned unit to a scripted reinforce group (`0` is a no-op).
@@ -1368,6 +1459,7 @@ impl Mission {
             timer_label: self.timer_label.clone(),
             texts: self.texts.clone(),
             revision: self.text_revision,
+            draw_revision: self.draw_revision,
             cues: self.cues.clone(),
             input_locked: self.input_locked(),
             chrono_white: self.chrono_white_at(tick),
@@ -1397,6 +1489,11 @@ impl Mission {
             return Vec::new();
         }
         let prev = self.last_tick;
+        // Tactical composition precedes trigger execution. Multiple passes
+        // within one step must share the same view, even without a renderer.
+        if prev != Some(tick) {
+            self.draw_revision = self.text_revision;
+        }
         self.last_tick = Some(tick);
         if let Some(prev) = prev {
             self.tick_mission_timer(tick.saturating_sub(prev));
@@ -1589,6 +1686,13 @@ impl Mission {
         let Some(entries) = self.task_forces.get(&tf_key) else {
             return false;
         };
+        let heading = if chrono {
+            0
+        } else {
+            self.house_pop_index.get(&normalize(&owner))
+                .and_then(|&i| self.house_pops.get(i))
+                .map_or(0, |house| house.edge.heading())
+        };
         let before = arrivals.len();
         for entry in entries {
             if entry.count == 0 {
@@ -1601,6 +1705,7 @@ impl Mission {
                 x,
                 y,
                 count: entry.count,
+                heading,
                 group,
                 airlift: None,
             });
@@ -2517,6 +2622,7 @@ mod tests {
                 x: 30,
                 y: 20,
                 count: 3,
+                heading: 0,
                 group: 0,
                 airlift: None,
             }
@@ -2743,6 +2849,27 @@ mod tests {
         assert_eq!(got[0].x, 8);
         assert_eq!(got[0].y, 7);
         assert_eq!(got[0].owner, "GoodGuy");
+    }
+
+    #[test]
+    fn arrival_heading_follows_authoring_house_and_country_alias() {
+        for (edge, expected) in [("South", 128), (" east ", 64), ("WEST", 192), ("", 0)] {
+            let data = sections(&[
+                ("Houses", &[("0", "Alpha")]),
+                ("Alpha", &[("Country", "Delta"), ("Edge", edge)]),
+                ("Waypoints", &[("0", "2002")]),
+                ("TaskForces", &[("0", "manifest")]),
+                ("manifest", &[("0", "1,CAR")]),
+                ("TeamTypes", &[("0", "team")]),
+                ("team", &[("House", "Delta"), ("TaskForce", "manifest"), ("Waypoint", "A")]),
+            ]);
+            let mut m = Mission::new(&data);
+            let mut out = Vec::new();
+            assert!(m.reinforce("team", None, false, &mut out));
+            assert_eq!(out[0].heading, expected);
+            assert!(m.reinforce("team", None, true, &mut out));
+            assert_eq!(out[1].heading, 0);
+        }
     }
 
     #[test]
@@ -3350,22 +3477,44 @@ mod tests {
     }
 
     #[test]
+    fn waypoint_radius_obeys_scenario_overrides_and_zero() {
+        let rules = sections(&[("General", &[("RevealTriggerRadius", "9")])]);
+        for (value, radius) in [("", 9), ("4", 4), ("0", 0), ("17", 10)] {
+            let map = sections(&[
+                ("General", &[("revealtriggerradius", value)]),
+                ("Waypoints", &[("5", "7008")]),
+                ("Triggers", &[("start", "Greece,<none>,n,0,1,1,1,0")]),
+                ("Events", &[("start", "1,8,0,0")]),
+                ("Actions", &[("start", "1,17,0,5,0,0,0,0,A")]),
+            ]);
+            let mut mission = Mission::with_rules(&map, Some(&rules), "normal");
+            mission.advance(0);
+            let effects = mission.drain_sight();
+            if radius == 0 {
+                assert!(effects.is_empty());
+            } else {
+                assert_eq!(effects, vec![SightEffect::Waypoint { x: 8, y: 7, radius }]);
+            }
+        }
+    }
+
+    #[test]
     fn reveal_around_and_zone_use_waypoint_p2_and_default_radius() {
-        // 17 at waypoint 5; 18 (zone) shares RevealAroundWaypointExecutor at 26.
+        // Only action 17 uses the elevated waypoint projection.
         let mut mission = sight_mission("2,17,0,5,0,0,0,0,A,18,0,26,0,0,0,0,A");
         assert!(mission.advance(0).is_empty());
         assert_eq!(
             mission.drain_sight(),
             vec![
-                SightEffect::Reveal {
+                SightEffect::Waypoint {
                     x: 8,
                     y: 7,
-                    radius: 9
+                    radius: 5
                 },
                 SightEffect::Reveal {
                     x: 30,
                     y: 20,
-                    radius: 9
+                    radius: 5
                 },
             ]
         );
@@ -3380,7 +3529,7 @@ mod tests {
             vec![SightEffect::Hide {
                 x: 8,
                 y: 7,
-                radius: 9
+                radius: 5
             }]
         );
     }
@@ -3415,10 +3564,10 @@ mod tests {
         assert!(mission.advance(16).is_empty());
         assert_eq!(
             mission.drain_sight(),
-            vec![SightEffect::Reveal {
+            vec![SightEffect::Waypoint {
                 x: 1,
                 y: 1,
-                radius: 9
+                radius: 5
             }]
         );
     }
@@ -3429,10 +3578,10 @@ mod tests {
         assert!(mission.advance(0).is_empty());
         assert_eq!(
             mission.drain_sight(),
-            vec![SightEffect::Reveal {
+            vec![SightEffect::Waypoint {
                 x: 30,
                 y: 20,
-                radius: 9
+                radius: 5
             }]
         );
     }
@@ -3516,6 +3665,11 @@ mod tests {
         let _ = mission.advance(0);
         let st = mission.status();
         assert_eq!(st.revision, 8);
+        assert_eq!(st.draw_revision, 0);
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().draw_revision, 0);
+        let _ = mission.advance(1);
+        assert_eq!(mission.status().draw_revision, 8);
         assert_eq!(
             st.texts,
             vec![

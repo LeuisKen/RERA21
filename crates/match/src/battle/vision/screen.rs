@@ -108,6 +108,28 @@ impl ScreenSight {
         changed
     }
 
+    /// Object discovery uses the projected ground cell, independent of
+    /// camera position and the logical grid used for weapon targeting.
+    pub(in crate::battle) fn discovers(&self, battle: &Battle, x: i32, y: i32) -> bool {
+        let shift = super::super::ground_sight_shift(battle, x, y);
+        self.plane.is_explored(x - shift, y - shift)
+    }
+
+    /// A waypoint starts at the lifted map cell. The sight walk then
+    /// projects its height just as it does for a live observer.
+    pub(in crate::battle) fn reveal_waypoint(&mut self, battle: &Battle, x: i32, y: i32, radius: i32) {
+        if radius <= 0 {
+            return;
+        }
+        let level = battle.terrain_grid().and_then(|g| g.get(x, y))
+            .map_or(0, |cell| i32::from(cell.height(cell.has_bridge())));
+        let half = level / 2;
+        let source = SightSource::observer(x - half, y - half, radius);
+        if Self::paint::<false>(&mut self.plane, self.by_height, battle, source, level * 104, None) {
+            self.plane.bump();
+        }
+    }
+
     pub(in crate::battle) fn fire(
         battle: &Battle, world: &mut VisionState, mut screen: Option<&mut Self>,
         mut bank: Option<&mut super::VisionBank>,
@@ -214,6 +236,64 @@ mod tests {
         assert!(layer.plane.is_explored(4, 6));
         assert!(!layer.plane.is_explored(8, 8));
     }
+    #[test]
+    fn elevated_waypoint_uses_the_cell_level_before_projection_and_keeps_odd_steps() {
+        for level in [0, 1, 4, 5, 6] {
+            let mut battle = Battle::new(32, 32, vec![], vec![false; 1024]);
+            let mut grid = Grid::default();
+            grid.resize(32, 32);
+            grid.get_mut(16, 16).unwrap().z = level;
+            assert!(battle.bind_terrain(grid));
+            let mut screen = ScreenSight::new(32, 32, false);
+            screen.reveal_waypoint(&battle, 16, 16, 0);
+            assert!(!screen.plane.is_explored(16, 16));
+            screen.reveal_waypoint(&battle, 16, 16, 2);
+            let center = 16 - 2 * i32::from(level / 2);
+            assert!(screen.plane.is_explored(center - 2, center));
+            assert!(screen.plane.is_explored(center + 2, center));
+            assert!(!screen.plane.is_explored(center - 3, center));
+            let revision = screen.plane.revision();
+            screen.reveal_waypoint(&battle, 16, 16, 2);
+            assert_eq!(screen.plane.revision(), revision);
+        }
+    }
+
+    #[test]
+    fn discovery_follows_the_projected_edge_on_elevated_ground() {
+        let mut battle = Battle::new(32, 32, vec![], vec![false; 1024]);
+        let mut grid = Grid::default();
+        grid.resize(32, 32);
+        for y in 16..=19 {
+            grid.get_mut(16, y).unwrap().z = 4;
+        }
+        assert!(battle.bind_terrain(grid));
+        let mut screen = ScreenSight::new(32, 32, false);
+        screen.reveal_waypoint(&battle, 16, 16, 4);
+        assert!(screen.discovers(&battle, 16, 16));
+        assert!(!screen.discovers(&battle, 16, 19));
+        screen.reveal_waypoint(&battle, 16, 19, 4);
+        assert!(screen.discovers(&battle, 16, 19));
+    }
+
+    #[test]
+    fn waypoint_projects_from_bridge_deck_without_moving_ground_selection() {
+        let mut battle = Battle::new(32, 32, vec![], vec![false; 1024]);
+        let mut grid = Grid::default();
+        grid.resize(32, 32);
+        let tile = grid.get_mut(16, 16).unwrap();
+        tile.bridge = rera21_sim::map::terrain::BridgeDeck::High;
+        tile.bridge_elev = 4;
+        assert!(battle.bind_terrain(grid));
+        let mut layer = ScreenSight::new(32, 32, true);
+        let mut world = VisionState::new(32, 32);
+        let effects = vec![SightEffect::Waypoint { x: 16, y: 16, radius: 2 }];
+        crate::battle::apply_sight_effects(&mut world, Some(&mut layer), &battle, effects);
+        assert!(world.is_explored(16, 16));
+        assert!(layer.plane.is_explored(12, 12));
+        assert!(!layer.plane.is_explored(16, 16));
+        assert!(!world.is_explored(12, 12));
+    }
+
     #[test]
     fn reveal_rings_have_the_expected_areas() {
         for (r, n) in [1, 9, 21, 37, 61, 89, 121, 161, 205, 253, 309]

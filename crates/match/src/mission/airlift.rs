@@ -34,6 +34,7 @@ impl Mission {
             x,
             y,
             count: first.count,
+            heading: 0,
             group: 0,
             airlift: Some(Box::new(AirInsertion {
                 team: normalize(team_id),

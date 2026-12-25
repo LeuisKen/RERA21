@@ -87,6 +87,8 @@ impl Battle {
             RecruitMission::Sleep
         } else if entering || self.scenario_pending(id) {
             RecruitMission::Enter
+        } else if a.motion.jet != 0 && self.landed_unload_active(i) {
+            RecruitMission::Unload
         } else if a.hunting {
             RecruitMission::Hunt
         } else {
@@ -166,6 +168,46 @@ impl Battle {
                 continue;
             }
             self.assign_mission_at(i, mission, foe);
+        }
+    }
+
+    /// A temporary loss of control can clear a move without reaching its goal.
+    pub fn script_move_suspended(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| self.units[i].hp > 0 && self.grip_blocks_action(i))
+    }
+
+    /// An outbound waypoint retires units as they cross the playable edge.
+    /// The cell reserved for the next stride is not an arrival. Track each
+    /// member separately so incoming reinforcements can start outside.
+    pub fn script_departures(
+        &mut self,
+        side: u8,
+        ids: &[u32],
+        waypoint: (i32, i32),
+        departed: &mut alloc::vec::Vec<u32>,
+    ) {
+        departed.clear();
+        let (x, y) = waypoint;
+        if !self.campaign || self.winner.is_some() || side == SIDE_NEUTRAL
+            || self.cell_playable(x, y) || self.cell_index(x, y).is_none()
+        {
+            return;
+        }
+        for &id in ids {
+            let Some(i) = self.index_of(id) else { continue };
+            let unit = &self.units[i];
+            if unit.side != side || unit.hp <= 0 || unit.kind == KIND_BASE {
+                continue;
+            }
+            let Some([cx, cy, _]) = self.sight_origin(i) else { continue };
+            if self.cell_playable(cx, cy) {
+                self.agents[i].entered_playfield = true;
+            } else if self.agents[i].entered_playfield {
+                departed.push(id);
+            }
+        }
+        if !departed.is_empty() {
+            self.script_delete(side, departed);
         }
     }
 

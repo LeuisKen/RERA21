@@ -710,6 +710,10 @@ impl Battle {
         if body.scripted && body.turning {
             return true;
         }
+        // The hover drive turns its thrust vector while moving.
+        if self.has_hover_travel(ui) {
+            return false;
+        }
         let desired = super::super::turret::yaw32_from_delta(dx, dy);
         let arc = super::yaw32_arc_abs(body.yaw32, desired);
         if arc == 0 {

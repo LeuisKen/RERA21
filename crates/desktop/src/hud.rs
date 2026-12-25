@@ -9,6 +9,7 @@ mod notices;
 mod panel;
 pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
+mod transmission;
 mod radar_events;
 mod saved;
 pub(crate) use saved::SavedSidebar;
@@ -84,7 +85,6 @@ const RADAR_EVENT_MARK_HALF: i32 = 3;
 
 const COLOR_GOLD: [u8; 4] = [231, 216, 120, 255];
 const COLOR_HOVER: [u8; 4] = [255, 240, 160, 255];
-const COLOR_TEXT: [u8; 4] = [230, 230, 220, 255];
 /// Cameo clock overlay opacity numerator/denominator (source α × 1/2).
 const CLOCK_ALPHA_NUM: u16 = 1;
 const CLOCK_ALPHA_DEN: u16 = 2;
@@ -159,6 +159,8 @@ pub struct Hud {
     panel: panel::Panel,
     defeat_notices: Vec<(u8, String)>,
     notices: Vec<notices::Notice>,
+    transmission: transmission::Queue,
+    mission_revision: Option<u32>,
     pub return_to_menu: bool,
     pub(crate) active_tab: u8,
     page_offset: usize,
@@ -181,6 +183,7 @@ pub struct Hud {
     tip_suppress: bool,
     /// Scripted capture time. Interactive play uses the monotonic clock.
     ui_clock: Option<Instant>,
+    notice_epoch: Option<Instant>,
     icon_flashes: HashMap<String, u32>,
     last_cue_seq: u32,
     side: u8,
@@ -350,6 +353,7 @@ struct HudAssets {
     cameo_size: Option<(i32, i32)>,
     art_ini: Ini,
     rules_ini: Ini,
+    message_delay: Duration,
     /// Lowercase CSF keys → localized strings (UIName / Name:… for cameos).
     csf: HashMap<String, String>,
     /// Rules + CSF derived cameo sort / hover labels; filled once per type id.
@@ -537,10 +541,11 @@ impl Hud {
         );
         // Offline / unpowered radar hides the plate; markers follow the same gate.
         self.draw_radar_event_markers(c, mini, land, *tick, radar_live);
+        let transmitting = self.draw_transmission(c, lib, mini, now);
         let (ppx, ppy) = side_power_pos(self.side);
         let column = (sx + ppx, first_repeater_y, power_column_h + ppy);
         self.draw_power_column(c, column, power, input.hover, now);
-        if radar_live {
+        if radar_live && !transmitting {
             self.push_hit(region(
                 mini.0,
                 mini.1,
@@ -761,7 +766,7 @@ impl Hud {
         if let Some((session, _)) = owners {
             self.draw_tactical_timers(c, session);
         }
-        self.draw_mission_texts(c, mission.as_deref());
+        self.draw_mission_timer(c, mission.as_deref());
         if self.paused && !self.menu {
             c.text("PAUSED", 24, 24, 18, COLOR_GOLD);
         }
@@ -1385,6 +1390,10 @@ impl Hud {
     }
 
     pub(crate) fn load_assets(&mut self, lib: &Library, rules_ini: Ini) {
+        self.notices.clear();
+        self.transmission = transmission::Queue::default();
+        self.mission_revision = None;
+        self.notice_epoch = None;
         self.tactical_timers = clocks::Panel::default();
         self.radar_cover = RadarCover::default();
         self.radar_events.clear();
@@ -1433,6 +1442,7 @@ impl Hud {
             cameos: Default::default(),
             cameo_size: None,
             art_ini,
+            message_delay: notices::message_delay(rules_ini.get("AudioVisual", "MessageDelay")),
             rules_ini,
             csf,
             cameo_meta: HashMap::new(),
@@ -1949,37 +1959,13 @@ impl Hud {
         draw_cameo_placeholder(c, type_id, x, y, cw, ch);
     }
 
-    fn draw_mission_texts(&self, c: &mut Canvas, mission: Option<&MissionStatus>) {
-        let Some(mission) = mission else {
-            return;
-        };
-        let text_w = BATTLE_W - 32;
-        let mut y = 48i32;
-        let timer = mission.timer_seconds.map(|secs| {
-            let label = mission.timer_label.as_deref().unwrap_or("TIMER");
-            format!("{label} {}", format_timer_secs(secs))
-        });
-        let bottom = CANVAS_H - 32;
-        let timer_height = timer.as_deref()
-            .map(|s| crate::menu::font::measure_wrap(s, text_w, 12).1.min(bottom - y))
-            .unwrap_or(0);
-        let end = bottom - timer_height;
-        for text in &mission.texts {
-            if text.is_empty() {
-                continue;
-            }
-            let (_, h) = crate::menu::font::measure_wrap(text, text_w, 12);
-            let room = end - y - 3;
-            if room < 12 {
-                break;
-            }
-            let height = h.min(room);
-            crate::menu::font::label_wrap(c, text, 16, y, text_w, height, 12, COLOR_TEXT);
-            y += height + 3;
-        }
-        if let Some(clock) = timer {
-            crate::menu::font::label_wrap(c, &clock, 16, y, text_w, timer_height, 12, COLOR_GOLD);
-        }
+    fn draw_mission_timer(&self, c:&mut Canvas, mission:Option<&MissionStatus>){
+        let Some(m)=mission else {return};
+        let Some(seconds)=m.timer_seconds else {return};
+        let raw=m.timer_label.as_deref().unwrap_or("TIMER");
+        let name=self.panel_text(&raw.to_ascii_lowercase(),raw);
+        let clock=format!("{name} {}",format_timer_secs(seconds));
+        crate::menu::font::label_wrap(c,&clock,16, self.notice_height().max(48),BATTLE_W-32,CANVAS_H-160,12,COLOR_GOLD);
     }
 
     pub(crate) fn battle_alert(&mut self, kind: BattleAlert, x: i32, y: i32, tick: u32) -> bool {
@@ -1995,6 +1981,7 @@ impl Hud {
     fn apply_mission_cues(&mut self, mission: &Option<Box<MissionStatus>>, tick: u32) {
         // Rewind clears alerts and restores lower cue-seq consumption.
         if self.radar_events.note_tick(tick) {
+            self.transmission = transmission::Queue::default();
             self.last_cue_seq = 0;
             self.radar_cover = RadarCover::default();
             self.power_meter = PowerMeter::default();
@@ -2011,7 +1998,11 @@ impl Hud {
                 continue;
             }
             self.last_cue_seq = self.last_cue_seq.max(cue.seq);
-            if cue.kind == CUE_TAB {
+            if cue.kind == 100 {
+                if let Ok(slot) = cue.value.trim().parse::<usize>() {
+                    self.transmission.push(slot);
+                }
+            } else if cue.kind == CUE_TAB {
                 if let Some(tab) = parse_mission_tab_slot(&cue.value) {
                     self.active_tab = tab;
                     self.page_offset = 0;
@@ -3251,7 +3242,13 @@ mod tests {
         mission.timer_seconds = Some(90);
         let mut c = Canvas::new();
         c.labels.begin();
-        Hud::default().draw_mission_texts(&mut c, Some(&mission));
+        let mut hud = Hud::default();
+        mission.revision = 1;
+        mission.draw_revision = 1;
+        hud.post_mission_texts(Some(&mission));
+        hud.advance_notices();
+        hud.draw_notices(&mut c);
+        hud.draw_mission_timer(&mut c,Some(&mission));
         let mut overlay = crate::menu::font::Overlay::new(1280, 960);
         overlay.update(&c.labels);
         let frame = overlay.capture(&c);
@@ -3267,6 +3264,46 @@ mod tests {
         assert!(lines > 16 && timer);
     }
 
+    #[test]
+    fn mission_continuation_rows_do_not_start_another_typewriter() {
+        let mut m = mission_radar_offline(false);
+        m.texts = vec!["one\ntwo".into()];
+        m.revision = 1;
+        m.draw_revision = 1;
+        let mut hud = Hud::default();
+        hud.post_mission_texts(Some(&m));
+        assert_eq!(hud.notices.len(), 2);
+        assert_eq!(hud.advance_notices(), 1);
+    }
+
+    #[test]
+    fn repeated_mission_labels_post_once_per_action_and_expire_on_ui_time() {
+        let mut m=mission_radar_offline(false);
+        m.texts=vec!["orders".into()];
+        m.revision = 1;
+        let mut hud=Hud::default();
+        let at=Instant::now();
+        hud.set_capture_time(at);
+        hud.post_mission_texts(Some(&m));
+        assert!(hud.notices.is_empty());
+        m.draw_revision = 1;
+        hud.post_mission_texts(Some(&m));
+        hud.post_mission_texts(Some(&m));
+        assert_eq!(hud.notices.len(),1);
+        m.revision = 4;
+        m.draw_revision = 3;
+        m.texts.extend(["orders".into(), "orders".into(), "next".into()]);
+        hud.post_mission_texts(Some(&m));
+        assert_eq!(hud.notices.len(),3);
+        hud.set_capture_time(at + Duration::from_millis(8640));
+        hud.advance_notices();
+        assert_eq!(hud.notices.len(), 3);
+        hud.set_capture_time(at + Duration::from_millis(8641));
+        hud.advance_notices();
+        hud.post_mission_texts(Some(&m));
+        assert!(hud.notices.is_empty());
+    }
+
     fn mission_radar_offline(offline: bool) -> MissionStatus {
         MissionStatus {
             winner: None,
@@ -3274,6 +3311,7 @@ mod tests {
             timer_label: None,
             texts: Vec::new(),
             revision: 0,
+            draw_revision: 0,
             cues: Vec::new(),
             input_locked: false,
             chrono_white: 0,
@@ -3288,6 +3326,7 @@ mod tests {
             timer_label: None,
             texts: Vec::new(),
             revision: 0,
+            draw_revision: 0,
             cues,
             input_locked: false,
             chrono_white: 0,

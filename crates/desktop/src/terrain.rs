@@ -84,7 +84,7 @@ struct Cell {
 /// are drawn afterwards, so changes to them never invalidate this cache.
 #[derive(Default)]
 pub(crate) struct GroundFrame {
-    lighting: (Option<rera21_match::battle::SceneLight>, u64),
+    lighting: (Option<rera21_match::battle::SceneLight>, u64, u64),
     frame: Option<((i32, i32), Canvas)>,
     pub(crate) surface: std::sync::Arc<occlusion::Surface>,
 }

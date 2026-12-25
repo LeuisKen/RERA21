@@ -503,7 +503,9 @@ impl Battle {
     }
 
     pub(super) fn commit_travel_stride(&mut self, ui: usize, diagonal: bool, coasting: bool) -> u16 {
-        let ticks = if self.is_ship_drive(ui) && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+        let ticks = if self.has_hover_travel(ui) && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+            self.start_hover(ui)
+        } else if self.is_ship_drive(ui) && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
             self.start_ship(ui)
         } else if self.agents[ui].motion.jet != 0 {
             self.jumpjet_stride(ui, if diagonal { DIAG_LEPTONS } else { ORTHO_LEPTONS }, coasting)

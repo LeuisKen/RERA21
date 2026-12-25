@@ -482,7 +482,10 @@ impl Game {
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
-        if self.hud.advance_notices() {
+        if let Some(BattleResponse::State { mission, .. }) = self.state.as_ref() {
+            self.hud.post_mission_texts(mission.as_deref());
+        }
+        for _ in 0..self.hud.advance_notices() {
             self.audio.general("messagechartyped");
         }
         self.audio.advance(dt_ms);
@@ -519,7 +522,7 @@ impl Game {
             };
             if load_ready {
                 self.queue_menu_load();
-                self.frame_loading(c);
+                if self.is_loading() { self.frame_loading(c); }
                 return None;
             }
             if let Some(msg) = self.message.as_deref() {
@@ -853,6 +856,10 @@ impl Game {
         value["inspected"] = serde_json::json!(self.input.inspected);
         value["groups"] = serde_json::json!(&self.input.groups);
         if let Some(BattleResponse::State { mission: Some(m), .. }) = &self.state {
+            value["missionTexts"] = serde_json::json!(m.texts);
+            value["syncStamp"] = serde_json::json!(self.session.as_ref().and_then(BattleSession::sync_stamp));
+            value["missionRevision"] = serde_json::json!(m.revision);
+            value["difficulty"] = self.cfg.difficulty.key().into();
             value["missionTimer"] = serde_json::json!(m.timer_seconds);
         }
         let sound = self.audio.settings();
@@ -894,6 +901,7 @@ impl Game {
             return "battle";
         }
         match self.menu.as_ref() {
+            Some(menu) if menu.in_briefing() => "briefing",
             Some(menu) => menu.page(),
             None => "main",
         }
@@ -916,7 +924,7 @@ impl Game {
                 self.quit = true;
                 return;
             }
-            // Instant start (no sheets / campaign) or ExitOut already complete.
+            // Instant start (no sheets) or ExitOut already complete.
             start || menu.take_load_ready()
         };
         self.apply_menu_action();
@@ -945,6 +953,10 @@ impl Game {
 
     /// Menu start: build loading screen at 0%/3%; real work runs in [`Self::frame`].
     fn queue_menu_load(&mut self) {
+        if self.menu.as_mut().is_some_and(|menu|menu.begin_briefing(&self.lib,&self.cfg)){
+            self.audio.stop_music();
+            return;
+        }
         self.commit_skirmish_countries();
         let screen = {
             let Some(menu) = self.menu.as_ref() else {
@@ -1918,7 +1930,10 @@ impl Game {
                 None => self.motion.poses(state, land, cam, alpha),
             }
         };
-        self.ground.paint(c, self.land.as_ref().unwrap(), cam, crate::lighting::FrameLight::new(self.session.as_ref()));
+        let decor = self.decor.as_mut().unwrap();
+        let land = self.land.as_ref().unwrap();
+        decor.prepare_lights(land, self.state.as_ref().unwrap());
+        self.ground.paint(c, land, cam, decor.frame_light(self.session.as_ref()));
         self.art.as_mut().unwrap().set_show_hidden(self.hud.show_hidden());
         self.art.as_mut().unwrap().animation_speed = self.clock.speed();
         let hovered = scene::draw(
@@ -3310,6 +3325,7 @@ mod tests {
             profile: "yuri".into(),
             map: "XMP29U2.map".into(),
             campaign: false,
+            difficulty: Default::default(),
             faction_pinned: false,
             faction: 0,
             speed: 6,

@@ -198,7 +198,7 @@ impl Battle {
     pub(super) fn is_ship_drive(&self, i: usize) -> bool {
         let a = &self.agents[i];
         a.naval.ship.is_some()
-            && (a.mobility == MOBILITY_WATER || (a.worker && self.is_ground_drive(i)))
+            && (a.mobility == MOBILITY_WATER || self.is_ground_drive(i))
             && a.motion.kind == LocomotorKind::Drive as u8
             && a.motion.scale != 0
             && self.units[i].kind == KIND_TANK
@@ -823,5 +823,63 @@ mod tests {
         }
         b.tick();
         assert_eq!(displacement(&b), (1023, 0));
+    }
+
+    fn hover_transport(facing: u8) -> Battle {
+        let mut b = ship(facing);
+        assert!(b.configure_locomotor(1, LocomotorKind::Hover));
+        b.set_hover_suspension(120 << 16, 26214, (36_u64 << 32) - 1, 6);
+        b.set_hover_travel((18_u64 << 32) - 1728, (27_u64 << 32) - 2592, 98304);
+        b.tick();
+        b
+    }
+
+    #[test]
+    fn hover_waits_for_physical_arrival_and_steers_independently_of_hull() {
+        let mut a = hover_transport(128);
+        let mut b = hover_transport(0);
+        a.move_to(&[1], 5, 5);
+        b.move_to(&[1], 5, 5);
+        let mut reserved = false;
+        for _ in 0..150 {
+            a.tick();
+            b.tick();
+            assert_eq!(displacement(&a), displacement(&b));
+            let (x, y) = displacement(&a);
+            if a.units[0].x == 5 && x < 3 * 256 - 32 {
+                reserved = true;
+                assert!(!a.script_move_settled(1));
+            }
+            if a.script_move_settled(1) {
+                assert!(reserved);
+                assert!((x - 768).abs() <= 7 && (y - 768).abs() <= 7);
+                return;
+            }
+        }
+        panic!("hovercraft did not complete its final crossing");
+    }
+
+    #[test]
+    fn hover_retarget_does_not_spend_the_current_stride_twice() {
+        let mut b = hover_transport(0);
+        b.move_to(&[1], 9, 9);
+        for _ in 0..30 { b.tick(); }
+        let before = displacement(&b);
+        b.stop(&[1]);
+        assert!(!b.script_move_settled(1));
+        b.move_to(&[1], 6, 4);
+        assert_eq!(before, displacement(&b));
+        let mut last = before;
+        for _ in 0..300 {
+            b.tick();
+            let now = displacement(&b);
+            assert!((now.0 - last.0).abs() <= 15 && (now.1 - last.1).abs() <= 15);
+            last = now;
+            if b.script_move_settled(1) {
+                assert_eq!((b.units[0].x, b.units[0].y), (6, 4));
+                return;
+            }
+        }
+        panic!("diverted hovercraft did not arrive");
     }
 }

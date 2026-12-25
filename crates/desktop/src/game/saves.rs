@@ -39,6 +39,7 @@ struct Header {
     profile: String,
     faction: u8,
     campaign: bool,
+    difficulty: crate::config::Difficulty,
     setup: Setup,
     tick: u32,
     speed: u32,
@@ -97,6 +98,7 @@ impl Header {
             faction: self.faction,
             faction_pinned: true,
             campaign: self.campaign,
+            difficulty: self.difficulty,
             setup: self.setup.clone(),
             speed: self.speed,
             ..host.clone()
@@ -323,6 +325,7 @@ impl Game {
             profile: self.cfg.profile.clone(),
             faction: self.cfg.faction,
             campaign: self.cfg.campaign,
+            difficulty: self.cfg.difficulty,
             setup: self.cfg.setup.clone(),
             tick: self.tick(),
             speed: self.clock.speed(),

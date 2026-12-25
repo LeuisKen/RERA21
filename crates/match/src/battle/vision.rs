@@ -682,6 +682,9 @@ impl VisionState {
     /// Merge a campaign / script sight effect. Bumps revision only on change.
     pub fn apply_effect(&mut self, effect: SightEffect) {
         let changed = match effect {
+            SightEffect::Waypoint { x, y, radius } => {
+                radius > 0 && self.paint_observer(SightSource::observer(x, y, radius), None)
+            }
             SightEffect::RevealAll => self.set_all(true),
             SightEffect::Reset => self.set_all(false),
             SightEffect::Reveal { x, y, radius } => self.paint_disk(x, y, radius, true),

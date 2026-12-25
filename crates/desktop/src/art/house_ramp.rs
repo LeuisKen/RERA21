@@ -56,6 +56,11 @@ impl Default for SeatPalette {
 }
 
 impl SeatPalette {
+    pub(crate) fn message_ink(rules:&Ini,side:u8)->[u8;3] {
+        let slot=match side {0=>0,1=>1,_=>6};
+        rules.get("Colors",HOUSE_COLORS[slot]).and_then(message_rgb).unwrap_or(PLAYER_COLORS[slot])
+    }
+
     pub(crate) fn resolve(rules: &Ini) -> Self {
         let mut colors = Self::default();
         for (i, name) in HOUSE_COLORS.iter().enumerate() {
@@ -264,7 +269,7 @@ fn components(hsv: &str) -> Option<[u8; 3]> {
     fields.next().is_none().then_some(triple)
 }
 
-fn message_rgb(hsv: &str) -> Option<[u8; 3]> {
+pub(crate) fn message_rgb(hsv: &str) -> Option<[u8; 3]> {
     let [h, s, v] = components(hsv)?;
     Some(rgb(h, s, v))
 }

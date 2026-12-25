@@ -106,26 +106,7 @@ pub(super) struct Flights {
     house_edges: HashMap<String, Edge>,
 }
 
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-enum Edge {
-    #[default]
-    North,
-    East,
-    South,
-    West,
-}
-
-impl Edge {
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "east" => Some(Self::East),
-            "south" => Some(Self::South),
-            "west" => Some(Self::West),
-            "north" => Some(Self::North),
-            _ => None,
-        }
-    }
-}
+use crate::mission::Edge;
 
 #[derive(Clone, Copy)]
 struct Airspace {

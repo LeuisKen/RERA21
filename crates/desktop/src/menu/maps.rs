@@ -106,11 +106,16 @@ impl Catalog {
         let profile = cfg.profile.as_str();
         let mut csf = load_csf(lib, profile);
         let mut dialogs = MapDialogs::new();
-        let skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);
         let campaigns = collect_campaign(lib, profile, &csf);
+        let mut skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);
+        let campaign_names:HashSet<_> = campaigns.iter().map(|entry|basename_key(&entry.name)).collect();
+        skirmish.retain(|entry|!campaign_names.contains(&basename_key(&entry.name)));
         let (scroll_up, scroll_down, scroll_grip) = load_scroll_chrome(lib);
 
         let captions = [
+             "gui:campaignmenu", "gui:difficulty", "txt_easy", "txt_normal", "txt_hard",
+            "stt:campaignanimallied", "stt:campaignanimtutorial", "stt:campaignanimsoviet",
+            "stt:alliedcampaignicon","stt:sovietcampaignicon","stt:campaignsliderdifficulty",
             "gui:audiooptions", "gui:loadmissionmenu", "gui:musicvolume",
             "gui:soundvolume", "gui:voicevolume", "gui:loadsavedgame", "gui:load",
             "gui:back", "gui:optionsmenu", "stt:mainoptslidermusic",
@@ -491,7 +496,7 @@ impl Catalog {
         source.get(src_idx)
     }
 
-    fn select_index(&mut self, filtered_idx: usize) {
+    pub(super) fn select_index(&mut self, filtered_idx: usize) {
         if filtered_idx >= self.filtered.len() {
             self.clear_candidate();
             return;
@@ -527,7 +532,7 @@ impl Catalog {
         self.scroll = self.scroll.clamp(0, max);
     }
 
-    fn apply_name(&mut self, name: &str, commit: bool) -> bool {
+    pub(super) fn apply_name(&mut self, name: &str, commit: bool) -> bool {
         let key = basename_key(name);
         if key.is_empty() && self.filtered.is_empty() {
             self.clear_candidate();
@@ -539,6 +544,7 @@ impl Catalog {
             }
             return false;
         }
+        let requested = name.replace('\\', "/");
         for (fi, &si) in self.filtered.iter().enumerate() {
             let source = if self.campaign {
                 &self.campaigns
@@ -548,7 +554,9 @@ impl Catalog {
             let Some(entry) = source.get(si) else {
                 continue;
             };
-            if basename_key(&entry.name) == key || entry.name.eq_ignore_ascii_case(name) {
+            if entry.name.eq_ignore_ascii_case(&requested)
+                || (!requested.contains('/') && basename_key(&entry.name) == key)
+            {
                 self.select_index(fi);
                 if commit {
                     self.committed_name = self.candidate_name.clone();
@@ -735,25 +743,39 @@ fn collect_skirmish(
 fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for name in lib.maps() {
-        if !is_campaign_path(&name, profile) {
+    let mission = super::campaign_catalog::mission_ini(lib, profile);
+    let battle = super::campaign_catalog::battle_ini(lib, profile);
+    let registrations = super::campaign_catalog::scenarios(&battle);
+    // Resolve registered paths before loose names can claim their display slot.
+    let candidates = registrations.iter().cloned().chain(
+        lib.maps().into_iter().filter(|name| !registrations.contains(name))
+    );
+    for name in candidates {
+        let key = basename_key(&name);
+        let exact = registrations.contains(&name);
+        let registered = exact || registrations.contains(&key);
+        if !registered && !is_campaign_path(&name, profile) {
             continue;
         }
         if is_coop_map(&name) {
             continue;
         }
-        if profile == "ra2" && is_yuri_exclusive_campaign(&name) {
+        let section = super::campaign_catalog::mission_section(&mission, &name);
+        if !registered
+            && mission.section(section).is_none()
+            && !name.to_ascii_lowercase().contains("campaign/")
+            && (profile == "yuri") != is_yuri_exclusive_campaign(&name)
+        {
             continue;
         }
-        let key = basename_key(&name);
-        if !seen.insert(key) {
+        if !lib.has(&name) || (!seen.insert(key) && !exact) {
             continue;
         }
-        if !lib.has(&name) {
-            continue;
-        }
-        let label = campaign_label(&name, profile, csf);
-        let (preview, players, _) = load_preview(lib, &name, None);
+        let label = mission.get(section, "UIName")
+            .and_then(|k| csf.get(&k.to_ascii_lowercase()))
+            .cloned()
+            .unwrap_or_else(|| campaign_label(&name, profile, csf));
+        let (preview, players) = (None, 1);
         out.push(Entry {
             name,
             label,
@@ -1333,7 +1355,8 @@ fn campaign_side_number(stem: &str) -> Option<(u8, u32)> {
     let (side, rest) = stem
         .strip_prefix("all")
         .map(|r| (0u8, r))
-        .or_else(|| stem.strip_prefix("sov").map(|r| (1u8, r)))?;
+        .or_else(|| stem.strip_prefix("sov").map(|r| (1u8, r)))
+        .or_else(|| stem.strip_prefix("trn").map(|r| (2u8, r)))?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
@@ -1583,6 +1606,7 @@ mod tests {
             profile: "yuri".into(),
             map: String::new(),
             campaign: false,
+            difficulty: Default::default(),
             faction_pinned: false,
             faction: 0,
             speed: 6,
@@ -1688,6 +1712,8 @@ mod tests {
         assert_eq!(cat.committed_name, "maps/custom.mpr");
         assert_eq!(cat.candidate_name, "maps/custom.mpr");
         assert_ne!(cat.committed_name, "maps/first.map");
+        assert!(!cat.apply_name("campaign/first.map", false));
+        assert_eq!(cat.candidate_name, "campaign/first.map");
         // Empty name may fall back to the first filtered row.
         assert!(cat.apply_name("", true));
         assert_eq!(cat.committed_name, "maps/first.map");

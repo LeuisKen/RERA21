@@ -496,6 +496,9 @@ impl Battle {
             return Some(self.walk_samples(i).map(TravelSample::at));
         }
         let m = &a.motion;
+        if self.has_hover_travel(i) {
+            return self.hover_samples(i).map(|pair| pair.map(TravelSample::at));
+        }
         if m.sail.underway() {
             return self.ship_samples(i).map(|pair| pair.map(TravelSample::at));
         }

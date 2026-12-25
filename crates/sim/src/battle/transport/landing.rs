@@ -12,6 +12,7 @@ enum Phase {
     Align,
     Turning,
     Release,
+    Finish,
 }
 
 #[derive(Clone, Copy)]
@@ -28,6 +29,16 @@ impl Battle {
         let a = &self.agents[i];
         a.motion.jet != 0 && a.mobility != MOBILITY_FLY && a.motion.air_height == 0
             && a.order == Order::Idle && self.transport_carrier_idle(i)
+    }
+
+    /// The cabin can already be empty while the carrier still owns Unload.
+    /// A new order interrupts that mission even before the next transport visit.
+    pub(in crate::battle) fn landed_unload_active(&self, i: usize) -> bool {
+        !self.transport.unloading.is_empty()
+            && self.landed_for_unload(i)
+            && self.transport.unloading.iter().any(|job| {
+                job.carrier == self.units[i].id && job.side == self.units[i].side
+            })
     }
 
     pub(super) fn begin_landed_unload(&mut self, i: usize, keep_last: bool) -> bool {
@@ -67,10 +78,6 @@ impl Battle {
                 slot += 1;
                 continue;
             }
-            if self.cargo_count(job.carrier) <= usize::from(job.keep_last) {
-                self.transport.unloading.remove(slot);
-                continue;
-            }
             self.ensure_occupancy();
             match job.phase {
                 Phase::Align => {
@@ -88,13 +95,22 @@ impl Battle {
                     }
                 }
                 Phase::Release => {
-                    self.release_landed_passenger(self.units[i]);
-                    let wait = self.next_mission_interval(self.unload_ticks);
-                    if self.cargo_count(job.carrier) <= usize::from(job.keep_last) {
-                        self.transport.unloading.remove(slot);
-                        continue;
+                    // The next visit observes the empty hold. Until the finish
+                    // visit, recruitment still uses the Unload mission policy.
+                    if self.cargo_count(job.carrier) > usize::from(job.keep_last) {
+                        self.release_landed_passenger(self.units[i]);
+                    } else {
+                        job.phase = Phase::Finish;
                     }
+                    let wait = self.next_mission_interval(self.unload_ticks);
                     job.next = self.tick.saturating_add(wait);
+                }
+                Phase::Finish => {
+                    // The final mission visit also consumes its interval draw,
+                    // even though the idle carrier can now accept a new team.
+                    let _ = self.next_mission_interval(self.unload_ticks);
+                    self.transport.unloading.remove(slot);
+                    continue;
                 }
             }
             self.transport.unloading[slot] = job;

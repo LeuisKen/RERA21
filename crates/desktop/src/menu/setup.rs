@@ -1238,6 +1238,7 @@ mod tests {
             profile: "yuri".into(),
             map: "xmp29u2.map".into(),
             campaign: false,
+            difficulty: Default::default(),
             faction_pinned: false,
             faction: 0,
             speed: 6,

@@ -165,10 +165,10 @@ pub fn draw(
 ) -> Option<u32> {
     art.reset_effect_report();
     fog.prepare_projected(land, cam, state, session.and_then(BattleSession::projected_shroud));
+    let light = decor.frame_light(session);
     if let Some(session) = session {
-        art.paint_ground_marks(c, lib, land, cam, session);
+        art.paint_ground_marks(c, lib, land, cam, session, light);
     }
-    let light = crate::lighting::FrameLight::new(session);
     let mut decks = decor.paint_items(
         c, land, cam, state, Some(light), session, Some(surface),
     );
@@ -176,7 +176,7 @@ pub fn draw(
     let Some(snap) = Snapshot::from(state) else {
         art.beams.clear();
         decks.paint_before(c, i32::MAX, None);
-        decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows(), session);
+        decor.draw_alpha_layer(c, land, cam, session);
         fog.apply(c);
         draw_cursors(c, land, state, input, cam, &[], session);
         draw_marquee(c, input.drag);
@@ -217,8 +217,8 @@ pub fn draw(
     let markers = draw_units(
         c, lib, art, &snap, input, poses, drawn, session, land, cam, decor, &mut decks,
     );
-    // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
-    decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows(), session);
+    // Alpha sprites composite after the objects that receive their light.
+    decor.draw_alpha_layer(c, land, cam, session);
     if let Some(session) = session {
         art.paint_refinery_smoke(c, lib, land, cam, session);
         art.paint_gas(c, lib, cam, session);
@@ -415,7 +415,7 @@ fn draw_units<'a>(
     decor: &Decor,
     decks: &mut Decks<'_>,
 ) -> UnitMarkers<'a> {
-    let light = crate::lighting::FrameLight::new(session);
+    let light = decor.frame_light(session);
     let (order, first_above) = visible_order(poses, snap.units, art, |unit| {
         !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
     });
@@ -624,6 +624,7 @@ fn draw_units<'a>(
                         art,
                         &mut walls,
                         door::DoorBlit {
+                            light,
                             land,
                             units: snap.units,
                             poses,

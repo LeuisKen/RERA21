@@ -15,6 +15,7 @@ pub(crate) struct FrameLight<'a> {
     state: Option<SceneLight>,
     session: Option<&'a BattleSession>,
     field: Option<(&'a RadiationField, u64)>,
+    lamps: Option<&'a crate::decor::CellLights>,
 }
 
 impl<'a> FrameLight<'a> {
@@ -25,15 +26,29 @@ impl<'a> FrameLight<'a> {
             state,
             session,
             field,
+            lamps: None,
         }
     }
 
-    pub(crate) fn key(&self) -> (Option<SceneLight>, u64) {
-        (self.state, self.field.map_or(0, |(_, revision)| revision))
+    pub(crate) fn with_lamps(mut self, lamps: &'a crate::decor::CellLights) -> Self {
+        self.lamps = Some(lamps);
+        self
+    }
+
+    pub(crate) fn key(&self) -> (Option<SceneLight>, u64, u64) {
+        (self.state, self.field.map_or(0, |(_, revision)| revision), self.lamps.map_or(0, |g| g.revision()))
     }
 
     fn local(&self, x: i32, y: i32) -> Option<LocalLight> {
-        self.field?.0.at(x, y)
+        let mut light = self.lamps.and_then(|grid| grid.at(x, y));
+        if let Some(rad) = self.field.and_then(|(field, _)| field.at(x, y)) {
+            let sum = light.get_or_insert_with(LocalLight::default);
+            sum.power = sum.power.saturating_add(rad.power);
+            for (channel, value) in sum.tint.iter_mut().zip(rad.tint) {
+                *channel = channel.saturating_add(value);
+            }
+        }
+        light
     }
 
     pub(crate) fn gain(&self, land: &Terrain, x: i32, y: i32, mode: Mode) -> [u32; 3] {
@@ -348,6 +363,7 @@ mod tests {
             state: Some(force),
             session: None,
             field: None,
+            lamps: None,
         };
         assert_eq!(f.at(1, 2, 3, Mode::None, 800), [4096; 3]);
         assert_ne!(f.key(), FrameLight::default().key());

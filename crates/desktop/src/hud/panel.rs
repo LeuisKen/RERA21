@@ -446,20 +446,10 @@ impl Hud {
         }
         if let Some(assets) = self.assets.as_ref() {
             if cfg.campaign {
-                let (title, brief) = menu::loading::campaign_text_keys(&cfg.map, &cfg.profile);
-                let get = |s: Option<String>| {
-                    s.and_then(|key| assets.csf.get(&key.to_ascii_lowercase()).cloned())
-                        .unwrap_or_default()
-                };
-                panel.map_label = get(title);
-                let main = brief
-                    .as_ref()
-                    .and_then(|s| s.strip_prefix("Load"))
-                    .map(str::to_owned);
-                panel.briefing = get(main);
-                if panel.briefing.is_empty() {
-                    panel.briefing = get(brief);
-                }
+                let meta = menu::loading::MissionInfo::load(lib,&cfg.profile,&cfg.map);
+                let get = |s: &str| assets.csf.get(&s.to_ascii_lowercase()).cloned();
+                panel.map_label = get(&meta.title).unwrap_or_default();
+                panel.briefing = get(&meta.brief).or_else(||get(&meta.load_brief)).unwrap_or_default();
                 // A space between two line breaks in localized mission text
                 // represents a blank paragraph, not a word to soft-wrap.
                 panel.briefing = panel

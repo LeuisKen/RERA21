@@ -2676,6 +2676,7 @@ impl BattleSession {
             prepared.set_hover_suspension(
                 hover.height_q16, hover.dampen_q16, hover.bob_ticks_q32, hover.gravity,
             );
+            prepared.set_hover_travel(hover.acceleration_ticks_q32, hover.brake_ticks_q32, hover.boost_q16);
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
             prepared.set_ground_move_ticks(rules.general.move_ticks);
             prepared.set_chrono_rules(rules.general.chrono);
@@ -2949,6 +2950,10 @@ impl BattleSession {
                 &mut registered_owners,
             );
             mission.seed_battle_houses(&mut prepared);
+            prepared.configure_mission_sight(
+                rules.as_ref().is_some_and(|r| r.intel_share()),
+                mission.houses.passive_slots(mission),
+            );
             if let Some(rules) = rules.as_ref() {
                 abilities.bind_campaign_crew(
                     &mut prepared, rules, mission, player_house.as_deref(),
@@ -3255,10 +3260,12 @@ impl BattleSession {
         if self.vision.is_some() {
             self.paint_local_vision();
         }
-        if let (Some(vision), Some(mission), Some(battle)) =
-            (self.vision.as_mut(), self.mission.as_mut(), self.battle.as_ref())
+        if let (Some(screen), Some(mission), Some(battle)) =
+            (&self.screen_sight, &mut self.mission, &self.battle)
         {
-            apply_sight_effects(vision, self.screen_sight.as_mut(), battle, mission.drain_sight());
+            mission.seed_discovery(|x, y| screen.discovers(battle, x, y));
+            let sight = mission.drain_sight();
+            self.apply_mission_sight(sight);
         }
         // Seed shared vision + AllyReveal for seats that already share alliances.
         self.sync_opening_shared_vision();
@@ -3618,8 +3625,8 @@ impl BattleSession {
             }
             // Live sight first; scripted drain_sight may reveal or re-cover afterward.
             self.refresh_session_vision();
+            self.apply_mission_sight(sight);
             if let Some(vision) = self.vision.as_mut() {
-                apply_sight_effects(vision, self.screen_sight.as_mut(), self.battle.as_ref().unwrap(), sight);
                 let battle = self.battle.as_ref().unwrap();
                 for scan in self.support.drain_sight() {
                     apply_scan(battle, scan, self.observer_rings, vision, self.screen_sight.as_mut(), self.bindings.vision_bank_mut());
@@ -4177,18 +4184,81 @@ impl BattleSession {
                 focus_buf = ally_selected_on_field(battle, selected);
                 focus_buf.as_ref()
             };
-            mission.observe_focus(focus, |x, y| vision.is_some_and(|v| v.is_explored(x, y)));
+            mission.observe_focus(
+                focus,
+                |x, y| self.screen_sight.as_ref().is_some_and(|s| s.discovers(battle, x, y)),
+                |x, y| vision.is_some_and(|v| v.is_explored(x, y)),
+            );
             mission.observe_types(rules, live_type_ids(units, unit_meta));
             let arrivals = mission.advance(tick);
             let sight = mission.drain_sight();
             (arrivals, sight)
         };
         self.registered_owners.extend(defaults);
+        // Only the ordinary step consumes the preceding event window.
+        self.battle.as_mut().expect("checked above").clear_campaign_events();
+        self.apply_mission_actions(arrivals);
+        // After advance + spawn: run team scripts once; stop once the campaign ended.
+        let ended = self.campaign_ended()
+            || self
+                .mission
+                .as_ref()
+                .is_some_and(|mission| mission.winner().is_some());
+        if !ended {
+            if let (Some(battle), Some(mission), Some(rules)) = (
+                self.battle.as_mut(),
+                self.mission.as_mut(),
+                self.rules.as_ref(),
+            ) {
+                let deploy = ScriptDeploy::new(rules, &mut self.factory, &mut self.unit_meta);
+                // Live Support so IronCurtain / ChronoSphere use real charges.
+                mission.tick_teams_with_support(battle, Some(deploy), Some(&mut self.support));
+            } else if let (Some(battle), Some(mission)) =
+                (self.battle.as_mut(), self.mission.as_mut())
+            {
+                mission.tick_teams_with_support(battle, None, Some(&mut self.support));
+            }
+        }
+        sight
+    }
+
+    fn apply_mission_sight(&mut self, mut effects: Vec<SightEffect>) {
+        if effects.is_empty() {
+            return;
+        }
+        let (Some(vision), Some(screen), Some(battle), Some(mission)) = (
+            &mut self.vision, &mut self.screen_sight, &self.battle, &mut self.mission,
+        ) else {
+            return;
+        };
+        let mut arrivals = Vec::new();
+        let mut fired = false;
+        // Nested reveals precede the next action. Each delivery retires
+        // at least one object, including for cyclic trigger graphs.
+        effects.reverse();
+        while let Some(effect) = effects.pop() {
+            let reveals = !matches!(effect, SightEffect::Hide { .. } | SightEffect::Reset);
+            apply_sight_effects(vision, Some(screen), battle, [effect]);
+            if reveals && mission.discover_revealed(
+                battle.tick_count(),
+                |x, y| screen.discovers(battle, x, y),
+                &mut arrivals,
+            ) {
+                fired = true;
+                effects.extend(mission.drain_sight().into_iter().rev());
+            }
+        }
+        if fired {
+            self.apply_mission_actions(arrivals);
+            self.sync_campaign_winner();
+        }
+    }
+
+    fn apply_mission_actions(&mut self, arrivals: Vec<Arrival>) {
         let owner_changed: Vec<u32> = {
             let battle = self.battle.as_mut().expect("checked above");
             let mission = self.mission.as_mut().expect("checked above");
-            // Observe + advance already read this window; clear before effects record anew.
-            battle.clear_campaign_events();
+            let prior_events = battle.campaign_events().len();
             let tech_changed = effects::apply(
                 battle,
                 self.rules.as_mut(),
@@ -4208,6 +4278,7 @@ impl BattleSession {
             battle
                 .campaign_events()
                 .iter()
+                .skip(prior_events)
                 .filter_map(|e| match *e {
                     CampaignEvent::OwnerChanged { id } => Some(id),
                     _ => None,
@@ -4266,28 +4337,6 @@ impl BattleSession {
             let mission = self.mission.as_mut().expect("checked above");
             bind_session_flashes(mission, battle, &self.unit_meta);
         }
-        // After advance + spawn: run team scripts once; stop once the campaign ended.
-        let ended = self.campaign_ended()
-            || self
-                .mission
-                .as_ref()
-                .is_some_and(|mission| mission.winner().is_some());
-        if !ended {
-            if let (Some(battle), Some(mission), Some(rules)) = (
-                self.battle.as_mut(),
-                self.mission.as_mut(),
-                self.rules.as_ref(),
-            ) {
-                let deploy = ScriptDeploy::new(rules, &mut self.factory, &mut self.unit_meta);
-                // Live Support so IronCurtain / ChronoSphere use real charges.
-                mission.tick_teams_with_support(battle, Some(deploy), Some(&mut self.support));
-            } else if let (Some(battle), Some(mission)) =
-                (self.battle.as_mut(), self.mission.as_mut())
-            {
-                mission.tick_teams_with_support(battle, None, Some(&mut self.support));
-            }
-        }
-        sight
     }
 
     fn move_units(&mut self, ids: &[u32], x: i32, y: i32) -> BattleResponse {
@@ -6358,7 +6407,7 @@ impl BattleSession {
         // look uses the release height. Falling in place does not sweep a
         // column of cells; landing resumes ordinary unit observation.
         for (drop, visit) in self.support.released_at(battle.tick_count()) {
-            if !sight_contributor(battle, drop.side) {
+            if !battle.mission_sight_from(drop.house).unwrap_or_else(|| sight_contributor(battle, drop.side)) {
                 continue;
             }
             let Some(unit) = self.rules.as_ref().and_then(|r| r.get(&drop.type_id)) else {
@@ -6717,7 +6766,7 @@ fn apply_scan(
     let projected = ScreenSight::height_shift(floor.saturating_add(height));
     let offset = projected - ScreenSight::height_shift(floor);
     // Both camera and remote viewing use the observer's discrete sight table.
-    // Scripted map reveal effects instead use their own geometric disk.
+    // Trigger waypoints have a separate height conversion before projection.
     let radius = rings.ring(radius.clamp(0, i32::from(u16::MAX)) as u16);
     let observe = |plane: &mut VisionState, shift: i32| {
         plane.reveal_building(x - shift, y - shift, 1, 1, radius);
@@ -6739,19 +6788,21 @@ fn apply_scan(
     }
 }
 
-fn apply_sight_effects(vision: &mut VisionState, mut screen: Option<&mut ScreenSight>, battle: &Battle, effects: Vec<SightEffect>) {
+fn apply_sight_effects(vision: &mut VisionState, mut screen: Option<&mut ScreenSight>, battle: &Battle, effects: impl IntoIterator<Item = SightEffect>) {
     for effect in effects {
         if let Some(layer) = screen.as_deref_mut() {
-            let mut projected = effect.clone();
-            match &mut projected {
-                SightEffect::Reveal { x, y, .. } | SightEffect::Hide { x, y, .. } => {
-                    let dz = ground_sight_shift(battle, *x, *y);
-                    *x -= dz;
-                    *y -= dz;
+            match effect {
+                SightEffect::Waypoint { x, y, radius } => layer.reveal_waypoint(battle, x, y, radius),
+                _ => {
+                    let mut projected = effect.clone();
+                    if let SightEffect::Reveal { x, y, .. } | SightEffect::Hide { x, y, .. } = &mut projected {
+                        let dz = ground_sight_shift(battle, *x, *y);
+                        *x -= dz;
+                        *y -= dz;
+                    }
+                    layer.plane.apply_effect(projected);
                 }
-                _ => {}
             }
-            layer.plane.apply_effect(projected);
         }
         vision.apply_effect(effect);
     }
@@ -6768,7 +6819,7 @@ fn collect_sight_sources(
     out.clear();
     if let Some(layer) = screen.as_deref_mut() { layer.sources.clear(); }
     for (ui,unit) in battle.units().iter().enumerate() {
-        if unit.hp <= 0 || unit.in_parasite_limbo() || !sight_contributor(battle, unit.side)
+        if unit.hp <= 0 || unit.in_parasite_limbo() || !unit_grants_sight(battle, ui, unit.side)
             || battle.parachuting_at(ui)
         {
             continue;
@@ -6802,6 +6853,11 @@ fn pair_key(a: u8, b: u8) -> (u8, u8) {
     }
 }
 
+#[inline]
+fn unit_grants_sight(battle: &Battle, index: usize, side: u8) -> bool {
+    battle.mission_sight_at(index).unwrap_or_else(|| sight_contributor(battle, side))
+}
+
 /// Live sight for player / passive ally, or configured skirmish allies of side 0.
 fn sight_contributor(battle: &Battle, side: u8) -> bool {
     if battle.skirmish_configured() {
@@ -6818,7 +6874,7 @@ fn unit_visible(unit: &Unit, vision: Option<&VisionState>, battle: &Battle) -> b
 
 fn unit_visible_at(unit: &Unit, index: usize, vision: Option<&VisionState>, battle: &Battle) -> bool {
     if unit.in_parasite_limbo() { return false; }
-    vision::visible_at(battle, index, SIDE_PLAYER, vision, sight_contributor(battle, unit.side))
+    vision::visible_at(battle, index, SIDE_PLAYER, vision, unit_grants_sight(battle, index, unit.side))
 }
 
 /// Reserved id for shroud-scrubbed endpoints (never a live unit).
@@ -7848,6 +7904,7 @@ fn spawn_bound_arrivals(
             unit_meta.entry(id).or_insert(meta);
             if let Some(techno) = bind {
                 let _ = configure_techno(battle, id, techno);
+                battle.orient_rolling_arrival(id, arrival.heading);
             }
             if let Some(mission) = mission.as_mut() {
                 if !arrival.owner.is_empty() {
@@ -10744,6 +10801,7 @@ mod tests {
                 x: 1,
                 y: 1,
                 count: u16::MAX,
+                heading: 0,
                 group: 0,
                 airlift: None,
             }],

@@ -1,21 +1,6 @@
-//! Ground lamps from map Structures light rules, plus object light-mode selection.
-//!
-//! Texture cache is keyed by quantized RGB. Blit samples the 32×32 sheet with
-//! pixel-center bilinear filtering (same material convention as authored texels),
-//! then dst±src*dst with finite clamps, clipped to the visible viewport,
-//! and no per-pixel heap alloc.
-//!
-//! Static and live lamps share one projected-pattern path keyed by sheet +
-//! visibility (same recipe). Patterns have hard byte + entry caps, admit only
-//! when the budget already fits (no eviction thrash), and never store canvas /
-//! terrain results; full or oversized visibility falls back to live sampling.
-//!
-//! Static lamp sheets are an independent additive layer: callers paint them via
-//! [`draw_lamp_items`] / `Decor::draw_visible_lights` and must not feed them through
-//! `FrameLight` gain (that would double-tint the glow).
-//!
-//! Live building lamps reuse the same sheets via [`LampRecipe`] — never rebuild
-//! textures while syncing create / destroy / sell.
+//! Building lamp recipes and object lighting. The battle renderer accumulates
+//! signed cell samples before it draws terrain and objects. Preview drawing
+//! without a battle light field can use the projected texture path below.
 
 use crate::canvas::{Canvas, Image};
 use crate::terrain::Terrain;
@@ -37,7 +22,7 @@ const STAMP_MAX_BYTES: usize = 10 * 1024 * 1024;
 const STAMP_CACHE_ENTRIES: usize = 8;
 
 /// One placed ground lamp (pre-resolved texture index).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lamp {
     pub rx: f64,
     pub ry: f64,
@@ -45,6 +30,7 @@ pub struct Lamp {
     pub visibility: f64,
     pub tex: usize,
     pub positive: bool,
+    pub sample: rera21_match::battle::LocalLight,
 }
 
 /// Pre-baked lamp for a building type (shared sheet + foundation center).
@@ -53,6 +39,7 @@ pub struct LampRecipe {
     pub tex: usize,
     pub visibility: f64,
     pub positive: bool,
+    pub sample: rera21_match::battle::LocalLight,
     pub fw: i32,
     pub fh: i32,
 }
@@ -77,6 +64,7 @@ impl LampRecipe {
             visibility: self.visibility,
             tex: self.tex,
             positive: self.positive,
+            sample: self.sample,
         }
     }
 }
@@ -215,6 +203,10 @@ impl Lamps {
             tex,
             visibility,
             positive: intensity > 0.0,
+            sample: rera21_match::battle::LocalLight {
+                power: light_units(intensity),
+                tint: [red, green, blue].map(light_units),
+            },
             fw: foundation.0.max(1),
             fh: foundation.1.max(1),
         })
@@ -697,12 +689,19 @@ pub(super) fn rules_get<'a>(rules: &'a HashMap<String, String>, key: &str) -> Op
         .map(|(_, v)| v)
 }
 
+fn light_units(value: f64) -> i32 {
+    (value * 1000.0 + 0.1) as i32
+}
+
 fn rules_f64(rules: &HashMap<String, String>, key: &str) -> Option<f64> {
     let s = rules_get(rules, key)?.trim();
     if s.is_empty() {
         return None;
     }
-    s.parse::<f64>().ok().filter(|v| v.is_finite())
+    // The scalar reader consumes the first decimal token. A comma ends it.
+    let token = s.split_once([',', '%', ' ', '\t']).map_or(s, |(v, _)| v);
+    let value = f64::from(token.parse::<f32>().ok()?);
+    value.is_finite().then(|| if s.contains('%') { value * 0.01 } else { value })
 }
 
 fn flag_yes(value: Option<&String>) -> bool {
@@ -995,6 +994,7 @@ mod tests {
             ry: 0.0,
             visibility,
             tex: 0,
+            sample: Default::default(),
             positive,
         };
         (tex, lamp)
@@ -1094,6 +1094,7 @@ mod tests {
             ry: 0.0,
             visibility: 256.0,
             tex: 0,
+            sample: Default::default(),
             positive: true,
         };
         let neg = Lamp {

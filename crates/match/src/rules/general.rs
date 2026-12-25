@@ -288,7 +288,7 @@ impl Default for PrismGlobals {
     }
 }
 
-/// Hover locomotor parameters. Ratios use Q16 and the bob duration uses Q32 ticks.
+/// Hover locomotor parameters. Ratios use Q16 and durations use Q32 ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoverGlobals {
     pub gravity: u32,
@@ -296,8 +296,8 @@ pub struct HoverGlobals {
     pub dampen_q16: i64,
     pub bob_ticks_q32: u64,
     pub boost_q16: i64,
-    pub acceleration_q16: i64,
-    pub brake_q16: i64,
+    pub acceleration_ticks_q32: u64,
+    pub brake_ticks_q32: u64,
 }
 
 impl Default for HoverGlobals {
@@ -308,8 +308,8 @@ impl Default for HoverGlobals {
             dampen_q16: 0,
             bob_ticks_q32: 0,
             boost_q16: 0,
-            acceleration_q16: 0,
-            brake_q16: 0,
+            acceleration_ticks_q32: 0,
+            brake_ticks_q32: 0,
         }
     }
 }
@@ -794,7 +794,7 @@ impl Default for General {
             cloak_delay: 0,
             cloaking_stages: 9,
             close_enough_256: 576,
-            reveal_trigger_radius: 0,
+            reveal_trigger_radius: Self::DEFAULT_TRIGGER_RADIUS,
             psychic_reveal_radius: 0,
             tree_strength: 0,
             camera_range: 9,
@@ -846,6 +846,12 @@ impl Default for General {
 }
 
 impl General {
+    pub(crate) const DEFAULT_TRIGGER_RADIUS: u16 = 5;
+
+    pub(crate) fn trigger_radius(raw: &str) -> Option<u16> {
+        parse_u16_clamped(raw).map(|value| value.min(10))
+    }
+
     /// Parse `[General]` + `[CombatDamage]` once from the section index.
     pub(super) fn new(lookup: &SectionIndex<'_>) -> Self {
         let mut g = Self::default();
@@ -975,13 +981,9 @@ impl General {
         if let Some(radius) = lookup.value("General", "CloseEnough").and_then(parse_number) {
             g.close_enough_256 = (radius * 256.0).clamp(0.0, u32::MAX as f64) as u32;
         }
-        g.reveal_trigger_radius = parse_u16_clamped(
-            lookup
-                .value("General", "RevealTriggerRadius")
-                .unwrap_or(""),
-        )
-        .unwrap_or(0)
-        .min(10);
+        g.reveal_trigger_radius = lookup.value("General", "RevealTriggerRadius")
+            .and_then(Self::trigger_radius)
+            .unwrap_or(Self::DEFAULT_TRIGGER_RADIUS);
         g.camera_range =
             parse_u16_clamped(lookup.value("General", "CameraRange").unwrap_or("9")).unwrap_or(9);
         g.normal_targeting_delay = parse_u16_clamped(
@@ -1510,7 +1512,7 @@ fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
 
 /// Read the scalar in single precision before scaling minutes to ticks.
 /// The integral part sets the wrap point, but the full duration sets the phase.
-fn hover_bob_ticks(raw: &str) -> u64 {
+fn hover_duration_ticks(raw: &str) -> u64 {
     let raw = raw.trim();
     if raw.len() > super::MAX_VALUE {
         return 0;
@@ -1528,13 +1530,10 @@ fn parse_hover(lookup: &SectionIndex<'_>) -> HoverGlobals {
         gravity: trunc_u32_clamped(lookup.value("AudioVisual", "Gravity").unwrap_or(""), 6, u32::from(u16::MAX)),
         height_q16: parse_q16(lookup.value("General", "HoverHeight").unwrap_or(""), 0),
         dampen_q16: parse_q16(lookup.value("General", "HoverDampen").unwrap_or(""), 0),
-        bob_ticks_q32: hover_bob_ticks(lookup.value("General", "HoverBob").unwrap_or("")),
+        bob_ticks_q32: hover_duration_ticks(lookup.value("General", "HoverBob").unwrap_or("")),
         boost_q16: parse_q16(lookup.value("General", "HoverBoost").unwrap_or(""), 0),
-        acceleration_q16: parse_q16(
-            lookup.value("General", "HoverAcceleration").unwrap_or(""),
-            0,
-        ),
-        brake_q16: parse_q16(lookup.value("General", "HoverBrake").unwrap_or(""), 0),
+        acceleration_ticks_q32: hover_duration_ticks(lookup.value("General", "HoverAcceleration").unwrap_or("")),
+        brake_ticks_q32: hover_duration_ticks(lookup.value("General", "HoverBrake").unwrap_or("")),
     }
 }
 
@@ -1937,7 +1936,7 @@ fn trunc_i32_clamped(raw: &str, default: i32, max: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::super::{Rules, Sections};
-    use super::{General, PrereqCategory, VeteranRate, hover_bob_ticks};
+    use super::{General, PrereqCategory, VeteranRate, hover_duration_ticks};
 
     #[test]
     fn general_animation_slots_follow_encoded_size_not_object_count() {
@@ -2163,10 +2162,10 @@ mod tests {
         let duration = rules.general.hover.bob_ticks_q32;
         assert_eq!(duration >> 32, 35);
         assert_eq!(duration, 36 * (1_u64 << 32) - 3456);
-        assert_eq!(hover_bob_ticks("4%"), 36 << 32);
-        assert_eq!(hover_bob_ticks(".025"), hover_bob_ticks("0.0250"));
+        assert_eq!(hover_duration_ticks("4%"), 36 << 32);
+        assert_eq!(hover_duration_ticks(".025"), hover_duration_ticks("0.0250"));
         for invalid in ["", "NaN", "inf", "-3"] {
-            assert_eq!(hover_bob_ticks(invalid), 0);
+            assert_eq!(hover_duration_ticks(invalid), 0);
         }
     }
 

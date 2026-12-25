@@ -703,6 +703,8 @@ struct Agent {
     path_outside: bool,
     /// Relevant only when the current move has a mask exception.
     outside_source: MoveSource,
+    /// A reinforcement must enter the playfield before it can depart.
+    entered_playfield: bool,
     /// Producer id while this unit is mid war-factory delivery (`None` = normal).
     factory_producer: Option<u32>,
 }
@@ -789,6 +791,7 @@ fn idle_agent() -> Agent {
         buildup: None,
         path_outside: false,
         outside_source: MoveSource::Automatic,
+        entered_playfield: false,
         factory_producer: None,
     }
 }
@@ -2574,6 +2577,9 @@ impl Battle {
             if self.factory_delivering(ui) {
                 continue;
             }
+            if self.has_hover_travel(ui) && self.advance_hover(ui) {
+                continue;
+            }
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
@@ -2897,7 +2903,8 @@ impl Battle {
                 if self.agents[ui].motion.crush_layer.is_some() && self.agents[ui].move_cooldown == 0 {
                     self.arrive_crush_stride(ui);
                 }
-                if !self.agents[ui].motion.sail.underway()
+                if !self.has_hover_travel(ui)
+                    && !self.agents[ui].motion.sail.underway()
                     && !matches!(self.agents[ui].maneuver,
                         maneuvers::Maneuver::C4Retreat { .. } | maneuvers::Maneuver::WalkMove)
                     && matches!(self.agents[ui].order, Order::Move { x, y } if x == nx && y == ny)

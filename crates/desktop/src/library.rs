@@ -25,7 +25,7 @@ const MAX_CAMPAIGN_ENTRIES: usize = 4096;
 
 const LOOSE_EXT: &[&str] = &[
     "map", "mpr", "yrm", "ini", "pal", "shp", "sha", "vxl", "hva", "tem", "sno", "urb", "ubn", "lun",
-    "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "wav", "pkt",
+    "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "wav", "pkt", "bik",
 ];
 
 const RA2_NESTED: &[&str] = &[
@@ -1017,10 +1017,13 @@ fn is_game_data_name(name: &str) -> bool {
     let Some(ext) = file_extension(name) else {
         return false;
     };
-    LOOSE_EXT.contains(&ext) || ext == "mix"
+    ext == "mix" || is_loose_asset(name)
 }
 
 fn is_loose_asset(name: &str) -> bool {
+    if matches!(name, "subtitle.txt" | "subtitlemd.txt") {
+        return true;
+    }
     let Some(ext) = file_extension(name) else {
         return false;
     };
@@ -1147,7 +1150,7 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
 }
 
-fn normalize_logical_path(name: &str) -> Option<String> {
+pub(crate) fn normalize_logical_path(name: &str) -> Option<String> {
     if name.is_empty() || name.len() > MAX_LOGICAL_PATH || name.contains('\0') {
         return None;
     }
@@ -1265,6 +1268,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn subtitle_tables_are_loose_assets_but_unrelated_text_files_are_not() {
+        for name in ["subtitle.txt", "subtitlemd.txt"] {
+            assert!(is_game_data_name(name) && is_loose_asset(name));
+        }
+        assert!(!is_game_data_name("notes.txt"));
+        assert!(is_game_data_name("art.mix") && !is_loose_asset("art.mix"));
     }
 
     #[test]

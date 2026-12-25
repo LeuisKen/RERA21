@@ -1,6 +1,12 @@
 //! Battle messages are triggered by simulation events, then typed by the UI clock.
 use super::{BATTLE_W, Canvas, Hud};
-use crate::art::Art;
+use crate::art::{Art, SeatPalette};
+use crate::menu::font;
+use rera21_match::mission::MissionStatus;
+const ROWS: usize = 6;
+const SIZE: u32 = 16;
+const WIDTH: i32 = BATTLE_W - 14;
+
 use rera21_match::battle::PowerPhase;
 use std::time::{Duration, Instant};
 
@@ -8,8 +14,24 @@ const CHARACTER_MS: u32 = 16;
 const LIFETIME: Duration = Duration::from_millis(150 * CHARACTER_MS as u64);
 const HIGHLIGHT: usize = 8;
 
+/// Rules express a fraction of a minute, truncated to whole game units
+/// before conversion to the independent message clock.
+pub(super) fn message_delay(raw: Option<&str>) -> Duration {
+    let minutes = raw
+        .map(str::trim)
+        .and_then(|value| match value.strip_suffix('%') {
+            Some(percent) => percent.trim().parse::<f64>().ok().map(|n| n / 100.0),
+            None => value.parse().ok(),
+        })
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.6);
+    Duration::from_millis(u64::from((minutes * 900.0) as u32) * u64::from(CHARACTER_MS))
+}
+
 pub(super) struct Notice {
     text: String,
+    width: i32,
+    height: i32,
     color: [u8; 3],
     glyphs: usize,
     expires: Instant,
@@ -18,11 +40,13 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    fn new(text: &str, color: [u8; 3], now: Instant) -> Self {
+    fn new(text: String, color: [u8; 3], now: Instant) -> Self {
         Self {
-            text: text.to_owned(),
+            width: 0,
+            height: 0,
             color,
             glyphs: text.chars().count(),
+            text,
             expires: now + LIFETIME,
             advanced_at: None,
             cursor: 0,
@@ -40,12 +64,12 @@ impl Notice {
         let n = self.advanced_at.map_or(1, |last| {
             (now.saturating_duration_since(last).as_millis() / u128::from(CHARACTER_MS)) as usize
         });
-        if n == 0 {
-            return false;
+        if n != 0 {
+            self.cursor = end.min(previous.saturating_add(n));
+            self.advanced_at = Some(now);
         }
-        self.cursor = end.min(previous.saturating_add(n));
-        self.advanced_at = Some(now);
-        // Skipping directly into the fading tail should not replay a late key.
+        // Each paint within the text requests a cue. The mixer owns
+        // interruption and voice limits. The fading tail is silent.
         self.cursor <= self.glyphs
     }
 
@@ -69,6 +93,14 @@ impl Notice {
 }
 
 impl Hud {
+    // Quantize timestamps, not individual frame durations. With a 16 ms
+    // cadence a sub-millisecond scheduling jitter must not cost a glyph.
+    fn notice_now(&mut self) -> Instant {
+        let now = self.ui_now();
+        let epoch = *self.notice_epoch.get_or_insert(now);
+        epoch + Duration::from_millis(now.saturating_duration_since(epoch).as_millis() as u64)
+    }
+
     pub(crate) fn power_notice(&mut self, phase: PowerPhase, art: &Art) {
         let (key, fallback) = match phase {
             PowerPhase::StormApproaching => (
@@ -78,23 +110,105 @@ impl Hud {
             PowerPhase::StormStart => ("txt_lightning_storm", "Lightning storm."),
             _ => return,
         };
+        let now = self.notice_now();
         let line = self.panel_text(key, fallback);
-        let notice = Notice::new(line, art.message_color(), self.ui_now());
+        let notice = Notice::new(line.to_owned(), art.message_color(), now);
         self.notices.push(notice);
     }
 
-    /// Called before mixing the frame. Repainting never feeds back into audio.
-    pub(crate) fn advance_notices(&mut self) -> bool {
+    /// Snapshot revisions count posted messages, including repeats of the
+    /// same label. A render can span several simulation steps.
+    pub(crate) fn post_mission_texts(&mut self, mission: Option<&MissionStatus>) {
+        let Some(m) = mission else {
+            self.mission_revision = None;
+            return;
+        };
+        let visible = m.draw_revision;
+        if self.mission_revision == Some(visible) {
+            return;
+        }
+        let old = self.mission_revision.replace(visible).unwrap_or(0);
+        let pending = visible.checked_sub(old).unwrap_or(visible) as usize;
+        let current = m.revision.saturating_sub(visible) as usize;
+        let end = m.texts.len().saturating_sub(current);
+        if end == 0 || pending == 0 {
+            return;
+        }
+        let now = self.notice_now();
+        let rules = self.rules_ini();
+        let delay = self
+            .assets
+            .as_ref()
+            .map_or_else(|| message_delay(None), |a| a.message_delay);
+        let ink = rules.map_or([255; 3], |r| SeatPalette::message_ink(r, self.side));
+        for key in &m.texts[end.saturating_sub(pending)..end] {
+            let text = self.assets.as_ref()
+                .and_then(|a| a.csf.get(&key.to_ascii_lowercase()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(key);
+            Self::push_text(&mut self.notices, self.assets.as_ref(), text, ink, now, delay);
+        }
+    }
+
+    pub(super) fn push_text(
+        notices: &mut Vec<Notice>,
+        assets: Option<&super::HudAssets>,
+        text: &str,
+        ink: [u8; 3],
+        now: Instant,
+        delay: Duration,
+    ) {
+        let face = assets
+            .and_then(|a| a.game_font.as_ref())
+            .filter(|f| {
+                text.chars().all(|ch| {
+                    ch == '\n' || ch == '\r' || f.width(ch.encode_utf8(&mut [0; 4])).is_some()
+                })
+            });
+        let lines = font::wrap_plain(text, WIDTH, |ch| {
+            let mut buf = [0; 4];
+            let s = ch.encode_utf8(&mut buf);
+            face.and_then(|f| f.width(s))
+                .unwrap_or_else(|| font::line_width(s, SIZE))
+        });
+        for (row, line) in lines.into_iter().enumerate() {
+            let mut n = Notice::new(line, ink, now);
+            n.expires = now + delay;
+            // A wrapped continuation has no independent typing effect.
+            if row != 0 {
+                n.cursor = n.glyphs + HIGHLIGHT;
+            }
+            n.width = face
+                .and_then(|f| f.width(&n.text))
+                .unwrap_or_else(|| font::line_width(&n.text, SIZE));
+            n.height = face.map_or(19, |f| f.height() + 1);
+            notices.push(n);
+        }
+        notices.drain(..notices.len().saturating_sub(ROWS));
+    }
+
+    pub(super) fn notice_height(&self) -> i32 {
+        self.notices
+            .iter()
+            .map(|n| if n.height == 0 { 19 } else { n.height })
+            .sum()
+    }
+
+    /// Number of active typing rows requesting a cue on this paint.
+    pub(crate) fn advance_notices(&mut self) -> usize {
         if self.notices.is_empty() || self.menu {
-            return false;
+            return 0;
         }
-        let now = self.ui_now();
-        self.notices.retain(|n| n.expires > now);
-        let mut typed = false;
-        for notice in &mut self.notices {
-            typed |= notice.advance(now);
-        }
-        typed
+        let now = self.notice_now();
+        let mut requests = 0;
+        self.notices.retain_mut(|n| {
+            if now > n.expires {
+                return false;
+            }
+            requests += usize::from(n.advance(now));
+            true
+        });
+        requests
     }
 
     pub(crate) fn draw_notices(&self, canvas: &mut Canvas) {
@@ -104,29 +218,45 @@ impl Hud {
         let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
         let mut y = 0;
         for notice in &self.notices {
+            if notice.height > 0 {
+                canvas.rect(2, y, notice.width + 2, notice.height, [0, 0, 0, 255]);
+            }
             if let Some(face) =
                 face.filter(|f| f.width(&notice.text).is_some_and(|w| w <= BATTLE_W - 3))
             {
                 face.colored_line(canvas, &notice.text, 3, y, |i| notice.ink(i));
                 y += face.height() + 1;
             } else {
+                let size = if notice.height > 0 { SIZE } else { 15 };
+                let settled = notice.cursor.saturating_sub(HIGHLIGHT);
                 let end = notice
                     .text
                     .char_indices()
-                    .nth(notice.cursor)
+                    .nth(settled)
                     .map_or(notice.text.len(), |(i, _)| i);
+                let base = &notice.text[..end];
                 let [r, g, b] = notice.color;
-                crate::menu::font::label(
+                font::label(
                     canvas,
-                    &notice.text[..end],
+                    base,
                     3,
                     y,
                     BATTLE_W - 3,
-                    15,
+                    size,
                     false,
                     [r, g, b, 255],
                 );
-                y += 16;
+                let mut x = 3 + font::line_width(base, size);
+                for (i, ch) in notice.text[end..].chars().enumerate() {
+                    let Some(color) = notice.ink(settled + i) else {
+                        break;
+                    };
+                    let mut buf = [0; 4];
+                    let ch = ch.encode_utf8(&mut buf);
+                    font::label(canvas, ch, x, y, BATTLE_W - x, size, false, color);
+                    x += font::line_width(ch, size);
+                }
+                y += if notice.height > 0 { notice.height } else { 16 };
             }
         }
     }
@@ -139,11 +269,12 @@ mod tests {
     #[test]
     fn repeated_paints_do_not_retype_and_the_trailing_highlight_settles_silently() {
         let t = Instant::now();
-        let mut n = Notice::new("ABC", [10, 195, 93], t);
+        let mut n = Notice::new("ABC".into(), [10, 195, 93], t);
         assert!(n.advance(t));
         assert_eq!(n.ink(0), Some([247, 253, 249, 255]));
         assert_eq!(n.ink(1), None);
-        assert!(!n.advance(t + Duration::from_millis(15)));
+        assert!(n.advance(t + Duration::from_millis(15)));
+        assert_eq!(n.cursor, 1);
         assert!(n.advance(t + Duration::from_millis(32)));
         assert_eq!(n.cursor, 3);
         assert!(!n.advance(t + Duration::from_millis(160)));
@@ -154,7 +285,7 @@ mod tests {
     #[test]
     fn late_presentation_does_not_type_a_character_in_the_tail() {
         let t = Instant::now();
-        let mut n = Notice::new("ABC", [10, 195, 93], t);
+        let mut n = Notice::new("ABC".into(), [10, 195, 93], t);
         assert!(n.advance(t));
         assert!(!n.advance(t + Duration::from_millis(64)));
         assert_eq!(n.cursor, 5);
@@ -164,9 +295,38 @@ mod tests {
     fn expiry_uses_the_presentation_clock_even_if_the_world_has_not_advanced() {
         let t = Instant::now();
         let mut hud = Hud::default();
-        hud.notices.push(Notice::new("ABC", [0, 0, 0], t));
+        hud.notices.push(Notice::new("ABC".into(), [0, 0, 0], t));
         hud.set_capture_time(t + LIFETIME);
-        assert!(!hud.advance_notices());
+        assert_eq!(hud.advance_notices(), 1);
+        assert_eq!(hud.notices.len(), 1);
+        hud.set_capture_time(t + LIFETIME + Duration::from_millis(1));
+        assert_eq!(hud.advance_notices(), 0);
         assert!(hud.notices.is_empty());
+    }
+
+    #[test]
+    fn percent_and_fraction_share_the_same_message_clock() {
+        for raw in [Some("10%"), Some(" .1 "), Some("10 %")] {
+            assert_eq!(message_delay(raw), Duration::from_millis(1440));
+        }
+        assert_eq!(message_delay(Some(".101")), Duration::from_millis(1440));
+        assert_eq!(message_delay(Some("0%")), Duration::ZERO);
+        for raw in [None, Some("nan"), Some("invalid")] {
+            assert_eq!(message_delay(raw), Duration::from_millis(8640));
+        }
+    }
+
+    #[test]
+    fn whole_millisecond_samples_handle_jitter_and_count_each_active_row() {
+        let t = Instant::now();
+        let mut hud = Hud::default();
+        for _ in 0..2 {
+            hud.notices.push(Notice::new("ABC".into(), [0; 3], t));
+        }
+        for (micros, cursor, cues) in [(0, 1, 2), (16_900, 2, 2), (32_100, 3, 2), (48_000, 4, 0)] {
+            hud.set_capture_time(t + Duration::from_micros(micros));
+            assert_eq!(hud.advance_notices(), cues);
+            assert!(hud.notices.iter().all(|n| n.cursor == cursor));
+        }
     }
 }

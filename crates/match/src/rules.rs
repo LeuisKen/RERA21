@@ -1372,11 +1372,14 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             }
             if naval.underwater || naval.cloaking_speed > 0 { 0 } else { 8 }
         }
-        // Both conventional and teleporting harvesters drive under throttle.
+        // Ground and water drives use the same per-type acceleration keys.
+        // A constant-speed ground type can use the fixed track clock.
         Some(LocomotorKind::Drive)
-            if harvester && kind == 1 && mobility == rera21_sim::battle::MOBILITY_LAND => {
-            naval.ship = Some(throttle());
-            0
+            if kind == 1 && mobility == rera21_sim::battle::MOBILITY_LAND => {
+            if harvester || lookup.value(section, "Accelerates").is_none_or(|s| parse_bool(s, true)) {
+                naval.ship = Some(throttle());
+            }
+            if harvester { 0 } else { 10 }
         }
         Some(LocomotorKind::Drive | LocomotorKind::Hover) => 10,
         _ => 0,
@@ -3645,6 +3648,19 @@ mod tests {
     }
 
     #[test]
+    fn explicit_ground_speed_overrides_preserve_fixed_drives() {
+        use rera21_sim::battle::ShipRules;
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "DIRECT"), ("1", "ROLL")]),
+            ("DIRECT", &[("Locomotor", "Vehicle"), ("Accelerates", "no")]),
+            ("ROLL", &[("Locomotor", "Vehicle"), ("AccelerationFactor", ".05"),
+                ("DeaccelerationFactor", ".01"), ("SlowdownDistance", "333")]),
+        ]));
+        assert!(rules.get("DIRECT").unwrap().naval.ship.is_none());
+        assert_eq!(rules.get("ROLL").unwrap().naval.ship, Some(ShipRules::new(true, 50_000, 10_000, 333)));
+    }
+
+    #[test]
     fn conventional_harvester_uses_configured_throttle_without_a_teleporter() {
         use rera21_sim::battle::ShipRules;
         let rules = Rules::new(&sections(&[
@@ -3658,7 +3674,7 @@ mod tests {
         let truck = rules.get("TRUCK").unwrap();
         assert_eq!(truck.naval.ship, Some(ShipRules::new(true, 50_000, 2_000, 400)));
         assert_eq!(truck.naval.wake_period, 0);
-        assert!(rules.get("CAR").unwrap().naval.ship.is_none());
+        assert_eq!(rules.get("CAR").unwrap().naval.ship, Some(ShipRules::new(true, 30_000, 2_000, 500)));
     }
 
     #[test]

@@ -215,8 +215,8 @@ impl Skin {
         hint: &str,
         nav: RailNav,
     ) {
-        let preview_pages = page == "setup" || page == "maps" || page == "campaign";
-        let warn_pages = matches!(page, "main" | "single" | "results" | "options" | "load");
+        let preview_pages = page == "setup" || page == "maps";
+        let warn_pages = matches!(page, "main" | "single" | "results" | "options" | "load" | "campaign");
         let preview_hole = preview_pages && nav.preview_anim_frame.is_none();
 
         let sdtp_frame = if nav.sdtp_open { 1usize } else { 0usize };
@@ -447,7 +447,7 @@ fn button_frame(enabled: bool, hovered: bool, pressed: bool) -> usize {
     }
 }
 
-fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
+pub(super) fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
     if !lib.has(name) {
         return None;
     }
@@ -455,7 +455,7 @@ fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
     Palette::parse(&bytes).ok()
 }
 
-fn load_frames(lib: &Library, shp_name: &str, pal: Option<&Palette>) -> Vec<Image> {
+pub(super) fn load_frames(lib: &Library, shp_name: &str, pal: Option<&Palette>) -> Vec<Image> {
     let Some(pal) = pal else {
         return Vec::new();
     };

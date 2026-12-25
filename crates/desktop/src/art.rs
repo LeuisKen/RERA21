@@ -10,7 +10,7 @@ mod house_ramp;
 mod infantry_fire;
 mod vehicle_sheet;
 use house_ramp::Paint;
-pub(crate) use house_ramp::{Owner, SeatPalette};
+pub(crate) use house_ramp::{Owner, SeatPalette, message_rgb};
 mod mining;
 mod incline;
 pub(crate) use incline::Incline;
@@ -216,6 +216,7 @@ enum TypeKind {
         sheet: vehicle_sheet::Sheet,
     },
     Building {
+        custom: bool,
         shp: String,
         shadow_start: usize,
     },
@@ -369,6 +370,7 @@ pub struct Art {
     shapes: RefCell<HashMap<String, (i32, i32, i32)>>,
     /// Building overlay / buildup metadata (independent of sprite RGBA cache).
     building_plans: RefCell<building::BuildingPlanCache>,
+    building_scheme: Option<Box<building::Scheme>>,
     pub(crate) animation_speed: u32,
     building_relief: Option<rera21_assets::shp::Frame>,
     pub(super) cache: HashMap<String, CachedSprite>,
@@ -409,6 +411,7 @@ impl Art {
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            building_scheme: None,
             animation_speed: 3,
             building_relief: None,
             cache: HashMap::new(),
@@ -451,6 +454,7 @@ impl Art {
             voxel_pages: lib.read("voxels.vpl").ok().and_then(|data| VoxelPages::read(&data)),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
+            building_scheme: building::Scheme::load(lib, &rules, &art_ini, &theater),
             shovel: mining::Shovel::load(lib).unwrap_or_default(),
             pips: crate::pips::Pips::load(lib, &rules),
             theater,
@@ -862,14 +866,14 @@ impl Art {
                     ShpAnchor::Vehicle,
                 )
             }
-            TypeKind::Building { shp, shadow_start } => {
+            TypeKind::Building { shp, shadow_start, custom } => {
                 let body = 0usize;
                 self.raster_shp(
                     lib,
                     &shp,
                     body,
                     shadow_start,
-                    team,
+                    building::LayerPaint::body(team, custom),
                     ShpAnchor::Building,
                 )
             }
@@ -985,7 +989,10 @@ impl Art {
                 0
             };
             return Some(TypeArt {
-                kind: TypeKind::Building { shp, shadow_start },
+                kind: TypeKind::Building {
+                    shp, shadow_start,
+                    custom: self.building_scheme.as_ref().is_some_and(|s| s.matches(&self.art_ini, &rules_name)),
+                },
             });
         }
 
@@ -1018,10 +1025,13 @@ impl Art {
         shp_name: &str,
         body: usize,
         shadow_start: usize,
-        team: Paint,
+        paint: impl Into<building::LayerPaint>,
         anchor: ShpAnchor,
     ) -> Option<CachedSprite> {
-        let pal = self.house_palettes.get(team.0)?;
+        let pal = match paint.into() {
+            building::LayerPaint::Owner(team) => self.house_palettes.get(team.0)?,
+            building::LayerPaint::Custom => &self.building_scheme.as_ref()?.colors,
+        };
         let bytes = lib.read(shp_name).ok()?;
         let shp = Shp::parse(&bytes).ok()?;
         let sheet_w = shp.width.max(1);
@@ -2554,6 +2564,11 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
         }
     }
     Ini::default()
+}
+
+/// A building palette is a file prefix followed by the map theater suffix.
+pub(crate) fn building_palette_file(prefix: &str, ext: &str) -> String {
+    format!("{}{}.pal", prefix.trim().to_ascii_lowercase(), ext.trim_start_matches('.'))
 }
 
 fn load_unit_palette(lib: &Library, theater: &TheaterInfo) -> Option<Palette> {
@@ -4755,6 +4770,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            building_scheme: None,
             animation_speed: 3,
             building_relief: None,
             cache: HashMap::new(),

@@ -471,7 +471,7 @@ impl Battle {
     pub fn script_move_settled(&self, id: u32) -> bool {
         self.index_of(id).is_some_and(|i| {
             let a = &self.agents[i];
-            if a.order != Order::Idle {
+            if a.order != Order::Idle || self.hover_crossing(i) {
                 return false;
             }
             if a.motion.jet == 0 {
@@ -1950,6 +1950,41 @@ mod tests {
         assert_eq!(position(&b), (1792, -768));
         assert_eq!(b.air_height(1), 0);
         assert_eq!(b.layer_mark(7 * 28 + 19, MOBILITY_LAND), 1);
+    }
+
+    #[test]
+    fn an_empty_hold_does_not_immediately_make_a_landed_carrier_idle() {
+        use crate::battle::RecruitMission;
+        for (rate, interrupt) in [(4, false), (19, false), (4, true)] {
+            let mut b = helicopter();
+            assert!(b.reinforce_exact(Unit { side: SIDE_PLAYER, y: 9,
+                ..unit(2, KIND_INFANTRY, 12) }, MOBILITY_LAND));
+            b.set_unload_ticks(rate);
+            assert!(b.configure_lift(1, 1, 1, 1));
+            assert!(b.configure_lift(2, 0, 1, 1));
+            assert!(b.script_load(SIDE_PLAYER, &[1, 2], true));
+            assert!(b.unload_all(1));
+            for _ in 0..60 {
+                if !b.is_carried(2) { break; }
+                b.tick();
+            }
+            assert!(!b.is_carried(2));
+            assert!(b.script_unload(SIDE_PLAYER, &[1, 2]));
+            if interrupt {
+                b.script_move(SIDE_PLAYER, &[1], 16, 10);
+                assert!(b.recruit_mission(1, false) == Some(RecruitMission::Move));
+                b.tick();
+                assert!(b.recruit_mission(1, false) != Some(RecruitMission::Unload));
+                continue;
+            }
+            let start = b.tick_count();
+            while b.recruit_mission(1, false) == Some(RecruitMission::Unload) {
+                assert!(b.tick_count() - start <= 2 * (rate + 2));
+                b.tick();
+            }
+            assert!((2 * rate..=2 * (rate + 2)).contains(&(b.tick_count() - start)));
+            assert!(b.recruit_mission(1, false) == Some(RecruitMission::Guard));
+        }
     }
 
     #[test]

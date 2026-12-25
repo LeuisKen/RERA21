@@ -95,6 +95,8 @@ pub(super) struct WorldEvents {
     line_watch: bool,
     /// Unit id → normalized tag (from `objectTags` only).
     object_tags: HashMap<u32, String>,
+    /// Registered objects still unknown to the player, in stable id order.
+    unseen: Vec<u32>,
     /// Building type name (normalized) → 0-based first-occurrence index.
     building_index: HashMap<String, usize>,
     /// VehicleTypes occurrence ordinal (event 20).
@@ -265,6 +267,7 @@ impl WorldEvents {
             line_cells_v,
             line_watch,
             object_tags: HashMap::new(),
+            unseen: Vec::new(),
             building_index: HashMap::new(),
             vehicle_index: HashMap::new(),
             infantry_index: HashMap::new(),
@@ -355,6 +358,9 @@ impl WorldEvents {
             }
             self.object_tags.insert(id, tag);
         }
+        self.unseen.clear();
+        self.unseen.extend(self.object_tags.keys().copied());
+        self.unseen.sort_unstable();
         for (idx, bind) in self.binds.iter().enumerate() {
             let Some(bind) = bind else {
                 continue;
@@ -570,19 +576,17 @@ impl WorldEvents {
             &mut self.health_any,
         );
 
-        // Attack pulses from this frame's hits onto registered objects.
-        for shot in battle.hits() {
-            let Some(tag) = self.object_tags.get(&shot.to) else {
+        // Use one completed tick of damage. Attached attackers can hurt
+        // a host without a projectile, and a projectile also records a wound.
+        for &(unit, _, _, source, _, _) in battle.settled_wounds() {
+            let Some(tag) = self.object_tags.get(&unit) else {
                 continue;
             };
-            let attacker_house = owner_by_unit.get(&shot.from).copied();
+            let attacker_house = owner_by_unit.get(&source).copied();
             self.attacks
                 .entry(tag.clone())
                 .or_default()
-                .push(AttackPulse {
-                    unit: shot.to,
-                    attacker_house,
-                });
+                .push(AttackPulse { unit, attacker_house });
         }
 
         // Object enter / loss pulses from the campaign event chain (real order).
@@ -702,32 +706,55 @@ impl WorldEvents {
         self.bridge.observe(pieces);
     }
 
-    /// Focus pulses for events 4 / 33 after `observe` (uses current `prev_pos` / tags).
-    /// `explored` must return false when shroud is absent so cells are not false-discovered.
-    pub(super) fn observe_focus(&mut self, selected: &[u32], explored: impl Fn(i32, i32) -> bool) {
+    /// A tagged object can enter the player's knowledge only once. An
+    /// off-field passenger has no tile until it disembarks.
+    pub(super) fn discover_objects(
+        &mut self,
+        opening: bool,
+        known: impl Fn(u32, i32, i32) -> bool,
+    ) -> bool {
         self.discovered.clear();
-        self.selected.clear();
-        // Reuse next_alive as a selected-id scratch set (stale after observe swap).
-        self.next_alive.clear();
-        for &id in selected {
-            self.next_alive.insert(id);
-        }
-
-        for (&id, tag) in &self.object_tags {
-            // Must be living and on-field (passengers have no tile and are not on-field).
+        self.unseen.retain(|&id| {
             let Some(&(x, y)) = self.prev_pos.get(&id) else {
-                continue;
+                return true;
             };
-            if !self.prev_alive.contains(&id) {
-                continue;
+            if !self.prev_alive.contains(&id) || !known(id, x, y) {
+                return true;
             }
-            if explored(x, y) {
+            if !opening {
                 self.discovered
-                    .entry(tag.clone())
+                    .entry(self.object_tags[&id].clone())
                     .or_default()
                     .push(TargetId::Unit(id));
             }
-            if self.next_alive.contains(&id) {
+            false
+        });
+        !self.discovered.is_empty()
+    }
+
+    pub(super) fn clear_discovery(&mut self) {
+        self.discovered.clear();
+    }
+
+    #[cfg(test)]
+    fn observe_focus(&mut self, selected: &[u32], explored: impl Fn(i32, i32) -> bool) {
+        self.discover_objects(false, |_, x, y| explored(x, y));
+        self.observe_selection_and_cells(selected, explored);
+    }
+
+    pub(super) fn observe_selection_and_cells(
+        &mut self,
+        selected: &[u32],
+        explored: impl Fn(i32, i32) -> bool,
+    ) {
+        self.selected.clear();
+        self.next_alive.clear();
+        for &id in selected {
+            if let Some(tag) = self.object_tags.get(&id)
+                && self.prev_pos.contains_key(&id)
+                && self.prev_alive.contains(&id)
+                && self.next_alive.insert(id)
+            {
                 self.selected.entry(tag.clone()).or_default().push(id);
             }
         }
@@ -2135,6 +2162,44 @@ mod tests {
     }
 
     #[test]
+    fn attachment_damage_raises_attack_only_on_the_damage_tick() {
+        let secs = sections(&[
+            ("Tags", &[("obj", "0,Hit,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,Hit,0,1,1,1,0")]),
+        ]);
+        let mut world = WorldEvents::new(&secs, &by_id(&[("trig", 0)]));
+        world.configure(None, &BTreeMap::from([("2".into(), "obj".into())]));
+        let owners = HashMap::from([(1, 4), (2, 7)]);
+        let mut b = battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_TANK, x: 0, y: 0, hp: 100 },
+            Unit { id: 2, side: SIDE_ENEMY, kind: KIND_TANK, x: 1, y: 0, hp: 100 },
+        ]);
+        b.warhead_hit(0, 1, 10, 0, Some(rera21_sim::battle::WarheadEffects {
+            parasite: true,
+            ..Default::default()
+        }));
+        assert!(b.is_infested(2));
+        for _ in 0..100 {
+            b.tick();
+            world.observe(&b, |_| Some(("Tank", false)), &owners);
+            assert!(b.hits().is_empty());
+            if !b.settled_wounds().is_empty() {
+                assert!(world.matches(0, 6, 0, None));
+                assert!(world.matches(0, 44, 0, Some(4)));
+                assert!(!world.matches(0, 44, 0, Some(7)));
+                world.clear();
+                b.tick();
+                world.observe(&b, |_| Some(("Tank", false)), &owners);
+                assert!(!world.matches(0, 6, 0, None));
+                return;
+            }
+            assert!(!world.matches(0, 6, 0, None));
+            world.clear();
+        }
+        panic!("attachment never damaged its host");
+    }
+
+    #[test]
     fn attack_pulse_and_sourced_destroy_from_shots() {
         let secs = sections(&[
             ("Tags", &[("obj", "0,Hit,trig")]),
@@ -2511,6 +2576,29 @@ mod tests {
         world.observe_focus(&[], |x, y| x == 5 && y == 5);
         assert!(world.matches(0, 4, -1, None), "CellTag cell explored");
         assert!(!world.matches(3, 4, -1, None), "orphan trigger has no tag");
+    }
+
+    #[test]
+    fn initial_knowledge_is_silent_and_reshrouding_does_not_rediscover() {
+        let (secs, ids) = map_enter();
+        let mut world = WorldEvents::new(&secs, &ids);
+        let tags = BTreeMap::from([("1".into(), "tagA".into()), ("2".into(), "tagA".into())]);
+        world.configure(None, &tags);
+        let owners = HashMap::from([(1, 1), (2, 1)]);
+        let b = battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+        ]);
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(!world.discover_objects(true, |_, x, _| x == 2));
+        world.observe_focus(&[], |x, _| x == 2);
+        assert!(!world.matches(0, 4, -1, None));
+        world.observe_focus(&[], |x, _| x == 3);
+        assert!(world.matches(0, 4, -1, None));
+        world.clear();
+        world.observe_focus(&[], |_, _| false);
+        world.observe_focus(&[], |x, _| x <= 3);
+        assert!(!world.matches(0, 4, -1, None));
     }
 
     #[test]

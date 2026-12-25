@@ -348,6 +348,17 @@ impl Battle {
         true
     }
 
+    /// Start a throttle-controlled ground drive at the reinforcement heading.
+    /// The rolling track and its mounted weapon share the initial bearing.
+    pub fn orient_rolling_arrival(&mut self, id: u32, heading: u8) {
+        let Some(i) = self.index_of(id) else { return };
+        if !self.is_ground_drive(i) || !self.is_ship_drive(i) || self.units[i].hp <= 0 {
+            return;
+        }
+        self.set_rolling_heading(i, yaw32_from_raw_facing(heading));
+        self.place_turret(id, heading);
+    }
+
     /// Tick-0 only: set hull yaw from map facing byte `0..=255`.
     /// Raw is a 256-step clockwise circle (0N/64E/128S/192W); sim yaw32 is CCW, so
     /// `yaw32 = wrapping_neg(raw) × 45`. Does not move the barrel. Requires a prior
@@ -526,6 +537,10 @@ impl Battle {
         if self.tick != 0 {
             return false;
         }
+        self.place_turret(id, raw)
+    }
+
+    fn place_turret(&mut self, id: u32, raw: u8) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };

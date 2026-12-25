@@ -36,8 +36,8 @@ impl Art {
         land: &Terrain,
         cam: (i32, i32),
         session: &BattleSession,
+        light: FrameLight<'_>,
     ) {
-        let light = FrameLight::new(Some(session));
         for m in session.ground_marks() {
             let (x, y) = (i32::from(m.x), i32::from(m.y));
             let (wx, wy) = land.world(x, y);

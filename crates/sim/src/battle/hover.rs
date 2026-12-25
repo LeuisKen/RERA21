@@ -1,8 +1,8 @@
-//! Vertical suspension of surface hovercraft. This is relative to the
+//! Travel and vertical suspension of surface hovercraft. This is relative to the
 //! travel surface, never an aircraft height or a change of occupancy layer.
 
 use super::projectiles::{WAVE_SCALE, phase_wave};
-use super::{Battle, LocomotorKind};
+use super::{Battle, LocomotorKind, Order, motion, turret::DriveTurn};
 use alloc::vec::Vec;
 
 const ONE: i64 = 65_536;
@@ -12,6 +12,7 @@ struct Suspension {
     id: u32,
     clearance: i32,
     speed_q16: i64,
+    travel: Glide,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -21,6 +22,7 @@ pub(super) struct HoverFleet {
     gravity: i64,
     damping: i64,
     cycles: [BobCycle; 2],
+    thrust: Option<Thrust>,
 }
 
 /// Wrapping uses whole steps. Angular velocity depends on the full duration.
@@ -152,6 +154,195 @@ impl Battle {
             .bodies
             .iter()
             .map(|b| (b.id, b.clearance as u32))
+    }
+}
+
+const FULL: u64 = 1 << 32;
+const EIGHTH: u16 = 8192;
+
+#[derive(Clone, Copy, Debug)]
+struct Thrust {
+    rise: u64,
+    fall: u64,
+    boost_q16: u64,
+}
+
+impl Thrust {
+    fn rate(ticks_q32: u64) -> u64 {
+        ((1u128 << 64) / u128::from(ticks_q32.max(FULL))) as u64
+    }
+}
+
+/// Horizontal motion is independent of hull facing. Keep it only on hovercraft.
+/// Offsets are relative to the current reservation, including any overshoot
+/// from the preceding leg. The script sees arrival only at the physical handoff.
+#[derive(Clone, Copy, Default, Debug)]
+struct Glide {
+    throttle: u64,
+    desired: u16,
+    turn: DriveTurn,
+    offset: (i16, i16),
+    active: bool,
+    remainder: u8,
+    paid: Option<u32>,
+}
+
+impl Glide {
+    fn step(&mut self, thrust: Thrust, rot: u16, top: u16, approach: bool, straight: bool) -> u16 {
+        let (dx, dy) = (-i32::from(self.offset.0), -i32::from(self.offset.1));
+        let desired = motion::bearing(dx, dy);
+        self.turn.advance();
+        let current = self.turn.sample(self.desired);
+        if desired != self.desired {
+            self.turn = DriveTurn::begin(current, desired, rot.saturating_mul(2));
+            self.desired = desired;
+        }
+        let heading = self.turn.sample(desired);
+        let mut limit = if approach { FULL / 2 } else { FULL };
+        if straight {
+            limit = ((limit * thrust.boost_q16) >> 16).min(FULL);
+        }
+        if (heading.wrapping_sub(desired) as i16).unsigned_abs() > EIGHTH {
+            limit = 0;
+        }
+        self.throttle = if self.throttle < limit {
+            (self.throttle + thrust.rise).min(limit)
+        } else {
+            self.throttle.saturating_sub(thrust.fall).max(limit)
+        };
+        let speed = ((u64::from(top) * self.throttle) >> 32) as i32;
+        let (mut x, mut y) = motion::displacement(heading, speed);
+        // At one lepton per step both projected components may truncate
+        // to zero indefinitely. Carry the fractional step at cruising pace.
+        if speed == 1 && x == 0 && y == 0 && self.throttle == limit {
+            self.remainder += 1;
+            if self.remainder == 2 {
+                (x, y) = motion::displacement(heading, 2);
+                self.remainder = 0;
+            }
+        } else {
+            self.remainder = 0;
+        }
+        let distance2 = i64::from(dx).pow(2) + i64::from(dy).pow(2);
+        if speed > 0 && distance2 < i64::from(speed + 1).pow(2) {
+            self.active = false;
+        }
+        self.offset = ((x - dx) as i16, (y - dy) as i16);
+        heading
+    }
+}
+
+impl Battle {
+    pub fn set_hover_travel(
+        &mut self,
+        acceleration_ticks_q32: u64,
+        brake_ticks_q32: u64,
+        boost_q16: i64,
+    ) {
+        self.hover_fleet.thrust =
+            (acceleration_ticks_q32 != 0 || brake_ticks_q32 != 0).then(|| Thrust {
+                rise: Thrust::rate(acceleration_ticks_q32),
+                fall: Thrust::rate(brake_ticks_q32),
+                boost_q16: if boost_q16 > 0 {
+                    boost_q16.min(2 * ONE) as u64
+                } else {
+                    ONE as u64
+                },
+            });
+    }
+
+    #[inline]
+    pub(super) fn has_hover_travel(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.motion.kind == LocomotorKind::Hover as u8
+            && a.motion.scale != 0
+            && self.hover_fleet.thrust.is_some()
+            && a.spec.is_some_and(|s| s.speed != 0)
+    }
+
+    pub(super) fn hover_crossing(&self, i: usize) -> bool {
+        self.has_hover_travel(i)
+            && self
+                .hover_index(i)
+                .is_some_and(|j| self.hover_fleet.bodies[j].travel.active)
+    }
+
+    fn hover_index(&self, i: usize) -> Option<usize> {
+        self.hover_fleet
+            .bodies
+            .binary_search_by_key(&self.units[i].id, |b| b.id)
+            .ok()
+    }
+
+    fn glide_sample(&self, i: usize, body: &Suspension, travel: &mut Glide) -> u16 {
+        let a = &self.agents[i];
+        let u = &self.units[i];
+        let (dx, dy) = (
+            u.x - i32::from(a.motion.from_x),
+            u.y - i32::from(a.motion.from_y),
+        );
+        let (tx, ty) = match a.order {
+            Order::Move { x, y } => (x.saturating_sub(u.x), y.saturating_sub(u.y)),
+            _ => (0, 0),
+        };
+        let straight =
+            (tx.signum(), ty.signum()) == (dx, dy) && tx.unsigned_abs().max(ty.unsigned_abs()) > 1;
+        let (x, y) = travel.offset;
+        let near = tx == 0
+            && ty == 0
+            && i64::from(x).pow(2) + i64::from(y).pow(2) + i64::from(body.clearance).pow(2)
+                < 256 * 256;
+        let base = (a.spec.map_or(0, |s| s.speed).min(100) * 256 / 100).min(255);
+        let top = self.veteran_speed_at(i).apply_u16(base);
+        let rot = a.body.map_or(0, |b| b.step32);
+        travel.step(self.hover_fleet.thrust.unwrap(), rot, top, near, straight)
+    }
+
+    pub(super) fn start_hover(&mut self, i: usize) -> u16 {
+        let Some(j) = self.hover_index(i) else {
+            return 0;
+        };
+        let u = &self.units[i];
+        let m = &self.agents[i].motion;
+        let travel = &mut self.hover_fleet.bodies[j].travel;
+        travel.offset.0 -= ((u.x - i32::from(m.from_x)) * 256) as i16;
+        travel.offset.1 -= ((u.y - i32::from(m.from_y)) * 256) as i16;
+        travel.active = true;
+        self.advance_hover(i);
+        self.agents[i].move_cooldown
+    }
+
+    pub(super) fn advance_hover(&mut self, i: usize) -> bool {
+        let Some(j) = self.hover_index(i) else {
+            return false;
+        };
+        let body = &self.hover_fleet.bodies[j];
+        let mut travel = body.travel;
+        if !travel.active {
+            return false;
+        }
+        if travel.paid != Some(self.tick) {
+            let heading = self.glide_sample(i, body, &mut travel);
+            travel.paid = Some(self.tick);
+            self.hover_fleet.bodies[j].travel = travel;
+            if !self.agents[i].body.is_some_and(|b| b.scripted && b.turning) {
+                self.set_rolling_heading(i, DriveTurn::yaw_from_raw(heading));
+            }
+        }
+        let a = &mut self.agents[i];
+        a.move_cooldown = u16::from(travel.active);
+        a.motion.stride = a.move_cooldown;
+        travel.active
+    }
+
+    pub(super) fn hover_samples(&self, i: usize) -> Option<[(i16, i16); 2]> {
+        let body = &self.hover_fleet.bodies[self.hover_index(i)?];
+        let mut travel = body.travel;
+        let offset = travel.offset;
+        if travel.active {
+            self.glide_sample(i, body, &mut travel);
+        }
+        Some([offset, travel.offset])
     }
 }
 

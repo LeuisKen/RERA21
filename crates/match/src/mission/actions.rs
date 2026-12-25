@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use rera21_sim::battle::{Battle, LightingState};
 
 use super::{
-    Arrival, Mission, TriggerAction, DEFAULT_REVEAL_TRIGGER_RADIUS, SightEffect, WorldEffect,
+    Arrival, Mission, TriggerAction, SightEffect, WorldEffect,
     flashes, is_none, normalize, parse_alpha_waypoint, parse_i64, parse_positive_ticks,
     parse_timer_seconds, parse_variable_index, parse_waypoint_number, sanitize_cue_value,
 };
@@ -448,12 +448,19 @@ impl Mission {
             16 => {
                 self.sight.push(SightEffect::RevealAll);
             }
-            17 | 18 => {
+            17 => {
+                if self.trigger_radius > 0
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1])
+                {
+                    self.sight.push(SightEffect::Waypoint { x, y, radius: self.trigger_radius });
+                }
+            }
+            18 => {
                 if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1]) {
                     self.sight.push(SightEffect::Reveal {
                         x,
                         y,
-                        radius: DEFAULT_REVEAL_TRIGGER_RADIUS,
+                        radius: self.trigger_radius,
                     });
                 }
             }
@@ -465,7 +472,7 @@ impl Mission {
                     self.sight.push(SightEffect::Hide {
                         x,
                         y,
-                        radius: DEFAULT_REVEAL_TRIGGER_RADIUS,
+                        radius: self.trigger_radius,
                     });
                 }
             }

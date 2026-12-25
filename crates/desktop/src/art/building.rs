@@ -235,8 +235,66 @@ impl BuildingPlan {
     }
 }
 
+/// The first available building palette group is shared only by types
+/// requesting that group. Selection follows registry order, never draw order.
+pub(super) struct Scheme {
+    name: String,
+    pub(super) colors: super::Palette,
+}
+
+impl Scheme {
+    pub(super) fn load(lib: &Library, rules: &Ini, art: &Ini, theater: &TheaterInfo) -> Option<Box<Self>> {
+        let registry = rules.section("BuildingTypes")?;
+        let requests: HashMap<_, _> = art.sections().filter_map(|(section, fields)| {
+            let (_, prefix) = fields.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case("Palette"))?;
+            let prefix = prefix.trim();
+            (!prefix.is_empty()).then(|| (section.to_ascii_lowercase(), prefix))
+        }).collect();
+        if requests.is_empty() {
+            return None;
+        }
+        let images: HashMap<_, _> = rules.sections().filter_map(|(section, fields)| {
+            let (_, image) = fields.iter().rev().find(|(key, _)| key.eq_ignore_ascii_case("Image"))?;
+            let image = image.trim();
+            (!image.is_empty()).then(|| (section.to_ascii_lowercase(), image))
+        }).collect();
+        registry.iter().find_map(|(_, id)| {
+            let id = id.trim().to_ascii_lowercase();
+            let image = images.get(&id).map(|name| name.to_ascii_lowercase()).unwrap_or(id);
+            let prefix = *requests.get(&image)?;
+            let file = super::building_palette_file(prefix, &theater.ext);
+            let colors = super::Palette::parse(&lib.read(&file).ok()?).ok()?;
+            Some(Box::new(Self { name: prefix.to_owned(), colors }))
+        })
+    }
+
+    pub(super) fn matches(&self, art: &Ini, image: &str) -> bool {
+        !flag_yes(art.get(image, "TerrainPalette"))
+            && art.get(image, "Palette").is_some_and(|v| v.trim().eq_ignore_ascii_case(&self.name))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LayerPaint {
+    Owner(super::Paint),
+    Custom,
+}
+
+impl From<super::Paint> for LayerPaint {
+    fn from(team: super::Paint) -> Self {
+        Self::Owner(team)
+    }
+}
+
+impl LayerPaint {
+    pub(super) fn body(team: super::Paint, custom: bool) -> Self {
+        if custom { Self::Custom } else { Self::Owner(team) }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct BuildingPlan {
+    custom: bool,
     depth: depth::Profile,
     body_shp: String,
     body_shadow: usize,
@@ -641,7 +699,7 @@ impl Art {
         if let Some(hit) = self.building_plans.borrow().get(&key) {
             return hit.clone();
         }
-        let plan = load_building_plan(lib, &self.rules, &self.art_ini, &self.theater, type_id)
+        let plan = load_building_plan(lib, &self.rules, &self.art_ini, &self.theater, type_id, self.building_scheme.as_deref())
             .map(Rc::new);
         {
             let mut plans = self.building_plans.borrow_mut();
@@ -735,6 +793,7 @@ fn render_building(
     special: Option<(&OverlayLayer, &AnimVariant, usize)>,
     berth: Option<(Option<&str>, (i32, i32), super::SpritePose, Option<(&OverlayLayer, usize)>)>,
 ) -> Option<CachedSprite> {
+    let body_paint = LayerPaint::body(team, plan.custom);
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = buildup {
         if let Some(b) = plan.buildup.as_ref() {
@@ -746,7 +805,7 @@ fn render_building(
                 frame,
                 b.shadow_start,
                 side,
-                team,
+                body_paint,
                 0,
                 0,
                 b.normal_light,
@@ -761,7 +820,7 @@ fn render_building(
             0,
             plan.body_shadow,
             side,
-            team,
+            body_paint,
             0,
             0,
             false,
@@ -783,7 +842,7 @@ fn render_building(
         body_frame,
         plan.body_shadow,
         side,
-        team,
+        body_paint,
         0,
         0,
         false,
@@ -998,12 +1057,16 @@ fn cached_layer_blit(
     body: usize,
     shadow_start: usize,
     _side: u8,
-    team: super::Paint,
+    paint: impl Into<LayerPaint>,
     x_off: i32,
     y_off: i32,
     normal_light: bool,
 ) -> Option<LayerBlit> {
-    let key = layer_raster_key(shp_name, body, shadow_start, team.0);
+    let paint = paint.into();
+    let key = match paint {
+        LayerPaint::Owner(team) => layer_raster_key(shp_name, body, shadow_start, team.0),
+        LayerPaint::Custom => format!("L|{shp_name}|{body}|{shadow_start}|custom"),
+    };
     if let Some(hit) = art.cache.get(&key) {
         return Some(LayerBlit {
             animation: None,
@@ -1018,7 +1081,7 @@ fn cached_layer_blit(
         shp_name,
         body,
         shadow_start,
-        team,
+        paint,
         ShpAnchor::Building,
     )?;
     let blit = LayerBlit {
@@ -1194,6 +1257,7 @@ fn load_building_plan(
     art_ini: &Ini,
     theater: &TheaterInfo,
     type_id: &str,
+    scheme: Option<&Scheme>,
 ) -> Option<BuildingPlan> {
     let raw = type_id.trim();
     if raw.is_empty() {
@@ -1264,6 +1328,7 @@ fn load_building_plan(
 
     let (w, h, _) = super::resolve_building_shape(rules, art_ini, raw);
     Some(BuildingPlan {
+        custom: scheme.is_some_and(|s| s.matches(art_ini, &rules_name)),
         depth: depth::Profile::read(section, (w, h), rules.get(raw, "Factory")),
         body_shp,
         body_shadow,
@@ -2991,6 +3056,7 @@ ActiveAnim=GLOW\n\
         BuildingPlan {
             turret: None,
             depth: depth::Profile::default(),
+            custom: false,
             body_shp: "body.shp".into(),
             body_shadow: 0,
             body_frames: 2,
@@ -3647,6 +3713,47 @@ ActiveAnim=GLOW\n\
         // Four frames with Shadow=yes contain two body frames and two shadows.
         assert!(owned.contains("ActiveAnim:1"));
         assert_ne!(n3, owned);
+    }
+
+    #[test]
+    fn custom_building_palette_follows_image_theater_and_layer_cache() {
+        let body = [1u8; 16];
+        let damage = [2u8; 16];
+        let shadow = [0u8; 16];
+        let shp = raw_shp(4, 4, &[&body, &damage, &shadow, &shadow]);
+        let mut palette = [0u8; 768];
+        palette[4] = 63;
+        palette[8] = 63;
+        let (_root, lib) = bib_fixture_lib(&[
+            ("shared.shp", &shp), ("create.shp", &shp),
+            ("bronzeurb.pal", &palette), ("silverurb.pal", &[0u8; 768]),
+        ]);
+        let rules = Ini::parse(
+            b"[BuildingTypes]\n0=MISS\n1=TOWER\n2=HALL\n3=SECOND\n[TOWER]\nImage=HOUSE\n",
+        ).unwrap();
+        let ini = Ini::parse(
+            b"[HOUSE]\nImage=shared\nPalette=Bronze\nBuildup=create\nFoundation=1x1\n\
+              [MISS]\nImage=shared\nPalette=invalid\n[HALL]\nImage=shared\n\
+              [SECOND]\nImage=shared\nPalette=Silver\n",
+        ).unwrap();
+        let mut art = test_art_with_palette(rules, ini);
+        let scheme = |name| Scheme::load(&lib, &art.rules, &art.art_ini, &super::super::theater_info(name));
+        assert!(scheme("snow").is_none());
+        art.building_scheme = scheme("urban");
+        let pixel = |art: &mut Art, id, damaged, buildup| {
+            let (image, _, _) = art.building_sprite(
+                &lib, id, 0, 0, buildup, damaged, None, false, None, None, None,
+            ).unwrap();
+            let p = image.pixels.chunks_exact(4).find(|p| p[3] != 0).unwrap();
+            [p[0], p[1], p[2]]
+        };
+        let ordinary = pixel(&mut art, "HALL", false, None);
+        assert_eq!(pixel(&mut art, "TOWER", false, None), [0, 252, 0]);
+        assert_eq!(pixel(&mut art, "TOWER", true, None), [0, 0, 252]);
+        assert_eq!(pixel(&mut art, "TOWER", false, Some((0, 10))), [0, 252, 0]);
+        assert_eq!(pixel(&mut art, "SECOND", false, None), ordinary);
+        assert_eq!(pixel(&mut art, "MISS", false, None), ordinary);
+        assert_eq!(pixel(&mut art, "HALL", false, None), ordinary);
     }
 
     #[test]
@@ -4311,6 +4418,7 @@ ActiveAnim=GLOW\n\
             deployments: Default::default(),
             campaign_paints: Vec::new(),
             local_house: None,
+            building_scheme: None,
             house_palettes: super::super::house_ramp::palettes(palette.as_ref(), &rules, neutral_rgb),
             voxel_pages: None,
             beams: Default::default(),

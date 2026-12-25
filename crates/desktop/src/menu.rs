@@ -3,6 +3,8 @@
 pub(crate) mod dialogs;
 pub(crate) mod font;
 mod gallery;
+mod campaign_catalog;
+mod campaign_page;
 use crate::audio::Settings;
 use crate::game::saves::SaveInfo;
 use dialogs::{Channel, Pick, SHELL_BARS, SHELL_LIST, ShellAssets, Slots, Storage};
@@ -21,7 +23,6 @@ use crate::library::Library;
 use gallery::Gallery;
 use maps::Catalog;
 use movie::Movie;
-#[cfg(test)]
 pub(crate) use movie::Clip as MovieClip;
 use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
@@ -126,8 +127,11 @@ pub struct Menu {
     notice: &'static str,
     skin: Skin,
     movie: Movie,
+    briefing: Option<movie::Clip>,
+    briefing_pending: bool,
     panel: Panel,
     maps: Catalog,
+    campaigns: campaign_page::Page,
     saves: Slots,
     save_press: Option<Pick>,
     sound: Settings,
@@ -152,14 +156,18 @@ pub struct Menu {
 impl Menu {
     /// Build skin, movie, setup panel, gallery, and map catalog from `lib` / `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
+        let maps = Catalog::new(lib,cfg);
         Self {
             quit: false,
             page: "main",
             notice: "",
             skin: Skin::new(lib),
             movie: Movie::new(lib),
+            briefing: None,
+            briefing_pending: false,
             panel: Panel::new(lib),
-            maps: Catalog::new(lib, cfg),
+            campaigns: campaign_page::Page::new(lib,&cfg.profile,&maps),
+            maps,
             saves: Slots::default(),
             save_press: None,
             sound: Settings::default(),
@@ -247,6 +255,15 @@ impl Menu {
         self.nav.phase != NavPhase::Idle
     }
 
+    pub(crate) fn begin_briefing(&mut self,lib:&Library,cfg:&Config)->bool {
+        if cfg.campaign && std::mem::take(&mut self.briefing_pending) {
+            self.briefing=campaign_catalog::clip(lib,&cfg.map);
+        }
+        self.briefing.is_some()
+    }
+
+    pub(crate) fn in_briefing(&self)->bool{self.briefing.is_some()}
+
     /// Consume the one-shot setup-exit signal so the shell can queue loading once.
     pub fn take_load_ready(&mut self) -> bool {
         self.tick_nav();
@@ -270,6 +287,15 @@ impl Menu {
     /// Paint the shell into the physical 1280×960 canvas. `hover` is physical pixels.
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, hover: (i32, i32)) {
         self.tick_nav();
+        let now=self.ui_now_ms();
+        if let Some(clip)=self.briefing.as_mut(){
+            c.clear([0,0,0,255]);
+            if !clip.draw(c,now) {
+                self.briefing=None;
+                self.nav.load_ready=true;
+            }
+            return;
+        }
         // Full-screen presentation: clip or scrolling credits; skip lobby chrome.
         if self.gallery.playing() {
             for px in c.pixels.chunks_exact_mut(4) {
@@ -297,21 +323,32 @@ impl Menu {
                 let players = self.maps.players(false).max(2);
                 self.panel.draw(&mut self.logic, cfg, players, logic_hover);
             }
-            "maps" | "campaign" => {
+            "campaign" => {
+                let now = self.ui_now_ms();
+                self.campaigns.draw(&mut self.logic,&self.maps,logic_hover,now,cfg.difficulty,self.control_art.grip.as_ref());
+            }
+            "maps" => {
                 self.maps.draw(&mut self.logic, logic_hover);
             }
             _ => {}
         }
 
-        let rows = rail_rows(
+        let mut rows = rail_rows(
             self.page,
             cfg,
             &self.gallery,
             self.saves.can_run(),
             &self.maps,
         );
+        if self.page=="campaign" && self.campaigns.levels {
+            rows[0].1="選擇陣營";
+        }
         let hint = if self.nav.show_labels {
-            hover_hint(self.page, logic_hover, cfg, &rows, &self.maps)
+            if self.page == "campaign" && let Some(text) = self.campaigns.hint(logic_hover, &self.maps) {
+                text.to_owned()
+            } else {
+                hover_hint(self.page, logic_hover, cfg, &rows, &self.maps)
+            }
         } else {
             String::new()
         };
@@ -324,6 +361,7 @@ impl Menu {
                 "load" => self
                     .maps
                     .caption("gui:loadmissionmenu", page_title(self.page)),
+                "campaign" => self.maps.caption("gui:campaignmenu", "戰役"),
                 "options" => self.maps.caption("gui:optionsmenu", page_title(self.page)),
                 _ => page_title(self.page),
             },
@@ -334,11 +372,11 @@ impl Menu {
             rail_nav,
         );
 
-        let show_preview = (self.page == "setup" || self.page == "maps" || self.page == "campaign")
+        let show_preview = (self.page == "setup" || self.page == "maps")
             && !self.nav.preview_busy
             && rail_nav.preview_anim_frame.is_none();
         if show_preview {
-            let browsing = self.page == "maps" || self.page == "campaign";
+            let browsing = self.page == "maps";
             if let Some(img) = self.maps.preview(browsing) {
                 self.skin.preview(&mut self.logic, img);
             }
@@ -393,6 +431,13 @@ impl Menu {
         lib: &Library,
     ) -> bool {
         self.tick_nav();
+        if self.briefing.is_some() {
+            if matches!(action,"down"|"right") {
+                self.briefing=None;
+                return true;
+            }
+            return false;
+        }
         if self.gallery.playing() {
             // Any click aborts the one-shot clip and returns to the gallery list.
             if action == "up" || action == "down" || action == "right" {
@@ -416,6 +461,14 @@ impl Menu {
             return false;
         }
 
+        if self.page == "campaign"
+            && let Some(index) = self.campaigns.pointer(action, (lx,ly), &mut cfg.difficulty)
+        {
+            self.maps.select_index(index);
+            self.press_rail = false;
+            self.press_row = None;
+            return self.maps.commit(cfg) && self.try_start(cfg,true);
+        }
         if self.page == "options" {
             if action == "down" {
                 self.sound_press = SHELL_BARS
@@ -493,7 +546,7 @@ impl Menu {
                     if self.page == "setup" {
                         let players = self.maps.players(false).max(2);
                         let _ = self.panel.pointer("down", lx, ly, cfg, players);
-                    } else if self.page == "maps" || self.page == "campaign" {
+                    } else if self.page == "maps" {
                         self.maps.click(lx, ly);
                     }
                 }
@@ -510,7 +563,7 @@ impl Menu {
                 } else if self.page == "setup" {
                     let players = self.maps.players(false).max(2);
                     let _ = self.panel.pointer("up", lx, ly, cfg, players);
-                } else if self.page == "maps" || self.page == "campaign" {
+                } else if self.page == "maps" {
                     // Selection already applied on down; release outside rail is a no-op.
                 }
                 self.press_row = None;
@@ -534,6 +587,13 @@ impl Menu {
     /// Keyboard (`Escape` / `Enter` / arrows…). Returns `true` when the match should start.
     pub fn key(&mut self, key: &str, cfg: &mut Config) -> bool {
         self.tick_nav();
+        if self.briefing.is_some() {
+            if matches!(key,"Escape"|"Enter"|"NumpadEnter"|" "|"Space"){
+                self.briefing=None;
+                return true;
+            }
+            return false;
+        }
         if self.gallery.playing() {
             // Space pauses credits; Escape / Enter abort without leaving the gallery page.
             if key == " " || key == "Space" {
@@ -556,6 +616,10 @@ impl Menu {
             }
             return false;
         }
+        if self.page=="campaign" && matches!(key,"ArrowLeft"|"ArrowRight"){
+            self.campaigns.adjust(&mut cfg.difficulty,key=="ArrowRight");
+            return false;
+        }
         if self.page == "load" && !matches!(key, "Escape" | "Enter" | "NumpadEnter") {
             self.saves.key(key, SHELL_LIST);
             return false;
@@ -568,7 +632,7 @@ impl Menu {
             }
             "Enter" | "NumpadEnter" => self.confirm_page(cfg),
             "ArrowUp" => {
-                if self.page == "maps" || self.page == "campaign" {
+                if self.page == "maps" {
                     self.maps.scroll(-1);
                 } else if self.page == "options" {
                     cfg.speed = cfg.speed.saturating_add(1).min(MAX_SPEED);
@@ -576,7 +640,7 @@ impl Menu {
                 false
             }
             "ArrowDown" => {
-                if self.page == "maps" || self.page == "campaign" {
+                if self.page == "maps" {
                     self.maps.scroll(1);
                 } else if self.page == "options" {
                     cfg.speed = cfg.speed.saturating_sub(1);
@@ -691,22 +755,14 @@ impl Menu {
                 }
                 _ => false,
             },
-            "campaign" => match row {
-                0 => {
-                    if self.maps.commit(cfg) {
-                        self.try_start(cfg, true)
-                    } else {
-                        false
-                    }
+            "campaign" => {
+                match row {
+                    0 => self.campaigns.switch(!self.campaigns.levels),
+                    8 => self.navigate_back(cfg),
+                    _ => {}
                 }
-                8 => {
-                    // Cancel must not keep the catalog on the campaign directory.
-                    self.maps.leave_campaign_browse();
-                    self.set_page("single");
-                    false
-                }
-                _ => false,
-            },
+                false
+            }
             "options" => match row {
                 0 => {
                     cfg.speed = cfg.speed.saturating_sub(1);
@@ -767,11 +823,8 @@ impl Menu {
                 false
             }
             "campaign" => {
-                if self.maps.commit(cfg) {
-                    self.try_start(cfg, true)
-                } else {
-                    false
-                }
+                self.campaigns.switch(true);
+                false
             }
             "main" => {
                 self.set_page("single");
@@ -803,6 +856,7 @@ impl Menu {
             }
             "load" => self.set_page("single"),
             "maps" => self.set_page("setup"),
+            "campaign" if self.campaigns.levels => self.campaigns.switch(false),
             "campaign" => {
                 self.maps.leave_campaign_browse();
                 self.set_page("single");
@@ -872,6 +926,7 @@ impl Menu {
         if self.page == "gallery" && page != "gallery" {
             self.gallery.abort();
         }
+        self.campaigns.switch(false);
         self.page = page;
         self.press_row = None;
         self.press_rail = false;
@@ -900,13 +955,9 @@ impl Menu {
         }
         cfg.map = name.to_string();
         cfg.campaign = campaign;
+        self.briefing_pending=campaign;
         sync_faction_from_setup(cfg);
         self.movie.stop();
-        // Campaign list keeps the immediate hand-off; skirmish setup plays ExitOut
-        // (hide preview + retract rail/mp) before the shell queues loading.
-        if campaign {
-            return true;
-        }
         // Missing slide sheets → safe direct entry (same fallback as page changes).
         if !self.skin.can_nav_anim() {
             return true;
@@ -941,6 +992,7 @@ impl Menu {
     }
 
     pub(crate) fn cancel_press(&mut self) {
+        self.campaigns.cancel_press();
         self.save_press = None;
         self.sound_press = None;
         self.press_row = None;
@@ -1063,7 +1115,7 @@ impl Menu {
 }
 
 fn page_has_preview(page: &str) -> bool {
-    page == "setup" || page == "maps" || page == "campaign"
+    page == "setup" || page == "maps"
 }
 
 fn occupancy(page: &str) -> [bool; BTN_ROWS] {
@@ -1219,7 +1271,7 @@ fn rail_rows<'a>(
             (1, "隨機地圖", false),
             (8, "取消", true),
         ],
-        "campaign" => vec![(0, "開始遊戲", true), (8, "上一頁", true)],
+        "campaign" => vec![(0, "選關", !maps.campaigns.is_empty()), (8, maps.caption("gui:back","上一頁"), true)],
         "load" => vec![
             (0, maps.caption("gui:load", "載入"), has_saves),
             (8, maps.caption("gui:back", "上一頁"), true),
@@ -1305,7 +1357,7 @@ fn hover_hint(
         ("setup", 8) => "返回單人遊戲".into(),
         ("maps", 0) => "套用目前選取的地圖".into(),
         ("maps", 8) => "取消並保留原地圖".into(),
-        ("campaign", 0) => "開始選取的戰役任務".into(),
+        ("campaign", 0) => "切換陣營與關卡選擇".into(),
         ("campaign", 8) => "返回單人遊戲".into(),
         ("options", 0) => format!("目前速度 {}，再減慢一檔", crate::config::speed_label(cfg.speed)),
         ("options", 1) => format!("目前速度 {}，再加快一檔", crate::config::speed_label(cfg.speed)),
@@ -1589,6 +1641,7 @@ mod tests {
             profile: "yuri".into(),
             map: "xmp29u2.map".into(),
             campaign: false,
+            difficulty: Default::default(),
             faction_pinned: false,
             faction: 0,
             speed: 6,
@@ -1997,6 +2050,56 @@ mod tests {
         menu.draw(&mut canvas, &cfg, (100, 100));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_campaign_path_is_shared_by_emblem_catalog_and_loading() {
+        let root = temp_root("scoped-campaign");
+        drop(open_yuri_lib(&root));
+        let body = map_campaign("Package");
+        let manifest = format!(
+            r#"{{"kind":"base","entries":[{{"path":"campaign/all01umd.map","size":{},"crc32":{}}}]}}"#,
+            body.len(), crc32fast::hash(body.as_bytes())
+        );
+        write_bytes(
+            &root.join("multimd.mix"),
+            &td_mix(&[
+                ("campaign/all01umd.map", body.as_bytes()),
+                ("campaign.json", manifest.as_bytes()),
+            ]),
+        );
+        write_bytes(&root.join("all01umd.map"), map_campaign("Loose").as_bytes());
+        write_bytes(&root.join("battlemd.ini"), b"[Battles]\n1=ALL1\n[ALL1]\nScenario=Campaign\\ALL01UMD.MAP\nCD=2\n");
+        let lib = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
+        let cfg = base_cfg(&root);
+        let menu = Menu::new(&lib, &cfg);
+        let entries = &menu.maps.campaigns;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "campaign/all01umd.map");
+        assert_eq!(lib.read(&entries[0].name).unwrap(), body.as_bytes());
+        let battle = campaign_catalog::battle_ini(&lib, "yuri");
+        assert_eq!(campaign_catalog::load_scheme(&battle, &entries[0].name), "SovietLoad");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn classic_campaign_uses_shell_coordinates_for_the_rail_and_slider() {
+        let root = temp_root("campaign-viewport");
+        write_bytes(&root.join("all01t.map"), map_campaign("ALL01").as_bytes());
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        cfg.profile = "ra2".into();
+        let mut menu = Menu::new(&lib, &cfg);
+        menu.page = "campaign";
+        let (x, y) = phys_of_logic(440, 518);
+        menu.pointer("down", x, y, &mut cfg, &lib);
+        menu.pointer("up", x, y, &mut cfg, &lib);
+        assert_eq!(cfg.difficulty, crate::config::Difficulty::Hard);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert!(menu.campaigns.levels);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+        assert!(!menu.campaigns.levels);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -53,6 +53,8 @@ pub(super) struct Diplomacy {
     /// Unlike player-relative sides, several distinct houses can share a team.
     house_links: BTreeSet<(u32, u32)>,
     player_house: Option<u32>,
+    ally_reveal: bool,
+    passive_houses: Vec<bool>,
     /// Additional campaign controllers are named house slots, never sides.
     controlled_houses: Vec<u32>,
     /// Per-side anger / preferred enemy (`NO_ANGER` = none). MakeEnemy sets; MakeAlly clears.
@@ -81,6 +83,8 @@ impl Default for Diplomacy {
             allies: BTreeSet::new(),
             house_links: BTreeSet::new(),
             player_house: None,
+            ally_reveal: false,
+            passive_houses: Vec::new(),
             controlled_houses: Vec::new(),
             anger: [NO_ANGER; SKIRMISH_SIDE_SLOTS],
             preferred_target: [0; SKIRMISH_SIDE_SLOTS],
@@ -285,7 +289,43 @@ impl Battle {
         links: impl IntoIterator<Item = (u32, u32)>,
     ) {
         self.diplomacy.player_house = player;
+        self.diplomacy.passive_houses.clear();
         self.diplomacy.house_links = links.into_iter().collect();
+    }
+
+    /// The map owner granting sight need not be a house the viewer controls.
+    pub fn configure_mission_sight(&mut self, enabled: bool, passive: impl IntoIterator<Item = u32>) {
+        let slots = &mut self.diplomacy.passive_houses;
+        slots.clear();
+        for slot in passive {
+            let i = slot as usize;
+            if i >= slots.len() {
+                slots.resize(i + 1, false);
+            }
+            slots[i] = true;
+        }
+        self.diplomacy.ally_reveal = enabled;
+    }
+
+    /// A source grants sight to its own house and, when enabled, the houses
+    /// it lists as allies. Only scenarios with no house binding need a side fallback.
+    #[inline]
+    pub fn mission_sight_from(&self, owner: Option<u32>) -> Option<bool> {
+        let viewer = self.viewer_house(SIDE_PLAYER)?;
+        let owner = owner?;
+        if self.diplomacy.passive_houses.get(owner as usize).copied().unwrap_or(false) {
+            return Some(false);
+        }
+        Some(owner == viewer || (self.diplomacy.ally_reveal
+            && self.diplomacy.house_links.contains(&(owner, viewer))))
+    }
+
+    #[inline]
+    pub fn mission_sight_at(&self, index: usize) -> Option<bool> {
+        if !self.campaign || index >= self.units.len() {
+            return None;
+        }
+        self.mission_sight_from(self.controlling_house(index))
     }
 
     /// Replace the additional command grants. A house may share a tactical
@@ -1374,6 +1414,28 @@ mod mission_control {
         }
         b.set_mission_controlled_houses([50, 20, 20]);
         b
+    }
+
+    #[test]
+    fn mission_sight_follows_the_source_declaration_independently_of_orders() {
+        let mut b = scene();
+        assert_eq!(b.mission_sight_at(0), Some(true));
+        assert_eq!(b.mission_sight_at(1), Some(false));
+        b.configure_mission_sight(true, [20]);
+        assert_eq!(b.mission_sight_at(1), Some(false));
+        b.configure_mission_sight(true, []);
+        assert_eq!(b.mission_sight_at(1), Some(true));
+        assert_eq!(b.mission_sight_at(2), Some(false));
+        assert_eq!(b.mission_sight_at(6), Some(false));
+        assert!(b.player_controls(7));
+        b.set_house_alliance(30, 10, true);
+        assert_eq!(b.mission_sight_at(2), Some(true));
+        b.set_house_alliance(30, 10, false);
+        assert_eq!(b.mission_sight_at(2), Some(false));
+        b.assign_mission_house(3, 10);
+        assert_eq!(b.mission_sight_at(2), Some(true));
+        b.set_campaign(false);
+        assert_eq!(b.mission_sight_at(2), None);
     }
 
     #[test]

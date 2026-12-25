@@ -21,6 +21,7 @@ pub struct Image {
     pub pixels: Vec<u8>,
     // Optional material plane. Empty for ordinary terrain and UI sprites.
     material: Vec<u8>,
+    coverage: Box<[(u16, u16)]>,
     /// Exclusive bottom of the posed model relative to its pivot. Independent
     /// of canvas padding, transparent pixels and the separate ground shadow.
     pub(crate) model_top: i32,
@@ -36,7 +37,29 @@ impl Image {
         if pixels.len() != need {
             pixels.resize(need, 0);
         }
-        Self { w, h, pixels, material: Vec::new(), model_bottom: None, model_top: 0, shp_bottom: None, relief: None }
+        Self { w, h, pixels, coverage: Box::default(), material: Vec::new(), model_bottom: None, model_top: 0, shp_bottom: None, relief: None }
+    }
+
+    /// Index the nontransparent extent only after the sprite is finalized.
+    /// Holes inside each interval still use the ordinary per-pixel alpha test.
+    pub(crate) fn index_coverage(&mut self) {
+        if self.w == 0 || self.w > u16::MAX as usize {
+            return;
+        }
+        self.coverage = self.pixels.chunks_exact(self.w * 4).map(|row| {
+            let mut pixels = row.chunks_exact(4);
+            let Some(left) = pixels.position(|p| p[3] != 0) else { return (0, 0) };
+            let end = pixels.rposition(|p| p[3] != 0).map_or(left + 1, |i| left + i + 2);
+            (left as u16, end as u16)
+        }).collect();
+    }
+
+    #[inline]
+    pub(crate) fn covered_span(&self, row: usize, start: usize, end: usize) -> (usize, usize) {
+        match self.coverage.get(row) {
+            Some(&(left, right)) => (start.max(left as usize), end.min(right as usize)),
+            None => (start, end),
+        }
     }
 
     pub(crate) fn mark_unlit(&mut self, x: usize, y: usize, unlit: bool) {
@@ -68,7 +91,7 @@ impl Image {
     }
 
     pub(crate) fn storage_bytes(&self) -> usize {
-        self.pixels.len() + self.material.len() + self.relief.as_ref().map_or(0, |r| r.bytes())
+        self.pixels.len() + self.material.len() + std::mem::size_of_val(&*self.coverage) + self.relief.as_ref().map_or(0, |r| r.bytes())
     }
 
     pub(crate) fn with_normals(mut self, material: Vec<u8>) -> Self {
@@ -233,9 +256,11 @@ impl Canvas {
         for row in 0..(dst_y1 - dst_y0) {
             let sy = (src_y0 + row) as usize;
             let dy = (dst_y0 + row) as usize;
-            let src_off = (sy * img.w + src_x0 as usize) * 4;
-            let dst_off = (dy * self.w + dst_x0 as usize) * 4;
-            let bytes = (copy_w as usize) * 4;
+            let (left, right) = img.covered_span(sy, src_x0 as usize, (src_x0 + copy_w) as usize);
+            if left >= right { continue; }
+            let src_off = (sy * img.w + left) * 4;
+            let dst_off = (dy * self.w + dst_x0 as usize + (left - src_x0 as usize)) * 4;
+            let bytes = (right - left) * 4;
             let src_row = &img.pixels[src_off..src_off + bytes];
             let src_row = match mask.as_deref_mut() {
                 Some(mask) => mask.visible_row(src_off, src_row),
@@ -654,6 +679,26 @@ mod tests {
             c.pixels[i + 2],
             c.pixels[i + 3],
         ]
+    }
+
+    #[test]
+    fn indexed_transparency_preserves_empty_rows_single_pixels_and_clipped_edges() {
+        let mut image = Image::new(7, 4, vec![]);
+        for (i, alpha) in [(7, 255), (10, 128), (13, 1), (19, 255), (21, 33), (26, 128)] {
+            image.pixels[i * 4..i * 4 + 4].copy_from_slice(&[160, 100, 77, alpha]);
+        }
+        let mut indexed = image.clone();
+        indexed.index_coverage();
+        assert_eq!(&*indexed.coverage, &[(0, 0), (0, 7), (5, 6), (0, 6)]);
+        for x in [-5, -1, 0, 1277] {
+            for y in [-2, 0, 958] {
+                let mut a = Canvas::new();
+                let mut b = Canvas::new();
+                a.blit_gain(&image, x, y, [3700, 4100, 2000]);
+                b.blit_gain(&indexed, x, y, [3700, 4100, 2000]);
+                assert!(a.pixels == b.pixels);
+            }
+        }
     }
 
     #[test]

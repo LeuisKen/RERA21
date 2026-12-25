@@ -174,6 +174,7 @@ pub(super) fn record_door_plan(
 
 /// Borrowed inputs for one factory door sandwich blit.
 pub(super) struct DoorBlit<'a> {
+    pub light: crate::lighting::FrameLight<'a>,
     pub land: &'a crate::terrain::Terrain,
     pub units: &'a [UnitDto],
     pub poses: &'a [Pose],
@@ -195,7 +196,7 @@ pub(super) fn blit_factory_door_sandwich(
     walls: &mut crate::canvas::depth::Walls,
     ctx: DoorBlit<'_>,
 ) -> bool {
-    let light = crate::lighting::FrameLight::new(ctx.session);
+    let light = ctx.light;
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
     let time = (ctx.tick, ctx.plan.elapsed);
     let owner = art.unit_owner(ctx.session, ctx.factory);

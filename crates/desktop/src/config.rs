@@ -298,6 +298,20 @@ pub fn faction_for_country(country: u8) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Difficulty {
+    Easy,
+    #[default]
+    Normal,
+    Hard,
+}
+
+impl Difficulty {
+    pub fn key(self) -> &'static str {
+        match self { Self::Easy=>"easy", Self::Normal=>"normal", Self::Hard=>"hard" }
+    }
+}
+
 /// Parsed launch configuration for the desktop shell.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
@@ -305,6 +319,7 @@ pub struct Config {
     pub profile: String,
     pub map: String,
     pub campaign: bool,
+    pub difficulty: Difficulty,
     pub faction: u8,
     /// Explicit start options and restored games take priority over campaign metadata.
     pub faction_pinned: bool,
@@ -320,7 +335,11 @@ pub struct Config {
 impl Config {
     /// Parse process arguments and asset roots (`--assets` / `RERA21_ASSETS` / defaults).
     pub fn parse() -> Result<Self, String> {
-        parse_from(env::args().skip(1), env::var_os("RERA21_ASSETS"))
+        parse_with_profile(
+            env::args().skip(1),
+            env::var_os("RERA21_ASSETS"),
+            env::var("RERA21_PROFILE").ok().as_deref(),
+        )
     }
 
     /// Match identity seed: recorded `setup.seed`, else CRC32 of the trimmed map name.
@@ -342,11 +361,20 @@ impl Config {
     }
 }
 
+#[cfg(test)]
 fn parse_from(
     args: impl IntoIterator<Item = String>,
     assets_env: Option<std::ffi::OsString>,
 ) -> Result<Config, String> {
-    let mut profile = DEFAULT_PROFILE.to_string();
+    parse_with_profile(args, assets_env, None)
+}
+
+fn parse_with_profile(
+    args: impl IntoIterator<Item = String>,
+    assets_env: Option<std::ffi::OsString>,
+    profile_env: Option<&str>,
+) -> Result<Config, String> {
+    let mut profile = None;
     let mut map = None;
     let mut campaign = false;
     let mut requested_faction = None;
@@ -386,10 +414,10 @@ fn parse_from(
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing --profile value".to_string())?;
-                profile = parse_profile(value)?;
+                profile = Some(parse_profile(value)?);
             }
             flag if flag.starts_with("--profile=") => {
-                profile = parse_profile(&flag["--profile=".len()..])?;
+                profile = Some(parse_profile(&flag["--profile=".len()..])?);
             }
             "--map" => {
                 i += 1;
@@ -478,6 +506,10 @@ fn parse_from(
     if offscreen && frames.unwrap_or(0) == 0 {
         return Err("--offscreen requires a positive --frames count".into());
     }
+    let profile = match profile {
+        Some(explicit) => explicit,
+        None => parse_profile(profile_env.unwrap_or(DEFAULT_PROFILE))?,
+    };
     let roots = resolve_roots(&assets, assets_env)?;
     let faction = requested_faction.unwrap_or(DEFAULT_FACTION);
     let max_faction = max_faction_for_profile(&profile);
@@ -495,6 +527,7 @@ fn parse_from(
         profile,
         map,
         campaign,
+        difficulty: Difficulty::Normal,
         faction,
         faction_pinned: requested_faction.is_some(),
         speed,
@@ -626,7 +659,7 @@ rera21-desktop — native Red Alert 2 / Yuri's Revenge shell
 
 Options:
   --assets DIR          Asset root (repeatable). Overrides RERA21_ASSETS.
-  --profile yuri|ra2    Rules pack (default: yuri)
+  --profile yuri|ra2    Rules pack (overrides RERA21_PROFILE, default yuri)
   --map NAME            Map file (default: {yuri_map} for yuri, {ra2_map} for ra2)
   --campaign            Treat map as a campaign mission
   --direct              Skip the menu and start immediately
@@ -665,6 +698,21 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn bundle_profile_is_a_default_and_cli_has_priority() {
+        let root = temp_dir("profile");
+        let parse = |flags: &[&str], profile| {
+            parse_with_profile(args(flags), Some(root.clone().into_os_string()), profile)
+        };
+        let classic = parse(&[], Some("ra2")).unwrap();
+        assert_eq!(classic.profile, "ra2");
+        assert_eq!(classic.map, default_map_for_profile("ra2"));
+        assert_eq!(parse(&[], None).unwrap().profile, "yuri");
+        assert_eq!(parse(&["--profile", "yuri"], Some("ra2")).unwrap().profile, "yuri");
+        assert_eq!(parse(&["--profile=ra2"], Some("invalid")).unwrap().profile, "ra2");
+        assert!(parse(&[], Some("invalid")).is_err());
     }
 
     #[test]
