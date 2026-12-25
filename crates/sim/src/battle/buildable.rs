@@ -70,11 +70,12 @@ impl Battle {
         if ore {
             return false;
         }
-        let land = self
+        // Foundations need flat ground. Vehicles may still cross the ramp.
+        let (land, ramp) = self
             .terrain_grid()
             .and_then(|g| g.get(x, y))
-            .map_or(LandKind::Clear, |cell| cell.land);
-        self.construction.permitted & (1 << land as u8) != 0
+            .map_or((LandKind::Clear, 0), |cell| (cell.land, cell.ramp));
+        ramp == 0 && self.construction.permitted & (1 << land as u8) != 0
     }
 }
 
@@ -100,5 +101,42 @@ mod tests {
         b.set_buildable_land(LandKind::Clear, false);
         assert!(!b.can_build(0, 0, 1, 1));
         assert!(b.can_place(0, 0, 1, 1));
+    }
+
+    #[test]
+    fn a_single_ramp_cell_rejects_new_foundations_but_not_map_objects_or_movement() {
+        use crate::battle::{KIND_BASE, KIND_TANK, SIDE_PLAYER, Unit};
+        use crate::map::terrain::Grid;
+        let unit = |id, x, y, kind| Unit {
+            id,
+            side: SIDE_PLAYER,
+            x,
+            y,
+            hp: 100,
+            kind,
+        };
+        let mut b = Battle::new(
+            12,
+            12,
+            alloc::vec![unit(1, 3, 3, KIND_TANK), unit(2, 8, 8, KIND_BASE)],
+            alloc::vec![false; 144],
+        );
+        let grid = Grid::from_surface(12, 12, &[13; 144], &[0; 144]).unwrap();
+        assert!(b.bind_terrain(grid));
+        b.set_campaign(true);
+        assert!(b.can_build(4, 4, 2, 2));
+        assert!(b.can_unfold(SIDE_PLAYER, 1, 4, 4));
+        for (x, y) in [(5, 5), (9, 9)] {
+            b.terrain_grid_mut().unwrap().get_mut(x, y).unwrap().ramp = 1;
+        }
+
+        assert!(!b.can_build(4, 4, 2, 2));
+        assert!(!b.placement_cell_clear(5, 5, false, |_| false));
+        assert!(!b.can_unfold(SIDE_PLAYER, 1, 4, 4));
+        assert!(!b.morph_unit(1, 2, 2, KIND_BASE, 100, 4, 4));
+        assert!(b.can_unfold(SIDE_PLAYER, 1, 3, 3));
+
+        assert!(b.can_place(5, 5, 1, 1));
+        assert!(b.reserve_structure(2, 2, 2));
     }
 }
