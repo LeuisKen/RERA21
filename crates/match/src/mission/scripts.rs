@@ -5165,6 +5165,8 @@ mod tests {
         battle.configure_mission_sight(false, [7]);
         battle.assign_mission_house(10, 7);
         assert!(battle.configure_quarters(10, quarters_building(2)));
+        // Civilian buildings are authored with Insignificant=yes.
+        assert!(battle.set_ignore_auto(10, true));
         for id in 1..=members {
             teams.attach(group, id);
         }
