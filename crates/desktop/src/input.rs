@@ -555,12 +555,14 @@ impl Input {
         let ids = self.selected.as_slice();
         let civilian = t.side == SIDE_NEUTRAL;
         if !ids.is_empty() {
-            if t.kind == KIND_VEHICLE && !self.is_hostile(t.side)
+            if t.kind == KIND_VEHICLE
+                && !self.is_hostile(t.side)
                 && session.can_sonic_rescue(ids, t.id)
             {
                 return TargetAction::Rescue;
             }
-            if ids.len() > 1 && (t.kind == KIND_BASE || civilian || self.is_hostile(t.side))
+            if ids.len() > 1
+                && (t.kind == KIND_BASE || civilian || self.is_hostile(t.side))
                 && let Some(action) = session.group_pointer(ids, t.id)
             {
                 use crate::cursor::Icon;
@@ -3629,16 +3631,26 @@ mod tests {
         });
         let mut session = BattleSession::new();
         let state = session.handle(&serde_json::to_vec(&body).unwrap());
-        let BattleResponse::State { units, .. } = &state else { panic!("{state:?}") };
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("{state:?}")
+        };
         let poses = [pose(3, 300, 100), pose(4, 300, 200), pose(5, 300, 300)];
         let icon = |ids: &[u32], id: u32| {
-            let input = Input { selected: ids.to_vec(), ..Default::default() };
-            input.target_action(units.iter().find(|u| u.id == id).unwrap(), &session, None).icon()
+            let input = Input {
+                selected: ids.to_vec(),
+                ..Default::default()
+            };
+            input
+                .target_action(units.iter().find(|u| u.id == id).unwrap(), &session, None)
+                .icon()
         };
         // The gun, the unarmed van, both together, and no selection.
         for (id, icons) in [
             (3, [Icon::Attack, Icon::Select, Icon::Attack, Icon::Select]),
-            (4, [Icon::Blocked, Icon::Select, Icon::Blocked, Icon::Select]),
+            (
+                4,
+                [Icon::Blocked, Icon::Select, Icon::Blocked, Icon::Select],
+            ),
             (5, [Icon::Attack, Icon::Blocked, Icon::Attack, Icon::Arrow]),
         ] {
             let groups: [&[u32]; 4] = [&[1], &[2], &[1, 2], &[]];
@@ -3649,28 +3661,62 @@ mod tests {
         let click = |input: &mut Input, y, chase| {
             input.down(300, y);
             input.release_gated(
-                300, y, chase, chase, &state, &poses, Some((5, 6)), Some(&session), &|_, _| true,
+                300,
+                y,
+                chase,
+                chase,
+                &state,
+                &poses,
+                Some((5, 6)),
+                Some(&session),
+                &|_, _| true,
             )
         };
         for chase in [false, true] {
-            let mut input = Input { selected: vec![1], ..Default::default() };
+            let mut input = Input {
+                selected: vec![1],
+                ..Default::default()
+            };
             let order = click(&mut input, 100, chase);
-            assert!(matches!(&order, Some(Request::GroupTarget { ids, target: 3 }) if ids == &[1]), "{order:?}");
+            assert!(
+                matches!(&order, Some(Request::GroupTarget { ids, target: 3 }) if ids == &[1]),
+                "{order:?}"
+            );
             assert_eq!((input.selected, input.inspected), (vec![1], None));
         }
-        let mut input = Input { selected: vec![2], ..Default::default() };
+        let mut input = Input {
+            selected: vec![2],
+            ..Default::default()
+        };
         assert!(click(&mut input, 100, false).is_none());
         assert_eq!((input.selected, input.inspected), (vec![], Some(3)));
-        let mut input = Input { selected: vec![2], ..Default::default() };
-        assert!(matches!(click(&mut input, 300, false), Some(Request::Move { ids, .. }) if ids == [2]));
+        let mut input = Input {
+            selected: vec![2],
+            ..Default::default()
+        };
+        assert!(
+            matches!(click(&mut input, 300, false), Some(Request::Move { ids, .. }) if ids == [2])
+        );
         let mut input = Input::default();
         assert!(click(&mut input, 300, false).is_none());
         assert_eq!(input.inspected, None);
 
-        session.dispatch(Request::GroupTarget { ids: vec![1], target: 3 });
-        assert_eq!(session.player_order_target(1), Some(OrderTarget::Attack { target: 3 }));
-        session.dispatch(Request::GroupTarget { ids: vec![1], target: 4 });
-        assert!(matches!(session.player_order_target(1), Some(OrderTarget::Move { .. })));
+        session.dispatch(Request::GroupTarget {
+            ids: vec![1],
+            target: 3,
+        });
+        assert_eq!(
+            session.player_order_target(1),
+            Some(OrderTarget::Attack { target: 3 })
+        );
+        session.dispatch(Request::GroupTarget {
+            ids: vec![1],
+            target: 4,
+        });
+        assert!(matches!(
+            session.player_order_target(1),
+            Some(OrderTarget::Move { .. })
+        ));
     }
 
     #[test]

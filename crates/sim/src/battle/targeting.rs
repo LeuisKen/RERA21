@@ -207,9 +207,9 @@ impl Battle {
         {
             return true;
         }
-        if self.campaign {
-            // Display-side hints cannot identify a scenario house or its
-            // current treaties. Unbound actors use the legacy side relation.
+        if self.campaign || self.units[attacker].side == super::SIDE_NEUTRAL {
+            // Display-side hints cannot identify a scenario house, a map owner
+            // or their current treaties. Unbound actors use the side relation.
             return self.hostile_contact(attacker, candidate);
         }
         self.targeting_side_ok(attacker, self.units[candidate].side, side_filter)

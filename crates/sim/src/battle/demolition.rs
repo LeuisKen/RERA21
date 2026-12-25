@@ -1134,7 +1134,10 @@ mod tests {
         assert!(!b.demolish(1, 7), "ally building");
         assert!(!b.demolish(1, 99), "missing target");
         assert!(!b.demolish(99, 3), "missing planter");
-        assert!(b.demolish(1, 4), "a structure without quarters takes charges too");
+        assert!(
+            b.demolish(1, 4),
+            "a structure without quarters takes charges too"
+        );
 
         // Ordinary attack must not latch onto neutrals.
         b.attack(&[1], 3);

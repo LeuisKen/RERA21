@@ -918,7 +918,8 @@ impl Battle {
             let victim = self.units.get(index)?;
             if victim.hp <= 0 { continue; }
             if (victim.x, victim.y) != (x, y)
-                || !(self.hostile(self.units[ui].side, victim.side) || self.civilian_contact(ui, index))
+                || !(self.hostile(self.units[ui].side, victim.side)
+                    || self.civilian_contact(ui, index))
                 || self.agents[index].mobility == MOBILITY_FLY
                 || self.agents[index].motion.bridge_fall != 0
                 || !self.can_roll_over(source, index)
@@ -1407,11 +1408,16 @@ mod tests {
     #[test]
     fn a_hull_rolls_over_civilians_but_not_over_an_allied_map_owner() {
         for allied in [false, true] {
-            let mut b = Battle::new(5, 1, vec![
-                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-                u(2, crate::battle::SIDE_NEUTRAL, KIND_INFANTRY, 2, 0),
-                u(3, SIDE_ENEMY, KIND_TANK, 4, 0),
-            ], open_map(5, 1));
+            let mut b = Battle::new(
+                5,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, crate::battle::SIDE_NEUTRAL, KIND_INFANTRY, 2, 0),
+                    u(3, SIDE_ENEMY, KIND_TANK, 4, 0),
+                ],
+                open_map(5, 1),
+            );
             assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
             assert!(b.configure_locomotor(1, LocomotorKind::Drive));
             assert!(b.configure_loco_flags(1, true, false, false, false, false));

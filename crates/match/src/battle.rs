@@ -2106,15 +2106,18 @@ impl BattleSession {
 
     /// Scenery with `Selectable=no` can be a target but never an inspected object.
     pub fn inspectable(&self, target: u32) -> bool {
-        self.rules.as_ref()
+        self.rules
+            .as_ref()
             .and_then(|rules| techno_for(&self.unit_meta, rules, target))
             .is_none_or(|techno| techno.marquee != Some(false))
     }
 
     pub fn mobile_selection(&self, ids: &[u32]) -> bool {
-        self.battle.as_ref().is_some_and(|b| ids.iter().any(|&id| {
-            unit_by_sorted_id(b.units(), id).is_some_and(|u| u.kind != KIND_BASE && u.hp > 0)
-        }))
+        self.battle.as_ref().is_some_and(|b| {
+            ids.iter().any(|&id| {
+                unit_by_sorted_id(b.units(), id).is_some_and(|u| u.kind != KIND_BASE && u.hp > 0)
+            })
+        })
     }
 
     pub fn boarding_approach(&self, ids: &[u32], target: u32) -> bool {
@@ -2996,7 +2999,9 @@ impl BattleSession {
         if !req.campaign {
             // Every skirmish seat starts allied with this one of the passive
             // map owners. The other stays open to direct attacks.
-            for (id, _) in req.owners.iter()
+            for (id, _) in req
+                .owners
+                .iter()
                 .filter(|(_, owner)| owner.trim().eq_ignore_ascii_case("Special"))
             {
                 if let Ok(id) = id.parse() {
@@ -3107,10 +3112,15 @@ impl BattleSession {
             prepared.scenario_hunt(&hunters);
         }
         if let Some(rules) = rules.as_ref() {
-            if req.campaign {
-                for &id in &req.area_guarding {
+            for &id in &req.area_guarding {
+                if req.campaign
+                    || unit_by_sorted_id(prepared.units(), id)
+                        .is_some_and(|unit| unit.side == SIDE_NEUTRAL)
+                {
                     prepared.scenario_area_guard(id);
                 }
+            }
+            if req.campaign {
                 for &id in &req.sticky {
                     prepared.scenario_sticky(id);
                 }

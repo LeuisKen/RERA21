@@ -4784,7 +4784,10 @@ mod tests {
                     ("5", "STRONG"),
                 ],
             ),
-            ("BuildingTypes", &[("0", "GAGAP"), ("1", "SHED"), ("2", "PLANT")]),
+            (
+                "BuildingTypes",
+                &[("0", "GAGAP"), ("1", "SHED"), ("2", "PLANT")],
+            ),
             ("PLANT", &[("ImmuneToPsionics", "no")]),
             (
                 "YURI",
@@ -4905,7 +4908,10 @@ mod tests {
         assert!(gap.special.powered);
         assert!(gap.special.immune);
         assert_eq!(gap.special.capacity, 0);
-        assert!(rules.get("SHED").unwrap().special.immune, "structures default to immune");
+        assert!(
+            rules.get("SHED").unwrap().special.immune,
+            "structures default to immune"
+        );
         assert!(!rules.get("PLANT").unwrap().special.immune);
         assert!(!rules.get("GI").unwrap().special.immune);
     }

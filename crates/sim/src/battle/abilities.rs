@@ -1032,7 +1032,7 @@ impl Battle {
         if attacker == target {
             return false;
         }
-        if self.units[target].side == SIDE_NEUTRAL {
+        if self.units[target].side == SIDE_NEUTRAL && !self.hostile_contact(attacker, target) {
             return false;
         }
         let aid = self.units[attacker].id;

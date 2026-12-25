@@ -582,6 +582,8 @@ enum ExplicitFire {
     Forced(u8),
     /// Ordinary orders from an additional controller use live house relations.
     Shared,
+    /// Return fire at a map unit, which no automatic search may pick.
+    Answer,
 }
 
 #[derive(Clone, Debug)]
@@ -3090,10 +3092,12 @@ impl Battle {
             return;
         }
         // Frenzy overrides passive house orders for its duration.
-        if matches!(self.units[ui].side, SIDE_ALLY | SIDE_NEUTRAL)
-            && !(self.campaign && self.units[ui].side == SIDE_ALLY && self.controlling_house(ui).is_some())
-            && !self.is_berserk(self.units[ui].id)
-        {
+        let passive = match self.units[ui].side {
+            SIDE_ALLY => !self.campaign || self.controlling_house(ui).is_none(),
+            SIDE_NEUTRAL => !self.map_owner_fights(ui),
+            _ => false,
+        };
+        if passive && !self.is_berserk(self.units[ui].id) {
             return;
         }
         // Delivering factory products skip opportunity / ordered fire.

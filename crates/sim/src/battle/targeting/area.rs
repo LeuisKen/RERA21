@@ -103,7 +103,7 @@ impl Battle {
         } else if let Order::Guard { target } = agent.order {
             if !self.index_of(target).is_some_and(|ti| {
                 self.units[ti].hp > 0
-                    && self.combat_may_target(i, ti)
+                    && (self.combat_may_target(i, ti) || self.answers_fire(i, ti))
                     && self.tracked_target_visible(i, ti)
                     && self.can_engage_target(i, ti)
             }) {

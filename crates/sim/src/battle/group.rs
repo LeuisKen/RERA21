@@ -80,7 +80,10 @@ impl Battle {
     /// Whether the unit carries any weapon, usable against the target or not.
     fn armed(&self, ui: usize) -> bool {
         self.agents[ui].special.engineer
-            || self.agents[ui].spec.as_ref().is_none_or(|s| s.targets != 0 || s.secondary.is_some())
+            || self.agents[ui]
+                .spec
+                .as_ref()
+                .is_none_or(|s| s.targets != 0 || s.secondary.is_some())
     }
 
     pub(super) fn directed_fire(&self, ui: usize, ti: usize) -> bool {
@@ -94,7 +97,16 @@ impl Battle {
                     self.units[ui].side == self.units[hi].side && self.wing_designation(hi, ti)
                 });
         }
-        self.forced_designation(ui, ti)
+        self.forced_designation(ui, ti) || self.answers_fire(ui, ti)
+    }
+
+    /// Return fire names one attacker. It never extends to its neighbors.
+    pub(super) fn answers_fire(&self, ui: usize, ti: usize) -> bool {
+        self.agents[ui].explicit_fire == Some(super::ExplicitFire::Answer)
+            && self.units[ti].side == SIDE_NEUTRAL
+            && self.units[ti].hp > 0
+            && matches!(self.agents[ui].order, Order::Attack { target } | Order::Guard { target }
+                if target == self.units[ti].id)
     }
 
     pub(super) fn forced_designation(&self, ui: usize, ti: usize) -> bool {
@@ -366,14 +378,19 @@ mod tests {
     }
 
     fn civilians() -> Battle {
-        let mut b = Battle::new(16, 8, vec![
-            unit(1, KIND_TANK, SIDE_PLAYER, 2, 2),
-            unit(2, KIND_INFANTRY, SIDE_PLAYER, 2, 4),
-            unit(3, KIND_TANK, SIDE_NEUTRAL, 4, 2),
-            unit(4, KIND_INFANTRY, SIDE_NEUTRAL, 4, 4),
-            unit(5, KIND_BASE, SIDE_NEUTRAL, 6, 6),
-            unit(6, KIND_TANK, SIDE_ENEMY, 15, 7),
-        ], vec![false; 128]);
+        let mut b = Battle::new(
+            16,
+            8,
+            vec![
+                unit(1, KIND_TANK, SIDE_PLAYER, 2, 2),
+                unit(2, KIND_INFANTRY, SIDE_PLAYER, 2, 4),
+                unit(3, KIND_TANK, SIDE_NEUTRAL, 4, 2),
+                unit(4, KIND_INFANTRY, SIDE_NEUTRAL, 4, 4),
+                unit(5, KIND_BASE, SIDE_NEUTRAL, 6, 6),
+                unit(6, KIND_TANK, SIDE_ENEMY, 15, 7),
+            ],
+            vec![false; 128],
+        );
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
         b
     }
@@ -399,10 +416,17 @@ mod tests {
                 b.tick();
             }
             // The permission ends with the victim. Its neighbors stay safe.
-            assert!(b.index_of(target).is_none_or(|i| b.units[i].hp <= 0), "{target}");
+            assert!(
+                b.index_of(target).is_none_or(|i| b.units[i].hp <= 0),
+                "{target}"
+            );
             assert_eq!(b.agents[0].order, Order::Idle);
             for other in [3, 4, 5].into_iter().filter(|&id| id != target) {
-                assert_eq!(b.units[b.index_of(other).unwrap()].hp, 100, "{target} {other}");
+                assert_eq!(
+                    b.units[b.index_of(other).unwrap()].hp,
+                    100,
+                    "{target} {other}"
+                );
             }
         }
     }
@@ -411,8 +435,15 @@ mod tests {
     fn an_unarmed_member_inspects_and_an_unsuited_weapon_approaches_a_map_object() {
         use crate::battle::{TARGETS_AIR, UnitSpec};
         let spec = |targets| UnitSpec {
-            max_hp: 100, targets, range_256: 768, damage: 6, rof: 5, speed: 4,
-            armor: 0, verses: [1000; 11], secondary: None,
+            max_hp: 100,
+            targets,
+            range_256: 768,
+            damage: 6,
+            rof: 5,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
         };
         for target in [3, 4, 5] {
             let mut b = civilians();
@@ -443,12 +474,22 @@ mod tests {
     #[test]
     fn a_bridge_hut_refuses_guns_and_an_idle_engineer_differently() {
         let mut b = civilians();
-        assert!(b.configure_quarters(5, Quarters { bridge_repair_hut: true, ..Quarters::default() }));
+        assert!(b.configure_quarters(
+            5,
+            Quarters {
+                bridge_repair_hut: true,
+                ..Quarters::default()
+            }
+        ));
         assert_eq!(b.group_pointer(&[1], 5), Some(MemberAction::Approach));
         assert!(!b.can_force_attack(&[1], 5));
         b.agents[1].special.engineer = true;
         assert!(b.engineer_service_site(5));
-        assert_eq!(b.group_pointer(&[2], 5), None, "a lone refusal has no recipient");
+        assert_eq!(
+            b.group_pointer(&[2], 5),
+            None,
+            "a lone refusal has no recipient"
+        );
         assert_eq!(b.group_pointer(&[1, 2], 5), Some(MemberAction::NoEnter));
         // An ordinary civilian structure offers an engineer no service.
         assert!(b.configure_quarters(5, Quarters::default()));
