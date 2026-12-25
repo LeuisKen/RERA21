@@ -457,8 +457,7 @@ impl Library {
     }
 
     fn settings_directory() -> std::io::Result<PathBuf> {
-        std::env::var_os("RERA21_CONFIG_DIR").map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/rera21")))
+        crate::settings::directory()
             .ok_or_else(|| std::io::Error::other("Missing settings folder"))
     }
 

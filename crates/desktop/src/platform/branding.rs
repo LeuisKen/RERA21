@@ -6,7 +6,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize};
 use rera21_assets::ini::Ini;
-use std::path::PathBuf;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -21,9 +20,7 @@ fn classic_preference(bytes: &[u8]) -> bool {
 }
 
 fn application_icon(game: &Game) -> Option<objc2::rc::Retained<NSImage>> {
-    let dir = std::env::var_os("RERA21_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/rera21")));
+    let dir = crate::settings::directory();
     let decode = |data: &[u8]| {
         NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(data))
             .filter(|image| image.isValid())
