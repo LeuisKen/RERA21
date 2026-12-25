@@ -14,6 +14,8 @@ struct Face {
     source: Vec<u8>,
     pitch: usize,
     height: usize,
+    /// Distance between baselines. It exceeds the glyph rows by the leading.
+    line: usize,
     stride: usize,
 }
 
@@ -27,6 +29,7 @@ impl Face {
         };
         let pitch = field(8)?;
         let height = field(12)?;
+        let line = field(16)?;
         let count = field(20)?;
         let stride = field(24)?;
         if !(1..=32).contains(&pitch) || !(1..=255).contains(&height) || stride < 1 + pitch * height
@@ -42,6 +45,7 @@ impl Face {
             source,
             pitch,
             height,
+            line,
             stride,
         })
     }
@@ -107,6 +111,10 @@ impl GameFont {
 
     pub(super) fn height(&self) -> i32 {
         self.face.height as i32
+    }
+
+    pub(super) fn line_height(&self) -> i32 {
+        self.face.line as i32
     }
 
     /// Width includes the final tracking pixel, including for right-aligned digits.

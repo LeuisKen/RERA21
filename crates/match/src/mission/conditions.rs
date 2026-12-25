@@ -183,7 +183,7 @@ impl Mission {
                 let id = ev.param.max(0) as u32;
                 !self.locals.get(&id).copied().unwrap_or(false)
             }
-            14 => self.timer_expire_pulse,
+            14 => self.countdown.expired(tick),
             9 => self.house_population_cleared(ev.param, PopCheck::Units),
             10 => self.house_population_cleared(ev.param, PopCheck::Buildings),
             11 => self.house_population_cleared(ev.param, PopCheck::All),

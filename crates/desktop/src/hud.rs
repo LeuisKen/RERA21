@@ -763,10 +763,7 @@ impl Hud {
             catch_all: true,
         });
 
-        if let Some((session, _)) = owners {
-            self.draw_tactical_timers(c, session);
-        }
-        self.draw_mission_timer(c, mission.as_deref());
+        self.draw_tactical_timers(c, owners, mission.as_deref());
         if self.paused && !self.menu {
             c.text("PAUSED", 24, 24, 18, COLOR_GOLD);
         }
@@ -1959,15 +1956,6 @@ impl Hud {
         draw_cameo_placeholder(c, type_id, x, y, cw, ch);
     }
 
-    fn draw_mission_timer(&self, c:&mut Canvas, mission:Option<&MissionStatus>){
-        let Some(m)=mission else {return};
-        let Some(seconds)=m.timer_seconds else {return};
-        let raw=m.timer_label.as_deref().unwrap_or("TIMER");
-        let name=self.panel_text(&raw.to_ascii_lowercase(),raw);
-        let clock=format!("{name} {}",format_timer_secs(seconds));
-        crate::menu::font::label_wrap(c,&clock,16, self.notice_height().max(48),BATTLE_W-32,CANVAS_H-160,12,COLOR_GOLD);
-    }
-
     pub(crate) fn battle_alert(&mut self, kind: BattleAlert, x: i32, y: i32, tick: u32) -> bool {
         self.radar_events.notify(kind as u8, x, y, tick)
     }
@@ -2444,12 +2432,6 @@ fn compact_time(seconds: u32) -> String {
     } else {
         format!("{m}:{:02}", s)
     }
-}
-
-fn format_timer_secs(secs: u32) -> String {
-    let m = secs / 60;
-    let s = secs % 60;
-    format!("{m}:{:02}", s)
 }
 
 fn text_width(s: &str, size: u32) -> i32 {
@@ -3248,20 +3230,23 @@ mod tests {
         hud.post_mission_texts(Some(&mission));
         hud.advance_notices();
         hud.draw_notices(&mut c);
-        hud.draw_mission_timer(&mut c,Some(&mission));
+        hud.draw_tactical_timers(&mut c, None, Some(&mission));
         let mut overlay = crate::menu::font::Overlay::new(1280, 960);
         overlay.update(&c.labels);
         let frame = overlay.capture(&c);
-        let mut lines = 0;
-        let mut timer = false;
-        for row in frame.pixels.chunks_exact(frame.w * 4) {
+        let bar = crate::game::BAR_Y0 as usize;
+        let (mut message, mut timer) = (0, 0);
+        for (y, row) in frame.pixels.chunks_exact(frame.w * 4).enumerate() {
             assert!(row[BATTLE_W as usize * 4..].chunks_exact(4).all(|p| p[..3] == [0; 3]));
-            if row.chunks_exact(4).any(|p| p[2] > 125) {
-                lines += 1;
+            // The countdown is written in the player's color on the bottom edge.
+            let written = row.chunks_exact(4).rposition(|p| p[1] > 125);
+            if (bar - 20..bar).contains(&y) {
+                timer += usize::from(written.is_some_and(|x| x > BATTLE_W as usize - 12));
+            } else {
+                message += usize::from(written.is_some());
             }
-            timer |= row.chunks_exact(4).any(|p| p[0] > 160 && p[2] < 130);
         }
-        assert!(lines > 16 && timer);
+        assert!(message > 16 && timer > 6, "{message} {timer}");
     }
 
     #[test]
@@ -3304,7 +3289,7 @@ mod tests {
         assert!(hud.notices.is_empty());
     }
 
-    fn mission_radar_offline(offline: bool) -> MissionStatus {
+    pub(super) fn mission_radar_offline(offline: bool) -> MissionStatus {
         MissionStatus {
             winner: None,
             timer_seconds: None,

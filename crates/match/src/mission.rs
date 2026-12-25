@@ -138,6 +138,7 @@ pub struct MissionCue {
 #[serde(rename_all = "camelCase")]
 pub struct MissionStatus {
     pub winner: Option<u8>,
+    /// Whole seconds left on a running countdown. A stopped one is not shown.
     pub timer_seconds: Option<u32>,
     pub timer_label: Option<String>,
     pub texts: Vec<String>,
@@ -158,6 +159,44 @@ pub struct MissionStatus {
     /// Local-player radar blackout (action 139); omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub radar_offline: bool,
+}
+
+/// The mission countdown, in simulation ticks. Only a running countdown is
+/// shown and can expire. A stopped one keeps its remaining time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Countdown {
+    /// Tick at which `ticks` was measured, or `None` while stopped.
+    since: Option<u32>,
+    ticks: u32,
+}
+
+impl Countdown {
+    fn remaining(self, now: u32) -> u32 {
+        let elapsed = self.since.map_or(0, |at| now.saturating_sub(at));
+        self.ticks.saturating_sub(elapsed)
+    }
+
+    fn expired(self, now: u32) -> bool {
+        self.since.is_some() && self.remaining(now) == 0
+    }
+
+    fn start(&mut self, now: u32) {
+        self.since.get_or_insert(now);
+    }
+
+    fn stop(&mut self, now: u32) {
+        self.ticks = self.remaining(now);
+        self.since = None;
+    }
+
+    /// Setting, extending and shortening all leave the countdown running.
+    fn run(&mut self, seconds: i64, base: u32, now: u32) {
+        let ticks = seconds
+            .saturating_mul(i64::from(TICKS_PER_SECOND))
+            .saturating_add(i64::from(base));
+        self.ticks = ticks.clamp(0, i64::from(u32::MAX)) as u32;
+        self.since = Some(now);
+    }
 }
 
 /// Absolute 15 Hz campaign trigger clock over map INI sections.
@@ -208,11 +247,8 @@ pub struct Mission {
     cues: Vec<MissionCue>,
     /// Last issued cue seq within this mission instance (0 = none yet).
     cue_seq: u32,
-    timer_remaining_ticks: Option<u32>,
-    timer_running: bool,
+    countdown: Countdown,
     timer_label: Option<String>,
-    /// One-advance pulse for MissionTimerExpired (event 14).
-    timer_expire_pulse: bool,
     /// Cell / object tag pulses and building-exists checks (events 1/6/7/…).
     world: world::WorldEvents,
     /// Queued world mutations from trigger actions (drained by the battle loop).
@@ -681,10 +717,8 @@ impl Mission {
             draw_revision: 0,
             cues: Vec::new(),
             cue_seq: 0,
-            timer_remaining_ticks: None,
-            timer_running: false,
+            countdown: Countdown::default(),
             timer_label: None,
-            timer_expire_pulse: false,
             world,
             effects: Vec::new(),
             plans: construction::read_plans(&index),
@@ -1454,8 +1488,9 @@ impl Mission {
         MissionStatus {
             winner: self.winner,
             timer_seconds: self
-                .timer_remaining_ticks
-                .map(|ticks| ticks / TICKS_PER_SECOND),
+                .countdown
+                .since
+                .map(|_| self.countdown.remaining(tick) / TICKS_PER_SECOND),
             timer_label: self.timer_label.clone(),
             texts: self.texts.clone(),
             revision: self.text_revision,
@@ -1488,16 +1523,12 @@ impl Mission {
         if self.last_tick.is_some_and(|last| tick < last) {
             return Vec::new();
         }
-        let prev = self.last_tick;
         // Tactical composition precedes trigger execution. Multiple passes
         // within one step must share the same view, even without a renderer.
-        if prev != Some(tick) {
+        if self.last_tick != Some(tick) {
             self.draw_revision = self.text_revision;
         }
         self.last_tick = Some(tick);
-        if let Some(prev) = prev {
-            self.tick_mission_timer(tick.saturating_sub(prev));
-        }
         self.expire_timed_effects(tick);
 
         // EnterObject-only triggers fire immediately after observe (capture path:
@@ -1519,7 +1550,10 @@ impl Mission {
             self.fire_trigger(idx, tick, &mut arrivals);
         }
 
-        self.timer_expire_pulse = false;
+        // Every trigger has had its look at the expired countdown.
+        if self.countdown.expired(tick) {
+            self.countdown.stop(tick);
+        }
         self.world.clear();
         self.clear_condition_pulses();
         arrivals
@@ -1875,42 +1909,6 @@ impl Mission {
     /// Exclusive flash end tick for `id`, or 0 when unbound / expired by caller.
     pub(crate) fn flash_until(&self, id: u32) -> u32 {
         self.flashes.flash_until(id)
-    }
-
-    fn set_timer_seconds(&mut self, seconds: u32) {
-        self.timer_remaining_ticks = Some(seconds.saturating_mul(TICKS_PER_SECOND));
-    }
-
-    fn add_timer_seconds(&mut self, delta: i64) {
-        let cur_ticks = self.timer_remaining_ticks.unwrap_or(0) as i64;
-        let delta_ticks = delta.saturating_mul(TICKS_PER_SECOND as i64);
-        let max_ticks = i64::from(u32::MAX);
-        let next = cur_ticks.saturating_add(delta_ticks).clamp(0, max_ticks) as u32;
-        self.timer_remaining_ticks = Some(next);
-        if self.timer_running && next == 0 {
-            self.timer_expire_pulse = true;
-            self.timer_running = false;
-        }
-    }
-
-    fn tick_mission_timer(&mut self, delta_ticks: u32) {
-        if !self.timer_running || delta_ticks == 0 {
-            return;
-        }
-        let Some(remaining) = self.timer_remaining_ticks else {
-            self.timer_running = false;
-            return;
-        };
-        if remaining == 0 {
-            self.timer_running = false;
-            return;
-        }
-        let next = remaining.saturating_sub(delta_ticks);
-        self.timer_remaining_ticks = Some(next);
-        if next == 0 {
-            self.timer_expire_pulse = true;
-            self.timer_running = false;
-        }
     }
 }
 
@@ -3720,10 +3718,10 @@ mod tests {
             (
                 "Actions",
                 &[
-                    // TimerText + TimerSet 3s (auto-start) then stop immediately.
+                    // Set 3s (which starts it), name it, then stop immediately.
                     (
                         "arm",
-                        "3,103,0,TIMER_KEY,0,0,0,0,A,27,0,3,0,0,0,0,A,24,0,0,0,0,0,0,A",
+                        "3,27,0,3,0,0,0,0,A,103,0,TIMER_KEY,0,0,0,0,A,24,0,0,0,0,0,0,A",
                     ),
                     // At 1s: start again and extend +1 → 4s from the frozen 3s value.
                     ("pause", "2,23,0,0,0,0,0,0,A,25,0,1,0,0,0,0,A"),
@@ -3735,26 +3733,49 @@ mod tests {
         let _ = mission.advance(0);
         let st = mission.status();
         assert_eq!(st.timer_label.as_deref(), Some("TIMER_KEY"));
-        assert_eq!(st.timer_seconds, Some(3));
+        assert_eq!(st.timer_seconds, None);
         assert!(st.winner.is_none());
 
-        // Stopped: wall time alone must not expire or shrink the countdown.
+        // Stopped: hidden, and simulation time alone must not expire or shrink it.
         assert!(mission.advance(14).is_empty());
-        assert_eq!(mission.status().timer_seconds, Some(3));
+        assert_eq!(mission.status().timer_seconds, None);
 
         // pause at tick 15: start + extend → 4 seconds, then run down.
         assert!(mission.advance(15).is_empty());
         assert_eq!(mission.status().timer_seconds, Some(4));
         let expire_at = 15 + 15 * 4;
         assert!(mission.advance(expire_at - 1).is_empty());
+        assert_eq!(mission.status().timer_seconds, Some(0));
         let got = mission.advance(expire_at);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].type_id, "E1");
-        assert_eq!(mission.status().timer_seconds, Some(0));
+        // The step that reports the expiry also takes the countdown away.
+        assert_eq!(mission.status().timer_seconds, None);
     }
 
     #[test]
-    fn timer_shorten_while_stopped_reaches_zero() {
+    fn countdown_changes_restart_it_and_a_new_one_is_unnamed() {
+        let mut c = Countdown::default();
+        assert!(!c.expired(9));
+        c.run(10, 0, 5);
+        assert_eq!((c.remaining(5), c.remaining(20)), (150, 135));
+        c.stop(20);
+        assert_eq!((c.since, c.remaining(900)), (None, 135));
+        c.start(900);
+        c.start(905);
+        assert_eq!(c.remaining(910), 125);
+        c.stop(910);
+        // Extending or shortening a stopped countdown sets it going again.
+        c.run(2, c.remaining(950), 950);
+        assert_eq!((c.since, c.remaining(951)), (Some(950), 154));
+        c.run(-60, c.remaining(951), 951);
+        assert!(c.expired(951));
+        c.run(i64::MAX, 0, 0);
+        assert_eq!(c.remaining(0), u32::MAX);
+    }
+
+    #[test]
+    fn shortening_a_stopped_timer_shows_and_runs_it_again() {
         let secs = sections(&[
             ("Basic", &[("Player", "Greece")]),
             ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
@@ -3771,12 +3792,12 @@ mod tests {
             (
                 "Actions",
                 &[
-                    // Set 5s, stop, and show text — wall clock must not consume the timer.
+                    // Name, set 5s, stop, and show text — a stopped timer keeps its time.
                     (
                         "arm",
-                        "3,27,0,5,0,0,0,0,A,24,0,0,0,0,0,0,A,11,0,HELLO,0,0,0,0,A",
+                        "4,103,0,OLD,0,0,0,0,A,27,0,5,0,0,0,0,A,24,0,0,0,0,0,0,A,11,0,HELLO,0,0,0,0,A",
                     ),
-                    ("cut", "1,26,0,5,0,0,0,0,A"),
+                    ("cut", "1,26,0,2,0,0,0,0,A"),
                 ],
             ),
         ]);
@@ -3784,9 +3805,13 @@ mod tests {
         let _ = mission.advance(0);
         assert_eq!(mission.status().texts, vec!["HELLO".to_string()]);
         assert_eq!(mission.status().revision, 1);
-        assert_eq!(mission.status().timer_seconds, Some(5));
+        assert_eq!(mission.status().timer_seconds, None);
+        // Setting a countdown drops the text of the previous one.
+        assert_eq!(mission.status().timer_label, None);
         let _ = mission.advance(16);
-        assert_eq!(mission.status().timer_seconds, Some(0));
+        assert_eq!(mission.status().timer_seconds, Some(3));
+        let _ = mission.advance(16 + 45);
+        assert_eq!(mission.status().timer_seconds, None);
     }
 
     fn pop_unit(id: u32, side: u8, kind: u8, hp: i32) -> Unit {
