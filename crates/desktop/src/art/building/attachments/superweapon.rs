@@ -348,4 +348,57 @@ mod tests {
         assert_eq!(site.to(230, false), ("SuperAnimThree", None, true));
         assert_eq!(site.to(240, true), ("SuperAnimFour", Some(0), false));
     }
+
+    #[test]
+    fn a_neutral_building_gets_its_stages_when_a_house_takes_it_over() {
+        use rera21_match::battle::{BattleResponse, BattleSession};
+        let (_root, lib, mut art) = base();
+        let mut session = BattleSession::new();
+        let mut send =
+            |value: serde_json::Value| session.handle(&serde_json::to_vec(&value).unwrap());
+        let started = send(serde_json::json!({
+            "op": "start", "profileId": "yuri", "width": 16, "height": 16, "blocked": [],
+            "rules": {
+                "InfantryTypes": [["0", "ENG"]],
+                "VehicleTypes": [["0", "CAR"]],
+                "BuildingTypes": [["0", "SPHERE"]],
+                "SuperWeaponTypes": [["0", "Warp"]],
+                "ENG": [["Strength", "100"], ["Speed", "4"], ["Engineer", "yes"]],
+                "CAR": [["Strength", "300"], ["Speed", "6"]],
+                "SPHERE": [
+                    ["Strength", "800"], ["Capturable", "yes"], ["SuperWeapon", "Warp"],
+                    ["ChargedAnimTime", "1"],
+                ],
+                "Warp": [["RechargeTime", "5"], ["Type", "ChronoSphere"]],
+            },
+            "types": {"1": "ENG", "2": "CAR", "3": "SPHERE"},
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
+                {"id": 2, "side": 1, "kind": 1, "x": 12, "y": 12, "hp": 300},
+                {"id": 3, "side": 3, "kind": 2, "x": 4, "y": 2, "hp": 800},
+            ],
+        }));
+        assert!(
+            matches!(started, BattleResponse::State { .. }),
+            "{started:?}"
+        );
+        let mut step = |session: &mut BattleSession| {
+            let state = session.handle(br#"{"op":"step","ticks":1}"#);
+            art.sync_attachments(&lib, &state, session);
+            let BattleResponse::State { units, .. } = state else {
+                panic!("the match goes on");
+            };
+            let row = art.attachments.rows.iter().find(|row| row.id == 3);
+            (
+                units.iter().any(|u| u.id == 3 && u.side == 0),
+                row.unwrap().housing.is_some(),
+            )
+        };
+        assert_eq!(step(&mut session), (false, false));
+        session.handle(br#"{"op":"capture","id":1,"target":3}"#);
+        let taken = (0..60).position(|_| step(&mut session).0);
+        assert!(taken.is_some());
+        // The weapon of the house starts within the next step.
+        assert_eq!(step(&mut session), (true, true));
+    }
 }

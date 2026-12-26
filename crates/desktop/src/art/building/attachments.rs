@@ -583,12 +583,20 @@ impl Art {
                     row
                 }
             };
+            let weapon = readiness(session, unit.id, now);
+            // A neutral building has no weapon until a house takes it over.
+            if row.housing.is_none()
+                && let Some(weapon) = weapon
+                && let Some(plan) = self.building_plan(lib, type_id)
+            {
+                row.house(&plan, weapon, now, now, speed);
+            }
             let report = Report {
                 now,
                 online: online(session, unit.id, row.traits.supply).unwrap_or(row.online),
                 look: look(row.traits.garrison),
                 blackout: row.traits.blackout && blackout(),
-                weapon: row.housing.and_then(|_| readiness(session, unit.id, now)),
+                weapon,
                 replaced: row
                     .traits
                     .restarts
