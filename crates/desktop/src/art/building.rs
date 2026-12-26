@@ -15,7 +15,7 @@ pub(super) mod mount;
 
 pub(super) use attachments::Attachments;
 pub(crate) use attachments::{Playback, SavedAttachments};
-use attachments::{Steps, Supply, slot_of};
+use attachments::{Steps, Supply, standby_of};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -46,6 +46,7 @@ const LAYER_KEYS: &[&str] = &[
     "SuperAnimTwo",
     "SuperAnimThree",
     "SuperAnimFour",
+    "SuperLowPower",
 ];
 
 /// Active stack drawn with DeployingAnim on the factory-door front layer.
@@ -70,10 +71,38 @@ struct LayerSpec {
     y: i32,
     z_adjust: i32,
     y_sort: i32,
-    /// `*Powered` — default true: keep the current cel while the supply is cut.
-    pause_unpowered: bool,
-    /// `*PoweredLight` — default false: remove the layer while the grid is down.
-    hide_unpowered: bool,
+    outage: Outage,
+}
+
+/// What a cut supply does to a layer. The first flag set in the art decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outage {
+    /// `*Powered`, the default: keep the current cel.
+    #[default]
+    Hold,
+    /// `*PoweredLight`: leave until the grid is back.
+    Remove,
+    /// `*PoweredEffect`: leave as well. An open superweapon housing shows
+    /// `SuperLowPower` meanwhile.
+    Replace,
+    Ignore,
+}
+
+impl Outage {
+    fn read(section: Option<&[(String, String)]>, key: &str) -> Self {
+        let flag = |suffix: &str, fallback| {
+            read_bool_flag(section_get(section, &format!("{key}{suffix}")), fallback)
+        };
+        if flag("Powered", true) {
+            Self::Hold
+        } else if flag("PoweredLight", false) {
+            Self::Remove
+        } else if flag("PoweredEffect", false) {
+            Self::Replace
+        } else {
+            Self::Ignore
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +144,11 @@ impl AnimVariant {
         age.checked_div(self.interval(speed)).unwrap_or(0)
     }
 
+    /// Number of cels until a sequence that ends is over.
+    fn length(&self) -> u32 {
+        (self.lead + self.count.max(1) * self.loop_count.max(1) as usize) as u32
+    }
+
     /// Position inside the sequence, with completed repetitions removed.
     fn settle(&self, step: u32) -> u32 {
         let (lead, count) = (self.lead as u32, self.count.max(1) as u32);
@@ -143,8 +177,7 @@ struct OverlayLayer {
     normal: AnimVariant,
     damaged: Option<AnimVariant>,
     garrisoned: Option<AnimVariant>,
-    pause_unpowered: bool,
-    hide_unpowered: bool,
+    outage: Outage,
 }
 
 /// Independent BibShape underlay (own canvas; never composited into `building_sprite`).
@@ -236,28 +269,6 @@ struct TurretPose {
 }
 
 impl BuildingPlan {
-    // A transition is single-shot. Use exactly the same timer for
-    // the visible layer and the start/stop of its associated sound.
-    fn super_layer(
-        &self,
-        open: bool,
-        elapsed: Option<u32>,
-        tick: u32,
-        damaged: bool,
-        speed: u32,
-    ) -> (&'static str, u32) {
-        let (transition, steady) = if open {
-            ("SuperAnimTwo", "SuperAnimThree")
-        } else {
-            ("SuperAnimFour", "SuperAnim")
-        };
-        let Some(age) = elapsed else { return (steady, tick) };
-        let end = self.overlays.iter().find(|l| l.key == transition)
-            .map(|l| overlay_draw_variant(l, damaged, false))
-            .map_or(0, |v| v.count as u32 * v.interval(speed).max(1));
-        if age < end { (transition, age) } else { (steady, age - end) }
-    }
-
     pub(super) fn turret_kit(&self) -> Option<&TurretKit> {
         match &self.turret.as_ref()?.art {
             TurretArt::Voxel { kit, .. } => Some(kit),
@@ -370,15 +381,20 @@ struct OverlayClock {
     steps: Option<Steps>,
     servicing: bool,
     absorber: Option<(bool, Option<u32>)>,
-    housing: Option<(&'static str, u32)>,
+    /// Position of a superweapon housing without a unit clock.
+    housing: Option<&'static str>,
     head: Option<PrismHead>,
 }
 
 impl OverlayClock {
     fn frame(self, layer: &OverlayLayer, v: &AnimVariant) -> Option<usize> {
-        if layer.key.starts_with("SuperAnim") {
-            let (key, age) = self.housing?;
-            return (key == layer.key).then(|| v.cel(v.step_at(age, self.speed)));
+        if self.steps.is_none() {
+            if standby_of(layer).is_some() {
+                return None;
+            }
+            if layer.key.starts_with("SuperAnim") {
+                return (self.housing == Some(layer.key)).then(|| v.cel(0));
+            }
         }
         let mut age = self.tick;
         match (layer.key, self.absorber, self.head) {
@@ -405,9 +421,9 @@ fn attachment_cel(
     age: u32,
     speed: u32,
 ) -> Option<usize> {
-    let step = match (steps, slot_of(layer)) {
-        (Some(steps), Some(slot)) => steps[slot]?,
-        _ => v.step_at(age, speed),
+    let step = match steps.and_then(|steps| steps.of(layer)) {
+        Some(step) => step?,
+        None => v.step_at(age, speed),
     };
     Some(v.cel(step))
 }
@@ -490,8 +506,8 @@ impl Art {
             _ => None,
         };
         let housing = match facility {
-            Some(FacilityPose::SuperWeapon { open, elapsed }) => {
-                Some(plan.super_layer(open, elapsed, tick, damaged, self.animation_speed))
+            Some(FacilityPose::SuperWeapon { open, .. }) => {
+                Some(if open { "SuperAnimThree" } else { "SuperAnim" })
             }
             _ => None,
         };
@@ -722,13 +738,10 @@ impl Art {
         unit: &rera21_match::battle::UnitDto,
         session: &rera21_match::battle::BattleSession,
     ) -> Option<(&'static str, bool)> {
-        let FacilityPose::SuperWeapon { open, elapsed } = session.facility_pose(unit.id)? else {
-            return None;
-        };
         if session.buildup(unit.id).is_some() { return None; }
+        let key = self.attachments.housing_layer(unit.id)?;
         let plan = self.building_plan(lib, unit.type_id.as_deref()?)?;
         let damaged = self.building_damaged(unit.hp, unit.max_hp.unwrap_or(unit.hp));
-        let (key, _) = plan.super_layer(open, elapsed, 0, damaged, self.animation_speed);
         let layer = plan.overlays.iter().find(|l| l.key == key)?;
         Some((key, damaged && layer.damaged.is_some()))
     }
@@ -1350,8 +1363,7 @@ fn load_building_plan(
             normal,
             damaged,
             garrisoned,
-            pause_unpowered: spec.pause_unpowered,
-            hide_unpowered: spec.hide_unpowered,
+            outage: spec.outage,
         });
     }
 
@@ -1648,8 +1660,7 @@ fn load_named_overlay_layer(
         normal,
         damaged,
         garrisoned: None,
-        pause_unpowered: true,
-        hide_unpowered: false,
+        outage: Outage::Hold,
     })
 }
 
@@ -2138,10 +2149,6 @@ fn layer_specs(section: Option<&[(String, String)]>) -> Vec<LayerSpec> {
             clean_name(section_get(section, &format!("{key}Garrisoned"))).unwrap_or_default();
         let x = bounded_i32(section_get(section, &format!("{key}X")), 0);
         let y = bounded_i32(section_get(section, &format!("{key}Y")), 0);
-        // *Powered defaults true (pause); *PoweredLight defaults false (keep visible).
-        let pause_unpowered = read_bool_flag(section_get(section, &format!("{key}Powered")), true);
-        let hide_unpowered =
-            read_bool_flag(section_get(section, &format!("{key}PoweredLight")), false);
         out.push(LayerSpec {
             key,
             name,
@@ -2151,8 +2158,7 @@ fn layer_specs(section: Option<&[(String, String)]>) -> Vec<LayerSpec> {
             y,
             z_adjust: bounded_i32(section_get(section, &format!("{key}ZAdjust")), 0),
             y_sort: bounded_i32(section_get(section, &format!("{key}YSort")), 0),
-            pause_unpowered,
-            hide_unpowered,
+            outage: Outage::read(section, key),
         });
     }
     out
@@ -2647,44 +2653,6 @@ mod tests {
     }
 
     #[test]
-    fn super_transition_expires_into_one_steady_sheet_on_the_sound_clock() {
-        let lit = [1; 16];
-        let blank = [0; 16];
-        let (_root, lib) = bib_fixture_lib(&[
-            ("silo.shp", &raw_shp(4, 4, &[&blank])),
-            ("door.shp", &raw_shp(4, 4, &[&lit, &lit, &lit])),
-        ]);
-        let art_ini = Ini::parse(
-            b"[SILO]\nShadow=no\nSuperAnimTwo=DOOR\nSuperAnimFour=SHUT\n\
-              [DOOR]\nShadow=no\nRate=200\n\
-              [SHUT]\nImage=DOOR\nShadow=no\nRate=300\n",
-        )
-        .unwrap();
-        let mut art = test_art_with_palette(Ini::parse(b"[SILO]\n").unwrap(), art_ini);
-        let plan = art.building_plan(&lib, "SILO").unwrap();
-        assert_eq!(
-            plan.super_layer(false, None, 12, false, 3),
-            ("SuperAnim", 12)
-        );
-        assert_eq!(
-            plan.super_layer(true, Some(11), 0, false, 3),
-            ("SuperAnimTwo", 11)
-        );
-        assert_eq!(
-            plan.super_layer(true, Some(12), 0, false, 3),
-            ("SuperAnimThree", 0)
-        );
-        assert_eq!(
-            plan.super_layer(false, Some(8), 0, false, 3),
-            ("SuperAnimFour", 8)
-        );
-        assert_eq!(
-            plan.super_layer(false, Some(9), 0, false, 3),
-            ("SuperAnim", 0)
-        );
-    }
-
-    #[test]
     fn absorber_switches_active_sheet_and_keeps_idle_lights_on_their_own_clock() {
         let dots: Vec<_> = (0..7).map(|i| {
             let mut frame = [0u8; 16];
@@ -3099,8 +3067,7 @@ ActiveAnim=GLOW\n\
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].key, "IdleAnim");
         assert_eq!(specs[0].name, "mockidle");
-        assert!(!specs[0].pause_unpowered);
-        assert!(!specs[0].hide_unpowered);
+        assert_eq!(specs[0].outage, Outage::Ignore);
         assert_eq!(specs[1].key, "ActiveAnimThree");
         assert_eq!(specs[1].name, "mockcrane");
         assert_eq!(specs[1].damaged, "mockcrane_d");
@@ -3111,8 +3078,8 @@ ActiveAnim=GLOW\n\
         assert_eq!(specs[1].z_adjust, -19);
         assert_eq!(specs[0].y_sort, 0);
         assert_eq!(specs[1].y_sort, 17);
-        assert!(specs[1].pause_unpowered);
-        assert!(specs[1].hide_unpowered);
+        // Both flags are set. The first one decides.
+        assert_eq!(specs[1].outage, Outage::Hold);
     }
 
     #[test]
@@ -3261,8 +3228,7 @@ ActiveAnim=GLOW\n\
                 },
                 damaged: None,
                 garrisoned: None,
-                pause_unpowered: true,
-                hide_unpowered: false,
+                outage: Outage::Hold,
             }],
             supply: Supply::Constant,
             absorbs: false,
@@ -3304,8 +3270,7 @@ ActiveAnim=GLOW\n\
                     normal_light: false,
                 }),
                 garrisoned: None,
-                pause_unpowered: true,
-                hide_unpowered: false,
+                outage: Outage::Hold,
             },
             deploying: OverlayLayer {
                 z_adjust: 0,
@@ -3340,8 +3305,7 @@ ActiveAnim=GLOW\n\
                     normal_light: false,
                 }),
                 garrisoned: None,
-                pause_unpowered: true,
-                hide_unpowered: false,
+                outage: Outage::Hold,
             },
         }
     }
@@ -3369,8 +3333,7 @@ ActiveAnim=GLOW\n\
             },
             damaged: None,
             garrisoned: None,
-            pause_unpowered: true,
-            hide_unpowered: false,
+            outage: Outage::Hold,
         });
         // Active stays while production replaces Idle.
         plan.overlays.push(OverlayLayer {
@@ -3394,8 +3357,7 @@ ActiveAnim=GLOW\n\
             },
             damaged: None,
             garrisoned: None,
-            pause_unpowered: true,
-            hide_unpowered: false,
+            outage: Outage::Hold,
         });
         plan
     }
@@ -3634,8 +3596,7 @@ ActiveAnim=GLOW\n\
                 normalized: false,
                 normal_light: false,
             }),
-            pause_unpowered: true,
-            hide_unpowered: false,
+            outage: Outage::Hold,
         };
         assert_eq!(overlay_draw_variant(&layer, true, true).shp, "d.shp");
         assert_eq!(overlay_draw_variant(&layer, false, true).shp, "g.shp");
@@ -4227,8 +4188,7 @@ ActiveAnim=GLOW\n\
             },
             damaged: None,
             garrisoned: None,
-            pause_unpowered: true,
-            hide_unpowered: false,
+            outage: Outage::Hold,
         });
 
         // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
