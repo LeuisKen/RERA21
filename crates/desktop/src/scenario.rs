@@ -202,6 +202,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         )?;
         opening_plan = Some(plan);
         req.skirmish_ai = req.rules.is_some();
+        req.skirmish_assists = setup.assists;
         bind_skirmish_seats(&mut req, setup)?;
         req.mcv_redeploys = Some(setup.flags[1]);
         site_facings

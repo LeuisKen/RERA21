@@ -451,6 +451,8 @@ impl Game {
             startup::load_art_hud(&lib, &cfg, &land, &state, &session, &map, rules, facings);
         let ui_now = self.hud.ui_now();
         self.lib = lib;
+        // The journal owns this match's options, not the next lobby's.
+        self.lobby_assists.get_or_insert(self.cfg.setup.assists);
         self.cfg = cfg;
         self.results = None;
         self.deliver_parts(Parts {

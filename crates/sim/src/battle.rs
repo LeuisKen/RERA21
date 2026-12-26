@@ -877,6 +877,9 @@ pub struct Battle {
     campaign_events: Vec<CampaignEvent>,
     /// Match-hosted skirmish end: `refresh_winner` stays off; only [`Battle::finish_skirmish`].
     skirmish_end_managed: bool,
+    // Frozen simulation inputs. Never read local preferences during a match.
+    miner_lane_assist: bool,
+    ai_exit_assist: bool,
     score_events: Vec<ScoreEvent>,
     /// Skirmish hold/defend AI (local fire + delayed map chase). Off by default.
     base_ai: bool,
@@ -1048,6 +1051,8 @@ impl Battle {
             campaign: false,
             campaign_events: Vec::new(),
             skirmish_end_managed: false,
+            miner_lane_assist: false,
+            ai_exit_assist: false,
             score_events: Vec::new(),
             base_ai: false,
             drive_stop_radius: 576,
@@ -1262,6 +1267,10 @@ impl Battle {
     /// Mode switches clear the campaign event buffer (capacity reused).
     pub fn set_campaign(&mut self, enabled: bool) {
         self.campaign = enabled;
+        if enabled {
+            self.miner_lane_assist = false;
+            self.ai_exit_assist = false;
+        }
         self.campaign_events.clear();
         if enabled {
             self.winner = None;
@@ -1317,6 +1326,28 @@ impl Battle {
             return;
         }
         self.winner = Some(winner);
+    }
+
+    /// Apply a host-selected routing policy during skirmish setup only.
+    pub fn set_miner_lane_assist(&mut self, enabled: bool) {
+        if !self.campaign && self.tick == 0 {
+            self.miner_lane_assist = enabled;
+        }
+    }
+
+    pub fn miner_lane_assist(&self) -> bool {
+        self.miner_lane_assist
+    }
+
+    /// Apply a host-selected building placement policy before the first tick.
+    pub fn set_ai_exit_assist(&mut self, enabled: bool) {
+        if !self.campaign && self.tick == 0 {
+            self.ai_exit_assist = enabled;
+        }
+    }
+
+    pub fn ai_exit_assist(&self) -> bool {
+        self.ai_exit_assist
     }
 
     /// Hand skirmish win/loss to match settlement. Requires seats configured at tick 0.
@@ -1751,6 +1782,10 @@ impl Battle {
         };
         mix(self.tick);
         mix(self.credits());
+        // Keep the baseline stamp unchanged when all extensions are off.
+        if self.miner_lane_assist || self.ai_exit_assist {
+            mix(u32::from(self.miner_lane_assist) | (u32::from(self.ai_exit_assist) << 1));
+        }
         let mut rng = self.scenario_rng.clone();
         for _ in 0..250 {
             mix(rng.next_u32());

@@ -60,6 +60,8 @@ pub struct Setup {
     /// Setup checkboxes: [0] short/quick game (wired), [1] MCV redeploy,
     /// [2] crates, [3] superweapons, [4] ally-build.
     pub flags: [bool; 5],
+    #[serde(default)]
+    pub assists: rera21_match::battle::SkirmishAssists,
     pub rows: [Seat; 8],
     /// Explicit `--seed`, or a once-per-start host seed; `None` → CRC32 of map name.
     pub seed: Option<u32>,
@@ -92,6 +94,7 @@ impl Default for Setup {
             skirmish_sliders_initialized: false,
             // Superweapons are opt-in for a new skirmish.
             flags: [true, true, true, false, true],
+            assists: Default::default(),
             rows,
             seed: None,
         }
@@ -342,6 +345,10 @@ impl Config {
                 env::current_exe().ok().as_deref().and_then(launcher_profile)
             }),
         )
+        .map(|mut cfg| {
+            cfg.setup.assists = crate::settings::load_assists();
+            cfg
+        })
     }
 
     /// Match identity seed: recorded `setup.seed`, else CRC32 of the trimmed map name.

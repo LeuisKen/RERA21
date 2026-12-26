@@ -140,6 +140,7 @@ pub struct Game {
     lobby_faction: Option<u8>,
     /// Lobby `setup.seed` (CLI / unset) restored after skirmish so rematch re-arms.
     lobby_seed: Option<Option<u32>>,
+    lobby_assists: Option<rera21_match::battle::SkirmishAssists>,
 }
 
 /// The camera and sprite geometry must be from the same presentation.
@@ -307,6 +308,7 @@ impl Game {
             lobby_countries: None,
             lobby_faction: None,
             lobby_seed: None,
+            lobby_assists: None,
         };
         if game.direct {
             game.begin_battle()
@@ -856,6 +858,9 @@ impl Game {
             value["descents"] = serde_json::json!(descents);
             value["support"] = serde_json::json!(support);
         }
+        if !self.cfg.campaign && !self.cfg.setup.assists.disabled() {
+            value["skirmishAssists"] = serde_json::json!(self.cfg.setup.assists);
+        }
         value["inspected"] = serde_json::json!(self.input.inspected);
         value["groups"] = serde_json::json!(&self.input.groups);
         if let Some(BattleResponse::State { mission: Some(m), .. }) = &self.state {
@@ -1020,6 +1025,9 @@ impl Game {
 
     /// Restore menu random sentinel / fixed picks after battle or failed load.
     fn restore_lobby_countries(&mut self) {
+        if let Some(assists) = self.lobby_assists.take() {
+            self.cfg.setup.assists = assists;
+        }
         if let Some(saved) = self.lobby_countries.take() {
             for (i, country) in saved.into_iter().enumerate() {
                 self.cfg.setup.rows[i].country = country;

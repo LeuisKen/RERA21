@@ -23,9 +23,67 @@ fn locate(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     })
 }
 
+use rera21_match::battle::SkirmishAssists;
+
+const ASSISTS_FILE: &str = "skirmish-assists.json";
+
+pub(crate) fn load_assists() -> SkirmishAssists {
+    directory().map(|folder| read_assists(&folder)).unwrap_or_default()
+}
+
+fn read_assists(folder: &std::path::Path) -> SkirmishAssists {
+    std::fs::read(folder.join(ASSISTS_FILE))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_assists(value: SkirmishAssists) -> std::io::Result<()> {
+    if let Some(folder) = directory() {
+        write_assists(&folder, value)?;
+    }
+    Ok(())
+}
+
+fn write_assists(folder: &std::path::Path, value: SkirmishAssists) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(folder)?;
+    let path = folder.join(ASSISTS_FILE);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        serde_json::to_writer(&mut file, &value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assists_are_opt_in_and_persist_independently() {
+        let folder = std::env::temp_dir().join(format!("rera21-assist-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_assists(&folder).disabled());
+        for miner_lane in [true, false] {
+            for ai_exit in [true, false] {
+                let value = SkirmishAssists { miner_lane, ai_exit };
+                write_assists(&folder, value).unwrap();
+                assert_eq!(read_assists(&folder), value);
+            }
+        }
+        std::fs::write(folder.join(ASSISTS_FILE), b"{").unwrap();
+        assert!(read_assists(&folder).disabled());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     fn with(vars: &[(&str, &str)]) -> Option<PathBuf> {
         locate(|key| {

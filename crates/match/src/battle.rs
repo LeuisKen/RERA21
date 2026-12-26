@@ -471,6 +471,20 @@ pub enum Request {
     ChronoShift { key: String, source: [i32; 2], target: [i32; 2] },
 }
 
+/// Optional skirmish policies chosen by the host and recorded with the start.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkirmishAssists {
+    pub miner_lane: bool,
+    pub ai_exit: bool,
+}
+
+impl SkirmishAssists {
+    pub fn disabled(&self) -> bool {
+        !self.miner_lane && !self.ai_exit
+    }
+}
+
 /// Groups `start` inputs so the handler stays within clippy's argument limit.
 /// Boxed inside [`Request::Start`] for `large_enum_variant`; JSON stays flat.
 #[derive(Debug, Deserialize, Serialize)]
@@ -564,6 +578,8 @@ pub struct StartRequest {
     /// Skirmish AI. Default false; only skirmish + rules + true starts it.
     #[serde(default, rename = "skirmishAi")]
     pub skirmish_ai: bool,
+    #[serde(default, rename = "skirmishAssists", skip_serializing_if = "SkirmishAssists::disabled")]
+    pub skirmish_assists: SkirmishAssists,
     /// Campaign difficulty: `easy` / `normal` / `hard`. Omitted → `normal`.
     /// Ignored for skirmish; unknown values reject before mutating the session.
     #[serde(default = "default_start_difficulty")]
@@ -626,6 +642,7 @@ impl Default for StartRequest {
             map_recruitment: Vec::new(),
             placement_order: Vec::new(),
             skirmish_ai: false,
+            skirmish_assists: SkirmishAssists::default(),
             difficulty: default_start_difficulty(),
             foundations: BTreeMap::new(),
             starting_credits: None,
@@ -2667,6 +2684,10 @@ impl BattleSession {
         prepared.initialize_reports(&req.placement_order);
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);
+        }
+        if !req.campaign {
+            prepared.set_miner_lane_assist(req.skirmish_assists.miner_lane);
+            prepared.set_ai_exit_assist(req.skirmish_assists.ai_exit);
         }
         // Profile flag only — never infer from economy / filename / faction.
         prepared.set_strict_garrison(profile.module.strict_garrison);
@@ -15178,6 +15199,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn skirmish_assists_are_fixed_at_start_and_part_of_sync() {
+        let mut baseline = BattleSession::new();
+        let req = seated_infantry_vs_yard(false);
+        assert!(matches!(handle(&mut baseline, &req), BattleResponse::State { .. }));
+        let mut stamps = std::collections::BTreeSet::new();
+        for miner in [false, true] {
+            for ai in [false, true] {
+                let mut start = req.clone();
+                start["skirmishAssists"] = json!({"minerLane": miner, "aiExit": ai});
+                let mut a = BattleSession::new();
+                let mut b = BattleSession::new();
+                for session in [&mut a, &mut b] {
+                    assert!(matches!(handle(session, &start), BattleResponse::State { .. }));
+                    let world = session.battle.as_ref().unwrap();
+                    assert_eq!((world.miner_lane_assist(), world.ai_exit_assist()), (miner, ai));
+                }
+                if !miner && !ai {
+                    assert_eq!(a.sync_stamp(), baseline.sync_stamp());
+                    assert_eq!(a.save_stamp(), baseline.save_stamp());
+                }
+                assert!(stamps.insert(a.sync_stamp().unwrap()));
+                for _ in 0..20 {
+                    for session in [&mut a, &mut b] {
+                        assert!(matches!(handle(session, &json!({"op":"step","ticks":1})),
+                            BattleResponse::State { .. }));
+                    }
+                    let world = a.battle.as_mut().unwrap();
+                    world.set_miner_lane_assist(!miner);
+                    world.set_ai_exit_assist(!ai);
+                    assert_eq!((world.miner_lane_assist(), world.ai_exit_assist()), (miner, ai));
+                    assert_eq!(a.sync_stamp(), b.sync_stamp());
+                }
+                assert!(matches!(handle(&mut a, &req), BattleResponse::State { .. }));
+                assert_eq!(a.sync_stamp(), baseline.sync_stamp());
+            }
+        }
+        let mut story = start_body();
+        story["campaign"] = json!(true);
+        story["skirmishAssists"] = json!({"minerLane": true, "aiExit": true});
+        assert!(matches!(handle(&mut baseline, &story), BattleResponse::State { .. }));
+        let b = baseline.battle.as_ref().unwrap();
+        assert!(!b.miner_lane_assist() && !b.ai_exit_assist());
     }
 
     #[test]

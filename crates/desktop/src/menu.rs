@@ -112,6 +112,7 @@ impl NavAnim {
 
 pub(crate) enum MenuAction {
     SavePlayerName(String),
+    SaveAssists,
     List,
     Load(String),
     Sound,
@@ -136,6 +137,7 @@ pub struct Menu {
     save_press: Option<Pick>,
     sound: Settings,
     sound_press: Option<Channel>,
+    assist_press: Option<Assist>,
     control_art: ShellAssets,
     pending_action: Option<MenuAction>,
     error: Option<String>,
@@ -173,6 +175,7 @@ impl Menu {
             save_press: None,
             sound: Settings::default(),
             sound_press: None,
+            assist_press: None,
             control_art: ShellAssets::load(lib),
             pending_action: None,
             error: None,
@@ -400,6 +403,8 @@ impl Menu {
                 self.sound,
                 &self.control_art,
                 &self.maps,
+                &self.panel,
+                logic_hover,
             );
         }
         if self.page == "load" && self.nav.show_labels {
@@ -473,14 +478,25 @@ impl Menu {
         }
         if self.page == "options" {
             if action == "down" {
+                self.assist_press = Assist::hit((lx, ly));
                 self.sound_press = SHELL_BARS
                     .iter()
                     .find(|(_, rect)| dialogs::contains((lx, ly), *rect))
                     .map(|(c, _)| *c);
-                if self.sound_press.is_some() {
+                if self.sound_press.is_some() || self.assist_press.is_some() {
                     self.press_rail = false;
                     self.press_row = None;
                 }
+            }
+            if let Some(pressed) = self.assist_press {
+                if action == "up" && Some(pressed) == Assist::hit((lx, ly)) {
+                    pressed.toggle(cfg);
+                    self.pending_action = Some(MenuAction::SaveAssists);
+                }
+                if matches!(action, "up" | "right") {
+                    self.assist_press = None;
+                }
+                return false;
             }
             if let Some(channel) = self.sound_press {
                 if matches!(action, "move" | "down" | "up")
@@ -880,6 +896,7 @@ impl Menu {
         }
         self.error = None;
         self.sound_press = None;
+        self.assist_press = None;
         self.save_press = None;
         self.pending_action = match page {
             "single" => Some(MenuAction::List),
@@ -998,6 +1015,7 @@ impl Menu {
     }
 
     pub(crate) fn cancel_press(&mut self) {
+        self.assist_press = None;
         self.campaigns.cancel_press();
         self.save_press = None;
         self.sound_press = None;
@@ -1462,13 +1480,54 @@ pub(crate) fn confirmation_background(lib: &Library) -> crate::canvas::Image {
     crate::canvas::Image::new(800, 600, c.pixels)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Assist {
+    MinerLane,
+    AiExit,
+}
+
+impl Assist {
+    const ROWS: [(Self, i32, &'static str); 2] = [
+        (Self::MinerLane, 258, "礦車行駛時減少轉向"),
+        (Self::AiExit, 302, "電腦建造時避開出入口"),
+    ];
+
+    fn hit(pos: (i32, i32)) -> Option<Self> {
+        Self::ROWS.into_iter().find_map(|(item, y, _)| {
+            dialogs::contains(pos, (38, y - 5, 245, 30)).then_some(item)
+        })
+    }
+
+    fn toggle(self, cfg: &mut Config) {
+        let flags = &mut cfg.setup.assists;
+        let option = match self {
+            Self::MinerLane => &mut flags.miner_lane,
+            Self::AiExit => &mut flags.ai_exit,
+        };
+        *option = !*option;
+    }
+}
+
 fn draw_options_body(
     c: &mut Canvas,
     cfg: &Config,
     sound: Settings,
     g: &ShellAssets,
     maps: &Catalog,
+    panel: &Panel,
+    hover: (i32, i32),
 ) {
+    font::label(c, "遭遇戰輔助", 40, 212, 500, 20, false, YELLOW);
+    for (item, y, title) in Assist::ROWS {
+        let enabled = match item {
+            Assist::MinerLane => cfg.setup.assists.miner_lane,
+            Assist::AiExit => cfg.setup.assists.ai_exit,
+        };
+        panel.draw_checkbox(c, 40, y, enabled);
+        let color = if Assist::hit(hover) == Some(item) { [255; 4] } else { dialogs::INK };
+        font::label(c, title, 68, y, 280, 17, false, color);
+    }
+    font::label(c, "僅套用於新開的遭遇戰，不影響戰役或存檔。", 40, 350, 500, 15, false, dialogs::INK);
     font::label(
         c,
         maps.caption("gui:audiooptions", "Audio Options"),
@@ -1772,6 +1831,35 @@ mod tests {
         assert!(!menu.key("Escape", &mut cfg));
         assert_eq!(menu.page(), "main");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skirmish_assists_need_a_matching_press_and_release() {
+        let root = temp_root("options-assists");
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
+        assert_eq!(menu.page(), "options");
+        let _ = menu.take_action();
+        let press = |m: &mut Menu, cfg: &mut Config, action: &str, row: usize| {
+            let (x, y) = phys_of_logic(97, Assist::ROWS[row].1 + 7);
+            assert!(!m.pointer(action, x, y, cfg, &lib));
+        };
+        press(&mut menu, &mut cfg, "down", 0);
+        press(&mut menu, &mut cfg, "up", 1);
+        press(&mut menu, &mut cfg, "down", 1);
+        menu.cancel_press();
+        press(&mut menu, &mut cfg, "up", 1);
+        assert!(cfg.setup.assists.disabled());
+        assert!(menu.take_action().is_none());
+        for (row, miner, ai) in [(0, true, false), (1, true, true), (0, false, true), (1, false, false)] {
+            press(&mut menu, &mut cfg, "down", row);
+            press(&mut menu, &mut cfg, "up", row);
+            assert_eq!((cfg.setup.assists.miner_lane, cfg.setup.assists.ai_exit), (miner, ai));
+            assert!(matches!(menu.take_action(), Some(MenuAction::SaveAssists)));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

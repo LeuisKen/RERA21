@@ -126,6 +126,11 @@ impl Game {
             return;
         };
         match action {
+            MenuAction::SaveAssists => {
+                if let Err(error) = crate::settings::save_assists(self.cfg.setup.assists) {
+                    self.show_load_error(error.to_string());
+                }
+            }
             MenuAction::SavePlayerName(name) => {
                 if let Err(error) = self.lib.set_player_name(name) {
                     self.show_load_error(error.to_string());

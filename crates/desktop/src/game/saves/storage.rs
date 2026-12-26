@@ -443,6 +443,10 @@ mod tests {
                 script: None,
                 setup: Setup {
                     seed: Some(526),
+                    assists: rera21_match::battle::SkirmishAssists {
+                        miner_lane: true,
+                        ai_exit: true,
+                    },
                     ..Setup::default()
                 },
             };
@@ -475,11 +479,14 @@ mod tests {
             game.pan_cam(100, 100);
             game.open_battle_menu();
             let mut canvas = Canvas::new();
+            // A loaded journal has its own policies, independent of local options.
+            game.cfg.setup.assists = Default::default();
             game.start_restore(store.read(&slot.id).unwrap()).unwrap();
             for _ in 0..3 {
                 game.frame_save_load(&mut canvas);
             }
             assert_eq!(game.tick(), 11);
+            assert!(game.cfg.setup.assists.miner_lane && game.cfg.setup.assists.ai_exit);
             assert!(!game.hud.menu && !game.hud.paused);
             assert_eq!(game.input.groups[1], [id]);
             assert_eq!(game.cam, saved_cam);
@@ -503,6 +510,8 @@ mod tests {
             assert!(!game.is_loading());
             assert_eq!(game.tick(), 48);
             assert_eq!(signature, game.session.as_ref().unwrap().save_stamp());
+            game.leave_battle();
+            assert!(game.cfg.setup.assists.disabled());
         }
     }
 }

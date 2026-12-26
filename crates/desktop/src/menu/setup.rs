@@ -234,6 +234,22 @@ impl Panel {
         setup.unit_count = setup.unit_count.clamp(mp.min_unit_count, mp.max_unit_count);
     }
 
+    pub(super) fn draw_checkbox(&self, c: &mut Canvas, cx: i32, cy: i32, on: bool) {
+        let img = if on {
+            self.check_on.as_ref()
+        } else {
+            self.check_off.as_ref()
+        };
+        if let Some(img) = img {
+            blit_fit(c, img, cx, cy, CHECK_SIZE, CHECK_SIZE);
+        } else {
+            c.outline(cx, cy, CHECK_SIZE, CHECK_SIZE, BORDER);
+            if on {
+                c.rect(cx + 3, cy + 3, CHECK_SIZE - 6, CHECK_SIZE - 6, YELLOW);
+            }
+        }
+    }
+
     /// Paint headers, seats, flags, checkboxes, and sliders into an 800×600 canvas.
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, players: usize, hover: (i32, i32)) {
         let n = seat_count(players);
@@ -399,20 +415,7 @@ impl Panel {
         }
 
         for (i, &(cx, cy)) in CHECK_POS.iter().enumerate() {
-            let on = cfg.setup.flags[i];
-            let img = if on {
-                self.check_on.as_ref()
-            } else {
-                self.check_off.as_ref()
-            };
-            if let Some(img) = img {
-                blit_fit(c, img, cx, cy, CHECK_SIZE, CHECK_SIZE);
-            } else {
-                c.outline(cx, cy, CHECK_SIZE, CHECK_SIZE, BORDER);
-                if on {
-                    c.rect(cx + 3, cy + 3, CHECK_SIZE - 6, CHECK_SIZE - 6, YELLOW);
-                }
-            }
+            self.draw_checkbox(c, cx, cy, cfg.setup.flags[i]);
             let label_w = if i == 4 { ALLY_LABEL_W } else { FLAG_LABEL_W };
             super::font::label(
                 c,
