@@ -263,25 +263,6 @@ impl Battle {
         self.status_set_invulnerable(id, self.tick)
     }
 
-    /// Lethal genetic-mutator hit: queue delayed mutant birth when animation is bound.
-    /// Call after HP reaches 0 while the corpse row is still present.
-    /// Returns whether a mutation job was enqueued (caller may still spawn immediately).
-    pub fn power_mutate_death(
-        &mut self,
-        id: u32,
-        eligible: bool,
-        sub_cell: u8,
-        on_bridge: bool,
-    ) -> bool {
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        if self.units[ui].kind != KIND_INFANTRY {
-            return false;
-        }
-        self.abilities_on_mutate_death(id, eligible, sub_cell, on_bridge)
-    }
-
     /// Apply positive damage to the living unit covering `(x, y)` (ground then air).
     pub fn power_damage_cell(
         &mut self,
@@ -296,58 +277,6 @@ impl Battle {
             return 0;
         };
         self.power_damage(id, amount, firer_id, firer_side, ignore_defenses)
-    }
-
-    /// Splash damage around `(x, y)` with Chebyshev radius `radius` cells.
-    /// `edge_1000` scales edge cells (1000 = full). Collect living origins once
-    /// before applying damage in ascending id order, regardless of map radius.
-    pub fn power_splash(
-        &mut self,
-        x: i32,
-        y: i32,
-        radius: i32,
-        center_damage: i32,
-        edge_1000: u16,
-        firer_id: u32,
-        firer_side: u8,
-        ignore_defenses: bool,
-        scratch: &mut Vec<u32>,
-    ) -> i32 {
-        if self.winner.is_some() || center_damage <= 0 || radius < 0 {
-            return 0;
-        }
-        self.power_units_ring(x, y, radius, scratch);
-        let mut total = 0i32;
-        for &id in scratch.iter() {
-            let Some(ui) = self.index_of(id) else {
-                continue;
-            };
-            let unit = &self.units[ui];
-            if unit.hp <= 0 || !self.in_bounds(unit.x, unit.y) {
-                continue;
-            }
-            let dist = unit.x.abs_diff(x).max(unit.y.abs_diff(y));
-            if dist > radius as u32 {
-                continue;
-            }
-            let dmg = if dist == 0 {
-                center_damage
-            } else {
-                let edge = i64::from(edge_1000).min(1000);
-                let r = i64::from(radius);
-                let t = (r - i64::from(dist)) * 1000 / r;
-                let scale = edge + (1000 - edge) * t / 1000;
-                (i64::from(center_damage) * scale / 1000) as i32
-            };
-            total = total.saturating_add(self.power_damage(
-                id,
-                dmg,
-                firer_id,
-                firer_side,
-                ignore_defenses,
-            ));
-        }
-        total
     }
 
     /// Force-kill a living unit (organic under Iron Curtain, chrono crush, etc.).
@@ -748,25 +677,6 @@ impl Battle {
         true
     }
 
-    /// Collect living unit ids within Chebyshev `radius` of `(x, y)` (stable id order).
-    pub fn power_units_ring(&self, x: i32, y: i32, radius: i32, out: &mut Vec<u32>) {
-        out.clear();
-        if radius < 0 {
-            return;
-        }
-        for u in &self.units {
-            if u.hp <= 0 {
-                continue;
-            }
-            let dist = u.x.abs_diff(x).max(u.y.abs_diff(y));
-            if dist <= radius as u32 {
-                out.push(u.id);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-    }
-
     /// Damage with optional warhead verses (millipercent, armor index 0..=10).
     /// Empty `verses` → raw `amount`. Armor from bound [`UnitSpec`], else 0.
     pub fn power_damage_versed(
@@ -901,21 +811,22 @@ mod tests {
             b.tick();
         }
         assert_eq!(
-            births.iter().map(|j| j.victim).collect::<Vec<_>>(),
+            births.iter().map(|j| j.victim.id).collect::<Vec<_>>(),
             [1, 3, 2, 5]
         );
         for (index, job) in births.into_iter().enumerate() {
-            assert_eq!((job.side, job.infantry_type), (SIDE_PLAYER, 13));
+            let victim = job.victim;
+            assert_eq!((victim.owner, job.infantry_type), (SIDE_PLAYER, 13));
             let u = Unit {
                 id: 8 + index as u32,
-                side: job.side,
-                x: job.x,
-                y: job.y,
+                side: victim.owner,
+                x: victim.x,
+                y: victim.y,
                 hp: 200,
                 kind: KIND_INFANTRY,
             };
-            assert!(b.spawn_mutant(u, MOBILITY_LAND, job.sub_cell, job.on_bridge));
-            assert_eq!(b.unit_sub_cell(u.id), Some(job.sub_cell));
+            assert!(b.spawn_mutant(u, MOBILITY_LAND, victim.sub_cell, victim.on_bridge));
+            assert_eq!(b.unit_sub_cell(u.id), Some(victim.sub_cell));
         }
         assert!(!b.spawn_mutant(
             Unit {
@@ -956,7 +867,8 @@ mod tests {
         assert_eq!(b.units()[1].hp, 90);
         let pending = b.abilities.mutation.pending_mutations();
         assert_eq!(pending.len(), 1);
-        assert_eq!((pending[0].side, pending[0].victim), (SIDE_ENEMY, 1));
+        let victim = pending[0].victim;
+        assert_eq!((victim.owner, victim.id), (SIDE_ENEMY, 1));
     }
 
     #[test]
@@ -1510,62 +1422,6 @@ mod tests {
     }
 
     #[test]
-    fn splash_hits_ring_in_id_order() {
-        let mut b = open(vec![
-            Unit {
-                id: 1,
-                side: SIDE_ENEMY,
-                x: 4,
-                y: 4,
-                hp: 100,
-                kind: KIND_TANK,
-            },
-            Unit {
-                id: 2,
-                side: SIDE_ENEMY,
-                x: 5,
-                y: 4,
-                hp: 100,
-                kind: KIND_TANK,
-            },
-        ]);
-        let mut scratch = Vec::new();
-        let dealt = b.power_splash(4, 4, 1, 50, 500, 0, SIDE_PLAYER, true, &mut scratch);
-        assert!(dealt > 0);
-        assert!(b.units()[0].hp < 100);
-        assert!(b.units()[1].hp < 100);
-    }
-
-    #[test]
-    fn splash_reaches_every_live_origin_in_a_large_radius() {
-        let units = (0..=99)
-            .map(|i| Unit {
-                id: (i + 1) as u32,
-                side: SIDE_ENEMY,
-                x: i % 25,
-                y: i / 25,
-                hp: 100,
-                kind: KIND_TANK,
-            })
-            .collect();
-        let mut b = Battle::new(32, 8, units, vec![false; 32 * 8]);
-        b.set_campaign(true);
-        let mut scratch = Vec::new();
-        let dealt = b.power_splash(0, 0, 23, 10, 1000, 0, SIDE_PLAYER, true, &mut scratch);
-        assert_eq!(dealt, 960);
-        assert_eq!(scratch.len(), 96);
-        assert_eq!((scratch[0], scratch[95]), (1, 99));
-        assert!(scratch.windows(2).all(|w| w[0] < w[1]));
-        for unit in b.units() {
-            assert_eq!(unit.hp, if unit.x > 23 { 100 } else { 90 });
-        }
-        b.power_units_ring(i32::MIN, 0, i32::MAX, &mut scratch);
-        assert!(scratch.is_empty());
-        let dealt = b.power_splash(0, 0, i32::MAX, 10, 1000, 0, SIDE_PLAYER, true, &mut scratch);
-        assert_eq!(dealt, 1000);
-    }
-
-    #[test]
     fn organic_reads_naval_profile() {
         let mut b = open(vec![Unit {
             id: 1,
@@ -1596,28 +1452,15 @@ mod tests {
     }
 
     #[test]
-    fn ring_and_hunt_and_versed_damage() {
-        let mut b = open(vec![
-            Unit {
-                id: 1,
-                side: SIDE_ENEMY,
-                x: 4,
-                y: 4,
-                hp: 100,
-                kind: KIND_TANK,
-            },
-            Unit {
-                id: 2,
-                side: SIDE_ENEMY,
-                x: 6,
-                y: 4,
-                hp: 100,
-                kind: KIND_INFANTRY,
-            },
-        ]);
-        let mut ring = Vec::new();
-        b.power_units_ring(4, 4, 1, &mut ring);
-        assert_eq!(ring, vec![1]);
+    fn hunt_and_versed_damage() {
+        let mut b = open(vec![Unit {
+            id: 1,
+            side: SIDE_ENEMY,
+            x: 4,
+            y: 4,
+            hp: 100,
+            kind: KIND_TANK,
+        }]);
         assert!(b.power_set_hunt(1, true));
         let verses = [500i32; 11];
         assert_eq!(b.power_damage_versed(1, 40, 0, SIDE_PLAYER, &verses), 20);

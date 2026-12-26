@@ -203,13 +203,6 @@ impl Default for Crates {
 }
 
 impl Crates {
-    pub(super) fn clear(&mut self) {
-        self.crates.clear();
-        self.by_cell.clear();
-        self.grants.clear();
-        self.scratch.clear();
-    }
-
     pub(super) fn set_rules(&mut self, rules: CrateRules) {
         self.rules = rules;
     }
@@ -1200,7 +1193,7 @@ mod tests {
             assert!(crates.spawn_random_at(x, 0, false, false));
         }
         assert!(!crates.spawn_random_at(180, 0, false, false));
-        crates.clear();
+        let mut crates = Crates::default();
         crates.set_rules(CrateRules {
             maximum: 0,
             ..CrateRules::default()

@@ -190,17 +190,6 @@ impl Default for Radiation {
 }
 
 impl Radiation {
-    pub(super) fn clear(&mut self) {
-        self.sites.clear();
-        self.levels.clear();
-        self.step = 0;
-        self.next_change = u32::MAX;
-        self.immune.clear();
-        self.deployers.clear();
-        self.pending.clear();
-        self.merge_buf.clear();
-    }
-
     pub(super) fn set_rules(&mut self, rules: RadiationRules) {
         self.rules = rules;
     }
@@ -239,6 +228,7 @@ impl Radiation {
         self.immune.binary_search(&id).is_ok()
     }
 
+    #[cfg(test)]
     pub(super) fn site_count(&self) -> usize {
         self.sites.len()
     }

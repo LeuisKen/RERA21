@@ -142,16 +142,6 @@ pub(super) struct Bridges {
 }
 
 impl Bridges {
-    pub(super) fn clear(&mut self) {
-        self.pieces.clear();
-        self.falls.clear();
-        self.slots.clear();
-        self.cover.clear();
-        self.spans.clear();
-        self.scratch.clear();
-        self.dirty.clear();
-    }
-
     pub(super) fn pieces(&self) -> &[BridgePiece] {
         &self.pieces
     }
@@ -1444,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn large_bridge_sets_reuse_slots_after_damage_and_reset() {
+    fn large_bridge_sets_reuse_slots_after_damage() {
         let mut bridges = Bridges::default();
         let wood = overlay_ids::LOW_WOOD_MIN;
         for i in 0..1152 {
@@ -1456,8 +1446,5 @@ mod tests {
             assert_eq!(bridges.upsert(3090, 0, wood, 50, false), Some(1030));
             assert_eq!(bridges.pieces().len(), 1152);
         }
-        bridges.clear();
-        assert_eq!(bridges.piece_at(3090, 0), None);
-        assert_eq!(bridges.upsert(3090, 0, wood, 50, false), Some(0));
     }
 }

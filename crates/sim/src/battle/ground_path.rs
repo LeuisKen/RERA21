@@ -2869,9 +2869,10 @@ mod tests {
             assert_eq!(b.same_island(0, 0, false, 4, 0, false, 1), hard);
             assert_eq!(b.ground_step((0, 0), (2, 0), 1), soft.then_some((1, 0)));
             assert_eq!(b.ground_step((0, 0), (4, 0), 1), hard.then_some((1, 0)));
+            let (grid, walls) = (b.terrain_grid().unwrap(), b.path_wall_pass(Some(0)));
             assert_eq!(
-                b.route_terrain_edge_cost(0, 1, 1),
-                if soft { 1250 } else { u32::MAX / 4 }
+                grid.passable_speed(1, 0, SpeedClass::Track, false, false, walls),
+                if soft { 800 } else { 0 }
             );
         }
         b.set_crush_walls(true);

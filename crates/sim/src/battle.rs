@@ -126,7 +126,7 @@ pub use motion::loco::{
     hover_brake_distance, hover_rate,
 };
 pub use naval::NavalProfile;
-pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
+pub use orders::{AllianceIntent, OrderBank, OrderEffect};
 pub use projectiles::{
     Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount, ImpactTiming,
     InstantAim, MissileSample, RocketRules, RoundHold, slope_change,
@@ -1809,7 +1809,16 @@ impl Battle {
                     let animation = self
                         .admit_animation(self.abilities.mutation.anim_duration.saturating_sub(1));
                     self.abilities.mutation.enqueue_mutation(
-                        self.tick, u.id, animation, source, u.x, u.y, slot, deck, true,
+                        self.tick,
+                        abilities::MutationVictim {
+                            id: u.id,
+                            animation,
+                            owner: source,
+                            x: u.x,
+                            y: u.y,
+                            sub_cell: slot,
+                            on_bridge: deck,
+                        },
                     );
                     CombatVisualKind::InfantryMutation {
                         owner: source,

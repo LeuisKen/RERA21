@@ -612,12 +612,6 @@ impl SessionAbilities {
         )
     }
 
-    /// Forward promote.
-    pub(super) fn promote(&self, battle: &mut Battle, id: u32, steps: u8) -> bool {
-        let _ = self;
-        battle.abilities_promote(id, steps)
-    }
-
     /// Toggle wrench auto-repair.
     pub(super) fn set_auto_repair(&self, battle: &mut Battle, id: u32, enabled: bool) -> bool {
         let _ = self;
@@ -628,45 +622,6 @@ impl SessionAbilities {
     pub(super) fn on_damage(&self, battle: &mut Battle, id: u32) {
         let _ = self;
         battle.abilities_on_damage_id(id);
-    }
-
-    /// Crewed destroy bridge.
-    pub(super) fn on_crewed_destroy(
-        &self,
-        battle: &mut Battle,
-        id: u32,
-        refund: u32,
-        house_side: u8,
-        silent: bool,
-        suicide_self: bool,
-        moving: bool,
-        crashable: bool,
-        allow_veteran: bool,
-    ) -> bool {
-        let _ = self;
-        battle.abilities_on_crewed_destroy(
-            id,
-            refund,
-            house_side,
-            silent,
-            suicide_self,
-            moving,
-            crashable,
-            allow_veteran,
-        )
-    }
-
-    /// Mutation death bridge.
-    pub(super) fn on_mutate_death(
-        &self,
-        battle: &mut Battle,
-        id: u32,
-        eligible: bool,
-        sub_cell: u8,
-        on_bridge: bool,
-    ) -> bool {
-        let _ = self;
-        battle.abilities_on_mutate_death(id, eligible, sub_cell, on_bridge)
     }
 
     fn ingest_rules(&mut self, rules: &Rules) {

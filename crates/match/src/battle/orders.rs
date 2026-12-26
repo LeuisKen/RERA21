@@ -1,12 +1,10 @@
 //! Session-facing player order dispatch: ownership, vision, bounds, then sim
 //! queues / typed helpers. Applies harvest / wing / board / deploy side effects.
 
-use std::collections::HashMap;
-
 use rera21_sim::battle::Battle;
 use rera21_sim::orders::{OrderFocus, OrderKind, OrderSpec};
 
-use super::{Rules, UnitMeta, player_owned, unit_by_sorted_id};
+use super::{player_owned, unit_by_sorted_id};
 
 /// Outcome of one session order dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -524,34 +522,6 @@ pub fn apply_order_effects_full(battle: &mut Battle, tick: u32, hooks: &mut Orde
         }
     }
     battle.clear_order_effects();
-}
-
-/// Resolve primary kind with fallback priorities using session techno flags.
-pub fn resolve_for_unit(
-    primary: OrderKind,
-    battle: &Battle,
-    rules: Option<&Rules>,
-    meta: &HashMap<u32, UnitMeta>,
-    id: u32,
-    focus: OrderFocus,
-) -> OrderKind {
-    let Some(unit) = super::unit_by_sorted_id(battle.units(), id).copied() else {
-        return OrderKind::Stop;
-    };
-    let techno = meta
-        .get(&id)
-        .and_then(|m| m.type_id.as_deref())
-        .and_then(|tid| rules.and_then(|r| r.get(tid)));
-    let engineer = techno.is_some_and(|t| t.special.engineer);
-    let harvester = techno.is_some_and(|t| t.harvester);
-    let armed = techno
-        .map(|t| t.primary.is_some() || t.secondary.is_some())
-        .unwrap_or(true);
-    let can_occupy = techno.is_some_and(|t| t.quarters.occupier);
-    let can_dock = true;
-    rera21_sim::battle::resolve_order_kind(
-        primary, &unit, focus, engineer, harvester, armed, can_occupy, can_dock,
-    )
 }
 
 /// Proxy for UI target lines.

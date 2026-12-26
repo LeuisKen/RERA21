@@ -61,7 +61,7 @@ pub(super) struct Status {
     poison: Vec<Poison>,
     /// Units that refuse psychedelic / temporal / poison when set.
     immunities: Vec<Immunity>,
-    /// Per-unit size / strength / drainable / parasiteable / warpable profile.
+    /// Per-unit size / drainable / parasiteable / warpable profile.
     profiles: Vec<UnitProfile>,
     /// Absolute ticks until iron-curtain style invulnerability expires (`None` row = none).
     invuln: Vec<Invuln>,
@@ -232,14 +232,12 @@ struct Immunity {
     id: u32,
     psionics: bool,
     poison: bool,
-    radiation: bool,
 }
 
 #[derive(Clone, Copy)]
 struct UnitProfile {
     id: u32,
     size: u8,
-    strength: i32,
     parasiteable: bool,
     boarding_infantry: bool,
     drainable: bool,
@@ -255,7 +253,6 @@ impl Default for UnitProfile {
         Self {
             id: 0,
             size: 1,
-            strength: 0,
             parasiteable: true,
             boarding_infantry: false,
             drainable: false,
@@ -359,16 +356,11 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
-        let strength = self.agents[i]
-            .spec
-            .map(|s| s.max_hp)
-            .unwrap_or(self.units[i].hp);
         upsert_profile(
             &mut self.control.status.profiles,
             UnitProfile {
                 id,
                 size: size.max(1),
-                strength,
                 parasiteable,
                 boarding_infantry: false,
                 drainable,
@@ -385,7 +377,6 @@ impl Battle {
                 id,
                 psionics: immune_psionics,
                 poison: immune_poison,
-                radiation: false,
             },
         );
         true

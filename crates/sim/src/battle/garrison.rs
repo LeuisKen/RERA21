@@ -874,7 +874,7 @@ impl Battle {
             if !self.terrain_passable(nx, ny, mode) {
                 continue;
             }
-            if !self.building_ingress_cell_ok(ui, ti, nx, ny, uid, mode) {
+            if !self.building_ingress_cell_ok(ti, nx, ny, uid, mode) {
                 continue;
             }
             let key = (
@@ -895,15 +895,7 @@ impl Battle {
         best.map(|(_, p)| p)
     }
 
-    fn building_ingress_cell_ok(
-        &self,
-        ui: usize,
-        ti: usize,
-        x: i32,
-        y: i32,
-        uid: u32,
-        mode: u8,
-    ) -> bool {
+    fn building_ingress_cell_ok(&self, ti: usize, x: i32, y: i32, uid: u32, mode: u8) -> bool {
         let Some(c) = self.cell_index(x, y) else {
             return false;
         };

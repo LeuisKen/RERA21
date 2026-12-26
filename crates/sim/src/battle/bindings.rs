@@ -59,7 +59,7 @@ impl Default for LocoBind {
     }
 }
 
-/// Status / immunity bind (strength comes from the unit's configured max HP).
+/// Which status effects can reach a unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StatusBind {
     pub size: u8,

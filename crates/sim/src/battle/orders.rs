@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 
-use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, Unit, maneuvers::Maneuver};
+use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver};
 
 // Local object interactions have no wire discriminant. Keep the capability
 // chosen at issue time so a captured target cannot turn a shot into a repair.
@@ -1554,81 +1554,10 @@ impl Battle {
     }
 }
 
-/// Resolve which order kind a unit should receive for a clicked focus.
-/// Walks fallback priorities when the primary kind is not applicable.
-pub fn resolve_order_kind(
-    primary: OrderKind,
-    unit: &Unit,
-    focus: OrderFocus,
-    engineer: bool,
-    harvester: bool,
-    armed: bool,
-    can_occupy: bool,
-    can_dock: bool,
-) -> OrderKind {
-    if kind_fits(
-        primary, unit, focus, engineer, harvester, armed, can_occupy, can_dock,
-    ) {
-        return primary;
-    }
-    for &kind in OrderKind::fallback_priority() {
-        if kind == OrderKind::RepeatCapture {
-            continue;
-        }
-        if kind_fits(
-            kind, unit, focus, engineer, harvester, armed, can_occupy, can_dock,
-        ) {
-            return kind;
-        }
-    }
-    if !focus.is_none() {
-        OrderKind::Move
-    } else {
-        OrderKind::Stop
-    }
-}
-
-fn kind_fits(
-    kind: OrderKind,
-    unit: &Unit,
-    focus: OrderFocus,
-    engineer: bool,
-    harvester: bool,
-    armed: bool,
-    can_occupy: bool,
-    can_dock: bool,
-) -> bool {
-    if unit.hp <= 0 {
-        return false;
-    }
-    match kind {
-        // Buildings accept Move/ForceMove as rally-point changes.
-        OrderKind::Move | OrderKind::ForceMove => focus.cell().is_some(),
-        OrderKind::AttackMove | OrderKind::GuardArea => {
-            focus.cell().is_some() && unit.kind != KIND_BASE
-        }
-        OrderKind::ForceAttack => armed && (focus.unit().is_some() || focus.cell().is_some()),
-        OrderKind::Attack | OrderKind::PlaceBomb => armed && focus.unit().is_some(),
-        OrderKind::Guard | OrderKind::Scatter => unit.kind != KIND_BASE,
-        // Stop is valid for techno (units and buildings — buildings reset rally).
-        OrderKind::Stop => true,
-        OrderKind::Capture | OrderKind::RepeatCapture => {
-            engineer && focus.unit().is_some() && unit.kind == super::KIND_INFANTRY
-        }
-        OrderKind::Repair => engineer && focus.unit().is_some(),
-        OrderKind::Occupy => can_occupy && focus.unit().is_some(),
-        OrderKind::EnterTransport => focus.unit().is_some() && unit.kind != KIND_BASE,
-        OrderKind::Dock => can_dock && focus.unit().is_some() && unit.kind != KIND_BASE,
-        OrderKind::Gather => harvester && focus.cell().is_some(),
-        // Deploy on a factory crowns primary; DeploySelected / Cheer stay broadly valid.
-        OrderKind::Deploy | OrderKind::DeploySelected | OrderKind::Cheer => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, default_hp};
+    use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, Unit, default_hp};
     use alloc::vec;
 
     fn roster(count: u32, kind: u8) -> Battle {

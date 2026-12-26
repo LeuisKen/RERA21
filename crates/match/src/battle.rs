@@ -6812,16 +6812,17 @@ impl BattleSession {
         if !advance_next_id(battle, &self.unit_meta, &mut self.next_id) {
             return;
         }
+        let victim = job.victim;
         let id = self.next_id;
         let unit = Unit {
             id,
-            side: job.side,
-            x: job.x,
-            y: job.y,
+            side: victim.owner,
+            x: victim.x,
+            y: victim.y,
             hp,
             kind: rera21_sim::battle::KIND_INFANTRY,
         };
-        if !battle.spawn_mutant(unit, mobility, job.sub_cell, job.on_bridge) {
+        if !battle.spawn_mutant(unit, mobility, victim.sub_cell, victim.on_bridge) {
             return;
         }
         self.next_id += 1;
@@ -6833,19 +6834,17 @@ impl BattleSession {
                 sight: Some(sight),
             },
         );
-        let hunt = self.settlement.players().seat(job.side).is_ai();
+        let hunt = self.settlement.players().seat(victim.owner).is_ai();
         self.finish_spawn_bind(id, &type_id, hunt);
     }
 
-    /// Eject crew / survivors around a destroyed crewed unit.
+    /// Spawn the crew that leaves a sold unit.
     fn spawn_survivor_plan(&mut self, plan: rera21_sim::battle::SurvivorPlan) {
         let count = plan.crew_count.min(5);
         if count == 0 {
             return;
         }
-        let sale = plan.survivor_type.is_none()
-            && plan.from_building
-            && self.sales.iter().any(|order| order.id == plan.source);
+        let sale = plan.from_building && self.sales.iter().any(|order| order.id == plan.source);
         let house = {
             let Some(rules) = self.rules.as_ref() else {
                 return;
@@ -6856,9 +6855,7 @@ impl BattleSession {
         let eng_key = self.bindings.abilities().engineer_type();
         for i in 0..count {
             let use_eng = plan.last_is_engineer && i + 1 == count;
-            let key = if let Some(t) = plan.survivor_type {
-                t
-            } else if use_eng && eng_key > 0 {
+            let key = if use_eng && eng_key > 0 {
                 eng_key
             } else {
                 crew_key
@@ -6878,18 +6875,13 @@ impl BattleSession {
             let Some((type_id, mobility, hp, sight)) = resolved else {
                 continue;
             };
-            let id = if sale {
+            let _ = if sale {
                 self.spawn_sale_crew(plan.source, plan.side, &type_id, mobility, hp, sight)
             } else {
                 self.spawn_infantry_near(
                     plan.side, plan.x, plan.y, &type_id, mobility, hp, sight, false,
                 )
             };
-            if plan.veteran {
-                if let (Some(id), Some(battle)) = (id, self.battle.as_mut()) {
-                    let _ = self.bindings.abilities().promote(battle, id, 1);
-                }
-            }
         }
     }
 

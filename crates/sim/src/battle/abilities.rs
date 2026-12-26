@@ -17,11 +17,11 @@
 //! - `abilities: abilities::Abilities::default()` in `Battle::new`
 //! - keep `abilities.rows` parallel to `units` / `agents`:
 //!   - on insert: `self.abilities.on_insert(pos);`
-//!   - on swap-remove: `self.abilities.on_swap_remove(pos, len_after);`
+//!   - on remove: `self.abilities.take_row(pos);`
 //! - each tick after control / heal-related passes: `self.tick_abilities();`
 //! - on damage apply (after HP drop): `self.abilities_on_damage(ui);`
-//! - on destroy / sell of crewed: `self.abilities_on_crewed_destroy(...)`
-//! - on infantry mutate death: `self.abilities_on_mutate_death(...)`
+//! - on destroy of crewed: `self.record_crew_site(ui, demolition)`
+//! - on sale of crewed: `self.queue_sale_crew(id, refund, house_side)`
 //!
 //! # Role-type registration matrix (what the main file must expose)
 //! | Role | Bind / state | Tick / trigger |
@@ -56,7 +56,7 @@ use super::{
 };
 
 pub use mutation::{
-    CrewTables, DelayedSpawn, MutationJob, MutationQueue, SurvivorPlan, crew_eject_allowed,
+    CrewTables, DelayedSpawn, MutationJob, MutationQueue, MutationVictim, SurvivorPlan,
     survivor_count,
 };
 pub use repair::{
@@ -510,17 +510,6 @@ impl Abilities {
             return;
         }
         self.rows.insert(pos, UnitAbility::default());
-    }
-
-    pub fn on_swap_remove(&mut self, pos: usize, len_after: usize) {
-        if pos >= self.rows.len() {
-            return;
-        }
-        self.rows.swap_remove(pos);
-        // Caller already swap-removed units; trim if we somehow overshot.
-        if self.rows.len() > len_after {
-            self.rows.truncate(len_after);
-        }
     }
 
     /// Ordered remove matching `units.remove` / embark (keeps id alignment).
@@ -1333,31 +1322,6 @@ impl Battle {
         }
     }
 
-    /// Infantry death eligible for genetic mutation delayed birth.
-    pub fn abilities_on_mutate_death(
-        &mut self,
-        id: u32,
-        eligible: bool,
-        sub_cell: u8,
-        on_bridge: bool,
-    ) -> bool {
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        let u = self.units[ui];
-        self.abilities.mutation.enqueue_mutation(
-            self.tick,
-            id,
-            0,
-            u.side,
-            u.x,
-            u.y,
-            sub_cell,
-            on_bridge,
-            eligible && u.kind == KIND_INFANTRY,
-        )
-    }
-
     /// Bind only crew-capable infantry. Keys here are rules indices plus one,
     /// as in CrewTables, independent of the packed building type keys.
     pub fn set_crew_types(&mut self, types: impl IntoIterator<Item = (u16, i32, u8)>) {
@@ -1602,18 +1566,8 @@ impl Battle {
         self.agents[i].scan.visit = self.tick;
     }
 
-    /// Crewed destroy / sell → queue survivor plan when gates pass.
-    pub fn abilities_on_crewed_destroy(
-        &mut self,
-        id: u32,
-        refund: u32,
-        house_side: u8,
-        silent: bool,
-        suicide_self: bool,
-        moving: bool,
-        crashable: bool,
-        allow_veteran: bool,
-    ) -> bool {
+    /// Plan the crew that leaves a sold unit. The refund pays for its members.
+    pub fn queue_sale_crew(&mut self, id: u32, refund: u32, house_side: u8) -> bool {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
@@ -1621,12 +1575,8 @@ impl Battle {
             return false;
         }
         let u = self.units[ui];
-        let is_vehicle = u.kind == KIND_TANK;
-        if !crew_eject_allowed(silent, suicide_self, is_vehicle, moving, crashable) {
-            return false;
-        }
         let divisor = self.abilities.globals.crew.divisor_for_side(house_side);
-        let count = survivor_count(refund, divisor, is_vehicle);
+        let count = survivor_count(refund, divisor, u.kind == KIND_TANK);
         if count == 0 {
             return false;
         }
@@ -1635,9 +1585,7 @@ impl Battle {
             y: u.y,
             side: u.side,
             crew_count: count,
-            survivor_type: None,
             last_is_engineer: self.abilities.rows[ui].construction_yard,
-            veteran: allow_veteran,
             from_building: u.kind == KIND_BASE,
             source: id,
         };
@@ -2056,7 +2004,7 @@ impl Battle {
         self.abilities.mutation.collect_due_delayed(now, &mut due_d);
         for job in &due_m {
             self.abilities.pulses.push(AbilityPulse::MutationReady {
-                victim: job.victim,
+                victim: job.victim.id,
                 infantry_type: job.infantry_type,
             });
         }

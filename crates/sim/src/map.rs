@@ -8,5 +8,5 @@ pub use occupancy::{
 };
 pub use terrain::{
     BridgeDeck, Cell, EdgeLink, Grid, IslandBank, IslandKey, LandKind, SpeedClass, pack_deck,
-    pick_sub_cell, terrain_byte_from_surface, unpack_deck,
+    terrain_byte_from_surface, unpack_deck,
 };

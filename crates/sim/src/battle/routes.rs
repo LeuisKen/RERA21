@@ -2,16 +2,12 @@
 //! Greedy NESW walk; failure falls back to the existing BFS.
 //! Also: reverse sealed-goal probe before large-map BFS.
 //! Near Move formation fallback: local empty-cell retarget (`nearby_slot`).
-//! Path wrap-up: best-effort first step via reusable [`crate::movement::PathSearch`].
 //! Octile clear-line (cardinal / pure-diagonal) mirrors NativePathFinishing
-//! straighten for open corridors; terrain-bound searches use land-speed edge costs.
+//! straighten for open corridors.
 //! Same-layer occupancy via [`Battle::layer_mark`] (shared with [`super::flow`]).
 //! Cell-step deltas feed drive facing (`prepare_drive_step`) before commit.
 
 use super::{Battle, chebyshev, neighbors4};
-use crate::movement::{
-    COST_DIAG, COST_ORTH, PathResult, PathSearch, expand8, neighbour_edge, octile_h,
-};
 
 /// Delta from `from` to committed next cell — input to hull drive facing.
 #[inline]
@@ -32,73 +28,6 @@ pub enum PathWrapResult {
     Blocked,
     /// Not sealed; caller should continue with BFS / ground_step.
     Continue,
-}
-
-/// Best-effort / strict first step via a caller-owned [`PathSearch`] (wrap-up).
-///
-/// 8-neighbour expand + geometric octile edge (Terrain `distance`). `admit`
-/// rejects impassable cells; `best_effort` returns the closest reached node when
-/// the goal is sealed (baseline PathFinder bestEffort).
-pub fn search_first_step(
-    search: &mut PathSearch,
-    cells: usize,
-    width: u32,
-    height: u32,
-    start: u32,
-    goal: u32,
-    best_effort: bool,
-    max_expanded: u32,
-    admit: impl FnMut(u32) -> bool,
-) -> Option<(i32, i32)> {
-    search_first_step_edged(
-        search,
-        cells,
-        width,
-        height,
-        start,
-        goal,
-        best_effort,
-        max_expanded,
-        admit,
-        |a, b| neighbour_edge(a, b, width),
-    )
-}
-
-/// Same as [`search_first_step`] with a caller-supplied edge cost (terrain multipliers).
-pub fn search_first_step_edged(
-    search: &mut PathSearch,
-    cells: usize,
-    width: u32,
-    height: u32,
-    start: u32,
-    goal: u32,
-    best_effort: bool,
-    max_expanded: u32,
-    mut admit: impl FnMut(u32) -> bool,
-    mut edge: impl FnMut(u32, u32) -> u32,
-) -> Option<(i32, i32)> {
-    if width == 0 || height == 0 || cells == 0 {
-        return None;
-    }
-    let result = search.find(
-        cells,
-        start,
-        goal,
-        best_effort,
-        max_expanded,
-        &mut admit,
-        |c| octile_h(c, goal, width),
-        &mut edge,
-        |c, out| expand8(c, width, height, out),
-    );
-    let end = match result {
-        PathResult::Found { end } | PathResult::BestEffort { end } => end,
-        PathResult::None => return None,
-    };
-    let step = search.first_step(start, end)?;
-    let x = (step % width) as i32;
-    let y = (step / width) as i32;
-    Some((x, y))
 }
 
 impl Battle {
@@ -200,11 +129,6 @@ impl Battle {
         let sx = dx.signum();
         let sy = dy.signum();
         let mode = self.mobility_of(id);
-        let base = if sx != 0 && sy != 0 {
-            COST_DIAG
-        } else {
-            COST_ORTH
-        };
         let mut x = start.0;
         let mut y = start.1;
         let mut first: Option<(i32, i32)> = None;
@@ -216,16 +140,15 @@ impl Battle {
             }
             if let Some(grid) = self.terrain_grid() {
                 let mover = self.ground_mover_at(id, self.mobility_of(id), self.index_of(id));
-                let cost = grid.weighted_step_cost(
+                let speed = grid.passable_speed(
                     nx,
                     ny,
                     mover.speed,
                     mover.infantry,
                     false,
                     mover.crush_walls,
-                    base,
                 );
-                if cost == 0 || cost != base {
+                if speed != 1000 {
                     return None;
                 }
             }
@@ -238,78 +161,6 @@ impl Battle {
                 return first;
             }
         }
-    }
-
-    /// Octile neighbour edge cost for wrap-up / [`search_first_step_edged`].
-    ///
-    /// Without a terrain grid → geometric 1000/1414. With a grid → destination
-    /// land-speed multiplier (Terrain weighted distance).
-    pub fn route_terrain_edge_cost(&self, from: u32, to: u32, id: u32) -> u32 {
-        let w = self.width.max(0) as u32;
-        if w == 0 {
-            return COST_ORTH;
-        }
-        let base = neighbour_edge(from, to, w);
-        let Some(grid) = self.terrain_grid() else {
-            return base;
-        };
-        let tx = (to % w) as i32;
-        let ty = (to / w) as i32;
-        let mover = self.ground_mover_at(id, self.mobility_of(id), self.index_of(id));
-        let cost = grid.weighted_step_cost(
-            tx,
-            ty,
-            mover.speed,
-            mover.infantry,
-            false,
-            mover.crush_walls,
-            base,
-        );
-        if cost == 0 {
-            // Impassable land: callers should also reject via admit; keep a large
-            // finite cost so a missed admit cannot look cheaper than a detour.
-            return u32::MAX / 4;
-        }
-        cost
-    }
-
-    /// Terrain-weighted 8-neighbour first step via a reusable [`PathSearch`].
-    ///
-    /// Real entry when wrap-up / field needs land-speed costs without going through
-    /// dual-deck [`super::ground_path`] scratch.
-    pub fn terrain_search_first_step(
-        &self,
-        search: &mut PathSearch,
-        start: (i32, i32),
-        goal: (i32, i32),
-        id: u32,
-        best_effort: bool,
-        max_expanded: u32,
-    ) -> Option<(i32, i32)> {
-        let si = self.cell_index(start.0, start.1)? as u32;
-        let gi = self.cell_index(goal.0, goal.1)? as u32;
-        let cells = self.cell_count();
-        let width = self.width.max(0) as u32;
-        let height = self.height.max(0) as u32;
-        let mode = self.mobility_of(id);
-        // Shared `&Battle` is `Copy` so admit + edge closures may both hold it.
-        let battle = self;
-        search_first_step_edged(
-            search,
-            cells,
-            width,
-            height,
-            si,
-            gi,
-            best_effort,
-            max_expanded,
-            |c| {
-                let x = (c % width) as i32;
-                let y = (c / width) as i32;
-                battle.monotone_cell_ok(x, y, mode, id)
-            },
-            |a, b| battle.route_terrain_edge_cost(a, b, id),
-        )
     }
 
     /// Greedy NESW monotone walk from `start` to `goal`.
@@ -598,11 +449,10 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
-        SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp,
+        KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, SIDE_ENEMY,
+        SIDE_PLAYER, Unit, default_hp,
     };
     use super::*;
-    use crate::movement::PathSearch;
     use alloc::collections::VecDeque;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1217,38 +1067,6 @@ mod tests {
     }
 
     #[test]
-    fn terrain_weighted_search_avoids_rough_diagonal() {
-        use crate::map::terrain::{Grid, LandKind};
-        // Same corridor as ground_path weighted road-vs-rough: min cost diagonal.
-        let mut b = Battle::new(
-            3,
-            2,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
-            open_map(3, 2),
-        );
-        let mut g = Grid::default();
-        g.resize(3, 2);
-        for c in g.cells_mut() {
-            c.land = LandKind::Road;
-        }
-        g.cells_mut()[1].land = LandKind::Rough;
-        assert!(b.bind_terrain(g));
-        let mut search = PathSearch::default();
-        let step = b
-            .terrain_search_first_step(&mut search, (0, 0), (2, 0), 1, false, 64)
-            .expect("weighted path");
-        assert_ne!(step, (1, 0));
-        assert_eq!(step, (1, 1));
-        // Geometric-only search (no land multiplier) would still prefer (1,0);
-        // route_terrain_edge_cost must make rough more expensive than the diagonal.
-        let rough = b.route_terrain_edge_cost(0, 1, 1);
-        let diag = b.route_terrain_edge_cost(0, 4, 1); // (0,0)→(1,1) on width 3
-        assert!(rough > COST_ORTH);
-        assert_eq!(diag, COST_DIAG);
-        assert!(rough.saturating_add(COST_ORTH) > diag.saturating_add(COST_DIAG));
-    }
-
-    #[test]
     fn path_wrap_sealed_pocket_is_blocked() {
         let w = 5;
         let h = 3;
@@ -1258,17 +1076,6 @@ mod tests {
         }
         let mut b = Battle::new(w, h, vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1)], blocked);
         assert_eq!(b.path_wrap((0, 1), (4, 1), 1), PathWrapResult::Blocked);
-    }
-
-    #[test]
-    fn search_first_step_best_effort_stops_before_wall() {
-        // 1×5 corridor, cell 2 blocked.
-        let blocked = [false, false, true, false, false];
-        let mut search = PathSearch::default();
-        let step = search_first_step(&mut search, 5, 5, 1, 0, 4, true, 64, |c| {
-            !blocked[c as usize]
-        });
-        assert_eq!(step, Some((1, 0)));
     }
 
     #[test]

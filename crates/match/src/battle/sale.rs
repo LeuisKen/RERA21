@@ -154,16 +154,7 @@ impl BattleSession {
         self.harvest.release_sold(b, id);
         let _ = b.exit_building(id);
         let side = self.bindings.abilities().house_side_for(rules, SIDE_PLAYER);
-        b.abilities_on_crewed_destroy(
-            id,
-            self.factory.structure_refund(rules, t),
-            side,
-            false,
-            false,
-            false,
-            false,
-            false,
-        );
+        b.queue_sale_crew(id, self.factory.structure_refund(rules, t), side);
         if t.undeploys_into.is_empty() || t.foundation != Some((1, 1)) {
             self.sale_cues.push(SaleCue::Started {
                 tick: b.tick_count(),

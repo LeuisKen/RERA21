@@ -8,22 +8,27 @@ use alloc::vec::Vec;
 pub struct MutationJob {
     /// Absolute tick when the mutant may spawn.
     pub ready_at: u32,
+    /// Mutant infantry type index (from Anim→MakeInfantry / animToInfantry).
+    pub infantry_type: u16,
+    pub victim: MutationVictim,
+}
+
+/// An infantryman that died of mutation. The mutant takes its place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MutationVictim {
+    pub id: u32,
+    /// Animation that ends with the birth, or zero to wait for the bound duration.
+    pub animation: u64,
+    /// House that owns the mutant. The lethal hit decides it.
+    pub owner: u8,
     pub x: i32,
     pub y: i32,
     /// Preferred sub-cell (0..=3); match places around it.
     pub sub_cell: u8,
     pub on_bridge: bool,
-    /// House assigned to the mutation animation by the lethal hit.
-    pub side: u8,
-    /// Mutant infantry type index (from Anim→MakeInfantry / animToInfantry).
-    pub infantry_type: u16,
-    /// Original victim id (observability); 0 if unknown.
-    pub victim: u32,
-    /// Nonzero when the shared animation visit order owns completion.
-    pub animation: u64,
 }
 
-/// Crew / survivor ejection plan produced on crewed destroy / sell.
+/// Crew that leaves a sold unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SurvivorPlan {
     pub x: i32,
@@ -31,12 +36,8 @@ pub struct SurvivorPlan {
     pub side: u8,
     /// Count of ordinary crew infantry to spawn (≤5 buildings, ≤1 vehicles).
     pub crew_count: u8,
-    /// A rolled survivor already has a resolved type. Sale crews use house defaults.
-    pub survivor_type: Option<u16>,
     /// When true, replace the last spawn with an engineer (construction yard).
     pub last_is_engineer: bool,
-    /// Grant veteran rank to trainable survivors when house allows.
-    pub veteran: bool,
     pub from_building: bool,
     pub source: u32,
 }
@@ -76,39 +77,15 @@ impl MutationQueue {
         self.anim_duration = duration_ticks;
     }
 
-    pub fn clear(&mut self) {
-        self.pending.clear();
-        self.survivors.clear();
-        self.delayed.clear();
-    }
-
     /// Queue a mutation birth if animation is bound. Returns false when skipped.
-    pub fn enqueue_mutation(
-        &mut self,
-        now: u32,
-        victim: u32,
-        animation: u64,
-        side: u8,
-        x: i32,
-        y: i32,
-        sub_cell: u8,
-        on_bridge: bool,
-        // Jumpjet / air / paradrop / non-human / impassable → caller skips.
-        eligible: bool,
-    ) -> bool {
-        if !eligible || self.anim_duration == 0 || self.anim_infantry == 0 {
+    pub fn enqueue_mutation(&mut self, now: u32, victim: MutationVictim) -> bool {
+        if self.anim_duration == 0 || self.anim_infantry == 0 {
             return false;
         }
         self.pending.push(MutationJob {
             ready_at: now.saturating_add(self.anim_duration),
-            x,
-            y,
-            sub_cell,
-            on_bridge,
-            side,
             infantry_type: self.anim_infantry,
             victim,
-            animation,
         });
         true
     }
@@ -135,9 +112,8 @@ impl MutationQueue {
     ) {
         out.clear();
         self.pending.retain(|job| {
-            if (job.animation == 0 && job.ready_at > now)
-                || (job.animation != 0 && live(job.animation))
-            {
+            let animation = job.victim.animation;
+            if (animation == 0 && job.ready_at > now) || (animation != 0 && live(animation)) {
                 return true;
             }
             out.push(*job);
@@ -164,12 +140,9 @@ impl MutationQueue {
         }
     }
 
+    #[cfg(test)]
     pub fn pending_mutations(&self) -> &[MutationJob] {
         &self.pending
-    }
-
-    pub fn pending_delayed(&self) -> &[DelayedSpawn] {
-        &self.delayed
     }
 
     /// Copy jobs whose `ready_at <= now` into `out` (does not remove).
@@ -243,17 +216,6 @@ impl CrewTables {
     }
 }
 
-/// Whether a destroy should eject crew (baseline CrewedTrait gates).
-pub fn crew_eject_allowed(
-    silent: bool,
-    suicide_self: bool,
-    is_vehicle: bool,
-    moving: bool,
-    crashable: bool,
-) -> bool {
-    !silent && !suicide_self && !(is_vehicle && moving) && !crashable
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,13 +233,22 @@ mod tests {
     fn mutation_drains_by_ready_tick() {
         let mut q = MutationQueue::default();
         q.bind_animation(7, 10);
-        assert!(q.enqueue_mutation(5, 1, 0, 0, 3, 4, 0, false, true));
+        let victim = MutationVictim {
+            id: 1,
+            animation: 0,
+            owner: 0,
+            x: 3,
+            y: 4,
+            sub_cell: 0,
+            on_bridge: false,
+        };
+        assert!(q.enqueue_mutation(5, victim));
         let mut out = Vec::new();
         q.drain_mutations(14, &mut out, |_| false);
         assert!(out.is_empty());
         q.drain_mutations(15, &mut out, |_| false);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].infantry_type, 7);
-        assert_eq!(out[0].victim, 1);
+        assert_eq!(out[0].victim, victim);
     }
 }

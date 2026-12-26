@@ -450,6 +450,8 @@ mod tests {
         assert_eq!(slots.pick_free(4), Some(2));
         assert!(slots.occupy(2, 2));
         assert_eq!(slots.pick_free(4), Some(3));
+        assert!(slots.occupy(3, 3));
+        assert_eq!(slots.pick_free(4), Some(0));
     }
 
     #[test]

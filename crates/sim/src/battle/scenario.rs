@@ -4,8 +4,8 @@
 //! Outer script layer reissues idle members on a 15-tick cadence when targets are lost.
 
 use super::{
-    Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_NEUTRAL, SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+    SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
 };
 
 /// Current mobile missions that affect team admission.
@@ -680,7 +680,7 @@ impl Battle {
     }
 
     /// Consume a living grinder entrant that is already footprint-adjacent.
-    /// Records [`CampaignEvent::Consumed`] (not combat Destroyed).
+    /// Records [`super::CampaignEvent::Consumed`] (not combat Destroyed).
     pub fn script_grind_consume(&mut self, side: u8, unit: u32, building: u32) -> bool {
         if !self.campaign || self.winner.is_some() {
             return false;
