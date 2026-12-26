@@ -5,7 +5,7 @@
 
 use super::{
     Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_NEUTRAL, SIDE_PLAYER, kind_stats, maneuvers::Maneuver,
+    SIDE_NEUTRAL, SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
 };
 
 /// Current mobile missions that affect team admission.
@@ -350,13 +350,21 @@ impl Battle {
     /// Walking into a building, whichever line sent the member there.
     pub(super) fn entering_structure(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.garrison_target.is_some() || (a.engineer_target.is_some() && !a.scan.guard_approach)
+        a.garrison_target.is_some()
+            || (a.engineer_target.is_some() && a.scan.errand != Errand::Guard)
+    }
+
+    /// An engineer that found nothing to do in the building is walking out again.
+    fn stepping_off(&self, i: usize, ti: usize) -> bool {
+        self.agents[i].special.engineer
+            && matches!(self.agents[i].order, Order::Move { .. })
+            && self.on_shelter_footprint(i, ti)
     }
 
     /// Send a team at one building. Occupiers take a free seat, spies slip in,
-    /// engineers claim it, and the others attack it unless their house is
-    /// allied to the owner. Members already under way keep their orders, so
-    /// this can run every step.
+    /// engineers claim or repair it, and the others attack it unless their
+    /// house is allied to the owner. Members already under way keep their
+    /// orders, so this can run every step.
     /// Returns whether everyone on the field has something to do.
     pub fn script_engage_structure(&mut self, side: u8, ids: &[u32], target: u32) -> bool {
         if !self.campaign || self.winner.is_some() {
@@ -372,7 +380,10 @@ impl Battle {
             if u.side != side || u.hp <= 0 {
                 continue;
             }
-            if matches!(self.agents[i].order, Order::Attack { .. }) || self.entering_structure(i) {
+            if matches!(self.agents[i].order, Order::Attack { .. })
+                || self.entering_structure(i)
+                || self.stepping_off(i, ti)
+            {
                 continue;
             }
             all &= (!self.player_controls_at(i) && self.enter_objective(i, ti))
@@ -388,8 +399,7 @@ impl Battle {
         {
             return true;
         }
-        self.begin_spy_visit(i, ti)
-            || (self.engineer_can_claim(i, ti) && self.begin_engineer_contact(i, ti, true))
+        self.begin_spy_visit(i, ti) || self.begin_script_errand(i, ti)
     }
 
     fn attack_objective(&mut self, i: usize, ti: usize) -> bool {
