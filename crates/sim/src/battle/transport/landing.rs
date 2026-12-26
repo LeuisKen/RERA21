@@ -4,6 +4,7 @@ use super::{Battle, KIND_INFANTRY, MOBILITY_FLY, Order, Unit};
 use crate::battle::{
     MOBILITY_LAND,
     infantry_scatter::{scatter_delta, scatter_octant},
+    neighbors4,
     turret::{YAW_CIRCLE, yaw32_from_delta},
 };
 
@@ -52,6 +53,19 @@ impl Battle {
             })
     }
 
+    /// Where the player may order a ground carrier to unload. It has to stand on
+    /// dry land and clear of high bridges. The pointer follows the same rule.
+    pub fn unload_ground_ok(&self, id: u32) -> bool {
+        let Some(i) = self.index_of(id).filter(|&i| self.ground_carrier(i)) else {
+            return true;
+        };
+        let u = self.units[i];
+        let bridge = |x, y| self.cell_index(x, y).is_some_and(|c| self.high_deck_at(c));
+        !self.cell_is_water(u.x, u.y)
+            && !bridge(u.x, u.y)
+            && !neighbors4(u.x, u.y).into_iter().any(|(x, y)| bridge(x, y))
+    }
+
     /// The player's order replaces what the vehicle is doing. One that is
     /// driving finishes its stride first. A parked one refuses the order if
     /// nobody could get out.
@@ -66,7 +80,9 @@ impl Battle {
             return true;
         }
         self.ensure_occupancy();
-        if self.transport_carrier_idle(i) && self.unload_heading(host).is_none() {
+        if !self.unload_ground_ok(host.id)
+            || self.transport_carrier_idle(i) && self.unload_heading(host).is_none()
+        {
             return false;
         }
         self.order_ids.clear();
@@ -417,6 +433,24 @@ mod tests {
         assert!(!b.unload(CAR));
         assert!(!b.unloading_on_ground(CAR));
         assert!(exits(&mut b, 40).is_empty());
+    }
+
+    #[test]
+    fn carriers_unload_on_dry_land_away_from_high_bridges() {
+        let mut b = loaded_car(1, 0);
+        let mut water = vec![false; 18 * 18];
+        water[8 * 18 + 8] = true;
+        assert!(b.set_mobility(CAR, crate::battle::MOBILITY_AMPHIBIOUS));
+        b.set_surfaces(water, vec![]);
+        assert!(!b.unload_ground_ok(CAR) && !b.unload(CAR));
+        b.set_surfaces(vec![false; 18 * 18], vec![]);
+        assert!(b.unload_ground_ok(CAR));
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(18, 18);
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&[(8, 9, 24, 0), (9, 9, 24, 0), (10, 9, 24, 0)], 1573);
+        assert!(!b.unload_ground_ok(CAR) && !b.unload(CAR));
+        assert_eq!(exits(&mut b, 40).len(), 0);
     }
 
     #[test]
