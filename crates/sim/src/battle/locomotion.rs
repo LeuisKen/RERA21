@@ -918,7 +918,8 @@ impl Battle {
             let victim = self.units.get(index)?;
             if victim.hp <= 0 { continue; }
             if (victim.x, victim.y) != (x, y)
-                || !self.hostile(self.units[ui].side, victim.side)
+                || !(self.hostile(self.units[ui].side, victim.side)
+                    || self.civilian_contact(ui, index))
                 || self.agents[index].mobility == MOBILITY_FLY
                 || self.agents[index].motion.bridge_fall != 0
                 || !self.can_roll_over(source, index)
@@ -1054,10 +1055,11 @@ impl Battle {
     pub fn can_move_over(&self, ids: &[u32], target: u32) -> bool {
         let Some(ti) = self.index_of(target) else { return false };
         let t = self.units[ti];
-        t.hp > 0 && self.hostile(super::super::SIDE_PLAYER, t.side)
+        t.hp > 0
             && self.agents[ti].mobility != MOBILITY_FLY && self.agents[ti].motion.bridge_fall == 0
             && ids.iter().any(|&id| self.index_of(id).is_some_and(|ui| {
-                self.units[ui].side == super::super::SIDE_PLAYER && self.units[ui].hp > 0
+                (self.hostile(super::super::SIDE_PLAYER, t.side) || self.civilian_contact(ui, ti))
+                    && self.units[ui].side == super::super::SIDE_PLAYER && self.units[ui].hp > 0
                     && self.can_roll_over(self.unit_crush_profile(ui), ti)
             }))
     }
@@ -1400,6 +1402,34 @@ mod tests {
                 assert_eq!(b.vehicle_pitch_mrad_at(0), expected);
                 assert_eq!(b.units()[0].x, 1);
             }
+        }
+    }
+
+    #[test]
+    fn a_hull_rolls_over_civilians_but_not_over_an_allied_map_owner() {
+        for allied in [false, true] {
+            let mut b = Battle::new(
+                5,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, crate::battle::SIDE_NEUTRAL, KIND_INFANTRY, 2, 0),
+                    u(3, SIDE_ENEMY, KIND_TANK, 4, 0),
+                ],
+                open_map(5, 1),
+            );
+            assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+            assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+            assert!(b.configure_loco_flags(1, true, false, false, false, false));
+            if allied {
+                b.set_common_ally(2);
+            }
+            assert_eq!(b.can_move_over(&[1], 2), !allied);
+            assert_eq!(b.order_move(&[1], 2, 0, false), 1);
+            for _ in 0..40 {
+                b.tick();
+            }
+            assert_eq!(b.index_of(2).is_some(), allied);
         }
     }
 

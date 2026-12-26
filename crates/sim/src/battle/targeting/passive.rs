@@ -684,8 +684,8 @@ impl Battle {
         let Some(ti) = self.index_of(id) else { return false };
         let (a, t) = (self.units[ui], self.units[ti]);
         t.hp > 0
-            && self.combat_may_target(ui, ti)
-            && self.acquisition_candidate(ui, ti)
+            && (self.answers_fire(ui, ti)
+                || (self.combat_may_target(ui, ti) && self.acquisition_candidate(ui, ti)))
             && self.tracked_target_visible(ui, ti)
             && self.can_engage_target(ui, ti)
             // Reloading masks a range failure on a guard's contact check.
@@ -988,6 +988,116 @@ mod tests {
         b.tick_cooldowns();
         assert_eq!(b.agents[0].scan.foot_attack, FootAttack::Committed);
         b
+    }
+
+    /// A player's sentry (1), an armed map unit (2) and a parked one (3), all
+    /// within range of each other, and a distant opponent.
+    fn wildlife(campaign: bool) -> Battle {
+        use crate::battle::{SIDE_NEUTRAL, TARGETS_GROUND, UnitSpec};
+        let unit = |id, side, x, y| Unit {
+            id,
+            side,
+            kind: KIND_TANK,
+            x,
+            y,
+            hp: 100,
+        };
+        let mut b = Battle::new(
+            16,
+            8,
+            vec![
+                unit(1, SIDE_PLAYER, 2, 2),
+                unit(2, SIDE_NEUTRAL, 4, 2),
+                unit(3, SIDE_NEUTRAL, 2, 5),
+                unit(4, SIDE_ENEMY, 15, 7),
+            ],
+            vec![false; 128],
+        );
+        b.seed_scenario(3);
+        b.set_passive_search(9, None);
+        if campaign {
+            b.set_campaign(true);
+            b.configure_mission_houses(Some(1), [(2, 5)]);
+            for (id, house) in [(2, 2), (3, 2), (4, 4)] {
+                b.assign_mission_house(id, house);
+            }
+        } else {
+            assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+            b.set_base_ai(true);
+        }
+        for id in 1..=4 {
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: 100,
+                    targets: TARGETS_GROUND,
+                    range_256: 4 * 256,
+                    damage: 5,
+                    rof: 10,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            b.scenario_ground_guard(id, 26);
+        }
+        b.scenario_sleep(&[3]);
+        b
+    }
+
+    #[test]
+    fn an_armed_map_unit_opens_fire_and_only_its_victim_answers() {
+        use crate::battle::CombatDamage;
+        for retaliate in [false, true] {
+            let mut b = wildlife(false);
+            b.set_combat_damage(CombatDamage {
+                guard_retaliate: retaliate,
+                ..Default::default()
+            });
+            for _ in 0..80 {
+                b.tick();
+            }
+            // The seats never start this fight, and sleeping units stay out of it.
+            assert!(b.units[0].hp < 100);
+            assert_eq!(b.units[1].hp < 100, retaliate);
+            assert_eq!((b.units[2].hp, b.agents[2].order), (100, Order::Idle));
+            if retaliate {
+                assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+                assert!(!b.directed_fire(0, 2));
+            } else {
+                assert_eq!(b.agents[0].order, Order::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn an_allied_map_owner_and_a_bare_battle_stay_passive() {
+        let mut b = wildlife(false);
+        b.set_common_ally(2);
+        assert!(!b.hostile_contact(1, 0));
+        assert!(!b.hostile_damage_source(0, 1, crate::battle::SIDE_NEUTRAL));
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].hp, 100);
+
+        let bare = scene(None);
+        assert!(!bare.map_owner_fights(0) && bare.hostile_contact(0, 1));
+    }
+
+    #[test]
+    fn mission_treaties_decide_whether_guards_engage_a_map_owner() {
+        let mut b = wildlife(true);
+        assert_eq!(b.nearest_hostile_in_weapon_range(0), Some(2));
+        assert_eq!(b.nearest_hostile_in_weapon_range(1), Some(1));
+        // Rules can exclude an object from every search without an alliance.
+        assert!(b.configure_auto_filter(2, true, false));
+        assert_eq!(b.nearest_hostile_in_weapon_range(0), Some(3));
+        b.set_house_alliance(1, 2, true);
+        assert_eq!(b.nearest_hostile_in_weapon_range(0), None);
+        assert_eq!(b.nearest_hostile_in_weapon_range(1), None);
+        assert!(!b.combat_may_target(0, 1) && !b.combat_may_target(1, 0));
     }
 
     #[test]

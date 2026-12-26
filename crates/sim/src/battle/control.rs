@@ -294,7 +294,14 @@ impl Battle {
 
     fn valid_control_target(&self, side: u8, ti: usize) -> bool {
         let target = self.units[ti];
-        if target.hp <= 0 || self.control_sides_blocked(side, target.side) {
+        // A passive map owner has no seat to be hostile to, but only its
+        // alliances protect its units.
+        let blocked = if target.side == SIDE_NEUTRAL && side != SIDE_NEUTRAL {
+            self.agents[ti].common_ally
+        } else {
+            self.control_sides_blocked(side, target.side)
+        };
+        if target.hp <= 0 || blocked {
             return false;
         }
         if self.agents[ti].special.immune {

@@ -582,6 +582,8 @@ enum ExplicitFire {
     Forced(u8),
     /// Ordinary orders from an additional controller use live house relations.
     Shared,
+    /// Return fire at a map unit, which no automatic search may pick.
+    Answer,
 }
 
 #[derive(Clone, Debug)]
@@ -591,6 +593,8 @@ struct Agent {
     /// Map house and the control side at the time of the permanent assignment.
     /// This moves with the unit, including while it is in transport cargo.
     house: Option<(u32, u8)>,
+    /// This map owner is allied with every seat of a skirmish.
+    common_ally: bool,
     /// Map ownership alone does not commission a facility requiring an engineer.
     commissioned: bool,
     scan: targeting::PassiveScan,
@@ -728,6 +732,7 @@ fn idle_agent() -> Agent {
     Agent {
         activation: 0,
         house: None,
+        common_ally: false,
         commissioned: false,
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
@@ -3087,10 +3092,12 @@ impl Battle {
             return;
         }
         // Frenzy overrides passive house orders for its duration.
-        if matches!(self.units[ui].side, SIDE_ALLY | SIDE_NEUTRAL)
-            && !(self.campaign && self.units[ui].side == SIDE_ALLY && self.controlling_house(ui).is_some())
-            && !self.is_berserk(self.units[ui].id)
-        {
+        let passive = match self.units[ui].side {
+            SIDE_ALLY => !self.campaign || self.controlling_house(ui).is_none(),
+            SIDE_NEUTRAL => !self.map_owner_fights(ui),
+            _ => false,
+        };
+        if passive && !self.is_berserk(self.units[ui].id) {
             return;
         }
         // Delivering factory products skip opportunity / ordered fire.

@@ -2504,6 +2504,9 @@ impl Battle {
         } else {
             self.begin_counterattack(ti, attacker_id);
         }
+        if self.units[ai].side == super::SIDE_NEUTRAL {
+            self.agents[ti].explicit_fire = Some(super::ExplicitFire::Answer);
+        }
     }
 
     fn unit_covers_cell(&self, ui: usize, x: i32, y: i32) -> bool {

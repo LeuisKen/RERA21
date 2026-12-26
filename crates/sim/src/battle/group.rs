@@ -77,12 +77,13 @@ impl Battle {
             .map(|(id, _, _)| id)
     }
 
-    fn neutral_structure(&self, ti: usize) -> bool {
-        let u = self.units[ti];
-        u.side == SIDE_NEUTRAL
-            && u.kind == KIND_BASE
-            && u.hp > 0
-            && !self.is_bridge_hut(ti)
+    /// Whether the unit carries any weapon, usable against the target or not.
+    fn armed(&self, ui: usize) -> bool {
+        self.agents[ui].special.engineer
+            || self.agents[ui]
+                .spec
+                .as_ref()
+                .is_none_or(|s| s.targets != 0 || s.secondary.is_some())
     }
 
     pub(super) fn directed_fire(&self, ui: usize, ti: usize) -> bool {
@@ -96,7 +97,16 @@ impl Battle {
                     self.units[ui].side == self.units[hi].side && self.wing_designation(hi, ti)
                 });
         }
-        self.forced_designation(ui, ti)
+        self.forced_designation(ui, ti) || self.answers_fire(ui, ti)
+    }
+
+    /// Return fire names one attacker. It never extends to its neighbors.
+    pub(super) fn answers_fire(&self, ui: usize, ti: usize) -> bool {
+        self.agents[ui].explicit_fire == Some(super::ExplicitFire::Answer)
+            && self.units[ti].side == SIDE_NEUTRAL
+            && self.units[ti].hp > 0
+            && matches!(self.agents[ui].order, Order::Attack { target } | Order::Guard { target }
+                if target == self.units[ti].id)
     }
 
     pub(super) fn forced_designation(&self, ui: usize, ti: usize) -> bool {
@@ -141,12 +151,24 @@ impl Battle {
                 return Some(Occupy);
             }
             if self.is_player_engineer(id) {
-                return Some(NoEnter);
+                // A civilian object without any service is refused like a
+                // vehicle, not like a closed door.
+                return if tgt.side == SIDE_NEUTRAL && !self.engineer_service_site(target) {
+                    self.unit_mobile(ui).then_some(Approach)
+                } else {
+                    Some(NoEnter)
+                };
             }
         }
-        let neutral = self.neutral_structure(ti);
-        if neutral && self.declared_ally(ui, ti) {
-            // A friendly footprint blocks entry but can still be approached.
+        let neutral = tgt.side == SIDE_NEUTRAL;
+        if neutral && !self.armed(ui) {
+            // Without a weapon there is no attack to refuse. The click
+            // inspects the object.
+            return None;
+        }
+        if neutral && (self.is_bridge_hut(ti) || self.declared_ally(ui, ti)) {
+            // A friendly or indestructible object blocks the shot but can
+            // still be approached.
             return self.unit_mobile(ui).then_some(Approach);
         }
         if self.hostile_contact(ui, ti) || neutral {
@@ -187,6 +209,12 @@ impl Battle {
             && self.in_attack_range(ai, ti, super::chebyshev(a.x, a.y, t.x, t.y))
     }
 
+    /// A refused shot still brings the unit to a mobile target or to any
+    /// object of a map owner.
+    fn approaches_refused(&self, ti: usize) -> bool {
+        self.units[ti].kind != KIND_BASE || self.units[ti].side == SIDE_NEUTRAL
+    }
+
     /// Hover is read-only and does not run path finding or materialize ids.
     pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
         let ti = self.index_of(target)?;
@@ -196,9 +224,9 @@ impl Battle {
         let open = self.shelter_open(ti);
         let owner = self.pointer_member(ids, target)?;
         let primary = self.member_action(owner, ti, open);
-        // A mobile unit without a suitable weapon still approaches a mobile
+        // A mobile unit without a suitable weapon still approaches its
         // target. A denied cursor must not discard the current selection.
-        if primary == Some(MemberAction::NoFire) && self.units[ti].kind != KIND_BASE {
+        if primary == Some(MemberAction::NoFire) && self.approaches_refused(ti) {
             return primary;
         }
         if matches!(
@@ -248,7 +276,7 @@ impl Battle {
                 approaches.push(id);
                 false
             }
-            Some(NoFire) if tgt.kind != KIND_BASE => {
+            Some(NoFire) if self.approaches_refused(ti) => {
                 approaches.push(id);
                 false
             }
@@ -347,6 +375,127 @@ mod tests {
         b.set_house_alliance(1, 2, false);
         assert_eq!(b.order_group_target(vec![1], 4), [1]);
         assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Fire));
+    }
+
+    fn civilians() -> Battle {
+        let mut b = Battle::new(
+            16,
+            8,
+            vec![
+                unit(1, KIND_TANK, SIDE_PLAYER, 2, 2),
+                unit(2, KIND_INFANTRY, SIDE_PLAYER, 2, 4),
+                unit(3, KIND_TANK, SIDE_NEUTRAL, 4, 2),
+                unit(4, KIND_INFANTRY, SIDE_NEUTRAL, 4, 4),
+                unit(5, KIND_BASE, SIDE_NEUTRAL, 6, 6),
+                unit(6, KIND_TANK, SIDE_ENEMY, 15, 7),
+            ],
+            vec![false; 128],
+        );
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        b
+    }
+
+    #[test]
+    fn a_direct_click_attacks_any_map_object_while_guards_pass_it_over() {
+        for target in [3, 4, 5] {
+            let mut b = civilians();
+            let ti = b.index_of(target).unwrap();
+            assert_eq!(b.group_pointer(&[1], target), Some(MemberAction::Fire));
+            assert_eq!(b.group_pointer(&[1, 2], target), Some(MemberAction::Fire));
+            assert!(!b.combat_may_target(0, ti));
+            assert_eq!(b.nearest_hostile_in_weapon_range(0), None);
+            for _ in 0..40 {
+                b.tick();
+            }
+            assert_eq!(b.agents[0].order, Order::Idle);
+            assert_eq!(b.units[ti].hp, 100);
+            assert_eq!(b.order_group_target(vec![1], target), [1]);
+            assert_eq!(b.agents[0].order, Order::Attack { target });
+            assert!(b.directed_fire(0, ti));
+            for _ in 0..400 {
+                b.tick();
+            }
+            // The permission ends with the victim. Its neighbors stay safe.
+            assert!(
+                b.index_of(target).is_none_or(|i| b.units[i].hp <= 0),
+                "{target}"
+            );
+            assert_eq!(b.agents[0].order, Order::Idle);
+            for other in [3, 4, 5].into_iter().filter(|&id| id != target) {
+                assert_eq!(
+                    b.units[b.index_of(other).unwrap()].hp,
+                    100,
+                    "{target} {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unarmed_member_inspects_and_an_unsuited_weapon_approaches_a_map_object() {
+        use crate::battle::{TARGETS_AIR, UnitSpec};
+        let spec = |targets| UnitSpec {
+            max_hp: 100,
+            targets,
+            range_256: 768,
+            damage: 6,
+            rof: 5,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        };
+        for target in [3, 4, 5] {
+            let mut b = civilians();
+            b.agents[0].spec = Some(spec(0));
+            assert_eq!(b.group_pointer(&[1], target), None);
+            assert!(b.order_group_target(vec![1], target).is_empty());
+            b.agents[0].spec = Some(spec(TARGETS_AIR));
+            assert_eq!(b.group_pointer(&[1], target), Some(MemberAction::NoFire));
+            assert_eq!(b.order_group_target(vec![1], target), [1]);
+            assert!(matches!(b.agents[0].order, Order::Move { .. }));
+        }
+    }
+
+    #[test]
+    fn the_allied_map_owner_refuses_the_shot_until_the_object_changes_hands() {
+        let mut b = civilians();
+        for target in [3, 4, 5] {
+            b.set_common_ally(target);
+            assert_eq!(b.group_pointer(&[1], target), Some(MemberAction::Approach));
+            assert_eq!(b.order_group_target(vec![1], target), [1]);
+            assert!(matches!(b.agents[0].order, Order::Move { .. }));
+        }
+        b.assign_side(2, SIDE_ENEMY);
+        assert_eq!(b.group_pointer(&[1], 3), Some(MemberAction::Fire));
+        assert!(b.hostile_contact(0, 2));
+    }
+
+    #[test]
+    fn a_bridge_hut_refuses_guns_and_an_idle_engineer_differently() {
+        let mut b = civilians();
+        assert!(b.configure_quarters(
+            5,
+            Quarters {
+                bridge_repair_hut: true,
+                ..Quarters::default()
+            }
+        ));
+        assert_eq!(b.group_pointer(&[1], 5), Some(MemberAction::Approach));
+        assert!(!b.can_force_attack(&[1], 5));
+        b.agents[1].special.engineer = true;
+        assert!(b.engineer_service_site(5));
+        assert_eq!(
+            b.group_pointer(&[2], 5),
+            None,
+            "a lone refusal has no recipient"
+        );
+        assert_eq!(b.group_pointer(&[1, 2], 5), Some(MemberAction::NoEnter));
+        // An ordinary civilian structure offers an engineer no service.
+        assert!(b.configure_quarters(5, Quarters::default()));
+        assert!(!b.engineer_service_site(5));
+        assert_eq!(b.group_pointer(&[2], 5), Some(MemberAction::Approach));
+        assert_eq!(b.group_pointer(&[2], 3), Some(MemberAction::NoFire));
     }
 
     #[test]

@@ -362,6 +362,8 @@ impl Battle {
 
     /// Evaluate a live contact from the acting house's perspective.
     /// Other owners can share either tactical side without sharing its treaties.
+    /// A mission holds its map owners to their treaties like any house. In a
+    /// skirmish the seats ignore them, but their armed units turn on the seats.
     #[inline]
     pub(super) fn hostile_contact(&self, actor: usize, target: usize) -> bool {
         let side = self.units[actor].side;
@@ -369,10 +371,24 @@ impl Battle {
         if self.campaign && let (Some(a), Some(b)) =
             (self.controlling_house(actor), self.controlling_house(target))
         {
-            return side != SIDE_NEUTRAL && victim != SIDE_NEUTRAL
-                && a != b && !self.diplomacy.house_links.contains(&(a, b));
+            return a != b && !self.diplomacy.house_links.contains(&(a, b));
+        }
+        if side == SIDE_NEUTRAL {
+            return self.map_owner_fights(actor)
+                && self.is_combatant(victim)
+                && !self.agents[actor].common_ally;
         }
         self.hostile(side, victim)
+    }
+
+    /// Armed units of a map owner act on their own once the roster names the
+    /// parties. Anonymous scenery of a bare battle stays passive.
+    pub(super) fn map_owner_fights(&self, ui: usize) -> bool {
+        if self.campaign {
+            self.controlling_house(ui).is_some()
+        } else {
+            self.skirmish_configured()
+        }
     }
 
     /// Check diplomacy before admission, even if no selected weapon can fire.
@@ -453,10 +469,31 @@ impl Battle {
     /// Explicit orders use the issuing house's declaration. A neutral map
     /// owner can be an ally without being an active combatant.
     pub(super) fn declared_ally(&self, actor: usize, target: usize) -> bool {
-        self.considers_friendly(
-            self.units[actor].side, self.controlling_house(actor),
-            self.units[target].side, self.controlling_house(target),
-        )
+        (self.agents[target].common_ally && self.units[target].side == SIDE_NEUTRAL)
+            || self.considers_friendly(
+                self.units[actor].side,
+                self.controlling_house(actor),
+                self.units[target].side,
+                self.controlling_house(target),
+            )
+    }
+
+    /// An object of a map owner outside the acting house's alliances. Direct
+    /// orders and heavy hulls treat it as an enemy. It is still no combatant:
+    /// automatic searches follow [`Self::hostile_contact`] and pass it over.
+    #[inline]
+    pub(super) fn civilian_contact(&self, actor: usize, target: usize) -> bool {
+        self.units[target].side == SIDE_NEUTRAL
+            && self.units[actor].side != SIDE_NEUTRAL
+            && !self.declared_ally(actor, target)
+    }
+
+    /// Skirmish seats share an alliance with one of the passive map owners.
+    /// The bond ends for them when the object changes hands.
+    pub fn set_common_ally(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].common_ally = true;
+        }
     }
 
     /// Retaliation consults the receiver's declaration only. A change of
@@ -467,7 +504,18 @@ impl Battle {
         {
             return a != b && !self.diplomacy.house_links.contains(&(a, b));
         }
-        self.orders_hostile(self.units[victim].side, owner)
+        let side = self.units[victim].side;
+        if side == SIDE_NEUTRAL {
+            return self.map_owner_fights(victim)
+                && self.is_combatant(owner)
+                && !self.agents[victim].common_ally;
+        }
+        if owner == SIDE_NEUTRAL {
+            return self.map_owner_fights(source)
+                && self.is_combatant(side)
+                && !self.agents[source].common_ally;
+        }
+        self.orders_hostile(side, owner)
     }
 
     /// Both participants must accept the other. A tactical ally side alone
