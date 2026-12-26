@@ -91,6 +91,49 @@ impl BattleSession {
         })
     }
 
+    /// An escort can own the cursor even when another member can harvest.
+    pub fn gather_pointer(&self, ids: &[u32], x: i32, y: i32) -> bool {
+        if self.harvest.field.stock((x, y)) <= 0 || !self.explored_cell(x, y) {
+            return false;
+        }
+        self.battle.as_ref().is_some_and(|battle| {
+            battle.cell_pointer_member(ids, x, y)
+                .is_some_and(|id| self.selectable_miner(battle, id))
+        })
+    }
+
+    /// A resource click is resolved per recipient before orders reach the
+    /// planner or replay journal. Keep the selection order within each group.
+    pub fn split_resource_click(&self, request: &mut Request) -> Option<Request> {
+        let (ids, x, y, forced) = match request {
+            Request::Gather { ids, x, y } => (ids, *x, *y, false),
+            Request::AttackGround { ids, x, y } => (ids, *x, *y, true),
+            _ => return None,
+        };
+        if ids.len() < 2 || !self.can_gather(ids, x, y) {
+            return None;
+        }
+        let battle = self.battle.as_ref()?;
+        let mut other = Vec::new();
+        ids.retain(|&id| {
+            let gather = self.selectable_miner(battle, id)
+                && (!forced || battle.ground_attack_reach(&[id], x, y).is_none());
+            let keep = if forced { !gather } else { gather };
+            if !keep {
+                other.push(id);
+            }
+            keep
+        });
+        if other.is_empty() {
+            return None;
+        }
+        Some(if forced {
+            Request::Gather { ids: other, x, y }
+        } else {
+            Request::Move { ids: other, x, y }
+        })
+    }
+
     pub(in crate::battle) fn mining_dock_order(&self, ids: &[u32], target: u32) -> Option<Request> {
         let b = self.battle.as_ref()?;
         let rules = self.rules.as_ref()?;
@@ -226,6 +269,25 @@ mod tests {
     fn send(session: &mut BattleSession, order: Request) {
         let result = session.dispatch(order);
         assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn mixed_ore_click_preserves_each_actors_cell_order() {
+        for ids in [vec![1, 3], vec![3, 1]] {
+            let mut s = session();
+            assert!(s.gather_pointer(&ids, 10, 11));
+            assert!(!s.gather_pointer(&ids, 12, 11));
+            let mut order = Request::Gather { ids, x: 10, y: 11 };
+            let escort = s.split_resource_click(&mut order).unwrap();
+            assert!(matches!(&order, Request::Gather { ids, .. } if ids == &[1]));
+            assert!(matches!(&escort, Request::Move { ids, x: 10, y: 11 } if ids == &[3]));
+            send(&mut s, order);
+            send(&mut s, escort);
+            assert!(s.player_order_target(3).is_some());
+            assert_eq!(s.harvest.order_target(1), Some(OrderTarget::Move { x: 10, y: 11 }));
+            send(&mut s, Request::Stop { ids: vec![3] });
+            assert_eq!(s.harvest.order_target(1), Some(OrderTarget::Move { x: 10, y: 11 }));
+        }
     }
 
     #[test]

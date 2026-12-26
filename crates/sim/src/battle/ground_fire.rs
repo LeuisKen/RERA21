@@ -95,12 +95,25 @@ impl Battle {
     /// None means the command cannot be issued. Some(false) means move
     /// into range before firing, retaining the cursor's fixed destination.
     pub fn ground_attack_reach(&self, ids: &[u32], x: i32, y: i32) -> Option<bool> {
+        self.ground_reach(ids, x, y, false)
+    }
+
+    /// Unforced attacks on otherwise untargetable scenery require the
+    /// terrain flag on the weapon selected for this particular cell.
+    pub fn terrain_fire_reach(&self, ids: &[u32], x: i32, y: i32) -> Option<bool> {
+        self.ground_reach(ids, x, y, true)
+    }
+
+    fn ground_reach(&self, ids: &[u32], x: i32, y: i32, terrain_only: bool) -> Option<bool> {
         if self.winner.is_some() || !self.in_bounds(x, y) || !self.player_dest_playable(x, y) {
             return None;
         }
         ids.iter().find_map(|&id| {
             let ui = self.index_of(id)?;
             let (slot, weapon) = self.ground_weapon(ui, x, y)?;
+            if terrain_only && !self.agents[ui].ballistics[usize::from(slot)].terrain_fire {
+                return None;
+            }
             let parked = self.bunker_vehicle_link(ui).is_some();
             if ids.len() > 1 && !parked {
                 return Some(false);
@@ -359,6 +372,7 @@ mod tests {
         grid.resize(20, 20);
         let piece = TerrainObject {
             x: 7, y: 4, width: 2, height: 1, mask: 4, hp: 40, armor: 6, immune: false,
+            legal_target: false,
         };
         assert!(grid.place_object(piece));
         assert!(!grid.place_object(TerrainObject { x: 6, ..piece }));
@@ -367,6 +381,9 @@ mod tests {
         let generation = grid.generation();
         assert!(b.bind_terrain(grid));
         assert_eq!(b.island_id(7, 4, false, 1), None);
+        assert_eq!(b.terrain_fire_reach(&[1], 8, 4), None);
+        b.agents[0].ballistics[0].terrain_fire = true;
+        assert_eq!(b.terrain_fire_reach(&[1], 8, 4), b.ground_attack_reach(&[1], 8, 4));
         assert!(b.order_ground_one(1, 8, 4));
         let before = b.save_stamp();
         let mut blast = Blast { damage: 40, spread_256: 384, edge_1000: 1000, ..Blast::default() };

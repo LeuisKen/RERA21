@@ -1560,8 +1560,12 @@ impl Game {
         if !self.input.selected.is_empty() {
             self.plan.deselect();
         }
-        if let Some(req) = req {
+        if let Some(mut req) = req {
+            let other = self.session.as_ref().and_then(|s| s.split_resource_click(&mut req));
             self.dispatch_at(req, input_at);
+            if let Some(order) = other {
+                self.dispatch_at(order, None);
+            }
         } else if self.input.mode == Mode::Normal {
             self.audio.selection(&self.input.selected);
             // Explicit click / marquee, including a repeat of the same selection.
@@ -1894,10 +1898,12 @@ impl Game {
             let [id] = self.input.selected.as_slice() else { return Icon::Arrow };
             if session.building_ground(*id).is_none() { return Icon::Arrow; }
             let (wx, wy) = screen_to_world(cam, x, y);
-            if !land.pick_surface(wx, wy, session).is_some_and(|(cx, cy)| land.in_playable(cx, cy)) {
+            let Some((cx, cy)) = land.pick_surface(wx, wy, session)
+                .filter(|&(cx, cy)| land.in_playable(cx, cy)) else {
                 return Icon::Blocked;
-            }
-            return Icon::Move;
+            };
+            return self.input.scenery_action(session, cx, cy, false)
+                .map_or(Icon::Move, |action| action.icon());
         }
         // A hull below the waterline has no live target. It can still
         // change the pointer over its last drawn centre, never the click.
@@ -1912,7 +1918,9 @@ impl Game {
             Some((cx,cy)) if land.in_playable(cx,cy) => {
                 if let Some(in_reach) = session.terrain_attack_reach(&self.input.selected, cx, cy) {
                     Icon::attack(in_reach)
-                } else if session.can_gather(&self.input.selected, cx, cy) {
+                } else if let Some(action) = self.input.scenery_action(session, cx, cy, false) {
+                    action.icon()
+                } else if session.gather_pointer(&self.input.selected, cx, cy) {
                     Icon::Gather
                 } else {
                     Icon::Move

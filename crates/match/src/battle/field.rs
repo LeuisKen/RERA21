@@ -404,7 +404,49 @@ impl FieldHost {
     }
 }
 
+/// An occupied ground cell can forbid entry while still accepting a
+/// movement order. The pathfinder chooses the reachable approach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneryAction {
+    Approach,
+    NoAction,
+    Attack { in_range: bool },
+}
+
 impl super::BattleSession {
+    /// Pick the live footprint, never the sprite bounds or occupation mask.
+    /// An absent or unexplored object leaves the ordinary cell action intact.
+    pub fn scenery_action(&self, ids: &[u32], x: i32, y: i32, force: bool) -> Option<SceneryAction> {
+        let battle = self.battle.as_ref()?;
+        let object = battle.terrain_grid()?.object_at(x, y)?;
+        if !self.explored_cell(x, y) {
+            return None;
+        }
+        let owner = battle.cell_pointer_member(ids, x, y)?;
+        if self.rules.as_ref().is_some_and(|rules| {
+            super::techno_for(&self.unit_meta, rules, owner)
+                .is_some_and(|unit| rules.aircraft_type(unit.index))
+        }) {
+            return None;
+        }
+        if !object.immune {
+            let reach = if force || object.legal_target {
+                battle.ground_attack_reach(ids, x, y)
+            } else {
+                battle.terrain_fire_reach(ids, x, y)
+            };
+            if let Some(in_range) = reach {
+                return Some(SceneryAction::Attack { in_range });
+            }
+        }
+        let actor = super::unit_by_sorted_id(battle.units(), owner)?;
+        Some(if actor.kind == super::KIND_BASE || self.in_tank_berth(owner) {
+            SceneryAction::NoAction
+        } else {
+            SceneryAction::Approach
+        })
+    }
+
     /// The authored sprite stays under unexplored shroud until the cell is revealed.
     pub fn scenery_visible(&self, x: i32, y: i32) -> bool {
         self.battle.as_ref().and_then(|b| b.terrain_grid())
@@ -845,6 +887,42 @@ mod tests {
         let overlays = battle.field_overlays();
         assert_eq!(overlays[0].wall_hp, 900);
         assert_eq!(overlays[1].wall_hp, 0);
+    }
+
+    #[test]
+    fn scenery_feedback_uses_revealed_footprints_and_live_weapons() {
+        use super::super::{BattleSession, TerrainObject, VisionState};
+        use SceneryAction::*;
+        use rera21_sim::battle::{KIND_BASE, KIND_TANK};
+        use rera21_sim::map::terrain::Grid;
+        let actor = |id, kind| Unit { id, x: 1, y: id as i32, hp: 100, side: SIDE_PLAYER, kind };
+        let enemy = Unit { side: SIDE_ENEMY, x: 7, ..actor(3, KIND_TANK) };
+        let army = vec![actor(1, KIND_TANK), actor(2, KIND_BASE), enemy];
+        let mut battle = Battle::new(8, 8, army, vec![false; 64]);
+        let mut grid = Grid::default();
+        grid.resize(8, 8);
+        let piece = TerrainObject {
+            x: 3, y: 1, width: 2, height: 1, mask: 0, hp: 50, armor: 6,
+            immune: false, legal_target: false,
+        };
+        assert!(grid.place_object(piece));
+        assert!(grid.place_object(TerrainObject { y: 2, immune: true, ..piece }));
+        assert!(grid.place_object(TerrainObject { y: 3, legal_target: true, ..piece }));
+        assert!(battle.bind_terrain(grid));
+        let mut session = BattleSession::new();
+        session.width = 8;
+        session.height = 8;
+        session.battle = Some(battle);
+        assert_eq!(session.scenery_action(&[], 3, 1, false), None);
+        assert_eq!(session.scenery_action(&[1], 2, 1, false), None);
+        assert_eq!(session.scenery_action(&[1], 4, 1, false), Some(Approach));
+        assert_eq!(session.scenery_action(&[2], 3, 1, false), Some(NoAction));
+        assert_eq!(session.scenery_action(&[1], 3, 1, true), Some(Attack { in_range: true }));
+        assert_eq!(session.scenery_action(&[1], 3, 2, true), Some(Approach));
+        assert_eq!(session.scenery_action(&[1], 3, 3, false), Some(Attack { in_range: true }));
+        session.vision = Some(VisionState::new(8, 8));
+        assert_eq!(session.scenery_action(&[1], 3, 1, false), None);
+        assert_eq!(session.scenery_action(&[1], 3, 3, true), None);
     }
 
     #[test]

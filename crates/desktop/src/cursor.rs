@@ -77,8 +77,7 @@ impl Icon {
             Self::Move => (31, 10),
             Self::Blocked => (41, 1),
             Self::AttackInRange => (53, 5),
-            Self::Attack => (58, 5),
-            Self::Gather => (68, 5),
+            Self::Attack | Self::Gather => (58, 5),
             Self::Dynamite => (204, 5),
             Self::Disarm => (369, 15),
             Self::Demolish => (309, 10),
@@ -111,6 +110,7 @@ pub struct Pointer {
     frames: Vec<Option<Image>>,
     icon: Icon,
     age_ms: f64,
+    phase: usize,
 }
 
 impl Pointer {
@@ -158,25 +158,37 @@ impl Pointer {
         self.frames.get(434)?.as_ref()
     }
 
-    pub fn draw(&mut self, c: &mut Canvas, (x, y): (i32, i32), icon: Icon, dt_ms: f64) {
-        if self.icon != icon {
-            self.icon = icon;
-            self.age_ms = 0.0;
-        } else {
-            self.age_ms += dt_ms;
-        }
+    fn advance(&mut self, icon: Icon, dt_ms: f64) -> usize {
         let (base, count) = icon.frames();
-        let hz = match icon {
-            Icon::Storm | Icon::Nuke | Icon::Shield(_) | Icon::Mutate | Icon::Dominator
-            | Icon::Reveal | Icon::SpyPlane => 15.0,
-            _ => 22.5,
-        };
-        let index = base + (self.age_ms * hz / 1000.0) as usize % count;
+        // A change of order can leave the same animation on screen.
+        if self.icon.frames() != (base, count) {
+            self.age_ms = 0.0;
+            self.phase = 0;
+        } else if count > 1 {
+            let period = match icon {
+                // Four 16 ms UI clock ticks, independent of simulation speed.
+                Icon::Move | Icon::Attack | Icon::AttackInRange | Icon::Gather => 4.0 * 16.0,
+                Icon::Storm | Icon::Nuke | Icon::Shield(_) | Icon::Mutate | Icon::Dominator
+                | Icon::Reveal | Icon::SpyPlane => 1000.0 / 15.0,
+                _ => 1000.0 / 22.5,
+            };
+            self.age_ms += dt_ms;
+            if self.age_ms >= period {
+                self.phase = (self.phase + 1) % count;
+                self.age_ms %= period;
+            }
+        }
+        self.icon = icon;
+        base + self.phase
+    }
+
+    pub fn draw(&mut self, c: &mut Canvas, (x, y): (i32, i32), icon: Icon, dt_ms: f64) {
+        let index = self.advance(icon, dt_ms);
         if let Some(img) = self
             .frames
             .get(index)
             .and_then(Option::as_ref)
-            .filter(|_| base != 0)
+            .filter(|_| index != 0)
         {
             let (hx, hy) = icon.hotspot(img.w as i32, img.h as i32);
             let (left, top) = (x - hx, y - hy);
@@ -193,10 +205,21 @@ impl Pointer {
 mod tests {
     use super::*;
     #[test]
-    fn attack_feedback_and_harvesting_use_distinct_strips() {
+    fn harvest_keeps_the_moving_sword_without_changing_the_order() {
         assert_eq!(Icon::attack(true).frames(), (53, 5));
         assert_eq!(Icon::attack(false).frames(), (58, 5));
-        assert_eq!(Icon::Gather.frames(), (68, 5));
+        assert_eq!(Icon::Gather.frames(), (58, 5));
+        assert_ne!(Icon::Gather, Icon::Attack);
+        let mut pointer = Pointer::default();
+        assert_eq!(pointer.advance(Icon::Gather, 0.0), 58);
+        assert_eq!(pointer.advance(Icon::Gather, 63.0), 58);
+        assert_eq!(pointer.advance(Icon::Attack, 1.0), 59);
+        assert_eq!(pointer.advance(Icon::Gather, 0.0), 59);
+        for expected in [60, 61, 62, 58] {
+            assert_eq!(pointer.advance(Icon::Gather, 64.0), expected);
+        }
+        assert_eq!(pointer.advance(Icon::Gather, 900.0), 59);
+        assert_eq!(pointer.advance(Icon::AttackInRange, 0.0), 53);
         assert_eq!(Icon::Chrono.frames(), (357, 1));
         assert_eq!(Icon::Blocked.frames(), (41, 1));
     }
@@ -231,7 +254,7 @@ mod tests {
         assert_eq!(c.pixels[(9 * c.w + 9) * 4], 0);
         p.draw(&mut c, (10, 10), Icon::Move, 0.0);
         assert_eq!(c.pixels[(9 * c.w + 9) * 4], 32);
-        p.draw(&mut c, (10, 10), Icon::Move, 45.0);
+        p.draw(&mut c, (10, 10), Icon::Move, 64.0);
         assert_eq!(c.pixels[(9 * c.w + 9) * 4], 33);
     }
 }

@@ -26,7 +26,21 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return None;
         };
-        let point = self.object_center_256(ti);
+        self.pointer_member_at(ids, self.object_center_256(ti))
+    }
+
+    /// The cursor uses one representative even when the order has several recipients.
+    pub fn cell_pointer_member(&self, ids: &[u32], x: i32, y: i32) -> Option<u32> {
+        if !self.in_bounds(x, y) {
+            return None;
+        }
+        if let [id] = ids {
+            return self.player_controls(*id).then_some(*id);
+        }
+        self.pointer_member_at(ids, [x * 256, y * 256, 0])
+    }
+
+    fn pointer_member_at(&self, ids: &[u32], point: [i32; 3]) -> Option<u32> {
         ids.iter()
             .copied()
             .filter_map(|id| {
@@ -303,6 +317,17 @@ mod tests {
             }
         ));
         battle
+    }
+
+    #[test]
+    fn cell_feedback_ranks_peers_by_distance_and_keeps_selection_ties() {
+        let b = squad(0);
+        assert_eq!(b.cell_pointer_member(&[1, 2, 3], 5, 5), Some(3));
+        assert_eq!(b.cell_pointer_member(&[3, 2, 1], 1, 4), Some(1));
+        assert_eq!(b.cell_pointer_member(&[2, 3], 4, 5), Some(2));
+        assert_eq!(b.cell_pointer_member(&[3, 2], 4, 5), Some(3));
+        assert_eq!(b.cell_pointer_member(&[5], 9, 9), None);
+        assert_eq!(b.cell_pointer_member(&[], 1, 4), None);
     }
 
     #[test]

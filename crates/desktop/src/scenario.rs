@@ -419,6 +419,7 @@ fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&S
             armor: armor_index(field("Armor").unwrap_or("wood")),
             hp: field("Strength").and_then(|v| v.parse().ok()).unwrap_or(-1),
             immune: field("Immune").is_some_and(sites::flag_yes),
+            legal_target: field("LegalTarget").is_some_and(sites::flag_yes),
         });
     }
     let mut out = Vec::with_capacity(entries.len());
@@ -3375,7 +3376,7 @@ mod tests {
 
     #[test]
     fn terrain_occupation_uses_registered_types_and_theater_specific_low_bits() {
-        let rules = Ini::parse(b"[TerrainTypes]\n0=OAK\n1=PINE\n2=BUSH\n[OAK]\nTemperateOccupationBits=12\nSnowOccupationBits=-2\n[BUSH]\nTemperateOccupationBits=8\n").unwrap();
+        let rules = Ini::parse(b"[TerrainTypes]\n0=OAK\n1=PINE\n2=BUSH\n[OAK]\nTemperateOccupationBits=12\nSnowOccupationBits=-2\n[BUSH]\nTemperateOccupationBits=8\nLegalTarget=yes\n").unwrap();
         let map = Ini::parse(b"[Terrain]\n75089=Oak\n77087=PINE\nBAD=OAK\n-2=OAK\n4009=BAD\n5009=BUSH\n").unwrap();
         let rules = ini_to_sections(&rules);
         let cells = |theater| terrain_occupation(&map, &rules, theater, None).into_iter()
@@ -3385,6 +3386,8 @@ mod tests {
         let pine = terrain_occupation(&map, &rules, "URBAN", Some(&art))[1];
         assert_eq!((pine.x, pine.y, pine.width, pine.height, pine.mask), (87, 77, 2, 1, 7));
         assert_eq!((pine.armor, pine.hp, pine.immune), (6, -1, false));
+        assert!(!pine.legal_target);
+        assert!(terrain_occupation(&map, &rules, "snow", None)[2].legal_target);
         assert_eq!(cells("snow"), [(89, 75, 6), (87, 77, 7), (9, 5, 7)]);
     }
 
