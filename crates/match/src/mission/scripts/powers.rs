@@ -178,11 +178,11 @@ impl Teams {
                     }
                     self.scratch_members = members;
                 }
-                if let Some(h) = house {
-                    if let Some(g) = self.iron_gates.get_mut(&h) {
-                        g.ready = false;
-                        g.nearly = false;
-                    }
+                if let Some(h) = house
+                    && let Some(g) = self.iron_gates.get_mut(&h)
+                {
+                    g.ready = false;
+                    g.nearly = false;
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = g.index.saturating_add(1);
@@ -274,11 +274,11 @@ impl Teams {
                     _ => false,
                 };
                 if fired {
-                    if let Some(h) = house {
-                        if let Some(g) = self.chrono_gates.get_mut(&h) {
-                            g.ready = false;
-                            g.nearly = false;
-                        }
+                    if let Some(h) = house
+                        && let Some(g) = self.chrono_gates.get_mut(&h)
+                    {
+                        g.ready = false;
+                        g.nearly = false;
                     }
                     let advance_at = battle.tick_count().saturating_add(1);
                     self.scratch_members = members;

@@ -2050,10 +2050,10 @@ fn parse_spin(
     for i in 0..n {
         let stage_key = format!("Stage{}", i + 1);
         let threshold = parse_u32_clamped(lookup.value(section, &stage_key).unwrap_or(""))?;
-        if let Some(p) = prev {
-            if threshold <= p {
-                return None;
-            }
+        if let Some(p) = prev
+            && threshold <= p
+        {
+            return None;
         }
         prev = Some(threshold);
 
@@ -2575,10 +2575,10 @@ fn parse_free_units_and_soylents(
     let mut soylents = BTreeMap::new();
     for techno in by_id.values() {
         let section = techno.id.as_str();
-        if let Some(v) = parse_u32_clamped(lookup.value(section, "Soylent").unwrap_or("")) {
-            if v > 0 {
-                soylents.insert(techno.index, v);
-            }
+        if let Some(v) = parse_u32_clamped(lookup.value(section, "Soylent").unwrap_or(""))
+            && v > 0
+        {
+            soylents.insert(techno.index, v);
         }
         if techno.kind != 2 {
             continue;
@@ -3660,26 +3660,26 @@ pub(crate) fn faction_owns_with_countries(
     if techno.owner.is_empty() {
         return true;
     }
-    if let (Some(side), Some(map)) = (faction_side(faction), countries) {
-        if !map.is_empty() {
-            let mut matched_country = false;
-            for owner in &techno.owner {
-                if let Some(country) = map_get_normalized(map, owner) {
-                    matched_country = true;
-                    if country.side == side {
-                        return true;
-                    }
+    if let (Some(side), Some(map)) = (faction_side(faction), countries)
+        && !map.is_empty()
+    {
+        let mut matched_country = false;
+        for owner in &techno.owner {
+            if let Some(country) = map_get_normalized(map, owner) {
+                matched_country = true;
+                if country.side == side {
+                    return true;
                 }
             }
-            // All Owner tokens resolved to countries of other sides → refuse.
-            if matched_country
-                && techno
-                    .owner
-                    .iter()
-                    .all(|o| map_get_normalized(map, o).is_some())
-            {
-                return false;
-            }
+        }
+        // All Owner tokens resolved to countries of other sides → refuse.
+        if matched_country
+            && techno
+                .owner
+                .iter()
+                .all(|o| map_get_normalized(map, o).is_some())
+        {
+            return false;
         }
     }
     let houses = faction_houses(faction);

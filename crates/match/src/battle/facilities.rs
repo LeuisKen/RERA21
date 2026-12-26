@@ -638,8 +638,10 @@ impl Facilities {
             return false;
         }
         let h = &self.heal;
-        let inf = h.infantry_frames > 0 && h.infantry_amount > 0 && tick % h.infantry_frames == 0;
-        let unt = h.unit_frames > 0 && h.unit_amount > 0 && tick % h.unit_frames == 0;
+        let inf = h.infantry_frames > 0
+            && h.infantry_amount > 0
+            && tick.is_multiple_of(h.infantry_frames);
+        let unt = h.unit_frames > 0 && h.unit_amount > 0 && tick.is_multiple_of(h.unit_frames);
         inf || unt
     }
 
@@ -668,14 +670,14 @@ impl Facilities {
     fn resolve(&mut self, id: u32, type_id: Option<&str>) -> ResolvedView {
         let epoch = self.sync_epoch;
         // Same unit id may morph (deploy.rs keeps id, swaps type_id).
-        if let Some(entry) = self.resolved.get_mut(&id) {
-            if type_keys_equal(entry.type_key.as_deref(), type_id) {
-                entry.epoch = epoch;
-                return ResolvedView {
-                    bonus: entry.bonus,
-                    mobile: entry.mobile,
-                };
-            }
+        if let Some(entry) = self.resolved.get_mut(&id)
+            && type_keys_equal(entry.type_key.as_deref(), type_id)
+        {
+            entry.epoch = epoch;
+            return ResolvedView {
+                bonus: entry.bonus,
+                mobile: entry.mobile,
+            };
         }
         let bonus = type_id
             .and_then(|tid| self.lookup_bonus(tid))
@@ -806,9 +808,10 @@ impl Facilities {
     fn tick_heal(&mut self, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>, tick: u32) {
         let h = self.heal;
         // Interval 0 / amount 0 pauses that arm (RepairRules trunc defaults still apply at parse).
-        let heal_inf =
-            h.infantry_frames > 0 && h.infantry_amount > 0 && tick % h.infantry_frames == 0;
-        let heal_unt = h.unit_frames > 0 && h.unit_amount > 0 && tick % h.unit_frames == 0;
+        let heal_inf = h.infantry_frames > 0
+            && h.infantry_amount > 0
+            && tick.is_multiple_of(h.infantry_frames);
+        let heal_unt = h.unit_frames > 0 && h.unit_amount > 0 && tick.is_multiple_of(h.unit_frames);
         if !heal_inf && !heal_unt {
             return;
         }

@@ -384,22 +384,24 @@ pub fn reorder_starts_farthest(order: &mut [u8], coords: &[(i32, i32)], fixed_pr
         if fixed_prefix.saturating_sub(1) >= output || output >= n {
             continue;
         }
-        if let Some(src) = farthest_index(coords, order, output) {
-            if src > output && src < n {
-                let v = order[src];
-                order.copy_within(output..src, output + 1);
-                order[output] = v;
-            }
+        if let Some(src) = farthest_index(coords, order, output)
+            && src > output
+            && src < n
+        {
+            let v = order[src];
+            order.copy_within(output..src, output + 1);
+            order[output] = v;
         }
     }
-    if n >= 4 && fixed_prefix.saturating_sub(1) < 3 {
-        if let Some(src) = farthest_from_single(coords, order, 2, 3) {
-            if src > 3 && src < n {
-                let v = order[src];
-                order.copy_within(3..src, 4);
-                order[3] = v;
-            }
-        }
+    if n >= 4
+        && fixed_prefix.saturating_sub(1) < 3
+        && let Some(src) = farthest_from_single(coords, order, 2, 3)
+        && src > 3
+        && src < n
+    {
+        let v = order[src];
+        order.copy_within(3..src, 4);
+        order[3] = v;
     }
 }
 

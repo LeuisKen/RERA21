@@ -25,10 +25,10 @@ impl BattleSession {
     }
 
     pub(super) fn expire_radiation_field(&mut self) {
-        if let (Some(field), Some(b)) = (self.radiation_field.get(), &self.battle) {
-            if field.revision != b.radiation_revision() || b.tick_count() >= field.next {
-                self.reset_radiation_field();
-            }
+        if let (Some(field), Some(b)) = (self.radiation_field.get(), &self.battle)
+            && (field.revision != b.radiation_revision() || b.tick_count() >= field.next)
+        {
+            self.reset_radiation_field();
         }
     }
 

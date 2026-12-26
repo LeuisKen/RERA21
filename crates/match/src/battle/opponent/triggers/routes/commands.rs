@@ -255,7 +255,7 @@ impl Route {
             }
             Phase::Guard(until) if now < until => return true,
             Phase::Mission(mission) => {
-                if now % TICKS_PER_SECOND == 0 {
+                if now.is_multiple_of(TICKS_PER_SECOND) {
                     c.b.ai_team_assign(c.side, ids, mission, c.enemy);
                 }
                 return true;

@@ -29,7 +29,7 @@ impl Opponent {
         factory: &super::super::factory::Factory,
         support: &super::super::support::Support,
     ) {
-        if b.tick_count() % super::SKIRMISH_PLAN_MOD != 0 {
+        if !b.tick_count().is_multiple_of(super::SKIRMISH_PLAN_MOD) {
             return;
         }
         let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);

@@ -761,10 +761,10 @@ impl VisionState {
                 if dist_sq > limit {
                     continue;
                 }
-                if let Some(i) = self.index(x, y) {
-                    if self.explored.set(i, value) {
-                        changed = true;
-                    }
+                if let Some(i) = self.index(x, y)
+                    && self.explored.set(i, value)
+                {
+                    changed = true;
                 }
             }
         }

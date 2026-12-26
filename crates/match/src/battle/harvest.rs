@@ -910,19 +910,19 @@ impl Harvest {
         // Drop the single ore-dock hold at this pad (baseline undockUnit).
         if let Some(miner_id) = self.docks.holders.remove(&anchor) {
             self.docks.clear_force(miner_id);
-            if let Some(miner) = self.miners.get_mut(&miner_id) {
-                if miner.target_ref == Some(anchor) {
-                    miner.target_ref = None;
-                    if matches!(
-                        miner.phase,
-                        Phase::MovingToRefinery | Phase::Docking | Phase::Unloading
-                    ) {
-                        miner.phase = if miner.is_empty() {
-                            Phase::Idle
-                        } else {
-                            Phase::MovingToRefinery
-                        };
-                    }
+            if let Some(miner) = self.miners.get_mut(&miner_id)
+                && miner.target_ref == Some(anchor)
+            {
+                miner.target_ref = None;
+                if matches!(
+                    miner.phase,
+                    Phase::MovingToRefinery | Phase::Docking | Phase::Unloading
+                ) {
+                    miner.phase = if miner.is_empty() {
+                        Phase::Idle
+                    } else {
+                        Phase::MovingToRefinery
+                    };
                 }
             }
         }
@@ -936,10 +936,10 @@ impl Harvest {
         for i in 0..self.scratch_ids.len() {
             let id = self.scratch_ids[i];
             self.docks.clear_force(id);
-            if let Some(miner) = self.miners.get_mut(&id) {
-                if miner.target_ref == Some(anchor) {
-                    miner.target_ref = None;
-                }
+            if let Some(miner) = self.miners.get_mut(&id)
+                && miner.target_ref == Some(anchor)
+            {
+                miner.target_ref = None;
             }
         }
         // Miners mid-return to this pad: drop the lock so they reacquire next tick.
@@ -1340,10 +1340,10 @@ impl Harvest {
             return 0;
         }
         // Ownership may change between economy frames; keep cargo, drop dock/ore.
-        if let Some(miner) = self.miners.get_mut(&id) {
-            if miner.side != unit.side {
-                apply_owner_change(miner, unit.side);
-            }
+        if let Some(miner) = self.miners.get_mut(&id)
+            && miner.side != unit.side
+        {
+            apply_owner_change(miner, unit.side);
         }
         let side = match self.miners.get(&id) {
             Some(m) => m.side,
@@ -1712,21 +1712,21 @@ impl Harvest {
         }
 
         let take = self.field.take_stock(b, step.pos, GATHER_RATE as i32);
-        if take > 0 {
-            if let Some(miner) = self.miners.get_mut(&step.id) {
-                miner.cargo = miner.cargo.saturating_add(take as u32).min(miner.capacity);
-                miner.last_progress_tick = step.tick;
-                miner.last_ore = Some(step.pos);
-                // Standing on a real stocked cell: clear any stale skip for this pad.
-                if miner.skip_ore == Some(step.pos) {
-                    miner.skip_ore = None;
-                }
-                if miner.is_full() {
-                    miner.phase = Phase::Idle;
-                    miner.target_ore = None;
-                    miner.last_scan_tick = None;
-                    return true;
-                }
+        if take > 0
+            && let Some(miner) = self.miners.get_mut(&step.id)
+        {
+            miner.cargo = miner.cargo.saturating_add(take as u32).min(miner.capacity);
+            miner.last_progress_tick = step.tick;
+            miner.last_ore = Some(step.pos);
+            // Standing on a real stocked cell: clear any stale skip for this pad.
+            if miner.skip_ore == Some(step.pos) {
+                miner.skip_ore = None;
+            }
+            if miner.is_full() {
+                miner.phase = Phase::Idle;
+                miner.target_ore = None;
+                miner.last_scan_tick = None;
+                return true;
             }
         }
         false
@@ -2004,10 +2004,10 @@ impl Harvest {
             }
             if self.docks.held_by_other(anchor, step.id) {
                 // Another miner holds the slot: stay queued beside the pad.
-                if let Some((qx, qy)) = find_queue_cell(b, berth, step.pos) {
-                    if (step.pos.0, step.pos.1) != (qx, qy) {
-                        self.maybe_move(b, step.id, step.tick, qx, qy);
-                    }
+                if let Some((qx, qy)) = find_queue_cell(b, berth, step.pos)
+                    && (step.pos.0, step.pos.1) != (qx, qy)
+                {
+                    self.maybe_move(b, step.id, step.tick, qx, qy);
                 }
                 return false;
             }
@@ -2378,23 +2378,22 @@ impl Harvest {
             .get(&id)
             .map(|m| (m.skip_ore, m.last_ore))
             .unwrap_or((None, None));
-        if let Some((ox, oy)) = last {
-            if skip != Some((ox, oy))
-                && self.field.ore.get(&(ox, oy)).copied().unwrap_or(0) > 0
-                && ore_cell_standable(b, x, y, ox, oy)
-                && (b.terrain_grid().is_none()
-                    || b.same_island(
-                        CellLevel {
-                            x,
-                            y,
-                            bridge: b.unit_on_bridge(id),
-                        },
-                        CellLevel::ground(ox, oy),
-                        id,
-                    ))
-            {
-                return Some((ox, oy));
-            }
+        if let Some((ox, oy)) = last
+            && skip != Some((ox, oy))
+            && self.field.ore.get(&(ox, oy)).copied().unwrap_or(0) > 0
+            && ore_cell_standable(b, x, y, ox, oy)
+            && (b.terrain_grid().is_none()
+                || b.same_island(
+                    CellLevel {
+                        x,
+                        y,
+                        bridge: b.unit_on_bridge(id),
+                    },
+                    CellLevel::ground(ox, oy),
+                    id,
+                ))
+        {
+            return Some((ox, oy));
         }
         if let Some(picked) = self.pick_ore(b, id, step.pos, radius, skip) {
             return Some(picked);
@@ -2437,10 +2436,10 @@ fn ore_cell_standable(b: &Battle, from_x: i32, from_y: i32, ox: i32, oy: i32) ->
 
 #[cfg(test)]
 fn is_harvester(type_id: &str, rules: &Rules) -> bool {
-    if let Some(techno) = rules.get(type_id) {
-        if techno.harvester {
-            return true;
-        }
+    if let Some(techno) = rules.get(type_id)
+        && techno.harvester
+    {
+        return true;
     }
     named_harvester(type_id)
 }
@@ -2478,10 +2477,10 @@ impl Harvest {
         for i in 0..self.scratch_sync.len() {
             let (miner_id, ax, ay, _) = self.scratch_sync[i];
             self.docks.holders.remove(&(ax, ay));
-            if let Some(miner) = self.miners.get_mut(&miner_id) {
-                if miner.target_ref == Some((ax, ay)) {
-                    miner.target_ref = None;
-                }
+            if let Some(miner) = self.miners.get_mut(&miner_id)
+                && miner.target_ref == Some((ax, ay))
+            {
+                miner.target_ref = None;
             }
         }
     }

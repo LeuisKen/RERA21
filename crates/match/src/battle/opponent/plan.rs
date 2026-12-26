@@ -113,11 +113,11 @@ impl BuildPlan {
     }
 
     fn consume(&mut self, id: u16) -> bool {
-        if let Some(n) = self.remaining.get_mut(usize::from(id)) {
-            if *n > 0 {
-                *n -= 1;
-                return true;
-            }
+        if let Some(n) = self.remaining.get_mut(usize::from(id))
+            && *n > 0
+        {
+            *n -= 1;
+            return true;
         }
         false
     }
@@ -231,10 +231,10 @@ impl Opponent {
             if slot >= pending.len() {
                 break;
             }
-            if let Some(seed) = self.group_member(rules, plan, category) {
-                if let Some(pos) = pending.iter().position(|&id| id == seed.index) {
-                    pending.swap(slot, pos);
-                }
+            if let Some(seed) = self.group_member(rules, plan, category)
+                && let Some(pos) = pending.iter().position(|&id| id == seed.index)
+            {
+                pending.swap(slot, pos);
             }
         }
         // Freeze the dependency frontier per pass. A late entry must not
@@ -382,14 +382,12 @@ impl Opponent {
                 .power_out
                 .saturating_add(t.power)
                 .saturating_sub(self.power_drain);
-            if t.power < 0
+            let power_first = t.power < 0
                 && projected < plan.surplus
                 && !b.grid_drained(self.side)
-                && self.blackout_remain == 0
-            {
-                if let Some(plant) = self.generator(rules, plan) {
-                    return self.try_start(rules, &plant.id);
-                }
+                && self.blackout_remain == 0;
+            if power_first && let Some(plant) = self.generator(rules, plan) {
+                return self.try_start(rules, &plant.id);
             }
             return self.try_start(rules, &t.id);
         }

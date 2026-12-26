@@ -842,10 +842,10 @@ impl Mission {
                 } else if k.eq_ignore_ascii_case("CanBeOccupied") {
                     bits.battle_bunker = parse_bool_flag(v);
                     saw = true;
-                } else if k.eq_ignore_ascii_case("TechLevel") {
-                    if let Ok(t) = v.trim().parse::<i32>() {
-                        tech_level = t;
-                    }
+                } else if k.eq_ignore_ascii_case("TechLevel")
+                    && let Ok(t) = v.trim().parse::<i32>()
+                {
+                    tech_level = t;
                 }
             }
             // Battle bunker: CanBeOccupied with TechLevel > -1 (baseline EnterBattleBunker).
@@ -1035,10 +1035,10 @@ impl Mission {
             let Some(tid) = self.recruits.type_name_of(unit.id) else {
                 continue;
             };
-            if unit.kind == KIND_BASE {
-                if let Some(bits) = self.type_facility.get(tid).copied() {
-                    facility.push((unit.id, bits));
-                }
+            if unit.kind == KIND_BASE
+                && let Some(bits) = self.type_facility.get(tid).copied()
+            {
+                facility.push((unit.id, bits));
             }
         }
         for (id, bits) in facility {

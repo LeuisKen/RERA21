@@ -488,17 +488,17 @@ impl Mission {
             }
             98 => {
                 // PlaySoundFxRandom: deterministic waypoint among known ids.
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.pick_random_waypoint(tick) {
-                        self.push_cue(tick, 98, value, Some(x), Some(y), None);
-                    }
+                if let Some(value) = sanitize_cue_value(&action.params[1])
+                    && let Some((x, y)) = self.pick_random_waypoint(tick)
+                {
+                    self.push_cue(tick, 98, value, Some(x), Some(y), None);
                 }
             }
             99 => {
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 99, value, Some(x), Some(y), None);
-                    }
+                if let Some(value) = sanitize_cue_value(&action.params[1])
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
+                {
+                    self.push_cue(tick, 99, value, Some(x), Some(y), None);
                 }
             }
             116 => {
@@ -520,18 +520,18 @@ impl Mission {
                 }
             }
             55 => {
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 55, value, Some(x), Some(y), None);
-                    }
+                if let Some(value) = sanitize_cue_value(&action.params[1])
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
+                {
+                    self.push_cue(tick, 55, value, Some(x), Some(y), None);
                 }
             }
             41 | 64 | 65 | 66 | 88 | 89 => {
                 // Anim / light flash / particle at waypoint (P2 index, P7 cell).
-                if let Some(index) = flashes::parse_anim_index(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, action.kind, index.to_string(), Some(x), Some(y), None);
-                    }
+                if let Some(index) = flashes::parse_anim_index(&action.params[1])
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
+                {
+                    self.push_cue(tick, action.kind, index.to_string(), Some(x), Some(y), None);
                 }
             }
             58 => {
@@ -671,10 +671,10 @@ impl Mission {
                 self.push_cue(tick, action.kind, centi.to_string(), None, None, None);
             }
             135 => {
-                if let Some(house) = self.trigger_house_key(idx) {
-                    if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        self.acts.preferred_cell.insert(house, cell);
-                    }
+                if let Some(house) = self.trigger_house_key(idx)
+                    && let Some(cell) = self.cell_from_waypoint_param(&action.params[6])
+                {
+                    self.acts.preferred_cell.insert(house, cell);
                 }
             }
             136 => {
@@ -683,10 +683,10 @@ impl Mission {
                 }
             }
             137 => {
-                if let Some(house) = self.trigger_house_key(idx) {
-                    if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        self.acts.base_center.insert(house, cell);
-                    }
+                if let Some(house) = self.trigger_house_key(idx)
+                    && let Some(cell) = self.cell_from_waypoint_param(&action.params[6])
+                {
+                    self.acts.base_center.insert(house, cell);
                 }
             }
             138 => {
@@ -713,22 +713,22 @@ impl Mission {
         match action.kind {
             3 => {
                 // ProductionBegins: also enables base plan via queue_effect.
-                if let Some(id) = parse_i64(&action.params[1]) {
-                    if let Some(owner) = self.house_by_id.get(&id).cloned() {
-                        let key = normalize(&owner);
-                        self.acts.production.insert(key.clone());
-                        self.recruits.set_production(&key, true);
-                    }
+                if let Some(id) = parse_i64(&action.params[1])
+                    && let Some(owner) = self.house_by_id.get(&id).cloned()
+                {
+                    let key = normalize(&owner);
+                    self.acts.production.insert(key.clone());
+                    self.recruits.set_production(&key, true);
                 }
                 self.queue_effect(idx, action);
             }
             13 => {
-                if let Some(id) = parse_i64(&action.params[1]) {
-                    if let Some(owner) = self.house_by_id.get(&id).cloned() {
-                        let key = normalize(&owner);
-                        self.acts.autocreate.insert(key.clone(), true);
-                        self.recruits.set_autocreate(&key, true);
-                    }
+                if let Some(id) = parse_i64(&action.params[1])
+                    && let Some(owner) = self.house_by_id.get(&id).cloned()
+                {
+                    let key = normalize(&owner);
+                    self.acts.autocreate.insert(key.clone(), true);
+                    self.recruits.set_autocreate(&key, true);
                 }
             }
             30 => {

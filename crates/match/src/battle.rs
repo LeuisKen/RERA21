@@ -2587,10 +2587,10 @@ impl BattleSession {
             return (battle.bunker_host(target).is_some() || battle.can_toggle_stance(target))
                 .then_some(Request::Deploy { id: target });
         }
-        if let [id] = ids {
-            if battle.can_plant_charge(*id, target) {
-                return Some(Request::PlantCharge { id: *id, target });
-            }
+        if let [id] = ids
+            && battle.can_plant_charge(*id, target)
+        {
+            return Some(Request::PlantCharge { id: *id, target });
         }
         if tgt.kind != KIND_BASE && battle.orders_allied(0, tgt.side) {
             let repairers: Vec<_> = ids
@@ -2748,10 +2748,10 @@ impl BattleSession {
         else {
             return false;
         };
-        if let Some(vision) = self.vision.as_ref() {
-            if !unit_visible(tgt, Some(vision), battle) {
-                return false;
-            }
+        if let Some(vision) = self.vision.as_ref()
+            && !unit_visible(tgt, Some(vision), battle)
+        {
+            return false;
         }
         battle.can_garrison(ids, target)
     }
@@ -3605,10 +3605,8 @@ impl BattleSession {
                 &mut registered_owners,
                 &mut support,
             );
-            if tech_changed {
-                if let Some(rules_ref) = rules.as_ref() {
-                    factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
-                }
+            if tech_changed && let Some(rules_ref) = rules.as_ref() {
+                factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
             }
             let mut bare = None;
             let known = rules
@@ -3953,18 +3951,19 @@ impl BattleSession {
                 .battle
                 .as_ref()
                 .is_some_and(|battle| battle.tick_count() == 0);
-            if tick0 && !self.opponents.is_empty() {
-                if let Some(rules) = self.rules.as_ref() {
-                    let sides: Vec<u8> = self
-                        .opponents
-                        .iter()
-                        .map(opponent::Opponent::side)
-                        .filter(|&side| !self.settlement.defeated(side))
-                        .collect();
-                    let battle = self.battle.as_mut().unwrap();
-                    for side in sides {
-                        deploy::deploy_idle_ai(battle, rules, &mut self.unit_meta, side);
-                    }
+            if tick0
+                && !self.opponents.is_empty()
+                && let Some(rules) = self.rules.as_ref()
+            {
+                let sides: Vec<u8> = self
+                    .opponents
+                    .iter()
+                    .map(opponent::Opponent::side)
+                    .filter(|&side| !self.settlement.defeated(side))
+                    .collect();
+                let battle = self.battle.as_mut().unwrap();
+                for side in sides {
+                    deploy::deploy_idle_ai(battle, rules, &mut self.unit_meta, side);
                 }
             }
             {
@@ -4994,11 +4993,9 @@ impl BattleSession {
                 &mut self.registered_owners,
                 &mut self.support,
             );
-            if tech_changed {
-                if let Some(rules) = self.rules.as_ref() {
-                    self.factory
-                        .refresh_after_tech_change(battle, rules, &self.unit_meta);
-                }
+            if tech_changed && let Some(rules) = self.rules.as_ref() {
+                self.factory
+                    .refresh_after_tech_change(battle, rules, &self.unit_meta);
             }
             // Occupation / transfer OwnerChanged → AllyReveal for the new owner's allies.
             battle
@@ -5421,10 +5418,10 @@ impl BattleSession {
             if tgt.side == SIDE_NEUTRAL && battle.is_shelter(target) {
                 return BattleResponse::error("invalid_capture");
             }
-            if let Some(vision) = self.vision.as_ref() {
-                if !unit_visible(tgt, Some(vision), battle) {
-                    return BattleResponse::error("invalid_capture");
-                }
+            if let Some(vision) = self.vision.as_ref()
+                && !unit_visible(tgt, Some(vision), battle)
+            {
+                return BattleResponse::error("invalid_capture");
             }
         }
         let battle = self.battle.as_mut().expect("checked above");
@@ -5504,10 +5501,10 @@ impl BattleSession {
             if !battle.can_demolish(id, target) {
                 return BattleResponse::error("invalid_request");
             }
-            if let Some(vision) = self.vision.as_ref() {
-                if !unit_visible(tgt, Some(vision), battle) {
-                    return BattleResponse::error("invalid_request");
-                }
+            if let Some(vision) = self.vision.as_ref()
+                && !unit_visible(tgt, Some(vision), battle)
+            {
+                return BattleResponse::error("invalid_request");
             }
         }
         let battle = self.battle.as_mut().expect("checked above");
@@ -5996,12 +5993,10 @@ impl BattleSession {
         }
         for side in effects.shroud_reset {
             let touch_player = self.bindings.apply_side_sight(side, false);
-            if touch_player {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::Reset);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::Reset);
-                    }
+            if touch_player && let Some(vision) = self.vision.as_mut() {
+                vision.apply_effect(SightEffect::Reset);
+                if let Some(screen) = &mut self.screen_sight {
+                    screen.plane.apply_effect(SightEffect::Reset);
                 }
             }
         }
@@ -6189,13 +6184,11 @@ impl BattleSession {
         if let Some(battle) = self.battle.as_mut() {
             battle.detection_refresh_diplomacy();
         }
-        if touch_player {
-            if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
-            {
-                if let Some(layer) = bank.get(0) {
-                    let _ = vision.merge_explored_from(layer);
-                }
-            }
+        if touch_player
+            && let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
+            && let Some(layer) = bank.get(0)
+        {
+            let _ = vision.merge_explored_from(layer);
         }
     }
 
@@ -6251,29 +6244,27 @@ impl BattleSession {
             self.apply_ally_reveal_between(a, b);
         }
         // Opening force: also merge every current peer group (teams > 2).
-        if force {
-            if let Some(battle) = self.battle.as_ref() {
-                let mut jobs: Vec<(u8, Vec<u8>)> = Vec::new();
-                for &viewer in &sides {
-                    let mut peers = Vec::new();
-                    for &peer in &sides {
-                        if battle.orders_allied(viewer, peer) {
-                            peers.push(peer);
-                        }
-                    }
-                    if peers.len() > 1 {
-                        jobs.push((viewer, peers));
+        if force && let Some(battle) = self.battle.as_ref() {
+            let mut jobs: Vec<(u8, Vec<u8>)> = Vec::new();
+            for &viewer in &sides {
+                let mut peers = Vec::new();
+                for &peer in &sides {
+                    if battle.orders_allied(viewer, peer) {
+                        peers.push(peer);
                     }
                 }
-                for (viewer, peers) in jobs {
-                    let _ = self.bindings.sync_shared_vision(viewer, &peers);
+                if peers.len() > 1 {
+                    jobs.push((viewer, peers));
                 }
+            }
+            for (viewer, peers) in jobs {
+                let _ = self.bindings.sync_shared_vision(viewer, &peers);
             }
         }
-        if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank()) {
-            if let Some(layer) = bank.get(0) {
-                let _ = vision.merge_explored_from(layer);
-            }
+        if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
+            && let Some(layer) = bank.get(0)
+        {
+            let _ = vision.merge_explored_from(layer);
         }
         if let Some(battle) = self.battle.as_mut() {
             battle.detection_refresh_diplomacy();
@@ -6392,13 +6383,13 @@ impl BattleSession {
         if let Some(bank) = self.bindings.vision_bank_mut() {
             let _ = bank.reveal_building_for(viewer, x, y, 1, 1, radius);
         }
-        if viewer == SIDE_PLAYER {
-            if let Some(vision) = self.vision.as_mut() {
-                vision.reveal_building(x, y, 1, 1, radius);
-                if let (Some(screen), Some(battle)) = (&mut self.screen_sight, &self.battle) {
-                    let dz = ground_sight_shift(battle, x, y);
-                    screen.plane.reveal_building(x - dz, y - dz, 1, 1, radius);
-                }
+        if viewer == SIDE_PLAYER
+            && let Some(vision) = self.vision.as_mut()
+        {
+            vision.reveal_building(x, y, 1, 1, radius);
+            if let (Some(screen), Some(battle)) = (&mut self.screen_sight, &self.battle) {
+                let dz = ground_sight_shift(battle, x, y);
+                screen.plane.reveal_building(x - dz, y - dz, 1, 1, radius);
             }
         }
     }
@@ -6444,14 +6435,13 @@ impl BattleSession {
             let tick = self.battle.as_ref().map(|b| b.tick_count()).unwrap_or(0);
             self.feedback.record_ping(tick, x, y);
         }
-        if let Some(enable) = pending.test_full_map {
-            if enable {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::RevealAll);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::RevealAll);
-                    }
-                }
+        if let Some(enable) = pending.test_full_map
+            && enable
+            && let Some(vision) = self.vision.as_mut()
+        {
+            vision.apply_effect(SightEffect::RevealAll);
+            if let Some(screen) = &mut self.screen_sight {
+                screen.plane.apply_effect(SightEffect::RevealAll);
             }
         }
         let _ = pending.debug;
@@ -6669,23 +6659,19 @@ impl BattleSession {
         // Vision by picker side: bank layer + local player DTO when side 0.
         for &side in &reveal_sides {
             let touch_player = self.bindings.apply_side_sight(side, true);
-            if touch_player {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::RevealAll);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::RevealAll);
-                    }
+            if touch_player && let Some(vision) = self.vision.as_mut() {
+                vision.apply_effect(SightEffect::RevealAll);
+                if let Some(screen) = &mut self.screen_sight {
+                    screen.plane.apply_effect(SightEffect::RevealAll);
                 }
             }
         }
         for &side in &reset_sides {
             let touch_player = self.bindings.apply_side_sight(side, false);
-            if touch_player {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::Reset);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::Reset);
-                    }
+            if touch_player && let Some(vision) = self.vision.as_mut() {
+                vision.apply_effect(SightEffect::Reset);
+                if let Some(screen) = &mut self.screen_sight {
+                    screen.plane.apply_effect(SightEffect::Reset);
                 }
             }
         }
@@ -6969,10 +6955,10 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return;
         };
-        if let Some(rules) = self.rules.as_ref() {
-            if let Some(techno) = rules.get(type_id) {
-                let _ = configure_techno(battle, id, techno);
-            }
+        if let Some(rules) = self.rules.as_ref()
+            && let Some(techno) = rules.get(type_id)
+        {
+            let _ = configure_techno(battle, id, techno);
         }
         if hunt {
             let _ = battle.power_set_hunt(id, true);
@@ -8323,18 +8309,17 @@ fn prepare_battle(
                 max_hp: None,
                 sight: unit.sight,
             };
-            if let (Some(rules), Some(tid)) = (rules, type_id.as_deref()) {
-                if let Some(techno) = rules.get(tid) {
-                    if techno.strength > 0 {
-                        hp = match req.map_health.get(&unit.id) {
-                            Some(&fraction) => map_hp(unit.kind, fraction, techno.strength),
-                            None => scale_hp(unit.hp, unit.kind, techno.strength),
-                        };
-                        meta.type_id = Some(techno.id.clone());
-                        meta.max_hp = Some(techno.strength);
-                        meta.sight = Some(techno.sight);
-                    }
-                }
+            if let (Some(rules), Some(tid)) = (rules, type_id.as_deref())
+                && let Some(techno) = rules.get(tid)
+                && techno.strength > 0
+            {
+                hp = match req.map_health.get(&unit.id) {
+                    Some(&fraction) => map_hp(unit.kind, fraction, techno.strength),
+                    None => scale_hp(unit.hp, unit.kind, techno.strength),
+                };
+                meta.type_id = Some(techno.id.clone());
+                meta.max_hp = Some(techno.strength);
+                meta.sight = Some(techno.sight);
             }
             unit_meta.insert(unit.id, meta);
             Unit {
@@ -8890,10 +8875,10 @@ fn configure_techno(battle: &mut Battle, id: u32, techno: &Techno) -> bool {
     if !battle.configure_special(id, special) {
         return false;
     }
-    if let Some(profile) = techno.jumpjet {
-        if !battle.configure_jumpjet(id, profile) {
-            return false;
-        }
+    if let Some(profile) = techno.jumpjet
+        && !battle.configure_jumpjet(id, profile)
+    {
+        return false;
     }
     // After specials only; re-running each tick would drop an active brace stash.
     if !battle.configure_stance(id, techno.brace) {
@@ -8969,10 +8954,10 @@ fn configure_techno(battle: &mut Battle, id: u32, techno: &Techno) -> bool {
         return false;
     }
     // Hull turn before turret so an existing body yaw can seed a new barrel bind.
-    if let Some(step32) = techno.body_turn {
-        if !battle.configure_body_turn(id, step32) {
-            return false;
-        }
+    if let Some(step32) = techno.body_turn
+        && !battle.configure_body_turn(id, step32)
+    {
+        return false;
     }
     // Turret bind after weapons so guided/omni follow weapon_pair promotion.
     if let Some(step32) = techno.turret {
@@ -14367,12 +14352,12 @@ mod tests {
             let BattleResponse::State { units, .. } = stepped else {
                 panic!("expected state");
             };
-            if let Some(site) = units.iter().find(|u| u.id == 3) {
-                if site.side == 0 {
-                    captured = true;
-                    assert!(site.hp > 0, "building survives capture");
-                    break;
-                }
+            if let Some(site) = units.iter().find(|u| u.id == 3)
+                && site.side == 0
+            {
+                captured = true;
+                assert!(site.hp > 0, "building survives capture");
+                break;
             }
         }
         assert!(captured, "adjacent engineer should capture within 8 steps");

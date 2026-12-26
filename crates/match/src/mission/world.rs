@@ -424,21 +424,21 @@ impl WorldEvents {
             }
             self.next_alive.insert(unit.id);
             self.next_pos.insert(unit.id, (unit.x, unit.y));
-            if let Some((type_id, _)) = resolve(unit.id) {
-                if unit.kind == KIND_BASE {
-                    let key = normalize(type_id);
-                    if let Some(&bidx) = self.building_index.get(&key) {
-                        // Ordinals cover every live registered building; house is optional.
-                        self.building_ordinals.insert(unit.id, bidx);
-                        self.next_buildings.insert(unit.id);
-                        if let Some(&house) = owner_by_unit.get(&unit.id) {
-                            *self
-                                .building_counts
-                                .entry(house)
-                                .or_default()
-                                .entry(bidx)
-                                .or_insert(0) += 1;
-                        }
+            if let Some((type_id, _)) = resolve(unit.id)
+                && unit.kind == KIND_BASE
+            {
+                let key = normalize(type_id);
+                if let Some(&bidx) = self.building_index.get(&key) {
+                    // Ordinals cover every live registered building; house is optional.
+                    self.building_ordinals.insert(unit.id, bidx);
+                    self.next_buildings.insert(unit.id);
+                    if let Some(&house) = owner_by_unit.get(&unit.id) {
+                        *self
+                            .building_counts
+                            .entry(house)
+                            .or_default()
+                            .entry(bidx)
+                            .or_insert(0) += 1;
                     }
                 }
             }
@@ -506,14 +506,14 @@ impl WorldEvents {
                             house,
                         });
                     }
-                } else if unit.kind == KIND_TANK {
-                    if let Some(&tidx) = self.vehicle_index.get(&key) {
-                        self.produces.push(ProducePulse {
-                            kind: 20,
-                            tidx,
-                            house,
-                        });
-                    }
+                } else if unit.kind == KIND_TANK
+                    && let Some(&tidx) = self.vehicle_index.get(&key)
+                {
+                    self.produces.push(ProducePulse {
+                        kind: 20,
+                        tidx,
+                        house,
+                    });
                 }
             }
         }
@@ -542,15 +542,16 @@ impl WorldEvents {
                 if self.enter_watch {
                     self.enter_cell(battle, id, x, y, airborne, house);
                 }
-                if self.line_watch && !airborne {
-                    if let Some(cell) = cell_key(x, y) {
-                        let pulse = MovePulse { cell, house };
-                        if !self.line_cells_h.is_empty() {
-                            self.move_by_y.entry(y).or_default().push(pulse);
-                        }
-                        if !self.line_cells_v.is_empty() {
-                            self.move_by_x.entry(x).or_default().push(pulse);
-                        }
+                if self.line_watch
+                    && !airborne
+                    && let Some(cell) = cell_key(x, y)
+                {
+                    let pulse = MovePulse { cell, house };
+                    if !self.line_cells_h.is_empty() {
+                        self.move_by_y.entry(y).or_default().push(pulse);
+                    }
+                    if !self.line_cells_v.is_empty() {
+                        self.move_by_x.entry(x).or_default().push(pulse);
                     }
                 }
             }
@@ -837,10 +838,10 @@ impl WorldEvents {
                             }
                             // Compound dedup: skip EnterObject already delivered on
                             // this same trigger instance (peer compounds still debit).
-                            if let TargetId::Unit(uid) = p.target {
-                                if self.entry_was_delivered(idx, uid) {
-                                    continue;
-                                }
+                            if let TargetId::Unit(uid) = p.target
+                                && self.entry_was_delivered(idx, uid)
+                            {
+                                continue;
                             }
                             debit.push(p.target);
                         }
@@ -1125,10 +1126,10 @@ impl WorldEvents {
             let Some((_, cy)) = cell_xy(cell) else {
                 continue;
             };
-            if let Some(pulses) = self.move_by_y.get(&cy) {
-                if pulses.iter().any(|p| house_ok(house, p.house)) {
-                    return true;
-                }
+            if let Some(pulses) = self.move_by_y.get(&cy)
+                && pulses.iter().any(|p| house_ok(house, p.house))
+            {
+                return true;
             }
         }
         false
@@ -1143,10 +1144,10 @@ impl WorldEvents {
             let Some((cx, _)) = cell_xy(cell) else {
                 continue;
             };
-            if let Some(pulses) = self.move_by_x.get(&cx) {
-                if pulses.iter().any(|p| house_ok(house, p.house)) {
-                    return true;
-                }
+            if let Some(pulses) = self.move_by_x.get(&cx)
+                && pulses.iter().any(|p| house_ok(house, p.house))
+            {
+                return true;
             }
         }
         false

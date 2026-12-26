@@ -260,20 +260,20 @@ impl DockBook {
         forced: Option<(i32, i32)>,
     ) -> Option<(i32, i32)> {
         let allowed = miner_dock_allow(rules, meta, miner_id);
-        if let Some((fx, fy)) = forced {
-            if self.pad_matches(fx, fy, side, allowed) {
-                return Some((fx, fy));
-            }
+        if let Some((fx, fy)) = forced
+            && self.pad_matches(fx, fy, side, allowed)
+        {
+            return Some((fx, fy));
         }
         let mut best: Option<(i32, i32, i32)> = None;
         for pad in &self.ready {
             if pad.side != side {
                 continue;
             }
-            if let Some(allow) = allowed {
-                if !allow.contains(&pad.techno_index) {
-                    continue;
-                }
+            if let Some(allow) = allowed
+                && !allow.contains(&pad.techno_index)
+            {
+                continue;
             }
             let dist = dist_to_rect(x, y, pad.x, pad.y, pad.w, pad.h);
             let key = (dist, pad.x, pad.y);
@@ -314,10 +314,10 @@ impl DockBook {
             if pad.x != x || pad.y != y || pad.side != side {
                 continue;
             }
-            if let Some(allow) = allowed {
-                if !allow.contains(&pad.techno_index) {
-                    continue;
-                }
+            if let Some(allow) = allowed
+                && !allow.contains(&pad.techno_index)
+            {
+                continue;
             }
             return Foundation {
                 x,
@@ -348,10 +348,10 @@ impl DockBook {
             if pad.x != x || pad.y != y || pad.side != side {
                 continue;
             }
-            if let Some(allow) = allowed {
-                if !allow.contains(&pad.techno_index) {
-                    continue;
-                }
+            if let Some(allow) = allowed
+                && !allow.contains(&pad.techno_index)
+            {
+                continue;
             }
             return true;
         }
@@ -499,10 +499,10 @@ pub(super) fn refinery_still_valid(
 }
 
 pub(super) fn is_refinery(type_id: &str, rules: &Rules) -> bool {
-    if let Some(techno) = rules.get(type_id) {
-        if techno.refinery {
-            return true;
-        }
+    if let Some(techno) = rules.get(type_id)
+        && techno.refinery
+    {
+        return true;
     }
     super::named_refinery(type_id)
 }

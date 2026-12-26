@@ -50,10 +50,10 @@ pub fn dispatch_order(
     if let Err(code) = validate_ids(battle, ids) {
         return OrderResult::Err(code);
     }
-    if let Some((x, y)) = spec.focus.cell() {
-        if !in_map(x, y, width, height) {
-            return OrderResult::Err("invalid_request");
-        }
+    if let Some((x, y)) = spec.focus.cell()
+        && !in_map(x, y, width, height)
+    {
+        return OrderResult::Err("invalid_request");
     }
     let accepted = battle.issue_player_orders(ids, spec);
     if accepted == 0 {

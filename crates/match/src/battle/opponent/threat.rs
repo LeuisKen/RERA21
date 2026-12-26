@@ -598,17 +598,19 @@ impl ThreatState {
         self.last_strategy_tick = Some(tick);
 
         // Hate-search arms once at start; does not restart when an enemy is found.
-        if self.enemy.is_none() && has_base && tick >= self.hate_delay(level) {
-            if let Some(peer) = self.pick_seed_peer_indexed(b, owner, bases) {
-                self.add_anger(peer, 1);
-            }
+        if self.enemy.is_none()
+            && has_base
+            && tick >= self.hate_delay(level)
+            && let Some(peer) = self.pick_seed_peer_indexed(b, owner, bases)
+        {
+            self.add_anger(peer, 1);
         }
 
-        if let Some(enemy) = self.enemy {
-            if b.skirmish_eliminated(enemy) || !side_still_present(b, enemy) {
-                self.clear_anger(enemy);
-                self.enemy = None;
-            }
+        if let Some(enemy) = self.enemy
+            && (b.skirmish_eliminated(enemy) || !side_still_present(b, enemy))
+        {
+            self.clear_anger(enemy);
+            self.enemy = None;
         }
         self.rescan_indexed(b, owner, bases);
         true

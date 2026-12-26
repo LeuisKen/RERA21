@@ -105,10 +105,10 @@ fn pick_follow_friendly(
         if members.contains(&u.id) {
             continue;
         }
-        if let (Some(want), Some(map)) = (house, owners) {
-            if map.get(&u.id).copied() != Some(want) {
-                continue;
-            }
+        if let (Some(want), Some(map)) = (house, owners)
+            && map.get(&u.id).copied() != Some(want)
+        {
+            continue;
         }
         match best {
             None => best = Some((u.id, u.x, u.y)),

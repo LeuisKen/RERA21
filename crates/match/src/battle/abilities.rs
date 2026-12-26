@@ -583,10 +583,10 @@ impl SessionAbilities {
         // Second pass: PowersUnit name → vehicle type_key.
         let mut fill: Vec<(String, u16)> = Vec::new();
         for name in self.powers_lookup.keys() {
-            if let Some(&idx) = self.type_index.get(name) {
-                if let Some(&tk) = self.type_keys.get(&idx) {
-                    fill.push((name.clone(), tk));
-                }
+            if let Some(&idx) = self.type_index.get(name)
+                && let Some(&tk) = self.type_keys.get(&idx)
+            {
+                fill.push((name.clone(), tk));
             }
         }
         for (name, tk) in fill {
@@ -749,14 +749,14 @@ impl SessionAbilities {
             battle.set_charge_payload(payload);
         }
         // C4 overload verses when the named warhead exists.
-        if !c.c4_warhead.is_empty() {
-            if let Some(wh) = rules.warhead(&c.c4_warhead) {
-                let mut verses = [0i32; 11];
-                for (i, v) in wh.verses.iter().take(11).enumerate() {
-                    verses[i] = *v;
-                }
-                battle.set_overload_verses(verses);
+        if !c.c4_warhead.is_empty()
+            && let Some(wh) = rules.warhead(&c.c4_warhead)
+        {
+            let mut verses = [0i32; 11];
+            for (i, v) in wh.verses.iter().take(11).enumerate() {
+                verses[i] = *v;
             }
+            battle.set_overload_verses(verses);
         }
     }
 
@@ -846,10 +846,10 @@ fn country_side_for_battle_side(
 ) -> u8 {
     // Side 0: explicit country id wins, else player faction → CountrySide.
     if side == 0 {
-        if let Some(name) = player_country {
-            if let Some(country) = rules.country(name) {
-                return country.side as u8;
-            }
+        if let Some(name) = player_country
+            && let Some(country) = rules.country(name)
+        {
+            return country.side as u8;
         }
         return crate::rules::faction_side(player_faction).unwrap_or(CountrySide::Gdi) as u8;
     }

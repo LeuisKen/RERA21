@@ -282,7 +282,7 @@ impl OreField {
     /// `interval` is [`Rules::mineral_growth_interval`] (Riparius.Growth / GrowthRate / 300).
     pub(super) fn tick_growth(&mut self, b: &mut Battle, tick: u32, interval: u32) {
         let pulse = interval.max(1);
-        if tick == self.last_growth_tick || tick % pulse != 0 {
+        if tick == self.last_growth_tick || !tick.is_multiple_of(pulse) {
             return;
         }
         self.last_growth_tick = tick;

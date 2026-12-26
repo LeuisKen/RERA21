@@ -927,12 +927,13 @@ impl Support {
         }
         // ChronoSphere: first click parks source; second click (same key) or Warp finishes.
         if kind == PowerKind::ChronoSphere {
-            if let Some((src_idx, sx, sy, sside)) = self.pending_chrono {
-                if src_idx == idx && sside == side {
-                    self.pending_chrono = None;
-                    self.commit_chrono(side, idx, sx, sy, x, y);
-                    return true;
-                }
+            if let Some((src_idx, sx, sy, sside)) = self.pending_chrono
+                && src_idx == idx
+                && sside == side
+            {
+                self.pending_chrono = None;
+                self.commit_chrono(side, idx, sx, sy, x, y);
+                return true;
             }
             let Some(charge) = self.owned.get(&(side, idx)) else {
                 return false;
@@ -1177,10 +1178,10 @@ impl Support {
             .add_chrono(ChronoEffect::new(side, x, y, x2, y2, delay));
         self.reset_charge(side, idx);
         // Also reset ChronoWarp charge when present for this side.
-        if let Some(w) = self.chrono_warp_idx {
-            if self.owned.contains_key(&(side, w)) {
-                self.reset_charge(side, w);
-            }
+        if let Some(w) = self.chrono_warp_idx
+            && self.owned.contains_key(&(side, w))
+        {
+            self.reset_charge(side, w);
         }
     }
 
@@ -1396,23 +1397,24 @@ impl Support {
         let audiovisual = index.get("audiovisual").copied().unwrap_or(&[]);
         self.globals.weather.sound_count = entry_value(audiovisual, "LightningSounds")
             .map_or(0, |v| v.split(',').filter(|s| !s.trim().is_empty()).count());
-        if let Some(step) = entry_value(audiovisual, "AmbientChangeStep").and_then(parse_number) {
-            if step.is_finite() && step > 0.0 {
-                strike.ambient_step_1000 = (step * 1000.0).round() as i32;
-            }
+        if let Some(step) = entry_value(audiovisual, "AmbientChangeStep").and_then(parse_number)
+            && step.is_finite()
+            && step > 0.0
+        {
+            strike.ambient_step_1000 = (step * 1000.0).round() as i32;
         }
         let lighting = index.get("lighting").copied().unwrap_or(&[]);
         if let Some(rate) =
             entry_value(lighting, "DominatorAmbientChangeRate").and_then(parse_number)
+            && rate.is_finite()
+            && rate > 0.0
         {
-            if rate.is_finite() && rate > 0.0 {
-                strike.dominator_interval = ((rate * 1000.0).trunc() as u32).max(1);
-            }
+            strike.dominator_interval = ((rate * 1000.0).trunc() as u32).max(1);
         }
-        if let Some(amb) = entry_value(lighting, "DominatorAmbient").and_then(parse_number) {
-            if amb.is_finite() {
-                strike.dominator_ambient_1000 = (amb * 1000.0).round() as i32;
-            }
+        if let Some(amb) = entry_value(lighting, "DominatorAmbient").and_then(parse_number)
+            && amb.is_finite()
+        {
+            strike.dominator_ambient_1000 = (amb * 1000.0).round() as i32;
         }
         strike.psychic_reveal_radius = entry_value(combat, "PsychicRevealRadius")
             .or_else(|| entry_value(general, "PsychicRevealRadius"))

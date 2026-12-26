@@ -475,15 +475,15 @@ pub fn bind_warheads(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u3
         );
         battle.configure_area_deploy(id, profile.area_deploy);
     }
-    if let Some(weapon) = techno.primary.as_ref() {
-        if let Some(profile) = rules.warhead(&weapon.warhead) {
-            let _ = battle.configure_warhead(id, 0, warhead_effects(profile));
-        }
+    if let Some(weapon) = techno.primary.as_ref()
+        && let Some(profile) = rules.warhead(&weapon.warhead)
+    {
+        let _ = battle.configure_warhead(id, 0, warhead_effects(profile));
     }
-    if let Some(weapon) = techno.secondary.as_ref() {
-        if let Some(profile) = rules.warhead(&weapon.warhead) {
-            let _ = battle.configure_warhead(id, 1, warhead_effects(profile));
-        }
+    if let Some(weapon) = techno.secondary.as_ref()
+        && let Some(profile) = rules.warhead(&weapon.warhead)
+    {
+        let _ = battle.configure_warhead(id, 1, warhead_effects(profile));
     }
 }
 
@@ -585,10 +585,10 @@ pub fn crates_appear(rules: Option<&Rules>, campaign: bool) -> bool {
 }
 
 fn footprint_for(techno: &Techno, kind: u8) -> (i32, i32) {
-    if kind == KIND_BASE {
-        if let Some((w, h)) = techno.foundation {
-            return (w.max(1), h.max(1));
-        }
+    if kind == KIND_BASE
+        && let Some((w, h)) = techno.foundation
+    {
+        return (w.max(1), h.max(1));
     }
     (1, 1)
 }

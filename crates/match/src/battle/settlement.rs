@@ -144,7 +144,7 @@ impl Settlement {
 
         let tick = b.tick_count();
         let force = self.players.stalemate().force_defeat_now();
-        if !force && tick != 0 && tick % SETTLE_INTERVAL != 0 {
+        if !force && tick != 0 && !tick.is_multiple_of(SETTLE_INTERVAL) {
             return;
         }
 

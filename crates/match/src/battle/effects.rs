@@ -145,10 +145,10 @@ pub(super) fn apply(
             }
             WorldEffect::SetObjectTechLevel { type_id, level } => {
                 // Unknown / missing rules → consume effect, no invent, no tech_changed.
-                if let Some(rules) = rules.as_deref_mut() {
-                    if rules.set_object_tech_level(&type_id, level) {
-                        tech_changed = true;
-                    }
+                if let Some(rules) = rules.as_deref_mut()
+                    && rules.set_object_tech_level(&type_id, level)
+                {
+                    tech_changed = true;
                 }
             }
             WorldEffect::SuperWeaponCharge {

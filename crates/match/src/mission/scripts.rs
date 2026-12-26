@@ -530,10 +530,10 @@ impl Teams {
     /// Like [`Self::start`], stamping `born_seq` for AI team-cap eviction age.
     pub(super) fn start_with_born(&mut self, team_id: &str, side: u8, born_seq: u32) -> u32 {
         let id = self.start(team_id, side);
-        if id != 0 {
-            if let Some(g) = self.groups.get_mut(&id) {
-                g.born_seq = born_seq;
-            }
+        if id != 0
+            && let Some(g) = self.groups.get_mut(&id)
+        {
+            g.born_seq = born_seq;
         }
         id
     }
@@ -775,10 +775,10 @@ impl Teams {
         if g.weight_on_drop {
             self.push_team_outcome(g.team.clone(), g.succeeded);
         }
-        if !g.done {
-            if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
-                *c = c.saturating_sub(1);
-            }
+        if !g.done
+            && let Some(c) = self.active_by_team.get_mut(g.team_idx as usize)
+        {
+            *c = c.saturating_sub(1);
         }
         if !g.members.is_empty() {
             self.scratch_members.clear();
@@ -821,10 +821,10 @@ impl Teams {
             if g.weight_on_drop {
                 self.push_team_outcome(g.team.clone(), g.succeeded);
             }
-            if !g.done {
-                if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
-                    *c = c.saturating_sub(1);
-                }
+            if !g.done
+                && let Some(c) = self.active_by_team.get_mut(g.team_idx as usize)
+            {
+                *c = c.saturating_sub(1);
             }
             if !g.members.is_empty() {
                 // Only members still indexed to this group (not player/other team).
@@ -869,11 +869,11 @@ impl Teams {
                 old.deploy_retry.retain(|&m| m != id);
             }
         }
-        if let Some(g) = self.groups.get_mut(&group) {
-            if !g.members.contains(&id) {
-                g.members.push(id);
-                g.members.sort_unstable();
-            }
+        if let Some(g) = self.groups.get_mut(&group)
+            && !g.members.contains(&id)
+        {
+            g.members.push(id);
+            g.members.sort_unstable();
         }
     }
 
@@ -961,10 +961,10 @@ impl Teams {
         }
         let doomed = std::mem::take(&mut self.scratch_ids);
         for &gid in &doomed {
-            if let Some(g) = self.groups.remove(&gid) {
-                if g.weight_on_drop {
-                    self.push_team_outcome(g.team, g.succeeded);
-                }
+            if let Some(g) = self.groups.remove(&gid)
+                && g.weight_on_drop
+            {
+                self.push_team_outcome(g.team, g.succeeded);
             }
         }
         self.scratch_ids = doomed;
@@ -1009,11 +1009,11 @@ impl Teams {
         }
         let drop_units = std::mem::take(&mut self.scratch_ids);
         for &id in &drop_units {
-            if let Some(gid) = self.unit_group.remove(&id) {
-                if let Some(g) = self.groups.get_mut(&gid) {
-                    g.members.retain(|&m| m != id);
-                    g.deploy_retry.retain(|&m| m != id);
-                }
+            if let Some(gid) = self.unit_group.remove(&id)
+                && let Some(g) = self.groups.get_mut(&gid)
+            {
+                g.members.retain(|&m| m != id);
+                g.deploy_retry.retain(|&m| m != id);
             }
         }
         self.scratch_ids = drop_units;
@@ -2182,10 +2182,10 @@ impl Teams {
             }
             ACT_FIRE_SALE => {
                 // Leader-once: queue house FireSale for Mission → WorldEffect.
-                if let Some(h) = self.leader_house_name(group_id, fx) {
-                    if !self.pending_fire_sales.iter().any(|n| n == &h) {
-                        self.pending_fire_sales.push(h);
-                    }
+                if let Some(h) = self.leader_house_name(group_id, fx)
+                    && !self.pending_fire_sales.iter().any(|n| n == &h)
+                {
+                    self.pending_fire_sales.push(h);
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
@@ -2502,10 +2502,8 @@ impl Teams {
         }
         for &id in &members {
             let ok = battle.script_scatter_one(side, id, &mut |upper| self.rng.pick(upper));
-            if ok {
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.scatter_movers.push(id);
-                }
+            if ok && let Some(g) = self.groups.get_mut(&group_id) {
+                g.scatter_movers.push(id);
             }
         }
         let settled = {
@@ -2581,10 +2579,10 @@ impl Teams {
                             battle.record_campaign_event(CampaignEvent::OwnerChanged { id });
                         }
                     }
-                    if !transferred.is_empty() {
-                        if let Some(g) = self.groups.get_mut(&group_id) {
-                            g.side = new_side;
-                        }
+                    if !transferred.is_empty()
+                        && let Some(g) = self.groups.get_mut(&group_id)
+                    {
+                        g.side = new_side;
                     }
                     self.scratch_ids = ids;
                 }
@@ -2747,10 +2745,10 @@ impl Teams {
             self.unit_group.remove(&uid);
         }
         if let Some(g) = self.groups.get_mut(&group_id) {
-            if !g.done {
-                if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
-                    *c = c.saturating_sub(1);
-                }
+            if !g.done
+                && let Some(c) = self.active_by_team.get_mut(g.team_idx as usize)
+            {
+                *c = c.saturating_sub(1);
             }
             g.members.clear();
             g.done = true;
@@ -3086,10 +3084,10 @@ pub(super) fn team_leader(battle: &Battle, members: &[u32]) -> Option<(u32, i32,
         if battle.is_carried(id) {
             continue;
         }
-        if let Ok(i) = units.binary_search_by_key(&id, |u| u.id) {
-            if units[i].hp > 0 {
-                return Some((id, units[i].x, units[i].y));
-            }
+        if let Ok(i) = units.binary_search_by_key(&id, |u| u.id)
+            && units[i].hp > 0
+        {
+            return Some((id, units[i].x, units[i].y));
         }
     }
     None

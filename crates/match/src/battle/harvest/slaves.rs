@@ -570,10 +570,10 @@ impl SlaveYard {
 
         match snap.phase {
             SlavePhase::Reloading => {
-                if let Some(master) = self.masters.get_mut(&master_id) {
-                    if let Some(node) = master.nodes.get_mut(ni) {
-                        node.phase = SlavePhase::Idle;
-                    }
+                if let Some(master) = self.masters.get_mut(&master_id)
+                    && let Some(node) = master.nodes.get_mut(ni)
+                {
+                    node.phase = SlavePhase::Idle;
                 }
             }
             SlavePhase::Returning => {
@@ -582,15 +582,15 @@ impl SlaveYard {
                 {
                     let gained = settle_slave_cargo(rules, snap.ore_l, snap.gem_l, snap.cargo);
                     credit_side(b, pass.income, snap.side, gained);
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.cargo = 0;
-                            node.ore_loads = 0;
-                            node.gem_loads = 0;
-                            node.shelved = true;
-                            node.phase = SlavePhase::Reloading;
-                            node.reload_left = snap.reload_rate.max(1);
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.cargo = 0;
+                        node.ore_loads = 0;
+                        node.gem_loads = 0;
+                        node.shelved = true;
+                        node.phase = SlavePhase::Reloading;
+                        node.reload_left = snap.reload_rate.max(1);
                     }
                 } else if !b.worker_move_active(snap.slave_id, true) {
                     let (dx, dy) = deposit_cell(b, master_unit);
@@ -599,10 +599,10 @@ impl SlaveYard {
             }
             SlavePhase::Idle | SlavePhase::MovingToOre => {
                 if snap.cargo >= snap.cap && snap.cap > 0 {
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.phase = SlavePhase::Returning;
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.phase = SlavePhase::Returning;
                     }
                     let (dx, dy) = deposit_cell(b, master_unit);
                     issue_move(b, snap.side, snap.slave_id, dx, dy);
@@ -649,50 +649,50 @@ impl SlaveYard {
                     return;
                 };
                 if su.x == ox && su.y == oy {
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.patch = Some((ox, oy));
-                            node.phase = SlavePhase::Harvesting;
-                            node.dig_left = snap.rate.max(1);
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.patch = Some((ox, oy));
+                        node.phase = SlavePhase::Harvesting;
+                        node.dig_left = snap.rate.max(1);
                     }
                 } else {
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.patch = Some((ox, oy));
-                            node.phase = SlavePhase::MovingToOre;
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.patch = Some((ox, oy));
+                        node.phase = SlavePhase::MovingToOre;
                     }
                     issue_move(b, snap.side, snap.slave_id, ox, oy);
                 }
             }
             SlavePhase::Harvesting => {
                 if snap.cargo >= snap.cap && snap.cap > 0 {
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.phase = SlavePhase::Returning;
-                            node.dig_left = 0;
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.phase = SlavePhase::Returning;
+                        node.dig_left = 0;
                     }
                     let (dx, dy) = deposit_cell(b, master_unit);
                     issue_move(b, snap.side, snap.slave_id, dx, dy);
                     return;
                 }
                 if snap.dig > 0 {
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.dig_left = snap.dig - 1;
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.dig_left = snap.dig - 1;
                     }
                     return;
                 }
                 let pos = (su.x, su.y);
                 let stock = pass.field.stock(pos);
                 if stock <= 0 {
-                    if let Some(master) = self.masters.get_mut(&master_id) {
-                        if let Some(node) = master.nodes.get_mut(ni) {
-                            node.phase = SlavePhase::Idle;
-                        }
+                    if let Some(master) = self.masters.get_mut(&master_id)
+                        && let Some(node) = master.nodes.get_mut(ni)
+                    {
+                        node.phase = SlavePhase::Idle;
                     }
                     return;
                 }
@@ -706,27 +706,27 @@ impl SlaveYard {
                 } else {
                     pass.field.take_stock(b, pos, price.max(1) as i32) as u32
                 };
-                if let Some(master) = self.masters.get_mut(&master_id) {
-                    if let Some(node) = master.nodes.get_mut(ni) {
-                        if took > 0 {
-                            match kind {
-                                ResourceKind::Gem => {
-                                    node.gem_loads = node.gem_loads.saturating_add(1);
-                                }
-                                ResourceKind::Ore => {
-                                    node.ore_loads = node.ore_loads.saturating_add(1);
-                                }
+                if let Some(master) = self.masters.get_mut(&master_id)
+                    && let Some(node) = master.nodes.get_mut(ni)
+                {
+                    if took > 0 {
+                        match kind {
+                            ResourceKind::Gem => {
+                                node.gem_loads = node.gem_loads.saturating_add(1);
                             }
-                            // cargo tracks portion count toward capacity.
-                            node.cargo = node.ore_loads.saturating_add(node.gem_loads);
-                            let _ = took;
+                            ResourceKind::Ore => {
+                                node.ore_loads = node.ore_loads.saturating_add(1);
+                            }
                         }
-                        if node.cargo >= node.capacity && node.capacity > 0 {
-                            node.phase = SlavePhase::Returning;
-                            node.dig_left = 0;
-                        } else {
-                            node.dig_left = node.harvest_rate.max(1);
-                        }
+                        // cargo tracks portion count toward capacity.
+                        node.cargo = node.ore_loads.saturating_add(node.gem_loads);
+                        let _ = took;
+                    }
+                    if node.cargo >= node.capacity && node.capacity > 0 {
+                        node.phase = SlavePhase::Returning;
+                        node.dig_left = 0;
+                    } else {
+                        node.dig_left = node.harvest_rate.max(1);
                     }
                 }
             }

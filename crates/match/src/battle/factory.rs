@@ -571,15 +571,14 @@ impl Factory {
             (self.catalog[idx].clone(), qi)
         };
         // Paused head of the same type: resume without charging (even if full / poor).
-        if self.tabs[qi].paused {
-            if let Some(head) = self.tabs[qi].head_mut() {
-                if eq_id(&head.type_id, type_id) {
-                    head.billing.restart_timer();
-                    self.tabs[qi].paused = false;
-                    self.apply_enabled(b);
-                    return Ok(());
-                }
-            }
+        if self.tabs[qi].paused
+            && let Some(head) = self.tabs[qi].head_mut()
+            && eq_id(&head.type_id, type_id)
+        {
+            head.billing.restart_timer();
+            self.tabs[qi].paused = false;
+            self.apply_enabled(b);
+            return Ok(());
         }
         let cap = fifo_capacity(qi, self.queue_capacity, self.air_slots);
         if self.tabs[qi].len() >= cap {
@@ -9524,7 +9523,7 @@ mod tests {
         let mut b = grant_site((4, 3), &[(2, 4), (8, 4)]);
         let mut grid = Grid::default();
         grid.resize(12, 12);
-        for row in grid.cells_mut().chunks_exact_mut(12) {
+        for row in grid.cells_mut().as_chunks_mut::<12>().0 {
             row[3].land = LandKind::Water;
         }
         assert!(b.bind_terrain(grid));

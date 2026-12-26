@@ -539,11 +539,11 @@ impl HouseAi {
         if key.is_empty() {
             return;
         }
-        if key != house {
-            if let Some(slot) = self.obs.get_mut(&key) {
-                *slot = obs;
-                return;
-            }
+        if key != house
+            && let Some(slot) = self.obs.get_mut(&key)
+        {
+            *slot = obs;
+            return;
         }
         self.obs.insert(key, obs);
     }
@@ -1037,10 +1037,10 @@ impl HouseAi {
         if !check(&trigger.primary_team) {
             return false;
         }
-        if let Some(sec) = &trigger.secondary_team {
-            if !check(sec) {
-                return false;
-            }
+        if let Some(sec) = &trigger.secondary_team
+            && !check(sec)
+        {
+            return false;
         }
         true
     }

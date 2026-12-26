@@ -24,7 +24,7 @@ use rera21_sim::battle::{
 
 use super::live::NewUnit;
 use super::{Rules, UnitMeta};
-use crate::rules::CrateOverlay;
+use crate::rules::{CrateOverlay, Techno};
 
 /// Map overlays and scripted crate creation use the same ordered slots.
 const CRATE_SLOTS: [PowerupKind; 19] = {
@@ -125,18 +125,12 @@ impl super::BattleSession {
             })
         };
         if owned(&rules.build_refinery) && !owned(&rules.harvester_units) {
-            if let Some(t) = rules
-                .harvester_units
-                .iter()
-                .filter_map(|id| rules.get(id))
-                .find(|t| {
-                    t.kind == 1
-                        && (t.owner.is_empty()
-                            || country.is_some_and(|c| {
-                                t.owner.iter().any(|id| id.eq_ignore_ascii_case(c))
-                            }))
-                })
-            {
+            let may_build = |t: &Techno| {
+                t.owner.is_empty()
+                    || country.is_some_and(|c| t.owner.iter().any(|id| id.eq_ignore_ascii_case(c)))
+            };
+            let mut miners = rules.harvester_units.iter().filter_map(|id| rules.get(id));
+            if let Some(t) = miners.find(|t| t.kind == 1 && may_build(t)) {
                 return Some(t.index);
             }
         }

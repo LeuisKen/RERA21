@@ -781,48 +781,46 @@ impl Wings {
                     }
                 }
 
-                if slot.returning {
-                    if let (Some((hx, hy)), Some((cx, cy))) = (host_pos, unit_pos(battle, craft_id))
-                    {
-                        let over_deck = if carrier.flight_level != 0 {
-                            // An exhausted aircraft first gets its normal departure
-                            // route. The hangar takes it back at the next service.
-                            if target_ok
-                                && battle.deck_needs_egress(craft_id)
-                                && let Some(side) = unit_side(battle, host)
-                            {
-                                let edge = support.sortie_edge(battle, side);
-                                let recall = hangar_visit(tick.saturating_add(1));
-                                battle.route_deck_egress(craft_id, edge, recall);
-                            }
-                            // Touchdown leaves the aircraft in the world until the
-                            // hangar services its berth. Only then can the hull
-                            // show a parked aircraft and begin rearming it.
-                            battle.recover_deck_flight(craft_id) && service
+                if slot.returning
+                    && let (Some((hx, hy)), Some((cx, cy))) = (host_pos, unit_pos(battle, craft_id))
+                {
+                    let over_deck = if carrier.flight_level != 0 {
+                        // An exhausted aircraft first gets its normal departure
+                        // route. The hangar takes it back at the next service.
+                        if target_ok
+                            && battle.deck_needs_egress(craft_id)
+                            && let Some(side) = unit_side(battle, host)
+                        {
+                            let edge = support.sortie_edge(battle, side);
+                            let recall = hangar_visit(tick.saturating_add(1));
+                            battle.route_deck_egress(craft_id, edge, recall);
+                        }
+                        // Touchdown leaves the aircraft in the world until the
+                        // hangar services its berth. Only then can the hull
+                        // show a parked aircraft and begin rearming it.
+                        battle.recover_deck_flight(craft_id) && service
+                    } else {
+                        chebyshev(hx, hy, cx, cy) <= 1
+                    };
+                    if over_deck {
+                        dock_ids.push(craft_id);
+                        clear_meta.push(craft_id);
+                        if carrier.flight_level != 0 && slot.ammo < carrier.ammo_max {
+                            let ready = tick.saturating_add(u32::from(carrier.reload));
+                            carrier.servicing.push_back(ready);
                         } else {
-                            chebyshev(hx, hy, cx, cy) <= 1
-                        };
-                        if over_deck {
-                            dock_ids.push(craft_id);
-                            clear_meta.push(craft_id);
-                            if carrier.flight_level != 0 && slot.ammo < carrier.ammo_max {
-                                let ready = tick.saturating_add(u32::from(carrier.reload));
-                                carrier.servicing.push_back(ready);
-                            } else {
-                                carrier.hangar.push_back(slot.ammo);
-                            }
-                            self.deck.push(DeckEvent::Recovery(host));
-                            continue;
+                            carrier.hangar.push_back(slot.ammo);
                         }
-                        // No remote docking or replacement of a living aircraft.
-                        // Keep an active route intact while the pad remains still.
-                        let needs_order = carrier.flight_level == 0
-                            && (slot.return_to != host_pos
-                                || (refresh && battle.order_idle(craft_id)));
-                        if needs_order && battle.sortie_land(craft_id, hx, hy) {
-                            slot.return_to = host_pos;
-                            slot.last_refresh = tick;
-                        }
+                        self.deck.push(DeckEvent::Recovery(host));
+                        continue;
+                    }
+                    // No remote docking or replacement of a living aircraft.
+                    // Keep an active route intact while the pad remains still.
+                    let needs_order = carrier.flight_level == 0
+                        && (slot.return_to != host_pos || (refresh && battle.order_idle(craft_id)));
+                    if needs_order && battle.sortie_land(craft_id, hx, hy) {
+                        slot.return_to = host_pos;
+                        slot.last_refresh = tick;
                     }
                 }
 

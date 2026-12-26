@@ -315,12 +315,12 @@ impl PadBook {
             // Binary search the free-cell index by craft position (no per-craft pad walk).
             let key = (unit.x, unit.y);
             let start = free_cells.partition_point(|&((x, y), _, _)| (x, y) < key);
-            if let Some(&((_, _), pad, dock)) = free_cells.get(start) {
-                if free_cells[start].0 == key {
-                    reclaim.push((pad, dock, unit.id));
-                    // Consume this cell so a second craft on the same tile cannot double-book.
-                    free_cells.remove(start);
-                }
+            if let Some(&(cell, pad, dock)) = free_cells.get(start)
+                && cell == key
+            {
+                reclaim.push((pad, dock, unit.id));
+                // Consume this cell so a second craft on the same tile cannot double-book.
+                free_cells.remove(start);
             }
         }
         for (pad, dock, craft) in reclaim {
@@ -669,10 +669,10 @@ pub(super) fn air_slot_capacity(
         let Some(techno) = rules.get(tid) else {
             continue;
         };
-        if let Some(ab) = rules.abilities(techno.index) {
-            if ab.helipad {
-                docks = docks.saturating_add(u32::from(ab.number_of_docks.max(1)));
-            }
+        if let Some(ab) = rules.abilities(techno.index)
+            && ab.helipad
+        {
+            docks = docks.saturating_add(u32::from(ab.number_of_docks.max(1)));
         }
     }
     docks.saturating_sub(pads.used_total()) as usize

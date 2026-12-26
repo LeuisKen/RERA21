@@ -383,7 +383,7 @@ impl Opponent {
         }
         if live.battle.skirmish_configured() {
             // Real battle clock only — do not advance a local counter past the gate.
-            if live.battle.tick_count() % SKIRMISH_PLAN_MOD == 0 {
+            if live.battle.tick_count().is_multiple_of(SKIRMISH_PLAN_MOD) {
                 self.plan(live.battle, rules, live.meta, share);
             }
         } else {
@@ -980,10 +980,10 @@ impl Opponent {
             }
             return self.try_start(rules, miner.id.as_str());
         }
-        if let Some(pad) = refinery {
-            if !pad.undeploys_into.is_empty() {
-                return self.try_start(rules, pad.undeploys_into.as_str());
-            }
+        if let Some(pad) = refinery
+            && !pad.undeploys_into.is_empty()
+        {
+            return self.try_start(rules, pad.undeploys_into.as_str());
         }
         false
     }
@@ -1836,12 +1836,12 @@ impl Opponent {
     fn squad_need_affordable(&self, rules: &Rules) -> bool {
         let mut affordable = false;
         self.triggers.emit_needs(&mut |need| {
-            if need.cost > 0 && self.credits >= need.cost {
-                if let Some(tid) = need.type_id() {
-                    if self.can_afford(rules, tid) {
-                        affordable = true;
-                    }
-                }
+            if need.cost > 0
+                && self.credits >= need.cost
+                && let Some(tid) = need.type_id()
+                && self.can_afford(rules, tid)
+            {
+                affordable = true;
             }
         });
         affordable
@@ -1855,10 +1855,11 @@ impl Opponent {
                 .is_some_and(|u| u.hp > 0 && u.side == self.side && u.kind == KIND_BUILDING)
         });
         for &id in &self.owned_building_ids {
-            if let Some(u) = super::unit_by_sorted_id(b.units(), id) {
-                if u.hp > 0 && u.side != self.side {
-                    self.threat.note_lost_building(id, u.side, u.x, u.y);
-                }
+            if let Some(u) = super::unit_by_sorted_id(b.units(), id)
+                && u.hp > 0
+                && u.side != self.side
+            {
+                self.threat.note_lost_building(id, u.side, u.x, u.y);
             }
         }
         self.owned_building_ids.clear();

@@ -1596,10 +1596,10 @@ fn side_of_first(battle: &Battle, ids: &[u32]) -> u8 {
                 return u.side;
             }
         }
-        if let Some((_, u)) = battle.passengers().find(|(_, u)| u.id == id) {
-            if u.hp > 0 {
-                return u.side;
-            }
+        if let Some((_, u)) = battle.passengers().find(|(_, u)| u.id == id)
+            && u.hp > 0
+        {
+            return u.side;
         }
     }
     1
