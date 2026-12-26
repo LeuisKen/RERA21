@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use base64::Engine;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto};
 
-use crate::art::{Art, SpritePose};
+use crate::art::{Art, Playback, SpritePose};
 use crate::canvas::{Canvas, Image};
 use crate::decor::{Decks, Decor};
 use crate::fog::Fog;
@@ -48,7 +48,7 @@ const SIDE_ENEMY: u8 = 1;
 /// Real Allied/Soviet/Yuri yards when catalog omits Foundation=.
 const CNST_MISSING_FOUNDATION: i32 = 4;
 /// Matches art ground-shadow alpha; body pixels are opaque (255).
-const SHADOW_ALPHA: u8 = 96;
+const SHADOW_ALPHA: u8 = crate::canvas::SHADOW_A;
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const MISSING_LABEL: [u8; 4] = [255, 80, 255, 255];
@@ -741,6 +741,7 @@ fn draw_units<'a>(
                 gain.designation = designation.filter(|mask| *mask != [0; 3]);
                 if unit.kind == KIND_BASE {
                     let lift = i32::from(land.z_at(unit.x, unit.y)) * HALF_H;
+                    walls.begin_structure();
                     walls.blit_structure(c, img, at, lift, gain, opacity);
                     walls.register(img, at, lift);
                 } else {
@@ -1270,7 +1271,7 @@ fn unit_sprite<'a>(
             if let Some((_, elapsed)) = door::unit_factory_delivery(session, unit) {
                 let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
                 if let Some(age) = door::door_age(roof, elapsed) {
-                    let time = (tick, age);
+                    let time = (Playback::of(tick, unit.id), age);
                     if art.factory_door(lib, type_id, owner, damaged, time, true, roof).is_some() {
                         return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
                     }
@@ -1280,7 +1281,7 @@ fn unit_sprite<'a>(
         // Construction-yard ProductionAnim path — unchanged when doors unavailable.
         let delivery = unit_delivery_elapsed(session, unit);
         return art.building_sprite(
-            lib, type_id, owner, tick, buildup, damaged, delivery, pose.occupied,
+            lib, type_id, owner, Playback::of(tick, unit.id), buildup, damaged, delivery, pose.occupied,
             session.and_then(|s| s.turret_pose(unit.id)).map(|(yaw, age)| (unit.id, yaw, age)),
             session.and_then(|s| s.prism_head(unit.id)),
             session.and_then(|s| {

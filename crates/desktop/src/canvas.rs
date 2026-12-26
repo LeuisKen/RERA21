@@ -7,8 +7,8 @@ const CANVAS_H: usize = 960;
 const FONT_W: i32 = 5;
 const FONT_H: i32 = 7;
 const FONT_ADV: i32 = 6;
-/// Ground-shadow alpha baked by art (`SHADOW_A`); body pixels stay above this.
-pub(crate) const SHADOW_A: u8 = 96;
+/// Ground-shadow alpha baked by art. It halves the ground; body pixels stay above this.
+pub(crate) const SHADOW_A: u8 = 128;
 /// Material codes: 0 indexed, 1..=253 directional, 254 lamp, 255 unlit.
 pub(crate) const EMISSIVE: u8 = 254;
 
@@ -178,7 +178,7 @@ impl Canvas {
     /// Body blit with optional target-click extraLight (`flash_q8` in Q8).
     ///
     /// `flash_q8 == 0` reuses the ordinary zero-alloc opaque-row fast path.
-    /// Transparent pixels stay skipped; ground shadows (`RGB=0`, `α≤96`) are
+    /// Transparent pixels stay skipped; ground shadows (`RGB=0`, `α≤SHADOW_A`) are
     /// blended unchanged. Body RGB uses `c + c*q8/256` (palette extraLight);
     /// alpha is preserved. Does not rewrite palette caches or allocate.
     pub fn blit_flash(&mut self, img: &Image, x: i32, y: i32, flash_q8: u8) {
@@ -846,7 +846,7 @@ mod tests {
         let mut expect = [10, 10, 10, 255];
         blend_over(&mut expect, &[lit_r, lit_g, lit_b, 128]);
         assert_eq!(px(&c, 1, 2), expect);
-        // Shadow unchanged RGB/A path (blended as original black@96).
+        // Shadow unchanged RGB/A path (blended as original black).
         let mut shadow_dst = [10, 10, 10, 255];
         blend_over(&mut shadow_dst, &[0, 0, 0, SHADOW_A]);
         assert_eq!(px(&c, 2, 2), shadow_dst);

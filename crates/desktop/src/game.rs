@@ -1727,6 +1727,7 @@ impl Game {
                         let batch = session.round_batch();
                         self.audio.shots(self.state.as_ref(), &batch, land, self.cam);
                         scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), batch);
+                        art.sync_attachments(&self.lib, &resp, session);
                     } else {
                         scene::retain_combat_beams(art, land, &resp);
                     }
@@ -1983,6 +1984,7 @@ impl Game {
         let decor = self.decor.as_mut().unwrap();
         let land = self.land.as_ref().unwrap();
         decor.prepare_lights(land, self.state.as_ref().unwrap());
+        decor.animation_speed = self.clock.speed();
         self.ground.paint(c, land, cam, decor.frame_light(self.session.as_ref()));
         self.art.as_mut().unwrap().set_show_hidden(self.hud.show_hidden());
         self.art.as_mut().unwrap().animation_speed = self.clock.speed();

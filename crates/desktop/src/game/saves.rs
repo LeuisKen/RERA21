@@ -118,6 +118,8 @@ struct View {
     inspected: Option<u32>,
     lines: Option<super::target_lines::SavedLines>,
     sidebar: crate::hud::SavedSidebar,
+    #[serde(default)]
+    attachments: crate::art::SavedAttachments,
     lobby_countries: Option<[u8; 8]>,
     lobby_faction: Option<u8>,
     lobby_seed: Option<u32>,
@@ -346,6 +348,11 @@ impl Game {
             inspected: self.input.inspected,
             lines: self.target_lines.saved(header.tick),
             sidebar: self.hud.saved_sidebar(),
+            attachments: self
+                .art
+                .as_ref()
+                .map(|art| art.attachments.saved())
+                .unwrap_or_default(),
             lobby_countries: self.lobby_countries,
             lobby_faction: self.lobby_faction,
             lobby_seed: self.lobby_seed.flatten(),
@@ -469,6 +476,9 @@ impl Game {
             bar: bundle.bar,
         });
         let view = body.view;
+        if let Some(art) = self.art.as_mut() {
+            art.attachments.restore(view.attachments);
+        }
         self.saves.journal = body.journal;
         self.lobby_countries = view.lobby_countries;
         self.lobby_faction = view.lobby_faction;

@@ -48,6 +48,13 @@ impl Battle {
         Some((elapsed, total))
     }
 
+    /// First ready tick of a structure constructed during the battle.
+    /// Preset structures have none. An unfinished one reports a later tick.
+    pub fn structure_completed_at(&self, id: u32) -> Option<u32> {
+        let (start, total) = self.agents[self.index_of(id)?].buildup?;
+        Some(start.saturating_add(total).saturating_add(1))
+    }
+
     /// Whether unit index `ui` is a living kind-2 still inside its buildup window.
     /// Used by engage / auto-fire gates; invalid index is not building up.
     pub(super) fn building_up(&self, ui: usize) -> bool {
