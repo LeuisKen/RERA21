@@ -14,6 +14,7 @@ mod startup;
 mod target_lines;
 
 use crate::art::Art;
+use crate::asset_setup::{Outcome, Page};
 use crate::canvas::Canvas;
 use crate::config::{
     Config, Setup, country_count_for_profile, faction_for_country,
@@ -68,6 +69,7 @@ enum PressOrigin {
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
     pub quit: bool,
+    pub(crate) asset_page: Option<Page>,
     audio: crate::audio::Audio,
     bindings: crate::commands::Bindings,
     held: hotkeys::Held,
@@ -240,12 +242,42 @@ impl Game {
 
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
     pub fn new(cfg: Config) -> Result<Self, String> {
-        let mut lib = Library::open(&cfg.roots, &cfg.profile)?;
-        let mut audio = crate::audio::Audio::open(&mut lib,&cfg.profile,cfg.offscreen);
-        if !cfg.direct {audio.screen("intro");}
+        let profile = crate::library::ProfileId::parse(&cfg.profile).ok_or("Unknown profile")?;
+        let interactive = cfg.interactive();
+        let (lib, page) = if cfg.roots.is_empty() && !cfg.direct {
+            (
+                Library::empty(profile),
+                Some(Page::new(profile, &[], interactive, None)),
+            )
+        } else {
+            match Library::open(&cfg.roots, &cfg.profile) {
+                Ok(lib) => (lib, None),
+                Err(e) if interactive && !cfg.direct => (
+                    Library::empty(profile),
+                    Some(Page::new(profile, &[], true, Some(e))),
+                ),
+                Err(e) => return Err(e),
+            }
+        };
+        Self::with_library(cfg, lib, page)
+    }
+
+    fn with_library(
+        cfg: Config,
+        mut lib: Library,
+        asset_page: Option<Page>,
+    ) -> Result<Self, String> {
+        let mut audio = crate::audio::Audio::open(
+            &mut lib,
+            &cfg.profile,
+            cfg.offscreen || asset_page.is_some(),
+        );
+        if !cfg.direct && asset_page.is_none() {
+            audio.screen("intro");
+        }
         let direct = cfg.direct;
         // Direct mode never builds a Menu (avoids starting the backdrop decoder).
-        let menu = if direct {
+        let menu = if direct || asset_page.is_some() {
             None
         } else {
             Some(Menu::new(&lib, &cfg))
@@ -254,6 +286,7 @@ impl Game {
         clock.set_local_speed(cfg.speed);
         let mut game = Self {
             quit: false,
+            asset_page,
             audio,
             bindings: crate::commands::Bindings::load(&lib),
             held: Default::default(),
@@ -317,8 +350,43 @@ impl Game {
         Ok(game)
     }
 
+    fn manage_assets(&mut self) {
+        let profile = crate::library::ProfileId::parse(&self.cfg.profile).expect("loaded profile");
+        let page = Page::new(profile, &self.cfg.roots, self.cfg.interactive(), None);
+        // Release all mounted data, movie readers and playback before allowing removal.
+        *self = Self::with_library(self.cfg.clone(), Library::empty(profile), Some(page))
+            .expect("opening setup never starts a battle");
+    }
+
+    fn asset_outcome(&mut self, outcome: Outcome) {
+        let mut cfg = self.cfg.clone();
+        match outcome {
+            Outcome::Quit => self.quit = true,
+            Outcome::Return => match Self::new(cfg) {
+                Ok(game) => *self = game,
+                Err(e) => self.message = Some(e),
+            },
+            Outcome::Start(profile, path, lib) => {
+                cfg.roots = vec![path];
+                if profile.name() != cfg.profile {
+                    cfg.profile = profile.name().into();
+                    cfg.map = crate::config::default_map_for_profile(&cfg.profile).into();
+                    cfg.faction = 0;
+                    cfg.faction_pinned = false;
+                    cfg.campaign = false;
+                    cfg.setup = Default::default();
+                    cfg.setup.assists = crate::settings::load_assists();
+                }
+                *self = Self::with_library(cfg, *lib, None).expect("setup enters the menu");
+            }
+        }
+    }
+
     /// Moving off the canvas cancels a gesture, preserving the current orders and selection.
     pub fn leave_canvas(&mut self) {
+        if let Some(page) = &mut self.asset_page {
+            page.cancel_press();
+        }
         self.hud.cancel_panel_press();
         if let Some(results) = &mut self.results {
             results.cancel_press();
@@ -487,6 +555,12 @@ impl Game {
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
+        if let Some(page) = &mut self.asset_page {
+            if let Some(outcome) = page.frame(c) {
+                self.asset_outcome(outcome);
+            }
+            return None;
+        }
         if let Some(BattleResponse::State { mission, .. }) = self.state.as_ref() {
             self.hud.post_mission_texts(mission.as_deref());
         }
@@ -899,6 +973,9 @@ impl Game {
     }
 
     fn report_page(&self) -> &str {
+        if self.asset_page.is_some() {
+            return "game-data";
+        }
         if self.results.is_some() {
             return "score";
         }
@@ -916,6 +993,9 @@ impl Game {
     }
 
     fn shell_pointer(&mut self, action: &str, x: i32, y: i32) {
+        if let Some(page) = &mut self.asset_page {
+            return page.pointer(action, x, y);
+        }
         let start = {
             let Some(menu) = self.menu.as_mut() else {
                 return;
@@ -942,6 +1022,9 @@ impl Game {
     }
 
     fn shell_key(&mut self, key: &str) {
+        if let Some(page) = &mut self.asset_page {
+            return page.key(key);
+        }
         let start = {
             let Some(menu) = self.menu.as_mut() else {
                 return;

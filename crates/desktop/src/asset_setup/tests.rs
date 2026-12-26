@@ -1,0 +1,304 @@
+use super::*;
+use std::fs;
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+fn source(path: &Path, profile: ProfileId) {
+    fs::create_dir_all(path).unwrap();
+    // One five-byte record in a synthetic, unencrypted MIX.
+    let mut mix = vec![1, 0];
+    for n in [5u32, 123, 0, 5] {
+        mix.extend(n.to_le_bytes());
+    }
+    mix.extend(b"hello");
+    for name in profile.required() {
+        fs::write(path.join(name.to_uppercase()), &mix).unwrap();
+    }
+}
+
+fn page(base: &Path) -> Page {
+    let mut page = Page::new(ProfileId::Ra2, &[], true, None);
+    page.base = Some(base.to_owned());
+    page.entries = store::entries(base).unwrap();
+    page
+}
+
+fn click(page: &mut Page, x: i32, y: i32) {
+    page.pointer("down", x, y);
+    page.pointer("up", x, y);
+}
+
+fn wait(page: &mut Page) -> Option<Outcome> {
+    let mut canvas = Canvas::new();
+    let start = Instant::now();
+    while page.job.is_some() {
+        if let Some(outcome) = page.frame(&mut canvas) {
+            return Some(outcome);
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    None
+}
+
+#[test]
+fn folder_or_mix_is_linked_in_place_and_unlink_never_touches_the_source() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("游戏 Data");
+    let base = tmp.path().join("saved");
+    source(&root, ProfileId::Ra2);
+    let mut setup = page(&base);
+    setup.choose(&root.join("RA2.MIX"));
+    click(&mut setup, 970, 861);
+    assert!(matches!(
+        wait(&mut setup),
+        Some(Outcome::Start(ProfileId::Ra2, _, _))
+    ));
+    assert_eq!(
+        store::saved_in(&base, None),
+        Some((ProfileId::Ra2, fs::canonicalize(&root).unwrap()))
+    );
+    assert!(store::saved_in(&base, Some("yuri")).is_none());
+    let mut storage = page(&base);
+    click(&mut storage, 1010, 295);
+    click(&mut storage, 490, 674);
+    storage.key("Escape");
+    assert_eq!(store::entries(&base).unwrap().len(), 1);
+    click(&mut storage, 490, 674);
+    click(&mut storage, 942, 863);
+    assert!(store::entries(&base).unwrap().is_empty());
+    assert!(root.join("RA2.MIX").is_file());
+}
+
+#[test]
+fn removing_the_current_import_returns_to_setup_instead_of_reopening_deleted_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("original");
+    let base = tmp.path().join("saved");
+    source(&root, ProfileId::Ra2);
+    let (_, path, _) = store::prepare(
+        &base,
+        ProfileId::Ra2,
+        Request::Import(root.clone()),
+        &Progress::default(),
+    )
+    .unwrap()
+    .commit(&base)
+    .unwrap();
+    let mut storage = page(&base);
+    storage.return_roots = vec![path.clone()];
+    click(&mut storage, 1000, 298);
+    click(&mut storage, 490, 674);
+    assert!(storage.confirm);
+    storage.key("Escape");
+    assert!(path.is_dir());
+    assert!(!storage.return_roots.is_empty());
+    click(&mut storage, 490, 674);
+    click(&mut storage, 942, 863);
+    assert!(!path.exists());
+    assert!(storage.tab == Tab::Local);
+    assert!(store::saved_in(&base, None).is_none());
+    storage.key("Escape");
+    assert!(matches!(
+        storage.frame(&mut Canvas::new()),
+        Some(Outcome::Quit)
+    ));
+    assert!(root.join("RA2.MIX").is_file());
+}
+
+#[test]
+fn imported_yuri_detects_payload_damage_and_safely_removes_only_its_copy() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("saved");
+    let root = tmp.path().join("data");
+    source(&root, ProfileId::Yuri);
+    fs::write(root.join("save.sav"), b"keep").unwrap();
+    let mut setup = page(&base);
+    click(&mut setup, 924, 402);
+    setup.choose(&root);
+    click(&mut setup, 1015, 622);
+    setup.key("Enter");
+    let Some(Outcome::Start(ProfileId::Yuri, path, _)) = wait(&mut setup) else {
+        panic!("{:?}", setup.status)
+    };
+    assert_eq!(store::saved_in(&base, Some("yuri")).unwrap().1, path);
+    assert!(!path.join("save.sav").exists());
+    let mut storage = page(&base);
+    click(&mut storage, 1000, 298);
+    click(&mut storage, 202, 664);
+    assert!(wait(&mut storage).is_none());
+    assert!(matches!(storage.status, Some((_, false))));
+    let file = path.join("ra2md.mix");
+    let mut broken = fs::read(&file).unwrap();
+    *broken.last_mut().unwrap() = 1;
+    fs::write(&file, broken).unwrap();
+    click(&mut storage, 205, 666);
+    assert!(wait(&mut storage).is_none());
+    assert!(
+        storage
+            .status
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("Checksum mismatch")
+    );
+    fs::write(path.join("my.map"), b"keep").unwrap();
+    assert!(store::remove(&base, &storage.entries[0]).is_err());
+    assert!(file.exists());
+    fs::remove_file(path.join("my.map")).unwrap();
+    store::remove(&base, &storage.entries[0]).unwrap();
+    assert!(!path.exists());
+    assert!(root.join("SAVE.SAV").exists() || root.join("save.sav").exists());
+    assert!(root.join("RA2MD.MIX").exists());
+}
+
+#[test]
+fn failed_or_abandoned_install_preserves_last_good_selection() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("saved");
+    let root = tmp.path().join("original");
+    source(&root, ProfileId::Ra2);
+    let run = |req| store::prepare(&base, ProfileId::Ra2, req, &Progress::default());
+    run(Request::Link(root.clone()))
+        .unwrap()
+        .commit(&base)
+        .unwrap();
+    let before = store::entries(&base).unwrap();
+    let pending = run(Request::Import(root.clone())).unwrap();
+    let staged = pending.path.clone();
+    drop(pending);
+    assert!(!staged.exists());
+    fs::write(root.join("RA2.MIX"), b"bad").unwrap();
+    assert!(run(Request::Import(root.clone())).is_err());
+    assert_eq!(store::entries(&base).unwrap(), before);
+    assert_eq!(fs::read_dir(base.join("packs")).unwrap().count(), 0);
+}
+
+#[test]
+fn untrusted_locations_cannot_redirect_deletion() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("saved");
+    let root = tmp.path().join("original");
+    source(&root, ProfileId::Ra2);
+    let prepared = store::prepare(
+        &base,
+        ProfileId::Ra2,
+        Request::Import(root.clone()),
+        &Progress::default(),
+    )
+    .unwrap();
+    let (_, path, _) = prepared.commit(&base).unwrap();
+    let entry = store::entries(&base).unwrap().remove(0);
+    let receipt = path.parent().unwrap().join("receipt.json");
+    fs::write(&receipt, b"{}").unwrap();
+    assert!(store::remove(&base, &entry).is_err());
+    fs::write(receipt, serde_json::to_vec(&entry).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        std::os::unix::fs::symlink(&root, &path).unwrap();
+        assert!(store::remove(&base, &entry).is_err());
+    }
+    assert!(root.join("RA2.MIX").exists());
+}
+
+#[test]
+fn download_requires_explicit_valid_https_and_offscreen_input_has_no_side_effects() {
+    for bad in [
+        "http://example.org/x.zip",
+        "file:///tmp/x",
+        "https://user:pw@example.org/data.zip",
+        "https://",
+        "https://bad url",
+    ] {
+        assert!(!store::valid_url(bad));
+    }
+    assert!(store::valid_url("https://example.org/pack.zip?t=1"));
+    let mut p = Page::new(ProfileId::Ra2, &[], false, None);
+    click(&mut p, 620, 300);
+    p.input("https://example.org/pack.zip");
+    p.key("Enter");
+    assert!(p.job.is_none());
+    p.key("Ctrl+KeyA");
+    p.input("hello");
+    assert_eq!(p.url, "hello");
+    assert!(p.local.is_empty());
+    p.pointer("down", 205, 300);
+    p.pointer("up", 1010, 300);
+    assert!(p.tab == Tab::Web);
+    p.key("Tab");
+    assert!(p.tab == Tab::Storage);
+}
+
+/// Exercise the actual UI worker and mount with a local, player-supplied ZIP.
+/// Run locally with RERA21_TEST_ZIP set. Keep data under the temporary test root.
+#[test]
+#[ignore = "requires a local RA2 ZIP"]
+fn player_zip_to_menu_and_offline_reopen() {
+    let zip = PathBuf::from(std::env::var_os("RERA21_TEST_ZIP").unwrap());
+    let tmp = tempdir().unwrap();
+    let base = tmp.path();
+    let mut setup = page(base);
+    setup.choose(&zip);
+    assert!(setup.is_zip());
+    click(&mut setup, 890, 860);
+    let Some(Outcome::Start(profile, path, lib)) = wait(&mut setup) else {
+        panic!("{:?}", setup.status)
+    };
+    assert_eq!(profile, ProfileId::Ra2);
+    assert_eq!(store::saved_in(base, None).unwrap().1, path);
+    assert!(lib.read("rules.ini").is_ok());
+    let mut storage = page(base);
+    click(&mut storage, 982, 300);
+    click(&mut storage, 205, 663);
+    wait(&mut storage);
+    assert!(matches!(storage.status, Some((_, false))));
+    let mut cfg = crate::config::parse_from(
+        vec![
+            "--profile=ra2".into(),
+            "--assets".into(),
+            path.display().to_string(),
+            "--frames=2".into(),
+            "--offscreen".into(),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut c = Canvas::new();
+    let mut game = crate::game::Game::new(cfg.clone()).unwrap();
+    let _ = game.frame(0., &mut c);
+    assert!(game.in_shell());
+    assert!(game.asset_page.is_none());
+    game.pointer("down", 1140, 689, false, false);
+    game.pointer("up", 1140, 689, false, false);
+    assert!(game.asset_page.is_some());
+    game.key("Escape");
+    let _ = game.frame(0., &mut c);
+    assert!(game.asset_page.is_none());
+    cfg.direct = true;
+    let mut direct = crate::game::Game::new(cfg).unwrap();
+    let _ = direct.frame(0., &mut c);
+    assert!(!direct.in_shell());
+}
+
+#[test]
+fn setup_opens_without_mounting_assets_and_rejects_direct_play() {
+    let flags = [
+        "--manage-assets",
+        "--profile=ra2",
+        "--offscreen",
+        "--frames=2",
+    ];
+    let cfg = crate::config::parse_from(flags.map(String::from), None).unwrap();
+    assert!(cfg.roots.is_empty());
+    let mut game = crate::game::Game::new(cfg).unwrap();
+    let _ = game.frame(0.0, &mut Canvas::new());
+    let page = game.asset_page.as_ref().unwrap();
+    assert_eq!(page.profile, ProfileId::Ra2);
+    assert!(!page.interactive);
+    game.key("Escape");
+    let _ = game.frame(0.0, &mut Canvas::new());
+    assert!(game.quit);
+    let conflict = ["--manage-assets", "--direct"].map(String::from);
+    assert!(crate::config::parse_from(conflict, None).is_err());
+}

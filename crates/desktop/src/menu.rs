@@ -111,6 +111,7 @@ impl NavAnim {
 }
 
 pub(crate) enum MenuAction {
+    GameData,
     SavePlayerName(String),
     SaveAssists,
     List,
@@ -704,6 +705,10 @@ impl Menu {
                     self.set_page("options");
                     false
                 }
+                5 => {
+                    self.pending_action = Some(MenuAction::GameData);
+                    false
+                }
                 8 => {
                     self.quit = true;
                     self.movie.stop();
@@ -1164,6 +1169,7 @@ fn occupancy(page: &str) -> [bool; BTN_ROWS] {
             (2, "", true),
             (3, "", true),
             (4, "", true),
+            (5, "", true),
             (8, "", true),
         ],
         "single" => &[(0, "", true), (1, "", false), (2, "", true), (8, "", true)],
@@ -1285,6 +1291,7 @@ fn rail_rows<'a>(
             (2, "網路", true),
             (3, "動畫及製作人員", true),
             (4, "選項", true),
+            (5, "遊戲資源", true),
             (8, "退出遊戲", true),
         ],
         "single" => vec![
@@ -1375,6 +1382,7 @@ fn hover_hint(
         ("main", 2) => "區域網路對戰暫不支援".into(),
         ("main", 3) => "播放預告、片頭或滾動名單".into(),
         ("main", 4) => "調整遊戲速度等選項".into(),
+        ("main", 5) => "選擇、匯入及管理本機遊戲資源".into(),
         ("main", 8) => "結束並關閉遊戲".into(),
         ("single", 0) => "瀏覽戰役任務列表".into(),
         ("single", 1) => maps

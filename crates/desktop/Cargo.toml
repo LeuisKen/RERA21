@@ -12,7 +12,7 @@ workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rera21-match = { path = "../match" }
 rera21-client = { path = "../client" }
-rera21-assets = { path = "../assets" }
+rera21-assets = { path = "../assets", features = ["install"] }
 rera21-profiles = { path = "../profiles" }
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "rwh_06"] }
 wgpu = { version = "25.0.2", default-features = false, features = ["dx12", "metal", "vulkan", "wgsl"] }
@@ -25,6 +25,13 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 base64 = "0.22"
 crc32fast = "1.5"
 swash = "=0.2.10"
+tempfile = "3.27"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+sys-locale = "0.3"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+arboard = { version = "3.6", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

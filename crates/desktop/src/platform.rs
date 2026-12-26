@@ -801,6 +801,13 @@ impl App {
             if self.modifiers.super_key() || self.modifiers.control_key() {
                 if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::KeyA)) {
                     self.game.select_all_text();
+                } else if matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
+                ) && !event.repeat
+                    && let Some(page) = &mut self.game.asset_page
+                {
+                    page.paste();
                 }
                 return;
             }
@@ -1020,6 +1027,28 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.on_wheel(delta);
+            }
+            WindowEvent::DroppedFile(path) if self.live_input() => {
+                if let Some(page) = &mut self.game.asset_page {
+                    page.choose(&path);
+                }
+            }
+            WindowEvent::Touch(touch) if self.live_input() && self.game.asset_page.is_some() => {
+                use winit::event::TouchPhase;
+                let pos = logical(
+                    self.surface_w,
+                    self.surface_h,
+                    touch.location.x,
+                    touch.location.y,
+                );
+                if let Some(page) = &mut self.game.asset_page {
+                    match (touch.phase, pos) {
+                        (TouchPhase::Started, Some((x, y))) => page.pointer("down", x, y),
+                        (TouchPhase::Ended, Some((x, y))) => page.pointer("up", x, y),
+                        (TouchPhase::Moved, Some((x, y))) => page.pointer("move", x, y),
+                        _ => page.cancel_press(),
+                    }
+                }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text))
                 if editing.is_some() && self.live_input() =>
