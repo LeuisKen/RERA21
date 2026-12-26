@@ -1165,6 +1165,7 @@ mod tests {
                     assert_eq!((dx, dy), position, "position, seed {seed}");
                     assert_eq!(b.aircraft_ammo(2), Some((0, 1)));
                 }
+                assert_eq!(b.script_team_ready(&[2]), launches == 0);
                 if launches > 0 && !b.aircraft_airborne(2) {
                     assert!(
                         age.abs_diff(arrival) <= 1,

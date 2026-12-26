@@ -11,7 +11,7 @@ pub(super) use orders::facility_mark as orders_facility_mark;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rera21_sim::battle::{
-    Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
+    Battle, CampaignEvent, Holder, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
     SIDE_NEUTRAL, SIDE_PLAYER, TICKS_PER_SECOND,
 };
 
@@ -209,9 +209,14 @@ enum Phase {
         waited: u32,
         issued: bool,
     },
-    /// Enter or attack one building until it is gone or nobody is left outside.
-    /// `rest` spaces out retries for members that found nothing to do there.
-    Engaging { target: u32, rest: u32 },
+    /// Enter or attack one building until it is gone, changes hands or nobody
+    /// is left to do it. `rest` spaces out retries for members that found
+    /// nothing to do there.
+    Engaging {
+        target: u32,
+        holder: Holder,
+        rest: u32,
+    },
     /// AssignMission (11): terminal line; refresh idle bound members every 15 ticks.
     Assigning { mission: i32, waited: u32 },
     /// Unload (8): retry until cabins empty, then apply snapshotted policy.
@@ -1295,11 +1300,19 @@ impl Teams {
                     return false;
                 }
             },
-            Phase::Engaging { target, rest } => {
+            Phase::Engaging {
+                target,
+                holder,
+                rest,
+            } => {
+                let manned = self.load_members(group_id);
+                let now = battle.structure_holder(target);
+                let kept = now.is_some_and(|now| now.same_as(holder));
+                if manned && !kept {
+                    battle.script_leave_structure(side, &self.scratch_members, target);
+                }
                 // Members in their seats stay on the team for the lines that follow.
-                let more = target_alive(battle, target)
-                    && self.load_members(group_id)
-                    && team_leader(battle, &self.scratch_members).is_some();
+                let more = manned && kept && battle.script_team_ready(&self.scratch_members);
                 let rest = if !more || rest > 0 {
                     rest.saturating_sub(1)
                 } else if battle.script_engage_structure(side, &self.scratch_members, target) {
@@ -1309,7 +1322,11 @@ impl Teams {
                 };
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.phase = if more {
-                        Phase::Engaging { target, rest }
+                        Phase::Engaging {
+                            target,
+                            holder,
+                            rest,
+                        }
                     } else {
                         Phase::JumpPending {
                             index: index.saturating_add(1),
@@ -1851,12 +1868,16 @@ impl Teams {
                     &self.waypoints,
                     ordinals,
                 )
-                .map(|(id, _, _)| id);
+                .and_then(|(id, _, _)| Some((id, battle.structure_holder(id)?)));
                 self.scratch_members = members;
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     // A line without a target still takes its visit.
                     g.phase = match target {
-                        Some(target) => Phase::Engaging { target, rest: 0 },
+                        Some((target, holder)) => Phase::Engaging {
+                            target,
+                            holder,
+                            rest: 0,
+                        },
                         None => Phase::JumpPending {
                             index: index.saturating_add(1),
                         },
@@ -5238,6 +5259,84 @@ mod tests {
         }
         assert!(battle.is_carried(1));
         assert_eq!(locals.get(&2), Some(&true));
+    }
+
+    #[test]
+    fn a_building_that_changes_hands_ends_the_line_that_named_it() {
+        use rera21_sim::battle::{Quarters, Special};
+        let holder = |b: &Battle| b.units().iter().find(|u| u.id == 10).map(|u| u.side);
+        // One member claims the building. The others have the next line to do.
+        let (mut teams, _, mut battle) = named_building(SIDE_ENEMY, KIND_INFANTRY, 3);
+        assert!(battle.configure_quarters(10, Quarters::default()));
+        let (mut site, mut engineer) = (Special::default(), Special::default());
+        site.capturable = true;
+        engineer.engineer = true;
+        assert!(battle.configure_special(10, site) && battle.configure_special(1, engineer));
+        for id in 1..=3 {
+            battle.assign_mission_house(id, 5);
+        }
+        let mut locals = HashMap::new();
+        let mut steps = 0;
+        while holder(&battle) == Some(SIDE_NEUTRAL) {
+            assert!(steps < 200 && locals.is_empty());
+            step_named(&mut teams, &mut battle, &mut locals);
+            steps += 1;
+        }
+        assert_eq!(holder(&battle), Some(SIDE_ENEMY));
+        for _ in 0..2 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert_eq!(locals.get(&2), Some(&true));
+
+        // Passing to another civilian house also ends it, and the attackers stop.
+        // The building is unarmed, so nobody has a reason to shoot back.
+        let (mut teams, _, mut battle) = named_building(SIDE_ENEMY, KIND_TANK, 2);
+        let mut unarmed = mobile_spec(0);
+        unarmed.max_hp = default_hp(KIND_BASE);
+        assert!(battle.configure(10, unarmed));
+        for id in 1..=2 {
+            battle.assign_mission_house(id, 5);
+        }
+        let mut locals = HashMap::new();
+        let full = battle.units().iter().find(|u| u.id == 10).unwrap().hp;
+        let hp = |b: &Battle| b.units().iter().find(|u| u.id == 10).map_or(0, |u| u.hp);
+        while hp(&battle) == full {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert!(locals.is_empty());
+        battle.assign_mission_house(10, 8);
+        for _ in 0..2 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert_eq!(locals.get(&2), Some(&true));
+        // Shots under way may still land.
+        for _ in 0..30 {
+            battle.tick();
+        }
+        let left = hp(&battle);
+        for _ in 0..100 {
+            battle.tick();
+        }
+        assert_eq!(hp(&battle), left);
+    }
+
+    #[test]
+    fn the_first_guest_ends_the_line_and_the_others_still_walk_in() {
+        let (mut teams, _, mut battle) = named_building(SIDE_ENEMY, KIND_INFANTRY, 2);
+        for id in 1..=2 {
+            battle.assign_mission_house(id, 5);
+            assert!(battle.configure_quarters(id, quarters_occupier()));
+        }
+        let seated = |b: &Battle| b.passengers().filter(|p| p.0 == 10).count();
+        let mut locals = HashMap::new();
+        let mut line_ended_at = None;
+        for _ in 0..200 {
+            step_named(&mut teams, &mut battle, &mut locals);
+            if locals.contains_key(&2) {
+                line_ended_at.get_or_insert(seated(&battle));
+            }
+        }
+        assert_eq!((line_ended_at, seated(&battle)), (Some(1), 2));
     }
 
     #[test]

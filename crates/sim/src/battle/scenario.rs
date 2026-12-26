@@ -14,6 +14,23 @@ pub enum RecruitMission {
     Sleep, Hunt, Sticky, AreaGuard, Guard, Enter, Move, Attack, Unload, Harvest,
 }
 
+/// Who holds a building. A house can place units on more than one side, and
+/// buildings of maps without houses are told apart by their side only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holder {
+    side: u8,
+    house: Option<u32>,
+}
+
+impl Holder {
+    pub fn same_as(self, other: Self) -> bool {
+        match (self.house, other.house) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.side == other.side,
+        }
+    }
+}
+
 impl Battle {
     /// Mean field position, snapped to the centre of the containing cell.
     /// Cargo stays in the team but contributes no independent position.
@@ -295,6 +312,45 @@ impl Battle {
             && (self.passive_owner(ti) || !self.declared_ally(i, ti))
     }
 
+    /// The current holder of a living building.
+    pub fn structure_holder(&self, id: u32) -> Option<Holder> {
+        let i = self.index_of(id).filter(|&i| self.units[i].hp > 0)?;
+        Some(Holder {
+            side: self.units[i].side,
+            house: self.controlling_house(i),
+        })
+    }
+
+    /// Whether anyone is left to work on a building line. Members inside a
+    /// transport or a building do not count, nor does an aircraft that has
+    /// spent its ammunition.
+    pub fn script_team_ready(&self, ids: &[u32]) -> bool {
+        ids.iter().any(|&id| {
+            self.index_of(id).is_some_and(|i| self.units[i].hp > 0)
+                && self.aircraft_ammo(id).is_none_or(|(left, _)| left > 0)
+        })
+    }
+
+    /// The building of a team's line has a new owner. Attackers stop there, and
+    /// members on their way inside walk on.
+    pub fn script_leave_structure(&mut self, side: u8, ids: &[u32], target: u32) {
+        let attackers: alloc::vec::Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.index_of(id)
+                    .is_some_and(|i| self.agents[i].order == Order::Attack { target })
+            })
+            .collect();
+        self.script_stop(side, &attackers);
+    }
+
+    /// Walking into a building, whichever line sent the member there.
+    pub(super) fn entering_structure(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.garrison_target.is_some() || (a.engineer_target.is_some() && !a.scan.guard_approach)
+    }
+
     /// Send a team at one building. Occupiers take a free seat, spies slip in,
     /// engineers claim it, and the others attack it unless their house is
     /// allied to the owner. Members already under way keep their orders, so
@@ -314,11 +370,7 @@ impl Battle {
             if u.side != side || u.hp <= 0 {
                 continue;
             }
-            let a = &self.agents[i];
-            if matches!(a.order, Order::Attack { .. })
-                || a.garrison_target == Some(target)
-                || a.engineer_target == Some(target)
-            {
+            if matches!(self.agents[i].order, Order::Attack { .. }) || self.entering_structure(i) {
                 continue;
             }
             all &= (!self.player_controls_at(i) && self.enter_objective(i, ti))
