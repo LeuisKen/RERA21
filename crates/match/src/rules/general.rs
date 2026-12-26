@@ -527,9 +527,15 @@ pub struct SkirmishAiRules {
     pub nearest_enemy: Option<bool>,
     pub credit_cutoff: Option<u32>,
     pub credit_reserve: Option<u32>,
+    /// Threat of each occupant of a garrisoned building.
+    pub threat_per_occupant: Option<i32>,
     pub defense_response: Option<i32>,
     pub defense_delay: Option<u32>,
     pub iq_harvester: Option<u8>,
+    /// Lowest house IQ that produces without a trigger.
+    pub iq_production: Option<u8>,
+    /// Lowest house IQ that repairs and sells its buildings.
+    pub iq_repair_sell: Option<u8>,
 }
 
 impl SkirmishAiRules {
@@ -540,6 +546,12 @@ impl SkirmishAiRules {
         }
         let general = |key| lookup.value("General", key);
         let counts = |key| rows(general(key), super::parse_u32_clamped);
+        let iq = |key| {
+            lookup
+                .value("IQ", key)
+                .and_then(parse_u16_clamped)
+                .map(|value| value.min(u16::from(u8::MAX)) as u8)
+        };
         Self {
             team_delays: counts("TeamDelays"),
             hate_delays: counts("AIHateDelays"),
@@ -560,6 +572,7 @@ impl SkirmishAiRules {
             credit_reserve: lookup
                 .value("AI", "CreditReserve")
                 .and_then(super::parse_u32_clamped),
+            threat_per_occupant: general("ThreatPerOccupant").and_then(parse_i32_floor),
             defense_response: lookup
                 .value("AI", "ComputerBaseDefenseResponse")
                 .and_then(parse_i32_floor),
@@ -567,10 +580,9 @@ impl SkirmishAiRules {
                 .and_then(parse_number)
                 .filter(|&minutes| minutes >= 0.0)
                 .map(super::construction::minute_ticks),
-            iq_harvester: lookup
-                .value("IQ", "Harvester")
-                .and_then(parse_u16_clamped)
-                .map(|value| value.min(u16::from(u8::MAX)) as u8),
+            iq_harvester: iq("Harvester"),
+            iq_production: iq("Production"),
+            iq_repair_sell: iq("RepairSell"),
         }
     }
 }
@@ -2114,6 +2126,7 @@ mod tests {
                     ("AITriggerFailureWeightDelta", "-31"),
                     ("AITriggerTrackRecordCoefficient", "2"),
                     ("AINearestEnemy", "yes"),
+                    ("ThreatPerOccupant", "15"),
                     ("BaseDefenseDelay", ".06"),
                     ("AIAlternateProductionCreditCutoff", "333"),
                 ],
@@ -2125,7 +2138,10 @@ mod tests {
                     ("ComputerBaseDefenseResponse", "6"),
                 ],
             ),
-            ("IQ", &[("Harvester", "1")]),
+            (
+                "IQ",
+                &[("Harvester", "1"), ("RepairSell", "2"), ("Production", "4")],
+            ),
         ]));
         let ai = &rules.general.skirmish_ai;
         assert_eq!(ai.team_delays, [Some(12), None, Some(0)]);
@@ -2143,7 +2159,10 @@ mod tests {
         assert_eq!(ai.credit_reserve, Some(34));
         assert_eq!(ai.defense_response, Some(6));
         assert_eq!(ai.defense_delay, Some(53));
+        assert_eq!(ai.threat_per_occupant, Some(15));
         assert_eq!(ai.iq_harvester, Some(1));
+        assert_eq!(ai.iq_repair_sell, Some(2));
+        assert_eq!(ai.iq_production, Some(4));
         assert_eq!(
             Rules::new(&Sections::new()).general.skirmish_ai,
             Default::default()

@@ -74,6 +74,23 @@ pub(super) fn choose_unit(
         .map(|c| c.index)
 }
 
+/// Whether a team of `total` members has lost too many of the `desired` ones:
+/// two thirds of a larger team, any member of a team of one or two.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Not connected yet: a team does not recruit again after it has left"
+    )
+)]
+pub(super) fn under_strength(total: i32, desired: i32) -> bool {
+    if desired > 2 {
+        total <= desired / 3
+    } else {
+        total < desired
+    }
+}
+
 /// Whole-lepton distance stand-in (dx²+dy² integer sqrt).
 pub(super) fn team_distance(from: (i32, i32), to: (i32, i32)) -> i32 {
     let dx = to.0.wrapping_sub(from.0);
@@ -248,6 +265,14 @@ pub(super) fn assign_fire_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn under_strength_thresholds() {
+        assert!(under_strength(1, 4));
+        assert!(!under_strength(2, 4));
+        assert!(under_strength(0, 2));
+        assert!(!under_strength(2, 2));
+    }
 
     #[test]
     fn choose_unit_prefers_largest_need_pool() {

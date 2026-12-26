@@ -1545,7 +1545,7 @@ impl Mission {
             self.countdown.stop(tick);
         }
         self.world.clear();
-        self.settle_ambient();
+        self.clear_condition_pulses();
         arrivals
     }
 
@@ -6255,7 +6255,7 @@ mod tests {
         battle.field_set_lighting(rera21_sim::battle::LightingState::default());
 
         mission.sync_ambient_from_field(&battle);
-        mission.settle_ambient();
+        mission.clear_condition_pulses();
 
         let _ = mission.advance(0);
         mission.apply_pending_lighting(&mut battle);
@@ -6302,7 +6302,7 @@ mod tests {
         battle.field_set_lighting(rera21_sim::battle::LightingState::default());
 
         mission.sync_ambient_from_field(&battle);
-        mission.settle_ambient();
+        mission.clear_condition_pulses();
 
         let _ = mission.advance(0);
         mission.apply_pending_lighting(&mut battle);

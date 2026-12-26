@@ -1,13 +1,21 @@
 //! Campaign trigger condition dispatch.
 //!
-//! Nothing reports these events yet, so their conditions never hold: building
-//! infiltration (2, 53, 54), discovery of a house (5) and crate pickup (49, 50).
+//! Nothing reports the discovery of a house (5) or the pickup of a crate (49, 50)
+//! yet, so these conditions never hold. The conditions for spies (2, 53, 54) are
+//! missing.
 
 use super::{Mission, PopCheck, TICKS_PER_SECOND, TriggerEvent};
 
-/// Field ambient light in centi-units (0..=10000 for 0.00..=100.00).
+/// What the battle has reported for the conditions.
 #[derive(Default)]
 pub(super) struct State {
+    /// Units that picked up a crate since the last check (event 49).
+    crate_pickers: Vec<u32>,
+    /// Whether any unit picked up a crate since the last check (event 50).
+    crate_any: bool,
+    /// Houses that the player has seen, by population slot (event 5).
+    house_discovered: Vec<bool>,
+    /// Field ambient light in centi-units (0..=10000 for 0.00..=100.00).
     /// `None` until the first observation.
     ambient: Option<i32>,
     /// Previous sample for edge detection (45 / 46).
@@ -15,12 +23,37 @@ pub(super) struct State {
 }
 
 impl Mission {
-    /// The ambient edge holds for one check cycle, so a stable light does not
-    /// fire again.
-    pub(super) fn settle_ambient(&mut self) {
+    /// Drop what holds for one check of the triggers only: picked up crates and
+    /// the edge of the ambient light.
+    pub(super) fn clear_condition_pulses(&mut self) {
+        self.conds.crate_pickers.clear();
+        self.conds.crate_any = false;
         if let Some(cur) = self.conds.ambient {
             self.conds.ambient_prev = Some(cur);
         }
+    }
+
+    /// A unit picked up a crate. Event 49 holds for the triggers of its own tag.
+    #[expect(
+        dead_code,
+        reason = "Not connected yet: nothing reports a crate pickup to the mission"
+    )]
+    pub(crate) fn observe_crate_pickup(&mut self, unit: u32) {
+        self.conds.crate_any = true;
+        self.conds.crate_pickers.push(unit);
+    }
+
+    /// The player has seen an object of the house. This holds for the rest of the mission.
+    #[expect(
+        dead_code,
+        reason = "Not connected yet: nothing reports that the player has seen a house"
+    )]
+    pub(crate) fn observe_house_discovered(&mut self, house_slot: usize) {
+        let seen = &mut self.conds.house_discovered;
+        if seen.len() <= house_slot {
+            seen.resize(house_slot + 1, false);
+        }
+        seen[house_slot] = true;
     }
 
     /// Absolute ambient intensity percent ×100 from live field lighting.
@@ -138,13 +171,34 @@ impl Mission {
             | 59 => self.world_event_matches(idx, ev),
             60 => self.tech_type_exists(ev),
             61 => self.tech_type_absent(ev),
+            5 => self.house_discovered_matches(ev.param),
             // Tag-aware bridge collapse (world BridgeState + CellTags); never any-pulse.
             31 => self.bridge_event_matches(idx),
             45 => self.ambient_edge(ev.param, AmbientEdge::Below),
             46 => self.ambient_edge(ev.param, AmbientEdge::Above),
+            49 => self.crate_picker_matches(idx),
+            50 => self.conds.crate_any,
             // Factory-unhandled / unsupported: block (never skip into a false win).
             _ => false,
         }
+    }
+
+    fn house_discovered_matches(&self, house_id: i64) -> bool {
+        self.house_by_id
+            .get(&house_id)
+            .and_then(|key| self.house_pop_index.get(key))
+            .and_then(|&slot| self.conds.house_discovered.get(slot).copied())
+            .unwrap_or(false)
+    }
+
+    fn crate_picker_matches(&self, idx: usize) -> bool {
+        let pickers = &self.conds.crate_pickers;
+        !pickers.is_empty()
+            && self
+                .world
+                .tagged_ids(idx)
+                .iter()
+                .any(|id| pickers.contains(id))
     }
 
     fn ambient_edge(&self, param: i64, edge: AmbientEdge) -> bool {

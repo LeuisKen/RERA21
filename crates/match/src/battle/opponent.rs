@@ -14,6 +14,7 @@ mod plan;
 mod production;
 mod recruitment;
 mod sites;
+mod spatial;
 mod strategy;
 mod tactics;
 mod threat;
