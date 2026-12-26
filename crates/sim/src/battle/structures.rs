@@ -940,6 +940,18 @@ impl Battle {
             .map(|i| self.structures[i])
     }
 
+    /// Completed buildings of the current owner, in stable id order. Only
+    /// walk reserved structures, keeping distinct mission houses separate.
+    pub fn completed_structures_of(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        let owner = self.index_of(id);
+        self.structures.iter().filter_map(move |structure| {
+            let i = self.index_of(structure.id)?;
+            let unit = &self.units[i];
+            (unit.hp > 0 && unit.kind == KIND_BASE && self.same_owner(owner?, i)
+                && !self.building_up(i)).then_some(unit.id)
+        })
+    }
+
     /// Successfully retained footprint size `(w, h)` for living kind-2 `id`, if any.
     /// Read-only; does not invent fallbacks for unreserved anchors.
     pub fn structure_size(&self, id: u32) -> Option<(i32, i32)> {

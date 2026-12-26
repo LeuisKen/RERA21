@@ -377,12 +377,11 @@ impl Opponent {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
-        income: &mut [u32; 256],
+        mut credit: FreeCredit<'_>,
     ) {
         if self.pending_free.is_empty() {
             return;
         }
-        let mut credit = FreeCredit::sides(income);
         sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
     }
 }
@@ -850,7 +849,11 @@ impl Opponent {
             return;
         }
         if b.buildup(building_id).is_none() {
-            let mut credit = FreeCredit::ai(self.side, &mut self.credits);
+            let mut credit = FreeCredit::Ai {
+                side: self.side,
+                country: self.country.as_deref(),
+                balance: &mut self.credits,
+            };
             deliver_free_unit(b, rules, meta, next_id, building_id, &mut credit);
         } else {
             self.pending_free.push(building_id);
@@ -864,7 +867,11 @@ impl Opponent {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) {
-        let mut credit = FreeCredit::ai(self.side, &mut self.credits);
+        let mut credit = FreeCredit::Ai {
+            side: self.side,
+            country: self.country.as_deref(),
+            balance: &mut self.credits,
+        };
         sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
     }
 
@@ -2880,6 +2887,7 @@ mod tests {
         // Post-capture: session-style b.tick + sweep_pending_into only.
         // Full ai.tick would plan every PLAN_INTERVAL and re-buy the lost GAREFN.
         let wait = rules.buildup_ticks.saturating_add(2);
+        let abilities = crate::battle::abilities::SessionAbilities::default();
         let mut income = [0u32; 256];
         let mut granted = false;
         for _ in 0..wait {
@@ -2895,7 +2903,7 @@ mod tests {
                 assert!(ai.pending_free.contains(&refn));
             }
             b.tick();
-            ai.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+            ai.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
             if !granted
                 && b.units().iter().any(|u| {
                     meta.get(&u.id)
@@ -2952,6 +2960,9 @@ mod tests {
         const SIDE_B: u8 = 2;
         let rules = Rules::new(&sections(&[
             ("General", &[("BuildupTime", ".06")]),
+            ("Countries", &[("0", "Sender"), ("1", "Recipient")]),
+            ("Sender", &[("Side", "Nod"), ("CostUnitsMult", "0.5")]),
+            ("Recipient", &[("Side", "GDI"), ("CostUnitsMult", "0.875")]),
             ("BuildingTypes", &[("0", "TINY")]),
             ("VehicleTypes", &[("0", "CMIN")]),
             (
@@ -3035,15 +3046,20 @@ mod tests {
             assert!(b.buildup(1).is_none(), "buildup must finish");
 
             // Session order: sweep every pending queue into side income, then claim+tick.
+            let mut abilities = crate::battle::abilities::SessionAbilities::default();
+            abilities.set_seat_countries(&[
+                (SIDE_A, "Sender".into()),
+                (SIDE_B, "Recipient".into()),
+            ]);
             let mut income = [0u32; 256];
             if b_before_a {
-                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
-                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
+                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
             } else {
-                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
-                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
+                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
             }
-            assert_eq!(income[usize::from(SIDE_B)], 555, "refund follows B owner");
+            assert_eq!(income[usize::from(SIDE_B)], 485, "refund follows B owner");
             assert_eq!(income[usize::from(SIDE_A)], 0, "A must not receive");
             assert_eq!(b.credits(), player_before, "player ledger untouched");
 
@@ -3059,14 +3075,14 @@ mod tests {
                 c.tick(&mut b, &rules, &mut meta, &mut next_id, gained_b);
             }
             assert_eq!(a.credits, a_before, "original holder must not gain");
-            assert_eq!(c.credits, b_before + 555, "B receives Soylent refund");
+            assert_eq!(c.credits, b_before + 485, "B receives its own country rate");
             assert_eq!(b.credits(), player_before);
             assert!(a.pending_free.is_empty());
 
             // Repeat sweep+tick: no second refund.
             let mut income2 = [0u32; 256];
-            a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income2);
-            c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income2);
+            a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income2, &abilities));
+            c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income2, &abilities));
             assert_eq!(income2[usize::from(SIDE_B)], 0);
             assert_eq!(income2[usize::from(SIDE_A)], 0);
             let a_mid = a.credits;
@@ -3152,9 +3168,10 @@ mod tests {
         let player_before = b.credits();
         let a_before = a.credits;
         let mut next_id = uid;
+        let abilities = crate::battle::abilities::SessionAbilities::default();
         let mut income = [0u32; 256];
         // Defeated A is not ticked; only its pending queue is swept.
-        a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+        a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
         assert_eq!(income[usize::from(SIDE_B)], 321);
         assert_eq!(income[usize::from(SIDE_A)], 0);
         c.tick(

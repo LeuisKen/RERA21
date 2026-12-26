@@ -56,6 +56,31 @@ impl PriceBook {
         self.refund(rules, item, true)
     }
 
+    /// A failed delivery returns the full unit value to the current owner.
+    /// Keep the plant product in single precision until the final quote, so
+    /// multiple plants do not round the intermediate product to thousandths.
+    pub(super) fn free_unit_refund<'a>(
+        &self,
+        rules: &Rules,
+        item: &Techno,
+        buildings: impl Iterator<Item = &'a Techno>,
+    ) -> u32 {
+        let rate = |bonus: &CostBonus| f32::from(self.rate(item, bonus)) / 1000.0;
+        let country = rate(&self.country);
+        let base = if let Some(amount) = rules.soylent(item) {
+            f64::from(amount)
+        } else {
+            let mut factor = 1.0_f32;
+            for building in buildings {
+                if let Some(plant) = rules.abilities(building.index).filter(|a| a.factory_plant) {
+                    factor *= rate(&plant.cost_bonus);
+                }
+            }
+            f64::from(item.cost) * f64::from(factor)
+        };
+        (base * f64::from(country)) as u32
+    }
+
     /// An explicit return value is already net of any partial refund.
     pub(in crate::battle) fn refund(&self, rules: &Rules, item: &Techno, player: bool) -> u32 {
         let value = if let Some(amount) = rules.soylent(item) {

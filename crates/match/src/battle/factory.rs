@@ -33,6 +33,7 @@ use self::queues::{
     QUEUE_COUNT, TabQueue, for_each_job, hud_tab, job_to_current, project_current,
     queue_capacity as fifo_capacity,
 };
+use super::abilities::SessionAbilities;
 use super::{Battle, Rules, Techno, Unit, UnitMeta, configure_techno};
 
 #[cfg(test)]
@@ -733,14 +734,15 @@ impl Factory {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
-        income: Option<&mut [u32; 256]>,
+        credit: Option<FreeCredit<'_>>,
     ) {
         // Idle frames still need power / ownership / credit gates (destroy, income, base).
         // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
         self.refresh(b, rules, meta);
         self.flush_refund(b);
         // FreeUnit: consume sparse ready buildings after battle.tick advanced buildup.
-        self.deliver_pending_free(b, rules, meta, next_id, income);
+        let mut credit = credit.unwrap_or(FreeCredit::Player(self.country.as_deref()));
+        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
         let any_active = self
             .tabs
             .iter()
@@ -1633,36 +1635,32 @@ pub(super) fn free_unit_for<'a>(rules: &'a Rules, building_type: &str) -> Option
     rules.free_unit_of(building_type)
 }
 
-/// FreeUnit refund sink keyed by the building's owner side at delivery time.
-/// Player → ledger grant. Matching AI bag or side-income slot → that sink. Else drop.
-pub(super) struct FreeCredit<'a> {
-    ai_side: Option<u8>,
-    ai_bag: Option<&'a mut u32>,
-    income: Option<&'a mut [u32; 256]>,
+/// Direct placements know the producer's country. A pending grant can
+/// change hands, so session settlement resolves its current owner on demand.
+pub(super) enum FreeCredit<'a> {
+    Player(Option<&'a str>),
+    Ai {
+        side: u8,
+        country: Option<&'a str>,
+        balance: &'a mut u32,
+    },
+    Sides {
+        income: &'a mut [u32; 256],
+        abilities: &'a SessionAbilities,
+    },
 }
 
 impl<'a> FreeCredit<'a> {
-    pub(super) fn player() -> Self {
-        Self {
-            ai_side: None,
-            ai_bag: None,
-            income: None,
-        }
+    pub(super) fn sides(income: &'a mut [u32; 256], abilities: &'a SessionAbilities) -> Self {
+        Self::Sides { income, abilities }
     }
 
-    pub(super) fn ai(side: u8, bag: &'a mut u32) -> Self {
-        Self {
-            ai_side: Some(side),
-            ai_bag: Some(bag),
-            income: None,
-        }
-    }
-
-    pub(super) fn sides(income: &'a mut [u32; 256]) -> Self {
-        Self {
-            ai_side: None,
-            ai_bag: None,
-            income: Some(income),
+    fn country(&self, b: &Battle, owner: &Unit) -> Option<&str> {
+        match self {
+            Self::Sides { abilities, .. } => abilities.unit_country(b, owner.id, owner.side),
+            Self::Player(country) if owner.side == SIDE_PLAYER => *country,
+            Self::Ai { side, country, .. } if owner.side == *side => *country,
+            _ => None,
         }
     }
 
@@ -1674,19 +1672,12 @@ impl<'a> FreeCredit<'a> {
             b.grant(amount);
             return;
         }
-        if self.ai_side == Some(owner_side) {
-            if let Some(bag) = self.ai_bag.as_mut() {
-                **bag = bag.saturating_add(amount);
-                return;
-            }
-        }
-        if let Some(income) = self.income.as_mut() {
-            let i = usize::from(owner_side);
-            if i < income.len() {
-                income[i] = income[i].saturating_add(amount);
-            }
-        }
-        // Unknown receiver — do not mispay the original queue owner.
+        let balance = match self {
+            Self::Ai { side, balance, .. } if *side == owner_side => &mut **balance,
+            Self::Sides { income, .. } => &mut income[usize::from(owner_side)],
+            _ => return,
+        };
+        *balance = balance.saturating_add(amount);
     }
 }
 
@@ -1755,27 +1746,11 @@ impl Factory {
         }
         // Zero-length buildup is already Ready — deliver once immediately.
         if b.buildup(building_id).is_none() {
-            let mut credit = FreeCredit::player();
+            let mut credit = FreeCredit::Player(self.country.as_deref());
             deliver_free_unit(b, rules, meta, next_id, building_id, &mut credit);
         } else {
             self.pending_free.push(building_id);
         }
-    }
-
-    /// One-shot FreeUnit for buildings that left BuildUp this frame (sparse pending only).
-    fn deliver_pending_free(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        income: Option<&mut [u32; 256]>,
-    ) {
-        let mut credit = match income {
-            Some(slots) => FreeCredit::sides(slots),
-            None => FreeCredit::player(),
-        };
-        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
     }
 }
 
@@ -1849,7 +1824,11 @@ pub(super) fn deliver_free_unit(
     {
         return;
     }
-    credit.refund(b, unit.side, rules.soylent_or_cost(free));
+    let prices = PriceBook::for_country(rules, credit.country(b, &unit));
+    let plants = b.completed_structures_of(building_id)
+        .filter_map(|id| super::techno_for(meta, rules, id));
+    let amount = prices.free_unit_refund(rules, free, plants);
+    credit.refund(b, unit.side, amount);
 }
 
 /// Infantry and non-land grants retain the perimeter order for their layer.
@@ -8427,6 +8406,89 @@ mod tests {
         assert_eq!(count_type(&meta, "CMIN"), 0);
     }
 
+    fn grant_price_rules(soylent: Option<&str>) -> Rules {
+        let mut map = allied_rules_sections();
+        map.insert("Countries".into(), vec![("0".into(), "British".into())]);
+        map.insert("British".into(), vec![
+            ("Side".into(), "GDI".into()),
+            ("CostUnitsMult".into(), "0.875".into()),
+            ("CostBuildingsMult".into(), "0.5".into()),
+        ]);
+        map.get_mut("GAPOWR").unwrap().extend([
+            ("FactoryPlant".into(), "yes".into()),
+            ("UnitsCostBonus".into(), "0.75".into()),
+        ]);
+        if let Some(value) = soylent {
+            map.get_mut("CMIN").unwrap().push(("Soylent".into(), value.into()));
+        }
+        Rules::new(&map)
+    }
+
+    #[test]
+    fn free_unit_immediate_failed_construction_uses_full_owner_quote() {
+        for (country, soylent, plants, expected) in [
+            (None, None, 0, 1400),
+            (None, Some("1400"), 1, 1400),
+            (Some("British"), Some("1400"), 2, 1225),
+            (Some("British"), None, 0, 1225),
+            (Some("British"), Some("0"), 1, 918),
+            (Some("British"), None, 2, 689),
+        ] {
+            let rules = grant_price_rules(soylent);
+            let (mut b, mut meta, mut next) = yard_battle();
+            seed_building(&mut b, &rules, &mut meta, &mut next, 2, "GAREFN", (8, 2));
+            for i in 0..plants {
+                let at = (2 + 6 * i as i32, 9);
+                seed_building(&mut b, &rules, &mut meta, &mut next, 3 + i, "GAPOWR", at);
+            }
+            let mut factory = Factory::new(0);
+            factory.set_country(country);
+            next = u32::MAX;
+            let before = b.credits();
+            factory.note_free_unit(&mut b, &rules, &mut meta, &mut next, 2);
+            assert_eq!(b.credits(), before + expected);
+            assert_eq!(count_type(&meta, "CMIN"), 0);
+            assert!(factory.pending_free.is_empty());
+        }
+    }
+
+    #[test]
+    fn free_unit_failed_after_capture_prices_only_completed_plants_of_current_house() {
+        let rules = grant_price_rules(None);
+        let (mut b, mut meta, mut next) = yard_battle();
+        b.set_campaign(true);
+        seed_building(&mut b, &rules, &mut meta, &mut next, 2, "GAREFN", (8, 2));
+        seed_building(&mut b, &rules, &mut meta, &mut next, 3, "GAPOWR", (2, 9));
+        seed_building(&mut b, &rules, &mut meta, &mut next, 4, "GAPOWR", (8, 9));
+        seed_building(&mut b, &rules, &mut meta, &mut next, 5, "GAPOWR", (12, 9));
+        assert!(b.begin_buildup_for(2, 1));
+        let mut factory = Factory::new(0);
+        factory.note_free_unit(&mut b, &rules, &mut meta, &mut next, 2);
+        assert_eq!(factory.pending_free, [2]);
+        assert_eq!(b.scenario_transfer(&[2, 3, 4, 5], 1), vec![2, 3, 4, 5]);
+        for id in [2, 3, 4] {
+            b.assign_mission_house(id, 7);
+        }
+        b.assign_mission_house(5, 8);
+        assert!(b.begin_buildup_for(3, 1));
+        assert!(b.begin_buildup_for(4, 2));
+        b.tick();
+        let mut abilities = SessionAbilities::default();
+        abilities.set_seat_countries(&[(1, "British".into())]);
+        let mut income = [0; 256];
+        let before = b.credits();
+        next = u32::MAX;
+        for _ in 0..2 {
+            factory.tick_with_side_income(
+                &mut b, &rules, &mut meta, &mut next,
+                Some(FreeCredit::sides(&mut income, &abilities)),
+            );
+            assert_eq!(income[1], 918);
+            assert_eq!(b.credits(), before);
+            assert!(factory.pending_free.is_empty());
+        }
+    }
+
     #[test]
     fn free_unit_blocked_ring_refunds_soylent_or_cost() {
         let rules = Rules::new(&sections(&[
@@ -8491,7 +8553,7 @@ mod tests {
         assert!(b.reserve_structure(1, 1, 1));
         let before = b.credits();
         let mut next_id = uid;
-        let mut credit = FreeCredit::player();
+        let mut credit = FreeCredit::Player(None);
         deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
         assert_eq!(count_type(&meta, "CMIN"), 0, "sealed ring grants nothing");
         assert_eq!(b.credits(), before + 777, "Soylent refund to owner");
@@ -8569,7 +8631,7 @@ mod tests {
         let mut income = [0u32; 256];
         let mut next_id = uid;
         // Old player queue sink must not receive; AI bag for side 1 must.
-        let mut credit = FreeCredit::ai(1, &mut ai_bag);
+        let mut credit = FreeCredit::Ai { side: 1, country: None, balance: &mut ai_bag };
         deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
         assert_eq!(count_type(&meta, "CMIN"), 0);
         assert_eq!(b.credits(), player_before, "must not refund former owner");
@@ -8577,7 +8639,7 @@ mod tests {
 
         // Unknown AI side (ally) with only player sink: drop, never mispay player.
         assert!(b.scenario_transfer(&[1], 2).contains(&1));
-        let mut credit_drop = FreeCredit::player();
+        let mut credit_drop = FreeCredit::Player(None);
         deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit_drop);
         assert_eq!(
             b.credits(),
@@ -8587,7 +8649,8 @@ mod tests {
 
         // Side-income route after player→AI: income[1] gets refund, player untouched.
         assert!(b.scenario_transfer(&[1], 1).contains(&1));
-        let mut credit_sides = FreeCredit::sides(&mut income);
+        let abilities = SessionAbilities::default();
+        let mut credit_sides = FreeCredit::sides(&mut income, &abilities);
         deliver_free_unit(
             &mut b,
             &rules,
@@ -8737,7 +8800,7 @@ mod tests {
             },
         )]);
         let mut next = 3;
-        deliver_free_unit(b, rules, &mut meta, &mut next, 1, &mut FreeCredit::player());
+        deliver_free_unit(b, rules, &mut meta, &mut next, 1, &mut FreeCredit::Player(None));
         let vehicle = live_unit(b, 3);
         assert_eq!(next, if vehicle.is_some() { 4 } else { 3 });
         assert_eq!(count_type(&meta, "CMIN"), usize::from(vehicle.is_some()));
@@ -8939,7 +9002,7 @@ mod tests {
         assert!(b.reserve_structure(1, 1, 1));
         let before = b.credits();
         let mut next_id = uid;
-        let mut credit = FreeCredit::player();
+        let mut credit = FreeCredit::Player(None);
         deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
         assert_eq!(count_type(&meta, "CMIN"), 1);
         assert_eq!(b.credits(), before);

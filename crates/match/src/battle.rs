@@ -5196,7 +5196,7 @@ impl BattleSession {
             rules,
             &mut self.unit_meta,
             &mut self.next_id,
-            Some(&mut income),
+            Some(factory::FreeCredit::sides(&mut income, self.bindings.abilities())),
         );
         let produced = self.next_id > id_before;
         // Feed each Opponent. Defeated seats stay skipped for the rest of the match.
@@ -5211,7 +5211,7 @@ impl BattleSession {
                     rules,
                     &mut self.unit_meta,
                     &mut self.next_id,
-                    &mut income,
+                    factory::FreeCredit::sides(&mut income, self.bindings.abilities()),
                 );
             }
             // One shared base/hit rebuild per logic tick; seats reuse it.
