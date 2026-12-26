@@ -99,8 +99,9 @@ pub use opening::{
 };
 pub use rera21_sim::battle::{Ballistics, FieldSpan, SonicSpan};
 pub use rera21_sim::battle::{
-    BridgePiece, CombatVisual, CombatVisualKind, GunMount, InfantryFall, InfantryStance,
-    MissileSample, OrderTarget, PowerPhase, PowerupKind, RoundHold, WakeSample, slope_change,
+    BridgePiece, CombatVisual, CombatVisualKind, DriveSamples, GunMount, InfantryFall,
+    InfantryStance, MissileSample, OrderTarget, PowerPhase, PowerupKind, RoundHold, WakeSample,
+    slope_change,
 };
 pub use rera21_sim::map::terrain::{TerrainObject, ramp_rise};
 /// Deterministic draw used by openings and local country fills.
@@ -1787,7 +1788,7 @@ impl BattleSession {
         battle.drive_offsets_256(id)
     }
 
-    pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
+    pub fn drive_samples(&self, id: u32) -> Option<DriveSamples> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         if !unit_visible(unit, self.vision.as_ref(), battle) {
@@ -2118,7 +2119,7 @@ impl BattleSession {
                 .is_none()
                 .then(|| battle.departing_vehicle(id))
                 .flatten();
-            let Some((passenger, hull, mount)) = parked.or(departing) else {
+            let Some(berth) = parked.or(departing) else {
                 return Some(FacilityPose::Berth {
                     vehicle: None,
                     hull: 0,
@@ -2127,13 +2128,13 @@ impl BattleSession {
                     departing: None,
                 });
             };
-            let vehicle = self.unit_meta.get(&passenger)?.type_id.as_deref()?;
+            let vehicle = self.unit_meta.get(&berth.vehicle)?.type_id.as_deref()?;
             return Some(FacilityPose::Berth {
                 vehicle: Some(vehicle),
-                hull,
-                mount,
+                hull: berth.hull,
+                mount: berth.mount,
                 elapsed,
-                departing: departing.map(|p| p.0),
+                departing: departing.map(|p| p.vehicle),
             });
         }
         None

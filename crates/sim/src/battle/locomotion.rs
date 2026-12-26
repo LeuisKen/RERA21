@@ -1413,8 +1413,8 @@ mod tests {
                 }
             );
             for _ in 0..4 {
-                let (samples, _) = b.drive_samples(1).unwrap();
-                assert_eq!(samples, [(dx as i16, dy as i16); 2]);
+                let samples = b.drive_samples(1).unwrap();
+                assert_eq!(samples.offsets, [(dx as i16, dy as i16); 2]);
             }
             assert_eq!(b.scenario_rng, after);
         }

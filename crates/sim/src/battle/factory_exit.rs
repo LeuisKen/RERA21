@@ -1477,7 +1477,7 @@ mod tests {
                 assert!(pos[0] >= x);
             } else {
                 assert_eq!(pos, [5 * 256 - 670, 2 * 256 - 68, 0]);
-                let ([from, to], _) = parked[0].drive_samples(2).unwrap();
+                let [from, to] = parked[0].drive_samples(2).unwrap().offsets;
                 assert!(to.0 > from.0);
             }
             if !parked[0].awaiting_factory_exit(2) {

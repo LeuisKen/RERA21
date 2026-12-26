@@ -6,6 +6,16 @@ use crate::battle::{
     turret::{YAW_CIRCLE, turn_toward, yaw32_from_delta},
 };
 
+/// A vehicle drawn between the walls of a tank bunker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BerthPose {
+    pub vehicle: u32,
+    /// Bearing of the hull.
+    pub hull: u16,
+    /// Bearing of the turret and the visual assembly of the active weapon.
+    pub mount: Option<(u16, u16)>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Track {
     unit: u32,
@@ -130,7 +140,7 @@ impl Battle {
         (host.hp > 0 && vehicle.hp > 0 && host.side == vehicle.side).then_some(host.id)
     }
 
-    pub fn departing_vehicle(&self, building: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+    pub fn departing_vehicle(&self, building: u32) -> Option<BerthPose> {
         let unit = self
             .entries
             .departures

@@ -1169,12 +1169,13 @@ mod tests {
             let mut previous = (256, 256);
             for _ in 0..100 {
                 b.tick();
-                let Some((pair, _)) = b.drive_samples(1) else {
+                let Some(samples) = b.drive_samples(1) else {
                     break;
                 };
                 let u = b.units()[0];
-                let [from, to] =
-                    pair.map(|(x, y)| (u.x * 256 + i32::from(x), u.y * 256 + i32::from(y)));
+                let [from, to] = samples
+                    .offsets
+                    .map(|(x, y)| (u.x * 256 + i32::from(x), u.y * 256 + i32::from(y)));
                 assert_eq!(from, previous, "discontinuity at tick {}", b.tick_count());
                 let distance = to.0 - from.0;
                 assert_eq!(to.1 - from.1, dy * distance);

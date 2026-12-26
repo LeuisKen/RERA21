@@ -395,8 +395,7 @@ mod tests {
         assert!(b.bind_terrain(grid));
         let altitude = |b: &Battle| {
             // The picture moves between two samples, but not to another floor.
-            let (_, floors) = b.drive_samples(1).unwrap();
-            let [now, next] = floors.unwrap();
+            let [now, next] = b.drive_samples(1).unwrap().heights.unwrap();
             assert_eq!(now, next);
             now + b.air_height(1) as i32
         };

@@ -108,7 +108,8 @@ pub use control::{
     CombatDamage, ControlChange, ControlLoad, Overload, Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{RadarEventKind, RadarPulse};
-pub use entry::{BuildingPulse, BuildingUse};
+pub use drive::DriveSamples;
+pub use entry::{BerthPose, BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,

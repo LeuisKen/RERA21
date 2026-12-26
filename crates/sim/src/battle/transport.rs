@@ -12,7 +12,7 @@ use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use super::{
     Agent, Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_ALLY,
     SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, WeaponSpec, abilities::UnitAbility, chebyshev,
-    default_hp, maneuvers::Maneuver,
+    default_hp, entry::BerthPose, maneuvers::Maneuver,
 };
 
 /// Compact limbo cargo + pending board queue for one battle.
@@ -902,18 +902,18 @@ impl Battle {
             })
     }
 
-    pub fn bunker_vehicle(&self, carrier: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+    pub fn bunker_vehicle(&self, carrier: u32) -> Option<BerthPose> {
         let q = self.agents[self.index_of(carrier)?].quarters.as_ref()?;
         self.bunker_pose(carrier, q.berth_partner?)
     }
 
     /// Draw the hull between the two walls even before admission commits.
-    pub fn bunker_wall_pose(&self, carrier: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+    pub fn bunker_wall_pose(&self, carrier: u32) -> Option<BerthPose> {
         let q = self.agents[self.index_of(carrier)?].quarters.as_ref()?;
         self.bunker_pose(carrier, q.berth_partner.or(q.raising_with)?)
     }
 
-    fn bunker_pose(&self, carrier: u32, id: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+    fn bunker_pose(&self, carrier: u32, id: u32) -> Option<BerthPose> {
         let ui = self.index_of(id)?;
         let q = self.agents[ui].quarters.as_ref()?;
         if q.bunker || self.units[ui].hp <= 0 || q.berth_partner.or(q.raising_with) != Some(carrier)
@@ -923,10 +923,13 @@ impl Battle {
         self.berth_hull(id)
     }
 
-    pub(super) fn berth_hull(&self, id: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
+    pub(super) fn berth_hull(&self, id: u32) -> Option<BerthPose> {
         let ui = self.index_of(id)?;
-        let yaw = self.body_yaw32(id).unwrap_or(super::turret::YAW_CIRCLE / 2);
-        Some((id, yaw, self.agents[ui].turret.map(|t| (t.yaw32, t.model))))
+        Some(BerthPose {
+            vehicle: id,
+            hull: self.body_yaw32(id).unwrap_or(super::turret::YAW_CIRCLE / 2),
+            mount: self.agents[ui].turret.map(|t| (t.yaw32, t.model)),
+        })
     }
 
     /// Number of units currently carried in limbo.

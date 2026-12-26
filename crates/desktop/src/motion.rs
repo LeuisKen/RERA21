@@ -265,7 +265,7 @@ impl Motion {
             cam,
             alpha,
             |id, x, y| session.deck_elevation(id, x, y),
-            |id| session.drive_samples(id),
+            |id| session.drive_samples(id).map(|s| (s.offsets, s.heights)),
         );
         for id in session.visible_charge_flashes() {
             if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
