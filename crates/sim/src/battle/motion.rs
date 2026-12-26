@@ -277,7 +277,7 @@ impl Battle {
         let step = self.tick.saturating_sub(1);
         let frame = agent.motion.rotor_frame;
         let rate = if moving { walk_rate.max(1) } else { idle_rate };
-        if rate != 0 && step % rate == 0 {
+        if rate != 0 && step.is_multiple_of(rate) {
             self.agents[i].motion.rotor_frame = frame.wrapping_add(1);
         }
         (!moving).then_some(step.wrapping_add(frame))

@@ -212,7 +212,7 @@ fn decrypt_blowfish_key(encrypted: &[u8]) -> Result<[u8; 56], String> {
     let modulus = rsa_modulus()?;
     let exp = BigUint::from(65537u32);
     let mut low39 = [0u8; 78];
-    for (part, chunk) in encrypted.chunks_exact(40).enumerate() {
+    for (part, chunk) in encrypted.as_chunks::<40>().0.iter().enumerate() {
         let cipher = BigUint::from_bytes_le(chunk);
         let plain = cipher.modpow(&exp, &modulus);
         let le = plain.to_bytes_le();
@@ -235,7 +235,7 @@ fn blowfish_decrypt(key: &[u8; 56], buf: &mut [u8]) -> Result<(), String> {
     }
     let bf: Blowfish =
         Blowfish::new_from_slice(key).map_err(|_| "mix blowfish key rejected".to_string())?;
-    for chunk in buf.chunks_exact_mut(8) {
+    for chunk in buf.as_chunks_mut::<8>().0 {
         let mut block = GenericArray::clone_from_slice(chunk);
         bf.decrypt_block(&mut block);
         chunk.copy_from_slice(&block);
@@ -374,7 +374,7 @@ mod tests {
 
     fn blowfish_encrypt(key: &[u8; 56], buf: &mut [u8]) {
         let bf: Blowfish = Blowfish::new_from_slice(key).expect("test key");
-        for chunk in buf.chunks_exact_mut(8) {
+        for chunk in buf.as_chunks_mut::<8>().0 {
             let mut block = GenericArray::clone_from_slice(chunk);
             bf.encrypt_block(&mut block);
             chunk.copy_from_slice(&block);

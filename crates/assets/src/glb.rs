@@ -223,7 +223,7 @@ impl Mesh {
             self.indices.extend(base as u32..(base + count) as u32);
         }
         if world.determinant() < 0.0 {
-            for triangle in self.indices[first..].chunks_exact_mut(3) {
+            for triangle in self.indices[first..].as_chunks_mut::<3>().0 {
                 triangle.swap(1, 2);
             }
         }
