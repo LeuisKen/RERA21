@@ -1,0 +1,488 @@
+//! Asset-independent setup and storage pages. The host supplies paths, text,
+//! pointer or touch events. The game owns drawing and all state transitions.
+mod store;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use crate::canvas::Canvas;
+use crate::library::{Library, ProfileId};
+use crate::menu::dialogs::{Rect, contains};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::Ordering::Relaxed, mpsc};
+pub(crate) use store::saved;
+use store::{Entry, Prepared, Progress, Request};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Local,
+    Web,
+    Storage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Language,
+    Back,
+    Tab(Tab),
+    Profile(ProfileId),
+    Folder,
+    File,
+    Field,
+    Paste,
+    Link,
+    Copy,
+    Launch,
+    Previous,
+    Next,
+    Verify,
+    Remove,
+    Confirm,
+    Cancel,
+}
+
+struct Job {
+    progress: Arc<Progress>,
+    result: mpsc::Receiver<Result<Prepared, String>>,
+    verify_only: bool,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.progress.cancel.store(true, Relaxed);
+    }
+}
+
+pub(crate) enum Outcome {
+    Return,
+    Quit,
+    Start(ProfileId, PathBuf, Box<Library>),
+}
+
+pub(crate) struct Page {
+    base: Option<PathBuf>,
+    profile: ProfileId,
+    zh: bool,
+    // The menu releases its mounts on entry. Never reopen a source the user removed.
+    return_roots: Vec<PathBuf>,
+    interactive: bool,
+    tab: Tab,
+    local: String,
+    url: String,
+    editing: bool,
+    select_all: bool,
+    copy: bool,
+    confirm: bool,
+    entries: Vec<Entry>,
+    index: usize,
+    hover: Option<(i32, i32)>,
+    pressed: Option<Action>,
+    status: Option<(String, bool)>,
+    job: Option<Job>,
+    leave: bool,
+}
+
+impl Page {
+    pub(crate) fn new(
+        profile: ProfileId,
+        return_roots: &[PathBuf],
+        interactive: bool,
+        error: Option<String>,
+    ) -> Self {
+        let base = store::location();
+        let locale = std::env::var("RERA21_LANGUAGE")
+            .ok()
+            .or_else(sys_locale::get_locale)
+            .unwrap_or_default();
+        let entries = base.as_deref().map(store::entries).transpose();
+        let status = error
+            .or_else(|| entries.as_ref().err().map(|e| e.to_string()))
+            .map(|e| (e, true));
+        let entries = entries.ok().flatten().unwrap_or_default();
+        let index = entries
+            .iter()
+            .position(|entry| {
+                entry.profile == profile
+                    && base.as_ref().is_some_and(|base| {
+                        entry
+                            .path(base)
+                            .is_ok_and(|path| return_roots.contains(&path))
+                    })
+            })
+            .unwrap_or(0);
+        Self {
+            base,
+            profile,
+            zh: locale.starts_with("zh"),
+            return_roots: return_roots.to_vec(),
+            interactive,
+            tab: if return_roots.is_empty() {
+                Tab::Local
+            } else {
+                Tab::Storage
+            },
+            local: String::new(),
+            url: String::new(),
+            editing: false,
+            select_all: false,
+            copy: false,
+            confirm: false,
+            entries,
+            index,
+            hover: None,
+            pressed: None,
+            status,
+            job: None,
+            leave: false,
+        }
+    }
+
+    fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.zh { zh } else { en }
+    }
+
+    fn text(&self) -> &str {
+        if self.tab == Tab::Web {
+            &self.url
+        } else {
+            &self.local
+        }
+    }
+    fn text_mut(&mut self) -> &mut String {
+        if self.tab == Tab::Web {
+            &mut self.url
+        } else {
+            &mut self.local
+        }
+    }
+
+    pub(crate) fn text_area(&self) -> Option<Rect> {
+        self.editing.then_some(view::FIELD)
+    }
+
+    pub(crate) fn input(&mut self, text: &str) {
+        if !self.editing || self.job.is_some() {
+            return;
+        }
+        if self.select_all {
+            self.text_mut().clear();
+            self.select_all = false;
+        }
+        let value = self.text_mut();
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            if value.len() + ch.len_utf8() > 8192 {
+                break;
+            }
+            value.push(ch);
+        }
+        self.status = None;
+    }
+
+    pub(crate) fn paste(&mut self) {
+        if !self.interactive || self.tab == Tab::Storage || self.job.is_some() {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            self.editing = true;
+            self.input(text.trim());
+            return;
+        }
+        self.error(self.t(
+            "无法读取剪贴板，请直接输入。",
+            "Clipboard unavailable. Enter the text directly.",
+        ));
+    }
+
+    pub(crate) fn choose(&mut self, path: &Path) {
+        if self.job.is_some() || self.confirm || !self.interactive {
+            return;
+        }
+        self.tab = Tab::Local;
+        self.editing = false;
+        self.select_all = false;
+        self.status = None;
+        let Some(value) = path.to_str() else {
+            self.error(self.t("路径包含无法识别的字符。", "The path is not valid Unicode."));
+            return;
+        };
+        self.local = value.to_owned();
+    }
+
+    fn browse(&mut self, folder: bool) {
+        if !self.interactive {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let dialog = rfd::FileDialog::new();
+            let path = if folder {
+                dialog.pick_folder()
+            } else {
+                dialog
+                    .add_filter("MIX / ZIP", &["mix", "zip", "MIX", "ZIP"])
+                    .pick_file()
+            };
+            if let Some(path) = path {
+                self.choose(&path);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = folder;
+            self.editing = true;
+        }
+    }
+
+    fn is_zip(&self) -> bool {
+        Path::new(self.local.trim())
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    }
+
+    pub(crate) fn cancel_press(&mut self) {
+        self.pressed = None;
+        self.hover = None;
+    }
+
+    pub(crate) fn pointer(&mut self, action: &str, x: i32, y: i32) {
+        self.hover = Some((x, y));
+        if action == "move" {
+            return;
+        }
+        let hit = self
+            .buttons()
+            .into_iter()
+            .find(|b| contains((x, y), b.rect))
+            .map(|b| b.id);
+        match action {
+            "down" => self.pressed = hit,
+            "up" => {
+                if let Some(id) = self.pressed.take()
+                    && Some(id) == hit
+                {
+                    self.activate(id);
+                }
+            }
+            "right" => self.key("Escape"),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn key(&mut self, key: &str) {
+        if self.job.is_some() || self.confirm {
+            if key == "Escape" {
+                self.activate(Action::Cancel);
+            }
+            return;
+        }
+        match key {
+            "Escape" if self.editing => {
+                self.editing = false;
+                self.select_all = false;
+            }
+            "Escape" => self.activate(Action::Back),
+            "Ctrl+KeyA" if self.editing => self.select_all = true,
+            "Backspace" | "Delete" if self.editing => {
+                if self.select_all {
+                    self.text_mut().clear();
+                    self.select_all = false;
+                } else {
+                    self.text_mut().pop();
+                }
+            }
+            "Enter" | "NumpadEnter" => self.activate(Action::Launch),
+            "ArrowUp" | "ArrowLeft" if self.tab == Tab::Storage => self.activate(Action::Previous),
+            "ArrowDown" | "ArrowRight" if self.tab == Tab::Storage => self.activate(Action::Next),
+            "Tab" => self.activate(Action::Tab(match self.tab {
+                Tab::Local => Tab::Web,
+                Tab::Web => Tab::Storage,
+                Tab::Storage => Tab::Local,
+            })),
+            _ => {}
+        }
+    }
+
+    fn activate(&mut self, id: Action) {
+        if !self.interactive && matches!(id, Action::Launch | Action::Verify | Action::Confirm) {
+            return;
+        }
+        self.status = None;
+        if !matches!(id, Action::Field | Action::Paste) {
+            self.editing = false;
+            self.select_all = false;
+        }
+        match id {
+            Action::Language => self.zh = !self.zh,
+            Action::Back => self.leave = true,
+            Action::Tab(tab) => {
+                self.tab = tab;
+                self.editing = tab == Tab::Web;
+            }
+            Action::Profile(profile) => self.profile = profile,
+            Action::Folder => self.browse(true),
+            Action::File => self.browse(false),
+            Action::Paste => self.paste(),
+            Action::Field => self.editing = true,
+            Action::Link => self.copy = false,
+            Action::Copy => self.copy = true,
+            Action::Previous => self.index = self.index.saturating_sub(1),
+            Action::Next => self.index = (self.index + 1).min(self.entries.len().saturating_sub(1)),
+            Action::Launch | Action::Verify => self.start(id == Action::Verify),
+            Action::Remove => self.confirm = true,
+            Action::Cancel => {
+                self.job = None;
+                self.confirm = false;
+            }
+            Action::Confirm => {
+                self.confirm = false;
+                if self.interactive
+                    && let (Some(base), Some(entry)) = (&self.base, self.entries.get(self.index))
+                {
+                    if let Err(e) = store::remove(base, entry) {
+                        self.error(e.to_string());
+                        return;
+                    }
+                    if entry
+                        .path(base)
+                        .is_ok_and(|path| self.return_roots.contains(&path))
+                    {
+                        self.return_roots.clear();
+                    }
+                    self.entries.remove(self.index);
+                    self.index = self.index.min(self.entries.len().saturating_sub(1));
+                    if self.entries.is_empty() && self.return_roots.is_empty() {
+                        self.tab = Tab::Local;
+                    }
+                    self.status = Some((self.t("已移除。", "Removed.").into(), false));
+                }
+            }
+        }
+    }
+
+    fn error(&mut self, error: impl Into<String>) {
+        self.status = Some((error.into(), true));
+    }
+
+    fn start(&mut self, verify_only: bool) {
+        if !self.interactive {
+            return;
+        }
+        let Some(base) = self.base.clone() else {
+            self.error(self.t(
+                "请将 RERA21_CONFIG_DIR 设置为可写目录。",
+                "Set RERA21_CONFIG_DIR to a writable folder.",
+            ));
+            return;
+        };
+        let (profile, request) = match self.tab {
+            Tab::Storage => {
+                let Some(entry) = self.entries.get(self.index) else {
+                    return;
+                };
+                (entry.profile, Request::Existing(entry.clone()))
+            }
+            Tab::Web => {
+                if !store::valid_url(self.url.trim()) {
+                    self.editing = true;
+                    self.select_all = true;
+                    self.error(self.t(
+                        "请输入不含用户名或密码的 HTTPS ZIP 直链。",
+                        "Enter an HTTPS ZIP link without a username or password.",
+                    ));
+                    return;
+                }
+                (self.profile, Request::Download(self.url.trim().to_owned()))
+            }
+            Tab::Local => {
+                if self.local.trim().is_empty() {
+                    self.error(self.t(
+                        "请先选择游戏文件夹、MIX 文件或 ZIP 包。",
+                        "Choose a folder, MIX file or ZIP first.",
+                    ));
+                    return;
+                }
+                let mut path = PathBuf::from(self.local.trim());
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mix"))
+                    && path.is_file()
+                {
+                    path.pop();
+                    if path.as_os_str().is_empty() {
+                        path.push(".");
+                    }
+                }
+                let req = if self.copy || self.is_zip() {
+                    Request::Import(path)
+                } else {
+                    Request::Link(path)
+                };
+                (self.profile, req)
+            }
+        };
+        let progress = Arc::new(Progress::default());
+        let worker = Arc::clone(&progress);
+        let (tx, result) = mpsc::channel();
+        let task = std::thread::Builder::new()
+            .name("game-data".into())
+            .spawn(move || {
+                let prepared =
+                    store::prepare(&base, profile, request, &worker).map_err(|e| e.to_string());
+                let _ = tx.send(prepared);
+            });
+        match task {
+            Ok(_) => {
+                self.job = Some(Job {
+                    progress,
+                    result,
+                    verify_only,
+                })
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    pub(crate) fn frame(&mut self, c: &mut Canvas) -> Option<Outcome> {
+        if std::mem::take(&mut self.leave) {
+            return Some(if self.return_roots.is_empty() {
+                Outcome::Quit
+            } else {
+                Outcome::Return
+            });
+        }
+        if let Some(job) = &self.job {
+            let verify = job.verify_only;
+            let result = match job.result.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(_) => Some(Err("Asset check interrupted".into())),
+            };
+            if let Some(result) = result {
+                self.job = None;
+                match result {
+                    Ok(_) if verify => {
+                        self.status =
+                            Some((self.t("校验通过。", "Verification passed.").into(), false))
+                    }
+                    Ok(done) => {
+                        let base = self.base.as_ref().expect("job requires a storage folder");
+                        match done.commit(base) {
+                            Ok((profile, path, lib)) => {
+                                return Some(Outcome::Start(profile, path, Box::new(lib)));
+                            }
+                            Err(e) => self.error(e.to_string()),
+                        }
+                    }
+                    Err(error) => {
+                        self.editing = self.tab == Tab::Web;
+                        self.select_all = self.editing;
+                        self.error(error);
+                    }
+                }
+            }
+        }
+        self.draw(c);
+        None
+    }
+}

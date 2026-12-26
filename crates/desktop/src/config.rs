@@ -336,6 +336,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn interactive(&self) -> bool {
+        !self.offscreen && self.frames.is_none() && self.script.is_none()
+    }
+
     /// Parse process arguments and asset roots (`--assets` / `RERA21_ASSETS` / defaults).
     pub fn parse() -> Result<Self, String> {
         parse_with_profile(
@@ -371,7 +375,7 @@ impl Config {
 }
 
 #[cfg(test)]
-fn parse_from(
+pub(crate) fn parse_from(
     args: impl IntoIterator<Item = String>,
     assets_env: Option<std::ffi::OsString>,
 ) -> Result<Config, String> {
@@ -396,6 +400,7 @@ fn parse_with_profile(
     let mut seed = None;
     let mut setup = Setup::default();
     let mut assets = Vec::new();
+    let mut manage = false;
 
     let args: Vec<String> = args.into_iter().collect();
     let mut i = 0;
@@ -408,6 +413,7 @@ fn parse_with_profile(
             }
             "--campaign" => campaign = true,
             "--direct" => direct = true,
+            "--manage-assets" => manage = true,
             "--assets" => {
                 i += 1;
                 let dir = args
@@ -515,11 +521,31 @@ fn parse_with_profile(
     if offscreen && frames.unwrap_or(0) == 0 {
         return Err("--offscreen requires a positive --frames count".into());
     }
-    let profile = match profile {
-        Some(explicit) => explicit,
-        None => parse_profile(profile_env.unwrap_or(DEFAULT_PROFILE))?,
+    if manage && direct {
+        return Err("--manage-assets cannot be used with --direct".into());
+    }
+    let requested = profile.as_deref().or(profile_env);
+    let saved = if assets.is_empty() && assets_env.is_none() {
+        crate::asset_setup::saved(requested)
+    } else {
+        None
     };
-    let roots = resolve_roots(&assets, assets_env)?;
+    let profile = parse_profile(
+        requested
+            .or_else(|| saved.as_ref().map(|(id, _)| id.name()))
+            .unwrap_or(DEFAULT_PROFILE),
+    )?;
+    let roots = if manage {
+        Vec::new()
+    } else if let Some((_, path)) = saved {
+        vec![path]
+    } else {
+        resolve_roots(&assets, assets_env)?
+    };
+    if roots.is_empty() && !manage && (direct || offscreen || frames.is_some() || script.is_some())
+    {
+        return Err("no asset roots: pass --assets DIR or set RERA21_ASSETS".into());
+    }
     let faction = requested_faction.unwrap_or(DEFAULT_FACTION);
     let max_faction = max_faction_for_profile(&profile);
     if faction > max_faction {
@@ -569,14 +595,7 @@ fn resolve_roots(
         }
         return Ok(existing);
     }
-    let defaults = default_roots();
-    if defaults.is_empty() {
-        return Err(
-            "no asset roots: pass --assets DIR, set RERA21_ASSETS, or provide ./assets|./game"
-                .into(),
-        );
-    }
-    Ok(defaults)
+    Ok(default_roots())
 }
 
 // Packaged launchers share the same binary. CLI and environment take precedence.
@@ -689,6 +708,7 @@ rera21-desktop — native Red Alert 2 / Yuri's Revenge shell
 
 Options:
   --assets DIR          Asset root (repeatable). Overrides RERA21_ASSETS.
+  --manage-assets       Open in-game data setup instead of loading saved data
   --profile yuri|ra2    Rules pack (overrides RERA21_PROFILE, default yuri)
   --map NAME            Map file (default: {yuri_map} for yuri, {ra2_map} for ra2)
   --campaign            Treat map as a campaign mission
@@ -706,7 +726,8 @@ Options:
 Asset roots (first match wins):
   1. repeated --assets DIR
   2. RERA21_ASSETS (std::env::split_paths)
-  3. existing ./assets, ./game, and assets/game beside the executable
+  3. saved game data for the selected profile
+  4. existing ./assets, ./game, and assets/game beside the executable
 "
     );
 }

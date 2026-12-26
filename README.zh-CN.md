@@ -74,6 +74,10 @@ cargo fetch --locked
 | 红色警戒2 | `--profile ra2` | `language.mix`、`ra2.mix`、`multi.mix` |
 | 尤里的复仇 | `--profile yuri` | `langmd.mix`、`ra2md.mix`、`multimd.mix` |
 
+还没有游戏资源时，也可以直接运行 `./tools/desktop.sh`。客户端找不到可用资源时，会在游戏窗口内显示「游戏资源」。选择游戏版本后，可选择文件夹或其中一个 MIX 文件直接使用，也可选择「导入副本」，只复制上表中对应的三个文件。本地 ZIP 和 HTTPS ZIP 直链使用同一套导入流程。请使用自己的文件或有权使用的链接。压缩包和解压后的文件总量各限 1 GiB。
+
+校验通过后，客户端会记住本地资源位置，方便下次离线启动，不保存下载网址。在主菜单选择「遊戲資源」或用 `--manage-assets` 启动，即可切换、校验或移除资源。解除目录关联不会删除原始文件。导入副本存放在 `~/.config/rera21/game-data/packs` 或 `$RERA21_CONFIG_DIR/game-data/packs` 下。
+
 加上 `--direct` 可跳过大厅直接进入遭遇战。也可以设置 `RERA21_ASSETS` 环境变量来指定资源目录。请保留完整的游戏安装文件，以便读取地图、美术和音频。详见[游戏配置](crates/profiles/src/classic.rs)和[资源加载逻辑](crates/desktop/src/library.rs)。
 
 对战中，将鼠标移到画面边缘或角落即可滚动地图。macOS 客户端默认将鼠标限制在游戏画面内。按住 Command 可暂时释放鼠标，按 Command+G 可切换捕获开关。打开暂停菜单或切换应用时也会释放鼠标。

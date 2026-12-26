@@ -76,6 +76,10 @@ cargo fetch --locked
 | Red Alert 2 | `--profile ra2` | `language.mix`, `ra2.mix`, `multi.mix` |
 | Yuri’s Revenge | `--profile yuri` | `langmd.mix`, `ra2md.mix`, `multimd.mix` |
 
+You can also run `./tools/desktop.sh` with no game data. The client opens **Game data** in its own window if it cannot load a game. Choose the game version, then select a folder or one of its MIX files to use the installation in place. **Import copy** copies just the three files listed above. Local ZIPs and direct HTTPS ZIP links use the same importer. Supply your own files or a link you have permission to use. The ZIP and the extracted files are each limited to 1 GiB.
+
+The client remembers the verified local source for offline play. It never saves the download URL. Open **遊戲資源** on the main menu or run with `--manage-assets` to switch sources, verify files or remove an import. Unlinking a folder leaves the original files in place. Imports are stored under `~/.config/rera21/game-data/packs` or `$RERA21_CONFIG_DIR/game-data/packs`.
+
 Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/desktop/src/library.rs).
 
 During a battle, move the pointer to an edge or corner to scroll. On macOS the game captures the pointer inside the game area. Hold Command to release it temporarily, or press Command+G to toggle capture. Opening the pause menu or switching apps also releases it.

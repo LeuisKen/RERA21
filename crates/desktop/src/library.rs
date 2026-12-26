@@ -74,14 +74,15 @@ const TERRAIN_NESTED_YURI: &[&str] = &[
 
 const RA2_BASE: &[&str] = &["language.mix", "ra2.mix", "multi.mix"];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ProfileId {
     Ra2,
     Yuri,
 }
 
 impl ProfileId {
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "ra2" => Some(Self::Ra2),
             "yuri" => Some(Self::Yuri),
@@ -89,10 +90,21 @@ impl ProfileId {
         }
     }
 
-    fn required(self) -> &'static [&'static str] {
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Ra2 => &["language.mix", "ra2.mix", "multi.mix"],
-            Self::Yuri => &["langmd.mix", "ra2md.mix", "multimd.mix"],
+            Self::Ra2 => "ra2",
+            Self::Yuri => "yuri",
+        }
+    }
+
+    pub(crate) fn required(self) -> &'static [&'static str] {
+        match self {
+            Self::Ra2 => rera21_profiles::classic::RA2.module.required_local_archives,
+            Self::Yuri => {
+                rera21_profiles::classic::YURI
+                    .module
+                    .required_local_archives
+            }
         }
     }
 
@@ -273,6 +285,22 @@ fn unit_action_lines_default_to_visible_and_accept_profile_overrides() {
 }
 
 impl Library {
+    /// Unmounted shell used only while choosing data. No filesystem access.
+    pub(crate) fn empty(profile: ProfileId) -> Self {
+        Self {
+            movie_audio: None,
+            player_name: Default::default(),
+            archive: Archive::default(),
+            sources: Vec::new(),
+            loose: HashMap::new(),
+            by_name: HashMap::new(),
+            mounted: HashSet::new(),
+            profile,
+            campaign_meta: HashMap::new(),
+            campaign_maps: Vec::new(),
+        }
+    }
+
     /// Open one or more player-selected resource directories for `profile` (`ra2` / `yuri`).
     ///
     /// Side chrome defaults to Allied (`sidec01`); theater packs use profile MIX order.
@@ -292,16 +320,9 @@ impl Library {
         }
 
         let mut lib = Self {
-            movie_audio: None,
-            player_name: Default::default(),
-            archive: Archive::default(),
-            sources: Vec::new(),
             loose,
             by_name,
-            mounted: HashSet::new(),
-            profile,
-            campaign_meta: HashMap::new(),
-            campaign_maps: Vec::new(),
+            ..Self::empty(profile)
         };
 
         for name in profile.prefer() {

@@ -78,6 +78,9 @@ impl Game {
     }
 
     pub(crate) fn text_input_area(&self) -> Option<crate::menu::dialogs::Rect> {
+        if let Some(page) = &self.asset_page {
+            return page.text_area();
+        }
         if self.is_loading() {
             None
         } else if self.in_shell() {
@@ -90,6 +93,9 @@ impl Game {
     }
 
     pub(crate) fn input_text(&mut self, text: &str) {
+        if let Some(page) = &mut self.asset_page {
+            return page.input(text);
+        }
         if self.text_input_area().is_none() {
             return;
         }
@@ -126,6 +132,7 @@ impl Game {
             return;
         };
         match action {
+            MenuAction::GameData => self.manage_assets(),
             MenuAction::SaveAssists => {
                 if let Err(error) = crate::settings::save_assists(self.cfg.setup.assists) {
                     self.show_load_error(error.to_string());
