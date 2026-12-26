@@ -636,7 +636,15 @@ pub fn elite_weapon_pair(
 ) -> Option<(WeaponSpec, Option<WeaponSpec>, Ballistics, Ballistics)> {
     let primary = elite_primary.or(rook_primary)?;
     let secondary = elite_secondary.or(rook_secondary);
-    let (p, s, pb, sb) = gunner_mode_tuple(primary, secondary);
+    let (p, s, mut pb, mut sb) = gunner_mode_tuple(primary, secondary);
+    // The field of a promoted emitter still starts at the socket of the unit.
+    for (gun, rook) in [(&mut pb, rook_primary), (&mut sb, rook_secondary)] {
+        if gun.magnetic
+            && let Some(rook) = rook
+        {
+            gun.mount = rook.ballistics.mount;
+        }
+    }
     Some((p, if secondary.is_some() { Some(s) } else { None }, pb, sb))
 }
 
@@ -1054,11 +1062,8 @@ pub(crate) fn parse_ballistics(
             .copied().unwrap_or_default();
     }
 
-    if parse_bool(lookup.value(weapon, "IsMagBeam").unwrap_or(""), false) {
-        ballistics.beam = Some(super::general::parse_rgb_triplet(
-            lookup.value("AudioVisual", "MagnaBeamColor").unwrap_or(""), [255, 200, 255],
-        ));
-    }
+    // `MagnaBeamColor` has no reader: the field tints the picture below it.
+    ballistics.magnetic = parse_bool(lookup.value(weapon, "IsMagBeam").unwrap_or(""), false);
     // IsRadBeam reads the weapon slot itself — not unit name, not RadLevel.
     if parse_bool(lookup.value(weapon, "IsRadBeam").unwrap_or(""), false) {
         let temporal = !warhead.is_empty()
@@ -1170,6 +1175,57 @@ mod tests {
             assert_eq!(primary.gravity, 12);
             assert_eq!(unit.secondary.as_ref().unwrap().ballistics.sonic_damage, None);
         }
+    }
+
+    #[test]
+    fn a_magnetic_beam_opens_a_field_and_has_no_color_of_its_own() {
+        for (value, magnetic) in [(Some("yes"), true), (Some("no"), false), (None, false)] {
+            let mut weapon = vec![("Damage", "1"), ("Range", "12")];
+            weapon.extend(value.map(|v| ("IsMagBeam", v)));
+            let rows = sections(&[
+                ("VehicleTypes", &[("0", "Emitter")]),
+                ("Emitter", &[("Primary", "Pull")]),
+                ("Pull", &weapon),
+                ("AudioVisual", &[("MagnaBeamColor", "1,2,3")]),
+            ]);
+            let rules = Rules::new(&rows);
+            let unit = rules.get("Emitter").unwrap();
+            let gun = unit.primary.as_ref().unwrap().ballistics;
+            assert_eq!((gun.magnetic, gun.beam), (magnetic, None));
+        }
+    }
+
+    #[test]
+    fn a_promoted_magnetic_beam_keeps_the_socket_of_the_unit() {
+        let weapon = [("Damage", "1"), ("Range", "12"), ("IsMagBeam", "yes")];
+        let rows = sections(&[
+            ("VehicleTypes", &[("0", "Emitter")]),
+            (
+                "Emitter",
+                &[
+                    ("Primary", "Pull"),
+                    ("Secondary", "Shake"),
+                    ("ElitePrimary", "ElitePull"),
+                    ("PrimaryFireFLH", "85,0,130"),
+                    ("TurretOffset", "-100"),
+                ],
+            ),
+            ("Pull", &weapon),
+            ("Shake", &weapon),
+            ("ElitePull", &weapon),
+        ]);
+        let rules = Rules::new(&rows);
+        let unit = rules.get("Emitter").unwrap();
+        let abilities = rules.abilities(unit.index).unwrap();
+        let (_, _, first, second) = abilities
+            .elite_weapon_pack(unit.primary.as_ref(), unit.secondary.as_ref())
+            .unwrap();
+        assert!(first.magnetic && second.magnetic);
+        assert_eq!((first.mount.flh, first.mount.pivot), ([85, 0, 130], -100));
+        assert_eq!(
+            second.mount,
+            unit.secondary.as_ref().unwrap().ballistics.mount
+        );
     }
 
     #[test]

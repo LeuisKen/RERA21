@@ -245,32 +245,6 @@ pub(super) fn draw_control(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u
     }
 }
 
-/// An energized magnetic field has a luminous band between its moving
-/// endpoints. The wave is sampled across its width, never in the simulation.
-pub(super) fn draw_field(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u8; 3], age: u32) {
-    if !segment_may_show(a, b) || a == b { return; }
-    let steep = a.0.abs_diff(b.0) < a.1.abs_diff(b.1);
-    let axes = |(x,y)| if steep { (y,x) } else { (x,y) };
-    let (mut start, mut end) = (axes(a), axes(b));
-    if start.0 > end.0 { core::mem::swap(&mut start, &mut end); }
-    let (w,h) = axes((VIEW_W.min(c.w as i32), VIEW_H.min(c.h as i32)));
-    let dx = end.0 - start.0;
-    let dy = end.1 - start.1;
-    let radius = 1 + (beam_amplitude(age) * 15.0 / 208.0).round() as i32;
-    for x in start.0.max(0)..=end.0.min(w - 1) {
-        let center = start.1 + (dy * (x-start.0) + dx / 2).div_euclid(dx);
-        for y in (center-radius).max(0)..=(center+radius).min(h-1) {
-            let (sx,sy) = axes((x,y));
-            let i = (sy as usize * c.w + sx as usize) * 4;
-            let phi = (age.wrapping_add(x as u32) ^ y as u32) & 7;
-            let alpha = (160 + (radius-center.abs_diff(y) as i32) * 15) as u32 + phi * 5;
-            for (dst, src) in c.pixels[i..i+3].iter_mut().zip(rgb) {
-                *dst = ((u32::from(*dst) * (255 - alpha) + u32::from(src) * alpha) / 255) as u8;
-            }
-        }
-    }
-}
-
 /// Sample only a narrow band along the dominant axis. Additive falloff
 /// keeps terrain detail and lets rays brighten where they overlap.
 fn draw_laser(
