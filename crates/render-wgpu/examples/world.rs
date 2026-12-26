@@ -52,10 +52,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let eye = renderer.render(camera.view_projection(&view, aspect)?)?;
     assert!(rts != eye, "observer image did not change");
     for image in [&rts, &eye] {
-        assert!(
-            image.chunks_exact(4).any(|rgba| rgba != &image[..4]),
-            "empty frame"
-        );
+        let pixels = image.as_chunks::<4>().0;
+        assert!(pixels.iter().any(|rgba| *rgba != pixels[0]), "empty frame");
     }
     camera.return_to_rts();
     let back = renderer.render(camera.view_projection(&view, aspect)?)?;
