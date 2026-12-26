@@ -2954,22 +2954,16 @@ pub(super) fn parse_nonneg_minutes_ticks_900(raw: &str) -> Option<u32> {
 
     let frac_ticks = if frac_str.is_empty() {
         0u64
-    } else if frac_str.len() > 18 {
-        // Excess fractional digits: keep leading precision, ignore the tail.
-        let head = &frac_str[..18];
-        let frac: u64 = head.parse().ok()?;
-        let scale = 10u64.pow(18);
-        match frac.checked_mul(900) {
-            Some(n) => n / scale,
-            None => return Some(u32::MAX),
-        }
     } else {
-        let frac: u64 = frac_str.parse().ok()?;
-        let scale = 10u64.pow(frac_str.len() as u32);
-        match frac.checked_mul(900) {
-            Some(n) => n / scale,
-            None => return Some(u32::MAX),
-        }
+        // Excess fractional digits: keep leading precision, ignore the tail.
+        let head = if frac_str.len() > 18 {
+            &frac_str[..18]
+        } else {
+            frac_str
+        };
+        let frac: u64 = head.parse().ok()?;
+        let scale = 10u128.pow(head.len() as u32);
+        ((u128::from(frac) * 900) / scale) as u64
     };
 
     let total = whole_ticks.saturating_add(frac_ticks);
@@ -6561,6 +6555,20 @@ mod tests {
         assert_eq!(parse_nonneg_minutes_ticks_900("abc"), None);
         // Overflow saturates to u32::MAX (whole digits beyond safe range).
         assert_eq!(parse_nonneg_minutes_ticks_900("99999999"), Some(u32::MAX));
+
+        // Long fractional tails must not saturate when the value itself is small.
+        assert_eq!(
+            parse_nonneg_minutes_ticks_900("0.50000000000000000"),
+            Some(450)
+        );
+        assert_eq!(
+            parse_nonneg_minutes_ticks_900("1.250000000000000000"),
+            Some(1125)
+        );
+        assert_eq!(
+            parse_nonneg_minutes_ticks_900("0.5000000000000000000"),
+            Some(450)
+        );
 
         // Missing CombatDamage.C4Delay → Some(0) for C4 infantry.
         let missing = Rules::new(&sections(&[
