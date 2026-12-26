@@ -140,28 +140,31 @@ pub(crate) struct LoadingScreen {
     brief_origin: (i32, i32),
 }
 
+/// Blank picture in the logical size of the menus.
+fn logic_canvas() -> RefCell<Canvas> {
+    RefCell::new(Canvas {
+        labels: Default::default(),
+        w: LOGIC_W as usize,
+        h: LOGIC_H as usize,
+        pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
+    })
+}
+
 impl LoadingScreen {
     /// Resolve art, CSF strings, seats, and map preview once (never per frame).
     pub(crate) fn new(lib: &Library, cfg: &Config, menu: &super::Menu) -> Self {
-        let logic = RefCell::new(Canvas {
-            labels: Default::default(),
-            w: LOGIC_W as usize,
-            h: LOGIC_H as usize,
-            pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
-        });
         let csf = load_csf(lib, cfg.profile.as_str());
         let campaign = cfg.campaign || menu.maps.campaign;
         let map_label = menu.maps.display_label(campaign).to_string();
         let preview = menu.maps.preview(campaign).cloned();
 
         if campaign {
-            return Self::build_campaign(lib, cfg, logic, &csf, map_label, preview);
+            return Self::build_campaign(lib, cfg, &csf, map_label, preview);
         }
         let players = menu.maps.players(false).clamp(2, 8);
         Self::build_skirmish(
             lib,
             cfg,
-            logic,
             &csf,
             map_label,
             preview,
@@ -173,30 +176,15 @@ impl LoadingScreen {
     /// A save can be opened from a different map or directly from the battle.
     /// Never reuse the menu's last preview, seats, or map label in that case.
     pub(crate) fn from_save(lib: &Library, cfg: &Config) -> Self {
-        let logic = RefCell::new(Canvas {
-            labels: Default::default(),
-            w: LOGIC_W as usize,
-            h: LOGIC_H as usize,
-            pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
-        });
         let csf = load_csf(lib, &cfg.profile);
         let (preview, seats, title) = super::maps::load_preview(lib, &cfg.map, None);
         let label = super::battlefield_label(lib, cfg, &csf, title.as_deref());
         if cfg.campaign {
-            Self::build_campaign(lib, cfg, logic, &csf, label, preview)
+            Self::build_campaign(lib, cfg, &csf, label, preview)
         } else {
             let rules = super::setup::profile_rules(lib).unwrap_or_default();
             let palette = crate::art::SeatPalette::resolve(&rules);
-            Self::build_skirmish(
-                lib,
-                cfg,
-                logic,
-                &csf,
-                label,
-                preview,
-                seats.clamp(2, 8),
-                &palette,
-            )
+            Self::build_skirmish(lib, cfg, &csf, label, preview, seats.clamp(2, 8), &palette)
         }
     }
 
@@ -219,7 +207,6 @@ impl LoadingScreen {
     fn build_skirmish(
         lib: &Library,
         cfg: &Config,
-        logic: RefCell<Canvas>,
         csf: &HashMap<String, String>,
         map_label: String,
         preview: Option<Image>,
@@ -245,7 +232,7 @@ impl LoadingScreen {
         let seats = collect_seats(cfg, csf, players, palette, lib.local_player_name());
         Self {
             campaign: false,
-            logic,
+            logic: logic_canvas(),
             background,
             preview,
             map_label,
@@ -268,7 +255,6 @@ impl LoadingScreen {
     fn build_campaign(
         lib: &Library,
         cfg: &Config,
-        logic: RefCell<Canvas>,
         csf: &HashMap<String, String>,
         map_label: String,
         preview: Option<Image>,
@@ -293,7 +279,7 @@ impl LoadingScreen {
 
         Self {
             campaign: true,
-            logic,
+            logic: logic_canvas(),
             background: None,
             preview,
             map_label,
