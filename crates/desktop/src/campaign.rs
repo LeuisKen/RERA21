@@ -1020,10 +1020,10 @@ fn mobility_of_type(rules: Option<&Sections>, type_id: &str, fly_types: &HashSet
 }
 
 fn resolve_foundation(rules: Option<&Sections>, type_id: &str) -> (i32, i32) {
-    if let Some(raw) = rules_field(rules, type_id, "Foundation") {
-        if let Some(fh) = parse_foundation(raw) {
-            return fh;
-        }
+    if let Some(raw) = rules_field(rules, type_id, "Foundation")
+        && let Some(fh) = parse_foundation(raw)
+    {
+        return fh;
     }
     known_foundation(type_id)
 }

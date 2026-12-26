@@ -694,10 +694,10 @@ impl Art {
             if contacts.binary_search(&key).is_ok() {
                 return false;
             }
-            if let Some((id, lift)) = round.tracking {
-                if let Some(u) = unit(units, id).filter(|u| u.hp > 0) {
-                    round.aim = flight_origin(land, u.x, u.y, lift, u.air_height);
-                }
+            if let Some((id, lift)) = round.tracking
+                && let Some(u) = unit(units, id).filter(|u| u.hp > 0)
+            {
+                round.aim = flight_origin(land, u.x, u.y, lift, u.air_height);
             }
             round.progress_with_holds(now, batch.holds, |sample| match sample {
                 Trail::Line(segment) => self.effects.rounds.lines.push(segment),
@@ -989,10 +989,11 @@ impl Round {
                 if let Some(line) = self.plan.line {
                     line.connect(previous, self.at, tick, now, &mut emit);
                 }
-                if let Some((kind, delay)) = &self.plan.smoke {
-                    if self.elapsed < self.duration && self.elapsed % *delay == 0 {
-                        emit(Trail::Smoke(kind, project(self.at), tick, self.id));
-                    }
+                if let Some((kind, delay)) = &self.plan.smoke
+                    && self.elapsed < self.duration
+                    && self.elapsed.is_multiple_of(*delay)
+                {
+                    emit(Trail::Smoke(kind, project(self.at), tick, self.id));
                 }
             }
         }

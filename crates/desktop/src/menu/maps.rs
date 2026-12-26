@@ -828,10 +828,10 @@ pub(super) fn load_preview(
     let Ok(bytes) = lib.read(name) else {
         return (None, 0, None);
     };
-    if let Some(dialogs) = dialogs {
-        if let Some(rows) = super::setup::map_dialog(&bytes) {
-            dialogs.insert(name.to_owned(), rows);
-        }
+    if let Some(dialogs) = dialogs
+        && let Some(rows) = super::setup::map_dialog(&bytes)
+    {
+        dialogs.insert(name.to_owned(), rows);
     }
     let Ok((p, title)) = map::preview_with_name(&bytes) else {
         return (None, 0, None);
@@ -1227,10 +1227,10 @@ fn resolve_label(desc: &str, path: &str, csf: &HashMap<String, String>, campaign
         if let Some(text) = lookup_csf(csf, stripped) {
             return text;
         }
-        if !stripped.to_ascii_lowercase().starts_with("name:") {
-            if let Some(text) = lookup_csf(csf, &format!("Name:{stripped}")) {
-                return text;
-            }
+        if !stripped.to_ascii_lowercase().starts_with("name:")
+            && let Some(text) = lookup_csf(csf, &format!("Name:{stripped}"))
+        {
+            return text;
         }
         if raw.chars().any(|c| c.is_whitespace() || !c.is_ascii())
             || !raw
@@ -1260,10 +1260,10 @@ fn skirmish_fallback_label(path: &str, csf: &HashMap<String, String>) -> String 
 
 fn campaign_label(path: &str, profile: &str, csf: &HashMap<String, String>) -> String {
     let base = basename_display(path);
-    if let Some(key) = campaign_csf_key(&base, profile) {
-        if let Some(text) = lookup_csf(csf, &key) {
-            return text;
-        }
+    if let Some(key) = campaign_csf_key(&base, profile)
+        && let Some(text) = lookup_csf(csf, &key)
+    {
+        return text;
     }
     let stem = stem_of(path);
     if let Some(rest) = stem.strip_prefix("all") {
@@ -1504,10 +1504,13 @@ fn load_scroll_chrome(lib: &Library) -> (Image, Image, Image) {
 
 fn load_first_pcx(lib: &Library, names: &[&str], max_w: usize, max_h: usize) -> Option<Image> {
     for name in names {
-        if let Some(img) = load_pcx(lib, name) {
-            if img.w > 0 && img.h > 0 && img.w <= max_w && img.h <= max_h {
-                return Some(img);
-            }
+        if let Some(img) = load_pcx(lib, name)
+            && img.w > 0
+            && img.h > 0
+            && img.w <= max_w
+            && img.h <= max_h
+        {
+            return Some(img);
         }
     }
     None

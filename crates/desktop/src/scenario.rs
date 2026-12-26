@@ -263,10 +263,11 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         .unwrap_or_default();
     // AI definitions belong to the simulation. Keep them out of the sidebar,
     // art lookup and campaign trigger tables.
-    if req.skirmish_ai && !req.campaign {
-        if let Some(rules) = req.rules.as_mut() {
-            skirmish_ai::attach(lib, profile, &map_ini, rules);
-        }
+    if req.skirmish_ai
+        && !req.campaign
+        && let Some(rules) = req.rules.as_mut()
+    {
+        skirmish_ai::attach(lib, profile, &map_ini, rules);
     }
     let mut session = BattleSession::new();
     // Playable / height / facings bind inside start_native after reserve and before
@@ -1079,12 +1080,11 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
         if !name.is_empty() {
             used_names.insert(name);
         }
-        if is_safe_list_key(key) {
-            if let Ok(n) = key.trim().parse::<u64>() {
-                if n >= next_key {
-                    next_key = n.saturating_add(1);
-                }
-            }
+        if is_safe_list_key(key)
+            && let Ok(n) = key.trim().parse::<u64>()
+            && n >= next_key
+        {
+            next_key = n.saturating_add(1);
         }
     }
 
@@ -1128,12 +1128,11 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
 
         used_keys.insert(key_str.clone());
         used_names.insert(name_lower);
-        if is_safe_list_key(&key_str) {
-            if let Ok(assigned) = key_str.parse::<u64>() {
-                if assigned >= next_key {
-                    next_key = assigned.saturating_add(1);
-                }
-            }
+        if is_safe_list_key(&key_str)
+            && let Ok(assigned) = key_str.parse::<u64>()
+            && assigned >= next_key
+        {
+            next_key = assigned.saturating_add(1);
         }
         target.push((key_str, name.to_string()));
     }
@@ -1310,13 +1309,12 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
                 base_index.insert(lower, id.to_owned());
                 continue;
             };
-            if let Some(fields) = out.get_mut(key) {
-                if !fields
+            if let Some(fields) = out.get_mut(key)
+                && !fields
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("TechLevel"))
-                {
-                    fields.push(("TechLevel".into(), "-1".into()));
-                }
+            {
+                fields.push(("TechLevel".into(), "-1".into()));
             }
         }
         out.insert(name, entries);

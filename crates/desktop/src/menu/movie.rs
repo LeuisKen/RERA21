@@ -388,11 +388,11 @@ impl Session {
         let (orphan_tx, orphan_rx) = mpsc::sync_channel(FRAME_QUEUE);
         drop(orphan_tx);
         self.rx = orphan_rx;
-        if let Ok(mut slot) = self.child_slot.lock() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Ok(mut slot) = self.child_slot.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -518,11 +518,11 @@ fn decoder_loop<L: FrameLayout>(
             }
         }
     }
-    if let Ok(mut slot) = child_slot.lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    if let Ok(mut slot) = child_slot.lock()
+        && let Some(mut child) = slot.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -555,11 +555,11 @@ fn clip_decoder_once<L: FrameLayout>(
     if let Err(err) = result {
         let _ = err_tx.try_send(err);
     }
-    if let Ok(mut slot) = child_slot.lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    if let Ok(mut slot) = child_slot.lock()
+        && let Some(mut child) = slot.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -713,11 +713,11 @@ fn run_pass<L: FrameLayout>(
     // a stop right after spawn can deadlock: writer blocks on a full stdin pipe
     // while the child waits for stdout to be drained.
     drop(stdout);
-    if let Ok(mut slot) = child_slot.lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    if let Ok(mut slot) = child_slot.lock()
+        && let Some(mut child) = slot.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     let _ = writer.join();
     if let Some(t) = sound {
@@ -736,13 +736,13 @@ fn resolve_ffmpeg() -> Option<PathBuf> {
         }
     }
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ffmpeg_names() {
-                let candidate = dir.join(name);
-                if is_ffmpeg_bin(&candidate) {
-                    return Some(candidate);
-                }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in ffmpeg_names() {
+            let candidate = dir.join(name);
+            if is_ffmpeg_bin(&candidate) {
+                return Some(candidate);
             }
         }
     }

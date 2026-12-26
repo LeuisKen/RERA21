@@ -1326,10 +1326,10 @@ impl Art {
             && (self.cache_bytes + self.vehicle_layers.bytes + entry.bytes > CACHE_BYTE_LIMIT
                 || self.cache.len() >= CACHE_ENTRY_LIMIT)
         {
-            if let Some(old_key) = self.order.pop_front() {
-                if let Some(old) = self.cache.remove(&old_key) {
-                    self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
-                }
+            if let Some(old_key) = self.order.pop_front()
+                && let Some(old) = self.cache.remove(&old_key)
+            {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
             }
         }
         self.cache_bytes = self.cache_bytes.saturating_add(entry.bytes);
@@ -1424,8 +1424,9 @@ fn raster_vehicle_kit(
     // Single-part and clipped models are drawn in one pass. A rocking mount
     // depends on hull yaw and dimensions. Only the complete sprite cache has
     // both angles, so draw these parts together as well.
-    if kit.parts.len() > 1 && !yaw.incline.rocking() {
-        if let Some(sprite) = layers.composite(
+    if kit.parts.len() > 1
+        && !yaw.incline.rocking()
+        && let Some(sprite) = layers.composite(
             stem,
             &kit.parts,
             pal,
@@ -1434,9 +1435,9 @@ fn raster_vehicle_kit(
             yaw.mount,
             frame,
             yaw.incline,
-        ) {
-            return Some(sprite);
-        }
+        )
+    {
+        return Some(sprite);
     }
     rasterize_vxl(&kit.parts, pal, body_rad, yaw.mount, frame, yaw.incline)
         .map(voxel_layers::Plane::sprite)
@@ -1654,10 +1655,10 @@ fn rasterize_voxel_parts(
         let mut lit_normals = None;
         let mut extent = (f32::INFINITY, f32::NEG_INFINITY);
         for (si, section) in part.sections.iter().enumerate() {
-            if let VoxelPass::GroundProjection(index) = pass {
-                if part_index != 0 || si != index {
-                    continue;
-                }
+            if let VoxelPass::GroundProjection(index) = pass
+                && (part_index != 0 || si != index)
+            {
+                continue;
             }
             let mut mat = section_matrix(part, section, si, frame);
             if part.role == Role::Barrel && pitch != 0. {
@@ -2463,10 +2464,10 @@ fn pick_infantry_draw(
             pick_infantry_seq(seqs.ready, seqs.walk, seqs.panic, frame, panicked);
         return (seq, anim, used, None);
     }
-    if let Some((unit_id, still)) = idle {
-        if let Some((_, seq, anim, face)) = pick_idle_fidget(seqs, unit_id, still, idle_period) {
-            return (seq, anim, false, face);
-        }
+    if let Some((unit_id, still)) = idle
+        && let Some((_, seq, anim, face)) = pick_idle_fidget(seqs, unit_id, still, idle_period)
+    {
+        return (seq, anim, false, face);
     }
     (seqs.ready, 0, false, None)
 }
@@ -2840,10 +2841,10 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
         if !lib.has(name) {
             continue;
         }
-        if let Ok(bytes) = lib.read(name) {
-            if let Ok(ini) = Ini::parse(&bytes) {
-                return ini;
-            }
+        if let Ok(bytes) = lib.read(name)
+            && let Ok(ini) = Ini::parse(&bytes)
+        {
+            return ini;
         }
     }
     Ini::default()
@@ -2869,10 +2870,10 @@ fn load_unit_palette(lib: &Library, theater: &TheaterInfo) -> Option<Palette> {
         if !lib.has(name) {
             continue;
         }
-        if let Ok(bytes) = lib.read(name) {
-            if let Ok(pal) = Palette::parse(&bytes) {
-                return Some(pal);
-            }
+        if let Ok(bytes) = lib.read(name)
+            && let Ok(pal) = Palette::parse(&bytes)
+        {
+            return Some(pal);
         }
     }
     None
@@ -4907,11 +4908,11 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         );
         assert!(face == Some(1) || face == Some(5));
         // Two ticks share one SHP frame.
-        if let Some((_, seq_a, anim_a, _)) = pick_idle_fidget(seqs, unit, cool, period) {
-            if let Some((_, seq_b, anim_b, _)) = pick_idle_fidget(seqs, unit, cool + 1, period) {
-                assert_eq!(seq_a.start, seq_b.start);
-                assert_eq!(anim_a, anim_b);
-            }
+        if let Some((_, seq_a, anim_a, _)) = pick_idle_fidget(seqs, unit, cool, period)
+            && let Some((_, seq_b, anim_b, _)) = pick_idle_fidget(seqs, unit, cool + 1, period)
+        {
+            assert_eq!(seq_a.start, seq_b.start);
+            assert_eq!(anim_a, anim_b);
         }
         // Walk outranks idle.
         let (seq, anim, used, face) =

@@ -480,8 +480,8 @@ impl Art {
         posture: Option<(bool, u32)>,
         animation: rera21_match::battle::VehicleAnimation,
     ) -> Option<(&Image, i32, i32)> {
-        if pose.kind == KIND_INFANTRY {
-            if let Some(body) = windup
+        if pose.kind == KIND_INFANTRY
+            && let Some(body) = windup
                 .or_else(|| {
                     if pose.frame != 0 {
                         return None;
@@ -512,14 +512,13 @@ impl Art {
                         still,
                     )
                 })
-            {
-                // Different actors and repeated draws share the same SHP frame.
-                self.key_buf.clear();
-                self.key_buf.push_str(tid.trim());
-                self.key_buf.make_ascii_uppercase();
-                let _ = write!(self.key_buf, "|fire|{}|{body}", pose.owner.sprite_key());
-                return self.cached_pose(lib, tid, pose, Some(body));
-            }
+        {
+            // Different actors and repeated draws share the same SHP frame.
+            self.key_buf.clear();
+            self.key_buf.push_str(tid.trim());
+            self.key_buf.make_ascii_uppercase();
+            let _ = write!(self.key_buf, "|fire|{}|{body}", pose.owner.sprite_key());
+            return self.cached_pose(lib, tid, pose, Some(body));
         }
         self.sprite_pose_at(lib, tid, pose, Some((id, now, animation)))
     }

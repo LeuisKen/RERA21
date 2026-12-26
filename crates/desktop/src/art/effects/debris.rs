@@ -1079,7 +1079,7 @@ mod tests {
                 );
                 visible += usize::from(slots[index] != "D");
                 let m = profile.materials[index];
-                if m.trailer.name[0] != 0 && now % m.interval == 0 {
+                if m.trailer.name[0] != 0 && now.is_multiple_of(m.interval) {
                     art.note_fragment_effect(
                         &lib,
                         &land,

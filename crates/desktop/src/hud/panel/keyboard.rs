@@ -221,12 +221,10 @@ impl Keys {
             }
             text(c, &row.label, 578, y + 1, width);
         }
-        if scrolling {
-            if let Some(img) = &g.arrow {
-                c.blit(img, 760, 469);
-                if let Some(up) = &g.up {
-                    c.blit(up, 760, 315);
-                }
+        if scrolling && let Some(img) = &g.arrow {
+            c.blit(img, 760, 469);
+            if let Some(up) = &g.up {
+                c.blit(up, 760, 315);
             }
         }
         if let Some(row) = self.selected.and_then(|i| self.rows.get(i)) {

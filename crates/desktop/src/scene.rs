@@ -755,27 +755,28 @@ fn draw_units<'a>(
                 let shape = art.building_shape(type_id);
                 art.pips.draw_building_rear(c, (pose.x, pose.y), shape);
             }
-            if let Some(&plan) = door_plans.get(&unit.id) {
-                if !type_id.is_empty() && !is_synthetic(type_id) {
-                    drew = door::blit_factory_door_sandwich(
-                        c,
-                        lib,
-                        art,
-                        &mut walls,
-                        door::DoorBlit {
-                            light,
-                            land,
-                            units: snap.units,
-                            poses,
-                            session,
-                            factory: unit,
-                            factory_pose: pose,
-                            type_id,
-                            plan,
-                            tick: snap.tick,
-                        },
-                    );
-                }
+            if let Some(&plan) = door_plans.get(&unit.id)
+                && !type_id.is_empty()
+                && !is_synthetic(type_id)
+            {
+                drew = door::blit_factory_door_sandwich(
+                    c,
+                    lib,
+                    art,
+                    &mut walls,
+                    door::DoorBlit {
+                        light,
+                        land,
+                        units: snap.units,
+                        poses,
+                        session,
+                        factory: unit,
+                        factory_pose: pose,
+                        type_id,
+                        plan,
+                        tick: snap.tick,
+                    },
+                );
             }
         }
         if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
@@ -1545,17 +1546,17 @@ fn unit_sprite<'a>(
         let owner = art.unit_owner(session, unit);
         let buildup = unit_buildup(session, unit);
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
-        if buildup.is_none() {
-            if let Some((_, elapsed)) = door::unit_factory_delivery(session, unit) {
-                let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
-                if let Some(age) = door::door_age(roof, elapsed) {
-                    let time = (Playback::of(tick, unit.id), age);
-                    if art
-                        .factory_door(lib, type_id, owner, damaged, time, true, roof)
-                        .is_some()
-                    {
-                        return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
-                    }
+        if buildup.is_none()
+            && let Some((_, elapsed)) = door::unit_factory_delivery(session, unit)
+        {
+            let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
+            if let Some(age) = door::door_age(roof, elapsed) {
+                let time = (Playback::of(tick, unit.id), age);
+                if art
+                    .factory_door(lib, type_id, owner, damaged, time, true, roof)
+                    .is_some()
+                {
+                    return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
                 }
             }
         }
@@ -2062,10 +2063,10 @@ fn unit_foundation(
     catalog: &[Card],
     session: Option<&BattleSession>,
 ) -> (i32, i32) {
-    if let Some(session) = session {
-        if let Some((w, h)) = session.structure_size(unit.id) {
-            return (w.max(1), h.max(1));
-        }
+    if let Some(session) = session
+        && let Some((w, h)) = session.structure_size(unit.id)
+    {
+        return (w.max(1), h.max(1));
     }
     let tid = unit
         .type_id

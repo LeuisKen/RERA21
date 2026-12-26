@@ -250,21 +250,21 @@ impl Skin {
         }
 
         // Transition only: full `sdwrntmp` barrier at rail origin (not the 92×53 warn crop).
-        if let Some(frame) = nav.preview_anim_frame {
-            if let Some(img) = self.sdwrntmp.get(frame) {
-                blit_abs(
-                    c,
-                    img,
-                    SrcRect {
-                        x: 0,
-                        y: 0,
-                        w: PREVIEW_TMP_W.min(img.w as i32),
-                        h: PREVIEW_TMP_H.min(img.h as i32),
-                    },
-                    RAIL_X,
-                    0,
-                );
-            }
+        if let Some(frame) = nav.preview_anim_frame
+            && let Some(img) = self.sdwrntmp.get(frame)
+        {
+            blit_abs(
+                c,
+                img,
+                SrcRect {
+                    x: 0,
+                    y: 0,
+                    w: PREVIEW_TMP_W.min(img.w as i32),
+                    h: PREVIEW_TMP_H.min(img.h as i32),
+                },
+                RAIL_X,
+                0,
+            );
         }
 
         if warn_pages && nav.preview_anim_frame.is_none() && !self.sdwrnanm.is_empty() {

@@ -316,19 +316,19 @@ impl Art {
             let x = 556 + event.origin.0 - cam.0;
             let y = 480 + event.origin.1 - cam.1;
             let mut active = false;
-            if let Some(clip) = &event.anim {
-                if let Some(index) = clip.index(cel_age, false) {
-                    paint_at(
-                        canvas,
-                        &mut fx.drawn,
-                        clip,
-                        event.target,
-                        index,
-                        (x, y),
-                        Some((light, event.cell)),
-                    );
-                    active = true;
-                }
+            if let Some(clip) = &event.anim
+                && let Some(index) = clip.index(cel_age, false)
+            {
+                paint_at(
+                    canvas,
+                    &mut fx.drawn,
+                    clip,
+                    event.target,
+                    index,
+                    (x, y),
+                    Some((light, event.cell)),
+                );
+                active = true;
             }
             if let Some(level) = event.brightness.and_then(|b| pulse(b, age)) {
                 let radius = i32::from(level) * 2 + 1;

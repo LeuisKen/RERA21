@@ -1027,21 +1027,21 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
 fn assign_color(cfg: &mut Config, row: usize, color: u8, n: usize) {
     // TODO(compat): occupied-color swap is a partial stand-in. Full replacement
     // needs taken-color option filtering plus the recorded swap/pick rules.
-    if color < 8 {
-        if let Some(other) = find_color_owner(cfg, color, row, n) {
-            let prev = cfg.setup.rows[row].color;
-            cfg.setup.rows[other].color = prev;
-        }
+    if color < 8
+        && let Some(other) = find_color_owner(cfg, color, row, n)
+    {
+        let prev = cfg.setup.rows[row].color;
+        cfg.setup.rows[other].color = prev;
     }
     cfg.setup.rows[row].color = color;
 }
 
 fn assign_start(cfg: &mut Config, row: usize, start: u8, n: usize) {
-    if start > 0 {
-        if let Some(other) = find_start_owner(cfg, start, row, n) {
-            let prev = cfg.setup.rows[row].start;
-            cfg.setup.rows[other].start = prev;
-        }
+    if start > 0
+        && let Some(other) = find_start_owner(cfg, start, row, n)
+    {
+        let prev = cfg.setup.rows[row].start;
+        cfg.setup.rows[other].start = prev;
     }
     cfg.setup.rows[row].start = start;
 }

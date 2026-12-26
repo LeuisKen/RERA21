@@ -677,10 +677,10 @@ impl Art {
                 use std::fmt::Write;
                 let (id, yaw, age) = mount.unwrap_or_default();
                 let mut travel = [0, 0];
-                if let Some(&(start, _)) = self.recoil.0.get(&id) {
-                    if let Some(age) = tick.checked_sub(start) {
-                        travel = layer.recoil.map(|stroke| stroke.shift(age));
-                    }
+                if let Some(&(start, _)) = self.recoil.0.get(&id)
+                    && let Some(age) = tick.checked_sub(start)
+                {
+                    travel = layer.recoil.map(|stroke| stroke.shift(age));
                 }
                 let pose = layer.pose(yaw, age, travel);
                 let _ = write!(
@@ -1033,12 +1033,12 @@ fn render_building(
     });
 
     for layer in &plan.overlays {
-        if layer.key == "IdleAnim" {
-            if let Some(blit) = prod_pending.take() {
-                // Delivery replaces Idle; Active layers stay.
-                parts.push(blit);
-                continue;
-            }
+        if layer.key == "IdleAnim"
+            && let Some(blit) = prod_pending.take()
+        {
+            // Delivery replaces Idle; Active layers stay.
+            parts.push(blit);
+            continue;
         }
         let v = overlay_draw_variant(layer, damaged, occupied);
         let Some(frame) = clock.frame(layer, v) else {
@@ -1094,8 +1094,8 @@ fn render_building(
             });
         }
     }
-    if let Some((layer, v, frame)) = special {
-        if let Some(blit) = cached_layer_blit(
+    if let Some((layer, v, frame)) = special
+        && let Some(blit) = cached_layer_blit(
             art,
             lib,
             &v.shp,
@@ -1106,14 +1106,14 @@ fn render_building(
             layer.x,
             layer.y,
             v.normal_light,
-        ) {
-            parts.push(blit.animation(layer, v));
-        }
+        )
+    {
+        parts.push(blit.animation(layer, v));
     }
-    if let Some((layer, pose)) = turret {
-        if let Some(blit) = layer.blit(art, lib, side, team, pose) {
-            parts.push(blit);
-        }
+    if let Some((layer, pose)) = turret
+        && let Some(blit) = layer.blit(art, lib, side, team, pose)
+    {
+        parts.push(blit);
     }
 
     Some(composite_structure(parts, art, plan))
@@ -1840,10 +1840,10 @@ fn resolve_bib_image_stem(art_ini: &Ini, authored: &str) -> String {
 
 fn strip_shape_ext(name: &str) -> String {
     let name = name.trim();
-    if let Some((stem, ext)) = name.rsplit_once('.') {
-        if ext.eq_ignore_ascii_case("shp") || ext.eq_ignore_ascii_case("vxl") {
-            return stem.to_string();
-        }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && (ext.eq_ignore_ascii_case("shp") || ext.eq_ignore_ascii_case("vxl"))
+    {
+        return stem.to_string();
     }
     name.to_string()
 }

@@ -314,10 +314,10 @@ impl Pips {
         if (style.scale == Scale::None && !style.spawner) || !session.can_view_capacity(unit.side) {
             return;
         }
-        if style.spawner {
-            if let Some((docked, capacity)) = session.docked_aircraft(unit.id) {
-                self.draw_row(canvas, at, capacity, std::iter::repeat_n(GREEN, docked));
-            }
+        if style.spawner
+            && let Some((docked, capacity)) = session.docked_aircraft(unit.id)
+        {
+            self.draw_row(canvas, at, capacity, std::iter::repeat_n(GREEN, docked));
         }
         match style.scale {
             Scale::None | Scale::Absorbed(_) => {}

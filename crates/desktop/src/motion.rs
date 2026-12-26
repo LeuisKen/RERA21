@@ -484,10 +484,10 @@ impl Motion {
     /// veteran/elite glow. Identical `flash_until` does not replay; in-flight pulses
     /// of the same kind do not reset. Skip-frame safe via absolute start tick.
     fn sync_flash(track: &mut Track, tick: u32, unit: &UnitDto) {
-        if let Some(start) = track.flash_start {
-            if flash_finished(start, tick) {
-                track.flash_start = None;
-            }
+        if let Some(start) = track.flash_start
+            && flash_finished(start, tick)
+        {
+            track.flash_start = None;
         }
         if track.flash_start.is_some() {
             // Running: remember a later exclusive end without restarting the play.

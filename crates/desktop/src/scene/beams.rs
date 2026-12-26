@@ -212,13 +212,12 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
     let mut prev: Option<(i32, i32)> = None;
     beam_for_each_wave_point(source, target, amplitude, |x, y, z| {
         let screen = world_to_screen(cam, beam_world3_to_iso(x, y, z));
-        if let Some((px, py)) = prev {
-            if in_battlefield(px, py)
+        if let Some((px, py)) = prev
+            && (in_battlefield(px, py)
                 || in_battlefield(screen.0, screen.1)
-                || segment_may_show((px, py), screen)
-            {
-                draw_line(c, px, py, screen.0, screen.1, color);
-            }
+                || segment_may_show((px, py), screen))
+        {
+            draw_line(c, px, py, screen.0, screen.1, color);
         }
         prev = Some(screen);
     });

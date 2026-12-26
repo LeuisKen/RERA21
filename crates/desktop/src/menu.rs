@@ -593,10 +593,10 @@ impl Menu {
             "up" => {
                 let mut start = false;
                 if self.press_rail {
-                    if let (Some(down_row), Some(up_row)) = (self.press_row, rail_row_at(lx, ly)) {
-                        if down_row == up_row {
-                            start = self.activate_row(down_row, cfg, lib);
-                        }
+                    if let (Some(down_row), Some(up_row)) = (self.press_row, rail_row_at(lx, ly))
+                        && down_row == up_row
+                    {
+                        start = self.activate_row(down_row, cfg, lib);
                     }
                 } else if self.page == "setup" {
                     let players = self.maps.players(false).max(2);

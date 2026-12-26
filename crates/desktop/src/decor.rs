@@ -1392,10 +1392,10 @@ impl Decor {
                 {
                     continue;
                 }
-                if let Some(&shadow_id) = layer.shadows.get(rel) {
-                    if shadow_id < self.frames.len() {
-                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
-                    }
+                if let Some(&shadow_id) = layer.shadows.get(rel)
+                    && shadow_id < self.frames.len()
+                {
+                    blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
                 }
                 match body_gain {
                     Some(gain) if !layer.normal_light => c.blit_gain(frame, ldx, ldy, gain),
@@ -1596,10 +1596,10 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
         if !lib.has(name) {
             continue;
         }
-        if let Ok(bytes) = lib.read(name) {
-            if let Ok(ini) = Ini::parse(&bytes) {
-                return ini;
-            }
+        if let Ok(bytes) = lib.read(name)
+            && let Ok(ini) = Ini::parse(&bytes)
+        {
+            return ini;
         }
     }
     Ini::default()

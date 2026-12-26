@@ -602,10 +602,10 @@ pub(super) fn techno_display_name(
     if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "Name") {
         return hit;
     }
-    if let Some(csf) = csf {
-        if let Some(hit) = lookup_csf(csf, &format!("Name:{id}")) {
-            return hit;
-        }
+    if let Some(csf) = csf
+        && let Some(hit) = lookup_csf(csf, &format!("Name:{id}"))
+    {
+        return hit;
     }
     String::new()
 }

@@ -223,46 +223,45 @@ pub(super) fn blit_factory_door_sandwich(
     );
     walls.register(under, at, lift);
 
-    if ctx.plan.paint_vehicle {
-        if let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id) {
-            if let Some(vehicle) = unit_by_id(ctx.units, ctx.plan.vehicle_id) {
-                let vtype = unit_type_id_ref(vehicle);
-                if !vtype.is_empty() && !is_synthetic(vtype) {
-                    let sprite = if roof {
-                        // Use the flight controller's live yaw and HVA phase during the lift.
-                        super::unit_sprite(
-                            lib,
-                            art,
-                            vehicle,
-                            vpose,
-                            ctx.poses,
-                            ctx.tick,
-                            ctx.session,
-                            vtype,
-                            None,
-                        )
-                    } else {
-                        art.sprite(
-                            lib,
-                            vtype,
-                            vehicle.kind,
-                            art.unit_owner(ctx.session, vehicle),
-                            FACTORY_EXIT_FACING,
-                            vpose.frame,
-                            unit_turret_yaw(ctx.session, vehicle),
-                        )
-                    };
-                    if let Some((img, ox, oy)) = sprite {
-                        c.blit_gain(
-                            img,
-                            vpose.x + ox,
-                            vpose.y + oy,
-                            light.body(ctx.land, vehicle, vpose.flash_q8),
-                        );
-                    } else {
-                        note_missing(vtype);
-                    }
-                }
+    if ctx.plan.paint_vehicle
+        && let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id)
+        && let Some(vehicle) = unit_by_id(ctx.units, ctx.plan.vehicle_id)
+    {
+        let vtype = unit_type_id_ref(vehicle);
+        if !vtype.is_empty() && !is_synthetic(vtype) {
+            let sprite = if roof {
+                // Use the flight controller's live yaw and HVA phase during the lift.
+                super::unit_sprite(
+                    lib,
+                    art,
+                    vehicle,
+                    vpose,
+                    ctx.poses,
+                    ctx.tick,
+                    ctx.session,
+                    vtype,
+                    None,
+                )
+            } else {
+                art.sprite(
+                    lib,
+                    vtype,
+                    vehicle.kind,
+                    art.unit_owner(ctx.session, vehicle),
+                    FACTORY_EXIT_FACING,
+                    vpose.frame,
+                    unit_turret_yaw(ctx.session, vehicle),
+                )
+            };
+            if let Some((img, ox, oy)) = sprite {
+                c.blit_gain(
+                    img,
+                    vpose.x + ox,
+                    vpose.y + oy,
+                    light.body(ctx.land, vehicle, vpose.flash_q8),
+                );
+            } else {
+                note_missing(vtype);
             }
         }
     }

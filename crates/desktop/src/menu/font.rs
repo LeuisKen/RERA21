@@ -1053,10 +1053,10 @@ fn blend_pixel(c: &mut Canvas, x: usize, y: usize, color: [u8; 4], cover: u8) {
 }
 
 fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
-    if let Ok(path) = std::env::var("RERA21_FONT") {
-        if let Some(pair) = read_face(&path) {
-            return Some(pair);
-        }
+    if let Ok(path) = std::env::var("RERA21_FONT")
+        && let Some(pair) = read_face(&path)
+    {
+        return Some(pair);
     }
     #[cfg(target_os = "macos")]
     if let Some(pair) = system_regular() {

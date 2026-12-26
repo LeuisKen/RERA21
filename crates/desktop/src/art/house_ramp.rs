@@ -150,14 +150,13 @@ impl Art {
                     self.house_palettes.push(pal);
                     self.house_palettes.len() - 1
                 });
-            if local {
-                if let (Some(light), Some(text)) = (super::house_light(hsv), message_rgb(hsv)) {
-                    self.local_house = Some(LocalHouse {
-                        paint: Paint(idx),
-                        light,
-                        text,
-                    });
-                }
+            if local && let (Some(light), Some(text)) = (super::house_light(hsv), message_rgb(hsv))
+            {
+                self.local_house = Some(LocalHouse {
+                    paint: Paint(idx),
+                    light,
+                    text,
+                });
             }
             let Some(slot) = slot else { continue };
             if self.campaign_paints.len() <= slot {

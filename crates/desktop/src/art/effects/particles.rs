@@ -587,10 +587,10 @@ impl Art {
                 continue;
             };
             let behavior = self.rules.get(system, "BehavesLike").unwrap_or("").trim();
-            if behavior.eq_ignore_ascii_case("Spark") {
-                if let Some(style) = SparkStyle::read(&self.rules, system, kind) {
-                    plan.sparks.push(Rc::new(style));
-                }
+            if behavior.eq_ignore_ascii_case("Spark")
+                && let Some(style) = SparkStyle::read(&self.rules, system, kind)
+            {
+                plan.sparks.push(Rc::new(style));
             }
         }
         (!plan.sparks.is_empty()).then_some(plan)

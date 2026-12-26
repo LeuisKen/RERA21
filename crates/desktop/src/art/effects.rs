@@ -398,12 +398,11 @@ fn paint_frame(
         return;
     };
     // Skip cold offscreen frames before allocating palettes or decoding pixels.
-    if slot.get().is_none() {
-        if let Some(&[l, t, r, b]) = clip.bounds.get(frame) {
-            if x + l >= 1112 || y + t >= 960 || x + r <= 0 || y + b <= 0 {
-                return;
-            }
-        }
+    if slot.get().is_none()
+        && let Some(&[l, t, r, b]) = clip.bounds.get(frame)
+        && (x + l >= 1112 || y + t >= 960 || x + r <= 0 || y + b <= 0)
+    {
+        return;
     }
     let Some(cel) = slot.get_or_init(|| clip.decode(frame)) else {
         return;

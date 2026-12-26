@@ -2241,17 +2241,15 @@ impl Game {
                     self.pending_order_tick = Some(tick);
                 }
                 // After Move succeeds and before the next Step: store assigned cells.
-                if moving {
-                    if let Some(session) = self.session.as_ref() {
-                        let stamp = self.target_lines.remember_moves(session);
-                        if stamp.is_some() {
-                            self.pending_order_tick = Some(tick);
-                        }
-                        if let (Some(inputs), Some(stamp), Some(released)) =
-                            (self.move_inputs.as_mut(), stamp, input_at)
-                        {
-                            inputs.record(stamp, released);
-                        }
+                if moving && let Some(session) = self.session.as_ref() {
+                    let stamp = self.target_lines.remember_moves(session);
+                    if stamp.is_some() {
+                        self.pending_order_tick = Some(tick);
+                    }
+                    if let (Some(inputs), Some(stamp), Some(released)) =
+                        (self.move_inputs.as_mut(), stamp, input_at)
+                    {
+                        inputs.record(stamp, released);
                     }
                 }
                 // Local harvest frame deltas → decor (click / step success; no full rescan).

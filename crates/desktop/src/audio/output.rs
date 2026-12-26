@@ -229,10 +229,10 @@ impl Output {
             .spawn(move || pump(mixer, rx, sink))
             .map_err(|e| eprintln!("Audio worker: {e}"))
             .ok();
-        if let Some(d) = &device {
-            if let Err(e) = d.stream.play() {
-                eprintln!("Audio output: {e}");
-            }
+        if let Some(d) = &device
+            && let Err(e) = d.stream.play()
+        {
+            eprintln!("Audio output: {e}");
         }
         Self {
             effects: EffectClock::default(),
