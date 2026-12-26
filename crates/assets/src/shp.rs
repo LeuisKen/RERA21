@@ -25,6 +25,7 @@ struct FrameHeader {
     height: usize,
     compression: u8,
     data_offset: usize,
+    tint: [u8; 3],
 }
 
 /// Parsed sheet; pixel payloads are decoded on demand.
@@ -96,6 +97,11 @@ impl<'a> Shp<'a> {
             .map(|f| (f.x, f.y, f.width, f.height))
     }
 
+    /// Colour that stands for the whole frame on a small map.
+    pub fn frame_tint(&self, index: usize) -> Option<[u8; 3]> {
+        self.frames.get(index).map(|f| f.tint)
+    }
+
     pub fn frame(&self, index: usize) -> Result<Frame, String> {
         let header = self
             .frames
@@ -113,6 +119,7 @@ impl<'a> Shp<'a> {
             height,
             compression,
             data_offset,
+            ..
         } = header;
 
         if width == 0 || height == 0 {
@@ -182,6 +189,10 @@ fn read_frame_header(data: &[u8], at: usize) -> Result<FrameHeader, String> {
     let compression = *data
         .get(at + 8)
         .ok_or_else(|| "shp truncated frame header".to_string())?;
+    let tint = data
+        .get(at + 12..at + 15)
+        .and_then(|rgb| rgb.try_into().ok())
+        .ok_or_else(|| "shp truncated frame header".to_string())?;
     let data_offset = read_i32(data, at + 20)?;
     if data_offset < 0 {
         return Err("shp negative frame data offset".into());
@@ -193,6 +204,7 @@ fn read_frame_header(data: &[u8], at: usize) -> Result<FrameHeader, String> {
         height,
         compression,
         data_offset: data_offset as usize,
+        tint,
     })
 }
 
@@ -387,6 +399,18 @@ mod tests {
         assert!(Shp::sheet_info(&header, len - 1).is_err());
         assert!(Shp::sheet_info(&header[..7], len).is_err());
         assert!(Shp::parse(&header).is_err());
+    }
+
+    #[test]
+    fn frame_tint_is_read_without_decoding_pixels() {
+        let mut bytes = Vec::new();
+        file_header(&mut bytes, 4, 4, 1);
+        // The payload offset points beyond the file.
+        push_frame_header(&mut bytes, 0, 0, 2, 2, 1, 9999);
+        bytes[FILE_HEADER_LEN + 12..FILE_HEADER_LEN + 15].copy_from_slice(&[90, 80, 70]);
+        let shp = Shp::parse(&bytes).expect("parse");
+        assert_eq!(shp.frame_tint(0), Some([90, 80, 70]));
+        assert_eq!(shp.frame_tint(1), None);
     }
 
     #[test]

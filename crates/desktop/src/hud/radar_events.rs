@@ -1,10 +1,12 @@
 //! Mission cue 55 (CreateRadarEvent) consumer for the sidebar radar.
 //!
 //! Mirrors verified cue→type conversion, near-duplicate suppression, lifetime,
-//! and visibility/color display gates. Canvas markers use rule colors on the
-//! existing radar plate; full ping scale/rotation is not ported yet.
+//! and visibility/color display gates. A turning frame marks a visible event.
 
+use crate::canvas::Image;
+use crate::terrain::radar::Radar;
 use rera21_assets::ini::Ini;
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 /// Mission presentation cue kind for CreateRadarEvent.
 pub const CUE_RADAR_EVENT: u32 = 55;
@@ -13,12 +15,16 @@ const EVENT_TYPE_MAX: u8 = 16;
 const EVENT_TYPE_COUNT: usize = (EVENT_TYPE_MAX as usize) + 1;
 
 /// Active radar alert held for suppression / display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ActiveRadarEvent {
     pub event_type: u8,
     pub x: i32,
     pub y: i32,
     pub start_tick: u32,
+    /// Frame on the small map. It follows from the other fields, so a saved
+    /// game leaves it out.
+    #[serde(skip)]
+    ping: Option<Ping>,
 }
 
 impl ActiveRadarEvent {
@@ -27,16 +33,27 @@ impl ActiveRadarEvent {
         let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
         self.event_type <= EVENT_TYPE_MAX && cells.contains(&self.x) && cells.contains(&self.y)
     }
+
+    /// Whether `length` steps have not yet passed. They count from the moment
+    /// the frame around the event comes to rest.
+    fn within(&self, length: u32, tick: u32) -> bool {
+        match self.ping {
+            Some(ping) => ping
+                .settled
+                .is_none_or(|at| tick.saturating_sub(at) < length),
+            None => tick.saturating_sub(self.start_tick) < length,
+        }
+    }
 }
 
 /// Marker ready to paint on the live radar plate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadarEventMarker {
     pub x: i32,
     pub y: i32,
     pub high: [u8; 4],
     pub low: [u8; 4],
-    pub start_tick: u32,
+    ping: Option<Ping>,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +75,7 @@ pub struct RadarEventState {
     classic_visibility: [Option<u32>; EVENT_TYPE_COUNT],
     classic_duration: [Option<u32>; EVENT_TYPE_COUNT],
     last_tick: u32,
+    rules: PingRules,
 }
 
 impl Default for RadarEventState {
@@ -69,6 +87,7 @@ impl Default for RadarEventState {
             classic_visibility: [None; EVENT_TYPE_COUNT],
             classic_duration: [None; EVENT_TYPE_COUNT],
             last_tick: 0,
+            rules: PingRules::default(),
         }
     }
 }
@@ -92,6 +111,19 @@ impl RadarEventState {
             rules.get("General", "RadarEventDurations"),
             &mut self.classic_duration,
         );
+        let number = |key, default| {
+            rules
+                .get("General", key)
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
+        };
+        let default = PingRules::default();
+        self.rules = PingRules {
+            radius: number("RadarEventMinRadius", default.radius),
+            speed: number("RadarEventSpeed", default.speed),
+            turn: number("RadarEventRotationSpeed", default.turn),
+            fade: number("RadarEventColorSpeed", default.fade),
+        };
     }
 
     pub fn clear(&mut self) {
@@ -165,8 +197,35 @@ impl RadarEventState {
             x,
             y,
             start_tick: tick,
+            ping: None,
         });
         true
+    }
+
+    /// Move the frames to the given step. A new frame starts at the farthest
+    /// border of the small map.
+    pub(super) fn animate(&mut self, radar: &Radar, tick: u32) {
+        let (w, h) = (radar.plate().w as i32, radar.plate().h as i32);
+        for event in &mut self.events {
+            let ping = event.ping.get_or_insert_with(|| {
+                let (x, y) = radar.point(event.x * 256, event.y * 256);
+                Ping::new(
+                    &self.rules,
+                    x.max(y).max(w - x).max(h - y),
+                    event.start_tick,
+                )
+            });
+            ping.advance(&self.rules, tick);
+        }
+    }
+
+    pub(super) fn draw(&self, picture: &mut Image, radar: &Radar, tick: u32) {
+        self.for_each_visible_marker(tick, |marker| {
+            if let Some(ping) = &marker.ping {
+                let at = radar.point(marker.x * 256, marker.y * 256);
+                ping.draw(picture, at, marker.high, marker.low);
+            }
+        });
     }
 
     /// Remove events past their lifetime.
@@ -182,12 +241,12 @@ impl RadarEventState {
         } = self;
         events.retain(|e| {
             let duration = duration_for(*uses_yuri, classic_duration, e.event_type);
-            tick.saturating_sub(e.start_tick) < duration
+            e.within(duration, tick)
         });
     }
 
-    /// True if any marker would paint at `tick` (no allocation).
-    pub fn has_visible_marker(&self, tick: u32) -> bool {
+    #[cfg(test)]
+    fn has_visible_marker(&self, tick: u32) -> bool {
         self.events
             .iter()
             .any(|e| self.marker_if_visible(e, tick).is_some())
@@ -195,8 +254,6 @@ impl RadarEventState {
 
     /// Production path: visit visible markers without allocating a Vec.
     ///
-    /// `start_tick` gate matches visibility: age `>= visibility` hides; age
-    /// `< duration` keeps the event alive until [`Self::expire`].
     pub fn for_each_visible_marker(&self, tick: u32, mut visit: impl FnMut(RadarEventMarker)) {
         for e in &self.events {
             if let Some(marker) = self.marker_if_visible(e, tick) {
@@ -219,7 +276,7 @@ impl RadarEventState {
         if visibility == 0 {
             return None;
         }
-        if tick.saturating_sub(e.start_tick) >= visibility {
+        if !e.within(visibility, tick) {
             return None;
         }
         let (high, low) = self.event_marker_colors(e.event_type)?;
@@ -228,7 +285,7 @@ impl RadarEventState {
             y: e.y,
             high: rgb_u32(high),
             low: rgb_u32(low),
-            start_tick: e.start_tick,
+            ping: e.ping,
         })
     }
 
@@ -532,22 +589,217 @@ fn yuri_rule(event_type: u8) -> Option<EventRule> {
         .map(|(_, r)| *r)
 }
 
-/// Flash high/low by age so the plate shows a rule-colored ping without fake art.
-///
-/// TODO(compat): replace with MinimapPing scale/rotation/color-lerp once eventSpeed /
-/// eventMinRadius / eventRotationSpeed / eventColorSpeed drive the canvas path.
-pub fn marker_flash_color(marker: &RadarEventMarker, tick: u32) -> [u8; 4] {
-    let age = tick.saturating_sub(marker.start_tick);
-    if (age / 4) % 2 == 0 {
-        marker.high
-    } else {
-        marker.low
+/// How the frame around an event moves, from `[General]`.
+#[derive(Clone, Copy, Debug)]
+struct PingRules {
+    /// Smallest distance of a corner from the event, in pixels.
+    radius: f32,
+    /// Pixels per step by which the frame closes in.
+    speed: f32,
+    /// Radians per step.
+    turn: f32,
+    /// Share of the way between the two colours per step.
+    fade: f32,
+}
+
+impl Default for PingRules {
+    fn default() -> Self {
+        Self {
+            radius: 5.0,
+            speed: 1.0,
+            turn: 0.1,
+            fade: 0.05,
+        }
+    }
+}
+
+/// A square that closes in on the event while it turns, slows down, and stops
+/// with level sides. The time an event stays visible starts when it stops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ping {
+    radius: f32,
+    angle: f32,
+    turn: f32,
+    shade: f32,
+    fade: f32,
+    /// Step this state belongs to.
+    tick: u32,
+    settled: Option<u32>,
+}
+
+impl Ping {
+    fn new(rules: &PingRules, radius: i32, tick: u32) -> Self {
+        Self {
+            radius: radius as f32,
+            angle: FRAC_PI_4,
+            turn: rules.turn,
+            shade: 0.0,
+            fade: rules.fade,
+            tick,
+            settled: None,
+        }
+    }
+
+    fn advance(&mut self, rules: &PingRules, tick: u32) {
+        while self.tick < tick {
+            self.tick += 1;
+            self.radius = (self.radius - rules.speed).max(rules.radius);
+            if self.settled.is_none() {
+                // Angle since the sides were last level.
+                let past = (self.angle + FRAC_PI_4) % FRAC_PI_2;
+                if (self.radius - rules.radius).abs() >= 0.01 {
+                    self.angle += self.turn;
+                } else if past < self.turn {
+                    self.angle += past;
+                    self.settled = Some(self.tick);
+                } else {
+                    self.angle += self.turn;
+                    self.turn = (self.turn - rules.turn * 0.02).max(rules.turn / 3.0);
+                }
+                self.angle %= TAU;
+            }
+            swing(&mut self.shade, &mut self.fade);
+        }
+    }
+
+    fn corners(&self, (x, y): (i32, i32)) -> [(i32, i32); 4] {
+        let dx = (self.radius * self.angle.cos()) as i32;
+        let dy = (self.radius * self.angle.sin()) as i32;
+        [
+            (x + dx, y + dy),
+            (x - dy, y + dx),
+            (x - dx, y - dy),
+            (x + dy, y - dx),
+        ]
+    }
+
+    fn draw(&self, picture: &mut Image, at: (i32, i32), high: [u8; 4], low: [u8; 4]) {
+        let corners = self.corners(at);
+        let (a, b) = (corners[0], corners[1]);
+        let length = (a.0 - b.0).abs().max((a.1 - b.1).abs()).max(1) as f32;
+        // The colours run along the sides as fast as they change over time.
+        let mut fade = self.radius * 2.0 * FRAC_1_SQRT_2 / length * self.fade;
+        let mut shade = self.shade;
+        let size = (picture.w as i32, picture.h as i32);
+        for (i, &from) in corners.iter().enumerate() {
+            let Some((a, b)) = cut(from, corners[(i + 1) % 4], size) else {
+                continue;
+            };
+            line(a, b, |x, y| {
+                let i = 4 * (y as usize * picture.w + x as usize);
+                for ((out, high), low) in picture.pixels[i..i + 3].iter_mut().zip(high).zip(low) {
+                    *out = (f32::from(high) * (1.0 - shade) + f32::from(low) * shade) as u8;
+                }
+                swing(&mut shade, &mut fade);
+            });
+        }
+    }
+}
+
+/// Move `value` by `step` and turn round at zero and one.
+fn swing(value: &mut f32, step: &mut f32) {
+    *value += *step;
+    if (*value < 0.0 && *step < 0.0) || (*value > 1.0 && *step > 0.0) {
+        *value = value.clamp(0.0, 1.0);
+        *step = -*step;
+    }
+}
+
+/// The part of a side that lies on the picture. Its ends are whole pixels, so
+/// a side that leaves the picture runs at a slightly different slope.
+fn cut(a: (i32, i32), b: (i32, i32), (w, h): (i32, i32)) -> Option<((i32, i32), (i32, i32))> {
+    let (right, bottom) = (f64::from(w - 1), f64::from(h - 1));
+    let mut ends = [a, b].map(|(x, y)| (f64::from(x), f64::from(y)));
+    let (dx, dy) = (ends[1].0 - ends[0].0, ends[1].1 - ends[0].1);
+    // Outside above, below, right and left. One end can be outside of two.
+    let sides = |(x, y): (f64, f64)| [y < 0.0, y >= bottom + 1.0, x >= right + 1.0, x < 0.0];
+    // Each pass moves one end onto one border.
+    for _ in 0..8 {
+        let out = ends.map(sides);
+        if (0..4).any(|i| out[0][i] && out[1][i]) {
+            return None;
+        }
+        let Some(i) = out.iter().position(|o| o.contains(&true)) else {
+            return Some(ends.map(|(x, y)| (x as i32, y as i32)).into());
+        };
+        let (x, y) = ends[0];
+        let across = |row: f64| ((row - y) * (dx / dy) + x, row);
+        let along = |column: f64| (column, (column - x) * (dy / dx) + y);
+        ends[i] = match out[i] {
+            [true, ..] => across(0.0),
+            [_, true, ..] => across(bottom),
+            [_, _, true, _] => along(right),
+            _ => along(0.0),
+        };
+    }
+    None
+}
+
+/// Every pixel from the left end to the right end, both included.
+fn line(a: (i32, i32), b: (i32, i32), mut plot: impl FnMut(i32, i32)) {
+    let (a, b) = if a.0 > b.0 { (b, a) } else { (a, b) };
+    let (dx, dy, down) = (b.0 - a.0, (b.1 - a.1).abs(), (b.1 - a.1).signum());
+    let (mut x, mut y) = a;
+    let steep = dy >= dx;
+    let (long, short) = if steep { (dy, dx) } else { (dx, dy) };
+    let mut error = 2 * short - long;
+    for _ in 0..=long {
+        plot(x, y);
+        if error > 0 {
+            if steep {
+                x += 1
+            } else {
+                y += down
+            }
+            error -= 2 * long;
+        }
+        error += 2 * short;
+        if steep { y += down } else { x += 1 }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sides_are_cut_at_the_border_of_the_picture() {
+        let size = (100, 50);
+        assert_eq!(cut((3, 4), (90, 40), size), Some(((3, 4), (90, 40))));
+        assert_eq!(cut((-10, 10), (10, 20), size), Some(((0, 15), (10, 20))));
+        assert_eq!(cut((50, -20), (50, 80), size), Some(((50, 0), (50, 49))));
+        assert_eq!(cut((-20, -10), (120, 60), size), Some(((0, 0), (98, 49))));
+        assert_eq!(cut((-20, 10), (-1, 40), size), None);
+        // Crosses neither border, but no side excludes both ends at once.
+        assert_eq!(cut((-30, 20), (10, -30), size), None);
+    }
+
+    /// Steps and shape recorded from the reference client for an event at pixel
+    /// (79, 51) of a picture of 118 x 108 pixels, with the stock rules.
+    #[test]
+    fn the_frame_closes_in_and_settles_with_level_sides() {
+        let rules = PingRules {
+            radius: 8.0,
+            speed: 1.2,
+            turn: 0.05,
+            fade: 0.1,
+        };
+        let mut ping = Ping::new(&rules, 79, 180);
+        assert_eq!(ping.corners((79, 51))[0], (134, 106));
+        ping.advance(&rules, 210);
+        assert!((ping.radius - 43.0).abs() < 0.01);
+        assert!((ping.angle - (FRAC_PI_4 + 1.5)).abs() < 0.001);
+        ping.advance(&rules, 243);
+        assert_eq!((ping.radius, ping.settled), (8.0, None));
+        ping.advance(&rules, 400);
+        assert_eq!(ping.settled, Some(244));
+        let [(x, y), ..] = ping.corners((0, 0));
+        assert_eq!((x.abs(), y.abs()), (5, 5));
+        // Skipped steps lead to the same state.
+        let mut stepped = Ping::new(&rules, 79, 180);
+        (181..=400).for_each(|tick| stepped.advance(&rules, tick));
+        assert_eq!(stepped, ping);
+    }
 
     fn yuri_state() -> RadarEventState {
         let mut s = RadarEventState::default();

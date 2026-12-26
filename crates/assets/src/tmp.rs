@@ -10,6 +10,7 @@ const MAX_EXPANDED: usize = 64 * 1024 * 1024;
 const TILE_HEADER: usize = 52;
 const FLAG_EXTRA: u32 = 1;
 const FLAG_Z: u32 = 2;
+const FLAG_BREAKABLE: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tmp {
@@ -31,6 +32,8 @@ pub struct Tile {
     pub height: u8,
     pub terrain: u8,
     pub ramp: u8,
+    /// The next variant of the file is the damaged look of this tile.
+    pub breakable: bool,
     /// Minimap left-face RGB (header bytes after ramp; raw file octets).
     pub radar_left: [u8; 3],
     /// Minimap right-face RGB (immediately after [`Self::radar_left`]).
@@ -178,6 +181,7 @@ fn parse_tile(
 
     let has_extra = flags & FLAG_EXTRA != 0;
     let has_z = flags & FLAG_Z != 0;
+    let breakable = flags & FLAG_BREAKABLE != 0;
 
     // Without FLAG_EXTRA the extra fields are often uninitialised fill.
     // Ignore them entirely — do not derive area — or ordinary terrain overflows.
@@ -243,6 +247,7 @@ fn parse_tile(
         height,
         terrain,
         ramp,
+        breakable,
         radar_left,
         radar_right,
         pixels,

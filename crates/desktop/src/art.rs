@@ -11,7 +11,7 @@ mod house_ramp;
 mod infantry_fire;
 mod vehicle_sheet;
 use house_ramp::{HousePaint, Paint};
-pub(crate) use house_ramp::{Owner, SeatPalette, message_rgb};
+pub(crate) use house_ramp::{Owner, SeatPalette, civilian_dot, message_rgb};
 mod mining;
 mod incline;
 mod turret;

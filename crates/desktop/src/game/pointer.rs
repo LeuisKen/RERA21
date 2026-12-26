@@ -9,6 +9,8 @@ pub(super) enum Capture {
     Field,
     Waypoint(usize),
     Hud(crate::hud::PressedControl),
+    /// Press on the small map that gives an order when it is released there.
+    Radar,
     Bar(Point),
     Right(RightDrag),
 }

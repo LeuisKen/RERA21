@@ -269,6 +269,10 @@ impl Support {
         self.flights.edge(b, side)
     }
 
+    pub(super) fn reopen_edges(&mut self, view: super::MapView) {
+        self.flights.reopen(view);
+    }
+
     pub(super) fn configure_airspace(&mut self, req: &super::StartRequest, rules: Option<&Rules>) {
         self.flights.configure(req);
         let Some(rules) = rules else { return };

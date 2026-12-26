@@ -14,9 +14,12 @@ impl Battle {
     /// void / occupancy. Invalidates the reusable flow field so gated and ungated
     /// path caches cannot share a generation.
     pub fn set_playable(&mut self, cells: Vec<bool>) -> bool {
-        if self.tick != 0 {
-            return false;
-        }
+        self.tick == 0 && self.reopen_playable(cells)
+    }
+
+    /// Replace the mask in a running battle, for a mission that opens or closes
+    /// parts of its map. Orders already given keep their destinations.
+    pub fn reopen_playable(&mut self, cells: Vec<bool>) -> bool {
         if cells.len() != self.cell_count() {
             return false;
         }

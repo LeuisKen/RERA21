@@ -16,7 +16,7 @@ const CENTER: u32 = 112;
 const RATES: [f32; 5] = [0.0015, 0.003, 0.0075, 0.03, 0.06];
 
 pub(super) fn limits(land: &Terrain) -> Limits {
-    let (min, max) = land.campaign_camera_limits(BATTLE_W, BAR_Y0);
+    let (min, max) = land.camera_limits((BATTLE_W, BAR_Y0));
     (field_centered_camera(min), field_centered_camera(max))
 }
 

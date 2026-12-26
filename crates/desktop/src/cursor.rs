@@ -39,9 +39,31 @@ pub enum Icon {
     Dominator,
     Reveal,
     SpyPlane,
+    /// Smaller artwork over the small map: first frame and count.
+    Small(usize, usize),
+    SmallArrow,
 }
 
 impl Icon {
+    /// Artwork for the same action over the small map.
+    pub(crate) fn small(self) -> Self {
+        match self {
+            Self::Move => Self::Small(42, 10),
+            Self::Blocked => Self::Small(52, 1),
+            Self::Attack | Self::AttackInRange | Self::Gather | Self::AttackMove => {
+                Self::Small(63, 5)
+            }
+            Self::Enter => Self::Small(100, 10),
+            Self::NoEnter => Self::Small(63, 1),
+            Self::SpyPlane => Self::Small(512, 1),
+            Self::Nuke => Self::Small(513, 1),
+            Self::Storm => Self::Small(514, 1),
+            Self::Reveal => Self::Small(515, 1),
+            Self::Support | Self::Dominator => Self::Small(516, 1),
+            _ => Self::SmallArrow,
+        }
+    }
+
     pub(crate) fn attack(in_reach: bool) -> Self {
         if in_reach {
             Self::AttackInRange
@@ -54,7 +76,7 @@ impl Icon {
     /// extends inward. Hotspots refer to the sheet canvas, not the sprite crop.
     fn hotspot(self, w: i32, h: i32) -> (i32, i32) {
         match self {
-            Self::Arrow | Self::Waypoint => (0, 0),
+            Self::Arrow | Self::SmallArrow | Self::Waypoint => (0, 0),
             Self::Scroll(direction, _) => {
                 let d = direction % 8;
                 let x = match d { 1..=3 => w, 5..=7 => 0, _ => w / 2 };
@@ -68,7 +90,7 @@ impl Icon {
     fn frames(self) -> (usize, usize) {
         match self {
             Self::Arrow => (0, 1),
-            Self::Waypoint => (1, 1),
+            Self::Waypoint | Self::SmallArrow => (1, 1),
             Self::Scroll(direction, stopped) => {
                 ((if stopped { 10 } else { 2 }) + (direction % 8) as usize, 1)
             }
@@ -101,6 +123,7 @@ impl Icon {
             Self::Dominator => (488, 8),
             Self::Reveal => (496, 8),
             Self::SpyPlane => (504, 8),
+            Self::Small(first, count) => (first, count),
         }
     }
 }
@@ -167,7 +190,9 @@ impl Pointer {
         } else if count > 1 {
             let period = match icon {
                 // Four 16 ms UI clock ticks, independent of simulation speed.
-                Icon::Move | Icon::Attack | Icon::AttackInRange | Icon::Gather => 4.0 * 16.0,
+                Icon::Move | Icon::Attack | Icon::AttackInRange | Icon::Gather | Icon::Small(..) => {
+                    4.0 * 16.0
+                }
                 Icon::Storm | Icon::Nuke | Icon::Shield(_) | Icon::Mutate | Icon::Dominator
                 | Icon::Reveal | Icon::SpyPlane => 1000.0 / 15.0,
                 _ => 1000.0 / 22.5,

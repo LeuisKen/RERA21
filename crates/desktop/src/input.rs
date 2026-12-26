@@ -61,7 +61,7 @@ struct SkirmishTable {
     allied: [bool; SKIRMISH_SIDE_SLOTS],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FieldPress {
     origin: (i32, i32),
     icon: crate::cursor::Icon,
@@ -168,7 +168,7 @@ impl PointerOverride {
 }
 
 /// Pointer / selection state consumed by scene and HUD.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Input {
     pub selected: Vec<u32>,
     /// Previously selected actors temporarily travelling as projectiles.
@@ -472,26 +472,7 @@ impl Input {
             }
             Mode::AttackMove => {
                 self.prune_selection(world.units, world.cargo);
-                if self.selected.is_empty() {
-                    return None;
-                }
-                let ids = self.selected.clone();
-                let target = pick();
-                if let Some(enemy) = target.filter(|u| self.is_hostile(u.side)) {
-                    return Some(Request::AttackMove {
-                        ids,
-                        x: enemy.x,
-                        y: enemy.y,
-                    });
-                }
-                // Allied body must not fall through to ground attack-move.
-                if target.is_some_and(|u| self.is_skirmish_ally(u.side)) {
-                    return None;
-                }
-                if let Some((cx, cy)) = cell {
-                    return Some(Request::AttackMove { ids, x: cx, y: cy });
-                }
-                return None;
+                return self.attack_move(pick(), cell);
             }
             Mode::Normal => {}
         }
@@ -519,6 +500,96 @@ impl Input {
             self.last_select = None;
         }
         intent
+    }
+
+    fn attack_move(&self, target: Option<&UnitDto>, cell: Option<(i32, i32)>) -> Option<Request> {
+        if self.selected.is_empty() {
+            return None;
+        }
+        let ids = self.selected.clone();
+        if let Some(enemy) = target.filter(|u| self.is_hostile(u.side)) {
+            return Some(Request::AttackMove {
+                ids,
+                x: enemy.x,
+                y: enemy.y,
+            });
+        }
+        // Allied body must not fall through to ground attack-move.
+        if target.is_some_and(|u| self.is_skirmish_ally(u.side)) {
+            return None;
+        }
+        cell.map(|(x, y)| Request::AttackMove { ids, x, y })
+    }
+
+    /// Order for a point of the small map, which already names the unit and the
+    /// cell. The small map does not select, deploy, unload, build, repair or
+    /// sell, and it does not aim powers that need an exact spot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn order_on_map(
+        &mut self,
+        unit: Option<u32>,
+        cell: Option<(i32, i32)>,
+        shift: bool,
+        ctrl: bool,
+        state: &BattleResponse,
+        session: &BattleSession,
+        land: &Terrain,
+    ) -> Option<Request> {
+        let BattleResponse::State {
+            units,
+            cargo,
+            deployed,
+            catalog,
+            support,
+            ..
+        } = state
+        else {
+            return None;
+        };
+        let target = unit
+            .and_then(|id| units.binary_search_by_key(&id, |u| u.id).ok())
+            .map(|i| &units[i]);
+        match &self.mode {
+            Mode::Support(key) => {
+                let kind = support
+                    .iter()
+                    .flat_map(|list| list.iter())
+                    .find(|power| power.key == *key)
+                    .map(|power| power.kind)?;
+                if matches!(kind, "chrono" | "iron" | "shield" | "mutate") {
+                    return None;
+                }
+                cell.map(|(x, y)| Request::Support {
+                    key: key.clone(),
+                    x,
+                    y,
+                })
+            }
+            Mode::AttackMove => {
+                self.prune_selection(units, cargo.as_deref());
+                self.attack_move(target, cell)
+            }
+            Mode::Normal => {
+                self.prune_selection(units, cargo.as_deref());
+                if self.selected.is_empty() {
+                    return None;
+                }
+                let world = WorldView {
+                    units,
+                    poses: &[],
+                    cargo: cargo.as_deref(),
+                    deployed: deployed.as_deref(),
+                    catalog: catalog.as_slice(),
+                    session: Some(session),
+                    land: Some(land),
+                    #[cfg(test)]
+                    feet_gate: None,
+                };
+                self.handle_click(target, shift, ctrl, &world, cell)
+                    .filter(small_map_gives)
+            }
+            Mode::Place(_) | Mode::ChronoTarget { .. } | Mode::Repair | Mode::Sell => None,
+        }
     }
 
     pub(crate) fn command(&mut self, cmd: Command, state: &BattleResponse) -> Option<Request> {
@@ -1597,6 +1668,29 @@ fn is_engineer(unit: &UnitDto) -> bool {
     tid == "ENG" || tid == "ENGINEER" || tid == "SENGINEER" || tid.contains("ENGINEER")
 }
 
+/// Orders that a click on the small map can give: go somewhere, enter, attack,
+/// gather, capture and sabotage. Any other click there moves the view.
+fn small_map_gives(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Move { .. }
+            | Request::AttackMove { .. }
+            | Request::Gather { .. }
+            | Request::GroupTarget { .. }
+            | Request::Attack { .. }
+            | Request::ForceAttack { .. }
+            | Request::AttackGround { .. }
+            | Request::AttackTerrain { .. }
+            | Request::Dock { .. }
+            | Request::Board { .. }
+            | Request::EnterFacility { .. }
+            | Request::Garrison { .. }
+            | Request::Capture { .. }
+            | Request::Infiltrate { .. }
+            | Request::Demolish { .. }
+    )
+}
+
 pub(crate) fn is_mcv(unit: &UnitDto) -> bool {
     let tid = unit
         .type_id
@@ -2342,6 +2436,108 @@ mod tests {
 
         input.cancel();
         assert!(input.selected.is_empty());
+    }
+
+    #[test]
+    fn the_small_map_gives_orders_but_does_not_select() {
+        let (session, mut state) = session_with_neutral_shelter();
+        let land = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
+        let order = |mode: Mode, selected: &[u32], unit, (x, y), state: &BattleResponse| {
+            let mut input = Input {
+                mode,
+                selected: selected.to_vec(),
+                ..Default::default()
+            };
+            let request =
+                input.order_on_map(unit, Some((x, y)), false, false, state, &session, &land);
+            request.map(|r| format!("{r:?}"))
+        };
+        let expect = |r: Request| Some(format!("{r:?}"));
+        let ids = || vec![1];
+        let (x, y) = (6, 6);
+        assert_eq!(
+            order(Mode::Normal, &[1], None, (x, y), &state),
+            expect(Request::Move { ids: ids(), x, y })
+        );
+        let (target, attack) = (2, order(Mode::Normal, &[1], Some(2), (10, 8), &state));
+        assert_eq!(attack, expect(Request::Attack { ids: ids(), target }));
+        assert_eq!(
+            order(Mode::AttackMove, &[1], None, (x, y), &state),
+            expect(Request::AttackMove { ids: ids(), x, y })
+        );
+        // Nothing to command: the click moves the view instead.
+        assert_eq!(order(Mode::Normal, &[], None, (x, y), &state), None);
+        assert_eq!(order(Mode::Normal, &[1], Some(4), (1, 1), &state), None);
+        assert_eq!(order(Mode::Sell, &[1], Some(4), (1, 1), &state), None);
+        let place = Mode::Place("GAPOWR".into());
+        assert_eq!(order(place, &[], None, (x, y), &state), None);
+
+        // Powers that need an exact spot are aimed on the battlefield only.
+        for (kind, allowed) in [
+            ("nuke", true),
+            ("storm", true),
+            ("paradrop", true),
+            ("iron", false),
+            ("chrono", false),
+            ("shield", false),
+        ] {
+            let BattleResponse::State { support, .. } = &mut state else {
+                unreachable!()
+            };
+            let key = || "Power".to_string();
+            let power = rera21_match::battle::support::SupportView {
+                key: key(),
+                kind,
+                icon: String::new(),
+                remaining: 0,
+                total: 1,
+                ready: true,
+                paused: false,
+            };
+            *support = Some(vec![power].into());
+            let aimed = order(Mode::Support(key()), &[], None, (x, y), &state);
+            let request = Request::Support { key: key(), x, y };
+            assert_eq!(aimed, expect(request).filter(|_| allowed), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_small_map_does_not_deploy_the_selected_unit() {
+        let body = serde_json::json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 16,
+            "height": 12,
+            "blocked": [],
+            "rules": {
+                "VehicleTypes": [["0", "AMCV"]],
+                "BuildingTypes": [["0", "GACNST"]],
+                "AMCV": [["Strength", "1000"], ["Speed", "4"], ["DeploysInto", "GACNST"]],
+                "GACNST": [["Strength", "1000"], ["UndeploysInto", "AMCV"]]
+            },
+            "types": { "1": "AMCV", "2": "AMCV" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 6, "y": 6, "hp": 1000},
+                {"id": 2, "side": 1, "kind": 1, "x": 13, "y": 9, "hp": 1000}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("expected state, got {state:?}")
+        };
+        let land = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
+        // On the battlefield, the same click deploys the vehicle.
+        assert!(matches!(
+            input.target_action(&units[0], &session, None),
+            TargetAction::Command(Request::Deploy { id: 1 })
+        ));
+        let order = input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session, &land);
+        assert!(order.is_none(), "{order:?}");
     }
 
     #[test]
