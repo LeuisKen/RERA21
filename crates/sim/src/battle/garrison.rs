@@ -41,6 +41,10 @@ pub enum FacilityCue {
         tick: u32, building: u32, actor: u32, source: Option<u16>,
         side: u8, x: i32, y: i32, grinding: bool,
     },
+    /// An engineer brought a building back to full strength.
+    Repaired { building: u32, side: u8, x: i32, y: i32 },
+    /// A service pad started on a vehicle, or applied its last step.
+    Serviced { tick: u32, building: u32, side: u8, x: i32, y: i32, finished: bool },
 }
 
 impl Battle {
@@ -57,7 +61,8 @@ impl Battle {
         self.settled_facilities = 0;
         self.facility_cues.drain(..).filter_map(|cue| match cue {
             FacilityCue::Garrison(garrison) => Some(garrison),
-            FacilityCue::Recycled { .. } => None,
+            FacilityCue::Recycled { .. } | FacilityCue::Repaired { .. }
+            | FacilityCue::Serviced { .. } => None,
         })
     }
 }

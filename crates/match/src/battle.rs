@@ -3729,7 +3729,9 @@ impl BattleSession {
         let sight = self.vision.as_ref();
         self.facility_cues.extend(battle.facility_cues().iter().copied().filter(|cue| match cue {
             FacilityCue::Garrison(g) => g.side == SIDE_PLAYER,
-            FacilityCue::Recycled { side, building, .. } => *side == SIDE_PLAYER
+            FacilityCue::Serviced { side, .. } => *side == SIDE_PLAYER,
+            FacilityCue::Recycled { side, building, .. }
+            | FacilityCue::Repaired { side, building, .. } => *side == SIDE_PLAYER
                 || unit_by_sorted_id(battle.units(), *building)
                     .is_some_and(|u| unit_visible(u, sight, battle)),
         }));
@@ -3756,7 +3758,8 @@ impl BattleSession {
     pub fn drain_garrison_cues(&mut self) -> impl Iterator<Item = GarrisonCue> + '_ {
         self.drain_facility_cues().filter_map(|(cue, _)| match cue {
             FacilityCue::Garrison(garrison) => Some(garrison),
-            FacilityCue::Recycled { .. } => None,
+            FacilityCue::Recycled { .. } | FacilityCue::Repaired { .. }
+            | FacilityCue::Serviced { .. } => None,
         })
     }
 

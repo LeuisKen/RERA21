@@ -258,6 +258,7 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     assert!(drone.powered_unit);
     for (slot, name) in [
         (cues.general.get("buildingslam").copied(), "PlaceBuilding"),
+        (cues.general.get("buildingrepairedsound").copied(), "BuildingRepaired"),
         (cues.general.get("chutesound").copied(), "ParachuteDrop"),
         (cues.units["e1"].occupied_report(false, 0), "AlliedOccupiedAttack"),
         (cues.units["e2"].occupied_report(true, 0), "SovietOccupiedAttack"),

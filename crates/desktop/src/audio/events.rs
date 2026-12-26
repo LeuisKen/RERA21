@@ -1462,6 +1462,20 @@ impl Audio {
                 }
                 return;
             }
+            FacilityCue::Repaired { building, x, y, .. } => {
+                self.at(self.cues.general.get("buildingrepairedsound").copied(),
+                    Origin::Actor(building), x, y, land, cam);
+                return;
+            }
+            FacilityCue::Serviced { .. } if observer => return,
+            FacilityCue::Serviced { finished, x, y, tick, .. } => {
+                if !finished {
+                    self.eva("eva_repairing");
+                } else if hud.battle_alert(BattleAlert::UnitRepaired, x, y, tick) {
+                    self.eva("eva_unitrepaired");
+                }
+                return;
+            }
             FacilityCue::Garrison(garrison) if !observer => garrison,
             FacilityCue::Garrison(_) => return,
         };

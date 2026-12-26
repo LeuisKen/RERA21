@@ -146,6 +146,7 @@ pub(crate) enum BattleAlert {
     Base = 3,
     Harvester = 4,
     UnitLost = 7,
+    UnitRepaired = 8,
     Infiltration = 9,
     BuildingCaptured = 10,
     StructureAbandoned = 15,

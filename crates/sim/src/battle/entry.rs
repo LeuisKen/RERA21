@@ -1236,7 +1236,7 @@ fn entry_dist_to_rect(px: i32, py: i32, bx: i32, by: i32, w: i32, h: i32) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{Quarters, Unit, default_hp};
+    use crate::battle::{FacilityCue, Quarters, Unit, default_hp};
     use alloc::vec;
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -1286,14 +1286,30 @@ mod tests {
         assert!(b.passable_for(5, 3, 2));
         b.configure_driveway(1, Some(1), None, 0);
         assert!(b.enter(&[2], 1, BuildingUse::Service));
+        let mut announced = 0;
         for _ in 0..80 { b.tick(); }
         let tank = b.units[b.index_of(2).unwrap()];
         assert_eq!((tank.x, tank.y), (4, 3));
         assert_eq!(tank.hp, default_hp(KIND_TANK) - 13);
         assert_eq!(b.cargo_count(1), 0);
         assert_eq!(b.entry_destination(2), Some(1));
+        assert!(b.facility_cues().is_empty(), "an unpaid visit is not announced");
         b.set_economy(100);
-        for _ in 0..90 { b.tick(); }
+        for _ in 0..90 {
+            let before = b.units[1].hp;
+            b.tick();
+            if b.facility_cues().is_empty() { continue; }
+            let [FacilityCue::Serviced { tick, building: 1, side: SIDE_PLAYER, finished, .. }] =
+                *b.facility_cues() else { panic!("{:?}", b.facility_cues()) };
+            // Both fall on a step that added health, the first and the last.
+            assert_eq!(tick, b.tick_count());
+            assert_eq!(finished, before != default_hp(KIND_TANK) - 13);
+            assert!(before < b.units[1].hp);
+            assert_eq!(b.units[1].hp == default_hp(KIND_TANK), finished);
+            announced += 1;
+            b.clear_facility_cues();
+        }
+        assert_eq!(announced, 2);
         let tank = b.units[b.index_of(2).unwrap()];
         assert_eq!(tank.hp, default_hp(KIND_TANK));
         assert!(b.credits() < 100);
