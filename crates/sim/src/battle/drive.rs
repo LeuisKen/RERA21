@@ -57,6 +57,8 @@ pub(super) struct Track {
     speed: u16,
     // Only a leg admitted at this deadline shares the terminal payment.
     pub(super) handoff_tick: u32,
+    // From rest the simulation pays once before the first frame is drawn.
+    pub(super) paid_on_entry: bool,
     pub(super) bend: Option<Bend>,
 }
 
@@ -196,6 +198,41 @@ impl Track {
         let paid = (points * 11).min(256);
         let distance = if paid + 11 < 256 { paid + i32::from(remainder) * 11 / 7 } else { paid };
         TravelSample { offset: project(distance), contact: project(paid) }
+    }
+
+    /// The simulation spends leftover distance on the next reservation. A
+    /// renderer cannot see that reservation yet, so clamping its prediction
+    /// at the cell centre and then applying the carry makes the hull jump.
+    /// Spread the distance over the committed ticks, sharing one endpoint
+    /// across each handoff. Keep the physical contact for ramp/deck height.
+    fn display_sample(self, step: Step, elapsed: u16, stride: u16) -> TravelSample {
+        let first = u16::from(self.paid_on_entry);
+        let duration = i32::from(stride.saturating_sub(first).max(1));
+        let age = i32::from(elapsed.saturating_sub(first)).min(duration);
+        let offset = if let Some(bend) = self.bend {
+            let p = bend.profile();
+            let (start, end) = if bend.second {
+                (p.handoff, p.samples)
+            } else {
+                (0, p.handoff)
+            };
+            let progress = age * (end - start);
+            let point = start + progress / duration;
+            let remainder = (progress % duration * 7 + duration / 2) / duration;
+            TravelSample::between(
+                bend.point(point),
+                bend.point((point + 1).min(end)),
+                remainder as i16,
+            )
+            .offset
+        } else {
+            let behind = ((age * 256 + duration / 2) / duration - 256) as i16;
+            (i16::from(step.0) * behind, i16::from(step.1) * behind)
+        };
+        TravelSample {
+            offset,
+            contact: self.sample(step, elapsed).contact,
+        }
     }
 
     pub(super) fn exiting(self) -> bool {
@@ -462,7 +499,7 @@ impl Battle {
     /// Drive interpolation samples use the same floor as projectile targeting.
     pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
         let i = self.index_of(id)?;
-        let samples = self.travel_samples(i)?;
+        let samples = self.travel_samples_with(i, Track::display_sample)?;
         // An aircraft is drawn above the exact point below it, which is also
         // where its wreck starts to fall.
         let heights = ((self.agents[i].mobility != super::MOBILITY_FLY || self.aircraft_airborne(id))
@@ -480,6 +517,14 @@ impl Battle {
     }
 
     fn travel_samples(&self, i: usize) -> Option<[TravelSample; 2]> {
+        self.travel_samples_with(i, |track, step, age, _| track.sample(step, age))
+    }
+
+    fn travel_samples_with(
+        &self,
+        i: usize,
+        sample: impl Fn(Track, Step, u16, u16) -> TravelSample,
+    ) -> Option<[TravelSample; 2]> {
         let id = self.units[i].id;
         let u = self.units[i];
         let a = &self.agents[i];
@@ -526,8 +571,8 @@ impl Battle {
         let step = (dx as i8, dy as i8);
         let age = m.stride.saturating_sub(a.move_cooldown);
         Some([
-            m.track.sample(step, age),
-            m.track.sample(step, age.saturating_add(1)),
+            sample(m.track, step, age, m.stride),
+            sample(m.track, step, age.saturating_add(1), m.stride),
         ])
     }
 }
@@ -630,6 +675,7 @@ mod tests {
             let (first, carry) = track.start_leg(0, 17, diagonal(entry));
             assert_eq!(first, split);
             let (x, y) = track.sample(entry, first).offset;
+            let (vx, vy) = track.display_sample(entry, first, first).offset;
             bend.second = true;
             track.bend = Some(bend);
             let (last, _) = track.start_leg(carry, 17, diagonal(exit));
@@ -639,6 +685,11 @@ mod tests {
                 (x - 256 * i16::from(exit.0), y - 256 * i16::from(exit.1))
             );
             assert_eq!(track.sample(exit, last).offset, (0, 0));
+            assert_eq!(
+                track.display_sample(exit, 0, last).offset,
+                (vx - 256 * i16::from(exit.0), vy - 256 * i16::from(exit.1))
+            );
+            assert_eq!(track.display_sample(exit, last, last).offset, (0, 0));
         }
     }
 
