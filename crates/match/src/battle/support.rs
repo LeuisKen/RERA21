@@ -116,6 +116,8 @@ pub(crate) struct TeamSuperGate {
 struct Grant {
     key: (u8, usize),
     house: Option<u32>,
+    /// Power state of that house, where it is known apart from its side.
+    online: Option<bool>,
 }
 
 struct Housing {
@@ -526,9 +528,11 @@ impl Support {
                 continue;
             }
             let house = battle.mission_house(unit.id);
+            let online = battle.mission_grid_online(unit.id);
             self.sync_granted.extend(indices.iter().map(|&idx| Grant {
                 key: (unit.side, idx),
                 house,
+                online,
             }));
             if let Some((idx, Some(limit))) = primary {
                 let key = (unit.side, idx);
@@ -551,11 +555,14 @@ impl Support {
             .extend(self.gifts.keys().map(|&key| Grant {
                 key,
                 house: None,
+                online: None,
             }));
         // Houses of one side share the charge. It follows the first one with a
-        // building.
-        self.sync_granted
-            .sort_unstable_by_key(|grant| (grant.key, grant.house.is_none(), grant.house));
+        // building, or the first with power if some of them have none.
+        self.sync_granted.sort_unstable_by_key(|grant| {
+            let dark = grant.online == Some(false);
+            (grant.key, grant.house.is_none(), dark, grant.house)
+        });
         self.sync_granted.dedup_by_key(|grant| grant.key);
         let granted = &self.sync_granted;
         self.owned
@@ -564,9 +571,10 @@ impl Support {
         for &Grant {
             key: (side, idx),
             house,
+            online,
         } in granted
         {
-            let side_powered = powered(side);
+            let side_powered = online.unwrap_or_else(|| powered(side));
             if idx >= self.catalog.len() {
                 continue;
             }
@@ -2189,6 +2197,46 @@ mod tests {
         support.apply_charge_action(129, 1, 90, SIDE_PLAYER);
         assert_eq!(support.view().unwrap()[0].remaining, 901);
         assert!(support.view().unwrap()[0].ready);
+    }
+
+    #[test]
+    fn a_mission_house_without_power_holds_its_own_charge_only() {
+        let sections = para_sections("1", "yes");
+        let mut pads = vec![player_pad(1), foe(2)];
+        pads[0].side = SIDE_ENEMY;
+        let mut b = open_battle(pads);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(0), []);
+        b.assign_mission_house(1, 5);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        insert_meta(&mut meta, 3, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        let rules = Rules::new(&sections);
+        let mut next_id = 10;
+        let mut state = |b: &mut Battle, balance: i32| {
+            b.begin_house_grid();
+            b.add_house_power(5, balance);
+            // Another house of the same side has power to spare.
+            b.add_house_power(6, 500);
+            support.sync_grid(b, &meta, |_| true);
+            support.tick(b, &rules, &mut meta, &mut next_id);
+            let charge = &support.owned[&(SIDE_ENEMY, 0)];
+            (charge.house, charge.paused, charge.remaining)
+        };
+        assert_eq!(state(&mut b, 0), (Some(5), false, 899));
+        assert_eq!(state(&mut b, -1), (Some(5), true, 899));
+        assert_eq!(state(&mut b, -1), (Some(5), true, 899));
+        assert_eq!(state(&mut b, 100), (Some(5), false, 898));
+        // The charge goes on if the other house has such a building too.
+        assert!(b.reinforce(Unit {
+            side: SIDE_ENEMY,
+            x: 9,
+            ..player_pad(3)
+        }));
+        b.assign_mission_house(3, 6);
+        assert_eq!(state(&mut b, 100), (Some(5), false, 897));
+        assert_eq!(state(&mut b, -1), (Some(6), false, 896));
     }
 
     #[test]
