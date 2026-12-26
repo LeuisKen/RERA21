@@ -11957,7 +11957,7 @@ mod tests {
             "TRUCK": [["Strength","300"],["Speed","5"],["Armor","heavy"]],
             "Gun": [["Damage","15"],["Range","3"],["ROF","20"]],
             "Tool": [["Damage","-50"],["Range","1.8"],["ROF","80"],
-                ["Warhead","Repair"],["Projectile","Beam"]],
+                ["Warhead","Repair"],["Projectile","Beam"],["UseSparkParticles","yes"]],
             "Repair": [["Verses","0%,0%,0%,100%,100%,100%,0%,0%,0%,100%,100%"]],
             "Beam": [["Inviso","yes"]]
         });
@@ -11990,10 +11990,24 @@ mod tests {
         assert!(matches!(&request, Request::RepairTarget { ids, target: 2 } if ids == &[1]));
         assert!(matches!(session.dispatch(request), BattleResponse::State { .. }));
         assert_eq!(session.player_order_target(1), Some(OrderTarget::Repair { target: 2 }));
+        let mut reports = 0;
         for _ in 0..64 {
-            assert!(matches!(session.step(1, &[]), BattleResponse::State { .. }));
+            let before = truck_hp(&session);
+            let BattleResponse::State { shots, tick, .. } = session.step(1, &[]) else { panic!() };
+            let after = truck_hp(&session);
+            let batch = session.round_batch();
+            if after == before {
+                assert_eq!(batch.weapon_cues().count(), 0);
+                continue;
+            }
+            // The gunner's weapon reports from the vehicle, once per dose.
+            let [(cue, source)] = batch.weapon_cues().collect::<Vec<_>>()[..] else { panic!() };
+            assert_eq!((cue.tick, cue.from, cue.gunner_mode), (tick, 1, Some(1)));
+            assert_eq!(source, Some("rig"));
+            assert!(shots.iter().any(|s| s.from == 1 && s.projectile_position.is_some()));
+            reports += 1;
         }
-        assert_eq!(truck_hp(&session), 300);
+        assert_eq!((truck_hp(&session), reports), (300, 1));
         assert!(session.contextual_order(&[1], 2).is_none());
         for target in [2, 4] {
             let value = json!({"op":"repairTarget","ids":[1],"target":target});

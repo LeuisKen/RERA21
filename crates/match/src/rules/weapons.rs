@@ -932,6 +932,9 @@ pub(crate) fn parse_ballistics(
         let ambient = lookup.value(weapon, "AmbientDamage").and_then(parse_i32_floor);
         ballistics.sonic_damage = Some(ambient.unwrap_or_default());
     }
+    ballistics.particle_stream = ["UseSparkParticles", "UseFireParticles", "IsRailgun"]
+        .iter()
+        .any(|key| parse_bool(lookup.value(weapon, key).unwrap_or(""), false));
     ballistics.designate = parse_bool(lookup.value(warhead, "Airstrike").unwrap_or(""), false);
     ballistics.disguise_flash_ticks = lookup.value(weapon, "DisguiseFakeBlinkTime")
         .and_then(parse_u16_clamped).unwrap_or_default();
