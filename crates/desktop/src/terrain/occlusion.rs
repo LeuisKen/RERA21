@@ -87,13 +87,20 @@ impl Surface {
     }
 
     pub(super) fn finish(&mut self) {
-        self.maxima.clear();
         self.maxima.resize(COLS * ROWS.div_ceil(SIDE), EMPTY);
-        for (y, line) in self.rows.chunks_exact(STRIDE).enumerate() {
-            let base = y / SIDE * COLS;
-            for (col, samples) in line.chunks(SIDE).enumerate() {
-                let top = &mut self.maxima[base + col];
-                *top = (*top).max(*samples.iter().max().unwrap());
+        // Reduce full blocks at a fixed width so the inner max can be
+        // vectorized. Only the rightmost partial block needs a variable bound.
+        for (band, maxima) in self.rows.chunks(STRIDE * SIDE).zip(self.maxima.chunks_exact_mut(COLS)) {
+            maxima.fill(EMPTY);
+            for line in band.chunks_exact(STRIDE) {
+                let full = line.chunks_exact(SIDE);
+                let tail = full.remainder();
+                for (top, samples) in maxima.iter_mut().zip(full) {
+                    *top = (*top).max(samples.iter().copied().max().unwrap());
+                }
+                if let Some(last) = tail.iter().copied().max() {
+                    maxima[COLS - 1] = maxima[COLS - 1].max(last);
+                }
             }
         }
     }
@@ -250,6 +257,25 @@ mod tests {
     use crate::terrain::test_terrain_with_map;
     use std::borrow::Cow;
     use std::sync::Arc;
+
+    #[test]
+    fn depth_maxima_cover_partial_blocks_and_expire_after_scrolling() {
+        let mut surface = Surface::default();
+        surface.reset();
+        for (i, depth) in surface.rows.iter_mut().enumerate() {
+            *depth = ((i * 17 + i / STRIDE) % 401) as i16 - 200;
+        }
+        for (dx, dy) in [(0, 0), (1, -1), (-37, 17), (VIEW_W - 1, VIEW_H - 1)] {
+            surface.scroll(dx, dy);
+            surface.finish();
+            let mut expected = vec![EMPTY; COLS * ROWS.div_ceil(SIDE)];
+            for (i, &sample) in surface.rows.iter().enumerate() {
+                let slot = (i / STRIDE) / SIDE * COLS + (i % STRIDE) / SIDE;
+                expected[slot] = expected[slot].max(sample);
+            }
+            assert_eq!(surface.maxima, expected);
+        }
+    }
 
     #[test]
     fn level_tile_ramp_never_cuts_its_own_structure_or_unit() {

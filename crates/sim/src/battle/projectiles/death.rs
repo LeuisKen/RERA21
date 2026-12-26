@@ -1,15 +1,24 @@
 //! A lethal transition may start another blast before the current one
 //! has finished visiting its receivers. Keep those cursors off the call stack.
 use super::{Battle, CrashPayload, Flight};
-use crate::battle::{CombatVisualKind, KIND_INFANTRY, Unit, VeteranLevel, WarheadEffects};
+use crate::battle::{CombatVisualKind, KIND_INFANTRY, LossCause, Unit, VeteranLevel, WarheadEffects};
 use alloc::vec::Vec;
 use core::ops::Range;
+
+struct Casualty {
+    id: u32,
+    pieces: Option<crate::combat::debris::Loss>,
+    infantry_code: u8,
+    source: u8,
+    cause: LossCause,
+}
 
 pub(super) struct Trigger {
     unit: Unit,
     position: [i32; 3],
     deck: bool,
     payload: CrashPayload,
+    casualty: Option<Casualty>,
 }
 
 struct Visit {
@@ -18,6 +27,8 @@ struct Visit {
     impact: usize,
     base: usize,
     receivers: Range<usize>,
+    pending_before: usize,
+    casualty: Option<Casualty>,
 }
 
 #[derive(Default)]
@@ -47,12 +58,24 @@ impl Battle {
         self.projectiles.deaths.active
     }
 
+    /// Mission actions run after combat has been observed. Keep wounds from
+    /// their secondary explosions for the next observation, like early powers.
+    pub(in crate::battle) fn scripted_fall(
+        &mut self, ui: usize, infantry_death: u8, cause: LossCause,
+    ) {
+        let previous = core::mem::replace(&mut self.projectiles.before_projectiles, true);
+        self.record_fall(ui, infantry_death, self.units[ui].side, cause);
+        self.projectiles.before_projectiles = previous;
+    }
+
     /// Everything a casualty sets off, in order: its own death weapon, then the
     /// charge attached to it. Both finish before the next receiver of the
-    /// enclosing blast is hurt.
-    pub(in crate::battle) fn release_death_payloads(&mut self, ui: usize, armed: bool) {
+    /// enclosing blast is hurt. Return true if that pass will finish the body.
+    pub(in crate::battle) fn release_death_payloads(
+        &mut self, ui: usize, infantry_code: u8, source: u8, cause: LossCause,
+    ) -> bool {
         let unit = self.units[ui];
-        let mut weapon = self.death_weapon(ui).filter(|_| armed);
+        let mut weapon = self.death_weapon(ui).filter(|_| cause != LossCause::Drowned);
         let mut charge = self.take_charge(unit.id);
         // A warhead that arms charges has no blast of its own. The casualty
         // attaches a charge to itself, unless it already carries one, and
@@ -65,9 +88,11 @@ impl Battle {
             }
         }
         if weapon.is_none() && charge.is_none() {
-            return;
+            return false;
         }
-        // The stack is last in, first out.
+        // The first entry pushed finishes last, after any nested casualties.
+        let first = self.projectiles.deaths.pending.len();
+        let pieces = self.launch_vehicle_pieces(ui);
         if let Some((planter, side)) = charge {
             self.queue_charge(ui, planter, side);
         }
@@ -76,7 +101,11 @@ impl Battle {
             let deck = self.surface_position_at(ui).1;
             self.queue_blast(unit, position, deck, payload);
         }
+        self.projectiles.deaths.pending[first].casualty = Some(Casualty {
+            id: unit.id, pieces, infantry_code, source, cause,
+        });
         self.resolve_death_chain();
+        true
     }
 
     fn death_weapon(&self, ui: usize) -> Option<CrashPayload> {
@@ -123,6 +152,7 @@ impl Battle {
             position,
             deck,
             payload,
+            casualty: None,
         });
     }
 
@@ -135,7 +165,12 @@ impl Battle {
         self.ensure_occupancy();
         let mut current: Option<Visit> = None;
         loop {
-            if let Some(next) = self.projectiles.deaths.pending.pop() {
+            // A waiting charge belongs to the outer casualty. Only blasts
+            // added by this visit may interrupt its remaining receivers.
+            let waiting = current.as_ref().map_or(0, |v| v.pending_before);
+            if self.projectiles.deaths.pending.len() > waiting
+                && let Some(next) = self.projectiles.deaths.pending.pop()
+            {
                 self.projectiles.deaths.suspended.extend(current.take());
                 current = Some(self.open_death_blast(next));
                 continue;
@@ -156,8 +191,17 @@ impl Battle {
             if !visit.effects.psychedelic && !visit.effects.psychic_damage {
                 self.apply_terrain_damage(&round, round.aim_x, round.aim_y);
             }
+            if let Some(point) = round.contact_point.filter(|_| round.inviso) {
+                self.offset_impact_image(visit.impact, point);
+            }
             if !self.projectiles.debris_profiles.is_empty() {
                 self.admit_impact_debris(&round, round.contact_point, round.aim_x, round.aim_y);
+            }
+            self.admit_impact(visit.impact);
+            if let Some(body) = visit.casualty.take()
+                && let Some(ui) = self.index_of(body.id)
+            {
+                self.finish_fall(ui, body.infantry_code, body.source, body.cause, body.pieces);
             }
             current = self.projectiles.deaths.suspended.pop();
         }
@@ -178,7 +222,9 @@ impl Battle {
             position,
             deck,
             payload,
+            casualty,
         } = trigger;
+        let pending_before = self.projectiles.deaths.pending.len();
         let round = Self::death_round(unit, position, deck, payload);
         let (x, y) = (unit.x, unit.y);
         let impact = self.open_impact(&round, x, y, false);
@@ -193,6 +239,8 @@ impl Battle {
         self.area_receivers(&round, (x, y), false);
         let receivers = base..self.projectiles.candidates.len();
         Visit {
+            pending_before,
+            casualty,
             round,
             effects,
             impact,
@@ -579,6 +627,189 @@ mod tests {
         assert!(
             b.projectiles.deaths.pending.is_empty() && b.projectiles.deaths.suspended.is_empty()
         );
+    }
+
+    #[test]
+    fn scripted_losses_chain_once_and_keep_the_actual_attacker() {
+        use crate::battle::CampaignEvent;
+        let mut b = Battle::new(
+            6, 1, vec![unit(1, 0, 0), unit(2, 1, 0), unit(3, 2, 0)], vec![false; 6],
+        );
+        b.set_campaign(true);
+        for id in [1, 2] {
+            bind(&mut b, id, true);
+        }
+        b.units[2].hp = 180;
+        b.bind_death_payloads(1, 0, [Some(payload(100, 1)); 2]);
+        b.scenario_destroy(&[2, 1, 1]);
+        assert_eq!(health(&b), [80]);
+        assert_eq!(b.impacts().iter().map(|s| s.from).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(b.campaign_events().len(), 2);
+        assert!(b.campaign_events().contains(&CampaignEvent::Destroyed { id: 1, attacker: 0 }));
+        assert!(b.campaign_events().contains(&CampaignEvent::Destroyed { id: 2, attacker: 1 }));
+        assert!(b.campaign_health_changes().is_empty());
+        b.tick();
+        let wounds: Vec<_> = b.campaign_health_changes().iter().map(|w| (w.0, w.4)).collect();
+        assert_eq!(wounds, [(1, false), (2, true), (3, true)]);
+        b.tick();
+        assert!(b.campaign_health_changes().is_empty());
+    }
+
+    #[test]
+    fn invisible_death_weapon_offsets_the_image_once_even_without_art() {
+        for inviso in [false, true] {
+            let mut b = Battle::new(5, 5, vec![unit(1, 2, 2)], vec![false; 25]);
+            b.set_campaign(true);
+            bind(&mut b, 1, true);
+            let mut weapon = payload(100, 1);
+            weapon.inviso = inviso;
+            b.bind_death_payloads(1, 0, [Some(weapon); 2]);
+            let mut expected = b.scenario_rng.clone();
+            let centre = b.object_center_256(0);
+            let image = if inviso {
+                b.radial_point(centre, 32, expected.next_u32() as u8)
+            } else {
+                centre
+            };
+            b.scenario_destroy(&[1]);
+            assert_eq!(b.scenario_rng, expected);
+            assert_eq!(b.impacts()[0].effect.projectile_position, Some(image));
+            assert_eq!(b.impacts()[0].effect.animation_id, 0);
+        }
+    }
+
+    #[test]
+    fn a_vehicle_launches_pieces_before_its_payload_and_selects_the_hull_afterwards() {
+        use crate::battle::ImpactTiming;
+        use crate::combat::debris::{Launch, Profile, pick_explosion};
+        let profile = Profile {
+            min: 0, max: 4, explosions: 3, explosions_ticks: vec![8; 3],
+            pieces: vec![Launch {
+                horizontal: 80, vertical: (20, 60), spin: (0, 90), voxel: true, delay: (1, 1),
+            }],
+            voxel_maximums: vec![4],
+            ..Default::default()
+        };
+        for seed in 0..12 {
+            let mut b = Battle::new(5, 5, vec![unit(1, 2, 2)], vec![false; 25]);
+            b.set_campaign(true);
+            b.seed_scenario(seed);
+            bind(&mut b, 1, true);
+            b.set_impact_timing(vec![ImpactTiming { land: vec![8], ..Default::default() }]);
+            let mut weapon = payload(100, 1);
+            weapon.inviso = true;
+            weapon.impact_id = 1;
+            b.bind_death_payloads(1, 0, [Some(weapon); 2]);
+            let mut rng = b.scenario_rng.clone();
+            let pieces = profile.roll_pieces(&mut || rng.next_u32());
+            let point = b.radial_point(b.object_center_256(0), 32, rng.next_u32() as u8);
+            let hull = pick_explosion(profile.explosions, false, &mut || rng.next_u32());
+            b.set_loss_profiles([(1, profile.clone())].into());
+            b.scenario_destroy(&[1]);
+            let loss = b.vehicle_loss(1).unwrap();
+            let effect = b.impacts()[0].effect;
+            assert_eq!(b.scenario_rng, rng);
+            assert_eq!(loss.pieces, pieces.pieces);
+            assert_eq!(effect.projectile_position, Some(point));
+            assert_eq!(loss.explosion, hull);
+            assert_eq!(loss.first_piece_id == 0, loss.pieces.is_empty());
+            assert!(loss.first_piece_id < effect.animation_id && effect.animation_id < loss.explosion_id);
+        }
+    }
+
+    #[test]
+    fn nested_death_animation_clocks_follow_blast_then_body_for_each_loss() {
+        use crate::battle::ImpactTiming;
+        use crate::combat::debris::Profile;
+        let mut b = Battle::new(5, 3, vec![unit(1, 1, 1), unit(2, 2, 1)], vec![false; 15]);
+        b.set_campaign(true);
+        b.set_impact_timing(vec![ImpactTiming { land: vec![8], ..Default::default() }]);
+        b.set_loss_profiles([(1, Profile {
+            explosions: 1, explosions_ticks: vec![8], ..Default::default()
+        })].into());
+        for id in [1, 2] {
+            bind(&mut b, id, true);
+        }
+        let mut weapon = payload(100, 1);
+        weapon.impact_id = 1;
+        b.bind_death_payloads(1, 0, [Some(weapon); 2]);
+        b.scenario_destroy(&[1]);
+        let clocks = [
+            b.impacts()[1].effect.animation_id, b.vehicle_loss(2).unwrap().explosion_id,
+            b.impacts()[0].effect.animation_id, b.vehicle_loss(1).unwrap().explosion_id,
+        ];
+        assert!(clocks[0] > 0 && clocks.windows(2).all(|pair| pair[0] < pair[1]));
+        for age in [0, 0, 1, 2] {
+            for clock in clocks {
+                assert_eq!(b.impact_age(clock), Some(age));
+            }
+            b.tick();
+        }
+    }
+
+    #[test]
+    fn scripted_carrier_loss_never_detonates_a_hidden_passenger() {
+        for (forced, explosive) in [(true, true), (true, false), (false, true), (false, false)] {
+            let passenger = Unit { kind: KIND_INFANTRY, ..unit(1, 1, 1) };
+            let mut b = Battle::new(
+                6, 4, vec![passenger, unit(2, 2, 1), unit(3, 3, 1)], vec![false; 24],
+            );
+            b.set_campaign(true);
+            bind(&mut b, 1, true);
+            bind(&mut b, 2, explosive);
+            b.bind_death_payloads(1, 0, [Some(payload(40, 2)); 2]);
+            assert!(b.board(&[(1, 1)], 2, 2, 1));
+            b.clear_campaign_events();
+            if forced {
+                b.scenario_destroy(&[2]);
+            } else {
+                b.scenario_detonate(2, 1, payload(100, 0).blast, None);
+            }
+            assert_eq!(b.carried_count(), 0);
+            assert_eq!(b.index_of(1).is_some(), !forced && !explosive);
+            assert_eq!(b.campaign_events().len(), if forced || explosive { 2 } else { 1 });
+            assert_eq!(b.impacts().len(), usize::from(explosive));
+            if explosive {
+                assert_eq!(b.impacts()[0].from, 2);
+            }
+            assert_eq!(b.units[b.index_of(3).unwrap()].hp, if explosive { 60 } else { 100 });
+        }
+    }
+
+    #[test]
+    fn purged_riders_cannot_escape_a_transport_lost_to_a_chain_reaction() {
+        use crate::battle::CampaignEvent;
+        for listed in [false, true] {
+            let rider = Unit { kind: KIND_INFANTRY, ..unit(3, 3, 1) };
+            let mut b = Battle::new(
+                6, 4, vec![unit(1, 1, 1), unit(2, 2, 1), rider], vec![false; 24],
+            );
+            b.set_campaign(true);
+            bind(&mut b, 1, true);
+            bind(&mut b, 3, true);
+            b.bind_death_payloads(1, 0, [Some(payload(100, 1)); 2]);
+            assert!(b.board(&[(3, 1)], 2, 2, 1));
+            b.clear_campaign_events();
+            b.scenario_destroy(if listed { &[1, 2, 3] } else { &[1, 2] });
+            assert_eq!(b.carried_count(), 0);
+            assert_eq!(b.index_of(3).is_none(), listed);
+            assert_eq!(b.impacts().len(), 1);
+            assert!(b.campaign_events().contains(&CampaignEvent::Destroyed { id: 2, attacker: 1 }));
+            assert_eq!(
+                b.campaign_events().contains(&CampaignEvent::Destroyed { id: 3, attacker: 0 }),
+                listed
+            );
+        }
+    }
+
+    #[test]
+    fn script_deletion_removes_both_the_death_weapon_and_the_attached_charge() {
+        let mut b = bombers(&[(1, SIDE_ENEMY), (2, SIDE_PLAYER), (3, SIDE_PLAYER)], |id| id == 2);
+        plant(&mut b, 1, 2);
+        b.script_delete(SIDE_PLAYER, &[2]);
+        assert_eq!(health(&b), [100, 100]);
+        assert!(b.impacts().is_empty());
+        assert!(!b.has_ivan_charge(2));
     }
 
     #[test]

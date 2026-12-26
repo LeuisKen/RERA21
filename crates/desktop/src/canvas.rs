@@ -318,13 +318,19 @@ impl Canvas {
                 }
                 continue;
             }
-            if !FADE && gain == [4096; 3] {
-                if row_fully_opaque(src_row) {
+            // Only the visible row is authoritative: the depth pass may have
+            // punched holes into an otherwise opaque sprite.
+            if !FADE && row_fully_opaque(src_row) {
+                if gain == [4096; 3] {
                     dst_row.copy_from_slice(src_row);
                 } else {
-                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                        blend_over(d, s);
-                    }
+                    shade_opaque_row(src_row, dst_row, gain, sprite_bias);
+                }
+                continue;
+            }
+            if !FADE && gain == [4096; 3] {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    blend_over(d, s);
                 }
                 continue;
             }
@@ -417,6 +423,18 @@ impl Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Keep the Q12 transform independent of the destination so the compiler
+/// can process a row in parallel. No cached colours survive a light change.
+fn shade_opaque_row(src: &[u8], dst: &mut [u8], gain: [u32; 3], bias: u32) {
+    let channel = |c: u8, g: u32| ((u32::from(c) * g + bias) >> 12).min(255) as u8;
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        d[0] = channel(s[0], gain[0]);
+        d[1] = channel(s[1], gain[1]);
+        d[2] = channel(s[2], gain[2]);
+        d[3] = 255;
     }
 }
 
@@ -701,6 +719,32 @@ mod tests {
             c.pixels[i + 2],
             c.pixels[i + 3],
         ]
+    }
+
+    #[test]
+    fn indexed_opaque_rows_resample_light_after_clipping_and_palette_changes() {
+        let mut rgba = vec![];
+        for v in 0..=255u8 {
+            rgba.extend([v, 255 - v, v.wrapping_mul(37), 255]);
+        }
+        let mut img = Image::new(256, 1, rgba);
+        img.index_coverage();
+        let mut c = Canvas::new();
+        for left in [0, 1, 17, 215] {
+            for gain in [[3101, 4070, 4697], [0, 65535, 2048], [4096; 3], [1719; 3]] {
+                for bias in [0, 2048] {
+                    c.blit_modulated(&img, -(left as i32), 0, gain.into(), bias);
+                    for x in left..img.w {
+                        let mut expected = [255; 4];
+                        for channel in 0..3 {
+                            let v = u32::from(img.pixels[4 * x + channel]);
+                            expected[channel] = ((v * gain[channel] + bias) / 4096).min(255) as u8;
+                        }
+                        assert_eq!(px(&c, x - left, 0), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

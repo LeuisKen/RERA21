@@ -3328,6 +3328,7 @@ mod tests {
             value: value.into(),
             x: Some(x),
             y: Some(y),
+            camera_offset: (0, 0),
             duration: None,
         }
     }

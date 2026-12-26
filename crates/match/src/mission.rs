@@ -128,6 +128,10 @@ pub struct MissionCue {
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    /// Team camera focus relative to the centre of (x, y), in leptons.
+    /// Only the local view needs the finer position.
+    #[serde(skip)]
+    pub camera_offset: (i32, i32),
     /// Exclusive flash length in ticks; only action 115 sets this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<u32>,
@@ -1889,6 +1893,7 @@ impl Mission {
             value,
             x,
             y,
+            camera_offset: (0, 0),
             duration,
         });
     }
@@ -4517,6 +4522,13 @@ mod tests {
         assert_eq!(cues[0].value, "AMB_BIRD");
         assert_eq!(cues[0].x, Some(1));
         assert_eq!(cues[0].y, Some(1));
+    }
+
+    #[test]
+    fn move_camera_never_uses_the_speed_as_a_missing_waypoint() {
+        let mut mission = cue_mission(&cue_action(48, "0", "ZZ"));
+        let _ = mission.advance(0);
+        assert!(mission.status().cues.is_empty());
     }
 
     #[test]

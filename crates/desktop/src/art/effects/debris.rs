@@ -556,6 +556,10 @@ mod tests {
     }
 
     fn marker(name: &str) -> Rc<Clip> {
+        colored_marker(name, [255; 4])
+    }
+
+    fn colored_marker(name: &str, color: [u8; 4]) -> Rc<Clip> {
         Rc::new(Clip {
             running_frames: 0,
             full_light: true,
@@ -571,7 +575,7 @@ mod tests {
             frames: vec![OnceCell::from(Some(Cel {
                 dx: 0,
                 dy: 0,
-                image: Image::new(1, 1, vec![255; 4]),
+                image: Image::new(1, 1, color.to_vec()),
             }))],
         })
     }
@@ -781,6 +785,38 @@ mod tests {
         art.reset_effect_report();
         art.paint_combat(&mut canvas, &land, (0, 0), e.tick + 1, Default::default());
         assert!(art.effect_report().is_empty());
+    }
+
+    #[test]
+    fn death_blast_under_hull_but_incoming_contact_over_both() {
+        let mut art = Art::bare_beams_host();
+        art.enable_effect_report();
+        let e = event();
+        let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
+        let mut canvas = Canvas::new();
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let green = [0, 255, 0, 255];
+        art.effects.victims.push(super::super::Playing {
+            event: e, clip: colored_marker("Hull", blue), origin: Some([0; 3]),
+            animation_id: 8, animation_age: 0, interval: 1, delay: 0,
+        });
+        // The incoming impact record opens before its damage triggers the other two.
+        for (clock, name, color) in [(9, "Incoming", red), (7, "Payload", green)] {
+            art.note_debris_animation(
+                e.target, (0, 0), (e.x, e.y, 0), e.tick, clock, &colored_marker(name, color),
+            );
+        }
+        for (last, top) in [(9, red), (8, blue), (8, blue), (7, green)] {
+            art.sync_impact_clocks(|id| (id <= last).then_some(0));
+            art.reset_effect_report();
+            art.paint_combat(&mut canvas, &land, (0, 0), e.tick, Default::default());
+            let pixel = (480 * canvas.w + 556) * 4;
+            assert_eq!(canvas.pixels[pixel..pixel + 4], top);
+            let drawn = art.effect_report();
+            let names: Vec<_> = drawn.iter().map(|row| row.1).collect();
+            assert_eq!(names, ["Payload", "Hull", "Incoming"][..last as usize - 6]);
+        }
     }
 
     #[test]

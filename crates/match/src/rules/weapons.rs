@@ -700,6 +700,7 @@ pub(super) fn death_payloads(
         Some(rera21_sim::battle::CrashPayload {
             effects: crate::battle::warhead_effects(wh),
             radiation: weapon.radiation.map(|site| (site.level, site.radius_256)),
+            inviso: travel.inviso,
             impact_id: travel.impact_id,
             anim: travel.anim,
             blast: rera21_sim::combat::debris::Blast {
@@ -732,6 +733,7 @@ pub(super) fn charge_payload(
     Some(rera21_sim::battle::CrashPayload {
         effects: crate::battle::warhead_effects(wh),
         radiation: None,
+        inviso: false,
         impact_id: super::map_get_normalized(&lookup.impact_ids, &combat.ivan_warhead)
             .copied()
             .unwrap_or_default(),

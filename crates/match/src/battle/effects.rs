@@ -9,31 +9,36 @@ use super::field;
 use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
 use crate::mission::{Mission, WorldEffect};
+use crate::rules::WarheadProfile;
 use rera21_sim::battle::CampaignEvent;
 use rera21_sim::combat::debris::Blast;
 
 const KIND_INFANTRY: u8 = 0;
 const KIND_BUILDING: u8 = 2;
-const MOBILITY_WATER: u8 = 1;
 const MOBILITY_FLY: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
 
-/// Scripted damage uses `[CombatDamage] C4Warhead`, or absolute damage
-/// without CellSpread if the rules do not define that warhead.
-fn scripted_blast(rules: Option<&Rules>, damage: i32) -> (Blast, Option<u16>) {
+fn c4_warhead(rules: Option<&Rules>) -> Option<&WarheadProfile> {
+    rules.and_then(|r| r.warhead(&r.general.combat.c4_warhead))
+}
+
+/// Without a configured warhead, apply absolute damage at the point.
+fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Option<u16>) {
     let mut blast = Blast {
         damage,
         verses: [1000; 11],
         edge_1000: 1000,
         affects_allies: true,
+        infantry_death: 1,
         ..Blast::default()
     };
-    let Some(warhead) = rules.and_then(|r| r.warhead(&r.general.combat.c4_warhead)) else {
+    let Some(warhead) = warhead else {
         return (blast, None);
     };
     for (v, &value) in blast.verses.iter_mut().zip(&warhead.verses) {
         *v = value;
     }
+    blast.infantry_death = warhead.infantry_death;
     blast.spread_256 = warhead.spread_256;
     blast.edge_1000 = warhead.edge_1000;
     blast.wall = warhead.wall;
@@ -57,22 +62,27 @@ pub(super) fn apply(
     let effects = mission.drain_effects();
     for effect in effects {
         match effect {
-            WorldEffect::Destroy(ids) => {
-                battle.scenario_destroy(&ids);
+            WorldEffect::Destroy(mut ids) => {
+                // A tag stays on a passenger, but action 32 visits only objects on the map.
+                ids.retain(|&id| super::unit_by_sorted_id(battle.units(), id)
+                    .is_some_and(|unit| !unit.in_parasite_limbo()));
+                let death = c4_warhead(rules.as_deref()).map_or(1, |wh| wh.infantry_death);
+                battle.scenario_destroy_with(&ids, death);
             }
             WorldEffect::Transfer { ids, owner, side } => {
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
             }
             WorldEffect::Purge { owner, kind } => {
                 let ids = purge_targets(battle, rules.as_deref(), meta, mission, &owner, kind);
-                battle.scenario_destroy(&ids);
+                let death = c4_warhead(rules.as_deref()).map_or(1, |wh| wh.infantry_death);
+                battle.scenario_destroy_with(&ids, death);
             }
             WorldEffect::TransferHouse { from, owner, side } => {
                 let ids = house_targets(battle, mission, &from);
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
             }
             WorldEffect::Damage { x, y, amount } => {
-                let (blast, prone) = scripted_blast(rules.as_deref(), amount);
+                let (blast, prone) = scripted_blast(c4_warhead(rules.as_deref()), amount);
                 battle.scenario_blast(x, y, blast, prone);
             }
             WorldEffect::Create {
@@ -270,8 +280,7 @@ pub(super) fn create_mobile(
 }
 
 /// Action 42: resolve WeaponTypes ordinal → weapon damage + warhead verses / spread.
-/// Baseline `DetonateWarheadExecutor`: skip unknown weapon or warhead; no fixed 100.
-/// Single units pass — never re-scan the roster per victim id.
+/// Skip an unknown weapon or warhead.
 fn detonate_warhead_action(
     battle: &mut Battle,
     rules: Option<&Rules>,
@@ -285,41 +294,8 @@ fn detonate_warhead_action(
     let Some((damage, wh)) = rules.weapon_by_ordinal(weapon_id) else {
         return;
     };
-    if damage <= 0 {
-        return;
-    }
-    let radius = ((u32::from(wh.spread_256) + 255) / 256) as i32;
-    let edge_1000 = wh.edge_1000;
-    let verses = wh.verses.as_slice();
-    // (id, chebyshev dist) collected in one roster walk.
-    let mut hits: Vec<(u32, i32)> = Vec::new();
-    for u in battle.units() {
-        if u.hp <= 0 {
-            continue;
-        }
-        let dist = u.x.abs_diff(x).max(u.y.abs_diff(y));
-        if dist <= radius as u32 {
-            hits.push((u.id, dist as i32));
-        }
-    }
-    hits.sort_unstable_by_key(|&(id, _)| id);
-    hits.dedup_by_key(|e| e.0);
-    if hits.is_empty() {
-        // Empty cell: still try bridge deck (scenario path) when no splash victims.
-        let _ = battle.scenario_bridge_cell_damage(x, y);
-        return;
-    }
-    for &(id, dist) in &hits {
-        let dmg = if dist == 0 || radius <= 0 {
-            damage
-        } else {
-            let edge = i32::from(edge_1000).min(1000);
-            let t = (radius - dist).saturating_mul(1000) / radius.max(1);
-            let scale = edge + (1000 - edge).saturating_mul(t) / 1000;
-            damage.saturating_mul(scale) / 1000
-        };
-        let _ = battle.power_damage_versed(id, dmg.max(1), 0, 0, verses);
-    }
+    let (blast, prone) = scripted_blast(Some(wh), damage);
+    battle.scenario_detonate(x, y, blast, prone);
 }
 
 /// Map trigger strike actions onto Support force-cast (bypasses charge / ownership).
@@ -485,7 +461,7 @@ fn purge_targets(
 ) -> Vec<u32> {
     let mut ids = Vec::new();
     for unit in battle.units() {
-        if unit.hp <= 0 || !mission.owns(unit.id, owner) {
+        if unit.hp <= 0 || (kind != 119 && unit.in_parasite_limbo()) || !mission.owns(unit.id, owner) {
             continue;
         }
         if purge_match(unit, rules, meta, kind) {
@@ -548,7 +524,7 @@ fn is_naval(id: u32, rules: Option<&Rules>, meta: &HashMap<u32, UnitMeta>) -> bo
     };
     rules
         .and_then(|rules| rules.get(tid))
-        .is_some_and(|techno| techno.mobility == MOBILITY_WATER)
+        .is_some_and(|techno| techno.naval.naval)
 }
 
 fn is_flyer(id: u32, rules: Option<&Rules>, meta: &HashMap<u32, UnitMeta>) -> bool {
@@ -663,13 +639,9 @@ pub(super) fn create_building(
         return false;
     }
     let placed = battle.units().iter().find(|u| u.id == id);
-    if placed.map(|u| u.x != x || u.y != y).unwrap_or(true) {
-        battle.scenario_destroy(&[id]);
-        meta.remove(&id);
-        return false;
-    }
-    if !battle.reserve_structure(id, w, h) {
-        battle.scenario_destroy(&[id]);
+    if placed.is_none_or(|u| u.x != x || u.y != y) || !battle.reserve_structure(id, w, h) {
+        // Roll back placement without firing a death weapon or reporting a loss.
+        let _ = battle.scenario_sell(&[id]);
         meta.remove(&id);
         return false;
     }
@@ -756,6 +728,90 @@ impl super::BattleSession {
             return None;
         }
         Some(stance)
+    }
+}
+
+#[cfg(test)]
+mod scripted_loss_tests {
+    use super::super::{BattleResponse, BattleSession};
+    use rera21_sim::battle::{CampaignEvent, CombatVisualKind};
+    use rera21_sim::combat::debris::Profile;
+    use serde_json::json;
+
+    #[test]
+    fn trigger_losses_reach_the_battle_and_the_presentation_batch() {
+        for action in [32, 42, 63, 119, 121] {
+            let request = json!({
+                "op": "start", "profileId": "ra2", "campaign": true,
+                "width": 16, "height": 8, "blocked": [],
+                "units": [
+                    {"id": 1, "side": 1, "kind": 1, "hp": 240, "x": 3, "y": 3},
+                    {"id": 2, "side": 0, "kind": 1, "hp": 240, "x": 5, "y": 3},
+                    {"id": 3, "side": 0, "kind": 1, "hp": 240, "x": 13, "y": 3}
+                ],
+                "types": {"1": "Truck", "2": "Heavy", "3": "Heavy"},
+                "owners": {"1": "Soviets", "2": "Greece", "3": "Greece"},
+                "objectTags": {"1": "marked"},
+                "rules": {
+                    "VehicleTypes": [["0", "Truck"], ["1", "Heavy"]],
+                    "Truck": [["Strength", "75"], ["Explodes", "yes"], ["DeathWeapon", "Burst"]],
+                    "Heavy": [["Strength", "1000"], ["Armor", "heavy"]],
+                    "Burst": [["Damage", "300"], ["Warhead", "Heat"], ["RadLevel", "100"],
+                              ["Projectile", "Hidden"]],
+                    "Hidden": [["Inviso", "yes"]],
+                    "Heat": [["CellSpread", "8"], ["PercentAtMax", ".1"], ["AnimList", "FLASH"],
+                             ["Verses", "100%,100%,100%,100%,50%,50%,100%,100%,100%,100%,100%"]],
+                    "General": [["DropPodWeapon", "Strike"]],
+                    "Strike": [["Damage", "100"], ["Warhead", "Direct"]],
+                    "CombatDamage": [["C4Warhead", "Direct"]],
+                    "Direct": [["Verses", "100%"]]
+                },
+                "scenario": {
+                    "Basic": [["Player", "Greece"]],
+                    "Houses": [["0", "Greece"], ["1", "Soviets"]],
+                    "Greece": [["Country", "Greeks"]], "Soviets": [["Country", "Russians"]],
+                    "Tags": [["marked", "0,Marked,trigger"]],
+                    "Triggers": [["trigger", "Soviets,<none>,Trigger,0,1,1,1,0"]],
+                    "Events": [["trigger", "1,13,0,1"]],
+                    "Actions": [["trigger", format!("1,{action},0,{},0,0,0,0,A", u8::from(action >= 119))]],
+                    "Waypoints": [["0", "3003"]]
+                }
+            });
+            let mut session = BattleSession::new();
+            let start = session.handle(&serde_json::to_vec(&request).unwrap());
+            assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+            session.configure_impact_timing(|_| 12);
+            session.configure_vehicle_losses(|_, _| Profile {
+                explosions: 1,
+                explosions_ticks: vec![12],
+                ..Default::default()
+            });
+            assert!(matches!(session.step(8, &[]), BattleResponse::State { tick: 8, .. }));
+            let BattleResponse::State { units, impacts, shots, .. } = session.step(7, &[]) else {
+                panic!("missing state for action {action}");
+            };
+            let hp: Vec<_> = units.iter().map(|u| (u.id, u.hp)).collect();
+            assert_eq!(hp, [(2, 884), (3, 1000)], "action {action}");
+            assert!(shots.is_empty());
+            let impacts = impacts.unwrap();
+            assert_eq!(impacts.len(), 1);
+            assert_eq!((impacts[0].from, impacts[0].tx, impacts[0].ty), (1, 3, 3));
+            let [x, y, _] = impacts[0].projectile_position.unwrap();
+            let distance = (x - 3 * 256).pow(2) + (y - 3 * 256).pow(2);
+            assert!((30 * 30..=34 * 34).contains(&distance));
+            let battle = session.battle.as_ref().unwrap();
+            assert_eq!(battle.rad_site_level_at(3, 3), 100);
+            assert_eq!(battle.campaign_events(), &[CampaignEvent::Destroyed { id: 1, attacker: 0 }]);
+            let wrecks: Vec<_> = session.drain_combat_effects()
+                .filter(|(event, _, _)| event.kind == CombatVisualKind::VehicleDeath)
+                .collect();
+            assert_eq!(wrecks.len(), 1);
+            assert_eq!(wrecks[0].0.target, 1);
+            let wreck = wrecks[0].2.as_ref().unwrap();
+            assert_eq!(wreck.explosion, Some(0));
+            assert_eq!(wreck.origin[..2], [3 * 256, 3 * 256]);
+            assert!(impacts[0].animation_id > 0 && impacts[0].animation_id < wreck.explosion_id);
+        }
     }
 }
 
@@ -1587,6 +1643,54 @@ mod campaign_owner_sale_tests {
             hp: default_hp(kind),
             kind,
         }
+    }
+
+    #[test]
+    fn tags_skip_passengers_and_house_destruction_obeys_the_selected_class() {
+        use rera21_sim::battle::{CombatVisualKind, KIND_TANK};
+        let mut battle = Battle::new(
+            10, 5,
+            vec![
+                unit(1, 0, KIND_INFANTRY, 1, 1),
+                unit(2, 0, KIND_TANK, 2, 1),
+                unit(3, 0, KIND_BASE, 4, 1),
+                unit(4, 0, KIND_TANK, 7, 1),
+            ],
+            vec![false; 50],
+        );
+        battle.set_campaign(true);
+        assert!(battle.board(&[(1, 1)], 2, 2, 1));
+        battle.clear_campaign_events();
+        let mut mission = house_mission();
+        for id in 1..=4 {
+            mission.register_owner(id, "Greece");
+        }
+        let mut rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "LandingCraft")]),
+            ("LandingCraft", &[("Naval", "yes"), ("SpeedType", "Hover")]),
+        ]));
+        let mut meta = HashMap::from([(4, super::UnitMeta {
+            type_id: Some("LandingCraft".into()), ..Default::default()
+        })]);
+        let targets = |kind| super::purge_targets(&battle, Some(&rules), &meta, &mission, "Greece", kind);
+        assert_eq!(targets(119), [1, 2, 3, 4]);
+        assert_eq!(targets(120), [3]);
+        assert_eq!(targets(121), [2]);
+        assert_eq!(targets(122), [4]);
+        mission.push_effect_for_test(WorldEffect::Destroy(vec![1]));
+        for kind in [120, 122] {
+            mission.push_effect_for_test(WorldEffect::Purge { kind, owner: "Greece".into() });
+        }
+        let mut next_id = 5;
+        apply(&mut battle, Some(&mut rules), &mut meta, &mut next_id,
+            &mut mission, &mut HashSet::new(), &mut Support::default());
+        assert!(battle.is_carried(1));
+        assert_eq!(battle.campaign_events(), &[
+            CampaignEvent::Destroyed { id: 3, attacker: 0 },
+            CampaignEvent::Destroyed { id: 4, attacker: 0 },
+        ]);
+        assert!(battle.combat_visuals().iter().any(|v| v.kind == CombatVisualKind::BuildingDeath));
+        assert!(battle.combat_visuals().iter().any(|v| v.kind == CombatVisualKind::VehicleDeath));
     }
 
     #[test]

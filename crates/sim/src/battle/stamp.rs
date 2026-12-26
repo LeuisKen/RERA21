@@ -52,6 +52,7 @@ impl Battle {
         }
         self.stamp_mission_visits(&mut state);
         self.stamp_arrival_contacts(&mut state);
+        self.stamp_service_visits(&mut state);
         self.stamp_factory_exits(&mut state);
         self.stamp_recruits(&mut state);
         self.stamp_projectile_payloads(&mut state);

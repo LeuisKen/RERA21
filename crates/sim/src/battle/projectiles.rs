@@ -46,6 +46,8 @@ use super::{
 pub struct CrashPayload {
     pub effects: super::WarheadEffects,
     pub radiation: Option<(u16, u16)>,
+    /// Invisible projectiles scatter only their impact image.
+    pub inviso: bool,
     pub blast: crate::combat::debris::Blast,
     pub impact_id: u32,
     pub anim: [u8; 16],
@@ -1708,6 +1710,7 @@ impl Battle {
             from_x: unit.x, from_y: unit.y,
             aim_x: unit.x, aim_y: unit.y,
             contact_point: Some(position),
+            inviso: payload.inviso,
             collision: if deck { ImpactCollision::OnBridge } else { ImpactCollision::None },
             anim: payload.anim,
             impact_id: payload.impact_id,
@@ -1738,13 +1741,19 @@ impl Battle {
         // presentation and debris. The latter keep the physical hit point.
         self.apply_contact(flight, impact_x, impact_y, homing_alive, impact_index);
         if let Some(point) = offset_origin {
-            let direction = self.scenario_rng.next_u32() as u8;
-            let offset = self.radial_point(point, 32, direction);
-            self.projectiles.impacts[impact_index].effect.projectile_position = Some(offset);
+            self.offset_impact_image(impact_index, point);
         }
         if !self.projectiles.debris_profiles.is_empty() {
             self.admit_impact_debris(&flight, position.or(offset_origin), impact_x, impact_y);
         }
+    }
+
+    /// Roll once per invisible contact regardless of visibility or mounted art.
+    /// Damage, radiation and debris keep the original centre.
+    fn offset_impact_image(&mut self, index: usize, point: [i32; 3]) {
+        let direction = self.scenario_rng.next_u32() as u8;
+        let offset = self.radial_point(point, 32, direction);
+        self.projectiles.impacts[index].effect.projectile_position = Some(offset);
     }
 
     fn open_impact(&mut self, flight: &Flight, impact_x: i32, impact_y: i32, homing_alive: bool) -> usize {

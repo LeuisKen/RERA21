@@ -143,6 +143,29 @@ pub(super) fn camera_center_limits(
     ((min_x, min_y), (max_x, max_y))
 }
 
+/// The mission viewport can reach both edges of the full camera rectangle.
+/// Our world coordinates use cell centres, one half-tile above corner coordinates.
+pub(super) fn campaign_center_limits(
+    l: CamRect,
+    map_w: i32,
+    view_w: i32,
+    view_h: i32,
+) -> ((i32, i32), (i32, i32)) {
+    let (left, top, width, _) = cam_world(l, map_w);
+    let axis = |start: i32, span: i32, view: i32| {
+        let min = start.saturating_add(view / 2);
+        let max = min.saturating_add(span.saturating_sub(view));
+        axis_center_if_inverted(min, max)
+    };
+    let (x0, x1) = axis(left, width, view_w);
+    let (y0, y1) = axis(
+        top.saturating_sub(super::HALF_H),
+        l.h.saturating_mul(super::HALF_H),
+        view_h,
+    );
+    ((x0, y0), (x1, y1))
+}
+
 /// `ceil(base + view/2)` as integer arithmetic on `2*base+view`.
 fn ceil_add_half(base: i32, view: i32) -> i32 {
     let n = (i64::from(base) * 2).saturating_add(i64::from(view));

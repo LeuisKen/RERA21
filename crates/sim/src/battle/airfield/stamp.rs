@@ -1,6 +1,6 @@
 //! Flight control state in aircraft id order. Current position alone cannot
 //! distinguish a committed attack from a recall or a delayed approach.
-use super::{Aircraft, AirliftStage, Battle, DeckPhase, Flight, Heading, Leg};
+use super::{Aircraft, AirliftStage, Battle, DeckPhase, Flight, Heading, Leg, PadService};
 use crate::battle::SyncStamp;
 
 fn phase(leg: Leg) -> (u32, u32) {
@@ -60,7 +60,16 @@ impl Flight {
         stamp.word(self.height);
         stamp.word(self.lift.into());
         stamp.word(self.ammo.into());
-        stamp.optional(self.reload);
+        match self.service {
+            PadService::Idle => stamp.optional(None),
+            PadService::Reload(ticks) => stamp.optional(Some(ticks)),
+            PadService::Repair { due, active } => {
+                stamp.word(2);
+                stamp.word(due);
+                stamp.word(active.into());
+            }
+            PadService::WaitForExit => stamp.word(3),
+        }
         heading(stamp, self.course);
         heading(stamp, self.mount);
         stamp.word(u32::from(self.deck_pose.is_some()));
@@ -119,6 +128,22 @@ mod tests {
         let mut stamp = SyncStamp::new(1);
         f.stamp(&mut stamp);
         stamp.finish()
+    }
+
+    #[test]
+    fn contact_digest_distinguishes_billing_phase_and_deadline() {
+        let services = [
+            PadService::Idle,
+            PadService::Reload(10),
+            PadService::Repair { due: 10, active: false },
+            PadService::Repair { due: 10, active: true },
+            PadService::Repair { due: 11, active: true },
+            PadService::WaitForExit,
+        ];
+        let stamps = services.map(|service| sample(&Flight { service, ..Default::default() }));
+        for (i, stamp) in stamps.iter().enumerate() {
+            assert!(!stamps[..i].contains(stamp));
+        }
     }
 
     #[test]

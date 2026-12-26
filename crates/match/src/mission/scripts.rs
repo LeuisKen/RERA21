@@ -100,20 +100,29 @@ pub(super) struct ScriptFx<'a> {
 }
 
 impl ScriptFx<'_> {
-    fn push_camera_cue(&mut self, speed: i32, x: i32, y: i32) {
-        // Trigger action 48 path: kind + speed value + cell; fog-safe presentation only.
-        self.push_cue(48, speed.to_string(), Some(x), Some(y));
+    fn push_camera_cue(&mut self, speed: i32, [x, y, _]: [i32; 3]) {
+        // Snapshot the leader's feet once. Its reserved cell may be a stride ahead.
+        let cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        let offset = (x - cell.0 * 256, y - cell.1 * 256);
+        self.push_cue(48, speed.to_string(), Some(cell), offset);
     }
 
-    fn push_cue(&mut self, kind: u32, value: String, x: Option<i32>, y: Option<i32>) {
+    fn push_cue(
+        &mut self,
+        kind: u32,
+        value: String,
+        cell: Option<(i32, i32)>,
+        camera_offset: (i32, i32),
+    ) {
         *self.cue_seq = self.cue_seq.saturating_add(1);
         self.cues.push(super::MissionCue {
             seq: *self.cue_seq,
             tick: self.tick,
             kind,
             value,
-            x,
-            y,
+            x: cell.map(|p| p.0),
+            y: cell.map(|p| p.1),
+            camera_offset,
             duration: None,
         });
     }
@@ -1793,15 +1802,11 @@ impl Teams {
                 true
             }
             ACT_CENTER_VIEW => {
-                // Leader-once in the group interpreter: first living bound member cell
-                // + speed param into presentation cue kind 48 (MoveCamera path).
-                if self.load_bound_members(group_id) {
-                    let members = std::mem::take(&mut self.scratch_members);
-                    let anchor = first_living_cell(battle, &members);
-                    self.scratch_members = members;
-                    if let Some((x, y)) = anchor {
-                        fx.push_camera_cue(action.param, x, y);
-                    }
+                if self.load_bound_members(group_id)
+                    && let Some((id, _, _)) = team_leader(battle, &self.scratch_members)
+                    && let Some((position, _)) = battle.surface_position(id)
+                {
+                    fx.push_camera_cue(action.param, position);
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
@@ -2049,7 +2054,7 @@ impl Teams {
             }
             ACT_PLAY_SPEECH => {
                 // Leader-once indexed speech cue (DialogList index as value).
-                fx.push_cue(19, action.param.max(0).to_string(), None, None);
+                fx.push_cue(19, action.param.max(0).to_string(), None, (0, 0));
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
@@ -2065,11 +2070,7 @@ impl Teams {
                 } else {
                     None
                 };
-                let (x, y) = match cell {
-                    Some((x, y)) => (Some(x), Some(y)),
-                    None => (None, None),
-                };
-                fx.push_cue(99, action.param.max(0).to_string(), x, y);
+                fx.push_cue(99, action.param.max(0).to_string(), cell, (0, 0));
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
@@ -2098,11 +2099,7 @@ impl Teams {
                 } else {
                     None
                 };
-                let (x, y) = match cell {
-                    Some((x, y)) => (Some(x), Some(y)),
-                    None => (None, None),
-                };
-                fx.push_cue(41, action.param.max(0).to_string(), x, y);
+                fx.push_cue(41, action.param.max(0).to_string(), cell, (0, 0));
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
@@ -4982,6 +4979,9 @@ mod tests {
         assert_eq!(battle.units().len(), 1, "only the second member remains");
         assert_eq!(battle.units()[0].id, 2);
         assert_eq!((battle.units()[0].x, battle.units()[0].y), (1, 1));
+        assert!(battle.configure(2, mobile_spec(10)));
+        assert!(battle.configure_motion(2, 100));
+        battle.seed_infantry_spots(&[(2, 2)]);
 
         let empty_by_id = HashMap::new();
         let empty_pop = HashMap::new();
@@ -5012,6 +5012,7 @@ mod tests {
         assert_eq!(cues[0].value, "5");
         assert_eq!(cues[0].x, Some(1));
         assert_eq!(cues[0].y, Some(1));
+        assert_eq!(cues[0].camera_offset, (64, -64));
         assert_eq!(locals.get(&1), Some(&true));
     }
 

@@ -15,6 +15,9 @@ pub(super) const CLIMB: u32 = 20;
 const DESCENT: u32 = 50;
 const FINAL_APPROACH: u32 = 85;
 const ENTER_INTERVAL: u32 = 3;
+/// Touchdown is acknowledged on the next aircraft visit. The facility
+/// activates on the following visit, then checks the contact three ticks later.
+const REPAIR_CONTACT_DELAY: u32 = 1 + 1 + 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FixedWingProfile {
@@ -93,6 +96,17 @@ struct Airport {
     slots: Vec<Berth>,
 }
 
+/// A return establishes a service contact. Merely occupying a map slot
+/// allows the guard to start a reload, but never starts a repair mission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PadService {
+    #[default]
+    Idle,
+    Reload(u32),
+    Repair { due: u32, active: bool },
+    WaitForExit,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AirliftStage {
     Inbound,
@@ -152,9 +166,7 @@ struct Flight {
     target: u32,
     lift: u16,
     ammo: u16,
-    /// Elapsed service ticks. A landed fighter requests service on contact.
-    /// Aircraft already present on the map are discovered by the depot.
-    reload: Option<u32>,
+    service: PadService,
 }
 
 impl Flight {
@@ -350,6 +362,7 @@ impl Battle {
                 continue;
             };
             if craft.state.leg != Leg::Parked
+                || craft.state.service != PadService::Idle
                 || craft.state.ammo >= craft.rule.ammo
                 || craft.state.home.is_some_and(|h| h.pad != id)
                 || craft
@@ -359,7 +372,70 @@ impl Battle {
             {
                 continue;
             }
-            craft.state.reload.get_or_insert(0);
+            craft.state.service = PadService::Reload(0);
+        }
+    }
+
+    fn landing_service(&self, home: Berth, needs_ammo: bool) -> PadService {
+        // A repair mission takes precedence on a dual-purpose facility.
+        if self.index_of(home.pad).is_some_and(|i| self.abilities.rows[i].dock.enabled) {
+            PadService::Repair {
+                due: self.tick.saturating_add(REPAIR_CONTACT_DELAY),
+                active: false,
+            }
+        } else if needs_ammo && self.airfield.airports[&home.pad].reload {
+            PadService::Reload(0)
+        } else {
+            PadService::Idle
+        }
+    }
+
+    fn visit_aircraft_reload(&self, home: Berth, f: &mut Flight, rule: FixedWingProfile) {
+        if f.ammo >= rule.ammo || !self.airfield.airports[&home.pad].reload {
+            return;
+        }
+        let elapsed = match f.service {
+            PadService::Reload(ticks) => ticks.saturating_add(1),
+            PadService::Idle if !self.needs_service_visit(home.pad) => 1,
+            _ => return,
+        };
+        if elapsed < rule.reload_ticks.max(1) {
+            f.service = PadService::Reload(elapsed);
+        } else {
+            f.ammo += 1;
+            f.service = if f.ammo < rule.ammo {
+                PadService::Reload(0)
+            } else {
+                PadService::Idle
+            };
+        }
+    }
+
+    fn visit_aircraft_repair(&mut self, ui: usize, home: Berth, service: PadService) -> PadService {
+        let Some(ti) = self.index_of(home.pad) else { return PadService::Idle };
+        if !self.abilities.rows[ti].dock.enabled {
+            return PadService::Idle;
+        }
+        if let PadService::Repair { due, active } = service {
+            if self.tick < due {
+                return service;
+            }
+            let max = self.unit_max_hp(ui);
+            if self.units[ui].hp < max {
+                let (active, due) = self.service_step(ui, ti, active);
+                if self.units[ui].hp < max {
+                    return PadService::Repair { due, active };
+                }
+            }
+        }
+        // Movement consumes the new order on the next flight visit.
+        // A blocked perimeter holds the berth without restarting billing.
+        self.ensure_occupancy();
+        if let Some((x, y)) = self.service_exit(self.units[ui].id, self.units[ti]) {
+            self.agents[ui].order = Order::Move { x, y };
+            PadService::Idle
+        } else {
+            PadService::WaitForExit
         }
     }
 
@@ -506,7 +582,7 @@ impl Battle {
         f.leg = Leg::BreakAway {
             remaining: self.agents[i].spec.map_or(1, |spec| spec.rof.max(1)),
         };
-        f.reload = None;
+        f.service = PadService::Idle;
     }
 
     fn berth_open(&self, spot: Berth, occupant: Option<usize>) -> bool {
@@ -787,7 +863,7 @@ impl Battle {
         }
         if f.home.is_some_and(|h| !self.valid_berth(i, h)) {
             f.home = None;
-            f.reload = None;
+            f.service = PadService::Idle;
             if matches!(f.leg, Leg::Landing { .. }) {
                 f.leg = Leg::Returning;
             }
@@ -796,6 +872,7 @@ impl Battle {
         let mut steering = false;
         let armed = rule.ammo == 0 || f.ammo > 0;
         if f.leg == Leg::Parked {
+            let departing = dest.is_some() && (target == 0 || armed);
             if f.home.is_none() {
                 f.home = self.available_berth(i, px, py, None).filter(|h| {
                     (h.x + 128).div_euclid(CELL) == unit.x && (h.y + 128).div_euclid(CELL) == unit.y
@@ -803,28 +880,25 @@ impl Battle {
             }
             if let Some(home) = f.home {
                 (nx, ny, f.height) = (home.x, home.y, home.z);
-                let pad = &self.airfield.airports[&home.pad];
-                if f.ammo < rule.ammo
-                    && pad.reload
-                    && (f.reload.is_some() || !self.needs_service_visit(home.pad))
-                {
-                    let elapsed = f.reload.unwrap_or(0).saturating_add(1);
-                    if elapsed >= rule.reload_ticks.max(1) {
-                        f.ammo += 1;
-                        f.reload = (f.ammo < rule.ammo).then_some(0);
-                    } else {
-                        f.reload = Some(elapsed);
+                match f.service {
+                    PadService::Repair { .. } | PadService::WaitForExit => {
+                        if !departing {
+                            f.service = self.visit_aircraft_repair(i, home, f.service);
+                        }
+                    }
+                    PadService::Idle | PadService::Reload(_) => {
+                        self.visit_aircraft_reload(home, &mut f, rule);
                     }
                 }
             }
             f.mount.advance();
-            if dest.is_some() && (target == 0 || armed) {
+            if departing {
                 // A new sortie departs along the parked airframe heading,
                 // regardless of the last inbound velocity.
                 f.course = f.mount;
                 f.leg = Leg::Outbound;
                 f.lift = 0;
-                f.reload = None;
+                f.service = PadService::Idle;
             }
         }
         if f.leg != Leg::Parked {
@@ -890,8 +964,7 @@ impl Battle {
                     }
                     if f.height == home.z && (nx, ny) == (home.x, home.y) {
                         f.leg = Leg::Parked;
-                        f.reload = (f.ammo < rule.ammo && self.airfield.airports[&home.pad].reload)
-                            .then_some(0);
+                        f.service = self.landing_service(home, f.ammo < rule.ammo);
                         f.thrust = Thrust::default();
                         f.approach = None;
                     }
@@ -1234,6 +1307,115 @@ mod tests {
     }
 
     #[test]
+    fn service_departure_does_not_eject_a_parked_fighter_on_a_shared_pad() {
+        let mut b = battle(6);
+        b.set_economy(100);
+        b.configure_building_guard(1, false, true, 3);
+        b.abilities.rows[0].dock.bind(true, true, 14, 8, 150, true);
+        b.configure_driveway(1, Some(1), None, 71);
+        b.units[1].hp = 128;
+        b.airfield.aircraft.get_mut(&2).unwrap().state.ammo = 0;
+        assert!(!b.can_enter(&[2], 1, crate::battle::BuildingUse::Service));
+        for _ in 0..100 {
+            b.tick();
+            assert_eq!(b.air_height(2), 0);
+            assert_eq!(b.entry_destination(2), None);
+            assert!(b.facility_cues().is_empty());
+        }
+        assert_eq!(b.aircraft_ammo(2), Some((1, 1)));
+        assert_eq!((b.units[1].x, b.units[1].y), (9, 10));
+        assert_eq!(b.credits(), 100);
+    }
+
+    fn landed_fighter(repair: bool, hp: i32, credits: u32) -> Battle {
+        let mut b = battle(6);
+        b.seed_scenario(166);
+        b.set_economy(credits);
+        b.configure_building_guard(1, false, repair, 14);
+        b.abilities.rows[0].dock.bind(repair, true, 14, 8, 150, true);
+        b.configure_driveway(1, Some(1), None, 71);
+        b.abilities.rows[1].veteran.cost = 1200;
+        b.units[1].hp = hp;
+        b.attack(&[2], 3);
+        for _ in 0..320 {
+            b.tick();
+            if !b.aircraft_airborne(2) && b.aircraft_ammo(2) == Some((0, 1)) {
+                assert_eq!((b.units[1].hp, b.credits()), (hp, credits));
+                return b;
+            }
+        }
+        panic!("fighter did not land after its firing pass");
+    }
+
+    #[test]
+    fn landing_at_a_repair_pad_bills_each_step_and_queues_a_flight_exit() {
+        let mut b = landed_fighter(true, 128, 100);
+        let mut payments = vec![];
+        for age in 1..=105 {
+            let before = b.credits();
+            b.tick();
+            assert_eq!(b.air_height(2), 0);
+            assert_eq!(b.aircraft_ammo(2), Some((0, 1)));
+            if before != b.credits() {
+                payments.push((age, b.units[1].hp, b.credits()));
+            }
+        }
+        assert_eq!(payments, [(5, 136, 91), (90, 144, 82), (105, 150, 73)]);
+        assert_eq!(b.agents[1].order, Order::Move { x: 8, y: 12 });
+        assert_eq!(b.entry_destination(2), None);
+        b.tick();
+        assert_eq!(b.air_height(2), CLIMB);
+        assert_eq!(b.credits(), 73);
+    }
+
+    #[test]
+    fn landing_at_a_reload_only_pad_never_bills_or_launches() {
+        let mut b = landed_fighter(false, 128, 100);
+        for _ in 0..120 {
+            b.tick();
+            assert_eq!(b.air_height(2), 0);
+            assert!(b.facility_cues().is_empty());
+        }
+        assert_eq!(b.aircraft_ammo(2), Some((1, 1)));
+        assert_eq!((b.units[1].hp, b.credits()), (128, 100));
+    }
+
+    #[test]
+    fn healthy_return_uses_an_available_exit_without_a_charge() {
+        let mut b = landed_fighter(true, 150, 100);
+        b.playable = vec![true; b.cell_count()];
+        let first = b.cell_index(8, 12).unwrap();
+        b.playable[first] = false;
+        for _ in 0..5 {
+            b.tick();
+            assert_eq!(b.air_height(2), 0);
+            assert!(b.facility_cues().is_empty());
+        }
+        assert_eq!(b.agents[1].order, Order::Move { x: 9, y: 12 });
+        b.tick();
+        assert_eq!(b.air_height(2), CLIMB);
+        assert_eq!(b.credits(), 100);
+    }
+
+    #[test]
+    fn aircraft_repair_waits_for_funds_and_cancels_on_loss_of_the_pad() {
+        let mut b = landed_fighter(true, 128, 8);
+        for _ in 0..75 {
+            b.tick();
+            assert_eq!((b.units[1].hp, b.credits(), b.air_height(2)), (128, 8, 0));
+        }
+        b.grant(10);
+        b.tick();
+        assert_eq!((b.units[1].hp, b.credits()), (136, 9));
+        b.units[0].side = SIDE_ENEMY;
+        for _ in 0..90 {
+            b.tick();
+        }
+        assert_eq!((b.units[1].hp, b.credits()), (136, 9));
+        assert_eq!(b.airfield.aircraft[&2].state.service, PadService::Idle);
+    }
+
+    #[test]
     fn parked_fighters_wait_for_a_friendly_service_visit() {
         let mut b = battle(6);
         b.configure_building_guard(1, false, false, 3);
@@ -1242,10 +1424,10 @@ mod tests {
         b.agents[depot].scan.visit = 9;
         for _ in 1..=8 {
             b.tick();
-            assert_eq!(b.airfield.aircraft[&2].state.reload, None);
+            assert_eq!(b.airfield.aircraft[&2].state.service, PadService::Idle);
         }
         b.tick();
-        assert_eq!(b.airfield.aircraft[&2].state.reload, Some(0));
+        assert_eq!(b.airfield.aircraft[&2].state.service, PadService::Reload(0));
         for _ in 0..6 {
             b.tick();
         }
@@ -1256,7 +1438,7 @@ mod tests {
         for _ in 0..24 {
             b.tick();
             assert_eq!(b.aircraft_ammo(2), Some((0, 1)));
-            assert_eq!(b.airfield.aircraft[&2].state.reload, None);
+            assert_eq!(b.airfield.aircraft[&2].state.service, PadService::Idle);
         }
     }
 

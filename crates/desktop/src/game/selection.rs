@@ -217,6 +217,9 @@ impl Game {
     }
 
     pub(super) fn center_selection(&mut self) {
+        if self.camera_locked() {
+            return;
+        }
         let Some(BattleResponse::State { units, .. }) = self.state.as_ref() else {
             return;
         };
@@ -244,12 +247,11 @@ impl Game {
     // Saved views are camera coordinates, so restoring one must not
     // run the field-centering transform a second time.
     pub(super) fn set_camera(&mut self, world: (i32, i32)) {
-        self.script_cam.cancel_manual();
         self.cam = clamp_cam(self.cam_lim, world);
     }
     pub(super) fn follow_camera(&mut self) {
         let Some(id) = self.nav.follow else { return };
-        if self.key_pan != (0, 0) {
+        if self.camera_locked() || self.key_pan != (0, 0) {
             self.nav.follow = None;
             return;
         }
