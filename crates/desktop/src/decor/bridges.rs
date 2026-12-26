@@ -496,7 +496,10 @@ mod tests {
     fn depth_quantization_moves_with_viewport_scroll_and_survives_backtracking() {
         let visible_end = |bottom, scroll| {
             let model = ModelDepth::new(bottom, 30, scroll);
-            (bottom - 96..=bottom).rev().find(|&y| model.in_front(y, 90)).unwrap()
+            (bottom - 96..=bottom)
+                .rev()
+                .find(|&y| model.in_front(y, 90))
+                .unwrap()
         };
         for (bottom, end) in [(437, 389), (438, 392), (440, 392)] {
             for delta in [0, -51, 1, 8, 100, 0] {

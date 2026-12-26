@@ -1,6 +1,8 @@
 //! Ground sentries decide their idle action on a Guard visit. Presentation
 //! only samples the chosen sequence; neither visibility nor FPS advances it.
-use super::{Battle, KIND_INFANTRY, Order, SIDE_PLAYER, infantry_scatter::Scatter, maneuvers::Maneuver};
+use super::{
+    Battle, KIND_INFANTRY, Order, SIDE_PLAYER, infantry_scatter::Scatter, maneuvers::Maneuver,
+};
 use crate::time::scenario::ScenarioRng;
 
 const MAX_DRAW: u32 = i32::MAX as u32 - 1;
@@ -72,7 +74,13 @@ impl Battle {
         self.configure_infantry_idle(id, period_q16, false, false);
     }
 
-    pub fn configure_infantry_idle(&mut self, id: u32, period_q16: u32, fraidycat: bool, cow: bool) {
+    pub fn configure_infantry_idle(
+        &mut self,
+        id: u32,
+        period_q16: u32,
+        fraidycat: bool,
+        cow: bool,
+    ) {
         if !self.campaign || self.tick != 0 {
             return;
         }

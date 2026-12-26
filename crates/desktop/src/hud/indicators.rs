@@ -231,7 +231,10 @@ impl SavedIndicators {
     }
 
     pub(super) fn valid(&self) -> bool {
-        self.visible.iter().chain(&self.target).all(|n| (0..=super::CANVAS_H).contains(n))
+        self.visible
+            .iter()
+            .chain(&self.target)
+            .all(|n| (0..=super::CANVAS_H).contains(n))
             && u128::from(self.remaining) <= COVER_INTERVAL
             && u128::from(self.phase_ns) < COVER_QUANTUM_NS
     }
@@ -285,7 +288,11 @@ mod tests {
         cover.update(false, 33, now);
         assert!(!cover.live() && !cover.transitioning());
         for open in [true, false] {
-            let start = if open { now } else { now + Duration::from_secs(4) };
+            let start = if open {
+                now
+            } else {
+                now + Duration::from_secs(4)
+            };
             for step in 1usize..=32 {
                 let at = start + Duration::from_millis((step as u64 - 1) * 64);
                 if step > 1 {
@@ -342,7 +349,10 @@ mod tests {
         let t = Instant::now();
         let mut meter = PowerMeter::default();
         let mut cover = RadarCover::default();
-        let power = Power { output: 200, drain: 50 };
+        let power = Power {
+            output: 200,
+            drain: 50,
+        };
         meter.update(&power, 600, 2, t);
         cover.update(false, 33, t);
         cover.update(true, 33, t);

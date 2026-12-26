@@ -59,8 +59,7 @@ pub(crate) fn scaled_power_output(rated: i32, passenger: i32, hp: i32, max_hp: i
 /// is that total minus the already-scanned `trunc(max(0,Power) × hp/max)`.
 #[inline]
 pub(super) fn grid_power_adjust(rated: i32, passenger: i32, hp: i32, max_hp: i32) -> i32 {
-    scaled_power_output(rated, passenger, hp, max_hp)
-        - scaled_power_output(rated, 0, hp, max_hp)
+    scaled_power_output(rated, passenger, hp, max_hp) - scaled_power_output(rated, 0, hp, max_hp)
 }
 
 /// One passenger pass → per-carrier headcounts (reuses `out`).
@@ -128,8 +127,7 @@ pub(super) fn side_absorb_bonus(
 mod tests {
     use super::*;
     use rera21_sim::battle::{
-        BuildingUse, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, SIDE_PLAYER, Unit,
-        default_hp,
+        BuildingUse, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp,
     };
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -196,7 +194,13 @@ mod tests {
         let mut cargo = HashMap::new();
         index_cargo_heads(&b, &mut cargo);
         let mut buf = Vec::new();
-        let total = side_absorb_bonus(&b, SIDE_PLAYER, |id| if id == 1 { 50 } else { 0 }, &cargo, &mut buf);
+        let total = side_absorb_bonus(
+            &b,
+            SIDE_PLAYER,
+            |id| if id == 1 { 50 } else { 0 },
+            &cargo,
+            &mut buf,
+        );
         assert_eq!(total, 50);
         assert_eq!(buf.len(), 1);
         assert_eq!(buf[0].passenger_power, 50);

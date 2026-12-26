@@ -158,7 +158,8 @@ impl Game {
         }
         match cmd {
             Speed(delta) => self.adjust_speed(delta.into()),
-            CenterBase | CenterView | View(_) | CenterOnRadarEvent | Follow if self.camera_locked() => {}
+            CenterBase | CenterView | View(_) | CenterOnRadarEvent | Follow
+                if self.camera_locked() => {}
             CenterBase => {
                 self.nav.follow = None;
                 self.focus_player_base_cam();
@@ -212,7 +213,9 @@ impl Game {
                 } else {
                     self.hud.sidebar_command(cmd, &mut self.input);
                 }
-                if self.hud.active_tab != tab { self.audio.general("guitabsound"); }
+                if self.hud.active_tab != tab {
+                    self.audio.general("guitabsound");
+                }
             }
             AllToCheer => {
                 if let (Some(session), Some(BattleResponse::State { units, tick, .. })) =
@@ -232,7 +235,9 @@ impl Game {
                 self.expand_waypoint_group();
                 if !self.input.selected.is_empty() {
                     self.plan.deselect();
-                    if op != Op::Create { self.audio.selection(&self.input.selected); }
+                    if op != Op::Create {
+                        self.audio.selection(&self.input.selected);
+                    }
                 }
                 if op == Op::Create {
                     self.nav.group = None;

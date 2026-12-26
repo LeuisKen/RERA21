@@ -20,9 +20,10 @@ impl Wakes {
 
     pub(super) fn expire(&mut self, now: u32) {
         let mut live = std::mem::take(&mut self.live);
-        live.retain(|w| self.lookup(w).is_some_and(|clip| {
-            clip.index(now.saturating_sub(w.tick), false).is_some()
-        }));
+        live.retain(|w| {
+            self.lookup(w)
+                .is_some_and(|clip| clip.index(now.saturating_sub(w.tick), false).is_some())
+        });
         self.live = live;
     }
 }
@@ -38,9 +39,17 @@ fn project([x, y, z]: [i32; 3]) -> (i32, i32) {
 impl Art {
     pub(crate) fn note_wake(&mut self, lib: &Library, sample: WakeSample) {
         if sample.splash.is_some() && self.effects.wakes.splashes.is_none() {
-            let list = self.rules.get("CombatDamage", "SplashList").unwrap_or_default().to_owned();
-            let clips = list.split(',').map(str::trim).filter(|s| !s.is_empty())
-                .map(|name| self.clip(lib, name)).collect();
+            let list = self
+                .rules
+                .get("CombatDamage", "SplashList")
+                .unwrap_or_default()
+                .to_owned();
+            let clips = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|name| self.clip(lib, name))
+                .collect();
             self.effects.wakes.splashes = Some(clips);
         }
         if sample.splash.is_none() && self.effects.wakes.clip.is_none() {
@@ -70,7 +79,9 @@ impl Art {
     ) {
         let fx = &mut self.effects;
         for sample in &fx.wakes.live {
-            let Some(clip) = fx.wakes.lookup(sample) else { continue };
+            let Some(clip) = fx.wakes.lookup(sample) else {
+                continue;
+            };
             let Some(age) = tick.checked_sub(sample.tick) else {
                 continue;
             };

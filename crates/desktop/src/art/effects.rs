@@ -3,16 +3,16 @@
 mod debris;
 pub(crate) use debris::LossArt;
 mod detail;
-pub(super) mod hidden;
 mod falling;
-mod running;
+pub(super) mod hidden;
 mod impacts;
+mod nuclear;
 mod paradrop;
 mod particles;
-mod nuclear;
 mod rounds;
-mod smudges;
+mod running;
 mod sinking;
+mod smudges;
 mod wakes;
 
 use super::{
@@ -25,7 +25,9 @@ use crate::library::Library;
 use crate::lighting::FrameLight;
 use crate::terrain::Terrain;
 use rera21_assets::{ini::Ini, pal::Palette, shp::Shp};
-use rera21_match::battle::{BattleSession, CombatVisual, CombatVisualKind, DamageFireClip, UnitDto};
+use rera21_match::battle::{
+    BattleSession, CombatVisual, CombatVisualKind, DamageFireClip, UnitDto,
+};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 struct Cel {
@@ -80,7 +82,11 @@ fn steps_per_frame(rate: u32) -> u32 {
 impl Clip {
     fn playback_interval(&self, speed: u32) -> u32 {
         let delay = steps_per_frame(self.rate);
-        if self.normalized { super::normalized_delay(delay, speed) } else { delay }
+        if self.normalized {
+            super::normalized_delay(delay, speed)
+        } else {
+            delay
+        }
     }
 
     fn index(&self, age: u32, looping: bool) -> Option<usize> {
@@ -99,7 +105,9 @@ impl Clip {
         let shp = Shp::parse(&self.bytes).ok()?;
         let f = shp.frame(self.first + frame).ok()?;
         let mut rgba = Vec::with_capacity(f.pixels.len() * 4);
-        let alpha = self.opacity.unwrap_or_else(|| frame_alpha(frame, self.frames.len()));
+        let alpha = self
+            .opacity
+            .unwrap_or_else(|| frame_alpha(frame, self.frames.len()));
         for index in f.pixels {
             let mut color = self.palette.rgba(index, None);
             if index != 0 {
@@ -180,7 +188,9 @@ impl Clip {
             name: name.to_owned(),
             // The alternate unit palette has a single shade. It remains at
             // native brightness even for animations that sample ground light.
-            above_fog: ini.get(name, "Layer").is_some_and(|v| v.trim().eq_ignore_ascii_case("Top")),
+            above_fog: ini
+                .get(name, "Layer")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("Top")),
             full_light: sequence.is_some()
                 || flag_yes(ini.get(name, "UseNormalLight"))
                 || flag_yes(ini.get(name, "AltPalette")),
@@ -222,10 +232,20 @@ impl Playing {
 
     fn age(&self, now: u32) -> Option<u32> {
         let mut elapsed = now.checked_sub(self.event.tick)?;
-        if matches!(self.event.kind, CombatVisualKind::WarpArrival { defer_ring: true, .. }) {
+        if matches!(
+            self.event.kind,
+            CombatVisualKind::WarpArrival {
+                defer_ring: true,
+                ..
+            }
+        ) {
             elapsed = elapsed.checked_sub(1)?;
         }
-        let visits = if self.animation_id == 0 { elapsed } else { self.animation_age };
+        let visits = if self.animation_id == 0 {
+            elapsed
+        } else {
+            self.animation_age
+        };
         let age = visits.checked_sub(self.delay)?;
         Some(match self.event.kind {
             CombatVisualKind::InfantryDeathClip { sequence, .. } => sequence.image_age(age),
@@ -250,7 +270,9 @@ impl Playing {
         };
         let e = self.event;
         let (wx, wy) = match self.origin {
-            Some([x, y, z]) => crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z)),
+            Some([x, y, z]) => {
+                crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z))
+            }
             None => land.world_lifted(e.x, e.y, e.deck),
         };
         use rera21_match::battle::PowerPhase;
@@ -258,7 +280,9 @@ impl Playing {
             let lift = match phase {
                 PowerPhase::DominatorRise => crate::motion::height_pixels(750.0),
                 PowerPhase::StormCloud { lift, .. } => i32::from(lift),
-                PowerPhase::Curtain | PowerPhase::Shield | PowerPhase::IonBlast(_) => crate::motion::height_pixels(5.0),
+                PowerPhase::Curtain | PowerPhase::Shield | PowerPhase::IonBlast(_) => {
+                    crate::motion::height_pixels(5.0)
+                }
                 _ => 0,
             };
             (0, -lift)
@@ -302,18 +326,25 @@ impl Playing {
         let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
         let at = (556 + wx - cam.0, 480 + wy - cam.1);
         let e = self.event;
-        paint_frame(drawn, &self.clip, e.target, frame, at, |image, left, top| {
-            let mut shown = std::borrow::Cow::Borrowed(image);
-            walls.clip_from(&mut shown, (left, top), at.1, scroll, || {
-                crate::motion::height_pixels(f64::from(z))
-            });
-            let gain = if self.clip.full_light {
-                4096
-            } else {
-                light.animation_gain((e.x, e.y, land.z_at(e.x, e.y)))
-            };
-            c.blit_animation(&shown, left, top, gain);
-        });
+        paint_frame(
+            drawn,
+            &self.clip,
+            e.target,
+            frame,
+            at,
+            |image, left, top| {
+                let mut shown = std::borrow::Cow::Borrowed(image);
+                walls.clip_from(&mut shown, (left, top), at.1, scroll, || {
+                    crate::motion::height_pixels(f64::from(z))
+                });
+                let gain = if self.clip.full_light {
+                    4096
+                } else {
+                    light.animation_gain((e.x, e.y, land.z_at(e.x, e.y)))
+                };
+                c.blit_animation(&shown, left, top, gain);
+            },
+        );
         true
     }
 }
@@ -348,7 +379,8 @@ fn paint_at(
     surface: Option<(FrameLight<'_>, (i32, i32, u8))>,
 ) {
     paint_frame(drawn, clip, id, frame, (x, y), |image, left, top| {
-        let gain = surface.filter(|_| !clip.full_light)
+        let gain = surface
+            .filter(|_| !clip.full_light)
             .map_or(4096, |(light, cell)| light.animation_gain(cell));
         canvas.blit_animation(image, left, top, gain);
     });
@@ -441,7 +473,10 @@ impl Placements {
 
     /// Input can leave targeting via cancel, loss of charge, or a new tool.
     fn sync(&mut self, held: Option<([i32; 2], u32)>, now: u32) {
-        let current = self.instances.last().filter(|p| p.released.is_none())
+        let current = self
+            .instances
+            .last()
+            .filter(|p| p.released.is_none())
             .map(|p| (p.cell, p.began));
         if current != held {
             self.release(now);
@@ -498,7 +533,11 @@ pub(super) struct Effects {
 // play the remaining frames. Retain any partially elapsed frame.
 fn source_frame(step: usize, release: Option<usize>, start: usize, end: usize) -> usize {
     let held = release.map_or(step, |s| s.min(step));
-    let current = if held < end { held } else { start + (held - start) % (end - start) };
+    let current = if held < end {
+        held
+    } else {
+        start + (held - start) % (end - start)
+    };
     current + (step - held)
 }
 
@@ -549,8 +588,15 @@ fn fire_offsets(ini: &Ini, name: &str) -> Vec<(i32, i32)> {
 }
 
 fn fire_clip(ini: &Ini, name: &str, count: u32) -> DamageFireClip {
-    let number = |key| ini.get(name, key).and_then(|s| s.trim().parse::<u32>().ok());
-    let visible = if flag_yes(ini.get(name, "Shadow")) { count / 2 } else { count };
+    let number = |key| {
+        ini.get(name, key)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+    };
+    let visible = if flag_yes(ini.get(name, "Shadow")) {
+        count / 2
+    } else {
+        count
+    };
     let end = number("End").unwrap_or(visible).min(visible);
     let start = number("Start").unwrap_or(0);
     let frames = end.saturating_sub(start);
@@ -558,8 +604,14 @@ fn fire_clip(ini: &Ini, name: &str, count: u32) -> DamageFireClip {
         frames,
         ticks_per_frame: steps_per_frame(number("Rate").filter(|&n| n > 0).unwrap_or(900)),
         loop_start: number("LoopStart").unwrap_or(start).saturating_sub(start),
-        loop_end: number("LoopEnd").unwrap_or(end).saturating_sub(start).min(frames),
-        loops: ini.get(name, "LoopCount").and_then(|s| s.trim().parse().ok()).unwrap_or(1),
+        loop_end: number("LoopEnd")
+            .unwrap_or(end)
+            .saturating_sub(start)
+            .min(frames),
+        loops: ini
+            .get(name, "LoopCount")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1),
     }
 }
 
@@ -570,7 +622,10 @@ fn fire_position((x, y): (i32, i32), (dx, dy): (i32, i32)) -> (i32, i32) {
     let v = (2 * dy - dx) * 256 / 60;
     let sx = (x - y) * 30;
     let sy = (x + y) * 15;
-    ((sx * 256 + (u - v) * 30) / 256 - sx, ((sy - 15) * 256 + (u + v) * 15) / 256 - sy)
+    (
+        (sx * 256 + (u - v) * 30) / 256 - sx,
+        ((sy - 15) * 256 + (u + v) * 15) / 256 - sy,
+    )
 }
 
 fn center(w: i32, h: i32) -> (i32, i32) {
@@ -581,12 +636,17 @@ const DEFAULT_RING_HEIGHT: i32 = 140;
 
 impl Effects {
     pub(super) fn with_controls(rules: &Ini) -> Self {
-        let mut offsets: Vec<_> = rules.sections().filter_map(|(name, fields)| {
-            let (_, value) = fields.iter().rev().find(|(key, _)|
-                key.eq_ignore_ascii_case("MindControlRingOffset"))?;
-            let height = value.trim().parse().ok()?;
-            (height != DEFAULT_RING_HEIGHT).then(|| (name.to_ascii_uppercase(), height))
-        }).collect();
+        let mut offsets: Vec<_> = rules
+            .sections()
+            .filter_map(|(name, fields)| {
+                let (_, value) = fields
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("MindControlRingOffset"))?;
+                let height = value.trim().parse().ok()?;
+                (height != DEFAULT_RING_HEIGHT).then(|| (name.to_ascii_uppercase(), height))
+            })
+            .collect();
         offsets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Self {
             ring_offsets: offsets.into_boxed_slice(),
@@ -595,8 +655,10 @@ impl Effects {
     }
 
     fn ring_height(&self, kind: &str) -> i32 {
-        self.ring_offsets.binary_search_by(|(id, _)|
-            id.bytes().cmp(kind.bytes().map(|b| b.to_ascii_uppercase())))
+        self.ring_offsets
+            .binary_search_by(|(id, _)| {
+                id.bytes().cmp(kind.bytes().map(|b| b.to_ascii_uppercase()))
+            })
             .map_or(DEFAULT_RING_HEIGHT, |i| self.ring_offsets[i].1)
     }
 }
@@ -617,7 +679,10 @@ impl Art {
     pub(crate) fn animation_sources(
         &self,
     ) -> impl Iterator<Item = (AnimationKey, &str, (i32, i32))> {
-        self.effects.sounds.iter().map(|(key, clip, pos)| (*key, clip.name.as_str(), *pos))
+        self.effects
+            .sounds
+            .iter()
+            .map(|(key, clip, pos)| (*key, clip.name.as_str(), *pos))
     }
 
     pub(crate) fn reset_effect_report(&mut self) {
@@ -628,10 +693,7 @@ impl Art {
     }
 
     pub(crate) fn expire_combat_effects(&mut self, now: u32) {
-        let keep = |p: &Playing| {
-            p.age(now)
-                .is_none_or(|age| p.frame(age).is_some())
-        };
+        let keep = |p: &Playing| p.age(now).is_none_or(|age| p.frame(age).is_some());
         self.effects.victims.retain(keep);
         self.effects.behind_wrecks.retain(keep);
         self.effects.ground.retain(keep);
@@ -645,36 +707,56 @@ impl Art {
     }
 
     pub(crate) fn infantry_bodies(&self) -> impl Iterator<Item = (usize, bool, (i32, i32))> + '_ {
-        self.effects.infantry_bodies.iter().enumerate().filter_map(|(i, p)| {
-            let [x, y, z] = p.origin?;
-            let world = crate::motion::project_leptons(x.into(), y.into(), z.into());
-            Some((i, p.event.deck != 0, world))
-        })
+        self.effects
+            .infantry_bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let [x, y, z] = p.origin?;
+                let world = crate::motion::project_leptons(x.into(), y.into(), z.into());
+                Some((i, p.event.deck != 0, world))
+            })
     }
 
     pub(crate) fn paint_infantry_body(
-        &mut self, c: &mut Canvas, index: usize, at: (i32, i32), land: &Terrain,
-        now: u32, light: FrameLight<'_>,
+        &mut self,
+        c: &mut Canvas,
+        index: usize,
+        at: (i32, i32),
+        land: &Terrain,
+        now: u32,
+        light: FrameLight<'_>,
     ) {
         let fx = &mut self.effects;
         let p = &fx.infantry_bodies[index];
-        let Some(frame) = p.age(now).and_then(|age| p.frame(age)) else { return };
+        let Some(frame) = p.age(now).and_then(|age| p.frame(age)) else {
+            return;
+        };
         let e = p.event;
-        paint_at(c, &mut fx.drawn, &p.clip, e.target, frame, at,
-            Some((light, (e.x, e.y, land.z_at(e.x, e.y)))));
+        paint_at(
+            c,
+            &mut fx.drawn,
+            &p.clip,
+            e.target,
+            frame,
+            at,
+            Some((light, (e.x, e.y, land.z_at(e.x, e.y)))),
+        );
     }
 
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
         self.effects
             .drawn
-            .iter().flatten()
+            .iter()
+            .flatten()
             .any(|d| d.frame >= first && d.clip.name.eq_ignore_ascii_case(name))
     }
 
     pub(crate) fn effect_report(&self) -> Vec<(u32, &str, usize, i32, i32)> {
         self.effects
             .drawn
-            .iter().flatten()
+            .iter()
+            .flatten()
             .map(|d| (d.id, d.clip.name.as_str(), d.frame, d.x, d.y))
             .collect()
     }
@@ -682,27 +764,49 @@ impl Art {
     /// The grapple sheet contains both the attacker and its arms. It has
     /// three banks of eight hull directions and ten poses per direction.
     pub(crate) fn paint_grapple(
-        &mut self, c: &mut Canvas, lib: &Library, host: u32, facing: u8, at: (i32, i32),
-        grip: rera21_match::battle::GrapplePose, house: Option<u32>,
-        light: FrameLight<'_>, cell: (i32, i32, u8),
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        host: u32,
+        facing: u8,
+        at: (i32, i32),
+        grip: rera21_match::battle::GrapplePose,
+        house: Option<u32>,
+        light: FrameLight<'_>,
+        cell: (i32, i32, u8),
     ) {
         let team = self.owner_for_slot(grip.side, house).paint(self).0;
         let clip = self.effects.grips.entry(team).or_insert_with(|| {
             let palette = self.house_palettes.get(team)?.clone();
             let mut clip = Clip::load(lib, &self.art_ini, "SQDG", palette, None)?;
-            if clip.frames.len() < 3 * 8 * 10 { return None; }
+            if clip.frames.len() < 3 * 8 * 10 {
+                return None;
+            }
             clip.full_light = flag_yes(self.art_ini.get("SQDG", "UseNormalLight"));
             Some(Rc::new(clip))
         });
         let Some(clip) = clip else { return };
-        let frame = (usize::from(grip.bank) * 8 + usize::from(facing % 8)) * 10
-            + usize::from(grip.stage);
-        paint_at(c, &mut self.effects.drawn, clip, host, frame, at, Some((light, cell)));
+        let frame =
+            (usize::from(grip.bank) * 8 + usize::from(facing % 8)) * 10 + usize::from(grip.stage);
+        paint_at(
+            c,
+            &mut self.effects.drawn,
+            clip,
+            host,
+            frame,
+            at,
+            Some((light, cell)),
+        );
     }
 
     /// ColorAdd entries are packed RGB565 channels in declaration order.
     fn color_add(&self, field: &str) -> Option<[u8; 3]> {
-        let index = self.rules.get("AudioVisual", field)?.trim().parse::<usize>().ok()?;
+        let index = self
+            .rules
+            .get("AudioVisual", field)?
+            .trim()
+            .parse::<usize>()
+            .ok()?;
         let (_, value) = self.rules.section("ColorAdd")?.get(index)?;
         let mut channels = value.split(',').map(|v| v.trim().parse::<u8>().ok());
         Some([
@@ -713,16 +817,27 @@ impl Art {
     }
 
     pub(crate) fn berserk_color(&self) -> Option<[u8; 3]> {
-        *self.effects.berserk.get_or_init(|| self.color_add("BerserkColor"))
+        *self
+            .effects
+            .berserk
+            .get_or_init(|| self.color_add("BerserkColor"))
     }
 
     pub(crate) fn curtain_color(&self, force: bool) -> Option<[u8; 3]> {
         *self.effects.curtain[usize::from(force)].get_or_init(|| {
-            self.color_add(if force { "ForceShieldColor" } else { "IronCurtainColor" })
+            self.color_add(if force {
+                "ForceShieldColor"
+            } else {
+                "IronCurtainColor"
+            })
         })
     }
 
-    fn power_clip(&mut self, lib: &Library, phase: rera21_match::battle::PowerPhase) -> Option<Rc<Clip>> {
+    fn power_clip(
+        &mut self,
+        lib: &Library,
+        phase: rera21_match::battle::PowerPhase,
+    ) -> Option<Rc<Clip>> {
         use rera21_match::battle::PowerPhase::*;
         let (field, variant) = match phase {
             Curtain => ("IronCurtainInvokeAnim", 0),
@@ -743,9 +858,12 @@ impl Art {
             Mutate => return None,
             Reveal | ShieldFading | StormApproaching | StormStart | SpyCamera => return None,
         };
-        let name = rera21_match::rules::general_animations(field, self.rules.get("General", field)?)
-            .nth(usize::from(variant))?;
-        if let Some(clip) = self.effects.clips.get(name) { return clip.clone(); }
+        let name =
+            rera21_match::rules::general_animations(field, self.rules.get("General", field)?)
+                .nth(usize::from(variant))?;
+        if let Some(clip) = self.effects.clips.get(name) {
+            return clip.clone();
+        }
         self.clip(lib, &name.to_owned())
     }
 
@@ -767,7 +885,8 @@ impl Art {
         if let Some(cached) = self.effects.clips.get(key) {
             return cached.clone();
         }
-        let clip = self.clip_palette(lib, key)
+        let clip = self
+            .clip_palette(lib, key)
             .and_then(|p| Clip::load(lib, &self.art_ini, key, p, None))
             .map(Rc::new);
         self.effects.clips.insert(key.to_owned(), clip.clone());
@@ -789,7 +908,14 @@ impl Art {
         clip
     }
 
-    fn infantry_end(&mut self, lib: &Library, tid: &str, side: u8, code: u8, wet: bool) -> Option<Rc<Clip>> {
+    fn infantry_end(
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        side: u8,
+        code: u8,
+        wet: bool,
+    ) -> Option<Rc<Clip>> {
         let team = self.paint(side);
         let key = format!("{tid}:Die{code}:{wet}:{}", team.0);
         if let Some(cached) = self.effects.clips.get(&key) {
@@ -798,9 +924,16 @@ impl Art {
         let art_name =
             resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
         let seq_section = self.art_ini.get(&art_name, "Sequence")?;
-        let (dry, water) = if code == 1 { ("Die1", "WetDie1") } else { ("Die2", "WetDie2") };
-        let seq = parse_seq(wet.then(|| self.art_ini.get(seq_section, water)).flatten()
-            .or_else(|| self.art_ini.get(seq_section, dry))?);
+        let (dry, water) = if code == 1 {
+            ("Die1", "WetDie1")
+        } else {
+            ("Die2", "WetDie2")
+        };
+        let seq = parse_seq(
+            wet.then(|| self.art_ini.get(seq_section, water))
+                .flatten()
+                .or_else(|| self.art_ini.get(seq_section, dry))?,
+        );
         let stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, tid);
         let file = resolve_shp(lib, &stem, false, &self.theater)?;
         let clip = Clip::load(
@@ -835,13 +968,26 @@ impl Art {
         }
         let palette = self.clip_palette(lib, name)?;
         let clip = Clip::load_range(
-            lib, &self.art_ini, name, palette, None, self.art_ini.get(name, "End"),
+            lib,
+            &self.art_ini,
+            name,
+            palette,
+            None,
+            self.art_ini.get(name, "End"),
         )?;
-        let index = |key| self.art_ini.get(name, key)
-            .and_then(|v| v.trim().parse::<usize>().ok());
+        let index = |key| {
+            self.art_ini
+                .get(name, key)
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        };
         let n = clip.frames.len();
-        let start = index("LoopStart").unwrap_or(0).saturating_sub(clip.first).min(n - 1);
-        let end = index("LoopEnd").map_or(n, |v| v.saturating_sub(clip.first)).clamp(start + 1, n);
+        let start = index("LoopStart")
+            .unwrap_or(0)
+            .saturating_sub(clip.first)
+            .min(n - 1);
+        let end = index("LoopEnd")
+            .map_or(n, |v| v.saturating_sub(clip.first))
+            .clamp(start + 1, n);
         Some((Rc::new(clip), start, end))
     }
 
@@ -856,8 +1002,13 @@ impl Art {
     /// An active placement loops until confirmation. Its exit sequence
     /// overlaps the first frames of the transfer fields.
     pub(crate) fn paint_chrono_source(
-        &mut self, c: &mut Canvas, lib: &Library, land: &Terrain,
-        cam: (i32, i32), placement: Option<([i32; 2], u32)>, now: u32,
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        land: &Terrain,
+        cam: (i32, i32),
+        placement: Option<([i32; 2], u32)>,
+        now: u32,
     ) {
         self.effects.placements.sync(placement, now);
         if self.effects.placements.instances.is_empty() {
@@ -874,7 +1025,9 @@ impl Art {
         let span = steps_per_frame(clip.rate);
         fx.placements.instances.retain(|p| {
             let step = (now.saturating_sub(p.began) / span) as usize;
-            let stop = p.released.map(|t| (t.saturating_sub(p.began) / span) as usize);
+            let stop = p
+                .released
+                .map(|t| (t.saturating_sub(p.began) / span) as usize);
             let frame = source_frame(step, stop, *start, *end);
             if frame >= clip.frames.len() {
                 return false;
@@ -959,7 +1112,8 @@ impl Art {
                 interval: clip.playback_interval(self.animation_speed),
                 clip,
                 origin: match event.kind {
-                    CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
+                    CombatVisualKind::WarpOut(position)
+                    | CombatVisualKind::ChronoSparkle(position)
                     | CombatVisualKind::WreckSmoke(position)
                     | CombatVisualKind::InfantryDeath { position, .. }
                     | CombatVisualKind::InfantryDeathClip { position, .. }
@@ -970,10 +1124,20 @@ impl Art {
                 animation_id: match event.kind {
                     CombatVisualKind::InfantryDeathClip { animation, .. }
                     | CombatVisualKind::InfantryMutation { animation, .. }
-                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormCloud { animation, .. })
-                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormBolt { animation, .. })
-                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormImpact { animation })
-                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::IonBlast(animation)) => animation,
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormCloud {
+                        animation,
+                        ..
+                    })
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormBolt {
+                        animation,
+                        ..
+                    })
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormImpact {
+                        animation,
+                    })
+                    | CombatVisualKind::Power(rera21_match::battle::PowerPhase::IonBlast(
+                        animation,
+                    )) => animation,
                     _ => loss.map_or(0, |l| l.explosion_id),
                 },
                 animation_age: 0,
@@ -981,27 +1145,41 @@ impl Art {
             };
             if playing.clip.running_frames > 0
                 && let (Some(land), Some(position)) = (land, playing.origin)
-                && matches!(event.kind, CombatVisualKind::InfantryDeath { .. }
-                    | CombatVisualKind::InfantryDeathClip { .. })
+                && matches!(
+                    event.kind,
+                    CombatVisualKind::InfantryDeath { .. }
+                        | CombatVisualKind::InfantryDeathClip { .. }
+                )
             {
                 self.effects.runners.push(running::Runner::new(
-                    playing.clip, event, position, land,
+                    playing.clip,
+                    event,
+                    position,
+                    land,
                 ));
                 return;
             }
             match event.kind {
-                CombatVisualKind::WreckSmoke(_) | CombatVisualKind::AirLoss { .. } =>
-                    self.effects.behind_wrecks.push(playing),
+                CombatVisualKind::WreckSmoke(_) | CombatVisualKind::AirLoss { .. } => {
+                    self.effects.behind_wrecks.push(playing)
+                }
                 CombatVisualKind::WreckImpact { .. }
-                | CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
+                | CombatVisualKind::VehicleDeath
+                | CombatVisualKind::BuildingDeath => {
                     self.effects.victims.push(playing);
                 }
-                CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } | CombatVisualKind::WarpAway =>
-                    self.effects.ground.push(playing),
-                CombatVisualKind::InfantryDeath { code: 1 | 2, .. } =>
-                    self.effects.infantry_bodies.push(playing),
-                CombatVisualKind::InfantryDeath { .. } | CombatVisualKind::InfantryDeathClip { .. }
-                    if !playing.clip.above_fog => self.effects.victims.push(playing),
+                CombatVisualKind::WarpOut(_)
+                | CombatVisualKind::WarpArrival { .. }
+                | CombatVisualKind::WarpAway => self.effects.ground.push(playing),
+                CombatVisualKind::InfantryDeath { code: 1 | 2, .. } => {
+                    self.effects.infantry_bodies.push(playing)
+                }
+                CombatVisualKind::InfantryDeath { .. }
+                | CombatVisualKind::InfantryDeathClip { .. }
+                    if !playing.clip.above_fog =>
+                {
+                    self.effects.victims.push(playing)
+                }
                 _ if playing.clip.above_fog => self.effects.top.push(playing),
                 _ => self.effects.active.push(playing),
             }
@@ -1018,7 +1196,10 @@ impl Art {
         if cells.is_empty() {
             return;
         }
-        let Some(name) = self.rules.get("General", "OreTwinkle").map(str::trim)
+        let Some(name) = self
+            .rules
+            .get("General", "OreTwinkle")
+            .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
             .map(str::to_owned)
         else {
@@ -1038,7 +1219,8 @@ impl Art {
         light: FrameLight<'_>,
     ) {
         let fx = &mut self.effects;
-        fx.ground.retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+        fx.ground
+            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
         if let Some(twinkles) = &fx.ore_twinkles {
             let Some(frame) = twinkles.clip.index(now, false) else {
                 fx.ore_twinkles = None;
@@ -1071,7 +1253,8 @@ impl Art {
         let fx = &mut self.effects;
         fx.falling
             .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now, light));
-        fx.runners.retain(|r| r.paint(c, &mut fx.drawn, land, cam, now, light));
+        fx.runners
+            .retain(|r| r.paint(c, &mut fx.drawn, land, cam, now, light));
         fx.active
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }
@@ -1082,13 +1265,27 @@ impl Art {
     }
 
     pub(crate) fn paint_behind_wrecks(
-        &mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32, light: FrameLight<'_>,
-        walls: &crate::canvas::depth::Walls, scroll: i32,
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
+        walls: &crate::canvas::depth::Walls,
+        scroll: i32,
     ) {
         let fx = &mut self.effects;
         fx.behind_wrecks.retain(|p| {
             if let CombatVisualKind::WreckSmoke(position) = p.event.kind {
-                p.paint_smoke(c, &mut fx.drawn, position, cam, now, (light, land), (walls, scroll))
+                p.paint_smoke(
+                    c,
+                    &mut fx.drawn,
+                    position,
+                    cam,
+                    now,
+                    (light, land),
+                    (walls, scroll),
+                )
             } else {
                 p.paint(c, &mut fx.drawn, land, cam, now, light)
             }
@@ -1096,21 +1293,35 @@ impl Art {
     }
 
     pub(crate) fn paint_top_effects(
-        &mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32, light: FrameLight<'_>,
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
     ) {
         let fx = &mut self.effects;
-        fx.top.retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+        fx.top
+            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }
 
     pub(crate) fn control_flash(&mut self) -> u32 {
         *self.effects.link_frames.get_or_insert_with(|| {
-            self.rules.get("CombatDamage", "MindControlAttackLineFrames")
-                .and_then(|s| s.trim().parse().ok()).unwrap_or(20)
+            self.rules
+                .get("CombatDamage", "MindControlAttackLineFrames")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(20)
         })
     }
 
     pub(crate) fn paint_attached(
-        &mut self, c: &mut Canvas, lib: &Library, id: u32, tick: u32, pos: (i32, i32), kind: Attachment,
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        id: u32,
+        tick: u32,
+        pos: (i32, i32),
+        kind: Attachment,
     ) {
         let index = kind as usize;
         if self.effects.attached[index].is_none() {
@@ -1119,9 +1330,14 @@ impl Art {
                 Attachment::Drain => "DrainAnimationType",
                 Attachment::Permanent => "PermaControlledAnimationType",
             };
-            let name = self.rules.get("CombatDamage", key).map(|s| s.trim().to_owned());
+            let name = self
+                .rules
+                .get("CombatDamage", key)
+                .map(|s| s.trim().to_owned());
             self.effects.audible_attachments[index] = name.as_ref().is_some_and(|name| {
-                ["StartSound", "Report", "StopSound"].iter().any(|key| self.art_ini.get(name, key).is_some())
+                ["StartSound", "Report", "StopSound"]
+                    .iter()
+                    .any(|key| self.art_ini.get(name, key).is_some())
             });
             self.effects.attached[index] = Some(name.and_then(|n| self.clip(lib, &n)));
         }
@@ -1129,7 +1345,11 @@ impl Art {
             && let Some(frame) = clip.index(tick, true)
         {
             if self.effects.audible_attachments[index] {
-                self.effects.sounds.push((AnimationKey::Attachment(id, index as u8), Rc::clone(clip), pos));
+                self.effects.sounds.push((
+                    AnimationKey::Attachment(id, index as u8),
+                    Rc::clone(clip),
+                    pos,
+                ));
             }
             paint(c, &mut self.effects.drawn, clip, id, frame, pos.0, pos.1);
         }
@@ -1173,8 +1393,14 @@ impl Art {
         session.configure_damage_fires(
             |section, key| rules.get(section, key),
             |name| {
-                let image = art.get(name, "Image").unwrap_or(name).trim().to_ascii_lowercase();
-                let frames = lib.read(&format!("{image}.shp")).ok()
+                let image = art
+                    .get(name, "Image")
+                    .unwrap_or(name)
+                    .trim()
+                    .to_ascii_lowercase();
+                let frames = lib
+                    .read(&format!("{image}.shp"))
+                    .ok()
                     .and_then(|bytes| Shp::parse(&bytes).ok().map(|shp| shp.frame_count() as u32))
                     .unwrap_or(0);
                 fire_clip(art, name, frames)
@@ -1210,11 +1436,22 @@ impl Art {
             return;
         };
         for flame in flames {
-            let Some(Some(clip)) = fires.get(flame.style) else { continue };
+            let Some(Some(clip)) = fires.get(flame.style) else {
+                continue;
+            };
             let (dx, dy) = fire_position((unit.x, unit.y), flame.offset);
             let at = (pos.0 + dx, pos.1 + dy);
-            fx.sounds.push((AnimationKey::Fire(flame.animation), Rc::clone(clip), at));
-            paint(c, &mut fx.drawn, clip, unit.id, flame.frame as usize, at.0, at.1);
+            fx.sounds
+                .push((AnimationKey::Fire(flame.animation), Rc::clone(clip), at));
+            paint(
+                c,
+                &mut fx.drawn,
+                clip,
+                unit.id,
+                flame.frame as usize,
+                at.0,
+                at.1,
+            );
         }
     }
 }
@@ -1226,13 +1463,19 @@ mod tests {
     #[test]
     fn control_ring_uses_world_height_and_ignores_health_strip_adjustments() {
         let mut ini = Ini::parse(b"[Tank]\nMindControlRingOffset=30\n[Other]\nPixelSelectionBracketDelta=9\n[Zero]\nMindControlRingOffset=0\n").unwrap();
-        ini.merge(&Ini::parse(b"[TANK]\nmindcontrolringoffset=348\nPixelSelectionBracketDelta=12\n").unwrap());
+        ini.merge(
+            &Ini::parse(b"[TANK]\nmindcontrolringoffset=348\nPixelSelectionBracketDelta=12\n")
+                .unwrap(),
+        );
         let mut art = Art::bare_beams_host();
         art.effects = Effects::with_controls(&ini);
         assert_eq!(art.ring_lift("tank", 208), 50);
         assert_eq!(art.ring_lift("Other", 208), 20);
         assert_eq!(art.ring_lift("ZERO", 208), 0);
-        assert_eq!(art.ring_lift("Other", 624), crate::motion::height_pixels(764.) - crate::motion::height_pixels(624.));
+        assert_eq!(
+            art.ring_lift("Other", 624),
+            crate::motion::height_pixels(764.) - crate::motion::height_pixels(624.)
+        );
     }
 
     #[test]
@@ -1254,7 +1497,10 @@ mod tests {
         let (placement, start, end) = art.held_clip(&lib, "ChronoPlacement").unwrap();
         assert_eq!((start, end), (11, 17));
         let bytes = lib.read("chronoar.shp").unwrap();
-        assert_eq!(placement.frames.len(), Shp::parse(&bytes).unwrap().frame_count());
+        assert_eq!(
+            placement.frames.len(),
+            Shp::parse(&bytes).unwrap().frame_count()
+        );
         assert!(placement.frames.len() > end);
         let reward = art.clip(&lib, "MONEY").unwrap();
         assert_eq!(reward.playback_interval(4), 3);
@@ -1267,7 +1513,10 @@ mod tests {
         assert!(explosion.full_light);
         let wake = art.clip(&lib, "WAKE1").unwrap();
         assert!(!wake.full_light);
-        assert_eq!(wake.palette, Palette::parse(&lib.read("anim.pal").unwrap()).unwrap());
+        assert_eq!(
+            wake.palette,
+            Palette::parse(&lib.read("anim.pal").unwrap()).unwrap()
+        );
     }
 
     #[test]
@@ -1304,7 +1553,10 @@ mod tests {
 
     #[test]
     fn translucent_sequences_keep_the_initial_flash_then_fade_in_quarters() {
-        assert_eq!([None, Some("25"), Some("50%"), Some("75")].map(fixed_alpha), [255, 192, 128, 64]);
+        assert_eq!(
+            [None, Some("25"), Some("50%"), Some("75")].map(fixed_alpha),
+            [255, 192, 128, 64]
+        );
         assert_eq!([0, 1, 2, 3].map(|f| frame_alpha(f, 4)), [255, 192, 128, 64]);
         for (count, changes) in [(15, [4, 7, 10]), (21, [5, 9, 13]), (26, [6, 11, 16])] {
             let steps: Vec<_> = (1..count)

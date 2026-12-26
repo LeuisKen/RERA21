@@ -56,7 +56,10 @@ mod terrain;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
         println!("RERA21 v{}", env!("CARGO_PKG_VERSION"));
         return;
     }

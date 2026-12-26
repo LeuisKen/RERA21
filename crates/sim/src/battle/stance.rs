@@ -36,10 +36,18 @@ pub struct DeploymentCue {
 
 impl Battle {
     pub(in crate::battle) fn record_deployment(&mut self, i: usize, change: DeploymentChange) {
-        let Some(source) = self.agents[i].catalog_index else { return };
+        let Some(source) = self.agents[i].catalog_index else {
+            return;
+        };
         let u = self.units[i];
         self.deployment_cues.push(DeploymentCue {
-            tick: self.tick, id: u.id, side: u.side, x: u.x, y: u.y, source, change,
+            tick: self.tick,
+            id: u.id,
+            side: u.side,
+            x: u.x,
+            y: u.y,
+            source,
+            change,
         });
     }
 
@@ -97,7 +105,9 @@ impl super::Agent {
         secondary: Option<WeaponSpec>,
         ballistics: [Ballistics; 2],
     ) -> bool {
-        let Some(spec) = self.spec.as_mut() else { return false };
+        let Some(spec) = self.spec.as_mut() else {
+            return false;
+        };
         if let Some(stance) = self.stance.as_deref_mut() {
             if stance.deployed && stance.swaps_guns() {
                 stance.weapon = primary;
@@ -175,7 +185,9 @@ impl Battle {
     /// Unlike a direct player order, a team Deploy does not clear the
     /// destination of infantry still on their way to the assembly cell.
     pub fn script_toggle_stance(&mut self, side: u8, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         if matches!(self.agents[i].order, Order::Move { .. }) {
             return false;
         }
@@ -195,10 +207,16 @@ impl Battle {
     fn area_ready(&self, side: u8, i: usize) -> bool {
         let u = self.units[i];
         let a = &self.agents[i];
-        u.hp > 0 && u.side == side && a.area_slot.is_some() && a.cooldown == 0
-            && !a.area_pending && a.order != Order::AreaUnload
-            && !self.is_controlled(u.id) && !self.is_berserk(u.id)
-            && !self.is_warped(u.id) && !self.factory_delivering(i)
+        u.hp > 0
+            && u.side == side
+            && a.area_slot.is_some()
+            && a.cooldown == 0
+            && !a.area_pending
+            && a.order != Order::AreaUnload
+            && !self.is_controlled(u.id)
+            && !self.is_berserk(u.id)
+            && !self.is_warped(u.id)
+            && !self.factory_delivering(i)
     }
 
     /// Deployment holds a self-cell target. Once acquired, the weapon can
@@ -289,7 +307,9 @@ impl Battle {
         self.swap_stance_at(i);
         // A ground order is queued now and enters its mission on the next
         // simulation visit. Touchdown already runs inside that visit.
-        if self.deploys_to_land(i) && let Some(stance) = self.agents[i].stance.as_mut() {
+        if self.deploys_to_land(i)
+            && let Some(stance) = self.agents[i].stance.as_mut()
+        {
             stance.switched_at = Some(self.tick.saturating_add(1));
         }
         true
@@ -323,20 +343,25 @@ impl Battle {
         let age = if stance.animation == 0 {
             self.tick - start
         } else {
-            self.impact_age(stance.animation).unwrap_or(self.tick - start)
+            self.impact_age(stance.animation)
+                .unwrap_or(self.tick - start)
         };
         Some((stance.deployed, age))
     }
 
     pub(super) fn attach_deployment(&mut self, i: usize) {
-        let Some(stance) = self.agents[i].stance.as_ref() else { return };
+        let Some(stance) = self.agents[i].stance.as_ref() else {
+            return;
+        };
         if stance.switched_at != Some(self.tick) {
             return;
         }
         let profile = self.jet_profile(i);
         // Reverse playback retires on reaching the start cel. The forward
         // animation retains its final cel for one full frame interval.
-        let frames = profile.deploy_frames.saturating_sub(u16::from(!stance.deployed));
+        let frames = profile
+            .deploy_frames
+            .saturating_sub(u16::from(!stance.deployed));
         let duration = u32::from(frames) * u32::from(profile.deploy_frame_ticks);
         if duration != 0 && (stance.animation == 0 || self.impact_age(stance.animation).is_none()) {
             let id = self.admit_animation(duration);
@@ -345,7 +370,9 @@ impl Battle {
     }
 
     pub(super) fn detach_deployment(&mut self, i: usize) {
-        if let Some(stance) = self.agents[i].stance.as_ref() && stance.animation != 0 {
+        if let Some(stance) = self.agents[i].stance.as_ref()
+            && stance.animation != 0
+        {
             self.detach_animation(stance.animation);
         }
     }
@@ -362,25 +389,31 @@ impl Battle {
         if profile.deploy_frames == 0 || profile.deploy_frame_ticks == 0 {
             return None;
         }
-        let stage = profile.deploy_frames.saturating_sub(if stance.deployed { 1 } else { 2 });
+        let stage = profile
+            .deploy_frames
+            .saturating_sub(if stance.deployed { 1 } else { 2 });
         let ready = 1 + u32::from(stage) * u32::from(profile.deploy_frame_ticks);
         Some((stance.deployed, elapsed, ready))
     }
 
     pub(super) fn changing_deployment(&self, ui: usize) -> bool {
-        self.deployment_handoff(ui).is_some_and(|(_, elapsed, ready)| elapsed < ready)
+        self.deployment_handoff(ui)
+            .is_some_and(|(_, elapsed, ready)| elapsed < ready)
     }
 
     pub(super) fn just_packed(&self, ui: usize) -> bool {
-        self.deployment_handoff(ui).is_some_and(|(deployed, elapsed, ready)| !deployed && elapsed == ready)
+        self.deployment_handoff(ui)
+            .is_some_and(|(deployed, elapsed, ready)| !deployed && elapsed == ready)
     }
 
     pub(super) fn just_deployed(&self, ui: usize) -> bool {
-        self.deployment_handoff(ui).is_some_and(|(deployed, elapsed, ready)| deployed && elapsed == ready)
+        self.deployment_handoff(ui)
+            .is_some_and(|(deployed, elapsed, ready)| deployed && elapsed == ready)
     }
 
     pub(super) fn deployment_blocks_move(&self, ui: usize) -> bool {
-        self.deployment_handoff(ui).is_some_and(|(deployed, elapsed, ready)| deployed || elapsed < ready)
+        self.deployment_handoff(ui)
+            .is_some_and(|(deployed, elapsed, ready)| deployed || elapsed < ready)
     }
 
     /// Living infantry that has successfully swapped stance / rad-deployed at least once.
@@ -400,10 +433,17 @@ impl Battle {
         }
         let stance = self.agents[i].stance.as_ref()?;
         let elapsed = self.tick.saturating_sub(stance.switched_at?);
-        if !stance.deployed && stance.infantry.is_some_and(|foot| elapsed >= u32::from(foot.profile.pack_frames)) {
+        if !stance.deployed
+            && stance
+                .infantry
+                .is_some_and(|foot| elapsed >= u32::from(foot.profile.pack_frames))
+        {
             return None;
         }
-        Some(InfantryStance { deployed: stance.deployed, elapsed })
+        Some(InfantryStance {
+            deployed: stance.deployed,
+            elapsed,
+        })
     }
 
     /// True when a living player unit can brace-toggle or rad-deploy-toggle.
@@ -445,8 +485,10 @@ impl Battle {
         if u.hp <= 0 || u.side != side || self.changing_deployment(i) {
             return false;
         }
-        if u.kind != KIND_INFANTRY && (!self.deploys_to_land(i)
-            || (!self.landing_for_deploy(i) && !self.is_braced(i) && !self.loco_can_land(i))) {
+        if u.kind != KIND_INFANTRY
+            && (!self.deploys_to_land(i)
+                || (!self.landing_for_deploy(i) && !self.is_braced(i) && !self.loco_can_land(i)))
+        {
             return false;
         }
         if self.is_controlled(u.id) {
@@ -604,15 +646,23 @@ mod tests {
 
     fn foot_profile() -> InfantryDeploy {
         InfantryDeploy {
-            weapon: 1, undeploy_delay: -1, immune_to_radiation: false,
-            deploy_frames: 4, pack_frames: 2, fire_frames: 6,
+            weapon: 1,
+            undeploy_delay: -1,
+            immune_to_radiation: false,
+            deploy_frames: 4,
+            pack_frames: 2,
+            fire_frames: 6,
         }
     }
 
     fn sentry_battle(distance: i32, profile: InfantryDeploy, computer: bool) -> Battle {
         let mut b = Battle::new(
-            24, 5,
-            vec![u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1), u(2, SIDE_PLAYER, KIND_TANK, 1 + distance, 1)],
+            24,
+            5,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 1 + distance, 1),
+            ],
             open_map(24, 5),
         );
         assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, computer)]));
@@ -670,8 +720,12 @@ mod tests {
     fn assigned_attacks_sleep_and_remote_players_do_not_auto_deploy() {
         for case in 0..6 {
             let mut profile = foot_profile();
-            if case == 3 { profile.immune_to_radiation = true; }
-            if case == 4 { profile.undeploy_delay = 0; }
+            if case == 3 {
+                profile.immune_to_radiation = true;
+            }
+            if case == 4 {
+                profile.undeploy_delay = 0;
+            }
             let mut b = sentry_battle(2, profile, case != 2);
             match case {
                 0 => b.agents[0].order = Order::Attack { target: 2 },
@@ -697,10 +751,18 @@ mod tests {
         assert!(!b.is_deployed(1));
         b.tick();
         assert_eq!(b.units[0].x, 1);
-        assert_eq!(b.infantry_stance(1), Some(InfantryStance { deployed: false, elapsed: 1 }));
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 1
+            })
+        );
         for _ in 0..100 {
             b.tick();
-            if b.is_deployed(1) { break; }
+            if b.is_deployed(1) {
+                break;
+            }
         }
         assert_eq!((b.units[0].x, b.units[0].y), (5, 1));
         assert!(b.is_deployed(1));
@@ -708,7 +770,14 @@ mod tests {
 
     #[test]
     fn primary_deploy_keeps_its_profile_across_rank_and_stance_changes() {
-        let mut b = sentry_battle(2, InfantryDeploy { weapon: 0, ..foot_profile() }, true);
+        let mut b = sentry_battle(
+            2,
+            InfantryDeploy {
+                weapon: 0,
+                ..foot_profile()
+            },
+            true,
+        );
         b.tick();
         assert_eq!(b.agents[0].spec.as_ref().unwrap().damage, 10);
         let spec = dual_infantry();
@@ -731,10 +800,14 @@ mod tests {
         let first = 1 + 15 + expected.range(1..=5);
         b.tick();
         assert_eq!(b.agents[0].scan.visit, first);
-        while b.tick < first { b.tick(); }
+        while b.tick < first {
+            b.tick();
+        }
         assert!(b.is_deployed(1));
         assert_eq!(b.agents[0].scan.visit, first + 4);
-        for _ in 0..4 { b.tick(); }
+        for _ in 0..4 {
+            b.tick();
+        }
         assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
         assert!((first + 19..=first + 21).contains(&b.agents[0].scan.visit));
     }
@@ -742,7 +815,9 @@ mod tests {
     #[test]
     fn explicit_attack_keeps_a_valid_braced_gun_but_packs_to_close_distance() {
         let mut b = sentry_battle(4, foot_profile(), true);
-        for _ in 0..6 { b.tick(); }
+        for _ in 0..6 {
+            b.tick();
+        }
         b.ai_team_attack(SIDE_ENEMY, &[1], 2);
         b.tick();
         assert!(b.is_deployed(1));
@@ -754,8 +829,17 @@ mod tests {
 
     #[test]
     fn passive_search_can_expire_inside_a_deploy_action() {
-        let mut b = sentry_battle(4, InfantryDeploy { deploy_frames: 60, ..foot_profile() }, true);
-        for _ in 0..45 { b.tick(); }
+        let mut b = sentry_battle(
+            4,
+            InfantryDeploy {
+                deploy_frames: 60,
+                ..foot_profile()
+            },
+            true,
+        );
+        for _ in 0..45 {
+            b.tick();
+        }
         assert_eq!(b.agents[0].order, Order::Idle);
         b.tick();
         assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
@@ -768,17 +852,35 @@ mod tests {
 
     fn landed_profile() -> crate::battle::JumpjetProfile {
         crate::battle::JumpjetProfile {
-            height: 500, climb: 10, speed: 30, crash: None, acceleration: 2, turn_rate: 4,
-            guard_ticks: 26, ground_fire_up: 0, fire_frames: 0, hover_frames: 0, hover_attack: true, balloon_hover: false,
-            deploy_to_land: true, deploy_frames: 11, deploy_frame_ticks: 9, walk_rate: 1, idle_rate: 0,
+            height: 500,
+            climb: 10,
+            speed: 30,
+            crash: None,
+            acceleration: 2,
+            turn_rate: 4,
+            guard_ticks: 26,
+            ground_fire_up: 0,
+            fire_frames: 0,
+            hover_frames: 0,
+            hover_attack: true,
+            balloon_hover: false,
+            deploy_to_land: true,
+            deploy_frames: 11,
+            deploy_frame_ticks: 9,
+            walk_rate: 1,
+            idle_rate: 0,
         }
     }
 
     #[test]
     fn deployed_gun_resumes_search_before_reloading_an_ordered_shot() {
         let mut b = Battle::new(
-            10, 7,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 4, 3), u(2, SIDE_ENEMY, KIND_TANK, 8, 3)],
+            10,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 4, 3),
+                u(2, SIDE_ENEMY, KIND_TANK, 8, 3),
+            ],
             open_map(10, 7),
         );
         b.set_campaign(true);
@@ -818,8 +920,12 @@ mod tests {
     #[test]
     fn landed_deployment_locks_orders_then_hands_off_before_the_last_cel_expires() {
         let mut b = Battle::new(
-            9, 7,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 4, 3), u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 3)],
+            9,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 4, 3),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+            ],
             open_map(9, 7),
         );
         b.set_campaign(true);
@@ -876,13 +982,25 @@ mod tests {
     }
 
     fn falling_infantry() -> Battle {
-        let mut b = Battle::new(16, 12, vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)], open_map(16, 12));
+        let mut b = Battle::new(
+            16,
+            12,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)],
+            open_map(16, 12),
+        );
         b.set_campaign(true);
         let mut reports = b.board_airlift(1);
-        assert!(b.release_paratrooper(
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4), crate::battle::MOBILITY_LAND,
-            4, 450, false, &mut reports,
-        ).is_some());
+        assert!(
+            b.release_paratrooper(
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+                crate::battle::MOBILITY_LAND,
+                4,
+                450,
+                false,
+                &mut reports,
+            )
+            .is_some()
+        );
         ready_brace(&mut b, 2);
         b
     }
@@ -984,7 +1102,8 @@ mod tests {
     fn open_topped_reads_the_stashed_weapon_without_deploying_the_passenger() {
         for (deployed, elite) in [(false, false), (false, true), (true, true)] {
             let mut b = Battle::new(
-                9, 4,
+                9,
+                4,
                 vec![
                     u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
                     u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
@@ -1005,7 +1124,11 @@ mod tests {
                 mobile.damage = 20;
                 braced.damage = 50;
                 gun.speed_256 = 128;
-                assert!(b.agents[ui].equip_weapons(mobile, Some(braced), [primary_ballistics(), gun]));
+                assert!(b.agents[ui].equip_weapons(
+                    mobile,
+                    Some(braced),
+                    [primary_ballistics(), gun]
+                ));
             }
             assert!(b.configure_open_topped(3, true));
             assert!(b.configure_rider(1, 0, 1, true, true));
@@ -1023,7 +1146,10 @@ mod tests {
             assert!(packed.secondary.is_none());
             assert_eq!(primary_as_weapon(packed), mobile);
             assert!(b.toggle_stance(1));
-            assert_eq!(primary_as_weapon(b.agents[ui].spec.as_ref().unwrap()), braced);
+            assert_eq!(
+                primary_as_weapon(b.agents[ui].spec.as_ref().unwrap()),
+                braced
+            );
             assert_eq!(b.agents[ui].ballistics[0], gun);
         }
     }
@@ -1031,8 +1157,12 @@ mod tests {
     #[test]
     fn packed_and_deployed_fire_report_the_bound_weapon() {
         let mut b = Battle::new(
-            6, 4,
-            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1), u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 1)],
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+            ],
             open_map(6, 4),
         );
         ready_brace(&mut b, 1);
@@ -1518,13 +1648,20 @@ mod tests {
 
     #[test]
     fn regroup_preserves_routes_and_only_stationary_members_brace() {
-        let mut b = Battle::new(16, 4, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 7, 1),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 13, 1),
-        ], open_map(16, 4));
+        let mut b = Battle::new(
+            16,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 7, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 13, 1),
+            ],
+            open_map(16, 4),
+        );
         b.set_campaign(true);
-        for id in 1..=3 { ready_brace(&mut b, id); }
+        for id in 1..=3 {
+            ready_brace(&mut b, id);
+        }
         assert!(!b.script_regroup(SIDE_PLAYER, &[1, 2, 3], 2 * 256));
         assert!(b.script_regroup(SIDE_PLAYER, &[1, 2, 3], 2 * 256));
         for id in 1..=3 {

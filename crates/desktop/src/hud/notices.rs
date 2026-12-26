@@ -129,11 +129,20 @@ impl Hud {
             .map_or_else(|| message_delay(None), |a| a.message_delay);
         let ink = rules.map_or([255; 3], |r| SeatPalette::message_ink(r, self.side));
         for key in &m.texts[end.saturating_sub(pending)..end] {
-            let text = self.assets.as_ref()
+            let text = self
+                .assets
+                .as_ref()
                 .and_then(|a| a.csf.get(&key.to_ascii_lowercase()))
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(key);
-            Self::push_text(&mut self.notices, self.assets.as_ref(), text, ink, now, delay);
+            Self::push_text(
+                &mut self.notices,
+                self.assets.as_ref(),
+                text,
+                ink,
+                now,
+                delay,
+            );
         }
     }
 
@@ -145,13 +154,11 @@ impl Hud {
         now: Instant,
         delay: Duration,
     ) {
-        let face = assets
-            .and_then(|a| a.game_font.as_ref())
-            .filter(|f| {
-                text.chars().all(|ch| {
-                    ch == '\n' || ch == '\r' || f.width(ch.encode_utf8(&mut [0; 4])).is_some()
-                })
-            });
+        let face = assets.and_then(|a| a.game_font.as_ref()).filter(|f| {
+            text.chars().all(|ch| {
+                ch == '\n' || ch == '\r' || f.width(ch.encode_utf8(&mut [0; 4])).is_some()
+            })
+        });
         let lines = font::wrap_plain(text, WIDTH, |ch| {
             let mut buf = [0; 4];
             let s = ch.encode_utf8(&mut buf);

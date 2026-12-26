@@ -135,12 +135,26 @@ mod tests {
         let services = [
             PadService::Idle,
             PadService::Reload(10),
-            PadService::Repair { due: 10, active: false },
-            PadService::Repair { due: 10, active: true },
-            PadService::Repair { due: 11, active: true },
+            PadService::Repair {
+                due: 10,
+                active: false,
+            },
+            PadService::Repair {
+                due: 10,
+                active: true,
+            },
+            PadService::Repair {
+                due: 11,
+                active: true,
+            },
             PadService::WaitForExit,
         ];
-        let stamps = services.map(|service| sample(&Flight { service, ..Default::default() }));
+        let stamps = services.map(|service| {
+            sample(&Flight {
+                service,
+                ..Default::default()
+            })
+        });
         for (i, stamp) in stamps.iter().enumerate() {
             assert!(!stamps[..i].contains(stamp));
         }

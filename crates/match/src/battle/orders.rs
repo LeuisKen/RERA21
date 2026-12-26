@@ -36,7 +36,12 @@ impl OrderResult {
 }
 
 /// Static gates shared by every player order (length, ownership, session).
-pub fn validate_ids(battle: &Battle, ids: &[u32], width: i32, height: i32) -> Result<(), &'static str> {
+pub fn validate_ids(
+    battle: &Battle,
+    ids: &[u32],
+    width: i32,
+    height: i32,
+) -> Result<(), &'static str> {
     let _ = (width, height);
     if ids.is_empty() {
         return Err("invalid_request");
@@ -61,8 +66,7 @@ pub fn target_explored(
     let Some(probe) = explored else {
         return true;
     };
-    unit_by_sorted_id(battle.units(), target)
-        .is_some_and(|u| u.hp > 0 && probe(u.x, u.y))
+    unit_by_sorted_id(battle.units(), target).is_some_and(|u| u.hp > 0 && probe(u.x, u.y))
 }
 
 /// Dispatch a typed order through the sim order bank / helpers.
@@ -136,7 +140,8 @@ pub fn dispatch_attack(
     let Some(tgt) = unit_by_sorted_id(battle.units(), target) else {
         return OrderResult::Err("invalid_request");
     };
-    if tgt.hp <= 0 || (!force && !battle.orders_hostile(0, tgt.side))
+    if tgt.hp <= 0
+        || (!force && !battle.orders_hostile(0, tgt.side))
         || !target_explored(battle, target, explored)
     {
         return OrderResult::Err("invalid_request");
@@ -215,12 +220,7 @@ pub fn dispatch_guard(
 }
 
 /// Stop — clears queues and harvest.
-pub fn dispatch_stop(
-    battle: &mut Battle,
-    ids: &[u32],
-    width: i32,
-    height: i32,
-) -> OrderResult {
+pub fn dispatch_stop(battle: &mut Battle, ids: &[u32], width: i32, height: i32) -> OrderResult {
     dispatch_order(
         battle,
         ids,
@@ -373,12 +373,7 @@ pub fn dispatch_load(
 }
 
 /// Deploy one unit (morph / brace / unload) or crown a factory as primary.
-pub fn dispatch_deploy(
-    battle: &mut Battle,
-    id: u32,
-    width: i32,
-    height: i32,
-) -> OrderResult {
+pub fn dispatch_deploy(battle: &mut Battle, id: u32, width: i32, height: i32) -> OrderResult {
     dispatch_order(
         battle,
         &[id],
@@ -470,12 +465,7 @@ pub fn dispatch_occupy(
 }
 
 /// Infantry cheer (shared cooldown latch in sim; one pass for the selection).
-pub fn dispatch_cheer(
-    battle: &mut Battle,
-    ids: &[u32],
-    width: i32,
-    height: i32,
-) -> OrderResult {
+pub fn dispatch_cheer(battle: &mut Battle, ids: &[u32], width: i32, height: i32) -> OrderResult {
     if let Err(code) = validate_ids(battle, ids, width, height) {
         return OrderResult::Err(code);
     }
@@ -517,11 +507,7 @@ pub struct OrderEffectHooks<'a> {
 /// - `set_rally` → `Factory::set_rally`
 /// - `set_primary` → class slot + `Factory::set_primary_factory`
 /// - `reset_rally` → `default_rally_for` + `set_rally`
-pub fn apply_order_effects_full(
-    battle: &mut Battle,
-    tick: u32,
-    hooks: &mut OrderEffectHooks<'_>,
-) {
+pub fn apply_order_effects_full(battle: &mut Battle, tick: u32, hooks: &mut OrderEffectHooks<'_>) {
     use rera21_sim::battle::OrderEffect;
 
     for &effect in battle.order_effects() {
@@ -564,21 +550,11 @@ pub fn resolve_for_unit(
     let can_occupy = techno.is_some_and(|t| t.quarters.occupier);
     let can_dock = true;
     rera21_sim::battle::resolve_order_kind(
-        primary,
-        &unit,
-        focus,
-        engineer,
-        harvester,
-        armed,
-        can_occupy,
-        can_dock,
+        primary, &unit, focus, engineer, harvester, armed, can_occupy, can_dock,
     )
 }
 
 /// Proxy for UI target lines.
-pub fn player_order_target(
-    battle: &Battle,
-    id: u32,
-) -> Option<rera21_sim::battle::OrderTarget> {
+pub fn player_order_target(battle: &Battle, id: u32) -> Option<rera21_sim::battle::OrderTarget> {
     battle.player_order_target(id)
 }

@@ -24,8 +24,8 @@ const MAX_CAMPAIGN_JSON: usize = 1024 * 1024;
 const MAX_CAMPAIGN_ENTRIES: usize = 4096;
 
 const LOOSE_EXT: &[&str] = &[
-    "map", "mpr", "yrm", "ini", "pal", "shp", "sha", "vxl", "hva", "tem", "sno", "urb", "ubn", "lun",
-    "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "wav", "pkt", "bik",
+    "map", "mpr", "yrm", "ini", "pal", "shp", "sha", "vxl", "hva", "tem", "sno", "urb", "ubn",
+    "lun", "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "wav", "pkt", "bik",
 ];
 
 const RA2_NESTED: &[&str] = &[
@@ -270,18 +270,32 @@ pub struct Library {
 }
 
 fn action_lines_enabled(options: &Ini) -> bool {
-    let raw = options.get("Options", "UnitActionLines").unwrap_or("").trim();
+    let raw = options
+        .get("Options", "UnitActionLines")
+        .unwrap_or("")
+        .trim();
     !(raw.eq_ignore_ascii_case("no") || raw.eq_ignore_ascii_case("false") || raw == "0")
 }
 
 #[test]
 fn unit_action_lines_default_to_visible_and_accept_profile_overrides() {
-    for (value, visible) in [("No", false), ("FALSE", false), ("0", false),
-                             ("Yes", true), ("", true), ("unknown", true)] {
+    for (value, visible) in [
+        ("No", false),
+        ("FALSE", false),
+        ("0", false),
+        ("Yes", true),
+        ("", true),
+        ("unknown", true),
+    ] {
         let text = format!("[Options]\nUnitActionLines={value}\n");
-        assert_eq!(action_lines_enabled(&Ini::parse(text.as_bytes()).unwrap()), visible);
+        assert_eq!(
+            action_lines_enabled(&Ini::parse(text.as_bytes()).unwrap()),
+            visible
+        );
     }
-    assert!(action_lines_enabled(&Ini::parse(b"[Other]\nUnitActionLines=no\n").unwrap()));
+    assert!(action_lines_enabled(
+        &Ini::parse(b"[Other]\nUnitActionLines=no\n").unwrap()
+    ));
 }
 
 impl Library {
@@ -480,8 +494,7 @@ impl Library {
     }
 
     fn settings_directory() -> std::io::Result<PathBuf> {
-        crate::settings::directory()
-            .ok_or_else(|| std::io::Error::other("Missing settings folder"))
+        crate::settings::directory().ok_or_else(|| std::io::Error::other("Missing settings folder"))
     }
 
     // Store per-profile overrides outside the mounted game data. A missing
@@ -496,7 +509,12 @@ impl Library {
     pub(crate) fn hidden_preference(&self) -> Option<bool> {
         let data = std::fs::read(self.hidden_path().ok()?).ok()?;
         let ini = Ini::parse(&data).ok()?;
-        match ini.get("Options", "ShowHidden")?.trim().to_ascii_lowercase().as_str() {
+        match ini
+            .get("Options", "ShowHidden")?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "yes" | "true" | "on" | "1" => Some(true),
             "no" | "false" | "off" | "0" => Some(false),
             _ => None,
@@ -530,11 +548,14 @@ impl Library {
 
     /// The active profile determines the settings file, even in mixed asset roots.
     pub(crate) fn profile_settings(&self) -> Option<Ini> {
-        self.read(self.settings_file()).ok().and_then(|data| Ini::parse(&data).ok())
+        self.read(self.settings_file())
+            .ok()
+            .and_then(|data| Ini::parse(&data).ok())
     }
 
     pub(crate) fn unit_action_lines(&self) -> bool {
-        self.profile_settings().is_none_or(|ini| action_lines_enabled(&ini))
+        self.profile_settings()
+            .is_none_or(|ini| action_lines_enabled(&ini))
     }
 
     /// Read a logical asset by name (directory loose files win over MIX).
@@ -584,12 +605,17 @@ impl Library {
             let bytes = self.read(name).ok()?;
             return Some((bytes.get(..8)?.try_into().ok()?, bytes.len()));
         }
-        let (path, offset, len) = if let Some(hit) = self.loose.get(&key).filter(|_| !key.contains('/')) {
-            (&hit.path, 0, usize::try_from(hit.size).ok()?)
-        } else {
-            let loc = self.locate_in_archive(&key)?;
-            (&self.sources.get(loc.source as usize)?.path, loc.offset as u64, loc.len)
-        };
+        let (path, offset, len) =
+            if let Some(hit) = self.loose.get(&key).filter(|_| !key.contains('/')) {
+                (&hit.path, 0, usize::try_from(hit.size).ok()?)
+            } else {
+                let loc = self.locate_in_archive(&key)?;
+                (
+                    &self.sources.get(loc.source as usize)?.path,
+                    loc.offset as u64,
+                    loc.len,
+                )
+            };
         if len < 8 || len > MAX_READ || len > MAX_BYTES {
             return None;
         }
@@ -608,8 +634,11 @@ impl Library {
             return Some((entry.path.clone(), 0, entry.size));
         }
         let loc = self.locate_in_archive(&key)?;
-        Some((self.sources.get(loc.source as usize)?.path.clone(),
-            loc.offset as u64, loc.len as u64))
+        Some((
+            self.sources.get(loc.source as usize)?.path.clone(),
+            loc.offset as u64,
+            loc.len as u64,
+        ))
     }
 
     /// True when a logical name resolves to a loose file or mounted MIX entry.
@@ -1441,7 +1470,10 @@ mod tests {
         // Nonempty damaged packs are still reported.
         write_bytes(&second.join("maps02.mix"), b"\x01");
         let err = Library::open(&[first.clone(), second.clone()], "ra2").err();
-        assert_eq!(err.as_deref(), Some("failed to mount maps02.mix: mix truncated"));
+        assert_eq!(
+            err.as_deref(),
+            Some("failed to mount maps02.mix: mix truncated")
+        );
 
         let _ = fs::remove_dir_all(&first);
         let _ = fs::remove_dir_all(&second);

@@ -75,7 +75,12 @@ impl CameoStripOrder {
     }
 }
 
-pub(super) fn card_visible(card: &Card, tab: u8, queues: &[QueueView], current: Option<&Current>) -> bool {
+pub(super) fn card_visible(
+    card: &Card,
+    tab: u8,
+    queues: &[QueueView],
+    current: Option<&Current>,
+) -> bool {
     sidebar_tab(card.tab) == tab
         && (card.unlocked
             || if queues.is_empty() {
@@ -444,11 +449,7 @@ pub(super) fn show_cameo_quantity(queued_count: usize, is_head: bool) -> bool {
     if queued_count == 0 {
         return false;
     }
-    if is_head {
-        queued_count > 1
-    } else {
-        true
-    }
+    if is_head { queued_count > 1 } else { true }
 }
 
 /// Hover / tip text uses the display label — never a bare internal id when a name exists.
@@ -465,11 +466,7 @@ pub(super) fn build_cameo_title(
     let label = if label.is_empty() { "???" } else { label };
     let ready_word = {
         let t = ready_label.trim();
-        if t.is_empty() {
-            "READY"
-        } else {
-            t
-        }
+        if t.is_empty() { "READY" } else { t }
     };
     if ready {
         if cost > 0 {
@@ -560,24 +557,19 @@ pub(super) fn support_cameo_title(
     };
     let ready_word = {
         let t = ready_label.trim();
-        if t.is_empty() {
-            "READY"
-        } else {
-            t
-        }
+        if t.is_empty() { "READY" } else { t }
     };
     let hold_word = {
         let t = hold_label.trim();
-        if t.is_empty() {
-            "HOLD"
-        } else {
-            t
-        }
+        if t.is_empty() { "HOLD" } else { t }
     };
     if item.ready {
         format!("{label}\n{ready_word}")
     } else if item.paused {
-        format!("{label}\n{hold_word} {}", format_support_timer(item.remaining))
+        format!(
+            "{label}\n{hold_word} {}",
+            format_support_timer(item.remaining)
+        )
     } else {
         format!("{label}\n{}", format_support_timer(item.remaining))
     }
@@ -696,7 +688,10 @@ pub(super) fn resolve_cameo_shp_name(
 }
 
 pub(super) fn resolve_cameo_field(
-    art_ini: &Ini, rules_ini: &Ini, type_id: &str, field: &str,
+    art_ini: &Ini,
+    rules_ini: &Ini,
+    type_id: &str,
+    field: &str,
 ) -> Option<String> {
     let id = normalize_type_id(type_id);
     if id.is_empty() {
@@ -737,7 +732,10 @@ pub(super) fn resolve_cameo_field(
         .or_else(|| art_ini.get(&id, field))
         .unwrap_or("")
         .trim();
-    if cameo.is_empty() || cameo.eq_ignore_ascii_case("<none>") || cameo.eq_ignore_ascii_case("none") || cameo.eq_ignore_ascii_case("null")
+    if cameo.is_empty()
+        || cameo.eq_ignore_ascii_case("<none>")
+        || cameo.eq_ignore_ascii_case("none")
+        || cameo.eq_ignore_ascii_case("null")
     {
         return None;
     }
@@ -952,7 +950,9 @@ mod tests {
             build_cameo_title(&cache["MTNK"].name, 700, true, false, "READY"),
             "灰熊坦克\n$700"
         );
-        assert!(!build_cameo_title(&cache["MTNK"].name, 700, true, false, "READY").contains("MTNK"));
+        assert!(
+            !build_cameo_title(&cache["MTNK"].name, 700, true, false, "READY").contains("MTNK")
+        );
     }
 
     #[test]
@@ -965,11 +965,18 @@ mod tests {
         assert!(new_construction_options(&prior, &[], None, &next));
         assert!(!new_construction_options(&next, &[], None, &prior));
         let held = [QueueView {
-            tab: TAB_AIRCRAFT, head: head("B", 4, 20, false),
-            paused: true, items: vec!["B".into()],
+            tab: TAB_AIRCRAFT,
+            head: head("B", 4, 20, false),
+            paused: true,
+            items: vec!["B".into()],
         }];
         assert!(!new_construction_options(&prior, &held, None, &next));
-        assert!(new_construction_options(&prior, &[], None, &[card("C", TAB_VEHICLE, true)]));
+        assert!(new_construction_options(
+            &prior,
+            &[],
+            None,
+            &[card("C", TAB_VEHICLE, true)]
+        ));
         assert!(!new_construction_options(&next, &[], None, &next));
     }
 
@@ -1203,10 +1210,17 @@ mod tests {
 
     #[test]
     fn alternate_cameo_uses_the_redirected_art_and_never_guesses_an_upgrade() {
-        let art = Ini::parse(b"[Body]\nCameo=common\nAltCameo=trained.SHP\n[Basic]\nCameo=unit\n").unwrap();
+        let art = Ini::parse(b"[Body]\nCameo=common\nAltCameo=trained.SHP\n[Basic]\nCameo=unit\n")
+            .unwrap();
         let rules = Ini::parse(b"[Mover]\nImage=Body\n").unwrap();
-        assert_eq!(resolve_cameo_field(&art, &rules, "Mover", "AltCameo").as_deref(), Some("trained.shp"));
-        assert_eq!(resolve_cameo_shp_name(&art, &rules, "Mover").as_deref(), Some("common.shp"));
+        assert_eq!(
+            resolve_cameo_field(&art, &rules, "Mover", "AltCameo").as_deref(),
+            Some("trained.shp")
+        );
+        assert_eq!(
+            resolve_cameo_shp_name(&art, &rules, "Mover").as_deref(),
+            Some("common.shp")
+        );
         assert_eq!(resolve_cameo_field(&art, &rules, "Basic", "AltCameo"), None);
     }
 

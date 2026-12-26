@@ -21,7 +21,7 @@ use super::super::{
     Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ENEMY, SIDE_PLAYER,
     Unit, chebyshev,
 };
-use super::warheads::{clear_orders_at, CombatDamage};
+use super::warheads::{CombatDamage, clear_orders_at};
 
 /// Erase budget multiplier: `10 * max_hp` (baseline TemporalTrait).
 const TEMPORAL_HP_FACTOR: i32 = 10;
@@ -114,7 +114,11 @@ impl Parasite {
         let period = u32::from(self.period) + 1;
         let phase = (elapsed + 1) % period;
         let stage = (phase * 10 / period) as u8;
-        let retained = if phase == 0 { self.roll } else { self.last_roll };
+        let retained = if phase == 0 {
+            self.roll
+        } else {
+            self.last_roll
+        };
         if stage == 0 && retained != 0 {
             return (if retained < 0 { 1 } else { 2 }, 9, 0);
         }
@@ -123,7 +127,11 @@ impl Parasite {
         }
         // pi/4 * sin(stage*pi/10) in milliradians. No platform math in the clock.
         let arc = [0, 243, 462, 635, 747, 785, 747, 635, 462, 243];
-        let roll = if self.rocker { arc[stage as usize] * i16::from(self.roll) } else { 0 };
+        let roll = if self.rocker {
+            arc[stage as usize] * i16::from(self.roll)
+        } else {
+            0
+        };
         (if self.roll < 0 { 1 } else { 2 }, stage, roll)
     }
 }
@@ -193,7 +201,15 @@ struct LiftMotion {
 
 impl Default for LiftMotion {
     fn default() -> Self {
-        Self { cruise: 500, climb: 5, speed: 14, acceleration: 2, crash: 5, deviation: 40, frequency: 150 }
+        Self {
+            cruise: 500,
+            climb: 5,
+            speed: 14,
+            acceleration: 2,
+            crash: 5,
+            deviation: 40,
+            frequency: 150,
+        }
     }
 }
 
@@ -268,7 +284,9 @@ struct Curtain {
 
 impl Curtain {
     fn visit(&mut self, now: u32, remaining: u32, jitter: impl FnOnce() -> u32) {
-        if now < self.deadline { return; }
+        if now < self.deadline {
+            return;
+        }
         let (stage, length) = match self.stage {
             1 => (2, 4),
             2 => (3, 15 + jitter()),
@@ -378,9 +396,21 @@ impl Battle {
         if self.index_of(id).is_none() {
             return false;
         }
-        match self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
+        match self
+            .control
+            .status
+            .invuln
+            .binary_search_by_key(&id, |e| e.id)
+        {
             Ok(i) => self.control.status.invuln[i].until = until,
-            Err(i) => self.control.status.invuln.insert(i, Invuln { id, until, tint: None }),
+            Err(i) => self.control.status.invuln.insert(
+                i,
+                Invuln {
+                    id,
+                    until,
+                    tint: None,
+                },
+            ),
         }
         true
     }
@@ -388,15 +418,27 @@ impl Battle {
     /// The protection timer owns both immunity and its visual envelope.
     pub fn apply_curtain(&mut self, id: u32, duration: u32, force: bool) {
         let Some(i) = self.index_of(id) else { return };
-        if duration == 0 || self.units[i].hp <= 0 { return; }
+        if duration == 0 || self.units[i].hp <= 0 {
+            return;
+        }
         if self.units[i].kind == KIND_BASE {
             self.clear_charge(id);
-        } else if let Ok(link) = self.control.status.parasites.binary_search_by_key(&id, |p| p.host) {
+        } else if let Ok(link) = self
+            .control
+            .status
+            .parasites
+            .binary_search_by_key(&id, |p| p.host)
+        {
             self.uninfest_at(link, false);
         }
         let next = Invuln {
-            id, until: self.tick.saturating_add(duration),
-            tint: Some(Curtain { force, stage: 1, deadline: self.tick.saturating_add(6) }),
+            id,
+            until: self.tick.saturating_add(duration),
+            tint: Some(Curtain {
+                force,
+                stage: 1,
+                deadline: self.tick.saturating_add(6),
+            }),
         };
         let entries = &mut self.control.status.invuln;
         match entries.binary_search_by_key(&id, |entry| entry.id) {
@@ -431,9 +473,13 @@ impl Battle {
 
     pub fn grapple_pose(&self, host: u32) -> Option<GrapplePose> {
         let links = &self.control.status.parasites;
-        if links.is_empty() { return None; }
+        if links.is_empty() {
+            return None;
+        }
         let link = &links[links.binary_search_by_key(&host, |e| e.host).ok()?];
-        if !link.paralyzes || link.parasite == 0 { return None; }
+        if !link.paralyzes || link.parasite == 0 {
+            return None;
+        }
         let attacker = &self.units[self.index_of(link.parasite)?];
         let age = self.tick.saturating_sub(link.attached);
         let (bank, stage, roll_mrad) = link.grip_phase(age);
@@ -459,7 +505,9 @@ impl Battle {
 
     pub(in crate::battle) fn parasite_target_ok(&self, ti: usize) -> bool {
         let target = self.units[ti];
-        target.hp > 0 && target.kind != KIND_BASE && !target.in_parasite_limbo()
+        target.hp > 0
+            && target.kind != KIND_BASE
+            && !target.in_parasite_limbo()
             && !self.status_invulnerable(target.id)
             && profile_of(&self.control.status.profiles, target.id).is_none_or(|p| p.parasiteable)
             && !self.parasite_attached(target.id)
@@ -489,7 +537,9 @@ impl Battle {
     pub fn boarding_infantry_type(&self, id: u32, owner: u8) -> Option<u16> {
         let i = self.index_of(id)?;
         let u = self.units[i];
-        if u.side != owner || u.hp <= 0 || !u.in_parasite_limbo()
+        if u.side != owner
+            || u.hp <= 0
+            || !u.in_parasite_limbo()
             || !profile_of(&self.control.status.profiles, id)?.boarding_infantry
         {
             return None;
@@ -500,14 +550,19 @@ impl Battle {
     pub(in crate::battle) fn finish_boarding(&mut self, host: u32, launched: u32) {
         let links = &mut self.control.status.parasites;
         if let Ok(i) = links.binary_search_by_key(&host, |e| e.host)
-            && links[i].parasite == 0 && links[i].attached == launched
+            && links[i].parasite == 0
+            && links[i].attached == launched
         {
             links.remove(i);
         }
     }
 
     pub fn is_warped(&self, id: u32) -> bool {
-        self.control.status.temporal_victims.binary_search_by_key(&id, |e| e.id).is_ok()
+        self.control
+            .status
+            .temporal_victims
+            .binary_search_by_key(&id, |e| e.id)
+            .is_ok()
     }
 
     pub fn has_ivan_charge(&self, id: u32) -> bool {
@@ -516,7 +571,12 @@ impl Battle {
 
     /// Visible targets in stable id order. Does not expose hidden enemy charges.
     pub fn detected_ivan_targets(&self) -> impl Iterator<Item = u32> + '_ {
-        self.control.status.ivan.iter().filter(|e| e.visible_to_player).map(|e|e.target)
+        self.control
+            .status
+            .ivan
+            .iter()
+            .filter(|e| e.visible_to_player)
+            .map(|e| e.target)
     }
 
     /// The overlay and the local disarm cursor share the last detection pass.
@@ -529,7 +589,9 @@ impl Battle {
     pub fn configure_bomb_sight(&mut self, id: u32, cells: u16) {
         let detectors = &mut self.control.status.bomb_detectors;
         match detectors.binary_search_by_key(&id, |e| e.0) {
-            Ok(i) if cells == 0 => { detectors.remove(i); }
+            Ok(i) if cells == 0 => {
+                detectors.remove(i);
+            }
             Ok(i) => detectors[i].1 = cells,
             Err(i) if cells > 0 => detectors.insert(i, (id, cells)),
             Err(_) => {}
@@ -566,9 +628,17 @@ impl Battle {
     /// Cell-targeted vertical weapons stop at the outer edge of their
     /// reach. Flying into the foundation instead adds the roof height and
     /// moves both the craft and the source of the attached effect.
-    pub(in crate::battle) fn drain_station(&self, ai: usize, ti: usize, slot: u8) -> Option<(i32, i32)> {
-        if self.agents[ai].mobility != MOBILITY_FLY || self.units[ti].kind != KIND_BASE
-            || !self.is_drain_weapon(self.units[ai].id, slot) || !self.drainable_target(ti) {
+    pub(in crate::battle) fn drain_station(
+        &self,
+        ai: usize,
+        ti: usize,
+        slot: u8,
+    ) -> Option<(i32, i32)> {
+        if self.agents[ai].mobility != MOBILITY_FLY
+            || self.units[ti].kind != KIND_BASE
+            || !self.is_drain_weapon(self.units[ai].id, slot)
+            || !self.drainable_target(ti)
+        {
             return None;
         }
         let unit = self.units[ti];
@@ -576,7 +646,11 @@ impl Battle {
         if agent.ballistics[usize::from(slot)].cell_rangefinding
             && let Some(spec) = agent.spec.as_ref()
         {
-            let range = if slot == 0 { spec.range_256 } else { spec.secondary.as_ref()?.range_256 };
+            let range = if slot == 0 {
+                spec.range_256
+            } else {
+                spec.secondary.as_ref()?.range_256
+            };
             // The upper corner of the foundation projects to the roof.
             // Resolve the diagonal offset in weapon units, before rounding
             // to the grid, so shorter-ranged drains can still target the cell.
@@ -590,22 +664,36 @@ impl Battle {
     }
 
     pub fn drain_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.control.status.drains.iter().filter(|d| !d.stopping).map(|d| (d.attacker, d.victim))
+        self.control
+            .status
+            .drains
+            .iter()
+            .filter(|d| !d.stopping)
+            .map(|d| (d.attacker, d.victim))
     }
 
     pub fn grid_drained(&self, side: u8) -> bool {
-        self.control.status.drains.iter().any(|d| !d.stopping
-            && profile_of(&self.control.status.profiles, d.victim).is_some_and(|p| p.generator)
-            && self.index_of(d.victim).is_some_and(|i| self.units[i].hp > 0 && self.units[i].side == side))
+        self.control.status.drains.iter().any(|d| {
+            !d.stopping
+                && profile_of(&self.control.status.profiles, d.victim).is_some_and(|p| p.generator)
+                && self
+                    .index_of(d.victim)
+                    .is_some_and(|i| self.units[i].hp > 0 && self.units[i].side == side)
+        })
     }
 
     pub(in crate::battle) fn drainable_target(&self, ti: usize) -> bool {
         let u = self.units[ti];
-        u.kind == KIND_BASE && profile_of(&self.control.status.profiles, u.id).is_some_and(|p| p.drainable)
+        u.kind == KIND_BASE
+            && profile_of(&self.control.status.profiles, u.id).is_some_and(|p| p.drainable)
     }
 
     pub fn is_draining(&self, attacker: u32) -> bool {
-        self.control.status.drains.iter().any(|e| e.attacker == attacker)
+        self.control
+            .status
+            .drains
+            .iter()
+            .any(|e| e.attacker == attacker)
     }
 
     pub fn is_drain_victim(&self, id: u32) -> bool {
@@ -613,10 +701,23 @@ impl Battle {
     }
 
     pub fn configure_magnetic_motion(&mut self, id: u32, controls: [u32; 7]) {
-        let [cruise, climb, speed, acceleration, crash, deviation, frequency] = controls;
+        let [
+            cruise,
+            climb,
+            speed,
+            acceleration,
+            crash,
+            deviation,
+            frequency,
+        ] = controls;
         let motion = LiftMotion {
-            cruise, climb: climb.max(1), speed: speed.max(1), acceleration: acceleration.max(1),
-            crash, deviation, frequency,
+            cruise,
+            climb: climb.max(1),
+            speed: speed.max(1),
+            acceleration: acceleration.max(1),
+            crash,
+            deviation,
+            frequency,
         };
         let rows = &mut self.control.status.lift_bindings;
         match rows.binary_search_by_key(&id, |r| r.id) {
@@ -630,15 +731,25 @@ impl Battle {
     }
 
     pub(in crate::battle) fn magnet_samples(&self, id: u32) -> Option<[(i16, i16); 2]> {
-        self.control.status.magnets.iter().find(|m| m.victim == id).map(|m| m.samples)
+        self.control
+            .status
+            .magnets
+            .iter()
+            .find(|m| m.victim == id)
+            .map(|m| m.samples)
     }
 
     pub(in crate::battle) fn holding_magnet(&self, id: u32, victim: u32) -> bool {
-        self.control.status.magnets.iter().any(|m| m.attacker == id && m.victim == victim && !m.dropping)
+        self.control
+            .status
+            .magnets
+            .iter()
+            .any(|m| m.attacker == id && m.victim == victim && !m.dropping)
     }
 
     pub fn is_magnet_lifted(&self, id: u32) -> bool {
-        self.control.status
+        self.control
+            .status
             .magnets
             .iter()
             .any(|e| e.victim == id || e.attacker == id)
@@ -648,7 +759,12 @@ impl Battle {
         if self.is_warped(id) {
             return true;
         }
-        match self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
+        match self
+            .control
+            .status
+            .invuln
+            .binary_search_by_key(&id, |e| e.id)
+        {
             Ok(i) => self.tick < self.control.status.invuln[i].until,
             Err(_) => false,
         }
@@ -656,7 +772,9 @@ impl Battle {
 
     fn status_immunity(&self, id: u32) -> Option<&Immunity> {
         let rows = &self.control.status.immunities;
-        rows.binary_search_by_key(&id, |e| e.id).ok().map(|i| &rows[i])
+        rows.binary_search_by_key(&id, |e| e.id)
+            .ok()
+            .map(|i| &rows[i])
     }
 
     pub(in crate::battle) fn status_immune_psionics(&self, id: u32) -> bool {
@@ -668,7 +786,11 @@ impl Battle {
     }
 
     pub(in crate::battle) fn psychedelic_hit(
-        &mut self, side: u8, source: Option<usize>, ti: usize, duration: i32,
+        &mut self,
+        side: u8,
+        source: Option<usize>,
+        ti: usize,
+        duration: i32,
     ) {
         let unit = self.units[ti];
         if duration <= 0 || unit.kind == KIND_BASE {
@@ -692,7 +814,12 @@ impl Battle {
             return false;
         }
         let id = self.units[ti].id;
-        match self.control.status.berserk.binary_search_by_key(&id, |e| e.id) {
+        match self
+            .control
+            .status
+            .berserk
+            .binary_search_by_key(&id, |e| e.id)
+        {
             Ok(i) => {
                 // A second dose resets only the timer, preserving the current hunt.
                 self.control.status.berserk[i].ticks_left = duration;
@@ -717,7 +844,12 @@ impl Battle {
 
     /// Mark projectile boarding in flight (parasite warhead pre-limbo).
     pub fn status_parasite_boarding(&mut self, host: u32, boarding: bool) -> bool {
-        match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
+        match self
+            .control
+            .status
+            .parasites
+            .binary_search_by_key(&host, |e| e.host)
+        {
             Ok(i) if !boarding && self.control.status.parasites[i].parasite == 0 => {
                 self.control.status.parasites.remove(i);
                 true
@@ -770,8 +902,13 @@ impl Battle {
                 return false;
             }
         }
-        if self.status_invulnerable(host) || self.units[ai].in_parasite_limbo()
-            || self.control.status.parasites.binary_search_by_key(&host, |e| e.host)
+        if self.status_invulnerable(host)
+            || self.units[ai].in_parasite_limbo()
+            || self
+                .control
+                .status
+                .parasites
+                .binary_search_by_key(&host, |e| e.host)
                 .is_ok_and(|j| self.control.status.parasites[j].parasite != 0)
         {
             return false;
@@ -789,7 +926,11 @@ impl Battle {
             parasite,
             damage,
             period: period.max(1),
-            cooldown: if paralyzes { period.saturating_add(GRIP_LEAD) } else { period },
+            cooldown: if paralyzes {
+                period.saturating_add(GRIP_LEAD)
+            } else {
+                period
+            },
             paralyzes,
             culling,
             rocker,
@@ -830,7 +971,10 @@ impl Battle {
             .unwrap_or(1)
             .max(1);
         // Release previous victim of this attacker.
-        if let Some(old) = self.control.status.temporal_links
+        if let Some(old) = self
+            .control
+            .status
+            .temporal_links
             .iter()
             .find(|l| l.attacker == attacker)
             .map(|l| l.victim)
@@ -841,7 +985,10 @@ impl Battle {
         }
         let max_hp = self.unit_max_hp(ti).max(1);
         let first = !self.is_warped(victim);
-        match self.control.status.temporal_links
+        match self
+            .control
+            .status
+            .temporal_links
             .binary_search_by_key(&attacker, |l| l.attacker)
         {
             Ok(i) => {
@@ -858,7 +1005,10 @@ impl Battle {
                 },
             ),
         }
-        match self.control.status.temporal_victims
+        match self
+            .control
+            .status
+            .temporal_victims
             .binary_search_by_key(&victim, |v| v.id)
         {
             Ok(i) => {
@@ -936,7 +1086,14 @@ impl Battle {
         }
         self.interrupt_move(victim);
         self.control.status.magnets.push(MagnetLink {
-            attacker, victim, restore_mobility, attached: self.tick, landing, dropping: false, speed: 0, samples: [(0, 0); 2],
+            attacker,
+            victim,
+            restore_mobility,
+            attached: self.tick,
+            landing,
+            dropping: false,
+            speed: 0,
+            samples: [(0, 0); 2],
         });
         true
     }
@@ -985,12 +1142,22 @@ impl Battle {
             return false;
         }
         let (key, side, house) = if let Some(form) = self.infantry_disguise_at(ti) {
-            let Ok(key) = u16::try_from(form.as_type) else { return false };
+            let Ok(key) = u16::try_from(form.as_type) else {
+                return false;
+            };
             (key, form.as_side, form.as_house)
         } else {
-            (self.abilities.rows[ti].type_key, Some(target.side), self.controlling_house(ti))
+            (
+                self.abilities.rows[ti].type_key,
+                Some(target.side),
+                self.controlling_house(ti),
+            )
         };
-        if !self.abilities_disguise_as(firer.id, super::super::abilities::DisguiseKind::Infantry, key) {
+        if !self.abilities_disguise_as(
+            firer.id,
+            super::super::abilities::DisguiseKind::Infantry,
+            key,
+        ) {
             return false;
         }
         let form = &mut self.abilities.rows[ai].disguise;
@@ -1000,7 +1167,8 @@ impl Battle {
     }
 
     pub(in crate::battle) fn charge_target_open(&self, target: u32) -> bool {
-        !self.status_invulnerable(target) && !self.has_ivan_charge(target)
+        !self.status_invulnerable(target)
+            && !self.has_ivan_charge(target)
             && profile_of(&self.control.status.profiles, target).is_none_or(|p| p.bombable)
     }
 
@@ -1016,7 +1184,12 @@ impl Battle {
         // `tick_status` alone must advance the fuse without requiring Battle::tick.
         let attacker = self.units[ai].id;
         let owner = self.units[ai].side;
-        match self.control.status.ivan.binary_search_by_key(&target, |e| e.target) {
+        match self
+            .control
+            .status
+            .ivan
+            .binary_search_by_key(&target, |e| e.target)
+        {
             Ok(_) => false,
             Err(i) => {
                 self.control.status.ivan.insert(
@@ -1038,7 +1211,12 @@ impl Battle {
     }
 
     pub(super) fn status_clear_ivan(&mut self, id: u32) -> bool {
-        match self.control.status.ivan.binary_search_by_key(&id, |e| e.target) {
+        match self
+            .control
+            .status
+            .ivan
+            .binary_search_by_key(&id, |e| e.target)
+        {
             Ok(i) => {
                 self.control.status.ivan.remove(i);
                 true
@@ -1062,12 +1240,22 @@ impl Battle {
             self.observe_hit(ti, before, 1, attacker);
         }
         let until = self.tick.saturating_add(u32::from(frames));
-        match self.control.status.delay_kills.binary_search_by_key(&id, |e| e.id) {
+        match self
+            .control
+            .status
+            .delay_kills
+            .binary_search_by_key(&id, |e| e.id)
+        {
             Ok(_) => false,
             Err(i) => {
-                self.control.status
-                    .delay_kills
-                    .insert(i, DelayKill { id, until, attacker });
+                self.control.status.delay_kills.insert(
+                    i,
+                    DelayKill {
+                        id,
+                        until,
+                        attacker,
+                    },
+                );
                 true
             }
         }
@@ -1080,10 +1268,18 @@ impl Battle {
         let id = self.units[ti].id;
         // Stack: refresh remaining; per-tick = max(1, total/15).
         let per = (total / 15).max(1);
-        match self.control.status.poison.binary_search_by_key(&id, |e| e.id) {
+        match self
+            .control
+            .status
+            .poison
+            .binary_search_by_key(&id, |e| e.id)
+        {
             Ok(i) => {
-                self.control.status.poison[i].remaining = self.control.status.poison[i].remaining.saturating_add(total);
-                self.control.status.poison[i].per_tick = self.control.status.poison[i].per_tick.max(per);
+                self.control.status.poison[i].remaining = self.control.status.poison[i]
+                    .remaining
+                    .saturating_add(total);
+                self.control.status.poison[i].per_tick =
+                    self.control.status.poison[i].per_tick.max(per);
                 self.control.status.poison[i].attacker = attacker;
             }
             Err(i) => self.control.status.poison.insert(
@@ -1121,14 +1317,23 @@ impl Battle {
                 return false;
             }
         }
-        if self.control.status.drains.iter().any(|d| !d.stopping && d.attacker == attacker && d.victim == victim) {
+        if self
+            .control
+            .status
+            .drains
+            .iter()
+            .any(|d| !d.stopping && d.attacker == attacker && d.victim == victim)
+        {
             return true;
         }
         // FreeAll: release outgoing MC held by the drain victim.
         if self.is_controlling(victim) {
             self.release_owner_links(victim);
         }
-        self.control.status.drains.retain(|d| d.attacker != attacker);
+        self.control
+            .status
+            .drains
+            .retain(|d| d.attacker != attacker);
         let delay = self.control.status.combat.drain_money_frame_delay;
         let next = if delay == 0 {
             0
@@ -1163,12 +1368,23 @@ impl Battle {
     pub fn status_forget(&mut self, id: u32) {
         self.configure_bomb_sight(id, 0);
         self.control.status.berserk.retain(|e| e.id != id);
-        if let Some(i) = self.control.status.parasites.iter().position(|e| e.host == id || e.parasite == id) {
+        if let Some(i) = self
+            .control
+            .status
+            .parasites
+            .iter()
+            .position(|e| e.host == id || e.parasite == id)
+        {
             self.uninfest_at(i, false);
         }
         self.temporal_forget(id);
         // Death / cull of a charged unit: explode before the row is dropped.
-        if let Ok(i) = self.control.status.ivan.binary_search_by_key(&id, |e| e.target) {
+        if let Ok(i) = self
+            .control
+            .status
+            .ivan
+            .binary_search_by_key(&id, |e| e.target)
+        {
             if let Some(ti) = self.index_of(id) {
                 self.detonate_attached_charge(i, ti);
             } else {
@@ -1182,25 +1398,43 @@ impl Battle {
             }
         }
         self.control.status.delay_kills.retain(|e| e.id != id);
-        self.control.status
+        self.control
+            .status
             .drains
             .retain(|e| e.attacker != id && e.victim != id);
         self.control.status.magnets.retain(|e| e.victim != id);
         for row in &mut self.control.status.magnets {
-            if row.attacker == id { row.attacker = 0; }
+            if row.attacker == id {
+                row.attacker = 0;
+            }
         }
         let slots = &mut self.control.status.lift_bindings;
         if let Ok(i) = slots.binary_search_by_key(&id, |row| row.id) {
             slots.remove(i);
         }
         self.control.status.poison.retain(|e| e.id != id);
-        if let Ok(i) = self.control.status.immunities.binary_search_by_key(&id, |e| e.id) {
+        if let Ok(i) = self
+            .control
+            .status
+            .immunities
+            .binary_search_by_key(&id, |e| e.id)
+        {
             self.control.status.immunities.remove(i);
         }
-        if let Ok(i) = self.control.status.profiles.binary_search_by_key(&id, |e| e.id) {
+        if let Ok(i) = self
+            .control
+            .status
+            .profiles
+            .binary_search_by_key(&id, |e| e.id)
+        {
             self.control.status.profiles.remove(i);
         }
-        if let Ok(i) = self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
+        if let Ok(i) = self
+            .control
+            .status
+            .invuln
+            .binary_search_by_key(&id, |e| e.id)
+        {
             self.control.status.invuln.remove(i);
         }
         self.warheads_forget(id);
@@ -1289,22 +1523,40 @@ impl Battle {
     fn disturb_water(&mut self, hi: usize, impact: bool) {
         use super::super::{WakeSample, turret::flight_vector};
         let count = self.control.status.splashes;
-        if impact && count == 0 { return; }
+        if impact && count == 0 {
+            return;
+        }
         let from = self.units[hi].id;
         let yaw = self.body_yaw32(from).unwrap_or(0);
         let [cx, cy, z] = self.surface_position_at(hi).0;
         for station in -1..=1 {
             let (along, across, splash) = if impact {
-                let lateral = if self.scenario_rng.range(0..=1) == 0 { 64 } else { -64 };
-                (station * 128, lateral, Some(self.scenario_rng.range(0..=count-1)))
+                let lateral = if self.scenario_rng.range(0..=1) == 0 {
+                    64
+                } else {
+                    -64
+                };
+                (
+                    station * 128,
+                    lateral,
+                    Some(self.scenario_rng.range(0..=count - 1)),
+                )
             } else {
-                (self.scenario_rng.range(0..=360) as i32 - 180,
-                 self.scenario_rng.range(0..=128) as i32 - 64, None)
+                (
+                    self.scenario_rng.range(0..=360) as i32 - 180,
+                    self.scenario_rng.range(0..=128) as i32 - 64,
+                    None,
+                )
             };
             let (dx, dy) = flight_vector(yaw, along);
             let (sx, sy) = flight_vector((yaw + 2880) % 11520, across);
             let position = [cx + dx + sx, cy + dy + sy, z];
-            self.control.status.water.push(WakeSample { tick: self.tick, from, position, splash });
+            self.control.status.water.push(WakeSample {
+                tick: self.tick,
+                from,
+                position,
+                splash,
+            });
         }
     }
 
@@ -1341,10 +1593,16 @@ impl Battle {
                 continue;
             }
             if row.paralyzes && (row.cooldown == row.period && row.roll == 0 || row.cooldown == 0) {
-                if row.cooldown == 0 { self.disturb_water(hi, true); }
+                if row.cooldown == 0 {
+                    self.disturb_water(hi, true);
+                }
                 // Zero selects the positive roll and third bank. Draw exactly
                 // once when the entrance ends or the preceding impact completes.
-                let next = if self.scenario_rng.range(0..=1) == 0 { 1 } else { -1 };
+                let next = if self.scenario_rng.range(0..=1) == 0 {
+                    1
+                } else {
+                    -1
+                };
                 let link = &mut self.control.status.parasites[i];
                 link.last_roll = link.roll;
                 link.roll = next;
@@ -1415,10 +1673,19 @@ impl Battle {
     }
 
     pub(in crate::battle) fn release_recycled_host(&mut self, host: u32) -> u32 {
-        let Some(index) = self.control.status.parasites.iter()
-            .position(|link| link.host == host && link.parasite != 0) else { return 0 };
+        let Some(index) = self
+            .control
+            .status
+            .parasites
+            .iter()
+            .position(|link| link.host == host && link.parasite != 0)
+        else {
+            return 0;
+        };
         let id = self.control.status.parasites[index].parasite;
-        let Some(pi) = self.index_of(id).filter(|&i| self.units[i].hp > 0) else { return 0 };
+        let Some(pi) = self.index_of(id).filter(|&i| self.units[i].hp > 0) else {
+            return 0;
+        };
         let refund = self.roster_recycling_value(pi);
         self.uninfest_at(index, false);
         const FORCED_RELEASE_TICKS: u32 = 50;
@@ -1430,14 +1697,24 @@ impl Battle {
     fn uninfest_at(&mut self, index: usize, sonic: bool) {
         use super::super::turret::DriveTurn;
         let link = self.control.status.parasites.remove(index);
-        let Some(hi) = self.index_of(link.host) else { return };
+        let Some(hi) = self.index_of(link.host) else {
+            return;
+        };
         self.agents[hi].gripped = false;
-        let Some(pi) = self.index_of(link.parasite) else { return };
-        if self.units[pi].hp <= 0 { return; }
+        let Some(pi) = self.index_of(link.parasite) else {
+            return;
+        };
+        if self.units[pi].hp <= 0 {
+            return;
+        }
 
         let heading = DriveTurn::heading(self.body_yaw32(link.host).unwrap_or(0));
         let octant = (heading.wrapping_add(4096) >> 13) as usize;
-        let side = if octant <= 2 { heading.wrapping_add(16384) } else { heading.wrapping_sub(16384) };
+        let side = if octant <= 2 {
+            heading.wrapping_add(16384)
+        } else {
+            heading.wrapping_sub(16384)
+        };
         let first = (side.wrapping_add(4096) >> 13) as usize;
         let (x, y) = (self.units[hi].x, self.units[hi].y);
         self.ensure_occupancy();
@@ -1447,13 +1724,22 @@ impl Battle {
         }
         let free = |(cx, cy)| self.in_bounds(cx, cy) && self.passable_for(cx, cy, link.parasite);
         const DIR: [(i32, i32); 8] = [
-            (0,-1), (1,-1), (1,0), (1,1), (0,1), (-1,1), (-1,0), (-1,-1),
+            (0, -1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
         ];
-        let destination = if self.units[hi].hp <= 0 && free((x,y)) {
-            Some((x,y))
+        let destination = if self.units[hi].hp <= 0 && free((x, y)) {
+            Some((x, y))
         } else {
-            (0..8).map(|j| DIR[(first + j) % 8])
-                .map(|(dx,dy)| (x+dx,y+dy)).find(|&cell| free(cell))
+            (0..8)
+                .map(|j| DIR[(first + j) % 8])
+                .map(|(dx, dy)| (x + dx, y + dy))
+                .find(|&cell| free(cell))
                 .or_else(|| self.nearest_open_toward(x, y, link.parasite))
         };
         let Some(cell) = destination else {
@@ -1523,10 +1809,11 @@ impl Battle {
                     self.control.status.temporal_scratch[j].2 =
                         self.control.status.temporal_scratch[j].2.saturating_add(1);
                 }
-                Err(j) => self.control.status.temporal_scratch.insert(
-                    j,
-                    (l.victim, l.damage.max(0), 1),
-                ),
+                Err(j) => self
+                    .control
+                    .status
+                    .temporal_scratch
+                    .insert(j, (l.victim, l.damage.max(0), 1)),
             }
         }
         self.control.status.temporal_links.truncate(w);
@@ -1558,10 +1845,10 @@ impl Battle {
                 continue;
             }
             self.control.status.temporal_victims[i].attackers = live_attackers;
-            self.control.status.temporal_victims[i].erase_ticks = self.control.status
-                .temporal_victims[i]
-                .erase_ticks
-                .saturating_sub(total);
+            self.control.status.temporal_victims[i].erase_ticks =
+                self.control.status.temporal_victims[i]
+                    .erase_ticks
+                    .saturating_sub(total);
             if self.control.status.temporal_victims[i].erase_ticks <= 0 {
                 self.emit_visual(vi, super::super::CombatVisualKind::WarpAway);
                 // Erasure removes the victim whole. Its death weapon stays
@@ -1596,8 +1883,14 @@ impl Battle {
     }
 
     fn temporal_drop_victim(&mut self, victim: u32) {
-        self.control.status.temporal_victims.retain(|v| v.id != victim);
-        self.control.status.temporal_links.retain(|l| l.victim != victim);
+        self.control
+            .status
+            .temporal_victims
+            .retain(|v| v.id != victim);
+        self.control
+            .status
+            .temporal_links
+            .retain(|l| l.victim != victim);
     }
 
     fn temporal_forget(&mut self, id: u32) {
@@ -1640,16 +1933,27 @@ impl Battle {
     }
 
     fn temporal_release_attacker(&mut self, attacker: u32) {
-        let victim = self.control.status.temporal_links
+        let victim = self
+            .control
+            .status
+            .temporal_links
             .iter()
             .find(|l| l.attacker == attacker)
             .map(|l| l.victim);
-        self.control.status.temporal_links.retain(|l| l.attacker != attacker);
+        self.control
+            .status
+            .temporal_links
+            .retain(|l| l.attacker != attacker);
         if let Some(v) = victim {
-            if let Ok(i) = self.control.status.temporal_victims
+            if let Ok(i) = self
+                .control
+                .status
+                .temporal_victims
                 .binary_search_by_key(&v, |e| e.id)
             {
-                let left = self.control.status.temporal_victims[i].attackers.saturating_sub(1);
+                let left = self.control.status.temporal_victims[i]
+                    .attackers
+                    .saturating_sub(1);
                 if left == 0 {
                     self.control.status.temporal_victims.remove(i);
                 } else {
@@ -1680,18 +1984,26 @@ impl Battle {
 
     fn player_detects_charge(&self, ti: usize) -> bool {
         let point = self.object_center_256(ti);
-        self.control.status.bomb_detectors.iter().any(|&(id, sight)| {
-            let Some(ui) = self.index_of(id) else { return false };
-            if self.units[ui].hp <= 0 || self.units[ui].side != SIDE_PLAYER {
-                return false;
-            }
-            let detector = self.object_center_256(ui);
-            let distance2 = (0..3).map(|axis| {
-                let d = i64::from(point[axis]) - i64::from(detector[axis]);
-                d * d
-            }).sum::<i64>();
-            distance2 < (i64::from(sight) * 256).pow(2)
-        })
+        self.control
+            .status
+            .bomb_detectors
+            .iter()
+            .any(|&(id, sight)| {
+                let Some(ui) = self.index_of(id) else {
+                    return false;
+                };
+                if self.units[ui].hp <= 0 || self.units[ui].side != SIDE_PLAYER {
+                    return false;
+                }
+                let detector = self.object_center_256(ui);
+                let distance2 = (0..3)
+                    .map(|axis| {
+                        let d = i64::from(point[axis]) - i64::from(detector[axis]);
+                        d * d
+                    })
+                    .sum::<i64>();
+                distance2 < (i64::from(sight) * 256).pow(2)
+            })
     }
 
     fn detonate_attached_charge(&mut self, i: usize, ti: usize) {
@@ -1869,18 +2181,25 @@ impl Battle {
         let mut i = 0;
         while i < self.control.status.magnets.len() {
             let mut row = self.control.status.magnets[i];
-            let Some(vi) = self.index_of(row.victim).filter(|&vi| self.units[vi].hp > 0) else {
+            let Some(vi) = self
+                .index_of(row.victim)
+                .filter(|&vi| self.units[vi].hp > 0)
+            else {
                 self.control.status.magnets.remove(i);
                 continue;
             };
             let bindings = &self.control.status.lift_bindings;
-            let motion = bindings.binary_search_by_key(&row.victim, |slot| slot.id)
-                .map(|index| bindings[index].motion).unwrap_or_default();
+            let motion = bindings
+                .binary_search_by_key(&row.victim, |slot| slot.id)
+                .map(|index| bindings[index].motion)
+                .unwrap_or_default();
             row.samples[0] = row.samples[1];
             if !row.dropping {
-                let source = self.index_of(row.attacker).filter(|&ai|
-                    self.units[ai].hp > 0 && matches!(self.agents[ai].order,
-                        Order::Attack { target } | Order::Guard { target } if target == row.victim));
+                let source = self.index_of(row.attacker).filter(|&ai| {
+                    self.units[ai].hp > 0
+                        && matches!(self.agents[ai].order,
+                        Order::Attack { target } | Order::Guard { target } if target == row.victim)
+                });
                 if source.is_none_or(|_| self.pull_magnetic(vi, motion, &mut row)) {
                     row.dropping = true;
                     // The first free-fall step includes the ongoing descent.
@@ -1911,11 +2230,13 @@ impl Battle {
         let dx = (row.landing.0 - v.x) * 256 - i32::from(ox);
         let dy = (row.landing.1 - v.y) * 256 - i32::from(oy);
         let distance = (i64::from(dx).pow(2) + i64::from(dy).pow(2)).isqrt();
-        if distance == 0 { return true; }
+        if distance == 0 {
+            return true;
+        }
         // Only slow down once the remaining straight-line run reaches
         // stopping distance plus the half-cell approach to the anchor.
-        let braking = i64::from(motion.speed).saturating_pow(2)
-            / (2 * i64::from(motion.acceleration));
+        let braking =
+            i64::from(motion.speed).saturating_pow(2) / (2 * i64::from(motion.acceleration));
         let approach = distance <= braking + 128;
         let entered = self.index_of(row.attacker).is_some_and(|i| {
             let src = self.units[i];
@@ -1923,14 +2244,21 @@ impl Battle {
         });
         // Crossing the field source requires clearance above its body.
         // Do not apply the cruise ceiling to the climb toward that obstacle.
-        let clearance = if entered { crate::battle::LEVEL_HEIGHT / 2 } else if
-            distance <= 2 * 256 + 128 && !approach { crate::battle::LEVEL_HEIGHT } else { 0 };
+        let clearance = if entered {
+            crate::battle::LEVEL_HEIGHT / 2
+        } else if distance <= 2 * 256 + 128 && !approach {
+            crate::battle::LEVEL_HEIGHT
+        } else {
+            0
+        };
         let elapsed = self.tick.saturating_sub(row.attached);
         let period = u64::from(crate::time::BASE_TICKS_PER_SECOND) * 1000;
         let phase = (u64::from(elapsed) * u64::from(motion.frequency)) % period;
         let (wave, _) = crate::battle::projectiles::phase_wave((phase * 8192 / period) as usize);
         let wobble = wave * i64::from(motion.deviation) / crate::battle::projectiles::WAVE_SCALE;
-        let target = if approach { motion.cruise - motion.cruise / 4 } else {
+        let target = if approach {
+            motion.cruise - motion.cruise / 4
+        } else {
             (i64::from(motion.cruise) + i64::from(clearance) + wobble)
                 .clamp(i64::from(motion.cruise / 2), i64::from(u32::MAX)) as u32
         };
@@ -1940,26 +2268,38 @@ impl Battle {
         } else {
             h.saturating_sub(motion.climb).max(target)
         };
-        if *h <= motion.cruise / 2 && row.speed == 0 { return false; }
+        if *h <= motion.cruise / 2 && row.speed == 0 {
+            return false;
+        }
         if approach {
             let half = motion.speed.div_ceil(2);
             row.speed = if row.speed > half {
-                row.speed.saturating_sub(motion.acceleration.saturating_mul(3).div_ceil(2)).max(1)
-            } else { half };
+                row.speed
+                    .saturating_sub(motion.acceleration.saturating_mul(3).div_ceil(2))
+                    .max(1)
+            } else {
+                half
+            };
         } else {
-            row.speed = row.speed.saturating_add(motion.acceleration).min(motion.speed);
+            row.speed = row
+                .speed
+                .saturating_add(motion.acceleration)
+                .min(motion.speed);
         }
         let pace = if distance <= i64::from(motion.speed) * 2 {
             distance
         } else {
             i64::from(row.speed).min(distance)
         };
-        let step = |d: i32| ((i64::from(d.abs()) * pace + distance / 2) / distance) as i32 * d.signum();
+        let step =
+            |d: i32| ((i64::from(d.abs()) * pace + distance / 2) / distance) as i32 * d.signum();
         let x = i32::from(ox) + step(dx);
         let y = i32::from(oy) + step(dy);
         let (cx, cy) = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
         if (cx, cy) != (0, 0) {
-            let Some(next) = self.cell_index(v.x + cx, v.y + cy) else { return true };
+            let Some(next) = self.cell_index(v.x + cx, v.y + cy) else {
+                return true;
+            };
             if self.layer_mark(next, MOBILITY_FLY) != 0 {
                 return true;
             }
@@ -1970,7 +2310,10 @@ impl Battle {
             self.invalidate_targeting_index();
         }
         row.samples = [
-            ((i32::from(ox) - cx * 256) as i16, (i32::from(oy) - cy * 256) as i16),
+            (
+                (i32::from(ox) - cx * 256) as i16,
+                (i32::from(oy) - cy * 256) as i16,
+            ),
             ((x - cx * 256) as i16, (y - cy * 256) as i16),
         ];
         pace >= distance
@@ -1982,12 +2325,18 @@ impl Battle {
         // death weapons and attached charges do not go off.
         let (x, y) = (self.units[vi].x, self.units[vi].y);
         self.control.status.crush_scratch.clear();
-        if self.cell_index(x, y).is_some_and(|c| {
-            self.mark_is_living_infantry(self.layer_mark(c, MOBILITY_LAND))
-        }) {
+        if self
+            .cell_index(x, y)
+            .is_some_and(|c| self.mark_is_living_infantry(self.layer_mark(c, MOBILITY_LAND)))
+        {
             for (ui, u) in self.units.iter().enumerate() {
-                if ui != vi && u.hp > 0 && u.x == x && u.y == y && u.kind == KIND_INFANTRY
-                    && self.agents[ui].mobility != MOBILITY_FLY {
+                if ui != vi
+                    && u.hp > 0
+                    && u.x == x
+                    && u.y == y
+                    && u.kind == KIND_INFANTRY
+                    && self.agents[ui].mobility != MOBILITY_FLY
+                {
                     self.control.status.crush_scratch.push(u.id);
                 }
             }
@@ -2019,11 +2368,14 @@ impl Battle {
         if !self.set_mobility(victim.id, row.restore_mobility) {
             self.occ_clear_unit_cells(vi);
             self.units[vi].hp = 0;
-            let side = self.index_of(row.attacker).map_or(super::super::SIDE_NEUTRAL, |i| self.units[i].side);
+            let side = self
+                .index_of(row.attacker)
+                .map_or(super::super::SIDE_NEUTRAL, |i| self.units[i].side);
             self.push_combat_wound(victim.id, row.attacker, side, victim.hp);
             self.observe_hit_pre_clear(vi, victim.hp, 0, row.attacker);
             self.record_campaign_event(super::super::CampaignEvent::Destroyed {
-                id: victim.id, attacker: row.attacker,
+                id: victim.id,
+                attacker: row.attacker,
             });
             self.abilities_note_kill(row.attacker, victim.id, false);
         }
@@ -2083,7 +2435,9 @@ impl Battle {
         let now = self.tick;
         let rng = &mut self.scenario_rng;
         self.control.status.invuln.retain_mut(|e| {
-            if now >= e.until { return false; }
+            if now >= e.until {
+                return false;
+            }
             if let Some(tint) = &mut e.tint {
                 tint.visit(now, e.until - now, || rng.range(0..=10));
             }
@@ -2092,16 +2446,27 @@ impl Battle {
     }
 
     pub(in super::super) fn parasite_attached(&self, host: u32) -> bool {
-        self.control.status.parasites.binary_search_by_key(&host, |e| e.host).is_ok()
+        self.control
+            .status
+            .parasites
+            .binary_search_by_key(&host, |e| e.host)
+            .is_ok()
     }
 
     pub(in crate::battle) fn status_sonic_hit(&mut self, ai: usize, ti: usize) -> bool {
-        let Some(host) = self.units.get(ti).map(|u| u.id) else { return false };
+        let Some(host) = self.units.get(ti).map(|u| u.id) else {
+            return false;
+        };
         let links = &self.control.status.parasites;
-        let Ok(i) = links.binary_search_by_key(&host, |e| e.host) else { return false };
-        if links[i].parasite == 0 { return false; }
+        let Ok(i) = links.binary_search_by_key(&host, |e| e.host) else {
+            return false;
+        };
+        if links[i].parasite == 0 {
+            return false;
+        }
         self.uninfest_at(i, true);
-        if ai < self.agents.len() && matches!(self.agents[ai].order,
+        if ai < self.agents.len()
+            && matches!(self.agents[ai].order,
             Order::Attack { target } | Order::Guard { target } if target == host)
         {
             clear_orders_at(self, ai);
@@ -2134,11 +2499,11 @@ fn upsert_immunity(immunities: &mut Vec<Immunity>, row: Immunity) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::warheads::{CombatDamage, WarheadEffects};
     use super::*;
     use crate::battle::{
         KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit, UnitSpec, default_hp,
     };
-    use super::super::warheads::{CombatDamage, WarheadEffects};
     use alloc::vec;
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -2159,19 +2524,36 @@ mod tests {
     #[test]
     fn uniform_copies_the_apparent_house_and_rank_follows_the_viewer() {
         use crate::battle::{UnitAbilityBind, VeteranLevel};
-        let units = [SIDE_PLAYER, SIDE_ENEMY, 5, 4, SIDE_PLAYER].into_iter().enumerate().map(|(i, side)| Unit {
-            id: i as u32 + 1, side, kind: if i == 4 { KIND_BASE } else { KIND_INFANTRY },
-            hp: 100, x: i as i32 + 1, y: 2,
-        }).collect();
+        let units = [SIDE_PLAYER, SIDE_ENEMY, 5, 4, SIDE_PLAYER]
+            .into_iter()
+            .enumerate()
+            .map(|(i, side)| Unit {
+                id: i as u32 + 1,
+                side,
+                kind: if i == 4 { KIND_BASE } else { KIND_INFANTRY },
+                hp: 100,
+                x: i as i32 + 1,
+                y: 2,
+            })
+            .collect();
         let mut b = Battle::new(12, 8, units, open(12, 8));
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (5, 2), (4, 1)]));
         b.abilities.globals.infantry_disguise[1] = 9;
         for id in 1..=4 {
             let spy = matches!(id, 2 | 3);
-            assert!(b.configure_abilities(id, UnitAbilityBind {
-                can_disguise: spy, perma_disguise: spy, house_side: 1, type_key: id as u16 + 10,
-                trainable: true, cost: 100, initial_level: VeteranLevel::Elite, ..Default::default()
-            }));
+            assert!(b.configure_abilities(
+                id,
+                UnitAbilityBind {
+                    can_disguise: spy,
+                    perma_disguise: spy,
+                    house_side: 1,
+                    type_key: id as u16 + 10,
+                    trainable: true,
+                    cost: 100,
+                    initial_level: VeteranLevel::Elite,
+                    ..Default::default()
+                }
+            ));
         }
         // A default uniform belongs to the actual owner. It does not pass as our side.
         assert_eq!(b.infantry_uniform(2).unwrap().as_type, 9);
@@ -2200,7 +2582,15 @@ mod tests {
     #[test]
     fn an_ineligible_member_does_not_block_later_units() {
         let mut units: Vec<_> = (1..=182)
-            .map(|id| u(id, SIDE_PLAYER, KIND_TANK, (id % 32) as i32, (id / 32) as i32))
+            .map(|id| {
+                u(
+                    id,
+                    SIDE_PLAYER,
+                    KIND_TANK,
+                    (id % 32) as i32,
+                    (id / 32) as i32,
+                )
+            })
             .collect();
         units.push(u(183, SIDE_ENEMY, KIND_INFANTRY, 95, 95));
         let mut b = Battle::new(96, 96, units, open(96, 96));
@@ -2218,8 +2608,12 @@ mod tests {
     fn magnetic_lift_moves_air_reservation_and_restores_original_drive() {
         use crate::battle::MOBILITY_AMPHIBIOUS;
         let mut b = Battle::new(
-            10, 4,
-            vec![u(1, SIDE_ENEMY, KIND_TANK, 1, 1), u(2, SIDE_PLAYER, KIND_TANK, 6, 1)],
+            10,
+            4,
+            vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 6, 1),
+            ],
             open(10, 4),
         );
         assert!(b.set_mobility(2, MOBILITY_AMPHIBIOUS));
@@ -2227,16 +2621,22 @@ mod tests {
         b.agents[0].order = Order::Attack { target: 2 };
         assert!(b.status_magnetic_acquire(0, 1, 5000));
         assert_eq!(b.order_move(&[2], 7, 1, false), 0);
-        for _ in 0..3 { b.tick_status(); }
+        for _ in 0..3 {
+            b.tick_status();
+        }
         assert_eq!(b.air_height(2), 24);
         assert_eq!(b.units[1].x, 6);
-        for _ in 0..7 { b.tick_status(); }
+        for _ in 0..7 {
+            b.tick_status();
+        }
         assert_eq!(b.units[1].x, 5);
         let dest = b.cell_index(5, 1).unwrap();
         assert_eq!(b.layer_mark(dest, MOBILITY_FLY), 2);
         assert_eq!(b.layer_mark(dest, MOBILITY_LAND), 0);
         b.agents[0].order = Order::Idle;
-        for _ in 0..8 { b.tick_status(); }
+        for _ in 0..8 {
+            b.tick_status();
+        }
         assert_eq!(b.air_height(2), 0);
         assert_eq!(b.agents[1].mobility, MOBILITY_AMPHIBIOUS);
         assert_eq!(b.layer_mark(dest, MOBILITY_FLY), 0);
@@ -2246,20 +2646,28 @@ mod tests {
     #[test]
     fn magnetic_pull_accelerates_while_climbing_and_crosses_the_emitter() {
         let mut b = Battle::new(
-            10, 4,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 2, 1), u(2, SIDE_ENEMY, KIND_TANK, 6, 1)],
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 2, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 6, 1),
+            ],
             open(10, 4),
         );
         b.configure_magnetic_motion(2, [500, 5, 14, 2, 5, 40, 150]);
         b.agents[0].order = Order::Attack { target: 2 };
         assert!(b.status_magnetic_acquire(0, 1, 5000));
-        for _ in 0..50 { b.tick_status(); }
+        for _ in 0..50 {
+            b.tick_status();
+        }
         assert_eq!(b.air_height(2), 250);
         assert_eq!(b.magnet_samples(2).unwrap()[1], (0, 0));
         b.tick_status();
         assert_eq!(b.air_height(2), 255);
         assert_eq!(b.magnet_samples(2).unwrap()[1], (-2, 0));
-        for _ in 0..180 { b.tick_status(); }
+        for _ in 0..180 {
+            b.tick_status();
+        }
         assert_eq!((b.units[1].x, b.units[1].y), (1, 1));
         assert_eq!(b.air_height(2), 0);
         assert!(!b.is_magnet_lifted(2));
@@ -2281,7 +2689,10 @@ mod tests {
         assert!(b.status_berserk_start(ti, 3));
         assert!(b.is_berserk(2));
         assert!(matches!(b.agents[ti].order, Order::Idle));
-        assert!(b.agents[ti].hunting, "a new berserk mission starts on the next visit");
+        assert!(
+            b.agents[ti].hunting,
+            "a new berserk mission starts on the next visit"
+        );
         b.tick_status();
         b.tick_status();
         assert!(b.is_berserk(2));
@@ -2293,20 +2704,32 @@ mod tests {
         assert_eq!(b.agents[ti].order, Order::Idle);
         assert_eq!(b.agents[ti].scan.firing_at_id, 0);
         assert_eq!(b.agents[ti].scan.visit, b.tick);
-        assert!(matches!(b.agents[ti].maneuver, crate::battle::maneuvers::Maneuver::None));
+        assert!(matches!(
+            b.agents[ti].maneuver,
+            crate::battle::maneuvers::Maneuver::None
+        ));
     }
 
     #[test]
     fn repeated_gas_refreshes_time_and_expiry_consults_the_current_controller() {
         use crate::battle::SIDE_NEUTRAL;
-        let mut b = Battle::new(5, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
-            u(3, 4, KIND_TANK, 2, 0),
-            u(4, SIDE_NEUTRAL, KIND_INFANTRY, 3, 0),
-            u(5, 4, KIND_TANK, 4, 0),
-        ], open(5, 1));
-        assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, false), (4, 2, true)]));
+        let mut b = Battle::new(
+            5,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(3, 4, KIND_TANK, 2, 0),
+                u(4, SIDE_NEUTRAL, KIND_INFANTRY, 3, 0),
+                u(5, 4, KIND_TANK, 4, 0),
+            ],
+            open(5, 1),
+        );
+        assert!(b.set_skirmish_seats([
+            (SIDE_PLAYER, 1, false),
+            (SIDE_ENEMY, 2, false),
+            (4, 2, true)
+        ]));
         for i in 1..5 {
             b.psychedelic_hit(SIDE_PLAYER, Some(0), i, 2);
             assert!(b.is_berserk(b.units[i].id));
@@ -2333,15 +2756,20 @@ mod tests {
     #[test]
     fn gas_receiver_checks_its_own_house_link_and_immunity() {
         use crate::battle::SIDE_NEUTRAL;
-        let mut b = Battle::new(7, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_NEUTRAL, KIND_INFANTRY, 1, 0),
-            u(3, SIDE_NEUTRAL, KIND_INFANTRY, 2, 0),
-            u(4, SIDE_ENEMY, KIND_BASE, 3, 0),
-            u(5, SIDE_ENEMY, KIND_TANK, 4, 0),
-            u(6, SIDE_PLAYER, KIND_TANK, 5, 0),
-            u(7, SIDE_ENEMY, KIND_TANK, 6, 0),
-        ], open(7, 1));
+        let mut b = Battle::new(
+            7,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_NEUTRAL, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_NEUTRAL, KIND_INFANTRY, 2, 0),
+                u(4, SIDE_ENEMY, KIND_BASE, 3, 0),
+                u(5, SIDE_ENEMY, KIND_TANK, 4, 0),
+                u(6, SIDE_PLAYER, KIND_TANK, 5, 0),
+                u(7, SIDE_ENEMY, KIND_TANK, 6, 0),
+            ],
+            open(7, 1),
+        );
         b.set_campaign(true);
         b.configure_mission_houses(Some(10), [(20, 10), (10, 30)]);
         b.assign_mission_house(2, 20);
@@ -2349,7 +2777,11 @@ mod tests {
         assert!(b.configure_status(5, 1, true, false, true, true, false, true, false));
         for i in 0..7 {
             b.psychedelic_hit(SIDE_PLAYER, Some(0), i, 300);
-            assert_eq!(b.is_berserk(b.units[i].id), matches!(i, 2 | 6), "receiver {i}");
+            assert_eq!(
+                b.is_berserk(b.units[i].id),
+                matches!(i, 2 | 6),
+                "receiver {i}"
+            );
         }
         // The vehicle that fired has since changed sides.
         b.units[0].side = SIDE_ENEMY;
@@ -2404,7 +2836,10 @@ mod tests {
         b.agents[ai].order = Order::Attack { target: 2 };
         assert!(b.status_temporal_acquire(ai, ti));
         assert!(b.is_warped(2));
-        assert_eq!(b.units[ti].hp, hp_spawn, "warp acquire must not change hit points");
+        assert_eq!(
+            b.units[ti].hp, hp_spawn,
+            "warp acquire must not change hit points"
+        );
         // One erase tick burns budget only; HP stays at the real pre-interrupt value.
         b.tick_status();
         assert!(b.is_warped(2));
@@ -2413,7 +2848,10 @@ mod tests {
         // Interrupt: attacker goes Idle → link must release next tick without HP change.
         b.agents[ai].order = Order::Idle;
         b.tick_status();
-        assert!(!b.is_warped(2), "chrono link must interrupt when aim is lost");
+        assert!(
+            !b.is_warped(2),
+            "chrono link must interrupt when aim is lost"
+        );
         assert_eq!(
             b.units[ti].hp, hp_before_interrupt,
             "interrupt must keep real pre-interrupt HP"
@@ -2488,8 +2926,11 @@ mod tests {
         b.tick_status();
         assert!(b.units[b.index_of(2).unwrap()].hp > 0);
         b.tick_status();
-        assert!(b.combat_visuals().iter().any(|e|
-            e.target == 2 && e.kind == crate::battle::CombatVisualKind::WarpAway));
+        assert!(
+            b.combat_visuals()
+                .iter()
+                .any(|e| e.target == 2 && e.kind == crate::battle::CombatVisualKind::WarpAway)
+        );
         assert!(
             b.index_of(2).is_none() || b.units[b.index_of(2).unwrap()].hp == 0,
             "temporal erase should kill"
@@ -2636,9 +3077,12 @@ mod tests {
     #[test]
     fn early_damage_survives_the_combat_view_reset() {
         let mut b = Battle::new(
-            16, 2,
-            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                 u(2, SIDE_ENEMY, KIND_INFANTRY, 15, 0)],
+            16,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 15, 0),
+            ],
             open(16, 2),
         );
         b.set_campaign(true);
@@ -2649,7 +3093,10 @@ mod tests {
         assert!(b.combat_wounds().is_empty());
         let damage = before - b.units[b.index_of(2).unwrap()].hp;
         assert!(damage > 0);
-        assert_eq!(b.settled_wounds(), &[(2, SIDE_ENEMY, KIND_INFANTRY, 1, SIDE_PLAYER, damage)]);
+        assert_eq!(
+            b.settled_wounds(),
+            &[(2, SIDE_ENEMY, KIND_INFANTRY, 1, SIDE_PLAYER, damage)]
+        );
     }
 
     /// Cross-tick poison: seat kept, wound cleared by advance_projectiles, health once.

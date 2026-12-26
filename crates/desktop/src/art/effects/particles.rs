@@ -47,7 +47,10 @@ fn with_opacity(clip: Rc<Clip>, opacity: u8) -> Rc<Clip> {
 }
 
 fn smoke_cell((x, y): (i32, i32), [dx, dy, _]: [i32; 3]) -> (i32, i32) {
-    (x + dx.saturating_add(128).div_euclid(256), y + dy.saturating_add(128).div_euclid(256))
+    (
+        x + dx.saturating_add(128).div_euclid(256),
+        y + dy.saturating_add(128).div_euclid(256),
+    )
 }
 
 struct DamagePlan {
@@ -534,7 +537,10 @@ impl Art {
         }
         let Some(_) = behavior else {
             return Some(Rc::new(Source {
-                surface: self.art_ini.get(name, "Layer").is_some_and(|s| s.trim().eq_ignore_ascii_case("surface")),
+                surface: self
+                    .art_ini
+                    .get(name, "Layer")
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("surface")),
                 clip: self.clip(lib, name)?,
                 state: None,
             }));
@@ -643,7 +649,11 @@ impl Art {
         }
         if let Some(source) = self.particle_source(lib, kind) {
             let fx = &mut self.effects.particles;
-            let queue = if source.surface { &mut fx.surface_puffs } else { &mut fx.puffs };
+            let queue = if source.surface {
+                &mut fx.surface_puffs
+            } else {
+                &mut fx.puffs
+            };
             queue.push(Puff::new(
                 &source,
                 id,
@@ -657,18 +667,34 @@ impl Art {
     /// Unloading emits particles in the simulation. The image cache has no
     /// lifetime clock of its own, and selling the source does not erase smoke.
     pub(crate) fn paint_gas(
-        &mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32),
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        cam: (i32, i32),
         session: &rera21_match::battle::BattleSession,
     ) {
         for sample in session.visible_gas() {
-            let Ok(name) = std::str::from_utf8(&sample.image) else { continue };
+            let Ok(name) = std::str::from_utf8(&sample.image) else {
+                continue;
+            };
             let name = name.trim_end_matches(char::from(0));
-            if name.is_empty() { continue; }
-            let Some(clip) = self.clip(lib, name) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            let Some(clip) = self.clip(lib, name) else {
+                continue;
+            };
             let [x, y, z] = sample.position;
             let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
-            paint(c, &mut self.effects.drawn, &clip, 0, sample.frame,
-                556 + wx - cam.0, 480 + wy - cam.1);
+            paint(
+                c,
+                &mut self.effects.drawn,
+                &clip,
+                0,
+                sample.frame,
+                556 + wx - cam.0,
+                480 + wy - cam.1,
+            );
         }
     }
 
@@ -688,11 +714,29 @@ impl Art {
             let (x, y) = particle.cell;
             let [dx, dy, dz] = particle.offset;
             let floor = i32::from(land.z_at(x, y)) * 104 + land.rise(x, y, 0, 0);
-            let position = [(x * 256).saturating_add(dx), (y * 256).saturating_add(dy), floor.saturating_add(dz)];
-            Some((particle.owner, particle.image, particle.damaging, position, particle.frame, particle.translucency))
+            let position = [
+                (x * 256).saturating_add(dx),
+                (y * 256).saturating_add(dy),
+                floor.saturating_add(dz),
+            ];
+            Some((
+                particle.owner,
+                particle.image,
+                particle.damaging,
+                position,
+                particle.frame,
+                particle.translucency,
+            ))
         });
         let damage = session.damage_smoke().map(|p| {
-            (p.owner, p.image, p.damaging, p.position, p.frame, p.translucency)
+            (
+                p.owner,
+                p.image,
+                p.damaging,
+                p.position,
+                p.frame,
+                p.translucency,
+            )
         });
         for (owner, name, damaging, [x, y, z], frame, translucency) in refinery.chain(damage) {
             if !self.effects.detail.admits(damaging) {
@@ -700,18 +744,33 @@ impl Art {
             }
             let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
             let opacity = super::opacity_for_percent(translucency);
-            let index = self.effects.particles.refinery.iter()
+            let index = self
+                .effects
+                .particles
+                .refinery
+                .iter()
                 .position(|s| s.opacity == opacity && s.name == name)
                 .unwrap_or_else(|| {
                     let clip = self.clip(lib, name).map(|clip| with_opacity(clip, opacity));
                     let cache = &mut self.effects.particles.refinery;
-                    cache.push(SmokeSheet { name: name.to_owned(), opacity, clip });
+                    cache.push(SmokeSheet {
+                        name: name.to_owned(),
+                        opacity,
+                        clip,
+                    });
                     cache.len() - 1
                 });
             let fx = &mut self.effects;
             if let Some(clip) = &fx.particles.refinery[index].clip {
-                paint(c, &mut fx.drawn, clip, owner, usize::from(frame),
-                    556 + wx - cam.0, 480 + wy - cam.1);
+                paint(
+                    c,
+                    &mut fx.drawn,
+                    clip,
+                    owner,
+                    usize::from(frame),
+                    556 + wx - cam.0,
+                    480 + wy - cam.1,
+                );
             }
         }
     }
@@ -725,10 +784,18 @@ impl Art {
         surface: bool,
     ) {
         let fx = &mut self.effects;
-        let queue = if surface { &fx.particles.surface_puffs } else { &fx.particles.puffs };
+        let queue = if surface {
+            &fx.particles.surface_puffs
+        } else {
+            &fx.particles.puffs
+        };
         for p in queue {
             // A direct animation trailer has no particle type or particle gate.
-            if p.source.state.as_ref().is_some_and(|s| !fx.detail.admits(s.damaging)) {
+            if p.source
+                .state
+                .as_ref()
+                .is_some_and(|s| !fx.detail.admits(s.damaging))
+            {
                 continue;
             }
             let Some(age) = now.checked_sub(p.born) else {
@@ -750,11 +817,23 @@ impl Art {
         }
     }
 
-    pub(crate) fn paint_surface_trails(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32) {
+    pub(crate) fn paint_surface_trails(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+    ) {
         self.paint_puffs(c, land, cam, now, true);
     }
 
-    pub(crate) fn paint_particles(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32) {
+    pub(crate) fn paint_particles(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+    ) {
         self.paint_puffs(c, land, cam, now, false);
         let fx = &mut self.effects;
         for s in &fx.particles.sparks {

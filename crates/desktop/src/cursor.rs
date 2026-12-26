@@ -79,8 +79,16 @@ impl Icon {
             Self::Arrow | Self::SmallArrow | Self::Waypoint => (0, 0),
             Self::Scroll(direction, _) => {
                 let d = direction % 8;
-                let x = match d { 1..=3 => w, 5..=7 => 0, _ => w / 2 };
-                let y = match d { 7 | 0 | 1 => 0, 3..=5 => h, _ => h / 2 };
+                let x = match d {
+                    1..=3 => w,
+                    5..=7 => 0,
+                    _ => w / 2,
+                };
+                let y = match d {
+                    7 | 0 | 1 => 0,
+                    3..=5 => h,
+                    _ => h / 2,
+                };
                 (x, y)
             }
             _ => (w / 2, h / 2),
@@ -190,11 +198,18 @@ impl Pointer {
         } else if count > 1 {
             let period = match icon {
                 // Four 16 ms UI clock ticks, independent of simulation speed.
-                Icon::Move | Icon::Attack | Icon::AttackInRange | Icon::Gather | Icon::Small(..) => {
-                    4.0 * 16.0
-                }
-                Icon::Storm | Icon::Nuke | Icon::Shield(_) | Icon::Mutate | Icon::Dominator
-                | Icon::Reveal | Icon::SpyPlane => 1000.0 / 15.0,
+                Icon::Move
+                | Icon::Attack
+                | Icon::AttackInRange
+                | Icon::Gather
+                | Icon::Small(..) => 4.0 * 16.0,
+                Icon::Storm
+                | Icon::Nuke
+                | Icon::Shield(_)
+                | Icon::Mutate
+                | Icon::Dominator
+                | Icon::Reveal
+                | Icon::SpyPlane => 1000.0 / 15.0,
                 _ => 1000.0 / 22.5,
             };
             self.age_ms += dt_ms;
@@ -252,13 +267,25 @@ mod tests {
     #[test]
     fn scroll_art_faces_inward_for_active_and_blocked_edges() {
         for stopped in [false, true] {
-            let expected = [(27,0), (55,0), (55,21), (55,43), (27,43), (0,43), (0,21), (0,0)];
+            let expected = [
+                (27, 0),
+                (55, 0),
+                (55, 21),
+                (55, 43),
+                (27, 43),
+                (0, 43),
+                (0, 21),
+                (0, 0),
+            ];
             for (direction, point) in expected.into_iter().enumerate() {
-                assert_eq!(Icon::Scroll(direction as u8, stopped).hotspot(55,43), point);
+                assert_eq!(
+                    Icon::Scroll(direction as u8, stopped).hotspot(55, 43),
+                    point
+                );
             }
         }
-        assert_eq!(Icon::Pan.hotspot(55,43), (27,21));
-        assert_eq!(Icon::Pan.frames(), (385,1));
+        assert_eq!(Icon::Pan.hotspot(55, 43), (27, 21));
+        assert_eq!(Icon::Pan.frames(), (385, 1));
     }
 
     #[test]

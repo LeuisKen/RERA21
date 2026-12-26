@@ -123,7 +123,8 @@ impl Battle {
 
     pub(super) fn forced_designation(&self, ui: usize, ti: usize) -> bool {
         self.player_controls_at(ui)
-            && self.agents[ui].explicit_fire == Some(super::ExplicitFire::Forced(self.units[ti].side))
+            && self.agents[ui].explicit_fire
+                == Some(super::ExplicitFire::Forced(self.units[ti].side))
             && !self.agents[ui].retaliate
             && matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
             && self.units[ti].hp > 0
@@ -185,7 +186,11 @@ impl Battle {
         }
         if self.hostile_contact(ui, ti) || neutral {
             if self.accepts_player_attack(ui, ti) {
-                return Some(if self.sabotage_weapon(ui, ti) { Sabotage } else { Fire });
+                return Some(if self.sabotage_weapon(ui, ti) {
+                    Sabotage
+                } else {
+                    Fire
+                });
             }
             if self.unit_mobile(ui) {
                 return Some(NoFire);
@@ -196,15 +201,19 @@ impl Battle {
 
     pub(super) fn sabotage_weapon(&self, ui: usize, ti: usize) -> bool {
         self.units[ui].kind == super::KIND_INFANTRY
-            && self.selected_ballistics(ui, ti).is_some_and(|gun| gun.sabotage_cursor)
+            && self
+                .selected_ballistics(ui, ti)
+                .is_some_and(|gun| gun.sabotage_cursor)
     }
 
     pub fn attack_slot(&self, id: u32, target: u32) -> Option<u8> {
-        self.select_engage_weapon(self.index_of(id)?, self.index_of(target)?).map(|(slot, _)| slot)
+        self.select_engage_weapon(self.index_of(id)?, self.index_of(target)?)
+            .map(|(slot, _)| slot)
     }
 
     pub fn ground_attack_slot(&self, id: u32, x: i32, y: i32) -> Option<u8> {
-        self.ground_weapon(self.index_of(id)?, x, y).map(|(slot, _)| slot)
+        self.ground_weapon(self.index_of(id)?, x, y)
+            .map(|(slot, _)| slot)
     }
 
     /// An attack reticle only promises immediate reach for a single attacker.
@@ -380,10 +389,16 @@ mod tests {
         b.set_house_alliance(1, 2, true);
         assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Approach));
         assert_eq!(b.order_group_target(vec![1], 4), [1]);
-        assert!(matches!(b.player_order_target(1), Some(super::super::OrderTarget::Move { .. })));
+        assert!(matches!(
+            b.player_order_target(1),
+            Some(super::super::OrderTarget::Move { .. })
+        ));
         assert!(b.can_force_attack(&[1], 4));
         assert_eq!(b.order_force_attack(&[1], 4, false), 1);
-        assert!(matches!(b.player_order_target(1), Some(super::super::OrderTarget::Attack { target: 4 })));
+        assert!(matches!(
+            b.player_order_target(1),
+            Some(super::super::OrderTarget::Attack { target: 4 })
+        ));
         b.set_house_alliance(1, 2, false);
         assert_eq!(b.order_group_target(vec![1], 4), [1]);
         assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Fire));
@@ -571,10 +586,20 @@ mod tests {
         let ui = b.index_of(2).unwrap();
         use crate::battle::{TARGETS_AIR, TARGETS_GROUND, UnitSpec, WeaponSpec};
         let spec = UnitSpec {
-            max_hp: 100, targets: TARGETS_AIR, range_256: 768, damage: 6,
-            rof: 5, speed: 4, armor: 0, verses: [1000; 11],
+            max_hp: 100,
+            targets: TARGETS_AIR,
+            range_256: 768,
+            damage: 6,
+            rof: 5,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
             secondary: Some(WeaponSpec {
-                targets: TARGETS_GROUND, range_256: 384, damage: 40, rof: 20, verses: [1000; 11],
+                targets: TARGETS_GROUND,
+                range_256: 384,
+                damage: 40,
+                rof: 20,
+                verses: [1000; 11],
             }),
         };
         b.agents[ui].spec = Some(spec);
@@ -593,16 +618,24 @@ mod tests {
 
     #[test]
     fn two_in_range_attackers_keep_the_group_reticle_and_both_accept_the_order() {
-        let mut b = Battle::new(10, 10, vec![
-            unit(1, KIND_TANK, SIDE_PLAYER, 1, 3),
-            unit(2, KIND_TANK, SIDE_PLAYER, 1, 5),
-            unit(3, KIND_TANK, SIDE_ENEMY, 3, 4),
-        ], vec![false; 100]);
+        let mut b = Battle::new(
+            10,
+            10,
+            vec![
+                unit(1, KIND_TANK, SIDE_PLAYER, 1, 3),
+                unit(2, KIND_TANK, SIDE_PLAYER, 1, 5),
+                unit(3, KIND_TANK, SIDE_ENEMY, 3, 4),
+            ],
+            vec![false; 100],
+        );
         assert!(b.attack_in_reach(&[1], 3) && b.attack_in_reach(&[2], 3));
         assert!(!b.attack_in_reach(&[1, 2], 3));
         b.attack(&[1, 2], 3);
         for i in 0..2 {
-            assert!(matches!(b.agents[i].order, super::super::Order::Attack { target: 3 }));
+            assert!(matches!(
+                b.agents[i].order,
+                super::super::Order::Attack { target: 3 }
+            ));
         }
     }
 

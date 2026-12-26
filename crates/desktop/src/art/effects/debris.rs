@@ -186,7 +186,10 @@ impl LossArt {
         if !profile.eq_ignore_ascii_case("yuri") {
             return Self::default();
         }
-        let names = rules.section("Animations").unwrap_or_default().iter()
+        let names = rules
+            .section("Animations")
+            .unwrap_or_default()
+            .iter()
             .map(|(_, s)| s.trim())
             .filter(|s| valid(s) && art.section(s).is_some())
             .map(str::to_ascii_uppercase)
@@ -195,7 +198,9 @@ impl LossArt {
     }
 
     pub(crate) fn bound(&self, name: &str) -> bool {
-        self.0.as_ref().is_none_or(|names| names.contains(&name.to_ascii_uppercase()))
+        self.0
+            .as_ref()
+            .is_none_or(|names| names.contains(&name.to_ascii_uppercase()))
     }
 }
 
@@ -230,18 +235,37 @@ impl Art {
             return profile;
         }
         let voxel = names(rules.get(tid, "DebrisTypes")).next().is_some();
-        Self::bind_materials(rules, art_ini, combat, debris_names(rules, tid), voxel, &mut profile, ticks);
+        Self::bind_materials(
+            rules,
+            art_ini,
+            combat,
+            debris_names(rules, tid),
+            voxel,
+            &mut profile,
+            ticks,
+        );
         if voxel {
-            let mut limits = rules.get(tid, "DebrisMaximums").unwrap_or_default().split(',');
+            let mut limits = rules
+                .get(tid, "DebrisMaximums")
+                .unwrap_or_default()
+                .split(',');
             profile.voxel_maximums = (0..profile.pieces.len())
-                .map(|_| limits.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+                .map(|_| {
+                    limits
+                        .next()
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0)
+                })
                 .collect();
         }
         profile
     }
 
     pub(crate) fn metallic_profile(
-        rules: &Ini, art_ini: &Ini, combat: &rera21_match::rules::Rules, ticks: impl FnMut(&str) -> u32,
+        rules: &Ini,
+        art_ini: &Ini,
+        combat: &rera21_match::rules::Rules,
+        ticks: impl FnMut(&str) -> u32,
     ) -> Profile {
         let mut profile = Profile::default();
         Self::bind_materials(
@@ -257,8 +281,13 @@ impl Art {
     }
 
     fn bind_materials(
-        rules: &Ini, art_ini: &Ini, combat: Option<&rera21_match::rules::Rules>, materials: Vec<String>,
-        voxel: bool, profile: &mut Profile, mut ticks: impl FnMut(&str) -> u32,
+        rules: &Ini,
+        art_ini: &Ini,
+        combat: Option<&rera21_match::rules::Rules>,
+        materials: Vec<String>,
+        voxel: bool,
+        profile: &mut Profile,
+        mut ticks: impl FnMut(&str) -> u32,
     ) {
         let table = if voxel { rules } else { art_ini };
         let splash = timed(rules.get("CombatDamage", "SplashList"), &mut ticks);
@@ -307,7 +336,10 @@ impl Art {
                 .iter()
                 .map(|name| self.fragment_art(lib, name))
                 .collect();
-            self.effects.debris.metallic = Some(Rc::new(Plan { explosions: Vec::new(), pieces }));
+            self.effects.debris.metallic = Some(Rc::new(Plan {
+                explosions: Vec::new(),
+                pieces,
+            }));
         }
         if let Some(plan) = self.effects.debris.metallic.clone() {
             self.queue_combat_loss(&plan, event, loss);
@@ -465,7 +497,13 @@ impl Art {
 
     /// The pieces of a unit lost in the air (`airborne`) come before its blast,
     /// which is already behind the wreck. All others come before the blasts on the ground.
-    pub(crate) fn paint_debris(&mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32), airborne: bool) {
+    pub(crate) fn paint_debris(
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        cam: (i32, i32),
+        airborne: bool,
+    ) {
         let flying = std::mem::take(&mut self.effects.debris.flying);
         for piece in &flying {
             let e = piece.event;
@@ -475,7 +513,8 @@ impl Art {
             let Some(sample) = piece.sample else { continue };
             let mut position = sample.position;
             // The initial SHP image is ten leptons below the bounce origin.
-            if !sample.stationary && sample.age == 0 && matches!(piece.part.body, Body::Frames(..)) {
+            if !sample.stationary && sample.age == 0 && matches!(piece.part.body, Body::Frames(..))
+            {
                 position[2] -= 10;
             }
             let pos = project(position);
@@ -605,7 +644,8 @@ mod tests {
         )
         .unwrap();
         let art = Ini::parse(b"[Plate]\nMinZVel=25\nMaxXYVel=25\nRandomRate=220,600\n").unwrap();
-        let profile = |id| Art::combat_loss_profile(&rules, &art, id, None, &LossArt::default(), |_| 0);
+        let profile =
+            |id| Art::combat_loss_profile(&rules, &art, id, None, &LossArt::default(), |_| 0);
         let hull = profile("Hull");
         assert_eq!(hull.explosions, 2);
         assert!(hull.force_last);
@@ -670,9 +710,9 @@ mod tests {
 
     #[test]
     fn loss_registry_and_art_bind_before_rolls_without_renumbering() {
-        let rules = Ini::parse(
-            b"[Animations]\n1=Spark\n2=Smoke\n[Plant]\nExplosion=Late,SPARK,Smoke\n"
-        ).unwrap();
+        let rules =
+            Ini::parse(b"[Animations]\n1=Spark\n2=Smoke\n[Plant]\nExplosion=Late,SPARK,Smoke\n")
+                .unwrap();
         let art = Ini::parse(b"[Late]\nRate=60\n[Spark]\nRate=60\n").unwrap();
         let ticks = |profile| {
             let bindings = LossArt::new(profile, &rules, &art);
@@ -692,10 +732,22 @@ mod tests {
             explosions: vec![None, Some(marker("Blast"))],
             pieces: vec![],
         };
-        let burst = BuildingBurst { index: 1, position: [91, 22, 0], animation_id: 12, delay: 3 };
+        let burst = BuildingBurst {
+            index: 1,
+            position: [91, 22, 0],
+            animation_id: 12,
+            delay: 3,
+        };
         let loss = Loss {
             explosion: Some(1),
-            bursts: vec![BuildingBurst { index: 0, animation_id: 11, ..burst }, burst],
+            bursts: vec![
+                BuildingBurst {
+                    index: 0,
+                    animation_id: 11,
+                    ..burst
+                },
+                burst,
+            ],
             ..Loss::default()
         };
         let e = event();
@@ -798,13 +850,23 @@ mod tests {
         let blue = [0, 0, 255, 255];
         let green = [0, 255, 0, 255];
         art.effects.victims.push(super::super::Playing {
-            event: e, clip: colored_marker("Hull", blue), origin: Some([0; 3]),
-            animation_id: 8, animation_age: 0, interval: 1, delay: 0,
+            event: e,
+            clip: colored_marker("Hull", blue),
+            origin: Some([0; 3]),
+            animation_id: 8,
+            animation_age: 0,
+            interval: 1,
+            delay: 0,
         });
         // The incoming impact record opens before its damage triggers the other two.
         for (clock, name, color) in [(9, "Incoming", red), (7, "Payload", green)] {
             art.note_debris_animation(
-                e.target, (0, 0), (e.x, e.y, 0), e.tick, clock, &colored_marker(name, color),
+                e.target,
+                (0, 0),
+                (e.x, e.y, 0),
+                e.tick,
+                clock,
+                &colored_marker(name, color),
             );
         }
         for (last, top) in [(9, red), (8, blue), (8, blue), (7, green)] {
@@ -942,14 +1004,21 @@ mod tests {
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
         art.art_ini = crate::art::load_ini_chain(&lib, lib.art_ini_names());
         let plan = art.loss_plan(&lib, "MTNK");
-        let profile = Art::combat_loss_profile(&art.rules, &art.art_ini, "MTNK", None, &LossArt::default(), |_| 1);
+        let profile = Art::combat_loss_profile(
+            &art.rules,
+            &art.art_ini,
+            "MTNK",
+            None,
+            &LossArt::default(),
+            |_| 1,
+        );
         assert_eq!(profile.max, 2);
         // The stock list fills the General field. Its final partial name keeps a
         // simulation slot, even though there is no corresponding image.
         let slots = [
-            "DBRIS1LG", "DBRIS2LG", "DBRIS3LG", "DBRIS4LG", "DBRIS5LG",
-            "DBRIS6LG", "DBRIS7LG", "DBRIS8LG", "DBRIS9LG", "DBRS10LG",
-            "DBRIS1SM", "DBRIS2SM", "DBRIS3SM", "DBRIS4SM", "D",
+            "DBRIS1LG", "DBRIS2LG", "DBRIS3LG", "DBRIS4LG", "DBRIS5LG", "DBRIS6LG", "DBRIS7LG",
+            "DBRIS8LG", "DBRIS9LG", "DBRS10LG", "DBRIS1SM", "DBRIS2SM", "DBRIS3SM", "DBRIS4SM",
+            "D",
         ];
         assert_eq!(debris_names(&art.rules, "MTNK"), slots);
         assert_eq!(profile.materials.len(), slots.len());

@@ -84,12 +84,14 @@ impl Default for DockBook {
 
 impl DockBook {
     pub(super) fn pad_id(&self, anchor: (i32, i32), side: u8) -> Option<u32> {
-        self.ready.iter().find(|pad| pad.side == side && (pad.x, pad.y) == anchor)
+        self.ready
+            .iter()
+            .find(|pad| pad.side == side && (pad.x, pad.y) == anchor)
             .map(|pad| pad.id)
     }
 
-    pub(super) fn exact_dock(&self, anchor:(i32,i32)) -> bool {
-        self.ready.iter().any(|p| (p.x,p.y)==anchor && p.exact)
+    pub(super) fn exact_dock(&self, anchor: (i32, i32)) -> bool {
+        self.ready.iter().any(|p| (p.x, p.y) == anchor && p.exact)
     }
 
     pub(super) fn release_for(&mut self, miner_id: u32) {
@@ -229,12 +231,18 @@ impl DockBook {
     /// A placed Guard checks ownership, not the distance to a free berth.
     /// Campaign houses can share a tactical side without sharing refineries.
     pub(super) fn owns_mining_dock(
-        &self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, id: u32, side: u8,
+        &self,
+        b: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+        id: u32,
+        side: u8,
     ) -> bool {
         let allowed = miner_dock_allow(rules, meta, id);
         let owner = b.mission_house(id);
         self.ready.iter().any(|pad| {
-            pad.side == side && allowed.is_none_or(|types| types.contains(&pad.techno_index))
+            pad.side == side
+                && allowed.is_none_or(|types| types.contains(&pad.techno_index))
                 && b.mission_house(pad.id) == owner
                 && super::super::unit_by_sorted_id(b.units(), pad.id)
                     .is_some_and(|unit| unit.side == side && unit.hp > 0)
@@ -324,11 +332,7 @@ impl DockBook {
         if base_credits == 0 {
             return 0;
         }
-        let purifiers = self
-            .purifiers
-            .get(usize::from(side))
-            .copied()
-            .unwrap_or(0);
+        let purifiers = self.purifiers.get(usize::from(side)).copied().unwrap_or(0);
         if purifiers == 0 {
             return base_credits;
         }
@@ -388,7 +392,9 @@ pub(super) fn find_queue_cell(
 ) -> Option<(i32, i32)> {
     let (dock_x, dock_y) = docking_tile(ax, ay, fw, fh);
     let prefer = (dock_x.saturating_add(1), dock_y);
-    if queue_cell_ok(b, ax, ay, fw, fh, prefer.0, prefer.1, miner_id, from_x, from_y) {
+    if queue_cell_ok(
+        b, ax, ay, fw, fh, prefer.0, prefer.1, miner_id, from_x, from_y,
+    ) {
         return Some(prefer);
     }
     let mut best: Option<(i32, i32, i32)> = None;
@@ -539,7 +545,7 @@ pub(super) fn needs_dock_facing(b: &Battle, miner_id: u32) -> bool {
 
 /// Turn an active worker towards the refinery chute in either match mode.
 pub(super) fn request_dock_facing(b: &mut Battle, side: u8, miner_id: u32) {
-    b.face_worker(side,miner_id,DOCK_FACING_OCTANT);
+    b.face_worker(side, miner_id, DOCK_FACING_OCTANT);
 }
 
 pub(super) fn find_refinery(
@@ -689,6 +695,9 @@ mod near_tests {
         );
         // Dock coordinates are relative to the refinery origin.
         assert_eq!(docking_tile(2, 2, 4, 3), (5, 3));
-        assert!(near_refinery(5, 3, 2, 2, 4, 3), "same cell is near for pad@(2,2)");
+        assert!(
+            near_refinery(5, 3, 2, 2, 4, 3),
+            "same cell is near for pad@(2,2)"
+        );
     }
 }

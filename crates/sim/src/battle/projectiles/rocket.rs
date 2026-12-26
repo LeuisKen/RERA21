@@ -4,10 +4,10 @@ use super::{
     Battle, Flight, MissileSample,
     guidance::{Course, SCALE, bearing, phase_wave, wave},
 };
-use alloc::vec::Vec;
-use crate::battle::{AIR_TARGET_HEIGHT, KIND_TANK, MOBILITY_FLY, Unit, UnitSpec};
 use crate::battle::turret::DriveTurn;
+use crate::battle::{AIR_TARGET_HEIGHT, KIND_TANK, MOBILITY_FLY, Unit, UnitSpec};
 use crate::map::terrain::Cell;
+use alloc::vec::Vec;
 
 mod aircraft;
 
@@ -62,17 +62,27 @@ pub(super) struct Rack {
 
 impl Rack {
     fn new(kind: RocketRules, tick: u32) -> Self {
-        Self { refill: tick.saturating_add(FIRST_FILL), count: kind.count,
-            launched: kind.count, alternate: kind.alternate }
+        Self {
+            refill: tick.saturating_add(FIRST_FILL),
+            count: kind.count,
+            launched: kind.count,
+            alternate: kind.alternate,
+        }
     }
 
     fn used(&self, tick: u32) -> u8 {
-        if tick >= self.refill { 0 } else { self.launched }
+        if tick >= self.refill {
+            0
+        } else {
+            self.launched
+        }
     }
 
     fn ready(&self, tick: u32) -> Option<usize> {
         let next = self.used(tick);
-        if next >= self.count || (next == 0 && tick < self.refill.saturating_add(2 * MANAGER_PERIOD)) {
+        if next >= self.count
+            || (next == 0 && tick < self.refill.saturating_add(2 * MANAGER_PERIOD))
+        {
             return None;
         }
         Some(usize::from(next))
@@ -80,7 +90,9 @@ impl Rack {
 
     fn fire(&mut self, index: usize, tick: u32, kind: RocketRules) {
         self.launched = index as u8 + 1;
-        self.refill = tick.saturating_add(kind.release).saturating_add(u32::from(kind.regen));
+        self.refill = tick
+            .saturating_add(kind.release)
+            .saturating_add(u32::from(kind.regen));
     }
 }
 
@@ -173,7 +185,9 @@ impl Rocket {
 
     fn sample(self, tick: u32, from: u32, slot: u8) -> MissileSample {
         MissileSample {
-            motor_age: tick.checked_sub(self.launched).and_then(|age| age.checked_sub(self.kind.motor_start())),
+            motor_age: tick
+                .checked_sub(self.launched)
+                .and_then(|age| age.checked_sub(self.kind.motor_start())),
             from,
             launched: self.launched,
             tick,
@@ -190,11 +204,13 @@ impl Rocket {
     fn advance(&mut self, tick: u32, surface: Option<Cell>) -> bool {
         let k = self.kind;
         let t = tick.saturating_sub(self.launched);
-        let Some(age) = t.checked_sub(k.tilt_start()) else { return false };
+        let Some(age) = t.checked_sub(k.tilt_start()) else {
+            return false;
+        };
         if t < k.motor_start() {
             self.pitch_q8 = i32::from(k.initial) * 256
-                + ((i64::from(k.final_pitch - k.initial) * 256 * i64::from(age)) / i64::from(k.tilt))
-                    as i32;
+                + ((i64::from(k.final_pitch - k.initial) * 256 * i64::from(age))
+                    / i64::from(k.tilt)) as i32;
             // A vertical tube spends the final preparation visit igniting.
             if t + 1 < k.motor_start() {
                 self.position[2] += i32::from(k.raise);
@@ -208,7 +224,11 @@ impl Rocket {
         let turn = (i32::from(k.turn) * 256 + i32::from(k.turn_fraction)).max(0);
         let [x, y, z] = self.position;
         let floor = surface.map_or(0, |c| {
-            c.surface_z(false, (x + 128).rem_euclid(256) - 128, (y + 128).rem_euclid(256) - 128)
+            c.surface_z(
+                false,
+                (x + 128).rem_euclid(256) - 128,
+                (y + 128).rem_euclid(256) - 128,
+            )
         });
         self.yaw.advance();
         if !self.diving {
@@ -234,10 +254,13 @@ impl Rocket {
             // A bridge over the destination's floor presents its deck.
             if k.lazy || self.diving {
                 let nose = self.nose()[2];
-                if nose <= self.target[2] || surface.is_some_and(|c| {
-                    c.is_high_bridge() && c.surface_z(false, 0, 0) == self.target[2]
-                        && nose <= c.surface_z(true, 0, 0)
-                }) {
+                if nose <= self.target[2]
+                    || surface.is_some_and(|c| {
+                        c.is_high_bridge()
+                            && c.surface_z(false, 0, 0) == self.target[2]
+                            && nose <= c.surface_z(true, 0, 0)
+                    })
+                {
                     return true;
                 }
                 let goal = if distance == 0 {
@@ -246,8 +269,9 @@ impl Rocket {
                     (2048 - i32::from(bearing(dz, i64::from(distance))) / 8).clamp(-2048, 2048)
                 } * 256;
                 if k.lazy {
-                    self.pitch_q8 = goal + ((i64::from(i32::from(k.final_pitch) * 256 - goal) * i64::from(distance))
-                        / i64::from(self.cruise_distance)) as i32;
+                    self.pitch_q8 = goal
+                        + ((i64::from(i32::from(k.final_pitch) * 256 - goal) * i64::from(distance))
+                            / i64::from(self.cruise_distance)) as i32;
                 } else {
                     self.pitch_q8 += (goal - self.pitch_q8).clamp(-turn, turn);
                 }
@@ -259,7 +283,11 @@ impl Rocket {
                 }
                 let desired = bearing(-dy, dx) as u16;
                 if desired != self.heading {
-                    self.yaw = DriveTurn::begin(self.yaw.sample(self.heading), desired, u16::from(k.rot) * 45);
+                    self.yaw = DriveTurn::begin(
+                        self.yaw.sample(self.heading),
+                        desired,
+                        u16::from(k.rot) * 45,
+                    );
                     self.heading = desired;
                 }
             }
@@ -276,7 +304,11 @@ impl Battle {
 
     pub(super) fn bind_rails(&mut self, id: u32, kind: Option<RocketRules>) {
         if let Some(kind) = kind {
-            let rack = self.projectiles.racks.entry(id).or_insert_with(|| Rack::new(kind, self.tick));
+            let rack = self
+                .projectiles
+                .racks
+                .entry(id)
+                .or_insert_with(|| Rack::new(kind, self.tick));
             if rack.count != kind.count {
                 *rack = Rack::new(kind, self.tick);
             }
@@ -288,7 +320,11 @@ impl Battle {
 
     pub fn rocket_rack(&self, id: u32) -> Option<(usize, usize, bool)> {
         let rack = self.projectiles.racks.get(&id)?;
-        Some((usize::from(rack.count - rack.used(self.tick)), usize::from(rack.count), rack.alternate))
+        Some((
+            usize::from(rack.count - rack.used(self.tick)),
+            usize::from(rack.count),
+            rack.alternate,
+        ))
     }
 
     pub(super) fn available_rail(&self, id: u32) -> Option<usize> {
@@ -306,7 +342,11 @@ impl Battle {
         yaw: u16,
         floor: i32,
     ) -> u32 {
-        self.projectiles.racks.get_mut(&id).expect("reserved rail").fire(index, self.tick, kind);
+        self.projectiles
+            .racks
+            .get_mut(&id)
+            .expect("reserved rail")
+            .fire(index, self.tick, kind);
         self.projectiles.rockets.launch(Rocket {
             aircraft: 0,
             kind,
@@ -326,8 +366,16 @@ impl Battle {
     }
 
     pub(super) fn rocket_sample(&self, flight: &Flight) -> Option<MissileSample> {
-        let rocket = self.projectiles.rockets.live.get(flight.rocket.checked_sub(1)? as usize)?;
-        if rocket.aircraft != 0 && self.index_of(rocket.aircraft).is_none_or(|i| self.units[i].hp <= 0) {
+        let rocket = self
+            .projectiles
+            .rockets
+            .live
+            .get(flight.rocket.checked_sub(1)? as usize)?;
+        if rocket.aircraft != 0
+            && self
+                .index_of(rocket.aircraft)
+                .is_none_or(|i| self.units[i].hp <= 0)
+        {
             return None;
         }
         Some(rocket.sample(self.tick, flight.from_id, flight.slot))
@@ -336,8 +384,10 @@ impl Battle {
     pub(super) fn fly_rocket(&mut self, flight: &mut Flight) -> Course {
         let slot = (flight.rocket - 1) as usize;
         let [x, y, _] = self.projectiles.rockets.live[slot].position;
-        let surface = self.terrain_grid()
-            .and_then(|g| g.get((x + 128).div_euclid(256), (y + 128).div_euclid(256))).copied();
+        let surface = self
+            .terrain_grid()
+            .and_then(|g| g.get((x + 128).div_euclid(256), (y + 128).div_euclid(256)))
+            .copied();
         let rocket = &mut self.projectiles.rockets.live[slot];
         let hit = rocket.advance(self.tick, surface);
         let x = rocket.position[0].saturating_add(128).div_euclid(256);
@@ -368,9 +418,11 @@ impl Battle {
         flight.contact_point = Some(nose);
         flight.aim_x = nose[0].saturating_add(128).div_euclid(256);
         flight.aim_y = nose[1].saturating_add(128).div_euclid(256);
-        if intercepted || !self.index_of(flight.to_id).is_some_and(|i| {
-            self.units[i].hp > 0 && self.unit_covers_cell(i, flight.aim_x, flight.aim_y)
-        }) {
+        if intercepted
+            || !self.index_of(flight.to_id).is_some_and(|i| {
+                self.units[i].hp > 0 && self.unit_covers_cell(i, flight.aim_x, flight.aim_y)
+            })
+        {
             flight.to_id = 0;
             flight.collision = super::ImpactCollision::None;
         }
@@ -399,7 +451,11 @@ mod tests {
     fn descending_round() -> Rocket {
         Rocket {
             aircraft: 0,
-            kind: RocketRules { body: 128, turn: 65, ..Default::default() },
+            kind: RocketRules {
+                body: 128,
+                turn: 65,
+                ..Default::default()
+            },
             launched: 0,
             position: [768, 768, 101],
             target: [790, 768, 0],
@@ -467,7 +523,12 @@ mod tests {
 
     #[test]
     fn salvo_replaces_both_children_before_starting_another_attack() {
-        let kind = RocketRules { count: 2, release: 80, regen: 80, ..Default::default() };
+        let kind = RocketRules {
+            count: 2,
+            release: 80,
+            regen: 80,
+            ..Default::default()
+        };
         let mut rack = Rack::new(kind, 1);
         assert_eq!(rack.used(20), 2);
         assert_eq!(rack.used(21), 0);

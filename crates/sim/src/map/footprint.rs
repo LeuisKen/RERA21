@@ -110,8 +110,12 @@ impl Rect {
         if block.width == 0 || block.height == 0 {
             return false;
         }
-        let x1 = block.x.saturating_add(i32::from(block.width.saturating_sub(1)));
-        let y1 = block.y.saturating_add(i32::from(block.height.saturating_sub(1)));
+        let x1 = block
+            .x
+            .saturating_add(i32::from(block.width.saturating_sub(1)));
+        let y1 = block
+            .y
+            .saturating_add(i32::from(block.height.saturating_sub(1)));
         px >= block.x && py >= block.y && px <= x1 && py <= y1
     }
 }

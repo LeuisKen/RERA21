@@ -71,11 +71,22 @@ impl Battle {
         grounded: bool,
     ) -> Option<(u64, super::DeathSequence)> {
         let slot = usize::from(code);
-        let sequence = self.field.death_sequences.get(slot).copied().unwrap_or_default();
+        let sequence = self
+            .field
+            .death_sequences
+            .get(slot)
+            .copied()
+            .unwrap_or_default();
         let animation = self.admit_timed_animation(sequence.duration(), sequence.step);
         let clock = (animation != 0).then_some((animation, sequence));
         let source = self.field.gas_emitters.get(slot).copied().flatten();
-        let mark = self.field.death_marks.get(slot).copied().flatten().filter(|_| grounded);
+        let mark = self
+            .field
+            .death_marks
+            .get(slot)
+            .copied()
+            .flatten()
+            .filter(|_| grounded);
         let Some(delay) = source.map(|e| e.delay).or_else(|| mark.map(|m| m.delay)) else {
             return clock;
         };
@@ -142,7 +153,9 @@ impl Battle {
                 continue;
             }
             if e.animation != 0 {
-                let Some(age) = self.impact_logic_age(e.animation) else { continue };
+                let Some(age) = self.impact_logic_age(e.animation) else {
+                    continue;
+                };
                 if age < e.contact_age {
                     self.field.gas_pending[pending] = e;
                     pending += 1;
@@ -207,7 +220,9 @@ impl Battle {
     }
 
     pub(super) fn admit_field_gas(&mut self) {
-        if self.field.gas_pending.is_empty() { return; }
+        if self.field.gas_pending.is_empty() {
+            return;
+        }
         let first = self.field.gas.len();
         self.admit_gas(false);
         self.advance_gas_since(first);
@@ -217,7 +232,9 @@ impl Battle {
 
     fn advance_gas_since(&mut self, first: usize) {
         let count = self.field.gas.len();
-        if first == count { return; }
+        if first == count {
+            return;
+        }
         let steer = self.tick.saturating_sub(1).is_multiple_of(2);
         // Newest first. Damage samples the old cell before any movement.
         for i in (first..count).rev() {
@@ -367,7 +384,11 @@ impl Battle {
                 continue;
             }
             let verses = config.map_or(&[][..], |v| &v.verses[..]);
-            let raw = self.infantry_raw_damage(ui, i32::from(p.damage), config.and_then(|v| v.prone_damage_1000));
+            let raw = self.infantry_raw_damage(
+                ui,
+                i32::from(p.damage),
+                config.and_then(|v| v.prone_damage_1000),
+            );
             let dealt = self.power_damage_versed(id, raw, 0, 0, verses);
             if dealt <= 0 {
                 continue;

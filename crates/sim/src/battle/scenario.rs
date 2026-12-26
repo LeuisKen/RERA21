@@ -11,7 +11,16 @@ use super::{
 /// Current mobile missions that affect team admission.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecruitMission {
-    Sleep, Hunt, Sticky, AreaGuard, Guard, Enter, Move, Attack, Unload, Harvest,
+    Sleep,
+    Hunt,
+    Sticky,
+    AreaGuard,
+    Guard,
+    Enter,
+    Move,
+    Attack,
+    Unload,
+    Harvest,
     /// On the way into a building: occupiers, spies and engineers.
     Capture,
 }
@@ -40,20 +49,28 @@ impl Battle {
         let (mut x, mut y, mut n) = (0_i64, 0_i64, 0_i64);
         for &id in members {
             let Some(i) = self.index_of(id) else { continue };
-            if self.units[i].hp <= 0 || self.is_carried(id) { continue; }
+            if self.units[i].hp <= 0 || self.is_carried(id) {
+                continue;
+            }
             let [px, py, _] = self.surface_position_at(i).0;
             x += i64::from(px);
             y += i64::from(py);
             n += 1;
         }
-        if n == 0 { return None; }
+        if n == 0 {
+            return None;
+        }
         let cell = |sum: i64| ((sum / n + 128).div_euclid(256) * 256) as i32;
         Some([cell(x), cell(y)])
     }
 
     pub fn script_regroup(&mut self, side: u8, members: &[u32], stray: u32) -> bool {
-        if members.len() < 2 { return true; }
-        let Some([x, y]) = self.script_team_center(members) else { return false };
+        if members.len() < 2 {
+            return true;
+        }
+        let Some([x, y]) = self.script_team_center(members) else {
+            return false;
+        };
         let zone = self.rally_point(x / 256, y / 256);
         let limit = (u64::from(stray) + 1).saturating_pow(2);
         let mut together = true;
@@ -68,7 +85,9 @@ impl Battle {
             });
             let moving = matches!(self.agents[i].order, Order::Move { .. });
             let watching = self.is_area_watch(i);
-            if super::range_square(distance) < limit || (watching && matches!(self.agents[i].order, Order::Guard { .. })) {
+            if super::range_square(distance) < limit
+                || (watching && matches!(self.agents[i].order, Order::Guard { .. }))
+            {
                 if !watching && moving {
                     self.script_stop(side, &[id]);
                 }
@@ -92,8 +111,11 @@ impl Battle {
         let i = self.index_of(id)?;
         let a = &self.agents[i];
         let entering = self.entry_pending_unit(id);
-        if exclude_engaged && (entering || self.bunker_vehicle_link(i).is_some()
-            || self.is_draining(id) || self.is_magnet_lifted(id))
+        if exclude_engaged
+            && (entering
+                || self.bunker_vehicle_link(i).is_some()
+                || self.is_draining(id)
+                || self.is_magnet_lifted(id))
         {
             return None;
         }
@@ -195,7 +217,8 @@ impl Battle {
 
     /// A temporary loss of control can clear a move without reaching its goal.
     pub fn script_move_suspended(&self, id: u32) -> bool {
-        self.index_of(id).is_some_and(|i| self.units[i].hp > 0 && self.grip_blocks_action(i))
+        self.index_of(id)
+            .is_some_and(|i| self.units[i].hp > 0 && self.grip_blocks_action(i))
     }
 
     /// An outbound waypoint retires units as they cross the playable edge.
@@ -210,8 +233,11 @@ impl Battle {
     ) {
         departed.clear();
         let (x, y) = waypoint;
-        if !self.campaign || self.winner.is_some() || side == SIDE_NEUTRAL
-            || self.cell_playable(x, y) || self.cell_index(x, y).is_none()
+        if !self.campaign
+            || self.winner.is_some()
+            || side == SIDE_NEUTRAL
+            || self.cell_playable(x, y)
+            || self.cell_index(x, y).is_none()
         {
             return;
         }
@@ -221,7 +247,9 @@ impl Battle {
             if unit.side != side || unit.hp <= 0 || unit.kind == KIND_BASE {
                 continue;
             }
-            let Some([cx, cy, _]) = self.sight_origin(i) else { continue };
+            let Some([cx, cy, _]) = self.sight_origin(i) else {
+                continue;
+            };
             if self.cell_playable(cx, cy) {
                 self.agents[i].entered_playfield = true;
             } else if self.agents[i].entered_playfield {
@@ -282,13 +310,18 @@ impl Battle {
     /// Resolve the occupied layer once, when the team starts attacking a waypoint.
     /// The same index records each foundation cell and keeps bridge traffic separate.
     pub fn script_waypoint_target(
-        &mut self, side: u8, members: &[u32], x: i32, y: i32,
+        &mut self,
+        side: u8,
+        members: &[u32],
+        x: i32,
+        y: i32,
     ) -> Option<u32> {
         let cell = self.cell_index(x, y)?;
         self.ensure_occupancy();
         let mark = self.deck_mark(cell, self.high_deck_at(cell));
         let target = self.units.get(mark.checked_sub(1)? as usize)?.id;
-        self.script_can_attack(side, members, target).then_some(target)
+        self.script_can_attack(side, members, target)
+            .then_some(target)
     }
 
     /// Team membership does not make a tactical side a diplomatic identity.
@@ -296,14 +329,19 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return false;
         }
-        let Some(ti) = self.index_of(target) else { return false };
-        self.units[ti].hp > 0 && members.iter().any(|&id| {
-            self.index_of(id).is_some_and(|i| {
-                let u = self.units[i];
-                u.side == side && u.hp > 0 && self.hostile_contact(i, ti)
-                    && (self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        self.units[ti].hp > 0
+            && members.iter().any(|&id| {
+                self.index_of(id).is_some_and(|i| {
+                    let u = self.units[i];
+                    u.side == side
+                        && u.hp > 0
+                        && self.hostile_contact(i, ti)
+                        && (self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+                })
             })
-        })
     }
 
     /// Whether a script line that names a building type may send `member`'s team
@@ -720,7 +758,9 @@ impl Battle {
             if !self.in_bounds(x, y) {
                 return;
             }
-            let dist = (x - u.x).unsigned_abs().saturating_add((y - u.y).unsigned_abs());
+            let dist = (x - u.x)
+                .unsigned_abs()
+                .saturating_add((y - u.y).unsigned_abs());
             let take = match *best {
                 None => true,
                 Some((bx, by, bd)) => dist < bd || (dist == bd && (x, y) < (bx, by)),
@@ -838,18 +878,22 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
             }
             MISSION_AREA_GUARD | MISSION_STICKY | MISSION_GUARD
-                if self.foot_deployment(ui).is_some() || self.abilities.rows[ui].guard_area => {
+                if self.foot_deployment(ui).is_some() || self.abilities.rows[ui].guard_area =>
+            {
                 let id = self.units[ui].id;
                 match mission {
                     MISSION_AREA_GUARD => self.scenario_area_guard(id),
                     MISSION_STICKY => self.scenario_sticky(id),
-                    _ => if let Some(rate) = self.infantry_guard_ticks {
-                        self.scenario_ground_guard(id, rate);
-                    },
+                    _ => {
+                        if let Some(rate) = self.infantry_guard_ticks {
+                            self.scenario_ground_guard(id, rate);
+                        }
+                    }
                 }
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
-                self.agents[ui].order = self.script_local_foe(ui, foe)
+                self.agents[ui].order = self
+                    .script_local_foe(ui, foe)
                     .map_or(Order::Idle, |target| Order::Guard { target });
             }
             MISSION_GUARD | MISSION_STICKY => {
@@ -1217,10 +1261,11 @@ mod tests {
         assert!(b.script_facility_adjacent(1, 10));
         assert!(b.script_grind_consume(SIDE_ENEMY, 1, 10));
         assert!(!b.units().iter().any(|u| u.id == 1));
-        assert!(b
-            .campaign_events()
-            .iter()
-            .any(|e| matches!(e, CampaignEvent::Consumed { id: 1 })));
+        assert!(
+            b.campaign_events()
+                .iter()
+                .any(|e| matches!(e, CampaignEvent::Consumed { id: 1 }))
+        );
     }
 
     #[test]
@@ -1256,7 +1301,11 @@ mod tests {
         let i = b.index_of(1).unwrap();
         b.units[i].hp = 10;
         b.script_iron_pulse(&[1], 30);
-        assert_eq!(b.units()[b.index_of(1).unwrap()].hp, 10, "iron must not heal");
+        assert_eq!(
+            b.units()[b.index_of(1).unwrap()].hp,
+            10,
+            "iron must not heal"
+        );
         assert!(b.status_invulnerable(1));
     }
 
@@ -1275,7 +1324,10 @@ mod tests {
         assert!(b.reserve_structure(2, 2, 2));
         let (dx, dy) = b.script_chrono_destination(2).unwrap();
         let moved = b.script_chronoshift(&[1], dx, dy);
-        assert!(moved.is_empty(), "sim must not single-teleport; Support owns chrono");
+        assert!(
+            moved.is_empty(),
+            "sim must not single-teleport; Support owns chrono"
+        );
         let u = b.units().iter().find(|u| u.id == 1).unwrap();
         assert_eq!((u.x, u.y), (0, 0));
     }

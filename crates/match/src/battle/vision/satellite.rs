@@ -103,8 +103,11 @@ impl BattleSession {
             let Some(t) = meta.type_id.as_deref().and_then(|id| rules.get(id)) else {
                 return;
             };
-            let net = if t.power > 0 && self.facilities.absorber_loaded(unit.id, &self.unit_meta) == Some(true) {
-                self.facilities.absorb_power_output(battle, &self.unit_meta, unit.id)
+            let net = if t.power > 0
+                && self.facilities.absorber_loaded(unit.id, &self.unit_meta) == Some(true)
+            {
+                self.facilities
+                    .absorb_power_output(battle, &self.unit_meta, unit.id)
             } else if t.power > 0 {
                 facilities::facility_scaled_power(
                     t.power,

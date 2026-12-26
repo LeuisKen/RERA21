@@ -2,24 +2,22 @@
 
 mod camera;
 mod chrono;
-mod pace;
-mod hotkeys;
-mod plan;
-pub(crate) mod selection;
-mod pointer;
-mod panels;
 mod debrief;
+mod hotkeys;
+mod pace;
+mod panels;
+mod plan;
+mod pointer;
 mod results;
 pub(crate) mod saves;
+pub(crate) mod selection;
 mod startup;
 mod target_lines;
 
 use crate::art::Art;
 use crate::asset_setup::{Outcome, Page};
 use crate::canvas::Canvas;
-use crate::config::{
-    Config, Setup, country_count_for_profile, faction_for_country,
-};
+use crate::config::{Config, Setup, country_count_for_profile, faction_for_country};
 use crate::decor::Decor;
 use crate::fog::Fog;
 use crate::hud::{Hud, SidebarReadout};
@@ -32,13 +30,12 @@ use crate::scene;
 use crate::terrain::Terrain;
 use camera::CampaignCamera;
 use chrono::ChronoScreen;
-use rera21_match::battle::{
-    BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto,
-    fresh_skirmish_seed,
-};
 use pace::{LocalPace, MatchTime};
-use pointer::{Capture, RightDrag};
 pub(crate) use pointer::field_endpoint;
+use pointer::{Capture, RightDrag};
+use rera21_match::battle::{
+    BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto, fresh_skirmish_seed,
+};
 use startup::{Parts, Startup};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -83,7 +80,7 @@ pub struct Game {
     pub(crate) timing_ms: (f64, f64),
     /// Only allocated for scripted measurement runs.
     move_inputs: Option<Box<MoveInputs>>,
-    last_field_action: Option<(u32, &'static str, Option<(i32,i32)>)>,
+    last_field_action: Option<(u32, &'static str, Option<(i32, i32)>)>,
     pointer_icon: crate::cursor::Icon,
     // Reuse the topmost opaque sprite hit from the frame the player just saw.
     body_hit: Option<(i32, i32, PaintedPick)>,
@@ -182,7 +179,11 @@ impl BattleViews {
     }
 
     fn drawn_feet(&self) -> scene::DrawnFeet<'_> {
-        let last = self.ready.as_ref().or(self.intermediate.as_ref()).or(self.displayed.as_ref());
+        let last = self
+            .ready
+            .as_ref()
+            .or(self.intermediate.as_ref())
+            .or(self.displayed.as_ref());
         last.map_or_else(scene::DrawnFeet::default, |view| scene::DrawnFeet {
             poses: &view.poses,
             camera: view.camera,
@@ -222,7 +223,11 @@ struct MoveInputs {
 impl MoveInputs {
     fn record(&mut self, stamp: MoveStamp, released: Instant) {
         let index = stamp.serial as usize % self.slots.len();
-        self.slots[index] = Some(MoveInput { stamp, released, painted: false });
+        self.slots[index] = Some(MoveInput {
+            stamp,
+            released,
+            painted: false,
+        });
     }
 
     fn mark_painted(&mut self, stamp: MoveStamp) {
@@ -428,7 +433,15 @@ impl Game {
         self.input.set_modifiers(shift, ctrl, alt);
     }
 
-    pub fn pointer_with_alt(&mut self, action: &str, x: i32, y: i32, shift: bool, ctrl: bool, alt: bool) {
+    pub fn pointer_with_alt(
+        &mut self,
+        action: &str,
+        x: i32,
+        y: i32,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) {
         if self.results_pointer(action, x, y) {
             return;
         }
@@ -441,7 +454,15 @@ impl Game {
         if self.in_shell() {
             self.press_origin = None;
             if action != "rightup" {
-                self.shell_pointer(if action == "rightdown" { "right" } else { action }, x, y);
+                self.shell_pointer(
+                    if action == "rightdown" {
+                        "right"
+                    } else {
+                        action
+                    },
+                    x,
+                    y,
+                );
             }
             return;
         }
@@ -453,7 +474,8 @@ impl Game {
         let zone = pointer_zone(x, y, self.hud.menu);
         let block_field = self.hud.menu || self.hud.paused;
         self.input.hover = (x, y);
-        if zone == PressOrigin::Hud && matches!(action, "down" | "up" | "rightdown" | "right")
+        if zone == PressOrigin::Hud
+            && matches!(action, "down" | "up" | "rightdown" | "right")
             && let Some(state) = self.state.as_ref()
         {
             self.hud.sync_catalog_input(state);
@@ -503,9 +525,11 @@ impl Game {
             "up" => match self.press_origin.take() {
                 Some(Capture::Waypoint(pressed)) if !block_field => {
                     let released = self.waypoint_at((x, y));
-                    let revision=self.plan.revision();
-                    self.join_or_select_node(pressed,released);
-                    if revision!=self.plan.revision() { self.audio.general("addplanningmodecommandsound"); }
+                    let revision = self.plan.revision();
+                    self.join_or_select_node(pressed, released);
+                    if revision != self.plan.revision() {
+                        self.audio.general("addplanningmodecommandsound");
+                    }
                 }
                 Some(Capture::Field) if !block_field => self.field_up(x, y, shift, ctrl),
                 Some(Capture::Radar) if !block_field => {
@@ -523,19 +547,32 @@ impl Game {
                         }
                     }
                 }
-                Some(Capture::Hud(press)) if !press.on_press() && zone == PressOrigin::Hud
-                    && self.hud.still_over_control(&press, x, y) => self.hud_pointer(x, y),
-                Some(Capture::Bar((sx, sy))) if zone == PressOrigin::Bar && !block_field
-                    && self.bar.as_ref().is_some_and(|bar| bar.hit(sx, sy) == bar.hit(x, y)) => {
+                Some(Capture::Hud(press))
+                    if !press.on_press()
+                        && zone == PressOrigin::Hud
+                        && self.hud.still_over_control(&press, x, y) =>
+                {
+                    self.hud_pointer(x, y)
+                }
+                Some(Capture::Bar((sx, sy)))
+                    if zone == PressOrigin::Bar
+                        && !block_field
+                        && self
+                            .bar
+                            .as_ref()
+                            .is_some_and(|bar| bar.hit(sx, sy) == bar.hit(x, y)) =>
+                {
                     self.bar_pointer(x, y, ctrl);
                 }
                 _ => self.input.abort_press(),
             },
             "rightdown" | "right" => {
                 if zone == PressOrigin::Bar {
-                    if let Some(crate::commands::Command::Team(_,n))=self.bar.as_ref().and_then(|bar|bar.hit(x,y)){
+                    if let Some(crate::commands::Command::Team(_, n)) =
+                        self.bar.as_ref().and_then(|bar| bar.hit(x, y))
+                    {
                         self.input.groups[n as usize].clear();
-                        self.nav.group=None;
+                        self.nav.group = None;
                     }
                 } else if zone == PressOrigin::Hud && !self.center_on_radar(x, y) {
                     let request = self.state.as_ref().and_then(|state| {
@@ -557,7 +594,9 @@ impl Game {
     }
 
     pub(crate) fn wheel(&mut self, up: bool) {
-        if self.is_loading() { return; }
+        if self.is_loading() {
+            return;
+        }
         if self.in_shell() {
             self.shell_key(if up { "ArrowUp" } else { "ArrowDown" });
         } else if self.hud.menu {
@@ -630,7 +669,9 @@ impl Game {
                 }
                 let leaving = menu.transitioning();
                 menu.draw(c, &self.cfg, self.hover.unwrap_or((0, 0)));
-                if leaving && !menu.transitioning() {self.audio.general("guimoveinsound");}
+                if leaving && !menu.transitioning() {
+                    self.audio.general("guimoveinsound");
+                }
                 // Setup ExitOut finished: one-shot signal for queue_menu_load.
                 menu.take_load_ready()
             } else {
@@ -638,7 +679,9 @@ impl Game {
             };
             if load_ready {
                 self.queue_menu_load();
-                if self.is_loading() { self.frame_loading(c); }
+                if self.is_loading() {
+                    self.frame_loading(c);
+                }
                 return None;
             }
             if let Some(msg) = self.message.as_deref() {
@@ -677,20 +720,26 @@ impl Game {
                 art.reset_logic_rate_window();
             }
         }
-        if let (Some(state),Some(land))=(&self.state,&self.land) {
+        if let (Some(state), Some(land)) = (&self.state, &self.land) {
             if let (Some(session), Some(art)) = (&self.session, &mut self.art) {
-                self.audio.super_layers(state, session, art, &self.lib, land, self.cam);
+                self.audio
+                    .super_layers(state, session, art, &self.lib, land, self.cam);
             }
-            self.audio.ambient(state,land,self.cam);
+            self.audio.ambient(state, land, self.cam);
             if let Some(session) = self.session.as_ref() {
                 self.audio.charges(session, land, self.cam);
             }
         }
         let new_move = self.draw_battle(c);
-        if !self.hud.menu && let Some(art) = &self.art {
+        if !self.hud.menu
+            && let Some(art) = &self.art
+        {
             self.audio.animation_sounds(art.animation_sources());
         }
-        if self.pending_order_tick.is_some_and(|issued| issued != self.tick()) {
+        if self
+            .pending_order_tick
+            .is_some_and(|issued| issued != self.tick())
+        {
             self.pending_order_tick = None;
         }
         if let Some(start) = draw_start {
@@ -700,8 +749,12 @@ impl Game {
     }
 
     pub(crate) fn running(&self) -> bool {
-        self.host_available && !self.hud.paused && !self.hud.menu && !self.skip_frame_dt
-            && !self.is_loading() && self.session.is_some()
+        self.host_available
+            && !self.hud.paused
+            && !self.hud.menu
+            && !self.skip_frame_dt
+            && !self.is_loading()
+            && self.session.is_some()
             && matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
     }
 
@@ -734,8 +787,13 @@ impl Game {
         }
     }
 
-    pub(crate) fn presentation_period(&self, frame: std::time::Duration) -> Option<std::time::Duration> {
-        self.clock.presentation_period(frame).filter(|_| self.running())
+    pub(crate) fn presentation_period(
+        &self,
+        frame: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        self.clock
+            .presentation_period(frame)
+            .filter(|_| self.running())
     }
 
     pub(crate) fn free_running(&self) -> bool {
@@ -760,7 +818,12 @@ impl Game {
 
     /// Wake at the earlier of a simulation deadline and a render deadline.
     /// Dispatch backlogs in bounded slices so platform input can interleave.
-    pub(crate) fn pump_clock(&mut self, now: Instant, paint: Instant, shown_tick: u32) -> Option<Instant> {
+    pub(crate) fn pump_clock(
+        &mut self,
+        now: Instant,
+        paint: Instant,
+        shown_tick: u32,
+    ) -> Option<Instant> {
         if !self.running() {
             self.suspend_clock(now);
             return None;
@@ -807,8 +870,12 @@ impl Game {
     }
 
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
-        !self.in_shell() && !self.is_loading()
-            && self.art.as_ref().is_some_and(|art| art.drew_effect(name, first))
+        !self.in_shell()
+            && !self.is_loading()
+            && self
+                .art
+                .as_ref()
+                .is_some_and(|art| art.drew_effect(name, first))
     }
 
     /// Single-line acceptance JSON; built only here (never on the hot path).
@@ -839,34 +906,59 @@ impl Game {
             battle_credits
         };
         let transitioning = self.menu.as_ref().map(Menu::transitioning).unwrap_or(false);
-        let loading_percent = self.startup.as_ref().map(|s| s.percent)
+        let loading_percent = self
+            .startup
+            .as_ref()
+            .map(|s| s.percent)
             .or_else(|| self.saves.progress());
         let (beams, shot_beams) = report_beam_counts(self.art.as_ref(), self.state.as_ref());
-        let mut vehicles=Vec::new();
+        let mut vehicles = Vec::new();
         let mut surfaces = Vec::new();
         let mut mounts = Vec::new();
-        let mut unlocked=Vec::new();
-        let mut occupied=Vec::new();
-        let mut orders=Vec::new();
-        let mut charges=Vec::new();
-        let mut deployed_ids=&[][..];
-        let mut light_probe=None;
-        if let (Some(s), Some(BattleResponse::State { units, deployed, .. })) = (&self.session, &self.state) {
+        let mut unlocked = Vec::new();
+        let mut occupied = Vec::new();
+        let mut orders = Vec::new();
+        let mut charges = Vec::new();
+        let mut deployed_ids = &[][..];
+        let mut light_probe = None;
+        if let (
+            Some(s),
+            Some(BattleResponse::State {
+                units, deployed, ..
+            }),
+        ) = (&self.session, &self.state)
+        {
             use rera21_match::battle::OrderTarget;
             deployed_ids = deployed.as_deref().unwrap_or_default();
-            if let Some(u) = selected.first().and_then(|id| units.iter().find(|u| u.id == *id)) {
-                let row = |dx, dy| std::array::from_fn::<_, 13, _>(|d|
-                    s.radiation_at(u.x + dx * d as i32, u.y + dy * d as i32));
-                light_probe=Some(serde_json::json!({"origin":[u.x,u.y],
+            if let Some(u) = selected
+                .first()
+                .and_then(|id| units.iter().find(|u| u.id == *id))
+            {
+                let row = |dx, dy| {
+                    std::array::from_fn::<_, 13, _>(|d| {
+                        s.radiation_at(u.x + dx * d as i32, u.y + dy * d as i32)
+                    })
+                };
+                light_probe = Some(serde_json::json!({"origin":[u.x,u.y],
                     "x":row(1,0), "y":row(0,1), "diagonal":row(1,1)}));
             }
             for &id in selected {
                 match s.player_order_target(id) {
-                    Some(OrderTarget::Approach { target }) => orders.push(serde_json::json!([id, "approach", target])),
-                    Some(OrderTarget::AttackGround { x, y }) => orders.push(serde_json::json!([id, "attackGround", x, y])),
-                    Some(OrderTarget::Move { x, y }) => orders.push(serde_json::json!([id, "move", x, y])),
-                    Some(OrderTarget::Attack { target }) => orders.push(serde_json::json!([id, "attack", target])),
-                    Some(OrderTarget::Repair { target }) => orders.push(serde_json::json!([id, "repair", target])),
+                    Some(OrderTarget::Approach { target }) => {
+                        orders.push(serde_json::json!([id, "approach", target]))
+                    }
+                    Some(OrderTarget::AttackGround { x, y }) => {
+                        orders.push(serde_json::json!([id, "attackGround", x, y]))
+                    }
+                    Some(OrderTarget::Move { x, y }) => {
+                        orders.push(serde_json::json!([id, "move", x, y]))
+                    }
+                    Some(OrderTarget::Attack { target }) => {
+                        orders.push(serde_json::json!([id, "attack", target]))
+                    }
+                    Some(OrderTarget::Repair { target }) => {
+                        orders.push(serde_json::json!([id, "repair", target]))
+                    }
                     None => {}
                 }
             }
@@ -876,7 +968,16 @@ impl Game {
                 }
             }
         }
-        if let (Some(s),Some(BattleResponse::State{units,catalog,cargo,..}))=(&self.session,&self.state) {
+        if let (
+            Some(s),
+            Some(BattleResponse::State {
+                units,
+                catalog,
+                cargo,
+                ..
+            }),
+        ) = (&self.session, &self.state)
+        {
             for u in units.iter().filter(|u| u.hp > 0) {
                 if u.kind == 2 {
                     if let Some((yaw, _)) = s.turret_pose(u.id) {
@@ -893,24 +994,38 @@ impl Game {
                 if u.kind != 1 {
                     continue;
                 }
-                let mine=s.miner_view(u.id).map(|m|serde_json::json!({
-                    "ore":m.ore,"gems":m.gems,"capacity":m.capacity,
-                    "gathering":m.gathering,"unloading":m.unloading
-                }));
+                let mine = s.miner_view(u.id).map(|m| {
+                    serde_json::json!({
+                        "ore":m.ore,"gems":m.gems,"capacity":m.capacity,
+                        "gathering":m.gathering,"unloading":m.unloading
+                    })
+                });
                 vehicles.push(serde_json::json!({"id":u.id,"hull":s.body_yaw32(u.id),"turret":s.turret_yaw32(u.id),"mine":mine}));
             }
-            unlocked.extend(catalog.iter().filter(|c|c.unlocked).map(|c|&c.type_id));
-            if let Some(rows)=cargo {
-                occupied.extend(rows.iter().map(|r|(r.carrier,r.passengers.len())));
+            unlocked.extend(catalog.iter().filter(|c| c.unlocked).map(|c| &c.type_id));
+            if let Some(rows) = cargo {
+                occupied.extend(rows.iter().map(|r| (r.carrier, r.passengers.len())));
             }
         }
         // Only inspect the filtered snapshot. Scripted captures share this path
         // with live rendering and never query hidden combatants.
         let (shots, impacts, altitude) = match self.state.as_ref() {
-            Some(BattleResponse::State { shots, impacts, units, .. }) => {
-                let heights = units.iter().filter(|u| u.air_height != 0)
-                    .map(|u| [u.id, u.air_height]).collect::<Vec<_>>();
-                (shots.as_slice(), impacts.as_deref().map_or(&[][..], Vec::as_slice), heights)
+            Some(BattleResponse::State {
+                shots,
+                impacts,
+                units,
+                ..
+            }) => {
+                let heights = units
+                    .iter()
+                    .filter(|u| u.air_height != 0)
+                    .map(|u| [u.id, u.air_height])
+                    .collect::<Vec<_>>();
+                (
+                    shots.as_slice(),
+                    impacts.as_deref().map_or(&[][..], Vec::as_slice),
+                    heights,
+                )
             }
             _ => (&[][..], &[][..], Vec::new()),
         };
@@ -965,7 +1080,10 @@ impl Game {
             "beams": beams,
             "shotBeams": shot_beams,
         });
-        if let Some(BattleResponse::State { descents, support, .. }) = self.state.as_ref() {
+        if let Some(BattleResponse::State {
+            descents, support, ..
+        }) = self.state.as_ref()
+        {
             value["descents"] = serde_json::json!(descents);
             value["support"] = serde_json::json!(support);
         }
@@ -974,9 +1092,13 @@ impl Game {
         }
         value["inspected"] = serde_json::json!(self.input.inspected);
         value["groups"] = serde_json::json!(&self.input.groups);
-        if let Some(BattleResponse::State { mission: Some(m), .. }) = &self.state {
+        if let Some(BattleResponse::State {
+            mission: Some(m), ..
+        }) = &self.state
+        {
             value["missionTexts"] = serde_json::json!(m.texts);
-            value["syncStamp"] = serde_json::json!(self.session.as_ref().and_then(BattleSession::sync_stamp));
+            value["syncStamp"] =
+                serde_json::json!(self.session.as_ref().and_then(BattleSession::sync_stamp));
             value["missionRevision"] = serde_json::json!(m.revision);
             value["difficulty"] = self.cfg.difficulty.key().into();
             value["missionTimer"] = serde_json::json!(m.timer_seconds);
@@ -989,7 +1111,9 @@ impl Game {
         value["impacts"] = serde_json::json!(impacts);
         value["altitude"] = serde_json::json!(altitude);
         if let Some(session) = &self.session {
-            let missiles: Vec<_> = session.visible_missiles().iter()
+            let missiles: Vec<_> = session
+                .visible_missiles()
+                .iter()
                 .map(|s| (s.tick, s.from, s.launched, s.position))
                 .collect();
             value["missiles"] = serde_json::json!(missiles);
@@ -1041,12 +1165,19 @@ impl Game {
                 return;
             };
             let phase = menu.transitioning();
-            let page = (action == "up").then(||menu.page().to_owned());
+            let page = (action == "up").then(|| menu.page().to_owned());
             // Borrow Library only for gallery open / availability refresh.
             let start = menu.pointer(action, x, y, &mut self.cfg, &self.lib);
-            if action=="up" && (start || page.as_deref() != Some(menu.page()) || !phase && menu.transitioning() || menu.quit) {
+            if action == "up"
+                && (start
+                    || page.as_deref() != Some(menu.page())
+                    || !phase && menu.transitioning()
+                    || menu.quit)
+            {
                 self.audio.general("guimainbuttonsound");
-                if menu.transitioning() { self.audio.general("guimoveoutsound"); }
+                if menu.transitioning() {
+                    self.audio.general("guimoveoutsound");
+                }
             }
             if menu.quit {
                 self.quit = true;
@@ -1084,7 +1215,11 @@ impl Game {
 
     /// Menu start: build loading screen at 0%/3%; real work runs in [`Self::frame`].
     fn queue_menu_load(&mut self) {
-        if self.menu.as_mut().is_some_and(|menu|menu.begin_briefing(&self.lib,&self.cfg)){
+        if self
+            .menu
+            .as_mut()
+            .is_some_and(|menu| menu.begin_briefing(&self.lib, &self.cfg))
+        {
             self.audio.stop_music();
             return;
         }
@@ -1186,7 +1321,8 @@ impl Game {
         }
         decor.sync_radar(&session, land.radar_mut());
         let lim = camera::limits(&land);
-        let focus = home.and_then(|id| land.map.waypoints.get(&id))
+        let focus = home
+            .and_then(|id| land.map.waypoints.get(&id))
             .and_then(|&at| camera::focus(&land, at, (0, 0), 0))
             .or_else(|| player_home_world(&session))
             .or_else(|| opening_unit(&state).map(|u| land.world(u.x, u.y)))
@@ -1205,12 +1341,14 @@ impl Game {
         self.fog = fog;
         self.motion = motion;
         self.clear_keys();
-        self.nav=Default::default();
+        self.nav = Default::default();
         self.input = input;
         if let Some(state) = &self.state {
-            self.audio.battle(&self.lib, hud.rules_ini(), self.cfg.faction,state);
+            self.audio
+                .battle(&self.lib, hud.rules_ini(), self.cfg.faction, state);
         }
-        self.mouse_scroll = pointer::Scroll::new(self.lib.profile_settings().as_ref(), hud.rules_ini());
+        self.mouse_scroll =
+            pointer::Scroll::new(self.lib.profile_settings().as_ref(), hud.rules_ini());
         self.hud = hud;
         self.hud.set_panel_lines(self.show_action_lines);
         self.art = Some(art);
@@ -1310,7 +1448,7 @@ impl Game {
         self.decor = None;
         self.fog = Fog::default();
         self.clear_keys();
-        self.nav=Default::default();
+        self.nav = Default::default();
         self.input = Input::default();
         self.motion = Motion::default();
         self.hud = Hud::default();
@@ -1443,16 +1581,27 @@ impl Game {
 
     fn project_script_camera(&self) -> ((i32, i32), CampaignCamera) {
         let mut next = self.script_cam;
-        let Some(BattleResponse::State { tick, mission: Some(mission), .. }) = &self.state else {
+        let Some(BattleResponse::State {
+            tick,
+            mission: Some(mission),
+            ..
+        }) = &self.state
+        else {
             return (self.cam, next);
         };
         let (Some(land), Some(session)) = (&self.land, &self.session) else {
             return (self.cam, next);
         };
-        let cam = next.apply(self.cam, self.cam_lim, *tick, &mission.cues, |at, offset| {
-            let deck = session.bridge_height(at.0, at.1).unwrap_or_default();
-            camera::focus(land, at, offset, deck)
-        });
+        let cam = next.apply(
+            self.cam,
+            self.cam_lim,
+            *tick,
+            &mission.cues,
+            |at, offset| {
+                let deck = session.bridge_height(at.0, at.1).unwrap_or_default();
+                camera::focus(land, at, offset, deck)
+            },
+        );
         (cam, next)
     }
 
@@ -1471,7 +1620,7 @@ impl Game {
         if self.in_shell() || self.hud.menu || self.camera_locked() {
             return;
         }
-        self.nav.follow=None;
+        self.nav.follow = None;
         self.cam.0 = self.cam.0.wrapping_add(dx);
         self.cam.1 = self.cam.1.wrapping_add(dy);
         self.cam = clamp_cam(self.cam_lim, self.cam);
@@ -1520,11 +1669,13 @@ impl Game {
         let Some(cmd) = self.bar.as_ref().and_then(|bar| bar.hit(x, y)) else {
             return;
         };
-        use crate::commands::{Command,Team};
-        let mut cmd=cmd.button(ctrl);
-        if let Command::Team(Team::Select,slot)=cmd {
-            let Some(state)=self.state.as_ref() else{return};
-            cmd=Command::Team(self.input.group_button(slot,state),slot);
+        use crate::commands::{Command, Team};
+        let mut cmd = cmd.button(ctrl);
+        if let Command::Team(Team::Select, slot) = cmd {
+            let Some(state) = self.state.as_ref() else {
+                return;
+            };
+            cmd = Command::Team(self.input.group_button(slot, state), slot);
         }
         self.run_command(cmd);
     }
@@ -1551,7 +1702,13 @@ impl Game {
             return crate::cursor::Icon::Arrow;
         };
         let target = crate::input::press_target(
-            (x, y), state, &view.poses, session, land, self.painted_at(x, y), view.camera,
+            (x, y),
+            state,
+            &view.poses,
+            session,
+            land,
+            self.painted_at(x, y),
+            view.camera,
         );
         self.field_icon(target, view.camera)
     }
@@ -1732,7 +1889,9 @@ impl Game {
             let poses = if let Some(view) = displayed {
                 view.poses.as_slice()
             } else {
-                initial = self.motion.poses_with_session(state, land, cam, self.clock.alpha(), session);
+                initial =
+                    self.motion
+                        .poses_with_session(state, land, cam, self.clock.alpha(), session);
                 &initial
             };
             // Ground orders stay on playable cells; unit/building picks use feet
@@ -1754,27 +1913,34 @@ impl Game {
                     .filter(|c| land.in_playable(c.xy.0, c.xy.1))
             };
             let cell = surface.map(|c| c.xy);
-            let intent = self.input.release(x, y, shift, ctrl, state, poses, surface, session, land, sprite_hit);
+            let intent = self.input.release(
+                x, y, shift, ctrl, state, poses, surface, session, land, sprite_hit,
+            );
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
-                    Some(Request::Place {..}) => "place",
-                    Some(Request::Move {..}) => "move",
-                    Some(Request::Attack {..} | Request::AttackTerrain {..} | Request::ForceAttack {..} | Request::AttackGround {..}) => "attack",
-                    Some(Request::Gather {..}) => "gather",
-                    Some(Request::Dock {..}) => "dock",
-                    Some(Request::PlantCharge {..}) => "charge",
-                    Some(Request::DisarmCharge {..}) => "disarm",
-                    Some(Request::Infiltrate {..}) => "infiltrate",
-                    Some(Request::EnterFacility {..}) => "enter-facility",
-                    Some(Request::Demolish {..}) => "demolish",
-                    Some(Request::EngineerRepair {..}) => "engineer-repair",
-                    Some(Request::RepairTarget {..}) => "repair-target",
-                    Some(Request::Board {..}) => "board",
-                    Some(Request::GroupTarget {..}) => "group-target",
-                    Some(Request::Garrison {..}) => "garrison",
-                    Some(Request::Capture {..}) => "capture",
-                    Some(Request::Deploy {..}) => "deploy",
-                    Some(Request::Unload {..}) => "unload",
+                    Some(Request::Place { .. }) => "place",
+                    Some(Request::Move { .. }) => "move",
+                    Some(
+                        Request::Attack { .. }
+                        | Request::AttackTerrain { .. }
+                        | Request::ForceAttack { .. }
+                        | Request::AttackGround { .. },
+                    ) => "attack",
+                    Some(Request::Gather { .. }) => "gather",
+                    Some(Request::Dock { .. }) => "dock",
+                    Some(Request::PlantCharge { .. }) => "charge",
+                    Some(Request::DisarmCharge { .. }) => "disarm",
+                    Some(Request::Infiltrate { .. }) => "infiltrate",
+                    Some(Request::EnterFacility { .. }) => "enter-facility",
+                    Some(Request::Demolish { .. }) => "demolish",
+                    Some(Request::EngineerRepair { .. }) => "engineer-repair",
+                    Some(Request::RepairTarget { .. }) => "repair-target",
+                    Some(Request::Board { .. }) => "board",
+                    Some(Request::GroupTarget { .. }) => "group-target",
+                    Some(Request::Garrison { .. }) => "garrison",
+                    Some(Request::Capture { .. }) => "capture",
+                    Some(Request::Deploy { .. }) => "deploy",
+                    Some(Request::Unload { .. }) => "unload",
                     Some(_) => "other",
                     None => "no-order",
                 };
@@ -1782,16 +1948,21 @@ impl Game {
                     Some(Request::Place { x, y, .. }) => Some((*x, *y)),
                     _ => cell,
                 };
-                self.last_field_action = Some((self.tick(),kind,target));
+                self.last_field_action = Some((self.tick(), kind, target));
             }
             intent
         };
-        if req.is_none() { self.expand_waypoint_group(); }
+        if req.is_none() {
+            self.expand_waypoint_group();
+        }
         if !self.input.selected.is_empty() {
             self.plan.deselect();
         }
         if let Some(mut req) = req {
-            let other = self.session.as_ref().and_then(|s| s.split_resource_click(&mut req));
+            let other = self
+                .session
+                .as_ref()
+                .and_then(|s| s.split_resource_click(&mut req));
             self.dispatch_at(req, input_at);
             if let Some(order) = other {
                 self.dispatch_at(order, None);
@@ -1820,9 +1991,12 @@ impl Game {
 
     fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
         let tick = self.tick();
-        let request = if self.plan.active && !matches!(request,Request::Step {..}) {
-            let revision=self.plan.revision();
-            match self.plan.record(request, self.session.as_ref(), self.hud.ui_now()) {
+        let request = if self.plan.active && !matches!(request, Request::Step { .. }) {
+            let revision = self.plan.revision();
+            match self
+                .plan
+                .record(request, self.session.as_ref(), self.hud.ui_now())
+            {
                 Ok(()) => {
                     if self.plan.revision() != revision {
                         for _ in 0..self.plan.added_cues() {
@@ -1830,25 +2004,42 @@ impl Game {
                         }
                     }
                     return;
-                },
+                }
                 Err(request) => request,
             }
-        } else { request };
+        } else {
+            request
+        };
         let stepping = matches!(request, Request::Step { .. });
-        let attacking = matches!(request, Request::Attack { .. } | Request::AttackTerrain { .. } | Request::ForceAttack { .. } | Request::AttackGround { .. } | Request::AttackMove { .. });
+        let attacking = matches!(
+            request,
+            Request::Attack { .. }
+                | Request::AttackTerrain { .. }
+                | Request::ForceAttack { .. }
+                | Request::AttackGround { .. }
+                | Request::AttackMove { .. }
+        );
         let placing = matches!(request, Request::Place { .. });
         if let Request::Support { key, x, y } = &request
-            && self.session.as_ref().is_some_and(|s| s.can_place_chrono_source(key, [*x, *y]))
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.can_place_chrono_source(key, [*x, *y]))
         {
             if let Some(art) = &mut self.art {
                 art.begin_chrono_source([*x, *y], tick);
             }
             self.input.mode = Mode::ChronoTarget {
-                key: key.clone(), source: [*x, *y], tick,
+                key: key.clone(),
+                source: [*x, *y],
+                tick,
             };
             return;
         }
-        let supporting = matches!(request, Request::Support { .. } | Request::ChronoShift { .. });
+        let supporting = matches!(
+            request,
+            Request::Support { .. } | Request::ChronoShift { .. }
+        );
         // Keep the old target for the current tick. The simulation still
         // receives the command immediately, including shelter approaches.
         let moving = match &request {
@@ -1877,15 +2068,19 @@ impl Game {
             | Request::AttackGround { ids, .. }
             | Request::AttackTerrain { ids, .. }
             | Request::AttackMove { ids, .. } => Some(ids.clone()),
-            Request::Demolish { id, .. } | Request::Capture { id, .. } | Request::PlantCharge { id, .. }
-            | Request::Infiltrate { id, .. } | Request::EngineerRepair { id, .. } => Some(vec![*id]),
+            Request::Demolish { id, .. }
+            | Request::Capture { id, .. }
+            | Request::PlantCharge { id, .. }
+            | Request::Infiltrate { id, .. }
+            | Request::EngineerRepair { id, .. } => Some(vec![*id]),
             _ => None,
         };
         let Some(session) = self.session.as_mut() else {
             return;
         };
         let sound = self.audio.receipt(&request, self.state.as_ref(), session);
-        self.saves.record(tick, &request, self.cfg.campaign, session);
+        self.saves
+            .record(tick, &request, self.cfg.campaign, session);
         let announced = debrief::announced(session);
         let resp = session.dispatch(request);
         if let BattleResponse::State { tick: now, .. } = &resp {
@@ -1906,7 +2101,8 @@ impl Game {
                         self.audio.infiltration(cue, &mut self.hud, observer);
                     }
                     for (cue, source) in session.drain_facility_cues() {
-                        self.audio.facility(cue, source, &mut self.hud, observer, land, self.cam);
+                        self.audio
+                            .facility(cue, source, &mut self.hud, observer, land, self.cam);
                     }
                     for (cue, source) in session.drain_deployment_cues() {
                         self.audio.deployment(cue, source, land, self.cam);
@@ -1915,9 +2111,17 @@ impl Game {
                         if hit.side == 0 {
                             self.hud.flash_dot(hit.target, hit.tick);
                         }
-                        self.audio.damage(hit, &mut self.hud, observer, land, self.cam);
+                        self.audio
+                            .damage(hit, &mut self.hud, observer, land, self.cam);
                     }
-                    self.audio.updates(&mut self.hud, &resp, self.state.as_ref(), session, land, self.cam);
+                    self.audio.updates(
+                        &mut self.hud,
+                        &resp,
+                        self.state.as_ref(),
+                        session,
+                        land,
+                        self.cam,
+                    );
                     for cue in session.drain_power_cues() {
                         if !observer {
                             self.audio.power_notice(cue);
@@ -1928,7 +2132,8 @@ impl Game {
                     }
                     for cue in session.drain_bridge_repairs() {
                         let announce = self.hud.bridge_repair_alert(cue);
-                        self.audio.bridge_repaired(cue.hut, announce, land, self.cam);
+                        self.audio
+                            .bridge_repaired(cue.hut, announce, land, self.cam);
                     }
                 }
                 // Successful Place exits targeting; reject keeps Mode::Place for retry.
@@ -1951,15 +2156,24 @@ impl Game {
                 }
                 sync_selection_after_state(&mut self.input, &resp, session);
                 sync_support_mode_after_state(&mut self.input, &resp);
-                self.motion.note_doorway_births(session.drain_doorway_births());
+                self.motion
+                    .note_doorway_births(session.drain_doorway_births());
                 self.motion.update_with_session(&resp, session);
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
                     art.animation_speed = self.clock.speed();
                     if stepping {
                         let batch = session.round_batch();
-                        self.audio.shots(self.state.as_ref(), &batch, land, self.cam);
-                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), batch);
+                        self.audio
+                            .shots(self.state.as_ref(), &batch, land, self.cam);
+                        scene::accept_effects(
+                            art,
+                            &self.lib,
+                            land,
+                            &resp,
+                            self.state.as_ref(),
+                            batch,
+                        );
                         art.sync_attachments(&self.lib, &resp, session);
                     } else {
                         scene::retain_combat_beams(art, land, &resp);
@@ -1968,7 +2182,11 @@ impl Game {
                         art.note_wake(&self.lib, wake);
                     }
                     for (event, tid, loss) in session.drain_combat_effects() {
-                        if let rera21_match::battle::CombatVisualKind::BunkerWalls { raised: true, vehicle } = event.kind {
+                        if let rera21_match::battle::CombatVisualKind::BunkerWalls {
+                            raised: true,
+                            vehicle,
+                        } = event.kind
+                        {
                             self.input.park_vehicle(vehicle);
                         }
                         if let rera21_match::battle::CombatVisualKind::Power(phase) = event.kind {
@@ -1977,8 +2195,21 @@ impl Game {
                         if event.kind == rera21_match::battle::CombatVisualKind::Restored {
                             self.motion.note_restored(event.target, event.tick);
                         }
-                        self.audio.loss(&mut self.hud, event, tid.as_deref(), loss.as_ref(), land, self.cam);
-                        art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
+                        self.audio.loss(
+                            &mut self.hud,
+                            event,
+                            tid.as_deref(),
+                            loss.as_ref(),
+                            land,
+                            self.cam,
+                        );
+                        art.note_combat_effect(
+                            &self.lib,
+                            event,
+                            tid.as_deref(),
+                            loss.as_ref(),
+                            Some(land),
+                        );
                     }
                     if stepping {
                         for effect in session.drain_fragment_effects() {
@@ -1988,10 +2219,17 @@ impl Game {
                         self.audio.sync_wrecks(session, land, self.cam);
                         art.sync_fragments(|id| session.fragment_sample(id));
                         art.sync_impact_clocks(|id| session.impact_age(id));
-                        self.audio.sync_impact_sounds(|id| session.impact_age(id), land, self.cam);
+                        self.audio
+                            .sync_impact_sounds(|id| session.impact_age(id), land, self.cam);
                     }
                 }
-                if matches!(&resp, BattleResponse::State { winner: Some(_), .. }) {
+                if matches!(
+                    &resp,
+                    BattleResponse::State {
+                        winner: Some(_),
+                        ..
+                    }
+                ) {
                     self.match_time.sample(self.hud.ui_now(), false);
                 }
                 self.state = Some(resp);
@@ -2039,7 +2277,9 @@ impl Game {
                 }
             }
             BattleResponse::Error { error } => {
-                if placing { self.audio.eva("eva_cannotdeployhere"); }
+                if placing {
+                    self.audio.eva("eva_cannotdeployhere");
+                }
                 if placing {
                     apply_place_outcome(&mut self.input.mode, false);
                 }
@@ -2051,29 +2291,47 @@ impl Game {
         }
     }
 
-    pub fn draw_pointer(&mut self, c: &mut Canvas, pos: (i32,i32), elapsed_ms: f64) -> bool {
+    pub fn draw_pointer(&mut self, c: &mut Canvas, pos: (i32, i32), elapsed_ms: f64) -> bool {
         let icon = if self.in_shell() || self.is_loading() || self.hud.menu || self.hud.paused {
             crate::cursor::Icon::Arrow
-        } else { self.pointer_icon };
-        let Some(pointer) = self.pointer.as_mut() else {return false;};
+        } else {
+            self.pointer_icon
+        };
+        let Some(pointer) = self.pointer.as_mut() else {
+            return false;
+        };
         pointer.draw(c, pos, icon, elapsed_ms);
         true
     }
 
     fn field_icon(&self, hovered: Option<u32>, cam: (i32, i32)) -> crate::cursor::Icon {
         use crate::cursor::Icon;
-        let (Some((x,y)), Some(land), Some(BattleResponse::State { units, cargo, .. })) =
-            (self.hover, self.land.as_ref(), self.state.as_ref()) else {return Icon::Arrow;};
-        if self.input.drag.is_some() { return Icon::Arrow; }
+        let (Some((x, y)), Some(land), Some(BattleResponse::State { units, cargo, .. })) =
+            (self.hover, self.land.as_ref(), self.state.as_ref())
+        else {
+            return Icon::Arrow;
+        };
+        if self.input.drag.is_some() {
+            return Icon::Arrow;
+        }
         if matches!(&self.press_origin, Some(Capture::Right(drag)) if drag.engaged) {
             return Icon::Pan;
         }
-        if self.press_origin.is_none() && let Some((dx,dy)) = pointer::edge((x, y)) {
-            let dir = match (dx,dy) {
-                (0,-1)=>0,(1,-1)=>1,(1,0)=>2,(1,1)=>3,(0,1)=>4,(-1,1)=>5,(-1,0)=>6,_=>7
+        if self.press_origin.is_none()
+            && let Some((dx, dy)) = pointer::edge((x, y))
+        {
+            let dir = match (dx, dy) {
+                (0, -1) => 0,
+                (1, -1) => 1,
+                (1, 0) => 2,
+                (1, 1) => 3,
+                (0, 1) => 4,
+                (-1, 1) => 5,
+                (-1, 0) => 6,
+                _ => 7,
             };
-            let stopped=clamp_cam(self.cam_lim,(self.cam.0+dx,self.cam.1+dy))==self.cam;
-            return Icon::Scroll(dir,stopped);
+            let stopped = clamp_cam(self.cam_lim, (self.cam.0 + dx, self.cam.1 + dy)) == self.cam;
+            return Icon::Scroll(dir, stopped);
         }
         if field_endpoint((x, y)) != (x, y) {
             return self.radar_icon(x, y);
@@ -2083,74 +2341,121 @@ impl Game {
         if let Some(icon) = self.input.held_icon() {
             return icon;
         }
-        let target=hovered.and_then(|id| units.binary_search_by_key(&id,|u|u.id).ok().map(|i|&units[i]));
-        let building=target.is_some_and(|u|u.side==0 && u.kind==2);
+        let target = hovered.and_then(|id| {
+            units
+                .binary_search_by_key(&id, |u| u.id)
+                .ok()
+                .map(|i| &units[i])
+        });
+        let building = target.is_some_and(|u| u.side == 0 && u.kind == 2);
         match &self.input.mode {
-            crate::input::Mode::Place(_)=>return Icon::Arrow,
-            crate::input::Mode::Repair => return Icon::Repair(
-                building && hovered.is_some_and(|id| self.session.as_ref()
-                    .is_some_and(|s| s.can_repair_structure(id))),
-            ),
+            crate::input::Mode::Place(_) => return Icon::Arrow,
+            crate::input::Mode::Repair => {
+                return Icon::Repair(
+                    building
+                        && hovered.is_some_and(|id| {
+                            self.session
+                                .as_ref()
+                                .is_some_and(|s| s.can_repair_structure(id))
+                        }),
+                );
+            }
             crate::input::Mode::Sell => {
                 let wall = self.session.as_ref().is_some_and(|session| {
                     let (wx, wy) = screen_to_world(cam, x, y);
-                    land.pick_surface(wx, wy, session)
-                        .is_some_and(|(cx, cy)| land.in_playable(cx, cy) && session.can_sell_wall(cx, cy))
+                    land.pick_surface(wx, wy, session).is_some_and(|(cx, cy)| {
+                        land.in_playable(cx, cy) && session.can_sell_wall(cx, cy)
+                    })
                 });
-                let sellable = building && hovered.is_some_and(|id| {
-                    self.session.as_ref().is_some_and(|session| session.can_sell_structure(id))
-                });
+                let sellable = building
+                    && hovered.is_some_and(|id| {
+                        self.session
+                            .as_ref()
+                            .is_some_and(|session| session.can_sell_structure(id))
+                    });
                 return Icon::Sell(sellable || wall);
             }
-            crate::input::Mode::AttackMove=>return Icon::AttackMove,
+            crate::input::Mode::AttackMove => return Icon::AttackMove,
             Mode::ChronoTarget { .. } => return Icon::Chrono,
             Mode::Support(key) => {
-                let Some(BattleResponse::State { support: Some(list), .. }) = self.state.as_ref() else { return Icon::Arrow };
-                return match list.iter().find(|power| power.key == *key).map(|power| power.kind) {
+                let Some(BattleResponse::State {
+                    support: Some(list),
+                    ..
+                }) = self.state.as_ref()
+                else {
+                    return Icon::Arrow;
+                };
+                return match list
+                    .iter()
+                    .find(|power| power.key == *key)
+                    .map(|power| power.kind)
+                {
                     Some("shield") => {
                         let (wx, wy) = screen_to_world(cam, x, y);
-                        Icon::Shield(self.session.as_ref().is_some_and(|s|
-                            land.pick_surface(wx, wy, s).is_some_and(|(cx, cy)| s.can_target_shield(cx, cy))))
+                        Icon::Shield(self.session.as_ref().is_some_and(|s| {
+                            land.pick_surface(wx, wy, s)
+                                .is_some_and(|(cx, cy)| s.can_target_shield(cx, cy))
+                        }))
                     }
                     kind => power_icon(kind),
                 };
             }
-            crate::input::Mode::Normal=>{}
+            crate::input::Mode::Normal => {}
         }
-        let Some(session) = self.session.as_ref() else { return Icon::Arrow; };
+        let Some(session) = self.session.as_ref() else {
+            return Icon::Arrow;
+        };
         if self.input.has_pointer_override() {
             let cell = || {
                 let (wx, wy) = screen_to_world(cam, x, y);
-                land.pick_surface(wx, wy, session).filter(|&(cx, cy)| land.in_playable(cx, cy))
+                land.pick_surface(wx, wy, session)
+                    .filter(|&(cx, cy)| land.in_playable(cx, cy))
             };
             if let Some(action) = self.input.pointer_override(target, session, units, cell()) {
                 return action.icon();
             }
         }
         if let Some(t) = target {
-            let icon = self.input.target_action(t, session, cargo.as_deref()).icon();
+            let icon = self
+                .input
+                .target_action(t, session, cargo.as_deref())
+                .icon();
             return match icon {
                 Icon::Attack => Icon::attack(session.attack_in_reach(&self.input.selected, t.id)),
                 other => other,
             };
         }
-        if let [id] = self.input.selected.as_slice() && session.in_tank_berth(*id) {
+        if let [id] = self.input.selected.as_slice()
+            && session.in_tank_berth(*id)
+        {
             return Icon::Blocked;
         }
-        if !scene::selection_has_mobile(&self.input.selected,units) {
-            let [id] = self.input.selected.as_slice() else { return Icon::Arrow };
-            if session.building_ground(*id).is_none() { return Icon::Arrow; }
+        if !scene::selection_has_mobile(&self.input.selected, units) {
+            let [id] = self.input.selected.as_slice() else {
+                return Icon::Arrow;
+            };
+            if session.building_ground(*id).is_none() {
+                return Icon::Arrow;
+            }
             let (wx, wy) = screen_to_world(cam, x, y);
-            let Some((cx, cy)) = land.pick_surface(wx, wy, session)
-                .filter(|&(cx, cy)| land.in_playable(cx, cy)) else {
+            let Some((cx, cy)) = land
+                .pick_surface(wx, wy, session)
+                .filter(|&(cx, cy)| land.in_playable(cx, cy))
+            else {
                 return Icon::Blocked;
             };
-            return self.input.scenery_action(session, cx, cy, false)
+            return self
+                .input
+                .scenery_action(session, cx, cy, false)
                 .map_or(Icon::Move, |action| action.icon());
         }
         // A hull below the waterline has no live target. It can still
         // change the pointer over its last drawn centre, never the click.
-        if self.art.as_ref().is_some_and(|art| art.over_sinking_body(cam, (x, y))) {
+        if self
+            .art
+            .as_ref()
+            .is_some_and(|art| art.over_sinking_body(cam, (x, y)))
+        {
             return Icon::Blocked;
         }
         let (wx, wy) = screen_to_world(cam, x, y);
@@ -2158,7 +2463,7 @@ impl Game {
             .crate_destination(land, session, cam, (x, y))
             .or_else(|| land.pick_surface(wx, wy, session));
         match cell {
-            Some((cx,cy)) if land.in_playable(cx,cy) => {
+            Some((cx, cy)) if land.in_playable(cx, cy) => {
                 if let Some(in_reach) = session.terrain_attack_reach(&self.input.selected, cx, cy) {
                     Icon::attack(in_reach)
                 } else if let Some(action) = self.input.scenery_action(session, cx, cy, false) {
@@ -2192,9 +2497,16 @@ impl Game {
 
     pub(crate) fn presented(&mut self) {
         if self.views.publish() {
-            self.body_hit = self.hover.filter(|_| self.input.drag.is_none()).map(|(x, y)| {
-                (x, y, PaintedPick(self.views.displayed.as_ref().and_then(|v| v.hovered)))
-            });
+            self.body_hit = self
+                .hover
+                .filter(|_| self.input.drag.is_none())
+                .map(|(x, y)| {
+                    (
+                        x,
+                        y,
+                        PaintedPick(self.views.displayed.as_ref().and_then(|v| v.hovered)),
+                    )
+                });
             if let Some(session) = self.session.as_mut() {
                 session.finish_feedback_frame();
             }
@@ -2206,7 +2518,11 @@ impl Game {
     pub(crate) fn prepare_world(&mut self, c: &mut Canvas) {
         // Project the scripted view without consuming cues or changing picking.
         // A different camera after input still invalidates this frame.
-        let cam = if self.hud.menu { self.cam } else { self.project_script_camera().0 };
+        let cam = if self.hud.menu {
+            self.cam
+        } else {
+            self.project_script_camera().0
+        };
         self.views.ready = self.paint_world(c, cam);
     }
 
@@ -2221,7 +2537,9 @@ impl Game {
             let state = self.state.as_ref().unwrap();
             let land = self.land.as_ref().unwrap();
             match self.session.as_ref() {
-                Some(session) => self.motion.poses_with_session(state, land, cam, alpha, session),
+                Some(session) => self
+                    .motion
+                    .poses_with_session(state, land, cam, alpha, session),
                 None => self.motion.poses(state, land, cam, alpha),
             }
         };
@@ -2229,8 +2547,12 @@ impl Game {
         let land = self.land.as_ref().unwrap();
         decor.prepare_lights(land, self.state.as_ref().unwrap());
         decor.animation_speed = self.clock.speed();
-        self.ground.paint(c, land, cam, decor.frame_light(self.session.as_ref()));
-        self.art.as_mut().unwrap().set_show_hidden(self.hud.show_hidden());
+        self.ground
+            .paint(c, land, cam, decor.frame_light(self.session.as_ref()));
+        self.art
+            .as_mut()
+            .unwrap()
+            .set_show_hidden(self.hud.show_hidden());
         self.art.as_mut().unwrap().animation_speed = self.clock.speed();
         let hovered = scene::draw(
             c,
@@ -2246,9 +2568,15 @@ impl Game {
             self.decor.as_ref().unwrap(),
             &mut self.fog,
             self.session.as_ref(),
-            self.range_clock.frame(self.hud.ui_now(), self.show_action_lines),
+            self.range_clock
+                .frame(self.hud.ui_now(), self.show_action_lines),
         );
-        Some(BattleView { tick: self.tick(), camera: cam, poses, hovered })
+        Some(BattleView {
+            tick: self.tick(),
+            camera: cam,
+            poses,
+            hovered,
+        })
     }
 
     fn draw_battle(&mut self, c: &mut Canvas) -> bool {
@@ -2258,28 +2586,67 @@ impl Game {
             if let Some(bar) = self.bar.as_ref() {
                 bar.draw_message_strip(c);
             }
-            self.hud.draw_panel(c, &self.lib, self.input.hover, self.clock.speed(), self.session.as_ref());
+            self.hud.draw_panel(
+                c,
+                &self.lib,
+                self.input.hover,
+                self.clock.speed(),
+                self.session.as_ref(),
+            );
             return false;
         }
-        let observer = self.session.as_ref().is_some_and(BattleSession::local_is_observer);
+        let observer = self
+            .session
+            .as_ref()
+            .is_some_and(BattleSession::local_is_observer);
         let cam = self.cam;
         let speed = self.clock.speed();
-        let Some(view) = self.views.take_current(self.tick(), cam).or_else(|| self.paint_world(c, cam)) else {
+        let Some(view) = self
+            .views
+            .take_current(self.tick(), cam)
+            .or_else(|| self.paint_world(c, cam))
+        else {
             return false;
         };
         let poses = &view.poses;
         let hovered = view.hovered;
         self.pointer_icon = self.field_icon(hovered, cam);
-        let new_move = if let (Some(land), Some(session), Some(BattleResponse::State { units, winner, tick, .. })) = (
+        let new_move = if let (
+            Some(land),
+            Some(session),
+            Some(BattleResponse::State {
+                units,
+                winner,
+                tick,
+                ..
+            }),
+        ) = (
             self.land.as_ref(),
             self.session.as_ref(),
             self.state.as_ref(),
         ) {
-            if self.plan.draw(c, land, &view, &self.input, self.pointer.as_ref().and_then(crate::cursor::Pointer::waypoint_marker)) {
+            if self.plan.draw(
+                c,
+                land,
+                &view,
+                &self.input,
+                self.pointer
+                    .as_ref()
+                    .and_then(crate::cursor::Pointer::waypoint_marker),
+            ) {
                 self.pointer_icon = crate::cursor::Icon::Waypoint;
             }
-            if let Some((key,fallback))=self.plan.prompt(self.hud.ui_now()) {
-                crate::menu::font::label(c,self.hud.panel_text(key,fallback),3,0,BATTLE_W-6,15,false,[0,208,96,255]);
+            if let Some((key, fallback)) = self.plan.prompt(self.hud.ui_now()) {
+                crate::menu::font::label(
+                    c,
+                    self.hud.panel_text(key, fallback),
+                    3,
+                    0,
+                    BATTLE_W - 6,
+                    15,
+                    false,
+                    [0, 208, 96, 255],
+                );
             }
             self.target_lines.draw(
                 c,
@@ -2305,30 +2672,43 @@ impl Game {
             false
         };
         if let [id] = self.input.selected.as_slice()
-            && let (Some(session), Some(BattleResponse::State { power, units, .. }), Some(art)) =
-                (self.session.as_ref(), self.state.as_ref(), self.art.as_ref())
+            && let (Some(session), Some(BattleResponse::State { power, units, .. }), Some(art)) = (
+                self.session.as_ref(),
+                self.state.as_ref(),
+                self.art.as_ref(),
+            )
             && let Ok(index) = units.binary_search_by_key(id, |unit| unit.id)
             && let Some(ink) = art.group_color(Some(session), &units[index])
         {
-            self.hud.draw_structure_readout(c, session, *id, poses, power, ink);
+            self.hud
+                .draw_structure_readout(c, session, *id, poses, power, ink);
         }
         // Action 127 chrono screen: battlefield view only, before bar / sidebar HUD.
         let chrono_phase = self.session.as_ref().and_then(|s| s.chrono_screen_phase());
         self.chrono.apply(c, chrono_phase);
         // Bottom bar above the scene, under the menu overlay drawn by Hud.
         if let Some(bar) = self.bar.as_ref() {
-            let pressed=match self.press_origin.as_ref(){
-                Some(Capture::Bar((x,y))) if self.hover.is_some_and(|(hx,hy)|bar.hit(hx,hy)==bar.hit(*x,*y))=>(*x,*y),
-                _=>(-1,-1),
+            let pressed = match self.press_origin.as_ref() {
+                Some(Capture::Bar((x, y)))
+                    if self
+                        .hover
+                        .is_some_and(|(hx, hy)| bar.hit(hx, hy) == bar.hit(*x, *y)) =>
+                {
+                    (*x, *y)
+                }
+                _ => (-1, -1),
             };
             bar.draw_commands(c, pressed, self.plan.active);
         }
         self.hud.set_radar_signal(
-            self.session.as_ref().and_then(BattleSession::local_radar_online),
+            self.session
+                .as_ref()
+                .and_then(BattleSession::local_radar_online),
         );
         let field_target = self.hover.and_then(|(x, y)| {
             if pointer_zone(x, y, self.hud.menu) == PressOrigin::Field
-                && self.input.drag.is_none() && self.press_origin.is_none()
+                && self.input.drag.is_none()
+                && self.press_origin.is_none()
                 && matches!(self.input.mode, crate::input::Mode::Normal)
                 && !matches!(self.pointer_icon, crate::cursor::Icon::Scroll(..))
             {
@@ -2350,7 +2730,10 @@ impl Game {
             self.session.as_ref().zip(self.art.as_ref()),
         );
         if !self.hud.menu
-            && let Some(rising) = self.session.as_mut().and_then(BattleSession::take_credit_tick)
+            && let Some(rising) = self
+                .session
+                .as_mut()
+                .and_then(BattleSession::take_credit_tick)
             && !observer
         {
             self.audio.credit_tick(rising);
@@ -2360,7 +2743,14 @@ impl Game {
         }
         if let Some(msg) = self.message.as_deref() {
             crate::menu::font::label_wrap(
-                c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
+                c,
+                msg,
+                16,
+                16,
+                BATTLE_W - 32,
+                BATTLE_H - 48,
+                14,
+                [255, 160, 96, 255],
             );
         }
         self.hud.draw_notices(c);
@@ -2425,15 +2815,15 @@ impl Game {
             Some(w) => serde_json::json!(*w),
             None => serde_json::Value::Null,
         };
-        let poses: Vec<Pose> = match (self.state.as_ref(), self.land.as_ref(), self.session.as_ref())
-        {
-            (Some(state), Some(land), Some(session)) => self.motion.poses_with_session(
-                state,
-                land,
-                self.cam,
-                self.clock.alpha(),
-                session,
-            ),
+        let poses: Vec<Pose> = match (
+            self.state.as_ref(),
+            self.land.as_ref(),
+            self.session.as_ref(),
+        ) {
+            (Some(state), Some(land), Some(session)) => {
+                self.motion
+                    .poses_with_session(state, land, self.cam, self.clock.alpha(), session)
+            }
             (Some(state), Some(land), None) => {
                 self.motion.poses(state, land, self.cam, self.clock.alpha())
             }
@@ -2443,7 +2833,8 @@ impl Game {
         let mut poses = poses.iter().peekable();
         let mut rows = Vec::with_capacity(units.len());
         for unit in units.iter() {
-            let (sx, sy) = poses.next_if(|p| p.id == unit.id)
+            let (sx, sy) = poses
+                .next_if(|p| p.id == unit.id)
                 .map_or((0, 0), |p| (p.x, p.y));
             let type_id = match unit.type_id.as_deref() {
                 Some(t) => serde_json::json!(t),
@@ -2602,7 +2993,9 @@ fn mode_json(mode: &Mode) -> serde_json::Value {
         Mode::Sell => serde_json::json!("sell"),
         Mode::Place(id) => serde_json::json!({ "place": id }),
         Mode::Support(key) => serde_json::json!({ "support": key }),
-        Mode::ChronoTarget { key, source, .. } => serde_json::json!({ "support": key, "source": source }),
+        Mode::ChronoTarget { key, source, .. } => {
+            serde_json::json!({ "support": key, "source": source })
+        }
         Mode::AttackMove => serde_json::json!("attack_move"),
     }
 }
@@ -2668,7 +3061,9 @@ fn sync_selection_after_state(input: &mut Input, resp: &BattleResponse, session:
     let BattleResponse::State { units, cargo, .. } = resp else {
         return;
     };
-    input.sync_launch_selection(units, cargo.as_deref(), |id| session.reselect_after_launch(id));
+    input.sync_launch_selection(units, cargo.as_deref(), |id| {
+        session.reselect_after_launch(id)
+    });
 }
 
 /// Historical full-map camera AABB helper retained for regression tests.
@@ -2714,7 +3109,10 @@ fn cam_limits_wh(w: i32, h: i32, max_z: i32) -> ((i32, i32), (i32, i32)) {
 /// Camera coordinates use the full canvas origin. Command focus and
 /// scenario starts use the playable area above the bottom command strip.
 fn field_centered_camera((x, y): (i32, i32)) -> (i32, i32) {
-    (x + (CAM_ORIGIN_X - BATTLE_W / 2), y + (CAM_ORIGIN_Y - BAR_Y0 / 2))
+    (
+        x + (CAM_ORIGIN_X - BATTLE_W / 2),
+        y + (CAM_ORIGIN_Y - BAR_Y0 / 2),
+    )
 }
 
 fn power_icon(kind: Option<&str>) -> crate::cursor::Icon {
@@ -2739,7 +3137,9 @@ fn player_home_world(session: &BattleSession) -> Option<(i32, i32)> {
 
 /// Only an opening without a waypoint or base may focus an arbitrary unit.
 fn opening_unit(state: &BattleResponse) -> Option<&UnitDto> {
-    let BattleResponse::State { units, .. } = state else { return None };
+    let BattleResponse::State { units, .. } = state else {
+        return None;
+    };
     units.iter().find(|u| u.side == 0 && u.hp > 0 && !u.sortie)
 }
 
@@ -2750,7 +3150,9 @@ fn turn_budget(free: bool, available: u32) -> u32 {
 // Keep normal surface deadlines for all speeds. If a late frame would
 // miss the entire line, present its last visible step before advancing.
 fn steps_before_feedback(age: u32) -> u32 {
-    (target_lines::SHOW_TICKS - 1).saturating_sub(age).min(MAX_STEP_BATCH)
+    (target_lines::SHOW_TICKS - 1)
+        .saturating_sub(age)
+        .min(MAX_STEP_BATCH)
 }
 
 /// Split a clock burst into `Request::Step` batch sizes (1..=8) without a temp `Vec`.
@@ -2769,11 +3171,22 @@ mod tests {
     #[test]
     fn preparing_and_invalidating_a_turn_does_not_move_the_shown_hit() {
         let view = |tick, x| BattleView {
-            tick, camera: (x, 25), hovered: Some(tick),
-            poses: vec![Pose { id: tick, x, y: 30, facing: 3, frame: 0, flash_q8: 0,
+            tick,
+            camera: (x, 25),
+            hovered: Some(tick),
+            poses: vec![Pose {
+                id: tick,
+                x,
+                y: 30,
+                facing: 3,
+                frame: 0,
+                flash_q8: 0,
                 cell_offset: (0, 0),
                 surface: None,
-                shadow_drop: 0, idle_ticks: 0, occupied: false }],
+                shadow_drop: 0,
+                idle_ticks: 0,
+                occupied: false,
+            }],
         };
         let mut views = BattleViews::default();
         views.ready = Some(view(19, 450));
@@ -2787,7 +3200,10 @@ mod tests {
         assert!(views.take_current(22, (630, 25)).is_none());
         views.ready = Some(view(22, 700));
         let shown = views.displayed.as_ref().unwrap();
-        assert_eq!((shown.hovered, shown.poses[0].x, shown.camera), (Some(19), 450, (450, 25)));
+        assert_eq!(
+            (shown.hovered, shown.poses[0].x, shown.camera),
+            (Some(19), 450, (450, 25))
+        );
         assert!(views.publish());
         assert_eq!(views.drawn_feet().poses[0].id, 22);
         assert!(views.intermediate.is_none());
@@ -2803,11 +3219,14 @@ mod tests {
             hud.set_capture_time(start + std::time::Duration::from_millis(15) * frame);
             hud.menu = (64..128).contains(&frame);
             let seconds = time.sample(hud.ui_now(), !hud.menu);
-            assert_eq!(seconds, match frame {
-                0..64 => 0,
-                64..192 => 1,
-                _ => 2,
-            });
+            assert_eq!(
+                seconds,
+                match frame {
+                    0..64 => 0,
+                    64..192 => 1,
+                    _ => 2,
+                }
+            );
         }
     }
 
@@ -2829,8 +3248,14 @@ mod tests {
     #[test]
     fn painted_moves_match_their_own_release_once_even_across_ticks() {
         let mut inputs = MoveInputs::default();
-        let first = MoveStamp { tick: 10, serial: 0 };
-        let next = MoveStamp { tick: 11, serial: 1 };
+        let first = MoveStamp {
+            tick: 10,
+            serial: 0,
+        };
+        let next = MoveStamp {
+            tick: 11,
+            serial: 1,
+        };
         let release = Instant::now();
         let later = release + std::time::Duration::from_millis(8);
         inputs.record(first, release);
@@ -2850,7 +3275,10 @@ mod tests {
     fn reused_measurement_slots_never_count_an_older_order() {
         let mut inputs = MoveInputs::default();
         let old = MoveStamp { tick: 6, serial: 0 };
-        let new = MoveStamp { tick: 6, serial: target_lines::SHOW_TICKS };
+        let new = MoveStamp {
+            tick: 6,
+            serial: target_lines::SHOW_TICKS,
+        };
         let release = Instant::now();
         inputs.record(old, release);
         inputs.record(new, release);
@@ -3020,10 +3448,10 @@ mod tests {
     #[test]
     fn bar_clicks_are_independent_of_bindings() {
         use crate::commands::{Command, Team};
-        let select=Command::Team(Team::Select,1);
-        assert_eq!(select.button(false),select);
-        assert_eq!(select.button(true),Command::Team(Team::Create,1));
-        assert_eq!(Command::DeployObject.button(true),Command::DeployObject);
+        let select = Command::Team(Team::Select, 1);
+        assert_eq!(select.button(false), select);
+        assert_eq!(select.button(true), Command::Team(Team::Create, 1));
+        assert_eq!(Command::DeployObject.button(true), Command::DeployObject);
     }
 
     #[test]
@@ -3614,8 +4042,7 @@ mod tests {
         let mut setup = Setup::default();
         setup.seed = Some(42);
         setup.rows[1].country = crate::config::RANDOM_COUNTRY;
-        let resolved =
-            setup.resolve_random_countries(42, country_count_for_profile("yuri"));
+        let resolved = setup.resolve_random_countries(42, country_count_for_profile("yuri"));
         setup.apply_countries(&resolved);
         let seats = report_seats(&setup);
         assert_eq!(seats[0]["country"], 0);
@@ -3759,12 +4186,8 @@ mod tests {
     fn report_and_pick_share_deck_lifted_screen_feet() {
         // Report sx/sy and field pick feet both come from Motion poses; deck elev
         // must raise Y by TILE_HALF_H per level so click/report stay aligned.
-        let land = crate::terrain::test_terrain_with_map(
-            16,
-            16,
-            [0, 0, 14, 14],
-            vec![(4, 4, 0, 0)],
-        );
+        let land =
+            crate::terrain::test_terrain_with_map(16, 16, [0, 0, 14, 14], vec![(4, 4, 0, 0)]);
         let unit = UnitDto {
             id: 7,
             side: 0,

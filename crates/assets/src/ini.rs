@@ -33,7 +33,9 @@ pub struct Ini {
 
 impl Ini {
     /// Project already parsed and merged sections without a text round trip.
-    pub fn from_sections(sections: &std::collections::BTreeMap<String, Vec<(String, String)>>) -> Self {
+    pub fn from_sections(
+        sections: &std::collections::BTreeMap<String, Vec<(String, String)>>,
+    ) -> Self {
         let mut result = Ini::default();
         result.sections.reserve(sections.len());
         for (name, entries) in sections {
@@ -161,7 +163,9 @@ impl Ini {
 
     /// Iterate once over sections and their ordered entries, without another name lookup.
     pub fn sections(&self) -> impl Iterator<Item = (&str, &[(String, String)])> {
-        self.sections.iter().map(|s| (s.name.as_str(), s.entries.as_slice()))
+        self.sections
+            .iter()
+            .map(|s| (s.name.as_str(), s.entries.as_slice()))
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> + '_ {
@@ -421,10 +425,7 @@ mod tests {
 
         let ini = Ini::from_sections(&map);
 
-        assert_eq!(
-            ini.names().collect::<Vec<_>>(),
-            vec!["alpha", "beta"]
-        );
+        assert_eq!(ini.names().collect::<Vec<_>>(), vec!["alpha", "beta"]);
 
         assert_eq!(ini.section("Alpha").unwrap(), map["alpha"]);
         assert_eq!(ini.get("alpha", "KEY"), Some("one"));

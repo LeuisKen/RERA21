@@ -1,7 +1,7 @@
 //! Observations used only when a house has an opportunity to form a team.
 
 use super::{Battle, Opponent, Rules, SIDE_NEUTRAL, StrategyShare, TriggerObs, UnitMeta};
-use super::{P_INFANTRY, P_WAR, P_SHIP, P_AIR, Techno, product_primary_slot};
+use super::{P_AIR, P_INFANTRY, P_SHIP, P_WAR, Techno, product_primary_slot};
 use super::{legal_produce_with, meets_prerequisites, techno_armed};
 use std::collections::HashMap;
 
@@ -121,19 +121,22 @@ impl Opponent {
         let air = self.factory_count(rules, P_AIR) != 0;
         self.air_slots.clear();
         if air {
-            self.air_slots.extend(b.open_airfield_slots(self.side).map(|(_, kind, _, _)| kind));
+            self.air_slots
+                .extend(b.open_airfield_slots(self.side).map(|(_, kind, _, _)| kind));
         }
         let slots = &mut self.air_slots;
-        let mut available = |t: &Techno, count: u32, used: &mut usize| {
-            match product_primary_slot(rules, t) {
+        let mut available =
+            |t: &Techno, count: u32, used: &mut usize| match product_primary_slot(rules, t) {
                 Some(P_INFANTRY) => infantry,
                 Some(P_WAR) => land,
                 Some(P_SHIP) => water,
                 Some(P_AIR) => {
                     let allowed = rules.dock_allow_list(&t.id);
                     for _ in 0..count {
-                        let Some(offset) = slots[*used..].iter().position(|k|
-                            allowed.is_none_or(|list| list.contains(k))) else {
+                        let Some(offset) = slots[*used..]
+                            .iter()
+                            .position(|k| allowed.is_none_or(|list| list.contains(k)))
+                        else {
                             return false;
                         };
                         slots.swap(*used, *used + offset);
@@ -142,8 +145,7 @@ impl Opponent {
                     true
                 }
                 _ => false,
-            }
-        };
+            };
         let counts = &mut self.observed_types;
         let mut counted = false;
         let choose = self.triggers.tick_observed(
@@ -176,7 +178,11 @@ impl Opponent {
                         || !rules.available_to_country(t, self.country.as_deref())
                         || !rules.ai_plan.as_ref().map_or_else(
                             || meets_prerequisites(&self.owned, t),
-                            |plan| plan.prerequisites(t.index, false, |i| self.build_plan.count(i) != 0),
+                            |plan| {
+                                plan.prerequisites(t.index, false, |i| {
+                                    self.build_plan.count(i) != 0
+                                })
+                            },
                         )
                         || !available(t, m.count, &mut used)
                     {
@@ -237,13 +243,22 @@ impl Opponent {
                     available(t, need.count as u32, &mut reserved);
                 }
             });
-            self.triggers.request_support(pick.trigger_slot, tick, rules, self.country.as_deref(),
-                self.faction, self.level, self.kit.max_tech, |t, count| {
+            self.triggers.request_support(
+                pick.trigger_slot,
+                tick,
+                rules,
+                self.country.as_deref(),
+                self.faction,
+                self.level,
+                self.kit.max_tech,
+                |t, count| {
                     rules.meets_stolen_tech(t, self.stolen_mask)
-                        && rules.ai_plan.as_ref().is_some_and(|plan|
-                            plan.prerequisites(t.index, false, |i| self.build_plan.count(i) != 0))
+                        && rules.ai_plan.as_ref().is_some_and(|plan| {
+                            plan.prerequisites(t.index, false, |i| self.build_plan.count(i) != 0)
+                        })
                         && available(t, count, &mut reserved)
-                });
+                },
+            );
             self.refresh_recruit_needs();
         }
     }

@@ -139,7 +139,6 @@ impl Flashes {
             *entry = until;
         }
     }
-
 }
 
 /// Parse a positive duration in simulation ticks.
@@ -225,7 +224,9 @@ mod tests {
         for i in 1..=70 {
             flashes.queue_building(&format!("B{i}"), 0, 5);
         }
-        flashes.bind(1, (1..=600).map(|id| (id, KIND_BUILDING, "YARD")), |_| Vec::new());
+        flashes.bind(1, (1..=600).map(|id| (id, KIND_BUILDING, "YARD")), |_| {
+            Vec::new()
+        });
         assert_eq!(flashes.flash_until(1), 15);
         assert_eq!(flashes.flash_until(600), 15);
         flashes.bind(15, std::iter::empty(), |_| Vec::new());

@@ -244,46 +244,85 @@ pub(super) fn overlay_spawned_missile(
     ballistics.burst = ballistics.burst.min(cap);
     let prefix = family.type_key().trim_end_matches("Type");
     let number = |suffix: &str| {
-        lookup.value("General", &format!("{prefix}{suffix}")).and_then(parse_number)
-            .filter(|v| v.is_finite()).unwrap_or(0.0)
+        lookup
+            .value("General", &format!("{prefix}{suffix}"))
+            .and_then(parse_number)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
     };
     let altitude = number("Altitude") as u16;
     if altitude > 0 && speed_ok && cap != 0 && damage > 0 {
         let pitch = |key| (number(key).clamp(-1.0, 1.0) * 2048.0).round() as i16;
-        let turn = (number("TurnRate") * 8192.0 / core::f64::consts::TAU).clamp(0.0, f64::from(u16::MAX));
+        let turn =
+            (number("TurnRate") * 8192.0 / core::f64::consts::TAU).clamp(0.0, f64::from(u16::MAX));
         ballistics.rocket = Some(rera21_sim::battle::RocketRules {
             type_key: 0,
-            strength: lookup.value(&spawn_id, "Strength").and_then(parse_i32_floor).unwrap_or(0),
+            strength: lookup
+                .value(&spawn_id, "Strength")
+                .and_then(parse_i32_floor)
+                .unwrap_or(0),
             armor: crate::battle::armor_index(lookup.value(&spawn_id, "Armor").unwrap_or("")),
-            sight: lookup.value(&spawn_id, "Sight").and_then(parse_u16_clamped).unwrap_or(1),
+            sight: lookup
+                .value(&spawn_id, "Sight")
+                .and_then(parse_u16_clamped)
+                .unwrap_or(1),
             dont_score: parse_bool(lookup.value(&spawn_id, "DontScore").unwrap_or(""), false),
-            immune_psionics: parse_bool(lookup.value(&spawn_id, "ImmuneToPsionics").unwrap_or(""), false),
+            immune_psionics: parse_bool(
+                lookup.value(&spawn_id, "ImmuneToPsionics").unwrap_or(""),
+                false,
+            ),
             ignore_auto: super::is_explicit_no(lookup.value(&spawn_id, "LegalTarget"))
                 || super::is_explicit_yes(lookup.value(&spawn_id, "Insignificant")),
             height_gated: family == Family::CMisl,
-            count: cap, pause, tilt, altitude,
+            count: cap,
+            pause,
+            tilt,
+            altitude,
             // Both naval pools use the naval launcher release timer. Cruise
             // missiles continue rising independently after leaving the slot.
             release: if family == Family::CMisl {
                 let frames = |key| lookup.value("General", key).and_then(parse_u16_clamped);
                 u32::from(frames("DMislPauseFrames").unwrap_or(pause))
                     + u32::from(frames("DMislTiltFrames").unwrap_or(tilt))
-            } else { u32::from(pause) + u32::from(tilt) },
-            second_offset: lookup.value(host, "SecondSpawnOffset")
-                .and_then(super::weapons::parse_mount_flh).unwrap_or_default(),
-            initial: pitch("PitchInitial"), final_pitch: pitch("PitchFinal"),
+            } else {
+                u32::from(pause) + u32::from(tilt)
+            },
+            second_offset: lookup
+                .value(host, "SecondSpawnOffset")
+                .and_then(super::weapons::parse_mount_flh)
+                .unwrap_or_default(),
+            initial: pitch("PitchInitial"),
+            final_pitch: pitch("PitchFinal"),
             turn: turn.round() as u16,
             turn_fraction: ((turn - turn.round()) * 256.0).round() as i8,
-            rot: parse_i32_floor(lookup.value(&spawn_id, "ROT").unwrap_or("")).unwrap_or(0).clamp(0, 127) as u8,
+            rot: parse_i32_floor(lookup.value(&spawn_id, "ROT").unwrap_or(""))
+                .unwrap_or(0)
+                .clamp(0, 127) as u8,
             body: number("BodyLength") as u16,
-            lazy: parse_bool(lookup.value("General", &format!("{prefix}LazyCurve")).unwrap_or(""), false),
-            raise: if family == Family::CMisl { number("RaiseRate") as i16 } else { 0 },
-            regen: lookup.value(host, "SpawnRegenRate").and_then(parse_u16_clamped).unwrap_or(0),
+            lazy: parse_bool(
+                lookup
+                    .value("General", &format!("{prefix}LazyCurve"))
+                    .unwrap_or(""),
+                false,
+            ),
+            raise: if family == Family::CMisl {
+                number("RaiseRate") as i16
+            } else {
+                0
+            },
+            regen: lookup
+                .value(host, "SpawnRegenRate")
+                .and_then(parse_u16_clamped)
+                .unwrap_or(0),
             alternate: parse_bool(lookup.value(host, "NoSpawnAlt").unwrap_or(""), false),
         });
         // Rails launch through the carrier timer, independent of the
         // weapon's fallback inter-shot jitter.
-        let spacing = if parse_bool(lookup.value(host, "MissileSpawn").unwrap_or(""), false) { 9 } else { 20 };
+        let spacing = if parse_bool(lookup.value(host, "MissileSpawn").unwrap_or(""), false) {
+            9
+        } else {
+            20
+        };
         ballistics.burst_delays.fill(spacing);
         ballistics.inviso = false;
         ballistics.cluster = None;
@@ -296,11 +335,19 @@ pub(super) fn overlay_spawned_missile(
 }
 
 /// Resolve the child independently of the host after assigning catalog indices.
-pub(super) fn bind_aircraft_type(lookup: &SectionIndex<'_>, keys: &[String], host: &mut super::Techno) {
+pub(super) fn bind_aircraft_type(
+    lookup: &SectionIndex<'_>,
+    keys: &[String],
+    host: &mut super::Techno,
+) {
     for weapon in host.primary.iter_mut().chain(host.secondary.iter_mut()) {
-        let Some(rocket) = weapon.ballistics.rocket.as_mut() else { continue };
+        let Some(rocket) = weapon.ballistics.rocket.as_mut() else {
+            continue;
+        };
         let name = super::normalize_key(lookup.value(&host.id, "Spawns").unwrap_or(""));
-        rocket.type_key = keys.binary_search(&name).ok()
+        rocket.type_key = keys
+            .binary_search(&name)
+            .ok()
             .and_then(|i| u16::try_from(i + 1).ok())
             .unwrap_or(0);
     }
@@ -339,32 +386,60 @@ mod tests {
         let ini = sections(&[
             ("VehicleTypes", &[("0", "Ship")]),
             ("AircraftTypes", &[("0", "Round")]),
-            ("General", &[
-                ("CMislType", "ROUND"), ("CMislDamage", "180"), ("CMislAltitude", "768"),
-                ("CMislTurnRate", "0.1"),
-            ]),
+            (
+                "General",
+                &[
+                    ("CMislType", "ROUND"),
+                    ("CMislDamage", "180"),
+                    ("CMislAltitude", "768"),
+                    ("CMislTurnRate", "0.1"),
+                ],
+            ),
             ("CombatDamage", &[("CMislWarhead", "Blast")]),
             ("Blast", &[("Verses", "100%")]),
-            ("Ship", &[
-                ("Secondary", "Battery"), ("Spawns", "round"), ("Strength", "800"),
-                ("Armor", "heavy"), ("Sight", "8"),
-            ]),
-            ("Battery", &[
-                ("Damage", "1"), ("Range", "20"), ("ROF", "55"), ("Spawner", "yes"),
-            ]),
-            ("Round", &[
-                ("MissileSpawn", "yes"), ("Speed", "20"), ("Strength", "50"),
-                ("ROT", "4"),
-                ("Armor", "special_2"), ("Sight", "1"), ("DontScore", "yes"),
-                ("ImmuneToPsionics", "yes"), ("ThreatPosed", "0"),
-            ]),
+            (
+                "Ship",
+                &[
+                    ("Secondary", "Battery"),
+                    ("Spawns", "round"),
+                    ("Strength", "800"),
+                    ("Armor", "heavy"),
+                    ("Sight", "8"),
+                ],
+            ),
+            (
+                "Battery",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "20"),
+                    ("ROF", "55"),
+                    ("Spawner", "yes"),
+                ],
+            ),
+            (
+                "Round",
+                &[
+                    ("MissileSpawn", "yes"),
+                    ("Speed", "20"),
+                    ("Strength", "50"),
+                    ("ROT", "4"),
+                    ("Armor", "special_2"),
+                    ("Sight", "1"),
+                    ("DontScore", "yes"),
+                    ("ImmuneToPsionics", "yes"),
+                    ("ThreatPosed", "0"),
+                ],
+            ),
         ]);
         let rules = Rules::new(&ini);
         let battery = rules.get("Ship").unwrap().secondary.as_ref().unwrap();
         let rocket = battery.ballistics.rocket.unwrap();
         assert_eq!(rocket.type_key, rules.get("Round").unwrap().index + 1);
         assert_eq!((rocket.strength, rocket.armor, rocket.sight), (50, 10, 1));
-        assert_eq!((rocket.rot, rocket.turn, rocket.turn_fraction), (4, 130, 97));
+        assert_eq!(
+            (rocket.rot, rocket.turn, rocket.turn_fraction),
+            (4, 130, 97)
+        );
         assert!(rocket.height_gated && rocket.dont_score && rocket.immune_psionics);
         assert!(!rocket.ignore_auto);
     }

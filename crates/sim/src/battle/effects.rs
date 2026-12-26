@@ -4,8 +4,9 @@
 use alloc::vec::Vec;
 
 use super::{
-    Battle, CombatVisualKind, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
-    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
+    Battle, CombatVisualKind, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY,
+    MOBILITY_LAND, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver,
+    rings,
 };
 use crate::combat::debris::Blast;
 
@@ -99,10 +100,15 @@ impl Battle {
             return;
         }
         self.ensure_occupancy();
-        let floor = self.terrain_grid().and_then(|g| g.get(x, y))
+        let floor = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
             .map_or(0, |c| c.surface_z(false, 0, 0));
         // An empty cell passes the damage on to a bridge deck.
-        if self.cell_index(x, y).is_some_and(|cell| self.layer_mark(cell, MOBILITY_LAND) == 0) {
+        if self
+            .cell_index(x, y)
+            .is_some_and(|cell| self.layer_mark(cell, MOBILITY_LAND) == 0)
+        {
             let _ = self.scenario_bridge_cell_damage(x, y);
         }
         for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
@@ -119,10 +125,14 @@ impl Battle {
         if !self.campaign || self.winner.is_some() || blast.damage <= 0 {
             return;
         }
-        let Some(cell) = self.cell_index(x, y) else { return };
+        let Some(cell) = self.cell_index(x, y) else {
+            return;
+        };
         self.ensure_occupancy();
         let deck = self.high_deck_at(cell);
-        let z = self.terrain_grid().and_then(|g| g.get(x, y))
+        let z = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
             .map_or(0, |c| c.surface_z(deck, 0, 0));
         let hits = self.scripted_hits([x * 256, y * 256, z], blast, prone);
         if hits.is_empty() {
@@ -615,7 +625,13 @@ mod tests {
     }
 
     fn absolute(damage: i32, spread_256: u16, edge_1000: u16) -> Blast {
-        Blast { damage, verses: [1000; 11], spread_256, edge_1000, ..Blast::default() }
+        Blast {
+            damage,
+            verses: [1000; 11],
+            spread_256,
+            edge_1000,
+            ..Blast::default()
+        }
     }
 
     /// Damage by CellSpread=2 and PercentAtMax=0 around a blast at (4, 4). The
@@ -624,25 +640,44 @@ mod tests {
     fn scripted_blast_goes_off_at_the_centre_and_four_diagonal_points() {
         // Offsets from the centre of the cell, in leptons.
         for (dx, dy, expected) in [
-            (64, -64, 374), (-64, 64, 374), (64, 64, 374),
-            (-192, -64, 285), (-64, -192, 285), (192, 64, 285),
-            (-320, 64, 170), (64, -320, 170), (320, -64, 170),
-            (-192, -192, 224), (-192, -320, 127), (320, 192, 127),
-            (320, -320, 62), (-320, 320, 62),
+            (64, -64, 374),
+            (-64, 64, 374),
+            (64, 64, 374),
+            (-192, -64, 285),
+            (-64, -192, 285),
+            (192, 64, 285),
+            (-320, 64, 170),
+            (64, -320, 170),
+            (320, -64, 170),
+            (-192, -192, 224),
+            (-192, -320, 127),
+            (320, 192, 127),
+            (320, -320, 62),
+            (-320, 320, 62),
         ] {
-            let units = vec![u(1, SIDE_PLAYER, KIND_TANK, 4, 4), u(2, SIDE_ENEMY, KIND_TANK, 11, 11)];
+            let units = vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 4, 4),
+                u(2, SIDE_ENEMY, KIND_TANK, 11, 11),
+            ];
             let mut b = Battle::new(12, 12, units, open_map(12, 12));
             b.set_campaign(true);
             b.ensure_occupancy();
             // Move the blast instead of the target, which stands on (4, 4).
-            let total: i32 = [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter()
+            let total: i32 = [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+                .into_iter()
                 .flat_map(|(ox, oy)| {
                     let point = [1024 - dx + ox * 85, 1024 - dy + oy * 85, 0];
                     b.scripted_hits(point, absolute(100, 512, 0), None)
                 })
-                .map(|(id, hit)| { assert_eq!(id, 1); hit })
+                .map(|(id, hit)| {
+                    assert_eq!(id, 1);
+                    hit
+                })
                 .sum();
-            assert!((total - expected).abs() <= 1, "({dx}, {dy}): {total} instead of {expected}");
+            assert!(
+                (total - expected).abs() <= 1,
+                "({dx}, {dy}): {total} instead of {expected}"
+            );
         }
     }
 
@@ -666,8 +701,15 @@ mod tests {
         agent.motion.walk = Some(Default::default());
         agent.motion.scale = 1;
         agent.spec = Some(UnitSpec {
-            max_hp: 1000, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 1, armor: 0,
-            verses: [1000; 11], secondary: None,
+            max_hp: 1000,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 1,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
         });
         assert!(b.set_unit_sub_cell(3, 2));
         // Any cell of the foundation counts once. Its neighbour does not.
@@ -1093,7 +1135,10 @@ mod tests {
         // Mid-span wood piece (not a head): first hit halves, second collapses.
         assert!(b.field_add_bridge(2, 0, overlay_ids::LOW_WOOD_MIN + 8, 100));
         assert!(b.terrain_passable(2, 0, MOBILITY_LAND));
-        assert!(!b.scenario_bridge_cell_damage(2, 0), "first hit only damages");
+        assert!(
+            !b.scenario_bridge_cell_damage(2, 0),
+            "first hit only damages"
+        );
         let pieces = b.field_bridge_pieces();
         let hp = pieces
             .iter()
@@ -1142,7 +1187,10 @@ mod tests {
             .find(|p| p.x == 1 && p.y == 0)
             .map(|p| p.hp == 0)
             .unwrap_or(true);
-        assert!(dead, "second empty-cell hit collapses through real bridge layer");
+        assert!(
+            dead,
+            "second empty-cell hit collapses through real bridge layer"
+        );
     }
 
     #[test]
@@ -1642,8 +1690,17 @@ mod tests {
         assert_eq!((events[0].x, events[0].y), (0, 0));
         assert_eq!((events[1].x, events[1].y), (3, 2));
         assert!(events.iter().all(|event| event.tick == b.tick_count()));
-        assert!(matches!(events[0].kind, super::CombatVisualKind::WarpOut(_)));
-        assert!(matches!(events[1].kind, super::CombatVisualKind::WarpArrival { defer_ring: false, .. }));
+        assert!(matches!(
+            events[0].kind,
+            super::CombatVisualKind::WarpOut(_)
+        ));
+        assert!(matches!(
+            events[1].kind,
+            super::CombatVisualKind::WarpArrival {
+                defer_ring: false,
+                ..
+            }
+        ));
         assert_eq!(
             (
                 b.units[b.index_of(1).unwrap()].x,

@@ -127,7 +127,10 @@ pub(crate) enum SkyOverlay {
     /// Ion / LightningStorm profile (snap on manifest).
     Storm,
     /// Dominator profile tint (or base while fading) with stepped ambient.
-    Dominator { ambient: i32, fading: bool },
+    Dominator {
+        ambient: i32,
+        fading: bool,
+    },
 }
 
 enum Active {
@@ -163,19 +166,29 @@ pub(super) struct Powers {
 }
 
 impl Powers {
-    pub(super) fn shield_timers(&mut self, now: u32, side: u8, x: i32, y: i32, g: &super::strikes::StrikeGlobals) {
+    pub(super) fn shield_timers(
+        &mut self,
+        now: u32,
+        side: u8,
+        x: i32,
+        y: i32,
+        g: &super::strikes::StrikeGlobals,
+    ) {
         if g.force_blackout > 0 {
             self.blackout_pending.push((side, g.force_blackout));
         }
         if g.force_fade > 0 && g.force_fade < g.force_frames {
-            self.fade.push((now.saturating_add(g.force_frames - g.force_fade), side, x, y));
+            self.fade.push((
+                now.saturating_add(g.force_frames - g.force_fade),
+                side,
+                x,
+                y,
+            ));
         }
     }
 
     pub(super) fn is_warped(&self, id: u32, tick: u32) -> bool {
-        self.warped
-            .iter()
-            .any(|w| w.id == id && tick < w.until)
+        self.warped.iter().any(|w| w.id == id && tick < w.until)
     }
 
     /// Match-side shield / chrono-warp gate (tick-relative).
@@ -203,7 +216,13 @@ impl Powers {
     }
 
     pub(super) fn push_reveal(&mut self, side: u8, x: i32, y: i32, radius: i32, height: i32) {
-        self.reveals.push(Scan { side, x, y, radius, height });
+        self.reveals.push(Scan {
+            side,
+            x,
+            y,
+            radius,
+            height,
+        });
     }
 
     pub(super) fn drain_sight(&mut self) -> impl Iterator<Item = Scan> + '_ {
@@ -238,7 +257,12 @@ impl Powers {
         }
     }
 
-    pub(super) fn discharge_clouds(&mut self, battle: &mut Battle, rules: &Rules, weather: &WeatherGlobals) {
+    pub(super) fn discharge_clouds(
+        &mut self,
+        battle: &mut Battle,
+        rules: &Rules,
+        weather: &WeatherGlobals,
+    ) {
         for effect in &mut self.active {
             if let Active::Storm(storm) = effect {
                 storm.discharge(battle, rules, weather);
@@ -318,7 +342,9 @@ impl Powers {
         let tick = battle.tick_count();
         self.warped.retain(|w| tick < w.until);
         self.fade.retain(|&(until, side, x, y)| {
-            if until > tick { return true; }
+            if until > tick {
+                return true;
+            }
             battle.power_visual(side, x, y, rera21_sim::battle::PowerPhase::ShieldFading);
             false
         });
@@ -378,10 +404,12 @@ impl Powers {
                 Active::Shield(s) => ("shield", s.x, s.y, s.side),
                 Active::Dominator(d) => ("dominator", d.x, d.y, d.side),
                 Active::Mutate(m) => ("mutate", m.x, m.y, m.side),
-                Active::Reveal(r) if r.side == rera21_sim::battle::SIDE_PLAYER =>
-                    ("reveal", r.x, r.y, r.side),
-                Active::Spy(s) if s.side == rera21_sim::battle::SIDE_PLAYER =>
-                    ("spyplane", s.x, s.y, s.side),
+                Active::Reveal(r) if r.side == rera21_sim::battle::SIDE_PLAYER => {
+                    ("reveal", r.x, r.y, r.side)
+                }
+                Active::Spy(s) if s.side == rera21_sim::battle::SIDE_PLAYER => {
+                    ("spyplane", s.x, s.y, s.side)
+                }
                 Active::Reveal(_) | Active::Spy(_) => continue,
             };
             out.push(EffectView { kind, x, y, side });
@@ -392,8 +420,8 @@ impl Powers {
 
 #[cfg(test)]
 mod sky_tests {
-    use super::*;
     use super::super::weather::{LightningEffect, WeatherGlobals};
+    use super::*;
     use crate::rules::Rules;
     use rera21_sim::battle::Battle;
     use std::collections::BTreeMap;
@@ -436,10 +464,18 @@ mod sky_tests {
         let mut next = 10;
         for tick in 1..=426 {
             battle.tick();
-            powers.tick(&mut battle, &rules, &mut meta, &mut next, &globals,
-                &HashMap::new(), &Flights::default());
-            let mut voices = battle.combat_visuals().iter().filter_map(|e|
-                (e.kind == CombatVisualKind::Power(PowerPhase::ShieldFading)).then_some(e.side));
+            powers.tick(
+                &mut battle,
+                &rules,
+                &mut meta,
+                &mut next,
+                &globals,
+                &HashMap::new(),
+                &Flights::default(),
+            );
+            let mut voices = battle.combat_visuals().iter().filter_map(|e| {
+                (e.kind == CombatVisualKind::Power(PowerPhase::ShieldFading)).then_some(e.side)
+            });
             if tick == 425 {
                 assert_eq!(voices.next(), Some(0));
                 assert_eq!(voices.next(), Some(1));
@@ -493,8 +529,7 @@ pub(super) const CELL_3X3: [(i32, i32); 9] = [
 ];
 
 /// PsyDom::MindControlArea band → cumulative cell count (bands 0..=10).
-pub(super) const CAPTURE_BAND_COUNTS: [usize; 11] =
-    [1, 9, 21, 37, 61, 89, 121, 161, 205, 253, 309];
+pub(super) const CAPTURE_BAND_COUNTS: [usize; 11] = [1, 9, 21, 37, 61, 89, 121, 161, 205, 253, 309];
 
 /// Native cell-spread offsets (first 309 entries; band 10).
 pub(super) const NATIVE_SPREAD: [(i32, i32); 309] = include_spread();

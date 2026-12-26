@@ -2,22 +2,22 @@
 //! Integer grid only; no JSON, clocks, or floating point.
 
 mod abilities;
-pub mod damage_fire;
-pub mod smoke;
-pub mod houses;
 mod alert;
 mod barracks;
 mod bindings;
 mod body_frames;
+pub mod damage_fire;
+pub mod houses;
+pub mod smoke;
 pub use barracks::{BarracksDoor, BarracksExit, ExitRefusal, Trainee};
 pub use body_frames::BodyRates;
 mod buildup;
 mod control;
-#[cfg(test)]
-mod grapple_tests;
 mod demolition;
 mod detection;
 mod diplomacy;
+#[cfg(test)]
+mod grapple_tests;
 pub use diplomacy::TeamDestination;
 mod drive;
 pub use drive::WakeSample;
@@ -27,36 +27,36 @@ mod engineers;
 mod entry;
 mod events;
 mod factory_exit;
-mod hover;
 mod field;
 mod flow;
-mod formation;
 mod foot_move;
+mod formation;
 mod garrison;
-mod group;
 mod ground_fire;
+mod group;
+mod hover;
 pub use group::MemberAction;
-mod gattling;
 mod bridge_path;
+mod gattling;
 mod ground_path;
 pub use ground_path::{CellEdit, TerrainEdit};
 mod home_base;
 pub use home_base::{BaseSite, HomeBase, mean_cell};
+mod damage_response;
 mod idle;
 mod infantry_fire;
 mod infantry_scatter;
-mod damage_response;
 mod ingress;
-#[cfg(test)]
-mod movement;
 mod ivan;
 mod lift;
 mod maneuvers;
 mod mining;
 mod motion;
+#[cfg(test)]
+mod movement;
 pub use motion::bearing as map_bearing;
-mod jumpjet;
 mod air_traffic;
+mod jumpjet;
 
 /// Height in leptons at which a climbing airframe becomes an air target.
 pub const AIR_TARGET_HEIGHT: u32 = 2 * LEVEL_HEIGHT;
@@ -77,13 +77,13 @@ mod sailing;
 mod score;
 mod sinking;
 mod stamp;
-pub use stamp::SyncStamp;
-pub use sinking::SinkingHull;
 pub use score::ScoreEvent;
+pub use sinking::SinkingHull;
+pub use stamp::SyncStamp;
+mod buildable;
 mod sorties;
 mod stance;
 mod structures;
-mod buildable;
 pub use structures::{BaseRefresh, SiteAnswer};
 mod targeting;
 pub use targeting::SearchTraits;
@@ -95,12 +95,13 @@ mod turret;
 mod air_tests;
 
 pub use abilities::{
-    LaserProfile, LaserSplit, LaserTrace, PrismSupport,
-    AbilityBits, AbilityGlobals, ThreatGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
-    DisguiseKind, DisguiseState, HealthBand, MutationJob, OverpowerState, PowerCenter,
-    PoweredUnitState, Q16, RepairGlobals, RepairStatus, SurvivorPlan, UnitAbilityBind, VeteranLevel,
-    VeteranRate, VeteranRules, VeteranState,
+    AbilityBits, AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
+    DisguiseKind, DisguiseState, HealthBand, LaserProfile, LaserSplit, LaserTrace, MutationJob,
+    OverpowerState, PowerCenter, PoweredUnitState, PrismSupport, Q16, RepairGlobals, RepairStatus,
+    SurvivorPlan, ThreatGlobals, UnitAbilityBind, VeteranLevel, VeteranRate, VeteranRules,
+    VeteranState,
 };
+pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{
@@ -110,29 +111,31 @@ pub use detection::{RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
-    DeathSequence,
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
-    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, WallMaterial,
-    PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
+    DeathSequence, FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter,
+    GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, PowerupKind,
+    PowerupWeight, RadSite, RadiationRules, WallMaterial, overlay_ids,
 };
 pub use garrison::{FacilityCue, GarrisonCue, Quarters};
-pub use transport::GunnerMode;
 pub use gattling::{SpinProfile, SpinStage};
 pub use jumpjet::{InfantryFall, JumpjetProfile, WreckPose};
-pub use projectiles::{CrashPayload, FieldSpan, SonicSpan};
-pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
 pub use motion::loco::{
-    ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,
-    FLAG_BALLOON, FLAG_CRUSHER, FLAG_CRUSH_WALLS, FLAG_LANDABLE, FLAG_OMNI_CRUSHER, FLAG_ON_BRIDGE,
-    FLAG_STEP_PENDING, can_crush, cell_lepton_dist, chrono_delay, drive_accelerate,
+    ChronoRules, CrushProfile, CrushTarget, FLAG_BALLOON, FLAG_CRUSH_WALLS, FLAG_CRUSHER,
+    FLAG_LANDABLE, FLAG_OMNI_CRUSHER, FLAG_ON_BRIDGE, FLAG_STEP_PENDING, HoverRules, LocoStep,
+    LocomotorKind, MoveZone, can_crush, cell_lepton_dist, chrono_delay, drive_accelerate,
     hover_brake_distance, hover_rate,
 };
 pub use naval::NavalProfile;
-pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
-pub use projectiles::{DamageCue, FireSight, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold, slope_change};
+pub use projectiles::{
+    Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount, ImpactTiming,
+    InstantAim, MissileSample, RocketRules, RoundHold, slope_change,
+};
+pub use projectiles::{CrashPayload, FieldSpan, SonicSpan};
+pub use sailing::ShipRules;
 pub use sorties::AirLaunch;
 pub use stance::{DeploymentChange, DeploymentCue, InfantryDeploy, InfantryStance};
+pub use transport::GunnerMode;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -182,19 +185,37 @@ pub enum CombatVisualKind {
     /// Resolved pickup, after eligibility and award selection.
     CratePickup(PowerupKind),
     /// Announced when a live unit first observes its earned rank.
-    Promoted { elite: bool },
-    TurretMotion { turning: bool },
-    ControlTaken { previous_side: u8 },
+    Promoted {
+        elite: bool,
+    },
+    TurretMotion {
+        turning: bool,
+    },
+    ControlTaken {
+        previous_side: u8,
+    },
     ControlReleased,
     ControlOverload,
     /// A weapon returned hit points to this object.
     Restored,
     /// A hull made lethal contact without a weapon death sequence.
     Crushed,
-    InfantryDeath { code: u8, position: [i32; 3] },
-    InfantryDeathClip { code: u8, animation: u64, position: [i32; 3], sequence: DeathSequence },
+    InfantryDeath {
+        code: u8,
+        position: [i32; 3],
+    },
+    InfantryDeathClip {
+        code: u8,
+        animation: u64,
+        position: [i32; 3],
+        sequence: DeathSequence,
+    },
     /// The victim and the animation's future infantry can have different owners.
-    InfantryMutation { owner: u8, animation: u64, position: [i32; 3] },
+    InfantryMutation {
+        owner: u8,
+        animation: u64,
+        position: [i32; 3],
+    },
     AirborneInfantryDeath(InfantryFall),
     VehicleDeath,
     ShipSinking,
@@ -202,9 +223,13 @@ pub enum CombatVisualKind {
     CrashStarted,
     CrashImpact,
     /// The wreck outlives its selection, mission and roster entry.
-    AirLoss { type_key: u16 },
+    AirLoss {
+        type_key: u16,
+    },
     /// Touchdown after the combatant and its metadata have been retired.
-    WreckImpact { type_key: u16 },
+    WreckImpact {
+        type_key: u16,
+    },
     /// One puff of the trail behind a falling aircraft.
     WreckSmoke([i32; 3]),
     /// A projectile can eject fragments without destroying its target.
@@ -214,16 +239,31 @@ pub enum CombatVisualKind {
     ChargeAttached,
     BridgeBlast,
     /// Loop changes belong to simulation steps, including steps between draws.
-    RotaryReport { stage: Option<u8>, elite: bool },
-    BunkerWalls { raised: bool, vehicle: u32 },
-    ReactorTransfer { entering: bool, x: i32, y: i32 },
+    RotaryReport {
+        stage: Option<u8>,
+        elite: bool,
+    },
+    BunkerWalls {
+        raised: bool,
+        vehicle: u32,
+    },
+    ReactorTransfer {
+        entering: bool,
+        x: i32,
+        y: i32,
+    },
     WarpOut([i32; 3]),
     /// Position takes effect immediately. A direct sphere placement
     /// reaches the arrival-ring phase on the next visit.
-    WarpArrival { position: [i32; 3], defer_ring: bool },
+    WarpArrival {
+        position: [i32; 3],
+        defer_ring: bool,
+    },
     WarpAway,
     ChronoSparkle([i32; 3]),
-    ChronoBlast { destination: bool },
+    ChronoBlast {
+        destination: bool,
+    },
     Power(PowerPhase),
 }
 
@@ -245,12 +285,33 @@ enum LossCause {
 /// edge so a batched step cannot skip it or play the start animation again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerPhase {
-    Curtain, Shield, ShieldFading, Reveal, SpyCamera, Mutate, IonBlast(u64), DominatorRise, DominatorStrike,
-    StormApproaching, StormStart,
-    StormCloud { variant: u16, lift: u16, animation: u64 },
-    StormBolt { variant: Option<u16>, sound: Option<u16>, animation: u64 },
-    StormImpact { animation: u64 },
-    MissileLaunch, WarheadIntro, Warhead,
+    Curtain,
+    Shield,
+    ShieldFading,
+    Reveal,
+    SpyCamera,
+    Mutate,
+    IonBlast(u64),
+    DominatorRise,
+    DominatorStrike,
+    StormApproaching,
+    StormStart,
+    StormCloud {
+        variant: u16,
+        lift: u16,
+        animation: u64,
+    },
+    StormBolt {
+        variant: Option<u16>,
+        sound: Option<u16>,
+        animation: u64,
+    },
+    StormImpact {
+        animation: u64,
+    },
+    MissileLaunch,
+    WarheadIntro,
+    Warhead,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -390,7 +451,9 @@ fn select_weapon_pref<'a>(
     pref: naval::WeaponSlotPref,
     promoted: bool,
 ) -> Option<(u8, WeaponRef<'a>)> {
-    select_slot(spec, pref, promoted, |weapon| weapon_can_hit(weapon, air, armor))
+    select_slot(spec, pref, promoted, |weapon| {
+        weapon_can_hit(weapon, air, armor)
+    })
 }
 
 fn select_slot<'a>(
@@ -450,7 +513,10 @@ pub enum ShotContact {
     #[default]
     Fired,
     /// Preserve the intended cell for visibility checks when the arc ends elsewhere.
-    Redirected { intended_x: i32, intended_y: i32 },
+    Redirected {
+        intended_x: i32,
+        intended_y: i32,
+    },
     Impact,
     Water,
     Nullified,
@@ -546,19 +612,35 @@ pub fn default_hp(kind: u8) -> i32 {
 pub enum OrderTarget {
     /// A friendly interaction, including entry into a neutral or hostile object.
     /// The navigation cell may be outside the target's footprint.
-    Approach { target: u32 },
-    Move { x: i32, y: i32 },
-    Attack { target: u32 },
-    AttackGround { x: i32, y: i32 },
+    Approach {
+        target: u32,
+    },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Attack {
+        target: u32,
+    },
+    AttackGround {
+        x: i32,
+        y: i32,
+    },
     /// A repair weapon follows the firing line without granting hostile orders.
-    Repair { target: u32 },
+    Repair {
+        target: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Order {
     Idle,
     /// The vehicle still owns its cell. Team scripts poll the action themselves.
-    Unfold { side: u8, facing: u8, scripted: bool },
+    Unfold {
+        side: u8,
+        facing: u8,
+        scripted: bool,
+    },
     /// Repeated deployment visits, independent of the weapon's reload.
     AreaUnload,
     Move {
@@ -566,14 +648,20 @@ enum Order {
         y: i32,
     },
     /// A live scenery target expires on destruction. Empty ground keeps firing.
-    AttackGround { x: i32, y: i32, scenery: bool },
+    AttackGround {
+        x: i32,
+        y: i32,
+        scenery: bool,
+    },
     /// Manual or scripted attack: may chase out of current weapon range.
     Attack {
         target: u32,
     },
     /// A restorative weapon follows a friendly contact. It cannot turn into a
     /// hostile attack when the gunner leaves or the target changes sides.
-    Repair { target: u32 },
+    Repair {
+        target: u32,
+    },
     /// Auto hold-fire / local counter only ([`Battle::base_defense`], local retaliate).
     /// Never chases; clears when the target leaves weapon range.
     Guard {
@@ -1208,7 +1296,9 @@ impl Battle {
         let n = self.combat_wounds().len();
         for i in start..n {
             let (vid, _, _, _, _, damage) = self.combat_wounds()[i];
-            if vid != 0 && let Some(ui) = self.index_of(vid) {
+            if vid != 0
+                && let Some(ui) = self.index_of(vid)
+            {
                 self.abilities_on_wound(ui, damage);
             }
         }
@@ -1422,7 +1512,12 @@ impl Battle {
     }
 
     /// Preserve the originating type across a committed form change.
-    pub fn configure_catalog_unit(&mut self, id: u32, index: Option<u16>, mut spec: UnitSpec) -> bool {
+    pub fn configure_catalog_unit(
+        &mut self,
+        id: u32,
+        index: Option<u16>,
+        mut spec: UnitSpec,
+    ) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
@@ -1521,7 +1616,9 @@ impl Battle {
         }
         self.order_bank.next_activation = 1;
         for &(id, _) in placements {
-            if let Some(i) = self.index_of(id) && self.agents[i].activation == 0 {
+            if let Some(i) = self.index_of(id)
+                && self.agents[i].activation == 0
+            {
                 self.activate_object(i);
             }
         }
@@ -1671,7 +1768,11 @@ impl Battle {
     }
 
     fn finish_fall(
-        &mut self, ui: usize, infantry_code: u8, source: u8, cause: LossCause,
+        &mut self,
+        ui: usize,
+        infantry_code: u8,
+        source: u8,
+        cause: LossCause,
         pieces: Option<crate::combat::debris::Loss>,
     ) {
         if let Some(fall) = self.begin_infantry_fall(ui) {
@@ -1705,15 +1806,28 @@ impl Battle {
                     let u = self.units[ui];
                     let slot = self.unit_sub_cell(u.id).unwrap_or(0);
                     let deck = self.unit_on_bridge(u.id);
-                    let animation = self.admit_animation(self.abilities.mutation.anim_duration.saturating_sub(1));
+                    let animation = self
+                        .admit_animation(self.abilities.mutation.anim_duration.saturating_sub(1));
                     self.abilities.mutation.enqueue_mutation(
                         self.tick, u.id, animation, source, u.x, u.y, slot, deck, true,
                     );
-                    CombatVisualKind::InfantryMutation { owner: source, animation, position }
+                    CombatVisualKind::InfantryMutation {
+                        owner: source,
+                        animation,
+                        position,
+                    }
                 } else if let Some((animation, sequence)) = clip {
-                    CombatVisualKind::InfantryDeathClip { code: infantry_code, animation, position, sequence }
+                    CombatVisualKind::InfantryDeathClip {
+                        code: infantry_code,
+                        animation,
+                        position,
+                        sequence,
+                    }
                 } else {
-                    CombatVisualKind::InfantryDeath { code: infantry_code, position }
+                    CombatVisualKind::InfantryDeath {
+                        code: infantry_code,
+                        position,
+                    }
                 };
                 self.emit_surface_loss(ui, kind, position, deck);
             }
@@ -1725,7 +1839,12 @@ impl Battle {
                         if agent.naval.rocket_key != 0 && type_key != 0 {
                             let position = self.object_center_256(ui);
                             self.admit_loss_at(type_key, self.units[ui], position);
-                            self.emit_surface_loss(ui, CombatVisualKind::AirLoss { type_key }, position, false);
+                            self.emit_surface_loss(
+                                ui,
+                                CombatVisualKind::AirLoss { type_key },
+                                position,
+                                false,
+                            );
                         }
                         return;
                     }
@@ -1771,7 +1890,13 @@ impl Battle {
         }
     }
 
-    fn emit_surface_loss(&mut self, ui: usize, kind: CombatVisualKind, [x, y, _]: [i32; 3], deck: bool) {
+    fn emit_surface_loss(
+        &mut self,
+        ui: usize,
+        kind: CombatVisualKind,
+        [x, y, _]: [i32; 3],
+        deck: bool,
+    ) {
         let mut unit = self.units[ui];
         unit.x = (x + 128).div_euclid(256);
         unit.y = (y + 128).div_euclid(256);
@@ -1781,7 +1906,11 @@ impl Battle {
     fn emit_visual(&mut self, ui: usize, kind: CombatVisualKind) {
         let mut unit = self.units[ui];
         if let CombatVisualKind::WarpOut([x, y, _])
-            | CombatVisualKind::WarpArrival { position: [x, y, _], .. } = kind {
+        | CombatVisualKind::WarpArrival {
+            position: [x, y, _],
+            ..
+        } = kind
+        {
             unit.x = (x + 128).div_euclid(256);
             unit.y = (y + 128).div_euclid(256);
         }
@@ -1789,7 +1918,8 @@ impl Battle {
     }
 
     fn emit_visual_at(&mut self, unit: Unit, on_deck: bool, mut kind: CombatVisualKind) {
-        let deck = self.terrain_grid()
+        let deck = self
+            .terrain_grid()
             .and_then(|grid| grid.get(unit.x, unit.y))
             .filter(|cell| {
                 if !cell.has_bridge() {
@@ -1834,7 +1964,11 @@ impl Battle {
 
     pub fn mineral_priority(&mut self, renewal: bool) -> i32 {
         let word = self.scenario_rng.next_u32() as i32;
-        let delay = if renewal { (word % 50).abs() } else { word.wrapping_abs() % 50 };
+        let delay = if renewal {
+            (word % 50).abs()
+        } else {
+            word.wrapping_abs() % 50
+        };
         (self.tick as i32).wrapping_add(delay)
     }
 
@@ -1885,13 +2019,19 @@ impl Battle {
             mix((u32::from(a.move_cooldown) << 16) | u32::from(a.cooldown));
             let words = match a.order {
                 Order::Idle => [0, 0, 0],
-                Order::Unfold { side, facing, scripted } => [
+                Order::Unfold {
+                    side,
+                    facing,
+                    scripted,
+                } => [
                     1,
                     (u32::from(side) << 8) | u32::from(facing),
                     u32::from(scripted),
                 ],
                 Order::Move { x, y } => [2, x as u32, y as u32],
-                Order::AttackGround { x, y, scenery } => [if scenery { 8 } else { 3 }, x as u32, y as u32],
+                Order::AttackGround { x, y, scenery } => {
+                    [if scenery { 8 } else { 3 }, x as u32, y as u32]
+                }
                 Order::Attack { target } => [4, target, 0],
                 Order::Repair { target } => [5, target, 0],
                 Order::Guard { target } => [6, target, 0],
@@ -1920,7 +2060,13 @@ impl Battle {
 
     /// A single-unit caller can use the result to attach effects only to an admitted move.
     /// Ordinary moves additionally carry the selection order for formation ties.
-    fn move_mobile_group(&mut self, ids: &[u32], x: i32, y: i32, selection: Option<&[u32]>) -> bool {
+    fn move_mobile_group(
+        &mut self,
+        ids: &[u32],
+        x: i32,
+        y: i32,
+        selection: Option<&[u32]>,
+    ) -> bool {
         if self.winner.is_some() {
             return false;
         }
@@ -1935,8 +2081,10 @@ impl Battle {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i) && self.accepts_move_destination(i)
-                    && !self.chrono_frozen(i) && !self.deployment_blocks_move(i)
+                if self.player_controls_at(i)
+                    && self.accepts_move_destination(i)
+                    && !self.chrono_frozen(i)
+                    && !self.deployment_blocks_move(i)
                 {
                     self.order_ids.push(id);
                 }
@@ -1972,13 +2120,19 @@ impl Battle {
 
     /// Same ownership, weapon and target gates as an immediate player attack.
     pub fn can_player_attack(&self, ids: &[u32], target: u32) -> bool {
-        let Some(ti) = self.index_of(target) else { return false; };
-        self.winner.is_none() && self.units[ti].hp > 0
-            && ids.iter().any(|&id| self.index_of(id).is_some_and(|i| {
-                self.player_controls_at(i) && self.hostile_contact(i, ti)
-                    && self.agents[i].motion.bridge_fall == 0
-                    && self.accepts_player_attack(i, ti)
-            }))
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        self.winner.is_none()
+            && self.units[ti].hp > 0
+            && ids.iter().any(|&id| {
+                self.index_of(id).is_some_and(|i| {
+                    self.player_controls_at(i)
+                        && self.hostile_contact(i, ti)
+                        && self.agents[i].motion.bridge_fall == 0
+                        && self.accepts_player_attack(i, ti)
+                })
+            })
     }
 
     /// Issue an attack for living player units. Ignores enemy IDs and invalid targets.
@@ -1995,7 +2149,8 @@ impl Battle {
         }
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i) && self.agents[i].motion.bridge_fall == 0
+                if self.player_controls_at(i)
+                    && self.agents[i].motion.bridge_fall == 0
                     && self.hostile_contact(i, ti)
                 {
                     self.order_ids.push(id);
@@ -2042,7 +2197,8 @@ impl Battle {
             self.agents[i].scan.visit = self.tick.saturating_add(1);
         }
         let agent = &mut self.agents[i];
-        if agent.wing_slots != 0 && agent.order != order
+        if agent.wing_slots != 0
+            && agent.order != order
             && matches!(order, Order::Attack { .. } | Order::AttackGround { .. })
         {
             agent.wing_command = sorties::WingCommand::Queued;
@@ -2152,9 +2308,7 @@ impl Battle {
     ///
     /// Campaign script moves may leave the playable mask (`path_outside`); skirmish
     /// AI moves keep the gated formation / path rules when a mask is bound.
-    fn issue_side_move(
-        &mut self, side: u8, ids: &[u32], x: i32, y: i32, source: MoveSource,
-    ) {
+    fn issue_side_move(&mut self, side: u8, ids: &[u32], x: i32, y: i32, source: MoveSource) {
         if x == i32::MIN || y == i32::MIN || x == i32::MAX || y == i32::MAX {
             return;
         }
@@ -2211,7 +2365,9 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return;
         }
-        let Some(ti) = self.index_of(target) else { return };
+        let Some(ti) = self.index_of(target) else {
+            return;
+        };
         if self.units[ti].hp <= 0 {
             return;
         }
@@ -2315,7 +2471,8 @@ impl Battle {
         let (Some(i), Some(t)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.player_controls_at(i) && self.units[t].hp > 0
+        self.player_controls_at(i)
+            && self.units[t].hp > 0
             && (self.c4_pair(i, t) || self.sabotage_weapon(i, t))
     }
 
@@ -2333,14 +2490,23 @@ impl Battle {
             return None;
         }
         match self.agents[i].order {
-            Order::Move { .. } if matches!(self.agents[i].maneuver,
-                maneuvers::Maneuver::GuardMove | maneuvers::Maneuver::C4Retreat { .. }) => None,
-            Order::Attack { .. } if self.agents[i].maneuver == maneuvers::Maneuver::C4Planted => None,
+            Order::Move { .. }
+                if matches!(
+                    self.agents[i].maneuver,
+                    maneuvers::Maneuver::GuardMove | maneuvers::Maneuver::C4Retreat { .. }
+                ) =>
+            {
+                None
+            }
+            Order::Attack { .. } if self.agents[i].maneuver == maneuvers::Maneuver::C4Planted => {
+                None
+            }
             Order::Move { x, y } => Some(OrderTarget::Move { x, y }),
             Order::AttackGround { x, y, .. } => Some(OrderTarget::AttackGround { x, y }),
             Order::Repair { target } => {
                 let ti = self.index_of(target)?;
-                self.repair_weapon(i, ti).map(|_| OrderTarget::Repair { target })
+                self.repair_weapon(i, ti)
+                    .map(|_| OrderTarget::Repair { target })
             }
             Order::Attack { target } => {
                 let ti = self.index_of(target)?;
@@ -2364,7 +2530,8 @@ impl Battle {
             return None;
         }
         let a = &self.agents[i];
-        a.engineer_target.or(a.garrison_target)
+        a.engineer_target
+            .or(a.garrison_target)
             .or_else(|| self.boarding_destination(id))
             .or_else(|| self.entry_destination(id))
     }
@@ -2383,7 +2550,9 @@ impl Battle {
     /// Exploration comes from the previous completed world step. Camera,
     /// selection and interpolation never participate in target acquisition.
     pub fn tick_with_sight(
-        &mut self, explored: &dyn Fn(u8, i32, i32) -> bool, apply: impl FnOnce(&mut Self),
+        &mut self,
+        explored: &dyn Fn(u8, i32, i32) -> bool,
+        apply: impl FnOnce(&mut Self),
     ) {
         if self.winner.is_none() {
             let frame = self.tick;
@@ -2469,8 +2638,10 @@ impl Battle {
             let side = self.units[ui].side;
             // A campaign house can operate its own defenses while sharing
             // the allied display side. Unowned scenery stays passive.
-            let house_defense = self.campaign && side == SIDE_ALLY
-                && self.units[ui].kind == KIND_BASE && self.controlling_house(ui).is_some();
+            let house_defense = self.campaign
+                && side == SIDE_ALLY
+                && self.units[ui].kind == KIND_BASE
+                && self.controlling_house(ui).is_some();
             if !self.is_combatant(side) && !house_defense {
                 continue;
             }
@@ -2674,7 +2845,9 @@ impl Battle {
     fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
         for ui in movers {
             if core::mem::take(&mut self.agents[ui].walk_visited)
-                || self.units[ui].hp <= 0 || self.offline_at(ui) || self.chrono_frozen(ui)
+                || self.units[ui].hp <= 0
+                || self.offline_at(ui)
+                || self.chrono_frozen(ui)
                 || self.missed_contact_visit(self.units[ui].id)
             {
                 continue;
@@ -2710,7 +2883,8 @@ impl Battle {
                 continue;
             }
             let exit = self.advance_drive_path(ui);
-            if self.waiting_for_drive_turn(ui) || self.agents[ui].move_cooldown > 0
+            if self.waiting_for_drive_turn(ui)
+                || self.agents[ui].move_cooldown > 0
                 || (self.tick != 0 && self.agents[ui].motion.walk_arrival == self.tick)
             {
                 continue;
@@ -2753,14 +2927,17 @@ impl Battle {
                     }
                     if !guard && self.c4_pair(ui, ti) {
                         // Explicit sabotage uses its own entry route, independent of weapon range.
-                        let Some(goal) = self.c4_goal(ui, ti) else { continue };
+                        let Some(goal) = self.c4_goal(ui, ti) else {
+                            continue;
+                        };
                         // Only the successful nearby scatter processes its
                         // new destination immediately. Later strides and
                         // directed scatters use normal movement admission.
                         immediate_walk = matches!(
                             self.agents[ui].maneuver,
                             maneuvers::Maneuver::C4Retreat {
-                                leg: maneuvers::C4Leg::Sabotage, ..
+                                leg: maneuvers::C4Leg::Sabotage,
+                                ..
                             }
                         );
                         Some(goal)
@@ -2780,9 +2957,7 @@ impl Battle {
                         }
                     } else {
                         // Mind-control / team flip: drop chase when the target is no longer hostile.
-                        if !self.combat_may_target(ui, ti)
-                            && !self.directed_fire(ui, ti)
-                        {
+                        if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
                             self.agents[ui].order = Order::Idle;
                             continue;
                         }
@@ -2812,7 +2987,8 @@ impl Battle {
                         let patrol = guard && self.is_area_watch(ui) && !braced;
                         // A vehicle on passive watch checks reach at the next
                         // search. It can keep tracking without chasing or firing.
-                        if guard && !patrol && self.targeting_delay != 0 && self.is_ground_drive(ui) {
+                        if guard && !patrol && self.targeting_delay != 0 && self.is_ground_drive(ui)
+                        {
                             continue;
                         }
                         if !guard && braced && self.can_pack_for_mission(ui) {
@@ -2825,7 +3001,9 @@ impl Battle {
                             self.agents[ui].order = Order::Idle;
                             continue;
                         } else if self.timed_ground_hunter(ui) {
-                            self.agents[ui].firing_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
+                            self.agents[ui]
+                                .firing_goal
+                                .map(|(x, y)| (i32::from(x), i32::from(y)))
                         } else {
                             self.ordered_firing_destination(ui, ti)
                         }
@@ -2839,7 +3017,11 @@ impl Battle {
                     }
                     self.ground_firing_destination(ui, x, y)
                 }
-                Order::Unfold { side, facing, scripted } => {
+                Order::Unfold {
+                    side,
+                    facing,
+                    scripted,
+                } => {
                     if self.units[ui].side != side || self.is_controlled(self.units[ui].id) {
                         self.agents[ui].order = Order::Idle;
                     } else if !scripted {
@@ -2858,7 +3040,10 @@ impl Battle {
             let uy = self.units[ui].y;
             if ux == gx && uy == gy {
                 if matches!(self.agents[ui].order, Order::Move { .. })
-                    && !matches!(self.agents[ui].maneuver, maneuvers::Maneuver::C4Retreat { .. })
+                    && !matches!(
+                        self.agents[ui].maneuver,
+                        maneuvers::Maneuver::C4Retreat { .. }
+                    )
                 {
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
@@ -2901,8 +3086,12 @@ impl Battle {
                 if boarding_deck.is_some() {
                     return (Some((gx, gy)), false);
                 }
-                if let Some(step) = station { return (Some(step), false); }
-                if let Some(step) = exit { return (Some(step), false); }
+                if let Some(step) = station {
+                    return (Some(step), false);
+                }
+                if let Some(step) = exit {
+                    return (Some(step), false);
+                }
                 if let Some(target) = b.agents[ui].facility_ingress {
                     return b.facility_step(ui, target);
                 }
@@ -2924,13 +3113,23 @@ impl Battle {
                     && self.agents[ui].mobility != MOBILITY_FLY;
                 // Only a ground path produces an arrival layer. Direct doorway
                 // and aircraft steps must never inherit another mover's result.
-                let on_bridge = boarding_deck.unwrap_or_else(|| !entering && exit.is_none() && station.is_none()
-                    && self.agents[ui].mobility != MOBILITY_FLY
-                    && self.last_path_on_bridge()
-                    && self.terrain_grid().and_then(|g| g.get(nx, ny)).is_some_and(|c| c.has_bridge()));
-                let ordinary = !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
+                let on_bridge = boarding_deck.unwrap_or_else(|| {
+                    !entering
+                        && exit.is_none()
+                        && station.is_none()
+                        && self.agents[ui].mobility != MOBILITY_FLY
+                        && self.last_path_on_bridge()
+                        && self
+                            .terrain_grid()
+                            .and_then(|g| g.get(nx, ny))
+                            .is_some_and(|c| c.has_bridge())
+                });
+                let ordinary =
+                    !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
                 let walk = if self.is_walking_infantry(ui) {
-                    let Some(leg) = self.walking_leg(ui, (nx, ny), on_bridge, boarding_deck.is_some()) else {
+                    let Some(leg) =
+                        self.walking_leg(ui, (nx, ny), on_bridge, boarding_deck.is_some())
+                    else {
                         continue;
                     };
                     Some(leg)
@@ -2939,7 +3138,9 @@ impl Battle {
                 };
                 // Both edges of a rolling turn can enter a prize cell. The
                 // walker must also have obtained an actual landing spot.
-                if (ordinary || exit.is_some()) && !on_bridge && self.agents[ui].mobility != MOBILITY_FLY
+                if (ordinary || exit.is_some())
+                    && !on_bridge
+                    && self.agents[ui].mobility != MOBILITY_FLY
                     && self.crate_stops_stride(ui, nx, ny)
                 {
                     let motion = &mut self.agents[ui].motion;
@@ -2960,7 +3161,8 @@ impl Battle {
                 if let (Some(f), Some(t)) = (from, to) {
                     let mode = self.agents[ui].mobility;
                     let mark = (ui as u32).saturating_add(1);
-                    if f != t && self.units[ui].kind == KIND_TANK
+                    if f != t
+                        && self.units[ui].kind == KIND_TANK
                         && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
                     {
                         self.agents[ui].ground_handoff = true;
@@ -2969,8 +3171,12 @@ impl Battle {
                         }
                     }
                     let upper = on_bridge && self.high_deck_at(t);
-                    let crush = !infantry && mode != MOBILITY_FLY && !entering && exit.is_none()
-                        && self.deck_mark(t, upper) != 0 && self.can_crush_cell(ui, t, upper);
+                    let crush = !infantry
+                        && mode != MOBILITY_FLY
+                        && !entering
+                        && exit.is_none()
+                        && self.deck_mark(t, upper) != 0
+                        && self.can_crush_cell(ui, t, upper);
                     let wall = wall_leg && self.can_crush_wall_at(ui, nx, ny);
                     self.agents[ui].motion.crush_layer = (crush || wall).then_some(upper);
                     self.occ_vacate_ground(f, mode, mark);
@@ -2979,15 +3185,21 @@ impl Battle {
                         // sub-cell is reserved during the last walking stride.
                     } else if upper {
                         let deck = self.deck_traffic.entry(t).or_default();
-                        if crush { deck.covered = deck.id; }
+                        if crush {
+                            deck.covered = deck.id;
+                        }
                         deck.id = uid;
                     } else {
                         let cur = self.layer_mark(t, mode);
-                        let soft_inf =
-                            cur != 0 && cur != mark && infantry && self.mark_is_living_infantry(cur);
+                        let soft_inf = cur != 0
+                            && cur != mark
+                            && infantry
+                            && self.mark_is_living_infantry(cur);
                         let soft_shelter =
                             cur != 0 && cur != mark && self.building_ingress_covers_mark(ui, cur);
-                        let driveway = cur != 0 && cur != mark && !infantry
+                        let driveway = cur != 0
+                            && cur != mark
+                            && !infantry
                             && self.vehicle_lane((cur - 1) as usize, t, uid);
                         if crush || soft_inf || soft_shelter || driveway {
                             // Keep prior infantry / target shelter under cover.
@@ -3015,21 +3227,23 @@ impl Battle {
                     self.consume_ground_step(ui);
                 }
                 self.agents[ui].move_cooldown = match walk {
-                    Some(leg) => {
-                        self.commit_walk(ui, leg, immediate_walk, (nx, ny) != (gx, gy))
-                    }
+                    Some(leg) => self.commit_walk(ui, leg, immediate_walk, (nx, ny) != (gx, gy)),
                     None => self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting),
                 };
                 if self.agents[ui].motion.wall_crossing {
                     self.check_wall_crossing(ui);
                 }
-                if self.agents[ui].motion.crush_layer.is_some() && self.agents[ui].move_cooldown == 0 {
+                if self.agents[ui].motion.crush_layer.is_some()
+                    && self.agents[ui].move_cooldown == 0
+                {
                     self.arrive_crush_stride(ui);
                 }
                 if !self.has_hover_travel(ui)
                     && !self.agents[ui].motion.sail.underway()
-                    && !matches!(self.agents[ui].maneuver,
-                        maneuvers::Maneuver::C4Retreat { .. } | maneuvers::Maneuver::WalkMove)
+                    && !matches!(
+                        self.agents[ui].maneuver,
+                        maneuvers::Maneuver::C4Retreat { .. } | maneuvers::Maneuver::WalkMove
+                    )
                     && matches!(self.agents[ui].order, Order::Move { x, y } if x == nx && y == ny)
                 {
                     self.agents[ui].order = Order::Idle;
@@ -3058,7 +3272,11 @@ impl Battle {
                 if driving && self.wait_for_friendly_traffic(ui, gx, gy) {
                     continue;
                 }
-                let near = if driving { self.drive_can_settle(ui, gx, gy) } else { dist <= 4 };
+                let near = if driving {
+                    self.drive_can_settle(ui, gx, gy)
+                } else {
+                    dist <= 4
+                };
                 // Near plain Move sealed by unit formation: retarget to a better
                 // reachable empty cell so the next tick uses ordinary pathing.
                 // Terrain seals / already-on-open yield None and fall through.
@@ -3082,12 +3300,22 @@ impl Battle {
 
     /// Only uninterrupted aim on the same target advances the action.
     /// The combat pass takes the prior request before testing eligibility.
-    fn infantry_release_ready(&mut self, ui: usize, target: u32, prior: (u32, u32), delay: u16) -> bool {
+    fn infantry_release_ready(
+        &mut self,
+        ui: usize,
+        target: u32,
+        prior: (u32, u32),
+        delay: u16,
+    ) -> bool {
         Self::infantry_fireup_ready(&mut self.agents[ui].scan, self.tick, target, prior, delay)
     }
 
     fn infantry_fireup_ready(
-        scan: &mut targeting::PassiveScan, tick: u32, target: u32, prior: (u32, u32), delay: u16,
+        scan: &mut targeting::PassiveScan,
+        tick: u32,
+        target: u32,
+        prior: (u32, u32),
+        delay: u16,
     ) -> bool {
         let due = if prior.0 == target && prior.1 >= tick {
             prior.1
@@ -3151,12 +3379,16 @@ impl Battle {
         // A lost target, disabled unit or failed aim check interrupts the action.
         let (previous_action, previous_slot) = if self.units[ui].kind == KIND_INFANTRY {
             let scan = &mut self.agents[ui].scan;
-            let action = (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at));
+            let action = (
+                core::mem::take(&mut scan.firing_at_id),
+                core::mem::take(&mut scan.fire_at),
+            );
             (action, scan.discharge_slot.take())
         } else {
             ((0, 0), None)
         };
-        if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0
+        if self.units[ui].hp <= 0
+            || self.agents[ui].motion.bridge_fall != 0
             || self.parachuting_at(ui)
         {
             return;
@@ -3167,7 +3399,8 @@ impl Battle {
         if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
             return;
         }
-        if self.agents[ui].stance.is_some() && self.transitioning_on_foot(ui)
+        if self.agents[ui].stance.is_some()
+            && self.transitioning_on_foot(ui)
             && !(self.is_braced(ui) && matches!(self.agents[ui].order, Order::Guard { .. }))
         {
             return;
@@ -3185,7 +3418,8 @@ impl Battle {
         if self.factory_delivering(ui) {
             return;
         }
-        let flight_infantry = self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
+        let flight_infantry =
+            self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
         if core::mem::take(&mut self.agents[ui].area_pending) {
             if self.agents[ui].cooldown == 0 && self.agents[ui].area_slot.is_some() {
                 let u = self.units[ui];
@@ -3216,7 +3450,10 @@ impl Battle {
         // Sustained actions own one live channel. Re-firing creates duplicate
         // effects and a second projectile while the first is still tracking.
         if self.holding_magnet(self.units[ui].id, target)
-            || self.drain_links().any(|link| link == (self.units[ui].id, target)) {
+            || self
+                .drain_links()
+                .any(|link| link == (self.units[ui].id, target))
+        {
             return;
         }
         // Restorative fire has an independent relation and ammunition gate.
@@ -3239,8 +3476,10 @@ impl Battle {
             if !self.charge_action_ready(ui, ti) {
                 self.clear_maneuver(ui);
                 self.release_weapon_contact(ui);
-            } else if self.agents[ui].cooldown == 0 && self.ivan_in_range(ui, ti)
-                && self.turret_may_fire(ui, ti) && self.body_may_fire(ui, ti)
+            } else if self.agents[ui].cooldown == 0
+                && self.ivan_in_range(ui, ti)
+                && self.turret_may_fire(ui, ti)
+                && self.body_may_fire(ui, ti)
             {
                 if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
                     let rof = weapon.rof;
@@ -3319,7 +3558,8 @@ impl Battle {
             {
                 return;
             }
-            if self.units[ui].kind == KIND_INFANTRY && !flight_infantry
+            if self.units[ui].kind == KIND_INFANTRY
+                && !flight_infantry
                 && self.agents[ui].mobility != MOBILITY_FLY
                 && !self.ground_infantry_ready(ui, target, slot, previous_action, previous_slot)
             {
@@ -3343,7 +3583,11 @@ impl Battle {
         for s in prior..n {
             // A support pulse already consumed its slot in the charge pass.
             // Preserve it without treating the friendly tower as a target.
-            if self.shot_buf[s].effect.laser.is_some_and(|ray| ray.support_height.is_some()) {
+            if self.shot_buf[s]
+                .effect
+                .laser
+                .is_some_and(|ray| ray.support_height.is_some())
+            {
                 if w != s {
                     self.shot_buf[w] = self.shot_buf[s];
                 }
@@ -3381,8 +3625,10 @@ impl Battle {
             let Some(ti) = self.index_of(to_id) else {
                 continue;
             };
-            if self.units[ai].hp <= 0 || self.units[ti].hp <= 0
-                || self.agents[ai].motion.bridge_fall != 0 || self.agents[ti].motion.bridge_fall != 0
+            if self.units[ai].hp <= 0
+                || self.units[ti].hp <= 0
+                || self.agents[ai].motion.bridge_fall != 0
+                || self.agents[ti].motion.bridge_fall != 0
             {
                 continue;
             }
@@ -3486,7 +3732,9 @@ impl Battle {
         // notification. Include buildings waiting for their guard visit.
         self.target_watch_ready = false;
         for a in &mut self.agents {
-            let Some(target) = a.scan.tracking(a.order) else { continue };
+            let Some(target) = a.scan.tracking(a.order) else {
+                continue;
+            };
             if self.units.binary_search_by_key(&target, |u| u.id).is_err() {
                 a.order = Order::Idle;
                 if self.targeting_delay != 0 {
@@ -3546,23 +3794,38 @@ impl Battle {
         // A cell passed over by one class may be open to the next. Keep a
         // monotone cursor per terrain capability and layer, sharing claims.
         const WALL_PROFILES: usize = crate::map::terrain::WallPass::All as usize + 1;
-        const PROFILES: usize = (crate::map::terrain::SpeedClass::Winged as usize + 1) * 2 * WALL_PROFILES;
-        let mut rings: [Option<rings::Rings>; 5 * PROFILES + 1] = [const { None }; 5 * PROFILES + 1];
+        const PROFILES: usize =
+            (crate::map::terrain::SpeedClass::Winged as usize + 1) * 2 * WALL_PROFILES;
+        let mut rings: [Option<rings::Rings>; 5 * PROFILES + 1] =
+            [const { None }; 5 * PROFILES + 1];
         let detailed = self.terrain_grid().is_some();
-        let high_goal = self.cell_index(x, y).is_some_and(|cell| self.high_deck_at(cell));
+        let high_goal = self
+            .cell_index(x, y)
+            .is_some_and(|cell| self.high_deck_at(cell));
         for (n, &id) in self.order_ids.iter().enumerate() {
             let ui = self.index_of(id);
             let mode = ui
-                .map(|i| if self.agents[i].motion.jet != 0 { MOBILITY_FLY } else { self.agents[i].mobility })
+                .map(|i| {
+                    if self.agents[i].motion.jet != 0 {
+                        MOBILITY_FLY
+                    } else {
+                        self.agents[i].mobility
+                    }
+                })
                 .unwrap_or(MOBILITY_LAND);
             let air = mode == MOBILITY_FLY;
-            let mover = ui.filter(|_| detailed && !air)
+            let mover = ui
+                .filter(|_| detailed && !air)
                 .map(|i| (i, self.ground_mover_at(id, mode, Some(i))));
             let profile = mover.map_or(0, |(_, m)| {
-                (m.speed as usize * 2 + m.infantry as usize) * WALL_PROFILES + m.crush_walls as usize
+                (m.speed as usize * 2 + m.infantry as usize) * WALL_PROFILES
+                    + m.crush_walls as usize
             });
-            let elevated = high_goal && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
-                && self.move_surface_at(x, y, mode, mover).is_some_and(|(_, deck)| deck);
+            let elevated = high_goal
+                && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
+                && self
+                    .move_surface_at(x, y, mode, mover)
+                    .is_some_and(|(_, deck)| deck);
             let slot = match mode {
                 MOBILITY_FLY => 5 * PROFILES,
                 MOBILITY_WATER => 4 * PROFILES + profile,
@@ -3570,7 +3833,8 @@ impl Battle {
                 _ => elevated as usize * PROFILES + profile,
             };
             let mut upper = false;
-            let cursor = rings[slot].get_or_insert_with(|| rings::Rings::new(x, y, self.width, self.height));
+            let cursor =
+                rings[slot].get_or_insert_with(|| rings::Rings::new(x, y, self.width, self.height));
             let cell = cursor.find(|&(cx, cy)| {
                 let Some((i, deck)) = self.move_surface_at(cx, cy, mode, mover) else {
                     return false;
@@ -3581,10 +3845,13 @@ impl Battle {
                 } else {
                     !air && self.bfs_seen[i] == stamp
                 };
-                !claimed && (!self.assign_cell_blocked(i, mode, upper, &[])
-                    || ui.is_some_and(|ui| self.can_crush_cell(ui, i, upper))
-                    || ui.is_some_and(|ui| self.uses_infantry_spots(ui)
-                        && self.walk_cell_open(i, upper, id, self.units[ui].side)))
+                !claimed
+                    && (!self.assign_cell_blocked(i, mode, upper, &[])
+                        || ui.is_some_and(|ui| self.can_crush_cell(ui, i, upper))
+                        || ui.is_some_and(|ui| {
+                            self.uses_infantry_spots(ui)
+                                && self.walk_cell_open(i, upper, id, self.units[ui].side)
+                        }))
             });
             if let Some(cell) = cell {
                 if !air {
@@ -3625,7 +3892,11 @@ impl Battle {
         if claimed.contains(&cell) {
             return true;
         }
-        let occ = if upper { self.deck_mark(cell, true) } else { self.layer_mark(cell, mode) };
+        let occ = if upper {
+            self.deck_mark(cell, true)
+        } else {
+            self.layer_mark(cell, mode)
+        };
         if occ == 0 {
             return false;
         }
@@ -3634,9 +3905,15 @@ impl Battle {
             // Stale mark: treat as blocked so we do not stack on garbage.
             return true;
         }
-        if mode == MOBILITY_FLY && self.air_transit.get(&cell).is_some_and(|stack| {
-            stack.iter().any(|&mark| self.order_ids.binary_search(&self.units[mark as usize - 1].id).is_err())
-        }) {
+        if mode == MOBILITY_FLY
+            && self.air_transit.get(&cell).is_some_and(|stack| {
+                stack.iter().any(|&mark| {
+                    self.order_ids
+                        .binary_search(&self.units[mark as usize - 1].id)
+                        .is_err()
+                })
+            })
+        {
             return true;
         }
         // Movers in this order vacate; their cells stay free for reassignment.
@@ -3655,10 +3932,13 @@ impl Battle {
     /// on whether a diagonal edge is a valid first step.
     fn uses_ground_edges(&self, ui: usize, x: i32, y: i32) -> bool {
         let agent = &self.agents[ui];
-        agent.mobility != MOBILITY_FLY && (agent.motion.scale > 0
-            || self.terrain_grid().is_some()
-            || (self.units[ui].kind == KIND_INFANTRY
-                && self.cell_index(x, y).is_some_and(|c| self.occ_covered.contains_key(&c))))
+        agent.mobility != MOBILITY_FLY
+            && (agent.motion.scale > 0
+                || self.terrain_grid().is_some()
+                || (self.units[ui].kind == KIND_INFANTRY
+                    && self
+                        .cell_index(x, y)
+                        .is_some_and(|c| self.occ_covered.contains_key(&c))))
     }
 
     fn next_step_ungated(
@@ -3674,14 +3954,17 @@ impl Battle {
             .nearest_open_toward(gx, gy, self_id)
             .unwrap_or((gx, gy));
         let goal = if goal != (gx, gy) {
-            self.mining_approach(self_id, (sx, sy), (gx, gy)).unwrap_or(goal)
+            self.mining_approach(self_id, (sx, sy), (gx, gy))
+                .unwrap_or(goal)
         } else {
             goal
         };
         if sx == goal.0 && sy == goal.1 {
             return None;
         }
-        if let Some(ui) = self.index_of(self_id) && self.uses_ground_edges(ui, sx, sy) {
+        if let Some(ui) = self.index_of(self_id)
+            && self.uses_ground_edges(ui, sx, sy)
+        {
             return self.ground_step((sx, sy), goal, self_id);
         }
         let manh = (goal.0 - sx).abs() + (goal.1 - sy).abs();
@@ -3802,16 +4085,24 @@ impl Battle {
             return false;
         };
         let upper = deck && self.high_deck_at(i);
-        if let Some(ui) = ui && self.uses_infantry_spots(ui) {
+        if let Some(ui) = ui
+            && self.uses_infantry_spots(ui)
+        {
             return self.walk_cell_open(i, upper, self_id, self.units[ui].side);
         }
-        let occ = if upper { self.deck_mark(i, true) } else { self.layer_mark(i, mode) };
+        let occ = if upper {
+            self.deck_mark(i, true)
+        } else {
+            self.layer_mark(i, mode)
+        };
         if occ == 0 {
             return true;
         }
         let oi = (occ - 1) as usize;
-        oi < self.units.len() && (self.units[oi].id == self_id || self.vehicle_lane(oi, i, self_id)
-            || ui.is_some_and(|ui| self.can_crush_cell(ui, i, upper)))
+        oi < self.units.len()
+            && (self.units[oi].id == self_id
+                || self.vehicle_lane(oi, i, self_id)
+                || ui.is_some_and(|ui| self.can_crush_cell(ui, i, upper)))
     }
 
     fn mobility_of(&self, id: u32) -> u8 {
@@ -3879,8 +4170,11 @@ impl Battle {
             if u.side != side || u.hp <= 0 {
                 continue;
             }
-            if !self.acquisition_candidate(attacker, ui) || !self.can_engage_target(attacker, ui)
-                || !self.worth_firing_at(attacker, ui) || !self.auto_target_visible(attacker, ui) {
+            if !self.acquisition_candidate(attacker, ui)
+                || !self.can_engage_target(attacker, ui)
+                || !self.worth_firing_at(attacker, ui)
+                || !self.auto_target_visible(attacker, ui)
+            {
                 continue;
             }
             let d = chebyshev(x, y, u.x, u.y);
@@ -3934,10 +4228,13 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        if self.parachuting_at(attacker) || self.bunker_vehicle_link(target).is_some()
-            || self.grip_blocks_action(attacker) || self.agents[attacker].motion.bridge_fall != 0
+        if self.parachuting_at(attacker)
+            || self.bunker_vehicle_link(target).is_some()
+            || self.grip_blocks_action(attacker)
+            || self.agents[attacker].motion.bridge_fall != 0
             || self.carried_by_magnet(self.units[attacker].id)
-            || self.agents[target].motion.bridge_fall != 0 || self.factory_delivering(attacker)
+            || self.agents[target].motion.bridge_fall != 0
+            || self.factory_delivering(attacker)
         {
             return false;
         }
@@ -3998,7 +4295,8 @@ impl Battle {
             return None;
         }
         weapon.range_256 = self.agents[ai].target_range(weapon.range_256, air);
-        self.bunker_weapon(ai, &mut weapon).then_some((slot, weapon))
+        self.bunker_weapon(ai, &mut weapon)
+            .then_some((slot, weapon))
     }
 
     // Projectile dispersion uses the authored range even when the shooter
@@ -4013,13 +4311,18 @@ impl Battle {
         let pref = if self.units[ti].kind == KIND_BASE && self.agents[ai].ballistics[1].designate {
             naval::WeaponSlotPref::Secondary
         } else if self.units[ti].kind == KIND_BASE && self.is_drain_weapon(self.units[ai].id, 1) {
-            if self.drainable_target(ti) { naval::WeaponSlotPref::Secondary } else { naval::WeaponSlotPref::Primary }
+            if self.drainable_target(ti) {
+                naval::WeaponSlotPref::Secondary
+            } else {
+                naval::WeaponSlotPref::Primary
+            }
         } else {
             self.weapon_preference(ai, ti, air)
         };
         let (slot, weapon) =
             select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)?;
-        self.can_launch_parasite(ai, ti, slot).then_some((slot, weapon, air))
+        self.can_launch_parasite(ai, ti, slot)
+            .then_some((slot, weapon, air))
     }
 
     fn weapon_preference(&self, ai: usize, ti: usize, air: bool) -> naval::WeaponSlotPref {
@@ -4104,40 +4407,56 @@ impl Battle {
                         return spot == (self.units[attacker].x, self.units[attacker].y);
                     }
                     let gun = &self.agents[attacker].ballistics[usize::from(slot)];
-                    if let Some(reach) = self.elevated_reach(attacker, target, gun.cell_rangefinding) {
-                        return !(gun.cell_rangefinding && self.is_walking_infantry(attacker)
+                    if let Some(reach) =
+                        self.elevated_reach(attacker, target, gun.cell_rangefinding)
+                    {
+                        return !(gun.cell_rangefinding
+                            && self.is_walking_infantry(attacker)
                             && self.agents[attacker].move_cooldown != 0)
                             && reach.allows(weapon.range_256, minimum, gun.style == 1)
                             && self.has_clear_shot(attacker, target, *gun);
                     }
                     if gun.cell_rangefinding && self.is_walking_infantry(attacker) {
                         return self.agents[attacker].move_cooldown == 0
-                            && self.cell_weapon_reach(attacker, target)
-                                .allows(weapon.range_256, minimum, gun.style == 1)
+                            && self.cell_weapon_reach(attacker, target).allows(
+                                weapon.range_256,
+                                minimum,
+                                gun.style == 1,
+                            )
                             && self.has_clear_shot(attacker, target, *gun);
                     }
                     if self.is_ground_drive(attacker)
                         || (self.is_braced(attacker) && self.foot_deployment(attacker).is_some())
                     {
-                        return self.vehicle_reach(attacker, target)
-                            .allows(weapon.range_256, minimum, gun.style == 1)
-                            && self.has_clear_shot(attacker, target, *gun);
+                        return self.vehicle_reach(attacker, target).allows(
+                            weapon.range_256,
+                            minimum,
+                            gun.style == 1,
+                        ) && self.has_clear_shot(attacker, target, *gun);
                     }
-                    if self.agents[attacker].motion.jet != 0 && self.agents[attacker].motion.air_height != 0 {
+                    if self.agents[attacker].motion.jet != 0
+                        && self.agents[attacker].motion.air_height != 0
+                    {
                         let (distance, footprint) = self.jet_range(attacker, target);
                         let arc = self.agents[attacker].ballistics[usize::from(slot)].style == 1;
-                        let range = weapon.range_256.max(0) as u64 + if arc { 0 } else { footprint };
+                        let range =
+                            weapon.range_256.max(0) as u64 + if arc { 0 } else { footprint };
                         // A distance truncated to whole leptons is in range
                         // until it reaches the next whole unit.
                         return weapon.range_256 > 0
-                            && (weapon.range_256 == i32::MAX || distance < (range + 1).saturating_pow(2))
+                            && (weapon.range_256 == i32::MAX
+                                || distance < (range + 1).saturating_pow(2))
                             && distance >= u64::from(minimum).pow(2);
                     }
                     if !weapon_in_range(weapon, dist_cells) {
                         return false;
                     }
                     weapon_above_minimum(minimum, dist_cells)
-                        && self.has_clear_shot(attacker, target, self.agents[attacker].ballistics[usize::from(slot)])
+                        && self.has_clear_shot(
+                            attacker,
+                            target,
+                            self.agents[attacker].ballistics[usize::from(slot)],
+                        )
                 }
                 None => false,
             },
@@ -4163,7 +4482,8 @@ impl Battle {
     }
 
     fn selected_ballistics_minimum(&self, attacker: usize, target: usize) -> u32 {
-        self.selected_ballistics(attacker, target).map_or(0, |gun| gun.minimum_256)
+        self.selected_ballistics(attacker, target)
+            .map_or(0, |gun| gun.minimum_256)
     }
 
     /// Use the same distance and endpoint as the selected weapon's fire gate.
@@ -4171,9 +4491,13 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        let Some(gun) = self.selected_ballistics(attacker, target) else { return false };
+        let Some(gun) = self.selected_ballistics(attacker, target) else {
+            return false;
+        };
         let minimum = gun.minimum_256;
-        if minimum == 0 { return false; }
+        if minimum == 0 {
+            return false;
+        }
         let agent = &self.agents[attacker];
         if agent.special.capacity == 0 {
             if let Some(reach) = self.elevated_reach(attacker, target, gun.cell_rangefinding) {
@@ -4195,8 +4519,13 @@ impl Battle {
 
     fn slot_damage(&self, ai: usize, ti: usize) -> (u8, i32) {
         let (slot, raw) = if self.agents[ai].spec.is_some() {
-            let Some((slot, weapon)) = self.select_engage_weapon(ai, ti) else { return (0, 0) };
-            let armor = self.agents[ti].spec.as_ref().map_or(0, |s| usize::from(s.armor.min(10)));
+            let Some((slot, weapon)) = self.select_engage_weapon(ai, ti) else {
+                return (0, 0);
+            };
+            let armor = self.agents[ti]
+                .spec
+                .as_ref()
+                .map_or(0, |s| usize::from(s.armor.min(10)));
             (slot, mul_millipercent(weapon.damage, weapon.verses[armor]))
         } else {
             (0, kind_stats(self.units[ai].kind).damage)
@@ -4214,7 +4543,9 @@ impl Battle {
 
     // A falling passenger may hold a destination before its locomotor can step.
     fn accepts_move_destination(&self, ui: usize) -> bool {
-        if self.offline_at(ui) || self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0
+        if self.offline_at(ui)
+            || self.grip_blocks_action(ui)
+            || self.agents[ui].motion.bridge_fall != 0
             || self.bunker_vehicle_link(ui).is_some()
         {
             return false;
@@ -4300,7 +4631,11 @@ impl Battle {
         let pref = preferred.unwrap_or(INFANTRY_SUB_CELLS[0]);
         let cell = self.cell_index(x, y)?;
         let upper = self.high_deck_at(cell) && self.unit_on_bridge(id);
-        let object_mask = if upper { None } else { self.terrain_object_mask(x, y) };
+        let object_mask = if upper {
+            None
+        } else {
+            self.terrain_object_mask(x, y)
+        };
         let sub = {
             let slots = if upper {
                 &mut self.deck_traffic.entry(cell).or_default().slots
@@ -4332,9 +4667,11 @@ impl Battle {
         if id == 0 {
             return;
         }
-        if !self.deck_traffic.is_empty() && self.cell_index(x, y)
-            .and_then(|c| self.deck_traffic.get_mut(&c))
-            .is_some_and(|d| d.slots.release_id(id))
+        if !self.deck_traffic.is_empty()
+            && self
+                .cell_index(x, y)
+                .and_then(|c| self.deck_traffic.get_mut(&c))
+                .is_some_and(|d| d.slots.release_id(id))
         {
             return;
         }
@@ -4355,9 +4692,10 @@ impl Battle {
     /// Whether a free infantry sub-cell exists at `(x,y)` (for soft unload / birth).
     pub(crate) fn infantry_sub_free_at(&mut self, x: i32, y: i32) -> bool {
         self.ensure_occ_subs();
-        self.occ_subs
-            .sub_slots(x, y)
-            .is_some_and(|s| s.pick_ground(INFANTRY_SUB_CELLS[0], self.terrain_object_mask(x, y)).is_some())
+        self.occ_subs.sub_slots(x, y).is_some_and(|s| {
+            s.pick_ground(INFANTRY_SUB_CELLS[0], self.terrain_object_mask(x, y))
+                .is_some()
+        })
     }
 
     /// Assign authored positions after surface and mobility binding. Vacate all
@@ -4367,17 +4705,25 @@ impl Battle {
             return;
         }
         for &(id, raw) in placements {
-            let Some(i) = self.index_of(id) else { continue; };
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
             let u = self.units[i];
             if !self.campaign && u.side != SIDE_NEUTRAL {
                 continue;
             }
-            if raw <= 4 && u.hp > 0 && u.kind == KIND_INFANTRY && self.agents[i].mobility != MOBILITY_FLY {
+            if raw <= 4
+                && u.hp > 0
+                && u.kind == KIND_INFANTRY
+                && self.agents[i].mobility != MOBILITY_FLY
+            {
                 self.infantry_release_at(id, u.x, u.y);
             }
         }
         for &(id, raw) in placements {
-            let Some(i) = self.index_of(id) else { continue; };
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
             let u = self.units[i];
             if !self.campaign && u.side != SIDE_NEUTRAL {
                 continue;
@@ -4406,7 +4752,13 @@ impl Battle {
             .units
             .iter()
             .zip(&self.agents)
-            .filter(|(u, a)| u.hp > 0 && u.kind == KIND_INFANTRY && u.id != 0 && a.mobility != MOBILITY_FLY && a.motion.bridge_fall == 0)
+            .filter(|(u, a)| {
+                u.hp > 0
+                    && u.kind == KIND_INFANTRY
+                    && u.id != 0
+                    && a.mobility != MOBILITY_FLY
+                    && a.motion.bridge_fall == 0
+            })
             .map(|(u, _)| (u.id, u.x, u.y))
             .collect();
         // Drop prior path + spatial claims at current anchors before re-assign.
@@ -4425,15 +4777,19 @@ impl Battle {
                 // and cycle past occupied infantry spots.
                 let first = rng.range_inclusive(0, 3) as u8;
                 let slots = if self.unit_on_bridge(id) {
-                    self.cell_index(x, y).and_then(|cell| self.deck_traffic.get(&cell)).map(|d| &d.slots)
+                    self.cell_index(x, y)
+                        .and_then(|cell| self.deck_traffic.get(&cell))
+                        .map(|d| &d.slots)
                 } else {
                     None
                 };
-                slots.or_else(|| self.occ_subs.sub_slots(x, y)).and_then(|slots| {
-                    (0..4)
-                        .map(|delta| 1 + (first + delta) % 4)
-                        .find(|&spot| INFANTRY_SUB_CELLS.contains(&spot) && slots.is_free(spot))
-                })
+                slots
+                    .or_else(|| self.occ_subs.sub_slots(x, y))
+                    .and_then(|slots| {
+                        (0..4)
+                            .map(|delta| 1 + (first + delta) % 4)
+                            .find(|&spot| INFANTRY_SUB_CELLS.contains(&spot) && slots.is_free(spot))
+                    })
             } else {
                 self.unit_sub_cell(id)
             };
@@ -4828,13 +5184,25 @@ mod tests {
             (MOBILITY_WATER, true, false, false, 0, VehicleDeath),
             (MOBILITY_WATER, true, true, true, 0, VehicleDeath),
             (MOBILITY_AMPHIBIOUS, false, true, false, 0, VehicleDeath),
-            (MOBILITY_FLY, true, false, false, 300, AirLoss { type_key: 0 }),
+            (
+                MOBILITY_FLY,
+                true,
+                false,
+                false,
+                300,
+                AirLoss { type_key: 0 },
+            ),
             (MOBILITY_FLY, false, false, false, 0, VehicleDeath),
         ] {
-            let mut b = Battle::new(2, 1, vec![
-                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
-            ], open_map(2, 1));
+            let mut b = Battle::new(
+                2,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+                ],
+                open_map(2, 1),
+            );
             b.set_surfaces(vec![water, false], vec![]);
             assert!(b.set_mobility(1, mode));
             assert!(b.set_air_height(1, height));
@@ -4846,7 +5214,10 @@ mod tests {
             b.cull_dead();
             assert_eq!(b.combat_visuals().len(), 1);
             assert_eq!(b.combat_visuals()[0].kind, expected, "mode={mode}");
-            assert_eq!(b.sinking_hulls().len(), usize::from(expected == ShipSinking));
+            assert_eq!(
+                b.sinking_hulls().len(),
+                usize::from(expected == ShipSinking)
+            );
         }
     }
 
@@ -5038,17 +5409,22 @@ mod tests {
 
     #[test]
     fn campaign_ground_spots_preserve_a_swap_and_both_center_codes() {
-        let mut b = Battle::new(12, 12, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
-            u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
-            u(5, SIDE_PLAYER, KIND_INFANTRY, 5, 4),
-            u(6, SIDE_ENEMY, KIND_TANK, 11, 11),
-        ], open_map(12, 12));
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+                u(5, SIDE_PLAYER, KIND_INFANTRY, 5, 4),
+                u(6, SIDE_ENEMY, KIND_TANK, 11, 11),
+            ],
+            open_map(12, 12),
+        );
         b.set_campaign(true);
         b.seed_infantry_spots(&[(1, 4), (2, 3), (3, 2), (4, 0), (5, 1)]);
-        for (id, slot) in [(1,4), (2,3), (3,2), (4,0), (5,0)] {
+        for (id, slot) in [(1, 4), (2, 3), (3, 2), (4, 0), (5, 0)] {
             assert_eq!(b.unit_sub_cell(id), Some(slot));
         }
         b.tick();
@@ -5758,7 +6134,8 @@ mod tests {
     #[test]
     fn script_waypoint_is_shared_while_player_orders_keep_formation() {
         let mut b = Battle::new(
-            8, 5,
+            8,
+            5,
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
                 u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 2),
@@ -5776,7 +6153,9 @@ mod tests {
         b.move_to(&[1, 2], 5, 2);
         let goals = [0, 1].map(|i| {
             assert!(!b.agents[i].path_outside);
-            let Order::Move { x, y } = b.agents[i].order else { panic!("expected a move") };
+            let Order::Move { x, y } = b.agents[i].order else {
+                panic!("expected a move")
+            };
             (x, y)
         });
         assert_ne!(goals[0], goals[1]);
@@ -6385,8 +6764,12 @@ mod tests {
     #[test]
     fn planned_seats_do_not_receive_unrequested_global_chase_orders() {
         let mut b = Battle::new(
-            80, 1,
-            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 72, 0)],
+            80,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 72, 0),
+            ],
             open_map(80, 1),
         );
         assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
@@ -7629,16 +8012,20 @@ mod tests {
 
     #[test]
     fn opening_spots_are_seeded_and_release_only_the_departing_soldier() {
-        let create = |seed| Battle::new_with_infantry_seed(
-            12, 1,
-            vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                u(3, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                u(4, SIDE_ENEMY, KIND_BASE, 11, 0),
-            ],
-            open_map(12, 1), Some(seed),
-        );
+        let create = |seed| {
+            Battle::new_with_infantry_seed(
+                12,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                    u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                    u(3, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                    u(4, SIDE_ENEMY, KIND_BASE, 11, 0),
+                ],
+                open_map(12, 1),
+                Some(seed),
+            )
+        };
         let spots = |battle: &Battle| [1, 2, 3].map(|id| battle.unit_sub_cell(id).unwrap());
         let mut battle = create(2);
         let initial = spots(&battle);

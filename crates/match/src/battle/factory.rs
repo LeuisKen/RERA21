@@ -18,9 +18,9 @@ use self::billing::Billing;
 pub(super) use self::catalog::veteran_bit_for_factory_kind;
 use self::catalog::{
     DEFAULT_MAX_TECH, PadBook, PrimaryState, RallyBook, admits_build_limit, air_slot_capacity,
-    default_rally_for, find_air_pad, has_factory_for, is_aircraft_factory,
-    is_aircraft_product, is_pad_aircraft, limit_needs_roster_tally, meets_prerequisites_with_proc,
-    producer_slot, rebuild_cards, veteran_covers,
+    default_rally_for, find_air_pad, has_factory_for, is_aircraft_factory, is_aircraft_product,
+    is_pad_aircraft, limit_needs_roster_tally, meets_prerequisites_with_proc, producer_slot,
+    rebuild_cards, veteran_covers,
 };
 use self::exit::{WarExit, spawn_via_war_factory};
 use self::naval::{
@@ -314,8 +314,7 @@ impl Factory {
 
     /// True when spy veteran unlock covers this product class.
     pub(super) fn has_veteran_type(&self, factory_kind: u8) -> bool {
-        veteran_bit_for_factory_kind(factory_kind)
-            .is_some_and(|bit| self.veteran_types & bit != 0)
+        veteran_bit_for_factory_kind(factory_kind).is_some_and(|bit| self.veteran_types & bit != 0)
     }
 
     /// Bind the player country id for RequiredHouses / ForbiddenHouses.
@@ -376,7 +375,12 @@ impl Factory {
         self.primary_factory(catalog::P_BUILDING)
     }
 
-    pub(super) fn refresh_morph(&mut self, battle: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+    pub(super) fn refresh_morph(
+        &mut self,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
         self.refresh(battle, rules, meta);
         self.flush_refund(battle);
     }
@@ -491,7 +495,8 @@ impl Factory {
         self.live_factories.extend_from_slice(&scan.live_factories);
         self.primary.retain_live(&self.live_factories);
         self.rallies.retain_live(&self.live_factories);
-        self.launch_ticks.retain(|id, _| live_unit(b, *id).is_some());
+        self.launch_ticks
+            .retain(|id, _| live_unit(b, *id).is_some());
         self.pads.retain_live_pads(&self.live_factories);
         self.ensure_default_rallies(b, rules, meta);
         let stolen_changed = self.stolen_dirty;
@@ -542,7 +547,8 @@ impl Factory {
         self.live_factories.extend_from_slice(&scan.live_factories);
         self.primary.retain_live(&self.live_factories);
         self.rallies.retain_live(&self.live_factories);
-        self.launch_ticks.retain(|id, _| live_unit(b, *id).is_some());
+        self.launch_ticks
+            .retain(|id, _| live_unit(b, *id).is_some());
         self.pads.retain_live_pads(&self.live_factories);
         self.ensure_default_rallies(b, rules, meta);
         self.rebuild_catalog(rules);
@@ -662,7 +668,12 @@ impl Factory {
                 .skip(1)
                 .position(|j| eq_id(&j.type_id, type_id))
                 .map(|i| i + 1)
-                .or_else(|| queue.head().filter(|j| eq_id(&j.type_id, type_id)).map(|_| 0))
+                .or_else(|| {
+                    queue
+                        .head()
+                        .filter(|j| eq_id(&j.type_id, type_id))
+                        .map(|_| 0)
+                })
                 .ok_or("empty_queue")?;
             let was_head = idx == 0;
             let job = queue.items.remove(idx).ok_or("empty_queue")?;
@@ -692,7 +703,11 @@ impl Factory {
         let was_head = queue.head().is_some_and(|j| eq_id(&j.type_id, type_id));
         let before = queue.items.len();
         let progressive = self.progressive;
-        let mut total_refund = if progressive && was_head { head_refund } else { 0 };
+        let mut total_refund = if progressive && was_head {
+            head_refund
+        } else {
+            0
+        };
         queue.items.retain(|job| {
             if !eq_id(&job.type_id, type_id) {
                 return true;
@@ -809,7 +824,16 @@ impl Factory {
             }
             (qi as usize, job.clone())
         };
-        let placed = commit_place(b, rules, meta, next_id, (x, y), &job, self.ally_build, self.veteran_types)?;
+        let placed = commit_place(
+            b,
+            rules,
+            meta,
+            next_id,
+            (x, y),
+            &job,
+            self.ally_build,
+            self.veteran_types,
+        )?;
         if let Some(id) = placed {
             self.note_free_unit(b, rules, meta, next_id, id);
         }
@@ -844,7 +868,16 @@ impl Factory {
             }
             head.clone()
         };
-        let placed = commit_place(b, rules, meta, next_id, cell, &job, self.ally_build, self.veteran_types)?;
+        let placed = commit_place(
+            b,
+            rules,
+            meta,
+            next_id,
+            cell,
+            &job,
+            self.ally_build,
+            self.veteran_types,
+        )?;
         if let Some(id) = placed {
             self.note_free_unit(b, rules, meta, next_id, id);
         }
@@ -1044,7 +1077,10 @@ impl Factory {
         if !active {
             return 0;
         }
-        let price = self.catalog.iter().find(|c| eq_id(&c.type_id, &job.type_id))
+        let price = self
+            .catalog
+            .iter()
+            .find(|c| eq_id(&c.type_id, &job.type_id))
             .map_or(job.cost, |card| card.cost);
         let balance = job.cost.saturating_sub(job.billing.paid());
         i64::from(price) - i64::from(balance)
@@ -1203,12 +1239,7 @@ impl Factory {
 
     /// BuildLimit gates: one unit pass + one queue pass, then per-card queries.
     /// Unlimited / zero / negative limits skip roster tallies entirely.
-    fn recompute_limits(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) {
+    fn recompute_limits(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
         let n = self.catalog.len();
         self.limit_ok.clear();
         self.limit_ok.reserve(n);
@@ -1357,12 +1388,7 @@ impl Factory {
     }
 
     /// Seed default rallies for new producers (BuildingType / AircraftType skip per baseline).
-    fn ensure_default_rallies(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) {
+    fn ensure_default_rallies(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
         for &id in &self.live_factories {
             if self.rallies.initialized(id) {
                 continue;
@@ -1476,8 +1502,12 @@ impl Factory {
             if unit.side != SIDE_PLAYER || unit.hp <= 0 {
                 continue;
             }
-            let Some(info) = meta.get(&unit.id) else { continue };
-            let Some(tid) = info.type_id.as_ref() else { continue };
+            let Some(info) = meta.get(&unit.id) else {
+                continue;
+            };
+            let Some(tid) = info.type_id.as_ref() else {
+                continue;
+            };
             if unit.kind == KIND_VEHICLE || unit.kind == KIND_INFANTRY {
                 // Alternate vehicles satisfy PROC only; never enter owned building signature.
                 if unit.kind == KIND_VEHICLE && !proc_alt && rules.is_proc_alternate(tid) {
@@ -1520,7 +1550,8 @@ impl Factory {
             self.owned_idx_scratch.push(techno.index);
             if techno.power > 0 {
                 let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
-                let output = super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
+                let output =
+                    super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
                 power.output = power.output.saturating_add(output);
             } else if techno.power < 0 {
                 power.drain = power.drain.saturating_add(techno.power.saturating_neg());
@@ -1783,13 +1814,21 @@ pub(super) fn deliver_free_unit(
         });
         let walls = match rules.abilities(free.index) {
             Some(a) if a.crusher || a.omni_crusher => {
-                if a.crush_walls { WallPass::All } else { WallPass::Crushable }
+                if a.crush_walls {
+                    WallPass::All
+                } else {
+                    WallPass::Crushable
+                }
             }
             _ => WallPass::Blocked,
         };
         // A search yields just one candidate. A refusal starts the next search
         // from the anchor, without consuming an id or spiralling from that cell.
-        enum Site { Apron, BareGround, AnyGround }
+        enum Site {
+            Apron,
+            BareGround,
+            AnyGround,
+        }
         for site in [Site::Apron, Site::BareGround, Site::AnyGround] {
             let (width, height) = foundation;
             let cell = match site {
@@ -1820,7 +1859,8 @@ pub(super) fn deliver_free_unit(
         return;
     }
     let prices = PriceBook::for_country(rules, credit.country(b, &unit));
-    let plants = b.completed_structures_of(building_id)
+    let plants = b
+        .completed_structures_of(building_id)
         .filter_map(|id| super::techno_for(meta, rules, id));
     let amount = prices.free_unit_refund(rules, free, plants);
     credit.refund(b, unit.side, amount);
@@ -1838,7 +1878,8 @@ fn radial_back_first_tile(
     }
     let _ = b.spawn_cell_open(x, y, mode);
     let (left, top, right, bottom) = (x - 1, y - 1, x + width, y + height);
-    (y..bottom).map(|row| (left, row))
+    (y..bottom)
+        .map(|row| (left, row))
         .chain((left..right).map(|col| (col, top)))
         .chain((top..bottom).rev().map(|row| (right, row)))
         .chain((left..=right).rev().map(|col| (col, bottom)))
@@ -1863,9 +1904,7 @@ fn classic_prereq_satisfied(owned: &[String], req: &str, proc_alt: bool) -> bool
     match upper.as_str() {
         "POWER" => classic_owned_intersects(owned, &["GAPOWR", "NAPOWR", "NANRCT", "YAPOWR"]),
         "BARRACKS" => classic_owned_intersects(owned, &["NAHAND", "GAPILE", "YABRCK"]),
-        "PROC" => {
-            classic_owned_intersects(owned, &["GAREFN", "NAREFN", "YAREFN"]) || proc_alt
-        }
+        "PROC" => classic_owned_intersects(owned, &["GAREFN", "NAREFN", "YAREFN"]) || proc_alt,
         "FACTORY" => classic_owned_intersects(owned, &["GAWEAP", "NAWEAP", "YAWEAP"]),
         "RADAR" => classic_owned_intersects(owned, &["GAAIRC", "NARADR", "AMRADR", "NAPSIS"]),
         "TECH" => classic_owned_intersects(owned, &["GATECH", "NATECH", "YATECH"]),
@@ -1890,12 +1929,14 @@ impl super::BattleSession {
         self.factory.catalog_revision
     }
 
-
     /// Skirmish menu ally-build: place beside eligible allied buildings.
     /// Host wires this from setup flags; default off. Does not alter production queues.
     pub fn drain_doorway_births(&mut self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
         let exits = self.battle.as_mut().map(Battle::drain_shelter_exits);
-        self.factory.doorway_births.drain(..).chain(exits.into_iter().flatten())
+        self.factory
+            .doorway_births
+            .drain(..)
+            .chain(exits.into_iter().flatten())
     }
 
     pub fn set_ally_build(&mut self, enabled: bool) {
@@ -1909,11 +1950,12 @@ impl super::BattleSession {
 
     /// Per-cell placement marker, without exposing concealed ground occupants.
     pub fn placement_cell_clear(&self, x: i32, y: i32, water: bool) -> bool {
-        self.explored_cell(x, y) && self.battle.as_ref().is_some_and(|battle| {
-            battle.placement_cell_clear(x, y, water, |u| {
-                super::unit_visible(u, self.vision.as_ref(), battle)
+        self.explored_cell(x, y)
+            && self.battle.as_ref().is_some_and(|battle| {
+                battle.placement_cell_clear(x, y, water, |u| {
+                    super::unit_visible(u, self.vision.as_ref(), battle)
+                })
             })
-        })
     }
 
     /// Shared place/preview adjacency: BaseNormal + optional ally-build eligibility.
@@ -2022,24 +2064,36 @@ fn commit_place(
 /// Deliver through the same physical exit for every house. A busy
 /// lane retains the paid product until the producer is available again.
 fn release_aircraft(
-    b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    product: &Techno, side: u8,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    product: &Techno,
+    side: u8,
 ) -> Result<u32, &'static str> {
     let allowed = rules.dock_allow_list(&product.id);
-    let (_, _, _, cell) = b.open_airfield_slots(side)
+    let (_, _, _, cell) = b
+        .open_airfield_slots(side)
         .find(|&(_, kind, _, _)| allowed.is_none_or(|list| list.contains(&kind)))
         .ok_or("cannot_place")?;
     spawn_named_exact_side(b, rules, meta, next_id, &product.id, cell, side)
 }
 
 fn launch_vessel(
-    b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    product: &Techno, side: u8, berth: (i32, i32), assigned: Option<(i32, i32)>,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    product: &Techno,
+    side: u8,
+    berth: (i32, i32),
+    assigned: Option<(i32, i32)>,
     automatic: Option<(i32, i32)>,
 ) -> Result<u32, &'static str> {
     let id = spawn_named_exact_side(b, rules, meta, next_id, &product.id, berth, side)?;
     b.face_factory_exit(id);
-    let destination = assigned.or_else(|| automatic.and_then(|point| b.shipyard_departure(berth, point)));
+    let destination =
+        assigned.or_else(|| automatic.and_then(|point| b.shipyard_departure(berth, point)));
     if let Some((x, y)) = destination {
         if side == SIDE_PLAYER {
             b.move_to(&[id], x, y);
@@ -2051,8 +2105,14 @@ fn launch_vessel(
 }
 
 pub(super) fn release_computer_product(
-    b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    product: &Techno, side: u8, base: Option<HomeBase>, births: &mut Vec<(u32, i32, i32)>,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    product: &Techno,
+    side: u8,
+    base: Option<HomeBase>,
+    births: &mut Vec<(u32, i32, i32)>,
     launch: &mut Option<u32>,
 ) -> Result<u32, &'static str> {
     let slot = catalog::product_primary_slot(rules, product).ok_or("invalid_type")?;
@@ -2063,7 +2123,12 @@ pub(super) fn release_computer_product(
         return computer_barracks_release(b, rules, meta, next_id, product, side, base, births);
     }
     let factory = naval::find_preferred_anchor(
-        b, meta, rules, side, None, |t| producer_slot(t) == Some(slot),
+        b,
+        meta,
+        rules,
+        side,
+        None,
+        |t| producer_slot(t) == Some(slot),
         |unit, tid, _| {
             if slot == catalog::P_SHIP {
                 let (w, h) = live_foundation(b, unit.id, Some(tid));
@@ -2085,12 +2150,28 @@ pub(super) fn release_computer_product(
         *launch = Some(producer);
         return Ok(id);
     }
-    match spawn_via_war_factory(b, rules, meta, next_id, product, side, Some(factory.2), None) {
+    match spawn_via_war_factory(
+        b,
+        rules,
+        meta,
+        next_id,
+        product,
+        side,
+        Some(factory.2),
+        None,
+    ) {
         WarExit::Spawned { vehicle } => Ok(vehicle),
         WarExit::Busy => Err(EXIT_BUSY),
         WarExit::Blocked => Err("cannot_place"),
-        WarExit::Compat => spawn_named_near_side(b, rules, meta, next_id, &product.id,
-            (factory.0, factory.1), side),
+        WarExit::Compat => spawn_named_near_side(
+            b,
+            rules,
+            meta,
+            next_id,
+            &product.id,
+            (factory.0, factory.1),
+            side,
+        ),
     }
 }
 
@@ -2149,17 +2230,37 @@ enum RecruitOrders<'a> {
 }
 
 fn barracks_release(
-    b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    techno: &Techno, producer: u32, side: u8,
-    orders: RecruitOrders<'_>, doorway_births: &mut Vec<(u32, i32, i32)>,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    techno: &Techno,
+    producer: u32,
+    side: u8,
+    orders: RecruitOrders<'_>,
+    doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
     // Only the purchased recruit completes a queue or satisfies an AI request.
     // Commit its door first so a refusal cannot mint a set of copies.
-    let recruit = release_infantry(b, rules, meta, next_id, techno, producer, side, orders, doorway_births)?;
-    let source = meta.get(&producer).and_then(|m| m.type_id.as_deref()).and_then(|id| rules.get(id));
-    if source.is_some_and(|t| producer_slot(t) == Some(catalog::P_INFANTRY)
-        && !rules.abilities(t.index).is_some_and(|a| a.cloning))
-    {
+    let recruit = release_infantry(
+        b,
+        rules,
+        meta,
+        next_id,
+        techno,
+        producer,
+        side,
+        orders,
+        doorway_births,
+    )?;
+    let source = meta
+        .get(&producer)
+        .and_then(|m| m.type_id.as_deref())
+        .and_then(|id| rules.get(id));
+    if source.is_some_and(|t| {
+        producer_slot(t) == Some(catalog::P_INFANTRY)
+            && !rules.abilities(t.index).is_some_and(|a| a.cloning)
+    }) {
         let mut cursor = 0;
         while let Some(site) = b.next_cloning_site(side, &mut cursor) {
             // A refused copy has no paid queue to hold or retry.
@@ -2185,9 +2286,15 @@ pub(super) const EXIT_BUSY: &str = "exit_busy";
 pub(super) const EXIT_SEALED: &str = "exit_sealed";
 
 fn release_infantry(
-    b: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
-    techno: &Techno, producer: u32, side: u8,
-    orders: RecruitOrders<'_>, doorway_births: &mut Vec<(u32, i32, i32)>,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    techno: &Techno,
+    producer: u32,
+    side: u8,
+    orders: RecruitOrders<'_>,
+    doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
     let source = meta
         .get(&producer)
@@ -2294,7 +2401,16 @@ fn spawn_mobile(
             }
         }
     } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
-        match spawn_via_war_factory(b, rules, meta, next_id, techno, SIDE_PLAYER, primary.get(catalog::P_WAR), Some(rallies)) {
+        match spawn_via_war_factory(
+            b,
+            rules,
+            meta,
+            next_id,
+            techno,
+            SIDE_PLAYER,
+            primary.get(catalog::P_WAR),
+            Some(rallies),
+        ) {
             WarExit::Spawned { vehicle } => {
                 promote_if_veteran(b, rules, techno, vehicle, veteran_types);
                 Ok(())
@@ -2317,18 +2433,35 @@ fn spawn_mobile(
     } else if techno.kind == KIND_INFANTRY {
         let (_, _, producer) =
             find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
-        let id = barracks_release(b, rules, meta, next_id, techno, producer,
-            SIDE_PLAYER, RecruitOrders::Rally(Some(rallies)), doorway_births)?;
+        let id = barracks_release(
+            b,
+            rules,
+            meta,
+            next_id,
+            techno,
+            producer,
+            SIDE_PLAYER,
+            RecruitOrders::Rally(Some(rallies)),
+            doorway_births,
+        )?;
         promote_if_veteran(b, rules, techno, id, veteran_types);
         Ok(())
     } else {
         // A directed launch and a rendezvous are separate decisions.
         // An automatic point can be inside the completed yard.
-        let (fx, fy, producer) =
-            naval::shipyard_anchor(b, meta, rules, primary, Some(rallies))
-                .ok_or_else(|| naval::launch_refusal(b, meta, rules, SIDE_PLAYER))?;
-        let id = launch_vessel(b, rules, meta, next_id, techno, SIDE_PLAYER, (fx, fy),
-            rallies.assigned(producer), rallies.get(producer))?;
+        let (fx, fy, producer) = naval::shipyard_anchor(b, meta, rules, primary, Some(rallies))
+            .ok_or_else(|| naval::launch_refusal(b, meta, rules, SIDE_PLAYER))?;
+        let id = launch_vessel(
+            b,
+            rules,
+            meta,
+            next_id,
+            techno,
+            SIDE_PLAYER,
+            (fx, fy),
+            rallies.assigned(producer),
+            rallies.get(producer),
+        )?;
         launch_ticks.insert(producer, b.tick_count().saturating_add(1));
         promote_if_veteran(b, rules, techno, id, veteran_types);
         Ok(())
@@ -2371,7 +2504,15 @@ fn spawn_named_near_side(
     cell: (i32, i32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, Placement::Near))
+    spawn_named_at(
+        b,
+        rules,
+        meta,
+        next_id,
+        type_id,
+        cell,
+        (side, Placement::Near),
+    )
 }
 
 /// FreeUnit path: exact cell only (no reinforce spiral beyond the chosen ring cell).
@@ -2384,7 +2525,15 @@ fn spawn_named_exact_side(
     cell: (i32, i32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, Placement::Exact))
+    spawn_named_at(
+        b,
+        rules,
+        meta,
+        next_id,
+        type_id,
+        cell,
+        (side, Placement::Exact),
+    )
 }
 
 enum Placement {
@@ -2452,7 +2601,8 @@ fn advance_next_id(b: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut u32)
         if *next_id == u32::MAX {
             return false;
         }
-        let taken = meta.contains_key(next_id) || super::unit_by_sorted_id(b.units(), *next_id).is_some();
+        let taken =
+            meta.contains_key(next_id) || super::unit_by_sorted_id(b.units(), *next_id).is_some();
         if !taken {
             return true;
         }
@@ -2725,15 +2875,31 @@ mod tests {
     fn wall_queue_bills_the_origin_once_and_sell_targets_only_one_segment() {
         use super::super::{BattleResponse, BattleSession, Request};
         let mut ini = allied_rules_sections();
-        ini.get_mut("BuildingTypes").unwrap().push(("6".into(), "GAWALL".into()));
+        ini.get_mut("BuildingTypes")
+            .unwrap()
+            .push(("6".into(), "GAWALL".into()));
         ini.extend(sections(&[
             ("OverlayTypes", &[("5", "ROCK"), ("9", "FENCE")]),
-            ("FENCE", &[("Wall", "yes"), ("Strength", "300"), ("DamageLevels", "3")]),
-            ("GAWALL", &[
-                ("Wall", "yes"), ("ToOverlay", "fence"), ("Strength", "300"), ("GuardRange", "5"),
-                ("Adjacent", "8"), ("Cost", "100"), ("BuildCat", "Combat"), ("Foundation", "1x1"),
-                ("Owner", "Americans"), ("TechLevel", "1"), ("Prerequisite", "GACNST"),
-            ]),
+            (
+                "FENCE",
+                &[("Wall", "yes"), ("Strength", "300"), ("DamageLevels", "3")],
+            ),
+            (
+                "GAWALL",
+                &[
+                    ("Wall", "yes"),
+                    ("ToOverlay", "fence"),
+                    ("Strength", "300"),
+                    ("GuardRange", "5"),
+                    ("Adjacent", "8"),
+                    ("Cost", "100"),
+                    ("BuildCat", "Combat"),
+                    ("Foundation", "1x1"),
+                    ("Owner", "Americans"),
+                    ("TechLevel", "1"),
+                    ("Prerequisite", "GACNST"),
+                ],
+            ),
         ]));
         let rules = Rules::new(&ini);
         let (mut b, mut meta, mut next_id) = yard_battle();
@@ -2750,13 +2916,18 @@ mod tests {
                 factory.tick(&mut b, &rules, &mut meta, &mut next_id);
             }
             if x == 6 {
-                factory.place(&mut b, &rules, &mut meta, &mut next_id, x, 2).unwrap();
+                factory
+                    .place(&mut b, &rules, &mut meta, &mut next_id, x, 2)
+                    .unwrap();
             } else {
-                assert_eq!(factory.place_type(&mut b, &rules, &mut meta, &mut next_id,
-                    (6, 2), "GAWALL"), Err("cannot_place"));
+                assert_eq!(
+                    factory.place_type(&mut b, &rules, &mut meta, &mut next_id, (6, 2), "GAWALL"),
+                    Err("cannot_place")
+                );
                 assert!(factory.ready_building(Some("GAWALL")).is_some());
-                factory.place_type(&mut b, &rules, &mut meta, &mut next_id,
-                    (x, 2), "GAWALL").unwrap();
+                factory
+                    .place_type(&mut b, &rules, &mut meta, &mut next_id, (x, 2), "GAWALL")
+                    .unwrap();
             }
         }
         assert_eq!((next_id, meta.len(), b.units().len()), (2, 1, 1));
@@ -2772,8 +2943,10 @@ mod tests {
         assert_eq!(session.wall_segments((6, 2), (11, 2)).count(), 6);
         assert!(!session.can_place_wall(7, 2));
         assert!(session.can_sell_wall(8, 2));
-        assert!(matches!(session.dispatch(Request::SellWall { x: 8, y: 2 }),
-            BattleResponse::State { .. }));
+        assert!(matches!(
+            session.dispatch(Request::SellWall { x: 8, y: 2 }),
+            BattleResponse::State { .. }
+        ));
         assert_eq!(session.battle.as_ref().unwrap().credits(), 9800);
         assert!(session.can_place_wall(8, 2));
         assert!(!session.can_sell_wall(8, 2));
@@ -2846,7 +3019,11 @@ mod tests {
         );
         // GAPILE@(6,4) 3×2 → mid-south exit then one south → (7,6), not NW spiral.
         let id = spawned.id;
-        assert_eq!((spawned.x, spawned.y), (7, 5), "appear at the barracks door");
+        assert_eq!(
+            (spawned.x, spawned.y),
+            (7, 5),
+            "appear at the barracks door"
+        );
         // It faces the way out until its first step sets the heading.
         assert_eq!(b.infantry_body_yaw32(id), Some(180 * 32));
         b.tick();
@@ -2856,7 +3033,10 @@ mod tests {
         }
         let outside = b.units().iter().find(|u| u.id == id).unwrap();
         assert_eq!((outside.x, outside.y), (7, 6), "walk to the exterior rally");
-        assert!(!b.spawn_cell_open(7, 5, 0), "door must remain part of the building");
+        assert!(
+            !b.spawn_cell_open(7, 5, 0),
+            "door must remain part of the building"
+        );
         assert_eq!(
             factory.rally_of(11),
             Some((7, 6)),
@@ -2886,16 +3066,38 @@ mod tests {
             let rules = allied_rules();
             let mut b = Battle::new(80, 80, vec![], vec![false; 6400]);
             b.set_campaign(true);
-            for _ in 0..frame { b.tick(); }
+            for _ in 0..frame {
+                b.tick();
+            }
             assert_eq!(b.tick_count(), frame);
             for (i, (x, y, w)) in [(56, 66, 3), (51, 68, 2)].into_iter().enumerate() {
                 let producer = 1 + 2 * i as u32;
                 let id = producer + 1;
-                assert!(b.reinforce_exact(Unit { id: producer, side: SIDE_PLAYER, x, y, hp: 500, kind: KIND_BUILDING }, 0));
+                assert!(b.reinforce_exact(
+                    Unit {
+                        id: producer,
+                        side: SIDE_PLAYER,
+                        x,
+                        y,
+                        hp: 500,
+                        kind: KIND_BUILDING
+                    },
+                    0
+                ));
                 assert!(b.reserve_structure(producer, w, 2));
-                assert!(b.spawn_barracks_infantry(Unit {
-                    id, side: SIDE_PLAYER, x: x + 1, y: y + 1, hp: 100, kind: KIND_INFANTRY,
-                }, 0, producer, 0));
+                assert!(b.spawn_barracks_infantry(
+                    Unit {
+                        id,
+                        side: SIDE_PLAYER,
+                        x: x + 1,
+                        y: y + 1,
+                        hp: 100,
+                        kind: KIND_INFANTRY,
+                    },
+                    0,
+                    producer,
+                    0
+                ));
                 configure_techno(&mut b, id, rules.get("E1").unwrap());
                 b.send_recruit(id, producer, None);
                 let (x, y) = expected[i];
@@ -2911,10 +3113,19 @@ mod tests {
     fn paid_infantry_fans_out_once_per_owned_site_for_either_producer() {
         for side in [SIDE_PLAYER, 1] {
             let mut sections = allied_rules_sections();
-            sections.get_mut("BuildingTypes").unwrap().push(("6".into(), "VAT".into()));
-            sections.insert("VAT".into(), vec![("Strength".into(), "500".into()),
-                ("Cloning".into(), "yes".into()), ("YuriBarracks".into(), "yes".into()),
-                ("Power".into(), "-200".into())]);
+            sections
+                .get_mut("BuildingTypes")
+                .unwrap()
+                .push(("6".into(), "VAT".into()));
+            sections.insert(
+                "VAT".into(),
+                vec![
+                    ("Strength".into(), "500".into()),
+                    ("Cloning".into(), "yes".into()),
+                    ("YuriBarracks".into(), "yes".into()),
+                    ("Power".into(), "-200".into()),
+                ],
+            );
             let rules = Rules::new(&sections);
             let (mut b, mut meta, mut next_id) = yard_battle();
             b.set_campaign(true);
@@ -2925,12 +3136,30 @@ mod tests {
                 (5, "VAT", side, 10, 8),
             ] {
                 let t = rules.get(name).unwrap();
-                assert!(b.reinforce_exact(Unit { id, side: owner, x, y, hp: 500, kind: KIND_BUILDING }, 0));
+                assert!(b.reinforce_exact(
+                    Unit {
+                        id,
+                        side: owner,
+                        x,
+                        y,
+                        hp: 500,
+                        kind: KIND_BUILDING
+                    },
+                    0
+                ));
                 assert!(b.reserve_structure(id, if id == 2 { 3 } else { 2 }, 2));
-                meta.insert(id, UnitMeta { type_id: Some(t.id.clone()), max_hp: Some(500), sight: Some(4) });
+                meta.insert(
+                    id,
+                    UnitMeta {
+                        type_id: Some(t.id.clone()),
+                        max_hp: Some(500),
+                        sight: Some(4),
+                    },
+                );
                 next_id = id + 1;
             }
-            let mut facilities = super::super::facilities::Facilities::new(Some(&sections), &b, &meta);
+            let mut facilities =
+                super::super::facilities::Facilities::new(Some(&sections), &b, &meta);
             facilities.bind_quarters(&mut b, &meta);
             facilities.bind_quarters(&mut b, &meta);
             let mut births = Vec::new();
@@ -2948,9 +3177,19 @@ mod tests {
                     &mut births,
                 )
             } else {
-                release_computer_product(&mut b, &rules, &mut meta, &mut next_id, t,
-                    side, None, &mut births, &mut None)
-            }.unwrap();
+                release_computer_product(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                    t,
+                    side,
+                    None,
+                    &mut births,
+                    &mut None,
+                )
+            }
+            .unwrap();
             assert_eq!(paid, 6);
             assert_eq!(next_id, 9);
             assert_eq!(births, [(6, 7, 3), (7, 3, 9), (8, 11, 9)]);
@@ -3137,7 +3376,10 @@ mod tests {
             "the soldier outside moved the doorway"
         );
         assert!(
-            factory.doorway_births.iter().any(|&(id, x, y)| id == spawned.id && (x, y) == (7, 5)),
+            factory
+                .doorway_births
+                .iter()
+                .any(|&(id, x, y)| id == spawned.id && (x, y) == (7, 5)),
             "doorway birth must record the real door"
         );
         let id = spawned.id;
@@ -3154,8 +3396,7 @@ mod tests {
         assert_eq!(
             outside.y, 6,
             "the recruit must stop in front of the building, got {},{}",
-            outside.x,
-            outside.y
+            outside.x, outside.y
         );
         assert!(
             matches!(outside.x, 6 | 8),
@@ -3163,7 +3404,10 @@ mod tests {
             outside.x,
             outside.y
         );
-        assert!(!b.spawn_cell_open(7, 5, 0), "door must remain part of the building");
+        assert!(
+            !b.spawn_cell_open(7, 5, 0),
+            "door must remain part of the building"
+        );
     }
 
     #[test]
@@ -3250,11 +3494,26 @@ mod tests {
         }
         assert_eq!(births.len(), 3);
         assert_eq!(factory.assigned_rally(11), None);
-        assert_eq!(exit_cells[0], (6, 6), "frame zero takes the first free outer spot");
+        assert_eq!(
+            exit_cells[0],
+            (6, 6),
+            "frame zero takes the first free outer spot"
+        );
         exit_cells.sort_unstable();
-        assert_eq!(exit_cells, [(6, 6), (7, 6), (8, 6)], "fill all adjacent cells without overlap");
-        assert!(!b.spawn_cell_open(7, 5, 0), "door remains the barracks footprint");
-        assert_eq!(factory.rally_of(11), Some((7, 6)), "default rally unchanged");
+        assert_eq!(
+            exit_cells,
+            [(6, 6), (7, 6), (8, 6)],
+            "fill all adjacent cells without overlap"
+        );
+        assert!(
+            !b.spawn_cell_open(7, 5, 0),
+            "door remains the barracks footprint"
+        );
+        assert_eq!(
+            factory.rally_of(11),
+            Some((7, 6)),
+            "default rally unchanged"
+        );
     }
 
     #[test]
@@ -3262,7 +3521,9 @@ mod tests {
         use rera21_sim::battle::{MOBILITY_FLY, MOBILITY_LAND, OrderTarget};
 
         let mut data = allied_rules_sections();
-        data.get_mut("InfantryTypes").unwrap().push(("1".into(), "AIRFOOT".into()));
+        data.get_mut("InfantryTypes")
+            .unwrap()
+            .push(("1".into(), "AIRFOOT".into()));
         data.extend(sections(&[(
             "AIRFOOT",
             &[
@@ -3286,8 +3547,24 @@ mod tests {
         let rules = Rules::new(&data);
         let (mut b, mut meta, mut next_id) = yard_battle();
         b.set_campaign(true);
-        seed_building(&mut b, &rules, &mut meta, &mut next_id, 10, "GAPOWR", (6, 2));
-        seed_building(&mut b, &rules, &mut meta, &mut next_id, 11, "GAPILE", (6, 4));
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
         let mut factory = Factory::new(0);
         factory.refresh(&b, &rules, &meta);
         for tid in ["AIRFOOT", "AIRFOOT", "AIRFOOT", "E1"] {
@@ -3331,7 +3608,10 @@ mod tests {
         let second = first + 1;
         assert_eq!(next_id, second + 1);
         assert_eq!(b.credits(), paid);
-        assert_eq!(b.player_order_target(second), Some(OrderTarget::Move { x: 12, y: 12 }));
+        assert_eq!(
+            b.player_order_target(second),
+            Some(OrderTarget::Move { x: 12, y: 12 })
+        );
         assert_eq!(b.unit_order_depth(second), 0);
         for _ in 0..180 {
             b.tick();
@@ -3670,13 +3950,20 @@ mod tests {
         let before = b.units().len();
         let credits = b.credits();
         factory.tick(&mut b, &rules, &mut meta, &mut next_id);
-        assert_eq!(b.units().len(), before, "blocked door must not spawn a rim twin");
-        assert!(factory.view().1.is_none(), "the producer makes a single attempt");
+        assert_eq!(
+            b.units().len(),
+            before,
+            "blocked door must not spawn a rim twin"
+        );
+        assert!(
+            factory.view().1.is_none(),
+            "the producer makes a single attempt"
+        );
         assert_eq!(b.credits(), credits + rules.get("E1").unwrap().cost);
         assert!(
-            !b.units()
-                .iter()
-                .any(|u| u.kind == KIND_INFANTRY && u.id != first && matches!((u.x, u.y), (6 | 8, 6))),
+            !b.units().iter().any(|u| u.kind == KIND_INFANTRY
+                && u.id != first
+                && matches!((u.x, u.y), (6 | 8, 6))),
             "no Exact teleport onto the south ring"
         );
     }
@@ -3766,15 +4053,43 @@ mod tests {
     fn prerequisite_aliases_and_foundation_helpers() {
         assert!(classic_prereq_satisfied(&["GAPOWR".into()], "POWER", false));
         assert!(classic_prereq_satisfied(&["NANRCT".into()], "POWER", false));
-        assert!(!classic_prereq_satisfied(&["GACNST".into()], "POWER", false));
-        assert!(classic_prereq_satisfied(&["GAPILE".into()], "BARRACKS", false));
-        assert!(classic_prereq_satisfied(&["NAHAND".into()], "BARRACKS", false));
-        assert!(!classic_prereq_satisfied(&["NABRCK".into()], "BARRACKS", false));
-        assert!(classic_prereq_satisfied(&["GAWEAP".into()], "FACTORY", false));
+        assert!(!classic_prereq_satisfied(
+            &["GACNST".into()],
+            "POWER",
+            false
+        ));
+        assert!(classic_prereq_satisfied(
+            &["GAPILE".into()],
+            "BARRACKS",
+            false
+        ));
+        assert!(classic_prereq_satisfied(
+            &["NAHAND".into()],
+            "BARRACKS",
+            false
+        ));
+        assert!(!classic_prereq_satisfied(
+            &["NABRCK".into()],
+            "BARRACKS",
+            false
+        ));
+        assert!(classic_prereq_satisfied(
+            &["GAWEAP".into()],
+            "FACTORY",
+            false
+        ));
         assert!(classic_prereq_satisfied(&["GAAIRC".into()], "RADAR", false));
         assert!(classic_prereq_satisfied(&["NAPSIS".into()], "RADAR", false));
-        assert!(!classic_prereq_satisfied(&["GARADR".into()], "RADAR", false));
-        assert!(!classic_prereq_satisfied(&["YARADR".into()], "RADAR", false));
+        assert!(!classic_prereq_satisfied(
+            &["GARADR".into()],
+            "RADAR",
+            false
+        ));
+        assert!(!classic_prereq_satisfied(
+            &["YARADR".into()],
+            "RADAR",
+            false
+        ));
         assert!(classic_prereq_satisfied(&["GAREFN".into()], "PROC", false));
         // Vehicle id in the building owned list must not unlock PROC by itself.
         assert!(!classic_prereq_satisfied(&["SMIN".into()], "PROC", false));
@@ -4293,7 +4608,8 @@ mod tests {
             factory.refresh(&b, &rules, &meta);
             let cat = factory.view().0;
             assert!(
-                cat.iter().all(|c| c.type_id != "GARADR" && c.type_id != "YARADR"),
+                cat.iter()
+                    .all(|c| c.type_id != "GARADR" && c.type_id != "YARADR"),
                 "bogus radar ids must not appear"
             );
             if rules.get(own_radar).is_some() {
@@ -5757,8 +6073,14 @@ mod tests {
         assert!(on_ring, "spawn at ring cell {},{}", ship.x, ship.y);
         assert_eq!((ship.x, ship.y), (fx, fy + fh));
         assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count()), None);
-        assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count() + 1), Some(0));
-        assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count() + 9), Some(8));
+        assert_eq!(
+            factory.shipyard_delivery_elapsed(20, b.tick_count() + 1),
+            Some(0)
+        );
+        assert_eq!(
+            factory.shipyard_delivery_elapsed(20, b.tick_count() + 9),
+            Some(8)
+        );
 
         // Moored ships fill the ring, so the next DEST starts beyond them.
         assert!(factory.build(&mut b, "DEST").is_ok());
@@ -5771,7 +6093,11 @@ mod tests {
         assert!(factory.view().1.is_none());
         let ship = b.units().last().unwrap();
         assert_eq!(ship.id, next_id - 1);
-        assert_eq!((ship.x, ship.y), (fx - 1, fy + fh + 1), "first cell of the next ring");
+        assert_eq!(
+            (ship.x, ship.y),
+            (fx - 1, fy + fh + 1),
+            "first cell of the next ring"
+        );
     }
 
     #[test]
@@ -6086,7 +6412,11 @@ mod tests {
         let dest = rules.get("DEST").unwrap();
         let primary = PrimaryState::default();
         let exit = find_factory_anchor(&b, &meta, &rules, dest, &primary).expect("outer berth");
-        assert_eq!(exit, (9, 7, 30), "the primary yard launches beyond its ring");
+        assert_eq!(
+            exit,
+            (9, 7, 30),
+            "the primary yard launches beyond its ring"
+        );
     }
 
     #[test]
@@ -6341,8 +6671,14 @@ mod tests {
         assert_eq!(power.output, 200);
         let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
         assert!(pile.enabled);
-        assert!(factory.build(&mut b, "GAPILE").is_ok(), "new tech can be ordered at once");
-        assert!(factory.cancel(&mut b).is_ok(), "release the construction queue");
+        assert!(
+            factory.build(&mut b, "GAPILE").is_ok(),
+            "new tech can be ordered at once"
+        );
+        assert!(
+            factory.cancel(&mut b).is_ok(),
+            "release the construction queue"
+        );
 
         for _ in 0..54 {
             b.tick();
@@ -6364,16 +6700,36 @@ mod tests {
     fn losing_an_expanding_generator_revokes_both_power_and_prerequisites() {
         let rules = allied_buildup_rules();
         let (mut b, mut meta, mut next_id) = yard_battle();
-        seed_building(&mut b, &rules, &mut meta, &mut next_id, 30, "GAPOWR", (6, 2));
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GAPOWR",
+            (6, 2),
+        );
         assert!(b.begin_buildup(30, rules.buildup_ticks));
         let mut factory = Factory::new(0);
         factory.refresh(&b, &rules, &meta);
         assert_eq!(factory.power.output, 200);
-        assert!(factory.view().0.iter().any(|c| c.type_id == "GAPILE" && c.enabled));
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "GAPILE" && c.enabled)
+        );
         assert!(b.remove_structure(30));
         factory.refresh(&b, &rules, &meta);
         assert_eq!(factory.power.output, 0);
-        assert!(factory.view().0.iter().all(|c| c.type_id != "GAPILE" || !c.enabled));
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .all(|c| c.type_id != "GAPILE" || !c.enabled)
+        );
     }
 
     #[test]
@@ -6427,9 +6783,8 @@ mod tests {
         seed_building(&mut b, &rules, &mut meta, &mut next, 2, "GAWEAP", (8, 2));
         let mut factory = Factory::new(0);
         factory.refresh(&b, &rules, &meta);
-        let quote = |f: &Factory, id: &str| {
-            f.catalog.iter().find(|c| c.type_id == id).unwrap().cost
-        };
+        let quote =
+            |f: &Factory, id: &str| f.catalog.iter().find(|c| c.type_id == id).unwrap().cost;
         assert_eq!(quote(&factory, "GAREFN"), 2000);
         for _ in 0..2 {
             factory.build(&mut b, "MTNK").unwrap();
@@ -6627,7 +6982,10 @@ mod tests {
     fn cancel_type_removes_first_waiting_not_head() {
         let mut sections = allied_rules_sections();
         let soldier = sections["E1"].clone();
-        sections.get_mut("InfantryTypes").unwrap().push(("1".into(), "E2".into()));
+        sections
+            .get_mut("InfantryTypes")
+            .unwrap()
+            .push(("1".into(), "E2".into()));
         sections.insert("E2".into(), soldier);
         let rules = Rules::new(&sections);
         let (mut b, mut meta, mut next_id) = yard_battle();
@@ -6659,7 +7017,13 @@ mod tests {
         factory.pause_build("E1").unwrap();
         factory.cancel_type(&mut b, "E2").unwrap();
         let q = &factory.tabs[TAB_INFANTRY as usize];
-        assert_eq!(q.items.iter().map(|j| j.type_id.as_str()).collect::<Vec<_>>(), ["E1", "E1", "E2"]);
+        assert_eq!(
+            q.items
+                .iter()
+                .map(|j| j.type_id.as_str())
+                .collect::<Vec<_>>(),
+            ["E1", "E1", "E2"]
+        );
         assert!(q.paused);
         factory.cancel_type_all(&mut b, "e2").unwrap();
         let q = &factory.tabs[TAB_INFANTRY as usize];
@@ -8011,7 +8375,9 @@ mod tests {
     fn fortress_order_keeps_its_id_and_strength_through_delivery() {
         let mut data = war_lane_rules_sections();
         for (key, name, hp, cost) in [("2", "SREF", "150", "1200"), ("3", "BFRT", "600", "2000")] {
-            data.get_mut("VehicleTypes").unwrap().push((key.into(), name.into()));
+            data.get_mut("VehicleTypes")
+                .unwrap()
+                .push((key.into(), name.into()));
             let mut fields = data["MTNK"].clone();
             fields.push(("Strength".into(), hp.into()));
             fields.push(("Cost".into(), cost.into()));
@@ -8042,17 +8408,35 @@ mod tests {
     #[test]
     fn vertical_product_waits_at_its_own_roof_and_climbs_before_horizontal_travel() {
         let mut data = war_lane_rules_sections();
-        data.get_mut("GAWEAP").unwrap().push(("Height".into(), "4".into()));
-        data.get_mut("VehicleTypes").unwrap().push(("2".into(), "ROTOR".into()));
+        data.get_mut("GAWEAP")
+            .unwrap()
+            .push(("Height".into(), "4".into()));
+        data.get_mut("VehicleTypes")
+            .unwrap()
+            .push(("2".into(), "ROTOR".into()));
         data.extend(sections(&[
             ("Unload", &[("Rate", ".016")]),
-            ("ROTOR", &[
-                ("Strength", "175"), ("Cost", "1000"), ("Speed", "14"), ("TechLevel", "7"),
-                ("Owner", "Americans"), ("Prerequisite", "GAWEAP"), ("Locomotor", "Jumpjet"),
-                ("MovementZone", "Fly"), ("ConsideredAircraft", "yes"), ("JumpJet", "yes"),
-                ("JumpjetHeight", "500"), ("JumpjetClimb", "10"), ("JumpjetSpeed", "30"),
-                ("JumpjetTurnRate", "6"), ("ROT", "5"), ("Landable", "yes"),
-            ]),
+            (
+                "ROTOR",
+                &[
+                    ("Strength", "175"),
+                    ("Cost", "1000"),
+                    ("Speed", "14"),
+                    ("TechLevel", "7"),
+                    ("Owner", "Americans"),
+                    ("Prerequisite", "GAWEAP"),
+                    ("Locomotor", "Jumpjet"),
+                    ("MovementZone", "Fly"),
+                    ("ConsideredAircraft", "yes"),
+                    ("JumpJet", "yes"),
+                    ("JumpjetHeight", "500"),
+                    ("JumpjetClimb", "10"),
+                    ("JumpjetSpeed", "30"),
+                    ("JumpjetTurnRate", "6"),
+                    ("ROT", "5"),
+                    ("Landable", "yes"),
+                ],
+            ),
         ]));
         let rules = Rules::new(&data);
         let (mut b, mut meta, mut next_id) = yard_battle();
@@ -8088,13 +8472,19 @@ mod tests {
                 assert_eq!(height, 0);
             }
             if peak < 500 {
-                assert!(b.factory_roof_open(20), "hatch closed below flying clearance");
+                assert!(
+                    b.factory_roof_open(20),
+                    "hatch closed below flying clearance"
+                );
             }
             if peak < 666 {
                 assert_eq!(location(&b), (4, 9), "moved inside the building");
             }
             if peak >= 680 {
-                assert!(!b.factory_roof_open(20), "hatch remained open after clearance");
+                assert!(
+                    !b.factory_roof_open(20),
+                    "hatch remained open after clearance"
+                );
             }
         }
         assert!((45..=51).contains(&lift), "first lift at {lift}");
@@ -8275,8 +8665,15 @@ mod tests {
             for _ in 0..total {
                 factory.tick(&mut b, &rules, &mut meta, &mut next_id);
             }
-            assert!(!b.order_idle(97), "idle door occupant must be ordered aside");
-            assert_eq!(b.player_order_target(97), None, "automatic clearance is not a player order");
+            assert!(
+                !b.order_idle(97),
+                "idle door occupant must be ordered aside"
+            );
+            assert_eq!(
+                b.player_order_target(97),
+                None,
+                "automatic clearance is not a player order"
+            );
             assert!(factory.tabs[Q_LAND].is_empty());
             let (vid, _) = b.factory_delivery(30).expect("higher-id factory delivers");
             assert!(b.factory_delivery(20).is_none());
@@ -8764,17 +9161,22 @@ mod tests {
     fn grant_price_rules(soylent: Option<&str>) -> Rules {
         let mut map = allied_rules_sections();
         map.insert("Countries".into(), vec![("0".into(), "British".into())]);
-        map.insert("British".into(), vec![
-            ("Side".into(), "GDI".into()),
-            ("CostUnitsMult".into(), "0.875".into()),
-            ("CostBuildingsMult".into(), "0.5".into()),
-        ]);
+        map.insert(
+            "British".into(),
+            vec![
+                ("Side".into(), "GDI".into()),
+                ("CostUnitsMult".into(), "0.875".into()),
+                ("CostBuildingsMult".into(), "0.5".into()),
+            ],
+        );
         map.get_mut("GAPOWR").unwrap().extend([
             ("FactoryPlant".into(), "yes".into()),
             ("UnitsCostBonus".into(), "0.75".into()),
         ]);
         if let Some(value) = soylent {
-            map.get_mut("CMIN").unwrap().push(("Soylent".into(), value.into()));
+            map.get_mut("CMIN")
+                .unwrap()
+                .push(("Soylent".into(), value.into()));
         }
         Rules::new(&map)
     }
@@ -8835,7 +9237,10 @@ mod tests {
         next = u32::MAX;
         for _ in 0..2 {
             factory.tick_with_side_income(
-                &mut b, &rules, &mut meta, &mut next,
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next,
                 Some(FreeCredit::sides(&mut income, &abilities)),
             );
             assert_eq!(income[1], 918);
@@ -8986,7 +9391,11 @@ mod tests {
         let mut income = [0u32; 256];
         let mut next_id = uid;
         // Old player queue sink must not receive; AI bag for side 1 must.
-        let mut credit = FreeCredit::Ai { side: 1, country: None, balance: &mut ai_bag };
+        let mut credit = FreeCredit::Ai {
+            side: 1,
+            country: None,
+            balance: &mut ai_bag,
+        };
         deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
         assert_eq!(count_type(&meta, "CMIN"), 0);
         assert_eq!(b.credits(), player_before, "must not refund former owner");
@@ -9124,7 +9533,13 @@ mod tests {
             y: 4,
             hp: 1000,
         };
-        let enemy = Unit { id: 2, side: 1, x: 11, y: 11, ..refinery };
+        let enemy = Unit {
+            id: 2,
+            side: 1,
+            x: 11,
+            y: 11,
+            ..refinery
+        };
         let mut blocked = vec![!open.is_empty(); 12 * 12];
         for y in 4..4 + foundation.1 as usize {
             for x in 4..4 + foundation.0 as usize {
@@ -9155,7 +9570,14 @@ mod tests {
             },
         )]);
         let mut next = 3;
-        deliver_free_unit(b, rules, &mut meta, &mut next, 1, &mut FreeCredit::Player(None));
+        deliver_free_unit(
+            b,
+            rules,
+            &mut meta,
+            &mut next,
+            1,
+            &mut FreeCredit::Player(None),
+        );
         let vehicle = live_unit(b, 3);
         assert_eq!(next, if vehicle.is_some() { 4 } else { 3 });
         assert_eq!(count_type(&meta, "CMIN"), usize::from(vehicle.is_some()));
@@ -9180,7 +9602,10 @@ mod tests {
             for _ in 0..=frame {
                 b.tick();
             }
-            assert_eq!(grant_miner(&mut b, &rules), Some(cells[frame % cells.len()]));
+            assert_eq!(
+                grant_miner(&mut b, &rules),
+                Some(cells[frame % cells.len()])
+            );
             assert_eq!(b.body_yaw32(3), Some(135 * 32));
         }
     }
@@ -9215,7 +9640,10 @@ mod tests {
         }
         let mut b = grant_site((4, 3), &[(3, 4), (6, 3)]);
         b.field_set_powerups(&[PowerupWeight {
-            kind: PowerupKind::Money, shares: 1, water_ok: false, data: 100,
+            kind: PowerupKind::Money,
+            shares: 1,
+            water_ok: false,
+            data: 100,
         }]);
         assert!(b.field_seed_crate(3, 4, None, false, None));
         assert_eq!(b.field_peek_crate(3, 4), None);
@@ -9267,7 +9695,10 @@ mod tests {
     fn free_unit_wheel_pick_still_needs_final_admission_or_a_refund() {
         use rera21_sim::map::terrain::{Grid, LandKind, LandSpeeds};
         let mut entries = allied_rules_sections();
-        entries.get_mut("CMIN").unwrap().push(("SpeedType".into(), "Track".into()));
+        entries
+            .get_mut("CMIN")
+            .unwrap()
+            .push(("SpeedType".into(), "Track".into()));
         let rules = Rules::new(&entries);
         for overlay in [false, true] {
             let mut b = grant_site((4, 3), &[(3, 3), (3, 5)]);
@@ -9367,7 +9798,7 @@ mod tests {
 
     #[test]
     fn aircraft_slots_primary_and_rally_follow_real_producers() {
-        use super::catalog::{P_WAR, P_AIR};
+        use super::catalog::{P_AIR, P_WAR};
         use super::queues::Q_AIRCRAFT;
         let rules = Rules::new(&sections(&[
             (
@@ -9451,23 +9882,58 @@ mod tests {
             assert!(!orca.enabled, "no air factory / zero slots");
         }
 
-        seed_building(&mut b, &rules, &mut meta, &mut next_id, 10, "GAAIRC", (8, 2));
-        seed_building(&mut b, &rules, &mut meta, &mut next_id, 20, "GAWEAP", (2, 8));
-        seed_building(&mut b, &rules, &mut meta, &mut next_id, 30, "GAWEAP", (8, 8));
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAAIRC",
+            (8, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAWEAP",
+            (2, 8),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GAWEAP",
+            (8, 8),
+        );
         assert!(b.begin_buildup(10, 20));
         factory.refresh(&b, &rules, &meta);
         assert_eq!(factory.power.drain, 50);
         assert_eq!(factory.air_slots, 4);
-        assert!(factory.view().0.iter().any(|c| c.type_id == "ORCA" && c.enabled));
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "ORCA" && c.enabled)
+        );
         assert!(find_air_pad(&b, &rules, &meta, &factory.primary, &factory.pads).is_none());
-        for _ in 0..21 { b.tick(); }
+        for _ in 0..21 {
+            b.tick();
+        }
         assert_eq!(b.buildup(10), None);
         factory.refresh(&b, &rules, &meta);
         assert_eq!(factory.air_slots, 4);
         assert_eq!(factory.primary_factory(P_AIR), Some(10));
         // Primary war factory is min living GAWEAP id.
         assert_eq!(factory.primary_factory(P_WAR), Some(20));
-        assert!(factory.rally_of(20).is_some(), "default rally on war factory");
+        assert!(
+            factory.rally_of(20).is_some(),
+            "default rally on war factory"
+        );
         assert!(
             factory.rally_of(10).is_none(),
             "AircraftType does not auto-rally"

@@ -4,11 +4,11 @@
 //! skirmish/campaign start payloads, then starts the shared match session with
 //! playable / ground / facing binds before the first script tick.
 
+mod gas;
 mod opening;
 mod sites;
-mod smudges;
-mod gas;
 mod skirmish_ai;
+mod smudges;
 
 use crate::campaign;
 use crate::config::{
@@ -119,7 +119,8 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     let front_types = selection_front_types(&rules, &map_sections);
     rules = apply_map_rules_overlay(rules, &map_sections);
     // Resolve once before simulation, sidebar assets, audio and saves diverge.
-    if cfg.campaign && !cfg.faction_pinned
+    if cfg.campaign
+        && !cfg.faction_pinned
         && let Some(side) = campaign_faction(&map_ini, &rules, profile)
         && side != cfg.faction
     {
@@ -129,7 +130,8 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     let mut land = Terrain::load(lib, profile, map)?;
     land.scenario_title = title;
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
-        .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or_default();
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or_default();
     land.apply_cliff_back(cliff_back);
     let art_sections = load_art_sections_optional(lib, profile);
     let art_ini = art_sections.as_ref().map(Ini::from_sections);
@@ -138,13 +140,16 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
             crate::art::Art::construction_frames(lib, ini, &land.map.theater, name, gate)
         });
         let timing = merge_weapon_mounts(&mut rules, art);
-        merge_deployment_timing(&mut rules, |name| crate::art::Art::deployment_timing(lib, ini, name));
+        merge_deployment_timing(&mut rules, |name| {
+            crate::art::Art::deployment_timing(lib, ini, name)
+        });
         timing
     } else {
         BTreeMap::new()
     };
 
-    let terrain_objects = terrain_occupation(&map_ini, &rules, &land.map.theater, art_sections.as_ref());
+    let terrain_objects =
+        terrain_occupation(&map_ini, &rules, &land.map.theater, art_sections.as_ref());
     let (mut width, mut height) = grid_size(&land.map, &[]);
     if width < 1 || height < 1 || width > MAX_DIM || height > MAX_DIM {
         return Err(format!("map size {width}x{height} exceeds session limits"));
@@ -172,7 +177,11 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         height,
         blocked: Vec::new(),
         campaign: cfg.campaign,
-        difficulty: if cfg.campaign { cfg.difficulty.key().into() } else { "normal".into() },
+        difficulty: if cfg.campaign {
+            cfg.difficulty.key().into()
+        } else {
+            "normal".into()
+        },
         mission_globals: if cfg.campaign { cfg.mission_globals } else { 0 },
         rules: Some(rules),
         infantry_deploy_timing,
@@ -199,7 +208,13 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     } else {
         let setup = skirmish_setup.as_ref().unwrap_or(&cfg.setup);
         let (site_facings, plan) = skirmish_units_with_sites(
-            &mut req, &mut land, &map_ini, setup, profile, map_name, simulation_seed,
+            &mut req,
+            &mut land,
+            &map_ini,
+            setup,
+            profile,
+            map_name,
+            simulation_seed,
         )?;
         opening_plan = Some(plan);
         req.skirmish_ai = req.rules.is_some();
@@ -241,7 +256,11 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
 
     // The sidebar must see the same merged type lists, names and flags as
     // the session. Preserve their order before transferring the request.
-    let hud_rules = req.rules.as_ref().map(Ini::from_sections).unwrap_or_default();
+    let hud_rules = req
+        .rules
+        .as_ref()
+        .map(Ini::from_sections)
+        .unwrap_or_default();
     // AI definitions belong to the simulation. Keep them out of the sidebar,
     // art lookup and campaign trigger tables.
     if req.skirmish_ai && !req.campaign {
@@ -256,9 +275,8 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     // Degree remap of authored map bytes is owned elsewhere — pass facings as-is.
     let levels = collect_ground_levels(&land.map, width, height);
     let playable = collect_playable_mask(&land, width, height);
-    let mineral_surface = (!ore.is_empty()).then(|| {
-        land.mineral_surface(width, height, &hud_rules, &playable)
-    });
+    let mineral_surface =
+        (!ore.is_empty()).then(|| land.mineral_surface(width, height, &hud_rules, &playable));
     let terrain = collect_terrain_bytes(&land, width, height);
     let overlays = collect_overlay_seed(&land.map, width, height);
     let smudges = smudges::authored(&map_ini, &hud_rules, width, height);
@@ -285,29 +303,47 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     }
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
         crate::art::Art::bind_damage_fires(&mut session, lib, &hud_rules, ini);
-        let animations = |field: &'static str| rera21_match::rules::general_animations(
-            field, hud_rules.get("General", field).unwrap_or_default(),
-        );
-        let clouds: Vec<_> = animations("WeatherConClouds").map(|name| {
-            let (count, step, _) = smudges::power_art(lib, ini, name);
-            (count, step)
-        }).collect();
+        let animations = |field: &'static str| {
+            rera21_match::rules::general_animations(
+                field,
+                hud_rules.get("General", field).unwrap_or_default(),
+            )
+        };
+        let clouds: Vec<_> = animations("WeatherConClouds")
+            .map(|name| {
+                let (count, step, _) = smudges::power_art(lib, ini, name);
+                (count, step)
+            })
+            .collect();
         let bolts = animations("WeatherConBolts");
-        let lift = bolts.clone().next().map_or(0, |name| smudges::power_art(lib, ini, name).2 / 2);
-        let (frames, step, _) = animations("DominatorFirstAnim").next()
+        let lift = bolts
+            .clone()
+            .next()
+            .map_or(0, |name| smudges::power_art(lib, ini, name).2 / 2);
+        let (frames, step, _) = animations("DominatorFirstAnim")
+            .next()
             .map_or((0, 0, 0), |name| smudges::power_art(lib, ini, name));
-        let second = animations("DominatorSecondAnim").next()
+        let second = animations("DominatorSecondAnim")
+            .next()
             .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
         session.configure_power_art(&clouds, bolts.count(), lift, (frames, step), second);
         let intro = smudges::animation_ticks(lib, ini, "NUKEBALL");
         session.set_warhead_intro_ticks(if intro == 0 { 0 } else { intro + 1 });
-        let takeoff = animations("NukeTakeOff").next()
+        let takeoff = animations("NukeTakeOff")
+            .next()
             .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
         session.configure_missile_trailers(takeoff, |image| {
-            let Some(name) = ini.get(image, "Trailer").map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(name) = ini
+                .get(image, "Trailer")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return (0, 0, 0);
             };
-            let delay = ini.get(image, "SpawnDelay").and_then(|s| s.trim().parse().ok()).unwrap_or(3);
+            let delay = ini
+                .get(image, "SpawnDelay")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(3);
             let (frames, step, _) = smudges::power_art(lib, ini, name);
             (delay, frames, step)
         });
@@ -320,18 +356,24 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
                 let (frames, step, _) = smudges::power_art(lib, ini, name.trim());
                 if frames != 0 {
                     session.configure_death_sequence(
-                        code, smudges::death_sequence(ini, name.trim(), frames, step),
+                        code,
+                        smudges::death_sequence(ini, name.trim(), frames, step),
                     );
                 }
             }
         }
         let mutation = crate::art::death_name(&hud_rules, 9).and_then(|name| {
-            let slot = ini.get(name, "MakeInfantry")?.trim().parse::<usize>().ok()?;
+            let slot = ini
+                .get(name, "MakeInfantry")?
+                .trim()
+                .parse::<usize>()
+                .ok()?;
             let ticks = smudges::animation_ticks(lib, ini, name);
             // One visit admits the animation before its first frame timer.
             (ticks > 0).then_some((slot, ticks.saturating_add(1)))
         });
-        let ion_ticks = animations("IonBlast").next()
+        let ion_ticks = animations("IonBlast")
+            .next()
             .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
         session.configure_mutation(mutation, ion_ticks);
         let requires_muzzle_art = cfg.profile.eq_ignore_ascii_case("yuri");
@@ -353,19 +395,37 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         let bindings = crate::art::LossArt::new(&cfg.profile, &hud_rules, ini);
         let mut durations = HashMap::new();
         session.configure_combat_losses(|id, rules| {
-            crate::art::Art::combat_loss_profile(&hud_rules, ini, id, Some(rules), &bindings, |name| {
-                *durations.entry(name.to_ascii_uppercase())
-                    .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
-            })
+            crate::art::Art::combat_loss_profile(
+                &hud_rules,
+                ini,
+                id,
+                Some(rules),
+                &bindings,
+                |name| {
+                    *durations
+                        .entry(name.to_ascii_uppercase())
+                        .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
+                },
+            )
         });
-        session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &bindings, &land, width, height));
+        session.configure_ground_marks(smudges::configure(
+            lib, &hud_rules, art, &bindings, &land, width, height,
+        ));
         let bolt_ticks = animations("WeatherConBolts")
-            .map(|name| smudges::animation_ticks(lib, ini, name)).collect();
-        let explosion = animations("WeatherConBoltExplosion").next().unwrap_or_default();
-        let duration = if explosion.is_empty() { 0 } else { smudges::animation_ticks(lib, ini, explosion) };
+            .map(|name| smudges::animation_ticks(lib, ini, name))
+            .collect();
+        let explosion = animations("WeatherConBoltExplosion")
+            .next()
+            .unwrap_or_default();
+        let duration = if explosion.is_empty() {
+            0
+        } else {
+            smudges::animation_ticks(lib, ini, explosion)
+        };
         session.configure_lightning(bolt_ticks, explosion, duration, |rules| {
             crate::art::Art::metallic_profile(&hud_rules, ini, rules, |name| {
-                *durations.entry(name.to_ascii_uppercase())
+                *durations
+                    .entry(name.to_ascii_uppercase())
                     .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
             })
         });
@@ -379,14 +439,24 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         return Err("map mineral surfaces rejected".into());
     }
     // initial_facings returned for the desktop motion tracker (not re-seeded).
-    let client = ClientRules { hud: hud_rules, front_types };
+    let client = ClientRules {
+        hud: hud_rules,
+        front_types,
+    };
     Ok((land, session, response, map_ini, client, initial_facings))
 }
 
 /// Resolve the ground slots once, using the rules and art for this scenario.
-fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&Sections>) -> Vec<rera21_match::battle::TerrainObject> {
+fn terrain_occupation(
+    ini: &Ini,
+    rules: &Sections,
+    theater: &str,
+    art: Option<&Sections>,
+) -> Vec<rera21_match::battle::TerrainObject> {
     use rera21_match::battle::{TerrainObject, armor_index};
-    let Some(entries) = ini.section("Terrain") else { return Vec::new() };
+    let Some(entries) = ini.section("Terrain") else {
+        return Vec::new();
+    };
     let Some(types) = find_section_key(rules, "TerrainTypes").and_then(|k| rules.get(k)) else {
         return Vec::new();
     };
@@ -398,10 +468,13 @@ fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&S
     let mut by_name = HashMap::with_capacity(types.len());
     for (_, name) in types {
         let name = name.trim();
-        if name.is_empty() { continue; }
+        if name.is_empty() {
+            continue;
+        }
         let mask = section_field(Some(rules), name, key)
             .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(7) & 7;
+            .unwrap_or(7)
+            & 7;
         let image = section_field(Some(rules), name, "Image").unwrap_or(name);
         let size = section_field(Some(rules), name, "Foundation")
             .or_else(|| section_field(art, image, "Foundation"))
@@ -415,20 +488,37 @@ fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&S
             _ => continue,
         };
         let field = |key| section_field(Some(rules), name, key).map(str::trim);
-        by_name.insert(name.to_ascii_uppercase(), TerrainObject {
-            x: 0, y: 0, width: size.0 as u8, height: size.1 as u8, mask: mask as u8,
-            armor: armor_index(field("Armor").unwrap_or("wood")),
-            hp: field("Strength").and_then(|v| v.parse().ok()).unwrap_or(-1),
-            immune: field("Immune").is_some_and(sites::flag_yes),
-            legal_target: field("LegalTarget").is_some_and(sites::flag_yes),
-        });
+        by_name.insert(
+            name.to_ascii_uppercase(),
+            TerrainObject {
+                x: 0,
+                y: 0,
+                width: size.0 as u8,
+                height: size.1 as u8,
+                mask: mask as u8,
+                armor: armor_index(field("Armor").unwrap_or("wood")),
+                hp: field("Strength").and_then(|v| v.parse().ok()).unwrap_or(-1),
+                immune: field("Immune").is_some_and(sites::flag_yes),
+                legal_target: field("LegalTarget").is_some_and(sites::flag_yes),
+            },
+        );
     }
     let mut out = Vec::with_capacity(entries.len());
     for (location, name) in entries {
-        let Ok(packed) = location.trim().parse::<i32>() else { continue };
-        if packed <= 0 { continue; }
-        let Some(&piece) = by_name.get(&name.trim().to_ascii_uppercase()) else { continue };
-        out.push(TerrainObject { x: packed % 1000, y: packed / 1000, ..piece });
+        let Ok(packed) = location.trim().parse::<i32>() else {
+            continue;
+        };
+        if packed <= 0 {
+            continue;
+        }
+        let Some(&piece) = by_name.get(&name.trim().to_ascii_uppercase()) else {
+            continue;
+        };
+        out.push(TerrainObject {
+            x: packed % 1000,
+            y: packed / 1000,
+            ..piece
+        });
     }
     out
 }
@@ -535,10 +625,17 @@ fn normalize_profile(profile: &str) -> &'static str {
 
 fn campaign_faction(map: &Ini, rules: &Sections, profile: &str) -> Option<u8> {
     let house = map.get("Basic", "Player")?.trim();
-    let country = map.get(house, "Country").map(str::trim).filter(|v| !v.is_empty()).unwrap_or(house);
-    let side = map.get(country, "Side")
-        .or_else(|| section_field(Some(rules), country, "Side"))?.trim();
-    let faction = ["GDI", "Nod", "ThirdSide"].iter()
+    let country = map
+        .get(house, "Country")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(house);
+    let side = map
+        .get(country, "Side")
+        .or_else(|| section_field(Some(rules), country, "Side"))?
+        .trim();
+    let faction = ["GDI", "Nod", "ThirdSide"]
+        .iter()
         .position(|name| side.eq_ignore_ascii_case(name))? as u8;
     (faction <= crate::config::max_faction_for_profile(profile)).then_some(faction)
 }
@@ -556,23 +653,31 @@ fn local_simulation_seed(map_name: &str) -> u32 {
 
 fn apply_skirmish_switches(rules: &mut Sections, setup: &Setup) {
     let section = "MultiplayerDialogSettings";
-    let name = rules.keys().find(|key| key.eq_ignore_ascii_case(section))
-        .cloned().unwrap_or_else(|| section.to_owned());
+    let name = rules
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(section))
+        .cloned()
+        .unwrap_or_else(|| section.to_owned());
     let settings = rules.entry(name).or_default();
     let switches = [("Crates", setup.flags[2]), ("SuperWeapons", setup.flags[3])];
-    settings.retain(|(key, _)| !switches.iter().any(|(name, _)| key.eq_ignore_ascii_case(name)));
+    settings.retain(|(key, _)| {
+        !switches
+            .iter()
+            .any(|(name, _)| key.eq_ignore_ascii_case(name))
+    });
     settings.extend(switches.map(|(key, enabled)| {
-        (key.to_owned(), if enabled { "yes" } else { "no" }.to_owned())
+        (
+            key.to_owned(),
+            if enabled { "yes" } else { "no" }.to_owned(),
+        )
     }));
 }
 
 /// Clone setup and fill `RANDOM_COUNTRY` once from the match seed.
 fn resolved_skirmish_setup(cfg: &Config) -> Setup {
     let mut setup = cfg.setup.clone();
-    let resolved = setup.resolve_random_countries(
-        cfg.match_seed(),
-        country_count_for_profile(&cfg.profile),
-    );
+    let resolved =
+        setup.resolve_random_countries(cfg.match_seed(), country_count_for_profile(&cfg.profile));
     setup.apply_countries(&resolved);
     setup
 }
@@ -652,7 +757,10 @@ fn bind_skirmish_seats(req: &mut StartRequest, setup: &Setup) -> Result<(), Stri
                 team: seat.team,
                 cpu: if row == 0 { 0 } else { seat.cpu },
             };
-            (entry, (side, crate::menu::loading::COUNTRY_KEYS[country].to_owned()))
+            (
+                entry,
+                (side, crate::menu::loading::COUNTRY_KEYS[country].to_owned()),
+            )
         })
         .unzip();
     req.player_country = req.skirmish_countries.first().map(|(_, key)| key.clone());
@@ -828,7 +936,8 @@ fn skirmish_metadata(sections: &Sections) -> Option<Sections> {
         if key.eq_ignore_ascii_case("Lighting") {
             out.insert(key.clone(), rows.clone());
         } else if key.eq_ignore_ascii_case("Basic") {
-            let flags: Vec<_> = rows.iter()
+            let flags: Vec<_> = rows
+                .iter()
                 .filter(|(k, _)| k.eq_ignore_ascii_case("FreeRadar"))
                 .cloned()
                 .collect();
@@ -1055,15 +1164,23 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
 /// but changes to damage in this scenario have not been applied yet.
 fn selection_front_types(base: &Sections, map: &Sections) -> Vec<String> {
     fn field<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
-        entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key))
+        entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.trim())
     }
     fn first_slot<'a>(
-        previous: &'a [(String, String)], current: &'a [(String, String)],
+        previous: &'a [(String, String)],
+        current: &'a [(String, String)],
         weapon: Option<&'a str>,
     ) -> Option<&'a str> {
         let get = |key: &str| field(current, key).or_else(|| field(previous, key));
-        let positive = |key| get(key).and_then(|v| v.parse::<i32>().ok()).is_some_and(|n| n > 0);
+        let positive = |key| {
+            get(key)
+                .and_then(|v| v.parse::<i32>().ok())
+                .is_some_and(|n| n > 0)
+        };
         if crate::art::flag_yes(get("ClearAllWeapons")) {
             return None;
         }
@@ -1079,12 +1196,17 @@ fn selection_front_types(base: &Sections, map: &Sections) -> Vec<String> {
 
     let mut front = Vec::new();
     for (name, changes) in map {
-        let old = find_section_key(base, name).and_then(|key| base.get(key))
-            .map(Vec::as_slice).unwrap_or_default();
+        let old = find_section_key(base, name)
+            .and_then(|key| base.get(key))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let first = first_slot(&[], old, None);
-        let Some(weapon) = first_slot(old, changes, first) else { continue };
+        let Some(weapon) = first_slot(old, changes, first) else {
+            continue;
+        };
         if section_field(Some(base), weapon, "Damage")
-            .and_then(|v| v.trim().parse::<i32>().ok()).is_some_and(|n| n > 0)
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .is_some_and(|n| n > 0)
         {
             front.push(name.to_ascii_uppercase());
         }
@@ -1189,7 +1311,10 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
                 continue;
             };
             if let Some(fields) = out.get_mut(key) {
-                if !fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("TechLevel")) {
+                if !fields
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("TechLevel"))
+                {
                     fields.push(("TechLevel".into(), "-1".into()));
                 }
             }
@@ -1347,40 +1472,83 @@ fn merge_art_foundations(
         // Explicit scenario values win even when the foundation was supplied.
         if let Some(entries) = section_key.as_ref().and_then(|k| rules.get_mut(k)) {
             if art_fields.keys().any(|k| k.eq_ignore_ascii_case("Buildup")) {
-                let gate = crate::art::flag_yes(entries.iter().rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("Gate")).map(|(_, v)| v.as_str()));
+                let gate = crate::art::flag_yes(
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("Gate"))
+                        .map(|(_, v)| v.as_str()),
+                );
                 if let Some(frames) = construction_frames(&art_name, gate) {
                     entries.push(("BuildupFrames".into(), frames.to_string()));
                 }
             }
-            if !entries.iter().any(|(key, _)| key.eq_ignore_ascii_case("Height")) {
-                let raw = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case("Height"))
+            if !entries
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("Height"))
+            {
+                let raw = art_fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Height"))
                     .map(|(_, value)| value.as_str());
-                entries.push(("Height".into(), crate::art::parse_building_height(raw).to_string()));
+                entries.push((
+                    "Height".into(),
+                    crate::art::parse_building_height(raw).to_string(),
+                ));
             }
-            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp", "ToOverlay", "DamageLevels"] {
-                if entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            for name in [
+                "IsAnimDelayedFire",
+                "DelayedFireDelay",
+                "FireUp",
+                "ToOverlay",
+                "DamageLevels",
+            ] {
+                if entries
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(name))
+                {
                     continue;
                 }
-                if let Some((_, value)) = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                if let Some((_, value)) = art_fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                {
                     entries.push((name.to_string(), value.clone()));
                 }
             }
-            let seats = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("MaxNumberOccupants"))
-                .and_then(|(_, v)| v.trim().parse::<u8>().ok()).unwrap_or(0);
+            let seats = entries
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("MaxNumberOccupants"))
+                .and_then(|(_, v)| v.trim().parse::<u8>().ok())
+                .unwrap_or(0);
             for slot in 0..seats {
                 let key = format!("MuzzleFlash{slot}");
-                if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) { continue; }
-                if let Some((_, v)) = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                    continue;
+                }
+                if let Some((_, v)) = art_fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                {
                     entries.push((key, v.clone()));
                 }
             }
-            let docks = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("NumberOfDocks"))
-                .and_then(|(_, v)| v.trim().parse::<u8>().ok()).unwrap_or(0);
+            let docks = entries
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("NumberOfDocks"))
+                .and_then(|(_, v)| v.trim().parse::<u8>().ok())
+                .unwrap_or(0);
             for slot in 0..docks {
                 let key = format!("DockingOffset{slot}");
-                if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) { continue; }
-                if let Some((_, v)) = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                    continue;
+                }
+                if let Some((_, v)) = art_fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                {
                     entries.push((key, v.clone()));
                 }
             }
@@ -1425,60 +1593,100 @@ fn merge_art_foundations(
 
 /// Bind weapon sockets and infantry action timing once per map.
 /// Preserve explicit scenario overrides.
-fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) -> BTreeMap<String, InfantryDeployTiming> {
+fn merge_weapon_mounts(
+    rules: &mut Sections,
+    art: &Sections,
+) -> BTreeMap<String, InfantryDeployTiming> {
     let mut timings = BTreeMap::new();
     let art = index_art_sections(art);
-    let types: Vec<_> = ["VehicleTypes", "AircraftTypes", "InfantryTypes", "BuildingTypes"]
-        .iter()
-        .filter_map(|&name| Some((rules.get(find_section_key(rules, name)?)?, name == "InfantryTypes")))
-        .flat_map(|(rows, infantry)| rows.iter().map(move |(_, id)| (id.trim().to_owned(), infantry)))
-        .collect();
+    let types: Vec<_> = [
+        "VehicleTypes",
+        "AircraftTypes",
+        "InfantryTypes",
+        "BuildingTypes",
+    ]
+    .iter()
+    .filter_map(|&name| {
+        Some((
+            rules.get(find_section_key(rules, name)?)?,
+            name == "InfantryTypes",
+        ))
+    })
+    .flat_map(|(rows, infantry)| {
+        rows.iter()
+            .map(move |(_, id)| (id.trim().to_owned(), infantry))
+    })
+    .collect();
     for (id, infantry) in types {
-        let Some(key) = find_section_key(rules, &id).map(str::to_owned) else { continue };
-        let Some(entries) = rules.get_mut(&key) else { continue };
-        let image = entries.iter().rev().find(|(k,_)| k.eq_ignore_ascii_case("Image"))
-            .map_or(id.as_str(), |(_,v)| v.trim());
-        let Some(fields) = art.get(&image.to_ascii_lowercase())
-            .or_else(|| art.get(&id.to_ascii_lowercase())) else { continue };
+        let Some(key) = find_section_key(rules, &id).map(str::to_owned) else {
+            continue;
+        };
+        let Some(entries) = rules.get_mut(&key) else {
+            continue;
+        };
+        let image = entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Image"))
+            .map_or(id.as_str(), |(_, v)| v.trim());
+        let Some(fields) = art
+            .get(&image.to_ascii_lowercase())
+            .or_else(|| art.get(&id.to_ascii_lowercase()))
+        else {
+            continue;
+        };
         if infantry {
             // Follow the body image redirect. FireUp on the Sequence is a
             // sprite strip, whereas FireUp on the image is a scalar delay.
-            let body = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case("Image"))
+            let body = fields
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Image"))
                 .map(|(_, value)| value.trim().to_ascii_lowercase())
                 .filter(|name| !matches!(name.as_str(), "" | "null" | "none"))
                 .and_then(|name| art.get(name.trim_end_matches(".shp").trim_end_matches(".vxl")))
                 .unwrap_or(fields);
-            if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
-                && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
+            if !entries
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
+                && let Some((_, value)) =
+                    body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
             {
                 entries.push(("Crawls".into(), value.clone()));
             }
             for action in ["FireUp", "FireProne", "SecondaryFire", "SecondaryProne"] {
                 if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(action))
-                    && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
+                    && let Some((_, value)) =
+                        body.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
                     && value.trim().parse::<i16>().is_ok()
                 {
                     entries.push((action.into(), value.clone()));
                 }
             }
-            if let Some((_, name)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Sequence"))
+            if let Some((_, name)) = body
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Sequence"))
                 && let Some(sequence) = art.get(&name.trim().to_ascii_lowercase())
             {
                 let frames = |action: &str| {
-                    let (_, strip) = sequence.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))?;
+                    let (_, strip) = sequence
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(action))?;
                     strip.split(',').nth(1)?.trim().parse::<u16>().ok()
                 };
                 let timing = InfantryDeployTiming {
                     deploy: frames("Deploy").unwrap_or_default(),
                     undeploy: frames("Undeploy").unwrap_or_default(),
-                    fire: frames("DeployedFire").filter(|&n| n > 0)
-                        .or_else(|| frames("DeployFire")).unwrap_or_default(),
+                    fire: frames("DeployedFire")
+                        .filter(|&n| n > 0)
+                        .or_else(|| frames("DeployFire"))
+                        .unwrap_or_default(),
                 };
                 if timing != InfantryDeployTiming::default() {
                     timings.insert(id, timing);
                 }
                 for (action, key) in [
-                    ("FireFly", "FireFlyFrames"), ("Hover", "HoverFrames"),
+                    ("FireFly", "FireFlyFrames"),
+                    ("Hover", "HoverFrames"),
                     ("SecondaryFire", "SecondaryFireFrames"),
                     ("SecondaryProne", "SecondaryProneFrames"),
                 ] {
@@ -1500,10 +1708,16 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) -> BTreeMap<String,
                 entries.push((name.to_owned(), value.clone()));
             }
         }
-        for name in ["PrimaryFireFLH","SecondaryFireFLH","TurretOffset","SecondSpawnOffset"] {
-            if !entries.iter().any(|(k,_)| k.eq_ignore_ascii_case(name))
-                && let Some((_,value)) = fields.iter().find(|(k,_)| k.eq_ignore_ascii_case(name)) {
-                entries.push((name.to_owned(),value.clone()));
+        for name in [
+            "PrimaryFireFLH",
+            "SecondaryFireFLH",
+            "TurretOffset",
+            "SecondSpawnOffset",
+        ] {
+            if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+                && let Some((_, value)) = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                entries.push((name.to_owned(), value.clone()));
             }
         }
     }
@@ -1534,16 +1748,29 @@ fn is_numbered_socket(name: &str) -> bool {
 
 /// Bind the visible cel count and period before the simulation creates any
 /// units, including units built later. The player data on disk is unchanged.
-fn merge_deployment_timing(rules: &mut Sections, mut timing: impl FnMut(&str) -> Option<(u16, u16)>) {
+fn merge_deployment_timing(
+    rules: &mut Sections,
+    mut timing: impl FnMut(&str) -> Option<(u16, u16)>,
+) {
     for entries in rules.values_mut() {
-        let field = |name: &str| entries.iter().rev()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.trim());
-        let Some(name) = field("DeployingAnim") else { continue };
-        if !field("DeployToLand").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")) {
+        let field = |name: &str| {
+            entries
+                .iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+        };
+        let Some(name) = field("DeployingAnim") else {
+            continue;
+        };
+        if !field("DeployToLand").is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
+        }) {
             continue;
         }
-        let Some((frames, ticks)) = timing(name) else { continue };
+        let Some((frames, ticks)) = timing(name) else {
+            continue;
+        };
         entries.push(("DeployFrames".into(), frames.to_string()));
         entries.push(("DeployFrameTicks".into(), ticks.to_string()));
     }
@@ -1583,14 +1810,24 @@ fn parse_ore_gem_value(raw: &str, fallback: u32) -> u32 {
 fn resolve_ore_unit_prices(rules: Option<&Sections>) -> [Option<u32>; 256] {
     let mut prices = [None; 256];
     let mut ordinary = ORE_STAGE_CREDITS;
-    for (i, default) in ["Riparius", "Cruentus", "Vinifera", "Aboreus"].iter().enumerate() {
-        let section = section_field(rules, "Tiberiums", &i.to_string()).unwrap_or(default).trim();
+    for (i, default) in ["Riparius", "Cruentus", "Vinifera", "Aboreus"]
+        .iter()
+        .enumerate()
+    {
+        let section = section_field(rules, "Tiberiums", &i.to_string())
+            .unwrap_or(default)
+            .trim();
         let image = section_field(rules, section, "Image")
             .and_then(|s| s.trim().parse::<i32>().ok())
             .unwrap_or(i as i32 + 1);
-        let Some((base, count)) = rera21_match::battle::mineral_image_range(image) else { continue };
+        let Some((base, count)) = rera21_match::battle::mineral_image_range(image) else {
+            continue;
+        };
         let fallback = if i == 1 { GEM_STAGE_CREDITS } else { ordinary };
-        let price = parse_ore_gem_value(section_field(rules, section, "Value").unwrap_or(""), fallback);
+        let price = parse_ore_gem_value(
+            section_field(rules, section, "Value").unwrap_or(""),
+            fallback,
+        );
         if i == 0 {
             ordinary = price;
         }
@@ -1606,9 +1843,7 @@ type MapMinerals = (Vec<[i32; 4]>, Vec<[i32; 2]>, Vec<(i32, i32, u8)>);
 /// Bounded, deduped, y-then-x ore cells as `[rx, ry, raw data, unit price]`.
 ///
 /// Includes `data == 0` cells (raw frame is the live stock; zero is still a cell).
-fn collect_ore_list(
-    map: &Map, width: i32, height: i32, rules: Option<&Sections>,
-) -> MapMinerals {
+fn collect_ore_list(map: &Map, width: i32, height: i32, rules: Option<&Sections>) -> MapMinerals {
     let prices = resolve_ore_unit_prices(rules);
     let mut gems = Vec::new();
     let mut variants = Vec::new();
@@ -2110,10 +2345,15 @@ mod tests {
     fn skirmish_switches_replace_overlays_without_duplicate_settings() {
         let mut sections = Sections::new();
         let id = "multiplayerdialogsettings";
-        sections.insert(id.into(), vec![
-            ("sUpeRWeapons".into(), "yes".into()), ("SuperWeapons".into(), "no".into()),
-            ("CRATES".into(), "yes".into()), ("Money".into(), "5000".into()),
-        ]);
+        sections.insert(
+            id.into(),
+            vec![
+                ("sUpeRWeapons".into(), "yes".into()),
+                ("SuperWeapons".into(), "no".into()),
+                ("CRATES".into(), "yes".into()),
+                ("Money".into(), "5000".into()),
+            ],
+        );
         let mut setup = Setup::default();
         for on in [false, true] {
             setup.flags[2] = !on;
@@ -2124,7 +2364,10 @@ mod tests {
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[0].1, "5000");
             for (key, yes) in [("Crates", !on), ("SuperWeapons", on)] {
-                assert_eq!(rows.iter().find(|(k, _)| k == key).unwrap().1, if yes { "yes" } else { "no" });
+                assert_eq!(
+                    rows.iter().find(|(k, _)| k == key).unwrap().1,
+                    if yes { "yes" } else { "no" }
+                );
             }
         }
     }
@@ -2283,7 +2526,12 @@ mod tests {
     fn ore_overlay_ids_and_prices() {
         // Four distinct prices so band membership is asserted via the production path.
         let mut rules = Sections::new();
-        for (section, price) in [("Riparius", 11), ("Cruentus", 22), ("Vinifera", 33), ("Aboreus", 44)] {
+        for (section, price) in [
+            ("Riparius", 11),
+            ("Cruentus", 22),
+            ("Vinifera", 33),
+            ("Aboreus", 44),
+        ] {
             rules.insert(section.into(), vec![("Value".into(), price.to_string())]);
         }
         let bands = resolve_ore_unit_prices(Some(&rules));
@@ -2322,7 +2570,10 @@ mod tests {
     fn mineral_group_follows_the_ordered_rule_list_and_image() {
         let mut rules = Sections::new();
         rules.insert("Tiberiums".into(), vec![("0".into(), "Rich".into())]);
-        rules.insert("Rich".into(), vec![("Image".into(), "3".into()), ("Value".into(), "67".into())]);
+        rules.insert(
+            "Rich".into(),
+            vec![("Image".into(), "3".into()), ("Value".into(), "67".into())],
+        );
         rules.insert("Vinifera".into(), vec![("Value".into(), "20".into())]);
         let prices = resolve_ore_unit_prices(Some(&rules));
         assert_eq!(prices[102], None);
@@ -2409,7 +2660,10 @@ mod tests {
         rules.insert("Vinifera".into(), vec![("Value".into(), "7".into())]);
         rules.insert("Aboreus".into(), vec![("Value".into(), "11".into())]);
         let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
-        assert!(gems.is_empty(), "a duplicate overlay cannot change the mineral");
+        assert!(
+            gems.is_empty(),
+            "a duplicate overlay cannot change the mineral"
+        );
         assert_eq!(
             ore,
             vec![[3, 1, 0, 10], [4, 1, 2, 10], [0, 2, 6, 11], [1, 2, 4, 7],]
@@ -2446,8 +2700,14 @@ mod tests {
         ).unwrap());
         let map = ini_to_sections(&Ini::parse(b"[vent]\nParticleCap=7\n").unwrap());
         let rules = apply_map_rules_overlay(base, &map);
-        assert_eq!(section_field(Some(&rules), "Vent", "SpawnFrames"), Some("10"));
-        assert_eq!(section_field(Some(&rules), "Vent", "ParticleCap"), Some("7"));
+        assert_eq!(
+            section_field(Some(&rules), "Vent", "SpawnFrames"),
+            Some("10")
+        );
+        assert_eq!(
+            section_field(Some(&rules), "Vent", "ParticleCap"),
+            Some("7")
+        );
         assert_eq!(section_field(Some(&rules), "Vent", "BehavesLike"), None);
         assert_eq!(section_field(Some(&rules), "Vent", "HoldsWhat"), None);
     }
@@ -2458,10 +2718,13 @@ mod tests {
             ("DamageFireTypes".into(), "A,B".into()),
             ("Other".into(), "C".into()),
         ];
-        merge_section_entries(&mut entries, &[
-            ("damagefiretypes".into(), " ".into()),
-            ("Other".into(), "".into()),
-        ]);
+        merge_section_entries(
+            &mut entries,
+            &[
+                ("damagefiretypes".into(), " ".into()),
+                ("Other".into(), "".into()),
+            ],
+        );
         assert_eq!(entries[0].1, "A,B");
         assert!(entries[1].1.is_empty());
         merge_section_entries(&mut entries, &[("DamageFireTypes".into(), "D".into())]);
@@ -2494,7 +2757,10 @@ mod tests {
     #[test]
     fn map_can_select_a_color_without_replacing_the_profile_ramp() {
         let mut base = Sections::new();
-        base.insert("Colors".into(), vec![("Green".into(), "104,241,195".into())]);
+        base.insert(
+            "Colors".into(),
+            vec![("Green".into(), "104,241,195".into())],
+        );
         base.insert("House".into(), vec![("Color".into(), "Gold".into())]);
         let mut map = Sections::new();
         map.insert("COLORS".into(), vec![("Green".into(), "0,0,0".into())]);
@@ -2508,11 +2774,14 @@ mod tests {
     fn engineer_capture_does_not_override_the_maps_airport_sight() {
         let mut base = Sections::new();
         base.insert("BuildingTypes".into(), vec![("0".into(), "AIRPORT".into())]);
-        base.insert("AIRPORT".into(), vec![
-            ("NeedsEngineer".into(), "yes".into()),
-            ("Strength".into(), "800".into()),
-            ("Sight".into(), "6".into()),
-        ]);
+        base.insert(
+            "AIRPORT".into(),
+            vec![
+                ("NeedsEngineer".into(), "yes".into()),
+                ("Strength".into(), "800".into()),
+                ("Sight".into(), "6".into()),
+            ],
+        );
         let baseline = rera21_match::rules::Rules::new(&base);
         assert_eq!(baseline.get("AIRPORT").unwrap().sight, 6);
         for sight in [0u16, 2, 13] {
@@ -2529,14 +2798,21 @@ mod tests {
     #[test]
     fn selection_order_uses_the_current_slot_but_preceding_weapon_pass() {
         let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
-        let base = sections(b"[Tank]\nPrimary=Gun\n[Scout]\nPrimary=Gun\n[Drone]\nPrimary=Gun\n\
+        let base = sections(
+            b"[Tank]\nPrimary=Gun\n[Scout]\nPrimary=Gun\n[Drone]\nPrimary=Gun\n\
             [Engineer]\nPrimary=Repair\n[Plane]\nPrimary=Repair\n[Transport]\nTurretCount=2\n\
-            WeaponCount=2\nWeapon1=Gun\n[Gun]\nDamage=10\n[Repair]\nDamage=-8\n");
+            WeaponCount=2\nWeapon1=Gun\n[Gun]\nDamage=10\n[Repair]\nDamage=-8\n",
+        );
         assert!(selection_front_types(&base, &Sections::new()).is_empty());
-        let map = sections(b"[tank]\nSight=10\n[Gun]\nDamage=0\n[Drone]\nClearAllWeapons=yes\n\
+        let map = sections(
+            b"[tank]\nSight=10\n[Gun]\nDamage=0\n[Drone]\nClearAllWeapons=yes\n\
             [Engineer]\nSight=5\n[Plane]\nPrimary=Gun\n[Transport]\nSight=6\n\
-            [NewTank]\nPrimary=NewGun\n[NewGun]\nDamage=40\n");
-        assert_eq!(selection_front_types(&base, &map), ["PLANE", "TANK", "TRANSPORT"]);
+            [NewTank]\nPrimary=NewGun\n[NewGun]\nDamage=40\n",
+        );
+        assert_eq!(
+            selection_front_types(&base, &map),
+            ["PLANE", "TANK", "TRANSPORT"]
+        );
     }
 
     #[test]
@@ -2570,28 +2846,47 @@ mod tests {
     #[test]
     fn airport_slots_resolve_image_offsets_and_aircraft_use_the_authored_flight_rules() {
         let mut rules = Sections::new();
-        rules.insert("General".into(), vec![
-            ("FlightLevel".into(), "1500".into()), ("ReloadRate".into(), "0.3".into()),
-        ]);
+        rules.insert(
+            "General".into(),
+            vec![
+                ("FlightLevel".into(), "1500".into()),
+                ("ReloadRate".into(), "0.3".into()),
+            ],
+        );
         rules.insert("BuildingTypes".into(), vec![("0".into(), "AIRPORT".into())]);
         rules.insert("AircraftTypes".into(), vec![("0".into(), "PLANE".into())]);
-        rules.insert("PLANE".into(), vec![
-            ("ROT".into(), "3".into()), ("Ammo".into(), "1".into()),
-            ("AirportBound".into(), "yes".into()),
-        ]);
-        rules.insert("AIRPORT".into(), vec![
-            ("Image".into(), "PAD".into()), ("Foundation".into(), "3x2".into()),
-            ("Helipad".into(), "yes".into()), ("NumberOfDocks".into(), "2".into()),
-            ("DockingOffset1".into(), "48, 96, 2".into()),
-        ]);
+        rules.insert(
+            "PLANE".into(),
+            vec![
+                ("ROT".into(), "3".into()),
+                ("Ammo".into(), "1".into()),
+                ("AirportBound".into(), "yes".into()),
+            ],
+        );
+        rules.insert(
+            "AIRPORT".into(),
+            vec![
+                ("Image".into(), "PAD".into()),
+                ("Foundation".into(), "3x2".into()),
+                ("Helipad".into(), "yes".into()),
+                ("NumberOfDocks".into(), "2".into()),
+                ("DockingOffset1".into(), "48, 96, 2".into()),
+            ],
+        );
         let mut art = Sections::new();
-        art.insert("PAD".into(), vec![
-            ("DockingOffset0".into(), "0,-128,0".into()),
-            ("DockingOffset1".into(), "0,128,0".into()),
-        ]);
+        art.insert(
+            "PAD".into(),
+            vec![
+                ("DockingOffset0".into(), "0,-128,0".into()),
+                ("DockingOffset1".into(), "0,128,0".into()),
+            ],
+        );
         let sections = merge_art_foundations(rules, &art, |_, _| None);
         let rules = rera21_match::rules::Rules::new(&sections);
-        let slots = &rules.abilities(rules.get("AIRPORT").unwrap().index).unwrap().docking_offsets;
+        let slots = &rules
+            .abilities(rules.get("AIRPORT").unwrap().index)
+            .unwrap()
+            .docking_offsets;
         assert_eq!(slots.len(), 2);
         let first = slots[0].unwrap();
         let second = slots[1].unwrap();
@@ -2601,7 +2896,10 @@ mod tests {
         let profile = rules.abilities(plane.index).unwrap();
         assert_eq!(rules.flight_level_of(plane), 1500);
         assert!(profile.airport_bound);
-        assert_eq!((profile.aircraft_turn_step32, profile.aircraft_reload_ticks), (135, 270));
+        assert_eq!(
+            (profile.aircraft_turn_step32, profile.aircraft_reload_ticks),
+            (135, 270)
+        );
         assert_eq!((profile.initial_ammo, profile.ammo), (1, 1));
     }
 
@@ -2609,11 +2907,14 @@ mod tests {
     fn deployment_timing_uses_only_the_effective_landing_animation() {
         let mut rules = Sections::new();
         for (id, flag) in [("PLANE", "no"), ("COPTER", "yes")] {
-            rules.insert(id.into(), vec![
-                ("DeployToLand".into(), flag.into()),
-                ("DeployingAnim".into(), "Old".into()),
-                ("DeployingAnim".into(), "Current".into()),
-            ]);
+            rules.insert(
+                id.into(),
+                vec![
+                    ("DeployToLand".into(), flag.into()),
+                    ("DeployingAnim".into(), "Old".into()),
+                    ("DeployingAnim".into(), "Current".into()),
+                ],
+            );
         }
         merge_deployment_timing(&mut rules, |name| (name == "Current").then_some((11, 9)));
         let merged = Ini::from_sections(&rules);
@@ -2626,74 +2927,137 @@ mod tests {
     fn infantry_deploy_timing_follows_body_sequence_and_survives_start_serialization() {
         let mut rules = Sections::new();
         rules.insert("InfantryTypes".into(), vec![("0".into(), "SENTRY".into())]);
-        rules.insert("SENTRY".into(), vec![
-            ("Primary".into(), "P".into()), ("Secondary".into(), "S".into()),
-            ("Deployer".into(), "yes".into()), ("DeployFire".into(), "yes".into()),
-            ("Image".into(), "Uniform".into()),
-        ]);
+        rules.insert(
+            "SENTRY".into(),
+            vec![
+                ("Primary".into(), "P".into()),
+                ("Secondary".into(), "S".into()),
+                ("Deployer".into(), "yes".into()),
+                ("DeployFire".into(), "yes".into()),
+                ("Image".into(), "Uniform".into()),
+            ],
+        );
         for id in ["P", "S"] {
-            rules.insert(id.into(), vec![
-                ("Damage".into(), "15".into()), ("Range".into(), "5".into()), ("ROF".into(), "30".into()),
-            ]);
+            rules.insert(
+                id.into(),
+                vec![
+                    ("Damage".into(), "15".into()),
+                    ("Range".into(), "5".into()),
+                    ("ROF".into(), "30".into()),
+                ],
+            );
         }
         let mut art = Sections::new();
         art.insert("UNIFORM".into(), vec![("Image".into(), "Body.shp".into())]);
-        art.insert("BODY".into(), vec![
-            ("Sequence".into(), "Actions".into()), ("FireUp".into(), "2".into()),
-        ]);
-        art.insert("ACTIONS".into(), vec![
-            ("Deploy".into(), "300,15,0".into()), ("Undeploy".into(), "276,2,2".into()),
-            ("DeployedFire".into(), "315,6,6".into()),
-        ]);
+        art.insert(
+            "BODY".into(),
+            vec![
+                ("Sequence".into(), "Actions".into()),
+                ("FireUp".into(), "2".into()),
+            ],
+        );
+        art.insert(
+            "ACTIONS".into(),
+            vec![
+                ("Deploy".into(), "300,15,0".into()),
+                ("Undeploy".into(), "276,2,2".into()),
+                ("DeployedFire".into(), "315,6,6".into()),
+            ],
+        );
         let original = rules["SENTRY"].clone();
         let infantry_deploy_timing = merge_weapon_mounts(&mut rules, &art);
         let mut expected = original;
         expected.push(("FireUp".into(), "2".into()));
         assert_eq!(rules["SENTRY"], expected);
-        let req = StartRequest { infantry_deploy_timing, rules: Some(rules), ..StartRequest::default() };
+        let req = StartRequest {
+            infantry_deploy_timing,
+            rules: Some(rules),
+            ..StartRequest::default()
+        };
         let req: StartRequest = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
         let mut data = rera21_match::rules::Rules::new(req.rules.as_ref().unwrap());
         data.bind_infantry_deploy_timing(&req.infantry_deploy_timing);
         let sentry = data.get("SENTRY").unwrap();
         let timing = sentry.infantry_deploy.unwrap();
-        assert_eq!((timing.deploy_frames, timing.pack_frames, timing.fire_frames), (15, 2, 6));
-        assert_eq!(sentry.secondary.as_ref().unwrap().ballistics.infantry_discharge[0], 2);
+        assert_eq!(
+            (timing.deploy_frames, timing.pack_frames, timing.fire_frames),
+            (15, 2, 6)
+        );
+        assert_eq!(
+            sentry
+                .secondary
+                .as_ref()
+                .unwrap()
+                .ballistics
+                .infantry_discharge[0],
+            2
+        );
     }
 
     #[test]
     fn ground_fire_resolves_the_action_before_reading_its_release_stage() {
         let mut rules = Sections::new();
         rules.insert("InfantryTypes".into(), vec![("0".into(), "GUARD".into())]);
-        rules.insert("GUARD".into(), vec![
-            ("Primary".into(), "P".into()), ("Secondary".into(), "S".into()),
-            ("EliteSecondary".into(), "E".into()), ("Image".into(), "BODY".into()),
-        ]);
+        rules.insert(
+            "GUARD".into(),
+            vec![
+                ("Primary".into(), "P".into()),
+                ("Secondary".into(), "S".into()),
+                ("EliteSecondary".into(), "E".into()),
+                ("Image".into(), "BODY".into()),
+            ],
+        );
         for id in ["P", "S", "E"] {
-            rules.insert(id.into(), vec![("Damage".into(), "20".into()), ("ROF".into(), "30".into())]);
+            rules.insert(
+                id.into(),
+                vec![("Damage".into(), "20".into()), ("ROF".into(), "30".into())],
+            );
         }
         let mut art = Sections::new();
-        art.insert("BODY".into(), vec![
-            ("Sequence".into(), "Actions".into()), ("FireUp".into(), "6".into()),
-            ("FireProne".into(), "3".into()), ("SecondaryFire".into(), "7".into()),
-            ("Crawls".into(), "no".into()),
-        ]);
-        art.insert("Actions".into(), vec![
-            ("FireUp".into(), "116,10,10".into()), ("SecondaryFire".into(), "196,10,10".into()),
-            ("SecondaryProne".into(), "276,5,5".into()),
-        ]);
+        art.insert(
+            "BODY".into(),
+            vec![
+                ("Sequence".into(), "Actions".into()),
+                ("FireUp".into(), "6".into()),
+                ("FireProne".into(), "3".into()),
+                ("SecondaryFire".into(), "7".into()),
+                ("Crawls".into(), "no".into()),
+            ],
+        );
+        art.insert(
+            "Actions".into(),
+            vec![
+                ("FireUp".into(), "116,10,10".into()),
+                ("SecondaryFire".into(), "196,10,10".into()),
+                ("SecondaryProne".into(), "276,5,5".into()),
+            ],
+        );
         let resolve = |mut sections: Sections, art: &Sections| {
             merge_weapon_mounts(&mut sections, art);
             let data = rera21_match::rules::Rules::new(&sections);
             let unit = data.get("GUARD").unwrap();
             assert!(!data.abilities(unit.index).unwrap().crawls);
-            let elite = data.abilities(unit.index).unwrap().elite_secondary_weapon.as_ref().unwrap();
+            let elite = data
+                .abilities(unit.index)
+                .unwrap()
+                .elite_secondary_weapon
+                .as_ref()
+                .unwrap();
             let primary = unit.primary.as_ref().unwrap().ballistics.infantry_discharge;
-            let secondary = unit.secondary.as_ref().unwrap().ballistics.infantry_discharge;
+            let secondary = unit
+                .secondary
+                .as_ref()
+                .unwrap()
+                .ballistics
+                .infantry_discharge;
             assert_eq!(secondary, elite.ballistics.infantry_discharge);
             (primary, secondary)
         };
         assert_eq!(resolve(rules.clone(), &art), ([6, 3], [7, 0]));
-        rules.get_mut("GUARD").unwrap().push(("secondaryfire".into(), "2".into()));
+        rules
+            .get_mut("GUARD")
+            .unwrap()
+            .push(("secondaryfire".into(), "2".into()));
         assert_eq!(resolve(rules.clone(), &art), ([6, 3], [2, 0]));
         art.get_mut("Actions").unwrap().truncate(1);
         assert_eq!(resolve(rules, &art), ([6, 3], [6, 3]));
@@ -2703,20 +3067,36 @@ mod tests {
     fn flight_infantry_use_body_fire_up_unless_overridden() {
         let mut rules = Sections::new();
         rules.insert("InfantryTypes".into(), vec![("0".into(), "TROOPER".into())]);
-        rules.insert("TROOPER".into(), vec![
-            ("Locomotor".into(), "Jumpjet".into()), ("Image".into(), "Suit".into()),
-        ]);
+        rules.insert(
+            "TROOPER".into(),
+            vec![
+                ("Locomotor".into(), "Jumpjet".into()),
+                ("Image".into(), "Suit".into()),
+            ],
+        );
         let mut art = Sections::new();
-        art.insert("SUIT".into(), vec![
-            ("Image".into(), "body.shp".into()), ("FireUp".into(), "5".into()),
-        ]);
-        art.insert("BODY".into(), vec![
-            ("Sequence".into(), "Moves".into()), ("FireUp".into(), "2".into()),
-        ]);
-        art.insert("MOVES".into(), vec![
-            ("FireUp".into(), "35,4,4".into()), ("FireFly".into(), "80,7,7".into()),
-            ("Hover".into(), "160,5,5".into()),
-        ]);
+        art.insert(
+            "SUIT".into(),
+            vec![
+                ("Image".into(), "body.shp".into()),
+                ("FireUp".into(), "5".into()),
+            ],
+        );
+        art.insert(
+            "BODY".into(),
+            vec![
+                ("Sequence".into(), "Moves".into()),
+                ("FireUp".into(), "2".into()),
+            ],
+        );
+        art.insert(
+            "MOVES".into(),
+            vec![
+                ("FireUp".into(), "35,4,4".into()),
+                ("FireFly".into(), "80,7,7".into()),
+                ("Hover".into(), "160,5,5".into()),
+            ],
+        );
         let timing = |mut sections: Sections, art: &Sections| {
             merge_weapon_mounts(&mut sections, art);
             let rules = rera21_match::rules::Rules::new(&sections);
@@ -2726,11 +3106,15 @@ mod tests {
         assert_eq!(timing(rules.clone(), &art), (2, 7, 5));
         let mut overridden = rules.clone();
         overridden.get_mut("TROOPER").unwrap().extend([
-            ("fireup".into(), "0".into()), ("hoverframes".into(), "9".into()),
+            ("fireup".into(), "0".into()),
+            ("hoverframes".into(), "9".into()),
         ]);
         assert_eq!(timing(overridden, &art), (0, 7, 9));
         let mut disabled = rules.clone();
-        disabled.get_mut("TROOPER").unwrap().push(("HoverFrames".into(), "0".into()));
+        disabled
+            .get_mut("TROOPER")
+            .unwrap()
+            .push(("HoverFrames".into(), "0".into()));
         assert_eq!(timing(disabled, &art), (2, 7, 0));
         art.get_mut("BODY").unwrap().pop();
         assert_eq!(timing(rules.clone(), &art), (0, 7, 5));
@@ -2744,19 +3128,30 @@ mod tests {
     fn wall_art_contributes_overlay_and_respects_scenario_damage_levels() {
         let mut rules = Sections::new();
         rules.insert("BuildingTypes".into(), vec![("0".into(), "FENCE".into())]);
-        rules.insert("FENCE".into(), vec![
-            ("Image".into(), "FENCEART".into()), ("Foundation".into(), "1x1".into()),
-            ("DamageLevels".into(), "2".into()),
-        ]);
+        rules.insert(
+            "FENCE".into(),
+            vec![
+                ("Image".into(), "FENCEART".into()),
+                ("Foundation".into(), "1x1".into()),
+                ("DamageLevels".into(), "2".into()),
+            ],
+        );
         let mut art = Sections::new();
-        art.insert("FENCEART".into(), vec![
-            ("ToOverlay".into(), "WOOD".into()), ("DamageLevels".into(), "3".into()),
-        ]);
+        art.insert(
+            "FENCEART".into(),
+            vec![
+                ("ToOverlay".into(), "WOOD".into()),
+                ("DamageLevels".into(), "3".into()),
+            ],
+        );
         let merged = merge_art_foundations(rules, &art, |_, _| None);
         let entries = &merged["FENCE"];
         assert!(entries.iter().any(|(k, v)| k == "ToOverlay" && v == "WOOD"));
-        let levels: Vec<_> = entries.iter().filter(|(k, _)| k == "DamageLevels")
-            .map(|(_, v)| v.as_str()).collect();
+        let levels: Vec<_> = entries
+            .iter()
+            .filter(|(k, _)| k == "DamageLevels")
+            .map(|(_, v)| v.as_str())
+            .collect();
         assert_eq!(levels, ["2"]);
     }
 
@@ -2793,22 +3188,35 @@ mod tests {
     fn fire_ports_keep_indices_and_delay_from_the_resolved_building_image() {
         let mut rules = Sections::new();
         rules.insert("BuildingTypes".into(), vec![("0".into(), "POST".into())]);
-        rules.insert("POST".into(), vec![
-            ("Image".into(), "SHELTER".into()), ("Foundation".into(), "1x1".into()),
-            ("CanBeOccupied".into(), "yes".into()), ("MaxNumberOccupants".into(), "3".into()),
-            ("MuzzleFlash0".into(), "7,4".into()),
-        ]);
+        rules.insert(
+            "POST".into(),
+            vec![
+                ("Image".into(), "SHELTER".into()),
+                ("Foundation".into(), "1x1".into()),
+                ("CanBeOccupied".into(), "yes".into()),
+                ("MaxNumberOccupants".into(), "3".into()),
+                ("MuzzleFlash0".into(), "7,4".into()),
+            ],
+        );
         let mut art = Sections::new();
-        art.insert("SHELTER".into(), vec![
-            ("MuzzleFlash0".into(), "1,1".into()), ("MuzzleFlash2".into(), "-8, 20".into()),
-            ("IsAnimDelayedFire".into(), "yes".into()), ("DelayedFireDelay".into(), "17".into()),
-        ]);
+        art.insert(
+            "SHELTER".into(),
+            vec![
+                ("MuzzleFlash0".into(), "1,1".into()),
+                ("MuzzleFlash2".into(), "-8, 20".into()),
+                ("IsAnimDelayedFire".into(), "yes".into()),
+                ("DelayedFireDelay".into(), "17".into()),
+            ],
+        );
         let merged = merge_art_foundations(rules, &art, |_, _| None);
         let rules = rera21_match::rules::Rules::new(&merged);
         let post = rules.get("POST").unwrap();
         assert_eq!(post.quarters.delayed_fire, 17);
         let profile = rules.abilities(post.index).unwrap();
-        assert_eq!(&*profile.passenger_ports, &[[7, 4, 0], [0, 0, 0], [-8, 20, 0]]);
+        assert_eq!(
+            &*profile.passenger_ports,
+            &[[7, 4, 0], [0, 0, 0], [-8, 20, 0]]
+        );
     }
 
     #[test]
@@ -2816,19 +3224,33 @@ mod tests {
         let mut rules = Sections::new();
         rules.insert("General".into(), vec![("PrismType".into(), "TOWER".into())]);
         rules.insert("BuildingTypes".into(), vec![("0".into(), "TOWER".into())]);
-        rules.insert("TOWER".into(), vec![
-            ("Image".into(), "LENS".into()), ("Foundation".into(), "1x1".into()),
-        ]);
+        rules.insert(
+            "TOWER".into(),
+            vec![
+                ("Image".into(), "LENS".into()),
+                ("Foundation".into(), "1x1".into()),
+            ],
+        );
         let mut art = Sections::new();
-        art.insert("LENS".into(), vec![
-            ("IsAnimDelayedFire".into(), "yes".into()), ("DelayedFireDelay".into(), "28".into()),
-        ]);
+        art.insert(
+            "LENS".into(),
+            vec![
+                ("IsAnimDelayedFire".into(), "yes".into()),
+                ("DelayedFireDelay".into(), "28".into()),
+            ],
+        );
         let delay = |rules| {
             let sections = merge_art_foundations(rules, &art, |_, _| None);
-            rera21_match::rules::Rules::new(&sections).general.prism.fire_up
+            rera21_match::rules::Rules::new(&sections)
+                .general
+                .prism
+                .fire_up
         };
         assert_eq!(delay(rules.clone()), 28);
-        rules.get_mut("TOWER").unwrap().push(("DelayedFireDelay".into(), "7".into()));
+        rules
+            .get_mut("TOWER")
+            .unwrap()
+            .push(("DelayedFireDelay".into(), "7".into()));
         assert_eq!(delay(rules), 7);
     }
 
@@ -2836,22 +3258,34 @@ mod tests {
     fn construction_uses_the_resolved_image_even_with_a_map_foundation() {
         let mut rules = Sections::new();
         rules.insert("BuildingTypes".into(), vec![("0".into(), "SITE".into())]);
-        rules.insert("SITE".into(), vec![
-            ("Foundation".into(), "2x3".into()),
-            ("Gate".into(), "yes".into()),
-            ("Image".into(), "FACADE".into()),
-        ]);
+        rules.insert(
+            "SITE".into(),
+            vec![
+                ("Foundation".into(), "2x3".into()),
+                ("Gate".into(), "yes".into()),
+                ("Image".into(), "FACADE".into()),
+            ],
+        );
         let mut art = Sections::new();
         art.insert("FACADE".into(), vec![("Buildup".into(), "GATEUP".into())]);
         let unresolved = merge_art_foundations(rules.clone(), &art, |_, _| None);
-        assert_eq!(section_field(Some(&unresolved), "SITE", "BuildupFrames"), None);
+        assert_eq!(
+            section_field(Some(&unresolved), "SITE", "BuildupFrames"),
+            None
+        );
         let bound = merge_art_foundations(rules, &art, |id, gate| {
             assert!(id.eq_ignore_ascii_case("FACADE"));
             assert!(gate);
             Some(14)
         });
-        assert_eq!(section_field(Some(&bound), "SITE", "BuildupFrames"), Some("14"));
-        assert_eq!(section_field(Some(&bound), "SITE", "Foundation"), Some("2x3"));
+        assert_eq!(
+            section_field(Some(&bound), "SITE", "BuildupFrames"),
+            Some("14")
+        );
+        assert_eq!(
+            section_field(Some(&bound), "SITE", "Foundation"),
+            Some("2x3")
+        );
         assert_eq!(section_field(Some(&bound), "SITE", "Height"), Some("2"));
     }
 
@@ -3005,10 +3439,16 @@ mod tests {
         let mut req = StartRequest::default();
         bind_skirmish_seats(&mut req, &a).unwrap();
         assert_eq!(req.player_country.as_deref(), Some("Americans"));
-        assert_eq!(req.skirmish_countries[1].1, crate::menu::loading::COUNTRY_KEYS[a.rows[1].country as usize]);
+        assert_eq!(
+            req.skirmish_countries[1].1,
+            crate::menu::loading::COUNTRY_KEYS[a.rows[1].country as usize]
+        );
         // Explicit seed overrides map hash.
         assert_eq!(cfg.match_seed(), 12345);
-        assert_eq!(local_simulation_seed("seeded.map"), crc32fast::hash(b"seeded.map"));
+        assert_eq!(
+            local_simulation_seed("seeded.map"),
+            crc32fast::hash(b"seeded.map")
+        );
         cfg.setup.seed = None;
         assert_eq!(cfg.match_seed(), local_simulation_seed("seeded.map"));
     }
@@ -3020,8 +3460,12 @@ mod tests {
         let mut next = 1;
         for (kind, type_id) in [(KIND_TANK, "MTNK"), (KIND_INFANTRY, "E1")] {
             let escort = opening::PlacedEscort {
-                unit: opening::EscortUnit { type_id: type_id.into(), kind },
-                x: 2, y: 3,
+                unit: opening::EscortUnit {
+                    type_id: type_id.into(),
+                    kind,
+                },
+                x: 2,
+                y: 3,
             };
             register_escort(&mut units, &mut types, &mut next, 0, &escort);
         }
@@ -3044,11 +3488,17 @@ mod tests {
         );
         sections.insert(
             "Americans".into(),
-            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "GDI".into())],
+            vec![
+                ("Multiplay".into(), "yes".into()),
+                ("Side".into(), "GDI".into()),
+            ],
         );
         sections.insert(
             "Russians".into(),
-            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "Nod".into())],
+            vec![
+                ("Multiplay".into(), "yes".into()),
+                ("Side".into(), "Nod".into()),
+            ],
         );
         sections.insert(
             "InfantryTypes".into(),
@@ -3182,7 +3632,10 @@ mod tests {
 
         let mut req = StartRequest::default();
         bind_skirmish_seats(&mut req, &setup).expect("seats");
-        assert_eq!(req.skirmish_countries, [(0, String::from("French")), (4, String::from("Russians"))]);
+        assert_eq!(
+            req.skirmish_countries,
+            [(0, String::from("French")), (4, String::from("Russians"))]
+        );
         let list = req.skirmish_seats;
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].side, 0);
@@ -3374,44 +3827,70 @@ mod tests {
             let ini = Ini::parse(&bytes).unwrap();
             let mut land = Terrain::load(&lib, profile, Map::parse(&bytes).unwrap()).unwrap();
             let (width, height) = grid_size(&land.map, &[]);
-            let rules = apply_map_rules_overlay(load_rules_sections(&lib, profile).unwrap(), &ini_to_sections(&ini));
+            let rules = apply_map_rules_overlay(
+                load_rules_sections(&lib, profile).unwrap(),
+                &ini_to_sections(&ini),
+            );
             let art = load_art_sections_optional(&lib, profile).unwrap();
             let mut req = StartRequest {
-                width, height, profile_id: profile.into(),
+                width,
+                height,
+                profile_id: profile.into(),
                 rules: Some(merge_art_foundations(rules, &art, |_, _| None)),
-                simulation_seed: 3, ..StartRequest::default()
+                simulation_seed: 3,
+                ..StartRequest::default()
             };
             let mut setup = Setup::default();
             setup.rows[1].country = 1;
-            let (facings, _) = skirmish_units_with_sites(
-                &mut req, &mut land, &ini, &setup, profile, name, 3,
-            ).unwrap();
+            let (facings, _) =
+                skirmish_units_with_sites(&mut req, &mut land, &ini, &setup, profile, name, 3)
+                    .unwrap();
             bind_skirmish_seats(&mut req, &setup).unwrap();
             let rows = ini.section("Units").unwrap();
             assert!(!rows.is_empty());
             assert_eq!(req.sleeping.len(), rows.len());
             let mut session = BattleSession::new();
-            let state = session.start_native(req, NativeOpening {
-                playable: collect_playable_mask(&land, width, height),
-                ground_levels: collect_ground_levels(&land.map, width, height),
-                facings: &facings,
-                terrain: collect_terrain_bytes(&land, width, height),
-                ramps: land.ramps(),
-                terrain_objects: vec![], overlays: vec![], smudges: vec![], bridges: vec![],
-            });
-            assert!(matches!(state, BattleResponse::State { .. }), "{profile}: {state:?}");
+            let state = session.start_native(
+                req,
+                NativeOpening {
+                    playable: collect_playable_mask(&land, width, height),
+                    ground_levels: collect_ground_levels(&land.map, width, height),
+                    facings: &facings,
+                    terrain: collect_terrain_bytes(&land, width, height),
+                    ramps: land.ramps(),
+                    terrain_objects: vec![],
+                    overlays: vec![],
+                    smudges: vec![],
+                    bridges: vec![],
+                },
+            );
+            assert!(
+                matches!(state, BattleResponse::State { .. }),
+                "{profile}: {state:?}"
+            );
             assert!(session.advance_saved(90, &[]));
-            let BattleResponse::State { units, .. } = session.saved_state() else { panic!() };
-            let parked: Vec<_> = units.iter().filter(|u| u.side == 3 && u.kind == KIND_TANK).collect();
+            let BattleResponse::State { units, .. } = session.saved_state() else {
+                panic!()
+            };
+            let parked: Vec<_> = units
+                .iter()
+                .filter(|u| u.side == 3 && u.kind == KIND_TANK)
+                .collect();
             assert_eq!(parked.len(), rows.len());
             for (_, row) in rows {
                 let fields: Vec<_> = row.split(',').map(str::trim).collect();
-                let (x, y) = (fields[3].parse::<i32>().unwrap(), fields[4].parse::<i32>().unwrap());
+                let (x, y) = (
+                    fields[3].parse::<i32>().unwrap(),
+                    fields[4].parse::<i32>().unwrap(),
+                );
                 let car = parked.iter().find(|u| (u.x, u.y) == (x, y)).expect(row);
                 assert_eq!(car.type_id.as_deref(), Some(fields[1]));
                 let facing = fields[5].parse::<u8>().unwrap();
                 assert_eq!(facings[&car.id], facing);
-                assert_eq!(session.body_yaw32(car.id), Some(u16::from(facing.wrapping_neg()) * 45));
+                assert_eq!(
+                    session.body_yaw32(car.id),
+                    Some(u16::from(facing.wrapping_neg()) * 45)
+                );
                 assert!(car.hp > 0 && car.air_height == 0 && car.stride == 0);
             }
         }
@@ -3419,7 +3898,10 @@ mod tests {
 
     #[test]
     fn skirmish_preserves_free_radar_without_enabling_mission_actions() {
-        let ini = Ini::parse(b"[Basic]\nFreeRadar=yes\nPlayer=FORCE\n[Lighting]\nAmbient=1\n[Actions]\nTrigger=0\n").unwrap();
+        let ini = Ini::parse(
+            b"[Basic]\nFreeRadar=yes\nPlayer=FORCE\n[Lighting]\nAmbient=1\n[Actions]\nTrigger=0\n",
+        )
+        .unwrap();
         let meta = skirmish_metadata(&ini_to_sections(&ini)).unwrap();
         assert_eq!(meta.len(), 2);
         assert_eq!(meta["Basic"], [("FreeRadar".into(), "yes".into())]);
@@ -3431,14 +3913,23 @@ mod tests {
     #[test]
     fn terrain_occupation_uses_registered_types_and_theater_specific_low_bits() {
         let rules = Ini::parse(b"[TerrainTypes]\n0=OAK\n1=PINE\n2=BUSH\n[OAK]\nTemperateOccupationBits=12\nSnowOccupationBits=-2\n[BUSH]\nTemperateOccupationBits=8\nLegalTarget=yes\n").unwrap();
-        let map = Ini::parse(b"[Terrain]\n75089=Oak\n77087=PINE\nBAD=OAK\n-2=OAK\n4009=BAD\n5009=BUSH\n").unwrap();
+        let map =
+            Ini::parse(b"[Terrain]\n75089=Oak\n77087=PINE\nBAD=OAK\n-2=OAK\n4009=BAD\n5009=BUSH\n")
+                .unwrap();
         let rules = ini_to_sections(&rules);
-        let cells = |theater| terrain_occupation(&map, &rules, theater, None).into_iter()
-            .map(|p| (p.x, p.y, p.mask)).collect::<Vec<_>>();
+        let cells = |theater| {
+            terrain_occupation(&map, &rules, theater, None)
+                .into_iter()
+                .map(|p| (p.x, p.y, p.mask))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(cells("URBAN"), [(89, 75, 4), (87, 77, 7), (9, 5, 0)]);
         let art = ini_to_sections(&Ini::parse(b"[PINE]\nFoundation=2x1\n").unwrap());
         let pine = terrain_occupation(&map, &rules, "URBAN", Some(&art))[1];
-        assert_eq!((pine.x, pine.y, pine.width, pine.height, pine.mask), (87, 77, 2, 1, 7));
+        assert_eq!(
+            (pine.x, pine.y, pine.width, pine.height, pine.mask),
+            (87, 77, 2, 1, 7)
+        );
         assert_eq!((pine.armor, pine.hp, pine.immune), (6, -1, false));
         assert!(!pine.legal_target);
         assert!(terrain_occupation(&map, &rules, "snow", None)[2].legal_target);

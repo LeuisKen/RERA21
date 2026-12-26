@@ -389,17 +389,19 @@ impl TriggerEngine {
         }
         if let Some(active) = self.active.as_mut() {
             for (row, member) in active.force.iter_mut().enumerate() {
-            if member.count == 0 || !member.type_id().is_some_and(|id| super::eq_id(id, type_id)) {
-                continue;
-            }
-            self.assigned.push((id, row));
-            member.count -= 1;
-            active.produced = active.produced.saturating_add(1);
-            return;
+                if member.count == 0
+                    || !member.type_id().is_some_and(|id| super::eq_id(id, type_id))
+                {
+                    continue;
+                }
+                self.assigned.push((id, row));
+                member.count -= 1;
+                active.produced = active.produced.saturating_add(1);
+                return;
             }
         }
         if let Some(wing) = &mut self.support {
-            wing.accept(type_id,id);
+            wing.accept(type_id, id);
         }
     }
 
@@ -440,7 +442,9 @@ impl TriggerEngine {
             changed |= wing.repair_roster(&alive);
         }
         self.deployed.retain_mut(|team| {
-            if team.route.is_some() { return true; }
+            if team.route.is_some() {
+                return true;
+            }
             team.ids.retain(|&id| alive(id));
             if !team.ids.is_empty() {
                 return true;
@@ -616,7 +620,10 @@ impl TriggerEngine {
     /// Resolve stable definitions once. The rules table retains its original
     /// row numbers even when this seat cannot own a particular team.
     pub(super) fn bind_teams(&mut self, rules: &super::Rules, country: Option<&str>, level: u8) {
-        if self.defaults_ready || !self.triggers.is_empty() || (!rules.has_skirmish_teams && rules.ai_plan.is_none()) {
+        if self.defaults_ready
+            || !self.triggers.is_empty()
+            || (!rules.has_skirmish_teams && rules.ai_plan.is_none())
+        {
             return;
         }
         self.authored = true;
@@ -624,8 +631,11 @@ impl TriggerEngine {
         let mut types = std::collections::BTreeMap::new();
         for (row, team) in rules.skirmish_teams.iter().enumerate() {
             if rules.ai_plan.as_ref().is_some_and(|p| {
-                (!p.programs.teams.is_empty() || team.script.is_some()) &&
-                p.programs.team(&team.primary_team).and_then(|i| p.programs.teams[i].script).is_none()
+                (!p.programs.teams.is_empty() || team.script.is_some())
+                    && p.programs
+                        .team(&team.primary_team)
+                        .and_then(|i| p.programs.teams[i].script)
+                        .is_none()
             }) {
                 continue;
             }
@@ -701,9 +711,15 @@ impl TriggerEngine {
             ) {
                 let def = self.triggers.last_mut().expect("newly installed trigger");
                 def.rule = Some(row);
-                def.team = rules.ai_plan.as_ref()
+                def.team = rules
+                    .ai_plan
+                    .as_ref()
                     .and_then(|p| p.programs.team(&team.primary_team))
-                    .unwrap_or_else(|| *types.entry(team.primary_team.to_ascii_lowercase()).or_insert(row));
+                    .unwrap_or_else(|| {
+                        *types
+                            .entry(team.primary_team.to_ascii_lowercase())
+                            .or_insert(row)
+                    });
             }
         }
     }
@@ -724,7 +740,15 @@ impl TriggerEngine {
         draw_ratio: u32,
     ) -> Option<TeamPick> {
         let mut battle = super::Battle::new(1, 1, vec![], vec![false]);
-        self.tick_observed(&mut battle, tick, level, obs, enemy_present, draw_ratio, |_, _, _, _| true)
+        self.tick_observed(
+            &mut battle,
+            tick,
+            level,
+            obs,
+            enemy_present,
+            draw_ratio,
+            |_, _, _, _| true,
+        )
     }
 
     pub(super) fn tick_observed(
@@ -796,7 +820,11 @@ impl TriggerEngine {
             let mut snapshot = obs;
             if let Some(row) = t.rule {
                 let live = self.deployed.iter().filter(|d| d.team == t.team).count()
-                    + usize::from(self.support.as_ref().is_some_and(|wing| wing.team == t.team));
+                    + usize::from(
+                        self.support
+                            .as_ref()
+                            .is_some_and(|wing| wing.team == t.team),
+                    );
                 if !observe(row, live, &mut snapshot, battle) {
                     continue;
                 }
@@ -890,7 +918,7 @@ impl TriggerEngine {
             }
         }
         self.assigned.clear();
-        self.update_weight(slot,succeeded);
+        self.update_weight(slot, succeeded);
     }
 
     fn update_weight(&mut self, slot: usize, succeeded: bool) {
@@ -1011,9 +1039,12 @@ impl TriggerEngine {
     }
 
     pub(super) fn ratio_roll(&self, b: &mut super::Battle) -> u32 {
-        if self.ratio >= 100 { 1 } else { b.next_ai_choice(1..=100) }
+        if self.ratio >= 100 {
+            1
+        } else {
+            b.next_ai_choice(1..=100)
+        }
     }
-
 }
 
 fn difficulty_row(level: u8) -> usize {
@@ -1191,10 +1222,23 @@ mod tests {
     #[test]
     fn large_recruitment_counts_stay_compact_and_debit_once() {
         let mut engine = TriggerEngine::default();
-        let member = ForceMember { count: 70_000, cost: 100, ..ForceMember::default() }
-            .with_type("E1");
+        let member = ForceMember {
+            count: 70_000,
+            cost: 100,
+            ..ForceMember::default()
+        }
+        .with_type("E1");
         assert!(engine.push_member_trigger(
-            ConditionKind::None, None, None, 50, 10, 100, 0, false, (true, true, true), &[member],
+            ConditionKind::None,
+            None,
+            None,
+            50,
+            10,
+            100,
+            0,
+            false,
+            (true, true, true),
+            &[member],
         ));
         let pick = engine.tick(0, 2, TriggerObs::default(), true, 1).unwrap();
         assert_eq!(pick.desired, 70_000);
@@ -1222,7 +1266,11 @@ mod tests {
             0,
             false,
             (true, true, true),
-            &[infantry.clone(), infantry.clone().with_type("B"), infantry.with_type("E1")],
+            &[
+                infantry.clone(),
+                infantry.clone().with_type("B"),
+                infantry.with_type("E1")
+            ],
         ));
         assert!(eng.tick(0, 2, TriggerObs::default(), true, 1).is_some());
         eng.note_mobile_exit("B", true);

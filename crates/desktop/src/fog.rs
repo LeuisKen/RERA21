@@ -122,12 +122,20 @@ impl Fog {
         self.prepare_projected(land, cam, state, None);
     }
 
-    pub(crate) fn prepare_projected(&mut self, land: &Terrain, cam: (i32, i32), state: &BattleResponse, screen: Option<(u32,&[u8])>) {
+    pub(crate) fn prepare_projected(
+        &mut self,
+        land: &Terrain,
+        cam: (i32, i32),
+        state: &BattleResponse,
+        screen: Option<(u32, &[u8])>,
+    ) {
         let Some(mut key) = vision_key(state) else {
             self.release();
             return;
         };
-        if let Some((revision,_)) = screen { key.revision = revision; }
+        if let Some((revision, _)) = screen {
+            key.revision = revision;
+        }
         if key.width <= 0 || key.height <= 0 {
             self.release();
             return;
@@ -490,7 +498,7 @@ fn mask_len() -> usize {
 // Height is accounted for when sight is revealed. Projecting each cell
 // again would tear neighbouring masks apart along cliff faces.
 fn cell_screen(_land: &Terrain, rx: i32, ry: i32, cam: (i32, i32)) -> (i32, i32) {
-    let (wx, wy) = ((rx-ry)*HALF_W, (rx+ry)*HALF_H);
+    let (wx, wy) = ((rx - ry) * HALF_W, (rx + ry) * HALF_H);
     (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
 }
 
@@ -566,7 +574,14 @@ fn diamond_patch() -> &'static DiamondPatch {
 /// Stamp an unexplored iso diamond from the pre-rasterized soft patch.
 fn stamp_diamond(mask: &mut [u8], cx: i32, cy: i32) {
     let patch = diamond_patch();
-    stamp_alpha(mask, &patch.alphas, patch.w, patch.h, cx - patch.ox, cy - patch.oy);
+    stamp_alpha(
+        mask,
+        &patch.alphas,
+        patch.w,
+        patch.h,
+        cx - patch.ox,
+        cy - patch.oy,
+    );
 }
 
 /// The diamond is identical at every integer center. Precompute the same
@@ -597,8 +612,12 @@ fn stamp_solid_diamond(mask: &mut [u8], cx: i32, cy: i32) {
 
 fn stamp_frame(mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
     stamp_alpha(
-        mask, &frame.alphas, frame.w, frame.h,
-        cx - frame.w / 2, cy - frame.h / 2,
+        mask,
+        &frame.alphas,
+        frame.w,
+        frame.h,
+        cx - frame.w / 2,
+        cy - frame.h / 2,
     );
 }
 
@@ -1298,13 +1317,19 @@ mod tests {
         for frames in [
             None,
             load_shroud_frames(&lib),
-            Some(vec![ShroudFrame {
-                w: 37,
-                h: 123,
-                alphas: (0..37 * 123).map(|i| (i % 256) as u8).collect(),
-            }; SHROUD_FRAME_MAX + 1]),
+            Some(vec![
+                ShroudFrame {
+                    w: 37,
+                    h: 123,
+                    alphas: (0..37 * 123).map(|i| (i % 256) as u8).collect(),
+                };
+                SHROUD_FRAME_MAX + 1
+            ]),
         ] {
-            let mut fog = Fog { frames: frames.clone(), ..Fog::default() };
+            let mut fog = Fog {
+                frames: frames.clone(),
+                ..Fog::default()
+            };
             deltas.fill(0);
             let mut cam = cam_for_cell(&land, 5, 4);
             let mut buffers = None;
@@ -1323,17 +1348,28 @@ mod tests {
                         deltas[cell / 8] ^= 1 << (cell % 8);
                     }
                 }
-                let mut full = Fog { frames: frames.clone(), ..Fog::default() };
+                let mut full = Fog {
+                    frames: frames.clone(),
+                    ..Fog::default()
+                };
                 full.prepare_projected(&land, cam, &state, Some((rev, &deltas)));
                 let prior = fog.rebuilds;
                 fog.prepare_projected(&land, cam, &state, Some((rev, &deltas)));
                 if rev == 18 {
                     assert_eq!(fog.rebuilds, prior);
                 }
-                let ptrs = (fog.mask.as_ptr(), fog.bits.as_ptr(), fog.shaded.as_ptr(), fog.rows.as_ptr());
+                let ptrs = (
+                    fog.mask.as_ptr(),
+                    fog.bits.as_ptr(),
+                    fog.shaded.as_ptr(),
+                    fog.rows.as_ptr(),
+                );
                 assert_eq!(*buffers.get_or_insert(ptrs), ptrs);
                 assert!(fog.mask == full.mask, "mask revision {rev}");
-                assert!(fog.visible_rows() == full.visible_rows(), "bounds revision {rev}");
+                assert!(
+                    fog.visible_rows() == full.visible_rows(),
+                    "bounds revision {rev}"
+                );
                 canvas.clear([48, 107, 239, 71]);
                 expected.clear([48, 107, 239, 71]);
                 fog.apply(&mut canvas);
@@ -1364,7 +1400,12 @@ mod tests {
 
     #[test]
     fn changed_rows_ignore_padding_and_include_the_diagonal_neighbours() {
-        let fog = Fog { width: 9, height: 1, bits: vec![0, 0], ..Fog::default() };
+        let fog = Fog {
+            width: 9,
+            height: 1,
+            bits: vec![0, 0],
+            ..Fog::default()
+        };
         let center = ORIGIN_Y + 8 * HALF_H;
         let reach = 2 * HALF_H + 61;
         let expected = (center - reach) as usize..(center + reach) as usize;
@@ -1375,15 +1416,15 @@ mod tests {
 
     #[test]
     fn adjacent_flat_masks_cover_the_entire_view_without_height_seams() {
-        let mut mask = vec![0u8;mask_len()];
+        let mut mask = vec![0u8; mask_len()];
         for y in -4..=4 {
             for x in -4..=4 {
-                stamp_solid_diamond(&mut mask,400+(x-y)*HALF_W,400+(x+y)*HALF_H);
+                stamp_solid_diamond(&mut mask, 400 + (x - y) * HALF_W, 400 + (x + y) * HALF_H);
             }
         }
         for y in 340..460 {
-            let start = y*VIEW_W as usize+300;
-            assert!(mask[start..start+200].iter().all(|&a|a==255));
+            let start = y * VIEW_W as usize + 300;
+            assert!(mask[start..start + 200].iter().all(|&a| a == 255));
         }
     }
 

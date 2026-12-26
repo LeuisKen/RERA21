@@ -532,11 +532,38 @@ mod tests {
     #[test]
     fn civilian_damage_is_independent_of_selection_and_garrison() {
         let rules = rules_with(&[
-            ("SILO", &[("Strength", "400"), ("TechLevel", "-1"), ("Selectable", "no")]),
-            ("PIPE", &[("Strength", "10"), ("Insignificant", "yes"), ("Selectable", "no")]),
-            ("LIGHT", &[("Strength", "10"), ("Nominal", "yes"), ("InvisibleInGame", "yes")]),
-            ("WALL", &[("Strength", "10"), ("Nominal", "yes"), ("Wall", "yes")]),
-            ("STONE", &[("Strength", "10"), ("Nominal", "yes"), ("Immune", "yes")]),
+            (
+                "SILO",
+                &[
+                    ("Strength", "400"),
+                    ("TechLevel", "-1"),
+                    ("Selectable", "no"),
+                ],
+            ),
+            (
+                "PIPE",
+                &[
+                    ("Strength", "10"),
+                    ("Insignificant", "yes"),
+                    ("Selectable", "no"),
+                ],
+            ),
+            (
+                "LIGHT",
+                &[
+                    ("Strength", "10"),
+                    ("Nominal", "yes"),
+                    ("InvisibleInGame", "yes"),
+                ],
+            ),
+            (
+                "WALL",
+                &[("Strength", "10"), ("Nominal", "yes"), ("Wall", "yes")],
+            ),
+            (
+                "STONE",
+                &[("Strength", "10"), ("Nominal", "yes"), ("Immune", "yes")],
+            ),
         ]);
         for name in ["silo", "PIPE"] {
             assert_eq!(classify_site(&rules, name), Some(SiteClass::Civilian));
@@ -562,8 +589,14 @@ mod tests {
         let site = rules_with(&[("CAOUTP", &[("Capturable", "yes"), ("Foundation", "1x1")])]);
         assert_eq!(classify_site(&site, "CAOUTP"), Some(SiteClass::Capturable));
 
-        let hut = rules_with(&[("REPAIRPOST", &[("BridgeRepairHut", "yes"), ("Immune", "yes")])]);
-        assert_eq!(classify_site(&hut, "REPAIRPOST"), Some(SiteClass::BridgeHut));
+        let hut = rules_with(&[(
+            "REPAIRPOST",
+            &[("BridgeRepairHut", "yes"), ("Immune", "yes")],
+        )]);
+        assert_eq!(
+            classify_site(&hut, "REPAIRPOST"),
+            Some(SiteClass::BridgeHut)
+        );
 
         let plain = rules_with(&[("CAHUT", &[("Foundation", "1x1")])]);
         assert_eq!(classify_site(&plain, "CAHUT"), None);
@@ -835,7 +868,8 @@ mod tests {
 
     #[test]
     fn campaign_placements_merge_admitted_sites_by_source_row_once() {
-        let map = Ini::parse(br#"
+        let map = Ini::parse(
+            br#"
 [Basic]
 Player=Local
 [Infantry]
@@ -848,11 +882,19 @@ Player=Local
 12=Local,HQ,256,30,30,128,None,1,0,1,0,0,None,None,None,0,0
 5=Neutral,DEPOT,128,36,35,-1
 6=Neutral,DEPOT,256,36,35,27
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let mut rules = rules_with(&[
             ("HQ", &[("Foundation", "1x1")]),
-            ("CIV", &[("Foundation", "1x1"), ("CanBeOccupied", "yes"),
-                      ("MaxNumberOccupants", "4")]),
+            (
+                "CIV",
+                &[
+                    ("Foundation", "1x1"),
+                    ("CanBeOccupied", "yes"),
+                    ("MaxNumberOccupants", "4"),
+                ],
+            ),
             ("DEPOT", &[("Foundation", "1x1"), ("Capturable", "yes")]),
         ]);
         rules.insert("InfantryTypes".into(), vec![("0".into(), "SCOUT".into())]);
@@ -871,7 +913,10 @@ Player=Local
         }
         order.finish(&mut req);
         assert_eq!(req.units.len(), 5);
-        assert_eq!(req.placement_order, [(2, 192), (3, 8), (4, 64), (1, 128), (5, 255)]);
+        assert_eq!(
+            req.placement_order,
+            [(2, 192), (3, 8), (4, 64), (1, 128), (5, 255)]
+        );
         assert_eq!(facings.get(&4), Some(&64));
         assert_eq!(facings.get(&5), Some(&255));
         assert_eq!(req.map_health.get(&5), Some(&128));

@@ -1,7 +1,7 @@
 //! Fixed-wing movement keeps full headings between ticks. Only the rendered
 //! pose and the firing interface use counterclockwise display angles.
-use super::super::turret::DriveTurn;
 pub(in crate::battle) use super::super::motion::{bearing, displacement};
+use super::super::turret::DriveTurn;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Heading {

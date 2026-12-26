@@ -25,21 +25,10 @@ pub enum ExitKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LifeEvent {
-    Resigned {
-        side: u8,
-        assets_moved: bool,
-    },
-    Dropped {
-        side: u8,
-        assets_moved: bool,
-    },
-    Defeated {
-        side: u8,
-        kind: ExitKind,
-    },
-    Reconnected {
-        side: u8,
-    },
+    Resigned { side: u8, assets_moved: bool },
+    Dropped { side: u8, assets_moved: bool },
+    Defeated { side: u8, kind: ExitKind },
+    Reconnected { side: u8 },
     StalemateWarning,
 }
 
@@ -355,8 +344,7 @@ impl Players {
         seat.cpu = cpu;
         seat.neutral = false;
         seat.observer = false;
-        self.relations
-            .set_combatant(side, true, cpu != 0);
+        self.relations.set_combatant(side, true, cpu != 0);
     }
 
     pub fn set_mp_dialog(&mut self, must_ally: bool, ally_change_allowed: bool) {
@@ -365,9 +353,7 @@ impl Players {
     }
 
     pub fn seat(&self, side: u8) -> SeatLife {
-        slot(side)
-            .map(|i| self.seats[i])
-            .unwrap_or_default()
+        slot(side).map(|i| self.seats[i]).unwrap_or_default()
     }
 
     pub fn seat_mut(&mut self, side: u8) -> Option<&mut SeatLife> {
@@ -643,8 +629,7 @@ impl Players {
                 s.observer = true;
             }
         }
-        self.relations
-            .set_combatant(side, false, seat.is_ai());
+        self.relations.set_combatant(side, false, seat.is_ai());
         self.refresh_vision();
         self.events.push(LifeEvent::Defeated { side, kind });
         true
@@ -665,10 +650,11 @@ impl Players {
         if self.order.len() <= 1 {
             return self.defeated(local_side);
         }
-        !self.human_hostility_remains() && self.order.iter().any(|&s| {
-            let seat = self.seat(s);
-            seat.present && seat.cpu == 0
-        })
+        !self.human_hostility_remains()
+            && self.order.iter().any(|&s| {
+                let seat = self.seat(s);
+                seat.present && seat.cpu == 0
+            })
     }
 
     /// Dialog result: 0 if local not defeated or an undefeated ally remains.

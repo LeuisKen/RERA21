@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 use rera21_sim::battle::{Ballistics, ImpactTiming, InstantAim, Shot, ShotContact, WeaponSpec};
 
 use super::{
-    MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key,
-    parse_bool, parse_i32_floor, parse_millipercent, parse_number, parse_u16_clamped, parse_verses,
-    wing,
+    MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key, parse_bool,
+    parse_i32_floor, parse_millipercent, parse_number, parse_u16_clamped, parse_verses, wing,
 };
 
 const MAX_BURST_DELAYS: usize = 7;
@@ -129,12 +128,22 @@ impl ImpactArt {
         Self {
             fragments: (lookup.value(id, "Verses").is_some()
                 && ["MinDebris", "MaxDebris"].iter().any(|key| {
-                    lookup.value(id, key).and_then(parse_number).is_some_and(|v| v > 0.0)
-                })).then(|| id.to_owned()),
+                    lookup
+                        .value(id, key)
+                        .and_then(parse_number)
+                        .is_some_and(|v| v > 0.0)
+                }))
+            .then(|| id.to_owned()),
             frames: super::anim_stems(lookup.value(id, "AnimList").unwrap_or("")).collect(),
             flash,
             conventional: parse_bool(lookup.value(id, "Conventional").unwrap_or(""), false),
-            demolition: eq_key(id, lookup.value("CombatDamage", "C4Warhead").unwrap_or("").trim()),
+            demolition: eq_key(
+                id,
+                lookup
+                    .value("CombatDamage", "C4Warhead")
+                    .unwrap_or("")
+                    .trim(),
+            ),
             electromagnetic: parse_bool(lookup.value(id, "EMEffect").unwrap_or(""), false),
         }
     }
@@ -159,13 +168,17 @@ pub struct WeaponIndex {
 
 impl WeaponIndex {
     pub(crate) fn impact_debris(&self) -> impl Iterator<Item = (u32, &str)> {
-        self.impact_art.iter().enumerate().filter_map(|(i, art)| {
-            Some((i as u32 + 1, art.fragments.as_deref()?))
-        })
+        self.impact_art
+            .iter()
+            .enumerate()
+            .filter_map(|(i, art)| Some((i as u32 + 1, art.fragments.as_deref()?)))
     }
 
     pub(crate) fn impact_debris_name(&self, id: u32) -> Option<&str> {
-        self.impact_art.get(id.checked_sub(1)? as usize)?.fragments.as_deref()
+        self.impact_art
+            .get(id.checked_sub(1)? as usize)?
+            .fragments
+            .as_deref()
     }
 
     pub(crate) fn water_impact_count(&self) -> usize {
@@ -183,17 +196,31 @@ impl WeaponIndex {
         };
         let mut index = Self {
             lasers: laser_table(lookup),
-            impact_art: lookup.impact_ids.keys().map(|id| ImpactArt::read(lookup, id)).collect(),
-            muzzle_art: lookup.muzzle_ids.keys().map(|id| {
-                let names = lookup.value(id, "Anim").unwrap_or("");
-                names.split(',').map(muzzle).collect::<Box<[_]>>()
-            }).chain(lookup.occupant_ids.keys().map(|id| {
-                let name = lookup.value(id, "OccupantAnim").and_then(super::occupant_anim);
-                std::iter::once(name.map(super::parse_anim_list_first).unwrap_or_default()).collect()
-            })).collect(),
-            splash: super::anim_stems(lookup.value("CombatDamage", "SplashList").unwrap_or("")).collect(),
+            impact_art: lookup
+                .impact_ids
+                .keys()
+                .map(|id| ImpactArt::read(lookup, id))
+                .collect(),
+            muzzle_art: lookup
+                .muzzle_ids
+                .keys()
+                .map(|id| {
+                    let names = lookup.value(id, "Anim").unwrap_or("");
+                    names.split(',').map(muzzle).collect::<Box<[_]>>()
+                })
+                .chain(lookup.occupant_ids.keys().map(|id| {
+                    let name = lookup
+                        .value(id, "OccupantAnim")
+                        .and_then(super::occupant_anim);
+                    std::iter::once(name.map(super::parse_anim_list_first).unwrap_or_default())
+                        .collect()
+                }))
+                .collect(),
+            splash: super::anim_stems(lookup.value("CombatDamage", "SplashList").unwrap_or(""))
+                .collect(),
             nullified: super::parse_anim_list_first(
-                lookup.value("AudioVisual", "WeaponNullifyAnim")
+                lookup
+                    .value("AudioVisual", "WeaponNullifyAnim")
                     .or_else(|| lookup.value("General", "WeaponNullifyAnim"))
                     .unwrap_or(""),
             ),
@@ -201,13 +228,17 @@ impl WeaponIndex {
         };
         ingest_warhead_list(lookup, &mut index.warheads);
         ingest_weapon_flags_from_lists(lookup, &mut index);
-        index.payloads = lookup.payload_ids.keys().map(|name| {
-            if let Some(profile) = index.warheads.get(name) {
-                crate::battle::warhead_effects(profile)
-            } else {
-                crate::battle::warhead_effects(&parse_warhead(lookup, name))
-            }
-        }).collect();
+        index.payloads = lookup
+            .payload_ids
+            .keys()
+            .map(|name| {
+                if let Some(profile) = index.warheads.get(name) {
+                    crate::battle::warhead_effects(profile)
+                } else {
+                    crate::battle::warhead_effects(&parse_warhead(lookup, name))
+                }
+            })
+            .collect();
         index
     }
 
@@ -215,21 +246,31 @@ impl WeaponIndex {
     /// still owns a logical visit, represented by a zero image lifetime.
     pub fn muzzle_timing(&self, mut lifetime: impl FnMut(&str) -> u32) -> Vec<Box<[Option<u32>]>> {
         let mut seen = BTreeMap::new();
-        self.muzzle_art.iter().map(|list| {
-            list.iter().map(|stem| {
-                let mut key = *stem;
-                key.make_ascii_lowercase();
-                *seen.entry(key).or_insert_with(|| {
-                    let name = std::str::from_utf8(stem).unwrap_or("").trim_end_matches('\0');
-                    (!name.is_empty()).then(|| lifetime(name))
-                })
-            }).collect()
-        }).collect()
+        self.muzzle_art
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .map(|stem| {
+                        let mut key = *stem;
+                        key.make_ascii_lowercase();
+                        *seen.entry(key).or_insert_with(|| {
+                            let name = std::str::from_utf8(stem)
+                                .unwrap_or("")
+                                .trim_end_matches('\0');
+                            (!name.is_empty()).then(|| lifetime(name))
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Profile IDs start at one. Keep duplicate and unavailable animation entries
     /// in their original damage bands, but only read each asset once per scenario.
-    pub fn impact_timing<T: Default + Copy>(&self, mut lifetime: impl FnMut(&str) -> T) -> Vec<ImpactTiming<T>> {
+    pub fn impact_timing<T: Default + Copy>(
+        &self,
+        mut lifetime: impl FnMut(&str) -> T,
+    ) -> Vec<ImpactTiming<T>> {
         let mut seen = BTreeMap::new();
         let mut ticks = |stem: &[u8; 16]| {
             let mut key = *stem;
@@ -242,23 +283,32 @@ impl WeaponIndex {
                     .map_or_else(T::default, &mut lifetime)
             })
         };
-        self.impact_art.iter().map(|art| {
-            let mut timing = art.selector::<T>();
-            timing.land = art.frames.iter().map(&mut ticks).collect();
-            if timing.conventional {
-                timing.water = self.splash.iter().map(&mut ticks).collect();
-            }
-            timing
-        }).collect()
+        self.impact_art
+            .iter()
+            .map(|art| {
+                let mut timing = art.selector::<T>();
+                timing.land = art.frames.iter().map(&mut ticks).collect();
+                if timing.conventional {
+                    timing.water = self.splash.iter().map(&mut ticks).collect();
+                }
+                timing
+            })
+            .collect()
     }
 
     /// Resolve once per reported event. A shot in flight can outlive its weapon or its owner.
     pub(crate) fn shot_art(&self, shot: &Shot) -> ([u8; 16], Option<u8>) {
         let effect = shot.effect;
-        if effect.contact == ShotContact::Nullified && (self.nullified[0] != 0 || effect.profile != 0) {
+        if effect.contact == ShotContact::Nullified
+            && (self.nullified[0] != 0 || effect.profile != 0)
+        {
             return (self.nullified, None);
         }
-        let Some(art) = effect.profile.checked_sub(1).and_then(|i| self.impact_art.get(i as usize)) else {
+        let Some(art) = effect
+            .profile
+            .checked_sub(1)
+            .and_then(|i| self.impact_art.get(i as usize))
+        else {
             return (shot.anim, None);
         };
         let damage = effect.damage.max(0) as usize;
@@ -270,7 +320,10 @@ impl WeaponIndex {
         };
         let water = art.conventional && effect.contact == ShotContact::Water;
         let frames = if water { &self.splash } else { &art.frames };
-        let anim = art.selector::<u32>().index(shot, frames.len()).map_or([0; 16], |i| frames[i]);
+        let anim = art
+            .selector::<u32>()
+            .index(shot, frames.len())
+            .map_or([0; 16], |i| frames[i]);
         (anim, flash)
     }
 
@@ -445,7 +498,11 @@ fn record_weapon(lookup: &SectionIndex<'_>, index: &mut WeaponIndex, raw: &str) 
     index.flags.insert(key, parse_weapon_flags(lookup, &id));
 }
 
-fn ensure_warhead(lookup: &SectionIndex<'_>, out: &mut BTreeMap<String, WarheadProfile>, raw: &str) {
+fn ensure_warhead(
+    lookup: &SectionIndex<'_>,
+    out: &mut BTreeMap<String, WarheadProfile>,
+    raw: &str,
+) {
     let name = raw.trim();
     if name.is_empty() || eq_key(name, "none") {
         return;
@@ -479,22 +536,24 @@ fn parse_weapon_flags(lookup: &SectionIndex<'_>, weapon: &str) -> WeaponFlags {
             lookup.value(weapon, "FireInTransport").unwrap_or("yes"),
             true,
         ),
-        decloak_to_fire: parse_bool(
-            lookup.value(weapon, "DecloakToFire").unwrap_or("yes"),
-            true,
-        ),
+        decloak_to_fire: parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true),
         cell_rangefinding: parse_bool(
             lookup.value(weapon, "CellRangefinding").unwrap_or(""),
             false,
         ),
         is_rad_beam: parse_bool(lookup.value(weapon, "IsRadBeam").unwrap_or(""), false),
         burst: parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, u8::MAX),
-        minimum_256: missiles::minimum_range_256(lookup.value(weapon, "MinimumRange").unwrap_or("")),
+        minimum_256: missiles::minimum_range_256(
+            lookup.value(weapon, "MinimumRange").unwrap_or(""),
+        ),
     }
 }
 
 pub(super) fn cell_spread_256(lookup: &SectionIndex<'_>, id: &str) -> u16 {
-    let cells = lookup.value(id, "CellSpread").and_then(parse_number).unwrap_or(0.0);
+    let cells = lookup
+        .value(id, "CellSpread")
+        .and_then(parse_number)
+        .unwrap_or(0.0);
     if cells.is_finite() && cells > 0.0 {
         (cells * 256.0).trunc() as u16
     } else {
@@ -558,11 +617,9 @@ fn parse_warhead(lookup: &SectionIndex<'_>, id: &str) -> WarheadProfile {
         paralyzes: parse_u16_clamped(lookup.value(id, "Paralyzes").unwrap_or("")).unwrap_or(0),
         delay_kill_frames: parse_u16_clamped(lookup.value(id, "DelayKillFrames").unwrap_or(""))
             .unwrap_or(0),
-        delay_kill_at_max_1000: parse_millipercent(
-            lookup.value(id, "DelayKillAtMax").unwrap_or(""),
-        )
-        .unwrap_or(0)
-        .clamp(0, i32::from(u16::MAX)) as u16,
+        delay_kill_at_max_1000: parse_millipercent(lookup.value(id, "DelayKillAtMax").unwrap_or(""))
+            .unwrap_or(0)
+            .clamp(0, i32::from(u16::MAX)) as u16,
     }
 }
 
@@ -663,11 +720,7 @@ pub fn crew_occupy_weapon_name(
             None
         } else {
             let id = clamp_name(t);
-            if id.is_empty() {
-                None
-            } else {
-                Some(id)
-            }
+            if id.is_empty() { None } else { Some(id) }
         }
     };
     if elite {
@@ -687,14 +740,19 @@ pub(super) fn death_payloads(
     current: [Option<&str>; 2],
 ) -> [Option<rera21_sim::battle::CrashPayload>; 2] {
     let name = &unit.id;
-    let modifier = lookup.value(name, "DeathWeaponDamageModifier")
-        .and_then(parse_number).unwrap_or(1.0) as f32;
+    let modifier = lookup
+        .value(name, "DeathWeaponDamageModifier")
+        .and_then(parse_number)
+        .unwrap_or(1.0) as f32;
     let resolve = |weapon: &str| resolve_weapon(lookup, weapon, &[0; MAX_BURST_DELAYS], None);
     let specific = lookup.value(name, "DeathWeapon").and_then(resolve);
     let [regular, elite] = current.map(|raw| raw.and_then(resolve));
-    let default = lookup.value("CombatDamage", "DeathWeapon").and_then(resolve);
+    let default = lookup
+        .value("CombatDamage", "DeathWeapon")
+        .and_then(resolve);
     [false, true].map(|promoted| {
-        let active = specific.as_ref()
+        let active = specific
+            .as_ref()
             .or_else(|| elite.as_ref().filter(|_| promoted))
             .or(regular.as_ref());
         let weapon = active.or(default.as_ref())?;
@@ -820,7 +878,8 @@ pub(crate) fn resolve_weapon(
     }
     // A carrier may have replaced the payload without changing the projectile.
     weapon.ballistics.payload_id = super::map_get_normalized(&lookup.payload_ids, &weapon.warhead)
-        .copied().unwrap_or_default();
+        .copied()
+        .unwrap_or_default();
     let flag = |key| parse_bool(lookup.value(&weapon.warhead, key).unwrap_or(""), false);
     weapon.ballistics.wall = flag("Wall");
     weapon.ballistics.wood = flag("Wood");
@@ -845,7 +904,8 @@ fn flak_scatter(lookup: &SectionIndex<'_>, weapon: &str, rules: &Ballistics) -> 
     } else {
         return 0;
     };
-    let cells = lookup.value("CombatDamage", "BallisticScatter")
+    let cells = lookup
+        .value("CombatDamage", "BallisticScatter")
         .and_then(parse_number)
         .unwrap_or(1.0);
     ((cells * 256.0) as u32).saturating_mul(scale)
@@ -854,40 +914,53 @@ fn flak_scatter(lookup: &SectionIndex<'_>, weapon: &str, rules: &Ballistics) -> 
 /// The split payload comes from the fragment weapon, not the firing slot.
 fn laser_table(lookup: &SectionIndex<'_>) -> Vec<rera21_sim::battle::LaserProfile> {
     use rera21_sim::battle::{LaserProfile, LaserSplit};
-    let mut rows: Vec<_> = lookup.laser_ids.keys().map(|name| {
-        let projectile = lookup.value(name, "Projectile").unwrap_or("").trim();
-        let split = (|| {
-            let count = lookup.value(projectile, "ShrapnelCount").and_then(parse_u16_clamped)?;
-            let child_name = lookup.value(projectile, "ShrapnelWeapon")?.trim();
-            let weapon = resolve_weapon(lookup, child_name, &[0; MAX_BURST_DELAYS], None)?;
-            let child = weapon.ballistics.laser_id;
-            if child == 0 || count == 0 || weapon.range_256 <= 0 || weapon.damage <= 0 {
-                return None;
+    let mut rows: Vec<_> = lookup
+        .laser_ids
+        .keys()
+        .map(|name| {
+            let projectile = lookup.value(name, "Projectile").unwrap_or("").trim();
+            let split = (|| {
+                let count = lookup
+                    .value(projectile, "ShrapnelCount")
+                    .and_then(parse_u16_clamped)?;
+                let child_name = lookup.value(projectile, "ShrapnelWeapon")?.trim();
+                let weapon = resolve_weapon(lookup, child_name, &[0; MAX_BURST_DELAYS], None)?;
+                let child = weapon.ballistics.laser_id;
+                if child == 0 || count == 0 || weapon.range_256 <= 0 || weapon.damage <= 0 {
+                    return None;
+                }
+                let projectile = lookup.value(child_name, "Projectile").unwrap_or("").trim();
+                Some(LaserSplit {
+                    count,
+                    inviso: weapon.ballistics.inviso,
+                    cluster: weapon.ballistics.cluster,
+                    weapon: weapon_to_spec(&weapon),
+                    child,
+                    minimum_256: weapon.ballistics.minimum_256,
+                    impact_id: weapon.ballistics.impact_id,
+                    anim: weapon.ballistics.anim,
+                    payload_id: weapon.ballistics.payload_id,
+                    infantry_death: parse_warhead(lookup, &weapon.warhead).infantry_death,
+                    subject_to_walls: parse_bool(
+                        lookup.value(projectile, "SubjectToWalls").unwrap_or(""),
+                        false,
+                    ),
+                })
+            })();
+            LaserProfile {
+                color: super::general::parse_rgb_triplet(
+                    lookup.value(name, "LaserInnerColor").unwrap_or(""),
+                    [255, 0, 0],
+                ),
+                duration: lookup
+                    .value(name, "LaserDuration")
+                    .and_then(parse_u16_clamped)
+                    .unwrap_or(0),
+                house_color: parse_bool(lookup.value(name, "IsHouseColor").unwrap_or(""), false),
+                split,
             }
-            let projectile = lookup.value(child_name, "Projectile").unwrap_or("").trim();
-            Some(LaserSplit {
-                count,
-                inviso: weapon.ballistics.inviso,
-                cluster: weapon.ballistics.cluster,
-                weapon: weapon_to_spec(&weapon),
-                child,
-                minimum_256: weapon.ballistics.minimum_256,
-                impact_id: weapon.ballistics.impact_id,
-                anim: weapon.ballistics.anim,
-                payload_id: weapon.ballistics.payload_id,
-                infantry_death: parse_warhead(lookup, &weapon.warhead).infantry_death,
-                subject_to_walls: parse_bool(lookup.value(projectile, "SubjectToWalls").unwrap_or(""), false),
-            })
-        })();
-        LaserProfile {
-            color: super::general::parse_rgb_triplet(
-                lookup.value(name, "LaserInnerColor").unwrap_or(""), [255, 0, 0],
-            ),
-            duration: lookup.value(name, "LaserDuration").and_then(parse_u16_clamped).unwrap_or(0),
-            house_color: parse_bool(lookup.value(name, "IsHouseColor").unwrap_or(""), false),
-            split,
-        }
-    }).collect();
+        })
+        .collect();
     // Malformed circular weapon references must never regenerate indefinitely.
     let mut visited = vec![0; rows.len()];
     for start in 0..rows.len() {
@@ -911,9 +984,22 @@ pub(super) fn parse_mount_flh(raw: &str) -> Option<[i16; 3]> {
     fields.next().is_none().then_some(values)
 }
 
-pub(super) fn mount(lookup: &SectionIndex<'_>, id: &str, secondary: bool, building: bool)
-    -> rera21_sim::battle::GunMount {
-    socket(lookup, id, if secondary { ["SecondaryFireFLH","Weapon2FLH"] } else { ["PrimaryFireFLH","Weapon1FLH"] }, building)
+pub(super) fn mount(
+    lookup: &SectionIndex<'_>,
+    id: &str,
+    secondary: bool,
+    building: bool,
+) -> rera21_sim::battle::GunMount {
+    socket(
+        lookup,
+        id,
+        if secondary {
+            ["SecondaryFireFLH", "Weapon2FLH"]
+        } else {
+            ["PrimaryFireFLH", "Weapon1FLH"]
+        },
+        building,
+    )
 }
 
 /// A numbered armament fires from its own socket. The promoted weapon shares
@@ -934,18 +1020,30 @@ pub(super) fn numbered_mount(
     )
 }
 
-fn socket(lookup: &SectionIndex<'_>, id: &str, [first, other]: [&str; 2], building: bool)
-    -> rera21_sim::battle::GunMount {
-    let number = |key| lookup.value(id,key).and_then(|s| s.trim().parse::<i16>().ok()).unwrap_or_default();
-    let flh = lookup.value(id,first).or_else(|| lookup.value(id,other))
-        .and_then(parse_mount_flh).unwrap_or_default();
+fn socket(
+    lookup: &SectionIndex<'_>,
+    id: &str,
+    [first, other]: [&str; 2],
+    building: bool,
+) -> rera21_sim::battle::GunMount {
+    let number = |key| {
+        lookup
+            .value(id, key)
+            .and_then(|s| s.trim().parse::<i16>().ok())
+            .unwrap_or_default()
+    };
+    let flh = lookup
+        .value(id, first)
+        .or_else(|| lookup.value(id, other))
+        .and_then(parse_mount_flh)
+        .unwrap_or_default();
     rera21_sim::battle::GunMount {
         flh,
         pivot: number("TurretOffset"),
         hull_fixed: false,
         building,
         voxel: building && parse_bool(lookup.value(id, "TurretAnimIsVoxel").unwrap_or(""), false),
-        turret_xy: [number("TurretAnimX"),number("TurretAnimY")],
+        turret_xy: [number("TurretAnimX"), number("TurretAnimY")],
     }
 }
 
@@ -958,22 +1056,31 @@ pub(crate) fn parse_ballistics(
 ) -> Ballistics {
     let mut ballistics = Ballistics::default();
     ballistics.omni_fire = parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false);
-    ballistics.concealed_fire = !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true);
-    ballistics.silent_fire = !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true);
+    ballistics.concealed_fire =
+        !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true);
+    ballistics.silent_fire =
+        !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true);
     if parse_bool(lookup.value(weapon, "IsSonic").unwrap_or(""), false) {
-        let ambient = lookup.value(weapon, "AmbientDamage").and_then(parse_i32_floor);
+        let ambient = lookup
+            .value(weapon, "AmbientDamage")
+            .and_then(parse_i32_floor);
         ballistics.sonic_damage = Some(ambient.unwrap_or_default());
     }
     ballistics.particle_stream = ["UseSparkParticles", "UseFireParticles", "IsRailgun"]
         .iter()
         .any(|key| parse_bool(lookup.value(weapon, key).unwrap_or(""), false));
     ballistics.designate = parse_bool(lookup.value(warhead, "Airstrike").unwrap_or(""), false);
-    ballistics.disguise_flash_ticks = lookup.value(weapon, "DisguiseFakeBlinkTime")
-        .and_then(parse_u16_clamped).unwrap_or_default();
+    ballistics.disguise_flash_ticks = lookup
+        .value(weapon, "DisguiseFakeBlinkTime")
+        .and_then(parse_u16_clamped)
+        .unwrap_or_default();
     ballistics.terrain_fire = parse_bool(lookup.value(weapon, "TerrainFire").unwrap_or(""), false);
-    ballistics.sabotage_cursor = parse_bool(lookup.value(weapon, "SabotageCursor").unwrap_or(""), false);
-    ballistics.cell_rangefinding =
-        parse_bool(lookup.value(weapon, "CellRangefinding").unwrap_or(""), false);
+    ballistics.sabotage_cursor =
+        parse_bool(lookup.value(weapon, "SabotageCursor").unwrap_or(""), false);
+    ballistics.cell_rangefinding = parse_bool(
+        lookup.value(weapon, "CellRangefinding").unwrap_or(""),
+        false,
+    );
     ballistics.laser_id = super::map_get_normalized(&lookup.laser_ids, weapon)
         .copied()
         .unwrap_or_default();
@@ -987,16 +1094,23 @@ pub(crate) fn parse_ballistics(
             && !parse_bool(lookup.value(proj, "Splits").unwrap_or(""), false)
             && lookup.map.contains_key(&proj.to_ascii_lowercase())
         {
-            ballistics.cluster = Some(lookup.value(proj, "Cluster")
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .unwrap_or(1).max(0) as u32);
+            ballistics.cluster = Some(
+                lookup
+                    .value(proj, "Cluster")
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .unwrap_or(1)
+                    .max(0) as u32,
+            );
         }
         let inaccurate = parse_bool(lookup.value(proj, "Inaccurate").unwrap_or(""), false);
         let enabled = |key| parse_bool(lookup.value(proj, key).unwrap_or(""), false);
         ballistics.subject_to_cliffs = enabled("SubjectToCliffs");
         ballistics.subject_to_walls = enabled("SubjectToWalls");
         if inviso && !arcing && ballistics.laser_id == 0 && (inaccurate || enabled("FlakScatter")) {
-            let arm = lookup.value(proj, "Arm").and_then(parse_u16_clamped).unwrap_or_default();
+            let arm = lookup
+                .value(proj, "Arm")
+                .and_then(parse_u16_clamped)
+                .unwrap_or_default();
             ballistics.instant = if inaccurate {
                 InstantAim::Inaccurate
             } else if enabled("Ranged") && !enabled("Airburst") && arm == 0 {
@@ -1009,8 +1123,10 @@ pub(crate) fn parse_ballistics(
         // even though the sprite and damage belong to the wave itself.
         let wave_round = ballistics.sonic_damage.is_some() && enabled("Level") && !inviso;
         if arcing || wave_round || ballistics.instant != InstantAim::Direct {
-            ballistics.gravity = lookup.value("AudioVisual", "Gravity")
-                .and_then(parse_u16_clamped).unwrap_or(6);
+            ballistics.gravity = lookup
+                .value("AudioVisual", "Gravity")
+                .and_then(parse_u16_clamped)
+                .unwrap_or(6);
             if enabled("Floater") {
                 ballistics.gravity = ballistics.gravity.div_ceil(2);
             }
@@ -1025,8 +1141,14 @@ pub(crate) fn parse_ballistics(
                 ballistics.style = 2;
                 ballistics.turn = rot.clamp(1.0, 255.0) as u8;
                 ballistics.level = enabled("Level");
-                ballistics.arm = lookup.value(proj, "Arm").and_then(parse_u16_clamped).unwrap_or(0);
-                let accel = lookup.value(proj, "Acceleration").and_then(parse_number).unwrap_or(3.0);
+                ballistics.arm = lookup
+                    .value(proj, "Arm")
+                    .and_then(parse_u16_clamped)
+                    .unwrap_or(0);
+                let accel = lookup
+                    .value(proj, "Acceleration")
+                    .and_then(parse_number)
+                    .unwrap_or(3.0);
                 ballistics.acceleration_q8 = (accel * 256.0).clamp(0.0, f64::from(u16::MAX)) as u16;
                 let speed =
                     parse_number(lookup.value(weapon, "Speed").unwrap_or("")).unwrap_or(0.0);
@@ -1049,8 +1171,11 @@ pub(crate) fn parse_ballistics(
 
         ballistics.affects_allies =
             parse_bool(lookup.value(warhead, "AffectsAllies").unwrap_or(""), true);
-        ballistics.anim = super::parse_anim_list_first(lookup.value(warhead, "AnimList").unwrap_or(""));
-        ballistics.impact_id = super::map_get_normalized(&lookup.impact_ids, warhead).copied().unwrap_or_default();
+        ballistics.anim =
+            super::parse_anim_list_first(lookup.value(warhead, "AnimList").unwrap_or(""));
+        ballistics.impact_id = super::map_get_normalized(&lookup.impact_ids, warhead)
+            .copied()
+            .unwrap_or_default();
     }
 
     ballistics.suicide = parse_bool(lookup.value(weapon, "Suicide").unwrap_or(""), false);
@@ -1059,7 +1184,8 @@ pub(crate) fn parse_ballistics(
     ballistics.limbo_launch = parse_bool(lookup.value(weapon, "LimboLaunch").unwrap_or(""), false);
     if !ballistics.limbo_launch {
         ballistics.muzzle_id = super::map_get_normalized(&lookup.muzzle_ids, weapon)
-            .copied().unwrap_or_default();
+            .copied()
+            .unwrap_or_default();
     }
 
     // `MagnaBeamColor` has no reader: the field tints the picture below it.
@@ -1071,15 +1197,11 @@ pub(crate) fn parse_ballistics(
         ballistics.beam = Some(if temporal {
             // ChronoBeamColor stays on its own key + default.
             super::general::parse_rgb_triplet(
-                lookup
-                    .value("AudioVisual", "ChronoBeamColor")
-                    .unwrap_or(""),
+                lookup.value("AudioVisual", "ChronoBeamColor").unwrap_or(""),
                 DEFAULT_CHRONO_BEAM,
             )
         } else {
-            super::general::parse_rad_color(
-                lookup.value("Radiation", "RadColor").unwrap_or(""),
-            )
+            super::general::parse_rad_color(lookup.value("Radiation", "RadColor").unwrap_or(""))
         });
     }
 
@@ -1155,7 +1277,12 @@ mod tests {
     #[test]
     fn wave_emission_does_not_depend_on_a_positive_ambient_damage_or_warhead_name() {
         for ambient in [None, Some("0"), Some("15")] {
-            let mut weapon = vec![("Damage", "4"), ("Range", "6"), ("IsSonic", "yes"), ("Projectile", "Flat")];
+            let mut weapon = vec![
+                ("Damage", "4"),
+                ("Range", "6"),
+                ("IsSonic", "yes"),
+                ("Projectile", "Flat"),
+            ];
             if let Some(value) = ambient {
                 weapon.push(("AmbientDamage", value));
             }
@@ -1165,15 +1292,29 @@ mod tests {
                 ("A", &weapon),
                 ("Flat", &[("Level", "yes")]),
                 ("AudioVisual", &[("Gravity", "12")]),
-                ("B", &[("Damage", "3"), ("Range", "5"), ("AmbientDamage", "10"), ("Warhead", "W")]),
+                (
+                    "B",
+                    &[
+                        ("Damage", "3"),
+                        ("Range", "5"),
+                        ("AmbientDamage", "10"),
+                        ("Warhead", "W"),
+                    ],
+                ),
                 ("W", &[("Sonic", "yes")]),
             ]);
             let rules = Rules::new(&rows);
             let unit = rules.get("Boat").unwrap();
             let primary = unit.primary.as_ref().unwrap().ballistics;
-            assert_eq!(primary.sonic_damage, Some(if ambient == Some("15") { 15 } else { 0 }));
+            assert_eq!(
+                primary.sonic_damage,
+                Some(if ambient == Some("15") { 15 } else { 0 })
+            );
             assert_eq!(primary.gravity, 12);
-            assert_eq!(unit.secondary.as_ref().unwrap().ballistics.sonic_damage, None);
+            assert_eq!(
+                unit.secondary.as_ref().unwrap().ballistics.sonic_damage,
+                None
+            );
         }
     }
 
@@ -1233,8 +1374,24 @@ mod tests {
         let rows = sections(&[
             ("VehicleTypes", &[("0", "Carrier")]),
             ("Carrier", &[("Primary", "A"), ("Secondary", "B")]),
-            ("A", &[("Damage", "1"), ("Range", "7"), ("Projectile", "Low"), ("Speed", "25")]),
-            ("B", &[("Damage", "1"), ("Range", "7"), ("Projectile", "High"), ("Level", "yes")]),
+            (
+                "A",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "7"),
+                    ("Projectile", "Low"),
+                    ("Speed", "25"),
+                ],
+            ),
+            (
+                "B",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "7"),
+                    ("Projectile", "High"),
+                    ("Level", "yes"),
+                ],
+            ),
             ("Low", &[("ROT", "12"), ("Level", "yes"), ("Arm", "2")]),
             ("High", &[("ROT", "12")]),
         ]);
@@ -1250,9 +1407,19 @@ mod tests {
     fn scanner_and_approach_are_read_independently_of_the_unit_name() {
         let rules = Rules::new(&sections(&[
             ("InfantryTypes", &[("0", "SENTRY"), ("1", "OTHER")]),
-            ("SENTRY", &[("DefaultToGuardArea", "yes"), ("CanApproachTarget", "no"),
-                ("CanRecalcApproachTarget", "no"), ("Secondary", "Search")]),
-            ("Search", &[("Range", "5"), ("NeverUse", "yes"), ("Projectile", "Round")]),
+            (
+                "SENTRY",
+                &[
+                    ("DefaultToGuardArea", "yes"),
+                    ("CanApproachTarget", "no"),
+                    ("CanRecalcApproachTarget", "no"),
+                    ("Secondary", "Search"),
+                ],
+            ),
+            (
+                "Search",
+                &[("Range", "5"), ("NeverUse", "yes"), ("Projectile", "Round")],
+            ),
             ("Round", &[("AG", "yes")]),
             ("OTHER", &[("Strength", "80")]),
         ]));
@@ -1272,14 +1439,31 @@ mod tests {
         for (flag, expected) in [("yes", true), ("no", false)] {
             let rules = Rules::new(&sections(&[
                 ("InfantryTypes", &[("0", "Scout")]),
-                ("Scout", &[("Primary", "Rifle"), ("Secondary", "Charge"), ("C4", "yes")]),
-                ("Rifle", &[("Damage", "4"), ("Range", "6"), ("Projectile", "Shot")]),
-                ("Charge", &[("Damage", "80"), ("Range", "1.5"), ("Projectile", "Shot"), ("SabotageCursor", flag)]),
+                (
+                    "Scout",
+                    &[("Primary", "Rifle"), ("Secondary", "Charge"), ("C4", "yes")],
+                ),
+                (
+                    "Rifle",
+                    &[("Damage", "4"), ("Range", "6"), ("Projectile", "Shot")],
+                ),
+                (
+                    "Charge",
+                    &[
+                        ("Damage", "80"),
+                        ("Range", "1.5"),
+                        ("Projectile", "Shot"),
+                        ("SabotageCursor", flag),
+                    ],
+                ),
                 ("Shot", &[("SabotageCursor", "yes")]),
             ]));
             let unit = rules.get("Scout").unwrap();
             assert!(!unit.primary.as_ref().unwrap().ballistics.sabotage_cursor);
-            assert_eq!(unit.secondary.as_ref().unwrap().ballistics.sabotage_cursor, expected);
+            assert_eq!(
+                unit.secondary.as_ref().unwrap().ballistics.sabotage_cursor,
+                expected
+            );
         }
     }
 
@@ -1291,7 +1475,14 @@ mod tests {
             ("CAR", &[("Primary", "Loose"), ("Secondary", "Pin")]),
             ("Loose", &[("Projectile", "Miss")]),
             ("Pin", &[("Projectile", "Hit")]),
-            ("Miss", &[("Inviso", "yes"), ("Inaccurate", "yes"), ("FlakScatter", "no")]),
+            (
+                "Miss",
+                &[
+                    ("Inviso", "yes"),
+                    ("Inaccurate", "yes"),
+                    ("FlakScatter", "no"),
+                ],
+            ),
             ("Hit", &[("Inviso", "yes"), ("Inaccurate", "no")]),
         ]));
         let car = rules.get("CAR").unwrap();
@@ -1303,20 +1494,29 @@ mod tests {
 
     #[test]
     fn flak_scatter_respects_projectile_kind_and_combat_rules() {
-        let build = |limit: &str| Rules::new(&sections(&[
-            ("CombatDamage", &[("BallisticScatter", limit)]),
-            ("VehicleTypes", &[("0", "CAR"), ("1", "OTHER")]),
-            ("CAR", &[("Primary", "Gun"), ("Secondary", "AirGun")]),
-            ("OTHER", &[("Primary", "Rocket"), ("Secondary", "Shell")]),
-            ("Gun", &[("Projectile", "Arc")]),
-            ("AirGun", &[("Projectile", "Air")]),
-            ("Rocket", &[("Projectile", "Guided")]),
-            ("Shell", &[("Projectile", "Plain")]),
-            ("Arc", &[("Arcing", "yes"), ("Inaccurate", "yes"), ("FlakScatter", "yes")]),
-            ("Air", &[("Inviso", "yes"), ("FlakScatter", "yes")]),
-            ("Guided", &[("ROT", "5"), ("FlakScatter", "yes")]),
-            ("Plain", &[("Arcing", "yes")]),
-        ]));
+        let build = |limit: &str| {
+            Rules::new(&sections(&[
+                ("CombatDamage", &[("BallisticScatter", limit)]),
+                ("VehicleTypes", &[("0", "CAR"), ("1", "OTHER")]),
+                ("CAR", &[("Primary", "Gun"), ("Secondary", "AirGun")]),
+                ("OTHER", &[("Primary", "Rocket"), ("Secondary", "Shell")]),
+                ("Gun", &[("Projectile", "Arc")]),
+                ("AirGun", &[("Projectile", "Air")]),
+                ("Rocket", &[("Projectile", "Guided")]),
+                ("Shell", &[("Projectile", "Plain")]),
+                (
+                    "Arc",
+                    &[
+                        ("Arcing", "yes"),
+                        ("Inaccurate", "yes"),
+                        ("FlakScatter", "yes"),
+                    ],
+                ),
+                ("Air", &[("Inviso", "yes"), ("FlakScatter", "yes")]),
+                ("Guided", &[("ROT", "5"), ("FlakScatter", "yes")]),
+                ("Plain", &[("Arcing", "yes")]),
+            ]))
+        };
         let rules = build("0.75");
         let car = rules.get("CAR").unwrap();
         assert_eq!(car.primary.as_ref().unwrap().flak_scatter_256, 192);
@@ -1324,19 +1524,57 @@ mod tests {
         let other = rules.get("OTHER").unwrap();
         assert_eq!(other.primary.as_ref().unwrap().flak_scatter_256, 0);
         assert_eq!(other.secondary.as_ref().unwrap().flak_scatter_256, 0);
-        assert_eq!(build("0").get("CAR").unwrap().secondary.as_ref().unwrap().flak_scatter_256, 0);
+        assert_eq!(
+            build("0")
+                .get("CAR")
+                .unwrap()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .flak_scatter_256,
+            0
+        );
     }
 
     #[test]
     fn one_numbered_weapon_binds_laser_and_resolves_split_only_once() {
         let ini = sections(&[
             ("VehicleTypes", &[("0", "CAR")]),
-            ("CAR", &[("WeaponCount", "1"), ("Weapon1", "Ray"), ("EliteWeapon1", "Elite")]),
-            ("Ray", &[("IsLaser", "yes"), ("LaserDuration", "15"), ("IsHouseColor", "yes"),
-                ("Range", "10"), ("Projectile", "Splitter"), ("Damage", "100"), ("Warhead", "Payload")]),
-            ("Splitter", &[("ShrapnelCount", "3"), ("ShrapnelWeapon", "Shard")]),
-            ("Shard", &[("IsLaser", "true"), ("LaserDuration", "8"), ("Range", "3"),
-                ("Projectile", "Single"), ("Damage", "30"), ("Warhead", "Payload")]),
+            (
+                "CAR",
+                &[
+                    ("WeaponCount", "1"),
+                    ("Weapon1", "Ray"),
+                    ("EliteWeapon1", "Elite"),
+                ],
+            ),
+            (
+                "Ray",
+                &[
+                    ("IsLaser", "yes"),
+                    ("LaserDuration", "15"),
+                    ("IsHouseColor", "yes"),
+                    ("Range", "10"),
+                    ("Projectile", "Splitter"),
+                    ("Damage", "100"),
+                    ("Warhead", "Payload"),
+                ],
+            ),
+            (
+                "Splitter",
+                &[("ShrapnelCount", "3"), ("ShrapnelWeapon", "Shard")],
+            ),
+            (
+                "Shard",
+                &[
+                    ("IsLaser", "true"),
+                    ("LaserDuration", "8"),
+                    ("Range", "3"),
+                    ("Projectile", "Single"),
+                    ("Damage", "30"),
+                    ("Warhead", "Payload"),
+                ],
+            ),
             ("Single", &[("Inviso", "yes")]),
             ("Payload", &[("Verses", "50%"), ("AnimList", "FLASH")]),
         ]);
@@ -1348,7 +1586,10 @@ mod tests {
         assert!(profile.house_color);
         assert_eq!(profile.duration, 15);
         let split = profile.split.unwrap();
-        assert_eq!((split.count, split.weapon.damage, split.weapon.verses[0]), (3, 30, 500));
+        assert_eq!(
+            (split.count, split.weapon.damage, split.weapon.verses[0]),
+            (3, 30, 500)
+        );
         let fragment = rules.weapons.lasers[split.child as usize - 1];
         assert!(fragment.split.is_none());
         assert_eq!(fragment.duration, 8);
@@ -1366,14 +1607,27 @@ mod tests {
         let mut reads = 0;
         let times = rules.weapons.muzzle_timing(|name| {
             reads += 1;
-            if name.eq_ignore_ascii_case("fire") { 4 } else { 0 }
+            if name.eq_ignore_ascii_case("fire") {
+                4
+            } else {
+                0
+            }
         });
         let car = rules.get("CAR").unwrap();
         let primary = car.primary.as_ref().unwrap().ballistics;
         assert_eq!(reads, 2);
         assert_eq!(
             times[primary.muzzle_id as usize - 1].as_ref(),
-            &[Some(4), Some(4), None, Some(0), Some(4), Some(4), None, Some(4)],
+            &[
+                Some(4),
+                Some(4),
+                None,
+                Some(0),
+                Some(4),
+                Some(4),
+                None,
+                Some(4)
+            ],
         );
         let secondary = car.secondary.as_ref().unwrap().ballistics;
         assert_eq!(secondary.muzzle_id, 0);
@@ -1385,7 +1639,15 @@ mod tests {
     fn shelter_flash_is_one_name_or_absent() {
         let read = super::super::occupant_anim;
         assert_eq!(read("  Window  "), Some("Window"));
-        for raw in ["", "none", "<none>", "NULL", "Left,Right", "Left,", ",Right"] {
+        for raw in [
+            "",
+            "none",
+            "<none>",
+            "NULL",
+            "Left,Right",
+            "Left,",
+            ",Right",
+        ] {
             assert_eq!(read(raw), None, "{raw}");
         }
     }
@@ -1394,10 +1656,15 @@ mod tests {
     fn garrison_payload_uses_rank_specific_warhead_even_without_impact_art() {
         let rules = Rules::new(&sections(&[
             ("InfantryTypes", &[("0", "Crew"), ("1", "Guard")]),
-            ("Crew", &[
-                ("Primary", "Sidearm"), ("Occupier", "yes"), ("OccupyWeapon", "Rifle"),
-                ("EliteOccupyWeapon", "Flame"),
-            ]),
+            (
+                "Crew",
+                &[
+                    ("Primary", "Sidearm"),
+                    ("Occupier", "yes"),
+                    ("OccupyWeapon", "Rifle"),
+                    ("EliteOccupyWeapon", "Flame"),
+                ],
+            ),
             ("Guard", &[("Primary", "Sidearm"), ("Occupier", "yes")]),
             ("Sidearm", &[("Warhead", "Silent")]),
             ("Rifle", &[("Warhead", "burst")]),
@@ -1407,7 +1674,12 @@ mod tests {
             ("Burn", &[("InfDeath", "4"), ("ProneDamage", "75%")]),
         ]));
         let crew = rules.get("Crew").unwrap();
-        let elite = rules.abilities(crew.index).unwrap().elite_occupant.as_ref().unwrap();
+        let elite = rules
+            .abilities(crew.index)
+            .unwrap()
+            .elite_occupant
+            .as_ref()
+            .unwrap();
         let payload = |gun: super::Ballistics| {
             assert_eq!(gun.impact_id, 0);
             let wh = rules.weapons.payloads[gun.payload_id as usize - 1];
@@ -1415,7 +1687,10 @@ mod tests {
         };
         assert_eq!(payload(crew.quarters.ballistics), (1, Some(500)));
         assert_eq!(payload(elite.1), (4, Some(750)));
-        assert_eq!(payload(rules.get("Guard").unwrap().quarters.ballistics), (0, Some(1000)));
+        assert_eq!(
+            payload(rules.get("Guard").unwrap().quarters.ballistics),
+            (0, Some(1000))
+        );
     }
 
     #[test]
@@ -1428,7 +1703,10 @@ mod tests {
             ("Quiet", &[("Anim", "Front"), ("OccupantAnim", "None")]),
         ]));
         let times = rules.weapons.muzzle_timing(|name| match name {
-            "Front" => 2, "Back" => 3, "Window" => 7, _ => panic!("unexpected image {name}"),
+            "Front" => 2,
+            "Back" => 3,
+            "Window" => 7,
+            _ => panic!("unexpected image {name}"),
         });
         let crew = rules.get("Crew").unwrap();
         let ordinary = crew.primary.as_ref().unwrap().ballistics.muzzle_id;
@@ -1442,9 +1720,15 @@ mod tests {
     #[test]
     fn impact_timing_preserves_profile_slots_and_reads_each_clip_once() {
         let ini = sections(&[
-            ("CombatDamage", &[("SplashList", "Foam,Big"), ("C4Warhead", "Breach")]),
+            (
+                "CombatDamage",
+                &[("SplashList", "Foam,Big"), ("C4Warhead", "Breach")],
+            ),
             ("Bullet", &[("AnimList", "Puff,puff")]),
-            ("Splash", &[("Conventional", "yes"), ("AnimList", "Puff,Missing,Big")]),
+            (
+                "Splash",
+                &[("Conventional", "yes"), ("AnimList", "Puff,Missing,Big")],
+            ),
             ("Breach", &[("AnimList", "Puff,Big")]),
             ("Pulse", &[("EMEffect", "yes"), ("AnimList", "Foam,Puff")]),
             ("Light", &[("Bright", "yes")]),
@@ -1507,11 +1791,28 @@ mod tests {
     fn impact_art_selects_stems_flash_strength_and_special_contacts() {
         use rera21_sim::battle::{Shot, ShotContact, ShotEffect};
         let ini = sections(&[
-            ("CombatDamage", &[("SplashList", "FOAM,WAVE"), ("C4Warhead", "Demolition")]),
+            (
+                "CombatDamage",
+                &[("SplashList", "FOAM,WAVE"), ("C4Warhead", "Demolition")],
+            ),
             ("General", &[("WeaponNullifyAnim", "SHIELD")]),
             ("Shell", &[("Bright", "yes")]),
-            ("Payload", &[("Bright", "yes"), ("Conventional", "yes"), ("AnimList", "A,../../bad,B,C")]),
-            ("Demolition", &[("AnimList", "D1,D2"), ("Bright", "yes"), ("CombatLightSize", "40%")]),
+            (
+                "Payload",
+                &[
+                    ("Bright", "yes"),
+                    ("Conventional", "yes"),
+                    ("AnimList", "A,../../bad,B,C"),
+                ],
+            ),
+            (
+                "Demolition",
+                &[
+                    ("AnimList", "D1,D2"),
+                    ("Bright", "yes"),
+                    ("CombatLightSize", "40%"),
+                ],
+            ),
             ("Plain", &[("AnimList", "PING")]),
             ("Dim", &[("Bright", "yes"), ("CombatLightSize", "0.1%")]),
             ("Large", &[("Bright", "yes"), ("CombatLightSize", "200%")]),
@@ -1521,9 +1822,26 @@ mod tests {
         let cue = |name, damage, contact| {
             let b = super::parse_ballistics(&lookup, "Shell", name, &[0; 7]);
             let shot = Shot {
-                from: 1, to: 2, x: 0, y: 0, tx: 4, ty: 0, tick: 4, flight: 0, style: 0,
-                anim: b.anim, beam: None, slot: 0, yaw32: 0, hull_yaw32: 0,
-                effect: ShotEffect { profile: b.impact_id, damage, contact, ..ShotEffect::default() },
+                from: 1,
+                to: 2,
+                x: 0,
+                y: 0,
+                tx: 4,
+                ty: 0,
+                tick: 4,
+                flight: 0,
+                style: 0,
+                anim: b.anim,
+                beam: None,
+                slot: 0,
+                yaw32: 0,
+                hull_yaw32: 0,
+                effect: ShotEffect {
+                    profile: b.impact_id,
+                    damage,
+                    contact,
+                    ..ShotEffect::default()
+                },
             };
             index.shot_art(&shot)
         };
@@ -1546,7 +1864,10 @@ mod tests {
     #[test]
     fn death_and_impact_are_selected_by_warhead() {
         let ini = sections(&[
-            ("Warheads", &[("0", "Site"), ("1", "Charge"), ("2", "Plain")]),
+            (
+                "Warheads",
+                &[("0", "Site"), ("1", "Charge"), ("2", "Plain")],
+            ),
             ("Site", &[("InfDeath", "7")]),
             ("Charge", &[("InfDeath", "6"), ("AnimList", "FLASH,SMOKE")]),
             ("Plain", &[("Verses", "100%")]),
@@ -1563,22 +1884,69 @@ mod tests {
     fn area_and_drain_roles_survive_rules_ingestion() {
         let rules = Rules::new(&sections(&[
             ("VehicleTypes", &[("0", "Emitter"), ("1", "Siphon")]),
-            ("Emitter", &[("Primary", "Cloud"), ("Deployer", "yes"), ("DeployFire", "yes")]),
+            (
+                "Emitter",
+                &[
+                    ("Primary", "Cloud"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
             ("Siphon", &[("Primary", "Beam"), ("Secondary", "Draw")]),
             ("Warheads", &[("0", "Gas"), ("1", "Pulse")]),
             ("Gas", &[("Psychedelic", "yes"), ("CellSpread", "3")]),
             ("Pulse", &[("PsychicDamage", "yes"), ("CellSpread", "3")]),
-            ("Cloud", &[("AreaFire", "yes"), ("Warhead", "Gas"), ("Damage", "10"), ("Range", "3")]),
-            ("Beam", &[("DiskLaser", "yes"), ("Warhead", "Pulse"), ("Damage", "12"), ("Range", "6")]),
-            ("Draw", &[("DrainWeapon", "yes"), ("Warhead", "Pulse"), ("Damage", "1"), ("Range", "2")]),
+            (
+                "Cloud",
+                &[
+                    ("AreaFire", "yes"),
+                    ("Warhead", "Gas"),
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                ],
+            ),
+            (
+                "Beam",
+                &[
+                    ("DiskLaser", "yes"),
+                    ("Warhead", "Pulse"),
+                    ("Damage", "12"),
+                    ("Range", "6"),
+                ],
+            ),
+            (
+                "Draw",
+                &[
+                    ("DrainWeapon", "yes"),
+                    ("Warhead", "Pulse"),
+                    ("Damage", "1"),
+                    ("Range", "2"),
+                ],
+            ),
         ]));
         let gas = rules.warhead("Gas").unwrap();
         let pulse = rules.warhead("Pulse").unwrap();
         assert!(gas.psychedelic && !gas.psychic_damage);
         assert!(!pulse.psychedelic && pulse.psychic_damage);
-        assert_eq!(rules.abilities(rules.get("Emitter").unwrap().index).unwrap().area_deploy, Some(0));
+        assert_eq!(
+            rules
+                .abilities(rules.get("Emitter").unwrap().index)
+                .unwrap()
+                .area_deploy,
+            Some(0)
+        );
         assert!(rules.weapon_flags("Draw").unwrap().drain_weapon);
-        assert_ne!(rules.get("Siphon").unwrap().primary.as_ref().unwrap().ballistics.laser_id, 0);
+        assert_ne!(
+            rules
+                .get("Siphon")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .ballistics
+                .laser_id,
+            0
+        );
     }
 
     #[test]
@@ -1608,7 +1976,10 @@ mod tests {
             (
                 "SA",
                 &[
-                    ("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"),
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
                     ("CellSpread", "0.3"),
                     ("AffectsAllies", "no"),
                 ],
@@ -1616,7 +1987,10 @@ mod tests {
             (
                 "Controller",
                 &[
-                    ("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"),
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
                     ("MindControl", "yes"),
                     ("Temporal", "yes"),
                 ],
@@ -1701,7 +2075,10 @@ mod tests {
             ),
             (
                 "SA",
-                &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")],
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
             ),
         ]);
         let rules = Rules::new(&ini);
@@ -1718,11 +2095,8 @@ mod tests {
         .expect("elite pack");
         assert_eq!(pack.0.damage, 40);
         assert!(pack.1.is_none());
-        let (fp, fs) = super::fire_in_transport_pair(
-            &rules.weapons,
-            &ab.primary_weapon,
-            &ab.secondary_weapon,
-        );
+        let (fp, fs) =
+            super::fire_in_transport_pair(&rules.weapons, &ab.primary_weapon, &ab.secondary_weapon);
         assert!(!fp);
         assert!(fs);
         let spec = super::weapon_to_spec(elite);
@@ -1734,14 +2108,8 @@ mod tests {
     fn rad_beam_reads_weapon_slot_colors_not_unit_or_rad_level() {
         let ini = sections(&[
             ("InfantryTypes", &[("0", "Desolator"), ("1", "Chrono")]),
-            (
-                "Radiation",
-                &[("RadColor", "17, 190, 224")],
-            ),
-            (
-                "AudioVisual",
-                &[("ChronoBeamColor", "9, 8, 7")],
-            ),
+            ("Radiation", &[("RadColor", "17, 190, 224")]),
+            ("AudioVisual", &[("ChronoBeamColor", "9, 8, 7")]),
             (
                 "Desolator",
                 &[
@@ -1912,10 +2280,7 @@ mod tests {
         let custom = Rules::new(&sections(&[
             ("InfantryTypes", &[("0", "D")]),
             ("Radiation", &[("RadColor", "11, 22, 33")]),
-            (
-                "AudioVisual",
-                &[("ChronoBeamColor", "9, 8, 7")],
-            ),
+            ("AudioVisual", &[("ChronoBeamColor", "9, 8, 7")]),
             (
                 "D",
                 &[
@@ -1977,10 +2342,7 @@ mod tests {
         let illegal = Rules::new(&sections(&[
             ("InfantryTypes", &[("0", "E")]),
             ("Radiation", &[("RadColor", "nope")]),
-            (
-                "AudioVisual",
-                &[("ChronoBeamColor", "1,2")],
-            ),
+            ("AudioVisual", &[("ChronoBeamColor", "1,2")]),
             (
                 "E",
                 &[
@@ -2030,10 +2392,7 @@ mod tests {
         let expected = super::super::general::DEFAULT_RAD_COLOR;
         assert_eq!(illegal.general.radiation.color, expected);
         let e = illegal.get("E").unwrap();
-        assert_eq!(
-            e.primary.as_ref().unwrap().ballistics.beam,
-            Some(expected)
-        );
+        assert_eq!(e.primary.as_ref().unwrap().ballistics.beam, Some(expected));
         assert_eq!(
             e.secondary.as_ref().unwrap().ballistics.beam,
             Some(super::DEFAULT_CHRONO_BEAM)

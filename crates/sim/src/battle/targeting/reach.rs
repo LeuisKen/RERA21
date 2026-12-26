@@ -26,7 +26,9 @@ impl VehicleReach {
             allowance = (w as u64 + h as u64) * 64;
         }
         let dz = u64::from(from[2].abs_diff(target[2]));
-        let xy = dx.unsigned_abs().saturating_pow(2)
+        let xy = dx
+            .unsigned_abs()
+            .saturating_pow(2)
             .saturating_add(dy.unsigned_abs().saturating_pow(2));
         Self {
             planar: range_square(xy),
@@ -69,10 +71,14 @@ impl Battle {
     /// The slot controls the source point. Below the air threshold only
     /// the range test uses ground Z; the projectile still sees the body.
     pub(in crate::battle) fn elevated_reach(
-        &self, ai: usize, ti: usize, cell_rangefinding: bool,
+        &self,
+        ai: usize,
+        ti: usize,
+        cell_rangefinding: bool,
     ) -> Option<VehicleReach> {
         let altitude = self.agents[ti].motion.air_height;
-        if altitude == 0 || self.agents[ai].mobility == super::super::MOBILITY_FLY
+        if altitude == 0
+            || self.agents[ai].mobility == super::super::MOBILITY_FLY
             || self.agents[ai].motion.air_height != 0
         {
             return None;
@@ -103,12 +109,14 @@ impl Battle {
     }
 
     pub(in crate::battle) fn vehicle_reach_from(
-        &self, ai: usize, ti: usize, origin: [i32; 3],
+        &self,
+        ai: usize,
+        ti: usize,
+        origin: [i32; 3],
     ) -> VehicleReach {
         let t = self.units[ti];
-        let size = (t.kind == KIND_BASE).then(|| {
-            self.footprint(t.id).map_or((1, 1), |f| (f.w, f.h))
-        });
+        let size =
+            (t.kind == KIND_BASE).then(|| self.footprint(t.id).map_or((1, 1), |f| (f.w, f.h)));
         VehicleReach::between(origin, self.fire_target_position(ai, ti), size)
     }
 }

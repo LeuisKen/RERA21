@@ -74,7 +74,10 @@ impl BattleSession {
         if self.building_ground(id) != Some(BuildingGround::Rally) {
             return None;
         }
-        let lift = self.battle.as_ref()?.terrain_grid()
+        let lift = self
+            .battle
+            .as_ref()?
+            .terrain_grid()
             .and_then(|grid| grid.get(x, y))
             .filter(|cell| cell.has_bridge())
             .map_or(0, |cell| cell.bridge_elev);
@@ -143,10 +146,15 @@ impl BattleSession {
 
     fn depart_yard(&mut self, order: Packing) {
         let id = order.id;
-        let Some(t) = self.rules.as_ref().and_then(|r| techno_for(&self.unit_meta, r, id)) else {
+        let Some(t) = self
+            .rules
+            .as_ref()
+            .and_then(|r| techno_for(&self.unit_meta, r, id))
+        else {
             return;
         };
-        if t.index != order.type_index || self.building_ground(id) != Some(BuildingGround::Relocate) {
+        if t.index != order.type_index || self.building_ground(id) != Some(BuildingGround::Relocate)
+        {
             return;
         }
         let Some(b) = self.battle.as_mut() else {

@@ -124,7 +124,7 @@ impl Pips {
             border_size: (brd.sheet_w, brd.sheet_h),
             offsets: selection_offsets(rules),
             mobile: mobile::Mobile::load(rules),
-            resource: load_shp_crops(lib,"pips2.shp",&pal).frames,
+            resource: load_shp_crops(lib, "pips2.shp", &pal).frames,
             infantry_brd,
             unit_green,
             unit_yellow,
@@ -136,8 +136,10 @@ impl Pips {
             building_sheet: pips.frames,
             wrench,
             layout,
-            elite_flash_ticks: rules.get("AudioVisual", "EliteFlashTimer")
-                .and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+            elite_flash_ticks: rules
+                .get("AudioVisual", "EliteFlashTimer")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
             sheet_w: pips.sheet_w,
             sheet_h: pips.sheet_h,
             yellow,
@@ -150,14 +152,17 @@ impl Pips {
         if remaining & 2 != 0 { 128 } else { 0 }
     }
 
-    pub(crate) fn draw_rank(
-        &self, c: &mut Canvas, (x, y): (i32, i32), infantry: bool,
-        rank: u8,
-    ) {
+    pub(crate) fn draw_rank(&self, c: &mut Canvas, (x, y): (i32, i32), infantry: bool, rank: u8) {
         if matches!(rank, 1 | 2)
-            && let Some(Some(frame)) = self.building_sheet.get(self.layout.ranks[usize::from(rank - 1)])
+            && let Some(Some(frame)) = self
+                .building_sheet
+                .get(self.layout.ranks[usize::from(rank - 1)])
         {
-            let center = if infantry { (x + 5, y + 2) } else { (x + 10, y + 6) };
+            let center = if infantry {
+                (x + 5, y + 2)
+            } else {
+                (x + 10, y + 6)
+            };
             blit_centered_crop(c, frame, center, self.sheet_w, self.sheet_h);
         }
     }
@@ -170,11 +175,19 @@ impl Pips {
     }
 
     pub(crate) fn draw_repair(
-        &self, c: &mut Canvas, (x, y): (i32, i32), infantry: bool, organic: bool, dim: bool,
+        &self,
+        c: &mut Canvas,
+        (x, y): (i32, i32),
+        infantry: bool,
+        organic: bool,
+        dim: bool,
     ) {
-        let slot = if organic { Some(self.layout.heal) } else { self.layout.repair };
-        if let Some(frame) = slot.and_then(|i| self.building_sheet.get(i)?.as_ref())
-        {
+        let slot = if organic {
+            Some(self.layout.heal)
+        } else {
+            self.layout.repair
+        };
+        if let Some(frame) = slot.and_then(|i| self.building_sheet.get(i)?.as_ref()) {
             let (dx, dy) = if infantry { (15, -25) } else { (23, -22) };
             let left = x + dx + frame.x - self.sheet_w / 2;
             let top = y + dy + frame.y - self.sheet_h / 2;
@@ -187,10 +200,16 @@ impl Pips {
     }
 
     pub(crate) fn strip_baseline(&self, foot: i32, kind: u8, type_id: &str) -> i32 {
-        let delta = self.offsets.binary_search_by(|(id, _)| {
-            id.bytes().cmp(type_id.bytes().map(|b| b.to_ascii_uppercase()))
-        }).map(|i| self.offsets[i].1).unwrap_or(0);
-        foot.saturating_sub(if kind == 0 { 25 } else { 26 }).saturating_add(delta)
+        let delta = self
+            .offsets
+            .binary_search_by(|(id, _)| {
+                id.bytes()
+                    .cmp(type_id.bytes().map(|b| b.to_ascii_uppercase()))
+            })
+            .map(|i| self.offsets[i].1)
+            .unwrap_or(0);
+        foot.saturating_sub(if kind == 0 { 25 } else { 26 })
+            .saturating_add(delta)
     }
 
     /// Infantry (`kind==0`) or vehicle health strip at footpoint. No yellow corner frame.
@@ -326,9 +345,15 @@ impl Pips {
         }
     }
 
-    pub(crate) fn health_band(&self,hp:i32,max:i32)->u8 {
-        let ratio=f64::from(hp)/f64::from(max.max(1));
-        if ratio>self.yellow {2} else if ratio>self.red {1} else {0}
+    pub(crate) fn health_band(&self, hp: i32, max: i32) -> u8 {
+        let ratio = f64::from(hp) / f64::from(max.max(1));
+        if ratio > self.yellow {
+            2
+        } else if ratio > self.red {
+            1
+        } else {
+            0
+        }
     }
 
     fn unit_pip_for(&self, ratio: f64) -> Option<&Crop> {
@@ -403,7 +428,11 @@ struct Corner {
 
 impl Corner {
     fn floor(self) -> Self {
-        Self { x: self.x, y: self.y.saturating_add(self.rise), rise: 0 }
+        Self {
+            x: self.x,
+            y: self.y.saturating_add(self.rise),
+            rise: 0,
+        }
     }
 
     /// Stroke only the first quarter of an oriented box edge. Horizontal
@@ -426,7 +455,14 @@ impl Corner {
         debug_assert_eq!(self.x, other.x);
         let last_y = self.floor().y.saturating_sub(LINE_DEPTH - PLANE_DEPTH + 1);
         if self.y.min(end_y) <= last_y {
-            draw_line(c, self.x, self.y.min(last_y), end_x, end_y.min(last_y), WHITE);
+            draw_line(
+                c,
+                self.x,
+                self.y.min(last_y),
+                end_x,
+                end_y.min(last_y),
+                WHITE,
+            );
         }
     }
 
@@ -439,8 +475,12 @@ impl Corner {
 fn draw_building_brackets(c: &mut Canvas, roof: Roof, height: i32, layer: Layer) {
     let rise = 15i32.saturating_mul(height);
     let corner = |(x, y)| Corner { x, y, rise };
-    let (back, right, front, left) =
-        (corner(roof.0), corner(roof.1), corner(roof.2), corner(roof.3));
+    let (back, right, front, left) = (
+        corner(roof.0),
+        corner(roof.1),
+        corner(roof.2),
+        corner(roof.3),
+    );
     match layer {
         Layer::Rear => {
             back.edge(c, back.floor());
@@ -628,12 +668,17 @@ fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
 /// The active scenario already contains profile, expansion and map overrides.
 /// Resolve sparse offsets once and keep per-unit drawing free of INI scans.
 fn selection_offsets(rules: &Ini) -> Vec<(String, i32)> {
-    let mut values: Vec<_> = rules.sections().filter_map(|(id, entries)| {
-        let (_, raw) = entries.iter().rev()
-            .find(|(key, _)| key.eq_ignore_ascii_case("PixelSelectionBracketDelta"))?;
-        let delta = raw.trim().parse::<i32>().ok()?;
-        (delta != 0).then(|| (id.to_ascii_uppercase(), delta))
-    }).collect();
+    let mut values: Vec<_> = rules
+        .sections()
+        .filter_map(|(id, entries)| {
+            let (_, raw) = entries
+                .iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PixelSelectionBracketDelta"))?;
+            let delta = raw.trim().parse::<i32>().ok()?;
+            (delta != 0).then(|| (id.to_ascii_uppercase(), delta))
+        })
+        .collect();
     values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     values
 }
@@ -663,8 +708,10 @@ mod tests {
 
     #[test]
     fn wrench_uses_global_time_at_normal_and_fast_speeds() {
-        assert_eq!((1..=10).map(|t| wrench_frame(t, 4)).collect::<Vec<_>>(),
-            [0, 0, 1, 2, 3, 3, 4, 5, 6, 0]);
+        assert_eq!(
+            (1..=10).map(|t| wrench_frame(t, 4)).collect::<Vec<_>>(),
+            [0, 0, 1, 2, 3, 3, 4, 5, 6, 0]
+        );
         for speed in [6, 9] {
             assert_eq!(wrench_frame(28, speed), 6);
             assert_eq!(wrench_frame(29, speed), 0);
@@ -902,7 +949,12 @@ mod tests {
     #[test]
     fn selection_offset_follows_the_type_and_merged_rule_order() {
         let mut rules = Ini::parse(b"[Soldier]\nPixelSelectionBracketDelta=-8\n[Tank]\nPixelSelectionBracketDelta=10\n[Empty]\nPixelSelectionBracketDelta=bad").unwrap();
-        rules.merge(&Ini::parse(b"[soldier]\npixelselectionbracketdelta=9\n[tank]\nPixelSelectionBracketDelta=0").unwrap());
+        rules.merge(
+            &Ini::parse(
+                b"[soldier]\npixelselectionbracketdelta=9\n[tank]\nPixelSelectionBracketDelta=0",
+            )
+            .unwrap(),
+        );
         assert_eq!(selection_offsets(&rules), vec![("SOLDIER".to_string(), 9)]);
     }
 
@@ -1014,13 +1066,37 @@ mod tests {
         // Group numbers track the same type offsets as the bar.
         let badge = Image::new(10, 13, [32, 96, 221, 255].repeat(10 * 13));
         let blue = [32, 96, 221, 255];
-        pips.draw_unit(&mut hover, (100, 100), 0, "Tall", (100, 100), true, Some(&badge));
+        pips.draw_unit(
+            &mut hover,
+            (100, 100),
+            0,
+            "Tall",
+            (100, 100),
+            true,
+            Some(&badge),
+        );
         assert_eq!(sample(&hover, 83, 65), blue);
         assert_eq!(sample(&hover, 92, 77), blue);
         assert_eq!(sample(&hover, 93, 65), BRD_GREY);
-        pips.draw_unit(&mut hover, (200, 100), 1, "Short", (240, 240), false, Some(&badge));
+        pips.draw_unit(
+            &mut hover,
+            (200, 100),
+            1,
+            "Short",
+            (240, 240),
+            false,
+            Some(&badge),
+        );
         assert_ne!(sample(&hover, 183, 85), blue);
-        pips.draw_unit(&mut hover, (200, 100), 1, "Short", (240, 240), true, Some(&badge));
+        pips.draw_unit(
+            &mut hover,
+            (200, 100),
+            1,
+            "Short",
+            (240, 240),
+            true,
+            Some(&badge),
+        );
         assert_eq!(sample(&hover, 183, 84), BRD_GREY);
         assert_eq!(sample(&hover, 183, 85), blue);
         assert_eq!(sample(&hover, 192, 97), blue);
@@ -1068,9 +1144,13 @@ mod tests {
                 (img.w, img.h, img.pixels.clone())
             };
             [
-                image(&sheet[pl.ranks[0]]), image(&sheet[pl.ranks[1]]),
-                image(&sheet[pl.heal]), image(&p.resource[pl.round]),
-                image(&p.unit_green), image(&p.unit_yellow), image(&p.unit_red),
+                image(&sheet[pl.ranks[0]]),
+                image(&sheet[pl.ranks[1]]),
+                image(&sheet[pl.heal]),
+                image(&p.resource[pl.round]),
+                image(&p.unit_green),
+                image(&p.unit_yellow),
+                image(&p.unit_red),
             ]
         };
         let a = symbols(&classic);
@@ -1120,17 +1200,28 @@ mod tests {
         let pips = Pips::load(&lib, &Ini::default());
         assert!(pips.building_sheet[10].is_none());
         assert_eq!(pips.building_sheet[15].as_ref().unwrap().img.h, 10);
-        assert_eq!(&pips.unit_green.as_ref().unwrap().img.pixels[..4], &[0, 252, 0, 255]);
-        assert_eq!(&pips.unit_red.as_ref().unwrap().img.pixels[..4], &[252, 0, 0, 255]);
+        assert_eq!(
+            &pips.unit_green.as_ref().unwrap().img.pixels[..4],
+            &[0, 252, 0, 255]
+        );
+        assert_eq!(
+            &pips.unit_red.as_ref().unwrap().img.pixels[..4],
+            &[252, 0, 0, 255]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn elite_pulse_uses_the_remaining_scenario_clock_only() {
-        let pips = Pips { elite_flash_ticks: 6, ..Default::default() };
+        let pips = Pips {
+            elite_flash_ticks: 6,
+            ..Default::default()
+        };
         assert_eq!(pips.highlight(None), 0);
-        assert_eq!((0..8).map(|t| pips.highlight(Some(t))).collect::<Vec<_>>(),
-            [128, 0, 0, 128, 128, 0, 0, 0]);
+        assert_eq!(
+            (0..8).map(|t| pips.highlight(Some(t))).collect::<Vec<_>>(),
+            [128, 0, 0, 128, 128, 0, 0, 0]
+        );
     }
 
     #[test]

@@ -124,9 +124,7 @@ impl InfiltrateEffects {
     }
 }
 
-pub(super) fn parse_spy_globals(
-    index: &HashMap<String, &[(String, String)]>,
-) -> SpyGlobals {
+pub(super) fn parse_spy_globals(index: &HashMap<String, &[(String, String)]>) -> SpyGlobals {
     let mut g = SpyGlobals::default();
     if let Some(v) = section_value(index, "general", "SpyPowerBlackout") {
         g.blackout_frames = clamp_u32_trunc(v, 0, u32::MAX);
@@ -138,9 +136,7 @@ pub(super) fn parse_spy_globals(
     g
 }
 
-pub(super) fn parse_build_tech(
-    index: &HashMap<String, &[(String, String)]>,
-) -> Vec<String> {
+pub(super) fn parse_build_tech(index: &HashMap<String, &[(String, String)]>) -> Vec<String> {
     let mut out = Vec::new();
     let Some(raw) = section_value(index, "ai", "BuildTech") else {
         return out;
@@ -217,7 +213,8 @@ pub(super) fn apply_infiltrated(
     if unit.kind != KIND_BASE || unit.hp <= 0 || victim == spy_side {
         return;
     }
-    let Some(target) = meta.get(&building)
+    let Some(target) = meta
+        .get(&building)
         .and_then(|m| m.type_id.as_deref())
         .and_then(|id| super::Facilities::lookup_mark(targets, id))
     else {
@@ -227,7 +224,9 @@ pub(super) fn apply_infiltrated(
     // A multi-function building resolves one effect. Radar takes precedence
     // over airfield training and support powers even with satellite coverage.
     let kind = if target.radar {
-        if battle.spy_sat_active(victim) { return; }
+        if battle.spy_sat_active(victim) {
+            return;
+        }
         if !effects.shroud_reset.contains(&victim) {
             effects.shroud_reset.push(victim);
         }
@@ -249,22 +248,24 @@ pub(super) fn apply_infiltrated(
         }
         InfiltrationKind::Cash
     } else if matches!(target.factory_kind, 1 | 2) {
-        effects.veteran_factory.push((spy_side, target.factory_kind));
+        effects
+            .veteran_factory
+            .push((spy_side, target.factory_kind));
         InfiltrationKind::Technology
     } else {
         return;
     };
     effects.cues.push(InfiltrationCue {
-        tick: battle.tick_count(), x, y, spy: spy_side, victim, kind,
+        tick: battle.tick_count(),
+        x,
+        y,
+        spy: spy_side,
+        victim,
+        kind,
     });
 }
 
-fn steal_amount(
-    battle: &Battle,
-    victim_side: u8,
-    steal_1000: u32,
-    side_purse: &[u32; 256],
-) -> u32 {
+fn steal_amount(battle: &Battle, victim_side: u8, steal_1000: u32, side_purse: &[u32; 256]) -> u32 {
     let bal = if victim_side == SIDE_PLAYER {
         battle.credits()
     } else {

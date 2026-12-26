@@ -134,11 +134,7 @@ impl SubCellSlots {
             return None;
         }
         let id = self.slots[i];
-        if id == 0 {
-            None
-        } else {
-            Some(id)
-        }
+        if id == 0 { None } else { Some(id) }
     }
 
     #[inline]
@@ -259,8 +255,11 @@ impl SubCellSlots {
 
     /// A terrain object leaves only the unmasked infantry quadrants.
     pub fn pick_ground(&self, preferred: u8, object_mask: Option<u8>) -> Option<u8> {
-        let Some(mask) = object_mask else { return self.pick_free(preferred) };
-        core::iter::once(preferred).chain(INFANTRY_SUB_CELLS)
+        let Some(mask) = object_mask else {
+            return self.pick_free(preferred);
+        };
+        core::iter::once(preferred)
+            .chain(INFANTRY_SUB_CELLS)
             .find(|&s| (2..=4).contains(&s) && !OccupationBits::test(s, mask) && self.is_free(s))
     }
 }
@@ -393,8 +392,7 @@ impl TileMap {
     /// Infantry: blocked only when the desired sub-cell is held by another unit.
     #[inline]
     pub fn infantry_blocked(&self, x: i32, y: i32, sub: u8, self_id: u32) -> bool {
-        self.sub_slots(x, y)
-            .is_some_and(|s| s.blocks(sub, self_id))
+        self.sub_slots(x, y).is_some_and(|s| s.blocks(sub, self_id))
     }
 
     /// Append every infantry id currently holding a sub-cell on `(x, y)`.

@@ -2,7 +2,7 @@
 //! State lives on [`NavalProfile`] craft fields; parent [`super`] owns bind /
 //! return / dock / orphan cull. Match [`Wings`] mirrors ammo and drives dock.
 
-use super::super::{Battle, CombatVisualKind, Order, MOBILITY_FLY, maneuvers::Maneuver};
+use super::super::{Battle, CombatVisualKind, MOBILITY_FLY, Order, maneuvers::Maneuver};
 
 impl Battle {
     /// Bind craft ammo + crashability on a living flyer. Does not change orders.
@@ -78,8 +78,10 @@ impl Battle {
     /// The caller compacts the roster after processing all affected craft.
     pub(super) fn detach_sortie_wreck(&mut self, i: usize) -> bool {
         let agent = &self.agents[i];
-        if !agent.naval.crashable || agent.naval.missile_spawn
-            || agent.mobility != MOBILITY_FLY || agent.motion.air_height == 0
+        if !agent.naval.crashable
+            || agent.naval.missile_spawn
+            || agent.mobility != MOBILITY_FLY
+            || agent.motion.air_height == 0
             || self.units[i].kind != crate::battle::KIND_TANK
         {
             return false;
@@ -287,7 +289,8 @@ mod tests {
     #[test]
     fn losing_a_host_retires_the_whole_wing_and_only_airborne_craft_fall() {
         let mut b = Battle::new(
-            7, 1,
+            7,
+            1,
             vec![
                 u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
                 u(2, SIDE_PLAYER, KIND_TANK, 1, 0),
@@ -308,15 +311,30 @@ mod tests {
         b.cull_dead();
         b.cull_sorties();
         assert_eq!(b.units().len(), 1);
-        assert_eq!(b.wreck_poses().map(|p| p.id).collect::<alloc::vec::Vec<_>>(), [2, 4]);
+        assert_eq!(
+            b.wreck_poses()
+                .map(|p| p.id)
+                .collect::<alloc::vec::Vec<_>>(),
+            [2, 4]
+        );
         for tick in 1..=5 {
             b.tick = tick;
             b.advance_wrecks();
-            assert_eq!(b.wreck_poses().count(), match tick { 1 | 2 => 2, 3 | 4 => 1, _ => 0 });
+            assert_eq!(
+                b.wreck_poses().count(),
+                match tick {
+                    1 | 2 => 2,
+                    3 | 4 => 1,
+                    _ => 0,
+                }
+            );
         }
-        let impacts: alloc::vec::Vec<_> = b.combat_visuals().iter()
+        let impacts: alloc::vec::Vec<_> = b
+            .combat_visuals()
+            .iter()
             .filter(|e| matches!(e.kind, CombatVisualKind::WreckImpact { .. }))
-            .map(|e| (e.target, e.tick)).collect();
+            .map(|e| (e.target, e.tick))
+            .collect();
         assert_eq!(impacts, [(4, 3), (2, 5)]);
     }
 
@@ -346,7 +364,10 @@ mod tests {
         assert!(b.units().iter().any(|x| x.id == 2 && x.hp > 0));
         assert_eq!(b.agents[b.index_of(2).unwrap()].naval.crash_left, 1);
         b.tick_crashes();
-        assert!(b.units().iter().all(|x| x.id != 2), "crash must remove craft");
+        assert!(
+            b.units().iter().all(|x| x.id != 2),
+            "crash must remove craft"
+        );
         assert_eq!(b.combat_visuals().len(), 2);
         assert_eq!(b.combat_visuals()[1].kind, CombatVisualKind::CrashImpact);
     }
@@ -403,7 +424,8 @@ mod tests {
         assert!(!b.sortie_attack(2, 1, 9), "ended: no attack order");
         b.move_to(&[2], 3, 1);
         assert_eq!(
-            b.agents[b.index_of(2).unwrap()].order, prior,
+            b.agents[b.index_of(2).unwrap()].order,
+            prior,
             "ended: order must stay frozen"
         );
         let after = b.units().iter().find(|x| x.id == 2).unwrap();

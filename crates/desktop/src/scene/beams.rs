@@ -181,8 +181,8 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
         i32::from(support.unwrap_or(0)),
         corner,
     );
-    source.1 += f64::from(beam.source_air_height) + f64::from(land.rise(beam.x,beam.y,0,0));
-    target.1 += f64::from(beam.target_air_height) + f64::from(land.rise(beam.tx,beam.ty,0,0));
+    source.1 += f64::from(beam.source_air_height) + f64::from(land.rise(beam.x, beam.y, 0, 0));
+    target.1 += f64::from(beam.target_air_height) + f64::from(land.rise(beam.tx, beam.ty, 0, 0));
     let src_iso = beam_world3_to_iso(source.0, source.1, source.2);
     let dst_iso = beam_world3_to_iso(target.0, target.1, target.2);
     let src_scr = world_to_screen(cam, src_iso);
@@ -227,7 +227,9 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
 /// The capture link flashes on acquisition. The owner colour and a white
 /// highlight travel along the arc while either end remains selected.
 pub(super) fn draw_control(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u8; 3], age: u32) {
-    if a == b { return; }
+    if a == b {
+        return;
+    }
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
     let lift = ((i64::from(dx).pow(2) + i64::from(dy).pow(2)).isqrt() / 2) as i32;
@@ -236,11 +238,14 @@ pub(super) fn draw_control(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u
     }
     let mut last = a;
     for i in 1..=64 {
-        let point = (a.0 + dx * i / 64, a.1 + dy * i / 64 - lift * i * (64 - i) / 1024);
+        let point = (
+            a.0 + dx * i / 64,
+            a.1 + dy * i / 64 - lift * i * (64 - i) / 1024,
+        );
         let pulse = (i as u32).wrapping_sub(age) & 63;
         let k = pulse.abs_diff(32);
-        let [r,g,b] = rgb.map(|v| (u32::from(v) + (255-u32::from(v))*k/32) as u8);
-        draw_line(c, last.0, last.1, point.0, point.1, [r,g,b,255]);
+        let [r, g, b] = rgb.map(|v| (u32::from(v) + (255 - u32::from(v)) * k / 32) as u8);
+        draw_line(c, last.0, last.1, point.0, point.1, [r, g, b, 255]);
         last = point;
     }
 }

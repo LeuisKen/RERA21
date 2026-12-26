@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use super::super::factory;
-use super::{create_building, create_mobile};
 use super::{Battle, Rules, UnitMeta};
+use super::{create_building, create_mobile};
 use crate::mission::{BaseNode, Mission, UnitProdJob};
 
 const KIND_BUILDING: u8 = 2;
@@ -330,7 +330,11 @@ fn enqueue_recruit_needs(
             }) else {
                 break;
             };
-            let budget = mission.recruit_budget_scratch.get(plan_i).copied().unwrap_or(0);
+            let budget = mission
+                .recruit_budget_scratch
+                .get(plan_i)
+                .copied()
+                .unwrap_or(0);
             if cost > 0 && budget < cost {
                 break;
             }
@@ -342,22 +346,17 @@ fn enqueue_recruit_needs(
                     mission.recruit_busy_scratch = busy;
                     break;
                 };
-                find_product_producer_free(
-                    battle,
-                    meta,
-                    mission,
-                    owner,
-                    rules,
-                    techno,
-                    &busy,
-                )
+                find_product_producer_free(battle, meta, mission, owner, rules, techno, &busy)
             };
             let Some(producer_id) = producer else {
                 mission.recruit_busy_scratch = busy;
                 break;
             };
             // Own names only for a real enqueue; fail closed before committing lane.
-            let Some(owner) = mission.recruit_house_for_slot(house_slot).map(str::to_owned) else {
+            let Some(owner) = mission
+                .recruit_house_for_slot(house_slot)
+                .map(str::to_owned)
+            else {
                 mission.recruit_busy_scratch = busy;
                 break;
             };
@@ -554,12 +553,7 @@ fn building_producer_ok(
         .is_some_and(|t| t.factory.eq_ignore_ascii_case(FACTORY_BUILDING))
 }
 
-fn owned_building_alive(
-    battle: &Battle,
-    mission: &Mission,
-    owner: &str,
-    producer_id: u32,
-) -> bool {
+fn owned_building_alive(battle: &Battle, mission: &Mission, owner: &str, producer_id: u32) -> bool {
     let Some(unit) = battle.units().iter().find(|u| u.id == producer_id) else {
         return false;
     };
@@ -719,7 +713,11 @@ mod tests {
             ("Basic", &[("Player", "Greece")]),
             (
                 "Greece",
-                &[("Country", "Greeks"), ("Allies", "Greece"), ("Credits", "10")],
+                &[
+                    ("Country", "Greeks"),
+                    ("Allies", "Greece"),
+                    ("Credits", "10"),
+                ],
             ),
             (
                 "Soviets",
@@ -754,10 +752,7 @@ mod tests {
         let mut battle = Battle::new(
             16,
             16,
-            vec![
-                unit(2, 1, KIND_BASE, 9, 9),
-                unit(5, 1, KIND_BASE, 10, 10),
-            ],
+            vec![unit(2, 1, KIND_BASE, 9, 9), unit(5, 1, KIND_BASE, 10, 10)],
             vec![false; 256],
         );
         battle.set_campaign(true);
@@ -784,7 +779,11 @@ mod tests {
         assert_eq!(first, Some(2));
         let second =
             find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2]);
-        assert_eq!(second, Some(5), "free lane must take the next same-house factory");
+        assert_eq!(
+            second,
+            Some(5),
+            "free lane must take the next same-house factory"
+        );
         let none =
             find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2, 5]);
         assert!(none.is_none());

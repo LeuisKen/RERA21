@@ -216,17 +216,22 @@ impl Battle {
         let slot = usize::from(slot);
         let flags = &mut self.abilities.rows[i].psychedelic_slots;
         *flags = (*flags & !(1 << slot)) | (u8::from(effects.psychedelic) << slot);
-        match self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
+        match self
+            .control
+            .warheads
+            .bindings
+            .binary_search_by_key(&id, |b| b.id)
+        {
             Ok(idx) => {
                 self.control.warheads.bindings[idx].slots[slot] = effects;
             }
             Err(idx) => {
                 let mut slots = [WarheadEffects::default(); 2];
                 slots[slot] = effects;
-                self.control.warheads.bindings.insert(
-                    idx,
-                    BoundEffects { id, slots },
-                );
+                self.control
+                    .warheads
+                    .bindings
+                    .insert(idx, BoundEffects { id, slots });
             }
         }
         true
@@ -238,7 +243,12 @@ impl Battle {
             return WarheadEffects::default();
         }
         let slot = usize::from(slot);
-        match self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
+        match self
+            .control
+            .warheads
+            .bindings
+            .binary_search_by_key(&id, |b| b.id)
+        {
             Ok(idx) => self.control.warheads.bindings[idx].slots[slot],
             Err(_) => WarheadEffects::default(),
         }
@@ -322,8 +332,7 @@ impl Battle {
                     self.combat_fell_by(ti, effects.infantry_death, side);
                     self.record_combat_loss(target.id, firer_id, Some(side));
                     // Parasite + organic infantry still scores through friendlies.
-                    let organic = ti < self.abilities.rows.len()
-                        && self.abilities.rows[ti].organic;
+                    let organic = ti < self.abilities.rows.len() && self.abilities.rows[ti].organic;
                     let _ = self.abilities_note_kill(firer_id, target.id, organic);
                 }
             } else if target.kind == KIND_TANK
@@ -440,7 +449,12 @@ impl Battle {
 
     /// Drop warhead bindings when a unit id is gone (cull / detach). Idempotent.
     pub(super) fn warheads_forget(&mut self, id: u32) {
-        if let Ok(idx) = self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
+        if let Ok(idx) = self
+            .control
+            .warheads
+            .bindings
+            .binary_search_by_key(&id, |b| b.id)
+        {
             self.control.warheads.bindings.remove(idx);
             if let Some(i) = self.index_of(id) {
                 self.abilities.rows[i].psychedelic_slots = 0;
@@ -535,15 +549,33 @@ mod tests {
 
     #[test]
     fn psychic_immunity_applies_to_the_selected_slot_and_tracks_rebinding() {
-        let mut b = Battle::new(6, 4, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-            u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
-        ], open(6, 4));
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 100, targets: 1, range_256: 1280, damage: 10, rof: 12,
-            speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-        }));
-        let gas = WarheadEffects { psychedelic: true, ..Default::default() };
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+            ],
+            open(6, 4),
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 1,
+                range_256: 1280,
+                damage: 10,
+                rof: 12,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        let gas = WarheadEffects {
+            psychedelic: true,
+            ..Default::default()
+        };
         assert!(b.configure_status(2, 1, false, false, true, true, false, true, false));
         assert!(b.configure_warhead(1, 1, gas));
         assert!(b.select_engage_weapon(0, 1).is_some());

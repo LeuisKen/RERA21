@@ -311,7 +311,11 @@ pub enum Difficulty {
 
 impl Difficulty {
     pub fn key(self) -> &'static str {
-        match self { Self::Easy=>"easy", Self::Normal=>"normal", Self::Hard=>"hard" }
+        match self {
+            Self::Easy => "easy",
+            Self::Normal => "normal",
+            Self::Hard => "hard",
+        }
     }
 }
 
@@ -348,7 +352,10 @@ impl Config {
             env::args().skip(1),
             env::var_os("RERA21_ASSETS"),
             env::var("RERA21_PROFILE").ok().as_deref().or_else(|| {
-                env::current_exe().ok().as_deref().and_then(launcher_profile)
+                env::current_exe()
+                    .ok()
+                    .as_deref()
+                    .and_then(launcher_profile)
             }),
         )
         .map(|mut cfg| {
@@ -769,8 +776,14 @@ mod tests {
         assert_eq!(classic.profile, "ra2");
         assert_eq!(classic.map, default_map_for_profile("ra2"));
         assert_eq!(parse(&[], None).unwrap().profile, "yuri");
-        assert_eq!(parse(&["--profile", "yuri"], Some("ra2")).unwrap().profile, "yuri");
-        assert_eq!(parse(&["--profile=ra2"], Some("invalid")).unwrap().profile, "ra2");
+        assert_eq!(
+            parse(&["--profile", "yuri"], Some("ra2")).unwrap().profile,
+            "yuri"
+        );
+        assert_eq!(
+            parse(&["--profile=ra2"], Some("invalid")).unwrap().profile,
+            "ra2"
+        );
         assert!(parse(&[], Some("invalid")).is_err());
     }
 
@@ -780,8 +793,11 @@ mod tests {
         for flags in [&["--offscreen"][..], &["--frames=0", "--offscreen"]] {
             assert!(parse_from(args(flags), Some(root.clone().into_os_string())).is_err());
         }
-        let cfg = parse_from(args(&["--offscreen", "--frames", "3"]), Some(root.into_os_string()))
-            .unwrap();
+        let cfg = parse_from(
+            args(&["--offscreen", "--frames", "3"]),
+            Some(root.into_os_string()),
+        )
+        .unwrap();
         assert!(cfg.offscreen);
         assert_eq!(cfg.frames, Some(3));
     }
@@ -843,13 +859,7 @@ mod tests {
         let root = temp_dir("explicit-map");
         let root_s = root.to_str().unwrap().to_string();
         let keep = parse_from(
-            args(&[
-                "--assets",
-                &root_s,
-                "--profile=ra2",
-                "--map",
-                "XMP29U2.map",
-            ]),
+            args(&["--assets", &root_s, "--profile=ra2", "--map", "XMP29U2.map"]),
             None,
         )
         .unwrap();
@@ -871,12 +881,7 @@ mod tests {
         assert_eq!(mission.map, "all01.map");
         // Order: --map before --profile must still keep the explicit path.
         let ordered = parse_from(
-            args(&[
-                "--assets",
-                &root_s,
-                "--map=custom.mpr",
-                "--profile=yuri",
-            ]),
+            args(&["--assets", &root_s, "--map=custom.mpr", "--profile=yuri"]),
             None,
         )
         .unwrap();
@@ -1014,11 +1019,13 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("--faction"));
         assert!(err.contains("ra2"));
-        assert!(parse_from(
-            args(&["--assets", &root_s, "--profile=ra2", "--faction", "1"]),
-            None
-        )
-        .is_ok());
+        assert!(
+            parse_from(
+                args(&["--assets", &root_s, "--profile=ra2", "--faction", "1"]),
+                None
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1112,7 +1119,8 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.setup.seed, Some(42));
         assert_eq!(cfg.match_seed(), 42);
-        let hashed = parse_from(args(&["--assets", &root_s, "--map", "XMP29U2.map"]), None).unwrap();
+        let hashed =
+            parse_from(args(&["--assets", &root_s, "--map", "XMP29U2.map"]), None).unwrap();
         assert_eq!(hashed.setup.seed, None);
         assert_eq!(hashed.match_seed(), crc32fast::hash(b"XMP29U2.map"));
         assert_ne!(hashed.match_seed(), 42);
@@ -1206,7 +1214,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_non_row, "random country must not stay locked to seat row");
+        assert!(
+            saw_non_row,
+            "random country must not stay locked to seat row"
+        );
         setup.apply_countries(&a);
         assert_eq!(setup.rows[0].country, 4);
         assert_eq!(setup.rows[1].country, a[1]);

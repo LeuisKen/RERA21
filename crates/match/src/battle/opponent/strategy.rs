@@ -140,12 +140,8 @@ impl HouseStrategy {
         tick: u32,
         has_any_factory: bool,
     ) -> bool {
-        self.emergency = next_emergency_mode(
-            self.emergency,
-            credits,
-            tick,
-            self.last_building_attack,
-        );
+        self.emergency =
+            next_emergency_mode(self.emergency, credits, tick, self.last_building_attack);
         if self.emergency.liquidating() {
             return true;
         }
@@ -334,11 +330,7 @@ pub(super) fn repair_cost(strength: i32, repair_step: i32, cost: u32, repair_per
     } else {
         0
     };
-    let share = if steps > 0 {
-        cost / steps as u32
-    } else {
-        cost
-    };
+    let share = if steps > 0 { cost / steps as u32 } else { cost };
     let paid = (u64::from(share) * u64::from(repair_percent) / 100) as u32;
     paid.max(1)
 }
@@ -459,13 +451,17 @@ impl AiRuleKit {
             Some(ai.credit_cutoff.unwrap_or(fallback.credit_cutoff)),
             general.multiplayer_aicm,
         );
-        self.hate_delays = std::array::from_fn(|i| ai.hate_delays[i].unwrap_or(fallback.hate_delays[i]));
-        self.fill_earliest = std::array::from_fn(|i| ai.fill_earliest[i].unwrap_or(fallback.fill_earliest[i]));
+        self.hate_delays =
+            std::array::from_fn(|i| ai.hate_delays[i].unwrap_or(fallback.hate_delays[i]));
+        self.fill_earliest =
+            std::array::from_fn(|i| ai.fill_earliest[i].unwrap_or(fallback.fill_earliest[i]));
         self.prefers_nearest = ai.nearest_enemy.unwrap_or(fallback.prefers_nearest);
         self.credit_reserve = ai.credit_reserve.unwrap_or(fallback.credit_reserve);
         self.defense_response = ai.defense_response.unwrap_or(fallback.defense_response);
         self.defense_delay = ai.defense_delay.unwrap_or(fallback.defense_delay);
-        self.threat_per_occupant = ai.threat_per_occupant.unwrap_or(fallback.threat_per_occupant);
+        self.threat_per_occupant = ai
+            .threat_per_occupant
+            .unwrap_or(fallback.threat_per_occupant);
         self.iq_harvester = ai.iq_harvester.unwrap_or(fallback.iq_harvester);
         self.iq_repair_sell = ai.iq_repair_sell.unwrap_or(fallback.iq_repair_sell);
         self.iq_production = ai.iq_production.unwrap_or(fallback.iq_production);
@@ -499,11 +495,7 @@ pub(super) struct SellCandidate {
 /// AI sell refund: full purchase value (Soylent/Cost). Walls always 0.
 /// Human refundPercent is not applied to computer Sell_Back.
 pub(super) fn ai_sell_refund(purchase: u32, wall: bool, unsellable: bool) -> u32 {
-    if unsellable || wall {
-        0
-    } else {
-        purchase
-    }
+    if unsellable || wall { 0 } else { purchase }
 }
 
 /// Visit planned buildings in reverse order until projected cash exceeds the

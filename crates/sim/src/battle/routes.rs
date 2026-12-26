@@ -10,7 +10,7 @@
 
 use super::{Battle, chebyshev, neighbors4};
 use crate::movement::{
-    expand8, neighbour_edge, octile_h, COST_DIAG, COST_ORTH, PathResult, PathSearch,
+    COST_DIAG, COST_ORTH, PathResult, PathSearch, expand8, neighbour_edge, octile_h,
 };
 
 /// Delta from `from` to committed next cell — input to hull drive facing.
@@ -113,9 +113,12 @@ impl Battle {
             return false;
         }
         let oi = (occ as usize).saturating_sub(1);
-        oi >= self.units.len() || (self.units[oi].id != id
-            && !self.vehicle_lane(oi, cell, id)
-            && !self.index_of(id).is_some_and(|ui| self.can_crush_cell(ui, cell, false)))
+        oi >= self.units.len()
+            || (self.units[oi].id != id
+                && !self.vehicle_lane(oi, cell, id)
+                && !self
+                    .index_of(id)
+                    .is_some_and(|ui| self.can_crush_cell(ui, cell, false)))
     }
 
     /// Reverse walkability probe from `goal` toward `start`.
@@ -213,7 +216,15 @@ impl Battle {
             }
             if let Some(grid) = self.terrain_grid() {
                 let mover = self.ground_mover_at(id, self.mobility_of(id), self.index_of(id));
-                let cost = grid.weighted_step_cost(nx, ny, mover.speed, mover.infantry, false, mover.crush_walls, base);
+                let cost = grid.weighted_step_cost(
+                    nx,
+                    ny,
+                    mover.speed,
+                    mover.infantry,
+                    false,
+                    mover.crush_walls,
+                    base,
+                );
                 if cost == 0 || cost != base {
                     return None;
                 }
@@ -245,7 +256,15 @@ impl Battle {
         let tx = (to % w) as i32;
         let ty = (to / w) as i32;
         let mover = self.ground_mover_at(id, self.mobility_of(id), self.index_of(id));
-        let cost = grid.weighted_step_cost(tx, ty, mover.speed, mover.infantry, false, mover.crush_walls, base);
+        let cost = grid.weighted_step_cost(
+            tx,
+            ty,
+            mover.speed,
+            mover.infantry,
+            false,
+            mover.crush_walls,
+            base,
+        );
         if cost == 0 {
             // Impassable land: callers should also reject via admit; keep a large
             // finite cost so a missed admit cannot look cheaper than a detour.
@@ -356,7 +375,8 @@ impl Battle {
         let mover = self.ground_mover_at(id, mode, self.index_of(id));
         self.ground_surface_allows(i, mode, mover.speed)
             && self.terrain_grid().is_none_or(|grid| {
-                grid.passable_speed(x, y, mover.speed, mover.infantry, false, mover.crush_walls) != 0
+                grid.passable_speed(x, y, mover.speed, mover.infantry, false, mover.crush_walls)
+                    != 0
             })
             && !self.route_layer_blocked(i, mode, id)
     }
@@ -1177,10 +1197,7 @@ mod tests {
             vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
             open_map(5, 1),
         );
-        assert_eq!(
-            b.path_wrap((0, 0), (4, 0), 1),
-            PathWrapResult::Step((1, 0))
-        );
+        assert_eq!(b.path_wrap((0, 0), (4, 0), 1), PathWrapResult::Step((1, 0)));
         assert_eq!(b.path_wrap((4, 0), (4, 0), 1), PathWrapResult::Arrived);
     }
 
@@ -1194,10 +1211,7 @@ mod tests {
             vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
             open_map(5, 5),
         );
-        assert_eq!(
-            b.path_wrap((0, 0), (4, 4), 1),
-            PathWrapResult::Step((1, 1))
-        );
+        assert_eq!(b.path_wrap((0, 0), (4, 4), 1), PathWrapResult::Step((1, 1)));
         assert_eq!(b.octile_clear_step((0, 0), (3, 3), 1), Some((1, 1)));
         // Mixed heading is not a clear octile line.
         assert!(b.octile_clear_step((0, 0), (3, 1), 1).is_none());
@@ -1244,10 +1258,7 @@ mod tests {
             blocked[(y * w + 2) as usize] = true;
         }
         let mut b = Battle::new(w, h, vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1)], blocked);
-        assert_eq!(
-            b.path_wrap((0, 1), (4, 1), 1),
-            PathWrapResult::Blocked
-        );
+        assert_eq!(b.path_wrap((0, 1), (4, 1), 1), PathWrapResult::Blocked);
     }
 
     #[test]
@@ -1255,17 +1266,9 @@ mod tests {
         // 1×5 corridor, cell 2 blocked.
         let blocked = [false, false, true, false, false];
         let mut search = PathSearch::default();
-        let step = search_first_step(
-            &mut search,
-            5,
-            5,
-            1,
-            0,
-            4,
-            true,
-            64,
-            |c| !blocked[c as usize],
-        );
+        let step = search_first_step(&mut search, 5, 5, 1, 0, 4, true, 64, |c| {
+            !blocked[c as usize]
+        });
         assert_eq!(step, Some((1, 0)));
     }
 
@@ -1289,10 +1292,7 @@ mod tests {
 
         b.agents[i].order = Order::Move { x: 4, y: 0 };
         assert!(b.apply_path_wrap(1, PathWrapResult::Retarget((2, 0))));
-        assert!(matches!(
-            b.agents[i].order,
-            Order::Move { x: 2, y: 0 }
-        ));
+        assert!(matches!(b.agents[i].order, Order::Move { x: 2, y: 0 }));
     }
 
     #[test]
@@ -1303,9 +1303,6 @@ mod tests {
             vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 0)],
             open_map(3, 1),
         );
-        assert_eq!(
-            b.finish_move_path(1, (2, 0)),
-            Some(PathWrapResult::Arrived)
-        );
+        assert_eq!(b.finish_move_path(1, (2, 0)), Some(PathWrapResult::Arrived));
     }
 }

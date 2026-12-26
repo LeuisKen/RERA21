@@ -40,7 +40,8 @@ enum EngineerMode {
 
 impl Battle {
     pub fn is_player_engineer(&self, id: u32) -> bool {
-        self.index_of(id).is_some_and(|ui| self.capture_engineer_ok(ui))
+        self.index_of(id)
+            .is_some_and(|ui| self.capture_engineer_ok(ui))
     }
 
     /// Static target checks for pointer feedback. Reachability is evaluated on command.
@@ -288,13 +289,7 @@ impl Battle {
         (x + w / 2, y + h / 2)
     }
 
-    fn commit_engineer_approach(
-        &mut self,
-        id: u32,
-        target: u32,
-        ui: usize,
-        ti: usize,
-    ) -> bool {
+    fn commit_engineer_approach(&mut self, id: u32, target: u32, ui: usize, ti: usize) -> bool {
         let adjacent = self.adjacent_to_capture_target(ui, ti);
         let approach = if adjacent {
             (self.agents[ui].motion.scale > 0 && !self.is_bridge_hut(ti))
@@ -357,7 +352,9 @@ impl Battle {
     /// Leave a building that offers nothing to this infantryman.
     pub(super) fn step_off_building(&mut self, ui: usize, ti: usize) {
         use super::infantry_scatter::Scatter;
-        let Some(step) = self.undirected_scatter(ui, Some(ti)) else { return };
+        let Some(step) = self.undirected_scatter(ui, Some(ti)) else {
+            return;
+        };
         self.agents[ui].engineer_target = None;
         self.agents[ui].garrison_target = None;
         self.agents[ui].ingress_visit = 0;
@@ -499,11 +496,7 @@ impl Battle {
         if b.hp <= 0 || b.kind != KIND_BASE {
             return false;
         }
-        if !self.agents[ti]
-            .quarters
-            .as_ref()
-            .is_some_and(|q| q.spyable)
-        {
+        if !self.agents[ti].quarters.as_ref().is_some_and(|q| q.spyable) {
             return false;
         }
         if self.is_controlled(b.id) {
@@ -529,7 +522,9 @@ impl Battle {
         // Default duel: only the opposing combatant seat.
         matches!(
             (side, b.side),
-            (SIDE_PLAYER, SIDE_ENEMY) | (SIDE_ENEMY, SIDE_PLAYER) | (SIDE_ALLY, SIDE_ENEMY)
+            (SIDE_PLAYER, SIDE_ENEMY)
+                | (SIDE_ENEMY, SIDE_PLAYER)
+                | (SIDE_ALLY, SIDE_ENEMY)
                 | (SIDE_ENEMY, SIDE_ALLY)
         )
     }
@@ -659,13 +654,19 @@ impl Battle {
     }
 
     pub(super) fn is_bridge_hut(&self, ti: usize) -> bool {
-        self.agents[ti].quarters.as_ref().is_some_and(|q| q.bridge_repair_hut)
+        self.agents[ti]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.bridge_repair_hut)
     }
 
     fn hut_level_matches(&self, ti: usize, x: i32, y: i32, deck: bool) -> bool {
-        let Some(grid) = self.terrain_grid() else { return true };
+        let Some(grid) = self.terrain_grid() else {
+            return true;
+        };
         let hut = self.units[ti];
-        grid.get(hut.x, hut.y).zip(grid.get(x, y))
+        grid.get(hut.x, hut.y)
+            .zip(grid.get(x, y))
             .is_some_and(|(hut, edge)| hut.height(false) == edge.height(deck))
     }
 
@@ -792,7 +793,9 @@ impl Battle {
                 if cell_in_rect(nx, ny, bx, by, w, h) {
                     continue;
                 }
-                let Some(ni) = self.cell_index(nx, ny) else { continue };
+                let Some(ni) = self.cell_index(nx, ny) else {
+                    continue;
+                };
                 if self.bfs_seen[ni] == self.bfs_stamp {
                     continue;
                 }
@@ -844,7 +847,8 @@ impl Battle {
                 return false;
             };
             let mark = self.deck_mark(cell, deck && self.high_deck_at(cell));
-            return self.cell_playable(x, y) && self.hut_level_matches(ti, x, y, deck)
+            return self.cell_playable(x, y)
+                && self.hut_level_matches(ti, x, y, deck)
                 && (mark == 0 || mark == ui as u32 + 1);
         }
         self.capture_edge_standable(x, y, mode, self_id)
@@ -866,7 +870,11 @@ impl Battle {
         }
         self.agents[ui].ingress_visit = 0;
         self.agents[ui].scan.errand = Errand::Ordered;
-        if let Some(ti) = self.agents[ui].engineer_target.take().and_then(|id| self.index_of(id)) {
+        if let Some(ti) = self.agents[ui]
+            .engineer_target
+            .take()
+            .and_then(|id| self.index_of(id))
+        {
             if self.on_shelter_footprint(ui, ti) {
                 self.eject_ingress_to_door(ui, ti);
             }
@@ -885,7 +893,12 @@ impl Battle {
         // Flip ownership; keep hp / id / footprint.
         self.detach_scenario_control(&[building_id]);
         self.clear_entries_for_building(building_id);
-        if let Some(i) = self.entries.cloning_sites.iter().position(|&id| id == building_id) {
+        if let Some(i) = self
+            .entries
+            .cloning_sites
+            .iter()
+            .position(|&id| id == building_id)
+        {
             self.entries.cloning_sites[i..].rotate_left(1);
         }
         self.clear_scenario_orders(building_ui);
@@ -893,7 +906,9 @@ impl Battle {
         self.assign_side(building_ui, new_side);
         self.agents[building_ui].house = house.map(|slot| (slot, new_side));
         self.agents[building_ui].scan.retarget(self.tick);
-        if let Some(row) = self.abilities.rows.get_mut(building_ui) { row.captured = true; }
+        if let Some(row) = self.abilities.rows.get_mut(building_ui) {
+            row.captured = true;
+        }
         self.clear_maneuver(building_ui);
 
         // Consume engineer this tick; cull_dead removes the corpse later.
@@ -1007,11 +1022,16 @@ mod tests {
 
     fn guarded_engineer(x: i32) -> Battle {
         use crate::battle::{LocomotorKind, UnitSpec, WeaponSpec};
-        let mut b = Battle::new(18, 18, vec![
-            u(1, SIDE_ENEMY, KIND_INFANTRY, x, 8),
-            u(2, SIDE_PLAYER, KIND_BASE, 6, 6),
-            u(3, SIDE_ENEMY, KIND_BASE, 15, 15),
-        ], open_map(18, 18));
+        let mut b = Battle::new(
+            18,
+            18,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, x, 8),
+                u(2, SIDE_PLAYER, KIND_BASE, 6, 6),
+                u(3, SIDE_ENEMY, KIND_BASE, 15, 15),
+            ],
+            open_map(18, 18),
+        );
         b.set_campaign(true);
         b.configure_mission_houses(Some(10), []);
         b.assign_mission_house(1, 20);
@@ -1022,18 +1042,41 @@ mod tests {
         mark_engineer(&mut b, 1);
         mark_capturable(&mut b, 2);
         assert!(b.reserve_structure(2, 2, 2));
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 75, targets: 1, range_256: 384, damage: 1, rof: 20, speed: 4,
-            armor: 0, verses: [1000; 11],
-            secondary: Some(WeaponSpec {
-                targets: 1, range_256: 5 * 256, damage: 1, rof: 0, verses: [1000; 11],
-            }),
-        }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 75,
+                targets: 1,
+                range_256: 384,
+                damage: 1,
+                rof: 20,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(WeaponSpec {
+                    targets: 1,
+                    range_256: 5 * 256,
+                    damage: 1,
+                    rof: 0,
+                    verses: [1000; 11],
+                }),
+            }
+        ));
         for id in [2, 3] {
-            assert!(b.configure(id, UnitSpec {
-                max_hp: 750, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 0,
-                armor: 0, verses: [1000; 11], secondary: None,
-            }));
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: 750,
+                    targets: 0,
+                    range_256: 0,
+                    damage: 0,
+                    rof: 0,
+                    speed: 0,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
         }
         assert!(b.configure_locomotor(1, LocomotorKind::Foot));
         assert!(b.configure_motion(1, 100));
@@ -1046,7 +1089,9 @@ mod tests {
     fn engineer_guard_scans_on_first_passive_deadline_and_leaves_without_claiming() {
         let mut b = guarded_engineer(7);
         let hp = b.units[1].hp;
-        for _ in 0..45 { b.tick(); }
+        for _ in 0..45 {
+            b.tick();
+        }
         assert_eq!(b.agents[0].engineer_target, None);
         let start = b.surface_position(1).unwrap().0;
         b.tick();
@@ -1057,7 +1102,9 @@ mod tests {
         let arrival = b.agents[0].motion.walk_arrival;
         b.tick();
         assert_ne!(b.surface_position(1).unwrap().0, start);
-        for _ in b.tick..arrival { b.tick(); }
+        for _ in b.tick..arrival {
+            b.tick();
+        }
         assert_eq!(b.agents[0].engineer_target, None);
         assert_eq!(b.agents[0].scan.errand, Errand::Ordered);
         assert!(!b.on_shelter_footprint(0, 1));
@@ -1068,18 +1115,24 @@ mod tests {
     #[test]
     fn engineer_scanner_respects_range_alliances_and_player_control() {
         for (x, allied, human, expected) in [
-            (11, false, false, Some(2)), (14, false, false, None),
-            (11, true, false, None), (11, false, true, None),
+            (11, false, false, Some(2)),
+            (14, false, false, None),
+            (11, true, false, None),
+            (11, false, true, None),
         ] {
             let mut b = guarded_engineer(x);
-            if allied { b.set_house_alliance(20, 10, true); }
+            if allied {
+                b.set_house_alliance(20, 10, true);
+            }
             if human {
                 b.units[0].side = SIDE_PLAYER;
                 b.units[1].side = SIDE_ENEMY;
                 b.assign_mission_house(1, 10);
                 b.assign_mission_house(2, 20);
             }
-            for _ in 0..46 { b.tick(); }
+            for _ in 0..46 {
+                b.tick();
+            }
             assert_eq!(b.agents[0].engineer_target, expected);
         }
     }
@@ -1087,7 +1140,9 @@ mod tests {
     #[test]
     fn engineer_hunt_promotes_a_guard_stride_and_transfers_the_actual_house() {
         let mut b = guarded_engineer(7);
-        for _ in 0..46 { b.tick(); }
+        for _ in 0..46 {
+            b.tick();
+        }
         let arrival = b.agents[0].motion.walk_arrival;
         b.agents[0].hunting = true;
         b.agents[0].scan.visit = b.tick + 1;
@@ -1097,11 +1152,16 @@ mod tests {
         assert_eq!(b.agents[0].scan.errand, Errand::Ordered);
         assert_eq!(b.agents[0].engineer_target, Some(2));
         assert_eq!(b.mission_house(2), Some(10));
-        for _ in b.tick..arrival { b.tick(); }
+        for _ in b.tick..arrival {
+            b.tick();
+        }
         assert_eq!(b.mission_house(2), Some(20));
         assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_ENEMY);
         assert!(b.index_of(1).is_none());
-        assert!(b.campaign_events().contains(&CampaignEvent::OwnerChanged { id: 2 }));
+        assert!(
+            b.campaign_events()
+                .contains(&CampaignEvent::OwnerChanged { id: 2 })
+        );
     }
 
     #[test]
@@ -1236,16 +1296,24 @@ mod tests {
     #[test]
     fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
         let mut b = Battle::new(
-            10, 7,
-            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3), u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3)],
+            10,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3),
+            ],
             open_map(10, 7),
         );
         b.set_campaign(true);
         b.configure_c4(1, Some(3), false);
         b.configure_c4(2, None, true);
-        b.configure_quarters(2, crate::battle::Quarters {
-            bridge_repair_hut: true, ..Default::default()
-        });
+        b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                bridge_repair_hut: true,
+                ..Default::default()
+            },
+        );
         let mut grid = crate::map::terrain::Grid::default();
         grid.resize(10, 7);
         for y in 0..7 {
@@ -1267,7 +1335,9 @@ mod tests {
         let mut blasts = 0;
         for _ in 0..36 {
             b.tick();
-            blasts += b.combat_visuals().iter()
+            blasts += b
+                .combat_visuals()
+                .iter()
                 .filter(|v| matches!(v.kind, crate::battle::CombatVisualKind::BridgeBlast))
                 .count();
         }
@@ -1276,7 +1346,14 @@ mod tests {
         assert!(!b.can_demolish(1, 2));
         assert!(b.field_bridge_repairable(2, 3));
         for x in 4..=6 {
-            assert!(b.terrain_grid().unwrap().get(x, 3).unwrap().bridge_land.is_none());
+            assert!(
+                b.terrain_grid()
+                    .unwrap()
+                    .get(x, 3)
+                    .unwrap()
+                    .bridge_land
+                    .is_none()
+            );
         }
         assert_eq!(b.field_repair_bridge(2, 3, 1573), 3);
         assert!(b.can_demolish(1, 2));
@@ -1286,15 +1363,23 @@ mod tests {
     fn engineer_walks_to_full_health_hut_and_repairs_only_its_broken_span() {
         use crate::map::terrain::Grid;
         let mut b = Battle::new(
-            10, 7,
-            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 3), u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3)],
+            10,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 3),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3),
+            ],
             open_map(10, 7),
         );
         b.set_campaign(true);
         mark_engineer(&mut b, 1);
-        assert!(b.configure_quarters(2, crate::battle::Quarters {
-            bridge_repair_hut: true, ..Default::default()
-        }));
+        assert!(b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                bridge_repair_hut: true,
+                ..Default::default()
+            }
+        ));
         let mut grid = Grid::default();
         grid.resize(10, 7);
         for y in 0..7 {
@@ -1303,7 +1388,7 @@ mod tests {
             }
         }
         assert!(b.bind_terrain(grid));
-        b.field_seed_bridges(&[(4,3,24,0), (5,3,24,0), (6,3,24,0)], 1573);
+        b.field_seed_bridges(&[(4, 3, 24, 0), (5, 3, 24, 0), (6, 3, 24, 0)], 1573);
         assert_eq!(b.engineer_target(1, 2), None);
         assert!(b.field_destroy_bridge_at(5, 2));
         assert_eq!(b.engineer_target(1, 2), Some(false));
@@ -1312,7 +1397,9 @@ mod tests {
         assert!(!b.field_bridge_overlay(5, 3).unwrap().2);
         for _ in 0..32 {
             b.tick();
-            if b.index_of(1).is_none() { break; }
+            if b.index_of(1).is_none() {
+                break;
+            }
         }
         assert!(b.index_of(1).is_none());
         let hut = b.units[b.index_of(2).unwrap()];
@@ -1320,7 +1407,14 @@ mod tests {
         assert!(!b.field_bridge_repairable(2, 3));
         assert!(b.field_bridge_pieces().iter().all(|p| p.hp == 1573));
         for y in 2..=4 {
-            assert!(b.terrain_grid().unwrap().get(5, y).unwrap().bridge_land.is_some());
+            assert!(
+                b.terrain_grid()
+                    .unwrap()
+                    .get(5, y)
+                    .unwrap()
+                    .bridge_land
+                    .is_some()
+            );
         }
     }
 
@@ -1369,39 +1463,51 @@ mod tests {
     #[test]
     fn closed_gap_cancels_a_second_engineer_without_consuming_it() {
         use crate::map::terrain::Grid;
-        let mut b = Battle::new(9, 7, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
-            u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 4),
-        ], open_map(9, 7));
+        let mut b = Battle::new(
+            9,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 4),
+            ],
+            open_map(9, 7),
+        );
         b.set_campaign(true);
         mark_engineer(&mut b, 1);
         mark_engineer(&mut b, 3);
-        b.configure_quarters(2, crate::battle::Quarters {
-            bridge_repair_hut: true, ..Default::default()
-        });
+        b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                bridge_repair_hut: true,
+                ..Default::default()
+            },
+        );
         let mut grid = Grid::default();
         grid.resize(9, 7);
         assert!(b.bind_terrain(grid));
-        b.field_seed_bridges(&[(4,3,94,1), (5,3,74,1), (6,3,92,1)], 1337);
-        assert!(b.field_destroy_bridge_at(5,3));
-        assert!(b.repair_building(1,2));
-        assert!(b.repair_building(3,2));
+        b.field_seed_bridges(&[(4, 3, 94, 1), (5, 3, 74, 1), (6, 3, 92, 1)], 1337);
+        assert!(b.field_destroy_bridge_at(5, 3));
+        assert!(b.repair_building(1, 2));
+        assert!(b.repair_building(3, 2));
         assert!(b.drain_radar_pulses().is_empty());
         b.tick_engineers();
         assert_eq!(b.units[0].hp, 0);
         assert!(b.units[2].hp > 0);
         assert_eq!(b.agents[2].engineer_target, None);
-        assert_eq!(b.engineer_target(3,2), None);
-        assert!(b.field_bridge_overlay(5,3).unwrap().2);
-        assert_eq!(b.drain_radar_pulses(), [crate::battle::RadarPulse {
-            kind: crate::battle::RadarEventKind::BridgeRepaired,
-            side: SIDE_PLAYER,
-            x: 1,
-            y: 3,
-            source: (2, 3),
-            tick: b.tick_count(),
-        }]);
+        assert_eq!(b.engineer_target(3, 2), None);
+        assert!(b.field_bridge_overlay(5, 3).unwrap().2);
+        assert_eq!(
+            b.drain_radar_pulses(),
+            [crate::battle::RadarPulse {
+                kind: crate::battle::RadarEventKind::BridgeRepaired,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 3,
+                source: (2, 3),
+                tick: b.tick_count(),
+            }]
+        );
         b.tick_engineers();
         assert!(b.drain_radar_pulses().is_empty());
     }
@@ -1409,18 +1515,33 @@ mod tests {
     #[test]
     fn scaled_capture_keeps_the_reservation_until_landing_and_releases_on_stop() {
         for interrupt in [false, true] {
-            let mut b = Battle::new(10, 10, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 6, 4),
-                u(2, SIDE_NEUTRAL, KIND_BASE, 4, 4),
-                u(3, SIDE_ENEMY, KIND_INFANTRY, 9, 9),
-            ], open_map(10, 10));
+            let mut b = Battle::new(
+                10,
+                10,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 6, 4),
+                    u(2, SIDE_NEUTRAL, KIND_BASE, 4, 4),
+                    u(3, SIDE_ENEMY, KIND_INFANTRY, 9, 9),
+                ],
+                open_map(10, 10),
+            );
             mark_engineer(&mut b, 1);
             mark_capturable(&mut b, 2);
             assert!(b.reserve_structure(2, 2, 2));
-            assert!(b.configure(1, super::super::UnitSpec {
-                max_hp: 100, targets: 0, range_256: 0, damage: 0, rof: 0,
-                speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-            }));
+            assert!(b.configure(
+                1,
+                super::super::UnitSpec {
+                    max_hp: 100,
+                    targets: 0,
+                    range_256: 0,
+                    damage: 0,
+                    rof: 0,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
             assert!(b.configure_motion(1, 100));
             assert!(b.capture(1, 2));
             b.tick();
@@ -1432,9 +1553,14 @@ mod tests {
                 assert_eq!(b.player_interaction_target(1), None);
                 assert!(!b.on_shelter_footprint(b.index_of(1).unwrap(), b.index_of(2).unwrap()));
             }
-            for _ in 0..128 { b.tick(); }
+            for _ in 0..128 {
+                b.tick();
+            }
             assert_eq!(b.index_of(1).is_some(), interrupt);
-            assert_eq!(b.units[b.index_of(2).unwrap()].side, if interrupt { SIDE_NEUTRAL } else { SIDE_PLAYER });
+            assert_eq!(
+                b.units[b.index_of(2).unwrap()].side,
+                if interrupt { SIDE_NEUTRAL } else { SIDE_PLAYER }
+            );
         }
     }
 
@@ -2055,12 +2181,22 @@ mod tests {
         b.tick_engineers();
         assert!(b.units().iter().any(|u| u.id == 1 && u.hp <= 0));
         assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, max);
-        assert!(b
-            .building_pulses()
-            .iter()
-            .any(|p| matches!(p, BuildingPulse::Repaired { building: 2, actor: 1 })));
-        assert!(matches!(b.facility_cues(),
-            [crate::battle::FacilityCue::Repaired { building: 2, side: SIDE_PLAYER, x: 2, y: 1 }]));
+        assert!(b.building_pulses().iter().any(|p| matches!(
+            p,
+            BuildingPulse::Repaired {
+                building: 2,
+                actor: 1
+            }
+        )));
+        assert!(matches!(
+            b.facility_cues(),
+            [crate::battle::FacilityCue::Repaired {
+                building: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 1
+            }]
+        ));
     }
 
     #[test]

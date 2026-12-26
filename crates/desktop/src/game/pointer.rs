@@ -1,5 +1,5 @@
 //! Mouse capture and viewport scrolling use canvas pixels. Neither advances simulation time.
-use super::{BATTLE_H, BATTLE_W, BAR_Y0};
+use super::{BAR_Y0, BATTLE_H, BATTLE_W};
 use crate::present::CONTENT_WIDTH;
 use rera21_assets::ini::Ini;
 
@@ -36,9 +36,13 @@ pub(super) fn edge((x, y): Point) -> Option<Point> {
         return None;
     }
     fn zone(at: i32, length: i32, percent: i32) -> i32 {
-        if 100 * at < length * percent { -1 }
-        else if 100 * at > length * (100 - percent) { 1 }
-        else { 0 }
+        if 100 * at < length * percent {
+            -1
+        } else if 100 * at > length * (100 - percent) {
+            1
+        } else {
+            0
+        }
     }
     Some((zone(x, WIDTH, 16), zone(y, BATTLE_H, 21)))
 }
@@ -54,22 +58,37 @@ pub(super) struct Scroll {
 
 impl Scroll {
     pub(super) fn new(options: Option<&Ini>, rules: Option<&Ini>) -> Self {
-        let option = |key| options.and_then(|ini| ini.get("Options", key)).map(str::trim);
-        let rate = option("ScrollRate").and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).min(6);
+        let option = |key| {
+            options
+                .and_then(|ini| ini.get("Options", key))
+                .map(str::trim)
+        };
+        let rate = option("ScrollRate")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(3)
+            .min(6);
         let automatic = option("AutoScroll").is_none_or(|s| {
             !(s == "0" || s.eq_ignore_ascii_case("no") || s.eq_ignore_ascii_case("false"))
         });
-        let multiplier = rules.and_then(|ini| ini.get("AudioVisual", "ScrollMultiplier"))
+        let multiplier = rules
+            .and_then(|ini| ini.get("AudioVisual", "ScrollMultiplier"))
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|m| m.is_finite() && *m >= 0.0)
             .unwrap_or(0.07);
         let distances = [16, 32, 64, 128, 192, 256, 320, 384, 448]
             .map(|raw| (f64::from(raw) * multiplier) as i32);
-        Self { rate, automatic, distances, direction: (0, 0), coast: 0, elapsed_ms: 0.0 }
+        Self {
+            rate,
+            automatic,
+            distances,
+            direction: (0, 0),
+            coast: 0,
+            elapsed_ms: 0.0,
+        }
     }
 
-    pub(super) fn set_rate(&mut self,rate:usize) {
-        self.rate=rate.min(6);
+    pub(super) fn set_rate(&mut self, rate: usize) {
+        self.rate = rate.min(6);
         self.stop();
     }
 
@@ -81,7 +100,12 @@ impl Scroll {
 
     /// Distance changes at most once per camera visit, after that visit's
     /// displacement. A blocked edge has no run-up and cannot store a jump.
-    pub(super) fn step(&mut self, pos: Point, dt_ms: f64, can_move: impl FnOnce(Point) -> bool) -> Point {
+    pub(super) fn step(
+        &mut self,
+        pos: Point,
+        dt_ms: f64,
+        can_move: impl FnOnce(Point) -> bool,
+    ) -> Point {
         let active = edge(pos);
         if let Some(dir) = active {
             self.direction = dir;
@@ -104,7 +128,11 @@ impl Scroll {
                 self.coast.saturating_sub(1)
             };
         }
-        if allowed { (dir.0 * step, dir.1 * step) } else { (0, 0) }
+        if allowed {
+            (dir.0 * step, dir.1 * step)
+        } else {
+            (0, 0)
+        }
     }
 }
 
@@ -115,7 +143,10 @@ pub(super) struct RightDrag {
 
 impl RightDrag {
     pub(super) fn new(anchor: Point) -> Self {
-        Self { anchor, engaged: false }
+        Self {
+            anchor,
+            engaged: false,
+        }
     }
 
     /// The press stays fixed. A stationary pointer held away from it keeps
@@ -186,38 +217,42 @@ mod tests {
     fn edge_rate_and_coast_are_independent_of_match_speed() {
         let mut scroll = Scroll::new(None, None);
         for expected in [1, 2, 4, 8, 13, 13] {
-            assert_eq!(scroll.step((WIDTH-1, 470), 32.0, |_| true), (expected, 0));
+            assert_eq!(scroll.step((WIDTH - 1, 470), 32.0, |_| true), (expected, 0));
         }
         for expected in [13, 8, 4, 2, 0] {
             assert_eq!(scroll.step((735, 470), 32.0, |_| true), (expected, 0));
         }
-        scroll.step((WIDTH-1, 470), 16.0, |_| true);
-        assert_eq!(scroll.step((WIDTH-1, 470), 16.0, |_| false), (0,0));
-        assert_eq!(scroll.step((735, 470), 16.0, |_| true), (0,0));
+        scroll.step((WIDTH - 1, 470), 16.0, |_| true);
+        assert_eq!(scroll.step((WIDTH - 1, 470), 16.0, |_| false), (0, 0));
+        assert_eq!(scroll.step((735, 470), 16.0, |_| true), (0, 0));
     }
 
     #[test]
     fn settings_control_speed_and_automatic_scrolling() {
-        let ini = Ini::parse(b"[Options]\nScrollRate=6\n[AudioVisual]\nScrollMultiplier=.125\n").unwrap();
+        let ini =
+            Ini::parse(b"[Options]\nScrollRate=6\n[AudioVisual]\nScrollMultiplier=.125\n").unwrap();
         let mut scroll = Scroll::new(Some(&ini), Some(&ini));
         for expected in [2, 4, 4] {
             assert_eq!(scroll.step((0, 460), 17.0, |_| true), (-expected, 0));
         }
         let ini = Ini::parse(b"[Options]\nAutoScroll=no\n").unwrap();
-        assert_eq!(Scroll::new(Some(&ini), None).step((0, 0), 18.0, |_| true), (0,0));
+        assert_eq!(
+            Scroll::new(Some(&ini), None).step((0, 0), 18.0, |_| true),
+            (0, 0)
+        );
     }
 
     #[test]
     fn right_button_drag_uses_anchor_and_does_not_turn_back_into_cancel() {
         let scroll = Scroll::new(None, None);
         let mut pan = RightDrag::new((420, 360));
-        assert_eq!(pan.step((424, 364), &scroll), (0,0));
+        assert_eq!(pan.step((424, 364), &scroll), (0, 0));
         assert!(!pan.engaged);
         for _ in 0..3 {
-            assert_eq!(pan.step((469, 360), &scroll), (12,0));
+            assert_eq!(pan.step((469, 360), &scroll), (12, 0));
         }
-        assert_eq!(pan.step((371, 360), &scroll), (-12,0));
-        assert_eq!(pan.step((420, 360), &scroll), (0,0));
+        assert_eq!(pan.step((371, 360), &scroll), (-12, 0));
+        assert_eq!(pan.step((420, 360), &scroll), (0, 0));
         assert!(pan.engaged);
     }
 }

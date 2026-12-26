@@ -185,7 +185,9 @@ impl OreField {
                 break;
             }
             for dx in [-offset, offset] {
-                let Some(col) = x.checked_add(dx) else { continue };
+                let Some(col) = x.checked_add(dx) else {
+                    continue;
+                };
                 let bottom = (col, y.saturating_sub(limit));
                 let top = (col, y.saturating_add(limit));
                 for (&pos, &amount) in self.ore.range(bottom..=top) {
@@ -226,7 +228,11 @@ impl OreField {
 
     /// Consume one map-bound gather action. Returns `(loaded_portion, left_actions)`.
     /// `loaded` is false on the final clear tick (actions was 1).
-    pub(super) fn take_map_action(&mut self, battle: &mut Battle, pos: (i32, i32)) -> Option<(bool, i32)> {
+    pub(super) fn take_map_action(
+        &mut self,
+        battle: &mut Battle,
+        pos: (i32, i32),
+    ) -> Option<(bool, i32)> {
         let actions = self.stock(pos);
         if actions <= 0 {
             return None;
@@ -243,7 +249,8 @@ impl OreField {
         } else {
             self.ore.insert(pos, left);
             let frame = u8::try_from(left - 1).unwrap_or(u8::MAX);
-            self.dirty.push((pos.0, pos.1, self.variant(pos), Some(frame)));
+            self.dirty
+                .push((pos.0, pos.1, self.variant(pos), Some(frame)));
         }
         if left == 0 {
             self.reseed_neighbors(battle, pos);

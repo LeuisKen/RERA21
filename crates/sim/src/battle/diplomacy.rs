@@ -294,7 +294,11 @@ impl Battle {
     }
 
     /// The map owner granting sight need not be a house the viewer controls.
-    pub fn configure_mission_sight(&mut self, enabled: bool, passive: impl IntoIterator<Item = u32>) {
+    pub fn configure_mission_sight(
+        &mut self,
+        enabled: bool,
+        passive: impl IntoIterator<Item = u32>,
+    ) {
         let slots = &mut self.diplomacy.passive_houses;
         slots.clear();
         for slot in passive {
@@ -318,11 +322,20 @@ impl Battle {
     pub fn mission_sight_from(&self, owner: Option<u32>) -> Option<bool> {
         let viewer = self.viewer_house(SIDE_PLAYER)?;
         let owner = owner?;
-        if self.diplomacy.passive_houses.get(owner as usize).copied().unwrap_or(false) {
+        if self
+            .diplomacy
+            .passive_houses
+            .get(owner as usize)
+            .copied()
+            .unwrap_or(false)
+        {
             return Some(false);
         }
-        Some(owner == viewer || (self.diplomacy.ally_reveal
-            && self.diplomacy.house_links.contains(&(owner, viewer))))
+        Some(
+            owner == viewer
+                || (self.diplomacy.ally_reveal
+                    && self.diplomacy.house_links.contains(&(owner, viewer))),
+        )
     }
 
     #[inline]
@@ -346,23 +359,31 @@ impl Battle {
     /// Live roster authority only. Movement, targeting and action-specific
     /// restrictions still apply when the requested order is admitted.
     pub fn player_controls(&self, id: u32) -> bool {
-        self.index_of(id).is_some_and(|i| self.player_controls_at(i))
+        self.index_of(id)
+            .is_some_and(|i| self.player_controls_at(i))
     }
 
     /// Index form for callers already traversing the current roster.
     #[inline]
     pub fn player_controls_at(&self, index: usize) -> bool {
-        let Some(unit) = self.units.get(index) else { return false };
+        let Some(unit) = self.units.get(index) else {
+            return false;
+        };
         if unit.hp <= 0 {
             return false;
         }
         if unit.side == SIDE_PLAYER {
             return true;
         }
-        self.campaign && self.controlling_house(index).is_some_and(|slot| {
-            self.diplomacy.player_house == Some(slot)
-                || self.diplomacy.controlled_houses.binary_search(&slot).is_ok()
-        })
+        self.campaign
+            && self.controlling_house(index).is_some_and(|slot| {
+                self.diplomacy.player_house == Some(slot)
+                    || self
+                        .diplomacy
+                        .controlled_houses
+                        .binary_search(&slot)
+                        .is_ok()
+            })
     }
 
     /// Evaluate a live contact from the acting house's perspective.
@@ -373,8 +394,11 @@ impl Battle {
     pub(super) fn hostile_contact(&self, actor: usize, target: usize) -> bool {
         let side = self.units[actor].side;
         let victim = self.units[target].side;
-        if self.campaign && let (Some(a), Some(b)) =
-            (self.controlling_house(actor), self.controlling_house(target))
+        if self.campaign
+            && let (Some(a), Some(b)) = (
+                self.controlling_house(actor),
+                self.controlling_house(target),
+            )
         {
             return a != b && !self.diplomacy.house_links.contains(&(a, b));
         }
@@ -398,10 +422,14 @@ impl Battle {
 
     /// Check diplomacy before admission, even if no selected weapon can fire.
     pub fn player_opposes_target(&self, ids: &[u32], target: u32) -> bool {
-        let Some(ti) = self.index_of(target) else { return false };
-        self.units[ti].hp > 0 && ids.iter().any(|&id| self.index_of(id).is_some_and(|i| {
-            self.player_controls_at(i) && self.hostile_contact(i, ti)
-        }))
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        self.units[ti].hp > 0
+            && ids.iter().any(|&id| {
+                self.index_of(id)
+                    .is_some_and(|i| self.player_controls_at(i) && self.hostile_contact(i, ti))
+            })
     }
 
     /// Civilians and other owners that never take part in the fighting.
@@ -467,14 +495,22 @@ impl Battle {
     }
 
     pub(super) fn viewer_house(&self, viewer: u8) -> Option<u32> {
-        (self.campaign && viewer == SIDE_PLAYER).then_some(self.diplomacy.player_house).flatten()
+        (self.campaign && viewer == SIDE_PLAYER)
+            .then_some(self.diplomacy.player_house)
+            .flatten()
     }
 
     /// Campaign declarations are directed and can distinguish houses on one tactical side.
     pub(super) fn considers_friendly(
-        &self, from: u8, house: Option<u32>, to: u8, other: Option<u32>,
+        &self,
+        from: u8,
+        house: Option<u32>,
+        to: u8,
+        other: Option<u32>,
     ) -> bool {
-        if self.campaign && let (Some(a), Some(b)) = (house, other) {
+        if self.campaign
+            && let (Some(a), Some(b)) = (house, other)
+        {
             return a == b || self.diplomacy.house_links.contains(&(a, b));
         }
         self.allied(from, to)
@@ -517,8 +553,12 @@ impl Battle {
     /// Retaliation consults the receiver's declaration only. A change of
     /// control after launch must not replace the projectile's owner.
     pub(super) fn hostile_damage_source(&self, victim: usize, source: usize, owner: u8) -> bool {
-        if self.campaign && self.units[source].side == owner
-            && let (Some(a), Some(b)) = (self.controlling_house(victim), self.controlling_house(source))
+        if self.campaign
+            && self.units[source].side == owner
+            && let (Some(a), Some(b)) = (
+                self.controlling_house(victim),
+                self.controlling_house(source),
+            )
         {
             return a != b && !self.diplomacy.house_links.contains(&(a, b));
         }
@@ -556,7 +596,11 @@ impl Battle {
     /// prior tables untouched; success rebuilds winner. Campaign overlays reset.
     pub fn set_skirmish_teams(&mut self, seats: &[(u8, u8)]) -> bool {
         // Legacy solo callers supply the local seat and its computer opponents.
-        self.set_skirmish_seats(seats.iter().map(|&(side, team)| (side, team, side != SIDE_PLAYER)))
+        self.set_skirmish_seats(
+            seats
+                .iter()
+                .map(|&(side, team)| (side, team, side != SIDE_PLAYER)),
+        )
     }
 
     /// Register (side, team, computer) together, so a remote human has the
@@ -623,7 +667,8 @@ impl Battle {
             });
         }
         if self.campaign
-            && let (Some(player), Some(owner)) = (self.diplomacy.player_house, self.controlling_house(i))
+            && let (Some(player), Some(owner)) =
+                (self.diplomacy.player_house, self.controlling_house(i))
         {
             return side != SIDE_ALLY && owner != player;
         }
@@ -647,18 +692,24 @@ impl Battle {
 
     /// Live house authority is checked again when a team instruction executes.
     pub fn ai_team_active(&self, side: u8) -> bool {
-        !self.campaign && self.winner.is_none() && self.skirmish_configured()
-            && side != SIDE_PLAYER && self.is_combatant(side)
-            && Diplomacy::slot(side).is_some_and(|s| {
-                self.diplomacy.computer[s] && !self.diplomacy.eliminated[s]
-            })
+        !self.campaign
+            && self.winner.is_none()
+            && self.skirmish_configured()
+            && side != SIDE_PLAYER
+            && self.is_combatant(side)
+            && Diplomacy::slot(side)
+                .is_some_and(|s| self.diplomacy.computer[s] && !self.diplomacy.eliminated[s])
     }
 
     pub fn ai_team_target(&self, side: u8, target: u32) -> bool {
-        let Some(ti) = self.index_of(target) else { return false };
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
         let u = self.units[ti];
-        self.ai_team_active(side) && u.hp > 0
-            && self.is_combatant(u.side) && !self.allied(side, u.side)
+        self.ai_team_active(side)
+            && u.hp > 0
+            && self.is_combatant(u.side)
+            && !self.allied(side, u.side)
             && (!self.is_cloaked(target) || self.cloak_detected_by(side, ti))
             && (!self.is_disguised(target) || self.disguise_detected_by(side, target))
     }
@@ -685,7 +736,9 @@ impl Battle {
         if !self.ai_team_target(side, target) {
             return 0;
         }
-        let Some(ti) = self.index_of(target) else { return 0 };
+        let Some(ti) = self.index_of(target) else {
+            return 0;
+        };
         self.issue_team_attack(side, ids, target, ti);
         self.order_ids.len()
     }
@@ -694,7 +747,8 @@ impl Battle {
     /// another objective open in the team script.
     pub fn ai_team_attacking(&self, side: u8, id: u32, target: u32) -> bool {
         self.index_of(id).is_some_and(|i| {
-            self.units[i].side == side && self.units[i].hp > 0
+            self.units[i].side == side
+                && self.units[i].hp > 0
                 && self.agents[i].order == (Order::Attack { target })
         })
     }
@@ -884,7 +938,9 @@ impl Battle {
     }
 
     pub(super) fn rally_point(&self, x: i32, y: i32) -> [i32; 3] {
-        let height = self.terrain_grid().and_then(|g| g.get(x, y))
+        let height = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
             .map_or(0, |cell| cell.surface_z(cell.has_bridge(), 0, 0));
         [x * 256, y * 256, height]
     }
@@ -904,13 +960,24 @@ impl Battle {
             return false;
         }
         let (x, y, goal, allowance) = match destination {
-            TeamDestination::Gather(x, y) if self.in_bounds(x, y) => (x, y, self.rally_point(x, y), 0),
+            TeamDestination::Gather(x, y) if self.in_bounds(x, y) => {
+                (x, y, self.rally_point(x, y), 0)
+            }
             TeamDestination::Building(id) => {
-                let Some(i) = self.index_of(id) else { return false };
+                let Some(i) = self.index_of(id) else {
+                    return false;
+                };
                 let u = self.units[i];
-                if u.hp <= 0 || u.kind != KIND_BASE { return false; }
+                if u.hp <= 0 || u.kind != KIND_BASE {
+                    return false;
+                }
                 let (w, h) = self.structure_size(id).unwrap_or((1, 1));
-                (u.x, u.y, self.object_center_256(i), (w as u64 + h as u64) * 64)
+                (
+                    u.x,
+                    u.y,
+                    self.object_center_256(i),
+                    (w as u64 + h as u64) * 64,
+                )
             }
             _ => return false,
         };
@@ -938,7 +1005,13 @@ impl Battle {
                 && (!aircraft || a.motion.air_height == 0 || (u.x, u.y) == (x, y));
             if near {
                 if let Order::Move { x: nx, y: ny } = a.order {
-                    if !in_stride && within(pos, self.rally_point(nx, ny), u64::from(self.drive_stop_radius)) {
+                    if !in_stride
+                        && within(
+                            pos,
+                            self.rally_point(nx, ny),
+                            u64::from(self.drive_stop_radius),
+                        )
+                    {
                         self.agents[i].order = Order::Idle;
                         self.agents[i].path_outside = false;
                         self.clear_maneuver(i);
@@ -999,7 +1072,10 @@ impl Battle {
             if u.hp <= 0 || !self.hostile(from_side, u.side) {
                 continue;
             }
-            if !attacker.map_or_else(|| self.auto_candidate(ui), |ai| self.acquisition_candidate(ai, ui)) {
+            if !attacker.map_or_else(
+                || self.auto_candidate(ui),
+                |ai| self.acquisition_candidate(ai, ui),
+            ) {
                 continue;
             }
             if !preferred_kind_ok(preferred, u.kind) {
@@ -1019,8 +1095,7 @@ impl Battle {
             let better = match best {
                 None => true,
                 Some((br, bd, bid)) => {
-                    anger_rank < br
-                        || (anger_rank == br && (d < bd || (d == bd && u.id < bid)))
+                    anger_rank < br || (anger_rank == br && (d < bd || (d == bd && u.id < bid)))
                 }
             };
             if better {
@@ -1072,7 +1147,12 @@ mod tests {
 
     #[test]
     fn mission_house_follows_current_controller_and_same_side_reassignment() {
-        let mut b = Battle::new(3, 1, vec![u(1, SIDE_NEUTRAL, 0, 0), u(2, SIDE_NEUTRAL, 1, 0)], open(3, 1));
+        let mut b = Battle::new(
+            3,
+            1,
+            vec![u(1, SIDE_NEUTRAL, 0, 0), u(2, SIDE_NEUTRAL, 1, 0)],
+            open(3, 1),
+        );
         assert_eq!(b.mission_house(1), None);
         b.set_campaign(true);
         b.configure_mission_houses(Some(4), []);
@@ -1092,10 +1172,17 @@ mod tests {
 
     #[test]
     fn computer_control_follows_the_current_seat_or_mission_house() {
-        let mut b = Battle::new(4, 1, vec![
-            u(1, SIDE_PLAYER, 0, 0), u(2, SIDE_ENEMY, 1, 0),
-            u(3, 4, 2, 0), u(4, SIDE_NEUTRAL, 3, 0),
-        ], open(4, 1));
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, 0, 0),
+                u(2, SIDE_ENEMY, 1, 0),
+                u(3, 4, 2, 0),
+                u(4, SIDE_NEUTRAL, 3, 0),
+            ],
+            open(4, 1),
+        );
         assert!(b.set_skirmish_seats([(0, 1, false), (1, 2, false), (4, 1, true)]));
         assert!(!b.computer_controlled(0));
         assert!(!b.computer_controlled(1));
@@ -1107,7 +1194,12 @@ mod tests {
         b.mark_skirmish_eliminated(4);
         assert!(!b.computer_controlled(2));
 
-        let mut b = Battle::new(2, 1, vec![u(1, SIDE_ENEMY, 0, 0), u(2, SIDE_NEUTRAL, 1, 0)], open(2, 1));
+        let mut b = Battle::new(
+            2,
+            1,
+            vec![u(1, SIDE_ENEMY, 0, 0), u(2, SIDE_NEUTRAL, 1, 0)],
+            open(2, 1),
+        );
         b.set_campaign(true);
         b.configure_mission_houses(Some(5), []);
         b.assign_mission_house(1, 5);
@@ -1478,19 +1570,39 @@ mod mission_control {
     use alloc::vec;
 
     fn scene() -> Battle {
-        let unit = |id, side, kind, x, y| Unit { id, side, kind, hp: 100, x, y };
-        let mut b = Battle::new(12, 8, vec![
-            unit(1, SIDE_PLAYER, KIND_TANK, 1, 1),
-            unit(2, SIDE_ALLY, KIND_TANK, 2, 1),
-            unit(3, SIDE_ALLY, KIND_TANK, 2, 3),
-            unit(4, SIDE_ENEMY, KIND_TANK, 3, 1),
-            unit(5, SIDE_ALLY, KIND_INFANTRY, 7, 5),
-            unit(6, SIDE_ENEMY, KIND_BASE, 8, 5),
-            unit(7, SIDE_ENEMY, KIND_INFANTRY, 6, 5),
-        ], vec![false; 12 * 8]);
+        let unit = |id, side, kind, x, y| Unit {
+            id,
+            side,
+            kind,
+            hp: 100,
+            x,
+            y,
+        };
+        let mut b = Battle::new(
+            12,
+            8,
+            vec![
+                unit(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                unit(2, SIDE_ALLY, KIND_TANK, 2, 1),
+                unit(3, SIDE_ALLY, KIND_TANK, 2, 3),
+                unit(4, SIDE_ENEMY, KIND_TANK, 3, 1),
+                unit(5, SIDE_ALLY, KIND_INFANTRY, 7, 5),
+                unit(6, SIDE_ENEMY, KIND_BASE, 8, 5),
+                unit(7, SIDE_ENEMY, KIND_INFANTRY, 6, 5),
+            ],
+            vec![false; 12 * 8],
+        );
         b.set_campaign(true);
         b.configure_mission_houses(Some(10), [(10, 20), (20, 10), (10, 30), (40, 20)]);
-        for (id, slot) in [(1, 10), (2, 20), (3, 30), (4, 40), (5, 20), (6, 40), (7, 50)] {
+        for (id, slot) in [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+            (4, 40),
+            (5, 20),
+            (6, 40),
+            (7, 50),
+        ] {
             b.assign_mission_house(id, slot);
         }
         b.set_mission_controlled_houses([50, 20, 20]);
@@ -1553,7 +1665,10 @@ mod mission_control {
     fn mission_control_move_stop_and_queued_admission_recheck_current_owner() {
         let mut b = scene();
         assert_eq!(b.order_move(&[2, 3, 2], 5, 1, false), 1);
-        assert!(matches!(b.player_order_target(2), Some(OrderTarget::Move { .. })));
+        assert!(matches!(
+            b.player_order_target(2),
+            Some(OrderTarget::Move { .. })
+        ));
         assert!(b.order_idle(3));
         assert_eq!(b.order_stop(&[2, 3]), 1);
         assert!(b.order_idle(2));
@@ -1577,7 +1692,10 @@ mod mission_control {
         assert!(b.can_player_attack(&[2], 4));
         assert_eq!(b.group_pointer(&[2, 3], 4), Some(MemberAction::Fire));
         assert_eq!(b.order_group_target(vec![3, 2], 4), [2]);
-        assert_eq!(b.player_order_target(2), Some(OrderTarget::Attack { target: 4 }));
+        assert_eq!(
+            b.player_order_target(2),
+            Some(OrderTarget::Attack { target: 4 })
+        );
         assert!(b.combat_may_target(1, 3));
         assert!(!b.directed_fire(1, 3));
         b.set_house_alliance(20, 40, true);
@@ -1625,9 +1743,21 @@ mod mission_control {
     fn mission_control_spy_admission_cancellation_and_consumption_retain_owner() {
         let mut b = scene();
         for id in [5, 7] {
-            assert!(b.configure_quarters(id, Quarters { infiltrate: true, ..Default::default() }));
+            assert!(b.configure_quarters(
+                id,
+                Quarters {
+                    infiltrate: true,
+                    ..Default::default()
+                }
+            ));
         }
-        assert!(b.configure_quarters(6, Quarters { spyable: true, ..Default::default() }));
+        assert!(b.configure_quarters(
+            6,
+            Quarters {
+                spyable: true,
+                ..Default::default()
+            }
+        ));
         assert_eq!(b.group_pointer(&[5], 6), Some(MemberAction::Infiltrate));
         assert_eq!(b.order_group_target(vec![5], 6), [5]);
         assert_eq!(b.player_interaction_target(5), Some(6));
@@ -1645,7 +1775,12 @@ mod mission_control {
         assert!(!b.player_controls(5));
         assert_eq!(b.mission_house(6), Some(40));
         assert!(b.building_pulses().iter().any(|p| matches!(
-            p, BuildingPulse::Infiltrated { building: 6, actor: 5, side: SIDE_ALLY }
+            p,
+            BuildingPulse::Infiltrated {
+                building: 6,
+                actor: 5,
+                side: SIDE_ALLY
+            }
         )));
     }
 }

@@ -78,15 +78,24 @@ impl SavedLines {
         let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
         tick.wrapping_sub(self.start) < SHOW_TICKS
             && self.destinations.windows(2).all(|w| w[0].0 < w[1].0)
-            && self.destinations.iter().all(|(_, x, y)| cells.contains(x) && cells.contains(y))
+            && self
+                .destinations
+                .iter()
+                .all(|(_, x, y)| cells.contains(x) && cells.contains(y))
     }
 
     pub(super) fn into_lines(self) -> TargetLines {
         TargetLines {
             start_tick: Some(self.start),
-            confirmed: self.destinations.into_iter().map(|(id, x, y)| ConfirmedMove {
-                id, cell: (x, y), pending: None,
-            }).collect(),
+            confirmed: self
+                .destinations
+                .into_iter()
+                .map(|(id, x, y)| ConfirmedMove {
+                    id,
+                    cell: (x, y),
+                    pending: None,
+                })
+                .collect(),
             ..TargetLines::default()
         }
     }
@@ -110,7 +119,11 @@ impl TargetLines {
         let start = self.start_tick.filter(|_| self.active(tick))?;
         Some(SavedLines {
             start,
-            destinations: self.confirmed.iter().map(|m| (m.id, m.cell.0, m.cell.1)).collect(),
+            destinations: self
+                .confirmed
+                .iter()
+                .map(|m| (m.id, m.cell.0, m.cell.1))
+                .collect(),
         })
     }
 
@@ -183,7 +196,9 @@ impl TargetLines {
                 .unwrap_or_else(|| {
                     let previous = active.then(|| session.player_order_target(id)).flatten();
                     let previous_berth = match previous {
-                        Some(OrderTarget::Approach { target }) => session.approach_destination(id, target),
+                        Some(OrderTarget::Approach { target }) => {
+                            session.approach_destination(id, target)
+                        }
                         _ => None,
                     };
                     PendingMove {
@@ -274,7 +289,12 @@ impl TargetLines {
                 for pose in view.poses {
                     if let Some([x, y, z]) = view.session.visible_psychic_aim(pose.id) {
                         let world = crate::motion::project_leptons(x.into(), y.into(), z.into());
-                        draw_psychic(c, (pose.x, pose.y), world_to_screen(view.cam, world), view.tick);
+                        draw_psychic(
+                            c,
+                            (pose.x, pose.y),
+                            world_to_screen(view.cam, world),
+                            view.tick,
+                        );
                     }
                 }
             }
@@ -339,14 +359,17 @@ impl TargetLines {
                     };
                     (sx, sy, color)
                 }
-                OrderTarget::Approach { target } | OrderTarget::Attack { target }
+                OrderTarget::Approach { target }
+                | OrderTarget::Attack { target }
                 | OrderTarget::Repair { target } => {
                     let Some(pose) = crate::input::pose_by_id(view.poses, target) else {
                         continue;
                     };
                     let berth = match (order, prior) {
                         (OrderTarget::Approach { .. }, Some(p)) => p.previous_berth,
-                        (OrderTarget::Approach { .. }, None) => view.session.approach_destination(id, target),
+                        (OrderTarget::Approach { .. }, None) => {
+                            view.session.approach_destination(id, target)
+                        }
                         _ => None,
                     };
                     let (tx, ty) = if let Some((x, y)) = berth {
@@ -356,7 +379,10 @@ impl TargetLines {
                     } else {
                         (pose.x, pose.y)
                     };
-                    let color = if matches!(order, OrderTarget::Attack { .. } | OrderTarget::Repair { .. }) {
+                    let color = if matches!(
+                        order,
+                        OrderTarget::Attack { .. } | OrderTarget::Repair { .. }
+                    ) {
                         ATTACK_COLOR
                     } else {
                         MOVE_COLOR
@@ -502,7 +528,14 @@ fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
     (world.0 - cam.0 + ORIGIN_X, world.1 - cam.1 + ORIGIN_Y)
 }
 
-pub(super) fn paint_segment(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+pub(super) fn paint_segment(
+    c: &mut Canvas,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) -> bool {
     let painted = draw_line(c, x0, y0, x1, y1, color);
     painted | paint_head(c, x0, y0, color) | paint_head(c, x1, y1, color)
 }
@@ -520,8 +553,11 @@ fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) -> bool {
 
 /// Detection traces are single-pixel marching dashes without command handles.
 fn draw_psychic(c: &mut Canvas, start: (i32, i32), end: (i32, i32), tick: u32) {
-    if start.0.max(end.0) < 0 || start.0.min(end.0) >= VIEW_W
-        || start.1.max(end.1) < 0 || start.1.min(end.1) >= VIEW_H || start == end
+    if start.0.max(end.0) < 0
+        || start.0.min(end.0) >= VIEW_W
+        || start.1.max(end.1) < 0
+        || start.1.min(end.1) >= VIEW_H
+        || start == end
     {
         return;
     }
@@ -551,7 +587,14 @@ fn draw_rally(c: &mut Canvas, start: (i32, i32), end: (i32, i32), tick: u32, col
     }
 }
 
-pub(super) fn draw_line(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+pub(super) fn draw_line(
+    c: &mut Canvas,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) -> bool {
     let mut painted = false;
     walk_line(x0, y0, x1, y1, |x, y| painted |= put_field(c, x, y, color));
     painted
@@ -662,7 +705,11 @@ mod tests {
     fn restoring_a_live_order_keeps_its_deadline_and_final_stride() {
         let mut lines = TargetLines::default();
         lines.restart(100);
-        lines.confirmed.push(ConfirmedMove { id: 9, cell: (8, 7), pending: None });
+        lines.confirmed.push(ConfirmedMove {
+            id: 9,
+            cell: (8, 7),
+            pending: None,
+        });
         let bytes = serde_json::to_vec(&lines.saved(121).unwrap()).unwrap();
         let saved: SavedLines = serde_json::from_slice(&bytes).unwrap();
         assert!(saved.valid(121));
@@ -724,7 +771,10 @@ mod tests {
                 assert_eq!(row.iter().filter(|&&p| p == color).count(), 10);
                 for (x, &ink) in (1096..1112).zip(&row) {
                     assert_eq!(pixel(&c, x, 121), ink);
-                    assert_eq!(pixel(&c, x, 122), if ink == color { [0, 0, 0, 255] } else { bg });
+                    assert_eq!(
+                        pixel(&c, x, 122),
+                        if ink == color { [0, 0, 0, 255] } else { bg }
+                    );
                 }
                 assert_eq!(pixel(&c, 1112, 120), bg);
                 if let Some(first) = &previous {

@@ -38,7 +38,17 @@ impl Image {
         if pixels.len() != need {
             pixels.resize(need, 0);
         }
-        Self { w, h, pixels, coverage: Box::default(), material: Vec::new(), model_bottom: None, model_top: 0, shp_bottom: None, relief: None }
+        Self {
+            w,
+            h,
+            pixels,
+            coverage: Box::default(),
+            material: Vec::new(),
+            model_bottom: None,
+            model_top: 0,
+            shp_bottom: None,
+            relief: None,
+        }
     }
 
     /// Index the nontransparent extent only after the sprite is finalized.
@@ -47,12 +57,20 @@ impl Image {
         if self.w == 0 || self.w > u16::MAX as usize {
             return;
         }
-        self.coverage = self.pixels.chunks_exact(self.w * 4).map(|row| {
-            let mut pixels = row.chunks_exact(4);
-            let Some(left) = pixels.position(|p| p[3] != 0) else { return (0, 0) };
-            let end = pixels.rposition(|p| p[3] != 0).map_or(left + 1, |i| left + i + 2);
-            (left as u16, end as u16)
-        }).collect();
+        self.coverage = self
+            .pixels
+            .chunks_exact(self.w * 4)
+            .map(|row| {
+                let mut pixels = row.chunks_exact(4);
+                let Some(left) = pixels.position(|p| p[3] != 0) else {
+                    return (0, 0);
+                };
+                let end = pixels
+                    .rposition(|p| p[3] != 0)
+                    .map_or(left + 1, |i| left + i + 2);
+                (left as u16, end as u16)
+            })
+            .collect();
     }
 
     #[inline]
@@ -64,12 +82,16 @@ impl Image {
     }
 
     pub(crate) fn mark_unlit(&mut self, x: usize, y: usize, unlit: bool) {
-        if x >= self.w || y >= self.h { return; }
-        if self.material.is_empty() {
-            if !unlit { return; }
-            self.material.resize(self.w*self.h, 0);
+        if x >= self.w || y >= self.h {
+            return;
         }
-        self.material[y*self.w+x] = if unlit { 255 } else { 0 };
+        if self.material.is_empty() {
+            if !unlit {
+                return;
+            }
+            self.material.resize(self.w * self.h, 0);
+        }
+        self.material[y * self.w + x] = if unlit { 255 } else { 0 };
     }
 
     pub(crate) fn mark_emissive(&mut self, at: usize) {
@@ -81,23 +103,32 @@ impl Image {
 
     /// A covered pixel takes the top layer's lighting data, including voxel normals.
     pub(crate) fn copy_material(&mut self, dst: usize, src: &Image, at: usize, unlit: bool) {
-        let value = if unlit { 255 } else { src.material.get(at).copied().unwrap_or(0) };
+        let value = if unlit {
+            255
+        } else {
+            src.material.get(at).copied().unwrap_or(0)
+        };
         if self.material.is_empty() {
             // Indexed voxel colours still own their material at zero gain
             // code, so a composite keeps the plane for later overlays.
-            if value == 0 && src.material.is_empty() { return; }
+            if value == 0 && src.material.is_empty() {
+                return;
+            }
             self.material.resize(self.w * self.h, 0);
         }
         self.material[dst] = value;
     }
 
     pub(crate) fn storage_bytes(&self) -> usize {
-        self.pixels.len() + self.material.len() + std::mem::size_of_val(&*self.coverage) + self.relief.as_ref().map_or(0, |r| r.bytes())
+        self.pixels.len()
+            + self.material.len()
+            + std::mem::size_of_val(&*self.coverage)
+            + self.relief.as_ref().map_or(0, |r| r.bytes())
     }
 
     pub(crate) fn with_normals(mut self, material: Vec<u8>) -> Self {
-        assert_eq!(material.len(),self.w*self.h);
-        self.material=material;
+        assert_eq!(material.len(), self.w * self.h);
+        self.material = material;
         self
     }
 }
@@ -187,8 +218,14 @@ impl Canvas {
     }
 
     /// Per-channel diffuse multiplier in Q12. Never changes alpha or the source sprite.
-    pub(crate) fn blit_gain(&mut self, img: &Image, x: i32, y: i32, gain: impl Into<crate::lighting::BodyLight>) {
-        self.blit_modulated(img,x,y,gain.into(),2048);
+    pub(crate) fn blit_gain(
+        &mut self,
+        img: &Image,
+        x: i32,
+        y: i32,
+        gain: impl Into<crate::lighting::BodyLight>,
+    ) {
+        self.blit_modulated(img, x, y, gain.into(), 2048);
     }
 
     /// Animated palette levels truncate before blending onto the water or ground.
@@ -218,13 +255,25 @@ impl Canvas {
         }
     }
 
-    fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {
+    fn blit_modulated(
+        &mut self,
+        img: &Image,
+        x: i32,
+        y: i32,
+        light: crate::lighting::BodyLight,
+        bias: u32,
+    ) {
         self.blit_lit::<false>(img, x, y, light, bias, 255, None);
     }
 
     /// Fade only the body. The cached sprite and ground shadow remain unchanged.
     pub(crate) fn blit_faded(
-        &mut self, img: &Image, x: i32, y: i32, light: impl Into<crate::lighting::BodyLight>, opacity: u8,
+        &mut self,
+        img: &Image,
+        x: i32,
+        y: i32,
+        light: impl Into<crate::lighting::BodyLight>,
+        opacity: u8,
     ) {
         if opacity == 255 {
             self.blit_gain(img, x, y, light);
@@ -233,8 +282,13 @@ impl Canvas {
         }
     }
 
-    fn blit_masked(&mut self, img: &Image, (x, y): (i32, i32), light: crate::lighting::BodyLight,
-        opacity: u8, mask: &mut depth::Occlusion,
+    fn blit_masked(
+        &mut self,
+        img: &Image,
+        (x, y): (i32, i32),
+        light: crate::lighting::BodyLight,
+        opacity: u8,
+        mask: &mut depth::Occlusion,
     ) {
         if opacity == 255 {
             self.blit_lit::<false>(img, x, y, light, 2048, 255, Some(mask));
@@ -245,13 +299,21 @@ impl Canvas {
 
     #[allow(clippy::too_many_arguments)]
     fn blit_lit<const FADE: bool>(
-        &mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32, opacity: u8,
+        &mut self,
+        img: &Image,
+        x: i32,
+        y: i32,
+        light: crate::lighting::BodyLight,
+        bias: u32,
+        opacity: u8,
         mut mask: Option<&mut depth::Occlusion>,
     ) {
-        let alpha = |value: u8| if FADE {
-            ((u32::from(value) * u32::from(opacity) + 127) / 255) as u8
-        } else {
-            value
+        let alpha = |value: u8| {
+            if FADE {
+                ((u32::from(value) * u32::from(opacity) + 127) / 255) as u8
+            } else {
+                value
+            }
         };
         let gain = light.sprite;
         let sprite_bias = if light.emissive.is_some() { 0 } else { bias };
@@ -280,7 +342,9 @@ impl Canvas {
             let sy = (src_y0 + row) as usize;
             let dy = (dst_y0 + row) as usize;
             let (left, right) = img.covered_span(sy, src_x0 as usize, (src_x0 + copy_w) as usize);
-            if left >= right { continue; }
+            if left >= right {
+                continue;
+            }
             let src_off = (sy * img.w + left) * 4;
             let dst_off = (dy * self.w + dst_x0 as usize + (left - src_x0 as usize)) * 4;
             let bytes = (right - left) * 4;
@@ -293,29 +357,52 @@ impl Canvas {
 
             // Designation applies a packed colour mask only to body pixels.
             // The depth pass already removed all covered source runs.
-            if let Some(mask) = light.designation && img.material.is_empty() {
-                for (s,d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                    if s[3] == 0 {continue;}
-                    if is_ground_shadow(s) {blend_over(d,s);continue;}
-                    let channel = |i:usize| (((u32::from(s[i])*gain[i]+sprite_bias)>>12).min(255) as u8) | mask[i];
-                    blend_over(d, &[channel(0),channel(1),channel(2),alpha(s[3])]);
+            if let Some(mask) = light.designation
+                && img.material.is_empty()
+            {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    if is_ground_shadow(s) {
+                        blend_over(d, s);
+                        continue;
+                    }
+                    let channel = |i: usize| {
+                        (((u32::from(s[i]) * gain[i] + sprite_bias) >> 12).min(255) as u8) | mask[i]
+                    };
+                    blend_over(d, &[channel(0), channel(1), channel(2), alpha(s[3])]);
                 }
                 continue;
             }
             if !img.material.is_empty() {
-                let material=&img.material[src_off/4 .. src_off/4+bytes/4];
-                for ((s,d),&m) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)).zip(material) {
-                    if s[3]==0 { continue; }
-                    if m==255 || is_ground_shadow(s) { blend_over(d,s); continue; }
+                let material = &img.material[src_off / 4..src_off / 4 + bytes / 4];
+                for ((s, d), &m) in src_row
+                    .chunks_exact(4)
+                    .zip(dst_row.chunks_exact_mut(4))
+                    .zip(material)
+                {
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    if m == 255 || is_ground_shadow(s) {
+                        blend_over(d, s);
+                        continue;
+                    }
                     let (g, bias) = match m {
                         0 => (gain, sprite_bias),
                         EMISSIVE => (lamps, sprite_bias),
                         _ => (light.voxel(m), bias),
                     };
                     let mask = light.designation.unwrap_or([0; 3]);
-                    let rgb=|i:usize| ((u32::from(s[i])*g[i]+bias)>>12).min(255) as u8 | mask[i];
-                    let pixel=[rgb(0),rgb(1),rgb(2),alpha(s[3])];
-                    if pixel[3]==255 { d.copy_from_slice(&pixel); } else { blend_over(d,&pixel); }
+                    let rgb =
+                        |i: usize| ((u32::from(s[i]) * g[i] + bias) >> 12).min(255) as u8 | mask[i];
+                    let pixel = [rgb(0), rgb(1), rgb(2), alpha(s[3])];
+                    if pixel[3] == 255 {
+                        d.copy_from_slice(&pixel);
+                    } else {
+                        blend_over(d, &pixel);
+                    }
                 }
                 continue;
             }
@@ -368,7 +455,7 @@ impl Canvas {
             crate::menu::font::label(self, s, x, y, width, size, false, c);
             return;
         }
-        self.bitmap_text(s,x,y,size,c);
+        self.bitmap_text(s, x, y, size, c);
     }
 
     pub(crate) fn bitmap_text(&mut self, s: &str, x: i32, y: i32, size: u32, c: [u8; 4]) {

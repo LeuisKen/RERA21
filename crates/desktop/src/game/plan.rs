@@ -209,7 +209,8 @@ impl Plan {
             | Request::SellWall { .. }
             | Request::CancelBuild { .. }
             | Request::CancelAllBuild { .. }
-            | Request::Support { .. } | Request::ChronoShift { .. } => return Err(request),
+            | Request::Support { .. }
+            | Request::ChronoShift { .. } => return Err(request),
             _ => {}
         }
         let Some(session) = session else {

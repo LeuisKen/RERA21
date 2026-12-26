@@ -61,9 +61,13 @@ impl Battle {
                 };
                 // A vehicle entering a cell can temporarily cover its first
                 // infantryman. Resolve that layer only, including its subslots.
-                let infantry = |&ui: &usize| self.units.get(ui)
-                    .is_some_and(|u| u.hp > 0 && u.kind == KIND_INFANTRY);
-                let first = Some(mark as usize).filter(infantry)
+                let infantry = |&ui: &usize| {
+                    self.units
+                        .get(ui)
+                        .is_some_and(|u| u.hp > 0 && u.kind == KIND_INFANTRY)
+                };
+                let first = Some(mark as usize)
+                    .filter(infantry)
                     .or_else(|| self.covered_crush_target(cell, upper).filter(infantry))
                     .or_else(|| {
                         let slots = if upper {
@@ -71,8 +75,13 @@ impl Battle {
                         } else {
                             self.occ_subs.sub_slots(unit.x + dx, unit.y + dy)?
                         };
-                        slots.slots().iter().copied().filter(|&id| id != 0)
-                            .filter_map(|id| self.index_of(id)).find(infantry)
+                        slots
+                            .slots()
+                            .iter()
+                            .copied()
+                            .filter(|&id| id != 0)
+                            .filter_map(|id| self.index_of(id))
+                            .find(infantry)
                     });
                 if first.is_some_and(|other| !self.declared_ally(i, other)) {
                     return true;

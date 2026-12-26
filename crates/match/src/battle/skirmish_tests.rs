@@ -372,13 +372,19 @@ fn dual_ai_production_keeps_owner_sides() {
         ["AISlaveMinerNumber", "0,0,0"]
     ]);
     body["rules"]["MTNK"] = json!([
-        ["Strength", "300"], ["Cost", "9000"], ["Speed", "6"], ["Sight", "6"],
+        ["Strength", "300"],
+        ["Cost", "9000"],
+        ["Speed", "6"],
+        ["Sight", "6"],
         ["Prerequisite", "FACTORY"],
         ["Owner", "British,French,Germans,Americans,Alliance"],
         ["TechLevel", "2"]
     ]);
     body["rules"]["HTNK"] = json!([
-        ["Strength", "300"], ["Cost", "9000"], ["Speed", "6"], ["Sight", "6"],
+        ["Strength", "300"],
+        ["Cost", "9000"],
+        ["Speed", "6"],
+        ["Sight", "6"],
         ["Prerequisite", "FACTORY"],
         ["Owner", "Russians,Confederation,Africans,Arabs,Latin"],
         ["TechLevel", "2"]
@@ -547,25 +553,37 @@ fn lobby_power_switch_governs_construction_existing_hosts_and_secondary_mounts()
     rules["AI"] = json!([["BuildTech", "lab"]]);
     rules["SuperWeaponTypes"] = json!([["1", "Storm"], ["2", "Scout"]]);
     rules["Storm"] = json!([
-        ["Type", "LightningStorm"], ["DisableableFromShell", "yes"],
-        ["RechargeTime", "0"], ["ShowTimer", "yes"], ["IsPowered", "no"]
+        ["Type", "LightningStorm"],
+        ["DisableableFromShell", "yes"],
+        ["RechargeTime", "0"],
+        ["ShowTimer", "yes"],
+        ["IsPowered", "no"]
     ]);
     rules["Scout"] = json!([
-        ["Type", "SpyPlane"], ["DisableableFromShell", "no"],
-        ["RechargeTime", "0"], ["IsPowered", "no"]
+        ["Type", "SpyPlane"],
+        ["DisableableFromShell", "no"],
+        ["RechargeTime", "0"],
+        ["IsPowered", "no"]
     ]);
     for (name, primary, secondary) in [
-        ("LAB", "Storm", "Scout"), ("HOST", "Storm", ""), ("AUX", "Scout", "Storm"),
+        ("LAB", "Storm", "Scout"),
+        ("HOST", "Storm", ""),
+        ("AUX", "Scout", "Storm"),
     ] {
         let list = rules["BuildingTypes"].as_array_mut().unwrap();
         list.push(json!([list.len().to_string(), name]));
         rules[name] = json!([
-            ["TechLevel", "1"], ["Strength", "100"], ["Cost", "100"], ["Owner", "Americans"],
-            ["SuperWeapon", primary], ["SuperWeapon2", secondary],
+            ["TechLevel", "1"],
+            ["Strength", "100"],
+            ["Cost", "100"],
+            ["Owner", "Americans"],
+            ["SuperWeapon", primary],
+            ["SuperWeapon2", secondary],
         ]);
     }
     for (profile, enabled) in [("yuri", false), ("ra2", false), ("yuri", true)] {
-        rules["MultiplayerDialogSettings"] = json!([["SuperWeapons", if enabled { "yes" } else { "no" }]]);
+        rules["MultiplayerDialogSettings"] =
+            json!([["SuperWeapons", if enabled { "yes" } else { "no" }]]);
         let mut session = BattleSession::new();
         let start = json!({
             "op": "start", "profileId": profile, "width": 48, "height": 48, "blocked": [],
@@ -586,25 +604,40 @@ fn lobby_power_switch_governs_construction_existing_hosts_and_secondary_mounts()
         assert_eq!(present("LAB"), enabled || profile == "yuri");
         assert_eq!(present("HOST"), enabled);
         assert!(present("AUX"));
-        let BattleResponse::State { support: Some(powers), .. } = step(&mut session, 2) else {
+        let BattleResponse::State {
+            support: Some(powers),
+            ..
+        } = step(&mut session, 2)
+        else {
             panic!("scout must remain granted");
         };
         assert!(powers.iter().any(|p| p.key == "Scout" && p.ready));
         assert_eq!(powers.iter().any(|p| p.key == "Storm"), enabled);
-        assert_eq!(session.tactical_clocks().any(|clock| clock.weapon == Some("Storm")), enabled);
+        assert_eq!(
+            session
+                .tactical_clocks()
+                .any(|clock| clock.weapon == Some("Storm")),
+            enabled
+        );
         if !enabled {
             assert!(matches!(
                 handle(&mut session, &json!({"op":"build","typeId":"HOST"})),
                 BattleResponse::Error { .. }
             ));
             assert!(matches!(
-                handle(&mut session, &json!({"op":"support","key":"Storm","x":18,"y":20})),
+                handle(
+                    &mut session,
+                    &json!({"op":"support","key":"Storm","x":18,"y":20})
+                ),
                 BattleResponse::Error { .. }
             ));
         }
     }
     let mut sections: crate::rules::Sections = serde_json::from_value(rules).unwrap();
-    sections.insert("MultiplayerDialogSettings".to_string(), vec![("SuperWeapons".into(), "no".into())]);
+    sections.insert(
+        "MultiplayerDialogSettings".to_string(),
+        vec![("SuperWeapons".into(), "no".into())],
+    );
     let campaign = crate::rules::Rules::for_session(&sections, true, false);
     assert!(campaign.available_to_country(campaign.get("HOST").unwrap(), Some("Americans")));
     assert!(campaign.power_access.granted("storm"));

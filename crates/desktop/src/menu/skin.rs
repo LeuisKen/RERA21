@@ -135,8 +135,14 @@ impl Skin {
             } else {
                 load_frame(lib, "mnscrnl.shp", shell.as_ref(), 0)
             },
-            setup_bg: results.is_none().then(|| panel("mnscrnlcoopgamesetup")).flatten(),
-            maps_bg: results.is_none().then(|| panel("mnscrnlcustomizebattle")).flatten(),
+            setup_bg: results
+                .is_none()
+                .then(|| panel("mnscrnlcoopgamesetup"))
+                .flatten(),
+            maps_bg: results
+                .is_none()
+                .then(|| panel("mnscrnlcustomizebattle"))
+                .flatten(),
             lwscrnl: load_frame(lib, "lwscrnl.shp", shell.as_ref(), 0),
             sdtp: load_frames(lib, "sdtp.shp", shell.as_ref()),
             sdwrntmp: load_frames(lib, "sdwrntmp.shp", shell.as_ref()),
@@ -216,7 +222,10 @@ impl Skin {
         nav: RailNav,
     ) {
         let preview_pages = page == "setup" || page == "maps";
-        let warn_pages = matches!(page, "main" | "single" | "results" | "options" | "load" | "campaign");
+        let warn_pages = matches!(
+            page,
+            "main" | "single" | "results" | "options" | "load" | "campaign"
+        );
         let preview_hole = preview_pages && nav.preview_anim_frame.is_none();
 
         let sdtp_frame = if nav.sdtp_open { 1usize } else { 0usize };

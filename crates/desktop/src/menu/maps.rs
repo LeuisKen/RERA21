@@ -108,20 +108,46 @@ impl Catalog {
         let mut dialogs = MapDialogs::new();
         let campaigns = collect_campaign(lib, profile, &csf);
         let mut skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);
-        let campaign_names:HashSet<_> = campaigns.iter().map(|entry|basename_key(&entry.name)).collect();
-        skirmish.retain(|entry|!campaign_names.contains(&basename_key(&entry.name)));
+        let campaign_names: HashSet<_> = campaigns
+            .iter()
+            .map(|entry| basename_key(&entry.name))
+            .collect();
+        skirmish.retain(|entry| !campaign_names.contains(&basename_key(&entry.name)));
         let (scroll_up, scroll_down, scroll_grip) = load_scroll_chrome(lib);
 
         let captions = [
-            "gui:loadingex", "gui:campaignmenu", "gui:difficulty", "txt_easy", "txt_normal", "txt_hard",
-            "stt:campaignanimallied", "stt:campaignanimtutorial", "stt:campaignanimsoviet",
-            "stt:alliedcampaignicon","stt:sovietcampaignicon","stt:campaignsliderdifficulty",
-            "gui:audiooptions", "gui:loadmissionmenu", "gui:musicvolume",
-            "gui:soundvolume", "gui:voicevolume", "gui:loadsavedgame", "gui:load",
-            "gui:back", "gui:optionsmenu", "stt:mainoptslidermusic",
-            "stt:mainoptslidersound", "stt:mainoptslidervoice", "stt:loadlist",
-            "stt:singlebuttonloadsavedgame", "stt:loadbuttonload", "stt:loadbuttonback",
-        ].into_iter().filter_map(|k| csf.remove(k).map(|text| (k, text))).collect();
+            "gui:loadingex",
+            "gui:campaignmenu",
+            "gui:difficulty",
+            "txt_easy",
+            "txt_normal",
+            "txt_hard",
+            "stt:campaignanimallied",
+            "stt:campaignanimtutorial",
+            "stt:campaignanimsoviet",
+            "stt:alliedcampaignicon",
+            "stt:sovietcampaignicon",
+            "stt:campaignsliderdifficulty",
+            "gui:audiooptions",
+            "gui:loadmissionmenu",
+            "gui:musicvolume",
+            "gui:soundvolume",
+            "gui:voicevolume",
+            "gui:loadsavedgame",
+            "gui:load",
+            "gui:back",
+            "gui:optionsmenu",
+            "stt:mainoptslidermusic",
+            "stt:mainoptslidersound",
+            "stt:mainoptslidervoice",
+            "stt:loadlist",
+            "stt:singlebuttonloadsavedgame",
+            "stt:loadbuttonload",
+            "stt:loadbuttonback",
+        ]
+        .into_iter()
+        .filter_map(|k| csf.remove(k).map(|text| (k, text)))
+        .collect();
 
         // Always seed the skirmish directory + committed pick first. A campaign
         // launch cfg must not poison the skirmish lobby after returning to menu.
@@ -163,7 +189,10 @@ impl Catalog {
     }
 
     pub(super) fn caption<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
-        self.captions.get(key).map(String::as_str).unwrap_or(fallback)
+        self.captions
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(fallback)
     }
 
     pub(super) fn committed_dialog(&self) -> &[(String, String)] {
@@ -748,7 +777,9 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
     let registrations = super::campaign_catalog::scenarios(&battle);
     // Resolve registered paths before loose names can claim their display slot.
     let candidates = registrations.iter().cloned().chain(
-        lib.maps().into_iter().filter(|name| !registrations.contains(name))
+        lib.maps()
+            .into_iter()
+            .filter(|name| !registrations.contains(name)),
     );
     for name in candidates {
         let key = basename_key(&name);
@@ -771,7 +802,8 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
         if !lib.has(&name) || (!seen.insert(key) && !exact) {
             continue;
         }
-        let label = mission.get(section, "UIName")
+        let label = mission
+            .get(section, "UIName")
             .and_then(|k| csf.get(&k.to_ascii_lowercase()))
             .cloned()
             .unwrap_or_else(|| campaign_label(&name, profile, csf));

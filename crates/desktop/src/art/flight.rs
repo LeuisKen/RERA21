@@ -3,8 +3,7 @@
 use super::{
     Art, CachedSprite, Image, Ini, Library, Shp, ShpAnchor, SpritePose, TypeKind, VoxelPass,
     blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
-    rasterize_voxel_parts, sequence_frame, shp_sprite_offset,
-    voxel_display_yaw, yaw32_to_rad,
+    rasterize_voxel_parts, sequence_frame, shp_sprite_offset, voxel_display_yaw, yaw32_to_rad,
 };
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -41,7 +40,10 @@ impl LandingClip {
         };
         let body = count - shadow;
         let start = field("Start").unwrap_or(0);
-        let end = field("End").filter(|&v| v > start).unwrap_or(body).min(body);
+        let end = field("End")
+            .filter(|&v| v > start)
+            .unwrap_or(body)
+            .min(body);
         let rate = field("Rate").filter(|&v| v > 0).unwrap_or(900);
         if end <= start {
             return None;
@@ -63,7 +65,11 @@ impl LandingClip {
         if stage >= u32::from(self.frames) {
             return None;
         }
-        let index = if deployed { stage } else { u32::from(self.frames) - 1 - stage };
+        let index = if deployed {
+            stage
+        } else {
+            u32::from(self.frames) - 1 - stage
+        };
         Some(self.start + index as usize)
     }
 
@@ -121,7 +127,9 @@ impl Art {
         let deployment = if let Some(cached) = self.deployments.get(tid) {
             Rc::clone(cached)
         } else {
-            let animation = self.rules.get(tid, "DeployingAnim")
+            let animation = self
+                .rules
+                .get(tid, "DeployingAnim")
                 .and_then(|name| LandingClip::load(lib, &self.art_ini, name.trim()));
             let deployment = Rc::new(Deployment {
                 animation,
@@ -130,22 +138,41 @@ impl Art {
             self.deployments.insert(tid.into(), Rc::clone(&deployment));
             deployment
         };
-        let model = if deployed { deployment.stationary.as_deref().unwrap_or(tid) } else { tid };
+        let model = if deployed {
+            deployment.stationary.as_deref().unwrap_or(tid)
+        } else {
+            tid
+        };
         if let Some(clip) = &deployment.animation
             && let Some(frame) = clip.frame(deployed, elapsed)
         {
             self.key_buf.clear();
-            let _ = write!(self.key_buf, "{tid}|landing|{}|{frame}", pose.owner.sprite_key());
+            let _ = write!(
+                self.key_buf,
+                "{tid}|landing|{}|{frame}",
+                pose.owner.sprite_key()
+            );
             let attached = elapsed >= clip.handoff(deployed);
             if attached {
-                let _ = write!(self.key_buf, "|{model}|{}|{:?}|{:?}|{}", pose.facing,
-                    pose.chassis_yaw32, pose.turret_yaw32, if deployed { 0 } else { pose.frame });
+                let _ = write!(
+                    self.key_buf,
+                    "|{model}|{}|{:?}|{:?}|{}",
+                    pose.facing,
+                    pose.chassis_yaw32,
+                    pose.turret_yaw32,
+                    if deployed { 0 } else { pose.frame }
+                );
             }
             if !self.cache.contains_key(&self.key_buf) {
                 let team = pose.owner.paint(self);
                 // Deployment SHPs are centered on the map anchor like infantry.
                 if let Some(mut sprite) = self.raster_shp(
-                    lib, &clip.name, frame, clip.shadow, team, ShpAnchor::Infantry,
+                    lib,
+                    &clip.name,
+                    frame,
+                    clip.shadow,
+                    team,
+                    ShpAnchor::Infantry,
                 ) {
                     if attached {
                         let key = self.key_buf.clone();
@@ -237,7 +264,10 @@ impl Art {
                 if !self.cache.contains_key(&self.key_buf) {
                     let plane = rasterize_voxel_parts(
                         &model.parts,
-                        super::VoxelPalette { colors: self.house_palettes.get(team.0)?, pages: self.voxel_pages.as_ref() },
+                        super::VoxelPalette {
+                            colors: self.house_palettes.get(team.0)?,
+                            pages: self.voxel_pages.as_ref(),
+                        },
                         body,
                         rig.mount(turret, rig.settled()),
                         frame,
@@ -279,7 +309,11 @@ impl Art {
                     ShpAnchor::Infantry,
                 )
             }
-            TypeKind::VehicleShp { shp, shadow_start, sheet } => {
+            TypeKind::VehicleShp {
+                shp,
+                shadow_start,
+                sheet,
+            } => {
                 let frame = sheet.frame(pose.facing, true, tick, None);
                 let _ = write!(self.key_buf, "|{frame}");
                 self.flight_sheet_part(
@@ -324,7 +358,12 @@ impl Art {
             }
             let (w, h) = (shp.width.max(1), shp.height.max(1));
             let mut image = Image::new(w, h, Vec::new());
-            blit_frame_indices(&mut image, &fr, self.palette.as_ref()?, super::FrameKind::Shadow);
+            blit_frame_indices(
+                &mut image,
+                &fr,
+                self.palette.as_ref()?,
+                super::FrameKind::Shadow,
+            );
             image.shp_bottom = Some(fr.y + fr.height as i32);
             let (ox, oy) = shp_sprite_offset(anchor, w, h);
             Some(CachedSprite {
@@ -347,15 +386,28 @@ mod tests {
 
     #[test]
     fn deployment_excludes_the_shadow_row_and_releases_early_in_reverse() {
-        let art = Ini::parse(b"[Fold]\nRate=100\nShadow=yes\n[Alt]\nRate=950\nStart=3\nEnd=5").unwrap();
+        let art =
+            Ini::parse(b"[Fold]\nRate=100\nShadow=yes\n[Alt]\nRate=950\nStart=3\nEnd=5").unwrap();
         let clip = LandingClip::sequence(&art, "Fold", "fold.shp".into(), 22).unwrap();
         assert_eq!((clip.shadow, clip.frames, clip.frame_ticks), (11, 11, 9));
-        for (age, frame) in [(0, Some(0)), (8, Some(0)), (9, Some(1)),
-                             (90, Some(10)), (98, Some(10)), (99, None)] {
+        for (age, frame) in [
+            (0, Some(0)),
+            (8, Some(0)),
+            (9, Some(1)),
+            (90, Some(10)),
+            (98, Some(10)),
+            (99, None),
+        ] {
             assert_eq!(clip.frame(true, age), frame);
         }
-        for (age, frame) in [(0, Some(10)), (9, Some(9)), (80, Some(2)), (81, Some(1)),
-                             (82, Some(1)), (83, None)] {
+        for (age, frame) in [
+            (0, Some(10)),
+            (9, Some(9)),
+            (80, Some(2)),
+            (81, Some(1)),
+            (82, Some(1)),
+            (83, None),
+        ] {
             assert_eq!(clip.frame(false, age), frame);
         }
         let alt = LandingClip::sequence(&art, "Alt", "other.shp".into(), 7).unwrap();
@@ -449,9 +501,11 @@ mod tests {
                 // world tick alone must not advance a stationary pose.
                 assert!(body == draw(3, false));
                 let mut hover = |phase| {
-                    let frame = art.infantry_flight_frame(&lib, id, pose.facing, false, phase)
+                    let frame = art
+                        .infantry_flight_frame(&lib, id, pose.facing, false, phase)
                         .expect("hover sequence");
-                    let (img, x, y) = art.flight_sprite(&lib, id, 1, 3, pose, Some(frame), false)
+                    let (img, x, y) = art
+                        .flight_sprite(&lib, id, 1, 3, pose, Some(frame), false)
                         .expect("hover image");
                     (img.clone(), x, y)
                 };
@@ -462,9 +516,14 @@ mod tests {
                 assert_eq!(body, draw(1, false), "{id} static body");
             }
             if id == "SCHP" {
-                assert_eq!(Art::deployment_timing(&lib, &art.art_ini, "SCHPDEPL"), Some((11, 9)));
+                assert_eq!(
+                    Art::deployment_timing(&lib, &art.art_ini, "SCHPDEPL"),
+                    Some((11, 9))
+                );
                 let mut landing = |deployed, elapsed| {
-                    let (img, x, y) = art.landed_sprite(&lib, id, pose, (deployed, elapsed)).unwrap();
+                    let (img, x, y) = art
+                        .landed_sprite(&lib, id, pose, (deployed, elapsed))
+                        .unwrap();
                     (img.clone(), x, y)
                 };
                 let open = landing(true, 0);

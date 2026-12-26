@@ -79,7 +79,8 @@ impl Sheet {
         let duration = self.fire as u32 * 2;
         let elapsed = age.saturating_sub(2);
         (elapsed < duration).then_some(Release {
-            tick: tick.saturating_sub(elapsed), duration,
+            tick: tick.saturating_sub(elapsed),
+            duration,
         })
     }
 
@@ -119,7 +120,9 @@ impl Sheet {
         if rate == 0 {
             self.stand_start + row * self.stand_stride
         } else {
-            self.walk_start + row * self.walk + phase.unwrap_or_else(|| tick / rate) as usize % self.walk
+            self.walk_start
+                + row * self.walk
+                + phase.unwrap_or_else(|| tick / rate) as usize % self.walk
         }
     }
 }

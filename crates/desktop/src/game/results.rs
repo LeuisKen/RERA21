@@ -60,7 +60,8 @@ impl Game {
         self.target_lines = super::TargetLines::default();
         self.pointer_icon = crate::cursor::Icon::Arrow;
         if let Some(session) = &self.session {
-            self.hud.announce_defeats(session.skirmish_announced_defeats());
+            self.hud
+                .announce_defeats(session.skirmish_announced_defeats());
         }
     }
 
@@ -83,7 +84,9 @@ impl Game {
             self.body_hit = None;
             self.key_pan = (0, 0);
             self.audio.screen("score");
-            self.results = Some(Results::new(&self.lib, &self.cfg, &self.hud, elapsed, &rows));
+            self.results = Some(Results::new(
+                &self.lib, &self.cfg, &self.hud, elapsed, &rows,
+            ));
         }
         if let Some(results) = &mut self.results {
             results.draw(c, self.hover.unwrap_or((-1, -1)));

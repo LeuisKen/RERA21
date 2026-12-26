@@ -126,9 +126,7 @@ impl ClassicOptions {
         start_count: u8,
     ) -> crate::battle::OpeningRequest {
         let opening = module.opening;
-        let credits = self
-            .credits
-            .unwrap_or(opening.default_credits);
+        let credits = self.credits.unwrap_or(opening.default_credits);
         let unit_count = self
             .unit_count
             .map(|n| opening.clamp_unit_count(n))

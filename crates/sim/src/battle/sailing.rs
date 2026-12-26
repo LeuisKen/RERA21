@@ -36,7 +36,11 @@ impl ShipRules {
 fn drive_payment(throttle: u64, top: u16) -> i32 {
     let product = u128::from(top) * u128::from(throttle);
     let whole = product >> 53;
-    let half = if whole == 0 { 0 } else { 1u128 << whole.ilog2() };
+    let half = if whole == 0 {
+        0
+    } else {
+        1u128 << whole.ilog2()
+    };
     ((product + half) >> 53) as i32
 }
 
@@ -77,7 +81,8 @@ impl Sailing {
     /// Return the speed of this crossing, including a zero-speed first
     /// sample. Retained throttle at rest does not describe a moving target.
     pub(super) fn ground_speed(self, top: u16) -> Option<u16> {
-        self.underway().then(|| drive_payment(self.throttle, top).clamp(0, i32::from(u16::MAX)) as u16)
+        self.underway()
+            .then(|| drive_payment(self.throttle, top).clamp(0, i32::from(u16::MAX)) as u16)
     }
 
     /// Reserving a track can precede the first positive movement payment.
@@ -117,14 +122,26 @@ impl Sailing {
                 u64::try_from((raw + 500_000) / 1_000_000).unwrap_or(u64::MAX)
             };
             let limit = u128::from(self.limit_permille) * u128::from(DRIVE_FULL) / 1000;
-            (fraction(rules.acceleration_ppm, 1), fraction(rules.braking_ppm, base),
-                limit as u64, MIN_APPROACH)
+            (
+                fraction(rules.acceleration_ppm, 1),
+                fraction(rules.braking_ppm, base),
+                limit as u64,
+                MIN_APPROACH,
+            )
         } else {
             let fraction = |ppm: u32| (u64::from(ppm) * SEA_FULL + 500_000) / 1_000_000;
-            (fraction(rules.acceleration_ppm), fraction(rules.braking_ppm) * u64::from(base),
-                u64::from(self.limit_permille) * SEA_FULL / 1000, (SEA_FULL * 3).div_ceil(10))
+            (
+                fraction(rules.acceleration_ppm),
+                fraction(rules.braking_ppm) * u64::from(base),
+                u64::from(self.limit_permille) * SEA_FULL / 1000,
+                (SEA_FULL * 3).div_ceil(10),
+            )
         };
-        let limit = if mode == Throttle::Coast { limit.min(floor) } else { limit };
+        let limit = if mode == Throttle::Coast {
+            limit.min(floor)
+        } else {
+            limit
+        };
         self.throttle = if !rules.accelerates {
             limit
         } else if mode == Throttle::Approach {
@@ -162,7 +179,9 @@ impl Sailing {
         }
         // Only the untravelled part of the next interval is interpolated.
         // A terminal point requires full payment, even across a short gap.
-        if self.balance > 0 && let Some(point) = self.sample_distance(diagonal) {
+        if self.balance > 0
+            && let Some(point) = self.sample_distance(diagonal)
+        {
             self.distance += (i32::from(point - self.distance) * self.balance / SAMPLE) as u16;
         }
     }
@@ -208,7 +227,10 @@ impl Battle {
     fn ship_step(&self, i: usize) -> (i16, i16) {
         let m = &self.agents[i].motion;
         let u = &self.units[i];
-        ((u.x - i32::from(m.from_x)).signum() as i16, (u.y - i32::from(m.from_y)).signum() as i16)
+        (
+            (u.x - i32::from(m.from_x)).signum() as i16,
+            (u.y - i32::from(m.from_y)).signum() as i16,
+        )
     }
 
     fn ship_in_approach(&self, i: usize, offset: (i16, i16), range: u32) -> bool {
@@ -218,7 +240,8 @@ impl Battle {
         let u = &self.units[i];
         let goal = match self.agents[i].order {
             Order::Move { x, y } => (x, y),
-            Order::Attack { target } | Order::Repair { target } => self.index_of(target)
+            Order::Attack { target } | Order::Repair { target } => self
+                .index_of(target)
                 .map_or((u.x, u.y), |t| (self.units[t].x, self.units[t].y)),
             _ => (u.x, u.y),
         };
@@ -229,7 +252,9 @@ impl Battle {
             return false;
         }
         let z = self.floor_at_offset(i, offset).0;
-        let end = self.terrain_grid().and_then(|g| g.get(goal.0, goal.1))
+        let end = self
+            .terrain_grid()
+            .and_then(|g| g.get(goal.0, goal.1))
             .map_or(z, |cell| cell.surface_z(false, 0, 0));
         let dz = u64::from(z.abs_diff(end));
         (dx * dx).saturating_add(dy * dy).saturating_add(dz * dz) < r * r
@@ -237,7 +262,9 @@ impl Battle {
 
     fn ship_tick(&self, i: usize, mut sail: Sailing) -> Sailing {
         let a = &self.agents[i];
-        let Some(rules) = a.naval.ship else { return Sailing::default() };
+        let Some(rules) = a.naval.ship else {
+            return Sailing::default();
+        };
         let step = self.ship_step(i);
         let raw = a.spec.map_or(0, |s| s.speed);
         let base = (raw.min(100) * 256 / 100).min(255);
@@ -309,7 +336,11 @@ impl Battle {
             a.motion.sail = if matches!(a.order, Order::Move { .. })
                 && a.body.is_some_and(|body| body.turning && !body.scripted)
             {
-                Sailing { phase: Phase::Turning, throttle: previous.throttle, ..Sailing::default() }
+                Sailing {
+                    phase: Phase::Turning,
+                    throttle: previous.throttle,
+                    ..Sailing::default()
+                }
             } else {
                 Sailing::default()
             };
@@ -323,16 +354,24 @@ impl Battle {
         // At rest the worker retains its final throttle, even if the player
         // cancelled the route. Only the completed track loses its credit.
         if sail.phase == Phase::Handoff
-            && a.worker && a.mobility != MOBILITY_WATER
+            && a.worker
+            && a.mobility != MOBILITY_WATER
             && (!a.motion.track.bending() || a.motion.track.exiting())
             && (matches!(a.order, Order::Idle)
                 || matches!(a.order, Order::Move { x, y } if (x, y) == (self.units[i].x, self.units[i].y)))
         {
-            sail = Sailing { throttle: sail.throttle, ..Sailing::default() };
+            sail = Sailing {
+                throttle: sail.throttle,
+                ..Sailing::default()
+            };
         }
         a.motion.sail = sail;
         a.move_cooldown = u16::from(sail.underway());
-        a.motion.stride = if sail.underway() { a.motion.stride.saturating_add(1) } else { 0 };
+        a.motion.stride = if sail.underway() {
+            a.motion.stride.saturating_add(1)
+        } else {
+            0
+        };
         sail.underway()
     }
 
@@ -353,14 +392,17 @@ impl Battle {
         }
         let step = self.ship_step(i);
         let bend = self.agents[i].motion.track.bend;
-        Some([sail.offset(step, bend), self.ship_tick(i, sail).offset(step, bend)])
+        Some([
+            sail.offset(step, bend),
+            self.ship_tick(i, sail).offset(step, bend),
+        ])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{NavalProfile, SIDE_PLAYER, Unit, UnitSpec, TARGETS_ALL};
+    use crate::battle::{NavalProfile, SIDE_PLAYER, TARGETS_ALL, Unit, UnitSpec};
     use crate::map::terrain::{Grid, LandKind};
     use alloc::vec;
 
@@ -369,7 +411,14 @@ mod tests {
     }
 
     fn ship_at(facing: u8, x: i32) -> Battle {
-        let vessel = Unit { id: 1, side: SIDE_PLAYER, kind: KIND_TANK, x, y: 2, hp: 100 };
+        let vessel = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x,
+            y: 2,
+            hp: 100,
+        };
         let mut battle = Battle::new(16, 16, vec![vessel], vec![false; 256]);
         battle.set_campaign(true);
         let mut grid = Grid::default();
@@ -381,14 +430,30 @@ mod tests {
         assert!(battle.bind_terrain(grid));
         battle.set_surfaces(vec![true; 256], vec![false; 256]);
         assert!(battle.set_mobility(1, MOBILITY_WATER));
-        assert!(battle.configure(1, UnitSpec {
-            max_hp: 100, targets: TARGETS_ALL, range_256: 3 * 256, damage: 12, rof: 8, speed: 6,
-            armor: 0, verses: [1000; 11], secondary: None,
-        }));
-        assert!(battle.configure_naval(1, NavalProfile {
-            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)), wake_period: 8,
-            naval: true, floats: true, ..NavalProfile::default()
-        }));
+        assert!(battle.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_ALL,
+                range_256: 3 * 256,
+                damage: 12,
+                rof: 8,
+                speed: 6,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(battle.configure_naval(
+            1,
+            NavalProfile {
+                ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+                wake_period: 8,
+                naval: true,
+                floats: true,
+                ..NavalProfile::default()
+            }
+        ));
         assert!(battle.configure_locomotor(1, LocomotorKind::Drive));
         assert!(battle.configure_motion(1, 65));
         assert!(battle.configure_body_turn(1, 5 * 45));
@@ -406,17 +471,38 @@ mod tests {
     }
 
     fn ground_worker_at(x: i32, y: i32) -> Battle {
-        let unit = Unit { id: 1, side: SIDE_PLAYER, kind: KIND_TANK, x, y, hp: 100 };
+        let unit = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x,
+            y,
+            hp: 100,
+        };
         let mut b = Battle::new(16, 16, vec![unit], vec![false; 256]);
         b.set_campaign(true);
         b.set_worker(1, true);
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 100, targets: TARGETS_ALL, range_256: 0, damage: 0, rof: 0, speed: 4,
-            armor: 0, verses: [1000; 11], secondary: None,
-        }));
-        assert!(b.configure_naval(1, NavalProfile {
-            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)), ..NavalProfile::default()
-        }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_ALL,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_naval(
+            1,
+            NavalProfile {
+                ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+                ..NavalProfile::default()
+            }
+        ));
         assert!(b.configure_locomotor(1, LocomotorKind::Drive));
         assert!(b.configure_motion(1, 65));
         assert!(b.configure_body_turn(1, 5 * 45));
@@ -452,7 +538,11 @@ mod tests {
     #[test]
     fn braking_quantizes_the_product_after_the_per_tick_subtraction() {
         let rules = ShipRules::new(true, 30_000, 2_000, 500);
-        let mut s = Sailing { limit_permille: 1000, throttle: DRIVE_FULL, ..Sailing::default() };
+        let mut s = Sailing {
+            limit_permille: 1000,
+            throttle: DRIVE_FULL,
+            ..Sailing::default()
+        };
         for expected in [9, 9, 9, 9, 9, 8, 8, 8, 8, 7] {
             s.balance = 0;
             s.pay(rules, 10, 10, Throttle::Approach, true);
@@ -460,7 +550,13 @@ mod tests {
         }
         s.limit_permille = u16::MAX;
         s.balance = 0;
-        s.pay(ShipRules::new(false, 0, 0, 0), 255, u16::MAX, Throttle::Cruise, true);
+        s.pay(
+            ShipRules::new(false, 0, 0, 0),
+            255,
+            u16::MAX,
+            Throttle::Cruise,
+            true,
+        );
         assert_eq!(s.balance, 65_535_i64.pow(2).div_euclid(1000) as i32);
     }
 
@@ -478,21 +574,39 @@ mod tests {
             b.move_to(&[1], 6, 7);
             let mut tick = 0;
             for (at, dx, dy) in [
-                (1, 0, 4), (26, 0, 268), (43, 0, 535), (52, 2, 672),
-                (57, 23, 743), (58, 29, 757), (59, 36, 772), (63, 64, 823),
-                (64, 73, 838), (73, 157, 925), (86, 247, 1015), (87, 248, 1016),
+                (1, 0, 4),
+                (26, 0, 268),
+                (43, 0, 535),
+                (52, 2, 672),
+                (57, 23, 743),
+                (58, 29, 757),
+                (59, 36, 772),
+                (63, 64, 823),
+                (64, 73, 838),
+                (73, 157, 925),
+                (86, 247, 1015),
+                (87, 248, 1016),
                 (88, 256, 1024),
             ] {
-                while tick < at { b.tick(); tick += 1; }
+                while tick < at {
+                    b.tick();
+                    tick += 1;
+                }
                 let ([x, y, _], _) = b.surface_position(1).unwrap();
-                assert_eq!((x - 5 * 256, y - 2 * 256), (dx, dy), "tick {at}, grid {detailed}");
+                assert_eq!(
+                    (x - 5 * 256, y - 2 * 256),
+                    (dx, dy),
+                    "tick {at}, grid {detailed}"
+                );
                 if at == 58 {
                     assert!(b.agents[0].motion.track.exiting());
                     assert_eq!(b.agents[0].body.unwrap().yaw32, 180 * 32 + 12 * 45);
                 }
             }
             assert!(!b.agents[0].motion.track.bending());
-            for _ in 0..70 { b.tick(); }
+            for _ in 0..70 {
+                b.tick();
+            }
             assert_eq!(b.surface_position(1).unwrap().0, [6 * 256, 7 * 256, 0]);
         }
     }
@@ -532,10 +646,14 @@ mod tests {
         assert!(b.seed_body_yaw(1, 128));
         b.agents[0].motion.sail.throttle = MIN_APPROACH;
         b.move_to(&[1], 6, 7);
-        for _ in 0..50 { b.tick(); }
+        for _ in 0..50 {
+            b.tick();
+        }
         b.stop(&[1]);
         assert!(b.agents[0].motion.track.bending());
-        for _ in 0..150 { b.tick(); }
+        for _ in 0..150 {
+            b.tick();
+        }
         assert_eq!(b.surface_position(1).unwrap().0, [6 * 256, 6 * 256, 0]);
         assert!(!b.agents[0].motion.track.bending());
         assert!(b.order_idle(1));
@@ -547,7 +665,9 @@ mod tests {
         assert!(b.seed_body_yaw(1, 128));
         b.agents[0].motion.sail.throttle = MIN_APPROACH;
         b.move_to(&[1], 6, 7);
-        for _ in 0..50 { b.tick(); }
+        for _ in 0..50 {
+            b.tick();
+        }
         assert!(b.agents[0].motion.track.bending());
         b.move_to(&[1], 10, 6);
         for _ in 0..150 {
@@ -561,7 +681,9 @@ mod tests {
     fn ground_worker_keeps_throttle_but_not_track_credit_while_working() {
         let mut b = ground_worker();
         b.move_to(&[1], 4, 2);
-        for _ in 0..180 { b.tick(); }
+        for _ in 0..180 {
+            b.tick();
+        }
         let stopped = b.agents[0].motion.sail;
         assert_eq!(stopped.phase, Phase::Idle);
         assert_eq!(stopped.throttle, MIN_APPROACH);
@@ -573,9 +695,13 @@ mod tests {
 
         let mut interrupted = ground_worker();
         interrupted.move_to(&[1], 4, 2);
-        for _ in 0..15 { interrupted.tick(); }
+        for _ in 0..15 {
+            interrupted.tick();
+        }
         interrupted.stop(&[1]);
-        for _ in 0..100 { interrupted.tick(); }
+        for _ in 0..100 {
+            interrupted.tick();
+        }
         let coast = interrupted.agents[0].motion.sail;
         assert_eq!(coast.throttle, MIN_APPROACH);
         assert_eq!(coast.phase, Phase::Idle);
@@ -587,7 +713,9 @@ mod tests {
     fn recall_takes_over_after_coasting_and_restarts_from_rest() {
         let mut b = ground_worker();
         b.move_to(&[1], 4, 2);
-        for _ in 0..15 { b.tick(); }
+        for _ in 0..15 {
+            b.tick();
+        }
         b.stop(&[1]);
         assert!(b.worker_in_transit(1));
         let throttle = b.agents[0].motion.sail.throttle;
@@ -595,7 +723,9 @@ mod tests {
         b.finish_worker_drive_for_recall(1);
         assert_eq!(b.agents[0].motion.sail.throttle, throttle);
         for _ in 0..100 {
-            if !b.worker_in_transit(1) { break; }
+            if !b.worker_in_transit(1) {
+                break;
+            }
             b.tick();
         }
         assert_eq!(displacement(&b), (256, 0));
@@ -614,13 +744,17 @@ mod tests {
     fn cancelled_drive_accelerates_to_approach_speed_without_skipping_samples() {
         let mut b = ground_worker();
         b.move_to(&[1], 4, 2);
-        for _ in 0..3 { b.tick(); }
+        for _ in 0..3 {
+            b.tick();
+        }
         b.stop(&[1]);
         for (step, x) in [1, 3, 6, 9, 11, 14].into_iter().enumerate() {
             b.tick();
             assert_eq!(displacement(&b), (x, 0), "coasting step {step}");
         }
-        for _ in 9..62 { b.tick(); }
+        for _ in 9..62 {
+            b.tick();
+        }
         assert_eq!(displacement(&b), (253, 0));
         b.tick();
         assert_eq!(displacement(&b), (256, 0));
@@ -670,7 +804,16 @@ mod tests {
         let mut b = ground_worker();
         b.move_to(&[1], 4, 2);
         let mut tick = 0;
-        for (at, x) in [(3, 0), (4, 1), (5, 3), (6, 6), (7, 9), (8, 11), (9, 14), (117, 512)] {
+        for (at, x) in [
+            (3, 0),
+            (4, 1),
+            (5, 3),
+            (6, 6),
+            (7, 9),
+            (8, 11),
+            (9, 14),
+            (117, 512),
+        ] {
             while tick < at {
                 b.tick();
                 tick += 1;
@@ -704,11 +847,32 @@ mod tests {
         b.move_to(&[1], 13, 2);
         let mut tick = 0;
         for (at, x) in [
-            (1, 0), (25, 0), (26, 0), (27, 0), (28, 1), (29, 3), (30, 7),
-            (37, 45), (47, 161), (52, 246), (53, 265), (58, 373),
-            (64, 509), (65, 538), (75, 765), (76, 797), (97, 1292),
-            (140, 2301), (141, 2329), (142, 2351), (154, 2557), (160, 2622),
-            (183, 2770), (191, 2813), (192, 2816), (200, 2816),
+            (1, 0),
+            (25, 0),
+            (26, 0),
+            (27, 0),
+            (28, 1),
+            (29, 3),
+            (30, 7),
+            (37, 45),
+            (47, 161),
+            (52, 246),
+            (53, 265),
+            (58, 373),
+            (64, 509),
+            (65, 538),
+            (75, 765),
+            (76, 797),
+            (97, 1292),
+            (140, 2301),
+            (141, 2329),
+            (142, 2351),
+            (154, 2557),
+            (160, 2622),
+            (183, 2770),
+            (191, 2813),
+            (192, 2816),
+            (200, 2816),
         ] {
             while tick < at {
                 b.tick();
@@ -727,7 +891,11 @@ mod tests {
 
     #[test]
     fn diagonal_midpoint_stays_on_departure_side_and_final_payment_can_leave_debt() {
-        let mut s = Sailing { phase: Phase::Crossing, limit_permille: 1000, ..Sailing::default() };
+        let mut s = Sailing {
+            phase: Phase::Crossing,
+            limit_permille: 1000,
+            ..Sailing::default()
+        };
         let fixed = ShipRules::new(false, 0, 0, 0);
         s.pay(fixed, 15, 16 * 7 + 1, Throttle::Cruise, false);
         s.advance_line(true);
@@ -761,12 +929,20 @@ mod tests {
         assert!(b.place_deck_flight(Unit { id: 2, ..hull }, 1));
         assert_eq!((b.units[1].x, b.units[1].y), (2, 2));
         assert!(b.bind_sortie(2, 1));
-        assert!(b.start_deck_flight(2, crate::battle::FixedWingProfile {
-            attitude: Default::default(),
-            speed: 12, turn_step32: 135, flight_level: 1500,
-            initial_ammo: 0, ammo: 0, reload_ticks: 0,
-            slowdown_distance: 500, attack_rate_ticks: 14,
-        }));
+        assert!(b.start_deck_flight(
+            2,
+            crate::battle::FixedWingProfile {
+                attitude: Default::default(),
+                speed: 12,
+                turn_step32: 135,
+                flight_level: 1500,
+                initial_ammo: 0,
+                ammo: 0,
+                reload_ticks: 0,
+                slowdown_distance: 500,
+                attack_rate_ticks: 14,
+            }
+        ));
         assert_eq!(b.surface_position(2), b.surface_position(1));
         let launch = b.body_yaw32(1).unwrap();
         b.assemble_deck_flight(2);
@@ -806,9 +982,18 @@ mod tests {
         b.move_to(&[1], 11, 2);
         let mut elapsed = 0;
         for (at, x) in [
-            (12, 45), (27, 246), (28, 256), (29, 256), (52, 256),
-            (53, 236), (54, 216), (55, 195), (76, -296), (118, -911),
-            (137, -1021), (138, -1024),
+            (12, 45),
+            (27, 246),
+            (28, 256),
+            (29, 256),
+            (52, 256),
+            (53, 236),
+            (54, 216),
+            (55, 195),
+            (76, -296),
+            (118, -911),
+            (137, -1021),
+            (138, -1024),
         ] {
             while elapsed < at {
                 b.tick();
@@ -826,9 +1011,13 @@ mod tests {
     fn stopping_during_a_rolling_turn_cancels_the_retained_speed() {
         let mut b = ship_at(64, 6);
         b.move_to(&[1], 11, 2);
-        for _ in 0..12 { b.tick(); }
+        for _ in 0..12 {
+            b.tick();
+        }
         b.move_to(&[1], 2, 2);
-        for _ in 0..23 { b.tick(); }
+        for _ in 0..23 {
+            b.tick();
+        }
         let sail = b.agents[0].motion.sail;
         assert_eq!(sail.phase, Phase::Turning);
         assert!(sail.throttle > 0);
@@ -844,7 +1033,9 @@ mod tests {
     fn retargeting_before_launch_finishes_both_turns_without_gaining_speed() {
         let mut b = ship_at(192, 6);
         b.move_to(&[1], 11, 2);
-        for _ in 0..16 { b.tick(); }
+        for _ in 0..16 {
+            b.tick();
+        }
         b.move_to(&[1], 2, 2);
         for _ in 16..52 {
             b.tick();
@@ -892,7 +1083,9 @@ mod tests {
     fn hover_retarget_does_not_spend_the_current_stride_twice() {
         let mut b = hover_transport(0);
         b.move_to(&[1], 9, 9);
-        for _ in 0..30 { b.tick(); }
+        for _ in 0..30 {
+            b.tick();
+        }
         let before = displacement(&b);
         b.stop(&[1]);
         assert!(!b.script_move_settled(1));

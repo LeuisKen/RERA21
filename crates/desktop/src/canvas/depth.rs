@@ -549,21 +549,26 @@ impl Walls {
             // Shadows are part of the cached image, so even level water
             // needs a visit. Consecutive hidden pixels share one mask run.
             let h = img.h.min((bottom - y) as usize);
-            surface.visit((img.w, h), (x, y), i32::from(i16::MIN), |row, first, samples| {
-                let depth = -row - upright.at(row);
-                let mut start = None;
-                for (index, &sample) in samples.iter().enumerate() {
-                    let byte = 4 * (first + index);
-                    if i32::from(sample) >= depth || img.pixels[byte + 3] <= SHADOW_A {
-                        start.get_or_insert(byte);
-                    } else if let Some(a) = start.take() {
-                        mask.hide(a, byte);
+            surface.visit(
+                (img.w, h),
+                (x, y),
+                i32::from(i16::MIN),
+                |row, first, samples| {
+                    let depth = -row - upright.at(row);
+                    let mut start = None;
+                    for (index, &sample) in samples.iter().enumerate() {
+                        let byte = 4 * (first + index);
+                        if i32::from(sample) >= depth || img.pixels[byte + 3] <= SHADOW_A {
+                            start.get_or_insert(byte);
+                        } else if let Some(a) = start.take() {
+                            mask.hide(a, byte);
+                        }
                     }
-                }
-                if let Some(a) = start {
-                    mask.hide(a, 4 * (first + samples.len()));
-                }
-            });
+                    if let Some(a) = start {
+                        mask.hide(a, 4 * (first + samples.len()));
+                    }
+                },
+            );
         }
         for row in (bottom - y) as usize..img.h {
             mask.hide(4 * row * img.w, 4 * (row + 1) * img.w);

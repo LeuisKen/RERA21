@@ -24,7 +24,10 @@ impl MatchTime {
     }
 
     pub(super) fn restored(quanta: u64) -> Self {
-        Self { banked: quanta.into(), ..Self::default() }
+        Self {
+            banked: quanta.into(),
+            ..Self::default()
+        }
     }
 
     pub(super) fn sample(&mut self, now: Instant, running: bool) -> u32 {
@@ -33,7 +36,9 @@ impl MatchTime {
         }
         let origin = *self.origin.get_or_insert(now);
         let current = now.saturating_duration_since(origin).as_millis() / QUANTUM.as_millis();
-        let active = self.running_since.map_or(0, |start| current.saturating_sub(start));
+        let active = self
+            .running_since
+            .map_or(0, |start| current.saturating_sub(start));
         let total = self.banked + active;
         if running {
             self.running_since.get_or_insert(current);
@@ -229,9 +234,15 @@ mod tests {
         let start = pace.origin;
         for ms in 0..=1920 {
             let now = start + Duration::from_millis(ms);
-            if ms == 200 { pace.change_at(5, now); }
-            if ms == 900 { pace.change_at(6, now); }
-            if ms == 1200 { pace.change_at(9, now); }
+            if ms == 200 {
+                pace.change_at(5, now);
+            }
+            if ms == 900 {
+                pace.change_at(6, now);
+            }
+            if ms == 1200 {
+                pace.change_at(9, now);
+            }
             let _ = pace.poll(now, 1);
             assert_eq!(time.sample(now, true), (ms / 960) as u32);
         }

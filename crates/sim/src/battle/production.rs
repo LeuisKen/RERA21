@@ -5,8 +5,8 @@ use crate::economy::ledger::{Entry, Ledger};
 use alloc::vec::Vec;
 
 use super::{
-    Agent, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY, SIDE_PLAYER,
-    Unit, default_hp,
+    Agent, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY, SIDE_PLAYER, Unit,
+    default_hp,
 };
 
 const INITIAL_CREDITS: u64 = 2000;
@@ -231,18 +231,32 @@ impl Battle {
 
     /// Transport creation precedes selecting a map entrance.
     pub fn allocate_unit_report(&mut self) -> u16 {
-        if self.campaign { self.scenario_rng.next_u32() as u16 } else { 0 }
+        if self.campaign {
+            self.scenario_rng.next_u32() as u16
+        } else {
+            0
+        }
     }
 
     pub fn board_airlift(&mut self, count: u32) -> crate::time::BoardingReports {
-        if self.campaign { self.scenario_rng.board(count) } else { Default::default() }
+        if self.campaign {
+            self.scenario_rng.board(count)
+        } else {
+            Default::default()
+        }
     }
 
     pub fn place_airlift(&mut self, unit: Unit, report: u16) -> bool {
         self.place_arrival(unit, super::MOBILITY_FLY, Some(report), None)
     }
 
-    fn place_arrival(&mut self, mut unit: Unit, mode: u8, report: Option<u16>, deck: Option<u32>) -> bool {
+    fn place_arrival(
+        &mut self,
+        mut unit: Unit,
+        mode: u8,
+        report: Option<u16>,
+        deck: Option<u32>,
+    ) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
@@ -260,10 +274,14 @@ impl Battle {
         self.ensure_occupancy();
         let mut agent = agent_with_mobility(mode);
         let (x, y) = if let Some(id) = deck {
-            let Some(i) = self.index_of(id) else { return false };
+            let Some(i) = self.index_of(id) else {
+                return false;
+            };
             let ship = self.units[i];
             let column = Self::deck_cell(self.object_center_256(i));
-            if ship.hp <= 0 || ship.side != unit.side || unit.kind == KIND_BASE
+            if ship.hp <= 0
+                || ship.side != unit.side
+                || unit.kind == KIND_BASE
                 || !self.terrain_passable(column.0, column.1, mode)
             {
                 return false;
@@ -326,20 +344,32 @@ impl Battle {
     }
 
     pub(super) fn spawn_foot_at(
-        &mut self, unit: Unit, mode: u8, slot: u8, bridge: bool, report: Option<u16>,
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        slot: u8,
+        bridge: bool,
+        report: Option<u16>,
     ) -> bool {
         let Unit { id, x, y, .. } = unit;
-        if id == 0 || unit.hp <= 0 || unit.kind != KIND_INFANTRY
+        if id == 0
+            || unit.hp <= 0
+            || unit.kind != KIND_INFANTRY
             || !matches!(mode, super::MOBILITY_LAND | super::MOBILITY_AMPHIBIOUS)
             || self.units.last().is_some_and(|last| last.id >= id)
             || self.passengers().any(|(_, u)| u.id >= id)
         {
             return false;
         }
-        let Some(cell) = self.cell_index(x, y) else { return false };
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
         if bridge {
-            if !self.terrain_grid().is_some_and(|g| g.cells()[cell].has_bridge())
-                || !self.deck_allowed(cell, mode) {
+            if !self
+                .terrain_grid()
+                .is_some_and(|g| g.cells()[cell].has_bridge())
+                || !self.deck_allowed(cell, mode)
+            {
                 return false;
             }
         } else if !self.terrain_passable_at(cell, mode) {
@@ -352,8 +382,11 @@ impl Battle {
             return false;
         }
         if upper {
-            if self.deck_traffic.get(&cell)
-                .is_some_and(|d| d.slots.pick_ground(slot, None).is_none()) {
+            if self
+                .deck_traffic
+                .get(&cell)
+                .is_some_and(|d| d.slots.pick_ground(slot, None).is_none())
+            {
                 return false;
             }
         } else if self.occ_covered.contains_key(&cell) || !self.infantry_sub_free_at(x, y) {
@@ -377,7 +410,12 @@ impl Battle {
     /// Unload once at the actual door position. A walking passenger keeps
     /// its infantry slot and activation serial during the entire descent.
     pub fn release_paratrooper(
-        &mut self, unit: Unit, mode: u8, spot: u8, height: u32, tracked: bool,
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        spot: u8,
+        height: u32,
+        tracked: bool,
         reports: &mut crate::time::BoardingReports,
     ) -> Option<u64> {
         if !self.cell_playable(unit.x, unit.y) {
@@ -409,7 +447,9 @@ impl Battle {
     /// its canopy without creating a replacement on the scheduled landing.
     /// Return true only while this same living unit is still descending.
     pub fn advance_paratrooper(&mut self, id: u32, altitude: u32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         if self.units[i].hp <= 0 || !self.parachuting_at(i) {
             return false;
         }
@@ -431,12 +471,20 @@ impl Battle {
 
     #[inline]
     pub fn parachuting_at(&self, index: usize) -> bool {
-        self.agents.get(index).is_some_and(|a| a.motion.descent.is_some())
+        self.agents
+            .get(index)
+            .is_some_and(|a| a.motion.descent.is_some())
     }
 
     /// A freshly trained infantryman may take the doorway cell of its own producer.
     /// The first ordinary movement step restores the structure's occupancy.
-    pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32, spot: u8) -> bool {
+    pub fn spawn_barracks_infantry(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        producer: u32,
+        spot: u8,
+    ) -> bool {
         let Unit { id, x, y, .. } = unit;
         if !self.reinforce_at(unit, mode, Some(Interior::Barracks(producer)), None) {
             return false;
@@ -465,23 +513,34 @@ impl Battle {
         } else {
             (u.x, u.y)
         };
-        let Some(cell) = self.cell_index(x, y) else { return false };
-        let mark = self.occ_covered.get(&cell).copied().unwrap_or_else(|| self.layer_mark(cell, a.mobility));
-        mark.checked_sub(1).and_then(|n| self.units.get(n as usize))
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
+        let mark = self
+            .occ_covered
+            .get(&cell)
+            .copied()
+            .unwrap_or_else(|| self.layer_mark(cell, a.mobility));
+        mark.checked_sub(1)
+            .and_then(|n| self.units.get(n as usize))
             .is_some_and(|base| base.kind == KIND_BASE && base.hp > 0 && base.side == u.side)
     }
 
     /// Crew leave from a cell inside the sold structure. They occupy a real
     /// infantry slot and walk out, leaving the building's reservation intact.
     pub fn spawn_sale_crew(&mut self, mut unit: Unit, mode: u8, source: u32) -> bool {
-        let Some(site) = self.index_of(source) else { return false };
+        let Some(site) = self.index_of(source) else {
+            return false;
+        };
         if !self.building_up(site) || self.units[site].side != unit.side {
             return false;
         }
         let (w, h) = self.structure_size(source).unwrap_or((1, 1));
         let berth = self.has_refinery_dock(source);
         let cells = (w * h) as u32 - u32::from(berth);
-        if cells == 0 { return false; }
+        if cells == 0 {
+            return false;
+        }
         let mut chosen = self.scenario_rng.range(0..=cells - 1) as i32;
         if berth && chosen >= (h / 2) * w + w - 1 {
             chosen += 1;
@@ -493,7 +552,10 @@ impl Battle {
 
     /// Exclude the collapsing foundation even if culling already freed it.
     pub(super) fn scatter_survivor(
-        &mut self, ui: usize, draw: u8, (left, top, w, h): (i32, i32, i32, i32),
+        &mut self,
+        ui: usize,
+        draw: u8,
+        (left, top, w, h): (i32, i32, i32, i32),
     ) {
         use super::infantry_scatter::Scatter;
         let order = self.scatter_with_roll(ui, draw, |_, x, y| {
@@ -506,13 +568,23 @@ impl Battle {
 
     pub fn scatter_sale_crew(&mut self, id: u32, source: u32) {
         use super::infantry_scatter::Scatter;
-        let (Some(ui), Some(site)) = (self.index_of(id), self.index_of(source)) else { return };
-        if let Some(Scatter::Nearby(x, y) | Scatter::Move(x, y)) = self.undirected_scatter(ui, Some(site)) {
+        let (Some(ui), Some(site)) = (self.index_of(id), self.index_of(source)) else {
+            return;
+        };
+        if let Some(Scatter::Nearby(x, y) | Scatter::Move(x, y)) =
+            self.undirected_scatter(ui, Some(site))
+        {
             self.agents[ui].order = Order::Move { x, y };
         }
     }
 
-    fn reinforce_at(&mut self, unit: Unit, mode: u8, producer: Option<Interior>, report: Option<u16>) -> bool {
+    fn reinforce_at(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        producer: Option<Interior>,
+        report: Option<u16>,
+    ) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
@@ -531,11 +603,18 @@ impl Battle {
             let factory = match origin {
                 Interior::Barracks(id) | Interior::Selling(id) => id,
             };
-            let Some(pi) = self.index_of(factory) else { return false };
-            let Some(c) = self.cell_index(unit.x, unit.y) else { return false };
+            let Some(pi) = self.index_of(factory) else {
+                return false;
+            };
+            let Some(c) = self.cell_index(unit.x, unit.y) else {
+                return false;
+            };
             let base = self.units[pi];
-            if unit.kind != KIND_INFANTRY || mode == super::MOBILITY_FLY
-                || base.side != unit.side || base.hp <= 0 || base.kind != KIND_BASE
+            if unit.kind != KIND_INFANTRY
+                || mode == super::MOBILITY_FLY
+                || base.side != unit.side
+                || base.hp <= 0
+                || base.kind != KIND_BASE
                 || self.building_up(pi) != matches!(origin, Interior::Selling(_))
             {
                 return false;
@@ -655,7 +734,8 @@ impl Battle {
             return Err("invalid_target");
         }
         if self.agents[i].quarters.as_ref().is_some_and(|q| {
-            !q.repairable || !q.click_repairable
+            !q.repairable
+                || !q.click_repairable
                 || (q.undeploys_to_vehicle && self.structure_size(id) == Some((1, 1)))
         }) {
             return Err("invalid_request");
@@ -687,7 +767,9 @@ impl Battle {
     }
 
     pub fn repairing_structure(&self, id: u32) -> bool {
-        self.production.as_ref().is_some_and(|p| p.repairs.binary_search(&id).is_ok())
+        self.production
+            .as_ref()
+            .is_some_and(|p| p.repairs.binary_search(&id).is_ok())
             && self.can_repair_structure(id)
     }
 
@@ -696,7 +778,9 @@ impl Battle {
         self.check_repair(id)?;
         let repairs = &mut self.production.as_mut().unwrap().repairs;
         match repairs.binary_search(&id) {
-            Ok(i) => { repairs.remove(i); }
+            Ok(i) => {
+                repairs.remove(i);
+            }
             Err(i) => repairs.insert(i, id),
         }
         Ok(())
@@ -706,9 +790,13 @@ impl Battle {
         if enabled && !self.can_repair_structure(id) {
             return false;
         }
-        let Some(p) = self.production.as_mut() else { return false };
+        let Some(p) = self.production.as_mut() else {
+            return false;
+        };
         match p.repairs.binary_search(&id) {
-            Ok(i) if !enabled => { p.repairs.remove(i); }
+            Ok(i) if !enabled => {
+                p.repairs.remove(i);
+            }
             Err(i) if enabled => p.repairs.insert(i, id),
             _ => {}
         }
@@ -716,7 +804,9 @@ impl Battle {
     }
 
     pub(super) fn tick_building_repairs(&mut self) {
-        let Some(p) = self.production.as_mut() else { return };
+        let Some(p) = self.production.as_mut() else {
+            return;
+        };
         if p.repairs.is_empty() {
             return;
         }
@@ -724,7 +814,9 @@ impl Battle {
         let rules = self.abilities.globals.repair;
         let due = rules.self_heal_due(self.tick);
         repairs.retain(|&id| {
-            let Ok((i, max)) = self.repair_site(id) else { return false };
+            let Ok((i, max)) = self.repair_site(id) else {
+                return false;
+            };
             if rules.repair_step == 0 || rules.self_heal_period == 0 {
                 return false;
             }
@@ -1420,11 +1512,14 @@ mod tests {
             ..Default::default()
         };
         b.units[0].hp = 787;
-        assert!(b.configure_abilities(1, crate::battle::UnitAbilityBind {
-            cost: 2000,
-            purchase: 400,
-            ..Default::default()
-        }));
+        assert!(b.configure_abilities(
+            1,
+            crate::battle::UnitAbilityBind {
+                cost: 2000,
+                purchase: 400,
+                ..Default::default()
+            }
+        ));
         b
     }
 
@@ -1507,10 +1602,13 @@ mod tests {
             let i = b.index_of(id).unwrap();
             b.units[i].side = SIDE_PLAYER;
             b.units[i].hp = 100;
-            assert!(b.configure_abilities(id, crate::battle::UnitAbilityBind {
-                cost: 1399,
-                ..Default::default()
-            }));
+            assert!(b.configure_abilities(
+                id,
+                crate::battle::UnitAbilityBind {
+                    cost: 1399,
+                    ..Default::default()
+                }
+            ));
             assert!(b.set_auto_repair(id, true));
         }
         // 1399 / (800 / 8) = 13. Then 15% of 13 costs one credit.
@@ -1523,11 +1621,27 @@ mod tests {
 
     #[test]
     fn reinforcement_above_four_thousand_obeys_occupancy() {
-        let units = (0..4096).map(|id| u(id + 1, SIDE_PLAYER, KIND_TANK, (id % 64) as i32, (id / 64) as i32)).collect();
+        let units = (0..4096)
+            .map(|id| {
+                u(
+                    id + 1,
+                    SIDE_PLAYER,
+                    KIND_TANK,
+                    (id % 64) as i32,
+                    (id / 64) as i32,
+                )
+            })
+            .collect();
         let mut b = Battle::new(65, 64, units, open_map(65, 64));
-        assert!(b.reinforce_as(u(4097, SIDE_PLAYER, KIND_TANK, 64, 0), crate::battle::MOBILITY_LAND));
+        assert!(b.reinforce_as(
+            u(4097, SIDE_PLAYER, KIND_TANK, 64, 0),
+            crate::battle::MOBILITY_LAND
+        ));
         assert_eq!(b.units().len(), 4097);
-        assert!(!b.reinforce_as(u(4097, SIDE_PLAYER, KIND_TANK, 64, 1), crate::battle::MOBILITY_LAND));
+        assert!(!b.reinforce_as(
+            u(4097, SIDE_PLAYER, KIND_TANK, 64, 1),
+            crate::battle::MOBILITY_LAND
+        ));
     }
 
     #[test]

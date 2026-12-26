@@ -11,11 +11,11 @@ pub(crate) mod radar;
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use radar::Radar;
-use rera21_match::battle::MapView;
 use rera21_assets::ini::{Ini, TileSet};
 use rera21_assets::map::{Map, MapTile};
 use rera21_assets::pal::Palette;
 use rera21_assets::tmp::{Tile as TmpTile, Tmp};
+use rera21_match::battle::MapView;
 use std::collections::HashMap;
 
 const HALF_W: i32 = 30;
@@ -92,7 +92,13 @@ pub(crate) struct GroundFrame {
 }
 
 impl GroundFrame {
-    pub(crate) fn paint(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), light: crate::lighting::FrameLight<'_>) {
+    pub(crate) fn paint(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        light: crate::lighting::FrameLight<'_>,
+    ) {
         let key = light.key();
         let relight = self.lighting != key;
         self.lighting = key;
@@ -140,7 +146,13 @@ impl GroundFrame {
             // Render only tiles intersecting an exposed edge, then overwrite
             // the retained rectangle to avoid double blending clipped edges.
             surface.scroll(dx, dy);
-            land.draw(c, cam, Some((left, top, right, bottom)), light, Some(surface));
+            land.draw(
+                c,
+                cam,
+                Some((left, top, right, bottom)),
+                light,
+                Some(surface),
+            );
 
             // Scroll the origin, leaving retained texels in place. Split once
             // at the wrap point, then update only the newly exposed margins.
@@ -156,8 +168,8 @@ impl GroundFrame {
                     let row = offset / stride;
                     let x = offset % stride;
                     let n = (stride - x).min(dst.len() - at);
-                    let target = &mut dst[at..at+n];
-                    let cache = &mut src[at..at+n];
+                    let target = &mut dst[at..at + n];
+                    let cache = &mut src[at..at + n];
                     if (top as usize..bottom as usize).contains(&row) {
                         let l = (left as usize * 4).saturating_sub(x).min(n);
                         let r = (right as usize * 4).saturating_sub(x).min(n);
@@ -216,8 +228,11 @@ impl Terrain {
         let ini_bytes = lib.read(theater.ini)?;
         let ini = Ini::parse(&ini_bytes).map_err(|e| format!("{}: {e}", theater.ini))?;
         let sets = ini.tile_sets();
-        let bridge_set = ini.get("General","BridgeSet").and_then(|v| v.trim().parse::<usize>().ok())
-            .and_then(|i|sets.get(i)).or_else(|| sets.iter().find(|s|s.name.eq_ignore_ascii_case("Bridges")));
+        let bridge_set = ini
+            .get("General", "BridgeSet")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i| sets.get(i))
+            .or_else(|| sets.iter().find(|s| s.name.eq_ignore_ascii_case("Bridges")));
         if sets.is_empty() {
             return Err(format!("{}: no tile sets", theater.ini));
         }
@@ -233,8 +248,11 @@ impl Terrain {
         let mut missing: u32 = 0;
         let mut max_z: u8 = 0;
 
-        let clear_tile = ini.get("General", "ClearTile").and_then(|v| v.trim().parse::<usize>().ok())
-            .and_then(|i| sets.get(i)).map_or(0, |set| set.first);
+        let clear_tile = ini
+            .get("General", "ClearTile")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i| sets.get(i))
+            .map_or(0, |set| set.first);
         let mut pictured: HashMap<(usize, usize), bool> = HashMap::new();
 
         for tile in &map.tiles {
@@ -248,7 +266,11 @@ impl Terrain {
             };
             // A cell whose tile has no picture is plain clear ground at its own
             // height, for movement and building as well as on screen.
-            let clear = MapTile { index: clear_tile, sub: 0, ..*tile };
+            let clear = MapTile {
+                index: clear_tile,
+                sub: 0,
+                ..*tile
+            };
             let tile = if has_picture { tile } else { &clear };
             let set = find_set(&sets, tile.index).ok_or_else(|| {
                 format!(
@@ -290,7 +312,10 @@ impl Terrain {
             let mut choice = 0;
             if variants.len() > 1 {
                 let root = cached_tmp(lib, &mut tmp_cache, &variants[0])?;
-                let breakable = root.tiles.get(tile.sub).and_then(Option::as_ref)
+                let breakable = root
+                    .tiles
+                    .get(tile.sub)
+                    .and_then(Option::as_ref)
                     .is_some_and(|t| t.breakable);
                 if !breakable {
                     let blocks = (root.width, root.height);
@@ -323,7 +348,8 @@ impl Terrain {
                 .saturating_mul(1024)
                 .saturating_add(i32::from(tile.z));
             let cell = Cell {
-                bridge_column: bridge_set.is_some_and(|b| b.first == set.first) && (7..=16).contains(&tile_number),
+                bridge_column: bridge_set.is_some_and(|b| b.first == set.first)
+                    && (7..=16).contains(&tile_number),
                 morphable: set.morphable,
                 allow_tiberium: set.allow_tiberium,
                 rx: tile.rx,
@@ -392,37 +418,52 @@ impl Terrain {
     /// Apply the configured cliff-back rule to the surface used by both
     /// placement and path finding. The original tile art remains intact.
     pub(crate) fn apply_cliff_back(&mut self, mode: u8) {
-        if mode != 2 { return; }
-        const PROBES: [(i32, i32); 6] = [(0,-1),(-1,0),(2,2),(1,1),(-1,1),(1,-1)];
+        if mode != 2 {
+            return;
+        }
+        const PROBES: [(i32, i32); 6] = [(0, -1), (-1, 0), (2, 2), (1, 1), (-1, 1), (1, -1)];
         for i in 0..self.cells.len() {
             let cell = &self.cells[i];
-            if matches!(cell.terrain, 0..=4 | 9 | 10 | 13) && PROBES.iter().any(|&(dx,dy)| {
-                self.z_at(cell.rx + dx,cell.ry + dy).saturating_sub(cell.z) >= 4
-            }) {
+            if matches!(cell.terrain, 0..=4 | 9 | 10 | 13)
+                && PROBES.iter().any(|&(dx, dy)| {
+                    self.z_at(cell.rx + dx, cell.ry + dy).saturating_sub(cell.z) >= 4
+                })
+            {
                 self.cells[i].terrain = TERRAIN_ROCK1;
             }
         }
     }
 
-    pub(crate) fn terrain_byte(&self, x:i32, y:i32) -> u8 {
-        self.by_cell.get(&(x,y)).map_or(0, |&i| self.cells[i].terrain)
+    pub(crate) fn terrain_byte(&self, x: i32, y: i32) -> u8 {
+        self.by_cell
+            .get(&(x, y))
+            .map_or(0, |&i| self.cells[i].terrain)
     }
 
     pub(crate) fn faces_bridge_column(&self, x: i32, y: i32) -> bool {
-        [(x+1,y),(x,y+1),(x+1,y+1)].iter().any(|p| self.by_cell.get(p).is_some_and(|&i| self.cells[i].bridge_column))
+        [(x + 1, y), (x, y + 1), (x + 1, y + 1)].iter().any(|p| {
+            self.by_cell
+                .get(p)
+                .is_some_and(|&i| self.cells[i].bridge_column)
+        })
     }
 
     pub(crate) fn ramp_at(&self, x: i32, y: i32) -> u8 {
         self.by_cell.get(&(x, y)).map_or(0, |&i| self.cells[i].ramp)
     }
 
-    pub(crate) fn ramps(&self) -> Vec<(i32,i32,u8)> {
-        self.cells.iter().filter(|c| c.ramp != 0).map(|c| (c.rx,c.ry,c.ramp)).collect()
+    pub(crate) fn ramps(&self) -> Vec<(i32, i32, u8)> {
+        self.cells
+            .iter()
+            .filter(|c| c.ramp != 0)
+            .map(|c| (c.rx, c.ry, c.ramp))
+            .collect()
     }
 
-    pub(crate) fn rise(&self, x:i32, y:i32, dx:i32, dy:i32) -> i32 {
-        self.by_cell.get(&(x,y)).map_or(0,|&i|
-            rera21_match::battle::ramp_rise(self.cells[i].ramp,dx,dy))
+    pub(crate) fn rise(&self, x: i32, y: i32, dx: i32, dy: i32) -> i32 {
+        self.by_cell.get(&(x, y)).map_or(0, |&i| {
+            rera21_match::battle::ramp_rise(self.cells[i].ramp, dx, dy)
+        })
     }
 
     /// Centre of the cell at its base level, and the pixel lift of its top,
@@ -476,10 +517,16 @@ impl Terrain {
                 let level = baseline + i32::from(self.cells[index].z) * HALF_H;
                 let deck = level + DECK * HALF_H;
                 if (first..=row).contains(&deck) && bridge(x, y) == Some(DECK as u8) {
-                    return Some(SurfaceCell { xy: (x, y), lift: DECK as u8 });
+                    return Some(SurfaceCell {
+                        xy: (x, y),
+                        lift: DECK as u8,
+                    });
                 }
                 if first <= level {
-                    return Some(SurfaceCell { xy: (x, y), lift: 0 });
+                    return Some(SurfaceCell {
+                        xy: (x, y),
+                        lift: 0,
+                    });
                 }
             }
             row = first - 1;
@@ -494,8 +541,8 @@ impl Terrain {
 
     /// A bridge and the ground below it share a map cell.
     pub(crate) fn world_lifted(&self, x: i32, y: i32, lift: u8) -> (i32, i32) {
-        let (wx,wy) = world_point(x, y, i32::from(self.z_at(x, y)) + i32::from(lift));
-        (wx,wy - (self.rise(x,y,0,0)*HALF_H+52)/104)
+        let (wx, wy) = world_point(x, y, i32::from(self.z_at(x, y)) + i32::from(lift));
+        (wx, wy - (self.rise(x, y, 0, 0) * HALF_H + 52) / 104)
     }
 
     /// Inverse pick in world pixels → cell, or `None`.
@@ -503,7 +550,12 @@ impl Terrain {
         self.pick_where(wx, wy, |_, _| true)
     }
 
-    fn pick_where(&self, wx: i32, wy: i32, accept: impl Fn(i32, i32) -> bool) -> Option<(i32, i32)> {
+    fn pick_where(
+        &self,
+        wx: i32,
+        wy: i32,
+        accept: impl Fn(i32, i32) -> bool,
+    ) -> Option<(i32, i32)> {
         let lift = i32::from(self.max_z);
         let radius = PICK_RADIUS + (lift + 1) / 2 + 1;
         let flat = world_to_cell(wx, wy, 0);
@@ -522,25 +574,33 @@ impl Terrain {
                 let (cx, cy) = world_point(rx, ry, i32::from(cell.z));
                 let lx = wx - cx;
                 let ly = wy - cy;
-                if lx.abs() > HALF_W { continue; }
+                if lx.abs() > HALF_W {
+                    continue;
+                }
                 let extent = HALF_H * (HALF_W - lx.abs()) / HALF_W;
                 let center_y = if cell.ramp == 0 {
-                    if ly.abs() > extent { continue; }
+                    if ly.abs() > extent {
+                        continue;
+                    }
                     ly
                 } else {
                     // Project both ends of this vertical slice through the
                     // tile. The slope can compress or expand the diamond.
                     let edge = |v| {
-                        let dx = (2*v + lx) * 128 / HALF_W;
-                        let dy = (2*v - lx) * 128 / HALF_W;
-                        let rise = rera21_match::battle::ramp_rise(cell.ramp,dx,dy);
-                        v - (rise * HALF_H + 52)/104
+                        let dx = (2 * v + lx) * 128 / HALF_W;
+                        let dy = (2 * v - lx) * 128 / HALF_W;
+                        let rise = rera21_match::battle::ramp_rise(cell.ramp, dx, dy);
+                        v - (rise * HALF_H + 52) / 104
                     };
-                    let (top, bottom) = (edge(-extent),edge(extent));
-                    if ly < top.min(bottom) || ly > top.max(bottom) {continue;}
-                    ly + (rera21_match::battle::ramp_rise(cell.ramp,0,0)*HALF_H+52)/104
+                    let (top, bottom) = (edge(-extent), edge(extent));
+                    if ly < top.min(bottom) || ly > top.max(bottom) {
+                        continue;
+                    }
+                    ly + (rera21_match::battle::ramp_rise(cell.ramp, 0, 0) * HALF_H + 52) / 104
                 };
-                if !accept(rx, ry) { continue; }
+                if !accept(rx, ry) {
+                    continue;
+                }
                 // Center distance first so world→pick round-trips; depth only
                 // breaks ties (keeps edge determinism without stealing centers).
                 let depth = -(((rx + ry) as i64) * 256 + i64::from(cell.z));
@@ -587,10 +647,14 @@ impl Terrain {
         };
         let mut surface = vec![Blocked; playable.len()];
         for cell in &self.cells {
-            let Some(i) = index(cell.rx, cell.ry) else { continue };
+            let Some(i) = index(cell.rx, cell.ry) else {
+                continue;
+            };
             surface[i] = if cell.ramp != 0 {
                 Blocked
-            } else if playable[i] && !cell.bridge_column && cell.allow_tiberium
+            } else if playable[i]
+                && !cell.bridge_column
+                && cell.allow_tiberium
                 && buildable[usize::from(cell.terrain)]
             {
                 Spread
@@ -683,7 +747,14 @@ impl Terrain {
 
     /// Draw visible tiles onto `c`. `cam` is battlefield-center world pixels;
     /// screen = world − cam + (556, 480).
-    fn draw(&self, c: &mut Canvas, cam: (i32, i32), retained: Option<(i32,i32,i32,i32)>, light: crate::lighting::FrameLight<'_>, mut surface: Option<&mut occlusion::Surface>) {
+    fn draw(
+        &self,
+        c: &mut Canvas,
+        cam: (i32, i32),
+        retained: Option<(i32, i32, i32, i32)>,
+        light: crate::lighting::FrameLight<'_>,
+        mut surface: Option<&mut occlusion::Surface>,
+    ) {
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
         let right = VIEW_W + VIEW_PAD;
@@ -739,9 +810,13 @@ impl Terrain {
             let art = &self.arts[cell.art];
             let gain = light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0);
             c.blit_gain(&art.image, dx, dy, gain);
-            if let Some(depth) = surface.as_deref_mut() { depth.tile(art, dx, dy, cell.z); }
+            if let Some(depth) = surface.as_deref_mut() {
+                depth.tile(art, dx, dy, cell.z);
+            }
         }
-        if let Some(depth) = surface { depth.finish(); }
+        if let Some(depth) = surface {
+            depth.finish();
+        }
     }
 
     pub(crate) fn z_at(&self, x: i32, y: i32) -> u8 {
@@ -846,7 +921,10 @@ fn has_picture(
         let tmp = Tmp::parse(&lib.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
         cache.insert(name.clone(), tmp);
     }
-    Ok(cache[&name].tiles.get(tile.sub).is_some_and(Option::is_some))
+    Ok(cache[&name]
+        .tiles
+        .get(tile.sub)
+        .is_some_and(Option::is_some))
 }
 
 fn pad2(n: usize) -> String {
@@ -883,7 +961,9 @@ fn collect_variants(
 }
 
 fn cached_tmp<'a>(
-    lib: &Library, cache: &'a mut HashMap<String, Tmp>, name: &str,
+    lib: &Library,
+    cache: &'a mut HashMap<String, Tmp>,
+    name: &str,
 ) -> Result<&'a Tmp, String> {
     if !cache.contains_key(name) {
         let parsed = Tmp::parse(&lib.read(name)?).map_err(|e| format!("{name}: {e}"))?;
@@ -938,7 +1018,11 @@ fn load_art(tmp: &Tmp, sub: usize, palette: &Palette, gain: f32) -> Result<Optio
 }
 
 fn compose_art(
-    bw: usize, bh: usize, tile: &TmpTile, palette: &Palette, gain: f32,
+    bw: usize,
+    bh: usize,
+    tile: &TmpTile,
+    palette: &Palette,
+    gain: f32,
 ) -> Result<Art, String> {
     if bw == 0 || bh == 0 {
         return Err("invalid tmp size".into());
@@ -1026,7 +1110,8 @@ fn compose_art(
 /// Half the brightness of the colour in the tile header, after the theater's
 /// own dimming.
 fn radar_ink(tile: &TmpTile, gain: f32) -> [u8; 3] {
-    tile.radar_left.map(|v| (f32::from(v) * gain).min(255.0) as u8 / 2)
+    tile.radar_left
+        .map(|v| (f32::from(v) * gain).min(255.0) as u8 / 2)
 }
 
 /// Ground colours for the small map, in map order.
@@ -1244,7 +1329,9 @@ pub(crate) fn test_terrain_with_map(
     Terrain {
         map,
         scenario_title: None,
-        ground_palette: Palette { colors: [[0; 3]; 256] },
+        ground_palette: Palette {
+            colors: [[0; 3]; 256],
+        },
         missing: 0,
         cells: out_cells,
         by_cell,
@@ -1294,19 +1381,38 @@ mod tests {
         let mut land = terrain_with_cells((41..50).map(|x| (x, 50, 0, 1)).collect());
         for cell in &mut land.cells {
             cell.allow_tiberium = cell.rx != 42;
-            if cell.rx == 43 { cell.ramp = 1; }
-            if cell.rx == 44 { cell.terrain = 9; }
-            if cell.rx == 45 { cell.bridge_column = true; }
+            if cell.rx == 43 {
+                cell.ramp = 1;
+            }
+            if cell.rx == 44 {
+                cell.terrain = 9;
+            }
+            if cell.rx == 45 {
+                cell.bridge_column = true;
+            }
         }
-        land.map.overlays.push(rera21_assets::map::Overlay { rx: 46, ry: 50, id: 1, data: 0 });
-        land.map.overlays.push(rera21_assets::map::Overlay { rx: 49, ry: 50, id: 27, data: 3 });
+        land.map.overlays.push(rera21_assets::map::Overlay {
+            rx: 46,
+            ry: 50,
+            id: 1,
+            data: 0,
+        });
+        land.map.overlays.push(rera21_assets::map::Overlay {
+            rx: 49,
+            ry: 50,
+            id: 27,
+            data: 3,
+        });
         let mut mask = vec![true; 100 * 100];
         mask[5047] = false;
         let rules = rera21_assets::ini::Ini::parse(b"[Clear]\nBuildable=yes\n").unwrap();
         let cells = land.mineral_surface(100, 100, &rules, &mask);
-        assert_eq!(cells[5040..5050], [
-            Blocked, Spread, Source, Blocked, Source, Source, Source, Source, Spread, Spread,
-        ]);
+        assert_eq!(
+            cells[5040..5050],
+            [
+                Blocked, Spread, Source, Blocked, Source, Source, Source, Source, Spread, Spread,
+            ]
+        );
     }
 
     #[test]
@@ -1341,7 +1447,9 @@ mod tests {
     #[test]
     fn scrolling_ground_matches_clean_redraw_over_edges_and_jumps() {
         let mut land = terrain_with_cells(
-            (6..=44).flat_map(|x| (7..=43).map(move |y| (x, y, 0, (x % 3) as u8))).collect()
+            (6..=44)
+                .flat_map(|x| (7..=43).map(move |y| (x, y, 0, (x % 3) as u8)))
+                .collect(),
         );
         for (i, art) in land.arts.iter_mut().enumerate() {
             art.image = Image::new(49, 26, [86, 140, 172, 155 + 50 * i as u8].repeat(49 * 26));
@@ -1356,10 +1464,26 @@ mod tests {
         let mut prior_pixels = Vec::new();
         let mut prior_gain = None;
         for (x, y, ambient) in [
-            (0,750,0), (1,750,0), (1,750,0), (0,750,0), (7,750,0), (7,738,0),
-            (-14,752,0), (-44,722,0), (-44,722,650), (-44,722,1000), (-44,722,0),
-            (0,750,0), (555,1200,0), (0,750,0), (1210,610,0), (0,750,0),
-            (44,722,650), (44,721,650), (44,721,650), (44,722,1000),
+            (0, 750, 0),
+            (1, 750, 0),
+            (1, 750, 0),
+            (0, 750, 0),
+            (7, 750, 0),
+            (7, 738, 0),
+            (-14, 752, 0),
+            (-44, 722, 0),
+            (-44, 722, 650),
+            (-44, 722, 1000),
+            (-44, 722, 0),
+            (0, 750, 0),
+            (555, 1200, 0),
+            (0, 750, 0),
+            (1210, 610, 0),
+            (0, 750, 0),
+            (44, 722, 650),
+            (44, 721, 650),
+            (44, 721, 650),
+            (44, 722, 1000),
         ] {
             let cam = (x, y);
             let light = if ambient == 0 {
@@ -1383,9 +1507,15 @@ mod tests {
             let mut surface = occlusion::Surface::default();
             surface.reset();
             land.draw(&mut expected, cam, None, light, Some(&mut surface));
-            assert!(*cache.surface == surface, "cached terrain depth drifted at {cam:?}");
+            assert!(
+                *cache.surface == surface,
+                "cached terrain depth drifted at {cam:?}"
+            );
             assert!(expected.pixels.chunks_exact(4).any(|p| p[0] != 0));
-            assert!(expected.pixels == actual.pixels, "ground diverged at {cam:?}");
+            assert!(
+                expected.pixels == actual.pixels,
+                "ground diverged at {cam:?}"
+            );
         }
     }
 
@@ -1438,7 +1568,10 @@ mod tests {
         }
         let (x, y) = world_point(40, 40, 3);
         assert_eq!(land.world(40, 40), (x, y - 8));
-        let center = Some(SurfaceCell { xy: (40, 40), lift: 0 });
+        let center = Some(SurfaceCell {
+            xy: (40, 40),
+            lift: 0,
+        });
         let pick = |dx, dy| land.column_contact(x + dx, y + dy, |_, _| None);
         // Both sides touch the raised model. Only the side above lower
         // terrain continues to own the strip in front of the base tile.
@@ -1462,39 +1595,63 @@ mod tests {
         );
         let bridge = |x, y| ((x, y) == (40, 40)).then_some(4);
         let (x, y) = land.world(40, 40);
-        assert_eq!(land.column_contact(x, y - 60, bridge),
-                   Some(SurfaceCell { xy: (40, 40), lift: 4 }));
-        assert_eq!(land.column_contact(x, y, bridge),
-                   Some(SurfaceCell { xy: (40, 40), lift: 0 }));
-        assert_eq!(land.column_contact(x, y - 60, |_, _| None),
-                   Some(SurfaceCell { xy: (38, 38), lift: 0 }));
+        assert_eq!(
+            land.column_contact(x, y - 60, bridge),
+            Some(SurfaceCell {
+                xy: (40, 40),
+                lift: 4
+            })
+        );
+        assert_eq!(
+            land.column_contact(x, y, bridge),
+            Some(SurfaceCell {
+                xy: (40, 40),
+                lift: 0
+            })
+        );
+        assert_eq!(
+            land.column_contact(x, y - 60, |_, _| None),
+            Some(SurfaceCell {
+                xy: (38, 38),
+                lift: 0
+            })
+        );
     }
 
     #[test]
     fn slope_centres_pick_and_deck_projection_filters_the_front_bank() {
-        let mut land = test_terrain_with_map(12, 12, [0,0,12,12], vec![
-            (5, 5, 2, 0), (7, 7, 6, 0), (9, 6, 2, 0),
-        ]);
+        let mut land = test_terrain_with_map(
+            12,
+            12,
+            [0, 0, 12, 12],
+            vec![(5, 5, 2, 0), (7, 7, 6, 0), (9, 6, 2, 0)],
+        );
         let (wx, wy) = land.world(5, 5);
         assert_eq!(land.pick(wx, wy), Some((7, 7)));
-        assert_eq!(land.pick_where(wx, wy, |x,y| (x,y) == (5,5)), Some((5,5)));
+        assert_eq!(
+            land.pick_where(wx, wy, |x, y| (x, y) == (5, 5)),
+            Some((5, 5))
+        );
         let i = land.by_cell[&(9, 6)];
         land.cells[i].ramp = 3;
-        assert_eq!(land.rise(9,6,0,0), 52);
-        let (sx, sy) = land.world(9,6);
-        assert_eq!(land.pick(sx,sy), Some((9,6)));
+        assert_eq!(land.rise(9, 6, 0, 0), 52);
+        let (sx, sy) = land.world(9, 6);
+        assert_eq!(land.pick(sx, sy), Some((9, 6)));
     }
 
     #[test]
     fn cliff_back_probes_only_change_supported_terrain_at_a_four_level_drop() {
-        let mut land = test_terrain_with_map(12, 12, [0,0,12,12], vec![
-            (5, 5, 2, 0), (5, 4, 6, 0), (7, 7, 3, 0), (7, 6, 6, 0),
-        ]);
+        let mut land = test_terrain_with_map(
+            12,
+            12,
+            [0, 0, 12, 12],
+            vec![(5, 5, 2, 0), (5, 4, 6, 0), (7, 7, 3, 0), (7, 6, 6, 0)],
+        );
         land.apply_cliff_back(0);
-        assert_eq!(land.terrain_byte(5,5), 0);
+        assert_eq!(land.terrain_byte(5, 5), 0);
         land.apply_cliff_back(2);
-        assert_eq!(land.terrain_byte(5,5), TERRAIN_ROCK1);
-        assert_eq!(land.terrain_byte(7,7), 0);
+        assert_eq!(land.terrain_byte(5, 5), TERRAIN_ROCK1);
+        assert_eq!(land.terrain_byte(7, 7), 0);
     }
 
     #[test]
@@ -1554,7 +1711,11 @@ mod tests {
 
     #[test]
     fn tile_looks_repeat_every_four_cells() {
-        let row = |y, count| (0..5).map(|x| variant_index((x, y), 0, (1, 1), count)).collect::<Vec<_>>();
+        let row = |y, count| {
+            (0..5)
+                .map(|x| variant_index((x, y), 0, (1, 1), count))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(row(0, 4), [0, 1, 2, 3, 0]);
         assert_eq!(row(1, 4), [3, 2, 1, 0, 3]);
         assert_eq!(row(6, 2), [0, 1, 0, 1, 0]);
@@ -1600,7 +1761,9 @@ mod tests {
         for slot in slots {
             let at = 16 + 4 * slots.len() + blocks.len();
             file.extend((if slot.is_some() { at as u32 } else { 0 }).to_le_bytes());
-            let Some((terrain, ramp)) = slot else { continue };
+            let Some((terrain, ramp)) = slot else {
+                continue;
+            };
             blocks.extend([0; 40]);
             blocks.extend([0, *terrain, *ramp, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             blocks.extend([1; 4]);
@@ -1635,8 +1798,22 @@ mod tests {
         );
         let files: [(&str, Vec<u8>); 10] = [
             ("language.mix", mix(&["cache.mix"], &nested)),
-            ("ra2.mix", mix(&["cache.mix", "load.mix", "local.mix", "neutral.mix", "conquer.mix",
-                "generic.mix", "isogen.mix", "cameo.mix"], &nested)),
+            (
+                "ra2.mix",
+                mix(
+                    &[
+                        "cache.mix",
+                        "load.mix",
+                        "local.mix",
+                        "neutral.mix",
+                        "conquer.mix",
+                        "generic.mix",
+                        "isogen.mix",
+                        "cameo.mix",
+                    ],
+                    &nested,
+                ),
+            ),
             ("multi.mix", mix(&["m.ini"], b"1")),
             ("isotem.pal", vec![8; 768]),
             ("temperat.ini", ini.into_bytes()),
@@ -1647,19 +1824,36 @@ mod tests {
             ("sand01.tem", tmp_file(&[Some((14, 0))])),
         ];
         let root = std::env::temp_dir().join(format!(
-            "rera21-terrain-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)
+            "rera21-terrain-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
         for (name, bytes) in files {
             std::fs::write(root.join(name), bytes).unwrap();
         }
         let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
-        let tiles = cells.iter().zip(1..).map(|(&(index, sub, z), i)| {
-            MapTile { rx: i, ry: 9 - i, dx: 2 * i - 2, dy: 0, index, sub, z }
-        }).collect();
+        let tiles = cells
+            .iter()
+            .zip(1..)
+            .map(|(&(index, sub, z), i)| MapTile {
+                rx: i,
+                ry: 9 - i,
+                dx: 2 * i - 2,
+                dy: 0,
+                index,
+                sub,
+                z,
+            })
+            .collect();
         let map = Map {
-            width: 8, height: 8, theater: "TEMPERATE".into(), local: [0, 0, 8, 8],
-            tiles, waypoints: Default::default(), overlays: Vec::new(),
+            width: 8,
+            height: 8,
+            theater: "TEMPERATE".into(),
+            local: [0, 0, 8, 8],
+            tiles,
+            waypoints: Default::default(),
+            overlays: Vec::new(),
         };
         let land = Terrain::load(&lib, "ra2", map);
         let _ = std::fs::remove_dir_all(&root);
@@ -1669,31 +1863,55 @@ mod tests {
     /// Terrain byte, ramp, height, craters, ore spread.
     fn ground(land: &Terrain, x: i32) -> (u8, u8, u8, bool, bool) {
         let cell = &land.cells[land.by_cell[&(x, 9 - x)]];
-        (cell.terrain, cell.ramp, cell.z, cell.morphable, cell.allow_tiberium)
+        (
+            cell.terrain,
+            cell.ramp,
+            cell.z,
+            cell.morphable,
+            cell.allow_tiberium,
+        )
     }
 
     #[test]
     fn a_tile_without_a_picture_is_clear_ground_at_its_own_height() {
-        let land = load_row("ClearTile=0", &[
-            (1, 0, 2),   // has a picture
-            (3, 0, 2),   // no file, although the set names a set that has one
-            (99, 0, 3),  // beyond the last set
-            (1, 1, 4),   // empty slot
-            (1, 7, 5),   // beyond the last slot
-            (4, 0, 0),   // a grid tile that has a file
-        ]);
+        let land = load_row(
+            "ClearTile=0",
+            &[
+                (1, 0, 2),  // has a picture
+                (3, 0, 2),  // no file, although the set names a set that has one
+                (99, 0, 3), // beyond the last set
+                (1, 1, 4),  // empty slot
+                (1, 7, 5),  // beyond the last slot
+                (4, 0, 0),  // a grid tile that has a file
+            ],
+        );
         let clear = |z| (13, 0, z, true, true);
-        assert_eq!((1..=6).map(|x| ground(&land, x)).collect::<Vec<_>>(), [
-            (11, 3, 2, false, false), clear(2), clear(3), clear(4), clear(5), (12, 0, 0, false, false),
-        ]);
+        assert_eq!(
+            (1..=6).map(|x| ground(&land, x)).collect::<Vec<_>>(),
+            [
+                (11, 3, 2, false, false),
+                clear(2),
+                clear(3),
+                clear(4),
+                clear(5),
+                (12, 0, 0, false, false),
+            ]
+        );
         assert_eq!(land.missing, 0);
     }
 
     #[test]
     fn the_theater_names_the_clear_ground() {
-        assert_eq!(ground(&load_row("ClearTile=3", &[(3, 0, 1)]), 1), (14, 0, 1, false, false));
+        assert_eq!(
+            ground(&load_row("ClearTile=3", &[(3, 0, 1)]), 1),
+            (14, 0, 1, false, false)
+        );
         for general in ["", "ClearTile=9"] {
-            assert_eq!(ground(&load_row(general, &[(3, 0, 1)]), 1), (13, 0, 1, true, true), "{general}");
+            assert_eq!(
+                ground(&load_row(general, &[(3, 0, 1)]), 1),
+                (13, 0, 1, true, true),
+                "{general}"
+            );
         }
     }
 
@@ -1767,8 +1985,18 @@ mod tests {
         // Diamond cells need even dx+dy; use min corner and max-x on same dy.
         let width = 50_i32;
         let view = MapView::new((width, 50), [2, 4, 40, 40]);
-        struct Edges { x: i32, y: i32, w: i32, h: i32 }
-        let b = Edges { x: 2 * view.x, y: 2 * view.y, w: 2 * view.w - 2, h: 2 * view.h + 1 };
+        struct Edges {
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+        }
+        let b = Edges {
+            x: 2 * view.x,
+            y: 2 * view.y,
+            w: 2 * view.w - 2,
+            h: 2 * view.h + 1,
+        };
         let to_rx_ry = |dx: i32, dy: i32| {
             let rx = (dx + dy) / 2 + 1;
             let ry = dy + width + 1 - rx;
@@ -1807,14 +2035,19 @@ mod tests {
 
     #[test]
     fn reopening_moves_orders_camera_and_small_map_together() {
-        let cells = (0..120).flat_map(|y| (0..120).map(move |x| (x, y, 0, 13)))
-            .filter(|&(x, y, ..)| (0..99).contains(&(x - y + 49)) && (0..140).contains(&(x + y - 51)));
+        let cells = (0..120)
+            .flat_map(|y| (0..120).map(move |x| (x, y, 0, 13)))
+            .filter(|&(x, y, ..)| {
+                (0..99).contains(&(x - y + 49)) && (0..140).contains(&(x + y - 51))
+            });
         let mut land = terrain_with_map(50, 70, [4, 10, 40, 20], cells.collect());
         let (north, south) = ((36, 36), (60, 60));
-        let seen = |land: &Terrain| [north, south].map(|(x, y)| {
-            assert_eq!(land.in_playable(x, y), land.radar().contains(x, y));
-            land.in_playable(x, y)
-        });
+        let seen = |land: &Terrain| {
+            [north, south].map(|(x, y)| {
+                assert_eq!(land.in_playable(x, y), land.radar().contains(x, y));
+                land.in_playable(x, y)
+            })
+        };
         assert_eq!(seen(&land), [true, false]);
         let before = land.camera_limits((1112, 928));
         land.reopen(MapView::new((50, 70), [4, 32, 40, 30]));

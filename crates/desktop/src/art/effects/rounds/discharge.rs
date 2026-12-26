@@ -21,16 +21,19 @@ pub(super) struct Discharge {
 
 impl Discharge {
     pub(super) fn new(tick: u32, id: u32, from: World, to: World, alternate: bool) -> Self {
-        let span = ((from.0 - to.0).powi(2)
-            + (from.1 - to.1).powi(2)
-            + (from.2 - to.2).powi(2)).sqrt() as i32;
+        let span = ((from.0 - to.0).powi(2) + (from.1 - to.1).powi(2) + (from.2 - to.2).powi(2))
+            .sqrt() as i32;
         Self {
             tick,
             phase: id.wrapping_mul(31).wrapping_add(tick) % 257,
             start: [from.0, from.1, from.2],
             end: [to.0, to.1, to.2],
             span,
-            edge: if alternate { [255, 255, 80, 255] } else { [80, 80, 255, 255] },
+            edge: if alternate {
+                [255, 255, 80, 255]
+            } else {
+                [80, 80, 255, 255]
+            },
         }
     }
 
@@ -85,26 +88,34 @@ impl Ink<'_> {
             return;
         }
         let radius = span * 23 / 256;
-        let mut middle: Strands = std::array::from_fn(|i| {
-            std::array::from_fn(|k| (a[i][k] + b[i][k]) * 0.5)
-        });
+        let mut middle: Strands =
+            std::array::from_fn(|i| std::array::from_fn(|k| (a[i][k] + b[i][k]) * 0.5));
         if depth == 0 {
             // Low-frequency drift is shared by all three strands.
             let w = |period: f64| (self.phase / period).sin() * f64::from(radius);
-            let drift = [w(7.0) + w(10.0), (w(9.0) + w(11.0)) * 0.5 + f64::from(radius),
-                w(8.0) + w(12.0)];
+            let drift = [
+                w(7.0) + w(10.0),
+                (w(9.0) + w(11.0)) * 0.5 + f64::from(radius),
+                w(8.0) + w(12.0),
+            ];
             for p in &mut middle {
-                for k in 0..3 { p[k] += drift[k]; }
+                for k in 0..3 {
+                    p[k] += drift[k];
+                }
             }
         }
         for k in 0..3 {
             middle[0][k] += if span <= MIN_SPAN * 2 {
                 self.scatter(1) * f64::from(radius * 2)
-            } else { self.scatter(radius) };
+            } else {
+                self.scatter(radius)
+            };
             for i in 1..3 {
                 middle[i][k] = if span > self.split_span {
                     middle[0][k] + self.scatter(radius) * 0.5
-                } else { middle[i][k] + self.scatter(radius) };
+                } else {
+                    middle[i][k] + self.scatter(radius)
+                };
             }
         }
         self.stroke(a, middle, span / 2, depth + 1);

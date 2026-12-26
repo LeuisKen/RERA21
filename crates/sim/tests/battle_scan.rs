@@ -13,7 +13,12 @@ fn chebyshev(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
 /// These fixtures have identical targets and no threat coefficients. Walk
 /// each ring in order, independently of the spatial index and entity ids.
 fn scan_nearest(ax: i32, ay: i32, range: i32, candidates: &[(u32, i32, i32)]) -> Option<u32> {
-    let at = |x, y| candidates.iter().find(|&&(_, a, b)| (x, y) == (a, b)).map(|t| t.0);
+    let at = |x, y| {
+        candidates
+            .iter()
+            .find(|&&(_, a, b)| (x, y) == (a, b))
+            .map(|t| t.0)
+    };
     for r in 0..=range {
         for x in ax - r..=ax + r {
             if let Some(id) = at(x, ay - r).or_else(|| at(x, ay + r)) {

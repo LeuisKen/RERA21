@@ -190,18 +190,27 @@ pub fn sim_unit_visible_to_player(
     vision: Option<&VisionState>,
     sight_contributor: bool,
 ) -> bool {
-    let Ok(index) = battle.units().binary_search_by_key(&unit_id, |u| u.id) else { return false };
+    let Ok(index) = battle.units().binary_search_by_key(&unit_id, |u| u.id) else {
+        return false;
+    };
     let unit = &battle.units()[index];
     (unit.side, unit.x, unit.y) == (unit_side, unit_x, unit_y)
         && visible_at(battle, index, viewer, vision, sight_contributor)
 }
 
 pub(in crate::battle) fn visible_at(
-    battle: &Battle, index: usize, viewer: u8, vision: Option<&VisionState>, sight_contributor: bool,
+    battle: &Battle,
+    index: usize,
+    viewer: u8,
+    vision: Option<&VisionState>,
+    sight_contributor: bool,
 ) -> bool {
-    let Some(unit) = battle.units().get(index) else { return false };
+    let Some(unit) = battle.units().get(index) else {
+        return false;
+    };
     if let Some(v) = vision
-        && !sight_contributor && !v.is_explored(unit.x, unit.y)
+        && !sight_contributor
+        && !v.is_explored(unit.x, unit.y)
         && !battle.structure_size(unit.id).is_some_and(|(w, h)| {
             (0..h).any(|dy| (0..w).any(|dx| v.is_explored(unit.x + dx, unit.y + dy)))
         })
@@ -265,11 +274,7 @@ pub fn apply_friendly_gap_darken(
 /// Friendly darken stays on spawn/despawn via [`apply_friendly_gap_darken`].
 ///
 /// Reuses [`VisionBank`]'s sides scratch — no per-call side-id allocation.
-pub fn apply_gap_pulses(
-    bank: &mut VisionBank,
-    battle: &Battle,
-    pulses: &[GapPulseRow],
-) -> bool {
+pub fn apply_gap_pulses(bank: &mut VisionBank, battle: &Battle, pulses: &[GapPulseRow]) -> bool {
     let mut sides = bank.take_sides_scratch();
     bank.sides_into(&mut sides);
     let mut changed = false;
@@ -422,14 +427,24 @@ mod tests {
         // Passive / same side / neutral-passive seats never lift shroud.
         assert!(!ally_reveal_applies(true, 0, 1, true, true, false, true));
         assert!(!ally_reveal_applies(true, 0, 0, true, false, false, true));
-        assert!(!ally_reveal_applies(true, 0, SIDE_PASSIVE, true, false, false, true));
+        assert!(!ally_reveal_applies(
+            true,
+            0,
+            SIDE_PASSIVE,
+            true,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
     fn combat_visible_hides_undetected_cloak() {
         assert!(!unit_combat_visible(true, true, false, false, false, false));
         assert!(unit_combat_visible(true, true, true, false, false, false));
-        assert!(!unit_combat_visible(false, false, false, false, false, false));
+        assert!(!unit_combat_visible(
+            false, false, false, false, false, false
+        ));
     }
 
     #[test]
@@ -441,10 +456,7 @@ mod tests {
     #[test]
     fn radar_hud_caps_and_filters_side() {
         let mut hud = RadarHud::new(2);
-        hud.ingest_pulses(
-            0,
-            &[(1, 0, 1, 2, 10), (1, 1, 3, 4, 11), (5, 0, 5, 6, 12)],
-        );
+        hud.ingest_pulses(0, &[(1, 0, 1, 2, 10), (1, 1, 3, 4, 11), (5, 0, 5, 6, 12)]);
         assert_eq!(hud.dto().pulses.len(), 2);
         assert_eq!(hud.dto().pulses[0].x, 1);
         assert_eq!(hud.dto().pulses[1].kind, 5);
@@ -454,17 +466,39 @@ mod tests {
     fn bridge_repairs_preserve_each_world_sound_and_only_the_viewers_alerts() {
         let mut hud = RadarHud::new(1);
         for (tick, side) in [(71, 0), (72, 1), (73, 0)] {
-            hud.ingest_radar_pulses(0, &[RadarPulse {
-                kind: RadarEventKind::BridgeRepaired,
-                x: 10, y: 11, source: (11, 11), side, tick,
-            }]);
+            hud.ingest_radar_pulses(
+                0,
+                &[RadarPulse {
+                    kind: RadarEventKind::BridgeRepaired,
+                    x: 10,
+                    y: 11,
+                    source: (11, 11),
+                    side,
+                    tick,
+                }],
+            );
         }
         assert_eq!(hud.dto().pulses.len(), 1);
-        assert_eq!(hud.drain_bridge_repairs().collect::<Vec<_>>(), [
-            BridgeRepairCue { hut: (11, 11), local_alert: Some((10, 11)), tick: 71 },
-            BridgeRepairCue { hut: (11, 11), local_alert: None, tick: 72 },
-            BridgeRepairCue { hut: (11, 11), local_alert: Some((10, 11)), tick: 73 },
-        ]);
+        assert_eq!(
+            hud.drain_bridge_repairs().collect::<Vec<_>>(),
+            [
+                BridgeRepairCue {
+                    hut: (11, 11),
+                    local_alert: Some((10, 11)),
+                    tick: 71
+                },
+                BridgeRepairCue {
+                    hut: (11, 11),
+                    local_alert: None,
+                    tick: 72
+                },
+                BridgeRepairCue {
+                    hut: (11, 11),
+                    local_alert: Some((10, 11)),
+                    tick: 73
+                },
+            ]
+        );
         assert_eq!(hud.drain_bridge_repairs().count(), 0);
     }
 

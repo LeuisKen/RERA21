@@ -1,11 +1,11 @@
 //! Native shell menu: 800×600 logical UI scaled 8:5 onto the 1280×960 canvas.
 
-pub(crate) mod dialogs;
-pub(crate) mod font;
-pub(crate) mod gallery;
 pub(crate) mod campaign_catalog;
 mod campaign_page;
 pub(crate) mod debrief;
+pub(crate) mod dialogs;
+pub(crate) mod font;
+pub(crate) mod gallery;
 use crate::audio::Settings;
 use crate::game::saves::SaveInfo;
 use dialogs::{Channel, Pick, SHELL_BARS, SHELL_LIST, ShellAssets, Slots, Storage};
@@ -24,8 +24,8 @@ use crate::config::Config;
 use crate::library::Library;
 use gallery::Gallery;
 use maps::Catalog;
-use movie::Movie;
 pub(crate) use movie::Clip as MovieClip;
+use movie::Movie;
 use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
 use std::time::Instant;
@@ -162,7 +162,7 @@ pub struct Menu {
 impl Menu {
     /// Build skin, movie, setup panel, gallery, and map catalog from `lib` / `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
-        let maps = Catalog::new(lib,cfg);
+        let maps = Catalog::new(lib, cfg);
         Self {
             quit: false,
             page: "main",
@@ -172,7 +172,7 @@ impl Menu {
             briefing: None,
             briefing_pending: false,
             panel: Panel::new(lib),
-            campaigns: campaign_page::Page::new(lib,&cfg.profile,&maps),
+            campaigns: campaign_page::Page::new(lib, &cfg.profile, &maps),
             maps,
             saves: Slots::default(),
             save_press: None,
@@ -263,14 +263,16 @@ impl Menu {
         self.nav.phase != NavPhase::Idle
     }
 
-    pub(crate) fn begin_briefing(&mut self,lib:&Library,cfg:&Config)->bool {
+    pub(crate) fn begin_briefing(&mut self, lib: &Library, cfg: &Config) -> bool {
         if cfg.campaign && std::mem::take(&mut self.briefing_pending) {
-            self.briefing=campaign_catalog::clip(lib,&cfg.map);
+            self.briefing = campaign_catalog::clip(lib, &cfg.map);
         }
         self.briefing.is_some()
     }
 
-    pub(crate) fn in_briefing(&self)->bool{self.briefing.is_some()}
+    pub(crate) fn in_briefing(&self) -> bool {
+        self.briefing.is_some()
+    }
 
     /// Consume the one-shot setup-exit signal so the shell can queue loading once.
     pub fn take_load_ready(&mut self) -> bool {
@@ -295,12 +297,12 @@ impl Menu {
     /// Paint the shell into the physical 1280×960 canvas. `hover` is physical pixels.
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, hover: (i32, i32)) {
         self.tick_nav();
-        let now=self.ui_now_ms();
-        if let Some(clip)=self.briefing.as_mut(){
-            c.clear([0,0,0,255]);
-            if !clip.draw(c,now) {
-                self.briefing=None;
-                self.nav.load_ready=true;
+        let now = self.ui_now_ms();
+        if let Some(clip) = self.briefing.as_mut() {
+            c.clear([0, 0, 0, 255]);
+            if !clip.draw(c, now) {
+                self.briefing = None;
+                self.nav.load_ready = true;
             }
             return;
         }
@@ -333,7 +335,14 @@ impl Menu {
             }
             "campaign" => {
                 let now = self.ui_now_ms();
-                self.campaigns.draw(&mut self.logic,&self.maps,logic_hover,now,cfg.difficulty,self.control_art.grip.as_ref());
+                self.campaigns.draw(
+                    &mut self.logic,
+                    &self.maps,
+                    logic_hover,
+                    now,
+                    cfg.difficulty,
+                    self.control_art.grip.as_ref(),
+                );
             }
             "maps" => {
                 self.maps.draw(&mut self.logic, logic_hover);
@@ -348,11 +357,13 @@ impl Menu {
             self.saves.can_run(),
             &self.maps,
         );
-        if self.page=="campaign" && self.campaigns.levels {
-            rows[0].1="選擇陣營";
+        if self.page == "campaign" && self.campaigns.levels {
+            rows[0].1 = "選擇陣營";
         }
         let hint = if self.nav.show_labels {
-            if self.page == "campaign" && let Some(text) = self.campaigns.hint(logic_hover, &self.maps) {
+            if self.page == "campaign"
+                && let Some(text) = self.campaigns.hint(logic_hover, &self.maps)
+            {
                 text.to_owned()
             } else {
                 hover_hint(self.page, logic_hover, cfg, &rows, &self.maps)
@@ -442,8 +453,8 @@ impl Menu {
     ) -> bool {
         self.tick_nav();
         if self.briefing.is_some() {
-            if matches!(action,"down"|"right") {
-                self.briefing=None;
+            if matches!(action, "down" | "right") {
+                self.briefing = None;
                 return true;
             }
             return false;
@@ -472,12 +483,14 @@ impl Menu {
         }
 
         if self.page == "campaign"
-            && let Some(index) = self.campaigns.pointer(action, (lx,ly), &mut cfg.difficulty)
+            && let Some(index) = self
+                .campaigns
+                .pointer(action, (lx, ly), &mut cfg.difficulty)
         {
             self.maps.select_index(index);
             self.press_rail = false;
             self.press_row = None;
-            return self.maps.commit(cfg) && self.try_start(cfg,true);
+            return self.maps.commit(cfg) && self.try_start(cfg, true);
         }
         if self.page == "options" {
             if action == "down" {
@@ -613,8 +626,8 @@ impl Menu {
     pub fn key(&mut self, key: &str, cfg: &mut Config) -> bool {
         self.tick_nav();
         if self.briefing.is_some() {
-            if matches!(key,"Escape"|"Enter"|"NumpadEnter"|" "|"Space"){
-                self.briefing=None;
+            if matches!(key, "Escape" | "Enter" | "NumpadEnter" | " " | "Space") {
+                self.briefing = None;
                 return true;
             }
             return false;
@@ -641,8 +654,9 @@ impl Menu {
             }
             return false;
         }
-        if self.page=="campaign" && matches!(key,"ArrowLeft"|"ArrowRight"){
-            self.campaigns.adjust(&mut cfg.difficulty,key=="ArrowRight");
+        if self.page == "campaign" && matches!(key, "ArrowLeft" | "ArrowRight") {
+            self.campaigns
+                .adjust(&mut cfg.difficulty, key == "ArrowRight");
             return false;
         }
         if self.page == "load" && !matches!(key, "Escape" | "Enter" | "NumpadEnter") {
@@ -985,7 +999,7 @@ impl Menu {
         }
         cfg.map = name.to_string();
         cfg.campaign = campaign;
-        self.briefing_pending=campaign;
+        self.briefing_pending = campaign;
         sync_faction_from_setup(cfg);
         self.movie.stop();
         // Missing slide sheets → safe direct entry (same fallback as page changes).
@@ -1178,11 +1192,7 @@ fn occupancy(page: &str) -> [bool; BTN_ROWS] {
         "setup" => &[(1, "", true), (2, "", true), (8, "", true)],
         "maps" => &[(0, "", true), (1, "", false), (8, "", true)],
         "campaign" | "load" => &[(0, "", true), (8, "", true)],
-        "options" => &[
-            (0, "", true),
-            (1, "", true),
-            (8, "", true),
-        ],
+        "options" => &[(0, "", true), (1, "", true), (8, "", true)],
         "gallery" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
         "notice" => &[(8, "", true)],
         _ => &[],
@@ -1316,7 +1326,10 @@ fn rail_rows<'a>(
             (1, "隨機地圖", false),
             (8, "取消", true),
         ],
-        "campaign" => vec![(0, "選關", !maps.campaigns.is_empty()), (8, maps.caption("gui:back","上一頁"), true)],
+        "campaign" => vec![
+            (0, "選關", !maps.campaigns.is_empty()),
+            (8, maps.caption("gui:back", "上一頁"), true),
+        ],
         "load" => vec![
             (0, maps.caption("gui:load", "載入"), has_saves),
             (8, maps.caption("gui:back", "上一頁"), true),
@@ -1405,8 +1418,14 @@ fn hover_hint(
         ("maps", 8) => "取消並保留原地圖".into(),
         ("campaign", 0) => "切換陣營與關卡選擇".into(),
         ("campaign", 8) => "返回單人遊戲".into(),
-        ("options", 0) => format!("目前速度 {}，再減慢一檔", crate::config::speed_label(cfg.speed)),
-        ("options", 1) => format!("目前速度 {}，再加快一檔", crate::config::speed_label(cfg.speed)),
+        ("options", 0) => format!(
+            "目前速度 {}，再減慢一檔",
+            crate::config::speed_label(cfg.speed)
+        ),
+        ("options", 1) => format!(
+            "目前速度 {}，再加快一檔",
+            crate::config::speed_label(cfg.speed)
+        ),
         ("options", 8) => "返回主選單".into(),
         ("gallery", 0) => "播放預告片（renegade）".into(),
         ("gallery", 1) => "播放片頭動畫".into(),
@@ -1503,9 +1522,9 @@ impl Assist {
     ];
 
     fn hit(pos: (i32, i32)) -> Option<Self> {
-        Self::ROWS.into_iter().find_map(|(item, y, _)| {
-            dialogs::contains(pos, (38, y - 5, 245, 30)).then_some(item)
-        })
+        Self::ROWS
+            .into_iter()
+            .find_map(|(item, y, _)| dialogs::contains(pos, (38, y - 5, 245, 30)).then_some(item))
     }
 
     fn toggle(self, cfg: &mut Config) {
@@ -1534,10 +1553,23 @@ fn draw_options_body(
             Assist::AiExit => cfg.setup.assists.ai_exit,
         };
         panel.draw_checkbox(c, 40, y, enabled);
-        let color = if Assist::hit(hover) == Some(item) { [255; 4] } else { dialogs::INK };
+        let color = if Assist::hit(hover) == Some(item) {
+            [255; 4]
+        } else {
+            dialogs::INK
+        };
         font::label(c, title, 68, y, 280, 17, false, color);
     }
-    font::label(c, "僅套用於新開的遭遇戰，不影響戰役或存檔。", 40, 350, 500, 15, false, dialogs::INK);
+    font::label(
+        c,
+        "僅套用於新開的遭遇戰，不影響戰役或存檔。",
+        40,
+        350,
+        500,
+        15,
+        false,
+        dialogs::INK,
+    );
     font::label(
         c,
         maps.caption("gui:audiooptions", "Audio Options"),
@@ -1865,10 +1897,18 @@ mod tests {
         press(&mut menu, &mut cfg, "up", 1);
         assert!(cfg.setup.assists.disabled());
         assert!(menu.take_action().is_none());
-        for (row, miner, ai) in [(0, true, false), (1, true, true), (0, false, true), (1, false, false)] {
+        for (row, miner, ai) in [
+            (0, true, false),
+            (1, true, true),
+            (0, false, true),
+            (1, false, false),
+        ] {
             press(&mut menu, &mut cfg, "down", row);
             press(&mut menu, &mut cfg, "up", row);
-            assert_eq!((cfg.setup.assists.miner_lane, cfg.setup.assists.ai_exit), (miner, ai));
+            assert_eq!(
+                (cfg.setup.assists.miner_lane, cfg.setup.assists.ai_exit),
+                (miner, ai)
+            );
             assert!(matches!(menu.take_action(), Some(MenuAction::SaveAssists)));
         }
         let _ = fs::remove_dir_all(&root);
@@ -2176,7 +2216,8 @@ mod tests {
         let body = map_campaign("Package");
         let manifest = format!(
             r#"{{"kind":"base","entries":[{{"path":"campaign/all01umd.map","size":{},"crc32":{}}}]}}"#,
-            body.len(), crc32fast::hash(body.as_bytes())
+            body.len(),
+            crc32fast::hash(body.as_bytes())
         );
         write_bytes(
             &root.join("multimd.mix"),
@@ -2186,7 +2227,10 @@ mod tests {
             ]),
         );
         write_bytes(&root.join("all01umd.map"), map_campaign("Loose").as_bytes());
-        write_bytes(&root.join("battlemd.ini"), b"[Battles]\n1=ALL1\n[ALL1]\nScenario=Campaign\\ALL01UMD.MAP\nCD=2\n");
+        write_bytes(
+            &root.join("battlemd.ini"),
+            b"[Battles]\n1=ALL1\n[ALL1]\nScenario=Campaign\\ALL01UMD.MAP\nCD=2\n",
+        );
         let lib = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
         let cfg = base_cfg(&root);
         let menu = Menu::new(&lib, &cfg);
@@ -2195,7 +2239,10 @@ mod tests {
         assert_eq!(entries[0].name, "campaign/all01umd.map");
         assert_eq!(lib.read(&entries[0].name).unwrap(), body.as_bytes());
         let battle = campaign_catalog::battle_ini(&lib, "yuri");
-        assert_eq!(campaign_catalog::load_scheme(&battle, &entries[0].name), "SovietLoad");
+        assert_eq!(
+            campaign_catalog::load_scheme(&battle, &entries[0].name),
+            "SovietLoad"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

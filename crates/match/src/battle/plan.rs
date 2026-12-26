@@ -362,8 +362,9 @@ impl BattleSession {
                 if ended.contains(&id)
                     || battle.sortie_home(id).is_some()
                     || battle.aircraft_offset_256(id).is_some()
-                    || !unit_by_sorted_id(battle.units(), id)
-                        .is_some_and(|u| battle.player_controls(id) && u.hp > 0 && u.kind != KIND_BASE)
+                    || !unit_by_sorted_id(battle.units(), id).is_some_and(|u| {
+                        battle.player_controls(id) && u.hp > 0 && u.kind != KIND_BASE
+                    })
                 {
                     return false;
                 }

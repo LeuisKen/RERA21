@@ -25,7 +25,9 @@ impl Battle {
     /// Drop only the navigation order. An already committed crossing still
     /// coasts to its own terminal sample before the berth can take over.
     pub fn end_worker_approach(&mut self, id: u32) {
-        if self.worker_move_active(id, false) && let Some(i) = self.index_of(id) {
+        if self.worker_move_active(id, false)
+            && let Some(i) = self.index_of(id)
+        {
             self.agents[i].order = Order::Idle;
         }
     }
@@ -34,29 +36,39 @@ impl Battle {
     /// boundary. A vehicle that just began its crossing in this pass got its
     /// new head cell after the input decision. Aircraft have no ground claim.
     pub fn another_vehicle_on_ore(&self, id: u32, x: i32, y: i32) -> bool {
-        let Some(cell) = self.cell_index(x, y) else { return false };
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
         if let Some(mark) = self.layer_mark(cell, super::MOBILITY_LAND).checked_sub(1) {
             let i = mark as usize;
-            let Some(u) = self.units.get(i) else { return false };
+            let Some(u) = self.units.get(i) else {
+                return false;
+            };
             if !self.agents[i].ground_handoff {
                 return u.id != id && u.hp > 0 && u.kind == super::KIND_TANK;
             }
         }
         // A vacated cell may already hold the next vehicle. Use the first
         // departure, ignoring a removed actor or a fresh instance of its ID.
-        self.order_bank.vacated_ground.iter().find(|&&(old, _)| old == cell)
+        self.order_bank
+            .vacated_ground
+            .iter()
+            .find(|&&(old, _)| old == cell)
             .is_some_and(|&(_, prior)| {
-                prior != id && self.index_of(prior).is_some_and(|i| {
-                    self.agents[i].ground_handoff && self.units[i].hp > 0
-                        && self.units[i].kind == super::KIND_TANK
-                })
+                prior != id
+                    && self.index_of(prior).is_some_and(|i| {
+                        self.agents[i].ground_handoff
+                            && self.units[i].hp > 0
+                            && self.units[i].kind == super::KIND_TANK
+                    })
             })
     }
 
     /// A work order targets the deposit itself. Only the path, never the
     /// command, may substitute an adjacent cell for an occupied deposit.
     pub(super) fn pin_resource_target(&mut self, id: u32, x: i32, y: i32) {
-        if let Some(i) = self.index_of(id) && self.agents[i].worker
+        if let Some(i) = self.index_of(id)
+            && self.agents[i].worker
             && matches!(self.agents[i].order, Order::Move { .. })
         {
             self.agents[i].order = Order::Move { x, y };
@@ -117,17 +129,28 @@ impl Battle {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use super::*;
     use crate::battle::{KIND_TANK, MOBILITY_LAND, OrderEffect, SIDE_PLAYER, Unit};
+    use alloc::vec;
 
     fn vehicle(id: u32, x: i32) -> Unit {
-        Unit { id, x, y: 3, hp: 100, side: SIDE_PLAYER, kind: KIND_TANK }
+        Unit {
+            id,
+            x,
+            y: 3,
+            hp: 100,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+        }
     }
 
     #[test]
     fn refinery_range_uses_centre_height_and_inclusive_leptons() {
-        let site = Unit { kind: KIND_BASE, y: 2, ..vehicle(2, 2) };
+        let site = Unit {
+            kind: KIND_BASE,
+            y: 2,
+            ..vehicle(2, 2)
+        };
         let mut b = Battle::new(12, 12, vec![vehicle(1, 9), site], vec![false; 144]);
         assert!(b.reserve_structure(2, 5, 3));
         assert!(b.refinery_in_range(1, 2, 5));
@@ -162,7 +185,10 @@ mod tests {
     #[test]
     fn handoff_survives_roster_compaction_but_not_reuse_of_a_removed_id() {
         let mut b = Battle::new(
-            10, 8, vec![vehicle(1, 1), vehicle(2, 2), vehicle(9, 6)], vec![false; 80],
+            10,
+            8,
+            vec![vehicle(1, 1), vehicle(2, 2), vehicle(9, 6)],
+            vec![false; 80],
         );
         b.set_campaign(true);
         b.move_to(&[9], 7, 3);
@@ -206,7 +232,14 @@ mod tests {
         assert_eq!(b.order_gather(&[1], 7, 3, false), 1);
         assert_eq!(b.unit_order_depth(1), 0);
         assert!(matches!(b.agents[0].order, Order::Move { x: 7, y: 3 }));
-        assert_eq!(b.order_effects(), &[OrderEffect::GatherAt { unit: 1, x: 7, y: 3 }]);
+        assert_eq!(
+            b.order_effects(),
+            &[OrderEffect::GatherAt {
+                unit: 1,
+                x: 7,
+                y: 3
+            }]
+        );
     }
 
     #[test]

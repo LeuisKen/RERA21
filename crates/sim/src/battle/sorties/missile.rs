@@ -4,8 +4,8 @@
 //! in [`projectiles`]. Match hangar may hold limbo craft until staging finishes.
 //! Flight altitude uses `Motion::carry` (leptons); speed uses `Motion::pace`.
 
-use super::super::{Battle, Order, MOBILITY_FLY, maneuvers::Maneuver};
-use super::super::turret::{turn_toward, yaw32_from_delta, YAW_CIRCLE};
+use super::super::turret::{YAW_CIRCLE, turn_toward, yaw32_from_delta};
+use super::super::{Battle, MOBILITY_FLY, Order, maneuvers::Maneuver};
 
 /// No missile staging / flight.
 pub const STAGE_NONE: u8 = 0;
@@ -105,11 +105,7 @@ impl Battle {
         if self.agents[i].naval.crash_left > 0 {
             return false;
         }
-        let rules = MissileRules {
-            pause,
-            tilt,
-            raise,
-        };
+        let rules = MissileRules { pause, tilt, raise };
         self.agents[i].naval.missile_spawn = true;
         self.agents[i].naval.missile_tilt = tilt;
         self.agents[i].naval.missile_raise = raise;
@@ -375,7 +371,8 @@ impl Battle {
                 let ux2 = self.units[ui].x;
                 let uy2 = self.units[ui].y;
                 let close = ux2 == tx && uy2 == ty;
-                let nose = self.agents[ui].motion.carry <= body || self.agents[ui].motion.carry == 0;
+                let nose =
+                    self.agents[ui].motion.carry <= body || self.agents[ui].motion.carry == 0;
                 if close && nose {
                     // Impact — detonate by zeroing HP (warhead apply is match-side).
                     self.destroy_missile_craft(ui);
@@ -525,7 +522,14 @@ mod tests {
         b.tick_missile_stages();
         assert_eq!(b.missile_stage(2), Some(STAGE_FLY));
         assert!(b.missile_ready(2));
-        assert_eq!(staging_ticks(MissileRules { pause: 2, tilt: 1, raise: 1 }), 4);
+        assert_eq!(
+            staging_ticks(MissileRules {
+                pause: 2,
+                tilt: 1,
+                raise: 1
+            }),
+            4
+        );
     }
 
     #[test]
@@ -573,7 +577,11 @@ mod tests {
             }
         }
         assert_ne!(b.missile_stage(1), Some(STAGE_BOOST));
-        assert!(b.missile_altitude(1).unwrap_or(0) >= 100 || b.missile_stage(1) == Some(STAGE_MIDCOURSE) || b.missile_stage(1) == Some(STAGE_TERMINAL));
+        assert!(
+            b.missile_altitude(1).unwrap_or(0) >= 100
+                || b.missile_stage(1) == Some(STAGE_MIDCOURSE)
+                || b.missile_stage(1) == Some(STAGE_TERMINAL)
+        );
     }
 
     #[test]

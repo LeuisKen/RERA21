@@ -4,16 +4,16 @@ mod building;
 pub(crate) use building::depth::{Profile as StructureDepth, load_relief};
 pub(crate) use building::{Playback, SavedAttachments};
 mod effects;
-pub(crate) use effects::{Attachment, LossArt, death_name};
 pub(crate) use effects::hidden::Cover;
+pub(crate) use effects::{Attachment, LossArt, death_name};
 mod flight;
 mod house_ramp;
 mod infantry_fire;
 mod vehicle_sheet;
 use house_ramp::{HousePaint, Paint};
 pub(crate) use house_ramp::{Owner, SeatPalette, civilian_dot, message_rgb};
-mod mining;
 mod incline;
+mod mining;
 mod turret;
 pub(crate) use incline::Incline;
 mod voxel_layers;
@@ -63,7 +63,14 @@ pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
     [255, 110, 180],
 ];
 pub(crate) const HOUSE_COLORS: [&str; 8] = [
-    "DarkBlue", "DarkRed", "DarkGreen", "Gold", "Orange", "Purple", "DarkSky", "Magenta",
+    "DarkBlue",
+    "DarkRed",
+    "DarkGreen",
+    "Gold",
+    "Orange",
+    "Purple",
+    "DarkSky",
+    "Magenta",
 ];
 
 const HALF_W: f32 = 30.0;
@@ -312,7 +319,11 @@ pub(crate) struct BeamBag {
 /// unit's shaded paint. Approximate the measured full-strength pulse with
 /// one exposure curve across the palette, including custom color entries.
 fn house_light(hsv: &str) -> Option<[u8; 3]> {
-    let mut fields = hsv.split(';').next()?.split(',').map(|s| s.trim().parse::<u8>().ok());
+    let mut fields = hsv
+        .split(';')
+        .next()?
+        .split(',')
+        .map(|s| s.trim().parse::<u8>().ok());
     let h = f64::from(fields.next()??) * 6.0 / 256.0;
     let s = f64::from(fields.next()??) / 255.0;
     if fields.next()?? == 0 {
@@ -458,7 +469,10 @@ impl Art {
             campaign_paints: Vec::new(),
             local_house: None,
             house_palettes: house_ramp::palettes(palette.as_ref(), &rules, neutral_rgb),
-            voxel_pages: lib.read("voxels.vpl").ok().and_then(|data| VoxelPages::read(&data)),
+            voxel_pages: lib
+                .read("voxels.vpl")
+                .ok()
+                .and_then(|data| VoxelPages::read(&data)),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             building_scheme: building::Scheme::load(lib, &rules, &art_ini, &theater),
@@ -492,12 +506,17 @@ impl Art {
     }
 
     pub(crate) fn beam_house_rgb(&mut self, side: u8) -> [u8; 3] {
-        if side == 0 && self.seat_colors[0].is_none()
+        if side == 0
+            && self.seat_colors[0].is_none()
             && let Some(house) = self.local_house
         {
             return house.light;
         }
-        let index = self.seat_colors.get(side as usize).copied().flatten()
+        let index = self
+            .seat_colors
+            .get(side as usize)
+            .copied()
+            .flatten()
             .or_else(|| match side {
                 0 => Some(self.player_color),
                 1 => Some(1),
@@ -505,7 +524,9 @@ impl Art {
             });
         if let Some(i) = index.map(usize::from).filter(|&i| i < HOUSE_COLORS.len()) {
             return *self.beams.light_by_color[i].get_or_insert_with(|| {
-                self.rules.get("Colors", HOUSE_COLORS[i]).and_then(house_light)
+                self.rules
+                    .get("Colors", HOUSE_COLORS[i])
+                    .and_then(house_light)
                     .unwrap_or(PLAYER_COLORS[i])
             });
         }
@@ -542,11 +563,17 @@ impl Art {
         self.cache_bytes = 0;
     }
 
-    pub(crate) fn designation_color(&self) -> Option<[u8;3]> {
-        let mut values = self.rules.get("ColorAdd", "StrongRed")?.split(',')
+    pub(crate) fn designation_color(&self) -> Option<[u8; 3]> {
+        let mut values = self
+            .rules
+            .get("ColorAdd", "StrongRed")?
+            .split(',')
             .map(|v| v.trim().parse::<u16>().ok());
-        Some([(values.next()??.min(31) * 255 / 31) as u8, (values.next()??.min(63) * 255 / 63) as u8,
-            (values.next()??.min(31) * 255 / 31) as u8])
+        Some([
+            (values.next()??.min(31) * 255 / 31) as u8,
+            (values.next()??.min(63) * 255 / 63) as u8,
+            (values.next()??.min(31) * 255 / 31) as u8,
+        ])
     }
 
     /// Building selection footprint: `(Foundation w, Foundation h, art Height)`.
@@ -688,9 +715,17 @@ impl Art {
                 if !self.types.contains_key(&self.key_buf) {
                     self.resolve_mounted_type(lib, tid, pose.kind, pose.turret_model)?;
                 }
-                if let Some(Some(TypeArt { kind: TypeKind::VehicleShp { sheet, .. } })) = self.types.get(&self.key_buf) {
-                    let face = pose.chassis_yaw32.map(crate::motion::map_facing_from_yaw32).unwrap_or(pose.facing);
-                    let resumed = animation.reentry_age.and_then(|age| sheet.reentry(tick, age));
+                if let Some(Some(TypeArt {
+                    kind: TypeKind::VehicleShp { sheet, .. },
+                })) = self.types.get(&self.key_buf)
+                {
+                    let face = pose
+                        .chassis_yaw32
+                        .map(crate::motion::map_facing_from_yaw32)
+                        .unwrap_or(pose.facing);
+                    let resumed = animation
+                        .reentry_age
+                        .and_then(|age| sheet.reentry(tick, age));
                     let release = self.vehicle_fire.get(&id).copied().or(resumed);
                     let body = sheet.sample(face, pose.frame != 0, tick, release, animation.frame);
                     let _ = write!(self.key_buf, "|sheet|{}|{body}", pose.owner.sprite_key());
@@ -732,8 +767,14 @@ impl Art {
             };
             if let TypeKind::Infantry { walk, panic, .. } = kind {
                 pose.panicked &= panic.frames != 0;
-                let frames = if pose.panicked { panic.frames } else { walk.frames };
-                let delay = if clock.is_none() { 1 } else if pose.panicked {
+                let frames = if pose.panicked {
+                    panic.frames
+                } else {
+                    walk.frames
+                };
+                let delay = if clock.is_none() {
+                    1
+                } else if pose.panicked {
                     PANIC_TICKS
                 } else {
                     WALK_TICKS
@@ -788,7 +829,9 @@ impl Art {
         pose: SpritePose,
         firing_frame: Option<usize>,
     ) -> Option<CachedSprite> {
-        let art = self.resolve_mounted_type(lib, type_id, pose.kind, pose.turret_model)?.clone();
+        let art = self
+            .resolve_mounted_type(lib, type_id, pose.kind, pose.turret_model)?
+            .clone();
         let team = pose.owner.paint(self);
         match art.kind {
             TypeKind::Infantry {
@@ -808,7 +851,12 @@ impl Art {
             } => {
                 if let Some(body) = firing_frame {
                     return self.raster_shp(
-                        lib, &shp, body, shadow_start, team, ShpAnchor::Infantry,
+                        lib,
+                        &shp,
+                        body,
+                        shadow_start,
+                        team,
+                        ShpAnchor::Infantry,
                     );
                 }
                 let (seq, anim, _, face_lock) = pick_infantry_draw(
@@ -830,9 +878,7 @@ impl Art {
                     pose.idle,
                     self.idle_action_ticks,
                 );
-                let facing = face_lock
-                    .map(shp_facing_to_map)
-                    .unwrap_or(pose.facing);
+                let facing = face_lock.map(shp_facing_to_map).unwrap_or(pose.facing);
                 // shadow_start mirrors body frame count when shadows are present.
                 let body_count = if shadow_start > 0 { shadow_start } else { 0 };
                 let body = sequence_frame(
@@ -843,14 +889,7 @@ impl Art {
                     anim,
                     body_count,
                 );
-                self.raster_shp(
-                    lib,
-                    &shp,
-                    body,
-                    shadow_start,
-                    team,
-                    ShpAnchor::Infantry,
-                )
+                self.raster_shp(lib, &shp, body, shadow_start, team, ShpAnchor::Infantry)
             }
             TypeKind::VehicleVxl { stem, kit, rig, .. } => {
                 let steps = rig.elevation(pose.chassis_yaw32, pose.turret_yaw32, pose.incline);
@@ -874,20 +913,26 @@ impl Art {
                     team,
                 )
             }
-            TypeKind::VehicleShp { shp, shadow_start, sheet } => {
+            TypeKind::VehicleShp {
+                shp,
+                shadow_start,
+                sheet,
+            } => {
                 let body = firing_frame.unwrap_or_else(|| {
-                    sheet.frame(pose.facing, pose.frame != 0, pose.frame.saturating_sub(1), None)
+                    sheet.frame(
+                        pose.facing,
+                        pose.frame != 0,
+                        pose.frame.saturating_sub(1),
+                        None,
+                    )
                 });
-                self.raster_shp(
-                    lib,
-                    &shp,
-                    body,
-                    shadow_start,
-                    team,
-                    ShpAnchor::Vehicle,
-                )
+                self.raster_shp(lib, &shp, body, shadow_start, team, ShpAnchor::Vehicle)
             }
-            TypeKind::Building { shp, shadow_start, custom } => {
+            TypeKind::Building {
+                shp,
+                shadow_start,
+                custom,
+            } => {
                 let body = 0usize;
                 self.raster_shp(
                     lib,
@@ -906,7 +951,11 @@ impl Art {
     }
 
     fn resolve_mounted_type(
-        &mut self, lib: &Library, type_id: &str, kind_hint: u8, model: u16,
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        kind_hint: u8,
+        model: u16,
     ) -> Option<&TypeArt> {
         let mut key = normalize_id(type_id);
         append_mount_key(&mut key, model);
@@ -964,11 +1013,20 @@ impl Art {
                 let has_shadow = !flag_no(self.art_ini.get(&art_name, "Shadow"))
                     && !flag_no(self.art_ini.get(&art_name, "HasShadow"))
                     && !flag_yes(self.rules.get(raw, "NoShadow"));
-                let count = if has_shadow && frame_count % 2 == 0 { frame_count / 2 } else { frame_count };
-                let sheet = vehicle_sheet::Sheet::read(&self.art_ini, &self.rules, &art_name, raw, count)?;
+                let count = if has_shadow && frame_count % 2 == 0 {
+                    frame_count / 2
+                } else {
+                    frame_count
+                };
+                let sheet =
+                    vehicle_sheet::Sheet::read(&self.art_ini, &self.rules, &art_name, raw, count)?;
                 let shadow_start = if count < frame_count { count } else { 0 };
                 return Some(TypeArt {
-                    kind: TypeKind::VehicleShp { shp, shadow_start, sheet },
+                    kind: TypeKind::VehicleShp {
+                        shp,
+                        shadow_start,
+                        sheet,
+                    },
                 });
             }
             let stem = image_stem.to_ascii_lowercase();
@@ -1017,8 +1075,12 @@ impl Art {
             };
             return Some(TypeArt {
                 kind: TypeKind::Building {
-                    shp, shadow_start,
-                    custom: self.building_scheme.as_ref().is_some_and(|s| s.matches(&self.art_ini, &rules_name)),
+                    shp,
+                    shadow_start,
+                    custom: self
+                        .building_scheme
+                        .as_ref()
+                        .is_some_and(|s| s.matches(&self.art_ini, &rules_name)),
                 },
             });
         }
@@ -1030,7 +1092,12 @@ impl Art {
                 shp,
                 shadow_start,
                 fire: Rc::new(infantry_fire::Sheet::read(
-                    &self.rules, &self.art_ini, raw, &art_name, body_count, seqs,
+                    &self.rules,
+                    &self.art_ini,
+                    raw,
+                    &art_name,
+                    body_count,
+                    seqs,
                 )),
                 ready: seqs.ready,
                 walk: seqs.walk,
@@ -1105,7 +1172,10 @@ impl Art {
         hva_frame: usize,
         team: Paint,
     ) -> Option<CachedSprite> {
-        let pal = VoxelPalette { colors: self.house_palettes.get(team.0)?, pages: self.voxel_pages.as_ref() };
+        let pal = VoxelPalette {
+            colors: self.house_palettes.get(team.0)?,
+            pages: self.voxel_pages.as_ref(),
+        };
         // Independently cached mount planes also need the variant. The
         // chassis and muzzle yaw continue through the existing depth pass.
         let variant;
@@ -1120,16 +1190,40 @@ impl Art {
         {
             let guard = kit_cell.borrow();
             if let Some(kit) = guard.as_ref() {
-                return raster_vehicle_kit(kit, pal, yaw, hva_frame, team, key, &mut self.vehicle_layers);
+                return raster_vehicle_kit(
+                    kit,
+                    pal,
+                    yaw,
+                    hva_frame,
+                    team,
+                    key,
+                    &mut self.vehicle_layers,
+                );
             }
         }
         let loaded = load_mounted_vehicle_kit(lib, stem, yaw.turret_model)?;
         match self.install_vxl_kit(kit_cell, loaded) {
             None => {
                 let guard = kit_cell.borrow();
-                raster_vehicle_kit(guard.as_ref()?, pal, yaw, hva_frame, team, key, &mut self.vehicle_layers)
+                raster_vehicle_kit(
+                    guard.as_ref()?,
+                    pal,
+                    yaw,
+                    hva_frame,
+                    team,
+                    key,
+                    &mut self.vehicle_layers,
+                )
             }
-            Some(ephemeral) => raster_vehicle_kit(&ephemeral, pal, yaw, hva_frame, team, key, &mut self.vehicle_layers),
+            Some(ephemeral) => raster_vehicle_kit(
+                &ephemeral,
+                pal,
+                yaw,
+                hva_frame,
+                team,
+                key,
+                &mut self.vehicle_layers,
+            ),
         }
     }
 
@@ -1169,7 +1263,10 @@ impl Art {
             }
         });
         let Some(key) = victim else {
-            return self.building_plans.borrow().values()
+            return self
+                .building_plans
+                .borrow()
+                .values()
                 .filter_map(|plan| plan.as_ref()?.turret_kit())
                 .any(|kit| !Rc::ptr_eq(kit, skip) && kit.borrow_mut().take().is_some());
         };
@@ -1206,11 +1303,7 @@ impl Art {
             return Some(loaded);
         }
         self.make_room_for_vxl_kit(kit_cell, loaded.bytes);
-        if self
-            .resident_vxl_kit_bytes()
-            .saturating_add(loaded.bytes)
-            <= VXL_KIT_BYTE_LIMIT
-        {
+        if self.resident_vxl_kit_bytes().saturating_add(loaded.bytes) <= VXL_KIT_BYTE_LIMIT {
             *kit_cell.borrow_mut() = Some(loaded);
             None
         } else {
@@ -1274,9 +1367,13 @@ fn voxel_display_yaw(yaw: u16) -> u16 {
 
 impl VxlVehicleKit {
     fn animation_frame(&self, frame: usize) -> usize {
-        let period = self.parts.iter()
+        let period = self
+            .parts
+            .iter()
             .filter_map(|part| part.hva.as_ref().map(|h| h.frames.len()))
-            .max().unwrap_or(1).max(1);
+            .max()
+            .unwrap_or(1)
+            .max(1);
         frame % period
     }
 }
@@ -1350,7 +1447,11 @@ fn load_vxl_vehicle_kit(lib: &Library, stem: &str, rig: &turret::Rig) -> Option<
 }
 
 fn turret_stem(stem: &str, model: u16) -> String {
-    if model == 0 { format!("{stem}tur") } else { format!("{stem}tur{model}") }
+    if model == 0 {
+        format!("{stem}tur")
+    } else {
+        format!("{stem}tur{model}")
+    }
 }
 
 fn append_mount_key(key: &mut String, model: u16) {
@@ -1425,11 +1526,13 @@ fn vxl_storage_bytes(parts: &Vec<VxlPart>) -> usize {
     for part in parts {
         n = n.saturating_add(allocated(&part.sections));
         for section in &part.sections {
-            n = n.saturating_add(section.name.capacity())
+            n = n
+                .saturating_add(section.name.capacity())
                 .saturating_add(allocated(&section.voxels));
         }
         if let Some(hva) = &part.hva {
-            n = n.saturating_add(allocated(&hva.names))
+            n = n
+                .saturating_add(allocated(&hva.names))
                 .saturating_add(allocated(&hva.frames));
             for name in &hva.names {
                 n = n.saturating_add(name.capacity());
@@ -1496,7 +1599,11 @@ fn rasterize_voxel_parts(
             let [length, width, _] = parts.first()?.sections.first()?.size;
             // Airborne aircraft pitch around the origin. A floating hull
             // with a detached shadow uses the same beam as a surface vessel.
-            let length = if matches!(pass, VoxelPass::Vehicle(_)) { length } else { 0 };
+            let length = if matches!(pass, VoxelPass::Vehicle(_)) {
+                length
+            } else {
+                0
+            };
             incline.transform(body_rad, length, width)
         }
         _ => None,
@@ -1586,10 +1693,12 @@ fn rasterize_voxel_parts(
                 transform.apply(part_index, &mut mat);
             }
             let normals = normals_for(section.normals_mode)?;
-            if pal.pages.is_some() && !matches!(pass, VoxelPass::GroundProjection(_))
+            if pal.pages.is_some()
+                && !matches!(pass, VoxelPass::GroundProjection(_))
                 && !matches!(lit_normals, Some((mode, _)) if mode == section.normals_mode)
             {
-                let pages = voxel_light::light_pages(normals, cos, sin, pitch, transform.map(|t| t.body));
+                let pages =
+                    voxel_light::light_pages(normals, cos, sin, pitch, transform.map(|t| t.body));
                 lit_normals = Some((section.normals_mode, pages));
             }
             let step = section_step(section);
@@ -1667,8 +1776,9 @@ fn rasterize_voxel_parts(
                     }
                     _ => {
                         let ni = usize::from(v.normal).min((normals.len() / 3).checked_sub(1)?) * 3;
-                        let [x, y, z] = mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
-                        let world = [x*cos + y*sin, x*sin - y*cos, z];
+                        let [x, y, z] =
+                            mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
+                        let world = [x * cos + y * sin, x * sin - y * cos, z];
                         let [x, y, z] = transform.map_or(world, |t| t.body.apply(world));
                         (v.color, normal_code(x, y, z, light))
                     }
@@ -1682,9 +1792,9 @@ fn rasterize_voxel_parts(
                     sy,
                     z: depth,
                     normal,
-                    r:rgba[0],
-                    g:rgba[1],
-                    b:rgba[2],
+                    r: rgba[0],
+                    g: rgba[1],
+                    b: rgba[2],
                     a: rgba[3],
                     hx: cover.0,
                     hy: cover.1,
@@ -1706,7 +1816,7 @@ fn rasterize_voxel_parts(
             // either side before composing hull, turret and barrel.
             let center = ((extent.0 + extent.1) * 0.5) as i32;
             let span = (extent.1 - extent.0) as i32 + 8;
-            model_top = model_top.min(center - span/2);
+            model_top = model_top.min(center - span / 2);
             model_bottom = model_bottom.max(Some(center + span - span / 2));
         }
     }
@@ -1720,9 +1830,16 @@ fn rasterize_voxel_parts(
     let height = ((max_sy.ceil() as i32 - origin_y + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
     let mut out = vec![0u8; width * height * 4];
     let mut zbuf = vec![f32::NEG_INFINITY; width * height];
-    let mut material=vec![0; width*height];
+    let mut material = vec![0; width * height];
     paint_points(
-        &shadow, origin_x, origin_y, width, height, &mut out, &mut zbuf, &mut material,
+        &shadow,
+        origin_x,
+        origin_y,
+        width,
+        height,
+        &mut out,
+        &mut zbuf,
+        &mut material,
     );
     // Depth sorts the voxels of one model. The models cover each other whole:
     // the turret assembly covers the hull, and the barrel covers the turret
@@ -1752,8 +1869,14 @@ fn rasterize_voxel_parts(
         );
     }
     Some(voxel_layers::Plane {
-        x: origin_x, y: origin_y, w: width, h: height,
-        rgba: out, material, model_bottom, model_top,
+        x: origin_x,
+        y: origin_y,
+        w: width,
+        h: height,
+        rgba: out,
+        material,
+        model_bottom,
+        model_top,
     })
 }
 
@@ -1796,7 +1919,7 @@ fn paint_points(
                     continue;
                 }
                 zbuf[idx] = p.z;
-                material[idx]=p.normal;
+                material[idx] = p.normal;
                 let di = idx * 4;
                 out[di] = p.r;
                 out[di + 1] = p.g;
@@ -1931,10 +2054,10 @@ fn light_dir_map() -> [f32; 3] {
     [lx / len, ly / len, lz / len]
 }
 
-fn normal_code(nx:f32,ny:f32,nz:f32,light:[f32;3])->u8 {
-    let len=(nx*nx+ny*ny+nz*nz).sqrt().max(1e-6);
-    let dot=(nx*light[0]+ny*light[1]+nz*light[2])/len;
-    1+(dot.clamp(0.0,1.0)*252.0).round() as u8
+fn normal_code(nx: f32, ny: f32, nz: f32, light: [f32; 3]) -> u8 {
+    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+    let dot = (nx * light[0] + ny * light[1] + nz * light[2]) / len;
+    1 + (dot.clamp(0.0, 1.0) * 252.0).round() as u8
 }
 
 fn normals_for(mode: u8) -> Option<&'static [f32]> {
@@ -1978,7 +2101,11 @@ enum FrameKind {
 }
 
 fn indexed_material(index: u8) -> u8 {
-    if (240..=254).contains(&index) { crate::canvas::EMISSIVE } else { 0 }
+    if (240..=254).contains(&index) {
+        crate::canvas::EMISSIVE
+    } else {
+        0
+    }
 }
 
 /// Union of the frame rectangles inside the sheet, as left, top, width and height.
@@ -2037,7 +2164,9 @@ fn blit_frame_indices(
                 }
             } else {
                 image.pixels[di..di + 4].copy_from_slice(&pal.rgba(idx, None));
-                if matches!(kind, FrameKind::Unit) && indexed_material(idx) == crate::canvas::EMISSIVE {
+                if matches!(kind, FrameKind::Unit)
+                    && indexed_material(idx) == crate::canvas::EMISSIVE
+                {
                     image.mark_emissive(di / 4);
                 }
             }
@@ -2097,11 +2226,7 @@ fn sprite_cache_key_stance(
 }
 
 #[cfg(test)]
-fn sprite_cache_key_idle(
-    type_id: &str,
-    pose: SpritePose,
-    idle_tag: Option<(u8, usize)>,
-) -> String {
+fn sprite_cache_key_idle(type_id: &str, pose: SpritePose, idle_tag: Option<(u8, usize)>) -> String {
     let mut buf = String::new();
     write_sprite_cache_key(&mut buf, type_id, pose, None, idle_tag);
     buf
@@ -2216,7 +2341,14 @@ fn write_sprite_cache_key(
         && pose.panicked
         && frame > 0;
     let panic_tag = if panic_slot { "|P" } else { "" };
-    let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.owner.sprite_key(), face, frame);
+    let _ = write!(
+        buf,
+        "|{}|{}|{}|{}",
+        pose.kind,
+        pose.owner.sprite_key(),
+        face,
+        frame
+    );
     if pose.incline != Incline::default() {
         let _ = write!(buf, "|s{}", pose.incline.key());
     }
@@ -2327,13 +2459,12 @@ fn pick_infantry_draw(
         }
     }
     if frame > 0 {
-        let (seq, anim, used) = pick_infantry_seq(seqs.ready, seqs.walk, seqs.panic, frame, panicked);
+        let (seq, anim, used) =
+            pick_infantry_seq(seqs.ready, seqs.walk, seqs.panic, frame, panicked);
         return (seq, anim, used, None);
     }
     if let Some((unit_id, still)) = idle {
-        if let Some((_, seq, anim, face)) =
-            pick_idle_fidget(seqs, unit_id, still, idle_period)
-        {
+        if let Some((_, seq, anim, face)) = pick_idle_fidget(seqs, unit_id, still, idle_period) {
             return (seq, anim, false, face);
         }
     }
@@ -2452,11 +2583,7 @@ fn idle_action_period_ticks(rules: &Ini) -> u32 {
         .unwrap_or("0.15");
     let milli = parse_positive_thousandths(raw).unwrap_or(IDLE_ACTION_FREQ_MILLI_DEFAULT);
     // milli/1000 minutes × 60 s × ticks/s
-    (milli
-        .saturating_mul(60)
-        .saturating_mul(TICKS_PER_SECOND)
-        / 1000)
-        .max(1)
+    (milli.saturating_mul(60).saturating_mul(TICKS_PER_SECOND) / 1000).max(1)
 }
 
 fn parse_positive_thousandths(raw: &str) -> Option<u32> {
@@ -2511,8 +2638,7 @@ fn infantry_idle_cache_tag(
     }
     let (unit_id, still) = pose.idle?;
     let seqs = infantry_idle_sequences(art, lib, type_id)?;
-    let (tag, _seq, anim, face) =
-        pick_idle_fidget(seqs, unit_id, still, art.idle_action_ticks)?;
+    let (tag, _seq, anim, face) = pick_idle_fidget(seqs, unit_id, still, art.idle_action_ticks)?;
     Some((tag, anim, face))
 }
 
@@ -2529,7 +2655,14 @@ fn sentry_frame(seqs: InfantrySeqs, slot: u8, age: u32, facing: u8) -> Option<us
         return None;
     }
     let facing = lock.map(shp_facing_to_map).unwrap_or(facing);
-    Some(sequence_frame(seq.start, seq.frames, seq.facing_mult, facing, stage, 0))
+    Some(sequence_frame(
+        seq.start,
+        seq.frames,
+        seq.facing_mult,
+        facing,
+        stage,
+        0,
+    ))
 }
 
 fn infantry_idle_sequences(art: &mut Art, lib: &Library, type_id: &str) -> Option<InfantrySeqs> {
@@ -2718,7 +2851,11 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
 
 /// A building palette is a file prefix followed by the map theater suffix.
 pub(crate) fn building_palette_file(prefix: &str, ext: &str) -> String {
-    format!("{}{}.pal", prefix.trim().to_ascii_lowercase(), ext.trim_start_matches('.'))
+    format!(
+        "{}{}.pal",
+        prefix.trim().to_ascii_lowercase(),
+        ext.trim_start_matches('.')
+    )
 }
 
 fn load_unit_palette(lib: &Library, theater: &TheaterInfo) -> Option<Palette> {
@@ -2767,10 +2904,12 @@ fn resolve_building_shape(rules: &Ini, art: &Ini, type_id: &str) -> (i32, i32, i
         .or_else(|| rules.get(type_id, "Foundation"))
         .or_else(|| rules.get(&rules_name, "Foundation"));
     let (w, h) = parse_building_foundation(foundation).unwrap_or((1, 1));
-    let height_raw = rules.get(type_id, "Height")
+    let height_raw = rules
+        .get(type_id, "Height")
         .or_else(|| art.get(&art_name, "Height"))
         .or_else(|| art.get(&art_name, "height"));
-    let height = if height_raw.is_none() && foundation.is_none() && art.section(&art_name).is_none() {
+    let height = if height_raw.is_none() && foundation.is_none() && art.section(&art_name).is_none()
+    {
         0
     } else {
         parse_building_height(height_raw)
@@ -2800,7 +2939,9 @@ pub(super) enum ShpAnchor {
 /// Top-left offset from footpoint for a SHP sheet. Uses canvas size only.
 fn shp_sprite_offset(anchor: ShpAnchor, sheet_w: usize, sheet_h: usize) -> (i32, i32) {
     match anchor {
-        ShpAnchor::Infantry | ShpAnchor::Vehicle => (-((sheet_w as i32) / 2), -((sheet_h as i32) / 2)),
+        ShpAnchor::Infantry | ShpAnchor::Vehicle => {
+            (-((sheet_w as i32) / 2), -((sheet_h as i32) / 2))
+        }
         ShpAnchor::Building => building_sprite_offset(sheet_w, sheet_h),
     }
 }
@@ -3288,7 +3429,10 @@ pub(crate) fn parse_fire_flh(raw: Option<&str>) -> Option<(i32, i32, i32)> {
     let forward = parse_flh_component(parts.next()?)?;
     let lateral = parse_flh_component(parts.next()?)?;
     let vertical = parse_flh_component(parts.next()?)?;
-    parts.next().is_none().then_some((forward, lateral, vertical))
+    parts
+        .next()
+        .is_none()
+        .then_some((forward, lateral, vertical))
 }
 
 fn parse_flh_component(raw: &str) -> Option<i32> {
@@ -3333,7 +3477,9 @@ impl Art {
             let image = resolve_rules_image(&self.rules, type_id);
             let section = resolve_art_section(&self.art_ini, &image, type_id);
             ["PrimaryFirePixelOffset", "SecondaryFirePixelOffset"].map(|key| {
-                let raw = self.rules.get(type_id, key)
+                let raw = self
+                    .rules
+                    .get(type_id, key)
                     .or_else(|| self.art_ini.get(&section, key))
                     .or_else(|| self.art_ini.get(type_id, key))?;
                 let (x, y) = raw.split_once(',')?;
@@ -3345,7 +3491,10 @@ impl Art {
             fixed_pixels,
             turret: self.turret_offset_leptons(type_id),
             turret_xy: ["TurretAnimX", "TurretAnimY"].map(|k| {
-                self.rules.get(type_id, k).and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+                self.rules
+                    .get(type_id, k)
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0)
             }),
         };
         self.beams.mounts.insert(type_id.to_owned(), mount);
@@ -3366,7 +3515,11 @@ impl Art {
         } else {
             "SecondaryFireFLH"
         };
-        let numbered = if slot == 0 { "Weapon1FLH" } else { "Weapon2FLH" };
+        let numbered = if slot == 0 {
+            "Weapon1FLH"
+        } else {
+            "Weapon2FLH"
+        };
         [key, numbered].into_iter().find_map(|field| {
             parse_fire_flh(self.rules.get(raw, field))
                 .or_else(|| parse_fire_flh(self.art_ini.get(&art_name, field)))
@@ -3430,11 +3583,7 @@ pub(crate) fn beam_for_each_wave_point(
             + dy * progress
             + amplitude
                 * (progress * distance * (BEAM_LEPTONS_PER_TILE / std::f64::consts::PI)).sin();
-        visit(
-            source.0 + dx * progress,
-            y,
-            source.2 + dz * progress,
-        );
+        visit(source.0 + dx * progress, y, source.2 + dz * progress);
         index += 1;
     }
 }
@@ -3457,8 +3606,13 @@ mod tests {
             ("221,102,255", [156, 105, 148]),
         ] {
             let color = house_light(hsv).unwrap();
-            assert!(color.into_iter().zip(observed).all(|(v, ref_v)| v.abs_diff(ref_v) <= 8),
-                "{hsv} produced {color:?}");
+            assert!(
+                color
+                    .into_iter()
+                    .zip(observed)
+                    .all(|(v, ref_v)| v.abs_diff(ref_v) <= 8),
+                "{hsv} produced {color:?}"
+            );
         }
         let [r, g, b] = house_light("0,0,240").unwrap();
         assert!(r == g && g == b);
@@ -3530,10 +3684,7 @@ mod tests {
         for (cx, cy, z) in [(0i32, 0i32, 0u8), (3, 1, 2), (5, 5, 4)] {
             let w3 = beam_cell_world3(cx, cy, z);
             let iso = beam_world3_to_iso(w3.0, w3.1, w3.2);
-            let expect = (
-                (cx - cy) * 30,
-                (cx + cy - i32::from(z)) * 15,
-            );
+            let expect = ((cx - cy) * 30, (cx + cy - i32::from(z)) * 15);
             assert_eq!(iso, expect);
         }
     }
@@ -4664,7 +4815,8 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
     fn sentry_idle_follows_the_selected_slot_once_and_holds_each_stage_four_ticks() {
         let art = Ini::parse(
             b"[Guard]\nSequence=Seq\n[Seq]\nReady=0,1,1\nIdle1=56,15,0,S\nIdle2=71,15,0,E\n",
-        ).unwrap();
+        )
+        .unwrap();
         let seqs = infantry_sequence(&art, "Guard", 128);
         for (age, frame) in [(0, 56), (11, 58), (12, 59), (15, 59), (16, 60), (59, 70)] {
             assert_eq!(sentry_frame(seqs, 1, age, 3), Some(frame));
@@ -4698,10 +4850,9 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(seqs.idle2.frames, 0);
         assert_eq!(seqs.idle1_facing, None);
         // Only Idle2 authored → Idle1 empty, Idle2 kept.
-        let one = Ini::parse(
-            b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nIdle2=40,4,0,N\n",
-        )
-        .expect("ini");
+        let one =
+            Ini::parse(b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nIdle2=40,4,0,N\n")
+                .expect("ini");
         let seqs = infantry_sequence(&one, "E1", 128);
         assert_eq!(seqs.idle1.frames, 0);
         assert_eq!(seqs.idle2.start, 40);
@@ -4738,9 +4889,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         for unit in 0u32..32 {
             let cool = idle_cooldown_ticks(unit, period);
             for still in cool..cool.saturating_add(20) {
-                if let Some((tag, seq, anim, face)) =
-                    pick_idle_fidget(seqs, unit, still, period)
-                {
+                if let Some((tag, seq, anim, face)) = pick_idle_fidget(seqs, unit, still, period) {
                     hit = Some((unit, still, cool, tag, seq, anim, face));
                     break;
                 }
@@ -5035,16 +5184,16 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
 
     #[test]
     fn normals_preserve_bright_faces_for_dynamic_light() {
-        let light=light_dir_map();
-        let top=normal_code(0.0,0.0,1.0,light);
-        let down=normal_code(0.0,0.0,-1.0,light);
-        assert_eq!(down,1);
-        assert!(top>down);
-        assert_eq!(normal_code(light[0],light[1],light[2],light),253);
-        let sample=|value|crate::lighting::BodyLight::from([value;3]).voxel(top)[0];
-        assert!(sample(4096)>sample(3891));
-        assert!(sample(3891)>sample(2048));
-        assert!(sample(4096).abs_diff(sample(2048)*2)<=2);
+        let light = light_dir_map();
+        let top = normal_code(0.0, 0.0, 1.0, light);
+        let down = normal_code(0.0, 0.0, -1.0, light);
+        assert_eq!(down, 1);
+        assert!(top > down);
+        assert_eq!(normal_code(light[0], light[1], light[2], light), 253);
+        let sample = |value| crate::lighting::BodyLight::from([value; 3]).voxel(top)[0];
+        assert!(sample(4096) > sample(3891));
+        assert!(sample(3891) > sample(2048));
+        assert!(sample(4096).abs_diff(sample(2048) * 2) <= 2);
     }
 
     #[test]
@@ -5103,7 +5252,6 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(section_matrix(&no_hva, &no_hva.sections[0], 0, 0), base);
     }
 
-
     #[test]
     fn cached_hull_and_gun_layers_match_one_raster_of_the_whole_vehicle() {
         let mut kit = tiny_vxl_kit(1);
@@ -5123,7 +5271,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                 for tur in [0, 24, 71, 723, 2801, 5130, 9959] {
                     let a = yaw32_to_rad(body);
                     let b = yaw32_to_rad(tur);
-                    let colors = VoxelPalette { colors: &pal, pages: None };
+                    let colors = VoxelPalette {
+                        colors: &pal,
+                        pages: None,
+                    };
                     for (forward, steps) in [(0., 0), (-13.25, 1)] {
                         let mount = turret::Pose {
                             yaw: Some(b),
@@ -5309,7 +5460,15 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     fn vehicle_cache_distinguishes_banks_and_both_ends_of_a_transition() {
         let mut pose = cache_pose(KIND_VEHICLE, 0, 2, 0, Some(2880), Some(2880), false);
         let mut keys = std::collections::HashSet::new();
-        for history in [[0; 4], [1; 4], [3; 4], [3, 0, 0, 0], [3, 3, 0, 0], [3, 3, 3, 0], [0, 3, 3, 3]] {
+        for history in [
+            [0; 4],
+            [1; 4],
+            [3; 4],
+            [3, 0, 0, 0],
+            [3, 3, 0, 0],
+            [3, 3, 3, 0],
+            [0, 3, 3, 3],
+        ] {
             pose.incline = Incline::sample(history);
             assert!(keys.insert(sprite_cache_key("vehicle", pose)));
         }
@@ -5340,7 +5499,9 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             }],
             hva: Some(Hva {
                 names: vec!["body".into()],
-                frames: vec![vec![[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]]],
+                frames: vec![vec![[
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ]]],
             }),
         };
         let parts = vec![part];
@@ -5378,7 +5539,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let pose = cache_pose(KIND_VEHICLE, 0, 4, 5, Some(4050), Some(4035), false);
         let cold = vehicle_display_pose(pose, None);
         let warm = vehicle_display_pose(pose, Some(&kit));
-        assert_eq!((cold.chassis_yaw32, cold.turret_yaw32), (Some(3960), Some(3960)));
+        assert_eq!(
+            (cold.chassis_yaw32, cold.turret_yaw32),
+            (Some(3960), Some(3960))
+        );
         assert_eq!(cold.chassis_yaw32, warm.chassis_yaw32);
         assert_eq!(cold.turret_yaw32, warm.turret_yaw32);
         // Until the kit is known, the request could be for directional SHP art.
@@ -5398,10 +5562,16 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         pose.chassis_yaw32 = Some(1201);
         assert_eq!(vehicle_display_pose(pose, Some(&kit)), idle);
         pose.chassis_yaw32 = Some(1260);
-        assert_eq!(vehicle_display_pose(pose, Some(&kit)).chassis_yaw32, Some(1440));
+        assert_eq!(
+            vehicle_display_pose(pose, Some(&kit)).chassis_yaw32,
+            Some(1440)
+        );
         assert_ne!(vehicle_display_pose(pose, Some(&kit)), idle);
         pose.chassis_yaw32 = Some(11519);
-        assert_eq!(vehicle_display_pose(pose, Some(&kit)).chassis_yaw32, Some(0));
+        assert_eq!(
+            vehicle_display_pose(pose, Some(&kit)).chassis_yaw32,
+            Some(0)
+        );
         pose.chassis_yaw32 = None;
         assert_eq!(vehicle_display_pose(pose, Some(&kit)).facing, 4);
         let hva = kit.parts[0].hva.as_mut().unwrap();
@@ -5439,10 +5609,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         };
         let b = a.clone();
         match (&a.kind, &b.kind) {
-            (
-                TypeKind::VehicleVxl { kit: ka, .. },
-                TypeKind::VehicleVxl { kit: kb, .. },
-            ) => {
+            (TypeKind::VehicleVxl { kit: ka, .. }, TypeKind::VehicleVxl { kit: kb, .. }) => {
                 assert!(Rc::ptr_eq(ka, kb));
                 let guard = ka.borrow();
                 let hit = guard.as_ref().expect("parsed");
@@ -5535,7 +5702,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert!(again.is_none());
         assert!(priority.borrow().is_some());
         assert_eq!(
-            priority.borrow().as_ref().map(|k| k.parts[0].sections[0].voxels.len()),
+            priority
+                .borrow()
+                .as_ref()
+                .map(|k| k.parts[0].sections[0].voxels.len()),
             Some(2)
         );
     }
@@ -5627,10 +5797,15 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     #[test]
     fn voxel_kit_and_metadata_share_the_rules_image() {
         let rules = Ini::parse(b"[ALIAS]\nImage=BFRT\n").unwrap();
-        let art = Ini::parse(
-            b"[BFRT]\nVoxel=yes\nImage=SREF\n[SREF]\nVoxel=yes\n[FOOT]\nImage=SPRITE\n",
-        ).unwrap();
-        for (id, expected) in [("BFRT", "BFRT"), ("ALIAS", "BFRT"), ("SREF", "SREF"), ("FOOT", "SPRITE")] {
+        let art =
+            Ini::parse(b"[BFRT]\nVoxel=yes\nImage=SREF\n[SREF]\nVoxel=yes\n[FOOT]\nImage=SPRITE\n")
+                .unwrap();
+        for (id, expected) in [
+            ("BFRT", "BFRT"),
+            ("ALIAS", "BFRT"),
+            ("SREF", "SREF"),
+            ("FOOT", "SPRITE"),
+        ] {
             let section = resolve_art_section(&art, &resolve_rules_image(&rules, id), id);
             assert_eq!(resolve_image_stem(&art, &rules, &section, id), expected);
         }
@@ -5678,7 +5853,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         // Explicit Height=0 is legal and kept.
         assert_eq!(art.building_shape("FLAT"), (2, 1, 0));
         let short = Ini::parse(b"[OBJECT]\nFoundation=1x1\n").unwrap();
-        assert_eq!(resolve_building_shape(&Ini::default(), &short, "OBJECT"), (1, 1, 2));
+        assert_eq!(
+            resolve_building_shape(&Ini::default(), &short, "OBJECT"),
+            (1, 1, 2)
+        );
         // Missing / synthetic → 1x1 H0.
         assert_eq!(art.building_shape("MISSING"), (1, 1, 0));
         assert_eq!(art.building_shape("BASE"), (1, 1, 0));

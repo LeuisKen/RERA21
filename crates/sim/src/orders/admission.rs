@@ -53,11 +53,7 @@ impl QueueUpdate {
 }
 
 /// Admit a production update against remaining queue capacity.
-pub fn admit_queue_update(
-    limits: Limits,
-    update: QueueUpdate,
-    quantity: u32,
-) -> u32 {
+pub fn admit_queue_update(limits: Limits, update: QueueUpdate, quantity: u32) -> u32 {
     let want = update.requested_slots(quantity);
     if want == 0 {
         return 0;

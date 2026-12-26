@@ -7,7 +7,7 @@
 use super::abilities::UnitAbilityBind;
 use super::control::{Special, WarheadEffects};
 use super::motion::loco::{LocomotorKind, MoveZone};
-use super::{Ballistics, Battle, NavalProfile, UnitSpec, KIND_BASE, KIND_INFANTRY, KIND_TANK};
+use super::{Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, NavalProfile, UnitSpec};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BuildingGuard {
@@ -202,11 +202,14 @@ impl Battle {
             }
         }
         if pack.guard_range.is_some() || pack.no_passive.is_some() {
-            let range = pack.guard_range.map(|r| i32::from(r) * 256).unwrap_or_else(|| {
-                self.index_of(id)
-                    .map(|i| self.agents[i].guard_range_256)
-                    .unwrap_or(0)
-            });
+            let range = pack
+                .guard_range
+                .map(|r| i32::from(r) * 256)
+                .unwrap_or_else(|| {
+                    self.index_of(id)
+                        .map(|i| self.agents[i].guard_range_256)
+                        .unwrap_or(0)
+                });
             let no_passive = pack.no_passive.unwrap_or_else(|| {
                 self.index_of(id)
                     .map(|i| self.agents[i].no_passive)
@@ -414,13 +417,33 @@ mod guard_tests {
 
     #[test]
     fn unarmed_guard_spends_jitter_only_when_service_is_due() {
-        let mut b = Battle::new(3, 3, alloc::vec![Unit {
-            id: 1, kind: KIND_BASE, side: SIDE_PLAYER, hp: 100, x: 1, y: 1,
-        }], alloc::vec![false; 9]);
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 100, damage: 0, targets: 0, range_256: 0, rof: 0, speed: 0,
-            armor: 0, verses: [1000; 11], secondary: None,
-        }));
+        let mut b = Battle::new(
+            3,
+            3,
+            alloc::vec![Unit {
+                id: 1,
+                kind: KIND_BASE,
+                side: SIDE_PLAYER,
+                hp: 100,
+                x: 1,
+                y: 1,
+            }],
+            alloc::vec![false; 9],
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                damage: 0,
+                targets: 0,
+                range_256: 0,
+                rof: 0,
+                speed: 0,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
         let mut rng = b.scenario_rng.clone();
         for (simple, repair, base) in [(true, false, 100), (false, true, 26), (false, false, 78)] {
             b.configure_building_guard(1, simple, repair, 26);

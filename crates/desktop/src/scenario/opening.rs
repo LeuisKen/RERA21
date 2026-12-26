@@ -78,7 +78,10 @@ pub fn plan_seat_placements(
                     squads.insert((x, y), (seat, 1));
                 }
                 all[seat].push(PlacedEscort {
-                    unit: EscortUnit { type_id: type_id.to_owned(), kind },
+                    unit: EscortUnit {
+                        type_id: type_id.to_owned(),
+                        kind,
+                    },
                     x,
                     y,
                 });
@@ -191,8 +194,11 @@ fn build_plan(
                 team: seat.team,
                 cpu: if row == 0 { 0 } else { seat.cpu },
                 country,
-                color: colors.get(usize::from(Setup::side_for_row(row)))
-                    .copied().flatten().unwrap_or(seat.color),
+                color: colors
+                    .get(usize::from(Setup::side_for_row(row)))
+                    .copied()
+                    .flatten()
+                    .unwrap_or(seat.color),
                 start: if seat.start > 0 {
                     seat.start
                 } else {
@@ -237,11 +243,17 @@ mod tests {
         );
         sections.insert(
             "Americans".into(),
-            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "GDI".into())],
+            vec![
+                ("Multiplay".into(), "yes".into()),
+                ("Side".into(), "GDI".into()),
+            ],
         );
         sections.insert(
             "Russians".into(),
-            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "Nod".into())],
+            vec![
+                ("Multiplay".into(), "yes".into()),
+                ("Side".into(), "Nod".into()),
+            ],
         );
         sections.insert(
             "InfantryTypes".into(),
@@ -316,15 +328,30 @@ mod tests {
             let origins = [(12, 12), (42, 42)];
             let mut cells = HashSet::from(origins);
             let (plan, placed) = plan_seat_placements(
-                &sections, &setup, "yuri", "map", &seats, &origins, 60, 42,
+                &sections,
+                &setup,
+                "yuri",
+                "map",
+                &seats,
+                &origins,
+                60,
+                42,
                 |x, y| cells.insert((x, y)),
-            ).unwrap();
-            assert_eq!(plan.stock_budget(&rules, &countries.map(country_key)), budget);
+            )
+            .unwrap();
+            assert_eq!(
+                plan.stock_budget(&rules, &countries.map(country_key)),
+                budget
+            );
             assert_eq!(plan.remainders, [0, 0]);
             for (index, seat) in placed.iter().enumerate() {
                 let tanks = seat.iter().take_while(|p| p.unit.kind == 1).count();
                 assert_eq!((tanks, seat.len() - tanks), expected[index]);
-                let (tank, foot) = if countries[index] == 0 { ("MTNK", "E1") } else { ("HTNK", "E2") };
+                let (tank, foot) = if countries[index] == 0 {
+                    ("MTNK", "E1")
+                } else {
+                    ("HTNK", "E2")
+                };
                 assert!(seat[..tanks].iter().all(|p| p.unit.type_id == tank));
                 assert!(seat[tanks..].iter().all(|p| p.unit.type_id == foot));
                 let mut groups = HashMap::<(i32, i32), usize>::new();
@@ -353,11 +380,23 @@ mod tests {
         let setup = Setup::default();
         let mut open = true;
         let (plan, placed) = plan_seat_placements(
-            &sections, &setup, "yuri", "map", &[(0, setup.rows[0])], &[(8, 8)], 24, 7,
+            &sections,
+            &setup,
+            "yuri",
+            "map",
+            &[(0, setup.rows[0])],
+            &[(8, 8)],
+            24,
+            7,
             |x, y| (x, y) == (8, 4) && std::mem::take(&mut open),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(placed[0].len(), 3);
-        assert!(placed[0].iter().all(|p| p.unit.type_id == "E1" && (p.x, p.y) == (8, 4)));
+        assert!(
+            placed[0]
+                .iter()
+                .all(|p| p.unit.type_id == "E1" && (p.x, p.y) == (8, 4))
+        );
         assert_eq!(plan.remainders, [1400]);
     }
 
@@ -540,8 +579,10 @@ mod tests {
             },
             ..plan
         };
-        assert!(empty
-            .classic_lines_for(&rules, "Americans", &["Americans"])
-            .is_empty());
+        assert!(
+            empty
+                .classic_lines_for(&rules, "Americans", &["Americans"])
+                .is_empty()
+        );
     }
 }

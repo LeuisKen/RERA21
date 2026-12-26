@@ -131,7 +131,11 @@ impl GameFont {
     }
 
     pub(super) fn colored_line(
-        &self, c: &mut Canvas, text: &str, mut x: i32, y: i32,
+        &self,
+        c: &mut Canvas,
+        text: &str,
+        mut x: i32,
+        y: i32,
         mut color: impl FnMut(usize) -> Option<[u8; 4]>,
     ) {
         for (index, ch) in text.chars().enumerate() {
@@ -221,7 +225,13 @@ mod tests {
         }
         // The last ink pixel of the right-aligned digit precedes a blank
         // tracking column. Its translucent plate still covers the hover rim.
-        let slot = super::super::CameoSlot { x: 10, y: 10, w: 60, h: 48, side: 0 };
+        let slot = super::super::CameoSlot {
+            x: 10,
+            y: 10,
+            w: 60,
+            h: 48,
+            side: 0,
+        };
         c.rect(10, 10, 60, 48, [255; 4]);
         slot.badges(&mut c, None, Some(5), Some(&face));
         let at = |x: usize, y: usize| {

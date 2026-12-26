@@ -37,7 +37,12 @@ pub(super) struct ChronoEffect {
 impl ChronoEffect {
     pub(super) fn new(side: u8, x: i32, y: i32, x2: i32, y2: i32, recovery: u32) -> Self {
         Self {
-            side, x, y, x2, y2, recovery,
+            side,
+            x,
+            y,
+            x2,
+            y2,
+            recovery,
             settle_at: None,
             pending: Vec::new(),
         }
@@ -63,16 +68,29 @@ impl ChronoEffect {
             // separate simulation phase. No grid-wide scan per selected cell.
             for i in 0..battle.units().len() {
                 let u = battle.units()[i];
-                if u.hp <= 0 || u.kind == KIND_BASE
-                    || u.x.abs_diff(self.x) > 1 || u.y.abs_diff(self.y) > 1
-                    || !powers.allows_hit(u.id, tick) || !battle.chrono_eligible(u.id)
+                if u.hp <= 0
+                    || u.kind == KIND_BASE
+                    || u.x.abs_diff(self.x) > 1
+                    || u.y.abs_diff(self.y) > 1
+                    || !powers.allows_hit(u.id, tick)
+                    || !battle.chrono_eligible(u.id)
                 {
                     continue;
                 }
-                let Some(slot) = CELL_3X3.iter().position(|&offset| offset == (u.x - self.x, u.y - self.y))
-                    else { continue };
-                let type_id = meta.get(&u.id).and_then(|m| m.type_id.as_deref()).unwrap_or("");
-                if missile_spawn.keys().any(|name| name.eq_ignore_ascii_case(type_id)) {
+                let Some(slot) = CELL_3X3
+                    .iter()
+                    .position(|&offset| offset == (u.x - self.x, u.y - self.y))
+                else {
+                    continue;
+                };
+                let type_id = meta
+                    .get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .unwrap_or("");
+                if missile_spawn
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(type_id))
+                {
                     continue;
                 }
                 let can_teleport = rules.get(type_id).is_some_and(|t| {

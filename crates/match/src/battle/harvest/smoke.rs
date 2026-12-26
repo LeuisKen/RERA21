@@ -392,7 +392,9 @@ mod tests {
             ],
         )]);
         let mut reload = |map| {
-            session.harvest.read_smoke(Some(map), Some(&rules), ["Tank"].into_iter())
+            session
+                .harvest
+                .read_smoke(Some(map), Some(&rules), ["Tank"].into_iter())
         };
         assert!(reload(&partial).is_empty());
         assert_eq!(reload(&full)[0].1.sources[0].profile.interval, 10);

@@ -1,7 +1,7 @@
 //! Translate authored bridge overlays into cross sections before binding units.
 use super::{
-    Battle, BridgeDeck, BridgeHead, BridgePiece, BridgeSpec, LandKind, bridge_kind, compute_head,
-    HIGH_DECK_LEVELS, is_high_bridge, is_x_bridge, overlay_ids,
+    Battle, BridgeDeck, BridgeHead, BridgePiece, BridgeSpec, HIGH_DECK_LEVELS, LandKind,
+    bridge_kind, compute_head, is_high_bridge, is_x_bridge, overlay_ids,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -66,11 +66,16 @@ impl Battle {
             (false, 17) => (0, 1, BridgeHead::End),
             _ => return BridgeHead::None,
         };
-        let Some(grid) = self.terrain_grid() else { return BridgeHead::None };
-        let Some(cell) = grid.get(x, y) else { return BridgeHead::None };
-        if grid.get(x + dx, y + dy).is_some_and(|bank| {
-            bank.z.checked_sub(cell.z) == Some(HIGH_DECK_LEVELS)
-        }) {
+        let Some(grid) = self.terrain_grid() else {
+            return BridgeHead::None;
+        };
+        let Some(cell) = grid.get(x, y) else {
+            return BridgeHead::None;
+        };
+        if grid
+            .get(x + dx, y + dy)
+            .is_some_and(|bank| bank.z.checked_sub(cell.z) == Some(HIGH_DECK_LEVELS))
+        {
             head
         } else {
             BridgeHead::None
@@ -91,7 +96,11 @@ impl Battle {
             let Some(i) = self.field.bridges.upsert(x, y, id, strength.max(2), high) else {
                 continue;
             };
-            let bank = if high { self.torn_bank(x, y, id, data) } else { BridgeHead::None };
+            let bank = if high {
+                self.torn_bank(x, y, id, data)
+            } else {
+                BridgeHead::None
+            };
             authored.push((i, id, pose(id, data), bank));
         }
         if authored.is_empty() {
@@ -200,11 +209,17 @@ impl Battle {
     /// so a collapse or repair also updates illumination.
     pub fn bridge_shadow_at(&self, x: i32, y: i32) -> bool {
         let bridges = &self.field.bridges;
-        if bridges.pieces.is_empty() { return false; }
-        if self.terrain_grid().and_then(|g|g.get(x,y)).is_some_and(|c|c.is_high_bridge()) {
+        if bridges.pieces.is_empty() {
+            return false;
+        }
+        if self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|c| c.is_high_bridge())
+        {
             return true;
         }
-        bridges.piece_at(x-2,y).is_some_and(|i| {
+        bridges.piece_at(x - 2, y).is_some_and(|i| {
             let p = bridges.pieces[i];
             p.authored && p.high && !p.x_axis
         })
@@ -218,8 +233,8 @@ impl Battle {
             return false;
         }
         for d in 0..=3 {
-            for (cx,cy,along_x) in [(x+d,y,false),(x,y+d,true)] {
-                if let Some(i) = bridges.piece_at(cx,cy) {
+            for (cx, cy, along_x) in [(x + d, y, false), (x, y + d, true)] {
+                if let Some(i) = bridges.piece_at(cx, cy) {
                     let p = bridges.pieces[i];
                     if p.authored && p.high && p.x_axis == along_x {
                         return true;
@@ -327,10 +342,18 @@ mod tests {
         let mut battle = map();
         // A one-section hole between two torn ends, with intact alternate
         // textures on both sides. The placeholder does not carry a lane.
-        battle.field_seed_bridges(&[
-            (2, 5, 94, 1), (3, 5, 77, 1), (4, 5, 82, 1), (5, 5, 100, 1),
-            (6, 5, 81, 1), (7, 5, 75, 1), (8, 5, 92, 1),
-        ], 100);
+        battle.field_seed_bridges(
+            &[
+                (2, 5, 94, 1),
+                (3, 5, 77, 1),
+                (4, 5, 82, 1),
+                (5, 5, 100, 1),
+                (6, 5, 81, 1),
+                (7, 5, 75, 1),
+                (8, 5, 92, 1),
+            ],
+            100,
+        );
         assert!(battle.field_bridge_gaps().eq([(5, 5, 74, 1)]));
         assert_eq!(battle.field_repair_bridge(1, 5, 100), 1);
         battle.field.bridges.flush_dirty();
@@ -342,8 +365,10 @@ mod tests {
     #[test]
     fn isolated_torn_ends_require_the_facing_banks_and_keep_separate_spans() {
         for (id, horizontal, start, end, intact) in [
-            (24, true, 8, 7, 0), (25, false, 16, 17, 9),
-            (237, true, 8, 7, 0), (238, false, 16, 17, 9),
+            (24, true, 8, 7, 0),
+            (25, false, 16, 17, 9),
+            (237, true, 8, 7, 0),
+            (238, false, 16, 17, 9),
         ] {
             let xy = |a| if horizontal { (a, 5) } else { (5, a) };
             let build = |near_height: u8| {
@@ -403,11 +428,15 @@ mod tests {
                     (true, false) => [20, 8, 7, 18],
                     (false, false) => [22, 16, 17, 24],
                 };
-                let authored = [2, 3, 6, 7].into_iter().zip(ends).map(|(a, pose)| {
-                    let (x, y) = xy(a);
-                    let (id, data) = overlay(pose);
-                    (x, y, id, data)
-                }).collect::<Vec<_>>();
+                let authored = [2, 3, 6, 7]
+                    .into_iter()
+                    .zip(ends)
+                    .map(|(a, pose)| {
+                        let (x, y) = xy(a);
+                        let (id, data) = overlay(pose);
+                        (x, y, id, data)
+                    })
+                    .collect::<Vec<_>>();
                 battle.field_seed_bridges(&authored, 100);
                 let gaps = [4, 5].map(|a| {
                     let (x, y) = xy(a);

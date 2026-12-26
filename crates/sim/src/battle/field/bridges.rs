@@ -107,7 +107,10 @@ impl BridgeSpec {
     /// The intact centre overlay for a newly installed section.
     fn deck_overlay(self) -> (u16, u8) {
         if self.high {
-            (high_bridge_overlay(self.kind, self.x_axis), if self.x_axis { 0 } else { 9 })
+            (
+                high_bridge_overlay(self.kind, self.x_axis),
+                if self.x_axis { 0 } else { 9 },
+            )
         } else {
             (low_bridge_overlay(self.kind, self.x_axis), 1)
         }
@@ -197,7 +200,10 @@ impl Bridges {
             self.mark_dirty(i as u16);
             return Some(i);
         }
-        let idx = self.slots.get(&(sx, sy)).map_or(self.pieces.len(), |&i| usize::from(i));
+        let idx = self
+            .slots
+            .get(&(sx, sy))
+            .map_or(self.pieces.len(), |&i| usize::from(i));
         // The public neighbour links use u16::MAX as the missing-piece sentinel.
         if idx >= usize::from(u16::MAX) {
             return None;
@@ -242,10 +248,14 @@ impl Bridges {
         let py = i32::from(piece.y) - dy;
         let nx = i32::from(piece.x) + dx;
         let ny = i32::from(piece.y) + dy;
-        let neighbour = |x, y| self.piece_at(x, y).filter(|&i| {
-            let p = self.pieces[i];
-            p.high == piece.high && p.kind == piece.kind && p.x_axis == piece.x_axis
-        }).map_or(u16::MAX, |i| i as u16);
+        let neighbour = |x, y| {
+            self.piece_at(x, y)
+                .filter(|&i| {
+                    let p = self.pieces[i];
+                    p.high == piece.high && p.kind == piece.kind && p.x_axis == piece.x_axis
+                })
+                .map_or(u16::MAX, |i| i as u16)
+        };
         let prev = neighbour(px, py);
         let next = neighbour(nx, ny);
         self.pieces[idx].prev = prev;
@@ -450,7 +460,8 @@ impl Bridges {
 
     fn compute_head_value(&self, i: usize, damaged: bool) -> u8 {
         let piece = self.pieces[i];
-        let is_start = piece.head == BridgeHead::Start || is_low_bridge_head_start(piece.overlay_id);
+        let is_start =
+            piece.head == BridgeHead::Start || is_low_bridge_head_start(piece.overlay_id);
         if is_low_bridge_head(piece.overlay_id) {
             let mut value = if is_start {
                 if piece.x_axis { 20 } else { 22 }
@@ -528,38 +539,54 @@ impl Bridges {
     // A missing authored section can be a torn endpoint as well as an
     // interior gap. The original span survives even after both ends collapse.
     fn gaps(&self, spec: BridgeSpec) -> impl Iterator<Item = (i16, i16)> + '_ {
-        spec.anchors().filter(move |&(x, y)| self.piece_at(x.into(), y.into()).is_none())
+        spec.anchors()
+            .filter(move |&(x, y)| self.piece_at(x.into(), y.into()).is_none())
     }
 
     /// A hut operates the closest abutment at its own elevation. At a
     /// high crossing the abutment is on the bank, outside the first lane.
     fn closest_spec(&self, x: i32, y: i32, grid: Option<&Grid>) -> Option<BridgeSpec> {
         let mut best = None;
-        let height = grid.and_then(|g| g.get(x,y)).map(|c| c.z);
+        let height = grid.and_then(|g| g.get(x, y)).map(|c| c.z);
         for &spec in &self.spans {
-            for (ax, ay, side) in [(spec.start_x, spec.start_y, -1), (spec.end_x, spec.end_y, 1)] {
+            for (ax, ay, side) in [
+                (spec.start_x, spec.start_y, -1),
+                (spec.end_x, spec.end_y, 1),
+            ] {
                 let bank = if spec.high { side } else { 0 };
                 for lateral in -1..=1 {
-                    let (dx,dy) = if spec.x_axis { (bank,lateral) } else { (lateral,bank) };
-                    let (cx,cy) = (i32::from(ax)+dx, i32::from(ay)+dy);
+                    let (dx, dy) = if spec.x_axis {
+                        (bank, lateral)
+                    } else {
+                        (lateral, bank)
+                    };
+                    let (cx, cy) = (i32::from(ax) + dx, i32::from(ay) + dy);
                     let d = cx.abs_diff(x).max(cy.abs_diff(y));
-                    if d > 3 || grid.and_then(|g| g.get(cx,cy)).map(|c| c.z) != height {
+                    if d > 3 || grid.and_then(|g| g.get(cx, cy)).map(|c| c.z) != height {
                         continue;
                     }
-                    if best.is_none_or(|(prior,_)| d < prior) {
-                        best = Some((d,spec));
+                    if best.is_none_or(|(prior, _)| d < prior) {
+                        best = Some((d, spec));
                     }
                 }
             }
         }
-        if let Some((_,spec)) = best {
+        if let Some((_, spec)) = best {
             return Some(spec);
         }
         // Synthetic single-cell spans have no authored bank metadata.
-        let (_, head_i) = self.pieces.iter().enumerate()
-            .filter(|(_,p)| !p.authored && p.head != BridgeHead::None && p.alive())
-            .map(|(i,p)| (i32::from(p.x).abs_diff(x).max(i32::from(p.y).abs_diff(y)), i))
-            .filter(|(d,_)| *d <= 3)
+        let (_, head_i) = self
+            .pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.authored && p.head != BridgeHead::None && p.alive())
+            .map(|(i, p)| {
+                (
+                    i32::from(p.x).abs_diff(x).max(i32::from(p.y).abs_diff(y)),
+                    i,
+                )
+            })
+            .filter(|(d, _)| *d <= 3)
             .min()?;
         self.spec_from_head(head_i)
     }
@@ -611,13 +638,7 @@ impl Battle {
     ///
     /// Ensures a detailed terrain grid exists so deck elev / passability stay
     /// aligned with the piece list (callers may add bridges before bind).
-    pub fn field_add_bridge(
-        &mut self,
-        x: i32,
-        y: i32,
-        overlay_id: u16,
-        max_hp: u16,
-    ) -> bool {
+    pub fn field_add_bridge(&mut self, x: i32, y: i32, overlay_id: u16, max_hp: u16) -> bool {
         if !self.in_bounds(x, y) || max_hp == 0 {
             return false;
         }
@@ -653,7 +674,10 @@ impl Battle {
         // Snapshot the span before HP changes so domino tiles stay known.
         let tiles = self.bridge_collapse_tiles(i);
         let p = self.field.bridges.pieces[i];
-        let collapsed = self.field.bridges.apply_cell_damage(i32::from(p.x), i32::from(p.y));
+        let collapsed = self
+            .field
+            .bridges
+            .apply_cell_damage(i32::from(p.x), i32::from(p.y));
         if collapsed {
             self.bridge_sync_collapsed_tiles(&tiles);
         }
@@ -679,11 +703,11 @@ impl Battle {
             return t;
         }
         let p = &self.field.bridges.pieces()[i];
-        t.extend(p.cross_section().map(|(x,y,_)| (x as i16,y as i16)));
+        t.extend(p.cross_section().map(|(x, y, _)| (x as i16, y as i16)));
         for j in self.field.bridges.domino_indices(i) {
             if j < self.field.bridges.pieces().len() {
                 let q = &self.field.bridges.pieces()[j];
-                t.extend(q.cross_section().map(|(x,y,_)| (x as i16,y as i16)));
+                t.extend(q.cross_section().map(|(x, y, _)| (x as i16, y as i16)));
             }
         }
         t
@@ -693,12 +717,14 @@ impl Battle {
         let mut removed = BTreeMap::new();
         for &(tx, ty) in tiles {
             let (x, y) = (i32::from(tx), i32::from(ty));
-            let Some(cell) = self.terrain_grid().and_then(|grid| grid.get(x,y)) else {continue};
+            let Some(cell) = self.terrain_grid().and_then(|grid| grid.get(x, y)) else {
+                continue;
+            };
             let high = cell.is_high_bridge();
             let lane = cell.bridge_land.is_some();
             let height = u16::from(cell.bridge_elev) * super::super::LEVEL_HEIGHT as u16;
             if self.destroy_terrain_bridge(x, y) && lane {
-                removed.insert((x,y), (high, height));
+                removed.insert((x, y), (high, height));
             }
         }
         // The fourth structural strip does not carry traffic. A descending
@@ -706,11 +732,17 @@ impl Battle {
         for ui in 0..self.units.len() {
             let unit = self.units[ui];
             let a = &self.agents[ui];
-            if unit.hp <= 0 || unit.kind == KIND_BASE || a.mobility == MOBILITY_FLY
-                || a.motion.bridge_fall != 0 || a.motion.descent.is_some() {
+            if unit.hp <= 0
+                || unit.kind == KIND_BASE
+                || a.mobility == MOBILITY_FLY
+                || a.motion.bridge_fall != 0
+                || a.motion.descent.is_some()
+            {
                 continue;
             }
-            let Some(&(high,height)) = removed.get(&(unit.x,unit.y)) else { continue };
+            let Some(&(high, height)) = removed.get(&(unit.x, unit.y)) else {
+                continue;
+            };
             let on_deck = a.motion.flags & FLAG_ON_BRIDGE != 0;
             if high && on_deck && height != 0 {
                 self.start_bridge_fall(ui, height);
@@ -749,7 +781,11 @@ impl Battle {
         a.motion.bridge_fall = height;
         a.sleeping = true;
         a.hunting = false;
-        self.field.bridges.falls.push(DeckFall { id, started: self.tick, height });
+        self.field.bridges.falls.push(DeckFall {
+            id,
+            started: self.tick,
+            height,
+        });
     }
 
     /// One stationary step precedes the first unit of downward velocity.
@@ -761,7 +797,9 @@ impl Battle {
         }
         let mut falls = core::mem::take(&mut self.field.bridges.falls);
         falls.retain(|fall| {
-            let Some(ui) = self.index_of(fall.id) else { return false };
+            let Some(ui) = self.index_of(fall.id) else {
+                return false;
+            };
             if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall == 0 {
                 return false;
             }
@@ -793,7 +831,10 @@ impl Battle {
         let spans = &self.field.bridges;
         let spec = spans.closest_spec(x, y, self.terrain_grid())?;
         let intact = spans.gaps(spec).next().is_none();
-        let extent = spec.end_x.abs_diff(spec.start_x).max(spec.end_y.abs_diff(spec.start_y));
+        let extent = spec
+            .end_x
+            .abs_diff(spec.start_x)
+            .max(spec.end_y.abs_diff(spec.start_y));
         (intact && (spec.high || extent > 1)).then_some(spec)
     }
 
@@ -802,15 +843,20 @@ impl Battle {
     }
 
     pub(in crate::battle) fn sabotage_bridge(&mut self, x: i32, y: i32) {
-        let Some(span) = self.sabotage_span(x, y) else { return };
+        let Some(span) = self.sabotage_span(x, y) else {
+            return;
+        };
         let bridges = &mut self.field.bridges;
         let mut fallen = Vec::new();
         for (x, y) in span.anchors() {
-            if !span.high && ((x, y) == (span.start_x, span.start_y)
-                || (x, y) == (span.end_x, span.end_y)) {
+            if !span.high
+                && ((x, y) == (span.start_x, span.start_y) || (x, y) == (span.end_x, span.end_y))
+            {
                 continue;
             }
-            let Some(i) = bridges.piece_at(x.into(), y.into()) else { continue };
+            let Some(i) = bridges.piece_at(x.into(), y.into()) else {
+                continue;
+            };
             let piece = bridges.pieces[i];
             // Same geometry drives the loss of support and the explosion
             // front. The retaining edge has no actual roadway above it.
@@ -839,20 +885,26 @@ impl Battle {
 
     fn repairable_span(&self, x: i32, y: i32) -> Option<BridgeSpec> {
         let bridges = &self.field.bridges;
-        let spec = bridges.closest_spec(x,y,self.terrain_grid())?;
+        let spec = bridges.closest_spec(x, y, self.terrain_grid())?;
         let mut missing = false;
-        for (ax,ay) in bridges.gaps(spec) {
+        for (ax, ay) in bridges.gaps(spec) {
             missing = true;
             for lateral in -1..=1 {
-                let (x,y) = if spec.x_axis {
-                    (i32::from(ax), i32::from(ay)+lateral)
+                let (x, y) = if spec.x_axis {
+                    (i32::from(ax), i32::from(ay) + lateral)
                 } else {
-                    (i32::from(ax)+lateral, i32::from(ay))
+                    (i32::from(ax) + lateral, i32::from(ay))
                 };
-                let Some(ci) = self.cell_index(x,y) else { continue };
-                let mark = self.deck_mark(ci,false);
-                if mark != 0 && self.units.get((mark-1) as usize)
-                    .is_some_and(|u| u.kind == KIND_BASE && u.hp > 0) {
+                let Some(ci) = self.cell_index(x, y) else {
+                    continue;
+                };
+                let mark = self.deck_mark(ci, false);
+                if mark != 0
+                    && self
+                        .units
+                        .get((mark - 1) as usize)
+                        .is_some_and(|u| u.kind == KIND_BASE && u.hp > 0)
+                {
                     return None;
                 }
                 if !spec.high && self.terrain_grid().is_some_and(|g| g.cells()[ci].wall) {
@@ -864,18 +916,33 @@ impl Battle {
     }
 
     pub(in crate::battle) fn engineer_restore_span(&mut self, x: i32, y: i32) -> bool {
-        let Some(spec) = self.repairable_span(x,y) else { return false };
-        let Some(hp) = self.field.bridges.pieces.iter()
-            .find(|p| p.high == spec.high && p.x_axis == spec.x_axis && p.kind == spec.kind
-                && on_span(&spec,p.x,p.y))
-            .map(|p| p.max_hp) else { return false };
-        self.restore_span(spec,hp) != 0
+        let Some(spec) = self.repairable_span(x, y) else {
+            return false;
+        };
+        let Some(hp) = self
+            .field
+            .bridges
+            .pieces
+            .iter()
+            .find(|p| {
+                p.high == spec.high
+                    && p.x_axis == spec.x_axis
+                    && p.kind == spec.kind
+                    && on_span(&spec, p.x, p.y)
+            })
+            .map(|p| p.max_hp)
+        else {
+            return false;
+        };
+        self.restore_span(spec, hp) != 0
     }
 
     /// Repair missing sections only. An existing damaged section retains its HP.
     pub fn field_repair_bridge(&mut self, hut_x: i32, hut_y: i32, max_hp: u16) -> u32 {
-        let Some(spec) = self.repairable_span(hut_x,hut_y) else { return 0 };
-        self.restore_span(spec,max_hp.max(1))
+        let Some(spec) = self.repairable_span(hut_x, hut_y) else {
+            return 0;
+        };
+        self.restore_span(spec, max_hp.max(1))
     }
 
     fn restore_span(&mut self, spec: BridgeSpec, hp: u16) -> u32 {
@@ -886,12 +953,18 @@ impl Battle {
         let authored = bridges.spans.contains(&spec);
         let (overlay, _) = spec.deck_overlay();
         let mut restored = Vec::with_capacity(gaps.len());
-        for &(x,y) in &gaps {
+        for &(x, y) in &gaps {
             let id = if !spec.high {
-                bridges.slots.get(&(x,y)).map(|&idx| bridges.pieces[usize::from(idx)].overlay_id)
-                    .filter(|&id| is_low_bridge_head(id)).unwrap_or(overlay)
-            } else { overlay };
-            if let Some(i) = bridges.upsert(i32::from(x),i32::from(y),id,hp,spec.high) {
+                bridges
+                    .slots
+                    .get(&(x, y))
+                    .map(|&idx| bridges.pieces[usize::from(idx)].overlay_id)
+                    .filter(|&id| is_low_bridge_head(id))
+                    .unwrap_or(overlay)
+            } else {
+                overlay
+            };
+            if let Some(i) = bridges.upsert(i32::from(x), i32::from(y), id, hp, spec.high) {
                 bridges.pieces[i].authored = authored;
                 restored.push(i);
             }
@@ -902,31 +975,46 @@ impl Battle {
         for pos in 0..bridges.dirty.len() {
             let i = usize::from(bridges.dirty[pos]);
             let p = &mut bridges.pieces[i];
-            if p.alive() && p.high == spec.high && p.x_axis == spec.x_axis
-                && p.kind == spec.kind && on_span(&spec,p.x,p.y) {
-                p.head = compute_head(p,p.prev != u16::MAX,p.next != u16::MAX);
+            if p.alive()
+                && p.high == spec.high
+                && p.x_axis == spec.x_axis
+                && p.kind == spec.kind
+                && on_span(&spec, p.x, p.y)
+            {
+                p.head = compute_head(p, p.prev != u16::MAX, p.next != u16::MAX);
                 bridges.refresh_overlay(i);
             }
         }
         let mut lanes = alloc::collections::BTreeSet::new();
         for &i in &restored {
             self.stamp_section(i);
-            lanes.extend(self.field.bridges.pieces[i].cross_section()
-                .filter_map(|(x,y,lane)| lane.then_some((x,y))));
+            lanes.extend(
+                self.field.bridges.pieces[i]
+                    .cross_section()
+                    .filter_map(|(x, y, lane)| lane.then_some((x, y))),
+            );
         }
         for ui in 0..self.units.len() {
             let u = self.units[ui];
             let a = &self.agents[ui];
-            if u.hp <= 0 || u.kind == KIND_BASE || a.mobility == MOBILITY_FLY
-                || a.motion.bridge_fall != 0 || !lanes.contains(&(u.x,u.y)) {
+            if u.hp <= 0
+                || u.kind == KIND_BASE
+                || a.mobility == MOBILITY_FLY
+                || a.motion.bridge_fall != 0
+                || !lanes.contains(&(u.x, u.y))
+            {
                 continue;
             }
             if spec.high {
-                if a.order == Order::Idle && a.quarters.as_ref().is_some_and(|q| q.too_big_to_fit_under_bridge) {
+                if a.order == Order::Idle
+                    && a.quarters
+                        .as_ref()
+                        .is_some_and(|q| q.too_big_to_fit_under_bridge)
+                {
                     self.leave_repaired_span(ui);
                 }
-            } else if self.can_stand_after_bridge_change(ui,true) {
-                self.set_loco_bridge(u.id,true);
+            } else if self.can_stand_after_bridge_change(ui, true) {
+                self.set_loco_bridge(u.id, true);
             } else {
                 self.bridge_loss(ui, LossCause::Damage);
             }
@@ -963,8 +1051,10 @@ impl Battle {
             _ if u.kind == KIND_INFANTRY => SpeedClass::Foot,
             _ => SpeedClass::Wheel,
         };
-        (deck || self.terrain_passable(u.x,u.y,mode)) && self.terrain_grid().is_some_and(|grid|
-            grid.passable_speed(u.x,u.y,speed,u.kind == KIND_INFANTRY,deck,false) != 0)
+        (deck || self.terrain_passable(u.x, u.y, mode))
+            && self.terrain_grid().is_some_and(|grid| {
+                grid.passable_speed(u.x, u.y, speed, u.kind == KIND_INFANTRY, deck, false) != 0
+            })
     }
 
     /// Search only the connected underpass and stop at its first clear
@@ -977,7 +1067,9 @@ impl Battle {
             MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
             _ => SpeedClass::Wheel,
         };
-        let Some(start) = self.cell_index(u.x, u.y) else { return };
+        let Some(start) = self.cell_index(u.x, u.y) else {
+            return;
+        };
         self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
         if self.bfs_stamp == 0 {
             self.bfs_seen.fill(0);
@@ -988,20 +1080,28 @@ impl Battle {
         self.bfs_queue.push_back(start as i32);
         while let Some(raw) = self.bfs_queue.pop_front() {
             let (cx, cy) = self.cell_xy(raw as usize);
-            for (x,y) in super::super::neighbors4(cx,cy) {
-                let Some(ci) = self.cell_index(x,y) else { continue };
+            for (x, y) in super::super::neighbors4(cx, cy) {
+                let Some(ci) = self.cell_index(x, y) else {
+                    continue;
+                };
                 if self.bfs_seen[ci] == self.bfs_stamp
-                    || !self.cell_playable(x,y) || !self.terrain_passable(x,y,mode)
-                    || self.deck_mark(ci,false) != 0 {
+                    || !self.cell_playable(x, y)
+                    || !self.terrain_passable(x, y, mode)
+                    || self.deck_mark(ci, false) != 0
+                {
                     continue;
                 }
-                let Some(grid) = self.terrain_grid() else { return };
-                if grid.edge_ok((cx,cy),false,(x,y),false) == crate::map::terrain::EdgeLink::Blocked
-                    || grid.passable_speed(x,y,speed,false,false,false) == 0 {
+                let Some(grid) = self.terrain_grid() else {
+                    return;
+                };
+                if grid.edge_ok((cx, cy), false, (x, y), false)
+                    == crate::map::terrain::EdgeLink::Blocked
+                    || grid.passable_speed(x, y, speed, false, false, false) == 0
+                {
                     continue;
                 }
                 if !grid.cells()[ci].has_bridge() {
-                    self.agents[ui].order = Order::Move { x,y };
+                    self.agents[ui].order = Order::Move { x, y };
                     self.agents[ui].path_outside = false;
                     return;
                 }
@@ -1023,18 +1123,13 @@ impl Battle {
             attacker: 0,
         });
     }
-
 }
 
 fn on_span(spec: &BridgeSpec, x: i16, y: i16) -> bool {
     if spec.x_axis {
-        y == spec.start_y
-            && x >= spec.start_x.min(spec.end_x)
-            && x <= spec.start_x.max(spec.end_x)
+        y == spec.start_y && x >= spec.start_x.min(spec.end_x) && x <= spec.start_x.max(spec.end_x)
     } else {
-        x == spec.start_x
-            && y >= spec.start_y.min(spec.end_y)
-            && y <= spec.start_y.max(spec.end_y)
+        x == spec.start_x && y >= spec.start_y.min(spec.end_y) && y <= spec.start_y.max(spec.end_y)
     }
 }
 
@@ -1119,26 +1214,38 @@ mod tests {
     use super::*;
 
     fn crossing(high: bool) -> Battle {
-        use crate::battle::{Unit, SIDE_PLAYER, KIND_TANK};
-        let mut b = Battle::new(9, 7, (1..=3).map(|id| Unit {
-            id, x: 4, y: id as i32 + 1, hp: 100, side: SIDE_PLAYER, kind: KIND_TANK,
-        }).collect(), alloc::vec![false; 63]);
+        use crate::battle::{KIND_TANK, SIDE_PLAYER, Unit};
+        let mut b = Battle::new(
+            9,
+            7,
+            (1..=3)
+                .map(|id| Unit {
+                    id,
+                    x: 4,
+                    y: id as i32 + 1,
+                    hp: 100,
+                    side: SIDE_PLAYER,
+                    kind: KIND_TANK,
+                })
+                .collect(),
+            alloc::vec![false; 63],
+        );
         b.set_campaign(true);
         let mut g = Grid::default();
         g.resize(9, 7);
         let mut water = alloc::vec![false; 63];
         for y in 0..7 {
             for x in 3..=5 {
-                g.get_mut(x,y).unwrap().land = LandKind::Water;
+                g.get_mut(x, y).unwrap().land = LandKind::Water;
                 water[(9 * y + x) as usize] = true;
             }
         }
         b.set_surfaces(water, alloc::vec![false; 63]);
         assert!(b.bind_terrain(g));
         if high {
-            b.field_seed_bridges(&[(3,3,24,0), (4,3,24,0), (5,3,24,0)], 1500);
+            b.field_seed_bridges(&[(3, 3, 24, 0), (4, 3, 24, 0), (5, 3, 24, 0)], 1500);
         } else {
-            b.field_seed_bridges(&[(3,3,94,1), (4,3,74,1), (5,3,92,1)], 1500);
+            b.field_seed_bridges(&[(3, 3, 94, 1), (4, 3, 74, 1), (5, 3, 92, 1)], 1500);
         }
         b
     }
@@ -1164,32 +1271,36 @@ mod tests {
         assert!(b.set_loco_bridge(1, true));
         assert!(b.set_loco_bridge(2, true));
         assert!(b.set_mobility(3, MOBILITY_WATER));
-        assert!(b.field_destroy_bridge_at(4,3));
+        assert!(b.field_destroy_bridge_at(4, 3));
         assert_eq!(b.units[0].hp, 100);
         assert!(!b.unit_on_bridge(1));
         assert_eq!(b.units[1].hp, 0);
         assert_eq!(b.units[2].hp, 100);
-        assert_eq!(b.field_repair_bridge(1,3,1500), 1);
+        assert_eq!(b.field_repair_bridge(1, 3, 1500), 1);
         assert!(b.unit_on_bridge(1));
         assert_eq!(b.units[2].hp, 0);
-        assert!(!b.field_bridge_repairable(1,3));
+        assert!(!b.field_bridge_repairable(1, 3));
     }
 
     #[test]
     fn high_bridge_repair_displaces_large_idle_ship_and_skips_aircraft() {
         let mut b = crossing(true);
         assert!(b.set_mobility(1, MOBILITY_WATER));
-        assert!(b.configure_quarters(1, crate::battle::Quarters {
-            too_big_to_fit_under_bridge: true, ..Default::default()
-        }));
+        assert!(b.configure_quarters(
+            1,
+            crate::battle::Quarters {
+                too_big_to_fit_under_bridge: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.set_loco_bridge(2, true));
         assert!(b.set_mobility(3, MOBILITY_FLY));
-        assert!(b.field_destroy_bridge_at(4,3));
+        assert!(b.field_destroy_bridge_at(4, 3));
         assert_eq!(b.units[0].hp, 100);
         assert_eq!(b.units[1].hp, 100);
         assert_eq!(b.bridge_fall_height(2), Some(416));
         assert_eq!(b.units[2].hp, 100);
-        assert_eq!(b.field_repair_bridge(1,3,1500), 1);
+        assert_eq!(b.field_repair_bridge(1, 3, 1500), 1);
         assert!(matches!(b.agents[0].order, Order::Move { .. }));
         assert_eq!(b.units[2].hp, 100);
         assert_eq!(b.agents[2].order, Order::Idle);
@@ -1197,11 +1308,30 @@ mod tests {
 
     #[test]
     fn high_bridge_live_descent_keeps_health_and_id_without_occupancy_until_touchdown() {
-        use crate::battle::{Unit, KIND_TANK, SIDE_PLAYER};
-        let mut b = Battle::new(5, 3, alloc::vec![
-            Unit { id: 1, x: 2, y: 1, hp: 6000, side: SIDE_PLAYER, kind: KIND_TANK },
-            Unit { id: 2, x: 2, y: 1, hp: 5282, side: SIDE_PLAYER, kind: KIND_TANK },
-        ], alloc::vec![false; 15]);
+        use crate::battle::{KIND_TANK, SIDE_PLAYER, Unit};
+        let mut b = Battle::new(
+            5,
+            3,
+            alloc::vec![
+                Unit {
+                    id: 1,
+                    x: 2,
+                    y: 1,
+                    hp: 6000,
+                    side: SIDE_PLAYER,
+                    kind: KIND_TANK
+                },
+                Unit {
+                    id: 2,
+                    x: 2,
+                    y: 1,
+                    hp: 5282,
+                    side: SIDE_PLAYER,
+                    kind: KIND_TANK
+                },
+            ],
+            alloc::vec![false; 15],
+        );
         b.set_campaign(true);
         assert!(b.field_add_bridge(2, 1, 24, 1500));
         assert!(b.set_loco_bridge(2, true));
@@ -1218,7 +1348,10 @@ mod tests {
             b.tick();
             let u = b.units[b.index_of(2).unwrap()];
             assert_eq!((u.x, u.y, u.hp), (2, 1, 5282));
-            assert_eq!(b.bridge_fall_height(2), Some(416 - elapsed * (elapsed - 1) / 2));
+            assert_eq!(
+                b.bridge_fall_height(2),
+                Some(416 - elapsed * (elapsed - 1) / 2)
+            );
             assert_eq!(b.air_height(2), 0);
             assert!(b.agents[0].order == Order::Idle);
             assert!(!b.set_mobility(2, MOBILITY_FLY));
@@ -1232,48 +1365,82 @@ mod tests {
 
     #[test]
     fn high_bridge_material_hits_three_lanes_but_not_structure_or_neighbour_section() {
-        use crate::battle::{Unit, KIND_TANK, SIDE_PLAYER};
-        let coords = [(4,1), (4,2), (4,3), (4,4), (4,5), (5,3)];
-        let mut b = Battle::new(9, 7, coords.into_iter().enumerate().map(|(n,(x,y))| Unit {
-            id: (n+1) as u32, x, y, hp: 6000, side: SIDE_PLAYER, kind: KIND_TANK,
-        }).collect(), alloc::vec![false; 63]);
+        use crate::battle::{KIND_TANK, SIDE_PLAYER, Unit};
+        let coords = [(4, 1), (4, 2), (4, 3), (4, 4), (4, 5), (5, 3)];
+        let mut b = Battle::new(
+            9,
+            7,
+            coords
+                .into_iter()
+                .enumerate()
+                .map(|(n, (x, y))| Unit {
+                    id: (n + 1) as u32,
+                    x,
+                    y,
+                    hp: 6000,
+                    side: SIDE_PLAYER,
+                    kind: KIND_TANK,
+                })
+                .collect(),
+            alloc::vec![false; 63],
+        );
         b.set_campaign(true);
         let mut g = Grid::default();
-        g.resize(9,7);
+        g.resize(9, 7);
         assert!(b.bind_terrain(g));
-        b.field_seed_bridges(&[(3,3,24,0), (4,3,24,0), (5,3,24,0)], 1500);
-        assert!(b.field_destroy_bridge_at(4,3));
-        assert_eq!(b.units.iter().map(|u| u.hp).collect::<Vec<_>>(), [6000,0,0,0,6000,6000]);
+        b.field_seed_bridges(&[(3, 3, 24, 0), (4, 3, 24, 0), (5, 3, 24, 0)], 1500);
+        assert!(b.field_destroy_bridge_at(4, 3));
+        assert_eq!(
+            b.units.iter().map(|u| u.hp).collect::<Vec<_>>(),
+            [6000, 0, 0, 0, 6000, 6000]
+        );
         assert!(b.field.bridges.falls.is_empty());
     }
 
     #[test]
     fn early_loss_during_bridge_fall_does_not_repeat_touchdown_or_reserve_a_cell() {
-        use crate::battle::{Unit, KIND_TANK, SIDE_PLAYER};
-        let mut b = Battle::new(3, 1, alloc::vec![
-            Unit { id: 5, x: 1, y: 0, hp: 100, side: SIDE_PLAYER, kind: KIND_TANK },
-        ], alloc::vec![false; 3]);
+        use crate::battle::{KIND_TANK, SIDE_PLAYER, Unit};
+        let mut b = Battle::new(
+            3,
+            1,
+            alloc::vec![Unit {
+                id: 5,
+                x: 1,
+                y: 0,
+                hp: 100,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK
+            },],
+            alloc::vec![false; 3],
+        );
         b.set_campaign(true);
         assert!(b.field_add_bridge(1, 0, 24, 1500));
         assert!(b.set_loco_bridge(5, true));
-        assert!(b.field_destroy_bridge_at(1,0));
+        assert!(b.field_destroy_bridge_at(1, 0));
         assert_eq!(b.bridge_fall_height(5), Some(416));
         b.units[0].hp = 0;
         b.tick();
         assert_eq!(b.bridge_fall_height(5), None);
         assert!(b.field.bridges.falls.is_empty());
-        assert_eq!(b.deck_mark(1,false), 0);
+        assert_eq!(b.deck_mark(1, false), 0);
     }
 
     #[test]
     fn a_blocking_structure_prevents_restoring_a_missing_section() {
-        use crate::battle::{Unit, SIDE_NEUTRAL};
+        use crate::battle::{SIDE_NEUTRAL, Unit};
         let mut b = crossing(true);
-        assert!(b.field_destroy_bridge_at(4,3));
-        b.units[1] = Unit { id: 2, x: 4, y: 3, hp: 800, side: SIDE_NEUTRAL, kind: KIND_BASE };
+        assert!(b.field_destroy_bridge_at(4, 3));
+        b.units[1] = Unit {
+            id: 2,
+            x: 4,
+            y: 3,
+            hp: 800,
+            side: SIDE_NEUTRAL,
+            kind: KIND_BASE,
+        };
         b.rebuild_occupancy();
-        assert!(!b.field_bridge_repairable(1,3));
-        assert_eq!(b.field_repair_bridge(1,3,1500),0);
+        assert!(!b.field_bridge_repairable(1, 3));
+        assert_eq!(b.field_repair_bridge(1, 3, 1500), 0);
     }
 
     #[test]

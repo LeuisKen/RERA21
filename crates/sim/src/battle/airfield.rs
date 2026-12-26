@@ -1,11 +1,14 @@
 //! Fixed-wing traffic. Pad, transport and deck missions share continuous
 //! position, steering and launch samples but own their flight phases.
 use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, turret};
-use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 mod airlift;
-mod stamp;
 mod deck;
+mod stamp;
 use deck::DeckPhase;
 pub(super) mod steering;
 use steering::{Heading, Thrust, bearing, displacement};
@@ -43,7 +46,11 @@ pub struct FlightAttitude {
 
 impl Default for FlightAttitude {
     fn default() -> Self {
-        Self { pitch_mdeg: 20_000, roll_mdeg: 30_000, speed_milli: 250 }
+        Self {
+            pitch_mdeg: 20_000,
+            roll_mdeg: 30_000,
+            speed_milli: 250,
+        }
     }
 }
 
@@ -103,7 +110,10 @@ enum PadService {
     #[default]
     Idle,
     Reload(u32),
-    Repair { due: u32, active: bool },
+    Repair {
+        due: u32,
+        active: bool,
+    },
     WaitForExit,
 }
 
@@ -178,10 +188,13 @@ impl Flight {
         self.launch_attitude = LaunchAttitude {
             course: self.course.yaw(),
             pitch: if moving { tilt.pitch_mdeg } else { 0 },
-            roll: if moving { i32::from(turn.signum()) * tilt.roll_mdeg } else { 0 },
+            roll: if moving {
+                i32::from(turn.signum()) * tilt.roll_mdeg
+            } else {
+                0
+            },
         };
     }
-
 
     /// The dock handshake takes two visits. The enter mission then polls
     /// every three ticks. The visit after it observes descent starts centering.
@@ -268,7 +281,11 @@ impl AirTraffic {
     /// continues around its approach point.
     pub(super) fn previous_launch(&self, id: u32) -> Option<([i32; 3], u16, LaunchAttitude)> {
         let state = &self.aircraft.get(&id)?.state;
-        Some((state.previous_position, state.previous_yaw, state.launch_attitude))
+        Some((
+            state.previous_position,
+            state.previous_yaw,
+            state.launch_attitude,
+        ))
     }
 }
 
@@ -340,7 +357,9 @@ impl Battle {
         let depot = self.units[ui];
         let id = depot.id;
         let traffic = &mut self.airfield;
-        let Some(pad) = traffic.airports.get(&id) else { return };
+        let Some(pad) = traffic.airports.get(&id) else {
+            return;
+        };
         if !pad.reload {
             return;
         }
@@ -378,7 +397,10 @@ impl Battle {
 
     fn landing_service(&self, home: Berth, needs_ammo: bool) -> PadService {
         // A repair mission takes precedence on a dual-purpose facility.
-        if self.index_of(home.pad).is_some_and(|i| self.abilities.rows[i].dock.enabled) {
+        if self
+            .index_of(home.pad)
+            .is_some_and(|i| self.abilities.rows[i].dock.enabled)
+        {
             PadService::Repair {
                 due: self.tick.saturating_add(REPAIR_CONTACT_DELAY),
                 active: false,
@@ -412,7 +434,9 @@ impl Battle {
     }
 
     fn visit_aircraft_repair(&mut self, ui: usize, home: Berth, service: PadService) -> PadService {
-        let Some(ti) = self.index_of(home.pad) else { return PadService::Idle };
+        let Some(ti) = self.index_of(home.pad) else {
+            return PadService::Idle;
+        };
         if !self.abilities.rows[ti].dock.enabled {
             return PadService::Idle;
         }
@@ -542,8 +566,9 @@ impl Battle {
                 if let Leg::Deck(phase) = craft.state.leg {
                     return phase.can_fire() && self.agents[i].naval.ammo != 0;
                 }
-                (craft.state.leg == Leg::Release ||
-                    (craft.state.leg == Leg::Airlift(AirliftStage::Inbound) && craft.rule.ammo != 0))
+                (craft.state.leg == Leg::Release
+                    || (craft.state.leg == Leg::Airlift(AirliftStage::Inbound)
+                        && craft.rule.ammo != 0))
                     && craft.state.height != 0
                     && (craft.rule.ammo == 0 || craft.state.ammo > 0)
             })
@@ -600,17 +625,24 @@ impl Battle {
 
     /// Operational, unoccupied departures in producer id and authored slot order.
     /// Inbound aircraft keep their reservation through touchdown.
-    pub fn open_airfield_slots(&self, side: u8) -> impl Iterator<Item = (u32, u16, u8, (i32, i32))> + '_ {
-        self.airfield.airports.iter().filter(move |&(&id, _)| {
-            self.index_of(id).is_some_and(|i| {
-                self.units[i].side == side && self.units[i].hp > 0 && !self.building_up(i)
+    pub fn open_airfield_slots(
+        &self,
+        side: u8,
+    ) -> impl Iterator<Item = (u32, u16, u8, (i32, i32))> + '_ {
+        self.airfield
+            .airports
+            .iter()
+            .filter(move |&(&id, _)| {
+                self.index_of(id).is_some_and(|i| {
+                    self.units[i].side == side && self.units[i].hp > 0 && !self.building_up(i)
+                })
             })
-        }).flat_map(move |(&id, pad)| {
-            pad.slots.iter().filter_map(move |&spot| {
-                self.berth_open(spot, None)
-                    .then(|| (id, pad.kind, spot.slot, self.cell_xy(spot.cell)))
+            .flat_map(move |(&id, pad)| {
+                pad.slots.iter().filter_map(move |&spot| {
+                    self.berth_open(spot, None)
+                        .then(|| (id, pad.kind, spot.slot, self.cell_xy(spot.cell)))
+                })
             })
-        })
     }
 
     fn available_berth(&self, i: usize, px: i32, py: i32, old: Option<Berth>) -> Option<Berth> {
@@ -791,8 +823,12 @@ impl Battle {
         if (unit.x, unit.y) == (x, y) {
             return true;
         }
-        let Some(new) = self.cell_index(x, y) else { return false };
-        let Some(old) = self.cell_index(unit.x, unit.y) else { return false };
+        let Some(new) = self.cell_index(x, y) else {
+            return false;
+        };
+        let Some(old) = self.cell_index(unit.x, unit.y) else {
+            return false;
+        };
         let mark = i as u32 + 1;
         self.release_air_mark(old, mark);
         self.claim_air_mark(new, mark);
@@ -1051,8 +1087,8 @@ impl Battle {
         if !self.move_airframe_column(i, x, y) {
             nx = px;
             ny = py;
-            let yaw = (f.course.yaw() + rule.turn_step32.min(turret::YAW_CIRCLE))
-                % turret::YAW_CIRCLE;
+            let yaw =
+                (f.course.yaw() + rule.turn_step32.min(turret::YAW_CIRCLE)) % turret::YAW_CIRCLE;
             f.course = Heading::from_yaw(yaw);
             if f.leg == Leg::Returning {
                 f.home = None;
@@ -1070,7 +1106,8 @@ impl Battle {
             // Rising or falling ground does not move the aircraft. It
             // returns to its clearance at the ordinary climb or sink rate.
             let floor = self.floor_at_offset(i, f.offset).0;
-            f.height = (approach_level(altitude, floor + i32::from(rule.flight_level)) - floor).max(0) as u32;
+            f.height = (approach_level(altitude, floor + i32::from(rule.flight_level)) - floor)
+                .max(0) as u32;
         }
         self.agents[i].motion.air_height = f.height;
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
@@ -1332,7 +1369,9 @@ mod tests {
         b.seed_scenario(166);
         b.set_economy(credits);
         b.configure_building_guard(1, false, repair, 14);
-        b.abilities.rows[0].dock.bind(repair, true, 14, 8, 150, true);
+        b.abilities.rows[0]
+            .dock
+            .bind(repair, true, 14, 8, 150, true);
         b.configure_driveway(1, Some(1), None, 71);
         b.abilities.rows[1].veteran.cost = 1200;
         b.units[1].hp = hp;

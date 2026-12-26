@@ -589,8 +589,12 @@ impl SkirmishAiRules {
         }
         let general = |key| lookup.value("General", key);
         let counts = |key| rows(general(key), super::parse_u32_clamped);
-        let iq = |key| lookup.value("IQ", key).and_then(parse_u16_clamped)
-            .map(|value| value.min(u16::from(u8::MAX)) as u8);
+        let iq = |key| {
+            lookup
+                .value("IQ", key)
+                .and_then(parse_u16_clamped)
+                .map(|value| value.min(u16::from(u8::MAX)) as u8)
+        };
         Self {
             team_delays: counts("TeamDelays"),
             hate_delays: counts("AIHateDelays"),
@@ -606,11 +610,17 @@ impl SkirmishAiRules {
             failure_delta: general("AITriggerFailureWeightDelta").and_then(parse_i32_floor),
             track_coefficient: general("AITriggerTrackRecordCoefficient").and_then(parse_i32_floor),
             nearest_enemy: general("AINearestEnemy").map(|v| parse_bool(v, false)),
-            credit_cutoff: general("AIAlternateProductionCreditCutoff").and_then(super::parse_u32_clamped),
-            credit_reserve: lookup.value("AI", "CreditReserve").and_then(super::parse_u32_clamped),
+            credit_cutoff: general("AIAlternateProductionCreditCutoff")
+                .and_then(super::parse_u32_clamped),
+            credit_reserve: lookup
+                .value("AI", "CreditReserve")
+                .and_then(super::parse_u32_clamped),
             threat_per_occupant: general("ThreatPerOccupant").and_then(parse_i32_floor),
-            defense_response: lookup.value("AI", "ComputerBaseDefenseResponse").and_then(parse_i32_floor),
-            defense_delay: general("BaseDefenseDelay").and_then(parse_number)
+            defense_response: lookup
+                .value("AI", "ComputerBaseDefenseResponse")
+                .and_then(parse_i32_floor),
+            defense_delay: general("BaseDefenseDelay")
+                .and_then(parse_number)
                 .filter(|&minutes| minutes >= 0.0)
                 .map(super::construction::minute_ticks),
             iq_harvester: iq("Harvester"),
@@ -632,19 +642,35 @@ pub(crate) struct CapturePolicy {
 impl CapturePolicy {
     fn read(ini: &SectionIndex<'_>) -> Self {
         let mut policy = Self {
-            minimum: ini.value("General", "AICaptureLowMoneyMark")
-                .and_then(parse_i32_floor).unwrap_or(0).max(0) as u32,
-            wounded_q16: parse_q16(ini.value("General", "AICaptureWoundedMark")
-                .unwrap_or(""), 0).clamp(0, i64::from(i32::MAX)),
+            minimum: ini
+                .value("General", "AICaptureLowMoneyMark")
+                .and_then(parse_i32_floor)
+                .unwrap_or(0)
+                .max(0) as u32,
+            wounded_q16: parse_q16(
+                ini.value("General", "AICaptureWoundedMark").unwrap_or(""),
+                0,
+            )
+            .clamp(0, i64::from(i32::MAX)),
             ..Self::default()
         };
-        for (row, key) in ["AICaptureLowMoney", "AICaptureLowPower", "AICaptureWounded",
-            "AICaptureNormal"].iter().enumerate()
+        for (row, key) in [
+            "AICaptureLowMoney",
+            "AICaptureLowPower",
+            "AICaptureWounded",
+            "AICaptureNormal",
+        ]
+        .iter()
+        .enumerate()
         {
-            let Some(value) = ini.value("General", key) else { continue };
+            let Some(value) = ini.value("General", key) else {
+                continue;
+            };
             let mut sum = 0i32;
             for (i, weight) in value.split(',').take(6).enumerate() {
-                let Ok(weight) = weight.trim().parse::<i32>() else { break };
+                let Ok(weight) = weight.trim().parse::<i32>() else {
+                    break;
+                };
                 sum = sum.wrapping_add(weight);
                 policy.thresholds[row][i] = sum;
                 policy.counts[row] += 1;
@@ -654,7 +680,13 @@ impl CapturePolicy {
     }
 
     pub(crate) fn decide(
-        &self, funds: u32, powered: bool, hp: i32, strength: i32, roll: u8, team: u8,
+        &self,
+        funds: u32,
+        powered: bool,
+        hp: i32,
+        strength: i32,
+        roll: u8,
+        team: u8,
     ) -> Option<u8> {
         let row = if funds < self.minimum {
             0
@@ -666,7 +698,8 @@ impl CapturePolicy {
             3
         };
         let bucket = self.thresholds[row][..usize::from(self.counts[row])]
-            .iter().position(|&end| i32::from(roll) <= end)?;
+            .iter()
+            .position(|&end| i32::from(roll) <= end)?;
         Some(if team == 0 { bucket as u8 + 1 } else { team })
     }
 }
@@ -859,12 +892,18 @@ impl General {
         g.queue_capacity = parse_queue_capacity(lookup);
         // An explicit zero inherits Rate. A nonzero sub-tick value still
         // overrides it. Jitter is applied by the mission, after truncation.
-        g.guard_ground_ticks = lookup.value("Guard", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(14);
-        g.area_guard_ticks = lookup.value("Area Guard", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.guard_ground_ticks);
-        g.sticky_ticks = lookup.value("Sticky", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.guard_ground_ticks);
+        g.guard_ground_ticks = lookup
+            .value("Guard", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(14);
+        g.area_guard_ticks = lookup
+            .value("Area Guard", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.guard_ground_ticks);
+        g.sticky_ticks = lookup
+            .value("Sticky", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.guard_ground_ticks);
         if let Some(rows) = lookup.value("General", "AIAutoDeployFrameDelay") {
             for (delay, raw) in g.ai_auto_deploy_frames.iter_mut().zip(rows.split(',')) {
                 if let Some(frames) = super::parse_u32_clamped(raw) {
@@ -872,44 +911,75 @@ impl General {
                 }
             }
         }
-        g.move_ticks = lookup.value("Move", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.move_ticks);
-        g.repair_visit_ticks = lookup.value("Repair", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.repair_visit_ticks);
-        g.harvest_ticks = lookup.value("Harvest", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.harvest_ticks);
-        g.enter_ticks = lookup.value("Enter", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.enter_ticks);
-        g.capture_ticks = lookup.value("Capture", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.capture_ticks);
-        g.unload_ticks = lookup.value("Unload", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.unload_ticks);
-        g.harvester_load_rate = lookup.value("General", "HarvesterLoadRate")
+        g.move_ticks = lookup
+            .value("Move", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.move_ticks);
+        g.repair_visit_ticks = lookup
+            .value("Repair", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.repair_visit_ticks);
+        g.harvest_ticks = lookup
+            .value("Harvest", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.harvest_ticks);
+        g.enter_ticks = lookup
+            .value("Enter", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.enter_ticks);
+        g.capture_ticks = lookup
+            .value("Capture", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.capture_ticks);
+        g.unload_ticks = lookup
+            .value("Unload", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.unload_ticks);
+        g.harvester_load_rate = lookup
+            .value("General", "HarvesterLoadRate")
             .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
             .unwrap_or(g.harvester_load_rate);
         // The integer stage must reach the full double-precision threshold.
-        g.harvester_dump_ticks = lookup.value("General", "HarvesterDumpRate")
+        g.harvester_dump_ticks = lookup
+            .value("General", "HarvesterDumpRate")
             .and_then(parse_number)
             .map(|minutes| (minutes * 900.0).ceil() as u32)
             .unwrap_or(g.harvester_dump_ticks);
-        g.hunt_ticks = lookup.value("Hunt", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.hunt_ticks);
+        g.hunt_ticks = lookup
+            .value("Hunt", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.hunt_ticks);
         // This rule uses the integer reader, even when the value has a fractional suffix.
-        if let Some(multiplier) = lookup.value("General", "ApproachTargetResetMultiplier")
+        if let Some(multiplier) = lookup
+            .value("General", "ApproachTargetResetMultiplier")
             .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
         {
             g.approach_reset_multiplier = multiplier;
         }
-        g.sabotage_ticks = lookup.value("Sabotage", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.sabotage_ticks);
-        g.attack_ticks = lookup.value("Attack", "Rate")
-            .and_then(super::mission_rate_ticks).unwrap_or(g.attack_ticks);
-        g.guard_aa_ticks = Some(lookup.value("Guard", "AARate")
-            .filter(|s| s.trim().parse::<f32>().is_ok_and(|rate| rate > 0.0))
+        g.sabotage_ticks = lookup
+            .value("Sabotage", "Rate")
             .and_then(super::mission_rate_ticks)
-            .or_else(|| lookup.value("Guard", "Rate").and_then(super::mission_rate_ticks))
-            .unwrap_or(14));
-        if let Some(ticks) = lookup.value("General", "MaximumCheerRate").and_then(super::parse_u32_clamped) {
+            .unwrap_or(g.sabotage_ticks);
+        g.attack_ticks = lookup
+            .value("Attack", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.attack_ticks);
+        g.guard_aa_ticks = Some(
+            lookup
+                .value("Guard", "AARate")
+                .filter(|s| s.trim().parse::<f32>().is_ok_and(|rate| rate > 0.0))
+                .and_then(super::mission_rate_ticks)
+                .or_else(|| {
+                    lookup
+                        .value("Guard", "Rate")
+                        .and_then(super::mission_rate_ticks)
+                })
+                .unwrap_or(14),
+        );
+        if let Some(ticks) = lookup
+            .value("General", "MaximumCheerRate")
+            .and_then(super::parse_u32_clamped)
+        {
             g.cheer_cooldown = ticks;
         }
         g.buildup_ticks =
@@ -918,25 +988,45 @@ impl General {
         g.harvester_too_far = parse_harvester_too_far(lookup);
         g.chrono_harv_too_far = parse_chrono_harv_too_far(lookup);
         g.chrono.trigger = parse_bool(
-            lookup.value("General", "ChronoTrigger").unwrap_or(""), g.chrono.trigger,
+            lookup.value("General", "ChronoTrigger").unwrap_or(""),
+            g.chrono.trigger,
         );
-        g.chrono.distance_factor = lookup.value("General", "ChronoDistanceFactor")
-            .and_then(super::parse_u32_clamped).unwrap_or(g.chrono.distance_factor);
-        g.chrono.range_min = lookup.value("General", "ChronoRangeMinimum")
-            .and_then(super::parse_u32_clamped).unwrap_or(g.chrono.range_min);
-        g.chrono.min_delay = lookup.value("General", "ChronoMinimumDelay")
-            .and_then(parse_u16_clamped).unwrap_or(g.chrono.min_delay);
+        g.chrono.distance_factor = lookup
+            .value("General", "ChronoDistanceFactor")
+            .and_then(super::parse_u32_clamped)
+            .unwrap_or(g.chrono.distance_factor);
+        g.chrono.range_min = lookup
+            .value("General", "ChronoRangeMinimum")
+            .and_then(super::parse_u32_clamped)
+            .unwrap_or(g.chrono.range_min);
+        g.chrono.min_delay = lookup
+            .value("General", "ChronoMinimumDelay")
+            .and_then(parse_u16_clamped)
+            .unwrap_or(g.chrono.min_delay);
         g.base_units = parse_base_units(lookup);
         g.bridge_explosions = super::general_animations(
-            "BridgeExplosions", lookup.value("General", "BridgeExplosions").unwrap_or(""),
-        ).map(clamp_name).filter(|name| !name.is_empty()).collect();
-        g.mirage_disguises = parse_list(lookup.value("General", "DefaultMirageDisguises").unwrap_or(""));
+            "BridgeExplosions",
+            lookup.value("General", "BridgeExplosions").unwrap_or(""),
+        )
+        .map(clamp_name)
+        .filter(|name| !name.is_empty())
+        .collect();
+        g.mirage_disguises = parse_list(
+            lookup
+                .value("General", "DefaultMirageDisguises")
+                .unwrap_or(""),
+        );
         g.infantry_disguises = ["AlliedDisguise", "SovietDisguise", "ThirdDisguise"]
             .map(|key| lookup.value("General", key).unwrap_or("").trim().to_owned());
-        g.infantry_blink_ticks = lookup.value("General", "InfantryBlinkDisguiseTime")
-            .and_then(parse_u16_clamped).unwrap_or_default();
+        g.infantry_blink_ticks = lookup
+            .value("General", "InfantryBlinkDisguiseTime")
+            .and_then(parse_u16_clamped)
+            .unwrap_or_default();
         g.attack_cursor_on_disguise = parse_bool(
-            lookup.value("General", "AttackCursorOnDisguise").unwrap_or(""), false,
+            lookup
+                .value("General", "AttackCursorOnDisguise")
+                .unwrap_or(""),
+            false,
         );
         // A single HarvestersPerRefinery value sets one shared quota.
         // Explicit lists (including sparse ones) keep their positional meaning.
@@ -957,31 +1047,38 @@ impl General {
                 .unwrap_or(""),
         );
         g.harvester_units = parse_list(lookup.value("General", "HarvesterUnit").unwrap_or(""));
-        g.return_structures =
-            parse_bool(lookup.value("General", "ReturnStructures").unwrap_or(""), false);
-        g.units_unsellable =
-            parse_bool(lookup.value("General", "UnitsUnsellable").unwrap_or(""), false);
+        g.return_structures = parse_bool(
+            lookup.value("General", "ReturnStructures").unwrap_or(""),
+            false,
+        );
+        g.units_unsellable = parse_bool(
+            lookup.value("General", "UnitsUnsellable").unwrap_or(""),
+            false,
+        );
         g.refund_percent_1000 = parse_millipercent_u16(
             lookup.value("General", "RefundPercent").unwrap_or(""),
             g.refund_percent_1000,
             1000,
         );
-        g.leptons_per_sight_increase = lookup.value("General", "LeptonsPerSightIncrease")
-            .and_then(super::parse_u32_clamped).unwrap_or(0);
-        g.flight_level = parse_u16_clamped(lookup.value("General", "FlightLevel").unwrap_or(""))
+        g.leptons_per_sight_increase = lookup
+            .value("General", "LeptonsPerSightIncrease")
+            .and_then(super::parse_u32_clamped)
             .unwrap_or(0);
+        g.flight_level =
+            parse_u16_clamped(lookup.value("General", "FlightLevel").unwrap_or("")).unwrap_or(0);
         g.cloak_delay = super::cloak_delay_ticks(lookup);
-        g.cloaking_stages = parse_u16_clamped(
-            lookup
-                .value("General", "CloakingStages")
-                .unwrap_or("9"),
-        )
-        .unwrap_or(9)
-        .max(1);
-        if let Some(radius) = lookup.value("General", "CloseEnough").and_then(parse_number) {
+        g.cloaking_stages =
+            parse_u16_clamped(lookup.value("General", "CloakingStages").unwrap_or("9"))
+                .unwrap_or(9)
+                .max(1);
+        if let Some(radius) = lookup
+            .value("General", "CloseEnough")
+            .and_then(parse_number)
+        {
             g.close_enough_256 = (radius * 256.0).clamp(0.0, u32::MAX as f64) as u32;
         }
-        g.reveal_trigger_radius = lookup.value("General", "RevealTriggerRadius")
+        g.reveal_trigger_radius = lookup
+            .value("General", "RevealTriggerRadius")
             .and_then(Self::trigger_radius)
             .unwrap_or(Self::DEFAULT_TRIGGER_RADIUS);
         g.camera_range =
@@ -1008,15 +1105,11 @@ impl General {
             250,
             u16::MAX,
         );
-        g.ai_virtual_purifiers = parse_difficulty_triple(
-            lookup.value("General", "AIVirtualPurifiers"),
-            [4, 2, 0],
-        );
+        g.ai_virtual_purifiers =
+            parse_difficulty_triple(lookup.value("General", "AIVirtualPurifiers"), [4, 2, 0]);
         // Unset MultiplayerAICM → all zeros.
-        g.multiplayer_aicm = parse_difficulty_triple(
-            lookup.value("General", "MultiplayerAICM"),
-            [0, 0, 0],
-        );
+        g.multiplayer_aicm =
+            parse_difficulty_triple(lookup.value("General", "MultiplayerAICM"), [0, 0, 0]);
         for (i, cat) in PrereqCategory::ALL.iter().enumerate() {
             g.prereq[i] = parse_list(lookup.value("General", cat.key()).unwrap_or(""));
         }
@@ -1039,12 +1132,9 @@ impl General {
         g.radiation = parse_radiation(lookup);
         // Psychic reveal: CombatDamage wins when set; else General; else reveal radius.
         if g.combat.psychic_reveal_radius == 0 {
-            let from_general = parse_u16_clamped(
-                lookup
-                    .value("General", "PsychicRevealRadius")
-                    .unwrap_or(""),
-            )
-            .unwrap_or(0);
+            let from_general =
+                parse_u16_clamped(lookup.value("General", "PsychicRevealRadius").unwrap_or(""))
+                    .unwrap_or(0);
             g.psychic_reveal_radius = if from_general > 0 {
                 from_general
             } else {
@@ -1182,16 +1272,12 @@ fn parse_repair(lookup: &SectionIndex<'_>) -> RepairGlobals {
         10_000,
     );
     r.self_heal_unit_frames = trunc_u32_clamped(
-        lookup
-            .value("General", "SelfHealUnitFrames")
-            .unwrap_or(""),
+        lookup.value("General", "SelfHealUnitFrames").unwrap_or(""),
         1000,
         1_000_000,
     );
     r.self_heal_unit_amount = trunc_i32_clamped(
-        lookup
-            .value("General", "SelfHealUnitAmount")
-            .unwrap_or(""),
+        lookup.value("General", "SelfHealUnitAmount").unwrap_or(""),
         1,
         10_000,
     );
@@ -1200,10 +1286,16 @@ fn parse_repair(lookup: &SectionIndex<'_>) -> RepairGlobals {
         r.repair_percent_1000,
         1000,
     );
-    if let Some(step) = lookup.value("General", "RepairStep").and_then(parse_u16_clamped) {
+    if let Some(step) = lookup
+        .value("General", "RepairStep")
+        .and_then(parse_u16_clamped)
+    {
         r.repair_step = step;
     }
-    if let Some(ticks) = lookup.value("General", "RepairRate").and_then(super::mission_rate_ticks) {
+    if let Some(ticks) = lookup
+        .value("General", "RepairRate")
+        .and_then(super::mission_rate_ticks)
+    {
         r.repair_ticks = ticks;
     }
     r.u_repair_ticks =
@@ -1237,20 +1329,30 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
     effects.cap = parse_u16_clamped(lookup.value("General", "VeteranCap").unwrap_or("2"))
         .unwrap_or(2)
         .min(u16::from(u8::MAX)) as u8;
-    v.initial_veteran =
-        parse_bool(lookup.value("General", "InitialVeteran").unwrap_or(""), false);
+    v.initial_veteran = parse_bool(
+        lookup.value("General", "InitialVeteran").unwrap_or(""),
+        false,
+    );
     v
 }
 
 fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     let mut c = CombatGlobals::default();
-    c.player_scatter = parse_bool(lookup.value("CombatDamage", "PlayerScatter").unwrap_or(""), false);
+    c.player_scatter = parse_bool(
+        lookup.value("CombatDamage", "PlayerScatter").unwrap_or(""),
+        false,
+    );
     c.guard_scatter = parse_bool(lookup.value("Guard", "Scatter").unwrap_or(""), true);
     c.guard_retaliate = parse_bool(lookup.value("Guard", "Retaliate").unwrap_or(""), true);
     c.c4_delay_ticks =
         parse_nonneg_minutes_ticks_900(lookup.value("CombatDamage", "C4Delay").unwrap_or(""))
             .unwrap_or(0);
-    c.c4_warhead = clamp_name(lookup.value("CombatDamage", "C4Warhead").unwrap_or("").trim());
+    c.c4_warhead = clamp_name(
+        lookup
+            .value("CombatDamage", "C4Warhead")
+            .unwrap_or("")
+            .trim(),
+    );
     c.occupy_weapon_range_cells = parse_i32_floor(
         lookup
             .value("CombatDamage", "OccupyWeaponRange")
@@ -1309,8 +1411,10 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     )
     .unwrap_or(0)
     .max(0);
-    c.bridge_strength = parse_i32_floor(lookup.value("CombatDamage", "BridgeStrength").unwrap_or(""))
-        .unwrap_or(1000).clamp(1, i32::from(u16::MAX)) as u16;
+    c.bridge_strength =
+        parse_i32_floor(lookup.value("CombatDamage", "BridgeStrength").unwrap_or(""))
+            .unwrap_or(1000)
+            .clamp(1, i32::from(u16::MAX)) as u16;
     c.iron_curtain_frames = trunc_u32_clamped(
         lookup
             .value("CombatDamage", "IronCurtainDuration")
@@ -1353,18 +1457,28 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     c.ivan_damage =
         parse_i32_floor(lookup.value("CombatDamage", "IvanDamage").unwrap_or("")).unwrap_or(100);
     c.ivan_timed_delay = trunc_u32_clamped(
-        lookup
-            .value("CombatDamage", "IvanTimedDelay")
-            .unwrap_or(""),
+        lookup.value("CombatDamage", "IvanTimedDelay").unwrap_or(""),
         450,
         1_000_000,
     );
-    c.ivan_warhead =
-        clamp_name(lookup.value("CombatDamage", "IvanWarhead").unwrap_or("").trim());
-    c.death_weapon =
-        clamp_name(lookup.value("CombatDamage", "DeathWeapon").unwrap_or("").trim());
-    c.crush_warhead =
-        clamp_name(lookup.value("CombatDamage", "CrushWarhead").unwrap_or("").trim());
+    c.ivan_warhead = clamp_name(
+        lookup
+            .value("CombatDamage", "IvanWarhead")
+            .unwrap_or("")
+            .trim(),
+    );
+    c.death_weapon = clamp_name(
+        lookup
+            .value("CombatDamage", "DeathWeapon")
+            .unwrap_or("")
+            .trim(),
+    );
+    c.crush_warhead = clamp_name(
+        lookup
+            .value("CombatDamage", "CrushWarhead")
+            .unwrap_or("")
+            .trim(),
+    );
     c.psychic_reveal_radius = parse_u16_clamped(
         lookup
             .value("CombatDamage", "PsychicRevealRadius")
@@ -1414,7 +1528,8 @@ fn parse_slave_miner(lookup: &SectionIndex<'_>) -> SlaveMinerGlobals {
     // Distances are stored in world units and queried in whole cells.
     // An omitted key or a -1 distance keeps the initialized value.
     let cells = |key, fallback| {
-        lookup.value("General", key)
+        lookup
+            .value("General", key)
             .and_then(parse_number)
             .filter(|v| *v >= 0.0)
             .map(|v| ((v * 256.0).round() / 256.0) as u16)
@@ -1425,7 +1540,8 @@ fn parse_slave_miner(lookup: &SectionIndex<'_>) -> SlaveMinerGlobals {
         slave_scan: cells("SlaveMinerSlaveScan", defaults.slave_scan),
         long_scan: cells("SlaveMinerLongScan", defaults.long_scan),
         scan_correction: cells("SlaveMinerScanCorrection", defaults.scan_correction),
-        kick_frame_delay: lookup.value("General", "SlaveMinerKickFrameDelay")
+        kick_frame_delay: lookup
+            .value("General", "SlaveMinerKickFrameDelay")
             .and_then(parse_i32_floor)
             .map(|v| v.max(0) as u32)
             .unwrap_or(defaults.kick_frame_delay),
@@ -1450,16 +1566,26 @@ fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
         lookup.value("General", "YuriParaDropInf").unwrap_or(""),
         lookup.value("General", "YuriParaDropNum").unwrap_or(""),
     );
-    let plane = clamp_name(lookup.value("General", "ParadropPlane").unwrap_or("").trim());
+    let plane = clamp_name(
+        lookup
+            .value("General", "ParadropPlane")
+            .unwrap_or("")
+            .trim(),
+    );
     p.plane = if plane.is_empty() {
         "PDPLANE".to_string()
     } else {
         plane
     };
-    if let Some(radius) = lookup.value("General", "ParadropRadius").and_then(super::parse_u32_clamped) {
+    if let Some(radius) = lookup
+        .value("General", "ParadropRadius")
+        .and_then(super::parse_u32_clamped)
+    {
         p.radius_leptons = radius;
     }
-    if let Some(rate) = lookup.value("General", "ParachuteMaxFallRate").and_then(parse_i32_floor)
+    if let Some(rate) = lookup
+        .value("General", "ParachuteMaxFallRate")
+        .and_then(parse_i32_floor)
         && rate < 0
     {
         p.fall_speed = rate.unsigned_abs();
@@ -1470,20 +1596,33 @@ fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
 fn parse_paradrop_squad(inf_raw: &str, num_raw: &str) -> Vec<ParadropEntry> {
     // Preserve paired indexes, including empty rows. Never shift a later
     // passenger count onto an earlier type after a malformed entry.
-    inf_raw.split(',').zip(num_raw.split(',')).filter_map(|(inf, n)| {
-        let infantry = clamp_name(inf.trim());
-        let count = super::parse_u32_clamped(n.trim())?;
-        (!infantry.is_empty() && count > 0).then_some(ParadropEntry { infantry, count })
-    }).collect()
+    inf_raw
+        .split(',')
+        .zip(num_raw.split(','))
+        .filter_map(|(inf, n)| {
+            let infantry = clamp_name(inf.trim());
+            let count = super::parse_u32_clamped(n.trim())?;
+            (!infantry.is_empty() && count > 0).then_some(ParadropEntry { infantry, count })
+        })
+        .collect()
 }
 
 fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
     let type_id = clamp_name(lookup.value("General", "PrismType").unwrap_or("").trim());
-    let animated_fire = parse_bool(lookup.value(&type_id, "IsAnimDelayedFire").unwrap_or(""), false);
-    let fire_up = lookup.value(&type_id, "FireUp").and_then(parse_u16_clamped)
-        .filter(|ticks| *ticks != 0).unwrap_or_else(|| {
+    let animated_fire = parse_bool(
+        lookup.value(&type_id, "IsAnimDelayedFire").unwrap_or(""),
+        false,
+    );
+    let fire_up = lookup
+        .value(&type_id, "FireUp")
+        .and_then(parse_u16_clamped)
+        .filter(|ticks| *ticks != 0)
+        .unwrap_or_else(|| {
             if animated_fire {
-                lookup.value(&type_id, "DelayedFireDelay").and_then(parse_u16_clamped).unwrap_or(0)
+                lookup
+                    .value(&type_id, "DelayedFireDelay")
+                    .and_then(parse_u16_clamped)
+                    .unwrap_or(0)
             } else {
                 0
             }
@@ -1498,8 +1637,12 @@ fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
         .unwrap_or(0),
         support_max: parse_u16_clamped(lookup.value("General", "PrismSupportMax").unwrap_or(""))
             .unwrap_or(0),
-        support_delay: lookup.value("General", "PrismSupportDelay").and_then(parse_u16_clamped),
-        support_duration: lookup.value("General", "PrismSupportDuration").and_then(parse_u16_clamped),
+        support_delay: lookup
+            .value("General", "PrismSupportDelay")
+            .and_then(parse_u16_clamped),
+        support_duration: lookup
+            .value("General", "PrismSupportDuration")
+            .and_then(parse_u16_clamped),
         support_modifier_1000: parse_millipercent_u16(
             lookup
                 .value("General", "PrismSupportModifier")
@@ -1517,8 +1660,14 @@ fn hover_duration_ticks(raw: &str) -> u64 {
     if raw.len() > super::MAX_VALUE {
         return 0;
     }
-    let (number, scale) = raw.strip_suffix('%').map_or((raw, 1.0), |n| (n.trim(), 0.01));
-    let Some(minutes) = number.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0) else {
+    let (number, scale) = raw
+        .strip_suffix('%')
+        .map_or((raw, 1.0), |n| (n.trim(), 0.01));
+    let Some(minutes) = number
+        .parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+    else {
         return 0;
     };
     let per_minute = f64::from(rera21_sim::time::BASE_TICKS_PER_SECOND * 60);
@@ -1527,12 +1676,18 @@ fn hover_duration_ticks(raw: &str) -> u64 {
 
 fn parse_hover(lookup: &SectionIndex<'_>) -> HoverGlobals {
     HoverGlobals {
-        gravity: trunc_u32_clamped(lookup.value("AudioVisual", "Gravity").unwrap_or(""), 6, u32::from(u16::MAX)),
+        gravity: trunc_u32_clamped(
+            lookup.value("AudioVisual", "Gravity").unwrap_or(""),
+            6,
+            u32::from(u16::MAX),
+        ),
         height_q16: parse_q16(lookup.value("General", "HoverHeight").unwrap_or(""), 0),
         dampen_q16: parse_q16(lookup.value("General", "HoverDampen").unwrap_or(""), 0),
         bob_ticks_q32: hover_duration_ticks(lookup.value("General", "HoverBob").unwrap_or("")),
         boost_q16: parse_q16(lookup.value("General", "HoverBoost").unwrap_or(""), 0),
-        acceleration_ticks_q32: hover_duration_ticks(lookup.value("General", "HoverAcceleration").unwrap_or("")),
+        acceleration_ticks_q32: hover_duration_ticks(
+            lookup.value("General", "HoverAcceleration").unwrap_or(""),
+        ),
         brake_ticks_q32: hover_duration_ticks(lookup.value("General", "HoverBrake").unwrap_or("")),
     }
 }
@@ -1603,7 +1758,9 @@ fn parse_threat(lookup: &SectionIndex<'_>) -> ThreatGlobals {
             0,
         ),
         enemy_house_bonus_q16: parse_q16(
-            lookup.value("General", "EnemyHouseThreatBonus").unwrap_or(""),
+            lookup
+                .value("General", "EnemyHouseThreatBonus")
+                .unwrap_or(""),
             0,
         ),
     }
@@ -1611,10 +1768,8 @@ fn parse_threat(lookup: &SectionIndex<'_>) -> ThreatGlobals {
 
 fn parse_lightning(lookup: &SectionIndex<'_>) -> LightningGlobals {
     LightningGlobals {
-        deferment: parse_u16_clamped(
-            lookup.value("General", "LightningDeferment").unwrap_or(""),
-        )
-        .unwrap_or(0),
+        deferment: parse_u16_clamped(lookup.value("General", "LightningDeferment").unwrap_or(""))
+            .unwrap_or(0),
         damage: parse_i32_floor(lookup.value("General", "LightningDamage").unwrap_or(""))
             .unwrap_or(0),
         duration: parse_u16_clamped(
@@ -1623,11 +1778,14 @@ fn parse_lightning(lookup: &SectionIndex<'_>) -> LightningGlobals {
                 .unwrap_or(""),
         )
         .unwrap_or(0),
-        warhead: clamp_name(lookup.value("General", "LightningWarhead").unwrap_or("").trim()),
-        hit_delay: parse_u16_clamped(
-            lookup.value("General", "LightningHitDelay").unwrap_or(""),
-        )
-        .unwrap_or(0),
+        warhead: clamp_name(
+            lookup
+                .value("General", "LightningWarhead")
+                .unwrap_or("")
+                .trim(),
+        ),
+        hit_delay: parse_u16_clamped(lookup.value("General", "LightningHitDelay").unwrap_or(""))
+            .unwrap_or(0),
         scatter_delay: parse_u16_clamped(
             lookup
                 .value("General", "LightningScatterDelay")
@@ -1638,10 +1796,8 @@ fn parse_lightning(lookup: &SectionIndex<'_>) -> LightningGlobals {
             lookup.value("General", "LightningCellSpread").unwrap_or(""),
         )
         .unwrap_or(0),
-        separation: parse_u16_clamped(
-            lookup.value("General", "LightningSeparation").unwrap_or(""),
-        )
-        .unwrap_or(0),
+        separation: parse_u16_clamped(lookup.value("General", "LightningSeparation").unwrap_or(""))
+            .unwrap_or(0),
     }
 }
 
@@ -1690,18 +1846,24 @@ fn parse_radar(lookup: &SectionIndex<'_>) -> RadarGlobals {
 
 fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
     let mut av = AudioVisualGlobals::default();
-    if let Some(minutes) = lookup.value("AudioVisual", "SavourDelay")
-        .and_then(parse_number).filter(|v| *v >= 0.0)
+    if let Some(minutes) = lookup
+        .value("AudioVisual", "SavourDelay")
+        .and_then(parse_number)
+        .filter(|v| *v >= 0.0)
     {
         av.savour_ticks = (minutes * 900.0) as u32;
     }
-    if let Some(minutes) = lookup.value("AudioVisual", "IdleActionFrequency")
-        .and_then(parse_number).filter(|v| *v >= 0.0)
+    if let Some(minutes) = lookup
+        .value("AudioVisual", "IdleActionFrequency")
+        .and_then(parse_number)
+        .filter(|v| *v >= 0.0)
     {
         av.idle_period_q16 = (minutes * 900.0 * 65_536.0).round() as u32;
     }
-    av.pose_dir = lookup.value("AudioVisual", "PoseDir")
-        .and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or_default() as u8;
+    av.pose_dir = lookup
+        .value("AudioVisual", "PoseDir")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or_default() as u8;
     // AllyReveal / Ambient* live under [AudioVisual]; fall back to [General] keys.
     av.ally_reveal = parse_bool(
         lookup
@@ -1731,10 +1893,14 @@ fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
 
 fn parse_mineral(lookup: &SectionIndex<'_>) -> MineralGlobals {
     let mut m = MineralGlobals::default();
-    m.short_scan = lookup.value("General", "TiberiumShortScan")
-        .and_then(parse_u16_clamped).unwrap_or(m.short_scan);
-    m.long_scan = lookup.value("General", "TiberiumLongScan")
-        .and_then(parse_u16_clamped).unwrap_or(m.long_scan);
+    m.short_scan = lookup
+        .value("General", "TiberiumShortScan")
+        .and_then(parse_u16_clamped)
+        .unwrap_or(m.short_scan);
+    m.long_scan = lookup
+        .value("General", "TiberiumLongScan")
+        .and_then(parse_u16_clamped)
+        .unwrap_or(m.long_scan);
     m.tiberium_grows = parse_bool(
         lookup.value("General", "TiberiumGrows").unwrap_or("yes"),
         true,
@@ -1830,9 +1996,7 @@ fn parse_mutation(lookup: &SectionIndex<'_>) -> MutationGlobals {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "BRUTE".to_string());
     let duration = trunc_u32_clamped(
-        lookup
-            .value("General", "MutationDuration")
-            .unwrap_or(""),
+        lookup.value("General", "MutationDuration").unwrap_or(""),
         DEFAULT_MUTATION_DURATION_TICKS,
         1_000_000,
     )
@@ -1942,12 +2106,20 @@ mod tests {
     fn general_animation_slots_follow_encoded_size_not_object_count() {
         use super::super::general_animations;
         let raw = "Fragment,".repeat(14) + "Dust,Spare";
-        for key in ["MetallicDebris", "BridgeExplosions", "WeatherConClouds", "WeatherConBolts"] {
+        for key in [
+            "MetallicDebris",
+            "BridgeExplosions",
+            "WeatherConClouds",
+            "WeatherConBolts",
+        ] {
             let ids: Vec<_> = general_animations(key, &raw).collect();
             assert_eq!(ids.len(), 15);
             assert_eq!(ids.last(), Some(&"D"));
         }
-        assert_eq!(general_animations("WeatherConClouds", &"A,".repeat(50)).count(), 50);
+        assert_eq!(
+            general_animations("WeatherConClouds", &"A,".repeat(50)).count(),
+            50
+        );
         assert_eq!(general_animations("Other", &raw).last(), Some("Spare"));
         let utf = "A,".repeat(63) + "云";
         assert_eq!(general_animations("WeatherConBolts", &utf).count(), 63);
@@ -1969,14 +2141,17 @@ mod tests {
 
     #[test]
     fn capture_conditions_are_ordered_and_use_the_authoritative_roll() {
-        let rules = Rules::new(&sections(&[("General", &[
-            ("AICaptureLowMoneyMark", "2000"),
-            ("AICaptureWoundedMark", ".25"),
-            ("AICaptureLowMoney", "0,100"),
-            ("AICaptureLowPower", "0,0,100"),
-            ("AICaptureWounded", "0,0,0,100"),
-            ("AICaptureNormal", "15,40,20,5,10"),
-        ])]));
+        let rules = Rules::new(&sections(&[(
+            "General",
+            &[
+                ("AICaptureLowMoneyMark", "2000"),
+                ("AICaptureWoundedMark", ".25"),
+                ("AICaptureLowMoney", "0,100"),
+                ("AICaptureLowPower", "0,0,100"),
+                ("AICaptureWounded", "0,0,0,100"),
+                ("AICaptureNormal", "15,40,20,5,10"),
+            ],
+        )]));
         let p = &rules.general.capture_policy;
         assert_eq!(p.decide(1999, false, 1, 400, 100, 0), Some(2));
         assert_eq!(p.decide(2000, false, 1, 400, 100, 0), Some(3));
@@ -1991,25 +2166,37 @@ mod tests {
     #[test]
     fn skirmish_ai_preserves_sparse_difficulty_rows_and_signed_weights() {
         let rules = Rules::new(&sections(&[
-            ("gEnErAl", &[
-                ("TeamDelays", "10,20,30"),
-                ("teamdelays", "12.8, ,0"),
-                ("AIHateDelays", "8,invalid,91,222"),
-                ("MinimumAIDefensiveTeams", "0,1"),
-                ("MaximumAIDefensiveTeams", "5,6,7"),
-                ("TotalAITeamCap", "16,12,0"),
-                ("UseMinDefenseRule", "off"),
-                ("FillEarliestTeamProbability", "35%,120,0"),
-                ("AITriggerSuccessWeightDelta", "13"),
-                ("AITriggerFailureWeightDelta", "-31"),
-                ("AITriggerTrackRecordCoefficient", "2"),
-                ("AINearestEnemy", "yes"),
-                ("ThreatPerOccupant", "15"),
-                ("BaseDefenseDelay", ".06"),
-                ("AIAlternateProductionCreditCutoff", "333"),
-            ]),
-            ("AI", &[("CreditReserve", "34"), ("ComputerBaseDefenseResponse", "6")]),
-            ("IQ", &[("Harvester", "1"), ("RepairSell", "2"), ("Production", "4")]),
+            (
+                "gEnErAl",
+                &[
+                    ("TeamDelays", "10,20,30"),
+                    ("teamdelays", "12.8, ,0"),
+                    ("AIHateDelays", "8,invalid,91,222"),
+                    ("MinimumAIDefensiveTeams", "0,1"),
+                    ("MaximumAIDefensiveTeams", "5,6,7"),
+                    ("TotalAITeamCap", "16,12,0"),
+                    ("UseMinDefenseRule", "off"),
+                    ("FillEarliestTeamProbability", "35%,120,0"),
+                    ("AITriggerSuccessWeightDelta", "13"),
+                    ("AITriggerFailureWeightDelta", "-31"),
+                    ("AITriggerTrackRecordCoefficient", "2"),
+                    ("AINearestEnemy", "yes"),
+                    ("ThreatPerOccupant", "15"),
+                    ("BaseDefenseDelay", ".06"),
+                    ("AIAlternateProductionCreditCutoff", "333"),
+                ],
+            ),
+            (
+                "AI",
+                &[
+                    ("CreditReserve", "34"),
+                    ("ComputerBaseDefenseResponse", "6"),
+                ],
+            ),
+            (
+                "IQ",
+                &[("Harvester", "1"), ("RepairSell", "2"), ("Production", "4")],
+            ),
         ]));
         let ai = &rules.general.skirmish_ai;
         assert_eq!(ai.team_delays, [Some(12), None, Some(0)]);
@@ -2031,16 +2218,30 @@ mod tests {
         assert_eq!(ai.iq_harvester, Some(1));
         assert_eq!(ai.iq_repair_sell, Some(2));
         assert_eq!(ai.iq_production, Some(4));
-        assert_eq!(Rules::new(&Sections::new()).general.skirmish_ai, Default::default());
+        assert_eq!(
+            Rules::new(&Sections::new()).general.skirmish_ai,
+            Default::default()
+        );
     }
 
     #[test]
     fn veteran_rates_keep_decimal_boundaries_and_truncate_the_final_result() {
-        let rates = |sight: &str| Rules::new(&sections(&[("General", &[
-            ("VeteranRatio", "1.5"), ("VeteranCombat", "110%"),
-            ("VeteranSpeed", "1.2"), ("VeteranSight", sight),
-            ("VeteranROF", ".6"), ("VeteranArmor", "1.5"),
-        ])])).general.veteran.effects;
+        let rates = |sight: &str| {
+            Rules::new(&sections(&[(
+                "General",
+                &[
+                    ("VeteranRatio", "1.5"),
+                    ("VeteranCombat", "110%"),
+                    ("VeteranSpeed", "1.2"),
+                    ("VeteranSight", sight),
+                    ("VeteranROF", ".6"),
+                    ("VeteranArmor", "1.5"),
+                ],
+            )]))
+            .general
+            .veteran
+            .effects
+        };
         let r = rates("0");
         assert_eq!(r.ratio.parts(), 1_500_000_000);
         assert_eq!(r.rof.apply_u16(50), 30);
@@ -2171,10 +2372,7 @@ mod tests {
 
     #[test]
     fn multiplayer_aicm_short_list_zero_fills() {
-        let rules = Rules::new(&sections(&[(
-            "General",
-            &[("MultiplayerAICM", "25")],
-        )]));
+        let rules = Rules::new(&sections(&[("General", &[("MultiplayerAICM", "25")])]));
         assert_eq!(rules.general.multiplayer_aicm, [25, 0, 0]);
     }
 
@@ -2207,51 +2405,41 @@ mod tests {
 
     #[test]
     fn rad_color_entry_custom_and_illegal_match_ground_defaults() {
-        assert_eq!(
-            super::parse_rad_color("17, 190, 224"),
-            [17, 190, 224]
-        );
-        assert_eq!(
-            super::parse_rad_color(""),
-            super::DEFAULT_RAD_COLOR
-        );
-        assert_eq!(
-            super::parse_rad_color("1,2"),
-            super::DEFAULT_RAD_COLOR
-        );
-        assert_eq!(
-            super::parse_rad_color("1,2,3,4"),
-            super::DEFAULT_RAD_COLOR
-        );
-        assert_eq!(
-            super::parse_rad_color("x,y,z"),
-            super::DEFAULT_RAD_COLOR
-        );
+        assert_eq!(super::parse_rad_color("17, 190, 224"), [17, 190, 224]);
+        assert_eq!(super::parse_rad_color(""), super::DEFAULT_RAD_COLOR);
+        assert_eq!(super::parse_rad_color("1,2"), super::DEFAULT_RAD_COLOR);
+        assert_eq!(super::parse_rad_color("1,2,3,4"), super::DEFAULT_RAD_COLOR);
+        assert_eq!(super::parse_rad_color("x,y,z"), super::DEFAULT_RAD_COLOR);
         // Ground path: illegal RadColor keeps classic green.
-        let bad = Rules::new(&sections(&[(
-            "Radiation",
-            &[("RadColor", "256,0,0")],
-        )]));
+        let bad = Rules::new(&sections(&[("Radiation", &[("RadColor", "256,0,0")])]));
         assert_eq!(bad.general.radiation.color, super::DEFAULT_RAD_COLOR);
-        let custom = Rules::new(&sections(&[(
-            "Radiation",
-            &[("RadColor", "40, 50, 60")],
-        )]));
+        let custom = Rules::new(&sections(&[("Radiation", &[("RadColor", "40, 50, 60")])]));
         assert_eq!(custom.general.radiation.color, [40, 50, 60]);
     }
 
     #[test]
     fn slave_scan_overrides_preserve_missing_values_and_long_guard_intervals() {
         let empty = Rules::new(&sections(&[])).general.slave_miner;
-        assert_eq!((empty.short_scan, empty.slave_scan, empty.long_scan), (5, 16, 80));
+        assert_eq!(
+            (empty.short_scan, empty.slave_scan, empty.long_scan),
+            (5, 16, 80)
+        );
         assert_eq!(empty.kick_frame_delay, i32::MAX as u32);
-        let custom = Rules::new(&sections(&[("General", &[
-            ("SlaveMinerShortScan", "-1"),
-            ("SlaveMinerSlaveScan", "14"),
-            ("SlaveMinerLongScan", "48.75"),
-            ("SlaveMinerKickFrameDelay", "90000"),
-        ])])).general.slave_miner;
-        assert_eq!((custom.short_scan, custom.slave_scan, custom.long_scan), (5, 14, 48));
+        let custom = Rules::new(&sections(&[(
+            "General",
+            &[
+                ("SlaveMinerShortScan", "-1"),
+                ("SlaveMinerSlaveScan", "14"),
+                ("SlaveMinerLongScan", "48.75"),
+                ("SlaveMinerKickFrameDelay", "90000"),
+            ],
+        )]))
+        .general
+        .slave_miner;
+        assert_eq!(
+            (custom.short_scan, custom.slave_scan, custom.long_scan),
+            (5, 14, 48)
+        );
         assert_eq!(custom.kick_frame_delay, 90000);
         assert_eq!(custom.scan_correction, 3);
     }
@@ -2261,10 +2449,14 @@ mod tests {
         let rules = Rules::new(&sections(&[]));
         let empty = &rules.general.mineral;
         assert_eq!((empty.short_scan, empty.long_scan), (6, 32));
-        let custom = Rules::new(&sections(&[("General", &[
-            ("TiberiumShortScan", "0"), ("TiberiumLongScan", "48"),
-            ("SlaveMinerLongScan", "7"),
-        ])]));
+        let custom = Rules::new(&sections(&[(
+            "General",
+            &[
+                ("TiberiumShortScan", "0"),
+                ("TiberiumLongScan", "48"),
+                ("SlaveMinerLongScan", "7"),
+            ],
+        )]));
         let m = &custom.general.mineral;
         assert_eq!((m.short_scan, m.long_scan), (0, 48));
         assert_eq!(custom.general.slave_miner.long_scan, 7);
@@ -2272,16 +2464,27 @@ mod tests {
 
     #[test]
     fn harvester_stage_clocks_are_independent_of_mission_rates() {
-        let read = |g: &General| [
-            g.harvest_ticks, g.enter_ticks, g.unload_ticks,
-            g.harvester_load_rate, g.harvester_dump_ticks,
-        ];
-        assert_eq!(read(&Rules::new(&sections(&[])).general), [14, 14, 14, 2, 15]);
+        let read = |g: &General| {
+            [
+                g.harvest_ticks,
+                g.enter_ticks,
+                g.unload_ticks,
+                g.harvester_load_rate,
+                g.harvester_dump_ticks,
+            ]
+        };
+        assert_eq!(
+            read(&Rules::new(&sections(&[])).general),
+            [14, 14, 14, 2, 15]
+        );
         let rules = Rules::new(&sections(&[
             ("Harvest", &[("Rate", ".030")]),
             ("Enter", &[("Rate", ".040")]),
             ("Unload", &[("Rate", ".001")]),
-            ("General", &[("HarvesterLoadRate", "3"), ("HarvesterDumpRate", ".03001")]),
+            (
+                "General",
+                &[("HarvesterLoadRate", "3"), ("HarvesterDumpRate", ".03001")],
+            ),
         ]));
         assert_eq!(read(&rules.general), [26, 35, 0, 3, 28]);
     }
@@ -2309,9 +2512,10 @@ mod tests {
     #[test]
     fn approach_reset_is_an_integer_multiplier() {
         for (raw, expected) in [("1.5", 1), ("2.75", 2), ("0", 0), ("invalid", 1)] {
-            let rules = Rules::new(&sections(&[
-                ("General", &[("ApproachTargetResetMultiplier", raw)]),
-            ]));
+            let rules = Rules::new(&sections(&[(
+                "General",
+                &[("ApproachTargetResetMultiplier", raw)],
+            )]));
             assert_eq!(rules.general.approach_reset_multiplier, expected);
         }
     }
@@ -2338,7 +2542,10 @@ mod tests {
     #[test]
     fn idle_period_preserves_subticks_and_explicit_zero() {
         for (value, period) in [("0", 0), (".015", 27 << 15), ("bad", 135 << 16)] {
-            let rules = Rules::new(&sections(&[("AudioVisual", &[("IdleActionFrequency", value)])]));
+            let rules = Rules::new(&sections(&[(
+                "AudioVisual",
+                &[("IdleActionFrequency", value)],
+            )]));
             assert_eq!(rules.general.audio_visual.idle_period_q16, period);
         }
     }

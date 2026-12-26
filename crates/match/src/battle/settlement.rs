@@ -8,10 +8,10 @@
 #[path = "players.rs"]
 mod players;
 
-pub(super) use players::{
-    Players, RedistributePlan, SeatLife, StalemateClock, STALEMATE_GRACE_TICKS,
-};
 pub use players::{ExitKind, LifeEvent};
+pub(super) use players::{
+    Players, RedistributePlan, STALEMATE_GRACE_TICKS, SeatLife, StalemateClock,
+};
 
 use std::collections::HashMap;
 
@@ -58,10 +58,7 @@ impl Default for Settlement {
 
 impl Settlement {
     pub(super) fn new(seats: &[SkirmishSeat], short_game: bool) -> Self {
-        let roster: Vec<(u8, u8, u8)> = seats
-            .iter()
-            .map(|s| (s.side, s.team, s.cpu))
-            .collect();
+        let roster: Vec<(u8, u8, u8)> = seats.iter().map(|s| (s.side, s.team, s.cpu)).collect();
         Self {
             seats: seats.to_vec(),
             short_game,
@@ -98,15 +95,19 @@ impl Settlement {
     }
 
     pub(super) fn announced_defeats(&self) -> &[u8] {
-        self.decision.as_ref().map_or(&[], |d| d.defeated.as_slice())
+        self.decision
+            .as_ref()
+            .map_or(&[], |d| d.defeated.as_slice())
     }
 
     /// Test the real turn counter after each complete step, including in a
     /// fast-forward batch. Rendering and polling cannot shorten the delay.
     pub(super) fn complete_if_due(&mut self, b: &mut Battle) {
-        if self.decision.as_ref().is_some_and(|d| {
-            b.tick_count().wrapping_sub(d.at) >= self.savour_ticks
-        }) {
+        if self
+            .decision
+            .as_ref()
+            .is_some_and(|d| b.tick_count().wrapping_sub(d.at) >= self.savour_ticks)
+        {
             self.finish(b);
         }
     }
@@ -393,7 +394,10 @@ impl Settlement {
 
     fn finish(&mut self, b: &mut Battle) {
         self.collect_scores(b);
-        let result = self.decision.take().map_or_else(|| self.end_result(b), |d| d.result);
+        let result = self
+            .decision
+            .take()
+            .map_or_else(|| self.end_result(b), |d| d.result);
         b.finish_skirmish(result);
         for seat in &self.seats {
             if !self.defeated(seat.side) {
@@ -682,9 +686,15 @@ mod tests {
     #[test]
     fn factory_gate_tracks_living_producers_by_owner_in_sparse_seat_order() {
         let rules = Rules::new(&sections(&[
-            ("BuildingTypes", &[("0", "YARD"), ("1", "BARRACKS"), ("2", "DEPOT")]),
+            (
+                "BuildingTypes",
+                &[("0", "YARD"), ("1", "BARRACKS"), ("2", "DEPOT")],
+            ),
             ("YARD", &[("Strength", "100"), ("ConstructionYard", "yes")]),
-            ("BARRACKS", &[("Strength", "100"), ("Factory", "InfantryType")]),
+            (
+                "BARRACKS",
+                &[("Strength", "100"), ("Factory", "InfantryType")],
+            ),
             ("DEPOT", &[("Strength", "100")]),
         ]));
         let seats = [seat(162, 4, 2), seat(0, 3, 0), seat(1, 3, 2), seat(7, 4, 2)];
@@ -699,8 +709,13 @@ mod tests {
             u(8, 7, KIND_BASE, 7, 0, 100),
         ];
         let m = meta(&[
-            (2, "YARD"), (3, "YARD"), (4, "BARRACKS"), (5, "YARD"),
-            (6, "YARD"), (7, "BARRACKS"), (8, "DEPOT"),
+            (2, "YARD"),
+            (3, "YARD"),
+            (4, "BARRACKS"),
+            (5, "YARD"),
+            (6, "YARD"),
+            (7, "BARRACKS"),
+            (8, "DEPOT"),
         ]);
         let b = Battle::new(8, 1, roster, open(8, 1));
         let actual = factory_owners(&b, Some(&rules), &m, &seats);
@@ -711,9 +726,15 @@ mod tests {
         // The yard alone and a pure producer both count, even with their
         // seats in the reverse order to the unit roster.
         let single = meta(&[(3, "YARD"), (7, "BARRACKS")]);
-        assert_eq!(factory_owners(&b, Some(&rules), &single, &seats[..2]), expected);
+        assert_eq!(
+            factory_owners(&b, Some(&rules), &single, &seats[..2]),
+            expected
+        );
         assert_eq!(factory_owners(&b, None, &m, &seats), [false; SIDE_SLOTS]);
-        assert_eq!(factory_owners(&b, Some(&rules), &m, &[]), [false; SIDE_SLOTS]);
+        assert_eq!(
+            factory_owners(&b, Some(&rules), &m, &[]),
+            [false; SIDE_SLOTS]
+        );
     }
 
     #[test]
@@ -836,7 +857,13 @@ mod tests {
         s.check(&mut b, Some(&rules), &m);
         assert_eq!(s.announced_defeats(), &[4, 1]);
         let events = s.players_mut().drain_events();
-        assert_eq!(events.iter().filter(|e| matches!(e, LifeEvent::Defeated { .. })).count(), 2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, LifeEvent::Defeated { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1127,9 +1154,15 @@ mod tests {
         b.tick();
         b.set_economy(76);
         s.check(&mut b, Some(&rules), &m);
-        assert_eq!(s.players_mut().drain_events(), &[LifeEvent::StalemateWarning]);
+        assert_eq!(
+            s.players_mut().drain_events(),
+            &[LifeEvent::StalemateWarning]
+        );
         assert!(!s.players().stalemate().is_stale());
-        assert_eq!(s.players().stalemate().countdown_ticks(), STALEMATE_GRACE_TICKS);
+        assert_eq!(
+            s.players().stalemate().countdown_ticks(),
+            STALEMATE_GRACE_TICKS
+        );
         assert!(b.winner().is_none());
     }
 

@@ -20,7 +20,16 @@ fn gather_offset((x, y): (i32, i32), facing: usize) -> (i32, i32) {
     // before projection. A negative diagonal component therefore rounds down.
     const REACH: i32 = 30;
     const DIAGONAL: i32 = (REACH * REACH / 2).isqrt();
-    const AXIS: [i32; 8] = [0, DIAGONAL, REACH, DIAGONAL, 0, -DIAGONAL - 1, -REACH, -DIAGONAL - 1];
+    const AXIS: [i32; 8] = [
+        0,
+        DIAGONAL,
+        REACH,
+        DIAGONAL,
+        0,
+        -DIAGONAL - 1,
+        -REACH,
+        -DIAGONAL - 1,
+    ];
     let (dx, dy) = (AXIS[facing], AXIS[(facing + 6) % 8]);
     let (x, y) = (f64::from(x) * 256.0, f64::from(y) * 256.0);
     let base = project_leptons(x, y, 0.0);
@@ -71,7 +80,11 @@ impl Art {
         let facing = shovel_facing(yaw);
         let image = &frames[gather_frame(facing, time, length)];
         let (dx, dy) = gather_offset(cell, facing);
-        c.blit(image, at.0 + dx - image.w as i32 / 2, at.1 + dy - image.h as i32 / 2);
+        c.blit(
+            image,
+            at.0 + dx - image.w as i32 / 2,
+            at.1 + dy - image.h as i32 / 2,
+        );
     }
 
     pub(crate) fn unloading_class(&mut self, lib: &Library, type_id: &str) -> Option<String> {

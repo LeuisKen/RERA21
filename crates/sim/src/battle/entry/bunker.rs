@@ -118,18 +118,28 @@ impl Battle {
     // The gun has already detached when it drives out. Keep its visible
     // hull inside the wall layers only while its exit track is still live.
     pub(in crate::battle) fn leaving_berth(&self, unit: u32) -> Option<u32> {
-        if self.entries.departures.is_empty() { return None; }
+        if self.entries.departures.is_empty() {
+            return None;
+        }
         let track = self.berth_track(unit)?;
-        if !track.exiting { return None; }
+        if !track.exiting {
+            return None;
+        }
         let host = self.units[self.index_of(track.building)?];
         let vehicle = self.units[self.index_of(unit)?];
         (host.hp > 0 && vehicle.hp > 0 && host.side == vehicle.side).then_some(host.id)
     }
 
     pub fn departing_vehicle(&self, building: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
-        let unit = self.entries.departures.iter()
-            .find(|d| d.building == building && d.moving_until.is_some())?.unit;
-        if self.leaving_berth(unit) != Some(building) { return None; }
+        let unit = self
+            .entries
+            .departures
+            .iter()
+            .find(|d| d.building == building && d.moving_until.is_some())?
+            .unit;
+        if self.leaving_berth(unit) != Some(building) {
+            return None;
+        }
         self.berth_hull(unit)
     }
 
@@ -225,9 +235,9 @@ impl Battle {
         if let Some(q) = self.agents[ti].quarters.as_ref()
             && q.raising_with == Some(u.id)
         {
-            return q.facility_start.is_some_and(|start| {
-                self.tick.saturating_sub(start) >= TICKS_PER_SECOND
-            });
+            return q
+                .facility_start
+                .is_some_and(|start| self.tick.saturating_sub(start) >= TICKS_PER_SECOND);
         }
         if self.park_facing(ui, YAW_CIRCLE / 2)
             && parked >= 2 * TICKS_PER_SECOND

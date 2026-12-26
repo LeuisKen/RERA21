@@ -44,12 +44,14 @@ impl Battle {
             stamp.word(body.floor as u32);
             stamp.word(body.yaw.into());
             stamp.optional(body.frame);
-            stamp.optional(body.mount.map(|(yaw, angle)| {
-                (u32::from(yaw) << u16::BITS) | u32::from(angle)
-            }));
-            stamp.optional(body.wake.map(|[x, y]| {
-                (u32::from(x as u16) << u16::BITS) | u32::from(y as u16)
-            }));
+            stamp.optional(
+                body.mount
+                    .map(|(yaw, angle)| (u32::from(yaw) << u16::BITS) | u32::from(angle)),
+            );
+            stamp.optional(
+                body.wake
+                    .map(|[x, y]| (u32::from(x as u16) << u16::BITS) | u32::from(y as u16)),
+            );
             stamp.word(body.pitch_mrad as u32);
             stamp.word(body.roll_mrad as u32);
             stamp.word(body.empty_launcher.into());

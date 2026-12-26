@@ -25,7 +25,11 @@ impl PlacementOrder {
 
     pub(crate) fn finish(mut self, req: &mut StartRequest) {
         self.0.sort_unstable();
-        req.placement_order = self.0.into_iter().map(|(_, _, id, facing)| (id, facing)).collect();
+        req.placement_order = self
+            .0
+            .into_iter()
+            .map(|(_, _, id, facing)| (id, facing))
+            .collect();
     }
 }
 
@@ -75,7 +79,10 @@ pub(crate) fn populate_neutral(
     land: &Terrain,
     reserved: &mut HashSet<(i32, i32)>,
 ) -> Result<(HashMap<u32, u8>, PlacementOrder), String> {
-    if ["Units", "Aircraft", "Infantry"].iter().all(|name| map.section(name).is_none()) {
+    if ["Units", "Aircraft", "Infantry"]
+        .iter()
+        .all(|name| map.section(name).is_none())
+    {
         return Ok((HashMap::new(), PlacementOrder(Vec::new())));
     }
     populate_on_map(req, map, land, Placement::Skirmish(reserved))
@@ -89,23 +96,41 @@ fn populate_on_map(
 ) -> Result<(HashMap<u32, u8>, PlacementOrder), String> {
     let mut decks = HashMap::new();
     for ov in &land.map.overlays {
-        if let Some((cells, high)) = rera21_match::battle::BridgePiece::map_lanes(
-            ov.rx, ov.ry, u16::from(ov.id), ov.data,
-        ) {
+        if let Some((cells, high)) =
+            rera21_match::battle::BridgePiece::map_lanes(ov.rx, ov.ry, u16::from(ov.id), ov.data)
+        {
             for cell in cells {
                 decks.insert(cell, high);
             }
         }
     }
-    populate_layers(req, map, req.width, req.height, |x, y| land.surface(x, y), &decks, mode)
+    populate_layers(
+        req,
+        map,
+        req.width,
+        req.height,
+        |x, y| land.surface(x, y),
+        &decks,
+        mode,
+    )
 }
 
 #[cfg(test)]
 fn populate_core<F: FnMut(i32, i32) -> u8>(
-    req: &mut StartRequest, map: &Ini, width: i32, height: i32, surface: F,
+    req: &mut StartRequest,
+    map: &Ini,
+    width: i32,
+    height: i32,
+    surface: F,
 ) -> Result<HashMap<u32, u8>, String> {
     let (facings, order) = populate_layers(
-        req, map, width, height, surface, &HashMap::new(), Placement::Campaign,
+        req,
+        map,
+        width,
+        height,
+        surface,
+        &HashMap::new(),
+        Placement::Campaign,
     )?;
     order.finish(req);
     Ok(facings)
@@ -135,7 +160,11 @@ where
     } else {
         None
     };
-    let known_tags = if campaign { known_tag_ids(map) } else { HashSet::new() };
+    let known_tags = if campaign {
+        known_tag_ids(map)
+    } else {
+        HashSet::new()
+    };
     let rules = req.rules.as_ref();
     let fly_types = fly_type_set(rules);
     let rules_kind = rules_kind_index(rules);
@@ -160,7 +189,10 @@ where
             false,
             fields.get(11).is_some_and(|v| parse_i32(v) != 0),
             fields[5].parse::<u8>().ok().filter(|&spot| spot <= 4),
-            fields.get(9).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            fields
+                .get(9)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
             fields.get(8).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             recruitment(&fields, 10, 12),
@@ -189,7 +221,10 @@ where
             false,
             fields.get(10).is_some_and(|v| parse_i32(v) != 0),
             None,
-            fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            fields
+                .get(8)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             recruitment(&fields, 9, 12),
@@ -218,7 +253,10 @@ where
             true,
             false,
             None,
-            fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            fields
+                .get(8)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             recruitment(&fields, 9, 10),
@@ -231,7 +269,10 @@ where
     }
     // Count all source rows, including neutral, invalid and rejected ones.
     // The site pass uses the same ordinal even for sparse or unordered keys.
-    let structures = map.section("Structures").filter(|_| campaign).unwrap_or_default();
+    let structures = map
+        .section("Structures")
+        .filter(|_| campaign)
+        .unwrap_or_default();
     for (row, (_, value)) in structures.iter().enumerate() {
         let fields = split_fields(value);
         if fields.len() <= 15 {
@@ -314,19 +355,25 @@ where
             (1, 1)
         };
 
-        let bib = c.kind == KIND_BASE && fw > 1
+        let bib = c.kind == KIND_BASE
+            && fw > 1
             && rules_section(rules, &c.type_id).is_some_and(rera21_match::rules::has_factory_bib);
         let anchor = (c.rx, c.ry);
         let mobile = !is_air && c.kind != KIND_BASE;
-        let deck = decks.get(&anchor).copied().filter(|&high| {
-            mobile && place_mode != MOBILITY_WATER && (!high || c.on_bridge)
-        });
+        let deck = decks
+            .get(&anchor)
+            .copied()
+            .filter(|&high| mobile && place_mode != MOBILITY_WATER && (!high || c.on_bridge));
         let in_bounds = (0..width).contains(&c.rx) && (0..height).contains(&c.ry);
-        let ground_infantry = !is_air && c.kind == KIND_INFANTRY && deck.is_none()
-            && c.infantry_spot.is_some() && rules.is_some_and(|r| r.contains_key(&c.type_id));
-        let shared = ground_infantry && ground_groups.get(&anchor).is_some_and(|&(side, count)| {
-            side == c.side && count < rera21_match::battle::OpeningBudget::INFANTRY_PER_CELL
-        });
+        let ground_infantry = !is_air
+            && c.kind == KIND_INFANTRY
+            && deck.is_none()
+            && c.infantry_spot.is_some()
+            && rules.is_some_and(|r| r.contains_key(&c.type_id));
+        let shared = ground_infantry
+            && ground_groups.get(&anchor).is_some_and(|&(side, count)| {
+                side == c.side && count < rera21_match::battle::OpeningBudget::INFANTRY_PER_CELL
+            });
         // A skirmish has no scripted reinforcements to relocate. Invalid
         // rows must not materialize next to a start or in an unrelated cell.
         if !campaign && !in_bounds {
@@ -338,7 +385,9 @@ where
             let layer = if upper { &occupied_deck } else { &*occupied };
             (in_bounds && surface(c.rx, c.ry) != SURFACE_VOID && !layer.contains(&anchor))
                 .then_some(anchor)
-        } else if mobile && in_bounds && !occupied.contains(&anchor)
+        } else if mobile
+            && in_bounds
+            && !occupied.contains(&anchor)
             && matches!(surface(c.rx, c.ry), SURFACE_LAND | SURFACE_WATER)
         {
             // A scenario may place a vehicle on a surface it cannot enter
@@ -568,7 +617,9 @@ fn consider(
         }
         SIDE_NEUTRAL
     } else {
-        let Some((player_keys, allies)) = houses else { return };
+        let Some((player_keys, allies)) = houses else {
+            return;
+        };
         match side_of_owner(house, player_keys, allies) {
             Some(s) => s,
             None => return,
@@ -1289,17 +1340,38 @@ Country=Americans
 [Aircraft]
 5=Greece,ORCA,256,8,2,0,Guard,None,0,8,0,0
 "#);
-        let cells = (0..16).map(|x| ((x,2), SURFACE_LAND)).collect();
+        let cells = (0..16).map(|x| ((x, 2), SURFACE_LAND)).collect();
         let mut req = base_req(tiny_rules());
         populate_core(&mut req, &map, 16, 16, land_surface(&cells)).unwrap();
         let policy = |x| {
             let id = req.units.iter().find(|u| u.x == x).unwrap().id;
             req.map_recruitment.iter().find(|r| r.0 == id).map(|r| r.1)
         };
-        assert_eq!(policy(3), Some(Recruitment { group: 6, scripted: false, automatic: true }));
+        assert_eq!(
+            policy(3),
+            Some(Recruitment {
+                group: 6,
+                scripted: false,
+                automatic: true
+            })
+        );
         assert_eq!(policy(4), None);
-        assert_eq!(policy(6), Some(Recruitment { group: 7, scripted: true, automatic: false }));
-        assert_eq!(policy(8), Some(Recruitment { group: 8, scripted: false, automatic: false }));
+        assert_eq!(
+            policy(6),
+            Some(Recruitment {
+                group: 7,
+                scripted: true,
+                automatic: false
+            })
+        );
+        assert_eq!(
+            policy(8),
+            Some(Recruitment {
+                group: 8,
+                scripted: false,
+                automatic: false
+            })
+        );
     }
 
     #[test]
@@ -1321,12 +1393,15 @@ Allies=France
 1=Russians,MTNK,256,8,2,0,Sleep,None,0,-1,0,-1,1,0
 2=Greece,CMIN,256,11,2,0,HaRvEsT,None,0,-1,0,-1,1,0
 "#);
-        let cells = (0..16).map(|x| ((x,2), SURFACE_LAND)).collect();
+        let cells = (0..16).map(|x| ((x, 2), SURFACE_LAND)).collect();
         let mut req = base_req(tiny_rules());
         populate_core(&mut req, &map, 16, 16, land_surface(&cells)).unwrap();
         let id = |x| req.units.iter().find(|u| u.x == x).unwrap().id;
         assert_eq!(req.guarding, vec![id(3), id(10), id(9)]);
-        assert_eq!(req.infantry_spots, vec![(id(3), 1), (id(4), 4), (id(10), 1), (id(9), 1)]);
+        assert_eq!(
+            req.infantry_spots,
+            vec![(id(3), 1), (id(4), 4), (id(10), 1), (id(9), 1)]
+        );
         assert_eq!(req.hunting, vec![id(6)]);
         assert_eq!(req.harvesting, vec![id(11)]);
         assert_eq!(req.sleeping, vec![id(8)]);
@@ -1335,18 +1410,26 @@ Allies=France
     #[test]
     fn scenario_keeps_the_authored_factory_door_occupied_in_either_house_order() {
         for owner in ["Greece", "Russians"] {
-            let map = ini(&format!("[Basic]\nPlayer=Greece\n[Structures]\n\
+            let map = ini(&format!(
+                "[Basic]\nPlayer=Greece\n[Structures]\n\
                 0={owner},WORKS,256,4,4,0,None,0,0,0,0,0,0,0,0,0,0\n\
-                [Units]\n0=Greece,MTNK,256,8,5,192,Guard,None,0,-1,0,-1,1,0\n"));
+                [Units]\n0=Greece,MTNK,256,8,5,192,Guard,None,0,-1,0,-1,1,0\n"
+            ));
             let mut rules = tiny_rules();
-            rules.get_mut("BuildingTypes").unwrap().push(("2".into(), "WORKS".into()));
-            rules.insert("WORKS".into(), vec![
-                ("Strength".into(), "800".into()),
-                ("Foundation".into(), "5x3".into()),
-                ("Factory".into(), "UnitType".into()),
-                ("WeaponsFactory".into(), "yes".into()),
-                ("Bib".into(), "yes".into()),
-            ]);
+            rules
+                .get_mut("BuildingTypes")
+                .unwrap()
+                .push(("2".into(), "WORKS".into()));
+            rules.insert(
+                "WORKS".into(),
+                vec![
+                    ("Strength".into(), "800".into()),
+                    ("Foundation".into(), "5x3".into()),
+                    ("Factory".into(), "UnitType".into()),
+                    ("WeaponsFactory".into(), "yes".into()),
+                    ("Bib".into(), "yes".into()),
+                ],
+            );
             let mut req = base_req(rules);
             populate_core(&mut req, &map, 16, 16, |_, _| SURFACE_LAND).unwrap();
             let factory = req.units.iter().find(|u| u.kind == KIND_BASE).unwrap();
@@ -1476,17 +1559,26 @@ A=0,tag,trigger
         let mut req = base_req(tiny_rules());
         let mut occupied = HashSet::from([(7, 2)]);
         let (facings, order) = populate_layers(
-            &mut req, &map, 8, 8, |_, _| SURFACE_LAND, &HashMap::from([((3, 2), true)]),
+            &mut req,
+            &map,
+            8,
+            8,
+            |_, _| SURFACE_LAND,
+            &HashMap::from([((3, 2), true)]),
             Placement::Skirmish(&mut occupied),
-        ).unwrap();
+        )
+        .unwrap();
         order.finish(&mut req);
         assert!(!req.campaign && req.scenario.is_none() && req.object_tags.is_empty());
         assert!(req.units.iter().all(|u| u.side == SIDE_NEUTRAL));
         assert_eq!(req.units.len(), 5);
         assert_eq!(occupied, HashSet::from([(7, 2), (3, 2), (4, 2)]));
         let placed = |owner: &str, raw: u8| {
-            req.units.iter().find(|u| req.owners[&u.id.to_string()] == owner
-                && facings[&u.id] == raw).unwrap().id
+            req.units
+                .iter()
+                .find(|u| req.owners[&u.id.to_string()] == owner && facings[&u.id] == raw)
+                .unwrap()
+                .id
         };
         let lower = placed("Neutral", 128);
         let upper = placed("Special", 64);
@@ -1498,7 +1590,16 @@ A=0,tag,trigger
         assert_eq!(req.sleeping, [lower, air]);
         assert_eq!(req.bridge_units, [upper]);
         assert_eq!(req.infantry_spots, [(right, 4), (left, 2)]);
-        assert_eq!(req.placement_order, [(lower, 128), (upper, 64), (air, 32), (right, 64), (left, 192)]);
+        assert_eq!(
+            req.placement_order,
+            [
+                (lower, 128),
+                (upper, 64),
+                (air, 32),
+                (right, 64),
+                (left, 192)
+            ]
+        );
     }
 
     #[test]
@@ -1517,9 +1618,15 @@ A=0,tag,trigger
             ));
             let mut req = base_req(tiny_rules());
             populate_layers(
-                &mut req, &map, 8, 8, land_surface(&cells), &HashMap::from([((2, 2), true)]),
+                &mut req,
+                &map,
+                8,
+                8,
+                land_surface(&cells),
+                &HashMap::from([((2, 2), true)]),
                 Placement::Campaign,
-            ).unwrap();
+            )
+            .unwrap();
             let cells: Vec<_> = req.units.iter().map(|u| (u.x, u.y)).collect();
             assert_eq!(cells, [(2, 2), (2, 2), (3, 2)]);
             assert_eq!(req.bridge_units, [deck_id]);
@@ -1615,7 +1722,11 @@ Allies=
         let mut req = base_req(tiny_rules());
         populate_core(&mut req, &map, 12, 12, |_, _| SURFACE_LAND).unwrap();
         assert_eq!(req.units.iter().filter(|u| (u.x, u.y) == (3, 3)).count(), 3);
-        assert!(req.units.iter().any(|u| u.kind == KIND_TANK && (u.x, u.y) == (4, 3)));
+        assert!(
+            req.units
+                .iter()
+                .any(|u| u.kind == KIND_TANK && (u.x, u.y) == (4, 3))
+        );
     }
 
     #[test]

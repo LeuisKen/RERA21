@@ -37,8 +37,10 @@ impl Battle {
         let a = &self.agents[i];
         // An armed car may answer a contact while its riders step out, as long
         // as it stays parked.
-        a.mobility != MOBILITY_FLY && a.motion.air_height == 0
-            && (a.order == Order::Idle || a.motion.jet == 0) && self.transport_carrier_idle(i)
+        a.mobility != MOBILITY_FLY
+            && a.motion.air_height == 0
+            && (a.order == Order::Idle || a.motion.jet == 0)
+            && self.transport_carrier_idle(i)
     }
 
     /// The cabin can already be empty while the carrier still owns Unload.
@@ -48,9 +50,11 @@ impl Battle {
     pub(in crate::battle) fn landed_unload_active(&self, i: usize) -> bool {
         !self.transport.unloading.is_empty()
             && self.landed_for_unload(i)
-            && self.transport.unloading.iter().any(|job| {
-                job.carrier == self.units[i].id && job.side == self.units[i].side
-            })
+            && self
+                .transport
+                .unloading
+                .iter()
+                .any(|job| job.carrier == self.units[i].id && job.side == self.units[i].side)
     }
 
     /// Where the player may order a ground carrier to unload. It has to stand on
@@ -125,7 +129,12 @@ impl Battle {
             return false;
         }
         let host = self.units[i];
-        if let Some(job) = self.transport.unloading.iter_mut().find(|j| j.carrier == host.id) {
+        if let Some(job) = self
+            .transport
+            .unloading
+            .iter_mut()
+            .find(|j| j.carrier == host.id)
+        {
             if job.side != host.side {
                 return false;
             }
@@ -226,7 +235,9 @@ impl Battle {
         for dir in 0..8 {
             let (dx, dy) = scatter_delta(dir, 0);
             let (x, y) = (host.x + dx, host.y + dy);
-            let Some(cell) = self.cell_index(x, y) else { continue };
+            let Some(cell) = self.cell_index(x, y) else {
+                continue;
+            };
             if !self.terrain_passable(x, y, MOBILITY_LAND)
                 || !self.walk_cell_open(cell, false, host.id, host.side)
             {
@@ -244,8 +255,11 @@ impl Battle {
     }
 
     fn unload_step_open(&self, rider: Unit, mode: u8, x: i32, y: i32) -> bool {
-        let Some(cell) = self.cell_index(x, y) else { return false };
-        self.cell_playable(x, y) && self.terrain_passable(x, y, mode)
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
+        self.cell_playable(x, y)
+            && self.terrain_passable(x, y, mode)
             && if rider.kind == KIND_INFANTRY {
                 self.walk_cell_open(cell, false, rider.id, rider.side)
             } else {
@@ -254,8 +268,14 @@ impl Battle {
     }
 
     fn release_landed_passenger(&mut self, host: Unit) {
-        let Some(entry) = self.transport.cargo.iter().rfind(|e| e.carrier_id == host.id && !e.depot)
-            else { return };
+        let Some(entry) = self
+            .transport
+            .cargo
+            .iter()
+            .rfind(|e| e.carrier_id == host.id && !e.depot)
+        else {
+            return;
+        };
         let rider = entry.unit;
         let mode = entry.agent.mobility;
         let rear = (scatter_octant(self.body_yaw32(host.id).unwrap_or(0)) + 4) % 8;
@@ -273,7 +293,9 @@ impl Battle {
                 }
                 let sub = if rider.kind == KIND_INFANTRY {
                     let Some(slot) = self.choose_infantry_slot(rider.id, (x, y), false, 0, false)
-                        else { return };
+                    else {
+                        return;
+                    };
                     Some(slot)
                 } else {
                     None

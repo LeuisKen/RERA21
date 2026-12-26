@@ -14,7 +14,11 @@ impl Construction {
             return None;
         }
         // A rules-only host with no bound sheet retains the nominal window.
-        let frames = index.value(id, "BuildupFrames")?.trim().parse::<u16>().ok()?;
+        let frames = index
+            .value(id, "BuildupFrames")?
+            .trim()
+            .parse::<u16>()
+            .ok()?;
         let minutes = parse_number(index.value("General", "BuildupTime")?)?;
         if frames < 2 || minutes < 0.0 {
             return None;
@@ -64,7 +68,15 @@ mod tests {
         assert_eq!(minute_ticks(0.05), 45);
         assert_eq!(minute_ticks(0.25), 225);
         assert_eq!(minute_ticks(0.0), 0);
-        for (frames, interval) in [(18, 2), (25, 2), (26, 2), (27, 1), (29, 1), (31, 1), (54, 0)] {
+        for (frames, interval) in [
+            (18, 2),
+            (25, 2),
+            (26, 2),
+            (27, 1),
+            (29, 1),
+            (31, 1),
+            (54, 0),
+        ] {
             assert_eq!(minute_ticks(0.06) / frames, interval);
         }
     }

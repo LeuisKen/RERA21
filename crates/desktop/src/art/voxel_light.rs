@@ -60,7 +60,11 @@ fn key(cos: f32, sin: f32, pitch: f32) -> [f32; 3] {
 /// Compute once per model normal table, outside the voxel loop. Section
 /// animation changes geometry after lighting has selected the colour pages.
 pub(super) fn light_pages(
-    normals: &[f32], cos: f32, sin: f32, pitch: f32, incline: Option<super::incline::Rotation>,
+    normals: &[f32],
+    cos: f32,
+    sin: f32,
+    pitch: f32,
+    incline: Option<super::incline::Rotation>,
 ) -> [u8; 256] {
     let light = if let Some(rotation) = incline {
         // Invert the ground rotation in map axes before undoing the

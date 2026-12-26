@@ -18,7 +18,9 @@ use std::sync::Mutex;
 
 #[cfg(test)]
 use base64::Engine;
-use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto};
+use rera21_match::battle::{
+    BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto,
+};
 
 use crate::art::{Art, Playback, SpritePose};
 use crate::canvas::{Canvas, Image};
@@ -27,11 +29,11 @@ use crate::fog::Fog;
 use crate::input::{Input, Mode};
 use crate::library::Library;
 use crate::motion::{Pose, air_lift};
-use crate::placement::place_spec;
 #[cfg(test)]
 use crate::placement::PlaceSpec;
-use rera21_match::rules::within_build_reach as rects_within;
+use crate::placement::place_spec;
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
+use rera21_match::rules::within_build_reach as rects_within;
 
 pub(crate) const VIEW_W: i32 = 1112;
 const VIEW_H: i32 = 960;
@@ -71,14 +73,21 @@ pub fn accept_effects(
     previous: Option<&BattleResponse>,
     samples: rera21_match::battle::RoundBatch<'_>,
 ) {
-    let Some(snap) = Snapshot::from(state) else { return };
+    let Some(snap) = Snapshot::from(state) else {
+        return;
+    };
     beams::retain(art, land, &snap);
     let deployed = match state {
         BattleResponse::State { deployed, .. } => deployed.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => return,
     };
     art.expire_combat_effects(snap.tick);
-    if let Some(BattleResponse::State { descents: Some(drops), tick, .. }) = previous {
+    if let Some(BattleResponse::State {
+        descents: Some(drops),
+        tick,
+        ..
+    }) = previous
+    {
         art.note_landings(lib, drops, *tick, snap.tick);
     }
     art.expire_infantry_fire(snap.tick, snap.units);
@@ -107,11 +116,24 @@ pub fn accept_effects(
         let units = if source.is_some() {
             snap.units
         } else {
-            previous.and_then(Snapshot::from).map_or(&[][..], |s| s.units)
+            previous
+                .and_then(Snapshot::from)
+                .map_or(&[][..], |s| s.units)
         };
-        let delta = if shot.projectile_position.is_some() { (0, 0, 0) }
-            else { beams::muzzle_delta_for(art, units, shot) };
-        art.note_round(lib, land, units, shot, delta, samples.port_shooter(shot), || samples.source_house(shot.from));
+        let delta = if shot.projectile_position.is_some() {
+            (0, 0, 0)
+        } else {
+            beams::muzzle_delta_for(art, units, shot)
+        };
+        art.note_round(
+            lib,
+            land,
+            units,
+            shot,
+            delta,
+            samples.port_shooter(shot),
+            || samples.source_house(shot.from),
+        );
     }
     art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
@@ -139,7 +161,10 @@ pub(crate) struct DrawnFeet<'a> {
 impl DrawnFeet<'_> {
     fn anchor(self, pose: &Pose, camera: (i32, i32)) -> (i32, i32) {
         match crate::input::pose_by_id(self.poses, pose.id) {
-            Some(old) => (old.x + self.camera.0 - camera.0, old.y + self.camera.1 - camera.1),
+            Some(old) => (
+                old.x + self.camera.0 - camera.0,
+                old.y + self.camera.1 - camera.1,
+            ),
             None => (pose.x, pose.y),
         }
     }
@@ -166,7 +191,12 @@ pub fn draw(
     range_frame: ranges::Frame<'_>,
 ) -> Option<u32> {
     art.reset_effect_report();
-    fog.prepare_projected(land, cam, state, session.and_then(BattleSession::projected_shroud));
+    fog.prepare_projected(
+        land,
+        cam,
+        state,
+        session.and_then(BattleSession::projected_shroud),
+    );
     let light = decor.frame_light(session);
     if let Some(session) = session {
         art.paint_ground_marks(c, lib, land, cam, session, light);
@@ -208,7 +238,11 @@ pub fn draw(
     art.paint_surface_trails(c, land, cam, snap.tick);
     art.paint_voxel_rounds(c, lib, land, cam, snap.tick, true);
     art.paint_ground_effects(c, land, cam, snap.tick, light);
-    if let BattleResponse::State { descents: Some(drops), .. } = state {
+    if let BattleResponse::State {
+        descents: Some(drops),
+        ..
+    } = state
+    {
         art.paint_descent_shadows(c, lib, land, cam, snap.tick, drops);
     }
     let cargo: &[CargoDto] = match state {
@@ -221,13 +255,24 @@ pub fn draw(
         sonic::draw(c, cam, fog, session.sonic_waves());
         // Designation lines need both visible poses.
         for (from, to) in session.designated_targets() {
-            let Some(source) = poses.iter().find(|p| p.id == from) else { continue };
-            let Some(target) = poses.iter().find(|p| p.id == to) else { continue };
+            let Some(source) = poses.iter().find(|p| p.id == from) else {
+                continue;
+            };
+            let Some(target) = poses.iter().find(|p| p.id == to) else {
+                continue;
+            };
             let shade = ((snap.tick.wrapping_mul(37) ^ from) & 63) as u8;
-            let (w,h) = session.structure_size(to).unwrap_or((1,1));
-            let end_x = target.x + (w-h)*15;
-            let end_y = target.y + (w+h-2)*15/2;
-            draw_line(c, source.x, source.y - 15, end_x, end_y, [255-shade,shade,0,255]);
+            let (w, h) = session.structure_size(to).unwrap_or((1, 1));
+            let end_x = target.x + (w - h) * 15;
+            let end_y = target.y + (w + h - 2) * 15 / 2;
+            draw_line(
+                c,
+                source.x,
+                source.y - 15,
+                end_x,
+                end_y,
+                [255 - shade, shade, 0, 255],
+            );
         }
     }
     let markers = draw_units(
@@ -253,7 +298,11 @@ pub fn draw(
     art.paint_chrono_source(c, lib, land, cam, placement, snap.tick);
     art.paint_combat(c, land, cam, snap.tick, light);
     art.paint_grounded_canopies(c, poses, snap.tick);
-    if let BattleResponse::State { descents: Some(drops), .. } = state {
+    if let BattleResponse::State {
+        descents: Some(drops),
+        ..
+    } = state
+    {
         art.paint_descents(c, lib, land, cam, snap.tick, drops);
     }
     // The line pass blends against the current impact and casualty pixels.
@@ -274,14 +323,24 @@ pub fn draw(
         };
         if let Some((range, lines)) = armed
             && range > 0.0
-            && (0..VIEW_W).contains(&input.hover.0) && (0..VIEW_H).contains(&input.hover.1)
+            && (0..VIEW_W).contains(&input.hover.0)
+            && (0..VIEW_H).contains(&input.hover.1)
             && let Some(hit) = land.pointer_cell(
-                input.hover.0 + cam.0 - ORIGIN_X, input.hover.1 + cam.1 - ORIGIN_Y, session,
+                input.hover.0 + cam.0 - ORIGIN_X,
+                input.hover.1 + cam.1 - ORIGIN_Y,
+                session,
             )
         {
             let (wx, wy) = land.world_lifted(hit.xy.0, hit.xy.1, hit.lift);
             let center = (ORIGIN_X + wx - cam.0, ORIGIN_Y + wy - cam.1 - HALF_H);
-            draw_chrono_range(c, center, range, lines, art.beam_house_rgb(SIDE_PLAYER), snap.tick);
+            draw_chrono_range(
+                c,
+                center,
+                range,
+                lines,
+                art.beam_house_rgb(SIDE_PLAYER),
+                snap.tick,
+            );
         }
     }
     draw_cursors(c, land, state, input, cam, snap.units, session);
@@ -460,12 +519,20 @@ fn draw_units<'a>(
             continue;
         }
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
-        if let Some((img, ox, oy)) = art.building_bib(lib, type_id, art.unit_owner(session, unit), damaged) {
+        if let Some((img, ox, oy)) =
+            art.building_bib(lib, type_id, art.unit_owner(session, unit), damaged)
+        {
             // Independent bib ox/oy from Art — same pose foot as the body.
             // Bib pads share the terrain exposure, without target-click highlight.
             let lift = i32::from(land.z_at(unit.x, unit.y)) * HALF_H;
-            decks.scenery.blit_structure(c, img, (pose.x + ox, pose.y + oy), lift,
-                light.body(land, unit, 0), 255);
+            decks.scenery.blit_structure(
+                c,
+                img,
+                (pose.x + ox, pose.y + oy),
+                lift,
+                light.body(land, unit, 0),
+                255,
+            );
         }
         if let Some(session) = session {
             door::plan_factory_door(
@@ -557,7 +624,9 @@ fn draw_units<'a>(
         }
     }
     let paint_body = |c: &mut Canvas, art: &mut Art, body, at| match body {
-        SurfaceBody::Disguise(form) => { decor.paint_disguise(c, land, light, form, at, 255); }
+        SurfaceBody::Disguise(form) => {
+            decor.paint_disguise(c, land, light, form, at, 255);
+        }
         SurfaceBody::Infantry(i) => art.paint_infantry_body(c, i, at, land, snap.tick, light),
     };
     terrain.sort_unstable_by_key(|(key, _)| *key);
@@ -581,14 +650,22 @@ fn draw_units<'a>(
     let mut fields_pending = true;
     for (index, &(pose, unit)) in order.iter().enumerate() {
         let key = (index >= first_above, pose.y, pose.x);
-        while let Some(((upper, y, x), form)) = terrain.next_if(|(k, _)| unit.air_height != 0 || *k <= key) {
-            if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point) {
+        while let Some(((upper, y, x), form)) =
+            terrain.next_if(|(k, _)| unit.air_height != 0 || *k <= key)
+        {
+            if !decks.is_empty()
+                && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point)
+            {
                 hover.front = None;
             }
             paint_body(c, art, form, (x, y));
         }
         if !decks.is_empty() {
-            let cutoff = if index >= first_above { i32::MAX } else { pose.y };
+            let cutoff = if index >= first_above {
+                i32::MAX
+            } else {
+                pose.y
+            };
             if decks.paint_before(c, cutoff, hover.point) {
                 hover.front = None;
             }
@@ -636,11 +713,21 @@ fn draw_units<'a>(
             continue;
         }
 
-        let mask = session.filter(|_| unit.kind == KIND_VEHICLE)
+        let mask = session
+            .filter(|_| unit.kind == KIND_VEHICLE)
             .and_then(|s| s.camouflage(unit.id));
-        if let Some(rera21_match::battle::Camouflage { terrain: Some(type_id), opacity }) = mask {
+        if let Some(rera21_match::battle::Camouflage {
+            terrain: Some(type_id),
+            opacity,
+        }) = mask
+        {
             let lift = session.map_or(0, |s| s.deck_elevation(unit.id, unit.x, unit.y));
-            let form = rera21_match::battle::TerrainImage { x: unit.x, y: unit.y, lift, type_id };
+            let form = rera21_match::battle::TerrainImage {
+                x: unit.x,
+                y: unit.y,
+                lift,
+                type_id,
+            };
             if decor.paint_disguise(c, land, light, form, (pose.x, pose.y), opacity) {
                 if hover.point.is_some() && land.in_playable(unit.x, unit.y) {
                     hover.ground_from(index, order, (1, 1), drawn.anchor(pose, cam));
@@ -693,10 +780,12 @@ fn draw_units<'a>(
         }
         if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
             let size = if unit.kind == KIND_BASE && hover.point.is_some() {
-                session.and_then(|s| s.structure_size(unit.id)).unwrap_or_else(|| {
-                    let (w, h, _) = art.building_shape(type_id);
-                    (w, h)
-                })
+                session
+                    .and_then(|s| s.structure_size(unit.id))
+                    .unwrap_or_else(|| {
+                        let (w, h, _) = art.building_shape(type_id);
+                        (w, h)
+                    })
             } else {
                 (1, 1)
             };
@@ -706,13 +795,14 @@ fn draw_units<'a>(
             } else if session.is_some_and(|s| s.is_berserk(unit.id)) {
                 art.berserk_color()
             } else {
-                session.filter(|s| s.designated_targets().any(|(_,target)| target == unit.id))
+                session
+                    .filter(|s| s.designated_targets().any(|(_, target)| target == unit.id))
                     .and_then(|_| art.designation_color())
             };
             let uniform = infantry_uniform(session, unit);
-            if let Some((img, ox, oy)) =
-                unit_sprite(lib, art, unit, pose, poses, snap.tick, session, type_id, uniform)
-            {
+            if let Some((img, ox, oy)) = unit_sprite(
+                lib, art, unit, pose, poses, snap.tick, session, type_id, uniform,
+            ) {
                 let mut shade = false;
                 let on_ground = index < first_above && unit.kind != KIND_BASE;
                 // The pose of a hovercraft or an aircraft includes its height.
@@ -734,8 +824,10 @@ fn draw_units<'a>(
                         shade = s.bridge_shadow_at(x, y);
                     }
                     decks.vehicle(img, (pose.x + ox, pose.y + oy), pose.y, lift, || {
-                        cell.is_some_and(|(x,y)| session.is_some_and(|s| s.split_bridge_model(unit.id,x,y))
-                            && !land.faces_bridge_column(x,y))
+                        cell.is_some_and(|(x, y)| {
+                            session.is_some_and(|s| s.split_bridge_model(unit.id, x, y))
+                                && !land.faces_bridge_column(x, y)
+                        })
                     })
                 } else {
                     Cow::Borrowed(img)
@@ -754,7 +846,9 @@ fn draw_units<'a>(
                         hover.body(index, pose, unit, (img, ox, oy));
                     }
                     if hover.point.is_some() {
-                        let anchor = if unit.air_height == 0 && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY) {
+                        let anchor = if unit.air_height == 0
+                            && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY)
+                        {
                             drawn.anchor(pose, cam)
                         } else {
                             (pose.x, pose.y)
@@ -769,7 +863,9 @@ fn draw_units<'a>(
                 if let Some(form) = uniform {
                     opacity = form.opacity;
                 }
-                if unit.kind == KIND_VEHICLE && let Some(s) = session {
+                if unit.kind == KIND_VEHICLE
+                    && let Some(s) = session
+                {
                     opacity = opacity.min(s.underwater_opacity(unit.id));
                 }
                 let opacity = if session.is_some_and(|s| s.in_chrono_transition(unit.id)) {
@@ -800,11 +896,22 @@ fn draw_units<'a>(
                     && let Some(grip) = game.grapple_pose(unit.id)
                 {
                     let (face, yaw) = unit_body_facing(session, unit, pose);
-                    let facing = yaw.map(crate::motion::map_facing_from_yaw32).unwrap_or(face);
+                    let facing = yaw
+                        .map(crate::motion::map_facing_from_yaw32)
+                        .unwrap_or(face);
                     let owner = game.campaign_unit_house(grip.attacker);
                     let cell = (unit.x, unit.y, land.z_at(unit.x, unit.y));
-                    art.paint_grapple(c, lib, unit.id, facing, (pose.x, pose.y), grip,
-                        owner, light, cell);
+                    art.paint_grapple(
+                        c,
+                        lib,
+                        unit.id,
+                        facing,
+                        (pose.x, pose.y),
+                        grip,
+                        owner,
+                        light,
+                        cell,
+                    );
                 }
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
@@ -819,7 +926,8 @@ fn draw_units<'a>(
             }
         }
 
-        if drew && unit.kind == KIND_BASE
+        if drew
+            && unit.kind == KIND_BASE
             && let Some(game) = session
             && unit_buildup(session, unit).is_none()
         {
@@ -841,7 +949,8 @@ fn draw_units<'a>(
     }
 
     for ((upper, y, x), form) in terrain {
-        if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point) {
+        if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point)
+        {
             hover.front = None;
         }
         paint_body(c, art, form, (x, y));
@@ -854,7 +963,16 @@ fn draw_units<'a>(
     }
     art.paint_debris(c, lib, cam, true);
     art.paint_behind_wrecks(c, land, cam, snap.tick, light, &walls, decks.scroll_y);
-    paint_wrecks(c, lib, art, session, cam, snap.tick, light, Some((&walls, decks.scroll_y)));
+    paint_wrecks(
+        c,
+        lib,
+        art,
+        session,
+        cam,
+        snap.tick,
+        light,
+        Some((&walls, decks.scroll_y)),
+    );
     if fields_pending {
         paint_fields(c, &walls, decks);
     }
@@ -863,8 +981,18 @@ fn draw_units<'a>(
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
             && !is_synthetic(tid)
-            && unit_sprite(lib, art, unit, pose, poses, snap.tick, session, tid, infantry_uniform(session, unit))
-                .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
+            && unit_sprite(
+                lib,
+                art,
+                unit,
+                pose,
+                poses,
+                snap.tick,
+                session,
+                tid,
+                infantry_uniform(session, unit),
+            )
+            .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
     });
     markers
 }
@@ -872,8 +1000,13 @@ fn draw_units<'a>(
 /// Paint the bodies against the structures around them, or without
 /// `structures` only their shadows.
 fn paint_wrecks(
-    c: &mut Canvas, lib: &Library, art: &mut Art, session: Option<&BattleSession>,
-    cam: (i32, i32), tick: u32, light: crate::lighting::FrameLight<'_>,
+    c: &mut Canvas,
+    lib: &Library,
+    art: &mut Art,
+    session: Option<&BattleSession>,
+    cam: (i32, i32),
+    tick: u32,
+    light: crate::lighting::FrameLight<'_>,
     structures: Option<(&crate::canvas::depth::Walls, i32)>,
 ) {
     let shadow = structures.is_none();
@@ -881,11 +1014,18 @@ fn paint_wrecks(
     for (body, tid) in session.visible_wrecks() {
         let [x, y, z] = body.position;
         let lift = if shadow { body.floor } else { z };
-        let at = world_to_screen(cam, crate::motion::project_leptons(x.into(), y.into(), lift.into()));
-        if !unit_near_view(at.0, at.1) { continue; }
+        let at = world_to_screen(
+            cam,
+            crate::motion::project_leptons(x.into(), y.into(), lift.into()),
+        );
+        if !unit_near_view(at.0, at.1) {
+            continue;
+        }
         let mut incline = crate::art::Incline::default();
         if body.aircraft || art.tilts_in_fall(tid) {
-            incline = incline.with_roll(-body.roll_mrad).with_pitch(body.pitch_mrad);
+            incline = incline
+                .with_roll(-body.roll_mrad)
+                .with_pitch(body.pitch_mrad);
         }
         let pose = SpritePose {
             kind: KIND_VEHICLE,
@@ -895,24 +1035,40 @@ fn paint_wrecks(
             chassis_yaw32: Some(body.yaw),
             turret_yaw32: body.turret,
             turret_model: 0,
-            incline: if body.aircraft { incline.airborne() } else { incline },
+            incline: if body.aircraft {
+                incline.airborne()
+            } else {
+                incline
+            },
             panicked: false,
             stance: None,
             idle: None,
         };
-        if let Some((image, ox, oy)) = art.flight_sprite(lib, tid, body.id, tick, pose, None, shadow) {
+        if let Some((image, ox, oy)) =
+            art.flight_sprite(lib, tid, body.id, tick, pose, None, shadow)
+        {
             if shadow {
                 c.blit(image, at.0 + ox, at.1 + oy);
             } else {
-                let cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256),
-                    (body.floor / 104).clamp(0, 255) as u8);
+                let cell = (
+                    (x + 128).div_euclid(256),
+                    (y + 128).div_euclid(256),
+                    (body.floor / 104).clamp(0, 255) as u8,
+                );
                 let mut visible = Cow::Borrowed(image);
-                if body.aircraft && let Some((walls, scroll)) = structures {
+                if body.aircraft
+                    && let Some((walls, scroll)) = structures
+                {
                     walls.clip(&mut visible, (at.0 + ox, at.1 + oy), at.1, scroll, || {
                         crate::motion::height_pixels(z.into())
                     });
                 }
-                c.blit_gain(&visible, at.0 + ox, at.1 + oy, light.falling_vehicle(cell, body.aircraft));
+                c.blit_gain(
+                    &visible,
+                    at.0 + ox,
+                    at.1 + oy,
+                    light.falling_vehicle(cell, body.aircraft),
+                );
             }
         }
     }
@@ -946,20 +1102,34 @@ fn finish_world(
             art.pips
                 .draw_building(c, (pose.x, pose.y), shape, health, selected);
             if let Some(session) = session {
-                art.pips.draw_garrison(c, (pose.x, pose.y), shape, unit, cargo, session);
+                art.pips
+                    .draw_garrison(c, (pose.x, pose.y), shape, unit, cargo, session);
             }
         } else {
             let badge = slot
                 .filter(|_| unit.player_commands() && !unit.sortie)
                 .and_then(|number| badges.image(number, art.group_color(session, unit)?));
             art.pips.draw_unit(
-                c, (pose.x, pose.y), unit.kind, unit_type_id_ref(unit), health, selected, badge,
+                c,
+                (pose.x, pose.y),
+                unit.kind,
+                unit_type_id_ref(unit),
+                health,
+                selected,
+                badge,
             );
             if let Some((organic, dim)) = session.and_then(|s| s.repair_indicator(unit)) {
-                art.pips.draw_repair(c, (pose.x, pose.y), unit.kind == KIND_INFANTRY, organic, dim);
+                art.pips.draw_repair(
+                    c,
+                    (pose.x, pose.y),
+                    unit.kind == KIND_INFANTRY,
+                    organic,
+                    dim,
+                );
             }
             if let (KIND_VEHICLE, Some(session)) = (unit.kind, session) {
-                art.pips.draw_capacity(c, (pose.x, pose.y), unit, cargo, session);
+                art.pips
+                    .draw_capacity(c, (pose.x, pose.y), unit, cargo, session);
             }
         }
     }
@@ -1033,8 +1203,10 @@ impl HoverPick {
         let (x, y) = input.hover;
         Self {
             surface: None,
-            point: (input.drag.is_none() && in_battlefield(x, y)
-                && !matches!(input.mode, Mode::Support(_) | Mode::ChronoTarget { .. })).then_some((x, y)),
+            point: (input.drag.is_none()
+                && in_battlefield(x, y)
+                && !matches!(input.mode, Mode::Support(_) | Mode::ChronoTarget { .. }))
+            .then_some((x, y)),
             front: None,
             score: None,
         }
@@ -1043,10 +1215,19 @@ impl HoverPick {
     /// Ground targets share the input scan's distance and stable snapshot
     /// order. Only compare visible candidates on the current side of a deck
     /// occlusion. Flying bodies and factory doors still use their own depth.
-    fn ground_from(&mut self, index: usize, order: &[(&Pose, &UnitDto)], size: (i32, i32), anchor: (i32, i32)) {
+    fn ground_from(
+        &mut self,
+        index: usize,
+        order: &[(&Pose, &UnitDto)],
+        size: (i32, i32),
+        anchor: (i32, i32),
+    ) {
         let Some((x, y)) = self.point else { return };
         let pose = order[index].0;
-        let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size, self.surface) else { return };
+        let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size, self.surface)
+        else {
+            return;
+        };
         self.rank_ground(index, order, score);
     }
 
@@ -1057,7 +1238,8 @@ impl HoverPick {
         }
         if let (Some(last), Some(prior)) = (self.front, self.score) {
             let other = order[last].1;
-            if unit.air_height == 0 && other.air_height == 0
+            if unit.air_height == 0
+                && other.air_height == 0
                 && (prior, other.id) <= (score, unit.id)
             {
                 return;
@@ -1254,19 +1436,26 @@ fn infantry_windup(
     }
     let session = session?;
     let stage = session.infantry_fire_pose(unit.id);
-    let motion = if stage.is_none() { session.flight_infantry_pose(unit.id) } else { None };
+    let motion = if stage.is_none() {
+        session.flight_infantry_pose(unit.id)
+    } else {
+        None
+    };
     if stage.is_none() && motion.is_none() {
         if unit.stride > 0 || unit.air_height > 0 || stance.is_some_and(|s| s.deployed) {
             return None;
         }
-        let age=session.cheer_age(unit.id)?;
-        return art.infantry_cheer_frame(lib,unit_type_id_ref(unit),fallback,age);
+        let age = session.cheer_age(unit.id)?;
+        return art.infantry_cheer_frame(lib, unit_type_id_ref(unit), fallback, age);
     }
-    let facing = session.body_yaw32(unit.id)
-        .map(|yaw| if stance.is_some_and(|s| s.deployed) {
-            crate::motion::map_facing_from_yaw32(yaw)
-        } else {
-            flying_infantry_facing(yaw)
+    let facing = session
+        .body_yaw32(unit.id)
+        .map(|yaw| {
+            if stance.is_some_and(|s| s.deployed) {
+                crate::motion::map_facing_from_yaw32(yaw)
+            } else {
+                flying_infantry_facing(yaw)
+            }
         })
         .unwrap_or(fallback);
     if let Some(stage) = stage {
@@ -1277,7 +1466,12 @@ fn infantry_windup(
     }
 }
 
-fn flight_pose(art: &Art, session: Option<&BattleSession>, unit: &UnitDto, pose: &Pose) -> SpritePose {
+fn flight_pose(
+    art: &Art,
+    session: Option<&BattleSession>,
+    unit: &UnitDto,
+    pose: &Pose,
+) -> SpritePose {
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     SpritePose {
         kind: unit.kind,
@@ -1331,7 +1525,9 @@ fn infantry_uniform<'a>(
     session: Option<&'a BattleSession>,
     unit: &UnitDto,
 ) -> Option<rera21_match::battle::InfantryUniform<'a>> {
-    session.filter(|_| unit.kind == KIND_INFANTRY)?.infantry_uniform(unit.id, unit.side)
+    session
+        .filter(|_| unit.kind == KIND_INFANTRY)?
+        .infantry_uniform(unit.id, unit.side)
 }
 
 fn unit_sprite<'a>(
@@ -1354,7 +1550,10 @@ fn unit_sprite<'a>(
                 let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
                 if let Some(age) = door::door_age(roof, elapsed) {
                     let time = (Playback::of(tick, unit.id), age);
-                    if art.factory_door(lib, type_id, owner, damaged, time, true, roof).is_some() {
+                    if art
+                        .factory_door(lib, type_id, owner, damaged, time, true, roof)
+                        .is_some()
+                    {
                         return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
                     }
                 }
@@ -1363,13 +1562,25 @@ fn unit_sprite<'a>(
         // Construction-yard ProductionAnim path — unchanged when doors unavailable.
         let delivery = unit_delivery_elapsed(session, unit);
         return art.building_sprite(
-            lib, type_id, owner, Playback::of(tick, unit.id), buildup, damaged, delivery, pose.occupied,
-            session.and_then(|s| s.turret_pose(unit.id)).map(|(yaw, age)| (unit.id, yaw, age)),
+            lib,
+            type_id,
+            owner,
+            Playback::of(tick, unit.id),
+            buildup,
+            damaged,
+            delivery,
+            pose.occupied,
+            session
+                .and_then(|s| s.turret_pose(unit.id))
+                .map(|(yaw, age)| (unit.id, yaw, age)),
             session.and_then(|s| s.prism_head(unit.id)),
             session.and_then(|s| {
                 let facility = s.facility_pose(unit.id)?;
                 let delta = match facility {
-                    rera21_match::battle::FacilityPose::Berth { departing: Some(id), .. } => {
+                    rera21_match::battle::FacilityPose::Berth {
+                        departing: Some(id),
+                        ..
+                    } => {
                         let vehicle = crate::input::pose_by_id(poses, id)?;
                         let (w, h) = s.structure_size(unit.id)?;
                         let (cx, cy) = crate::input::building_art_center(pose, w, h);
@@ -1382,7 +1593,11 @@ fn unit_sprite<'a>(
         );
     }
     let type_id = uniform.map_or(type_id, |form| form.type_id);
-    let stance = if unit.air_height == 0 { unit_infantry_stance(session, unit) } else { None };
+    let stance = if unit.air_height == 0 {
+        unit_infantry_stance(session, unit)
+    } else {
+        None
+    };
     let windup = infantry_windup(lib, art, session, unit, pose.facing, stance);
     let rotor = if unit.kind == KIND_VEHICLE {
         session.and_then(|s| s.rotor_pose(unit.id))
@@ -1391,7 +1606,15 @@ fn unit_sprite<'a>(
     };
     if unit.air_height > 0 {
         let body_tick = rotor.map_or(tick, |(frame, _)| frame);
-        return art.flight_sprite(lib, type_id, unit.id, body_tick, flight_pose(art, session, unit, pose), windup, false);
+        return art.flight_sprite(
+            lib,
+            type_id,
+            unit.id,
+            body_tick,
+            flight_pose(art, session, unit, pose),
+            windup,
+            false,
+        );
     }
     if let Some((frame, phase)) = rotor {
         let mut body = flight_pose(art, session, unit, pose);
@@ -1406,20 +1629,30 @@ fn unit_sprite<'a>(
     // the vehicle attitude for picking and drawing. Its lift is in the pose.
     let hovering = unit.kind == KIND_VEHICLE && pose.shadow_drop > 0;
     let (turret_yaw, turret_model, incline, animation) = if unit.kind == KIND_VEHICLE {
-        let state = session.and_then(|s| s.vehicle_attitude(unit.id)).unwrap_or_default();
-        let (yaw, model) = state.mount.map_or((None, 0), |(yaw, model)| (Some(yaw), model));
+        let state = session
+            .and_then(|s| s.vehicle_attitude(unit.id))
+            .unwrap_or_default();
+        let (yaw, model) = state
+            .mount
+            .map_or((None, 0), |(yaw, model)| (Some(yaw), model));
         let surface = if hovering {
             crate::art::Incline::default()
         } else {
             crate::art::Incline::sample(state.contacts)
         };
-        let incline = surface.with_pitch(state.pitch_mrad)
+        let incline = surface
+            .with_pitch(state.pitch_mrad)
             // The simulation measures list toward port, VXL uses the
             // opposite handedness for the vehicle's lateral coordinate.
             .with_roll(-state.roll_mrad);
         (yaw, model, incline, state.animation)
     } else {
-        (unit_turret_yaw(session, unit), 0, Default::default(), Default::default())
+        (
+            unit_turret_yaw(session, unit),
+            0,
+            Default::default(),
+            Default::default(),
+        )
     };
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
@@ -1430,21 +1663,35 @@ fn unit_sprite<'a>(
         None
     };
     let work = if unit.kind == KIND_INFANTRY {
-        session.and_then(|s| s.worker_animation(unit.id))
+        session
+            .and_then(|s| s.worker_animation(unit.id))
             .and_then(|action| art.worker_frame(lib, type_id, facing, pose.frame, action))
-    } else { None };
+    } else {
+        None
+    };
     let swimming = unit.kind == KIND_INFANTRY && session.is_some_and(|s| s.swimming(unit.id));
     let posture = if unit.kind == KIND_INFANTRY && !swimming && stance.is_none() {
         session.and_then(|s| s.infantry_posture(unit.id))
-    } else { None };
+    } else {
+        None
+    };
     let body_frame = windup.or(work).or_else(|| {
-        if swimming || posture.is_some_and(|(prone, _)| prone) { None }
-        else { art.sentry_idle_frame(lib, type_id, facing, sentry?) }
+        if swimming || posture.is_some_and(|(prone, _)| prone) {
+            None
+        } else {
+            art.sentry_idle_frame(lib, type_id, facing, sentry?)
+        }
     });
-    let unloading = unit.kind == KIND_VEHICLE && session.is_some_and(|s| s.miner_unloading(unit.id));
-    let empty = (unit.kind == KIND_VEHICLE && !unloading && session.is_some_and(|s| s.empty_launcher(unit.id)))
-        .then(|| art.empty_hull(lib, type_id)).flatten();
-    let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
+    let unloading =
+        unit.kind == KIND_VEHICLE && session.is_some_and(|s| s.miner_unloading(unit.id));
+    let empty = (unit.kind == KIND_VEHICLE
+        && !unloading
+        && session.is_some_and(|s| s.empty_launcher(unit.id)))
+    .then(|| art.empty_hull(lib, type_id))
+    .flatten();
+    let alternate = unloading
+        .then(|| art.unloading_class(lib, type_id))
+        .flatten();
     let body = SpritePose {
         kind: unit.kind,
         owner: match uniform {
@@ -1459,7 +1706,10 @@ fn unit_sprite<'a>(
         incline,
         panicked,
         stance,
-        idle: (sentry.is_none() && unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0)
+        idle: (sentry.is_none()
+            && unit.kind == KIND_INFANTRY
+            && pose.frame == 0
+            && pose.idle_ticks > 0)
             .then_some((unit.id, pose.idle_ticks)),
     };
     if hovering {
@@ -1536,13 +1786,22 @@ fn sprite_body_hit(
 // Project a circular footprint onto the isometric grid. Work in device
 // pixels so overlapping sub-pixel lines cannot inflate the amount of work.
 fn draw_chrono_range(
-    c: &mut Canvas, (x, y): (i32, i32), range: f32, lines: u32, rgb: [u8; 3], tick: u32,
+    c: &mut Canvas,
+    (x, y): (i32, i32),
+    range: f32,
+    lines: u32,
+    rgb: [u8; 3],
+    tick: u32,
 ) {
     let pixels = f64::from(HALF_W) * std::f64::consts::SQRT_2;
     let last = (f64::from(range) * f64::from(lines)).floor() as u64;
     let mut index = 0u64;
     while index <= last {
-        let radius = if lines == 0 { f64::from(range.trunc()) } else { index as f64 / f64::from(lines) };
+        let radius = if lines == 0 {
+            f64::from(range.trunc())
+        } else {
+            index as f64 / f64::from(lines)
+        };
         let rx = ((radius + 0.5) * pixels) as i32;
         if rx > 2 * (VIEW_W + VIEW_H) {
             break; // The whole circumference is now outside the tactical viewport.
@@ -1560,7 +1819,8 @@ fn draw_chrono_range(
         // Sample along the longer local tangent, then close the steep ends.
         let mut prev = ry;
         for dx in 0..=rx {
-            let dy = (f64::from(ry) * (1.0 - f64::from(dx * dx) / f64::from(rx * rx)).sqrt()).round() as i32;
+            let dy = (f64::from(ry) * (1.0 - f64::from(dx * dx) / f64::from(rx * rx)).sqrt())
+                .round() as i32;
             plot(dx, dy);
             for gap in (dy + 1)..prev {
                 let edge = f64::from(rx) * (1.0 - f64::from(gap * gap) / f64::from(ry * ry)).sqrt();
@@ -1597,23 +1857,32 @@ fn draw_cursors(
             let spec = place_spec(state, type_id);
             let (cx, cy) = spec.origin((cx, cy));
             let catalog = catalog_slice(state);
-            let shroud = if session.is_none() { vision_shroud(state) } else { None };
+            let shroud = if session.is_none() {
+                vision_shroud(state)
+            } else {
+                None
+            };
             let adjacent = match session {
                 Some(s) => s.placement_adjacent(cx, cy, spec.w, spec.h, spec.adjacent),
-                None => adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent),
+                None => {
+                    adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent)
+                }
             };
             let wall = session.filter(|s| s.is_wall_type(type_id));
             let mut all_clear = adjacent;
             for dy in 0..spec.h {
                 for dx in 0..spec.w {
                     let (x, y) = (cx + dx, cy + dy);
-                    let clear = adjacent && match (wall, session) {
-                        (Some(s), _) => s.can_place_wall(x, y),
-                        (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
-                        _ => place_terrain_ok(land, x, y, spec.water_bound)
-                            && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
-                            && !cell_occupied(units, catalog, None, x, y),
-                    };
+                    let clear = adjacent
+                        && match (wall, session) {
+                            (Some(s), _) => s.can_place_wall(x, y),
+                            (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
+                            _ => {
+                                place_terrain_ok(land, x, y, spec.water_bound)
+                                    && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
+                                    && !cell_occupied(units, catalog, None, x, y)
+                            }
+                        };
                     all_clear &= clear;
                     let color = if clear { PLACE_OK } else { PLACE_BAD };
                     draw_iso_cell(c, land, cam, (x, y), color);
@@ -1684,7 +1953,11 @@ fn vision_shroud(state: &BattleResponse) -> Option<VisionShroud<'_>> {
     match state {
         BattleResponse::State {
             vision: Some(v), ..
-        } => Some(VisionShroud { width: v.width, height: v.height, bits: v.bits.packed() }),
+        } => Some(VisionShroud {
+            width: v.width,
+            height: v.height,
+            bits: v.bits.packed(),
+        }),
         _ => None,
     }
 }
@@ -1713,8 +1986,15 @@ impl VisionShroud<'_> {
 
 #[cfg(test)]
 fn explored_at(width: i32, height: i32, bits: &str, x: i32, y: i32) -> bool {
-    let raw = base64::engine::general_purpose::STANDARD.decode(bits).unwrap_or_default();
-    VisionShroud { width, height, bits: &raw }.is_explored(x, y)
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(bits)
+        .unwrap_or_default();
+    VisionShroud {
+        width,
+        height,
+        bits: &raw,
+    }
+    .is_explored(x, y)
 }
 
 pub(crate) fn cell_explored(state: &BattleResponse, x: i32, y: i32) -> bool {
@@ -1845,7 +2125,11 @@ fn fill_iso_cell(
     for step in 0..HALF_W {
         let edge = |from: i32, to: i32| from + (to - from) * step / HALF_W;
         for (dx, y0, y1) in [
-            (step - HALF_W, edge(left_y - 1, top_y - 1), edge(left_y, bottom_y)),
+            (
+                step - HALF_W,
+                edge(left_y - 1, top_y - 1),
+                edge(left_y, bottom_y),
+            ),
             (step, edge(top_y, right_y), edge(bottom_y - 1, right_y - 1)),
         ] {
             for span in &mut spans[y0 as usize..y1.max(y0) as usize] {
@@ -1929,7 +2213,14 @@ fn note_missing(type_id: &str) {
     }
 }
 
-pub(crate) fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+pub(crate) fn draw_line(
+    c: &mut Canvas,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) {
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -1995,10 +2286,17 @@ mod tests {
     #[test]
     fn bridge_shadow_follows_hull_position_on_both_edges() {
         for (x, cell) in [
-            (27001, 105), (27024, 106), (28273, 110),
-            (28287, 110), (28288, 111), (28296, 111),
+            (27001, 105),
+            (27024, 106),
+            (28273, 110),
+            (28287, 110),
+            (28288, 111),
+            (28296, 111),
         ] {
-            assert_eq!(under_bridge_cell(([x, 13312, 208], false)), Some((cell, 52)));
+            assert_eq!(
+                under_bridge_cell(([x, 13312, 208], false)),
+                Some((cell, 52))
+            );
             assert_eq!(under_bridge_cell(([x, 13312, 624], true)), None);
         }
     }
@@ -2352,9 +2650,17 @@ mod tests {
     #[test]
     fn airborne_infantry_rounds_heading_before_selecting_a_sequence_row() {
         for (heading, facing) in [
-            (16_384_u16, 2), (18_503, 2), (19_551, 3), (26_887, 3),
-            (27_935, 4), (35_381, 4), (36_460, 5), (44_012, 5),
-            (45_125, 6), (50_420, 6), (65_535, 0),
+            (16_384_u16, 2),
+            (18_503, 2),
+            (19_551, 3),
+            (26_887, 3),
+            (27_935, 4),
+            (35_381, 4),
+            (36_460, 5),
+            (44_012, 5),
+            (45_125, 6),
+            (50_420, 6),
+            (65_535, 0),
         ] {
             let yaw = ((u32::from(heading.wrapping_neg()) * 45 + 128) / 256) as u16;
             assert_eq!(flying_infantry_facing(yaw), facing);
@@ -2627,7 +2933,10 @@ mod tests {
             "undeploy transition must reach SpritePose"
         );
         let stepped = session.handle(br#"{"op":"step","ticks":2}"#);
-        assert!(matches!(stepped, BattleResponse::State { .. }), "{stepped:?}");
+        assert!(
+            matches!(stepped, BattleResponse::State { .. }),
+            "{stepped:?}"
+        );
         assert_eq!(unit_infantry_stance(Some(&session), &infantry), None);
     }
 
@@ -2680,7 +2989,10 @@ mod tests {
             pick_pose(3, 20, -UNIT_VIEW_PAD - 20),
         ];
         let (order, _) = visible_order(&poses, &units, &art, |_| false);
-        assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 3, 1]);
+        assert_eq!(
+            order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
+            [2, 3, 1]
+        );
     }
 
     #[test]
@@ -2699,7 +3011,10 @@ mod tests {
         ];
         let (order, first_above) = visible_order(&poses, &units, &art, |_| false);
         assert_eq!(first_above, 3);
-        assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 1, 3, 4]);
+        assert_eq!(
+            order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
+            [2, 1, 3, 4]
+        );
     }
 
     #[test]
@@ -2715,7 +3030,10 @@ mod tests {
         ];
         let (order, first_above) = visible_order(&poses, &units, &art, |u| u.id == 2);
         assert_eq!(first_above, 2);
-        assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [4, 1, 2, 3]);
+        assert_eq!(
+            order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
+            [4, 1, 2, 3]
+        );
     }
 
     #[test]
@@ -2779,11 +3097,17 @@ mod tests {
             ]
         });
         let started = session.handle(&serde_json::to_vec(&start).unwrap());
-        assert!(matches!(started, BattleResponse::State { .. }), "{started:?}");
+        assert!(
+            matches!(started, BattleResponse::State { .. }),
+            "{started:?}"
+        );
         let art = Art::bare_beams_host();
         let poses = [pick_pose(1, 100, 120), pick_pose(2, 190, 165)];
         for (ticks, appearance) in [(1, None), (8, Some("BUSH"))] {
-            let state = session.dispatch(Request::Step { ticks, selected: vec![] });
+            let state = session.dispatch(Request::Step {
+                ticks,
+                selected: vec![],
+            });
             let snap = Snapshot::from(&state).expect("battle");
             assert_eq!(session.camouflage(1).unwrap().terrain, appearance);
             assert_eq!(session.terrain_images().count(), 1);
@@ -2861,7 +3185,10 @@ mod tests {
     #[test]
     fn drawn_anchors_follow_camera_motion_and_match_by_live_id() {
         let previous = [pick_pose(3, 101, 251), pick_pose(17, 340, 206)];
-        let drawn = DrawnFeet { poses: &previous, camera: (17, 42) };
+        let drawn = DrawnFeet {
+            poses: &previous,
+            camera: (17, 42),
+        };
         assert_eq!(drawn.anchor(&pick_pose(17, 349, 210), (21, 27)), (336, 221));
         assert_eq!(drawn.anchor(&pick_pose(16, 349, 210), (21, 27)), (349, 210));
     }
@@ -2887,7 +3214,12 @@ mod tests {
                 }
             }
         }
-        let mut hover = HoverPick { surface: None, point: Some((200, 211)), front: None, score: None };
+        let mut hover = HoverPick {
+            surface: None,
+            point: Some((200, 211)),
+            front: None,
+            score: None,
+        };
         hover.ground_from(0, &order, (1, 1), (order[0].0.x, order[0].0.y));
         assert_eq!(hover.front, Some(0));
         hover.front = None; // opaque deck between the candidates
@@ -2902,7 +3234,10 @@ mod tests {
         let units = [
             unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "X"),
             unit(2, SIDE_ENEMY, KIND_VEHICLE, 0, 0, "Y"),
-            UnitDto { sortie: true, ..unit(3, 2, KIND_INFANTRY, 0, 0, "Z") },
+            UnitDto {
+                sortie: true,
+                ..unit(3, 2, KIND_INFANTRY, 0, 0, "Z")
+            },
         ];
         let poses = [1, 2, 3].map(|id| pick_pose(id, 21, 22));
         let order: Vec<_> = poses.iter().zip(&units).collect();
@@ -3040,7 +3375,10 @@ mod tests {
     fn placement_cells_tile_without_writing_over_their_neighbours() {
         let mut canvas = Canvas::new();
         let pixels = |c: &Canvas, color: [u8; 4]| {
-            c.pixels.chunks_exact(4).filter(|p| *p == color.as_slice()).count()
+            c.pixels
+                .chunks_exact(4)
+                .filter(|p| *p == color.as_slice())
+                .count()
         };
         fill_iso_cell(&mut canvas, (70, 70), [0; 4], PLACE_BAD);
         fill_iso_cell(&mut canvas, (70 + HALF_W, 70 + HALF_H), [0; 4], PLACE_OK);
@@ -3086,7 +3424,10 @@ mod tests {
                 if rows.is_empty() {
                     continue;
                 }
-                assert!(rows.iter().all(|&y| painted(x, y) == single), "overlap at {x}");
+                assert!(
+                    rows.iter().all(|&y| painted(x, y) == single),
+                    "overlap at {x}"
+                );
                 let span = rows[rows.len() - 1] - rows[0] + 1;
                 assert_eq!(rows.len() as i32, span, "gap at {x}");
             }
@@ -3098,12 +3439,19 @@ mod tests {
         let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(2, 2, 0, 13)]);
         let state = state_with(vec![], vec![]);
         let units = [unit(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2, "E1")];
-        let mut c=Canvas::new();
-        let before=c.pixels.clone();
-        for mode in [Mode::Normal, Mode::Support("ParaDrop".into()), Mode::AttackMove] {
-            let mut input=Input::default(); input.mode=mode; input.selected=vec![1]; input.hover=world_to_screen((0,0),land.world(2,2));
-            draw_cursors(&mut c,&land,&state,&input,(0,0),&units,None);
-            assert_eq!(c.pixels,before);
+        let mut c = Canvas::new();
+        let before = c.pixels.clone();
+        for mode in [
+            Mode::Normal,
+            Mode::Support("ParaDrop".into()),
+            Mode::AttackMove,
+        ] {
+            let mut input = Input::default();
+            input.mode = mode;
+            input.selected = vec![1];
+            input.hover = world_to_screen((0, 0), land.world(2, 2));
+            draw_cursors(&mut c, &land, &state, &input, (0, 0), &units, None);
+            assert_eq!(c.pixels, before);
         }
     }
 
@@ -3156,11 +3504,11 @@ mod tests {
             projectile_position: None,
             target_lift: 0,
         };
-        let mut state = state_with(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1, "DESO")], vec![]);
-        if let BattleResponse::State {
-            tick, shots, ..
-        } = &mut state
-        {
+        let mut state = state_with(
+            vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1, "DESO")],
+            vec![],
+        );
+        if let BattleResponse::State { tick, shots, .. } = &mut state {
             *tick = 3;
             *shots = Box::new(vec![beam_shot.clone()]);
         }
@@ -3191,10 +3539,7 @@ mod tests {
         );
 
         // Later ticks: shot list empty, retained beam still draws until life ends.
-        if let BattleResponse::State {
-            tick, shots, ..
-        } = &mut state
-        {
+        if let BattleResponse::State { tick, shots, .. } = &mut state {
             *tick = 3 + crate::art::BEAM_LIFE_TICKS - 1;
             *shots = Box::new(Vec::new());
         }
@@ -3310,14 +3655,21 @@ mod tests {
         let mut c = Canvas::new();
         let before = c.pixels.clone();
         beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
-        assert_eq!(art.beams.len(), DENSE, "active beam count must follow events");
+        assert_eq!(
+            art.beams.len(),
+            DENSE,
+            "active beam count must follow events"
+        );
         assert!(
             art.beams.entries.capacity() >= DENSE,
             "bag grows with active volume"
         );
         assert_ne!(c.pixels, before, "dense beams must paint");
         let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
-        assert!(!painted_tracer, "no substitute tracer for a shot without artwork");
+        assert!(
+            !painted_tracer,
+            "no substitute tracer for a shot without artwork"
+        );
         // Redraw same snap: no duplicate admit.
         beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_eq!(art.beams.len(), DENSE);
@@ -3393,18 +3745,12 @@ mod tests {
             target_lift: 0,
         };
         let mut state_a = state_with(vec![], vec![]);
-        if let BattleResponse::State {
-            tick, shots, ..
-        } = &mut state_a
-        {
+        if let BattleResponse::State { tick, shots, .. } = &mut state_a {
             *tick = 4;
             *shots = Box::new(vec![shot_a]);
         }
         let mut state_b = state_with(vec![], vec![]);
-        if let BattleResponse::State {
-            tick, shots, ..
-        } = &mut state_b
-        {
+        if let BattleResponse::State { tick, shots, .. } = &mut state_b {
             *tick = 4;
             *shots = Box::new(vec![shot_b]);
         }

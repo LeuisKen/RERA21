@@ -82,14 +82,23 @@ impl PlanRules {
         let mut entries = vec![Entry::default(); types.len()];
         for t in types.values() {
             let e = &mut entries[usize::from(t.index)];
-            e.defense = ["AntiAirValue", "AntiArmorValue", "AntiInfantryValue"]
-                .map(|key| lookup.value(&t.id, key).and_then(parse_i32_floor).unwrap_or(0));
+            e.defense = ["AntiAirValue", "AntiArmorValue", "AntiInfantryValue"].map(|key| {
+                lookup
+                    .value(&t.id, key)
+                    .and_then(parse_i32_floor)
+                    .unwrap_or(0)
+            });
             e.side = lookup
                 .value(&t.id, "AIBasePlanningSide")
                 .and_then(parse_i32_floor)
                 .and_then(|v| u8::try_from(v).ok());
-            e.base_override = lookup.value(&t.id, "AIBaseNormal").map(|v| parse_bool(v, true));
-            e.mobile_base = lookup.value(&t.id, "UndeploysInto").and_then(index).is_some();
+            e.base_override = lookup
+                .value(&t.id, "AIBaseNormal")
+                .map(|v| parse_bool(v, true));
+            e.mobile_base = lookup
+                .value(&t.id, "UndeploysInto")
+                .and_then(index)
+                .is_some();
             let flag = |key| {
                 lookup
                     .value(&t.id, key)
@@ -141,7 +150,8 @@ impl PlanRules {
             prediction_fudge: parse_difficulty_triple(
                 lookup.value("AI", "AIForcePredictionFudge"),
                 [0; 3],
-            ).map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
+            )
+            .map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
             defense_counts: [
                 "AlliedBaseDefenseCounts",
                 "SovietBaseDefenseCounts",
@@ -185,7 +195,9 @@ impl PlanRules {
 
     pub(crate) fn reserves_base(&self, index: u16, one_cell: bool, gatherer: bool) -> bool {
         self.entries.get(usize::from(index)).is_some_and(|entry| {
-            entry.base_override.unwrap_or(!(entry.mobile_base && (one_cell || gatherer)))
+            entry
+                .base_override
+                .unwrap_or(!(entry.mobile_base && (one_cell || gatherer)))
         })
     }
 
@@ -211,7 +223,9 @@ impl PlanRules {
     }
 
     pub(crate) fn allows(&self, id: u16, faction: u8) -> bool {
-        self.entries[usize::from(id)].side.is_none_or(|side| side == faction)
+        self.entries[usize::from(id)]
+            .side
+            .is_none_or(|side| side == faction)
     }
 
     /// Planning only considers the house's own progression. Production may
@@ -291,7 +305,8 @@ impl Programs {
             ids.entry(super::normalize_key(name)).or_insert(teams.len());
             teams.push(TeamRecipe {
                 capture_decision: key("MindControlDecision")
-                    .and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0),
                 script: key("Script")
                     .and_then(|id| map_get_normalized(&scripts, id))
                     .copied()
@@ -313,7 +328,10 @@ impl Programs {
             });
         }
         let radius = |field, default| {
-            let cells = lookup.value("General", field).and_then(super::parse_number).unwrap_or(default);
+            let cells = lookup
+                .value("General", field)
+                .and_then(super::parse_number)
+                .unwrap_or(default);
             (cells * 256.0).clamp(0.0, u32::MAX as f64) as u32
         };
         Self {

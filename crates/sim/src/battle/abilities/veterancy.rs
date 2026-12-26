@@ -54,23 +54,33 @@ impl VeteranRate {
 
     #[inline]
     pub fn apply(self, value: i32) -> i32 {
-        if self == Self::ONE { return value; }
+        if self == Self::ONE {
+            return value;
+        }
         let scaled = i64::from(value).saturating_mul(self.0) / Self::SCALE;
         scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     #[inline]
     pub fn apply_u16(self, value: u16) -> u16 {
-        if self == Self::ONE { return value; }
+        if self == Self::ONE {
+            return value;
+        }
         self.apply(i32::from(value)).clamp(0, i32::from(u16::MAX)) as u16
     }
 
     /// A positive incoming hit retains a one-point minimum after armor.
     #[inline]
     pub fn absorb(self, damage: i32) -> i32 {
-        if damage <= 0 { return 0; }
-        if self == Self::ONE { return damage; }
-        if self.0 <= 0 { return 1; }
+        if damage <= 0 {
+            return 0;
+        }
+        if self == Self::ONE {
+            return damage;
+        }
+        if self.0 <= 0 {
+            return 1;
+        }
         let scaled = i64::from(damage) * Self::SCALE / self.0;
         scaled.clamp(1, i64::from(i32::MAX)) as i32
     }
@@ -235,7 +245,9 @@ fn rounded_progress(raw: u64) -> u64 {
 /// Minimum whole target value required to cross one rank in one award.
 pub fn promotion_thresh(cost: u32, ratio: VeteranRate) -> u32 {
     let product = u128::from(cost) * (ratio.0.max(0) as u128);
-    product.div_ceil(VeteranRate::SCALE as u128).min(u128::from(u32::MAX)) as u32
+    product
+        .div_ceil(VeteranRate::SCALE as u128)
+        .min(u128::from(u32::MAX)) as u32
 }
 
 /// XP awarded for destroying a target of `cost` at `target_level`.
@@ -253,7 +265,10 @@ pub fn gain_xp(
     occupant: bool,
     rules: &VeteranRules,
 ) -> u8 {
-    if amount == 0 || cost == 0 || rules.ratio.0 <= 0 || state.is_max(rules)
+    if amount == 0
+        || cost == 0
+        || rules.ratio.0 <= 0
+        || state.is_max(rules)
         || (!occupant && !state.trainable)
     {
         return 0;
@@ -269,7 +284,10 @@ pub fn promote(state: &mut VeteranState, steps: u8, rules: &VeteranRules) -> u8 
     if steps == 0 || !state.can_gain(rules) {
         return 0;
     }
-    state.store(state.progress.saturating_add(u64::from(steps.min(2)) * ONE), rules)
+    state.store(
+        state.progress.saturating_add(u64::from(steps.min(2)) * ONE),
+        rules,
+    )
 }
 
 pub fn set_level(state: &mut VeteranState, level: VeteranLevel, rules: &VeteranRules) {
@@ -312,7 +330,13 @@ mod tests {
     fn promotion_consumes_threshold_batches() {
         let rules = VeteranRules::default();
         let mut s = VeteranState::default();
-        s.bind(100, true, AbilityBits::FASTER, AbilityBits::SELF_HEAL, &rules);
+        s.bind(
+            100,
+            true,
+            AbilityBits::FASTER,
+            AbilityBits::SELF_HEAL,
+            &rules,
+        );
         assert_eq!(s.thresh, 300);
         assert_eq!(gain_xp(&mut s, 300, 100, false, &rules), 1);
         assert_eq!(s.level, VeteranLevel::Veteran);
@@ -340,7 +364,10 @@ mod tests {
 
     #[test]
     fn fractional_bonus_and_rebind_keep_the_earned_portion() {
-        let rules = VeteranRules { ratio: VeteranRate(1_500_000_000), ..Default::default() };
+        let rules = VeteranRules {
+            ratio: VeteranRate(1_500_000_000),
+            ..Default::default()
+        };
         let mut s = VeteranState::default();
         s.bind(101, true, 0, 0, &rules);
         assert_eq!(s.thresh, 152);

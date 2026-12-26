@@ -273,16 +273,31 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
             "BuildingRepaired",
         ),
         (cues.general.get("chutesound").copied(), "ParachuteDrop"),
-        (cues.units["e1"].occupied_report(false, 0), "AlliedOccupiedAttack"),
-        (cues.units["e2"].occupied_report(true, 0), "SovietOccupiedAttack"),
-        (cues.units["init"].occupied_report(true, 0), "InitiateAttack"),
+        (
+            cues.units["e1"].occupied_report(false, 0),
+            "AlliedOccupiedAttack",
+        ),
+        (
+            cues.units["e2"].occupied_report(true, 0),
+            "SovietOccupiedAttack",
+        ),
+        (
+            cues.units["init"].occupied_report(true, 0),
+            "InitiateAttack",
+        ),
         (drone.offline_select, "RobotTankSelectDeactivated"),
         (drone.activate, "RobotTankOnline"),
         (drone.deactivate, "RobotTankOffline"),
         (cues.units["orca"].takeoff, "IntruderTakeOff"),
         (cues.units["orca"].landing, "IntruderLanding"),
-        (cues.general.get("spysatactivationsound").copied(), "SpyUplinkOn"),
-        (cues.general.get("spysatdeactivationsound").copied(), "SpyUplinkOff"),
+        (
+            cues.general.get("spysatactivationsound").copied(),
+            "SpyUplinkOn",
+        ),
+        (
+            cues.general.get("spysatdeactivationsound").copied(),
+            "SpyUplinkOff",
+        ),
     ] {
         assert_eq!(slot, Some(catalog.sound(name).unwrap()), "{name}");
     }
@@ -445,16 +460,32 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
         ("E1", DeploymentChange::Stance(true)),
         ("E1", DeploymentChange::Stance(false)),
     ] {
-        audio.deployment(DeploymentCue {
-            tick: 12, id: 1, side: 0, x: 3, y: 3, source: 1, change,
-        }, source, &land, cam);
+        audio.deployment(
+            DeploymentCue {
+                tick: 12,
+                id: 1,
+                side: 0,
+                x: 3,
+                y: 3,
+                source: 1,
+                change,
+            },
+            source,
+            &land,
+            cam,
+        );
         audio.advance(2000.);
     }
     use rera21_match::battle::PowerupKind::*;
     let pickups = [
-        (Armor, "CrateArmor"), (Firepower, "CrateFirePower"), (HealBase, "HealCrate"),
-        (Money, "CrateMoney"), (Reveal, "CrateReveal"), (Speed, "CrateSpeed"),
-        (Veteran, "CratePromoted"), (Unit, "CrateFreeUnit"),
+        (Armor, "CrateArmor"),
+        (Firepower, "CrateFirePower"),
+        (HealBase, "HealCrate"),
+        (Money, "CrateMoney"),
+        (Reveal, "CrateReveal"),
+        (Speed, "CrateSpeed"),
+        (Veteran, "CratePromoted"),
+        (Unit, "CrateFreeUnit"),
     ];
     for (kind, _) in pickups {
         event.kind = CombatVisualKind::CratePickup(kind);
@@ -500,10 +531,17 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     assert_eq!(times("EVA_OurBaseIsUnderAttack"), [10 * span]);
     assert_eq!(times("EVA_OreMinerUnderAttack"), [11 * span]);
     for (name, block) in [
-        ("GenLargeWaterDie", 12), ("GenSmallWaterDie", 13),
-        ("HornetDie", 14), ("GenAircraftCrash", 15), ("KirovDie", 16),
-        ("KirovCrash", 17), ("PlaceBuilding", 18), ("SlaveMinerDeploy", 19),
-        ("SlaveMinerUndeploy", 20), ("GIDeploy", 21), ("GIUndeploy", 22),
+        ("GenLargeWaterDie", 12),
+        ("GenSmallWaterDie", 13),
+        ("HornetDie", 14),
+        ("GenAircraftCrash", 15),
+        ("KirovDie", 16),
+        ("KirovCrash", 17),
+        ("PlaceBuilding", 18),
+        ("SlaveMinerDeploy", 19),
+        ("SlaveMinerUndeploy", 20),
+        ("GIDeploy", 21),
+        ("GIUndeploy", 22),
     ] {
         let starts = times(name);
         assert_eq!(starts.len(), 1, "{name}: {log}");
@@ -512,7 +550,10 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     assert!(times("KirovVoiceDie").is_empty());
     for (slot, (kind, name)) in pickups.iter().enumerate() {
         let first = 23 + 2 * slot;
-        let blocks = times(name).into_iter().map(|t| t / span).collect::<Vec<_>>();
+        let blocks = times(name)
+            .into_iter()
+            .map(|t| t / span)
+            .collect::<Vec<_>>();
         if *kind == Reveal {
             assert_eq!(blocks, [first, first + 1], "{name}");
         } else {

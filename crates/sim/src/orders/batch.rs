@@ -109,8 +109,7 @@ impl<T> ActorQueue<T> {
     }
 
     pub fn push_for_limited(&mut self, actor: u16, action: T, cap: usize) -> bool {
-        self.batch
-            .push_limited(Attributed { actor, action }, cap)
+        self.batch.push_limited(Attributed { actor, action }, cap)
     }
 
     /// Last action only when it belongs to `actor` (default: current actor).

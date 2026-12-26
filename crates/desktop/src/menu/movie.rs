@@ -11,9 +11,9 @@
 
 mod subtitles;
 
+use crate::audio::MoviePort;
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
-use crate::audio::MoviePort;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
 use std::env;
@@ -81,7 +81,12 @@ struct FrameCadence {
 }
 
 impl FrameCadence {
-    fn poll(&mut self, rx: &Receiver<Image>, now_ms: u128, fps: f64) -> Result<Image, TryRecvError> {
+    fn poll(
+        &mut self,
+        rx: &Receiver<Image>,
+        now_ms: u128,
+        fps: f64,
+    ) -> Result<Image, TryRecvError> {
         self.take_due(now_ms, fps, || rx.try_recv())
     }
 
@@ -114,7 +119,7 @@ impl FrameCadence {
 }
 
 struct Session {
-    audio: Option<(MoviePort,u64)>,
+    audio: Option<(MoviePort, u64)>,
     running: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     worker: Option<JoinHandle<()>>,
@@ -180,8 +185,7 @@ impl Movie {
             self.log_fault("menu movie: ffmpeg not found, using static background");
             return;
         };
-        match spawn_session(ffmpeg, bik, LoopMode::Loop, MovieFrameLayout)
-        {
+        match spawn_session(ffmpeg, bik, LoopMode::Loop, MovieFrameLayout) {
             Ok(session) => {
                 self.session = Some(session);
             }
@@ -208,10 +212,13 @@ impl Movie {
             // PNG encoding and decoder scheduling must not change the frame index.
             // A stalled external process must not block a capture indefinitely.
             self.cadence.take_due(now_ms, fps, || {
-                session.rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|err| match err {
-                    mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
-                    mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
-                })
+                session
+                    .rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|err| match err {
+                        mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
+                        mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                    })
             })
         } else {
             self.cadence.poll(&session.rx, now_ms, fps)
@@ -247,7 +254,10 @@ impl Clip {
         let bik = load_clip_bik(lib, name)?;
         let meta = parse_clip_meta(&bik)?;
         let ffmpeg = resolve_ffmpeg().ok_or_else(|| "menu clip: ffmpeg not found".to_string())?;
-        let audio = lib.movie_audio.clone().filter(|_|bik.get(40..44).is_some_and(|t|t!=[0;4]));
+        let audio = lib
+            .movie_audio
+            .clone()
+            .filter(|_| bik.get(40..44).is_some_and(|t| t != [0; 4]));
         let session = spawn_session(ffmpeg, bik, LoopMode::Once(audio), meta)?;
         Ok(Self {
             subtitles: subtitles::Track::load(lib, name, meta.fps_num, meta.fps_den),
@@ -387,7 +397,7 @@ impl Session {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if let Some((port,id)) = self.audio.take() {
+        if let Some((port, id)) = self.audio.take() {
             port.end(id);
         }
     }
@@ -445,19 +455,34 @@ fn spawn_session<L: FrameLayout>(
     let child_worker = Arc::clone(&child_slot);
 
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let audio = if let LoopMode::Once(Some(port))=&mode {
-        let id=SERIAL.fetch_add(1,Ordering::Relaxed);
+    let audio = if let LoopMode::Once(Some(port)) = &mode {
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
         port.begin(id);
-        Some((port.clone(),id))
-    }else{None};
-    let sink=audio.clone();
+        Some((port.clone(), id))
+    } else {
+        None
+    };
+    let sink = audio.clone();
     let worker = thread::spawn(move || match mode {
-        LoopMode::Loop => {
-            decoder_loop(ffmpeg, bik, tx, err_tx, running_worker, child_worker, layout)
-        }
-        LoopMode::Once(_) => {
-            clip_decoder_once(ffmpeg, bik, tx, err_tx, running_worker, child_worker, layout, sink)
-        }
+        LoopMode::Loop => decoder_loop(
+            ffmpeg,
+            bik,
+            tx,
+            err_tx,
+            running_worker,
+            child_worker,
+            layout,
+        ),
+        LoopMode::Once(_) => clip_decoder_once(
+            ffmpeg,
+            bik,
+            tx,
+            err_tx,
+            running_worker,
+            child_worker,
+            layout,
+            sink,
+        ),
     });
 
     Ok(Session {
@@ -509,13 +534,23 @@ fn clip_decoder_once<L: FrameLayout>(
     running: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     layout: L,
-    audio: Option<(MoviePort,u64)>,
+    audio: Option<(MoviePort, u64)>,
 ) {
-    let result=match run_pass(&ffmpeg, &bik, &tx, &running, &child_slot, layout, audio.as_ref()) {
-        Err(err) if audio.is_some() && running.load(Ordering::SeqCst) && is_audio_fallback_err(&err) => {
+    let result = match run_pass(
+        &ffmpeg,
+        &bik,
+        &tx,
+        &running,
+        &child_slot,
+        layout,
+        audio.as_ref(),
+    ) {
+        Err(err)
+            if audio.is_some() && running.load(Ordering::SeqCst) && is_audio_fallback_err(&err) =>
+        {
             run_pass(&ffmpeg, &bik, &tx, &running, &child_slot, layout, None)
         }
-        result=>result,
+        result => result,
     };
     if let Err(err) = result {
         let _ = err_tx.try_send(err);
@@ -540,7 +575,7 @@ fn run_pass<L: FrameLayout>(
     running: &AtomicBool,
     child_slot: &Mutex<Option<Child>>,
     layout: L,
-    audio: Option<&(MoviePort,u64)>,
+    audio: Option<&(MoviePort, u64)>,
 ) -> Result<(), String> {
     let mut command = Command::new(ffmpeg);
     command.args([
@@ -550,15 +585,30 @@ fn run_pass<L: FrameLayout>(
     command.args([
         "-map", "0:v:0", "-an", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
     ]);
-    if let Some((port,_))=audio {
+    if let Some((port, _)) = audio {
         // A second raw pipe keeps audio on the same timeline. The decoder
         // must never own an output device, including during silent captures.
-        command.args(["-map","0:a:0","-vn","-ac","2","-ar",&port.rate.to_string(),"-f","s16le","pipe:2"]);
+        command.args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            &port.rate.to_string(),
+            "-f",
+            "s16le",
+            "pipe:2",
+        ]);
     }
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(if audio.is_some(){Stdio::piped()}else{Stdio::null()})
+        .stderr(if audio.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|err| format!("menu movie: failed to start ffmpeg ({err})"))?;
 
@@ -570,7 +620,7 @@ fn run_pass<L: FrameLayout>(
         *slot = Some(child);
     }
 
-    let (mut stdin, mut stdout,pcm) = {
+    let (mut stdin, mut stdout, pcm) = {
         let mut slot = child_slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -586,26 +636,37 @@ fn run_pass<L: FrameLayout>(
             .stdout
             .take()
             .ok_or_else(|| "menu movie: ffmpeg stdout missing".to_string())?;
-        (stdin, stdout,child.stderr.take())
+        (stdin, stdout, child.stderr.take())
     };
-    let sound=pcm.zip(audio.cloned()).map(|(mut pcm,(port,id))|thread::spawn(move||{
-        let mut bytes=[0;4096];
-        let mut used=0;
-        loop {
-            let n=match pcm.read(&mut bytes[used..]) {
-                Ok(0)=>break,Ok(n)=>n,
-                Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
-                Err(_)=>break,
-            };
-            used+=n;
-            if used>=4 {
-                let frames=bytes[..used].chunks_exact(4).map(|p|[i16::from_le_bytes([p[0],p[1]]),i16::from_le_bytes([p[2],p[3]])]).collect();
-                port.send(id,frames);
-                bytes.copy_within(used/4*4..used,0);
-                used%=4;
+    let sound = pcm.zip(audio.cloned()).map(|(mut pcm, (port, id))| {
+        thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            let mut used = 0;
+            loop {
+                let n = match pcm.read(&mut bytes[used..]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                used += n;
+                if used >= 4 {
+                    let frames = bytes[..used]
+                        .chunks_exact(4)
+                        .map(|p| {
+                            [
+                                i16::from_le_bytes([p[0], p[1]]),
+                                i16::from_le_bytes([p[2], p[3]]),
+                            ]
+                        })
+                        .collect();
+                    port.send(id, frames);
+                    bytes.copy_within(used / 4 * 4..used, 0);
+                    used %= 4;
+                }
             }
-        }
-    }));
+        })
+    });
 
     let bik_writer = Arc::clone(bik);
     let writer = thread::spawn(move || {
@@ -659,7 +720,9 @@ fn run_pass<L: FrameLayout>(
         }
     }
     let _ = writer.join();
-    if let Some(t)=sound {let _=t.join();}
+    if let Some(t) = sound {
+        let _ = t.join();
+    }
 
     read_result
 }
@@ -1018,7 +1081,10 @@ mod tests {
         }
         assert_eq!(cadence.poll(&rx, 30_067, 15.0), Ok(frame(2)));
         assert_eq!(cadence.poll(&rx, 30_100, 15.0), Err(TryRecvError::Empty));
-        assert_eq!(cadence.poll(&rx, 30_134, 15.0), Err(TryRecvError::Disconnected));
+        assert_eq!(
+            cadence.poll(&rx, 30_134, 15.0),
+            Err(TryRecvError::Disconnected)
+        );
     }
 
     #[test]

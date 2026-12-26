@@ -47,7 +47,9 @@ impl Battle {
     /// A forced landing can change level, but the alternative must remain
     /// on the mover's connected terrain. Prepare the movement plane once.
     pub(in crate::battle) fn redirected_landing(
-        &mut self, ui: usize, destination: (i32, i32),
+        &mut self,
+        ui: usize,
+        destination: (i32, i32),
     ) -> Option<(i32, i32)> {
         let u = self.units[ui];
         let origin = self.island_id(u.x, u.y, self.unit_on_bridge(u.id), u.id);
@@ -125,7 +127,11 @@ impl Battle {
         let grid = self.terrain_grid();
         let level = match grid {
             Some(grid) => grid.get(x, y)?.z,
-            None => self.ground_levels.get(self.cell_index(x, y)?).copied().unwrap_or(0),
+            None => self
+                .ground_levels
+                .get(self.cell_index(x, y)?)
+                .copied()
+                .unwrap_or(0),
         };
         // The nearby-cell search chooses from the first ring with visible
         // ground. Its 24 slots and 32 rings are specific to this search.
@@ -142,15 +148,26 @@ impl Battle {
                 if !self.cell_playable(tx, ty) {
                     continue;
                 }
-                let Some(deck) = surface(cell, tx, ty) else { continue };
+                let Some(deck) = surface(cell, tx, ty) else {
+                    continue;
+                };
                 let projection = if let Some(grid) = grid {
-                    let Some(tile) = grid.get(tx, ty) else { continue };
-                    if check_height && u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2 {
+                    let Some(tile) = grid.get(tx, ty) else {
+                        continue;
+                    };
+                    if check_height
+                        && u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2
+                    {
                         continue;
                     }
                     Some((grid, tile.z))
                 } else {
-                    if check_height && self.ground_levels.get(cell).is_some_and(|&h| level.abs_diff(h) >= 2) {
+                    if check_height
+                        && self
+                            .ground_levels
+                            .get(cell)
+                            .is_some_and(|&h| level.abs_diff(h) >= 2)
+                    {
                         continue;
                     }
                     None
@@ -189,7 +206,9 @@ impl Battle {
     pub(in crate::battle) fn reposition_obscured_vehicles(&mut self) {
         // The battle counter advances at the start of a step. The last
         // frame of the first scan period is frame 63, processed on tick 64.
-        let Some(frame) = self.tick.checked_sub(1) else { return };
+        let Some(frame) = self.tick.checked_sub(1) else {
+            return;
+        };
         if frame % 64 != 63 || self.terrain_grid().is_none() {
             return;
         }

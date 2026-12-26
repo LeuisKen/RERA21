@@ -12,19 +12,17 @@ mod bridges;
 mod ground_ink;
 mod walls;
 pub(crate) use bridges::Decks;
-mod lighting;
 mod cell_lights;
+mod lighting;
 pub(crate) use cell_lights::CellLights;
 
 use crate::canvas::{Canvas, Image, shade::Shade};
 use crate::library::Library;
 use crate::terrain::Terrain;
-use alpha::{
-    AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items,
-};
+use alpha::{AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items};
 use lighting::{
-    Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items,
-    is_invisible_in_game, is_pure_lightpost, resolve_object_mode,
+    Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items, is_invisible_in_game,
+    is_pure_lightpost, resolve_object_mode,
 };
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -83,10 +81,15 @@ struct Minerals {
 
 impl Minerals {
     fn at(&self, id: u8, x: i32, y: i32, ramp: u8) -> Option<MineralArt> {
-        let pattern = self.patterned.contains(&id)
+        let pattern = self
+            .patterned
+            .contains(&id)
             .then(|| mineral_pattern(id, x, y, ramp))
             .flatten();
-        pattern.and_then(|key| self.art.get(&key)).or_else(|| self.art.get(&id)).copied()
+        pattern
+            .and_then(|key| self.art.get(&key))
+            .or_else(|| self.art.get(&id))
+            .copied()
     }
 }
 
@@ -292,7 +295,10 @@ impl Decor {
     /// Index the complete repairable spans at startup. Missing sections share
     /// the usual depth order, buckets and shadow masks but need a live deck.
     pub(crate) fn load_with_session(
-        lib: &Library, profile: &str, land: &Terrain, ini: &Ini,
+        lib: &Library,
+        profile: &str,
+        land: &Terrain,
+        ini: &Ini,
         session: Option<&BattleSession>,
     ) -> Self {
         let profile = normalize_profile(profile);
@@ -331,20 +337,40 @@ impl Decor {
         let mut ore_sheets: Vec<Vec<usize>> = Vec::new();
         let mut ore_sheet_keys: HashMap<String, usize> = HashMap::new();
 
-        let gaps: Vec<_> = session.into_iter().flat_map(BattleSession::bridge_gaps)
+        let gaps: Vec<_> = session
+            .into_iter()
+            .flat_map(BattleSession::bridge_gaps)
             .filter_map(|(rx, ry, id, data)| {
-                Some(rera21_assets::map::Overlay { rx, ry, id: u8::try_from(id).ok()?, data })
-            }).collect();
+                Some(rera21_assets::map::Overlay {
+                    rx,
+                    ry,
+                    id: u8::try_from(id).ok()?,
+                    data,
+                })
+            })
+            .collect();
         let bridges = bridges::Sheets::load(
-            lib, land, &gaps, &overlay_names, &rules, &art_ini, theater, &mut palettes,
-            &mut shp_cache, &mut frame_index, &mut frames,
+            lib,
+            land,
+            &gaps,
+            &overlay_names,
+            &rules,
+            &art_ini,
+            theater,
+            &mut palettes,
+            &mut shp_cache,
+            &mut frame_index,
+            &mut frames,
         );
         // Load all variants of each present species once. A flat cell can
         // acquire its first deposit mid-match without touching the archive.
         let mut minerals = Minerals::default();
         let mut needed = [false; 256];
         let mut wall_ids = [false; 256];
-        for id in session.into_iter().flat_map(BattleSession::construction_wall_ids) {
+        for id in session
+            .into_iter()
+            .flat_map(BattleSession::construction_wall_ids)
+        {
             wall_ids[usize::from(id)] = true;
         }
         for overlay in &land.map.overlays {
@@ -354,30 +380,60 @@ impl Decor {
             }
         }
         let walls = walls::Sheets::load(
-            lib, &wall_ids, &overlay_names, &rules, ini, &art_ini, theater, &unit_pal_name,
-            &mut palettes, &mut frames,
+            lib,
+            &wall_ids,
+            &overlay_names,
+            &rules,
+            ini,
+            &art_ini,
+            theater,
+            &unit_pal_name,
+            &mut palettes,
+            &mut frames,
         );
         for id in u8::MIN..=u8::MAX {
-            let Some(base) = mineral_base_for_id(id) else { continue };
-            if !needed[usize::from(base)] { continue; }
-            let Some(name) = overlay_names.get(&i32::from(id)) else { continue };
+            let Some(base) = mineral_base_for_id(id) else {
+                continue;
+            };
+            if !needed[usize::from(base)] {
+                continue;
+            }
+            let Some(name) = overlay_names.get(&i32::from(id)) else {
+                continue;
+            };
             let fields = section_map(&rules, name);
             if flag_yes(lighting::rules_get(&fields, "Tiberium")) {
                 minerals.patterned.insert(id);
             }
             let art = resolve_object_art(&art_ini, name, Kind::Overlay, &fields);
-            let Some(shp) = resolve_shp(lib, &art, theater) else { continue };
-            let pal_name = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Overlay);
-            let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else { continue };
+            let Some(shp) = resolve_shp(lib, &art, theater) else {
+                continue;
+            };
+            let pal_name =
+                resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Overlay);
+            let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
+                continue;
+            };
             let (body, sheet) = warm_ore_sheet(
-                lib, &shp, 0, &pal_name, pal, &mut shp_cache, &mut frame_index,
-                &mut frames, &mut ore_sheets, &mut ore_sheet_keys,
+                lib,
+                &shp,
+                0,
+                &pal_name,
+                pal,
+                &mut shp_cache,
+                &mut frame_index,
+                &mut frames,
+                &mut ore_sheets,
+                &mut ore_sheet_keys,
             );
             if body != usize::MAX {
-                minerals.art.insert(id, MineralArt {
-                    sheet,
-                    light: light_mode_for(&art, &fields, Kind::Overlay),
-                });
+                minerals.art.insert(
+                    id,
+                    MineralArt {
+                        sheet,
+                        light: light_mode_for(&art, &fields, Kind::Overlay),
+                    },
+                );
             }
         }
         let crate_rules = rules_for_placed_type(&rules, ini, "CrateRules");
@@ -386,11 +442,20 @@ impl Decor {
             let fields = rules_for_placed_type(&rules, ini, name);
             let art = resolve_object_art(&art_ini, name, Kind::Overlay, &fields);
             let shp = resolve_shp(lib, &art, theater)?;
-            let palette = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Overlay);
+            let palette =
+                resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Overlay);
             let pal = cached_palette(lib, &palette, &mut palettes)?;
             let (body, shadow, start) = warm_item(
-                lib, &shp, 0, if art.has_shadow { -1 } else { 0 }, art.has_shadow,
-                &palette, pal, &mut shp_cache, &mut frame_index, &mut frames,
+                lib,
+                &shp,
+                0,
+                if art.has_shadow { -1 } else { 0 },
+                art.has_shadow,
+                &palette,
+                pal,
+                &mut shp_cache,
+                &mut frame_index,
+                &mut frames,
             );
             (body != usize::MAX).then_some(TerrainSprite {
                 body,
@@ -435,7 +500,8 @@ impl Decor {
             }
 
             if is_low_bridge(id) || is_high_bridge(id) {
-                let Some(frame) = bridges.lookup(rx, ry, u16::from(overlay.id), overlay.data, true) else {
+                let Some(frame) = bridges.lookup(rx, ry, u16::from(overlay.id), overlay.data, true)
+                else {
                     continue;
                 };
                 let high = is_high_bridge(id);
@@ -462,7 +528,14 @@ impl Decor {
 
             if is_ore_overlay(id) {
                 if let Some(art) = minerals.at(overlay.id, rx, ry, land.ramp_at(rx, ry)) {
-                    items.push(mineral_item(rx, ry, overlay.id, overlay.data, art, &ore_sheets));
+                    items.push(mineral_item(
+                        rx,
+                        ry,
+                        overlay.id,
+                        overlay.data,
+                        art,
+                        &ore_sheets,
+                    ));
                 }
                 continue;
             }
@@ -482,19 +555,35 @@ impl Decor {
                 }
                 let fields = rules_for_placed_type(&rules, ini, name);
                 let art = resolve_object_art(&art_ini, name, Kind::Terrain, &fields);
-                let Some(shp) = resolve_shp(lib, &art, theater) else { continue };
-                let palette = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Terrain);
-                let Some(pal) = cached_palette(lib, &palette, &mut palettes) else { continue };
+                let Some(shp) = resolve_shp(lib, &art, theater) else {
+                    continue;
+                };
+                let palette =
+                    resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Terrain);
+                let Some(pal) = cached_palette(lib, &palette, &mut palettes) else {
+                    continue;
+                };
                 let (body, shadow, start) = warm_item(
-                    lib, &shp, 0, if art.has_shadow { -1 } else { 0 }, art.has_shadow,
-                    &palette, pal, &mut shp_cache, &mut frame_index, &mut frames,
+                    lib,
+                    &shp,
+                    0,
+                    if art.has_shadow { -1 } else { 0 },
+                    art.has_shadow,
+                    &palette,
+                    pal,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
                 );
                 if body < frames.len() {
-                    disguises.insert(name.to_owned(), TerrainSprite {
-                        body,
-                        shadow: (start > 0 && shadow < frames.len()).then_some(shadow),
-                        light: light_mode_for(&art, &fields, Kind::Terrain),
-                    });
+                    disguises.insert(
+                        name.to_owned(),
+                        TerrainSprite {
+                            body,
+                            shadow: (start > 0 && shadow < frames.len()).then_some(shadow),
+                            light: light_mode_for(&art, &fields, Kind::Terrain),
+                        },
+                    );
                 }
             }
         }
@@ -695,7 +784,9 @@ impl Decor {
                 );
                 // A missing theater group leaves the body on the unit palette.
                 if art.custom_palette.is_some()
-                    && !art.terrain_palette && !art.anim_palette && !art.should_use_cell_drawer
+                    && !art.terrain_palette
+                    && !art.anim_palette
+                    && !art.should_use_cell_drawer
                     && cached_palette(lib, &pal_name, &mut palettes).is_none()
                 {
                     pal_name.clone_from(&unit_pal_name);
@@ -833,11 +924,17 @@ impl Decor {
     }
 
     pub(crate) fn paint_crates(
-        &self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), session: &BattleSession,
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        session: &BattleSession,
         light: crate::lighting::FrameLight<'_>,
     ) {
         for row in session.live_crates() {
-            let Some(sprite) = &self.crates[usize::from(row.water)] else { continue };
+            let Some(sprite) = &self.crates[usize::from(row.water)] else {
+                continue;
+            };
             let (x, y) = (i32::from(row.x), i32::from(row.y));
             let (wx, wy) = land.world_lifted(x, y, 0);
             let image = &self.frames[sprite.body];
@@ -853,10 +950,17 @@ impl Decor {
     /// Terrain forms are stationary units. Draw at the unit foot, with no
     /// house remap, and sample the same light as the local theater object.
     pub(crate) fn paint_disguise(
-        &self, c: &mut Canvas, land: &Terrain, light: crate::lighting::FrameLight<'_>,
-        form: rera21_match::battle::TerrainImage<'_>, (x, y): (i32, i32), opacity: u8,
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        light: crate::lighting::FrameLight<'_>,
+        form: rera21_match::battle::TerrainImage<'_>,
+        (x, y): (i32, i32),
+        opacity: u8,
     ) -> bool {
-        let Some(sprite) = self.disguises.get(form.type_id) else { return false };
+        let Some(sprite) = self.disguises.get(form.type_id) else {
+            return false;
+        };
         let image = &self.frames[sprite.body];
         let left = x - image.w as i32 / 2;
         let top = y - image.h as i32 / 2;
@@ -888,17 +992,24 @@ impl Decor {
         if let Some(i) = existing {
             let item = &mut self.items[i];
             // Slopes can be harvested, but spread only admits flat destinations.
-            if item.ore_gone && let Some(id) = id {
-                let Some(art) = self.minerals.at(id, x, y, 0) else { return };
+            if item.ore_gone
+                && let Some(id) = id
+            {
+                let Some(art) = self.minerals.at(id, x, y, 0) else {
+                    return;
+                };
                 *item = mineral_item(x, y, id, data, art, &self.ore_sheets);
             } else {
                 let sheet = &self.ore_sheets[item.ore_sheet];
                 item.body = sheet[usize::from(data).min(sheet.len() - 1)];
                 item.ore_gone = false;
             }
-        } else if let Some(id) = id && let Some(art) = self.minerals.at(id, x, y, 0) {
+        } else if let Some(id) = id
+            && let Some(art) = self.minerals.at(id, x, y, 0)
+        {
             self.buckets.entry(key).or_default().push(self.items.len());
-            self.items.push(mineral_item(x, y, id, data, art, &self.ore_sheets));
+            self.items
+                .push(mineral_item(x, y, id, data, art, &self.ore_sheets));
         }
     }
 
@@ -937,10 +1048,21 @@ impl Decor {
     }
 
     pub(crate) fn draw_alpha_layer(
-        &self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), session: Option<&BattleSession>,
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        session: Option<&BattleSession>,
     ) {
         draw_alpha_items(&self.alphas, &self.alphas.items, c, land, cam, session);
-        draw_alpha_items(&self.alphas, &self.live_lamps.borrow().alphas, c, land, cam, session);
+        draw_alpha_items(
+            &self.alphas,
+            &self.live_lamps.borrow().alphas,
+            c,
+            land,
+            cam,
+            session,
+        );
     }
 
     /// Draw a view with no shroud, including previews outside a battle.
@@ -991,7 +1113,12 @@ impl Decor {
                 if unit.kind != 2 || unit.hp <= 0 {
                     continue;
                 }
-                let Some(id) = unit.type_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                let Some(id) = unit
+                    .type_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 let id = id.to_ascii_lowercase();
@@ -1019,7 +1146,9 @@ impl Decor {
     ) -> Option<bridges::Frame> {
         let (x, y) = (item.cell_rx, item.cell_ry);
         match (item.overlay, session) {
-            (OverlayState::Terrain, Some(session)) if !session.scenery_visible(x, y) => return None,
+            (OverlayState::Terrain, Some(session)) if !session.scenery_visible(x, y) => {
+                return None;
+            }
             (OverlayState::Bridge { authored }, session) => {
                 if let Some((id, data, alive)) = session.and_then(|s| s.bridge_overlay(x, y)) {
                     return self.bridges.lookup(x, y, id, data, alive);
@@ -1028,13 +1157,11 @@ impl Decor {
                     return None;
                 }
             }
-            (OverlayState::Wall(id), Some(session)) => {
-                match session.wall_overlay(x, y, id) {
-                    Some(false) => return None,
-                    Some(true) => return self.walls.frame(id, session.wall_frame(x, y, id)?),
-                    None => {}
-                }
-            }
+            (OverlayState::Wall(id), Some(session)) => match session.wall_overlay(x, y, id) {
+                Some(false) => return None,
+                Some(true) => return self.walls.frame(id, session.wall_frame(x, y, id)?),
+                None => {}
+            },
             _ => {}
         }
         Some(bridges::Frame {
@@ -1089,7 +1216,9 @@ impl Decor {
         }
         let mut visible = Vec::new();
         if let Some(session) = session {
-            for (x, y, id, frame, _) in session.wall_segments((range.0, range.2), (range.1, range.3)) {
+            for (x, y, id, frame, _) in
+                session.wall_segments((range.0, range.2), (range.1, range.3))
+            {
                 visible.push(Entry::Wall(x, y, id, frame));
             }
         }
@@ -1134,14 +1263,20 @@ impl Decor {
             }
             Entry::Wall(x, y, ..) => (walls::depth(x, y), x, y),
         };
-        visible.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
+        visible.sort_by(|&a, &b| {
+            key(a)
+                .partial_cmp(&key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         for entry in visible {
             let wall;
             let item = match entry {
                 Entry::Map(idx) => &self.items[idx],
                 Entry::Wall(x, y, id, frame) => {
-                    let Some(piece) = self.walls.item(x, y, id, frame, false) else { continue };
+                    let Some(piece) = self.walls.item(x, y, id, frame, false) else {
+                        continue;
+                    };
                     wall = piece;
                     &wall
                 }
@@ -1162,7 +1297,13 @@ impl Decor {
                 if item.deck_elev == 0 {
                     l.gain(land, item.cell_rx, item.cell_ry, item.light)
                 } else {
-                    l.at(item.cell_rx, item.cell_ry, item_light_z(land, item), item.light, 0)
+                    l.at(
+                        item.cell_rx,
+                        item.cell_ry,
+                        item_light_z(land, item),
+                        item.light,
+                        0,
+                    )
                 }
             });
             if dx + dw <= 0
@@ -1195,13 +1336,21 @@ impl Decor {
                 if item.deck_elev != 0 {
                     decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
                 } else if item.anchor == Anchor::Foundation {
-                    let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
-                    decks.scenery.blit_structure(c, body, (dx, dy), lift,
-                        body_gain.unwrap_or([4096; 3]), 255);
+                    let lift =
+                        i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
+                    decks.scenery.blit_structure(
+                        c,
+                        body,
+                        (dx, dy),
+                        lift,
+                        body_gain.unwrap_or([4096; 3]),
+                        255,
+                    );
                     decks.scenery.register_scenery(body, (dx, dy), lift);
                 } else {
                     if body.has_relief() {
-                        let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
+                        let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry))
+                            * crate::terrain::HALF_H;
                         decks.scenery.register_scenery(body, (dx, dy), lift);
                     }
                     match body_gain {
@@ -1684,7 +1833,16 @@ fn load_structure_anim_layers(
         let x = bounded_i32(section_ci(building_section, &format!("{key}X")), 0);
         let y = bounded_i32(section_ci(building_section, &format!("{key}Y")), 0);
         let Some(layer) = load_one_anim_layer(
-            lib, theater, unit_pal, art_ini, &name, x, y, palettes, shp_cache, frame_index,
+            lib,
+            theater,
+            unit_pal,
+            art_ini,
+            &name,
+            x,
+            y,
+            palettes,
+            shp_cache,
+            frame_index,
             frames,
         ) else {
             continue;
@@ -1856,9 +2014,7 @@ fn resolve_anim_art_config(art_ini: &Ini, active_name: &str) -> AnimArtConfig {
             new_theater_off = true;
         }
 
-        if flag_yes(section_ci(&section, "Shadow"))
-            || flag_yes(section_ci(&section, "HasShadow"))
-        {
+        if flag_yes(section_ci(&section, "Shadow")) || flag_yes(section_ci(&section, "HasShadow")) {
             has_shadow = true;
         } else if flag_no(section_ci(&section, "Shadow"))
             || flag_no(section_ci(&section, "HasShadow"))
@@ -2100,7 +2256,14 @@ fn mineral_pattern(id: u8, x: i32, y: i32, ramp: u8) -> Option<u8> {
     }
 }
 
-fn mineral_item(x: i32, y: i32, id: u8, data: u8, art: MineralArt, sheets: &[Vec<usize>]) -> DrawItem {
+fn mineral_item(
+    x: i32,
+    y: i32,
+    id: u8,
+    data: u8,
+    art: MineralArt,
+    sheets: &[Vec<usize>],
+) -> DrawItem {
     let sheet = &sheets[art.sheet];
     DrawItem {
         overlay: OverlayState::Cached,
@@ -2108,7 +2271,12 @@ fn mineral_item(x: i32, y: i32, id: u8, data: u8, art: MineralArt, sheets: &[Vec
         ry: f64::from(y),
         cell_rx: x,
         cell_ry: y,
-        depth: f64::from(x + y) + if is_gem_overlay(i32::from(id)) { 0.08 } else { 0.05 },
+        depth: f64::from(x + y)
+            + if is_gem_overlay(i32::from(id)) {
+                0.08
+            } else {
+                0.05
+            },
         shadow_start: 0,
         anchor: Anchor::Overlay,
         ore: true,
@@ -2730,7 +2898,10 @@ fn is_gem_overlay(id: i32) -> bool {
 }
 
 fn is_ore_overlay(id: i32) -> bool {
-    u8::try_from(id).ok().and_then(mineral_base_for_id).is_some()
+    u8::try_from(id)
+        .ok()
+        .and_then(mineral_base_for_id)
+        .is_some()
 }
 
 fn in_range(id: i32, range: (i32, i32)) -> bool {
@@ -2939,10 +3110,7 @@ mod tests {
 
     fn state_with_units(units: Vec<UnitDto>) -> BattleResponse {
         let mut state = state_at_tick(0, vec![]);
-        if let BattleResponse::State {
-            units: slot, ..
-        } = &mut state
-        {
+        if let BattleResponse::State { units: slot, .. } = &mut state {
             *slot = Box::new(units);
         }
         state
@@ -3241,8 +3409,16 @@ mod tests {
         assert!(without_ore > 0, "tree should still draw");
         let expected = c.pixels.clone();
         c.clear([40, 40, 40, 255]);
-        decor.draw(&mut c, &land, cam, &state_depleted(vec![[6, 3], [0, 0], [0, 0]]));
-        assert!(c.pixels == expected, "unordered depletion must draw the same world");
+        decor.draw(
+            &mut c,
+            &land,
+            cam,
+            &state_depleted(vec![[6, 3], [0, 0], [0, 0]]),
+        );
+        assert!(
+            c.pixels == expected,
+            "unordered depletion must draw the same world"
+        );
         c.clear([40, 40, 40, 255]);
         decor.draw(&mut c, &land, cam, &state_depleted(vec![[6, 3]]));
         assert_eq!(c.pixels.iter().filter(|&&b| b != 40).count(), with_ore);
@@ -3537,7 +3713,9 @@ mod tests {
         }
         assert!(decor.frames[wall.body].has_relief());
         for session in [None, Some(&BattleSession::new())] {
-            let frame = decor.live_frame(wall, session).expect("preview retains map wall");
+            let frame = decor
+                .live_frame(wall, session)
+                .expect("preview retains map wall");
             assert_eq!((frame.body, frame.shadow), (wall.body, wall.shadow));
         }
         assert_eq!(sample(0, 2), Some(rgba8(63, 0, 0)), "tree → iso pal");
@@ -4487,7 +4665,11 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         // Independent GALITE stays static; POSLAMP only appears when a unit lives.
         let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert_eq!(decor.lamps.items.len(), 1, "independent post stays map-static");
+        assert_eq!(
+            decor.lamps.items.len(),
+            1,
+            "independent post stays map-static"
+        );
         assert!(decor.lamp_recipes.contains_key("poslamp"));
 
         let cam = land.world(4, 4);
@@ -4537,8 +4719,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let (root, lib) = fixture_lib_with_lights();
         let land = bare_land("TEMPERATE", vec![]);
         // Non-neutral lit building is a battle unit — no static orphan.
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Americans,POSLAMP,256,3,3,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Americans,POSLAMP,256,3,3,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
             decor.lamps.items.is_empty(),
@@ -4664,7 +4845,8 @@ ActiveAnim=GAPOLE_A\n\
 
         // Distinct body colours so tick swaps are observable: frame i lights slot i.
         // A transparent body edge leaves the waving pixels distinguishable.
-        let mut rod=[0u8;16]; rod[14]=1;
+        let mut rod = [0u8; 16];
+        rod[14] = 1;
         let pole = raw_shp(4, 4, &[&rod]);
         write_bytes(&root.join("capole.shp"), &pole);
         write_bytes(&root.join("caglow.shp"), &pole);
@@ -4716,16 +4898,27 @@ ActiveAnim=GAPOLE_A\n\
     fn mirage_map_list_loads_terrain_without_a_static_instance() {
         let (root, lib) = fixture_lib();
         let land = bare_land("TEMPERATE", vec![]);
-        let map = Ini::parse(b"[General]\nDefaultMirageDisguises=TREE01, TREE01,MISSING\n").unwrap();
+        let map =
+            Ini::parse(b"[General]\nDefaultMirageDisguises=TREE01, TREE01,MISSING\n").unwrap();
         let decor = Decor::load(&lib, "ra2", &land, &map);
         assert!(decor.items.is_empty());
         assert_eq!(decor.disguises.len(), 1);
         let sprite = &decor.disguises["TREE01"];
         assert!(sprite.body < decor.frames.len());
         let mut canvas = Canvas::new();
-        let form = rera21_match::battle::TerrainImage { x: 2, y: 2, lift: 0, type_id: "TREE01" };
+        let form = rera21_match::battle::TerrainImage {
+            x: 2,
+            y: 2,
+            lift: 0,
+            type_id: "TREE01",
+        };
         assert!(decor.paint_disguise(&mut canvas, &land, Default::default(), form, (60, 50), 255));
-        assert!(canvas.pixels.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]));
+        assert!(
+            canvas
+                .pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel[..3] != [0; 3])
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4758,8 +4951,7 @@ ActiveAnim=GAPOLE_A\n\
     fn neutral_active_anim_loads_new_theater_sheet_not_body_flag() {
         let (root, lib) = fixture_lib_with_loop_anims();
         let land = bare_land("TEMPERATE", vec![]);
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,3,3,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,3,3,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert_eq!(decor.items.len(), 1);
         let item = &decor.items[0];
@@ -4771,7 +4963,11 @@ ActiveAnim=GAPOLE_A\n\
             "neutral building samples Ambient"
         );
         let layer = &decor.anim_layers[item.anims[0]];
-        assert_eq!(layer.bodies.len(), 4, "LoopEnd=4 yields four playable frames");
+        assert_eq!(
+            layer.bodies.len(),
+            4,
+            "LoopEnd=4 yields four playable frames"
+        );
         assert_eq!(layer.interval(3), 1);
         assert!(!layer.normal_light);
         // Body NewTheater=no must still draw; anim NewTheater=yes resolved ctwave.
@@ -4783,8 +4979,7 @@ ActiveAnim=GAPOLE_A\n\
     fn active_anim_advances_by_battle_tick_rate() {
         let (root, lib) = fixture_lib_with_loop_anims();
         let land = bare_land("TEMPERATE", vec![]);
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,2,2,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,2,2,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         let layer = &decor.anim_layers[decor.items[0].anims[0]];
         // The first step shows the first frame.
@@ -4818,8 +5013,7 @@ ActiveAnim=GAPOLE_A\n\
     fn active_anim_anchor_and_anim_palette_are_independent() {
         let (root, lib) = fixture_lib_with_loop_anims();
         let land = bare_land("TEMPERATE", vec![]);
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Neutral,CAGLOW,256,4,4,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,CAGLOW,256,4,4,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert_eq!(decor.items.len(), 1);
         let layer = &decor.anim_layers[decor.items[0].anims[0]];
@@ -4888,8 +5082,7 @@ ActiveAnim=GAPOLE_A\n\
         let (root, lib) = fixture_lib_with_loop_anims();
         let mut land = bare_land("TEMPERATE", vec![]);
         land.mark_site(3, 3, 1, 1);
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,3,3,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,3,3,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
             decor.items.is_empty() && decor.anim_layers.is_empty(),
@@ -4924,14 +5117,10 @@ ActiveAnimThree=CRANE_C\nActiveAnimThreeX=2\nActiveAnimThreeY=-4\n\
             p
         };
         write_bytes(&root.join("crane.shp"), &raw_shp(4, 4, &[&px]));
-        write_bytes(
-            &root.join("crane_c.shp"),
-            &raw_shp(4, 4, &[&px, &px2]),
-        );
+        write_bytes(&root.join("crane_c.shp"), &raw_shp(4, 4, &[&px, &px2]));
         let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
         let land = bare_land("TEMPERATE", vec![]);
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Neutral,CRANE,256,2,2,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,CRANE,256,2,2,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert_eq!(decor.items.len(), 1);
         assert_eq!(decor.items[0].anims.len(), 1);
@@ -4976,10 +5165,9 @@ UseNormalLight=yes\nShadow=no\n",
         write_bytes(&root.join("glowp_a.shp"), &raw_shp(4, 4, &[&px]));
         let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
         let land = bare_land("TEMPERATE", vec![]);
-        let map_ini = Ini::parse(
-            b"[Structures]\n0=Neutral,LAMPP,256,2,2,0\n1=Neutral,GLOWP,256,4,4,0\n",
-        )
-        .expect("ini");
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,LAMPP,256,2,2,0\n1=Neutral,GLOWP,256,4,4,0\n")
+                .expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert_eq!(decor.items.len(), 2);
         let lamp = decor
@@ -5009,10 +5197,7 @@ UseNormalLight=yes\nShadow=no\n",
 
         let (root, lib) = fixture_lib();
         // Gem (Tiberium), wall, tree, ore-tree, neutral hut.
-        let land = bare_land(
-            "TEMPERATE",
-            vec![(2, 2, 27, 0), (3, 3, 10, 0)],
-        );
+        let land = bare_land("TEMPERATE", vec![(2, 2, 27, 0), (3, 3, 10, 0)]);
         let map_ini = Ini::parse(
             b"[Terrain]\n4004=TREE01\n5005=ORETREE\n\
 [Structures]\n0=Neutral,CABHUT,256,6,6,0\n",
@@ -5030,7 +5215,11 @@ UseNormalLight=yes\nShadow=no\n",
         assert_eq!(mode_at(2, 2), Some(Mode::None), "Tiberium gem → None");
         assert_eq!(mode_at(3, 3), Some(Mode::Ambient), "wall → Ambient");
         assert_eq!(mode_at(4, 4), Some(Mode::Full), "terrain tree → Full");
-        assert_eq!(mode_at(5, 5), Some(Mode::None), "SpawnsTiberium tree → None");
+        assert_eq!(
+            mode_at(5, 5),
+            Some(Mode::None),
+            "SpawnsTiberium tree → None"
+        );
         assert_eq!(mode_at(6, 6), Some(Mode::Ambient), "building → Ambient");
         let _ = fs::remove_dir_all(&root);
     }
@@ -5041,8 +5230,7 @@ UseNormalLight=yes\nShadow=no\n",
         // (FrameLight must not double-tint additive glow).
         let (root, lib) = fixture_lib_with_lights();
         let land = bare_land("TEMPERATE", vec![]);
-        let map_ini =
-            Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,3,3,0\n").expect("ini");
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,3,3,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(decor.items.is_empty(), "pure lamp has no SHP body");
         assert_eq!(decor.lamps.items.len(), 1);
@@ -5061,7 +5249,10 @@ UseNormalLight=yes\nShadow=no\n",
             crate::lighting::FrameLight::new(None),
         );
         assert!(
-            lit_only.pixels.chunks_exact(4).all(|p| p == [50, 50, 50, 255]),
+            lit_only
+                .pixels
+                .chunks_exact(4)
+                .all(|p| p == [50, 50, 50, 255]),
             "draw_lit must leave the lamp layer for draw_lights"
         );
 
@@ -5069,7 +5260,10 @@ UseNormalLight=yes\nShadow=no\n",
         via_draw.clear(bg);
         decor.draw(&mut via_draw, &land, cam, &state);
         assert!(
-            via_draw.pixels.chunks_exact(4).any(|p| p != [50, 50, 50, 255]),
+            via_draw
+                .pixels
+                .chunks_exact(4)
+                .any(|p| p != [50, 50, 50, 255]),
             "draw must still paint ground lamps when items are empty"
         );
 
@@ -5174,8 +5368,7 @@ UseNormalLight=yes\nShadow=no\n",
         let over_tex = decor.lamp_recipes["poslamp"].tex;
         let base_tex = decor_base.lamp_recipes["poslamp"].tex;
         assert_ne!(
-            decor.lamps.textures[over_tex].pixels,
-            decor_base.lamps.textures[base_tex].pixels,
+            decor.lamps.textures[over_tex].pixels, decor_base.lamps.textures[base_tex].pixels,
             "map tint must merge into the prebake sheet"
         );
         let cam = land.world(5, 5);
@@ -5205,13 +5398,17 @@ UseNormalLight=yes\nShadow=no\n",
         }
         rules.push_str("24=HIBRDG\n[HIBRDG]\nImage=HIBRDG\n");
         write_bytes(&root.join("rules.ini"), rules.as_bytes());
-        write_bytes(&root.join("art.ini"), b"[HIBRDG]\nImage=HIBRDG\nTheater=yes\nShadow=no\n");
+        write_bytes(
+            &root.join("art.ini"),
+            b"[HIBRDG]\nImage=HIBRDG\nTheater=yes\nShadow=no\n",
+        );
         let px = [1u8; 16];
         write_bytes(&root.join("hibrdg.tem"), &raw_shp(4, 4, &[&px[..]; 9]));
         let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
-        let land = bare_land("TEMPERATE", vec![
-            (3, 3, 24, 0), (4, 3, 24, 8), (6, 3, 24, 7), (7, 3, 24, 0),
-        ]);
+        let land = bare_land(
+            "TEMPERATE",
+            vec![(3, 3, 24, 0), (4, 3, 24, 8), (6, 3, 24, 7), (7, 3, 24, 0)],
+        );
         let req = serde_json::from_value(serde_json::json!({
             "profileId": "ra2", "width": 8, "height": 8, "blocked": [],
             "rules": {
@@ -5228,13 +5425,28 @@ UseNormalLight=yes\nShadow=no\n",
                 {"id":2, "side":1, "kind":1, "x":7, "y":7, "hp":300},
                 {"id":3, "side":3, "kind":2, "x":1, "y":3, "hp":800}
             ]
-        })).unwrap();
+        }))
+        .unwrap();
         let mut session = BattleSession::new();
-        let state = session.start_native(req, NativeOpening {
-            playable: vec![true; 64], ground_levels: vec![0; 64], facings: &HashMap::new(),
-            terrain: vec![], ramps: vec![], terrain_objects: vec![], smudges: vec![], bridges: vec![],
-            overlays: land.map.overlays.iter().map(|o| (o.rx, o.ry, o.id.into(), o.data)).collect(),
-        });
+        let state = session.start_native(
+            req,
+            NativeOpening {
+                playable: vec![true; 64],
+                ground_levels: vec![0; 64],
+                facings: &HashMap::new(),
+                terrain: vec![],
+                ramps: vec![],
+                terrain_objects: vec![],
+                smudges: vec![],
+                bridges: vec![],
+                overlays: land
+                    .map
+                    .overlays
+                    .iter()
+                    .map(|o| (o.rx, o.ry, o.id.into(), o.data))
+                    .collect(),
+            },
+        );
         assert!(matches!(state, BattleResponse::State { .. }), "{state:?}");
         assert!(session.bridge_gaps().eq([(5, 3, 24, 0)]));
         let decor = Decor::load_with_session(&lib, "ra2", &land, &Ini::default(), Some(&session));
@@ -5252,10 +5464,18 @@ UseNormalLight=yes\nShadow=no\n",
         };
         assert!(!visible(None, &state));
         assert!(!visible(Some(&session), &state));
-        let order = session.contextual_order(&[1], 3).expect("engineer can repair the span");
-        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        let order = session
+            .contextual_order(&[1], 3)
+            .expect("engineer can repair the span");
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
         assert_eq!(session.drain_bridge_repairs().count(), 0);
-        let state = session.dispatch(Request::Step { ticks: 1, selected: vec![] });
+        let state = session.dispatch(Request::Step {
+            ticks: 1,
+            selected: vec![],
+        });
         assert_eq!(session.bridge_overlay(5, 3), Some((24, 0, true)));
         assert!(visible(Some(&session), &state));
         assert!(!visible(None, &state));
@@ -5393,7 +5613,10 @@ UseNormalLight=yes\nShadow=no\n",
         );
         let (sx, sy) = (ORIGIN_X, ORIGIN_Y - 16);
         let (lx, ly) = land.world(4, 4);
-        assert_eq!(pixel_at(&c, ORIGIN_X + lx - cam.0, ORIGIN_Y + ly - cam.1), rgba8(63, 0, 0));
+        assert_eq!(
+            pixel_at(&c, ORIGIN_X + lx - cam.0, ORIGIN_Y + ly - cam.1),
+            rgba8(63, 0, 0)
+        );
         assert_eq!(pixel_at(&c, sx, sy), ground);
         assert!(!decks.paint_before(&mut c, ORIGIN_Y, Some((sx, sy))));
         let vehicle = Image::new(1, 1, vec![30, 60, 90, 255]);
@@ -5496,8 +5719,7 @@ UseNormalLight=yes\nShadow=no\n",
         let fo = decor_over.alphas.items[0].frame;
         let fb = decor_base.alphas.items[0].frame;
         assert_ne!(
-            decor_over.alphas.frames[fo].pixels,
-            decor_base.alphas.frames[fb].pixels,
+            decor_over.alphas.frames[fo].pixels, decor_base.alphas.frames[fb].pixels,
             "map AlphaImage override must bake a different sheet"
         );
 
@@ -5578,7 +5800,10 @@ UseNormalLight=yes\nShadow=no\n",
         let mut again = Canvas::new();
         again.clear(bg);
         decor.draw_lights(&mut again, &land, cam, Some(&built));
-        assert_eq!(again.pixels, after.pixels, "must not double-stack AlphaImage");
+        assert_eq!(
+            again.pixels, after.pixels,
+            "must not double-stack AlphaImage"
+        );
 
         let wrecked = state_with_units(vec![base_unit(9, 4, 4, 0, "ALPHUT")]);
         let mut dead = Canvas::new();

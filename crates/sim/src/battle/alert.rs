@@ -32,20 +32,28 @@ impl Battle {
     }
 
     /// Set the mission rate independently of Guard, Attack and weapon reload.
-    pub fn configure_ground_hunt(
-        &mut self, rate: u32, reset: u32, placements: &[(u32, u8)],
-    ) {
+    pub fn configure_ground_hunt(&mut self, rate: u32, reset: u32, placements: &[(u32, u8)]) {
         // Formation ids reflect placement priority, not mission visitation.
         // Preserve the authored interleaving of vehicles and foot soldiers
         // only if the ordinary id pass would visit them out of order.
         let mobile = placements.iter().map(|&(id, _)| id).filter(|&id| {
             self.index_of(id).is_some_and(|i| {
-                self.agents[i].motion.jet != 0 || self.is_ground_drive(i) || self.is_walking_infantry(i)
+                self.agents[i].motion.jet != 0
+                    || self.is_ground_drive(i)
+                    || self.is_walking_infantry(i)
             })
         });
-        let placement = if mobile.clone().is_sorted() { Vec::new() } else { mobile.collect() };
+        let placement = if mobile.clone().is_sorted() {
+            Vec::new()
+        } else {
+            mobile.collect()
+        };
         self.set_approach_reset(reset);
-        self.ground_hunt = Some(GroundHunt { rate, placement, dispatched: Vec::new() });
+        self.ground_hunt = Some(GroundHunt {
+            rate,
+            placement,
+            dispatched: Vec::new(),
+        });
     }
 
     pub(super) fn timed_jet_hunter(&self, i: usize) -> bool {
@@ -61,24 +69,35 @@ impl Battle {
         let a = &self.agents[i];
         // Skirmish has no campaign hunt pass. Its mobile units must continue
         // to visit Hunt after berserk clears. Engineers have a capture search.
-        a.hunting && !a.special.engineer && a.mobility != super::MOBILITY_FLY
+        a.hunting
+            && !a.special.engineer
+            && a.mobility != super::MOBILITY_FLY
             && !self.timed_jet_hunter(i)
-            && (!self.campaign || self.is_berserk(self.units[i].id)
+            && (!self.campaign
+                || self.is_berserk(self.units[i].id)
                 || (self.ground_hunt.is_some() && a.spec.is_some() && self.is_ground_drive(i)))
     }
 
     /// The active mission owns the object's turn in the scenario sequence.
     /// Changing from Guard to Capture must not move it behind the other guards.
     fn visit_placed_mobile(&mut self, explored: &dyn Fn(u8, i32, i32) -> bool) {
-        let Some(config) = &mut self.ground_hunt else { return };
+        let Some(config) = &mut self.ground_hunt else {
+            return;
+        };
         config.dispatched.clear();
-        if config.placement.is_empty() { return; }
+        if config.placement.is_empty() {
+            return;
+        }
         let mut ids = core::mem::take(&mut config.placement);
         let mut dispatched = core::mem::take(&mut config.dispatched);
         dispatched.resize(self.units.len(), false);
         ids.retain(|&id| {
-            let Some(i) = self.index_of(id) else { return false };
-            if self.units[i].hp <= 0 || dispatched[i] { return false; }
+            let Some(i) = self.index_of(id) else {
+                return false;
+            };
+            if self.units[i].hp <= 0 || dispatched[i] {
+                return false;
+            }
             if self.agents[i].worker {
                 self.visit_placed_miner_guard(i);
             } else {
@@ -104,7 +123,8 @@ impl Battle {
                 continue;
             };
             let u = self.units[i];
-            if u.hp <= 0 || u.kind == KIND_BASE || (!self.campaign && u.side != super::SIDE_NEUTRAL) {
+            if u.hp <= 0 || u.kind == KIND_BASE || (!self.campaign && u.side != super::SIDE_NEUTRAL)
+            {
                 continue;
             }
             self.agents[i].sleeping = true;
@@ -123,7 +143,8 @@ impl Battle {
                 continue;
             };
             let u = self.units[i];
-            if u.hp <= 0 || u.kind == KIND_BASE || (!self.campaign && u.side != super::SIDE_NEUTRAL) {
+            if u.hp <= 0 || u.kind == KIND_BASE || (!self.campaign && u.side != super::SIDE_NEUTRAL)
+            {
                 continue;
             }
             if !self.agents[i].sleeping {
@@ -177,8 +198,11 @@ impl Battle {
 
     pub fn hunt_after_control(&mut self, id: u32) {
         let Some(i) = self.index_of(id) else { return };
-        if !self.computer_controlled(i) || self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE
-            || self.agents[i].worker || !self.has_weapon(i)
+        if !self.computer_controlled(i)
+            || self.units[i].hp <= 0
+            || self.units[i].kind == KIND_BASE
+            || self.agents[i].worker
+            || !self.has_weapon(i)
         {
             return;
         }
@@ -259,7 +283,9 @@ impl Battle {
 
     pub(super) fn visit_hunt(&mut self, ui: usize) {
         let a = &self.agents[ui];
-        if a.sleeping || a.worker || self.tick < a.scan.visit
+        if a.sleeping
+            || a.worker
+            || self.tick < a.scan.visit
             || !matches!(a.order, Order::Attack { .. } | Order::Idle)
         {
             return;
@@ -269,10 +295,14 @@ impl Battle {
             self.rotor_hunt_ticks
         } else {
             self.ground_hunt.as_ref().map(|config| config.rate)
-        }.or(self.abilities.globals.hunt_ticks).unwrap_or(HUNT_RETRY_PERIOD);
+        }
+        .or(self.abilities.globals.hunt_ticks)
+        .unwrap_or(HUNT_RETRY_PERIOD);
         // Refresh the search deadline even when retaining a live contact.
         // The next mission interval is drawn only after the approach visit.
-        self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
+        self.agents[ui]
+            .scan
+            .schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
         let held = match self.agents[ui].order {
             Order::Attack { target } => self.index_of(target).filter(|&ti| {
                 self.units[ti].hp > 0
@@ -292,7 +322,8 @@ impl Battle {
             // surface vehicle reserves a firing cell during the mission visit.
             if !flying {
                 self.ensure_occupancy();
-                self.agents[ui].firing_goal = self.hunt_approach(ui, ti, previous, self.approach_reset);
+                self.agents[ui].firing_goal =
+                    self.hunt_approach(ui, ti, previous, self.approach_reset);
             }
         } else {
             self.agents[ui].order = Order::Idle;
@@ -387,10 +418,15 @@ mod tests {
     #[test]
     fn a_hunter_rearms_after_its_search_and_before_the_next_object() {
         use crate::battle::KIND_TANK;
-        let mut b = Battle::new(9, 9, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 1, 4),
-            u(2, SIDE_ENEMY, KIND_TANK, 2, 4),
-        ], open_map(9, 9));
+        let mut b = Battle::new(
+            9,
+            9,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 4),
+                u(2, SIDE_ENEMY, KIND_TANK, 2, 4),
+            ],
+            open_map(9, 9),
+        );
         b.seed_scenario(3);
         assert!(b.configure(1, gun(4, 10)));
         b.agents[0].hunting = true;
@@ -411,15 +447,22 @@ mod tests {
     #[test]
     fn berserk_hunt_scores_both_weapons_and_keeps_only_an_eligible_contact() {
         use crate::battle::{KIND_TANK, ThreatGlobals};
-        let mut b = Battle::new(9, 9, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 1, 4),
-            u(2, SIDE_ENEMY, KIND_TANK, 4, 4),
-            u(3, SIDE_ENEMY, KIND_TANK, 4, 5),
-            u(4, SIDE_ENEMY, KIND_TANK, 5, 4),
-        ], open_map(9, 9));
+        let mut b = Battle::new(
+            9,
+            9,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 4),
+                u(2, SIDE_ENEMY, KIND_TANK, 4, 4),
+                u(3, SIDE_ENEMY, KIND_TANK, 4, 5),
+                u(4, SIDE_ENEMY, KIND_TANK, 5, 4),
+            ],
+            open_map(9, 9),
+        );
         for id in 1..=4 {
             let mut spec = gun(5, 6);
-            if id == 4 { spec.verses = [100; 11]; }
+            if id == 4 {
+                spec.verses = [100; 11];
+            }
             assert!(b.configure(id, spec));
         }
         b.abilities.globals.threat = ThreatGlobals {
@@ -448,12 +491,21 @@ mod tests {
     fn recovering_skirmish_hunter_drops_friendly_contact_and_seeks_a_hostile_seat() {
         use crate::battle::KIND_TANK;
         for kind in [KIND_TANK, KIND_INFANTRY] {
-            let mut b = Battle::new(7, 3, vec![
-                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
-                u(2, SIDE_ENEMY, KIND_TANK, 4, 1),
-                u(3, 4, kind, 5, 1),
-            ], open_map(7, 3));
-            assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, false), (4, 2, true)]));
+            let mut b = Battle::new(
+                7,
+                3,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                    u(2, SIDE_ENEMY, KIND_TANK, 4, 1),
+                    u(3, 4, kind, 5, 1),
+                ],
+                open_map(7, 3),
+            );
+            assert!(b.set_skirmish_seats([
+                (SIDE_PLAYER, 1, false),
+                (SIDE_ENEMY, 2, false),
+                (4, 2, true)
+            ]));
             for id in 1..=3 {
                 assert!(b.configure(id, gun(5, 6)));
             }
@@ -472,11 +524,16 @@ mod tests {
     #[test]
     fn skirmish_sleep_keeps_parked_targets_stationary_but_vulnerable() {
         use crate::battle::{KIND_TANK, SIDE_NEUTRAL};
-        let mut b = Battle::new(10, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_NEUTRAL, KIND_TANK, 1, 0),
-            u(3, SIDE_ENEMY, KIND_TANK, 9, 0),
-        ], open_map(10, 1));
+        let mut b = Battle::new(
+            10,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_NEUTRAL, KIND_TANK, 1, 0),
+                u(3, SIDE_ENEMY, KIND_TANK, 9, 0),
+            ],
+            open_map(10, 1),
+        );
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
         b.scenario_sleep(&[1, 2, 3]);
         assert!(!b.agents[0].sleeping && b.agents[1].sleeping && !b.agents[2].sleeping);

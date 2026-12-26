@@ -290,7 +290,10 @@ impl Hud {
                     (id.to_string(), format!("{id}_desc"))
                 };
                 let (fallback, detail) = if command == Command::MergeWaypoint {
-                    ("合并路径点", "路径点模式中将鼠标停在另一队的节点上，按键接入后续路线。")
+                    (
+                        "合并路径点",
+                        "路径点模式中将鼠标停在另一队的节点上，按键接入后续路线。",
+                    )
                 } else {
                     (fallback.as_str(), "")
                 };

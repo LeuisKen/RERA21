@@ -3,8 +3,8 @@
 //! Spawner examples keep their placeholder damage.
 
 use super::{
-    SectionIndex, Weapon, WingRules, clamp_name, eq_key, parse_bool,
-    parse_u16_clamped, resolve_weapon,
+    SectionIndex, Weapon, WingRules, clamp_name, eq_key, parse_bool, parse_u16_clamped,
+    resolve_weapon,
 };
 
 /// Primary weapon is a wing launcher (matches sim `WING_PRIMARY`).
@@ -53,7 +53,10 @@ fn is_marked_spawned_non_missile(lookup: &SectionIndex<'_>, spawn_id: &str) -> b
 }
 
 fn berth_count(lookup: &SectionIndex<'_>, host: &str) -> u16 {
-    lookup.value(host, "SpawnsNumber").and_then(parse_u16_clamped).unwrap_or_default()
+    lookup
+        .value(host, "SpawnsNumber")
+        .and_then(parse_u16_clamped)
+        .unwrap_or_default()
 }
 
 fn spawner_weapon(lookup: &SectionIndex<'_>, weapon_name: &str) -> bool {
@@ -111,7 +114,12 @@ pub(super) fn overlay_wing_launcher(
     }
 }
 
-fn strike_team(lookup: &SectionIndex<'_>, host: &str, primary: bool, secondary: bool) -> Option<WingRules> {
+fn strike_team(
+    lookup: &SectionIndex<'_>,
+    host: &str,
+    primary: bool,
+    secondary: bool,
+) -> Option<WingRules> {
     let field = |key| lookup.value(host, key).and_then(parse_u16_clamped);
     let count = field("AirstrikeTeam")?;
     let aircraft = clamp_name(lookup.value(host, "AirstrikeTeamType")?.trim());
@@ -119,7 +127,8 @@ fn strike_team(lookup: &SectionIndex<'_>, host: &str, primary: bool, secondary: 
         return None;
     }
     let flare = |slot| {
-        lookup.value(host, slot)
+        lookup
+            .value(host, slot)
             .and_then(|w| lookup.value(w.trim(), "Warhead"))
             .and_then(|wh| lookup.value(wh.trim(), "Airstrike"))
             .is_some_and(|v| parse_bool(v, false))
@@ -127,20 +136,33 @@ fn strike_team(lookup: &SectionIndex<'_>, host: &str, primary: bool, secondary: 
     let slots = if primary && flare("Primary") {
         WING_PRIMARY
     } else if secondary && flare("Secondary") {
-        if primary { WING_SECONDARY } else { WING_PRIMARY }
+        if primary {
+            WING_SECONDARY
+        } else {
+            WING_PRIMARY
+        }
     } else {
         return None;
     };
     let reload = field("AirstrikeRechargeTime").unwrap_or_default();
-    let elite = lookup.value(host, "EliteAirstrikeTeamType").map(str::trim)
-        .filter(|id| is_valid_wing_aircraft(lookup, id)).unwrap_or(&aircraft);
+    let elite = lookup
+        .value(host, "EliteAirstrikeTeamType")
+        .map(str::trim)
+        .filter(|id| is_valid_wing_aircraft(lookup, id))
+        .unwrap_or(&aircraft);
     Some(WingRules {
         strike: Some(super::StrikeTeam {
             elite_count: field("EliteAirstrikeTeam").unwrap_or(count),
             elite_aircraft: elite.to_owned(),
             elite_recharge: field("EliteAirstrikeRechargeTime").unwrap_or(reload),
         }),
-        slots, count, aircraft, reload, ammo: 0, regen: 0, alternate: false,
+        slots,
+        count,
+        aircraft,
+        reload,
+        ammo: 0,
+        regen: 0,
+        alternate: false,
     })
 }
 
@@ -185,7 +207,9 @@ pub(super) fn parse_wing(
 
     // SpawnsNumber = hangar berths on the host; Ammo = bombs per craft (aircraft section).
     let count = berth_count(lookup, section);
-    let ammo = parse_u16_clamped(lookup.value(&aircraft, "Ammo").unwrap_or("")).unwrap_or(1).max(1);
+    let ammo = parse_u16_clamped(lookup.value(&aircraft, "Ammo").unwrap_or(""))
+        .unwrap_or(1)
+        .max(1);
     let reload =
         parse_u16_clamped(lookup.value(section, "SpawnReloadRate").unwrap_or("")).unwrap_or(0);
     let regen =
@@ -249,20 +273,35 @@ mod tests {
     #[test]
     fn airstrike_flare_calls_the_declared_team_without_replacing_the_primary_gun() {
         let mut sections = sections(&[
-            ("InfantryTypes", &[("0","Scout")]),
-            ("AircraftTypes", &[("0","Fighter")]),
-            ("Scout", &[("Primary","Gun"),("Secondary","Spot"),("AirstrikeTeam","2"),
-                ("AirstrikeTeamType","Fighter"),("EliteAirstrikeTeam","4"),
-                ("AirstrikeRechargeTime","100"),("EliteAirstrikeRechargeTime","50")]),
-            ("Gun", &[("Damage","20"),("Range","5"),("ROF","10")]),
-            ("Spot", &[("Damage","1"),("Range","10"),("Warhead","Marker")]),
-            ("Marker", &[("Airstrike","yes")]),
-            ("Fighter", &[("Spawned","yes"),("Primary","Gun")]),
+            ("InfantryTypes", &[("0", "Scout")]),
+            ("AircraftTypes", &[("0", "Fighter")]),
+            (
+                "Scout",
+                &[
+                    ("Primary", "Gun"),
+                    ("Secondary", "Spot"),
+                    ("AirstrikeTeam", "2"),
+                    ("AirstrikeTeamType", "Fighter"),
+                    ("EliteAirstrikeTeam", "4"),
+                    ("AirstrikeRechargeTime", "100"),
+                    ("EliteAirstrikeRechargeTime", "50"),
+                ],
+            ),
+            ("Gun", &[("Damage", "20"), ("Range", "5"), ("ROF", "10")]),
+            (
+                "Spot",
+                &[("Damage", "1"), ("Range", "10"), ("Warhead", "Marker")],
+            ),
+            ("Marker", &[("Airstrike", "yes")]),
+            ("Fighter", &[("Spawned", "yes"), ("Primary", "Gun")]),
         ]);
         let r = Rules::new(&sections);
         let scout = r.get("Scout").unwrap();
         let wing = scout.wing.as_ref().unwrap();
-        assert_eq!((wing.slots, wing.count, wing.reload), (WING_SECONDARY, 2, 100));
+        assert_eq!(
+            (wing.slots, wing.count, wing.reload),
+            (WING_SECONDARY, 2, 100)
+        );
         assert_eq!(scout.primary.as_ref().unwrap().damage, 20);
         let e = wing.strike.as_ref().unwrap();
         assert_eq!((e.elite_count, e.elite_recharge), (4, 50));
@@ -544,7 +583,10 @@ mod tests {
                 ("AircraftTypes", &[("0", "Plane")]),
                 ("Host", &host),
                 ("Plane", &[("Spawned", "yes"), ("Primary", "Payload")]),
-                ("Launch", &[("Damage", "1"), ("Range", "8"), ("Spawner", "yes")]),
+                (
+                    "Launch",
+                    &[("Damage", "1"), ("Range", "8"), ("Spawner", "yes")],
+                ),
                 ("Payload", &[("Damage", "20"), ("Range", "2")]),
             ]);
             let rules = Rules::new(&ini);

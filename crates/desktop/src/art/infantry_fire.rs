@@ -22,7 +22,8 @@ impl Strip {
         let frame = usize::from(stage);
         let seq = self.seq;
         let face = self.locked.map(shp_facing_to_map).unwrap_or(facing);
-        (frame < seq.frames).then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
+        (frame < seq.frames)
+            .then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
     }
 }
 
@@ -76,7 +77,14 @@ impl Sheet {
         };
         // The scalar on the image is the delay before release. The identically
         // named entry on its Sequence section is a directional strip of body frames.
-        let delay = |key| rules.get(tid, key).or_else(|| art.get(image, key))?.trim().parse::<u32>().ok();
+        let delay = |key| {
+            rules
+                .get(tid, key)
+                .or_else(|| art.get(image, key))?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        };
         Self {
             tid: tid.to_owned(),
             standing: read("FireUp"),
@@ -115,13 +123,30 @@ impl Sheet {
     }
 
     pub(super) fn flight_frame(&self, facing: u8, moving: bool, frame: u32) -> Option<usize> {
-        let strip = if moving { self.fly.or(self.hover) } else { self.hover.or(self.fly) }?;
+        let strip = if moving {
+            self.fly.or(self.hover)
+        } else {
+            self.hover.or(self.fly)
+        }?;
         let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
         let seq = strip.seq;
-        Some(sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame as usize, 0))
+        Some(sequence_frame(
+            seq.start,
+            seq.frames,
+            seq.facing_mult,
+            face,
+            frame as usize,
+            0,
+        ))
     }
 
-    fn water_frame(&self, facing: u8, walk: u32, sentry: Option<(u8, u32)>, still: u32) -> Option<usize> {
+    fn water_frame(
+        &self,
+        facing: u8,
+        walk: u32,
+        sentry: Option<(u8, u32)>,
+        still: u32,
+    ) -> Option<usize> {
         let sample = |strip: Strip, frame: usize| {
             let s = strip.seq;
             let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
@@ -153,9 +178,13 @@ impl Sheet {
         {
             return Some(sample(transition, age as usize));
         }
-        if !prone { return None; }
+        if !prone {
+            return None;
+        }
         let elapsed = age.saturating_sub(self.down.map_or(0, |s| s.seq.frames as u32));
-        if walk != 0 && let Some(strip) = self.crawl {
+        if walk != 0
+            && let Some(strip) = self.crawl
+        {
             // Both a new movement and completing Down start a fresh crawl.
             return Some(sample(strip, elapsed.min(walk - 1) as usize));
         }
@@ -176,17 +205,28 @@ impl Sheet {
     }
 
     fn ground_frame(
-        &self, facing: u8, (stage, slot, prone): (u16, u8, bool), stance: Option<InfantryStance>,
+        &self,
+        facing: u8,
+        (stage, slot, prone): (u16, u8, bool),
+        stance: Option<InfantryStance>,
     ) -> Option<usize> {
         if let Some(stance) = stance {
-            if self.transitioning(stance) { return None; }
-            if stance.deployed { return self.braced?.stage(facing, stage); }
+            if self.transitioning(stance) {
+                return None;
+            }
+            if stance.deployed {
+                return self.braced?.stage(facing, stage);
+            }
         }
         self.ground_strip(slot, prone)?.stage(facing, stage)
     }
 
     fn released(
-        self: &Rc<Self>, shot: &ShotDto, deployed: bool, wet: bool, release: Option<(u16, u8, bool)>,
+        self: &Rc<Self>,
+        shot: &ShotDto,
+        deployed: bool,
+        wet: bool,
+        release: Option<(u16, u8, bool)>,
     ) -> Option<Playback> {
         let secondary = shot.slot == 1;
         let flying = !deployed && shot.source_air_height > 0;
@@ -206,7 +246,11 @@ impl Sheet {
             self.ground_strip(shot.slot, false)?
         };
         let first = strip.stage(crate::motion::map_facing_from_yaw32(shot.yaw32), 0)?;
-        let pace = if deployed || fire_fly || action.is_some() { 1 } else { TICKS_PER_FRAME };
+        let pace = if deployed || fire_fly || action.is_some() {
+            1
+        } else {
+            TICKS_PER_FRAME
+        };
         let ticks = (strip.seq.frames as u32).saturating_mul(pace);
         // A live action already includes the release delay. Earlier shots in
         // a multi-step batch only carry the shot tick and source weapon.
@@ -250,7 +294,10 @@ impl Playback {
         if let Some(stance) = stance {
             // A transition can hide firing frames while the action clock
             // continues. A later stance change cancels the remaining frames.
-            if stance.deployed != self.deployed || stance.elapsed < age || self.sheet.transitioning(stance) {
+            if stance.deployed != self.deployed
+                || stance.elapsed < age
+                || self.sheet.transitioning(stance)
+            {
                 return None;
             }
         } else if self.deployed {
@@ -279,7 +326,11 @@ pub(super) struct Tracks(HashMap<u32, Playback>);
 
 impl Tracks {
     fn note(
-        &mut self, sheet: &Rc<Sheet>, shot: &ShotDto, deployed: bool, wet: bool,
+        &mut self,
+        sheet: &Rc<Sheet>,
+        shot: &ShotDto,
+        deployed: bool,
+        wet: bool,
         release: Option<(u16, u8, bool)>,
     ) {
         if shot.from == 0
@@ -321,7 +372,12 @@ impl Art {
     }
 
     pub(crate) fn worker_frame(
-        &mut self, lib: &Library, tid: &str, facing: u8, walk: u32, (carrying, age): (bool, u32),
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        facing: u8,
+        walk: u32,
+        (carrying, age): (bool, u32),
     ) -> Option<usize> {
         let sheet = self.infantry_fire_sheet(lib, tid)?;
         let (strip, phase) = if carrying {
@@ -331,17 +387,29 @@ impl Art {
         };
         let seq = strip.seq;
         let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
-        Some(sequence_frame(seq.start, seq.frames, seq.facing_mult, face, phase as usize % seq.frames, 0))
+        Some(sequence_frame(
+            seq.start,
+            seq.frames,
+            seq.facing_mult,
+            face,
+            phase as usize % seq.frames,
+            0,
+        ))
     }
 
     pub(crate) fn infantry_cheer_frame(
-        &mut self,lib:&Library,tid:&str,facing:u8,age:u32
-    )->Option<usize>{
-        let strip=self.infantry_fire_sheet(lib,tid)?.cheer?;
-        let face=strip.locked.map(shp_facing_to_map).unwrap_or(facing);
-        let seq=strip.seq;
-        let frame=(age/TICKS_PER_FRAME) as usize;
-        (frame<seq.frames).then(||sequence_frame(seq.start,seq.frames,seq.facing_mult,face,frame,0))
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        facing: u8,
+        age: u32,
+    ) -> Option<usize> {
+        let strip = self.infantry_fire_sheet(lib, tid)?.cheer?;
+        let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+        let seq = strip.seq;
+        let frame = (age / TICKS_PER_FRAME) as usize;
+        (frame < seq.frames)
+            .then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
     }
 
     pub(crate) fn infantry_windup_frame(
@@ -360,9 +428,15 @@ impl Art {
     }
 
     pub(crate) fn infantry_flight_frame(
-        &mut self, lib: &Library, tid: &str, facing: u8, moving: bool, phase: u32,
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        facing: u8,
+        moving: bool,
+        phase: u32,
     ) -> Option<usize> {
-        self.infantry_fire_sheet(lib, tid)?.flight_frame(facing, moving, phase)
+        self.infantry_fire_sheet(lib, tid)?
+            .flight_frame(facing, moving, phase)
     }
 
     pub(crate) fn expire_infantry_fire(&mut self, now: u32, units: &[UnitDto]) {
@@ -387,7 +461,9 @@ impl Art {
     }
 
     pub(super) fn flying_fire_frame(&self, id: u32, now: u32, tid: &str) -> Option<usize> {
-        self.infantry_fire.0.get(&id)
+        self.infantry_fire
+            .0
+            .get(&id)
             .filter(|play| play.flying && play.sheet.tid.eq_ignore_ascii_case(tid.trim()))?
             .body(now, None)
     }
@@ -405,19 +481,38 @@ impl Art {
         animation: rera21_match::battle::VehicleAnimation,
     ) -> Option<(&Image, i32, i32)> {
         if pose.kind == KIND_INFANTRY {
-            if let Some(body) = windup.or_else(|| {
-                if pose.frame != 0 { return None; }
-                self.infantry_fire.0.get(&id)
-                    .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
-                    .filter(|play| posture.is_none_or(|(_, age)| now.saturating_sub(play.tick) <= age))
-                    .and_then(|play| play.body(now, pose.stance))
-            }).or_else(|| {
-                let action = posture?;
-                self.infantry_fire_sheet(lib, tid)?.posture_frame(pose.facing, pose.frame, action)
-            }).or_else(|| {
-                let (sentry, still) = water?;
-                self.infantry_fire_sheet(lib, tid)?.water_frame(pose.facing, pose.frame, sentry, still)
-            }) {
+            if let Some(body) = windup
+                .or_else(|| {
+                    if pose.frame != 0 {
+                        return None;
+                    }
+                    self.infantry_fire
+                        .0
+                        .get(&id)
+                        .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
+                        .filter(|play| {
+                            posture.is_none_or(|(_, age)| now.saturating_sub(play.tick) <= age)
+                        })
+                        .and_then(|play| play.body(now, pose.stance))
+                })
+                .or_else(|| {
+                    let action = posture?;
+                    self.infantry_fire_sheet(lib, tid)?.posture_frame(
+                        pose.facing,
+                        pose.frame,
+                        action,
+                    )
+                })
+                .or_else(|| {
+                    let (sentry, still) = water?;
+                    self.infantry_fire_sheet(lib, tid)?.water_frame(
+                        pose.facing,
+                        pose.frame,
+                        sentry,
+                        still,
+                    )
+                })
+            {
                 // Different actors and repeated draws share the same SHP frame.
                 self.key_buf.clear();
                 self.key_buf.push_str(tid.trim());
@@ -436,9 +531,18 @@ mod tests {
 
     #[test]
     fn swimming_uses_distinct_directional_and_stationary_actions() {
-        let art = Ini::parse(b"[Unit]\nSequence=Body\n[Body]\nTread=8,4,4\nSwim=40,6,6\nWetIdle2=88,3,0,E\n").unwrap();
-        let sheet = Sheet::read(&Ini::default(), &art, "Unit", "Unit", 91,
-            super::super::infantry_sequence(&art, "Unit", 91));
+        let art = Ini::parse(
+            b"[Unit]\nSequence=Body\n[Body]\nTread=8,4,4\nSwim=40,6,6\nWetIdle2=88,3,0,E\n",
+        )
+        .unwrap();
+        let sheet = Sheet::read(
+            &Ini::default(),
+            &art,
+            "Unit",
+            "Unit",
+            91,
+            super::super::infantry_sequence(&art, "Unit", 91),
+        );
         assert_eq!(sheet.water_frame(0, 0, None, 3), Some(37));
         assert_eq!(sheet.water_frame(2, 3, None, 0), Some(72));
         assert_eq!(sheet.water_frame(0, 0, Some((2, 4)), 0), Some(89));
@@ -564,7 +668,12 @@ mod tests {
         assert_eq!(sheet.fire_fly_frame(7, 6), None);
         // Merely sharing the artwork does not give a foot soldier this action.
         let foot = Rc::new(Sheet::read(&Ini::default(), &art, "Unit", "Suit", 88, seqs));
-        assert_eq!(foot.released(&shot(), false, false, None).unwrap().body(90_000, None), Some(9));
+        assert_eq!(
+            foot.released(&shot(), false, false, None)
+                .unwrap()
+                .body(90_000, None),
+            Some(9)
+        );
     }
 
     #[test]
@@ -590,9 +699,14 @@ mod tests {
             b"[Sprite]\nSequence=Actions\nFireUp=6\n\
               [Actions]\nDown=30,2,0\nUp=40,2,0\nProne=50,1,0\nCrawl=60,3,0\n\
               FireUp=70,6,0\nFireProne=80,6,0\nSecondaryProne=90,3,0\n",
-        ).unwrap();
+        )
+        .unwrap();
         let sheet = Rc::new(Sheet::read(
-            &Ini::default(), &art, "Unit", "Sprite", 100,
+            &Ini::default(),
+            &art,
+            "Unit",
+            "Sprite",
+            100,
             super::super::infantry_sequence(&art, "Sprite", 100),
         ));
         assert_eq!(sheet.posture_frame(0, 0, (true, 0)), Some(30));
@@ -625,7 +739,10 @@ mod tests {
         let release = (2, 1, false);
         tracks.note(&sheet, &fired, false, false, Some(release));
         let play = &tracks.0[&fired.from];
-        assert_eq!(play.body(fired.tick, None), sheet.ground_frame(facing, release, None));
+        assert_eq!(
+            play.body(fired.tick, None),
+            sheet.ground_frame(facing, release, None)
+        );
         assert_eq!(play.body(fired.tick + 1, None), Some(43));
         assert_eq!(play.body(fired.tick + 2, None), None);
     }
@@ -635,24 +752,42 @@ mod tests {
         let art = Ini::parse(
             b"[Body]\nSequence=Actions\nFireUp=2\n\
               [Actions]\nFireUp=164,6,6\nDeploy=300,15,0\nDeployedFire=315,6,6\nUndeploy=276,2,2\n",
-        ).unwrap();
+        )
+        .unwrap();
         let seqs = super::super::infantry_sequence(&art, "Body", 363);
-        let sheet = Rc::new(Sheet::read(&Ini::default(), &art, "Unit", "Body", 363, seqs));
+        let sheet = Rc::new(Sheet::read(
+            &Ini::default(),
+            &art,
+            "Unit",
+            "Body",
+            363,
+            seqs,
+        ));
         let mut fired = shot();
         fired.slot = 1;
         let facing = crate::motion::map_facing_from_yaw32(fired.yaw32);
-        let pose = |elapsed| Some(InfantryStance { deployed: true, elapsed });
+        let pose = |elapsed| {
+            Some(InfantryStance {
+                deployed: true,
+                elapsed,
+            })
+        };
         assert_eq!(sheet.ground_frame(facing, (0, 1, false), pose(14)), None);
         for stage in 0..=2 {
-            assert_eq!(sheet.ground_frame(facing, (stage, 1, false), pose(15 + u32::from(stage))),
-                Some(315 + usize::from(stage)));
+            assert_eq!(
+                sheet.ground_frame(facing, (stage, 1, false), pose(15 + u32::from(stage))),
+                Some(315 + usize::from(stage))
+            );
         }
         for release in [Some((2, 1, false)), None] {
             let mut tracks = Tracks::default();
             tracks.note(&sheet, &fired, true, false, release);
             let play = &tracks.0[&fired.from];
             for age in 0..4 {
-                assert_eq!(play.body(fired.tick + age, pose(17 + age)), Some(317 + age as usize));
+                assert_eq!(
+                    play.body(fired.tick + age, pose(17 + age)),
+                    Some(317 + age as usize)
+                );
             }
             assert_eq!(play.body(fired.tick + 4, pose(21)), None);
             tracks.expire(fired.tick + 4, &[unit()]);
@@ -686,13 +821,22 @@ mod tests {
 
     #[test]
     fn water_and_permanent_flight_use_their_own_authored_frames() {
-        assert_eq!(fixture().released(&shot(), false, true, None).unwrap().first, 109);
+        assert_eq!(
+            fixture()
+                .released(&shot(), false, true, None)
+                .unwrap()
+                .first,
+            109
+        );
         let rules = Ini::parse(b"[Unit]\nBalloonHover=yes").unwrap();
         let art = Ini::parse(b"[Art]\nSequence=Seq\n[Seq]\nFireFly=12,2,2\nFireUp=28,2,2").unwrap();
         let seqs = super::super::infantry_sequence(&art, "Art", 44);
         let sheet = Rc::new(Sheet::read(&rules, &art, "Unit", "Art", 44, seqs));
         let mut airborne = shot();
-        assert_eq!(sheet.released(&airborne, false, false, None).unwrap().first, 28);
+        assert_eq!(
+            sheet.released(&airborne, false, false, None).unwrap().first,
+            28
+        );
         airborne.source_air_height = 500;
         let playing = sheet.released(&airborne, false, true, None).unwrap();
         assert_eq!(playing.first, 12);

@@ -90,7 +90,11 @@ impl Surface {
         self.maxima.resize(COLS * ROWS.div_ceil(SIDE), EMPTY);
         // Reduce full blocks at a fixed width so the inner max can be
         // vectorized. Only the rightmost partial block needs a variable bound.
-        for (band, maxima) in self.rows.chunks(STRIDE * SIDE).zip(self.maxima.chunks_exact_mut(COLS)) {
+        for (band, maxima) in self
+            .rows
+            .chunks(STRIDE * SIDE)
+            .zip(self.maxima.chunks_exact_mut(COLS))
+        {
             maxima.fill(EMPTY);
             for line in band.chunks_exact(STRIDE) {
                 let full = line.chunks_exact(SIDE);
@@ -314,8 +318,14 @@ mod tests {
             scene.begin_scene(scroll);
             let top = 50 - scroll;
             c.clear([4, 5, 6, 255]);
-            scene.blit_sinking(&mut c, &ship, (10, top), (top + 50, Some(top + 30)),
-                10, [2048, 4096, 4096].into());
+            scene.blit_sinking(
+                &mut c,
+                &ship,
+                (10, top),
+                (top + 50, Some(top + 30)),
+                10,
+                [2048, 4096, 4096].into(),
+            );
             let red = |x: usize, row: i32| c.pixels[4 * ((top + row) as usize * c.w + x)];
             assert_eq!(red(11, 0), 4);
             assert_eq!(red(10, 0), 100);

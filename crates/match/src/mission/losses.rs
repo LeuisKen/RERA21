@@ -14,7 +14,6 @@ use rera21_sim::battle::{Battle, CampaignEvent, KIND_BASE};
 
 use super::{Mission, Sections};
 
-
 /// Scenario type role for clear polls; absent / unknown must not force a clear.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TypeRole {

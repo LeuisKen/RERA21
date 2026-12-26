@@ -5,7 +5,12 @@ use super::{Battle, Flight, ImpactCollision, WAVE_SCALE, phase_wave};
 impl Battle {
     /// Random offsets use a clockwise byte bearing from north. A placement
     /// at exactly half a cell can cross its east or south boundary.
-    pub(in crate::battle) fn radial_point(&self, point: [i32; 3], distance: i64, direction: u8) -> [i32; 3] {
+    pub(in crate::battle) fn radial_point(
+        &self,
+        point: [i32; 3],
+        distance: i64,
+        direction: u8,
+    ) -> [i32; 3] {
         let phase = usize::from(direction) * 32;
         let (sin, cos) = phase_wave(phase);
         let x = point[0].saturating_add((sin * distance).div_euclid(WAVE_SCALE) as i32);

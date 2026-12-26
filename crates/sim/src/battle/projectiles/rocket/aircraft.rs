@@ -1,8 +1,6 @@
 //! A single controller owns the trajectory. The roster supplies target identity,
 //! relations, health and occupancy while the motor is running.
-use super::{
-    AIR_TARGET_HEIGHT, Battle, Flight, KIND_TANK, MOBILITY_FLY, Rocket, Unit, UnitSpec,
-};
+use super::{AIR_TARGET_HEIGHT, Battle, Flight, KIND_TANK, MOBILITY_FLY, Rocket, Unit, UnitSpec};
 use crate::battle::{LocomotorKind, MoveZone, idle_agent};
 
 impl Battle {

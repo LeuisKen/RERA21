@@ -208,7 +208,6 @@ impl DisguiseState {
         }
         self.disguise_infantry(default_type);
     }
-
 }
 
 /// Sensor / detect-disguise probe result.

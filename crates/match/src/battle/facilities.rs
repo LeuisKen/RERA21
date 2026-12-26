@@ -309,7 +309,9 @@ impl Facilities {
     pub(super) fn apply_power_to_factory(&mut self, factory: &mut super::factory::Factory) {
         factory.set_extra_output(self.extra_power(SIDE_PLAYER));
         self.pending.power_blackout.retain(|&(side, frames)| {
-            if side != SIDE_PLAYER { return true; }
+            if side != SIDE_PLAYER {
+                return true;
+            }
             factory.apply_power_blackout(frames);
             false
         });
@@ -342,8 +344,7 @@ impl Facilities {
     /// sequence of simulation changes stays in roster order.
     pub(super) fn absorber_loaded(&self, id: u32, meta: &HashMap<u32, UnitMeta>) -> Option<bool> {
         let marks = self.lookup_facility(meta.get(&id)?.type_id.as_deref()?)?;
-        (marks.infantry_absorb && marks.extra_power > 0)
-            .then(|| self.cargo_heads.contains_key(&id))
+        (marks.infantry_absorb && marks.extra_power > 0).then(|| self.cargo_heads.contains_key(&id))
     }
 
     /// HP-scaled power for one absorb building: `(Power + ExtraPower×cargo) × hp/max`.
@@ -435,9 +436,10 @@ impl Facilities {
         self.heal = parse_heal_rules_indexed(&index);
         self.spy = parse_spy_globals(&index);
         let build_tech = parse_build_tech(&index);
-        let powers: HashMap<String, u32> = super::support::weapon_ids(
-            index.get("superweapontypes").copied().unwrap_or_default()
-        ).map(|(idx, _, lower)| (lower, idx)).collect();
+        let powers: HashMap<String, u32> =
+            super::support::weapon_ids(index.get("superweapontypes").copied().unwrap_or_default())
+                .map(|(idx, _, lower)| (lower, idx))
+                .collect();
         let refund_1000 = parse_refund_percent_1000(&index);
 
         let mut building_ids: Vec<String> = Vec::new();
@@ -583,7 +585,9 @@ impl Facilities {
     ) {
         // Each pulse is Copy. Economy changes cannot append to this buffer.
         let end = battle.building_pulses().len();
-        if end == 0 { return; }
+        if end == 0 {
+            return;
+        }
         for index in 0..end {
             let pulse = battle.building_pulses()[index];
             match pulse {
@@ -645,8 +649,7 @@ impl Facilities {
             let Some(passengers) = self.cargo_heads.get(&unit.id).map(|heads| heads.total) else {
                 continue;
             };
-            if !battle.is_combatant(unit.side) || !battle.is_building_turned_on(unit.id)
-            {
+            if !battle.is_combatant(unit.side) || !battle.is_building_turned_on(unit.id) {
                 continue;
             }
             let Some(marks) = meta
@@ -679,18 +682,12 @@ impl Facilities {
             }
             let si = usize::from(unit.side);
             if si < self.extra_power_by_side.len() {
-                self.extra_power_by_side[si] =
-                    self.extra_power_by_side[si].saturating_add(adjust);
+                self.extra_power_by_side[si] = self.extra_power_by_side[si].saturating_add(adjust);
             }
         }
     }
 
-    fn fill_energy_bonuses(
-        &mut self,
-        battle: &Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        side: u8,
-    ) {
+    fn fill_energy_bonuses(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>, side: u8) {
         // Caller must have refreshed `cargo_heads` (see energy_bonuses / refresh_extra_power).
         self.energy_buf.clear();
         for unit in battle.units() {
@@ -707,11 +704,7 @@ impl Facilities {
             if marks.extra_power <= 0 || !(marks.infantry_absorb || marks.unit_absorb) {
                 continue;
             }
-            let passengers = self
-                .cargo_heads
-                .get(&unit.id)
-                .map(|h| h.total)
-                .unwrap_or(0);
+            let passengers = self.cargo_heads.get(&unit.id).map(|h| h.total).unwrap_or(0);
             let passenger = passenger_extra_power(marks.extra_power, passengers);
             if passenger == 0 {
                 continue;
@@ -793,7 +786,11 @@ impl Facilities {
         if self.healing[usize::from(side)][column] == 0 {
             return None;
         }
-        Some(if organic { self.heal.infantry_frames } else { self.heal.unit_frames })
+        Some(if organic {
+            self.heal.infantry_frames
+        } else {
+            self.heal.unit_frames
+        })
     }
 
     /// Map ownership and readiness once for both healing and resource income.
@@ -824,7 +821,8 @@ impl Facilities {
             let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
             let bonus = self.resolve(unit.id, tid).bonus;
             if (bonus.infantry_gain > 0 || bonus.units_gain > 0)
-                && battle.is_combatant(unit.side) && battle.buildup(unit.id).is_none()
+                && battle.is_combatant(unit.side)
+                && battle.buildup(unit.id).is_none()
             {
                 let counts = &mut self.healing[usize::from(unit.side)];
                 counts[0] = counts[0].saturating_add(bonus.infantry_gain);
@@ -914,9 +912,9 @@ impl Facilities {
             }
             let si = usize::from(unit.side);
             let amount = match unit.kind {
-                KIND_INFANTRY if heal_inf && self.healing[si][0] > 0 => {
-                    h.infantry_amount.saturating_mul(i32::try_from(self.healing[si][0]).unwrap_or(i32::MAX))
-                }
+                KIND_INFANTRY if heal_inf && self.healing[si][0] > 0 => h
+                    .infantry_amount
+                    .saturating_mul(i32::try_from(self.healing[si][0]).unwrap_or(i32::MAX)),
                 KIND_TANK => {
                     let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
                     let mobile = self.resolve(unit.id, tid).mobile;
@@ -926,12 +924,15 @@ impl Facilities {
                     } else if mobile.organic {
                         // Organic vehicles share the infantry arm / interval / amount.
                         if heal_inf && self.healing[si][0] > 0 {
-                            h.infantry_amount.saturating_mul(i32::try_from(self.healing[si][0]).unwrap_or(i32::MAX))
+                            h.infantry_amount.saturating_mul(
+                                i32::try_from(self.healing[si][0]).unwrap_or(i32::MAX),
+                            )
                         } else {
                             0
                         }
                     } else if heal_unt && self.healing[si][1] > 0 {
-                        h.unit_amount.saturating_mul(i32::try_from(self.healing[si][1]).unwrap_or(i32::MAX))
+                        h.unit_amount
+                            .saturating_mul(i32::try_from(self.healing[si][1]).unwrap_or(i32::MAX))
                     } else {
                         0
                     }
@@ -1489,10 +1490,27 @@ mod tests {
     #[test]
     fn preplaced_owner_requires_commissioning_and_cannot_bank_missed_income() {
         let mut sections = cash_sections("4", "75", "500");
-        sections.get_mut("OILX").unwrap().push(("NeedsEngineer".into(), "yes".into()));
+        sections
+            .get_mut("OILX")
+            .unwrap()
+            .push(("NeedsEngineer".into(), "yes".into()));
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_ENEMY, x: 8, y: 8, hp: 100, kind: KIND_INFANTRY },
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 8,
+                y: 8,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
         ]);
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "OILX");
@@ -2606,16 +2624,37 @@ mod tests {
         sections.insert("BuildingTypes".into(), vec![("0".into(), "POST".into())]);
         sections.insert("POST".into(), vec![("Repairable".into(), "yes".into())]);
         sections.insert("VehicleTypes".into(), vec![("0".into(), "SHIP".into())]);
-        sections.insert("SHIP".into(), vec![("TooBigToFitUnderBridge".into(), "true".into())]);
+        sections.insert(
+            "SHIP".into(),
+            vec![("TooBigToFitUnderBridge".into(), "true".into())],
+        );
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 1, hp: 200, kind: KIND_TANK },
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 1,
+                hp: 200,
+                kind: KIND_TANK,
+            },
         ]);
         let mut meta = HashMap::new();
         // The initial type binding has already parsed the hut rule.
-        assert!(b.configure_quarters(1, Quarters {
-            bridge_repair_hut: true, ..Default::default()
-        }));
+        assert!(b.configure_quarters(
+            1,
+            Quarters {
+                bridge_repair_hut: true,
+                ..Default::default()
+            }
+        ));
         insert_meta(&mut meta, 1, "POST");
         insert_meta(&mut meta, 2, "SHIP");
         let mut fac = Facilities::new(Some(&sections), &b, &meta);
@@ -2646,7 +2685,10 @@ mod tests {
         fac.any_facility = true;
         fac.facilities.insert(
             "a".into(),
-            FacilityMarks { hospital: true, ..Default::default() },
+            FacilityMarks {
+                hospital: true,
+                ..Default::default()
+            },
         );
         fac.facilities.insert("b".into(), FacilityMarks::default());
         let live = Quarters {
@@ -2661,7 +2703,13 @@ mod tests {
             assert!(battle.quarters(1).unwrap().hospital);
             assert!(battle.quarters(5).unwrap().hospital);
             assert!(battle.quarters(3).is_none() && battle.quarters(4).is_none());
-            assert_eq!(battle.quarters(2), Some(Quarters { hospital: true, ..live }));
+            assert_eq!(
+                battle.quarters(2),
+                Some(Quarters {
+                    hospital: true,
+                    ..live
+                })
+            );
         }
         insert_meta(&mut meta, 2, "B");
         insert_meta(&mut meta, 3, "B");
@@ -2677,10 +2725,7 @@ mod tests {
         let mut sections: Sections = BTreeMap::new();
         sections.insert(
             "BuildingTypes".into(),
-            vec![
-                ("0".into(), "HOSP".into()),
-                ("1".into(), "GATECH".into()),
-            ],
+            vec![("0".into(), "HOSP".into()), ("1".into(), "GATECH".into())],
         );
         sections.insert(
             "HOSP".into(),
@@ -2698,10 +2743,7 @@ mod tests {
                 ("Radar".into(), "yes".into()),
             ],
         );
-        sections.insert(
-            "InfantryTypes".into(),
-            vec![("0".into(), "SPY".into())],
-        );
+        sections.insert("InfantryTypes".into(), vec![("0".into(), "SPY".into())]);
         sections.insert(
             "SPY".into(),
             vec![
@@ -2761,10 +2803,7 @@ mod tests {
     #[test]
     fn infiltrate_pulse_queues_power_blackout() {
         let mut sections: Sections = BTreeMap::new();
-        sections.insert(
-            "BuildingTypes".into(),
-            vec![("0".into(), "NAPOWR".into())],
-        );
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "NAPOWR".into())]);
         sections.insert(
             "NAPOWR".into(),
             vec![
@@ -2773,10 +2812,7 @@ mod tests {
                 ("Power".into(), "200".into()),
             ],
         );
-        sections.insert(
-            "InfantryTypes".into(),
-            vec![("0".into(), "SPY".into())],
-        );
+        sections.insert("InfantryTypes".into(), vec![("0".into(), "SPY".into())]);
         sections.insert(
             "SPY".into(),
             vec![
@@ -2823,10 +2859,17 @@ mod tests {
         fac.tick_by_side(&mut b, &meta, &mut income);
         let effects = fac.take_infiltrate_effects();
         assert_eq!(effects.power_blackout, &[(SIDE_ENEMY, 120)]);
-        assert_eq!(effects.cues, [InfiltrationCue {
-            tick: b.tick_count(), x: 3, y: 1, spy: SIDE_PLAYER, victim: SIDE_ENEMY,
-            kind: InfiltrationKind::Power,
-        }]);
+        assert_eq!(
+            effects.cues,
+            [InfiltrationCue {
+                tick: b.tick_count(),
+                x: 3,
+                y: 1,
+                spy: SIDE_PLAYER,
+                victim: SIDE_ENEMY,
+                kind: InfiltrationKind::Power,
+            }]
+        );
         assert!(b.building_pulses().is_empty());
         fac.tick_by_side(&mut b, &meta, &mut income);
         assert!(fac.take_infiltrate_effects().cues.is_empty());

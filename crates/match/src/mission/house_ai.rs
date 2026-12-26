@@ -577,10 +577,7 @@ impl HouseAi {
         if let Some(o) = self.obs.get(house) {
             return *o;
         }
-        self.obs
-            .get(&normalize(house))
-            .copied()
-            .unwrap_or_default()
+        self.obs.get(&normalize(house)).copied().unwrap_or_default()
     }
 
     /// Clear then rebuild type ownership counts (house_slot, type_idx) → living count.
@@ -665,7 +662,10 @@ impl HouseAi {
             return false;
         }
         let delay = self.team_delays[self.difficulty.ai_row()].max(1);
-        let due = self.next_tick.get(key).copied()
+        let due = self
+            .next_tick
+            .get(key)
+            .copied()
             .unwrap_or_else(|| settings.map_or(0, |s| delay.saturating_add(s.phase)));
         if frame < due {
             return false;
@@ -711,8 +711,11 @@ impl HouseAi {
             if house_key.is_empty() {
                 continue;
             }
-            let admitted = self.houses.get_mut(house_key)
-                .and_then(|house| house.admitted_frame.take()) == Some(tick);
+            let admitted = self
+                .houses
+                .get_mut(house_key)
+                .and_then(|house| house.admitted_frame.take())
+                == Some(tick);
             // Script-only houses can enter recruitment without a production pass.
             if !admitted && !self.ratio_allows_team(battle, tick, house_key) {
                 continue;
@@ -860,7 +863,10 @@ impl HouseAi {
                 continue;
             }
             let fields = map.get(&key).unwrap_or_default();
-            let country = normalize(crate::rules::house_country(entry(fields, "Country"), countries));
+            let country = normalize(crate::rules::house_country(
+                entry(fields, "Country"),
+                countries,
+            ));
             let country_field = |field: &str| {
                 map.get(&country)
                     .and_then(|e| entry(e, field))
@@ -1004,17 +1010,13 @@ impl HouseAi {
                 let Some(enemy) = enemy else {
                     return false;
                 };
-                self.obs
-                    .get(enemy)
-                    .is_some_and(|o| o.power_surplus < 100)
+                self.obs.get(enemy).is_some_and(|o| o.power_surplus < 100)
             }
             ConditionKind::EnemyPowerRed => {
                 let Some(enemy) = enemy else {
                     return false;
                 };
-                self.obs
-                    .get(enemy)
-                    .is_some_and(|o| o.power_surplus < 0)
+                self.obs.get(enemy).is_some_and(|o| o.power_surplus < 0)
             }
             ConditionKind::IronNearly => self.obs.get(house).is_some_and(|o| o.iron_nearly),
             ConditionKind::ChronoNearly => self.obs.get(house).is_some_and(|o| o.chrono_nearly),
@@ -1097,8 +1099,6 @@ impl HouseAi {
         }
         None
     }
-
-
 }
 
 fn parse_trigger(
@@ -1334,9 +1334,7 @@ mod tests {
 
     fn trigger_csv(team: &str, owner: &str, cond: i32, object: &str) -> String {
         let hex = cond_hex_ge_one();
-        format!(
-            "name,{team},{owner},0,{cond},{object},{hex},50,0,100,0,0,0,0,<none>,1,1,1"
-        )
+        format!("name,{team},{owner},0,{cond},{object},{hex},50,0,100,0,0,0,0,<none>,1,1,1")
     }
 
     fn fresh_ai(map: &Sections) -> (HouseAi, HashMap<String, u32>, Vec<String>) {
@@ -1455,7 +1453,10 @@ mod tests {
         assert!(ai.pick(&mut battle, 191, &houses, &slots).is_empty());
         assert_eq!(ai.pick(&mut battle, 195, &houses, &slots).len(), 1);
         ai.set_difficulty(AiDifficulty::Hard);
-        assert!(ai.pick(&mut battle, 200, &houses, &slots).is_empty(), "normal only");
+        assert!(
+            ai.pick(&mut battle, 200, &houses, &slots).is_empty(),
+            "normal only"
+        );
     }
 
     #[test]
@@ -1486,7 +1487,10 @@ mod tests {
                 let (mut ai, _, _) = fresh_ai(&map);
                 ai.set_require_both_defense_teams(require_both);
                 ai.set_ai_triggers("North", true);
-                assert_eq!(ai.pick(&mut battle, 0, &["NORTH".into()], &[0]).len(), expected);
+                assert_eq!(
+                    ai.pick(&mut battle, 0, &["NORTH".into()], &[0]).len(),
+                    expected
+                );
             }
         }
     }
@@ -1528,7 +1532,15 @@ mod tests {
         ]);
         let map = sections(&[
             ("General", &[("TeamDelays", "7,7,7")]),
-            ("Houses", &[("0", "Civil"), ("1", "Other"), ("2", "Blank"), ("3", "Unknown")]),
+            (
+                "Houses",
+                &[
+                    ("0", "Civil"),
+                    ("1", "Other"),
+                    ("2", "Blank"),
+                    ("3", "Unknown"),
+                ],
+            ),
             ("Other", &[("Country", "Civil")]),
             ("Blank", &[("Country", " ")]),
             ("Unknown", &[("Country", "Unregistered")]),
@@ -1620,9 +1632,7 @@ mod tests {
     fn parses_enable_and_picks_when_house_owns() {
         let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
-        let csv = format!(
-            "n,atkTeam,SOVIETS,0,1,E1,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
-        );
+        let csv = format!("n,atkTeam,SOVIETS,0,1,E1,{hex},50,0,100,0,0,0,0,<none>,1,1,1");
         let map = sections(&[
             ("TeamTypes", &[("0", "atkTeam")]),
             (
@@ -1681,17 +1691,16 @@ mod tests {
     fn weight_priority_beats_lower_weights() {
         let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
-        let low = format!(
-            "n,lowTeam,SOVIETS,0,-1,<none>,{hex},10,0,100,0,0,0,0,<none>,1,1,1"
-        );
-        let high = format!(
-            "n,hiTeam,SOVIETS,0,-1,<none>,{hex},5000,0,5000,0,0,0,0,<none>,1,1,1"
-        );
+        let low = format!("n,lowTeam,SOVIETS,0,-1,<none>,{hex},10,0,100,0,0,0,0,<none>,1,1,1");
+        let high = format!("n,hiTeam,SOVIETS,0,-1,<none>,{hex},5000,0,5000,0,0,0,0,<none>,1,1,1");
         let map = sections(&[
             ("TeamTypes", &[("0", "lowTeam"), ("1", "hiTeam")]),
             ("lowTeam", &[("House", "Soviets"), ("Max", "-1")]),
             ("hiTeam", &[("House", "Soviets"), ("Max", "-1")]),
-            ("AITriggerTypes", &[("a", low.as_str()), ("b", high.as_str())]),
+            (
+                "AITriggerTypes",
+                &[("a", low.as_str()), ("b", high.as_str())],
+            ),
             ("AITriggerTypesEnable", &[("a", "yes"), ("b", "yes")]),
         ]);
         let (mut ai, _, _) = fresh_ai(&map);
@@ -1710,9 +1719,7 @@ mod tests {
     fn team_max_uses_reserved_not_house_total() {
         let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
-        let csv = format!(
-            "n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
-        );
+        let csv = format!("n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1");
         let map = sections(&[
             ("TeamTypes", &[("0", "atkTeam")]),
             (
@@ -1748,9 +1755,7 @@ mod tests {
     #[test]
     fn success_and_failure_adjust_weights_with_attempts() {
         let hex = cond_hex_ge_one();
-        let csv = format!(
-            "n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
-        );
+        let csv = format!("n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1");
         let map = sections(&[
             ("TeamTypes", &[("0", "atkTeam")]),
             ("atkTeam", &[("House", "Soviets")]),
@@ -1774,23 +1779,26 @@ mod tests {
     fn forced_defense_full_blocks_defense_after_cap_eviction() {
         let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
-        let def = format!(
-            "n,defTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,1,0,<none>,1,1,1"
-        );
-        let atk = format!(
-            "n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
-        );
+        let def = format!("n,defTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,1,0,<none>,1,1,1");
+        let atk = format!("n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1");
         let map = sections(&[
             ("TeamTypes", &[("0", "defTeam"), ("1", "atkTeam")]),
             (
                 "defTeam",
-                &[("House", "Soviets"), ("Max", "-1"), ("IsBaseDefense", "yes")],
+                &[
+                    ("House", "Soviets"),
+                    ("Max", "-1"),
+                    ("IsBaseDefense", "yes"),
+                ],
             ),
             (
                 "atkTeam",
                 &[("House", "Soviets"), ("Max", "-1"), ("IsBaseDefense", "no")],
             ),
-            ("AITriggerTypes", &[("d", def.as_str()), ("a", atk.as_str())]),
+            (
+                "AITriggerTypes",
+                &[("d", def.as_str()), ("a", atk.as_str())],
+            ),
             ("AITriggerTypesEnable", &[("d", "yes"), ("a", "yes")]),
         ]);
         let (mut ai, _, _) = fresh_ai(&map);
@@ -1817,9 +1825,7 @@ mod tests {
     fn switches_off_until_ai_triggers_begin() {
         let mut battle = Battle::new(1, 1, vec![], vec![false]);
         let hex = cond_hex_ge_one();
-        let csv = format!(
-            "n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1"
-        );
+        let csv = format!("n,atkTeam,SOVIETS,0,-1,<none>,{hex},50,0,100,0,0,0,0,<none>,1,1,1");
         let map = sections(&[
             ("TeamTypes", &[("0", "atkTeam")]),
             ("atkTeam", &[("House", "Soviets")]),

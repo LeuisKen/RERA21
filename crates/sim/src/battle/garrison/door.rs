@@ -73,7 +73,13 @@ pub(super) fn dist_to_rect(px: i32, py: i32, bx: i32, by: i32, w: i32, h: i32) -
 
 /// Land-mode preferred door for a shelter footprint.
 #[inline]
-pub(super) fn shelter_door(battle: &Battle, bx: i32, by: i32, w: i32, h: i32) -> Option<(i32, i32)> {
+pub(super) fn shelter_door(
+    battle: &Battle,
+    bx: i32,
+    by: i32,
+    w: i32,
+    h: i32,
+) -> Option<(i32, i32)> {
     preferred_door(battle, bx, by, w, h, MOBILITY_LAND)
 }
 

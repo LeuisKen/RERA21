@@ -24,23 +24,63 @@ pub(super) fn diagonal_run(n: i32) -> i32 {
 }
 
 fn axial_corner(n: i32) -> Point {
-    const CORNER: [Point; 39] = integrate((0, 0), [
-        (11, 0), (10, 0), (11, 0), (11, 0), (10, 1), (11, 2), (11, 2),
-        (10, 2), (11, 3), (11, 3), (10, 3), (12, 4), (10, 4), (8, 4),
-        (10, 6), (9, 3), (8, 6), (10, 7), (8, 5), (8, 6), (8, 9),
-        (5, 9), (7, 9), (4, 8), (5, 13), (4, 12), (3, 9), (3, 13),
-        (4, 9), (4, 10), (3, 10), (2, 9), (1, 11), (1, 11), (1, 10),
-        (1, 11), (0, 11), (0, 10), (0, 11),
-    ]);
-    if n == 0 { (0, 0) } else { CORNER[(n - 1) as usize] }
+    const CORNER: [Point; 39] = integrate(
+        (0, 0),
+        [
+            (11, 0),
+            (10, 0),
+            (11, 0),
+            (11, 0),
+            (10, 1),
+            (11, 2),
+            (11, 2),
+            (10, 2),
+            (11, 3),
+            (11, 3),
+            (10, 3),
+            (12, 4),
+            (10, 4),
+            (8, 4),
+            (10, 6),
+            (9, 3),
+            (8, 6),
+            (10, 7),
+            (8, 5),
+            (8, 6),
+            (8, 9),
+            (5, 9),
+            (7, 9),
+            (4, 8),
+            (5, 13),
+            (4, 12),
+            (3, 9),
+            (3, 13),
+            (4, 9),
+            (4, 10),
+            (3, 10),
+            (2, 9),
+            (1, 11),
+            (1, 11),
+            (1, 10),
+            (1, 11),
+            (0, 11),
+            (0, 10),
+            (0, 11),
+        ],
+    );
+    if n == 0 {
+        (0, 0)
+    } else {
+        CORNER[(n - 1) as usize]
+    }
 }
 
 pub(super) fn axial_steering(paid: i32) -> i32 {
     // Hull rotation lags the first lateral motion, then briefly overshoots
     // the outgoing tangent by two units of the 256-step heading circle.
     const YAW: [u8; 26] = [
-        1, 1, 2, 3, 4, 5, 8, 12, 16, 20, 23, 27, 32,
-        36, 39, 43, 47, 51, 54, 57, 60, 62, 63, 64, 64, 66,
+        1, 1, 2, 3, 4, 5, 8, 12, 16, 20, 23, 27, 32, 36, 39, 43, 47, 51, 54, 57, 60, 62, 63, 64,
+        64, 66,
     ];
     match paid {
         ..=6 => 0,
@@ -52,12 +92,38 @@ pub(super) fn axial_steering(paid: i32) -> i32 {
 fn diagonal_corner(n: i32) -> Point {
     // The forward axis bisects the bend. The transverse component reverses
     // sign at its apex, and both ends join ordinary diagonal runs.
-    const CORNER: [Point; 27] = integrate((136, 136), [
-        (8, 7), (7, 7), (8, 8), (9, 8), (8, 7), (7, 8), (7, 7), (6, 6),
-        (10, 5), (10, 5), (8, 4), (11, 3), (10, 1), (11, 1), (11, -1),
-        (10, -1), (10, -3), (9, -4), (8, -5), (10, -5), (10, -6),
-        (7, -7), (5, -8), (8, -7), (8, -8), (8, -8), (8, -7),
-    ]);
+    const CORNER: [Point; 27] = integrate(
+        (136, 136),
+        [
+            (8, 7),
+            (7, 7),
+            (8, 8),
+            (9, 8),
+            (8, 7),
+            (7, 8),
+            (7, 7),
+            (6, 6),
+            (10, 5),
+            (10, 5),
+            (8, 4),
+            (11, 3),
+            (10, 1),
+            (11, 1),
+            (11, -1),
+            (10, -1),
+            (10, -3),
+            (9, -4),
+            (8, -5),
+            (10, -5),
+            (10, -6),
+            (7, -7),
+            (5, -8),
+            (8, -7),
+            (8, -8),
+            (8, -8),
+            (8, -7),
+        ],
+    );
     match n {
         0..=17 => (diagonal_run(n), diagonal_run(n)),
         18..=44 => CORNER[(n - 18) as usize],
@@ -69,11 +135,33 @@ fn diagonal_corner(n: i32) -> Point {
 }
 
 fn enter_diagonal(n: i32) -> Point {
-    const CORNER: [Point; 22] = integrate((121, 0), [
-        (8, 0), (10, 0), (10, 0), (11, 2), (11, 2), (9, 2), (11, 2),
-        (10, 3), (9, 4), (10, 4), (10, 4), (10, 4), (9, 4), (11, 5),
-        (9, 4), (7, 4), (12, 6), (9, 4), (8, 7), (9, 5), (12, 7), (10, 4),
-    ]);
+    const CORNER: [Point; 22] = integrate(
+        (121, 0),
+        [
+            (8, 0),
+            (10, 0),
+            (10, 0),
+            (11, 2),
+            (11, 2),
+            (9, 2),
+            (11, 2),
+            (10, 3),
+            (9, 4),
+            (10, 4),
+            (10, 4),
+            (10, 4),
+            (9, 4),
+            (11, 5),
+            (9, 4),
+            (7, 4),
+            (12, 6),
+            (9, 4),
+            (8, 7),
+            (9, 5),
+            (12, 7),
+            (10, 4),
+        ],
+    );
     match n {
         0..=11 => (11 * n, 0),
         12..=33 => CORNER[(n - 12) as usize],
@@ -87,11 +175,34 @@ fn enter_diagonal(n: i32) -> Point {
 fn leave_diagonal(n: i32) -> Point {
     // An outgoing axial leg starts with a paid stationary interval. Its
     // straight tail covers 32 leptons per three intervals, rounded to nearest.
-    const CORNER: [Point; 23] = integrate((168, 168), [
-        (6, 3), (10, 7), (8, 6), (9, 6), (9, 7), (8, 4), (9, 5), (8, 7),
-        (10, 5), (9, 4), (10, 6), (10, 3), (9, 4), (11, 4), (10, 3),
-        (9, 3), (10, 2), (11, 2), (9, 2), (11, 2), (11, 2), (10, 1), (8, 0),
-    ]);
+    const CORNER: [Point; 23] = integrate(
+        (168, 168),
+        [
+            (6, 3),
+            (10, 7),
+            (8, 6),
+            (9, 6),
+            (9, 7),
+            (8, 4),
+            (9, 5),
+            (8, 7),
+            (10, 5),
+            (9, 4),
+            (10, 6),
+            (10, 3),
+            (9, 4),
+            (11, 4),
+            (10, 3),
+            (9, 3),
+            (10, 2),
+            (11, 2),
+            (9, 2),
+            (11, 2),
+            (11, 2),
+            (10, 1),
+            (8, 0),
+        ],
+    );
     match n {
         0 => (0, 0),
         1..=22 => (diagonal_run(n - 1), diagonal_run(n - 1)),
@@ -120,6 +231,9 @@ impl Bend {
             let reserved = if self.second { a + b } else { a };
             (forward * f + side * s - 256 * reserved) as i16
         };
-        (axis(self.entry.0, self.exit.0), axis(self.entry.1, self.exit.1))
+        (
+            axis(self.entry.0, self.exit.0),
+            axis(self.entry.1, self.exit.1),
+        )
     }
 }

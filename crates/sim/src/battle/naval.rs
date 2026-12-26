@@ -226,10 +226,16 @@ impl Battle {
 
     /// Submerged hulls fade back in over the authored surface transition.
     pub fn underwater_opacity(&self, id: u32) -> u8 {
-        let Some(i) = self.index_of(id) else { return 255 };
+        let Some(i) = self.index_of(id) else {
+            return 255;
+        };
         let n = &self.agents[i].naval;
-        if n.underwater { return 128; }
-        if n.surfacing == 0 && n.diving == 0 { return 255; }
+        if n.underwater {
+            return 128;
+        }
+        if n.surfacing == 0 && n.diving == 0 {
+            return 255;
+        }
         let step = u16::from(n.cloaking_speed.max(1));
         if n.diving != 0 {
             // The first frame arms the clock. A new stage is visible on
@@ -358,7 +364,8 @@ impl Battle {
                 // visibility pass publishes concealment on the next step.
                 if n.underwater {
                     let cloak = self.abilities.rows[i].cloak;
-                    if cloak.enabled && cloak.needs_submerge && !cloak.active && cloak.cooldown <= 1 {
+                    if cloak.enabled && cloak.needs_submerge && !cloak.active && cloak.cooldown <= 1
+                    {
                         self.scatter_after_cloak(i);
                     }
                 }
@@ -945,16 +952,26 @@ mod tests {
             let mut globals = *b.ability_globals();
             globals.cloak_delay_ticks = 18;
             b.set_ability_globals(globals);
-            assert!(b.configure_abilities(1, UnitAbilityBind {
-                cloakable: true, needs_submerge: true, trainable: true,
-                cost: 100, initial_level: VeteranLevel::Veteran, ..Default::default()
-            }));
+            assert!(b.configure_abilities(
+                1,
+                UnitAbilityBind {
+                    cloakable: true,
+                    needs_submerge: true,
+                    trainable: true,
+                    cost: 100,
+                    initial_level: VeteranLevel::Veteran,
+                    ..Default::default()
+                }
+            ));
             for tick in 1..=first_hidden + 3 {
                 b.tick = tick;
                 b.tick_abilities();
                 b.tick_dives();
                 assert_eq!(b.body_visible_at(SIDE_PLAYER, 0), tick < first_hidden);
-                assert_eq!(b.insignia_for(SIDE_PLAYER, 1).is_some(), tick < first_hidden);
+                assert_eq!(
+                    b.insignia_for(SIDE_PLAYER, 1).is_some(),
+                    tick < first_hidden
+                );
                 assert!(b.insignia_for(SIDE_ENEMY, 1).is_some());
             }
         }
@@ -962,15 +979,26 @@ mod tests {
 
     #[test]
     fn exposing_a_submersible_preserves_the_anti_submarine_slots() {
-        let mut b = Battle::new(4, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
-        ], open(4, 1));
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            ],
+            open(4, 1),
+        );
         assert!(b.configure(1, dual()));
         assert!(b.configure(2, bare()));
-        assert!(b.configure_naval(2, NavalProfile {
-            underwater_type: true, naval: true, underwater: true, ..Default::default()
-        }));
+        assert!(b.configure_naval(
+            2,
+            NavalProfile {
+                underwater_type: true,
+                naval: true,
+                underwater: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_dive(2, 1, 5, 3));
         b.agents[0].naval.sea = 1;
         assert_eq!(slot_damage(&b, 0, 1), Some((1, 55)));
@@ -993,9 +1021,13 @@ mod tests {
         }
         assert!(b.is_submerged(1));
         assert!(b.prepare_dive_fire(1));
-        for _ in 0..8 { b.tick_dives(); }
+        for _ in 0..8 {
+            b.tick_dives();
+        }
         assert_eq!(b.underwater_opacity(1), 255);
-        for _ in 0..4 { b.tick_dives(); }
+        for _ in 0..4 {
+            b.tick_dives();
+        }
         assert!(b.diving(1));
         assert!(!b.is_submerged(1));
         assert!(b.emerge(1));
@@ -1005,12 +1037,7 @@ mod tests {
 
     #[test]
     fn dynamic_dive_surfaces_to_fire_then_resubmerges() {
-        let mut b = Battle::new(
-            4,
-            1,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
-            open(4, 1),
-        );
+        let mut b = Battle::new(4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open(4, 1));
         assert!(b.configure_naval(
             1,
             NavalProfile {

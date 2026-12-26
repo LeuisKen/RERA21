@@ -16,8 +16,8 @@
 use std::collections::HashMap;
 
 use rera21_sim::battle::{
-    Battle, CrateGrant, GasParticleView, PowerupKind, WarheadEffects, KIND_BASE, KIND_INFANTRY,
-    KIND_TANK, MOBILITY_FLY, MOBILITY_WATER,
+    Battle, CrateGrant, GasParticleView, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY,
+    MOBILITY_WATER, PowerupKind, WarheadEffects,
 };
 use rera21_sim::map::terrain::Grid as TerrainGrid;
 
@@ -85,7 +85,8 @@ impl SessionBindings {
         open: FieldOpen,
     ) {
         let ctx = BindContext::default();
-        let abilities = SessionAbilities::from_rules(rules, battle, ctx.faction, None, ctx.grid_powered);
+        let abilities =
+            SessionAbilities::from_rules(rules, battle, ctx.faction, None, ctx.grid_powered);
         self.open_with_context(battle, rules, meta, open, ctx, abilities);
     }
 
@@ -215,7 +216,10 @@ impl SessionBindings {
         if !self.live {
             return false;
         }
-        let Some(unit) = super::unit_by_sorted_id(battle.units(), id).filter(|u| u.hp > 0).copied() else {
+        let Some(unit) = super::unit_by_sorted_id(battle.units(), id)
+            .filter(|u| u.hp > 0)
+            .copied()
+        else {
             self.building_marks.remove(&id);
             return false;
         };
@@ -231,7 +235,11 @@ impl SessionBindings {
                 bind_status(battle, rules, techno, id);
                 if let Some(spec) = rules.rad_deploy(techno) {
                     let _ = battle.configure_rad_deploy_256(
-                        id, spec.level, spec.radius_256, spec.fire_once, spec.undeploy_delay,
+                        id,
+                        spec.level,
+                        spec.radius_256,
+                        spec.fire_once,
+                        spec.undeploy_delay,
                     );
                 }
                 if unit.kind == KIND_BASE {
@@ -255,7 +263,10 @@ impl SessionBindings {
 
     /// Cached (wall, insignificant) for a building id; `(false, false)` when unknown.
     pub fn building_mark(&self, id: u32) -> (bool, bool) {
-        self.building_marks.get(&id).copied().unwrap_or((false, false))
+        self.building_marks
+            .get(&id)
+            .copied()
+            .unwrap_or((false, false))
     }
 
     /// Return cached building marks, stamping once from rules when missing.
@@ -320,7 +331,8 @@ impl SessionBindings {
         }
         let power_flipped = self.ctx.grid_powered != grid_powered;
         self.ctx.grid_powered = grid_powered;
-        self.abilities.prepare_tick(battle, meta, rules, grid_powered);
+        self.abilities
+            .prepare_tick(battle, meta, rules, grid_powered);
         if power_flipped {
             battle.detection_refresh_power(0);
         }
@@ -394,13 +406,7 @@ impl SessionBindings {
     }
 
     /// Forward CreateCrate mission / trigger.
-    pub fn on_create_crate(
-        &self,
-        battle: &mut Battle,
-        crate_type: u32,
-        x: i32,
-        y: i32,
-    ) -> bool {
+    pub fn on_create_crate(&self, battle: &mut Battle, crate_type: u32, x: i32, y: i32) -> bool {
         self.field.on_create_crate(battle, crate_type, x, y)
     }
 
@@ -549,7 +555,11 @@ pub fn warhead_effects(profile: &WarheadProfile) -> WarheadEffects {
 pub fn bind_warheads(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32) {
     if let Some(profile) = rules.abilities(techno.index) {
         let drain = |name: &str| rules.weapon_flags(name).is_some_and(|f| f.drain_weapon);
-        battle.configure_drain_weapon(id, drain(&profile.primary_weapon), drain(&profile.secondary_weapon));
+        battle.configure_drain_weapon(
+            id,
+            drain(&profile.primary_weapon),
+            drain(&profile.secondary_weapon),
+        );
         battle.configure_area_deploy(id, profile.area_deploy);
     }
     if let Some(weapon) = techno.primary.as_ref() {
@@ -565,13 +575,7 @@ pub fn bind_warheads(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u3
 }
 
 /// Bind sensors / gap / radar / psychic from the ability profile.
-pub fn bind_sensors(
-    battle: &mut Battle,
-    rules: &Rules,
-    techno: &Techno,
-    id: u32,
-    kind: u8,
-) {
+pub fn bind_sensors(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32, kind: u8) {
     let Some(profile) = rules.abilities(techno.index) else {
         return;
     };
@@ -650,9 +654,7 @@ pub fn growth_flags(rules: Option<&Rules>, campaign: bool) -> (bool, bool) {
     if campaign {
         return (true, false);
     }
-    let tib = rules
-        .map(|r| r.mp.tiberium_grows)
-        .unwrap_or(true);
+    let tib = rules.map(|r| r.mp.tiberium_grows).unwrap_or(true);
     (tib, false)
 }
 

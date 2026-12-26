@@ -23,7 +23,9 @@ impl Battle {
         let (slot, weapon) = self.tracked_weapon(ai, ti)?;
         let gun = self.agents[ai].ballistics[usize::from(slot)];
         if !gun.subject_to_cliffs
-            || !self.vehicle_reach(ai, ti).allows(weapon.range_256, gun.minimum_256, gun.style == 1)
+            || !self
+                .vehicle_reach(ai, ti)
+                .allows(weapon.range_256, gun.minimum_256, gun.style == 1)
             || self.has_clear_shot(ai, ti, gun)
         {
             return None;
@@ -50,8 +52,11 @@ impl Battle {
             let upper = deck && cell.has_bridge();
             let origin = [x * 256, y * 256, cell.surface_z(upper, 0, 0)];
             if !self.cell_playable(x, y)
-                || !self.vehicle_reach_from(ai, ti, origin)
-                    .allows(weapon.range_256, gun.minimum_256, gun.style == 1)
+                || !self.vehicle_reach_from(ai, ti, origin).allows(
+                    weapon.range_256,
+                    gun.minimum_256,
+                    gun.style == 1,
+                )
                 || !self.ground_edge_ok(from, to, self.agents[ai].mobility, a.id)
                 || !self.clear_from(x, y, upper, ti, gun)
             {
@@ -87,13 +92,25 @@ impl Battle {
             )
     }
 
-    pub(in crate::battle) fn clear_from(&self, ax: i32, ay: i32, deck: bool, ti: usize, gun: Ballistics) -> bool {
+    pub(in crate::battle) fn clear_from(
+        &self,
+        ax: i32,
+        ay: i32,
+        deck: bool,
+        ti: usize,
+        gun: Ballistics,
+    ) -> bool {
         let t = self.units[ti];
         self.clear_to_cell(ax, ay, deck, (t.x, t.y), gun)
     }
 
     pub(in crate::battle) fn clear_to_cell(
-        &self, ax: i32, ay: i32, deck: bool, (tx, ty): (i32, i32), gun: Ballistics,
+        &self,
+        ax: i32,
+        ay: i32,
+        deck: bool,
+        (tx, ty): (i32, i32),
+        gun: Ballistics,
     ) -> bool {
         let Some(grid) = self.terrain_grid() else {
             return true;
@@ -106,8 +123,7 @@ impl Battle {
             return true;
         };
         let source = origin.height(deck);
-        let walls =
-            gun.subject_to_walls && grid.get(tx, ty).is_some_and(|cell| cell.z >= origin.z);
+        let walls = gun.subject_to_walls && grid.get(tx, ty).is_some_and(|cell| cell.z >= origin.z);
         let mut last = source;
         // Walk centre to centre in integer subcell coordinates. Truncating
         // after each *cell* instead would bias diagonal rays toward the firer.

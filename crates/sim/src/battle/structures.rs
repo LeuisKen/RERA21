@@ -179,13 +179,15 @@ impl Battle {
         }
         let mode = self.agents[self.index_of(leader)?].mobility;
         let open = |&(cx, cy): &(i32, i32)| {
-            (cy - 1..=cy + 1).all(|ty| (cx - 1..=cx + 1).all(|tx| {
-                self.cell_index(tx, ty).is_some_and(|cell| {
-                    self.cell_playable(tx, ty)
-                        && self.terrain_passable_at(cell, mode)
-                        && self.layer_mark(cell, mode) == 0
+            (cy - 1..=cy + 1).all(|ty| {
+                (cx - 1..=cx + 1).all(|tx| {
+                    self.cell_index(tx, ty).is_some_and(|cell| {
+                        self.cell_playable(tx, ty)
+                            && self.terrain_passable_at(cell, mode)
+                            && self.layer_mark(cell, mode) == 0
+                    })
                 })
-            }))
+            })
         };
         if open(&(x, y)) {
             return Some((x, y));
@@ -223,9 +225,8 @@ impl Battle {
         }
         let unpainted = (self.tick == 0).then_some(producer);
         for radius in 1..=self.width.max(self.height) {
-            let mut water = launch_ring(x, y, radius).filter(|&(tx, ty)| {
-                self.can_place_water_ignoring(tx, ty, 5, 5, unpainted)
-            });
+            let mut water = launch_ring(x, y, radius)
+                .filter(|&(tx, ty)| self.can_place_water_ignoring(tx, ty, 5, 5, unpainted));
             let count = water.clone().count();
             if count > 0 {
                 let (tx, ty) = water.nth(self.tick.saturating_sub(1) as usize % count)?;
@@ -237,24 +238,26 @@ impl Battle {
 
     /// A rendezvous chosen during opening can be obstructed by the time a
     /// vessel launches. Resolve it from the ship's side of the obstacle.
-    pub fn shipyard_departure(
-        &self, berth: (i32, i32), target: (i32, i32),
-    ) -> Option<(i32, i32)> {
+    pub fn shipyard_departure(&self, berth: (i32, i32), target: (i32, i32)) -> Option<(i32, i32)> {
         let (x, y) = target;
         if !self.in_bounds(x, y) || berth == target {
             return None;
         }
         let available = |&(tx, ty): &(i32, i32)| {
-            self.cell_playable(tx, ty) && self.structure_water_terrain_ok(tx, ty)
+            self.cell_playable(tx, ty)
+                && self.structure_water_terrain_ok(tx, ty)
                 && !self.cell_held_by_other(tx, ty, None)
         };
         if available(&target) {
             return Some(target);
         }
         for r in 1..=self.width.max(self.height) {
-            if let Some(dest) = launch_ring(x, y, r).filter(available).min_by_key(|&(tx, ty)| {
-                i64::from(tx - berth.0).pow(2) + i64::from(ty - berth.1).pow(2)
-            }) {
+            if let Some(dest) = launch_ring(x, y, r)
+                .filter(available)
+                .min_by_key(|&(tx, ty)| {
+                    i64::from(tx - berth.0).pow(2) + i64::from(ty - berth.1).pow(2)
+                })
+            {
                 return Some(dest);
             }
         }
@@ -265,7 +268,12 @@ impl Battle {
     /// Without an open directed exit, select in frame order among the free
     /// water of the nearest ring. Moored ships push the launch further out.
     pub fn shipyard_exit(
-        &self, x: i32, y: i32, w: i32, h: i32, rally: Option<(i32, i32)>,
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        rally: Option<(i32, i32)>,
     ) -> Option<(i32, i32)> {
         /// The nearby-cell search gives up beyond this ring.
         const REACH: i32 = 32;
@@ -401,7 +409,8 @@ impl Battle {
             .unwrap_or(false);
         // Initial / scripted footprints use the full map (no playable gate).
         let place_ok = if bib {
-            !water && self.rect_extent_ok(unit.x, unit.y, w, h)
+            !water
+                && self.rect_extent_ok(unit.x, unit.y, w, h)
                 && self.can_place_map_ignoring(unit.x, unit.y, w - 1, h, Some(id))
                 && (unit.y..unit.y + h).all(|y| {
                     let x = unit.x + w - 1;
@@ -423,7 +432,16 @@ impl Battle {
             }
             None => {
                 let pos = self.structures.partition_point(|s| s.id < id);
-                self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None, roof_levels: 0 });
+                self.structures.insert(
+                    pos,
+                    StructureFootprint {
+                        id,
+                        w,
+                        h,
+                        dock: DockAccess::None,
+                        roof_levels: 0,
+                    },
+                );
             }
         }
         if bib && !self.has_factory_apron(id) {
@@ -449,10 +467,18 @@ impl Battle {
     }
 
     pub fn set_refinery_access(&mut self, id: u32, apron: bool) -> bool {
-        let Ok(i) = self.structures.binary_search_by_key(&id, |fp| fp.id) else { return false };
-        if self.structures[i].w < 2 { return false; }
+        let Ok(i) = self.structures.binary_search_by_key(&id, |fp| fp.id) else {
+            return false;
+        };
+        if self.structures[i].w < 2 {
+            return false;
+        }
         let old = self.structures[i].dock;
-        let new = if apron { DockAccess::Apron } else { DockAccess::Berth };
+        let new = if apron {
+            DockAccess::Apron
+        } else {
+            DockAccess::Berth
+        };
         self.structures[i].dock = new;
         let registered = self.has_factory_apron(id);
         if !self.set_factory_apron(id) {
@@ -467,7 +493,8 @@ impl Battle {
     }
 
     pub fn has_refinery_dock(&self, id: u32) -> bool {
-        self.footprint(id).is_some_and(|fp| fp.dock != DockAccess::None)
+        self.footprint(id)
+            .is_some_and(|fp| fp.dock != DockAccess::None)
     }
 
     /// Sell / remove a living player kind-2 building. Releases footprint; does not edit terrain.
@@ -592,7 +619,11 @@ impl Battle {
         if kind != KIND_BASE && (w != 1 || h != 1) {
             return false;
         }
-        let usage = if kind == KIND_BASE { SiteUse::Construction } else { SiteUse::Movement };
+        let usage = if kind == KIND_BASE {
+            SiteUse::Construction
+        } else {
+            SiteUse::Movement
+        };
         if !self.can_place_rect((x, y, w, h), Some(id), false, usage) {
             return false;
         }
@@ -609,15 +640,29 @@ impl Battle {
     /// Pack a completed mobile facility at its own anchor. Its session
     /// validated the deployment pair, this layer validates the live seat.
     pub fn pack_ai_base(&mut self, side: u8, id: u32, hp: i32) -> bool {
-        if self.winner.is_some() || hp <= 0 || !self.ai_deploy_seat_ok(side)
-            || self.is_controlled(id) || self.buildup(id).is_some() { return false; }
-        let Some(i) = self.index_of(id) else { return false };
+        if self.winner.is_some()
+            || hp <= 0
+            || !self.ai_deploy_seat_ok(side)
+            || self.is_controlled(id)
+            || self.buildup(id).is_some()
+        {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         let unit = self.units[i];
-        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BASE { return false; }
-        let Some((w, h)) = self.structure_size(id) else { return false };
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BASE {
+            return false;
+        }
+        let Some((w, h)) = self.structure_size(id) else {
+            return false;
+        };
         let (dx, dy) = Self::deployment_pivot(w, h);
         let (x, y) = (unit.x.saturating_add(dx), unit.y.saturating_add(dy));
-        if !self.can_place_ignoring(x, y, 1, 1, Some(id)) { return false; }
+        if !self.can_place_ignoring(x, y, 1, 1, Some(id)) {
+            return false;
+        }
         self.commit_morph(i, id, x, y, KIND_TANK, hp, 1, 1);
         true
     }
@@ -710,7 +755,9 @@ impl Battle {
     /// Live footprint check for both the deploy cursor and the vehicle order.
     /// Only the deploying vehicle's reservation may overlap the new foundation.
     pub fn can_unfold(&self, side: u8, id: u32, w: i32, h: i32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         let u = self.units[i];
         let (dx, dy) = Self::deployment_pivot(w, h);
         self.winner.is_none()
@@ -720,38 +767,73 @@ impl Battle {
             && !self.is_controlled(id)
             && !self.factory_delivering(i)
             && self.agents[i].motion.bridge_fall == 0
-            && u.x >= dx && u.y >= dy && w > 0 && h > 0
+            && u.x >= dx
+            && u.y >= dy
+            && w > 0
+            && h > 0
             && self.can_build_ignoring(u.x - dx, u.y - dy, w, h, Some(id))
     }
 
     /// A live player command only installs the mission. The synchronous
     /// request API has no native visit loop and performs its first visit here.
-    pub fn request_unfold(&mut self, side: u8, id: u32, w: i32, h: i32, facing: u8) -> Option<bool> {
-        self.arm_unfold(side, id, (w, h), facing, false, self.order_bank.next_activation == 0)
+    pub fn request_unfold(
+        &mut self,
+        side: u8,
+        id: u32,
+        w: i32,
+        h: i32,
+        facing: u8,
+    ) -> Option<bool> {
+        self.arm_unfold(
+            side,
+            id,
+            (w, h),
+            facing,
+            false,
+            self.order_bank.next_activation == 0,
+        )
     }
 
     /// None rejects an occupied site before changing orders. False waits for
     /// the committed stride and hull pivot. True allows the caller to morph.
     pub fn prepare_unfold(
-        &mut self, side: u8, id: u32, w: i32, h: i32, facing: u8, scripted: bool,
+        &mut self,
+        side: u8,
+        id: u32,
+        w: i32,
+        h: i32,
+        facing: u8,
+        scripted: bool,
     ) -> Option<bool> {
         self.arm_unfold(side, id, (w, h), facing, scripted, true)
     }
 
     fn arm_unfold(
-        &mut self, side: u8, id: u32, (w, h): (i32, i32), facing: u8, scripted: bool, visit_now: bool,
+        &mut self,
+        side: u8,
+        id: u32,
+        (w, h): (i32, i32),
+        facing: u8,
+        scripted: bool,
+        visit_now: bool,
     ) -> Option<bool> {
         if !self.can_unfold(side, id, w, h) {
             return None;
         }
         let i = self.index_of(id)?;
-        let order = Order::Unfold { side, facing, scripted };
+        let order = Order::Unfold {
+            side,
+            facing,
+            scripted,
+        };
         if self.agents[i].order == order {
             return Some(false);
         }
         self.clear_maneuver(i);
-        if visit_now && self.agents[i].move_cooldown == 0
-            && !self.agents[i].motion.track.bending() && self.face_for_unfold(i, facing)
+        if visit_now
+            && self.agents[i].move_cooldown == 0
+            && !self.agents[i].motion.track.bending()
+            && self.face_for_unfold(i, facing)
         {
             return Some(true);
         }
@@ -793,8 +875,17 @@ impl Battle {
     }
 
     fn visit_unfold(&mut self, id: u32, commit: &mut impl FnMut(&mut Self, u8, u32)) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
-        let Order::Unfold { side, facing, scripted: false } = self.agents[i].order else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let Order::Unfold {
+            side,
+            facing,
+            scripted: false,
+        } = self.agents[i].order
+        else {
+            return false;
+        };
         if self.units[i].hp <= 0 || self.units[i].side != side || self.is_controlled(id) {
             self.agents[i].order = Order::Idle;
             return false;
@@ -805,7 +896,8 @@ impl Battle {
         self.agents[i].order = Order::Idle;
         let serial = self.agents[i].activation;
         commit(self, side, id);
-        self.index_of(id).is_none_or(|i| self.agents[i].activation != serial)
+        self.index_of(id)
+            .is_none_or(|i| self.agents[i].activation != serial)
     }
 
     /// Campaign / team-script vehicle→building expand for the real owning `side`.
@@ -874,11 +966,14 @@ impl Battle {
             } else {
                 self.set_base_refresh(side, self.before_departure(ui));
             }
-            self.record_deployment(ui, if kind == KIND_BASE {
-                super::DeploymentChange::Unfold
-            } else {
-                super::DeploymentChange::Pack
-            });
+            self.record_deployment(
+                ui,
+                if kind == KIND_BASE {
+                    super::DeploymentChange::Unfold
+                } else {
+                    super::DeploymentChange::Pack
+                },
+            );
             self.agents[ui].catalog_index = None;
         }
 
@@ -895,7 +990,16 @@ impl Battle {
                 }
                 None => {
                     let pos = self.structures.partition_point(|s| s.id < id);
-                    self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None, roof_levels: 0 });
+                    self.structures.insert(
+                        pos,
+                        StructureFootprint {
+                            id,
+                            w,
+                            h,
+                            dock: DockAccess::None,
+                            roof_levels: 0,
+                        },
+                    );
                 }
             }
         } else {
@@ -1020,8 +1124,11 @@ impl Battle {
         self.structures.iter().filter_map(move |structure| {
             let i = self.index_of(structure.id)?;
             let unit = &self.units[i];
-            (unit.hp > 0 && unit.kind == KIND_BASE && self.same_owner(owner?, i)
-                && !self.building_up(i)).then_some(unit.id)
+            (unit.hp > 0
+                && unit.kind == KIND_BASE
+                && self.same_owner(owner?, i)
+                && !self.building_up(i))
+            .then_some(unit.id)
         })
     }
 
@@ -1056,19 +1163,24 @@ impl Battle {
                     .get(i)
                     .map(|a| a.mobility)
                     .unwrap_or(MOBILITY_LAND);
-                if mode != MOBILITY_FLY && self.agents[i].motion.flags & super::FLAG_ON_BRIDGE != 0
+                if mode != MOBILITY_FLY
+                    && self.agents[i].motion.flags & super::FLAG_ON_BRIDGE != 0
                     && self.high_deck_at(c)
                 {
                     // Keep an in-flight vehicle above the occupied cell
                     // independently of the two objects' creation order.
                     let prior = self.deck_traffic.get(&c).map_or(0, |deck| deck.id);
-                    let reserved = prior != 0 && self.index_of(prior)
-                        .is_some_and(|j| self.agents[j].motion.crush_layer == Some(true));
+                    let reserved = prior != 0
+                        && self
+                            .index_of(prior)
+                            .is_some_and(|j| self.agents[j].motion.crush_layer == Some(true));
                     let deck = self.deck_traffic.entry(c).or_default();
                     if reserved {
                         deck.covered = u.id;
                     } else {
-                        if self.agents[i].motion.crush_layer == Some(true) { deck.covered = prior; }
+                        if self.agents[i].motion.crush_layer == Some(true) {
+                            deck.covered = prior;
+                        }
                         deck.id = u.id;
                     }
                     if u.kind == super::KIND_INFANTRY {
@@ -1097,7 +1209,10 @@ impl Battle {
         let id = self.units.get(ui).map(|u| u.id).unwrap_or(0);
         // Apron only clears the east column when a wider footprint still paints the rest.
         let skip_east = self.has_factory_apron(id) && w > 1;
-        let berth = skip_east && self.footprint(id).is_some_and(|fp| fp.dock == DockAccess::Berth);
+        let berth = skip_east
+            && self
+                .footprint(id)
+                .is_some_and(|fp| fp.dock == DockAccess::Berth);
         let mut dy = 0;
         while dy < h {
             let mut dx = 0;
@@ -1126,9 +1241,14 @@ impl Battle {
     /// Preview shares the same terrain and occupancy walk as a real placement.
     /// The caller supplies its visibility gate so hidden units are not disclosed.
     pub fn placement_cell_clear(
-        &self, x: i32, y: i32, water: bool, visible: impl Fn(&Unit) -> bool,
+        &self,
+        x: i32,
+        y: i32,
+        water: bool,
+        visible: impl Fn(&Unit) -> bool,
     ) -> bool {
-        self.foundation_cell(x, y, water, SiteUse::Construction) && !self.cell_held_where(x, y, visible)
+        self.foundation_cell(x, y, water, SiteUse::Construction)
+            && !self.cell_held_where(x, y, visible)
     }
 
     fn foundation_cell(&self, x: i32, y: i32, water: bool, usage: SiteUse) -> bool {
@@ -1137,7 +1257,8 @@ impl Battle {
         } else {
             self.structure_terrain_ok(x, y)
         };
-        surface && (usage == SiteUse::MapObject || self.cell_playable(x, y))
+        surface
+            && (usage == SiteUse::MapObject || self.cell_playable(x, y))
             && (water || usage != SiteUse::Construction || self.buildable_land_at(x, y))
             && self.terrain_object_mask(x, y).is_none()
     }
@@ -1148,20 +1269,35 @@ impl Battle {
     }
 
     fn can_place_water_ignoring(
-        &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ignore_id: Option<u32>,
     ) -> bool {
         self.can_place_rect((x, y, w, h), ignore_id, true, SiteUse::Movement)
     }
 
     /// Full-map placement for initial / reserved footprints (no playable gate).
     fn can_place_map_ignoring(
-        &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ignore_id: Option<u32>,
     ) -> bool {
         self.can_place_rect((x, y, w, h), ignore_id, false, SiteUse::MapObject)
     }
 
     fn can_place_water_map_ignoring(
-        &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ignore_id: Option<u32>,
     ) -> bool {
         self.can_place_rect((x, y, w, h), ignore_id, true, SiteUse::MapObject)
     }
@@ -1218,7 +1354,10 @@ impl Battle {
         if self.surfaces && (self.voids[i] || self.water[i]) {
             return false;
         }
-        !self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|cell| cell.wall)
+        !self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|cell| cell.wall)
     }
 
     /// Water building rules: explicit surfaces, water cell, non-void, non-blocked.
@@ -1406,7 +1545,12 @@ mod tests {
 
     #[test]
     fn placement_preview_checks_even_partial_terrain_occupation_and_hides_unseen_units() {
-        let mut b = Battle::new(5, 5, vec![u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 2)], open_map(5, 5));
+        let mut b = Battle::new(
+            5,
+            5,
+            vec![u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 2)],
+            open_map(5, 5),
+        );
         let mut grid = crate::map::terrain::Grid::default();
         grid.resize(5, 5);
         assert!(grid.set_occupy_bits(3, 2, 1));
@@ -1415,7 +1559,10 @@ mod tests {
         for _ in 0..2 {
             for y in 1..=3 {
                 for x in 1..=3 {
-                    assert_eq!(b.placement_cell_clear(x, y, false, |_| true), b.can_place(x, y, 1, 1));
+                    assert_eq!(
+                        b.placement_cell_clear(x, y, false, |_| true),
+                        b.can_place(x, y, 1, 1)
+                    );
                 }
             }
             assert!(b.placement_cell_clear(1, 2, false, |_| false));
@@ -1453,13 +1600,13 @@ mod tests {
     #[test]
     fn refinery_dock_is_a_single_passable_cell_but_never_a_build_site() {
         let mut b = base_duel();
-        assert!(b.reserve_structure(1,4,3));
+        assert!(b.reserve_structure(1, 4, 3));
         assert!(b.set_refinery_dock(1));
         assert!(b.has_refinery_dock(1));
-        assert!(!b.can_place(4,2,1,1));
+        assert!(!b.can_place(4, 2, 1, 1));
         for y in 1..=3 {
-            let cell=b.cell_index(4,y).unwrap();
-            assert_eq!(b.occ[cell]==0,y==2);
+            let cell = b.cell_index(4, y).unwrap();
+            assert_eq!(b.occ[cell] == 0, y == 2);
         }
     }
 
@@ -2033,8 +2180,12 @@ mod tests {
     #[test]
     fn assembly_uses_leader_surface_and_rejects_landlocked_ships() {
         let mut b = Battle::new(
-            10, 10,
-            vec![u(1, SIDE_PLAYER, crate::battle::KIND_TANK, 2, 2), u(2, SIDE_PLAYER, KIND_INFANTRY, 9, 9)],
+            10,
+            10,
+            vec![
+                u(1, SIDE_PLAYER, crate::battle::KIND_TANK, 2, 2),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 9, 9),
+            ],
             open_map(10, 10),
         );
         b.set_surfaces(water_rect(10, 10, 2, 2, 4, 4), open_map(10, 10));
@@ -2359,9 +2510,18 @@ mod tests {
 
     #[test]
     fn deployment_pivot_roundtrips_compact_and_large_foundations() {
-        for (w, h, x, y) in [(2, 2, 5, 5), (2, 3, 5, 4), (3, 2, 4, 5), (3, 3, 4, 4), (4, 4, 4, 4)] {
+        for (w, h, x, y) in [
+            (2, 2, 5, 5),
+            (2, 3, 5, 4),
+            (3, 2, 4, 5),
+            (3, 3, 4, 4),
+            (4, 4, 4, 4),
+        ] {
             let mut b = Battle::new(
-                12, 12, vec![mcv_at(1, 1, 1, 240), ai_mcv(2, 4, 5, 5, 240)], open_map(12, 12),
+                12,
+                12,
+                vec![mcv_at(1, 1, 1, 240), ai_mcv(2, 4, 5, 5, 240)],
+                open_map(12, 12),
             );
             assert!(b.set_skirmish_teams(&[(0, 0), (4, 0)]));
             assert!(b.can_unfold(4, 2, w, h));

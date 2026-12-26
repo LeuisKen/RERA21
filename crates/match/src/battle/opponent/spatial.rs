@@ -13,8 +13,8 @@
 
 use std::collections::HashMap;
 
-use super::threat::{SIDE_MAX, SIDE_SLOTS};
 use super::Battle;
+use super::threat::{SIDE_MAX, SIDE_SLOTS};
 
 /// Map cell (rx, ry).
 pub(super) type HouseCell = (i32, i32);
@@ -191,12 +191,7 @@ impl SpatialThreat {
         self.distribute(source, bucket, value, viewers, allied);
     }
 
-    pub(super) fn withdraw(
-        &mut self,
-        id: u32,
-        viewers: &[u8],
-        allied: &dyn Fn(u8, u8) -> bool,
-    ) {
+    pub(super) fn withdraw(&mut self, id: u32, viewers: &[u8], allied: &dyn Fn(u8, u8) -> bool) {
         let Some(i) = self.id_index.remove(&id) else {
             return;
         };
@@ -235,12 +230,7 @@ impl SpatialThreat {
     }
 
     /// Rebuild one owner's grid from published entries (alliance / ownership change).
-    pub(super) fn rebuild(
-        &mut self,
-        owner: u8,
-        viewers_ok: bool,
-        allied: &dyn Fn(u8, u8) -> bool,
-    ) {
+    pub(super) fn rebuild(&mut self, owner: u8, viewers_ok: bool, allied: &dyn Fn(u8, u8) -> bool) {
         if !viewers_ok {
             return;
         }
@@ -257,11 +247,8 @@ impl SpatialThreat {
         // borrow `self` without holding the order slice (E0502).
         self.order_buf.clear();
         self.order_buf.extend(0..self.published.len());
-        self.order_buf.sort_by(|&a, &b| {
-            self.published[b]
-                .id
-                .cmp(&self.published[a].id)
-        });
+        self.order_buf
+            .sort_by(|&a, &b| self.published[b].id.cmp(&self.published[a].id));
         let order_len = self.order_buf.len();
         for i in 0..order_len {
             let oi = self.order_buf[i];
@@ -308,11 +295,7 @@ impl SpatialThreat {
     }
 
     /// Full remap for every viewer seat (after anger / alliance changes).
-    pub(super) fn rebuild_all(
-        &mut self,
-        viewers: &[u8],
-        allied: &dyn Fn(u8, u8) -> bool,
-    ) {
+    pub(super) fn rebuild_all(&mut self, viewers: &[u8], allied: &dyn Fn(u8, u8) -> bool) {
         for &owner in viewers {
             self.rebuild(owner, true, allied);
         }
@@ -499,12 +482,7 @@ impl AirTracker {
 
     /// Yield airborne member ids near `cell` within Chebyshev `radius` (bucket order).
     /// Skips duplicate bucket keys from the order walk (no O(written) id 查重).
-    pub(super) fn query_into(
-        &self,
-        cell: HouseCell,
-        radius: i32,
-        out: &mut [u32],
-    ) -> usize {
+    pub(super) fn query_into(&self, cell: HouseCell, radius: i32, out: &mut [u32]) -> usize {
         let mut written = 0usize;
         let mut seen = [false; AIR_BUCKETS];
         for key in AirBucketIter::new(cell, radius, self.span_w, self.span_h) {
@@ -546,9 +524,7 @@ impl AirBucketIter {
             (x + y * AIR_SIDE) as i16
         };
         let center = bucket(cell);
-        let cardinal = |dx: i32, dy: i32| {
-            bucket((cell.0 + bound * dx, cell.1 + bound * dy))
-        };
+        let cardinal = |dx: i32, dy: i32| bucket((cell.0 + bound * dx, cell.1 + bound * dy));
         let east = (cardinal(1, 0) - center) as i32;
         let north = ((center - cardinal(0, -1)) / AIR_SIDE as i16) as i32;
         let south = ((cardinal(0, 1) - center) / AIR_SIDE as i16) as i32;
@@ -581,11 +557,7 @@ impl AirBucketIter {
         ] {
             let limit = nx.min(ny).max(0);
             for step in 1..=limit {
-                push(
-                    &mut keys,
-                    &mut len,
-                    center + (step as i16) * (dx + dy),
-                );
+                push(&mut keys, &mut len, center + (step as i16) * (dx + dy));
             }
             if nx > 1 && ny > 1 {
                 push(&mut keys, &mut len, center + 2 * dx + dy);
@@ -624,7 +596,9 @@ pub(super) fn refresh_field(
     refresh_field_from_units(
         spatial,
         air,
-        b.units().iter().map(|u| (u.id, u.side, u.hp, u.kind, u.x, u.y)),
+        b.units()
+            .iter()
+            .map(|u| (u.id, u.side, u.hp, u.kind, u.x, u.y)),
         b.map_width(),
         b.map_height(),
         viewers,
@@ -736,7 +710,16 @@ mod tests {
         let viewers = [1u8];
         let allied = |_a: u8, _b: u8| false;
         for i in 0..96u32 {
-            s.publish(i + 1, 0, ((i as i32) * 4, 0), 4, false, 0, &viewers, &allied);
+            s.publish(
+                i + 1,
+                0,
+                ((i as i32) * 4, 0),
+                4,
+                false,
+                0,
+                &viewers,
+                &allied,
+            );
         }
         assert_eq!(s.published_len(), 96);
         assert!(s.at(1, (0, 0)) > 0);
@@ -788,7 +771,10 @@ mod tests {
         let allied = |_a: u8, _b: u8| false;
         s.publish(1, 0, (8, 8), 16, false, 0, &viewers, &allied);
         for &owner in &viewers {
-            assert!(s.at(owner, (8, 8)) >= 16, "viewer {owner} must receive threat");
+            assert!(
+                s.at(owner, (8, 8)) >= 16,
+                "viewer {owner} must receive threat"
+            );
         }
     }
 
@@ -799,12 +785,25 @@ mod tests {
         let allied = |_a: u8, _b: u8| false;
         // Many publishes into a few buckets: slot-key index must merge, not fan out.
         for i in 0..48u32 {
-            s.publish(100 - i, 0, (8 + (i as i32 % 3), 8), 4, false, 0, &viewers, &allied);
+            s.publish(
+                100 - i,
+                0,
+                (8 + (i as i32 % 3), 8),
+                4,
+                false,
+                0,
+                &viewers,
+                &allied,
+            );
         }
         let before = s.at(1, (8, 8));
         assert!(before > 0);
         s.rebuild(1, true, &allied);
-        assert_eq!(s.at(1, (8, 8)), before, "rebuild must match live distribute");
+        assert_eq!(
+            s.at(1, (8, 8)),
+            before,
+            "rebuild must match live distribute"
+        );
         s.withdraw(100, &viewers, &allied);
         let after = s.at(1, (8, 8));
         assert!(after < before);

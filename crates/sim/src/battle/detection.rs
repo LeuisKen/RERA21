@@ -155,9 +155,13 @@ impl SensorField {
         }
         let limit = i64::from(radius).saturating_mul(i64::from(radius));
         let min_x = cx.saturating_sub(radius - 1).max(0);
-        let max_x = cx.saturating_add(radius - 1).min(self.width.saturating_sub(1));
+        let max_x = cx
+            .saturating_add(radius - 1)
+            .min(self.width.saturating_sub(1));
         let min_y = cy.saturating_sub(radius - 1).max(0);
-        let max_y = cy.saturating_add(radius - 1).min(self.height.saturating_sub(1));
+        let max_y = cy
+            .saturating_add(radius - 1)
+            .min(self.height.saturating_sub(1));
         if min_x > max_x || min_y > max_y {
             return;
         }
@@ -290,13 +294,15 @@ impl Detection {
     }
 
     fn house(houses: &[HouseDetect; HOUSE_SLOTS], side: u8) -> HouseDetect {
-        houses
-            .get(side as usize)
-            .copied()
-            .unwrap_or_default()
+        houses.get(side as usize).copied().unwrap_or_default()
     }
 
-    fn field_mut(fields: &mut Vec<SensorField>, side: u8, width: i32, height: i32) -> &mut SensorField {
+    fn field_mut(
+        fields: &mut Vec<SensorField>,
+        side: u8,
+        width: i32,
+        height: i32,
+    ) -> &mut SensorField {
         match fields.binary_search_by_key(&side, |f| f.side) {
             Ok(i) => &mut fields[i],
             Err(i) => {
@@ -447,7 +453,9 @@ impl Battle {
         }
         let rows = &mut self.detection.psychics;
         match rows.binary_search_by_key(&id, |r| r.id) {
-            Ok(i) if radius == 0 => { rows.remove(i); }
+            Ok(i) if radius == 0 => {
+                rows.remove(i);
+            }
             Ok(i) => rows[i].radius = radius,
             Err(i) if radius > 0 => rows.insert(i, PsychicRow { id, radius }),
             Err(_) => {}
@@ -458,13 +466,17 @@ impl Battle {
     /// Uplinks and radar are separate capabilities. Keep ids, not owners,
     /// so a captured site changes its beneficiary on the same simulation step.
     pub fn configure_spy_sat(&mut self, id: u32, enabled: bool) -> bool {
-        let Some(ui) = self.index_of(id) else { return false };
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
         if self.units[ui].kind != KIND_BASE {
             return false;
         }
         let sites = &mut self.detection.satellites;
         match sites.binary_search(&id) {
-            Ok(i) if !enabled => { sites.remove(i); }
+            Ok(i) if !enabled => {
+                sites.remove(i);
+            }
             Err(i) if enabled => sites.insert(i, id),
             _ => {}
         }
@@ -476,8 +488,11 @@ impl Battle {
         self.detection.satellites.iter().any(|&id| {
             self.index_of(id).is_some_and(|ui| {
                 let unit = &self.units[ui];
-                unit.kind == KIND_BASE && unit.side == side && unit.hp > 0
-                    && !self.building_up(ui) && !self.is_warped(id)
+                unit.kind == KIND_BASE
+                    && unit.side == side
+                    && unit.hp > 0
+                    && !self.building_up(ui)
+                    && !self.is_warped(id)
             })
         })
     }
@@ -614,10 +629,9 @@ impl Battle {
         }
         let was = self.abilities.rows[ui].cloak.uncloak();
         if was {
-            self.abilities.pulses.push(super::abilities::AbilityPulse::CloakChanged {
-                id,
-                cloaked: false,
-            });
+            self.abilities
+                .pulses
+                .push(super::abilities::AbilityPulse::CloakChanged { id, cloaked: false });
         }
         was
     }
@@ -643,10 +657,7 @@ impl Battle {
             return true;
         }
         for field in &self.detection.sensor_fields {
-            if field.side != viewer
-                && self.allied(viewer, field.side)
-                && field.get(x, y) > 0
-            {
+            if field.side != viewer && self.allied(viewer, field.side) && field.get(x, y) > 0 {
                 return true;
             }
         }
@@ -673,13 +684,13 @@ impl Battle {
 
     /// Online fields, retaining the unit index for the terrain height projection.
     pub fn active_gap_sites(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
-        self.gap_sites().filter(|&(ui, _)| self.detector_powered(ui, true))
+        self.gap_sites()
+            .filter(|&(ui, _)| self.detector_powered(ui, true))
     }
 
     fn detector_ready(&self, ui: usize) -> bool {
         let unit = &self.units[ui];
-        unit.hp > 0 && unit.kind == KIND_BASE && !self.building_up(ui)
-            && !self.is_warped(unit.id)
+        unit.hp > 0 && unit.kind == KIND_BASE && !self.building_up(ui) && !self.is_warped(unit.id)
     }
 
     /// Living powered gap disks for one owner.
@@ -734,17 +745,7 @@ impl Battle {
         let pulses = core::mem::take(&mut self.detection.gap_pulses);
         pulses
             .into_iter()
-            .map(|p| {
-                (
-                    p.owner,
-                    p.id,
-                    p.x,
-                    p.y,
-                    p.radius,
-                    p.powered,
-                    p.spy_sat,
-                )
-            })
+            .map(|p| (p.owner, p.id, p.x, p.y, p.radius, p.powered, p.spy_sat))
             .collect()
     }
 
@@ -819,7 +820,8 @@ impl Battle {
 
     /// Area probes pierce disguise for their owner, independently of shared sight.
     pub fn disguise_detected_by(&self, viewer: u8, target: u32) -> bool {
-        self.index_of(target).is_some_and(|ui| self.disguise_detected_at(viewer, ui))
+        self.index_of(target)
+            .is_some_and(|ui| self.disguise_detected_at(viewer, ui))
     }
 
     pub(super) fn disguise_detected_at(&self, viewer: u8, ui: usize) -> bool {
@@ -906,7 +908,12 @@ impl Battle {
 
     /// Re-applying a terrain disguise does not detach an existing live target.
     pub(super) fn tracked_target_visible(&self, attacker: usize, target: usize) -> bool {
-        if self.abilities.rows.get(target).is_some_and(|r| r.disguise.has_terrain()) {
+        if self
+            .abilities
+            .rows
+            .get(target)
+            .is_some_and(|r| r.disguise.has_terrain())
+        {
             return !self.is_cloaked(self.units[target].id)
                 || self.cloak_detected_by(self.units[attacker].side, target);
         }
@@ -942,12 +949,18 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        let Some(row) = self.abilities.rows.get(target) else { return true };
+        let Some(row) = self.abilities.rows.get(target) else {
+            return true;
+        };
         if !row.disguise.active || (!passive && (force || !row.disguise.has_terrain())) {
             return true;
         }
         self.attacker_has_detect_disguise(attacker)
-            || !self.disguise_fools(self.units[attacker].side, self.controlling_house(attacker), target)
+            || !self.disguise_fools(
+                self.units[attacker].side,
+                self.controlling_house(attacker),
+                target,
+            )
     }
 }
 
@@ -970,8 +983,9 @@ impl Battle {
         for ui in 0..unit_n {
             let u = self.units[ui];
             let d = self.abilities.rows[ui].detect;
-            if u.hp <= 0 || !((d.sensors && d.sensor_range > 0)
-                || (u.kind == KIND_BASE && d.detect_disguise && d.detect_disguise_range > 0))
+            if u.hp <= 0
+                || !((d.sensors && d.sensor_range > 0)
+                    || (u.kind == KIND_BASE && d.detect_disguise && d.detect_disguise_range > 0))
             {
                 continue;
             }
@@ -1080,7 +1094,9 @@ impl Battle {
                     }
                     // Detection of a submerged hull never resets its cloak
                     // clock or announces its position to other viewers.
-                    let Some(row) = self.abilities.rows.get(ti) else { continue };
+                    let Some(row) = self.abilities.rows.get(ti) else {
+                        continue;
+                    };
                     if !row.cloak.active || row.cloak.needs_submerge {
                         continue;
                     }
@@ -1153,8 +1169,7 @@ impl Battle {
                 continue;
             }
             if self.detection.gaps[i].refresh > 0 {
-                self.detection.gaps[i].refresh =
-                    self.detection.gaps[i].refresh.saturating_sub(1);
+                self.detection.gaps[i].refresh = self.detection.gaps[i].refresh.saturating_sub(1);
             }
             if self.detection.gaps[i].refresh == 0 {
                 self.detection.gaps[i].refresh = GAP_REFRESH_TICKS;
@@ -1177,8 +1192,10 @@ impl Battle {
     fn powered_detectors(&self, viewer: u8) -> impl Iterator<Item = (usize, u16)> + '_ {
         self.detection.psychics.iter().filter_map(move |sensor| {
             let i = self.index_of(sensor.id)?;
-            (self.units[i].side == viewer && self.detector_ready(i) && self.detector_powered(i, true))
-                .then_some((i, sensor.radius))
+            (self.units[i].side == viewer
+                && self.detector_ready(i)
+                && self.detector_powered(i, true))
+            .then_some((i, sensor.radius))
         })
     }
 
@@ -1206,7 +1223,9 @@ impl Battle {
             match order {
                 Order::Repair { target } => {
                     let ti = self.index_of(target)?;
-                    if self.units[ti].hp <= 0 { return None; }
+                    if self.units[ti].hp <= 0 {
+                        return None;
+                    }
                     self.object_center_256(ti)
                 }
                 Order::Move { x, y } | Order::AttackGround { x, y, .. } if self.in_bounds(x, y) => {
@@ -1241,7 +1260,9 @@ impl Battle {
         let mut keep = 0;
         for index in 0..self.detection.radars.len() {
             let row = self.detection.radars[index];
-            let Some(ui) = self.index_of(row.id) else { continue };
+            let Some(ui) = self.index_of(row.id) else {
+                continue;
+            };
             if self.units[ui].hp <= 0 || self.units[ui].kind != KIND_BASE {
                 continue;
             }
@@ -1307,24 +1328,32 @@ impl Battle {
             return true;
         }
         let side = self.units[ui].side;
-        self.house_powered(ui).unwrap_or_else(|| Detection::house(&self.detection.houses, side).powered)
+        self.house_powered(ui)
+            .unwrap_or_else(|| Detection::house(&self.detection.houses, side).powered)
     }
 
     /// A granted detector has no explicit stamp. Probe only those sources
     /// using the same open disk as SensorField, without rescanning the army.
     fn ability_probe_covers(&self, viewer: u8, x: i32, y: i32, disguise: bool) -> bool {
         self.detection.ability_probes.iter().any(|&id| {
-            let Some(ui) = self.index_of(id) else { return false };
+            let Some(ui) = self.index_of(id) else {
+                return false;
+            };
             let unit = self.units[ui];
-            if unit.side != viewer || unit.hp <= 0
+            if unit.side != viewer
+                || unit.hp <= 0
                 || !self.detector_powered(ui, unit.kind == KIND_BASE)
             {
                 return false;
             }
-            let Some(row) = self.abilities.rows.get(ui) else { return false };
+            let Some(row) = self.abilities.rows.get(ui) else {
+                return false;
+            };
             let profile = row.detect;
             let radius = match disguise {
-                true if unit.kind == KIND_BASE && profile.detect_disguise => u64::from(profile.detect_disguise_range),
+                true if unit.kind == KIND_BASE && profile.detect_disguise => {
+                    u64::from(profile.detect_disguise_range)
+                }
                 false if profile.sensors => u64::from(profile.sensor_range),
                 _ => return false,
             };
@@ -1371,8 +1400,14 @@ impl Battle {
 
     /// Individual recognition does not require an area or reveal to other units.
     fn attacker_has_detect_disguise(&self, attacker: usize) -> bool {
-        self.abilities.rows.get(attacker).is_some_and(|r| r.detect.detect_disguise)
-            || self.detection.sensors.binary_search_by_key(&self.units[attacker].id, |r| r.id)
+        self.abilities
+            .rows
+            .get(attacker)
+            .is_some_and(|r| r.detect.detect_disguise)
+            || self
+                .detection
+                .sensors
+                .binary_search_by_key(&self.units[attacker].id, |r| r.id)
                 .is_ok_and(|i| self.detection.sensors[i].detect_disguise)
     }
 
@@ -1453,12 +1488,25 @@ impl Battle {
         let x = row.stamp_x + row.footprint_w / 2;
         let y = row.stamp_y + row.footprint_h / 2;
         for (fields, enabled, range) in [
-            (&mut self.detection.sensor_fields, row.sensors, row.sensor_range),
-            (&mut self.detection.disguise_fields, row.detect_disguise, row.detect_disguise_range),
+            (
+                &mut self.detection.sensor_fields,
+                row.sensors,
+                row.sensor_range,
+            ),
+            (
+                &mut self.detection.disguise_fields,
+                row.detect_disguise,
+                row.detect_disguise_range,
+            ),
         ] {
             if enabled && range > 0 {
-                Detection::field_mut(fields, row.stamp_side, self.width, self.height)
-                    .stamp_disk(x, y, i32::from(range), delta, delta < 0);
+                Detection::field_mut(fields, row.stamp_side, self.width, self.height).stamp_disk(
+                    x,
+                    y,
+                    i32::from(range),
+                    delta,
+                    delta < 0,
+                );
             }
         }
     }
@@ -1495,18 +1543,18 @@ impl Battle {
         let side = self.units[ui].side;
         let x = self.units[ui].x;
         let y = self.units[ui].y;
-        if row.stamped
-            && row.stamp_x == x
-            && row.stamp_y == y
-            && row.stamp_side == side
-        {
+        if row.stamped && row.stamp_x == x && row.stamp_y == y && row.stamp_side == side {
             return;
         }
         if row.stamped {
             self.unstamp_sensor_at(index);
         }
         let updated = SensorRow {
-            stamp_x: x, stamp_y: y, stamp_side: side, stamped: true, ..row
+            stamp_x: x,
+            stamp_y: y,
+            stamp_side: side,
+            stamped: true,
+            ..row
         };
         self.adjust_sensor_coverage(updated, 1);
         self.detection.sensors[index] = updated;
@@ -1540,12 +1588,12 @@ fn min_chebyshev_footprint(x: i32, y: i32, footprint: (i32, i32), tx: i32, ty: i
 
 #[cfg(test)]
 mod tests {
+    use super::super::abilities::UnitAbilityBind;
     use super::*;
     use crate::battle::{
         KIND_INFANTRY, KIND_TANK, NavalProfile, SIDE_ENEMY, SIDE_PLAYER, Unit, VeteranLevel,
         default_hp,
     };
-    use super::super::abilities::UnitAbilityBind;
     use alloc::vec;
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -1583,18 +1631,24 @@ mod tests {
             open(16, 4),
         );
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (4, 2), (5, 0)]));
-        assert!(b.configure_naval(2, NavalProfile {
-            naval: true,
-            underwater: true,
-            ..Default::default()
-        }));
-        assert!(b.configure_abilities(2, UnitAbilityBind {
-            trainable: true,
-            cost: 100,
-            initial_level: VeteranLevel::Veteran,
-            needs_submerge: true,
-            ..cloak_bind()
-        }));
+        assert!(b.configure_naval(
+            2,
+            NavalProfile {
+                naval: true,
+                underwater: true,
+                ..Default::default()
+            }
+        ));
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                trainable: true,
+                cost: 100,
+                initial_level: VeteranLevel::Veteran,
+                needs_submerge: true,
+                ..cloak_bind()
+            }
+        ));
         b.tick_abilities();
         assert!(b.is_cloaked(2));
         b.clear_ability_pulses();
@@ -1661,11 +1715,14 @@ mod tests {
         for granted in [false, true] {
             let mut b = submerged_veteran();
             if granted {
-                assert!(b.configure_abilities(1, UnitAbilityBind {
-                    sensors: true,
-                    sensor_range: 4,
-                    ..Default::default()
-                }));
+                assert!(b.configure_abilities(
+                    1,
+                    UnitAbilityBind {
+                        sensors: true,
+                        sensor_range: 4,
+                        ..Default::default()
+                    }
+                ));
             } else {
                 assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
             }
@@ -1766,9 +1823,14 @@ mod tests {
         b.tick_detection();
         assert!(b.disguise_detected_by(4, 2));
         assert!(!b.disguise_detected_by(SIDE_PLAYER, 2));
-        assert!(b.configure_abilities(1, UnitAbilityBind {
-            detect_disguise: true, detect_disguise_range: 5, ..Default::default()
-        }));
+        assert!(b.configure_abilities(
+            1,
+            UnitAbilityBind {
+                detect_disguise: true,
+                detect_disguise_range: 5,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_sensors(1, false, 0, true, 5, false, 1, 1));
         b.tick_detection();
         assert!(b.attacker_has_detect_disguise(0));
@@ -1779,14 +1841,19 @@ mod tests {
 
     #[test]
     fn detection_disks_use_the_center_exclude_the_rim_and_unstamp_independently() {
-        let mut b = Battle::new(36, 36, vec![
-            u(1, SIDE_PLAYER, KIND_BASE, 15, 15),
-            u(2, SIDE_ENEMY, KIND_TANK, 30, 16),
-            u(3, SIDE_ENEMY, KIND_TANK, 31, 16),
-            u(4, SIDE_ENEMY, KIND_TANK, 25, 28),
-            u(5, SIDE_ENEMY, KIND_TANK, 27, 27),
-            u(6, SIDE_PLAYER, KIND_BASE, 30, 15),
-        ], open(36, 36));
+        let mut b = Battle::new(
+            36,
+            36,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 15, 15),
+                u(2, SIDE_ENEMY, KIND_TANK, 30, 16),
+                u(3, SIDE_ENEMY, KIND_TANK, 31, 16),
+                u(4, SIDE_ENEMY, KIND_TANK, 25, 28),
+                u(5, SIDE_ENEMY, KIND_TANK, 27, 27),
+                u(6, SIDE_PLAYER, KIND_BASE, 30, 15),
+            ],
+            open(36, 36),
+        );
         assert!(b.configure_sensors(1, true, 3, true, 15, true, 2, 2));
         assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
         for id in 3..=5 {
@@ -1835,10 +1902,15 @@ mod tests {
 
     #[test]
     fn radar_tracks_owner_loss_and_culls_dead_providers() {
-        let mut b = Battle::new(8, 2, vec![
-            u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
-            u(2, SIDE_ENEMY, KIND_BASE, 7, 1),
-        ], open(8, 2));
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 7, 1),
+            ],
+            open(8, 2),
+        );
         assert!(b.configure_radar(1, true, false));
         assert!(b.radar_enabled(SIDE_PLAYER));
         b.drain_radar_pulses();
@@ -1847,25 +1919,30 @@ mod tests {
         assert!(b.radar_enabled(SIDE_ENEMY));
         b.tick_detection();
         let changes = b.drain_radar_pulses();
-        assert!(changes.iter().any(|p| p.side == SIDE_PLAYER && p.kind == RadarEventKind::RadarOff));
-        assert!(changes.iter().any(|p| p.side == SIDE_ENEMY && p.kind == RadarEventKind::RadarOn));
+        assert!(
+            changes
+                .iter()
+                .any(|p| p.side == SIDE_PLAYER && p.kind == RadarEventKind::RadarOff)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|p| p.side == SIDE_ENEMY && p.kind == RadarEventKind::RadarOn)
+        );
         b.units[0].hp = 0;
         assert!(!b.radar_enabled(SIDE_ENEMY));
         b.tick_detection();
         assert!(b.detection.radars.is_empty());
-        assert!(b.drain_radar_pulses().iter().any(|p| {
-            p.side == SIDE_ENEMY && p.kind == RadarEventKind::RadarOff
-        }));
+        assert!(
+            b.drain_radar_pulses()
+                .iter()
+                .any(|p| { p.side == SIDE_ENEMY && p.kind == RadarEventKind::RadarOff })
+        );
     }
 
     #[test]
     fn radar_needs_powered_building_unless_free() {
-        let mut b = Battle::new(
-            8,
-            2,
-            vec![u(1, SIDE_PLAYER, KIND_BASE, 0, 0)],
-            open(8, 2),
-        );
+        let mut b = Battle::new(8, 2, vec![u(1, SIDE_PLAYER, KIND_BASE, 0, 0)], open(8, 2));
         assert!(b.configure_radar(1, true, false));
         b.detection_set_power(SIDE_PLAYER, true);
         b.detection_refresh_power(SIDE_PLAYER);
@@ -1879,12 +1956,7 @@ mod tests {
 
     #[test]
     fn gap_covers_reports_powered_radius() {
-        let mut b = Battle::new(
-            20,
-            4,
-            vec![u(1, SIDE_ENEMY, KIND_BASE, 5, 1)],
-            open(20, 4),
-        );
+        let mut b = Battle::new(20, 4, vec![u(1, SIDE_ENEMY, KIND_BASE, 5, 1)], open(20, 4));
         assert!(b.configure_gap(1, 4, false));
         b.detection_set_power(SIDE_ENEMY, true);
         assert!(b.gap_covers_hostile(SIDE_ENEMY, 7, 1).is_some());
@@ -1913,12 +1985,14 @@ mod tests {
         b.detection_set_power(SIDE_PLAYER, true);
         b.script_attack(SIDE_ENEMY, &[2], 3);
         b.script_attack(SIDE_ENEMY, &[4], 5);
-        assert!(
-            matches!(b.agents[b.index_of(2).unwrap()].order, Order::Attack { target: 3 })
-        );
-        assert!(
-            matches!(b.agents[b.index_of(4).unwrap()].order, Order::Attack { target: 5 })
-        );
+        assert!(matches!(
+            b.agents[b.index_of(2).unwrap()].order,
+            Order::Attack { target: 3 }
+        ));
+        assert!(matches!(
+            b.agents[b.index_of(4).unwrap()].order,
+            Order::Attack { target: 5 }
+        ));
         assert_eq!(b.psychic_intent(SIDE_PLAYER, 2), Some([512, 0, 0]));
         assert_eq!(b.psychic_intent(SIDE_PLAYER, 4), None);
         assert_eq!(b.psychic_intent(SIDE_ENEMY, 2), None);
@@ -1931,10 +2005,15 @@ mod tests {
 
     #[test]
     fn psychic_boundary_and_cancel_are_live() {
-        let mut b = Battle::new(20, 12, vec![
-            u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
-            u(2, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
-        ], open(20, 12));
+        let mut b = Battle::new(
+            20,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
+            ],
+            open(20, 12),
+        );
         b.set_campaign(true);
         assert!(b.configure_psychic(1, 5));
         b.detection_set_power(SIDE_PLAYER, true);
@@ -1950,11 +2029,16 @@ mod tests {
 
     #[test]
     fn psychic_power_recovery_and_target_death_do_not_wait_for_a_poll() {
-        let mut b = Battle::new(20, 4, vec![
-            u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
-            u(2, SIDE_ENEMY, KIND_INFANTRY, 8, 0),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
-        ], open(20, 4));
+        let mut b = Battle::new(
+            20,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 8, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+            ],
+            open(20, 4),
+        );
         b.set_campaign(true);
         assert!(b.configure_psychic(1, 5));
         b.script_attack(SIDE_ENEMY, &[2], 3);
@@ -1995,12 +2079,7 @@ mod tests {
 
     #[test]
     fn gap_pulse_emits_on_refresh_and_list_disks() {
-        let mut b = Battle::new(
-            16,
-            4,
-            vec![u(1, SIDE_ENEMY, KIND_BASE, 5, 1)],
-            open(16, 4),
-        );
+        let mut b = Battle::new(16, 4, vec![u(1, SIDE_ENEMY, KIND_BASE, 5, 1)], open(16, 4));
         assert!(b.configure_gap(1, 3, true));
         b.detection_set_power(SIDE_ENEMY, true);
         let disks = b.list_gap_disks(SIDE_ENEMY);

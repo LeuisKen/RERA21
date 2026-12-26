@@ -36,7 +36,9 @@ fn passenger_frame(name: Option<&str>, previous: usize) -> usize {
             .map_or(GREEN, |&(_, frame)| frame),
         // The last two silhouette frame numbers have no corresponding
         // name index. A reopened section takes the unknown-name default.
-        None => PASSENGER_FRAMES.get(previous).map_or(GREEN, |&(_, frame)| frame),
+        None => PASSENGER_FRAMES
+            .get(previous)
+            .map_or(GREEN, |&(_, frame)| frame),
     }
 }
 
@@ -81,17 +83,24 @@ impl Mobile {
                 } else if key.eq_ignore_ascii_case("PipWrap") {
                     wrap = value.trim().parse::<u16>().unwrap_or(0);
                 } else if key.eq_ignore_ascii_case("Spawns") {
-                    spawner = !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none");
-                } else if key.eq_ignore_ascii_case("UnitAbsorb") || key.eq_ignore_ascii_case("InfantryAbsorb") {
+                    spawner =
+                        !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none");
+                } else if key.eq_ignore_ascii_case("UnitAbsorb")
+                    || key.eq_ignore_ascii_case("InfantryAbsorb")
+                {
                     let value = value.trim();
-                    absorber |= value == "1" || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true");
+                    absorber |= value == "1"
+                        || value.eq_ignore_ascii_case("yes")
+                        || value.eq_ignore_ascii_case("true");
                 } else if key.eq_ignore_ascii_case("Passengers") {
                     capacity = value.trim().parse::<u8>().unwrap_or(0);
                 } else if key.eq_ignore_ascii_case("OccupyPip") {
                     occupy_pip = Some(value.as_str());
                 } else if key.eq_ignore_ascii_case("ShowOccupantPips") {
                     let raw = value.trim();
-                    hide_occupants = raw == "0" || raw.eq_ignore_ascii_case("no") || raw.eq_ignore_ascii_case("false");
+                    hide_occupants = raw == "0"
+                        || raw.eq_ignore_ascii_case("no")
+                        || raw.eq_ignore_ascii_case("false");
                 } else if key.eq_ignore_ascii_case("Pip") {
                     pip = Some(value.as_str());
                 }
@@ -103,18 +112,35 @@ impl Mobile {
             } else if scale.eq_ignore_ascii_case("Ammo") {
                 Scale::Ammo { wrap }
             } else if scale.eq_ignore_ascii_case("Passengers") && capacity > 0 {
-                if absorber { Scale::Absorbed(capacity) } else { Scale::Passengers(capacity) }
+                if absorber {
+                    Scale::Absorbed(capacity)
+                } else {
+                    Scale::Passengers(capacity)
+                }
             } else {
                 Scale::None
             };
-            if scale != Scale::None || spawner || pip.is_some() || occupy_pip.is_some() || hide_occupants
-                || infantry.iter().any(|(_, name)| name.trim().eq_ignore_ascii_case(id))
+            if scale != Scale::None
+                || spawner
+                || pip.is_some()
+                || occupy_pip.is_some()
+                || hide_occupants
+                || infantry
+                    .iter()
+                    .any(|(_, name)| name.trim().eq_ignore_ascii_case(id))
             {
                 let passenger = passenger_frame(pip, GREEN);
                 let occupant = passenger_frame(occupy_pip, PERSON_GREEN);
-                rows.push((id.to_ascii_uppercase(), Style {
-                    scale, spawner, passenger, occupant, hide_occupants,
-                }));
+                rows.push((
+                    id.to_ascii_uppercase(),
+                    Style {
+                        scale,
+                        spawner,
+                        passenger,
+                        occupant,
+                        hide_occupants,
+                    },
+                ));
             }
         }
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -142,9 +168,11 @@ impl Mobile {
         &'a self,
         people: impl DoubleEndedIterator<Item = (&'a str, u8, bool)> + 'a,
     ) -> impl Iterator<Item = usize> + 'a {
-        people.rev().map(move |(id, _, vehicle)| {
-            if vehicle { 4 } else { self.style(id).passenger }
-        })
+        people.rev().map(
+            move |(id, _, vehicle)| {
+                if vehicle { 4 } else { self.style(id).passenger }
+            },
+        )
     }
 
     fn seats<'a>(
@@ -176,10 +204,16 @@ impl Pips {
     pub(crate) fn apply_passenger_map(&mut self, map: &Ini) {
         for (id, style) in &mut self.mobile.0 {
             if let Some(entries) = map.section(id) {
-                if !entries.iter().any(|(key, _)| key.eq_ignore_ascii_case("Pip")) {
+                if !entries
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("Pip"))
+                {
                     style.passenger = passenger_frame(None, style.passenger);
                 }
-                if !entries.iter().any(|(key, _)| key.eq_ignore_ascii_case("OccupyPip")) {
+                if !entries
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("OccupyPip"))
+                {
                     style.occupant = passenger_frame(None, style.occupant);
                 }
             }
@@ -195,7 +229,9 @@ impl Pips {
         cargo: &[CargoDto],
         session: &BattleSession,
     ) {
-        let style = self.mobile.style(unit.type_id.as_deref().unwrap_or_default());
+        let style = self
+            .mobile
+            .style(unit.type_id.as_deref().unwrap_or_default());
         if style.scale == Scale::MindControl {
             if let Some(load) = session.control_load(unit.id) {
                 let left = super::roof_corners(at, shape.0, shape.1, 0).3;
@@ -206,8 +242,10 @@ impl Pips {
         if let Scale::Absorbed(capacity) = style.scale {
             if session.can_view_capacity(unit.side) {
                 let left = super::roof_corners(at, shape.0, shape.1, 0).3;
-                let row = cargo.binary_search_by_key(&unit.id, |row| row.carrier)
-                    .ok().map(|i| &cargo[i]);
+                let row = cargo
+                    .binary_search_by_key(&unit.id, |row| row.carrier)
+                    .ok()
+                    .map(|i| &cargo[i]);
                 let people = row.into_iter().flat_map(|row| session.boarded_types(row));
                 let slots = self.mobile.absorbed(people).chain(std::iter::repeat(EMPTY));
                 self.building_slots(canvas, left, slots.take(usize::from(capacity)));
@@ -233,11 +271,15 @@ impl Pips {
     ) {
         // One silhouette per real occupant. Vehicle passenger size does not
         // affect a building's row along the left edge of the foundation.
-        self.building_slots(canvas, left, (0..capacity).map(|_| match occupants.next() {
-            Some(Some(id)) => self.mobile.style(id).occupant,
-            Some(None) => PERSON_GREEN,
-            None => VACANT,
-        }));
+        self.building_slots(
+            canvas,
+            left,
+            (0..capacity).map(|_| match occupants.next() {
+                Some(Some(id)) => self.mobile.style(id).occupant,
+                Some(None) => PERSON_GREEN,
+                None => VACANT,
+            }),
+        );
     }
 
     fn building_slots(
@@ -248,7 +290,9 @@ impl Pips {
     ) {
         for (seat, frame) in frames.enumerate() {
             let seat = seat as i32;
-            if frame < self.layout.heal && let Some(Some(pip)) = self.building_sheet.get(frame) {
+            if frame < self.layout.heal
+                && let Some(Some(pip)) = self.building_sheet.get(frame)
+            {
                 let anchor = (left.0 + 6 + seat * 4, left.1 - 2 + seat * 2);
                 super::blit_centered_crop(canvas, pip, anchor, self.sheet_w, self.sheet_h);
             }
@@ -324,7 +368,10 @@ impl Pips {
         capacity: u16,
         wrap: u16,
     ) {
-        let (Some(empty), Some(border)) = (self.resource.first().and_then(Option::as_ref), self.vehicle_brd.as_ref()) else {
+        let (Some(empty), Some(border)) = (
+            self.resource.first().and_then(Option::as_ref),
+            self.vehicle_brd.as_ref(),
+        ) else {
             return;
         };
         // The bullet inset is two pixels higher than the square capacity row.
@@ -342,7 +389,10 @@ impl Pips {
                 round
             } else {
                 // Each column represents one clip, filled a layer at a time.
-                let level = rounds.saturating_sub(col).div_ceil(wrap).min(capacity / wrap);
+                let level = rounds
+                    .saturating_sub(col)
+                    .div_ceil(wrap)
+                    .min(capacity / wrap);
                 round + 1 + usize::from(level)
             };
             if let Some(Some(pip)) = self.resource.get(frame) {
@@ -358,13 +408,18 @@ impl Pips {
         slots: usize,
         filled: impl Iterator<Item = usize>,
     ) {
-        let (Some(empty), Some(border)) = (self.resource.first().and_then(Option::as_ref), self.vehicle_brd.as_ref()) else {
+        let (Some(empty), Some(border)) = (
+            self.resource.first().and_then(Option::as_ref),
+            self.vehicle_brd.as_ref(),
+        ) else {
             return;
         };
         let left = at.0 - border.img.w as i32 / 2;
         let row = filled.chain(std::iter::repeat(EMPTY)).take(slots);
         for (i, frame) in row.enumerate() {
-            if frame < self.layout.round && let Some(Some(pip)) = self.resource.get(frame) {
+            if frame < self.layout.round
+                && let Some(Some(pip)) = self.resource.get(frame)
+            {
                 let x = left + i as i32 * empty.img.w as i32 + pip.x - empty.x;
                 let y = at.1 + 6 + pip.y - empty.y;
                 canvas.blit(&pip.img, x, y);
@@ -413,7 +468,10 @@ mod tests {
         };
         let pips = Pips {
             vehicle_brd: Some(crop(36, 30)),
-            resource: vec![crop(4, 10), crop(4, 20)].into_iter().map(Some).collect(),
+            resource: vec![crop(4, 10), crop(4, 20)]
+                .into_iter()
+                .map(Some)
+                .collect(),
             ..Pips::default()
         };
         let mut c = Canvas::new();
@@ -427,14 +485,30 @@ mod tests {
 
     #[test]
     fn inherited_passenger_frames_follow_reopened_sections_in_boarding_order() {
-        let mut rules = Ini::parse(b"[Tech]\nPip=Blue\n[Rider]\nPip=White\n[Guard]\nPip=red\n[Medic]\nPip=blue\n").unwrap();
-        let map = Ini::parse(b"[TECH]\nSight=10\n[rider]\nSight=10\n[Guard]\nPip=PersonWhite\n").unwrap();
+        let mut rules = Ini::parse(
+            b"[Tech]\nPip=Blue\n[Rider]\nPip=White\n[Guard]\nPip=red\n[Medic]\nPip=blue\n",
+        )
+        .unwrap();
+        let map =
+            Ini::parse(b"[TECH]\nSight=10\n[rider]\nSight=10\n[Guard]\nPip=PersonWhite\n").unwrap();
         rules.merge(&map);
-        let mut pips = Pips { mobile: Mobile::load(&rules), ..Pips::default() };
+        let mut pips = Pips {
+            mobile: Mobile::load(&rules),
+            ..Pips::default()
+        };
         pips.apply_passenger_map(&map);
-        let riders = [("Tech", 1, false), ("Rider", 1, false), ("Guard", 1, false), ("Medic", 1, false)];
+        let riders = [
+            ("Tech", 1, false),
+            ("Rider", 1, false),
+            ("Guard", 1, false),
+            ("Medic", 1, false),
+        ];
         assert!(pips.mobile.seats(riders.into_iter()).eq([7, 4, 9, BLUE]));
-        assert!(pips.mobile.seats(riders.into_iter().rev()).eq([BLUE, 9, 4, 7]));
+        assert!(
+            pips.mobile
+                .seats(riders.into_iter().rev())
+                .eq([BLUE, 9, 4, 7])
+        );
     }
 
     #[test]
@@ -447,7 +521,10 @@ mod tests {
         };
         let pips = Pips {
             vehicle_brd: Some(tile(0, 0, 36, 4, 30)),
-            resource: vec![tile(1, 4, 4, 4, 10), tile(0, 0, 6, 13, 20)].into_iter().map(Some).collect(),
+            resource: vec![tile(1, 4, 4, 4, 10), tile(0, 0, 6, 13, 20)]
+                .into_iter()
+                .map(Some)
+                .collect(),
             ..Pips::default()
         };
         let mut c = Canvas::new();
@@ -467,7 +544,10 @@ mod tests {
             b"[Public]\nShowOccupantPips=0\n[Private]\nShowOccupantPips=yes\n[GI]\nOccupyPip=PersonBlue\n",
         ).unwrap();
         rules.merge(&map);
-        let mut pips = Pips { mobile: Mobile::load(&rules), ..Pips::default() };
+        let mut pips = Pips {
+            mobile: Mobile::load(&rules),
+            ..Pips::default()
+        };
         pips.apply_passenger_map(&map);
         assert_eq!(pips.mobile.style("gi").occupant, 11);
         assert_eq!(pips.mobile.style("scout").occupant, 9);
@@ -486,7 +566,10 @@ mod tests {
             b"[Rifle]\nSight=10\n[Conscript]\nSight=10\n[Recruit]\nSight=10\n[Guard]\nOccupyPip=PersonBlue\n",
         ).unwrap();
         rules.merge(&map);
-        let mut pips = Pips { mobile: Mobile::load(&rules), ..Pips::default() };
+        let mut pips = Pips {
+            mobile: Mobile::load(&rules),
+            ..Pips::default()
+        };
         assert_eq!(pips.mobile.style("Rifle").occupant, 11);
         pips.apply_passenger_map(&map);
         assert_eq!(pips.mobile.style("Rifle").occupant, GREEN);
@@ -501,15 +584,22 @@ mod tests {
         use super::super::{Crop, Image};
         let rules = Ini::parse(
             b"[Rifle]\nPip=Red\nOccupyPip=PersonGreen\n[Medic]\nOccupyPip=PersonWhite\n",
-        ).unwrap();
+        )
+        .unwrap();
         let pips = Pips {
             mobile: Mobile::load(&rules),
             sheet_w: 16,
             sheet_h: 16,
-            building_sheet: (0..=12u8).map(|index| {
-                let (w, h) = if index == 6 { (7, 14) } else { (6, 13) };
-                Some(Crop { img: Image::new(w, h, [index, 0, 0, 255].repeat(w * h)), x: 5, y: 1 })
-            }).collect(),
+            building_sheet: (0..=12u8)
+                .map(|index| {
+                    let (w, h) = if index == 6 { (7, 14) } else { (6, 13) };
+                    Some(Crop {
+                        img: Image::new(w, h, [index, 0, 0, 255].repeat(w * h)),
+                        x: 5,
+                        y: 1,
+                    })
+                })
+                .collect(),
             ..Pips::default()
         };
         let mut canvas = Canvas::new();
@@ -568,7 +658,12 @@ mod tests {
         use rera21_match::battle::ControlLoad;
         let styles = Mobile::load(&Ini::parse(b"[Tower]\nPipScale=mindCONTROL\n").unwrap());
         assert_eq!(styles.style("tower").scale, Scale::MindControl);
-        let mut load = ControlLoad { held: 1, capacity: 3, overloaded: false, flashing: false };
+        let mut load = ControlLoad {
+            held: 1,
+            capacity: 3,
+            overloaded: false,
+            flashing: false,
+        };
         assert!(control_frames(load).eq([GREEN, EMPTY, EMPTY]));
         load.held = 6;
         load.overloaded = true;
@@ -597,9 +692,18 @@ mod tests {
         ).unwrap();
         let mobile = Mobile::load(&ini);
         assert_eq!(mobile.style("Reactor").scale, Scale::Absorbed(5));
-        let people = [("Rifle", 1, false), ("Medic", 1, false), ("Hero", 1, false), ("Tank", 3, true)];
+        let people = [
+            ("Rifle", 1, false),
+            ("Medic", 1, false),
+            ("Hero", 1, false),
+            ("Tank", 3, true),
+        ];
         assert!(mobile.absorbed(people.into_iter()).eq([4, 4, BLUE, WHITE]));
-        assert!(mobile.seats(people.into_iter()).eq([WHITE, BLUE, 4, BLUE, WHITE, WHITE]));
+        assert!(
+            mobile
+                .seats(people.into_iter())
+                .eq([WHITE, BLUE, 4, BLUE, WHITE, WHITE])
+        );
     }
 
     #[test]

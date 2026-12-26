@@ -17,7 +17,10 @@ pub(super) fn register_access(b: &mut Battle, id: u32, rules: &Rules, building: 
     }
     if building.refinery {
         b.set_refinery_access(id, rules.refinery_apron(building.index));
-    } else if rules.factory_lane(building.index).is_some_and(|lane| lane.apron) {
+    } else if rules
+        .factory_lane(building.index)
+        .is_some_and(|lane| lane.apron)
+    {
         b.set_factory_apron(id);
     }
 }
@@ -60,7 +63,9 @@ impl BattleSession {
     /// The visible first frame is held while the mission is still queued.
     pub fn buildup_animation(&self, id: u32) -> Option<(u32, u32)> {
         let progress = self.buildup(id)?;
-        let control = self.rules.as_ref()
+        let control = self
+            .rules
+            .as_ref()
             .and_then(|rules| techno_for(&self.unit_meta, rules, id))
             .and_then(|building| building.construction);
         let selling = self.sale_animation(id);
@@ -85,21 +90,47 @@ mod tests {
 
     #[test]
     fn construction_visit_and_last_stage_follow_placement_and_sheet() {
-        for (frames, active, interval) in [(25u32, 48u32, 2u32), (26, 50, 2), (31, 30, 1), (54, 1, 0)] {
+        for (frames, active, interval) in
+            [(25u32, 48u32, 2u32), (26, 50, 2), (31, 30, 1), (54, 1, 0)]
+        {
             let mut sections = Sections::new();
             sections.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
             sections.insert("BuildingTypes".into(), vec![("0".into(), "SITE".into())]);
-            sections.insert("SITE".into(), vec![("BuildupFrames".into(), frames.to_string())]);
+            sections.insert(
+                "SITE".into(),
+                vec![("BuildupFrames".into(), frames.to_string())],
+            );
             let rules = Rules::new(&sections);
             let site = rules.get("SITE").unwrap();
             let control = site.construction.unwrap();
             for (placement, first) in [
-                (Placement::Player, 2), (Placement::Computer, 0), (Placement::Unfold, 1),
+                (Placement::Player, 2),
+                (Placement::Computer, 0),
+                (Placement::Unfold, 1),
             ] {
-                let mut b = Battle::new(4, 4, vec![
-                    Unit { id: 1, side: 0, kind: KIND_BASE, x: 0, y: 0, hp: 1000 },
-                    Unit { id: 2, side: 1, kind: KIND_BASE, x: 3, y: 3, hp: 1000 },
-                ], vec![false; 16]);
+                let mut b = Battle::new(
+                    4,
+                    4,
+                    vec![
+                        Unit {
+                            id: 1,
+                            side: 0,
+                            kind: KIND_BASE,
+                            x: 0,
+                            y: 0,
+                            hp: 1000,
+                        },
+                        Unit {
+                            id: 2,
+                            side: 1,
+                            kind: KIND_BASE,
+                            x: 3,
+                            y: 3,
+                            hp: 1000,
+                        },
+                    ],
+                    vec![false; 16],
+                );
                 placement.begin(&mut b, 1, &rules, site);
                 for age in 0..first + active {
                     let (elapsed, last) = b.buildup(1).unwrap();

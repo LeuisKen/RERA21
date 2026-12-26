@@ -4,11 +4,15 @@ use super::{
     AnimationKey, Audio, Command, Origin, Play, TrackMode,
     catalog::{Catalog, Id, ini, tokens, value},
 };
-use crate::{hud::{BattleAlert, Hud}, library::Library, terrain::Terrain};
+use crate::{
+    hud::{BattleAlert, Hud},
+    library::Library,
+    terrain::Terrain,
+};
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{
-    BattleResponse, CargoDto, CombatVisual, CombatVisualKind, DamageCue, FragmentEffect, OrderFeedback, Request,
-    InfantryFall, RoundBatch, UnitDto, debris::Loss,
+    BattleResponse, CargoDto, CombatVisual, CombatVisualKind, DamageCue, FragmentEffect,
+    InfantryFall, OrderFeedback, Request, RoundBatch, UnitDto, debris::Loss,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -139,11 +143,18 @@ enum Activity {
 
 impl Actor {
     fn selection(&self) -> Option<Id> {
-        if self.offline == Some(true) { self.offline_select.or(self.select) } else { self.select }
+        if self.offline == Some(true) {
+            self.offline_select.or(self.select)
+        } else {
+            self.select
+        }
     }
 
     fn power_edge(&mut self, offline: bool) -> Option<bool> {
-        self.offline.replace(offline).filter(|&old| old != offline).map(|_| offline)
+        self.offline
+            .replace(offline)
+            .filter(|&old| old != offline)
+            .map(|_| offline)
     }
 
     fn flight_edge(&mut self, airborne: bool) -> Option<Id> {
@@ -159,14 +170,22 @@ impl Actor {
             return None;
         }
         self.operational = active;
-        let next = if active { self.working } else { self.not_working };
+        let next = if active {
+            self.working
+        } else {
+            self.not_working
+        };
         Some(next.map_or(Activity::Stop, Activity::Start))
     }
 
     fn motion_edge(&mut self, moving: bool, tick: u32) -> Option<Activity> {
         let id = self.start?;
         if moving {
-            return self.last_motion.replace(tick).is_none().then_some(Activity::Start(id));
+            return self
+                .last_motion
+                .replace(tick)
+                .is_none()
+                .then_some(Activity::Start(id));
         }
         // Three idle visits preserve a single handle across short stride gaps.
         if tick.saturating_sub(self.last_motion?) > 3 {
@@ -235,7 +254,11 @@ pub(super) struct Cues {
     catalog_revision: Option<u64>,
     last_pan: Option<(u32, (i32, i32))>,
 }
-fn pickup_sound(kind: rera21_match::battle::PowerupKind, side: u8, observer: bool) -> Option<&'static str> {
+fn pickup_sound(
+    kind: rera21_match::battle::PowerupKind,
+    side: u8,
+    observer: bool,
+) -> Option<&'static str> {
     use rera21_match::battle::PowerupKind::*;
     if kind != Reveal && (observer || side != 0) {
         return None;
@@ -288,9 +311,14 @@ impl Cues {
             *report = crate::art::death_name(rules, code as u8)
                 .and_then(|name| get(&self.art, name.trim()).copied());
         }
-        self.thunder = rules.get("AudioVisual", "LightningSounds").into_iter()
-            .flat_map(|v| v.split(',')).map(str::trim).filter(|v| !v.is_empty())
-            .map(|name| c.sound(name)).collect();
+        self.thunder = rules
+            .get("AudioVisual", "LightningSounds")
+            .into_iter()
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|name| c.sound(name))
+            .collect();
         if let Some(list) = rules.get("AudioVisual", "CreditTicks") {
             let mut cues = tokens(list);
             self.credit_ticks = match (cues.next(), cues.next()) {
@@ -298,22 +326,31 @@ impl Cues {
                 _ => [None, None],
             };
         }
-        if let Some(name) = rules.get("SpecialWeapons", "NukeWarhead")
-            .and_then(|id| rules.get(id, "AnimList")).and_then(|v| tokens(v).next())
-            && let Some(&id) = get(&self.art, name) {
+        if let Some(name) = rules
+            .get("SpecialWeapons", "NukeWarhead")
+            .and_then(|id| rules.get(id, "AnimList"))
+            .and_then(|v| tokens(v).next())
+            && let Some(&id) = get(&self.art, name)
+        {
             self.general.insert("nukedetonation".into(), id);
         }
         for (_, props) in rules.sections() {
             if !value(props, "Type").is_some_and(|t| t.eq_ignore_ascii_case("ForceShield")) {
                 continue;
             }
-            for (field, cue) in [("StartSound", "shieldstart"), ("SpecialSound", "shieldfade")] {
+            for (field, cue) in [
+                ("StartSound", "shieldstart"),
+                ("SpecialSound", "shieldfade"),
+            ] {
                 if let Some(id) = value(props, field).and_then(|name| c.sound(name)) {
                     self.general.insert(cue.to_owned(), id);
                 }
             }
         }
-        if let Some(id) = rules.get("CrateRules", "HealCrateSound").and_then(|v| c.sound(v)) {
+        if let Some(id) = rules
+            .get("CrateRules", "HealCrateSound")
+            .and_then(|v| c.sound(v))
+        {
             self.general.insert("healcratesound".into(), id);
         }
         for section in ["General", "AudioVisual"] {
@@ -353,7 +390,11 @@ impl Cues {
                 let ids = list
                     .split(',')
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("<none>"))
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("none")
+                            && !s.eq_ignore_ascii_case("<none>")
+                    })
                     .map(|clip| get(&self.art, clip).copied())
                     .collect();
                 self.explosions.insert(name.to_ascii_lowercase(), ids);
@@ -362,7 +403,10 @@ impl Cues {
             for (slot, (base, alternate, elite, elite_alternate)) in [
                 ("Primary", "Weapon1", "ElitePrimary", "EliteWeapon1"),
                 ("Secondary", "Weapon2", "EliteSecondary", "EliteWeapon2"),
-            ].into_iter().enumerate() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let weapon = value(props, base).or_else(|| value(props, alternate));
                 let upgraded = value(props, elite).or_else(|| value(props, elite_alternate));
                 let report = |key: &str| get(&reports, key).cloned();
@@ -377,7 +421,10 @@ impl Cues {
                     continue;
                 }
                 let k = key.as_bytes();
-                if !k.first().is_some_and(|ch| b"VvMmDdUuCcAaPpSsEeLlIiWwNnTt".contains(ch)) {
+                if !k
+                    .first()
+                    .is_some_and(|ch| b"VvMmDdUuCcAaPpSsEeLlIiWwNnTt".contains(ch))
+                {
                     continue;
                 }
                 let dest = match key.to_ascii_lowercase().as_str() {
@@ -445,16 +492,21 @@ impl Cues {
                 *dest = tokens(v).find_map(|sound| c.sound(sound));
                 found |= dest.is_some();
             }
-            let enabled = |key| value(props, key).is_some_and(|v| {
-                v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") || v == "1"
-            });
+            let enabled = |key| {
+                value(props, key).is_some_and(|v| {
+                    v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") || v == "1"
+                })
+            };
             if enabled("Occupier") {
                 let occupy = value(props, "OccupyWeapon").unwrap_or("");
                 let upgraded = value(props, "EliteOccupyWeapon").unwrap_or("");
                 let crew = [false, true].map(|elite| {
                     let name = rera21_match::rules::crew_occupy_weapon_name(
-                        occupy, upgraded, value(props, "Primary").unwrap_or(""),
-                        value(props, "ElitePrimary").unwrap_or(""), elite,
+                        occupy,
+                        upgraded,
+                        value(props, "Primary").unwrap_or(""),
+                        value(props, "ElitePrimary").unwrap_or(""),
+                        elite,
                     )?;
                     get(&reports, &name).cloned()
                 });
@@ -462,18 +514,26 @@ impl Cues {
                 found = true;
             }
             if enabled("Gunner") {
-                let count = value(props, "WeaponCount").and_then(|v| v.parse::<u8>().ok()).unwrap_or_default();
-                sounds.gunner = (1..=count).map(|n| {
-                    let base = value(props, &format!("Weapon{n}"));
-                    let elite = value(props, &format!("EliteWeapon{n}")).or(base);
-                    [base, elite].map(|name| name.and_then(|key| get(&reports, key)).cloned())
-                }).collect();
+                let count = value(props, "WeaponCount")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or_default();
+                sounds.gunner = (1..=count)
+                    .map(|n| {
+                        let base = value(props, &format!("Weapon{n}"));
+                        let elite = value(props, &format!("EliteWeapon{n}")).or(base);
+                        [base, elite].map(|name| name.and_then(|key| get(&reports, key)).cloned())
+                    })
+                    .collect();
                 found |= !sounds.gunner.is_empty();
             }
             sounds.powered_unit = enabled("PoweredUnit");
             if sounds.powered_unit {
-                sounds.activate = sounds.activate.or_else(|| self.general.get("activatesound").copied());
-                sounds.deactivate = sounds.deactivate.or_else(|| self.general.get("deactivatesound").copied());
+                sounds.activate = sounds
+                    .activate
+                    .or_else(|| self.general.get("activatesound").copied());
+                sounds.deactivate = sounds
+                    .deactivate
+                    .or_else(|| self.general.get("deactivatesound").copied());
                 found = true;
             }
             sounds.harvester = enabled("Harvester");
@@ -485,34 +545,50 @@ impl Cues {
             sounds.spawned = enabled("Spawned");
             found |= sounds.needs_engineer || sounds.spawned;
             if enabled("IsGattling") {
-                let count = |key| value(props, key).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+                let count = |key| {
+                    value(props, key)
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .unwrap_or(0)
+                };
                 let total = count("WeaponStages").min(count("WeaponCount") / 2);
                 if total > 1 {
-                    let cues = (0..total).map(|stage| {
-                        let index = stage * 2 + 1;
-                        let cue = |key: &str| value(props, key).and_then(|v| get(&reports, v))
-                            .and_then(|ids| ids.iter().copied().flatten().next());
-                        let standard = cue(&format!("Weapon{index}"));
-                        [standard, cue(&format!("EliteWeapon{index}")).or(standard)]
-                    }).collect();
+                    let cues = (0..total)
+                        .map(|stage| {
+                            let index = stage * 2 + 1;
+                            let cue = |key: &str| {
+                                value(props, key)
+                                    .and_then(|v| get(&reports, v))
+                                    .and_then(|ids| ids.iter().copied().flatten().next())
+                            };
+                            let standard = cue(&format!("Weapon{index}"));
+                            [standard, cue(&format!("EliteWeapon{index}")).or(standard)]
+                        })
+                        .collect();
                     sounds.rotary = Some(self.rotary.len());
                     self.rotary.push(cues);
                     found = true;
                 }
             }
             if let Some(model) = value(props, "Spawns") {
-                sounds.ignition = rules.get(model.trim(), "AuxSound1").and_then(|key| c.sound(key));
-                sounds.recovery = rules.get(model.trim(), "AuxSound2").and_then(|key| c.sound(key));
+                sounds.ignition = rules
+                    .get(model.trim(), "AuxSound1")
+                    .and_then(|key| c.sound(key));
+                sounds.recovery = rules
+                    .get(model.trim(), "AuxSound2")
+                    .and_then(|key| c.sound(key));
                 found |= sounds.ignition.is_some() || sounds.recovery.is_some();
             }
             if enabled("Naval") && enabled("Underwater") {
-                sounds.cloak = sounds.cloak.or_else(|| self.general.get("cloaksound").copied());
+                sounds.cloak = sounds
+                    .cloak
+                    .or_else(|| self.general.get("cloaksound").copied());
                 found |= sounds.cloak.is_some();
             }
             if found {
                 let sounds = Arc::new(sounds);
                 if name.bytes().any(|ch| ch.is_ascii_uppercase()) {
-                    self.units.insert(name.to_ascii_lowercase(), Arc::clone(&sounds));
+                    self.units
+                        .insert(name.to_ascii_lowercase(), Arc::clone(&sounds));
                 }
                 self.units.insert(name.to_owned(), sounds);
             }
@@ -529,7 +605,9 @@ impl Cues {
         if hit.current <= 0 || hit.current >= hit.previous {
             return [None; 2];
         }
-        let Some(actor) = self.actors.get(&hit.target) else { return [None; 2] };
+        let Some(actor) = self.actors.get(&hit.target) else {
+            return [None; 2];
+        };
         let strength = hit.strength;
         let half = strength >> 1;
         let yellow = hit.previous >= half && hit.current < half;
@@ -541,7 +619,8 @@ impl Cues {
             return [actor.damage; 2];
         }
         let feedback = if !red && hit.side == 0 && !actor.feedback.is_empty() {
-            super::mix::feedback_choice(hit.target, hit.tick, actor.feedback.len()).map(|i| actor.feedback[i])
+            super::mix::feedback_choice(hit.target, hit.tick, actor.feedback.len())
+                .map(|i| actor.feedback[i])
         } else {
             None
         };
@@ -671,7 +750,12 @@ impl Audio {
             self.send(Command::Play(Play::ui(id)));
         }
     }
-    pub fn receipt(&self, r: &Request, old: Option<&BattleResponse>, session: &rera21_match::battle::BattleSession) -> Receipt {
+    pub fn receipt(
+        &self,
+        r: &Request,
+        old: Option<&BattleResponse>,
+        session: &rera21_match::battle::BattleSession,
+    ) -> Receipt {
         use Request::*;
         let mut result = Receipt::default();
         let Some(BattleResponse::State {
@@ -722,7 +806,8 @@ impl Audio {
             Cancel {} | CancelAllBuild { .. } | CancelBuild { .. } => {
                 result.eva = Some("eva_canceled")
             }
-            Move { ids, .. } if matches!(ids.as_slice(), [id]
+            Move { ids, .. }
+                if matches!(ids.as_slice(), [id]
                 if session.building_ground(*id) == Some(rera21_match::battle::BuildingGround::Rally)) =>
             {
                 result.eva = Some("eva_newrallypointestablished");
@@ -761,7 +846,11 @@ impl Audio {
                     | DeploySelected { ids, .. }
                     | RepairTarget { ids, .. }
                     | DisarmCharge { ids, .. } => ids.iter().copied().find(|id| {
-                        !self.cues.actors.get(id).is_some_and(|s| s.offline == Some(true))
+                        !self
+                            .cues
+                            .actors
+                            .get(id)
+                            .is_some_and(|s| s.offline == Some(true))
                     }),
                     Deploy { id }
                     | Unload { id }
@@ -773,7 +862,11 @@ impl Audio {
                     _ => None,
                 };
                 let Some(actor) = actor.filter(|id| {
-                    !self.cues.actors.get(id).is_some_and(|s| s.offline == Some(true))
+                    !self
+                        .cues
+                        .actors
+                        .get(id)
+                        .is_some_and(|s| s.offline == Some(true))
                 }) else {
                     return result;
                 };
@@ -788,7 +881,9 @@ impl Audio {
                     .unwrap_or_else(|| self.cues.sounds(u));
                 result.actor = actor;
                 result.voice = match r {
-                    _ if s.secondary.is_some() && session.attack_slot(actor, r) == Some(1) => s.secondary,
+                    _ if s.secondary.is_some() && session.attack_slot(actor, r) == Some(1) => {
+                        s.secondary
+                    }
                     Attack { .. }
                     | ForceAttack { .. }
                     | AttackGround { .. }
@@ -882,12 +977,19 @@ impl Audio {
             self.send(Command::Play(p));
         }
     }
-    pub fn deployment(&self, cue: rera21_match::battle::DeploymentCue, source: &str,
-                      land: &Terrain, cam: (i32, i32)) {
+    pub fn deployment(
+        &self,
+        cue: rera21_match::battle::DeploymentCue,
+        source: &str,
+        land: &Terrain,
+        cam: (i32, i32),
+    ) {
         use rera21_match::battle::DeploymentChange;
         let id = match cue.change {
             DeploymentChange::Unfold if self.cues.building_drop_on_unfold => {
-                if cue.side != 0 { return; }
+                if cue.side != 0 {
+                    return;
+                }
                 self.cues.general.get("buildingdrop").copied()
             }
             DeploymentChange::Stance(false) => get(&self.cues.units, source).and_then(|s| s.off),
@@ -900,20 +1002,37 @@ impl Audio {
 
     pub fn credit_tick(&self, rising: bool) {
         if let Some(id) = self.cues.credit_ticks[usize::from(!rising)] {
-            self.send(Command::Play(Play { id, origin: Origin::Ui, gain: 0.5, pan: 0 }));
+            self.send(Command::Play(Play {
+                id,
+                origin: Origin::Ui,
+                gain: 0.5,
+                pan: 0,
+            }));
         }
     }
     pub fn radar_change(&self, online: bool) {
         self.general(if online { "radaron" } else { "radaroff" });
     }
-    pub fn deck(&self, event: rera21_match::battle::DeckEvent, state: &BattleResponse,
-        land: &Terrain, cam: (i32, i32))
-    {
+    pub fn deck(
+        &self,
+        event: rera21_match::battle::DeckEvent,
+        state: &BattleResponse,
+        land: &Terrain,
+        cam: (i32, i32),
+    ) {
         use rera21_match::battle::DeckEvent;
-        let BattleResponse::State { units, .. } = state else { return };
-        let id = match event { DeckEvent::Launch(id) | DeckEvent::Recovery(id) => id };
-        let Some(host) = unit(units, id).filter(|u| u.hp > 0) else { return };
-        let Some(actor) = self.cues.actors.get(&id) else { return };
+        let BattleResponse::State { units, .. } = state else {
+            return;
+        };
+        let id = match event {
+            DeckEvent::Launch(id) | DeckEvent::Recovery(id) => id,
+        };
+        let Some(host) = unit(units, id).filter(|u| u.hp > 0) else {
+            return;
+        };
+        let Some(actor) = self.cues.actors.get(&id) else {
+            return;
+        };
         let sound = match event {
             DeckEvent::Launch(_) => actor.ignition,
             DeckEvent::Recovery(_) => actor.recovery,
@@ -961,11 +1080,20 @@ impl Audio {
         }
     }
 
-    pub fn sync_wrecks(&mut self, session: &rera21_match::battle::BattleSession, land: &Terrain, cam: (i32, i32)) {
-        if self.cues.wrecks.is_empty() { return; }
+    pub fn sync_wrecks(
+        &mut self,
+        session: &rera21_match::battle::BattleSession,
+        land: &Terrain,
+        cam: (i32, i32),
+    ) {
+        if self.cues.wrecks.is_empty() {
+            return;
+        }
         let mut active = std::mem::take(&mut self.cues.wrecks);
         for (body, _) in session.visible_wrecks() {
-            let Some((play, seen)) = active.get_mut(&body.id) else { continue };
+            let Some((play, seen)) = active.get_mut(&body.id) else {
+                continue;
+            };
             let [x, y, _] = body.position;
             let cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
             if let Some(next) = self.spatial(play.id, play.origin, cell, land, cam) {
@@ -978,7 +1106,9 @@ impl Audio {
         }
         // A wreck can leave the map or cross the shroud before landing.
         active.retain(|_, (play, seen)| {
-            if std::mem::take(seen) { return true; }
+            if std::mem::take(seen) {
+                return true;
+            }
             self.send(Command::StopAt(play.origin));
             false
         });
@@ -1008,7 +1138,9 @@ impl Audio {
             if let Some(play) = f.playing {
                 let next = self.spatial(play.id, play.origin, (x, y), land, cam);
                 match next {
-                    Some(p) if p.pan != play.pan || p.gain != play.gain => self.send(Command::Position(p)),
+                    Some(p) if p.pan != play.pan || p.gain != play.gain => {
+                        self.send(Command::Position(p))
+                    }
                     None => self.send(Command::StopAt(play.origin)),
                     _ => {}
                 }
@@ -1063,14 +1195,19 @@ impl Audio {
         if observer || hit.side != 0 {
             return;
         }
-        let Some(actor) = self.cues.actors.get(&hit.target) else { return };
-        if hit.kind == 2 && hit.sourced && !actor.insignificant
+        let Some(actor) = self.cues.actors.get(&hit.target) else {
+            return;
+        };
+        if hit.kind == 2
+            && hit.sourced
+            && !actor.insignificant
             && !(hit.single_cell && actor.undeploys)
             && hud.battle_alert(BattleAlert::Base, hit.x, hit.y, hit.tick)
         {
             self.eva("eva_ourbaseisunderattack");
             self.general("baseunderattacksound");
-        } else if hit.kind == 1 && actor.harvester
+        } else if hit.kind == 1
+            && actor.harvester
             && hud.battle_alert(BattleAlert::Harvester, hit.x, hit.y, hit.tick)
         {
             self.eva("eva_oreminerunderattack");
@@ -1089,16 +1226,32 @@ impl Audio {
         match event.kind {
             CombatVisualKind::CratePickup(kind) => {
                 if let Some(key) = pickup_sound(kind, event.side, self.cues.observer) {
-                    self.at(self.cues.general.get(key).copied(), Origin::Cell(event.x, event.y),
-                        event.x, event.y, land, cam);
+                    self.at(
+                        self.cues.general.get(key).copied(),
+                        Origin::Cell(event.x, event.y),
+                        event.x,
+                        event.y,
+                        land,
+                        cam,
+                    );
                 }
                 return;
             }
             CombatVisualKind::Promoted { elite } => {
                 if event.side == 0 && !self.cues.observer {
-                    let key = if elite { "upgradeelitesound" } else { "upgradeveteransound" };
-                    self.at(self.cues.general.get(key).copied(), Origin::Actor(event.target),
-                        event.x, event.y, land, cam);
+                    let key = if elite {
+                        "upgradeelitesound"
+                    } else {
+                        "upgradeveteransound"
+                    };
+                    self.at(
+                        self.cues.general.get(key).copied(),
+                        Origin::Actor(event.target),
+                        event.x,
+                        event.y,
+                        land,
+                        cam,
+                    );
                     self.eva("eva_unitpromoted");
                 }
                 return;
@@ -1108,7 +1261,8 @@ impl Audio {
                 self.stop_turret(id);
                 if turning
                     && let Some(cue) = self.cues.actors.get(&id).and_then(|a| a.turret_rotate)
-                    && let Some(p) = self.spatial(cue, Origin::Turret(id), (event.x, event.y), land, cam)
+                    && let Some(p) =
+                        self.spatial(cue, Origin::Turret(id), (event.x, event.y), land, cam)
                 {
                     self.cues.turning.insert(id, p);
                     self.send(Command::Play(p));
@@ -1117,38 +1271,85 @@ impl Audio {
             }
             CombatVisualKind::ControlTaken { previous_side } => {
                 if !self.cues.observer && (previous_side == 0 || event.side == 0) {
-                    self.at(self.cues.general.get("yurimindcontrolsound").copied(),
-                        Origin::Actor(event.target), event.x, event.y, land, cam);
+                    self.at(
+                        self.cues.general.get("yurimindcontrolsound").copied(),
+                        Origin::Actor(event.target),
+                        event.x,
+                        event.y,
+                        land,
+                        cam,
+                    );
                 }
                 return;
             }
             CombatVisualKind::ControlReleased => {
-                let cue = ty.and_then(|name| get(&self.cues.units, name))
+                let cue = ty
+                    .and_then(|name| get(&self.cues.units, name))
                     .and_then(|s| s.mind_cleared)
                     .or_else(|| self.cues.general.get("mindclearedsound").copied());
-                self.at(cue, Origin::Actor(event.target), event.x, event.y, land, cam);
+                self.at(
+                    cue,
+                    Origin::Actor(event.target),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 return;
             }
             CombatVisualKind::ControlOverload => {
-                self.at(self.cues.general.get("mastermindoverloaddeathsound").copied(),
-                    Origin::Actor(event.target), event.x, event.y, land, cam);
+                self.at(
+                    self.cues
+                        .general
+                        .get("mastermindoverloaddeathsound")
+                        .copied(),
+                    Origin::Actor(event.target),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 return;
             }
             CombatVisualKind::ReactorTransfer { entering, x, y } => {
-                let key = if entering { "enterbioreactorsound" } else { "leavebioreactorsound" };
-                self.at(self.cues.general.get(key).copied(), Origin::Actor(event.target), x, y, land, cam);
+                let key = if entering {
+                    "enterbioreactorsound"
+                } else {
+                    "leavebioreactorsound"
+                };
+                self.at(
+                    self.cues.general.get(key).copied(),
+                    Origin::Actor(event.target),
+                    x,
+                    y,
+                    land,
+                    cam,
+                );
                 return;
             }
             CombatVisualKind::BunkerWalls { raised, .. } => {
-                let key = if raised { "bunkerwallsupsound" } else { "bunkerwallsdownsound" };
-                self.at(self.cues.general.get(key).copied(), Origin::Actor(event.target),
-                    event.x, event.y, land, cam);
+                let key = if raised {
+                    "bunkerwallsupsound"
+                } else {
+                    "bunkerwallsdownsound"
+                };
+                self.at(
+                    self.cues.general.get(key).copied(),
+                    Origin::Actor(event.target),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 return;
             }
             CombatVisualKind::RotaryReport { stage, elite } => {
                 let origin = Origin::Rotary(event.target);
                 self.send(Command::StopAt(origin));
-                let cue = self.cues.actors.get(&event.target)
+                let cue = self
+                    .cues
+                    .actors
+                    .get(&event.target)
                     .and_then(|actor| self.cues.rotary.get(actor.rotary?))
                     .and_then(|set| set.get(usize::from(stage?)))
                     .and_then(|pair| pair[usize::from(elite)]);
@@ -1166,7 +1367,9 @@ impl Audio {
                     StormApproaching => Some("eva_lightningstormcreated"),
                     _ => None,
                 };
-                if let Some(key) = announcement { self.eva(key); }
+                if let Some(key) = announcement {
+                    self.eva(key);
+                }
                 let key = match phase {
                     Shield => "shieldstart",
                     ShieldFading => "shieldfade",
@@ -1177,8 +1380,16 @@ impl Audio {
                     DominatorRise => "psychicdominatoractivatesound",
                     DominatorStrike => "dominatorsecondanim",
                     StormBolt { sound, .. } => {
-                        let cue = sound.and_then(|i| self.cues.thunder.get(usize::from(i)).copied().flatten());
-                        self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
+                        let cue = sound
+                            .and_then(|i| self.cues.thunder.get(usize::from(i)).copied().flatten());
+                        self.at(
+                            cue,
+                            Origin::Cell(event.x, event.y),
+                            event.x,
+                            event.y,
+                            land,
+                            cam,
+                        );
                         return;
                     }
                     StormImpact { .. } => "weatherconboltexplosion",
@@ -1191,14 +1402,26 @@ impl Audio {
                     SpyCamera => "spyplanecamera",
                     Warhead => "nukedetonation",
                     WarheadIntro => {
-                        self.at(self.cues.art.get("nukeball").copied(), Origin::Cell(event.x, event.y),
-                            event.x, event.y, land, cam);
+                        self.at(
+                            self.cues.art.get("nukeball").copied(),
+                            Origin::Cell(event.x, event.y),
+                            event.x,
+                            event.y,
+                            land,
+                            cam,
+                        );
                         return;
                     }
                     StormCloud { .. } => return,
                 };
-                self.at(self.cues.general.get(key).copied(), Origin::Cell(event.x, event.y),
-                    event.x, event.y, land, cam);
+                self.at(
+                    self.cues.general.get(key).copied(),
+                    Origin::Cell(event.x, event.y),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 return;
             }
             CombatVisualKind::ChargeAttached => {
@@ -1217,23 +1440,46 @@ impl Audio {
             }
             CombatVisualKind::BridgeBlast => {
                 let cue = ty.and_then(|key| get(&self.cues.art, key)).copied();
-                self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
+                self.at(
+                    cue,
+                    Origin::Cell(event.x, event.y),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 return;
             }
-            CombatVisualKind::ImpactDebris | CombatVisualKind::ChronoSparkle(_)
-            | CombatVisualKind::WreckSmoke(_) | CombatVisualKind::Restored => return,
-            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
-            | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {
+            CombatVisualKind::ImpactDebris
+            | CombatVisualKind::ChronoSparkle(_)
+            | CombatVisualKind::WreckSmoke(_)
+            | CombatVisualKind::Restored => return,
+            CombatVisualKind::WarpOut(_)
+            | CombatVisualKind::WarpArrival { .. }
+            | CombatVisualKind::ChronoBlast { .. }
+            | CombatVisualKind::WarpAway => {
                 let actor = self.cues.actors.get(&event.target);
                 let (cue, key) = match event.kind {
-                    CombatVisualKind::WarpOut(_) => (actor.and_then(|s| s.warp_out), "chronooutsound"),
-                    CombatVisualKind::WarpArrival { .. } => (actor.and_then(|s| s.warp_in), "chronoinsound"),
-                    CombatVisualKind::ChronoBlast { destination: true } => (None, "chronoblastdest"),
+                    CombatVisualKind::WarpOut(_) => {
+                        (actor.and_then(|s| s.warp_out), "chronooutsound")
+                    }
+                    CombatVisualKind::WarpArrival { .. } => {
+                        (actor.and_then(|s| s.warp_in), "chronoinsound")
+                    }
+                    CombatVisualKind::ChronoBlast { destination: true } => {
+                        (None, "chronoblastdest")
+                    }
                     CombatVisualKind::ChronoBlast { destination: false } => (None, "chronoblast"),
                     _ => (None, "warpaway"),
                 };
-                self.at(cue.or_else(|| self.cues.general.get(key).copied()),
-                    Origin::Actor(event.target), event.x, event.y, land, cam);
+                self.at(
+                    cue.or_else(|| self.cues.general.get(key).copied()),
+                    Origin::Actor(event.target),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 return;
             }
             _ => {}
@@ -1247,7 +1493,9 @@ impl Audio {
                 }
             } else {
                 for burst in &loss.bursts {
-                    let Some(&Some(id)) = ids.get(burst.index) else { continue };
+                    let Some(&Some(id)) = ids.get(burst.index) else {
+                        continue;
+                    };
                     if burst.delay == 0 {
                         self.clip_sound(id, burst.position, land, cam);
                     } else {
@@ -1270,28 +1518,54 @@ impl Audio {
         };
         if let Some(report) = death
             .and_then(|code| self.cues.death_reports.get(usize::from(code)))
-            .copied().flatten()
+            .copied()
+            .flatten()
         {
-            self.at(Some(report), Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
+            self.at(
+                Some(report),
+                Origin::Cell(event.x, event.y),
+                event.x,
+                event.y,
+                land,
+                cam,
+            );
         }
         let kind = ty
             .and_then(|key| get(&self.cues.units, key))
             .or_else(|| self.cues.actors.get(&event.target).map(|a| &a.sounds));
         let cue = match event.kind {
             CombatVisualKind::ShipSinking => {
-                self.at(kind.and_then(|s| s.sinking_voice), Origin::Actor(event.target),
-                    event.x, event.y, land, cam);
+                self.at(
+                    kind.and_then(|s| s.sinking_voice),
+                    Origin::Actor(event.target),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
                 kind.and_then(|s| s.sinking)
                     .or_else(|| self.cues.general.get("sinkingsound").copied())
             }
             CombatVisualKind::CrashStarted | CombatVisualKind::AirLoss { .. } => {
                 if event.side == 0 && !self.cues.observer {
-                    self.at(kind.and_then(|s| s.crash_voice), Origin::Actor(event.target),
-                        event.x, event.y, land, cam);
+                    self.at(
+                        kind.and_then(|s| s.crash_voice),
+                        Origin::Actor(event.target),
+                        event.x,
+                        event.y,
+                        land,
+                        cam,
+                    );
                 }
-                if let Some(play) = kind.and_then(|s| s.crashing).and_then(|id|
-                    self.spatial(id, Origin::Falling(event.target), (event.x, event.y), land, cam))
-                {
+                if let Some(play) = kind.and_then(|s| s.crashing).and_then(|id| {
+                    self.spatial(
+                        id,
+                        Origin::Falling(event.target),
+                        (event.x, event.y),
+                        land,
+                        cam,
+                    )
+                }) {
                     self.send(Command::Play(play));
                     if matches!(event.kind, CombatVisualKind::AirLoss { .. }) {
                         self.cues.wrecks.insert(event.target, (play, false));
@@ -1305,7 +1579,9 @@ impl Audio {
             CombatVisualKind::CrashImpact | CombatVisualKind::WreckImpact { .. } => {
                 self.cues.wrecks.remove(&event.target);
                 self.send(Command::StopAt(Origin::Falling(event.target)));
-                if event.deck == 0 && land.surface(event.x, event.y) == crate::terrain::SURFACE_WATER {
+                if event.deck == 0
+                    && land.surface(event.x, event.y) == crate::terrain::SURFACE_WATER
+                {
                     kind.and_then(|s| s.impact_water)
                         .or_else(|| self.cues.general.get("impactwatersound").copied())
                 } else {
@@ -1315,13 +1591,26 @@ impl Audio {
             }
             CombatVisualKind::AirborneInfantryDeath(flight) => {
                 let cell = (event.x, event.y);
-                self.at(self.cues.general.get("infantryexplode").copied(),
-                    Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
-                let playing = kind.and_then(|s| s.crashing)
-                    .and_then(|id| self.spatial(id, Origin::Falling(event.target), cell, land, cam));
+                self.at(
+                    self.cues.general.get("infantryexplode").copied(),
+                    Origin::Cell(event.x, event.y),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
+                let playing = kind.and_then(|s| s.crashing).and_then(|id| {
+                    self.spatial(id, Origin::Falling(event.target), cell, land, cam)
+                });
                 if event.side == 0 {
-                    self.at(kind.and_then(|s| s.crash_voice), Origin::Actor(event.target),
-                        event.x, event.y, land, cam);
+                    self.at(
+                        kind.and_then(|s| s.crash_voice),
+                        Origin::Actor(event.target),
+                        event.x,
+                        event.y,
+                        land,
+                        cam,
+                    );
                 }
                 if let Some(p) = playing {
                     self.send(Command::Play(p));
@@ -1331,15 +1620,18 @@ impl Audio {
                     cell,
                     flight,
                     playing,
-                    land: kind.and_then(|s| s.impact_land)
+                    land: kind
+                        .and_then(|s| s.impact_land)
                         .or_else(|| self.cues.general.get("impactlandsound").copied()),
-                    water: kind.and_then(|s| s.impact_water)
+                    water: kind
+                        .and_then(|s| s.impact_water)
                         .or_else(|| self.cues.general.get("impactwatersound").copied()),
                 });
                 None
             }
             CombatVisualKind::Crushed => kind.and_then(|s| s.crushed),
-            CombatVisualKind::BuildingDeath => kind.and_then(|s| super::mix::loss_sound(&s.die, event.target, event.tick))
+            CombatVisualKind::BuildingDeath => kind
+                .and_then(|s| super::mix::loss_sound(&s.die, event.target, event.tick))
                 .or_else(|| self.cues.general.get("buildingdiesound").copied()),
             _ => kind.and_then(|s| super::mix::loss_sound(&s.die, event.target, event.tick)),
         };
@@ -1352,7 +1644,10 @@ impl Audio {
             cam,
         );
         if event.side == 0
-            && !matches!(event.kind, CombatVisualKind::BuildingDeath | CombatVisualKind::WreckImpact { .. })
+            && !matches!(
+                event.kind,
+                CombatVisualKind::BuildingDeath | CombatVisualKind::WreckImpact { .. }
+            )
             && !kind.is_some_and(|s| s.spawned)
             && !self.cues.observer
             && hud.battle_alert(BattleAlert::UnitLost, event.x, event.y, event.tick)
@@ -1368,8 +1663,11 @@ impl Audio {
         cam: (i32, i32),
     ) {
         for &(plane, [x, y, h]) in batch.chute_cues() {
-            let Some(&id) = self.cues.general.get("chutesound") else { break };
-            let z = h + i32::from(land.z_at((x + 128).div_euclid(256), (y + 128).div_euclid(256))) * 104;
+            let Some(&id) = self.cues.general.get("chutesound") else {
+                break;
+            };
+            let z = h + i32::from(land.z_at((x + 128).div_euclid(256), (y + 128).div_euclid(256)))
+                * 104;
             let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
             if let Some(p) = self.projected(id, Origin::Actor(plane), (wx - cam.0, wy - cam.1)) {
                 self.send(Command::Play(p));
@@ -1397,7 +1695,12 @@ impl Audio {
     }
 
     fn remove_actor(&mut self, id: u32) {
-        if self.cues.actors.remove(&id).is_some_and(|s| s.rotary.is_some()) {
+        if self
+            .cues
+            .actors
+            .remove(&id)
+            .is_some_and(|s| s.rotary.is_some())
+        {
             self.send(Command::StopAt(Origin::Rotary(id)));
         }
         self.stop_activity(id);
@@ -1417,10 +1720,15 @@ impl Audio {
     }
 
     pub fn infiltration(
-        &self, cue: rera21_match::battle::InfiltrationCue, hud: &mut Hud, observer: bool,
+        &self,
+        cue: rera21_match::battle::InfiltrationCue,
+        hud: &mut Hud,
+        observer: bool,
     ) {
         use rera21_match::battle::InfiltrationKind::*;
-        if observer { return; }
+        if observer {
+            return;
+        }
         let owner = cue.victim_is_local();
         let accepted = hud.battle_alert(BattleAlert::Infiltration, cue.x, cue.y, cue.tick);
         if !accepted && !(owner && matches!(cue.kind, SuperWeapon(_))) {
@@ -1446,25 +1754,58 @@ impl Audio {
     }
 
     pub fn facility(
-        &self, cue: rera21_match::battle::FacilityCue, source: Option<&str>, hud: &mut Hud,
-        observer: bool, land: &Terrain, cam: (i32, i32),
+        &self,
+        cue: rera21_match::battle::FacilityCue,
+        source: Option<&str>,
+        hud: &mut Hud,
+        observer: bool,
+        land: &Terrain,
+        cam: (i32, i32),
     ) {
         use rera21_match::battle::FacilityCue;
         let cue = match cue {
-            FacilityCue::Recycled { building, actor, side, x, y, tick, grinding, .. } => {
-                let sounds = source.and_then(|name| get(&self.cues.units, name))
+            FacilityCue::Recycled {
+                building,
+                actor,
+                side,
+                x,
+                y,
+                tick,
+                grinding,
+                ..
+            } => {
+                let sounds = source
+                    .and_then(|name| get(&self.cues.units, name))
                     .or_else(|| self.cues.actors.get(&actor).map(|a| &a.sounds));
                 if let Some(sounds) = sounds {
                     if !observer && side == 0 {
-                        self.at(super::mix::loss_sound(&sounds.die_voice, actor, tick),
-                            Origin::Actor(actor), x, y, land, cam);
+                        self.at(
+                            super::mix::loss_sound(&sounds.die_voice, actor, tick),
+                            Origin::Actor(actor),
+                            x,
+                            y,
+                            land,
+                            cam,
+                        );
                     }
-                    self.at(super::mix::loss_sound(&sounds.die, actor, tick),
-                        Origin::Actor(actor), x, y, land, cam);
+                    self.at(
+                        super::mix::loss_sound(&sounds.die, actor, tick),
+                        Origin::Actor(actor),
+                        x,
+                        y,
+                        land,
+                        cam,
+                    );
                 }
                 if grinding {
-                    self.at(self.cues.general.get("entergrindersound").copied(),
-                        Origin::Actor(building), x, y, land, cam);
+                    self.at(
+                        self.cues.general.get("entergrindersound").copied(),
+                        Origin::Actor(building),
+                        x,
+                        y,
+                        land,
+                        cam,
+                    );
                 }
                 return;
             }
@@ -1499,8 +1840,14 @@ impl Audio {
         };
         if cue.entering {
             self.eva("eva_structuregarrisoned");
-            self.at(self.cues.general.get("buildinggarrisonedsound").copied(),
-                Origin::Actor(cue.building), cue.x, cue.y, land, cam);
+            self.at(
+                self.cues.general.get("buildinggarrisonedsound").copied(),
+                Origin::Actor(cue.building),
+                cue.x,
+                cue.y,
+                land,
+                cam,
+            );
         } else {
             self.general("buildingabandonedsound");
             if hud.battle_alert(BattleAlert::StructureAbandoned, cue.x, cue.y, cue.tick) {
@@ -1522,21 +1869,37 @@ impl Audio {
         // A real transfer crosses the boundary of the visible world list.
         let mut prior = old.iter().peekable();
         let mut current = new.iter().peekable();
-        while let Some(id) = prior.peek().map(|r| r.carrier).into_iter()
-            .chain(current.peek().map(|r| r.carrier)).min()
+        while let Some(id) = prior
+            .peek()
+            .map(|r| r.carrier)
+            .into_iter()
+            .chain(current.peek().map(|r| r.carrier))
+            .min()
         {
-            let before = prior.next_if(|r| r.carrier == id)
-                .map(|r| r.passengers.as_slice()).unwrap_or_default();
-            let after = current.next_if(|r| r.carrier == id)
-                .map(|r| r.passengers.as_slice()).unwrap_or_default();
-            if before == after { continue; }
+            let before = prior
+                .next_if(|r| r.carrier == id)
+                .map(|r| r.passengers.as_slice())
+                .unwrap_or_default();
+            let after = current
+                .next_if(|r| r.carrier == id)
+                .map(|r| r.passengers.as_slice())
+                .unwrap_or_default();
+            if before == after {
+                continue;
+            }
             let (Some(actor), Some(carrier)) = (self.cues.actors.get(&id), unit(units, id)) else {
                 continue;
             };
-            if carrier.hp <= 0 { continue; }
-            if carrier.kind == 2 { continue; }
+            if carrier.hp <= 0 {
+                continue;
+            }
+            if carrier.kind == 2 {
+                continue;
+            }
             for (cue, ids, active) in [(actor.unload, before, units), (actor.board, after, past)] {
-                if cue.is_none() { continue; }
+                if cue.is_none() {
+                    continue;
+                }
                 for &passenger in ids {
                     if unit(active, passenger).is_some_and(|u| u.hp > 0) {
                         self.at(cue, Origin::Actor(id), carrier.x, carrier.y, land, cam);
@@ -1625,7 +1988,10 @@ impl Audio {
         if self.cues.catalog_revision.replace(revision) != Some(revision)
             && !self.cues.observer
             && crate::hud::new_construction_options(
-                prior_catalog, previous.as_deref().unwrap_or_default(), prior_head.as_deref(), catalog,
+                prior_catalog,
+                previous.as_deref().unwrap_or_default(),
+                prior_head.as_deref(),
+                catalog,
             )
         {
             self.eva("eva_newconstructionoptions");
@@ -1633,7 +1999,10 @@ impl Audio {
         self.transport_sounds(
             riders.as_deref().unwrap_or_default(),
             cargo.as_deref().unwrap_or_default(),
-            past, units, land, cam,
+            past,
+            units,
+            land,
+            cam,
         );
         if power.output < power.drain && prior.output >= prior.drain {
             self.eva("eva_lowpower");
@@ -1653,10 +2022,18 @@ impl Audio {
             }
         }
         let satellite = session.satellite_online();
-        if self.cues.satellite.replace(satellite).is_some_and(|old| old != satellite)
+        if self
+            .cues
+            .satellite
+            .replace(satellite)
+            .is_some_and(|old| old != satellite)
             && !self.cues.observer
         {
-            self.general(if satellite { "spysatactivationsound" } else { "spysatdeactivationsound" });
+            self.general(if satellite {
+                "spysatactivationsound"
+            } else {
+                "spysatdeactivationsound"
+            });
         }
         let mut power_lost = false;
         let mut power_restored = false;
@@ -1692,37 +2069,51 @@ impl Audio {
             // edge and must not play a spurious water-entry sound.
             if let Some(s) = self.cues.actors.get_mut(&u.id) {
                 let power = if s.powered_unit && u.hp > 0 {
-                    s.power_edge(session.unit_offline(u.id)).and_then(|offline| {
-                        if u.side == 0 && !self.cues.observer {
-                            power_lost |= offline;
-                            power_restored |= !offline;
-                        }
-                        if offline { s.deactivate } else { s.activate }
-                    })
+                    s.power_edge(session.unit_offline(u.id))
+                        .and_then(|offline| {
+                            if u.side == 0 && !self.cues.observer {
+                                power_lost |= offline;
+                                power_restored |= !offline;
+                            }
+                            if offline { s.deactivate } else { s.activate }
+                        })
                 } else {
                     None
                 };
-                let flight = if u.hp > 0 && !s.spawned && (s.takeoff.is_some() || s.landing.is_some()) {
-                    s.flight_edge(session.aircraft_airborne(u.id))
-                } else {
-                    None
-                };
-                let water = if s.cloak.is_some() || s.enter_water.is_some() || s.leave_water.is_some() {
-                    let wet = if s.cloak.is_some() { session.diving(u.id) } else { session.swimming(u.id) };
-                    let changed = s.wet.replace(wet).is_some_and(|before| before != wet);
-                    changed.then_some(s.cloak.or(if wet { s.enter_water } else { s.leave_water })).flatten()
-                } else {
-                    None
-                };
+                let flight =
+                    if u.hp > 0 && !s.spawned && (s.takeoff.is_some() || s.landing.is_some()) {
+                        s.flight_edge(session.aircraft_airborne(u.id))
+                    } else {
+                        None
+                    };
+                let water =
+                    if s.cloak.is_some() || s.enter_water.is_some() || s.leave_water.is_some() {
+                        let wet = if s.cloak.is_some() {
+                            session.diving(u.id)
+                        } else {
+                            session.swimming(u.id)
+                        };
+                        let changed = s.wet.replace(wet).is_some_and(|before| before != wet);
+                        changed
+                            .then_some(s.cloak.or(if wet { s.enter_water } else { s.leave_water }))
+                            .flatten()
+                    } else {
+                        None
+                    };
                 let activity = if u.kind == 2 {
                     if s.working.is_some() || s.not_working.is_some() {
-                        let active = session.building_operational(u.id, s.needs_engineer).unwrap_or(false);
+                        let active = session
+                            .building_operational(u.id, s.needs_engineer)
+                            .unwrap_or(false);
                         s.working_edge(active)
                     } else {
                         None
                     }
                 } else if s.start.is_some() {
-                    s.motion_edge(s.offline != Some(true) && session.locomotion_active(u.id), *tick)
+                    s.motion_edge(
+                        s.offline != Some(true) && session.locomotion_active(u.id),
+                        *tick,
+                    )
                 } else {
                     None
                 };
@@ -1747,7 +2138,10 @@ impl Audio {
             if let Some(p) = old {
                 // A garrison has its own first-entry report. Civilian ownership
                 // follows its occupants and does not represent a capture.
-                if u.side == 0 && p.side != 0 && u.kind == 2 && !self.cues.observer
+                if u.side == 0
+                    && p.side != 0
+                    && u.kind == 2
+                    && !self.cues.observer
                     && !session.occupied_shelter(u.id)
                 {
                     let s = self.cues.sounds(u);
@@ -1777,9 +2171,12 @@ impl Audio {
             if sample.motor_age != Some(0) || last.is_some_and(|t| sample.tick <= t) {
                 continue;
             }
-            self.cues.last_motor_tick = Some(self.cues.last_motor_tick.unwrap_or(0).max(sample.tick));
+            self.cues.last_motor_tick =
+                Some(self.cues.last_motor_tick.unwrap_or(0).max(sample.tick));
             let cue = self.cues.actors.get(&sample.from).and_then(|s| s.ignition);
-            let [x, y, _] = sample.position.map(|p| p.saturating_add(128).div_euclid(256));
+            let [x, y, _] = sample
+                .position
+                .map(|p| p.saturating_add(128).div_euclid(256));
             self.at(cue, Origin::Cell(x, y), x, y, land, cam);
         }
         if let Some(impacts) = impacts {
@@ -1800,17 +2197,22 @@ impl Audio {
         for (key, name, (x, y)) in sources {
             let origin = Origin::Animation(key);
             let (voice, new) = match active.entry(key) {
-                Entry::Vacant(entry) => (entry.insert(AnimationVoice {
-                    start: get(&self.cues.art, name).copied(),
-                    stop: get(&self.cues.art_stops, name).copied(),
-                    ..Default::default()
-                }), true),
+                Entry::Vacant(entry) => (
+                    entry.insert(AnimationVoice {
+                        start: get(&self.cues.art, name).copied(),
+                        stop: get(&self.cues.art_stops, name).copied(),
+                        ..Default::default()
+                    }),
+                    true,
+                ),
                 Entry::Occupied(entry) => (entry.into_mut(), false),
             };
             voice.seen = true;
             let Some(id) = voice.start else { continue };
             let looping = self.catalog.specs[id].repeat;
-            if !new && !looping { continue; }
+            if !new && !looping {
+                continue;
+            }
             let play = self.projected(id, origin, (x - 556, y - 480));
             match (voice.playing, play) {
                 (None, Some(p)) => self.send(Command::Play(p)),
@@ -1823,7 +2225,9 @@ impl Audio {
             voice.playing = play;
         }
         active.retain(|_, voice| {
-            if std::mem::take(&mut voice.seen) { return true; }
+            if std::mem::take(&mut voice.seen) {
+                return true;
+            }
             if let Some(p) = voice.playing {
                 if self.catalog.specs[p.id].repeat {
                     self.send(Command::StopAt(p.origin));
@@ -1886,15 +2290,21 @@ impl Audio {
         land: &Terrain,
         cam: (i32, i32),
     ) {
-        let BattleResponse::State { units, tick, .. } = state else { return };
+        let BattleResponse::State { units, tick, .. } = state else {
+            return;
+        };
         if self.cues.last_pan.is_some_and(|(last, _)| last == *tick) {
             return;
         }
         for id in session.visible_super_structures() {
             let Some(u) = unit(units, id) else { continue };
-            let Some(actor) = self.cues.actors.get_mut(&id) else { continue };
+            let Some(actor) = self.cues.actors.get_mut(&id) else {
+                continue;
+            };
             let phase = art.super_layer_key(lib, u, session);
-            if actor.housing == phase { continue; }
+            if actor.housing == phase {
+                continue;
+            }
             actor.housing = phase;
             let cue = phase.and_then(|(key, damaged)| {
                 let name = art.super_layer_name(u.type_id.as_deref()?, key, damaged)?;
@@ -1943,7 +2353,8 @@ impl Audio {
         // rejection cannot start another attack in the middle of a turn.
         let mut turning = std::mem::take(&mut self.cues.turning);
         turning.retain(|&id, previous| {
-            let next = unit(units, id).filter(|u| u.hp > 0)
+            let next = unit(units, id)
+                .filter(|u| u.hp > 0)
                 .and_then(|u| self.spatial(previous.id, previous.origin, (u.x, u.y), land, cam));
             let Some(p) = next else {
                 self.send(Command::StopAt(previous.origin));

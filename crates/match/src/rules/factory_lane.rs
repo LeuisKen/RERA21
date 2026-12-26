@@ -58,9 +58,7 @@ pub(super) fn build_tables(
         // Buildings only: BaseNormal defaults yes; explicit no → not a place anchor.
         if techno.kind == 2
             && !parse_bool(
-                lookup
-                    .value(techno.id.as_str(), "BaseNormal")
-                    .unwrap_or(""),
+                lookup.value(techno.id.as_str(), "BaseNormal").unwrap_or(""),
                 true,
             )
         {
@@ -71,12 +69,15 @@ pub(super) fn build_tables(
         {
             barracks.insert(techno.index, door);
         }
-        if techno.kind == 2 && techno.refinery
+        if techno.kind == 2
+            && techno.refinery
             && parse_bool(lookup.value(&techno.id, "Bib").unwrap_or(""), false)
         {
             refinery_aprons.insert(techno.index);
         }
-        if techno.kind == 2 && let Some(height) = lookup.value(&techno.id, "Height").and_then(parse_number) {
+        if techno.kind == 2
+            && let Some(height) = lookup.value(&techno.id, "Height").and_then(parse_number)
+        {
             roof_levels.insert(techno.index, height as u8);
         }
         if let Some(lane) = parse_ground_factory_lane(lookup, techno) {
@@ -126,19 +127,26 @@ fn ground_factory(factory: &str, weapons_factory: Option<&str>, naval: bool) -> 
 /// weapons producer with a bib can share its outer column with a map unit.
 pub fn has_factory_bib(entries: &[(String, String)]) -> bool {
     let field = |key: &str| {
-        entries.iter().rev().find(|(k, _)| eq_key(k, key)).map(|(_, v)| v.as_str())
+        entries
+            .iter()
+            .rev()
+            .find(|(k, _)| eq_key(k, key))
+            .map(|(_, v)| v.as_str())
     };
-    parse_bool(field("Bib").unwrap_or(""), false) && ground_factory(
-        field("Factory").unwrap_or(""),
-        field("WeaponsFactory"),
-        parse_bool(field("Naval").unwrap_or(""), false),
-    )
+    parse_bool(field("Bib").unwrap_or(""), false)
+        && ground_factory(
+            field("Factory").unwrap_or(""),
+            field("WeaponsFactory"),
+            parse_bool(field("Naval").unwrap_or(""), false),
+        )
 }
 
 /// Factory=UnitType + WeaponsFactory=yes + Naval not true → ground war-factory lane.
 fn parse_ground_factory_lane(lookup: &SectionIndex<'_>, techno: &Techno) -> Option<FactoryLane> {
     if !ground_factory(
-        &techno.factory, lookup.value(&techno.id, "WeaponsFactory"), techno.naval.naval,
+        &techno.factory,
+        lookup.value(&techno.id, "WeaponsFactory"),
+        techno.naval.naval,
     ) {
         return None;
     }
@@ -153,7 +161,10 @@ fn parse_ground_factory_lane(lookup: &SectionIndex<'_>, techno: &Techno) -> Opti
         rest,
         apron,
         delay,
-        unload_rate: lookup.value("Unload", "Rate").and_then(super::mission_rate_ticks).unwrap_or(0),
+        unload_rate: lookup
+            .value("Unload", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(0),
     })
 }
 

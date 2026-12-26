@@ -30,12 +30,17 @@ impl super::BattleSession {
     pub fn miner_morph(&self, id: u32) -> Option<bool> {
         let rules = self.rules.as_ref()?;
         let from = super::techno_for(&self.unit_meta, rules, id)?;
-        if !crew_master(from, rules) { return None; }
+        if !crew_master(from, rules) {
+            return None;
+        }
         let plan = resolve_pair(from, rules)?;
         let b = self.battle.as_ref()?;
         let u = super::unit_by_sorted_id(b.units(), id)?;
-        let ready = u.hp > 0 && u.side == SIDE_PLAYER && !b.is_controlled(id)
-            && b.buildup(id).is_none() && b.winner().is_none();
+        let ready = u.hp > 0
+            && u.side == SIDE_PLAYER
+            && !b.is_controlled(id)
+            && b.buildup(id).is_none()
+            && b.winner().is_none();
         Some(ready && (!plan.deploying || self.can_deploy_mcv(id)))
     }
 
@@ -46,11 +51,15 @@ impl super::BattleSession {
 
     /// Use the same rules and live footprint for the cursor and the order.
     pub fn can_deploy_mcv(&self, id: u32) -> bool {
-        let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else { return false };
+        let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else {
+            return false;
+        };
         let Some(plan) = super::techno_for(&self.unit_meta, rules, id)
             .and_then(|from| resolve_pair(from, rules))
             .filter(|p| p.deploying)
-        else { return false };
+        else {
+            return false;
+        };
         let (w, h) = factory::techno_foundation(plan.target);
         battle.can_unfold(SIDE_PLAYER, id, w, h)
     }
@@ -71,13 +80,24 @@ pub(super) fn try_deploy(
 /// An economic mission uses the same validated type pair and final
 /// footprint check as manual deployment, without changing unit ownership.
 pub(super) fn morph_crew(
-    battle: &mut Battle, rules: &Rules, factory: &mut Factory,
-    meta: &mut HashMap<u32, UnitMeta>, id: u32,
+    battle: &mut Battle,
+    rules: &Rules,
+    factory: &mut Factory,
+    meta: &mut HashMap<u32, UnitMeta>,
+    id: u32,
 ) -> bool {
-    let Some(unit) = super::unit_by_sorted_id(battle.units(), id).copied() else { return false };
-    let Some(from) = super::techno_for(meta, rules, id) else { return false };
-    let Some(plan) = resolve_pair(from, rules) else { return false };
-    if !crew_master(from, rules) || battle.is_controlled(id) || unit.hp <= 0 { return false; }
+    let Some(unit) = super::unit_by_sorted_id(battle.units(), id).copied() else {
+        return false;
+    };
+    let Some(from) = super::techno_for(meta, rules, id) else {
+        return false;
+    };
+    let Some(plan) = resolve_pair(from, rules) else {
+        return false;
+    };
+    if !crew_master(from, rules) || battle.is_controlled(id) || unit.hp <= 0 {
+        return false;
+    }
     if unit.side == SIDE_PLAYER {
         return try_deploy(battle, rules, factory, meta, id).is_ok();
     }
@@ -86,11 +106,17 @@ pub(super) fn morph_crew(
         return true;
     }
     let hp = scale_morph_hp(unit.hp, from.strength.max(1), plan.target.strength.max(1));
-    if !battle.pack_ai_base(unit.side, id, hp) { return false; }
-    meta.insert(id, UnitMeta {
-        type_id: Some(plan.target.id.clone()), max_hp: Some(plan.target.strength.max(1)),
-        sight: Some(plan.target.sight),
-    });
+    if !battle.pack_ai_base(unit.side, id, hp) {
+        return false;
+    }
+    meta.insert(
+        id,
+        UnitMeta {
+            type_id: Some(plan.target.id.clone()),
+            max_hp: Some(plan.target.strength.max(1)),
+            sight: Some(plan.target.sight),
+        },
+    );
     let _ = configure_techno(battle, id, plan.target);
     let _ = battle.set_mobility(id, plan.target.mobility);
     true
@@ -148,7 +174,10 @@ fn deploy_player(
     let (nx, ny) = if plan.deploying {
         match phase {
             DeployPhase::Order => {
-                if !battle.request_unfold(SIDE_PLAYER, id, w, h, plan.target.deploy_facing).ok_or("cannot_place")? {
+                if !battle
+                    .request_unfold(SIDE_PLAYER, id, w, h, plan.target.deploy_facing)
+                    .ok_or("cannot_place")?
+                {
                     return Ok(false);
                 }
             }
@@ -160,7 +189,9 @@ fn deploy_player(
         let (dx, dy) = Battle::deployment_pivot(w, h);
         (unit.x.saturating_sub(dx), unit.y.saturating_sub(dy))
     } else {
-        let (fw, fh) = battle.structure_size(id).unwrap_or_else(|| factory::techno_foundation(from));
+        let (fw, fh) = battle
+            .structure_size(id)
+            .unwrap_or_else(|| factory::techno_foundation(from));
         let (dx, dy) = Battle::deployment_pivot(fw, fh);
         (unit.x.saturating_add(dx), unit.y.saturating_add(dy))
     };
@@ -196,11 +227,13 @@ pub(super) fn finish_unfolds(
 ) {
     battle.visit_unfolds(|battle, side, id| {
         if side == SIDE_PLAYER {
-            if super::unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind == KIND_VEHICLE) {
+            if super::unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind == KIND_VEHICLE)
+            {
                 let _ = deploy_player(battle, rules, factory, meta, id, DeployPhase::Aligned);
             }
         } else if super::techno_for(meta, rules, id).is_some_and(|t| crew_master(t, rules))
-            || !side_has_construction_yard(battle, rules, meta, side) {
+            || !side_has_construction_yard(battle, rules, meta, side)
+        {
             deploy_ai_vehicle(battle, rules, meta, side, id);
         }
     });
@@ -442,9 +475,10 @@ fn resolve_pair<'a>(from: &'a Techno, rules: &'a Rules) -> Option<DeployPlan<'a>
         let target = rules.get(key)?;
         let master = rules.abilities(from.index)?;
         let peer = rules.abilities(target.index)?;
-        return (target.kind == kind && peer.slaves_number > 0
+        return (target.kind == kind
+            && peer.slaves_number > 0
             && peer.enslaves.eq_ignore_ascii_case(&master.enslaves))
-            .then_some(DeployPlan { target, deploying });
+        .then_some(DeployPlan { target, deploying });
     }
     // Expand: known MCV → `DeploysInto` target (no reverse-link required).
     if !from.deploys_into.is_empty() {
@@ -478,7 +512,9 @@ fn resolve_pair<'a>(from: &'a Techno, rules: &'a Rules) -> Option<DeployPlan<'a>
 }
 
 fn crew_master(t: &Techno, rules: &Rules) -> bool {
-    rules.abilities(t.index).is_some_and(|a| !a.enslaves.is_empty() && a.slaves_number != 0)
+    rules
+        .abilities(t.index)
+        .is_some_and(|a| !a.enslaves.is_empty() && a.slaves_number != 0)
 }
 
 fn is_allowed_mcv(id: &str) -> bool {
@@ -486,7 +522,8 @@ fn is_allowed_mcv(id: &str) -> bool {
 }
 
 pub(super) fn can_pack(from: &Techno, rules: &Rules) -> bool {
-    (rules.mp.mcv_redeploys || crew_master(from, rules)) && resolve_pair(from, rules).is_some_and(|p| !p.deploying)
+    (rules.mp.mcv_redeploys || crew_master(from, rules))
+        && resolve_pair(from, rules).is_some_and(|p| !p.deploying)
 }
 
 fn is_allowed_structure(id: &str) -> bool {
@@ -642,18 +679,12 @@ pub(super) fn unload_transport(
 }
 
 /// Player DeploySelected / UI unload — soft Gunner hold.
-pub(super) fn unload_transport_soft(
-    battle: &mut Battle,
-    id: u32,
-) -> Result<(), &'static str> {
+pub(super) fn unload_transport_soft(battle: &mut Battle, id: u32) -> Result<(), &'static str> {
     unload_transport(battle, id, false)
 }
 
 /// Script / sell / empty-weapon restore — force-clear the hold.
-pub(super) fn unload_transport_force(
-    battle: &mut Battle,
-    id: u32,
-) -> Result<(), &'static str> {
+pub(super) fn unload_transport_force(battle: &mut Battle, id: u32) -> Result<(), &'static str> {
     unload_transport(battle, id, true)
 }
 
@@ -692,7 +723,8 @@ pub(super) fn can_morph_unit(
     let Some(from) = rules.get(type_id) else {
         return false;
     };
-    resolve_pair(from, rules).is_some_and(|plan| plan.deploying || rules.mp.mcv_redeploys || crew_master(from, rules))
+    resolve_pair(from, rules)
+        .is_some_and(|plan| plan.deploying || rules.mp.mcv_redeploys || crew_master(from, rules))
 }
 
 /// Split classified DeploySelected rows: passthrough first, then filtered toggles.
@@ -976,9 +1008,15 @@ mod tests {
 
     fn mobile_yard(facing: u8) -> BattleSession {
         let mut start = start_with_mcv(240);
-        start["rules"]["AMCV"].as_array_mut().unwrap().push(json!(["ROT", "5"]));
+        start["rules"]["AMCV"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["ROT", "5"]));
         let mut session = BattleSession::new();
-        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        assert!(matches!(
+            handle(&mut session, &start),
+            BattleResponse::State { .. }
+        ));
         session.seed_turrets(&HashMap::from([(1, facing)]));
         assert!(session.can_deploy_mcv(1));
         assert!(!session.can_deploy_mcv(2));
@@ -1053,32 +1091,57 @@ mod tests {
         for (initial, delay) in [(32, 0), (0, 6), (160, 25)] {
             let mut start = start_with_mcv(240);
             let rules = &mut start["rules"];
-            rules["AMCV"].as_array_mut().unwrap().extend([
-                json!(["ROT", "5"]), json!(["DeployFacing", "5"]),
-            ]);
-            rules["GACNST"].as_array_mut().unwrap().push(json!(["DeployFacing", "1"]));
+            rules["AMCV"]
+                .as_array_mut()
+                .unwrap()
+                .extend([json!(["ROT", "5"]), json!(["DeployFacing", "5"])]);
+            rules["GACNST"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["DeployFacing", "1"]));
             let mut session = BattleSession::new();
-            assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+            assert!(matches!(
+                handle(&mut session, &start),
+                BattleResponse::State { .. }
+            ));
             session.seed_turrets(&HashMap::from([(1, initial)]));
             assert_eq!(session.apply_deploy_unit(1), Ok(delay == 0));
             for _ in 0..delay {
                 assert!(session.battle.as_ref().unwrap().structure_size(1).is_none());
                 session.step(1, &[]);
             }
-            assert_eq!(session.battle.as_ref().unwrap().structure_size(1), Some((4, 4)));
+            assert_eq!(
+                session.battle.as_ref().unwrap().structure_size(1),
+                Some((4, 4))
+            );
         }
     }
 
     #[test]
     fn mcv_unfold_eight_facings_pay_only_the_hull_pivot() {
-        for (facing, ticks) in [(0, 25), (32, 19), (64, 12), (96, 6),
-                                (128, 0), (160, 6), (192, 12), (224, 19)] {
+        for (facing, ticks) in [
+            (0, 25),
+            (32, 19),
+            (64, 12),
+            (96, 6),
+            (128, 0),
+            (160, 6),
+            (192, 12),
+            (224, 19),
+        ] {
             let mut session = mobile_yard(facing);
             let request = json!({"op": "deploySelected", "ids": [1]});
-            assert!(matches!(handle(&mut session, &request), BattleResponse::State { .. }));
+            assert!(matches!(
+                handle(&mut session, &request),
+                BattleResponse::State { .. }
+            ));
             for tick in 0..ticks {
                 let battle = session.battle.as_ref().unwrap();
-                assert_eq!(battle.units()[0].kind, KIND_VEHICLE, "facing {facing} tick {tick}");
+                assert_eq!(
+                    battle.units()[0].kind,
+                    KIND_VEHICLE,
+                    "facing {facing} tick {tick}"
+                );
                 assert_eq!(battle.structure_size(1), None);
                 assert!(battle.buildup(1).is_none());
                 assert!(!battle.order_idle(1));
@@ -1091,7 +1154,11 @@ mod tests {
             }
             let battle = session.battle.as_ref().unwrap();
             let yard = battle.units()[0];
-            assert_eq!((yard.kind, yard.x, yard.y), (KIND_BUILDING, 2, 2), "facing {facing}");
+            assert_eq!(
+                (yard.kind, yard.x, yard.y),
+                (KIND_BUILDING, 2, 2),
+                "facing {facing}"
+            );
             assert_eq!(battle.structure_size(1), Some((4, 4)));
             assert!(!session.can_deploy_mcv(1));
         }
@@ -1099,18 +1166,32 @@ mod tests {
 
     fn visiting_yards(order: &[u32], a: u8, b: u8) -> BattleSession {
         let mut start = start_with_mcv(240);
-        start["rules"]["AMCV"].as_array_mut().unwrap().push(json!(["ROT", "5"]));
+        start["rules"]["AMCV"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["ROT", "5"]));
         start["types"]["3"] = json!("AMCV");
-        start["units"].as_array_mut().unwrap().push(
-            json!({"id": 3, "side": 0, "kind": 1, "x": 7, "y": 3, "hp": 240}),
-        );
+        start["units"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 3, "side": 0, "kind": 1, "x": 7, "y": 3, "hp": 240}));
         let mut session = BattleSession::new();
-        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        assert!(matches!(
+            handle(&mut session, &start),
+            BattleResponse::State { .. }
+        ));
         let placements: Vec<_> = order.iter().map(|&id| (id, 0)).collect();
-        session.battle.as_mut().unwrap().start_object_visits(&placements);
+        session
+            .battle
+            .as_mut()
+            .unwrap()
+            .start_object_visits(&placements);
         session.seed_turrets(&HashMap::from([(1, a), (3, b)]));
         let request = json!({"op": "deploySelected", "ids": [1, 3, 1]});
-        assert!(matches!(handle(&mut session, &request), BattleResponse::State { .. }));
+        assert!(matches!(
+            handle(&mut session, &request),
+            BattleResponse::State { .. }
+        ));
         assert_eq!(yard_pair(&session), [false, false]);
         session
     }
@@ -1151,7 +1232,14 @@ mod tests {
     #[test]
     fn mcv_unfold_rejected_footprint_does_not_remove_a_visit() {
         let mut session = visiting_yards(&[1, 3, 2], 128, 128);
-        let blocker = Unit { id: 4, side: 0, kind: 0, x: 4, y: 3, hp: 100 };
+        let blocker = Unit {
+            id: 4,
+            side: 0,
+            kind: 0,
+            x: 4,
+            y: 3,
+            hp: 100,
+        };
         let battle = session.battle.as_mut().unwrap();
         assert!(battle.reinforce_exact(blocker, rera21_sim::battle::MOBILITY_LAND));
         session.step(1, &[]);
@@ -1194,7 +1282,14 @@ mod tests {
                 assert_eq!(session.apply_deploy_unit(1), Ok(false));
                 session.step(3, &[]);
             }
-            let blocker = Unit { id: 3, side: 0, kind: 0, x: 4, y: 3, hp: 100 };
+            let blocker = Unit {
+                id: 3,
+                side: 0,
+                kind: 0,
+                x: 4,
+                y: 3,
+                hp: 100,
+            };
             let battle = session.battle.as_mut().unwrap();
             assert!(battle.reinforce_exact(blocker, rera21_sim::battle::MOBILITY_LAND));
             assert!(!session.can_deploy_mcv(1));
@@ -1207,31 +1302,44 @@ mod tests {
             let battle = session.battle.as_ref().unwrap();
             assert_eq!(battle.units()[0].kind, KIND_VEHICLE);
             assert!(battle.order_idle(1));
-            assert_eq!(session.body_yaw32(1), Some(if obstruct_first { 0 } else { 180 * 32 }));
+            assert_eq!(
+                session.body_yaw32(1),
+                Some(if obstruct_first { 0 } else { 180 * 32 })
+            );
         }
     }
 
     #[test]
     fn deployable_crew_pair_is_independent_of_yard_relocation() {
         let mut s = deploy_rules();
-        s.get_mut("VehicleTypes").unwrap().push(("4".into(), "MOBILE".into()));
-        s.get_mut("BuildingTypes").unwrap().push(("3".into(), "DEPOT".into()));
+        s.get_mut("VehicleTypes")
+            .unwrap()
+            .push(("4".into(), "MOBILE".into()));
+        s.get_mut("BuildingTypes")
+            .unwrap()
+            .push(("3".into(), "DEPOT".into()));
         for (name, key, partner) in [
             ("MOBILE", "DeploysInto", "DEPOT"),
             ("DEPOT", "UndeploysInto", "MOBILE"),
         ] {
-            s.insert(name.into(), vec![
-                ("Strength".into(), "800".into()),
-                ("Enslaves".into(), "DIGGER".into()),
-                ("SlavesNumber".into(), "5".into()),
-                ("SlaveReloadRate".into(), "25".into()),
-                (key.into(), partner.into()),
-            ]);
+            s.insert(
+                name.into(),
+                vec![
+                    ("Strength".into(), "800".into()),
+                    ("Enslaves".into(), "DIGGER".into()),
+                    ("SlavesNumber".into(), "5".into()),
+                    ("SlaveReloadRate".into(), "25".into()),
+                    (key.into(), partner.into()),
+                ],
+            );
         }
         let mut rules = Rules::new(&s);
         rules.mp.mcv_redeploys = false;
         let vehicle = rules.get("MOBILE").unwrap();
-        assert_eq!(rules.abilities(vehicle.index).unwrap().slave_reload_rate, 25);
+        assert_eq!(
+            rules.abilities(vehicle.index).unwrap().slave_reload_rate,
+            25
+        );
         assert!(resolve_pair(vehicle, &rules).unwrap().deploying);
         assert!(can_pack(rules.get("DEPOT").unwrap(), &rules));
         assert!(!can_pack(rules.get("GACNST").unwrap(), &rules));
@@ -1370,7 +1478,13 @@ mod tests {
         let accepted = handle(&mut session, &json!({"op":"move","ids":[1],"x":7,"y":6}));
         assert!(matches!(accepted, BattleResponse::State { .. }));
         let result = session.step(2, &[]);
-        let BattleResponse::State { units, current, credits, .. } = result else {
+        let BattleResponse::State {
+            units,
+            current,
+            credits,
+            ..
+        } = result
+        else {
             panic!("expected state");
         };
         assert_eq!(units[0].type_id.as_deref(), Some("AMCV"));
@@ -1390,16 +1504,24 @@ mod tests {
             json!({"op":"move","ids":[1],"x":7,"y":6}),
             json!({"op":"deploy","id":1}),
         ] {
-            assert!(matches!(handle(&mut session, &request), BattleResponse::Error { .. }));
+            assert!(matches!(
+                handle(&mut session, &request),
+                BattleResponse::Error { .. }
+            ));
             assert_eq!(session.saved_state(), before);
         }
-        body["rules"]["MultiplayerDialogSettings"] = json!([["MCVRedeploys","no"]]);
+        body["rules"]["MultiplayerDialogSettings"] = json!([["MCVRedeploys", "no"]]);
         body["mcvRedeploys"] = json!(true);
-        body["rules"]["General"] = json!([["BuildupTime","0.02"]]);
+        body["rules"]["General"] = json!([["BuildupTime", "0.02"]]);
         handle(&mut session, &body);
-        assert_eq!(session.building_ground(1), Some(crate::battle::BuildingGround::Relocate));
-        assert!(matches!(handle(&mut session, &json!({"op":"move","ids":[1],"x":7,"y":6})),
-            BattleResponse::State { .. }));
+        assert_eq!(
+            session.building_ground(1),
+            Some(crate::battle::BuildingGround::Relocate)
+        );
+        assert!(matches!(
+            handle(&mut session, &json!({"op":"move","ids":[1],"x":7,"y":6})),
+            BattleResponse::State { .. }
+        ));
         session.step(1, &[]);
         let first = session.buildup_animation(1).unwrap();
         session.step(5, &[]);
@@ -1407,7 +1529,9 @@ mod tests {
         assert!(session.building_ground(1).is_none());
         assert!(session.advance_saved(240, &[]));
         let result = session.saved_state();
-        let BattleResponse::State { units, .. } = result else { panic!("expected state"); };
+        let BattleResponse::State { units, .. } = result else {
+            panic!("expected state");
+        };
         assert_eq!(units[0].type_id.as_deref(), Some("AMCV"));
         assert_eq!((units[0].x, units[0].y), (7, 6));
     }
@@ -1418,16 +1542,21 @@ mod tests {
         let mut body = start_with_yard(800);
         body["width"] = json!(24);
         body["types"]["3"] = json!("GACNST");
-        body["units"].as_array_mut().unwrap().push(
-            json!({"id":3,"side":0,"kind":2,"x":13,"y":2,"hp":800})
-        );
+        body["units"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":3,"side":0,"kind":2,"x":13,"y":2,"hp":800}));
         handle(&mut session, &body);
         assert_eq!(session.primary_action(3), Some(true));
         assert_eq!(session.primary_action(2), None);
-        assert!(matches!(handle(&mut session, &json!({"op":"setPrimary","id":2})),
-            BattleResponse::Error { .. }));
-        assert!(matches!(handle(&mut session, &json!({"op":"setPrimary","id":3})),
-            BattleResponse::State { .. }));
+        assert!(matches!(
+            handle(&mut session, &json!({"op":"setPrimary","id":2})),
+            BattleResponse::Error { .. }
+        ));
+        assert!(matches!(
+            handle(&mut session, &json!({"op":"setPrimary","id":3})),
+            BattleResponse::State { .. }
+        ));
         assert_eq!(session.pick_delivery_factory(0), Some(3));
         assert_eq!(session.primary_action(3), Some(false));
         assert_eq!(session.primary_action(1), Some(true));
@@ -2396,23 +2525,35 @@ mod tests {
     fn unfolded_yard_starts_body_on_first_visit_and_opens_at_last_stage() {
         let mut sections = deploy_rules();
         sections.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
-        sections.get_mut("GACNST").unwrap().push(("BuildupFrames".into(), "29".into()));
+        sections
+            .get_mut("GACNST")
+            .unwrap()
+            .push(("BuildupFrames".into(), "29".into()));
         let rules = Rules::new(&sections);
         let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
-        assert_eq!(try_deploy(&mut b, &rules, &mut factory, &mut meta, 1), Ok(true));
+        assert_eq!(
+            try_deploy(&mut b, &rules, &mut factory, &mut meta, 1),
+            Ok(true)
+        );
         let mut session = super::super::BattleSession::new();
         session.battle = Some(b);
         session.rules = Some(rules);
         session.unit_meta = meta;
         for age in 0..29u32 {
             assert_eq!(session.buildup(1), Some((age, 28)));
-            assert_eq!(session.buildup_animation(1), Some((age.saturating_sub(1), 29)));
+            assert_eq!(
+                session.buildup_animation(1),
+                Some((age.saturating_sub(1), 29))
+            );
             session.battle.as_mut().unwrap().tick();
         }
         assert_eq!(session.buildup_animation(1), None);
         let b = session.battle.as_mut().unwrap();
         let rules = session.rules.as_ref().unwrap();
-        assert_eq!(try_deploy(b, rules, &mut factory, &mut session.unit_meta, 1), Ok(true));
+        assert_eq!(
+            try_deploy(b, rules, &mut factory, &mut session.unit_meta, 1),
+            Ok(true)
+        );
         assert_eq!(b.buildup(1), None);
     }
 
@@ -2764,7 +2905,9 @@ mod tests {
 
     #[test]
     fn unload_transport_soft_and_force_gunner_hold() {
-        use rera21_sim::battle::{Ballistics, KIND_INFANTRY, KIND_TANK, TARGETS_ALL, UnitSpec, WeaponSpec};
+        use rera21_sim::battle::{
+            Ballistics, KIND_INFANTRY, KIND_TANK, TARGETS_ALL, UnitSpec, WeaponSpec,
+        };
         let mut b = Battle::new(
             8,
             8,
