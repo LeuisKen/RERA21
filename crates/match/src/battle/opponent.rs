@@ -76,7 +76,7 @@ const WAVE_INF: u32 = DEFAULT_ASSAULT_INF;
 const WAVE_VEH: u32 = DEFAULT_ASSAULT_VEH;
 #[derive(Clone)]
 struct Job {
-    /// Build-plan slot this product was started for.
+    /// Build-plan slot a finished building was last offered to.
     slot: Option<usize>,
     type_id: String,
     producer: Option<u32>,
@@ -809,7 +809,7 @@ impl Opponent {
             };
             site
         } else if let Some(plan) = &rules.ai_plan {
-            let Some(site) = self.claim_site(b, plan, techno) else {
+            let Some(site) = self.claim_site(b, rules, plan, techno) else {
                 return;
             };
             site

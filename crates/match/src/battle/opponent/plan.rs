@@ -86,6 +86,32 @@ impl BuildPlan {
         }
     }
 
+    /// Whether a slot of this type has its building. Ask in the order of the
+    /// plan after [`Self::match_sites`], because a building without a slot
+    /// counts for the first one that lacks its own.
+    fn settles(&mut self, b: &Battle, rules: &Rules, t: &Techno, slot: Slot) -> bool {
+        if slot.filled {
+            return true;
+        }
+        if let (Some(wall), Some((x, y))) = (rules.wall_material(t), slot.site) {
+            return b
+                .field_wall(x, y)
+                .is_some_and(|o| o.overlay_id == wall.overlay)
+                || b.structure_on_cell(x, y);
+        }
+        self.consume(t.index)
+    }
+
+    /// First slot that waits for a building of this type. A finished building
+    /// goes there, whichever slot it was started for.
+    fn open_slot(&mut self, b: &Battle, rules: &Rules, t: &Techno) -> Option<usize> {
+        self.match_sites();
+        (0..self.slots.len()).find(|&i| {
+            let slot = self.slots[i];
+            slot.need == Need::Building(t.index) && !self.settles(b, rules, t, slot)
+        })
+    }
+
     fn consume(&mut self, id: u16) -> bool {
         if let Some(n) = self.remaining.get_mut(usize::from(id)) {
             if *n > 0 {
@@ -328,20 +354,10 @@ impl Opponent {
             };
             let index = i;
             i += 1;
-            if slot.filled {
-                continue;
-            }
             let Some(t) = rules.get_by_index(id) else {
                 continue;
             };
-            if let (Some(wall), Some((x, y))) = (rules.wall_material(t), slot.site) {
-                if b.field_wall(x, y)
-                    .is_some_and(|o| o.overlay_id == wall.overlay)
-                    || b.structure_on_cell(x, y)
-                {
-                    continue;
-                }
-            } else if self.build_plan.consume(id) {
+            if self.build_plan.settles(b, rules, t, slot) {
                 continue;
             }
             if t.construction_yard
@@ -375,11 +391,7 @@ impl Opponent {
                     return self.try_start(rules, &plant.id);
                 }
             }
-            let started = self.try_start(rules, &t.id);
-            if started && let Some(job) = self.job.as_mut() {
-                job.slot = Some(index);
-            }
-            return started;
+            return self.try_start(rules, &t.id);
         }
         false
     }
@@ -476,6 +488,7 @@ impl Opponent {
         meta: &HashMap<u32, UnitMeta>,
         t: &Techno,
     ) -> Option<(i32, i32)> {
+        self.job.as_mut()?.slot = self.build_plan.open_slot(b, rules, t);
         let (w, h) = techno_foundation(t);
         let yard = b.units().iter().find(|u| {
             u.side == self.side
@@ -511,14 +524,17 @@ impl Opponent {
     pub(super) fn claim_site(
         &mut self,
         b: &mut Battle,
+        rules: &Rules,
         plan: &PlanRules,
         t: &Techno,
     ) -> Option<(i32, i32)> {
-        let job = self.job.as_ref()?;
+        let job = self.job.as_mut()?;
         if job.retry != 0 {
             return None;
         }
-        let (slot, w, h) = (job.slot, job.w, job.h);
+        let slot = self.build_plan.open_slot(b, rules, t);
+        job.slot = slot;
+        let (w, h) = (job.w, job.h);
         let planned = slot.and_then(|i| self.build_plan.slots[i].site);
         let site = planned
             .filter(|&(x, y)| self.area.touches(x, y, w, h))
@@ -539,7 +555,7 @@ impl Opponent {
                     entry.site = site;
                     entry.failures += 1;
                     if entry.failures > plan.placement_failures {
-                        self.drop_slot(i);
+                        self.build_plan.slots.remove(i);
                     }
                 }
                 if let Some(job) = self.job.as_mut() {
@@ -556,19 +572,12 @@ impl Opponent {
     pub(super) fn give_up_site(&mut self, wall: bool) {
         if let Some(i) = self.job.as_ref().and_then(|job| job.slot) {
             if wall {
-                self.drop_slot(i);
+                self.build_plan.slots.remove(i);
             } else {
                 self.build_plan.slots[i].site = None;
             }
         }
         self.refund_job();
-    }
-
-    fn drop_slot(&mut self, i: usize) {
-        self.build_plan.slots.remove(i);
-        if let Some(job) = self.job.as_mut() {
-            job.slot = None;
-        }
     }
 
     /// The slot of the job that just went up now stands for that building.

@@ -605,7 +605,12 @@ fn a_guard_keeps_its_site_and_its_replacement_goes_near_the_centre() {
     assert!(ai.plan_building(&mut b, &rules, &meta, &StrategyShare::default()));
     let job = ai.job.as_ref().unwrap();
     assert_eq!(job.type_id, "Gun");
-    let slot = ai.build_plan.slots[job.slot.unwrap()];
+    let slot = ai
+        .build_plan
+        .slots
+        .iter()
+        .find(|s| s.need == Need::Building(gun))
+        .unwrap();
     assert_eq!((slot.site, slot.built), (None, false));
     let plan = rules.ai_plan.as_ref().unwrap();
     let expected = ai.rim_site(&b, plan, rules.get("Gun").unwrap(), Preference::Center);
@@ -704,7 +709,7 @@ fn a_blocked_foundation_is_asked_for_again_until_the_slot_is_dropped() {
     assert!(ai.plan_building(&mut b, &rules, &meta, &StrategyShare::default()));
     let t = rules.get("School").unwrap();
     let (x, y) = ai.rim_site(&b, plan, t, Preference::Center).unwrap();
-    let slot = ai.job.as_ref().unwrap().slot.unwrap();
+    let slot = ai.build_plan.open_slot(&b, &rules, t).unwrap();
     ai.build_plan.slots[slot].site = Some((x, y));
     let guard = Unit {
         id: next,
@@ -744,6 +749,68 @@ fn a_blocked_foundation_is_asked_for_again_until_the_slot_is_dropped() {
             .iter()
             .all(|s| s.need != Need::Building(t.index))
     );
+}
+
+#[test]
+fn a_finished_wall_segment_moves_on_when_a_unit_holds_its_cell() {
+    let rules = fenced("100,100,100");
+    let fence = rules.get("Fence").unwrap();
+    for segments in [12, 1] {
+        let (mut ai, mut b, mut meta) = house(&rules, 2);
+        let mut grid = rera21_sim::map::terrain::Grid::default();
+        grid.resize(32, 32);
+        assert!(b.bind_terrain(grid));
+        b.bind_wall_types(&rules.overlay_walls);
+        let mut next = 3;
+        while ai.plan_building(&mut b, &rules, &meta, &StrategyShare::default()) {
+            if ai.job.as_ref().unwrap().type_id == "Fence" {
+                break;
+            }
+            ai.job.as_mut().unwrap().ready = true;
+            ai.try_place(&mut b, &rules, &mut meta, &mut next);
+        }
+        let mut kept = 0;
+        ai.build_plan.slots.retain(|s| {
+            kept += usize::from(s.need == Need::Building(fence.index));
+            s.need != Need::Building(fence.index) || kept <= segments
+        });
+        let ring = |ai: &Opponent| -> Vec<_> {
+            let slots = ai.build_plan.slots.iter();
+            slots
+                .filter(|s| s.need == Need::Building(fence.index))
+                .map(|s| s.site.unwrap())
+                .collect()
+        };
+        let planned = ring(&ai);
+        assert_eq!(planned.len(), segments);
+        let (x, y) = planned[0];
+        let guard = Unit {
+            id: next,
+            side: 1,
+            x,
+            y,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        };
+        assert!(b.reinforce(guard));
+        ai.job.as_mut().unwrap().ready = true;
+        // Refused twice, then the segment goes to the next cell of the ring.
+        // The last one has no slot left and joins the edge of the base.
+        let plan = rules.ai_plan.as_ref().unwrap();
+        let edge = ai.rim_site(&b, plan, fence, Preference::Center).unwrap();
+        for _ in 0..=180 {
+            assert!(ai.job.is_some());
+            ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+            ai.try_place(&mut b, &rules, &mut meta, &mut next);
+        }
+        assert!(ai.job.is_none());
+        assert_eq!(ring(&ai), planned[1..]);
+        let built: Vec<_> = (0..1024)
+            .map(|i| (i % 32, i / 32))
+            .filter(|&(x, y)| b.field_wall(x, y).is_some())
+            .collect();
+        assert_eq!(built, [planned.get(1).copied().unwrap_or(edge)]);
+    }
 }
 
 #[test]
