@@ -483,6 +483,11 @@ impl Battle {
         self.field.crates.crates()
     }
 
+    /// Unopened crates occupy an overlay even before a prize has been rolled.
+    pub(in crate::battle) fn field_has_live_crate(&self, x: i32, y: i32) -> bool {
+        matches!(self.field.crates.cell(x, y), Some(CrateCell::Live(_)))
+    }
+
     /// Peek an authored powerup. Unopened random crates have no assigned kind.
     pub fn field_peek_crate(&self, x: i32, y: i32) -> Option<PowerupKind> {
         self.field.crates.peek(x, y)

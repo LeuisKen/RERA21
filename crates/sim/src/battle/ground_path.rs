@@ -1254,25 +1254,65 @@ impl Battle {
         }
     }
 
-    /// Test a prospective ground vehicle before it has an id or a reserved
-    /// cell. The caller has refreshed occupancy for the spawn search.
-    pub fn ground_spawn_has_exit_ready(&self, x: i32, y: i32, speed: SpeedClass) -> bool {
-        let Some(from) = self.cell_index(x, y) else {
-            return false;
-        };
-        let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
-        mover.speed = speed;
-        if !self.cell_playable(x, y) || !self.ground_cell_ok_at(from, false, &mover) {
+    /// Admission for the selected cell uses the actual vehicle's speed class.
+    /// No move out of that cell, or route to a resource, is required to appear.
+    pub fn free_vehicle_cell_open(&mut self, (x, y): (i32, i32), speed: SpeedClass) -> bool {
+        let Some(cell) = self.cell_index(x, y) else { return false };
+        if !self.cell_playable(x, y) || !self.spawn_cell_open(x, y, MOBILITY_LAND)
+            || self.apron_cells.contains_key(&cell)
+        {
             return false;
         }
-        // A step along the foundation also counts. The nearest usable
-        // opening need not be directly opposite the spawn cell.
-        NEIGH8[..4].iter().any(|&(dx, dy)| {
-            let (nx, ny) = (x + dx, y + dy);
-            self.cell_playable(nx, ny)
-                && self
-                    .cell_index(nx, ny)
-                    .is_some_and(|to| self.ground_edge_arrive(from, to, false, &mover).is_some())
+        let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
+        mover.speed = speed;
+        self.ground_cell_ok_at(cell, false, &mover)
+    }
+
+    /// Search from the building anchor, using its underlying terrain zone.
+    /// Wheel admission belongs to the search, independent of final placement.
+    pub fn nearby_free_vehicle_cell(
+        &mut self,
+        anchor: (i32, i32),
+        walls: WallPass,
+        reject_overlays: bool,
+    ) -> Option<(i32, i32)> {
+        self.ensure_occupancy();
+        let wheel = self.ground_mover_at(0, MOBILITY_LAND, None);
+        let mut zone = wheel;
+        if walls == WallPass::All
+            || (walls == WallPass::Crushable
+                && self.terrain_grid().is_some_and(TerrainGrid::has_crushable_walls))
+        {
+            zone.crush_walls = walls;
+        }
+        let origin = self.ensure_islands(&zone).and_then(|()| {
+            let width = self.terrain_grid()?.width();
+            TerrainGrid::island_at(self.ground_path.islands.active(), width, anchor.0, anchor.1, false)
+        });
+        let frame = self.tick.saturating_sub(1);
+        self.nearby_ground_for(anchor, &wheel, true, frame, |cell, x, y| {
+            // A drive-through bib is still part of a building at placement.
+            if self.apron_cells.contains_key(&cell) {
+                return None;
+            }
+            if let Some(grid) = self.terrain_grid() {
+                if grid.cells()[cell].has_bridge() {
+                    return None;
+                }
+                if let Some(id) = origin {
+                    let plane = self.ground_path.islands.active();
+                    if TerrainGrid::island_at(plane, grid.width(), x, y, false) != Some(id) {
+                        return None;
+                    }
+                }
+            }
+            if reject_overlays && (self.mineral_present_at(cell)
+                || self.field.overlay_blocks_crate(x, y)
+                || self.field_has_live_crate(x, y))
+            {
+                return None;
+            }
+            Some(false)
         })
     }
 

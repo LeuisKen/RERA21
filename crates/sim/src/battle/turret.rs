@@ -348,6 +348,16 @@ impl Battle {
         true
     }
 
+    /// The apron faces west. A vehicle delivered on nearby ground faces southwest.
+    pub fn orient_free_vehicle(&mut self, id: u32, on_apron: bool) {
+        const WEST: u8 = 192;
+        const SOUTHWEST: u8 = 160;
+        let Some(i) = self.index_of(id) else { return };
+        let heading = if on_apron { WEST } else { SOUTHWEST };
+        self.set_rolling_heading(i, yaw32_from_raw_facing(heading));
+        self.place_turret(id, heading);
+    }
+
     /// Start a throttle-controlled ground drive at the reinforcement heading.
     /// The rolling track and its mounted weapon share the initial bearing.
     pub fn orient_rolling_arrival(&mut self, id: u32, heading: u8) {

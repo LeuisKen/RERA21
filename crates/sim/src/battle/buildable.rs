@@ -56,18 +56,20 @@ impl Battle {
         self.construction.revision
     }
 
+    pub(super) fn mineral_present_at(&self, i: usize) -> bool {
+        self.construction
+            .minerals
+            .get(i / 64)
+            .is_some_and(|word| word & (1u64 << (i % 64)) != 0)
+    }
+
     pub(super) fn buildable_land_at(&self, x: i32, y: i32) -> bool {
         let Some(i) = self.cell_index(x, y) else {
             return false;
         };
-        let ore = self
-            .construction
-            .minerals
-            .get(i / 64)
-            .is_some_and(|word| word & (1u64 << (i % 64)) != 0);
         // A live resource overlay occupies a foundation even when its underlying
         // land class is buildable. It does not occupy the movement grid.
-        if ore {
+        if self.mineral_present_at(i) {
             return false;
         }
         // Foundations need flat ground. Vehicles may still cross the ramp.

@@ -75,13 +75,30 @@ impl Battle {
         surface: impl Fn(i32, i32) -> Option<bool>,
     ) -> Option<(i32, i32)> {
         let u = &self.units[ui];
-        let (x, y) = landing.unwrap_or((u.x, u.y));
+        let mover = self.ground_mover_facts(u.id, self.agents[ui].mobility);
+        self.nearby_ground_for(
+            landing.unwrap_or((u.x, u.y)),
+            &mover,
+            landing.is_none(),
+            frame,
+            |_, x, y| surface(x, y),
+        )
+    }
+
+    /// A pending placement has movement facts but no live unit or occupied slot.
+    pub(super) fn nearby_ground_for(
+        &self,
+        (x, y): (i32, i32),
+        mover: &super::MoverFacts,
+        check_height: bool,
+        frame: u32,
+        surface: impl Fn(usize, i32, i32) -> Option<bool>,
+    ) -> Option<(i32, i32)> {
         let grid = self.terrain_grid();
         let level = match grid {
             Some(grid) => grid.get(x, y)?.z,
             None => self.ground_levels.get(self.cell_index(x, y)?).copied().unwrap_or(0),
         };
-        let mover = self.ground_mover_facts(u.id, self.agents[ui].mobility);
         // The nearby-cell search chooses from the first ring with visible
         // ground. Its 24 slots and 32 rings are specific to this search.
         // Keep indirect candidates in the tail until a direct one is found.
@@ -97,20 +114,20 @@ impl Battle {
                 if !self.cell_playable(tx, ty) {
                     continue;
                 }
-                let Some(deck) = surface(tx, ty) else { continue };
+                let Some(deck) = surface(cell, tx, ty) else { continue };
                 let projection = if let Some(grid) = grid {
                     let Some(tile) = grid.get(tx, ty) else { continue };
-                    if landing.is_none() && u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2 {
+                    if check_height && u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2 {
                         continue;
                     }
                     Some((grid, tile.z))
                 } else {
-                    if landing.is_none() && self.ground_levels.get(cell).is_some_and(|&h| level.abs_diff(h) >= 2) {
+                    if check_height && self.ground_levels.get(cell).is_some_and(|&h| level.abs_diff(h) >= 2) {
                         continue;
                     }
                     None
                 };
-                if !self.ground_cell_ok_at(cell, deck, &mover) {
+                if !self.ground_cell_ok_at(cell, deck, mover) {
                     continue;
                 }
                 if projection.is_some_and(|(grid, z)| self.covered_ground(grid, tx, ty, z)) {

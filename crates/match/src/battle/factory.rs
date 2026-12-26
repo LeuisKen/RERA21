@@ -10,7 +10,7 @@ mod queues;
 
 pub(super) use pricing::PriceBook;
 
-use rera21_sim::map::terrain::SpeedClass;
+use rera21_sim::map::terrain::{SpeedClass, WallPass};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 
@@ -1802,116 +1802,73 @@ pub(super) fn deliver_free_unit(
         return;
     };
     let foundation = live_foundation(b, building_id, Some(tid));
-    let mode = free.mobility;
-    let exit_speed =
-        (free.harvester && b.skirmish_configured() && mode == rera21_sim::battle::MOBILITY_LAND)
-            .then(|| {
-                free.speed_class.unwrap_or(match free.locomotor {
-                    Some(rera21_sim::battle::LocomotorKind::Drive) => SpeedClass::Track,
-                    _ => SpeedClass::Wheel,
-                })
-            });
-    let cell = radial_back_first_tile(b, (unit.x, unit.y), foundation, mode, exit_speed);
-    let placed = cell
-        .map(|at| spawn_named_exact_side(b, rules, meta, next_id, &free.id, at, unit.side).is_ok())
-        .unwrap_or(false);
-    if !placed {
-        // Ring blocked, unit cap, or exact cell rejected — refund once to current owner.
-        let refund = rules.soylent_or_cost(free);
-        credit.refund(b, unit.side, refund);
+    let anchor = (unit.x, unit.y);
+    let mut place = |battle: &mut Battle, at| {
+        spawn_named_exact_side(battle, rules, meta, next_id, &free.id, at, unit.side)
+    };
+    if free.kind == KIND_VEHICLE && free.mobility == rera21_sim::battle::MOBILITY_LAND {
+        let speed = free.speed_class.unwrap_or(match free.locomotor {
+            Some(rera21_sim::battle::LocomotorKind::Drive) => SpeedClass::Track,
+            _ => SpeedClass::Wheel,
+        });
+        let walls = match rules.abilities(free.index) {
+            Some(a) if a.crusher || a.omni_crusher => {
+                if a.crush_walls { WallPass::All } else { WallPass::Crushable }
+            }
+            _ => WallPass::Blocked,
+        };
+        // A search yields just one candidate. A refusal starts the next search
+        // from the anchor, without consuming an id or spiralling from that cell.
+        enum Site { Apron, BareGround, AnyGround }
+        for site in [Site::Apron, Site::BareGround, Site::AnyGround] {
+            let (width, height) = foundation;
+            let cell = match site {
+                Site::Apron => (unit.x + width / 2, unit.y + height / 2 + 1),
+                Site::BareGround | Site::AnyGround => {
+                    let bare = matches!(site, Site::BareGround);
+                    let Some(at) = b.nearby_free_vehicle_cell(anchor, walls, bare) else {
+                        continue;
+                    };
+                    at
+                }
+            };
+            if !b.free_vehicle_cell_open(cell, speed) {
+                continue;
+            }
+            match place(b, cell) {
+                Ok(id) => {
+                    b.orient_free_vehicle(id, matches!(site, Site::Apron));
+                    return;
+                }
+                Err("cannot_place") => continue,
+                Err(_) => break,
+            }
+        }
+    } else if radial_back_first_tile(b, anchor, foundation, free.mobility)
+        .is_some_and(|at| place(b, at).is_ok())
+    {
+        return;
     }
+    credit.refund(b, unit.side, rules.soylent_or_cost(free));
 }
 
-/// Foundation ring at distance 1, back-first edge order (RadialBackFirstTileFinder).
-/// Uses mobility / occupancy spawn legality — not building `can_place`.
+/// Infantry and non-land grants retain the perimeter order for their layer.
 fn radial_back_first_tile(
     b: &mut Battle,
-    anchor: (i32, i32),
-    foundation: (i32, i32),
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
     mode: u8,
-    exit_speed: Option<SpeedClass>,
 ) -> Option<(i32, i32)> {
-    let (sx, sy) = anchor;
-    let (fw, fh) = foundation;
-    if fw <= 0 || fh <= 0 {
+    if width <= 0 || height <= 0 {
         return None;
     }
-    // One occupancy refresh for the whole ring walk.
-    let _ = b.spawn_cell_open(sx, sy, mode);
-    let min_rx = sx.saturating_sub(1);
-    let min_ry = sy.saturating_sub(1);
-    let max_rx = sx.saturating_add(fw);
-    let max_ry = sy.saturating_add(fh);
-    let mut fallback: Option<(i32, i32)> = None;
-    let mut consider = |battle: &Battle, x: i32, y: i32| -> Option<(i32, i32)> {
-        if !battle.spawn_cell_open_ready(x, y, mode) {
-            return None;
-        }
-        if fallback.is_none() {
-            fallback = Some((x, y));
-        }
-        if exit_speed.is_some_and(|speed| !battle.ground_spawn_has_exit_ready(x, y, speed)) {
-            return None;
-        }
-        Some((x, y))
-    };
-    // Left edge (skip corners owned by top/bottom walks).
-    let mut ry = min_ry.saturating_add(1);
-    while ry < max_ry {
-        if let Some(cell) = consider(b, min_rx, ry) {
-            return Some(cell);
-        }
-        let next = ry.saturating_add(1);
-        if next == ry {
-            break;
-        }
-        ry = next;
-    }
-    // Top edge.
-    let mut rx = min_rx;
-    while rx < max_rx {
-        if let Some(cell) = consider(b, rx, min_ry) {
-            return Some(cell);
-        }
-        let next = rx.saturating_add(1);
-        if next == rx {
-            break;
-        }
-        rx = next;
-    }
-    // Right edge (descending, includes min_ry corner).
-    if max_ry > min_ry {
-        ry = max_ry.saturating_sub(1);
-        loop {
-            if let Some(cell) = consider(b, max_rx, ry) {
-                return Some(cell);
-            }
-            if ry <= min_ry {
-                break;
-            }
-            let next = ry.saturating_sub(1);
-            if next == ry {
-                break;
-            }
-            ry = next;
-        }
-    }
-    // Bottom edge (descending, includes min_rx corner).
-    rx = max_rx;
-    loop {
-        if let Some(cell) = consider(b, rx, max_ry) {
-            return Some(cell);
-        }
-        if rx <= min_rx {
-            break;
-        }
-        let next = rx.saturating_sub(1);
-        if next == rx {
-            break;
-        }
-        rx = next;
-    }
-    fallback
+    let _ = b.spawn_cell_open(x, y, mode);
+    let (left, top, right, bottom) = (x - 1, y - 1, x + width, y + height);
+    (y..bottom).map(|row| (left, row))
+        .chain((left..right).map(|col| (col, top)))
+        .chain((top..bottom).rev().map(|row| (right, row)))
+        .chain((left..=right).rev().map(|col| (col, bottom)))
+        .find(|&(x, y)| b.spawn_cell_open_ready(x, y, mode))
 }
 
 /// AI / shared callers: building ownership only (classic category fallback, no PROC vehicle).
@@ -8740,146 +8697,186 @@ mod tests {
         assert_eq!(count_type(&meta, "CMIN"), 1);
     }
 
+    fn grant_site(foundation: (i32, i32), open: &[(usize, usize)]) -> Battle {
+        let refinery = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_BUILDING,
+            x: 4,
+            y: 4,
+            hp: 1000,
+        };
+        let enemy = Unit { id: 2, side: 1, x: 11, y: 11, ..refinery };
+        let mut blocked = vec![!open.is_empty(); 12 * 12];
+        for y in 4..4 + foundation.1 as usize {
+            for x in 4..4 + foundation.0 as usize {
+                blocked[y * 12 + x] = false;
+            }
+        }
+        for &(x, y) in open {
+            blocked[y * 12 + x] = false;
+        }
+        blocked[11 * 12 + 11] = false;
+        let mut b = Battle::new(12, 12, vec![refinery, enemy], blocked);
+        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+        assert!(b.reserve_structure(1, foundation.0, foundation.1));
+        if foundation == (4, 3) {
+            assert!(b.set_refinery_access(1, true));
+        }
+        b.set_economy(2_000);
+        b
+    }
+
+    fn grant_miner(b: &mut Battle, rules: &Rules) -> Option<(i32, i32)> {
+        let mut meta = HashMap::from([(
+            1,
+            UnitMeta {
+                type_id: Some("GAREFN".into()),
+                max_hp: Some(1000),
+                sight: Some(1),
+            },
+        )]);
+        let mut next = 3;
+        deliver_free_unit(b, rules, &mut meta, &mut next, 1, &mut FreeCredit::player());
+        let vehicle = live_unit(b, 3);
+        assert_eq!(next, if vehicle.is_some() { 4 } else { 3 });
+        assert_eq!(count_type(&meta, "CMIN"), usize::from(vehicle.is_some()));
+        vehicle.map(|m| (m.x, m.y))
+    }
+
     #[test]
-    fn free_miner_can_drive_along_the_foundation_instead_of_spawning_on_a_cliff() {
-        use rera21_sim::map::terrain::Grid;
+    fn free_unit_primary_is_south_of_the_center_before_overlay_preference() {
+        let mut b = grant_site((3, 1), &[]);
+        b.set_mineral_present(5, 5, true);
+        assert_eq!(grant_miner(&mut b, &allied_rules()), Some((5, 5)));
+        assert_eq!(b.body_yaw32(3), Some(90 * 32));
+        assert_eq!(b.credits(), 2_000);
+    }
+
+    #[test]
+    fn free_unit_search_rotates_the_first_visible_ring_by_simulation_frame() {
         let rules = allied_rules();
-        // The first west cell has a clear route north, but no straight
-        // exit to the west. The next west cell can be an isolated ledge.
-        for elevation in [0, 2] {
-            let mut blocked = vec![false; 12 * 12];
-            blocked[4 * 12 + 2] = true;
-            let refinery = Unit {
-                id: 1,
-                side: SIDE_PLAYER,
-                kind: KIND_BUILDING,
-                x: 4,
-                y: 4,
-                hp: 1000,
-            };
-            let enemy = Unit {
-                id: 2,
-                side: 1,
-                x: 11,
-                y: 11,
-                ..refinery
-            };
-            let mut b = Battle::new(12, 12, vec![refinery, enemy], blocked);
+        let cells = [(3, 3), (3, 5), (4, 3), (5, 3), (3, 4)];
+        for frame in 0..cells.len() * 2 {
+            let mut b = grant_site((4, 3), &[]);
+            for _ in 0..=frame {
+                b.tick();
+            }
+            assert_eq!(grant_miner(&mut b, &rules), Some(cells[frame % cells.len()]));
+            assert_eq!(b.body_yaw32(3), Some(135 * 32));
+        }
+    }
+
+    #[test]
+    fn free_unit_single_and_double_pockets_are_not_routes_to_a_resource() {
+        let rules = allied_rules();
+        for double in [false, true] {
+            let mut open = vec![(3, 4), (6, 3), (6, 2), (6, 1)];
+            if double {
+                open.push((2, 4));
+            }
+            let mut b = grant_site((4, 3), &open);
+            b.set_mineral_present(6, 1, true);
+            assert_eq!(grant_miner(&mut b, &rules), Some((3, 4)));
+            assert_eq!(b.credits(), 2_000);
+            // The only opening from this pocket is its second cell, if present.
+            assert_eq!(b.spawn_cell_open(2, 4, 0), double);
+        }
+    }
+
+    #[test]
+    fn free_unit_search_prefers_bare_ground_then_allows_live_overlays() {
+        use rera21_sim::battle::{PowerupKind, PowerupWeight};
+        let rules = allied_rules();
+        for both in [false, true] {
+            let mut b = grant_site((4, 3), &[(3, 4), (6, 3)]);
+            b.set_mineral_present(3, 4, true);
+            b.set_mineral_present(6, 3, both);
+            let expected = if both { (3, 4) } else { (6, 3) };
+            assert_eq!(grant_miner(&mut b, &rules), Some(expected));
+        }
+        let mut b = grant_site((4, 3), &[(3, 4), (6, 3)]);
+        b.field_set_powerups(&[PowerupWeight {
+            kind: PowerupKind::Money, shares: 1, water_ok: false, data: 100,
+        }]);
+        assert!(b.field_seed_crate(3, 4, None, false, None));
+        assert_eq!(b.field_peek_crate(3, 4), None);
+        assert_eq!(grant_miner(&mut b, &rules), Some((6, 3)));
+        assert_eq!(b.field_crates().len(), 1);
+    }
+
+    #[test]
+    fn free_unit_nearby_rejects_high_and_off_map_cells_and_bridge_decks() {
+        use rera21_sim::map::terrain::{BridgeDeck, Grid, LandKind};
+        let rules = allied_rules();
+        for gap in [1, 2] {
+            let mut b = grant_site((4, 3), &[(3, 4), (6, 3)]);
+            let mut levels = vec![0; 12 * 12];
+            levels[4 * 12 + 3] = gap;
+            assert!(b.set_ground_levels(levels));
+            let expected = if gap == 1 { (3, 4) } else { (6, 3) };
+            assert_eq!(grant_miner(&mut b, &rules), Some(expected));
+        }
+        let mut b = grant_site((4, 3), &[(3, 4), (6, 3)]);
+        let mut mask = vec![true; 12 * 12];
+        mask[4 * 12 + 3] = false;
+        assert!(b.set_playable(mask));
+        assert_eq!(grant_miner(&mut b, &rules), Some((6, 3)));
+        for (deck, rise) in [(BridgeDeck::Low, 1), (BridgeDeck::High, 4)] {
+            let mut b = grant_site((4, 3), &[(3, 4), (6, 3)]);
             let mut grid = Grid::default();
             grid.resize(12, 12);
-            grid.cells_mut()[5 * 12 + 3].z = elevation;
             assert!(b.bind_terrain(grid));
-            assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
-            assert!(b.reserve_structure(1, 4, 3));
-            let mut meta = HashMap::new();
-            meta.insert(
-                1,
-                UnitMeta {
-                    type_id: Some("GAREFN".into()),
-                    max_hp: Some(1000),
-                    sight: Some(1),
-                },
-            );
-            let mut next = 3;
-            deliver_free_unit(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next,
-                1,
-                &mut FreeCredit::player(),
-            );
-            assert_eq!(count_type(&meta, "CMIN"), 1);
-            let pos = |b: &Battle| {
-                let m = live_unit(b, 3).unwrap();
-                (m.x, m.y)
-            };
-            assert_eq!(pos(&b), (3, 4));
-            assert_eq!(b.order_move(&[3], 3, 2, false), 1);
-            for _ in 0..150 {
-                b.tick();
-                if pos(&b) == (3, 2) {
-                    break;
-                }
-            }
-            assert_eq!(pos(&b), (3, 2));
+            assert!(b.set_terrain_bridge(3, 4, deck, rise, Some(LandKind::Road)));
+            assert_eq!(grant_miner(&mut b, &rules), Some((6, 3)));
         }
     }
 
     #[test]
-    fn free_miner_checks_the_step_onto_a_bridge_and_changes_in_height() {
-        use rera21_sim::map::terrain::{BridgeDeck, Grid, LandKind};
-        let mut blocked = vec![true; 49];
-        for (x, y) in [(2, 3), (1, 3), (3, 2), (3, 1)] {
-            blocked[y * 7 + x] = false;
-        }
-        let mut b = Battle::new(7, 7, vec![], blocked);
-        let pick =
-            |b: &mut Battle| radial_back_first_tile(b, (3, 3), (1, 1), 0, Some(SpeedClass::Track));
-        let mut levels = vec![0; 49];
-        levels[3 * 7 + 1] = 2;
-        assert!(b.set_ground_levels(levels));
-        assert_eq!(pick(&mut b), Some((3, 2)));
+    fn free_unit_search_keeps_the_anchors_terrain_zone() {
+        use rera21_sim::map::terrain::{Grid, LandKind};
+        let mut b = grant_site((4, 3), &[(2, 4), (8, 4)]);
         let mut grid = Grid::default();
-        grid.resize(7, 7);
+        grid.resize(12, 12);
+        for row in grid.cells_mut().chunks_exact_mut(12) {
+            row[3].land = LandKind::Water;
+        }
         assert!(b.bind_terrain(grid));
-        assert_eq!(pick(&mut b), Some((2, 3)));
-        // A raised low span replaces the floor. A high span leaves it open.
-        assert!(b.set_terrain_bridge(1, 3, BridgeDeck::Low, 1, Some(LandKind::Road)));
-        assert_eq!(pick(&mut b), Some((3, 2)));
-        assert!(b.destroy_terrain_bridge(1, 3));
-        assert!(b.set_terrain_bridge(1, 3, BridgeDeck::High, 4, Some(LandKind::Road)));
-        assert_eq!(pick(&mut b), Some((2, 3)));
+        assert_eq!(grant_miner(&mut b, &allied_rules()), Some((8, 4)));
     }
 
     #[test]
-    fn free_miner_prefers_an_exit_to_an_empty_pocket_without_leaving_the_ring() {
-        let mut blocked = vec![false; 49];
-        // The west slot (2,3) is clear but enclosed. The next slot (3,2)
-        // opens to the north. Non-mining grants retain their normal order.
-        for (x, y) in [(1, 3), (2, 2), (2, 4), (3, 3)] {
-            blocked[y * 7 + x] = true;
+    fn free_unit_wheel_pick_still_needs_final_admission_or_a_refund() {
+        use rera21_sim::map::terrain::{Grid, LandKind, LandSpeeds};
+        let mut entries = allied_rules_sections();
+        entries.get_mut("CMIN").unwrap().push(("SpeedType".into(), "Track".into()));
+        let rules = Rules::new(&entries);
+        for overlay in [false, true] {
+            let mut b = grant_site((4, 3), &[(3, 3), (3, 5)]);
+            let mut grid = Grid::default();
+            grid.resize(12, 12);
+            let mut speeds = LandSpeeds::default();
+            speeds.set(LandKind::Rough, SpeedClass::Track, 0);
+            grid.set_land_speeds(speeds);
+            let restricted = if overlay { 5 * 12 + 3 } else { 3 * 12 + 3 };
+            grid.cells_mut()[restricted].land = LandKind::Rough;
+            assert!(b.bind_terrain(grid));
+            b.set_mineral_present(3, 3, overlay);
+            // When the first cell has an overlay, the first search selects
+            // restricted ground. The second search may select the overlay.
+            if overlay {
+                assert_eq!(grant_miner(&mut b, &rules), Some((3, 3)));
+                assert_eq!(b.credits(), 2_000);
+            } else {
+                // Both searches pick the same refused cell. No extra spiral.
+                assert_eq!(grant_miner(&mut b, &rules), None);
+                assert_eq!(b.credits(), 2_000 + 1_400);
+            }
         }
-        let mut b = Battle::new(7, 7, vec![], blocked);
-        assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, None),
-            Some((2, 3))
-        );
-        assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
-            Some((3, 2))
-        );
-        let mut blocked = vec![true; 49];
-        blocked[3 * 7 + 2] = false;
-        let mut b = Battle::new(7, 7, vec![], blocked);
-        assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
-            Some((2, 3))
-        );
     }
 
     #[test]
-    fn free_miner_exit_respects_the_playable_mask_and_keeps_the_first_fallback() {
-        let mut b = Battle::new(7, 7, vec![], vec![false; 49]);
-        let mut mask = vec![false; 49];
-        for (x, y) in [(2, 3), (3, 2), (3, 1)] {
-            mask[y * 7 + x] = true;
-        }
-        assert!(b.set_playable(mask.clone()));
-        assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
-            Some((3, 2))
-        );
-        mask[7 + 3] = false;
-        assert!(b.set_playable(mask));
-        assert_eq!(
-            radial_back_first_tile(&mut b, (3, 3), (1, 1), 0, Some(SpeedClass::Track)),
-            Some((2, 3))
-        );
-    }
-
-    #[test]
-    fn free_unit_exact_ring_does_not_spiral_past_distance_one() {
+    fn free_unit_search_reaches_second_ring_before_refund() {
         let rules = Rules::new(&sections(&[
             ("BuildingTypes", &[("0", "TINY")]),
             ("VehicleTypes", &[("0", "CMIN")]),
@@ -8944,16 +8941,10 @@ mod tests {
         let mut next_id = uid;
         let mut credit = FreeCredit::player();
         deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
-        assert_eq!(count_type(&meta, "CMIN"), 0, "must not spiral to ring 2");
-        assert_eq!(b.credits(), before + 321, "blocked ring refunds");
-        // No unit landed on the open outer cell.
-        assert!(
-            b.units()
-                .iter()
-                .filter(|u| u.hp > 0 && u.kind != KIND_BUILDING)
-                .all(|u| !(u.x == 0 && u.y == 0)),
-            "outer free cell must stay empty"
-        );
+        assert_eq!(count_type(&meta, "CMIN"), 1);
+        assert_eq!(b.credits(), before);
+        let miner = live_unit(&b, uid).unwrap();
+        assert_eq!((miner.x, miner.y), (0, 0));
     }
 
     #[test]
