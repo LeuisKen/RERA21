@@ -18,12 +18,14 @@ impl Search<'_> {
 }
 
 impl Battle {
+    /// An idle unit stands guard. `DefaultToGuardArea=yes` makes that an area
+    /// guard. In a mission this also covers units that the map did not place
+    /// on guard, such as reinforcements after their script has ended.
     pub(in crate::battle) fn resume_default_watch(&mut self, i: usize) {
         let a = &self.agents[i];
         if a.ground_guard.is_some()
             || a.order != Order::Idle
             || a.maneuver != Maneuver::None
-            || !self.abilities.rows[i].guard_area
             || a.worker
             || a.sleeping
             || a.hunting
@@ -36,7 +38,15 @@ impl Battle {
         {
             return;
         }
-        self.begin_area_watch(i, self.tick);
+        if self.abilities.rows[i].guard_area {
+            self.begin_area_watch(i, self.tick);
+        } else if self.campaign
+            && self.commanded_by_person(i)
+            && let Some(rate) = self.infantry_guard_ticks
+        {
+            let id = self.units[i].id;
+            self.scenario_ground_guard(id, rate);
+        }
     }
 
     pub(in crate::battle) fn interrupt_watch(&mut self, i: usize) {
@@ -234,6 +244,39 @@ mod tests {
         b.tick = 48;
         b.resume_default_watch(0);
         b
+    }
+
+    #[test]
+    fn a_mission_unit_without_a_placed_guard_watches_its_surroundings() {
+        for (guards, scripted, found) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let mut b = patrol(1);
+            b.set_campaign(true);
+            assert!(b.configure(
+                2,
+                UnitSpec {
+                    damage: 0,
+                    targets: 0,
+                    secondary: None,
+                    ..b.agents[0].spec.unwrap()
+                }
+            ));
+            b.abilities.rows[0].guard_area = false;
+            b.agents[0].ground_guard = None;
+            if guards {
+                b.set_infantry_guard_ticks(26, 40, 5, 36);
+            }
+            if scripted {
+                b.set_script_members(&[1]);
+            }
+            for _ in 0..60 {
+                b.tick();
+            }
+            assert_eq!(b.units[1].hp < 100, found, "{guards} {scripted}");
+        }
     }
 
     #[test]

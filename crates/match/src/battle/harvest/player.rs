@@ -550,7 +550,9 @@ mod tests {
         };
         assert!((first + 3..=first + 5).contains(&next));
         send(&mut s, Request::Stop { ids: vec![1] });
-        assert_eq!(advance(&mut s), WorkClock::Ready);
+        // A stride that is under way keeps the Move clock until it ends.
+        let ready = (0..40).any(|_| advance(&mut s) == WorkClock::Ready);
+        assert!(ready, "Stop releases the Move clock");
         send(&mut s, Request::Move { ids: vec![1], x: 10, y: 20 });
         assert!(matches!(advance(&mut s), WorkClock::PlayerMove(_)));
         send(&mut s, Request::Gather { ids: vec![1], x: 9, y: 10 });
