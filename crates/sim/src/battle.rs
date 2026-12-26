@@ -149,7 +149,8 @@ pub const SIDE_PLAYER: u8 = 0;
 pub const SIDE_ENEMY: u8 = 1;
 /// Passive ally (campaign). Not player-controlled and not a valid player attack target.
 pub const SIDE_ALLY: u8 = 2;
-/// Neutral map shelter / civilian. No vision, orders, auto-attack, or win weight.
+/// Owner of the map's civilians and shelters. It has no vision, player orders or
+/// win weight. Its armed units fight on their own.
 pub const SIDE_NEUTRAL: u8 = 3;
 
 /// Infantry.
@@ -3212,7 +3213,7 @@ impl Battle {
             return;
         }
         // Explicit Attack C4: plant before the neutral / hostile fire gate; Guard never plants.
-        // Legal empty-neutral shelters plant here; other neutrals still idle below.
+        // This includes the empty buildings of a map owner that is no ally.
         if matches!(self.agents[ui].order, Order::Attack { .. }) && self.c4_pair(ui, ti) {
             self.plant_c4(ui, ti);
             return;
