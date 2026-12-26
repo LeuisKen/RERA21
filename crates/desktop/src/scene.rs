@@ -170,7 +170,14 @@ pub fn draw(
         art.paint_ground_marks(c, lib, land, cam, session, light);
     }
     let mut decks = decor.paint_items(
-        c, land, cam, state, Some(light), session, Some(surface),
+        c,
+        land,
+        cam,
+        state,
+        Some(light),
+        session,
+        Some(surface),
+        fog.visible_rows(),
     );
 
     let Some(snap) = Snapshot::from(state) else {

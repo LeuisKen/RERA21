@@ -849,7 +849,8 @@ impl Decor {
     /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.
     /// Ground lamps still run when `items` is empty.
     pub fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-        self.paint_items(c, land, cam, state, None, None, None).paint_before(c, i32::MAX, None);
+        self.paint_items(c, land, cam, state, None, None, None, &[])
+            .paint_before(c, i32::MAX, None);
         self.draw_lights(c, land, cam, Some(state));
     }
 
@@ -866,7 +867,8 @@ impl Decor {
         state: &BattleResponse,
         light: crate::lighting::FrameLight<'_>,
     ) {
-        self.paint_items(c, land, cam, state, Some(light), None, None).paint_before(c, i32::MAX, None);
+        self.paint_items(c, land, cam, state, Some(light), None, None, &[])
+            .paint_before(c, i32::MAX, None);
     }
 
     pub(crate) fn draw_alpha_layer(
@@ -987,6 +989,7 @@ impl Decor {
         light: Option<crate::lighting::FrameLight<'_>>,
         session: Option<&BattleSession>,
         surface: Option<&std::sync::Arc<crate::terrain::occlusion::Surface>>,
+        visible_rows: &[(u16, u16)],
     ) -> Decks<'_> {
         let mut decks = Decks::default();
         decks.origin = cam.1 - ORIGIN_Y;
@@ -1095,8 +1098,17 @@ impl Decor {
                     l.at(item.cell_rx, item.cell_ry, item_light_z(land, item), item.light, 0)
                 }
             });
-            if dx + dw < 0 || dy + dh < 0 || dx > VIEW_W || dy > VIEW_H {
-                // Body off-screen; looping layers may still land inside — keep going.
+            if dx + dw <= 0
+                || dy + dh <= 0
+                || dx > VIEW_W
+                || dy >= VIEW_H
+                || (item.deck_elev == 0
+                    && item.anchor != Anchor::Foundation
+                    && !body.has_relief()
+                    && shrouded(visible_rows, dx, dy, dw, dh))
+            {
+                // Decks and structures still register depth. Animated layers
+                // have independent extents and may cross a visible edge.
             } else {
                 if frame.shadow_start > 0 && frame.shadow < self.frames.len() {
                     let bank = if item.deck_elev != 0 {
@@ -1149,7 +1161,12 @@ impl Decor {
                 let fh = frame.h as i32;
                 let ldx = sx + layer.x - fw / 2;
                 let ldy = sy - BUILDING_TOP_DY + layer.y - fh / 2;
-                if ldx + fw < 0 || ldy + fh < 0 || ldx > VIEW_W || ldy > VIEW_H {
+                if ldx + fw <= 0
+                    || ldy + fh <= 0
+                    || ldx > VIEW_W
+                    || ldy >= VIEW_H
+                    || shrouded(visible_rows, ldx, ldy, fw, fh)
+                {
                     continue;
                 }
                 if let Some(&shadow_id) = layer.shadows.get(rel) {
@@ -1166,6 +1183,19 @@ impl Decor {
         decks.sort();
         decks
     }
+}
+
+/// Only omit a sprite when the final mask covers its entire rectangle.
+/// Feathered edges count as visible. Empty row data means fog is disabled.
+fn shrouded(rows: &[(u16, u16)], x: i32, y: i32, w: i32, h: i32) -> bool {
+    if rows.is_empty() || x + w > VIEW_W {
+        return false;
+    }
+    let first = y.clamp(0, rows.len() as i32) as usize;
+    let last = (y + h).clamp(0, rows.len() as i32) as usize;
+    rows[first..last]
+        .iter()
+        .all(|&(a, b)| a == b || i32::from(b) <= x || i32::from(a) >= x + w)
 }
 
 /// Cell z plus high-bridge deck elev for FrameLight sampling.
@@ -3567,6 +3597,18 @@ mod tests {
     }
 
     #[test]
+    fn shroud_culling_keeps_partial_edges_and_clipped_sprites() {
+        let rows = [(0, 0), (6, 13), (3, 18), (0, 0)];
+        assert!(!shrouded(&[], 0, 0, 30, 4));
+        assert!(shrouded(&rows, 0, -1, 6, 3));
+        assert!(!shrouded(&rows, 0, -1, 7, 3));
+        assert!(!shrouded(&rows, 17, 2, 5, 3));
+        assert!(shrouded(&rows, 18, 2, 5, 3));
+        assert!(shrouded(&rows, -5, 3, 14, 7));
+        assert!(!shrouded(&rows, -5, 2, 14, 7));
+    }
+
+    #[test]
     fn frame_cache_key_separates_palette() {
         assert_ne!(
             frame_key("a.tem", 0, "body", "temperat.pal"),
@@ -5107,7 +5149,8 @@ UseNormalLight=yes\nShadow=no\n",
             let point = (ORIGIN_X, ORIGIN_Y + bridges::origin_y(24));
             let bg = [7, 7, 7, 255];
             canvas.clear(bg);
-            let mut decks = decor.paint_items(&mut canvas, &land, cam, state, None, session, None);
+            let mut decks =
+                decor.paint_items(&mut canvas, &land, cam, state, None, session, None, &[]);
             let covered = decks.paint_before(&mut canvas, i32::MAX, Some(point));
             assert_eq!(pixel_at(&canvas, point.0, point.1) != bg, covered);
             covered
@@ -5243,7 +5286,16 @@ UseNormalLight=yes\nShadow=no\n",
         let ground = [0, 0, 80, 255];
         c.clear(ground);
         let cam = land.world(2, 2);
-        let mut decks = decor.paint_items(&mut c, &land, cam, &state_depleted(vec![]), None, None, None);
+        let mut decks = decor.paint_items(
+            &mut c,
+            &land,
+            cam,
+            &state_depleted(vec![]),
+            None,
+            None,
+            None,
+            &[],
+        );
         let (sx, sy) = (ORIGIN_X, ORIGIN_Y - 16);
         let (lx, ly) = land.world(4, 4);
         assert_eq!(pixel_at(&c, ORIGIN_X + lx - cam.0, ORIGIN_Y + ly - cam.1), rgba8(63, 0, 0));

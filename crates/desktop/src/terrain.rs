@@ -110,9 +110,9 @@ impl GroundFrame {
                 return;
             }
         }
-        c.clear([0, 0, 0, 255]);
         let surface = std::sync::Arc::make_mut(&mut self.surface);
         let Some((origin, frame)) = &mut self.frame else {
+            c.clear([0, 0, 0, 255]);
             surface.reset();
             land.draw(c, cam, None, light, surface);
             self.frame = Some((cam, c.clone()));
@@ -127,6 +127,14 @@ impl GroundFrame {
             let top = (-dy).max(0);
             let right = w - dx.max(0);
             let bottom = h - dy.max(0);
+            // Only the exposed edges and the sidebar need a fresh background.
+            // Pixels in the retained rectangle get overwritten after the draw.
+            c.labels.clear();
+            let black = [0, 0, 0, 255];
+            c.rect(0, 0, c.w as i32, top, black);
+            c.rect(0, bottom, c.w as i32, c.h as i32 - bottom, black);
+            c.rect(0, top, left, bottom - top, black);
+            c.rect(right, top, c.w as i32 - right, bottom - top, black);
             // Render only tiles intersecting an exposed edge, then overwrite
             // the retained rectangle to avoid double blending clipped edges.
             surface.scroll(dx, dy);
@@ -138,6 +146,7 @@ impl GroundFrame {
                 c.pixels[dst..dst + bytes].copy_from_slice(&frame.pixels[src..src + bytes]);
             }
         } else {
+            c.clear([0, 0, 0, 255]);
             surface.reset();
             land.draw(c, cam, None, light, surface);
         }
@@ -744,7 +753,7 @@ impl Terrain {
         let by0 = floor_div(range.2, CELL_BUCKET);
         let by1 = floor_div(range.3, CELL_BUCKET);
 
-        let mut visible: Vec<usize> = Vec::new();
+        let mut visible = Vec::new();
         for by in by0..=by1 {
             for bx in bx0..=bx1 {
                 let Some(bucket) = self.buckets.get(&(bx, by)) else {
@@ -765,35 +774,28 @@ impl Terrain {
                     if sx < left || sx > right || sy < top || sy > bottom {
                         continue;
                     }
-                    visible.push(idx);
+                    // Reject retained tiles before sorting. The original
+                    // cell indices are already in painter order at load time.
+                    let art = &self.arts[cell.art];
+                    let dx = sx - (art.ox + art.bw / 2);
+                    let dy = sy - (art.oy + art.bh / 2);
+                    let (iw, ih) = (art.image.w as i32, art.image.h as i32);
+                    if dx + iw <= 0 || dy + ih <= 0 || dx > VIEW_W || dy > VIEW_H {
+                        continue;
+                    }
+                    if retained.is_some_and(|(l, t, r, b)| {
+                        dx >= l && dy >= t && dx + iw <= r && dy + ih <= b
+                    }) {
+                        continue;
+                    }
+                    visible.push((idx, dx, dy));
                 }
             }
         }
-        visible.sort_by(|&a, &b| {
-            let ca = &self.cells[a];
-            let cb = &self.cells[b];
-            ca.order
-                .cmp(&cb.order)
-                .then(ca.rx.cmp(&cb.rx))
-                .then(ca.ry.cmp(&cb.ry))
-        });
-
-        for idx in visible {
+        visible.sort_unstable_by_key(|&(idx, _, _)| idx);
+        for (idx, dx, dy) in visible {
             let cell = &self.cells[idx];
             let art = &self.arts[cell.art];
-            let (wx, wy) = world_point(cell.rx, cell.ry, i32::from(cell.z));
-            let sx = wx - cam.0 + ORIGIN_X;
-            let sy = wy - cam.1 + ORIGIN_Y;
-            let dx = sx - (art.ox + art.bw / 2);
-            let dy = sy - (art.oy + art.bh / 2);
-            let iw = art.image.w as i32;
-            let ih = art.image.h as i32;
-            if dx + iw < 0 || dy + ih < 0 || dx > VIEW_W || dy > VIEW_H {
-                continue;
-            }
-            if retained.is_some_and(|(l,t,r,b)| dx >= l && dy >= t && dx + iw <= r && dy + ih <= b) {
-                continue;
-            }
             let gain = light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0);
             c.blit_gain(&art.image, dx, dy, gain);
             surface.tile(art, dx, dy, cell.z);
