@@ -11,7 +11,7 @@ use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use bounds::{CamRect, PlayRect};
 use rera21_assets::ini::{Ini, TileSet};
-use rera21_assets::map::Map;
+use rera21_assets::map::{Map, MapTile};
 use rera21_assets::pal::Palette;
 use rera21_assets::tmp::{Tile as TmpTile, Tmp};
 use std::collections::HashMap;
@@ -242,7 +242,23 @@ impl Terrain {
         let mut missing: u32 = 0;
         let mut max_z: u8 = 0;
 
+        let clear_tile = ini.get("General", "ClearTile").and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i| sets.get(i)).map_or(0, |set| set.first);
+        let mut pictured: HashMap<(usize, usize), bool> = HashMap::new();
+
         for tile in &map.tiles {
+            let has_picture = match pictured.get(&(tile.index, tile.sub)) {
+                Some(&known) => known,
+                None => {
+                    let found = has_picture(lib, &sets, theater.ext, tile, &mut tmp_cache)?;
+                    pictured.insert((tile.index, tile.sub), found);
+                    found
+                }
+            };
+            // A cell whose tile has no picture is plain clear ground at its own
+            // height, for movement and building as well as on screen.
+            let clear = MapTile { index: clear_tile, sub: 0, ..*tile };
+            let tile = if has_picture { tile } else { &clear };
             let set = find_set(&sets, tile.index).ok_or_else(|| {
                 format!(
                     "missing tile set for index {} at {},{}",
@@ -909,6 +925,30 @@ fn resolve_theater(theater: &str, profile: &str) -> Result<TheaterSpec, String> 
 fn find_set(sets: &[TileSet], index: usize) -> Option<&TileSet> {
     sets.iter()
         .find(|s| index >= s.first && index < s.first.saturating_add(s.count))
+}
+
+/// Whether the theater has a picture for the cell. The sets that only the map
+/// editor shows, for example, have no files in the game.
+fn has_picture(
+    lib: &Library,
+    sets: &[TileSet],
+    ext: &str,
+    tile: &MapTile,
+    cache: &mut HashMap<String, Tmp>,
+) -> Result<bool, String> {
+    let Some(set) = find_set(sets, tile.index) else {
+        return Ok(false);
+    };
+    let number = pad2(tile.index - set.first + 1);
+    let name = format!("{}{number}{ext}", set.file.to_ascii_lowercase());
+    if !cache.contains_key(&name) {
+        if !lib.has(&name) {
+            return Ok(false);
+        }
+        let tmp = Tmp::parse(&lib.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
+        cache.insert(name.clone(), tmp);
+    }
+    Ok(cache[&name].tiles.get(tile.sub).is_some_and(Option::is_some))
 }
 
 fn pad2(n: usize) -> String {
@@ -1744,6 +1784,113 @@ mod tests {
         assert_eq!(find_set(&sets, 3).unwrap().file, "clear");
         assert_eq!(find_set(&sets, 4).unwrap().file, "water");
         assert!(find_set(&sets, 6).is_none());
+    }
+
+    /// One 4x2 block per slot. `None` leaves the slot empty.
+    fn tmp_file(slots: &[Option<(u8, u8)>]) -> Vec<u8> {
+        let mut file = Vec::new();
+        for v in [1, slots.len() as i32, 4, 2] {
+            file.extend(v.to_le_bytes());
+        }
+        let mut blocks = Vec::new();
+        for slot in slots {
+            let at = 16 + 4 * slots.len() + blocks.len();
+            file.extend((if slot.is_some() { at as u32 } else { 0 }).to_le_bytes());
+            let Some((terrain, ramp)) = slot else { continue };
+            blocks.extend([0; 40]);
+            blocks.extend([0, *terrain, *ramp, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            blocks.extend([1; 4]);
+        }
+        file.extend(blocks);
+        file
+    }
+
+    /// Loads one row of cells, given as (tile index, sub-tile, height).
+    fn load_row(general: &str, cells: &[(usize, usize, u8)]) -> Terrain {
+        use rera21_assets::mix::hash_filename;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let mix = |names: &[&str], body: &[u8]| {
+            let mut out = (names.len() as u16).to_le_bytes().to_vec();
+            out.extend(((names.len() * body.len()) as u32).to_le_bytes());
+            for (i, name) in names.iter().enumerate() {
+                out.extend(hash_filename(name).to_le_bytes());
+                out.extend(((i * body.len()) as u32).to_le_bytes());
+                out.extend((body.len() as u32).to_le_bytes());
+            }
+            out.extend(body.repeat(names.len()));
+            out
+        };
+        let nested = mix(&["c.ini"], b"1");
+        let ini = format!(
+            "[General]\n{general}\n\
+             [TileSet0000]\nSetName=Clear\nFileName=clear\nTilesInSet=1\nMorphable=true\nAllowTiberium=true\n\
+             [TileSet0001]\nSetName=Road\nFileName=road\nTilesInSet=2\nMarbleMadness=2\n\
+             [TileSet0002]\nSetName=Grid Road\nFileName=grid\nTilesInSet=2\nNonMarbleMadness=1\n\
+             [TileSet0003]\nSetName=Sand\nFileName=sand\nTilesInSet=1\n"
+        );
+        let files: [(&str, Vec<u8>); 10] = [
+            ("language.mix", mix(&["cache.mix"], &nested)),
+            ("ra2.mix", mix(&["cache.mix", "load.mix", "local.mix", "neutral.mix", "conquer.mix",
+                "generic.mix", "isogen.mix", "cameo.mix"], &nested)),
+            ("multi.mix", mix(&["m.ini"], b"1")),
+            ("isotem.pal", vec![8; 768]),
+            ("temperat.ini", ini.into_bytes()),
+            ("clear01.tem", tmp_file(&[Some((13, 0))])),
+            ("road01.tem", tmp_file(&[Some((11, 3)), None])),
+            ("road02.tem", tmp_file(&[Some((11, 0))])),
+            ("grid02.tem", tmp_file(&[Some((12, 0))])),
+            ("sand01.tem", tmp_file(&[Some((14, 0))])),
+        ];
+        let root = std::env::temp_dir().join(format!(
+            "rera21-terrain-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let tiles = cells.iter().zip(1..).map(|(&(index, sub, z), i)| {
+            MapTile { rx: i, ry: 9 - i, dx: 2 * i - 2, dy: 0, index, sub, z }
+        }).collect();
+        let map = Map {
+            width: 8, height: 8, theater: "TEMPERATE".into(), local: [0, 0, 8, 8],
+            tiles, waypoints: Default::default(), overlays: Vec::new(),
+        };
+        let land = Terrain::load(&lib, "ra2", map);
+        let _ = std::fs::remove_dir_all(&root);
+        land.expect("land")
+    }
+
+    /// Terrain byte, ramp, height, craters, ore spread.
+    fn ground(land: &Terrain, x: i32) -> (u8, u8, u8, bool, bool) {
+        let cell = &land.cells[land.by_cell[&(x, 9 - x)]];
+        (cell.terrain, cell.ramp, cell.z, cell.morphable, cell.allow_tiberium)
+    }
+
+    #[test]
+    fn a_tile_without_a_picture_is_clear_ground_at_its_own_height() {
+        let land = load_row("ClearTile=0", &[
+            (1, 0, 2),   // has a picture
+            (3, 0, 2),   // no file, although the set names a set that has one
+            (99, 0, 3),  // beyond the last set
+            (1, 1, 4),   // empty slot
+            (1, 7, 5),   // beyond the last slot
+            (4, 0, 0),   // a grid tile that has a file
+        ]);
+        let clear = |z| (13, 0, z, true, true);
+        assert_eq!((1..=6).map(|x| ground(&land, x)).collect::<Vec<_>>(), [
+            (11, 3, 2, false, false), clear(2), clear(3), clear(4), clear(5), (12, 0, 0, false, false),
+        ]);
+        assert_eq!(land.missing, 0);
+    }
+
+    #[test]
+    fn the_theater_names_the_clear_ground() {
+        assert_eq!(ground(&load_row("ClearTile=3", &[(3, 0, 1)]), 1), (14, 0, 1, false, false));
+        for general in ["", "ClearTile=9"] {
+            assert_eq!(ground(&load_row(general, &[(3, 0, 1)]), 1), (13, 0, 1, true, true), "{general}");
+        }
     }
 
     #[test]
