@@ -229,6 +229,9 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return false;
         };
+        if self.leaving_producer(id) {
+            return false;
+        }
         // During freefall only an actual landing stance may be requested.
         if self.parachuting_at(i) && !self.toggle_stance_eligible_for(side, i) {
             return false;
@@ -407,12 +410,12 @@ impl Battle {
     /// Used to classify DeploySelected toggle candidates from shared pre-exec state.
     pub fn can_toggle_stance(&self, id: u32) -> bool {
         match self.index_of(id) {
-            Some(i) => {
+            Some(i) if !self.leaving_producer(id) => {
                 self.area_ready(SIDE_PLAYER, i)
                     || self.can_toggle_rad_deploy_for(SIDE_PLAYER, i)
                     || self.toggle_stance_eligible_for(SIDE_PLAYER, i)
             }
-            None => false,
+            _ => false,
         }
     }
 

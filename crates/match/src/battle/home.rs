@@ -1,13 +1,82 @@
-//! Local base camera. Only a change to the house's buildings settles its centre.
+//! The centre of a base, for the local camera and for the recruits of computer
+//! houses. Only a change to the house's buildings settles it.
 
+use std::collections::HashMap;
+
+use super::factory::PriceBook;
 use super::{
-    Battle, BattleSession, KIND_BASE, SIDE_PLAYER, Unit, techno_for, unit_by_sorted_id,
-    unit_visible,
+    Battle, BattleSession, KIND_BASE, Rules, SIDE_PLAYER, Techno, Unit, UnitMeta, techno_for,
+    unit_by_sorted_id, unit_visible,
 };
-use rera21_sim::battle::{BaseRefresh, KIND_TANK};
+use rera21_sim::battle::{BaseRefresh, BaseSite, HomeBase, KIND_TANK, mean_cell};
 
 fn owned_here(unit: &Unit) -> bool {
-    unit.side == SIDE_PLAYER && unit.hp > 0 && !unit.in_parasite_limbo()
+    owned_by(SIDE_PLAYER, unit)
+}
+
+fn owned_by(side: u8, unit: &Unit) -> bool {
+    unit.side == side && unit.hp > 0 && !unit.in_parasite_limbo()
+}
+
+/// The buildings of `side` that count at `refresh`, or at the start of a match
+/// without one. An expensive building weighs more.
+fn base_sites(
+    battle: &Battle,
+    rules: Option<&Rules>,
+    meta: &HashMap<u32, UnitMeta>,
+    prices: PriceBook,
+    side: u8,
+    refresh: Option<BaseRefresh>,
+) -> Vec<BaseSite> {
+    let buildings = || {
+        let owned = |&(_, u): &(usize, &Unit)| u.kind == KIND_BASE && owned_by(side, u);
+        battle.units().iter().enumerate().filter(owned)
+    };
+    // The centre samples the house roster before appending arrivals.
+    // At scenario start the final placement is the pending arrival.
+    let incoming = match refresh {
+        Some(refresh) => refresh.incoming,
+        None => buildings()
+            .max_by_key(|&(i, _)| battle.sight_visit_order(i))
+            .map(|(_, u)| u.id),
+    };
+    let weight = |techno: Option<&Techno>| {
+        1 + rules
+            .zip(techno)
+            .map_or(0, |(rules, t)| prices.price(rules, t) / 1000)
+    };
+    let departing = refresh.and_then(|r| r.departing).map(|(at, index)| {
+        let techno = rules.and_then(|r| r.get_by_index(index?));
+        BaseSite {
+            at,
+            weight: weight(techno),
+        }
+    });
+    buildings()
+        .filter(|&(_, u)| Some(u.id) != incoming)
+        .filter_map(|(_, u)| {
+            let techno = rules.and_then(|r| techno_for(meta, r, u.id));
+            Some(BaseSite {
+                at: battle.object_center(u.id)?,
+                weight: weight(techno),
+            })
+        })
+        .chain(departing)
+        .collect()
+}
+
+/// The base of a computer house after `refresh`. A change belongs to the frame
+/// that is being processed, one less than the count of completed steps.
+pub(super) fn computer_base(
+    battle: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    prices: PriceBook,
+    side: u8,
+    refresh: Option<BaseRefresh>,
+) -> Option<HomeBase> {
+    let sites = base_sites(battle, Some(rules), meta, prices, side, refresh);
+    battle.home_base(side, &sites, battle.tick_count().saturating_sub(1))
 }
 
 impl BattleSession {
@@ -75,7 +144,7 @@ impl BattleSession {
 
     pub(super) fn refresh_home_center(&mut self, opening: bool) {
         let Some(battle) = self.battle.as_mut() else { return };
-        let refresh = battle.take_player_base_refresh();
+        let refresh = battle.take_base_refresh(SIDE_PLAYER);
         if opening || refresh.is_some() {
             self.home_center = self.settle_home_center(refresh);
         }
@@ -89,35 +158,11 @@ impl BattleSession {
         let last = buildings.clone()
             .max_by_key(|&(i, _)| battle.sight_visit_order(i))
             .map(|(_, u)| u.id);
-
-        // The centre samples the house roster before appending arrivals.
-        // At scenario start the final placement is the pending arrival.
-        let incoming = refresh.map_or(last, |r| r.incoming);
         let prices = self.factory.crew_prices();
-        let (mut sx, mut sy, mut total) = (0i128, 0i128, 0i128);
-        let mut add = |[x, y, _]: [i32; 3], cost: u32| {
-            let weight = i128::from(1 + cost / 1000);
-            sx += i128::from(x) * weight;
-            sy += i128::from(y) * weight;
-            total += weight;
-        };
-        for (_, u) in buildings.filter(|&(_, u)| Some(u.id) != incoming) {
-            let cost = rules
-                .and_then(|r| techno_for(&self.unit_meta, r, u.id).map(|t| prices.price(r, t)))
-                .unwrap_or(0);
-            add(battle.object_center(u.id)?, cost);
-        }
-        if let Some((center, index)) = refresh.and_then(|r| r.departing) {
-            let cost = rules
-                .and_then(|r| r.get_by_index(index?).map(|t| prices.price(r, t)))
-                .unwrap_or(0);
-            add(center, cost);
-        }
-        if total == 0 {
+        let sites = base_sites(battle, rules, &self.unit_meta, prices, SIDE_PLAYER, refresh);
+        let Some((x, y)) = mean_cell(&sites) else {
             return battle.object_center(last?);
-        }
-        let cell = |sum: i128| ((sum / total + 128) / 256) as i32;
-        let (x, y) = (cell(sx), cell(sy));
+        };
         self.open_home_cell(battle, x, y, refresh.map_or(0, |r| r.tick))
             .map(|cell| ground_center(battle, cell))
             .or_else(|| battle.object_center(last?))
@@ -329,5 +374,40 @@ mod tests {
         assert!(s.battle.as_mut().unwrap().remove_structure(3));
         s.refresh_home_center(false);
         assert_eq!(s.player_home_position(), Some([13 * 256, 9 * 256, 0]));
+    }
+
+    #[test]
+    fn a_computer_house_settles_its_base_on_the_same_membership() {
+        fn settle(s: &mut BattleSession) -> Option<HomeBase> {
+            let battle = s.battle.as_mut().unwrap();
+            let refresh = battle.take_base_refresh(1);
+            let rules = s.rules.as_ref().unwrap();
+            computer_base(
+                battle,
+                rules,
+                &s.unit_meta,
+                PriceBook::default(),
+                1,
+                refresh,
+            )
+        }
+        let mut s = start(&[
+            ("YARD", 1, 2, 3, 3),
+            ("PLANT", 1, 2, 12, 3),
+            ("AIRPORT", 1, 2, 3, 20),
+            ("PLANT", 0, 2, 25, 25),
+        ]);
+        let base = |centre, radius| Some(HomeBase { centre, radius });
+        // The final placement of the map file is still on its way.
+        assert_eq!(settle(&mut s), base((7, 4), 0x200));
+        let b = s.battle.as_mut().unwrap();
+        b.set_campaign(true);
+        b.scenario_destroy(&[2]);
+        assert_eq!(settle(&mut s), base((4, 7), 821));
+        // A captured building joins with the next change.
+        assert_eq!(s.battle.as_mut().unwrap().scenario_transfer(&[4], 1), [4]);
+        assert_eq!(settle(&mut s), base((4, 7), 821));
+        s.battle.as_mut().unwrap().scenario_destroy(&[3]);
+        assert_eq!(settle(&mut s).unwrap().centre, (13, 13));
     }
 }

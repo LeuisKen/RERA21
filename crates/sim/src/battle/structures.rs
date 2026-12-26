@@ -18,7 +18,7 @@ use super::{
     Unit,
 };
 
-/// Membership at the last local house centre update. An incoming building
+/// Membership at the last update of a house's centre. An incoming building
 /// joins the roster after the calculation; a transfer out has already left it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BaseRefresh {
@@ -30,13 +30,28 @@ pub struct BaseRefresh {
 }
 
 impl Battle {
-    /// Take the final membership change in the current world transaction.
-    pub fn take_player_base_refresh(&mut self) -> Option<BaseRefresh> {
-        self.base_refresh.take()
+    /// Take the final membership change of a house in the current world
+    /// transaction.
+    pub fn take_base_refresh(&mut self, side: u8) -> Option<BaseRefresh> {
+        let at = self.base_refreshes.iter().position(|r| r.0 == side)?;
+        Some(self.base_refreshes.swap_remove(at).1)
     }
 
-    pub(super) fn note_base_refresh(&mut self, incoming: Option<u32>) {
-        self.base_refresh = Some(BaseRefresh { incoming, departing: None, tick: self.tick });
+    pub(super) fn note_base_refresh(&mut self, side: u8, incoming: Option<u32>) {
+        let refresh = BaseRefresh {
+            incoming,
+            departing: None,
+            tick: self.tick,
+        };
+        self.set_base_refresh(side, refresh);
+    }
+
+    /// Keep one pending change per house. A later one replaces it.
+    fn set_base_refresh(&mut self, side: u8, refresh: BaseRefresh) {
+        match self.base_refreshes.iter_mut().find(|r| r.0 == side) {
+            Some(pending) => pending.1 = refresh,
+            None => self.base_refreshes.push((side, refresh)),
+        }
     }
 
     fn before_departure(&self, ui: usize) -> BaseRefresh {
@@ -52,11 +67,8 @@ impl Battle {
         let u = self.units[ui];
         if u.kind == KIND_BASE && side != u.side {
             self.agents[ui].commissioned = self.is_combatant(side);
-            if side == SIDE_PLAYER {
-                self.note_base_refresh(Some(u.id));
-            } else if u.side == SIDE_PLAYER {
-                self.note_base_refresh(None);
-            }
+            self.note_base_refresh(side, Some(u.id));
+            self.note_base_refresh(u.side, None);
         }
         if side != u.side && self.agents[ui].wing_slots != 0 {
             self.wing_missions.remove(&u.id);
@@ -415,7 +427,7 @@ impl Battle {
         let refresh = self.before_departure(ui);
         self.units[ui].hp = 0;
         self.cull_dead();
-        self.base_refresh = Some(refresh);
+        self.set_base_refresh(unit.side, refresh);
         true
     }
 
@@ -458,7 +470,7 @@ impl Battle {
         if sold.is_empty() {
             return Vec::new();
         }
-        let mut departure = None;
+        let mut departures: Vec<(u8, BaseRefresh)> = Vec::new();
         for &id in &sold {
             // Exiting infantry rejoin the sorted roster and can shift this building's index.
             self.release_sold_garrison(id);
@@ -469,15 +481,13 @@ impl Battle {
                 continue;
             }
             self.clear_entries_for_building(id);
-            if self.units[i].side == SIDE_PLAYER {
-                departure = Some(self.before_departure(i));
-            }
+            departures.push((self.units[i].side, self.before_departure(i)));
             self.units[i].hp = 0;
         }
         // Single cull prunes footprints and remaps occupancy for the whole batch.
         self.cull_dead();
-        if let Some(refresh) = departure {
-            self.base_refresh = Some(refresh);
+        for (side, refresh) in departures {
+            self.set_base_refresh(side, refresh);
         }
         sold
     }
@@ -798,12 +808,11 @@ impl Battle {
         let old_y = self.units[ui].y;
         let local = self.morph_occ_local_ok(ui, (old_x, old_y), (x, y), kind, (w, h));
         if kind != self.units[ui].kind {
-            if self.units[ui].side == SIDE_PLAYER {
-                if kind == KIND_BASE {
-                    self.note_base_refresh(Some(id));
-                } else {
-                    self.base_refresh = Some(self.before_departure(ui));
-                }
+            let side = self.units[ui].side;
+            if kind == KIND_BASE {
+                self.note_base_refresh(side, Some(id));
+            } else {
+                self.set_base_refresh(side, self.before_departure(ui));
             }
             self.record_deployment(ui, if kind == KIND_BASE {
                 super::DeploymentChange::Unfold

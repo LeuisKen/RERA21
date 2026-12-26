@@ -1786,6 +1786,12 @@ impl BattleSession {
             && self.visible_body(id).is_some()
     }
 
+    /// A new recruit that has not stepped out of its producer yet. It cannot
+    /// be selected.
+    pub fn recruit_inside(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.recruit_inside(id))
+    }
+
     /// Visible infantry covered by the passenger and canopy animation.
     pub fn parachuting(&self, id: u32) -> bool {
         self.battle.as_ref().is_some_and(|b| {
@@ -2512,7 +2518,11 @@ impl BattleSession {
         let building = unit.kind == KIND_BASE;
         // Both visible anchors consume a marquee. Neither can join it.
         // A miss would reinterpret release over the hull as a deploy click.
-        if battle.is_power_offline(id) || battle.bunker_host(id).is_some() || (building && battle.bunker_vehicle(id).is_some()) {
+        if battle.is_power_offline(id)
+            || battle.bunker_host(id).is_some()
+            || (building && battle.bunker_vehicle(id).is_some())
+            || battle.recruit_inside(id)
+        {
             return Some(false);
         }
         let Some(techno) = self.rules.as_ref().and_then(|r| techno_for(&self.unit_meta, r, id)) else {
@@ -12099,6 +12109,37 @@ mod tests {
         assert!(own.contextual_order(&[1], 3).is_none());
         assert_eq!(own.dispatch(Request::Infiltrate { id: 1, target: 3 }),
             BattleResponse::error("invalid_infiltration"));
+    }
+
+    #[test]
+    fn a_recruit_joins_a_selection_and_obeys_stop_only_outside_its_producer() {
+        let mut session = contextual_fixture(0, json!([["Strength", "400"]]));
+        let battle = session.battle.as_mut().unwrap();
+        let recruit = Unit {
+            id: 9,
+            side: 0,
+            x: 4,
+            y: 3,
+            hp: 100,
+            kind: 0,
+        };
+        assert!(battle.spawn_barracks_infantry(recruit, 0, 3, 0));
+        battle.send_recruit(9, 3, Some((4, 4)));
+        assert!(session.recruit_inside(9));
+        let destination = session.battle.as_ref().unwrap().player_order_target(9);
+        assert!(destination.is_some());
+        session.dispatch(Request::Stop { ids: vec![9] });
+        session.dispatch(Request::Deploy { id: 9 });
+        let battle = session.battle.as_ref().unwrap();
+        assert_eq!(battle.player_order_target(9), destination);
+        assert_eq!(session.marquee_candidate(9), Some(false));
+        for _ in 0..80 {
+            session.step(1, &[]);
+        }
+        assert!(!session.recruit_inside(9));
+        assert_eq!(session.marquee_candidate(9), Some(true));
+        let unit = unit_by_sorted_id(session.battle.as_ref().unwrap().units(), 9).unwrap();
+        assert_eq!((unit.x, unit.y), (4, 4));
     }
 
     #[test]

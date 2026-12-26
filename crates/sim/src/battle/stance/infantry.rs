@@ -100,7 +100,7 @@ impl Battle {
             && self.computer_controlled(i)
     }
 
-    pub(in crate::battle) fn set_sentry_post(&mut self, i: usize, anchored: bool) {
+    pub(in crate::battle) fn set_sentry_post(&mut self, i: usize, post: Option<(i32, i32)>) {
         let Some(foot) = self.agents[i]
             .stance
             .as_mut()
@@ -109,7 +109,7 @@ impl Battle {
             return;
         };
         foot.guard_since = Some(self.tick);
-        foot.post = anchored.then_some((self.units[i].x, self.units[i].y));
+        foot.post = post;
     }
 
     /// Contacts are part of Guard. A route or assigned attack ends that mission.
@@ -127,7 +127,8 @@ impl Battle {
             && matches!(a.order, Order::Idle | Order::Guard { .. })
             && matches!(a.maneuver, Maneuver::None | Maneuver::Hold);
         let needs_guard = guarding && a.ground_guard.is_none();
-        let moving = matches!(a.order, Order::Move { .. }) || (a.hunting && a.order == Order::Idle);
+        let moving = (matches!(a.order, Order::Move { .. }) && a.maneuver != Maneuver::GuardMove)
+            || (a.hunting && a.order == Order::Idle);
         if moving {
             self.leave_sentry_post(i);
         }

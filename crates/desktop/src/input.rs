@@ -554,6 +554,9 @@ impl Input {
     ) -> TargetAction {
         let ids = self.selected.as_slice();
         let civilian = t.side == SIDE_NEUTRAL;
+        if t.player_commands() && session.recruit_inside(t.id) {
+            return TargetAction::Blocked(crate::cursor::Icon::Arrow);
+        }
         if !ids.is_empty() {
             if t.kind == KIND_VEHICLE
                 && !self.is_hostile(t.side)
@@ -831,6 +834,9 @@ impl Input {
                 }
             }
             if t.player_commands() {
+                if world.session.is_some_and(|s| s.recruit_inside(t.id)) {
+                    return None;
+                }
                 if !shift && self.selected.contains(&t.id) {
                     if let Some(req) = self.try_double_select_special(t, world.cargo, world.deployed) {
                         return Some(req);

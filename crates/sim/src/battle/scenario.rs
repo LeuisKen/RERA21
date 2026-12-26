@@ -112,6 +112,7 @@ impl Battle {
             match a.order {
                 Order::AreaUnload => RecruitMission::Unload,
                 Order::Attack { .. } | Order::AttackGround { .. } => RecruitMission::Attack,
+                Order::Move { .. } if self.walking_to_post(i) => RecruitMission::AreaGuard,
                 Order::Move { .. } | Order::Repair { .. } => RecruitMission::Move,
                 _ if self.is_sticky_watch(i) => RecruitMission::Sticky,
                 _ if self.is_area_watch(i) => RecruitMission::AreaGuard,

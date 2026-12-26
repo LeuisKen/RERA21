@@ -347,8 +347,8 @@ impl Battle {
             return false;
         }
         self.activate_object(ui);
-        if kind == KIND_BASE && side == super::SIDE_PLAYER {
-            self.note_base_refresh(Some(id));
+        if kind == KIND_BASE {
+            self.note_base_refresh(side, Some(id));
         }
         self.agents[ui].scan = super::targeting::PassiveScan::new(self.tick);
         self.agents[ui].report_variant = report.unwrap_or_else(|| self.allocate_unit_report());

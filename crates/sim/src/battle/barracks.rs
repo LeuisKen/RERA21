@@ -5,8 +5,12 @@
 use alloc::vec::Vec;
 
 use super::infantry_scatter::scatter_delta;
+use super::maneuvers::Maneuver;
 use super::turret::{YAW_CIRCLE, yaw32_from_delta};
-use super::{Battle, KIND_BASE, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order};
+use super::{
+    Battle, HomeBase, KIND_BASE, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MoveSource,
+    Order,
+};
 use crate::map::terrain::SpeedClass;
 
 /// The exits a producer tries before the general search, as cells relative to
@@ -36,7 +40,8 @@ pub struct BarracksExit {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExitRefusal {
-    /// The previous recruit is still on its way out.
+    /// The previous recruit is still on its way out, or the producer is not
+    /// in service: it is missing or still under construction.
     Busy,
     /// No neighbouring cell admits the trainee.
     Sealed,
@@ -47,6 +52,8 @@ pub enum ExitRefusal {
 pub(super) struct Recruit {
     producer: u32,
     id: u32,
+    /// It guards the area where it comes to rest.
+    sentry: bool,
 }
 
 /// Neighbours of a `w×h` foundation in visiting order: the front edge, the two
@@ -76,20 +83,22 @@ impl Battle {
         for recruit in &self.recruits {
             stamp.word(recruit.producer);
             stamp.word(recruit.id);
+            stamp.word(u32::from(recruit.sentry));
         }
     }
 
     /// Choose the first vacant exit in the fixed visiting order, without a
     /// random draw. Parked units, structures, walls, impassable ground and
     /// cells outside the playable area all close an exit in the same way.
+    /// `size` is the foundation of the producer.
     pub fn barracks_exit(
         &mut self,
         producer: u32,
+        (w, h): (i32, i32),
         door: BarracksDoor,
         trainee: Trainee,
     ) -> Result<BarracksExit, ExitRefusal> {
         let pi = self.index_of(producer).ok_or(ExitRefusal::Busy)?;
-        let (w, h) = self.structure_size(producer).ok_or(ExitRefusal::Busy)?;
         if self.building_up(pi)
             || self
                 .recruits
@@ -154,12 +163,64 @@ impl Battle {
     /// Send a new recruit out and hold its producer until it is clear. Without
     /// a destination, the recruit scatters to the nearest vacant ring.
     pub fn send_recruit(&mut self, id: u32, producer: u32, destination: Option<(i32, i32)>) {
-        self.recruits.push(Recruit { producer, id });
+        self.dispatch_recruit(id, producer, destination, false);
+    }
+
+    /// Send out the recruit of a computer player. It guards an area of the
+    /// base, so that it does not wait in front of the next one. The copy from
+    /// a cloning facility draws a post as well, but only steps outside.
+    pub fn post_recruit(&mut self, id: u32, producer: u32, base: Option<HomeBase>, copy: bool) {
+        let Some(ui) = self.index_of(id) else { return };
+        let post = base.and_then(|base| self.draw_post(ui, base));
+        let Some((x, y)) = post.filter(|_| !copy) else {
+            self.dispatch_recruit(id, producer, None, true);
+            return;
+        };
+        self.recruits.push(Recruit {
+            producer,
+            id,
+            sentry: true,
+        });
+        let side = self.units[ui].side;
+        self.issue_side_move(side, &[id], x, y, MoveSource::Automatic);
+        self.guard_destination(ui);
+    }
+
+    /// A walk to a post is part of the guard mission. It has no order of its
+    /// own, so a team can call the unit away at any time.
+    fn guard_destination(&mut self, ui: usize) {
+        let unit = self.units[ui];
+        let post = match self.agents[ui].order {
+            Order::Move { x, y } => {
+                self.agents[ui].maneuver = Maneuver::GuardMove;
+                (x, y)
+            }
+            Order::Idle => (unit.x, unit.y),
+            _ => return,
+        };
+        self.scenario_area_guard_at(unit.id, post);
+    }
+
+    fn dispatch_recruit(
+        &mut self,
+        id: u32,
+        producer: u32,
+        destination: Option<(i32, i32)>,
+        sentry: bool,
+    ) {
+        self.recruits.push(Recruit {
+            producer,
+            id,
+            sentry,
+        });
         let (Some(ui), Some(pi)) = (self.index_of(id), self.index_of(producer)) else {
             return;
         };
         if let Some((x, y)) = destination.or_else(|| self.recruit_scatter(ui, pi, self.tick)) {
             self.send_factory_product(ui, x, y);
+        }
+        if sentry {
+            self.guard_destination(ui);
         }
     }
 
@@ -196,9 +257,33 @@ impl Battle {
                 let frame = self.tick.saturating_sub(1);
                 if let Some((x, y)) = self.recruit_scatter(ui, pi, frame) {
                     self.send_factory_product(ui, x, y);
+                    if link.sentry {
+                        self.guard_destination(ui);
+                    }
                 }
             }
         }
+    }
+
+    /// Whether the unit still belongs to its producer. Stop, Scatter and
+    /// Deploy have no effect on it. It accepts a new destination or target.
+    pub fn leaving_producer(&self, id: u32) -> bool {
+        self.recruits
+            .iter()
+            .any(|&link| link.id == id && self.holds_producer(link))
+    }
+
+    /// Whether the body of a recruit is still over its producer.
+    pub fn recruit_inside(&self, id: u32) -> bool {
+        self.recruits.iter().any(|&link| {
+            let (Some(ui), Some(pi)) = (self.index_of(id), self.index_of(link.producer)) else {
+                return false;
+            };
+            let ([x, y, _], _) = self.surface_position_at(ui);
+            link.id == id
+                && self.holds_producer(link)
+                && self.cell_on_shelter(pi, (x + 128).div_euclid(256), (y + 128).div_euclid(256))
+        })
     }
 
     /// Whether a recruit is still inside, or on its first step out. A flier
@@ -228,6 +313,7 @@ mod tests {
     use super::*;
     use crate::battle::{
         KIND_INFANTRY, KIND_TANK, LocomotorKind, SIDE_ENEMY, SIDE_PLAYER, Unit, UnitSpec,
+        WeaponSpec,
     };
 
     const FOOT: Trainee = Trainee {
@@ -238,6 +324,18 @@ mod tests {
     const FRONT: BarracksDoor = BarracksDoor {
         exits: [Some((1, 2)), None, None],
         stand: (-64, 64),
+    };
+
+    const RIFLE: UnitSpec = UnitSpec {
+        max_hp: 100,
+        speed: 4,
+        targets: 1,
+        damage: 1,
+        range_256: 256,
+        rof: 10,
+        armor: 0,
+        verses: [1000; 11],
+        secondary: None,
     };
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -270,21 +368,9 @@ mod tests {
 
     fn train(b: &mut Battle, id: u32, way: BarracksExit) {
         let (x, y) = way.doorway;
-        assert!(b.spawn_barracks_infantry(u(id, SIDE_PLAYER, KIND_INFANTRY, x, y), 0, 1, way.spot));
-        assert!(b.configure(
-            id,
-            UnitSpec {
-                max_hp: 100,
-                speed: 4,
-                targets: 1,
-                damage: 1,
-                range_256: 256,
-                rof: 10,
-                armor: 0,
-                verses: [1000; 11],
-                secondary: None,
-            }
-        ));
+        let side = b.units[b.index_of(1).unwrap()].side;
+        assert!(b.spawn_barracks_infantry(u(id, side, KIND_INFANTRY, x, y), 0, 1, way.spot));
+        assert!(b.configure(id, RIFLE));
         assert!(b.configure_locomotor(id, LocomotorKind::Foot));
         assert!(b.configure_motion(id, 100));
     }
@@ -371,16 +457,25 @@ mod tests {
             outside: (4, 6),
             spot: 0,
         };
-        assert_eq!(yard(vec![], &[]).barracks_exit(1, FRONT, FOOT), Ok(open));
+        assert_eq!(
+            yard(vec![], &[]).barracks_exit(1, (3, 2), FRONT, FOOT),
+            Ok(open)
+        );
         // A cliff, parked vehicles of either side, hostile infantry, buildings.
-        assert_eq!(yard(vec![], &front).barracks_exit(1, FRONT, FOOT), Ok(west));
+        assert_eq!(
+            yard(vec![], &front).barracks_exit(1, (3, 2), FRONT, FOOT),
+            Ok(west)
+        );
         for others in [
             row(SIDE_PLAYER, KIND_TANK),
             row(SIDE_ENEMY, KIND_TANK),
             row(SIDE_ENEMY, KIND_INFANTRY),
             row(SIDE_PLAYER, KIND_BASE),
         ] {
-            assert_eq!(yard(others, &[]).barracks_exit(1, FRONT, FOOT), Ok(west));
+            assert_eq!(
+                yard(others, &[]).barracks_exit(1, (3, 2), FRONT, FOOT),
+                Ok(west)
+            );
         }
         // Open water closes the exit for a walker only.
         let mut b = yard(vec![], &[]);
@@ -389,16 +484,16 @@ mod tests {
             water[(y * 14 + x) as usize] = true;
         }
         b.set_surfaces(water, vec![false; 14 * 14]);
-        assert_eq!(b.barracks_exit(1, FRONT, FOOT), Ok(west));
+        assert_eq!(b.barracks_exit(1, (3, 2), FRONT, FOOT), Ok(west));
         let diver = Trainee {
             mobility: MOBILITY_AMPHIBIOUS,
             speed: Some(SpeedClass::Amphibious),
         };
-        assert_eq!(b.barracks_exit(1, FRONT, diver), Ok(open));
+        assert_eq!(b.barracks_exit(1, (3, 2), FRONT, diver), Ok(open));
         // The edge of the playable area.
         let mut b = yard(vec![], &[]);
         assert!(b.set_playable((0..14 * 14).map(|i| i / 14 < 7).collect()));
-        assert_eq!(b.barracks_exit(1, FRONT, FOOT), Ok(west));
+        assert_eq!(b.barracks_exit(1, (3, 2), FRONT, FOOT), Ok(west));
     }
 
     #[test]
@@ -407,11 +502,13 @@ mod tests {
             .map(|i| u(10 + i, SIDE_PLAYER, KIND_INFANTRY, 6, 7))
             .collect();
         let shared = yard(soldiers.clone(), &[])
-            .barracks_exit(1, FRONT, FOOT)
+            .barracks_exit(1, (3, 2), FRONT, FOOT)
             .unwrap();
         assert_eq!(shared.outside, (6, 7));
         soldiers.push(u(12, SIDE_PLAYER, KIND_INFANTRY, 6, 7));
-        let next = yard(soldiers, &[]).barracks_exit(1, FRONT, FOOT).unwrap();
+        let next = yard(soldiers, &[])
+            .barracks_exit(1, (3, 2), FRONT, FOOT)
+            .unwrap();
         assert_eq!(
             next,
             BarracksExit {
@@ -427,13 +524,15 @@ mod tests {
         let ring: Vec<_> = exit_ring(3, 2).map(|(dx, dy)| (5 + dx, 5 + dy)).collect();
         for &(x, y) in &ring {
             let closed: Vec<_> = ring.iter().copied().filter(|&c| c != (x, y)).collect();
-            let way = yard(vec![], &closed).barracks_exit(1, FRONT, FOOT).unwrap();
+            let way = yard(vec![], &closed)
+                .barracks_exit(1, (3, 2), FRONT, FOOT)
+                .unwrap();
             assert_eq!(way.outside, (x, y));
             assert_eq!(way.doorway, (x.clamp(5, 7), y.clamp(5, 6)));
             assert_eq!(way.spot, if (x, y) == (6, 7) { 3 } else { 0 });
         }
         assert_eq!(
-            yard(vec![], &ring).barracks_exit(1, FRONT, FOOT),
+            yard(vec![], &ring).barracks_exit(1, (3, 2), FRONT, FOOT),
             Err(ExitRefusal::Sealed)
         );
     }
@@ -443,13 +542,13 @@ mod tests {
         let front: Vec<_> = (4..=8).map(|x| (x, 7)).collect();
         let [mut b, mut twin] = [0; 2].map(|_| {
             let mut b = yard(vec![], &front);
-            let way = b.barracks_exit(1, FRONT, FOOT).unwrap();
+            let way = b.barracks_exit(1, (3, 2), FRONT, FOOT).unwrap();
             train(&mut b, 20, way);
             b.send_recruit(20, 1, None);
             b
         });
         let mut held = 0;
-        while b.barracks_exit(1, FRONT, FOOT) == Err(ExitRefusal::Busy) {
+        while b.barracks_exit(1, (3, 2), FRONT, FOOT) == Err(ExitRefusal::Busy) {
             b.tick();
             twin.tick();
             assert_eq!(b.sync_stamp(), twin.sync_stamp());
@@ -459,7 +558,7 @@ mod tests {
         let (x, y) = cell(&b, 20);
         assert!(x == 4 && (5..=6).contains(&y), "west side, got {x},{y}");
         assert!(held > 4 && b.agents[b.index_of(20).unwrap()].move_cooldown == 0);
-        assert!(b.barracks_exit(1, FRONT, FOOT).is_ok());
+        assert!(b.barracks_exit(1, (3, 2), FRONT, FOOT).is_ok());
     }
 
     #[test]
@@ -495,7 +594,7 @@ mod tests {
             .filter(|&c| c != (4, 6))
             .collect();
         let mut b = yard(vec![], &west);
-        let way = b.barracks_exit(1, FRONT, FOOT).unwrap();
+        let way = b.barracks_exit(1, (3, 2), FRONT, FOOT).unwrap();
         train(&mut b, 20, way);
         // The only exit closes between the birth and the first step.
         assert!(b.reinforce_exact(u(30, SIDE_PLAYER, KIND_TANK, 4, 6), 0));
@@ -504,12 +603,172 @@ mod tests {
             b.tick();
         }
         assert_eq!(cell(&b, 20), (5, 6));
-        assert_eq!(b.barracks_exit(1, FRONT, FOOT), Err(ExitRefusal::Busy));
+        assert_eq!(
+            b.barracks_exit(1, (3, 2), FRONT, FOOT),
+            Err(ExitRefusal::Busy)
+        );
         b.move_to(&[30], 1, 6);
         for _ in 0..120 {
             b.tick();
         }
         assert_ne!(cell(&b, 20), (5, 6));
         assert!(b.recruits.is_empty());
+    }
+    #[test]
+    fn a_recruit_ignores_stop_scatter_and_deploy_until_it_is_outside() {
+        let mut b = yard(vec![], &[]);
+        let way = b.barracks_exit(1, (3, 2), FRONT, FOOT).unwrap();
+        train(&mut b, 20, way);
+        let i = b.index_of(20).unwrap();
+        assert!(b.configure(
+            20,
+            UnitSpec {
+                secondary: Some(WeaponSpec {
+                    targets: 1,
+                    range_256: 512,
+                    damage: 2,
+                    rof: 10,
+                    verses: [1000; 11],
+                }),
+                ..RIFLE
+            }
+        ));
+        assert!(b.configure_stance(20, true));
+        b.send_recruit(20, 1, Some(way.outside));
+        b.order_move(&[20], 10, 11, true);
+        b.tick();
+        assert!(b.leaving_producer(20) && b.recruit_inside(20));
+        let order = b.agents[i].order;
+        assert_ne!(order, Order::Idle);
+        b.stop(&[20]);
+        b.scatter(&[20]);
+        assert!(!b.can_toggle_stance(20) && !b.toggle_stance(20));
+        assert_eq!(b.agents[i].order, order);
+        // A new destination is accepted at once.
+        b.move_to(&[20], 9, 9);
+        assert_eq!(b.agents[i].order, Order::Move { x: 9, y: 9 });
+        let mut inside = 0;
+        while b.leaving_producer(20) {
+            inside += u32::from(b.recruit_inside(20));
+            b.tick();
+        }
+        assert!(inside > 1 && !b.recruit_inside(20));
+        assert_eq!(cell(&b, 20), way.outside);
+        assert!(b.can_toggle_stance(20));
+        b.stop(&[20]);
+        assert_eq!(b.agents[i].order, Order::Idle);
+    }
+
+    /// The barracks of a computer house with one recruit behind its door.
+    fn camp() -> Battle {
+        let units = vec![
+            u(1, SIDE_ENEMY, KIND_BASE, 20, 20),
+            u(2, SIDE_PLAYER, KIND_BASE, 38, 2),
+        ];
+        let mut b = Battle::new(40, 40, units, vec![false; 40 * 40]);
+        assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, true)]));
+        b.set_base_ai(true);
+        assert!(b.reserve_structure(1, 3, 2));
+        let way = b.barracks_exit(1, (3, 2), FRONT, FOOT).unwrap();
+        train(&mut b, 20, way);
+        b
+    }
+
+    #[test]
+    fn a_computer_recruit_walks_to_its_post_and_guards_the_area_there() {
+        let base = HomeBase {
+            centre: (12, 24),
+            radius: 0x400,
+        };
+        let mut b = camp();
+        let mut probe = b.scenario_rng.clone();
+        b.post_recruit(20, 1, Some(base), false);
+        let i = b.index_of(20).unwrap();
+        let Order::Move { x, y } = b.agents[i].order else {
+            panic!("the recruit has a destination in the step of its birth");
+        };
+        assert!((x - 12).abs() <= 4 && (y - 24).abs() <= 4);
+        // One draw for the distance, one for the heading, none for the cell.
+        let _ = (probe.range(0..=0x400), probe.next_u32());
+        assert_eq!(b.scenario_rng, probe);
+        assert!(b.is_area_watch(i));
+        for _ in 0..400 {
+            b.tick();
+        }
+        assert_eq!(cell(&b, 20), (x, y));
+        assert!(b.is_area_watch(i) && b.order_idle(20));
+    }
+
+    #[test]
+    fn a_team_can_call_a_recruit_away_before_it_reaches_its_post() {
+        let base = HomeBase {
+            centre: (12, 24),
+            radius: 0x300,
+        };
+        let mut b = camp();
+        b.post_recruit(20, 1, Some(base), false);
+        let i = b.index_of(20).unwrap();
+        while b.leaving_producer(20) {
+            b.tick();
+        }
+        assert!(!b.order_idle(20) && b.free_for_task(20));
+        assert!(b.can_ai_attack_move(SIDE_ENEMY, 20));
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[20], 34, 34), 1);
+        assert!(!b.is_area_watch(i));
+        for _ in 0..900 {
+            b.tick();
+        }
+        assert_eq!(cell(&b, 20), (34, 34), "it does not go back to the base");
+    }
+
+    #[test]
+    fn an_order_given_behind_the_door_outlasts_the_exit() {
+        let base = HomeBase {
+            centre: (12, 24),
+            radius: 0x300,
+        };
+        for copy in [false, true] {
+            let mut b = camp();
+            b.post_recruit(20, 1, Some(base), copy);
+            let i = b.index_of(20).unwrap();
+            assert!(b.is_area_watch(i), "it guards from the step of its birth");
+            b.tick();
+            assert!(b.leaving_producer(20));
+            b.ai_move_for(SIDE_ENEMY, &[20], 34, 34);
+            while b.leaving_producer(20) {
+                b.tick();
+            }
+            for _ in 0..3 {
+                b.tick();
+            }
+            assert_eq!(b.agents[i].order, Order::Move { x: 34, y: 34 });
+            assert!(!b.is_area_watch(i) && !b.free_for_task(20), "copy {copy}");
+        }
+    }
+
+    #[test]
+    fn a_copy_draws_a_post_but_only_steps_outside() {
+        let base = HomeBase {
+            centre: (8, 30),
+            radius: 0x300,
+        };
+        let mut b = camp();
+        let untouched = b.scenario_rng.clone();
+        b.post_recruit(20, 1, Some(base), true);
+        assert_ne!(b.scenario_rng, untouched);
+        for _ in 0..200 {
+            b.tick();
+        }
+        let (x, y) = cell(&b, 20);
+        assert!(
+            (19..=23).contains(&x) && (19..=22).contains(&y),
+            "at {x},{y}"
+        );
+        assert!(!b.leaving_producer(20) && b.is_area_watch(b.index_of(20).unwrap()));
+        // Without a base there is nothing to draw.
+        let mut b = camp();
+        let untouched = b.scenario_rng.clone();
+        b.post_recruit(20, 1, None, false);
+        assert_eq!(b.scenario_rng, untouched);
     }
 }

@@ -1,5 +1,5 @@
 //! Idle vehicle navigation away from visually covered ground cells.
-use super::{Battle, MOBILITY_FLY, Order, TerrainGrid};
+use super::{Battle, MOBILITY_FLY, MOBILITY_LAND, Order, TerrainGrid};
 use crate::battle::{KIND_TANK, maneuvers::Maneuver, motion::loco::LocomotorKind};
 
 impl Battle {
@@ -65,6 +65,32 @@ impl Battle {
         })
     }
 
+    /// Empty ground at `target` or in the nearest ring around it, passable at
+    /// `speed` and connected to the place where the unit stands.
+    pub(in crate::battle) fn vacant_ground_near(
+        &mut self,
+        ui: usize,
+        target: (i32, i32),
+        speed: crate::map::terrain::SpeedClass,
+    ) -> Option<(i32, i32)> {
+        let u = self.units[ui];
+        let origin = self.island_id(u.x, u.y, false, u.id);
+        self.ensure_occupancy();
+        let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
+        mover.speed = speed;
+        let frame = self.tick.saturating_sub(1);
+        self.nearby_ground_for(target, &mover, false, 0, frame, |cell, x, y| {
+            let connected = || {
+                let (Some(zone), Some(grid)) = (origin, self.terrain_grid()) else {
+                    return true;
+                };
+                let plane = self.ground_path.islands.active();
+                TerrainGrid::island_at(plane, grid.width(), x, y, false) == Some(zone)
+            };
+            (self.layer_mark(cell, MOBILITY_LAND) == 0 && connected()).then_some(false)
+        })
+    }
+
     /// Search around a proposed destination. The surface probe excludes
     /// unavailable cells and distinguishes a bridge deck from the ground.
     pub(in crate::battle) fn nearby_ground_at(
@@ -80,17 +106,19 @@ impl Battle {
             landing.unwrap_or((u.x, u.y)),
             &mover,
             landing.is_none(),
+            1,
             frame,
             |_, x, y| surface(x, y),
         )
     }
 
     /// A pending placement has movement facts but no live unit or occupied slot.
-    pub(super) fn nearby_ground_for(
+    pub(in crate::battle) fn nearby_ground_for(
         &self,
         (x, y): (i32, i32),
         mover: &super::MoverFacts,
         check_height: bool,
+        first_ring: i32,
         frame: u32,
         surface: impl Fn(usize, i32, i32) -> Option<bool>,
     ) -> Option<(i32, i32)> {
@@ -104,7 +132,7 @@ impl Battle {
         // Keep indirect candidates in the tail until a direct one is found.
         let mut choices = [(0, 0); 24];
         let (mut n, mut direct) = (0, 0);
-        'search: for r in 1..32 {
+        'search: for r in first_ring..32 {
             let rows = (-r..=r).flat_map(|d| [(x + d, y - r), (x + d, y + r)]);
             let sides = (1 - r..r).flat_map(|d| [(x - r, y + d), (x + r, y + d)]);
             for (tx, ty) in rows.chain(sides) {

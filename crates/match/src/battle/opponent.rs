@@ -113,6 +113,9 @@ pub(super) struct Opponent {
     build_plan: plan::BuildPlan,
     water_sites: sites::WaterSites,
     prices: super::factory::PriceBook,
+    /// Where recruits are posted. It changes only with the buildings.
+    base: Option<rera21_sim::battle::HomeBase>,
+    base_settled: bool,
     /// Plants still expanding, used only for construction planning.
     expanding: Vec<String>,
     power_out: i32,
@@ -290,6 +293,31 @@ impl Opponent {
 
     /// Same as [`Self::tick`] but reuses a frame [`StrategyShare`] (multi-seat path).
     pub(super) fn tick_with_share(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        income: u32,
+        share: &StrategyShare,
+        powers: &mut super::support::Support,
+    ) {
+        self.settle_base(b, rules, meta);
+        self.act(b, rules, meta, next_id, income, share, powers);
+        self.settle_base(b, rules, meta);
+    }
+
+    /// Follow the last change to the buildings of this house.
+    fn settle_base(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+        let refresh = b.take_base_refresh(self.side);
+        if refresh.is_some() || !self.base_settled {
+            self.base = super::home::computer_base(b, rules, meta, self.prices, self.side, refresh);
+            self.base_settled = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the shared match context of one step
+    fn act(
         &mut self,
         b: &mut Battle,
         rules: &Rules,
@@ -701,7 +729,17 @@ impl Opponent {
         next_id: &mut u32,
         mut finished: Job,
     ) {
-        match spawn_mobile(b, rules, meta, next_id, &finished, self.side, &mut self.doorway_births, &mut self.ship_launch) {
+        match spawn_mobile(
+            b,
+            rules,
+            meta,
+            next_id,
+            &finished,
+            self.side,
+            self.base,
+            &mut self.doorway_births,
+            &mut self.ship_launch,
+        ) {
             Ok(id) => {
                 b.score_production(self.side, finished.kind);
                 let product = rules.get(&finished.type_id);
@@ -1864,7 +1902,7 @@ impl Opponent {
             if u.side != self.side || u.hp <= 0 || u.kind != KIND_INFANTRY {
                 continue;
             }
-            if !b.order_idle(u.id) {
+            if !b.free_for_task(u.id) {
                 continue;
             }
             let tid = meta
@@ -2147,11 +2185,14 @@ fn spawn_mobile(
     next_id: &mut u32,
     job: &Job,
     side: u8,
+    base: Option<rera21_sim::battle::HomeBase>,
     births: &mut Vec<(u32, i32, i32)>,
     launch: &mut Option<u32>,
 ) -> Result<u32, &'static str> {
     let techno = rules.get(&job.type_id).ok_or("invalid_type")?;
-    super::factory::release_computer_product(b, rules, meta, next_id, techno, side, births, launch)
+    super::factory::release_computer_product(
+        b, rules, meta, next_id, techno, side, base, births, launch,
+    )
 }
 
 #[cfg(test)]
