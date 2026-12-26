@@ -780,7 +780,6 @@ impl Battle {
         }
         self.interrupt_move(parasite);
         clear_orders_at(self, ai);
-        self.agents[ai].ignore_auto = true;
         self.agents[ai].reentered = None;
         (self.units[ai].x, self.units[ai].y) = PARASITE_LIMBO;
         self.occ_dirty = true;
@@ -1466,7 +1465,6 @@ impl Battle {
         (self.units[pi].x, self.units[pi].y) = cell;
         self.occ_dirty = true;
         self.set_rolling_heading(pi, DriveTurn::yaw_from_raw(side));
-        self.agents[pi].ignore_auto = false;
         self.agents[pi].reentered = core::num::NonZeroU32::new(self.tick);
         self.emerge(link.parasite);
         if sonic && link.paralyzes {

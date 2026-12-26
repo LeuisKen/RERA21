@@ -1863,6 +1863,10 @@ impl Battle {
                 }
                 aim = self.nearest_hostile_from_cell(ui, radius, |vi| {
                     let payload = self.opentop_weapon(ci, ui, vi)?;
+                    let armor = usize::from(self.agents[vi].spec.map_or(0, |s| s.armor).min(10));
+                    if !Self::verses_worthwhile(&payload.1.verses, armor) {
+                        return None;
+                    }
                     let rider = &self.transport.cargo[ci].agent;
                     // The transport bonus extends an assigned firing solution.
                     // New psychic contacts use the occupant's own guard radius.

@@ -323,7 +323,10 @@ impl Battle {
             if u.hp <= 0 || !self.combat_may_target(ui, ti) {
                 continue;
             }
-            if !self.acquisition_candidate(ui, ti) || !self.can_engage_target(ui, ti) {
+            if !self.acquisition_candidate(ui, ti)
+                || !self.can_engage_target(ui, ti)
+                || !self.worth_firing_at(ui, ti)
+            {
                 continue;
             }
             if !self.auto_target_visible(ui, ti) {

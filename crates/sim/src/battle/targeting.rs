@@ -10,8 +10,10 @@
 
 mod approach;
 mod area;
+mod candidates;
 mod passive;
 mod reach;
+pub use candidates::SearchTraits;
 pub(super) use passive::{GroundGuard, PassiveScan};
 
 use alloc::vec::Vec;
@@ -134,38 +136,6 @@ impl Battle {
                 state.invalidate();
             }
         }
-    }
-
-    /// Auto-acquire eligibility: ordinary units always qualify; `ignore_auto`
-    /// units qualify only while already a garrisoned shelter (cargo > 0).
-    /// Short-circuits the common non-ignore path before shelter checks.
-    pub(super) fn auto_candidate(&self, ui: usize) -> bool {
-        if self.units[ui].in_parasite_limbo() {
-            return false;
-        }
-        if !self.agents[ui].ignore_auto {
-            return true;
-        }
-        let id = self.units[ui].id;
-        self.is_shelter(id) && self.shelter_cargo_count(id) > 0
-    }
-
-    /// Zero threat suppresses ordinary player guards. A computer mission can
-    /// engage a utility building. Recheck authority after capture or release.
-    pub(super) fn acquisition_candidate(&self, attacker: usize, target: usize) -> bool {
-        // Secondary-only land fire is an explicit order capability. A threat
-        // search tests the occupied surface before scoring the contact.
-        if self.agents[attacker].naval.land == 2 && !self.air_target(target) {
-            let u = self.units[target];
-            if !self.cell_is_water(u.x, u.y) {
-                return false;
-            }
-        }
-        self.auto_candidate(target)
-            || (self.agents[target].low_threat_structure
-                && self.hostile_contact(attacker, target)
-                && (self.computer_controlled(attacker)
-                    || (self.agents[attacker].motion.parked_guard && !self.agents[attacker].hunting)))
     }
 
     /// `CanPassiveAquire=no`: refuse picking a new auto-acquire target.
@@ -364,6 +334,7 @@ impl Battle {
             let d = chebyshev(origin.x, origin.y, u.x, u.y);
             if !self.acquisition_candidate(attacker, i)
                 || !self.can_engage_target(attacker, i)
+                || !self.worth_firing_at(attacker, i)
                 || !self.auto_target_visible(attacker, i)
             {
                 continue;
@@ -1335,8 +1306,21 @@ mod tests {
                 u(3, target, KIND_BASE, 2, 0),
             ], open_map(16, 4));
             assert!(b.configure(1, range_spec(5)));
-            assert!(b.set_ignore_auto(2, true));
-            assert!(b.configure_auto_filter(3, true, true));
+            assert!(b.configure_search(
+                2,
+                SearchTraits {
+                    barred: true,
+                    harmless: true,
+                    ..Default::default()
+                }
+            ));
+            assert!(b.configure_search(
+                3,
+                SearchTraits {
+                    harmless: true,
+                    ..Default::default()
+                }
+            ));
             b.prepare_targeting_index();
             let expected = (source == SIDE_ENEMY).then_some(3);
             assert_eq!(nearest_living_in_weapon_range(&b, 0, target), expected);
@@ -1348,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn ignore_auto_skips_nearer_building_manual_attack_still_hits() {
+    fn a_barred_building_is_passed_over_and_a_manual_attack_still_hits() {
         // Protected enemy building at dist 1; ordinary infantry at dist 3.
         // Auto-acquire must pick the farther infantry; player attack still locks the building.
         let mut b = Battle::new(
@@ -1361,7 +1345,13 @@ mod tests {
             ],
             open_map(16, 4),
         );
-        assert!(b.set_ignore_auto(2, true));
+        assert!(b.configure_search(
+            2,
+            SearchTraits {
+                barred: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure(1, range_spec(5)));
         b.prepare_targeting_index();
         let pi = b.index_of(1).unwrap();

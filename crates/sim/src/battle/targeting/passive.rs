@@ -1105,7 +1105,11 @@ mod tests {
         assert_eq!(b.nearest_hostile_in_weapon_range(0), Some(2));
         assert_eq!(b.nearest_hostile_in_weapon_range(1), Some(1));
         // Rules can exclude an object from every search without an alliance.
-        assert!(b.configure_auto_filter(2, true, false));
+        let barred = crate::battle::SearchTraits {
+            barred: true,
+            ..Default::default()
+        };
+        assert!(b.configure_search(2, barred));
         assert_eq!(b.nearest_hostile_in_weapon_range(0), Some(3));
         b.set_house_alliance(1, 2, true);
         assert_eq!(b.nearest_hostile_in_weapon_range(0), None);

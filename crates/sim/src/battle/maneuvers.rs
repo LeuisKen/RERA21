@@ -111,6 +111,7 @@ impl Battle {
             let u = self.units[t];
             if (u.kind != KIND_BASE && chebyshev(source.x, source.y, u.x, u.y) > sight)
                 || !self.acquisition_candidate(i, t)
+                || !self.worth_firing_at(i, t)
                 || !self.auto_target_visible(i, t)
             {
                 continue;

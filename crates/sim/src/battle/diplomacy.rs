@@ -625,6 +625,21 @@ impl Battle {
         side == SIDE_ENEMY
     }
 
+    /// A person commands the owner. Computer houses and the owners of map
+    /// objects run their units by themselves.
+    pub(super) fn person_controlled(&self, i: usize) -> bool {
+        if self.campaign {
+            return self.player_controls_at(i);
+        }
+        let side = self.units[i].side;
+        if self.diplomacy.configured {
+            return Diplomacy::slot(side).is_some_and(|slot| {
+                self.diplomacy.combatant[slot] && !self.diplomacy.computer[slot]
+            });
+        }
+        side == SIDE_PLAYER
+    }
+
     /// Live house authority is checked again when a team instruction executes.
     pub fn ai_team_active(&self, side: u8) -> bool {
         !self.campaign && self.winner.is_none() && self.skirmish_configured()
@@ -986,7 +1001,7 @@ impl Battle {
                 continue;
             }
             if let Some(ai) = attacker {
-                if !self.can_engage_target(ai, ui) {
+                if !self.can_engage_target(ai, ui) || !self.worth_firing_at(ai, ui) {
                     continue;
                 }
             }

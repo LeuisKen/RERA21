@@ -476,7 +476,7 @@ fn apply_unit(
     meta: &HashMap<u32, UnitMeta>,
 ) {
     let techno = techno_of(rules, meta, id);
-    // Never treat ignore_auto as insignificant.
+    // An object that searches skip still counts here unless it is insignificant.
     let insignificant = techno.is_some_and(|t| t.insignificant);
     let tick_tank = techno.is_some_and(|t| t.tick_tank);
     let type_id = meta.get(&id).and_then(|m| m.type_id.as_deref());

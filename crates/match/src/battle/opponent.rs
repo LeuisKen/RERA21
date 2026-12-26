@@ -2004,7 +2004,7 @@ fn techno_posed_threat(techno: &Techno) -> i32 {
         techno.cost,
         armed,
         techno.harvester,
-        techno.ignore_auto,
+        techno.search.barred || techno.search.insignificant,
     )
 }
 

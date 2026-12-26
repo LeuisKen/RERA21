@@ -86,6 +86,7 @@ mod structures;
 mod buildable;
 pub use structures::{BaseRefresh, SiteAnswer};
 mod targeting;
+pub use targeting::SearchTraits;
 mod tasks;
 mod transport;
 mod turret;
@@ -661,10 +662,8 @@ struct Agent {
     worker: bool,
     /// This vehicle changed its ground reservation in the current movement pass.
     ground_handoff: bool,
-    /// Normally excluded from auto-acquire unless already a garrisoned building.
-    ignore_auto: bool,
-    /// Legal utility building with low threat, separate from explicit targeting bans.
-    low_threat_structure: bool,
+    /// What an automatic target search reads from the type of this object.
+    search: SearchTraits,
     /// Attack-move / guard / scatter route state (see [`maneuvers`]).
     pub(super) maneuver: maneuvers::Maneuver,
     /// Mind-control / engineer flags (see [`control`] / [`engineers`]).
@@ -787,8 +786,7 @@ fn idle_agent() -> Agent {
         speed_class: None,
         worker: false,
         ground_handoff: false,
-        ignore_auto: false,
-        low_threat_structure: false,
+        search: SearchTraits::default(),
         maneuver: maneuvers::Maneuver::None,
         special: Special::default(),
         engineer_target: None,
@@ -902,6 +900,8 @@ pub struct Battle {
     chrono: ChronoRules,
     tick: u32,
     winner: Option<u8>,
+    /// Units that a script team leads, in id order.
+    script_members: Vec<u32>,
     /// Campaign / story mission: no auto-win, side-2 allies, periodic enemy push.
     campaign: bool,
     /// Campaign lifecycle events for the current observe window. Empty when not campaign.
@@ -1082,6 +1082,7 @@ impl Battle {
             tick: 0,
             winner: None,
             campaign: false,
+            script_members: Vec::new(),
             campaign_events: Vec::new(),
             skirmish_end_managed: false,
             miner_lane_assist: false,
@@ -2116,24 +2117,17 @@ impl Battle {
         self.agents[i].worker = enabled;
     }
 
-    /// Mark whether a living unit is ignored by auto-acquire targeting.
+    /// Set what automatic searches read from the type of a living unit.
     /// Manual attack, script attack, engineer capture, and script sell are unaffected.
     /// Returns `false` for missing or dead ids.
-    pub fn set_ignore_auto(&mut self, id: u32, ignore: bool) -> bool {
-        self.configure_auto_filter(id, ignore, false)
-    }
-
-    /// Keep low threat distinct from explicit target restrictions.
-    pub fn configure_auto_filter(&mut self, id: u32, ignore: bool, low_threat_structure: bool) -> bool {
+    pub fn configure_search(&mut self, id: u32, traits: SearchTraits) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
         if self.units[i].hp <= 0 {
             return false;
         }
-        self.agents[i].ignore_auto = ignore;
-        self.agents[i].low_threat_structure = ignore && low_threat_structure
-            && self.units[i].kind == KIND_BASE;
+        self.agents[i].search = traits;
         true
     }
 
@@ -3876,7 +3870,7 @@ impl Battle {
                 continue;
             }
             if !self.acquisition_candidate(attacker, ui) || !self.can_engage_target(attacker, ui)
-                || !self.auto_target_visible(attacker, ui) {
+                || !self.worth_firing_at(attacker, ui) || !self.auto_target_visible(attacker, ui) {
                 continue;
             }
             let d = chebyshev(x, y, u.x, u.y);
