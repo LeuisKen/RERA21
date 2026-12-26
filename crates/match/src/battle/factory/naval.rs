@@ -10,6 +10,7 @@ use super::{
     Battle, FACTORY_BUILDING, FACTORY_INFANTRY, FACTORY_UNIT, KIND_BUILDING, KIND_INFANTRY,
     KIND_VEHICLE, Rules, SIDE_PLAYER, Techno, Unit, UnitMeta, eq_id, live_foundation,
 };
+use crate::battle::foundation::Foundation;
 use crate::rules::within_build_reach as rects_within;
 
 /// Sim water mobility (`MOBILITY_WATER`).
@@ -42,10 +43,7 @@ pub(super) fn adjacent_to_own(
     b: &Battle,
     rules: &Rules,
     meta: &HashMap<u32, UnitMeta>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    site: Foundation,
     adjacent: i32,
     ally_build: bool,
 ) -> bool {
@@ -65,8 +63,9 @@ pub(super) fn adjacent_to_own(
         if !own_base && !shared_base {
             continue;
         }
-        let (ow, oh) = live_foundation(b, unit.id, tid);
-        if rects_within((x, y, w, h), (unit.x, unit.y, ow, oh), adjacent) {
+        let (w, h) = live_foundation(b, unit.id, tid);
+        let base = (unit.x, unit.y, w, h);
+        if rects_within((site.x, site.y, site.w, site.h), base, adjacent) {
             return true;
         }
     }

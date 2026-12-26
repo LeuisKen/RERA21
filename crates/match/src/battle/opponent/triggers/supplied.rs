@@ -86,7 +86,12 @@ fn supplied_catalog_forms_and_dispatches() {
             for _ in 0..30_000 {
                 b.tick();
                 Opponent::prepare_strategy_share(&mut share, &b);
-                ai.tick_with_share(&mut b, &rules, &mut meta, &mut next, 0, &share, &mut powers);
+                ai.tick_with_share(
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
+                    0,
+                    &share,
+                    &mut powers,
+                );
                 let tick = b.tick_count();
                 let slot = ai.triggers.active.as_ref().map(|a| a.trigger_slot);
                 if slot != prior {
@@ -238,7 +243,12 @@ fn supplied_catalog_specialized_factories_dispatch() {
             b.tick();
             Opponent::prepare_strategy_share(&mut share, &b);
             let first = next;
-            ai.tick_with_share(&mut b, &rules, &mut meta, &mut next, 0, &share, &mut powers);
+            ai.tick_with_share(
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
+                0,
+                &share,
+                &mut powers,
+            );
             for id in first..next {
                 bindings.bind_unit(&mut b, &meta, Some(&rules), id, 1);
                 if meta[&id].type_id.as_deref() != Some(product) {
@@ -360,7 +370,12 @@ fn supplied_catalog_computer_uses_charged_weapons_on_strategy_visits() {
             for _ in 0..330 {
                 b.tick();
                 Opponent::prepare_strategy_share(&mut share, &b);
-                ai.tick_with_share(&mut b, &rules, &mut meta, &mut next, 0, &share, &mut powers);
+                ai.tick_with_share(
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
+                    0,
+                    &share,
+                    &mut powers,
+                );
                 if let Some(shots) = powers.effect_views() {
                     let shot = shots.iter().find(|s| s.side == 1).unwrap();
                     assert!(ai.threat.is_strategy_tick(b.tick_count()));
@@ -370,7 +385,7 @@ fn supplied_catalog_computer_uses_charged_weapons_on_strategy_visits() {
                     break;
                 }
                 powers.sync_grid(&b, &meta, |side| side != 1 || ai.grid_online());
-                powers.tick(&mut b, &rules, &mut meta, &mut next);
+                powers.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
                 let mut keys = Vec::new();
                 powers.ready_keys(1, &mut keys);
                 if !keys.is_empty() {

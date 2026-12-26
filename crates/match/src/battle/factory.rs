@@ -38,6 +38,8 @@ use rera21_sim::battle::{ExitRefusal, HomeBase, Trainee};
 use super::abilities::SessionAbilities;
 use super::{Battle, Rules, Techno, Unit, UnitMeta, configure_techno};
 
+use super::foundation::Foundation;
+use super::live::LiveBattle;
 #[cfg(test)]
 use crate::rules::within_build_reach as rects_within;
 
@@ -731,25 +733,24 @@ impl Factory {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) {
-        self.tick_with_side_income(b, rules, meta, next_id, None);
+        let mut live = LiveBattle::new(b, rules, meta, next_id);
+        self.tick_with_side_income(&mut live, None);
     }
 
     /// Session economy path: FreeUnit blocked refunds can land in `income[owner_side]`.
     pub(super) fn tick_with_side_income(
         &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         credit: Option<FreeCredit<'_>>,
     ) {
+        let rules = live.rules;
         // Idle frames still need power / ownership / credit gates (destroy, income, base).
         // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
-        self.refresh(b, rules, meta);
-        self.flush_refund(b);
+        self.refresh(live.battle, rules, live.meta);
+        self.flush_refund(live.battle);
         // FreeUnit: consume sparse ready buildings after battle.tick advanced buildup.
         let mut credit = credit.unwrap_or(FreeCredit::Player(self.country.as_deref()));
-        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
+        sweep_pending_free(&mut self.pending_free, live, &mut credit);
         let any_active = self
             .tabs
             .iter()
@@ -761,7 +762,7 @@ impl Factory {
             // Low power is folded into cached catalog T; do not skip alternate ticks.
             // Land (Q_LAND) charges before naval (Q_NAVAL) on the shared balance.
             for qi in 0..QUEUE_COUNT {
-                self.advance_tab_billed(b, rules, meta, next_id, qi);
+                self.advance_tab_billed(live, qi);
             }
             return;
         }
@@ -778,7 +779,7 @@ impl Factory {
             return;
         }
         for qi in 0..QUEUE_COUNT {
-            self.advance_tab(b, rules, meta, next_id, qi);
+            self.advance_tab(live, qi);
         }
     }
 
@@ -814,18 +815,10 @@ impl Factory {
             }
             (qi as usize, job.clone())
         };
-        let placed = commit_place(
-            b,
-            rules,
-            meta,
-            next_id,
-            (x, y),
-            &job,
-            self.ally_build,
-            self.veteran_types,
-        )?;
+        let mut live = LiveBattle::new(b, rules, meta, next_id);
+        let placed = commit_place(&mut live, (x, y), &job, self.ally_build, self.veteran_types)?;
         if let Some(id) = placed {
-            self.note_free_unit(b, rules, meta, next_id, id);
+            self.note_free_unit(&mut live, id);
         }
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
@@ -858,18 +851,10 @@ impl Factory {
             }
             head.clone()
         };
-        let placed = commit_place(
-            b,
-            rules,
-            meta,
-            next_id,
-            cell,
-            &job,
-            self.ally_build,
-            self.veteran_types,
-        )?;
+        let mut live = LiveBattle::new(b, rules, meta, next_id);
+        let placed = commit_place(&mut live, cell, &job, self.ally_build, self.veteran_types)?;
         if let Some(id) = placed {
-            self.note_free_unit(b, rules, meta, next_id, id);
+            self.note_free_unit(&mut live, id);
         }
         *self.lifetime_built.entry(job.type_id.clone()).or_insert(0) += 1;
         let _ = self.tabs[qi].items.pop_front();
@@ -937,14 +922,7 @@ impl Factory {
         Ok(())
     }
 
-    fn advance_tab(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        tab: usize,
-    ) {
+    fn advance_tab(&mut self, live: &mut LiveBattle<'_>, tab: usize) {
         if self.tabs[tab].paused {
             return;
         }
@@ -970,44 +948,25 @@ impl Factory {
             Some(job) => job.type_id.clone(),
             None => return,
         };
-        self.deliver_head(b, rules, meta, next_id, tab, type_id);
+        self.deliver_head(live, tab, type_id);
     }
 
     /// Hand a finished mobile to its producer. The producer makes one attempt.
     /// Money comes back at once for a product that cannot leave, and the next
     /// item takes its place. A producer that has yet to open keeps the item.
-    fn deliver_head(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        tab: usize,
-        type_id: String,
-    ) {
-        let outcome = spawn_mobile(
-            b,
-            rules,
-            meta,
-            next_id,
-            &type_id,
-            &self.primary,
-            &self.rallies,
-            &mut self.pads,
-            &mut self.launch_ticks,
-            &mut self.doorway_births,
-            self.veteran_types,
-        );
+    fn deliver_head(&mut self, live: &mut LiveBattle<'_>, tab: usize, type_id: String) {
+        let rules = live.rules;
+        let outcome = self.spawn_mobile(live, &type_id);
         match outcome {
             Ok(()) => {
                 if let Some(techno) = rules.get(&type_id) {
-                    b.score_production(SIDE_PLAYER, techno.kind);
+                    live.battle.score_production(SIDE_PLAYER, techno.kind);
                 }
                 *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             }
             Err(EXIT_BUSY | EXIT_SEALED) => {
                 if let Some(job) = self.tabs[tab].head() {
-                    Self::settle(b, self.refund_for(job, true));
+                    Self::settle(live.battle, self.refund_for(job, true));
                 }
             }
             Err(_) => return,
@@ -1015,20 +974,110 @@ impl Factory {
         let _ = self.tabs[tab].items.pop_front();
         self.tabs[tab].paused = false;
         // Exit changed owned + queue: one roster pass, not per-card rescans.
-        self.recompute_limits(b, rules, meta);
-        self.apply_enabled(b);
+        self.recompute_limits(live.battle, rules, live.meta);
+        self.apply_enabled(live.battle);
+    }
+
+    /// Let a finished mobile out of its producer.
+    fn spawn_mobile(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        type_id: &str,
+    ) -> Result<(), &'static str> {
+        let rules = live.rules;
+        let techno = rules.get(type_id).ok_or("invalid_type")?;
+        // AirportBound / PadAircraft only: book a helipad dock (baseline produceAircraftAt).
+        // Vertical vehicle products are released through the weapons factory roof.
+        if is_pad_aircraft(rules, techno) {
+            let Some((pad, dock, x, y)) =
+                find_air_pad(live.battle, rules, live.meta, &self.primary, &self.pads)
+            else {
+                return Err("cannot_place");
+            };
+            self.pads.occupy(pad, dock, 0);
+            match spawn_named_exact_side(live, type_id, (x, y), SIDE_PLAYER) {
+                Ok(id) => {
+                    self.pads.occupy(pad, dock, id);
+                    promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
+                    // Docked craft stay on the pad (baseline AircraftType does not auto-rally).
+                    Ok(())
+                }
+                Err(e) => {
+                    self.pads.release_dock(pad, dock);
+                    Err(e)
+                }
+            }
+        } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
+            match spawn_via_war_factory(
+                live,
+                techno,
+                SIDE_PLAYER,
+                self.primary.get(catalog::P_WAR),
+                Some(&self.rallies),
+            ) {
+                WarExit::Spawned { vehicle } => {
+                    promote_if_veteran(live.battle, rules, techno, vehicle, self.veteran_types);
+                    Ok(())
+                }
+                WarExit::Busy => Err(EXIT_BUSY),
+                WarExit::Blocked => Err("cannot_place"),
+                // Non-weapons producers have no authored exit lane.
+                WarExit::Compat => {
+                    let (fx, fy, producer) =
+                        find_factory_anchor(live.battle, live.meta, rules, techno, &self.primary)
+                            .ok_or("cannot_place")?;
+                    let id = spawn_named_near_side(live, type_id, (fx, fy), SIDE_PLAYER)?;
+                    if let Some((rx, ry)) = self.rallies.get(producer) {
+                        live.battle.move_to(&[id], rx, ry);
+                    }
+                    promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
+                    Ok(())
+                }
+            }
+        } else if techno.kind == KIND_INFANTRY {
+            let (_, _, producer) =
+                find_factory_anchor(live.battle, live.meta, rules, techno, &self.primary)
+                    .ok_or("cannot_place")?;
+            let id = barracks_release(
+                live,
+                techno,
+                producer,
+                SIDE_PLAYER,
+                RecruitOrders::Rally(Some(&self.rallies)),
+                &mut self.doorway_births,
+            )?;
+            promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
+            Ok(())
+        } else {
+            // A directed launch and a rendezvous are separate decisions.
+            // An automatic point can be inside the completed yard.
+            let (fx, fy, producer) = naval::shipyard_anchor(
+                live.battle,
+                live.meta,
+                rules,
+                &self.primary,
+                Some(&self.rallies),
+            )
+            .ok_or_else(|| naval::launch_refusal(live.battle, live.meta, rules, SIDE_PLAYER))?;
+            let id = launch_vessel(
+                live,
+                techno,
+                SIDE_PLAYER,
+                (fx, fy),
+                self.rallies.assigned(producer),
+                self.rallies.get(producer),
+            )?;
+            self.launch_ticks
+                .insert(producer, live.battle.tick_count().saturating_add(1));
+            promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
+            Ok(())
+        }
     }
 
     /// Progressive path: charge from live credits each tick; ready only when fully paid.
     /// Uses catalog-cached T from the last producer/power sync — never rescans units here.
-    fn advance_tab_billed(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        tab: usize,
-    ) {
+    fn advance_tab_billed(&mut self, live: &mut LiveBattle<'_>, tab: usize) {
+        let rules = live.rules;
         if self.tabs[tab].paused {
             return;
         }
@@ -1042,9 +1091,11 @@ impl Factory {
             if job.ready {
                 return;
             }
-            let charge = job.billing.advance(job.cost, job.total, b.credits());
+            let charge = job
+                .billing
+                .advance(job.cost, job.total, live.battle.credits());
             if charge > 0 {
-                let _ = b.spend(charge);
+                let _ = live.battle.spend(charge);
             }
             job.remaining = job.billing.remaining(job.total);
             if !job.billing.ready() {
@@ -1057,7 +1108,7 @@ impl Factory {
             }
             job.type_id.clone()
         };
-        self.deliver_head(b, rules, meta, next_id, tab, type_id);
+        self.deliver_head(live, tab, type_id);
     }
 
     fn refund_for(&self, job: &Job, active: bool) -> i64 {
@@ -1149,21 +1200,16 @@ impl Factory {
         let producers = self.producers;
         let output = self.power.output;
         let drain = self.power.drain;
-        let country = self.country.as_deref();
-        let stolen = self.stolen;
+        let ticks =
+            |techno: &Techno| catalog_charge_ticks(rules, techno, &producers, output, drain);
         let (catalog, queues) = rebuild_cards(
             self.faction,
             rules,
-            &producers,
-            output,
-            drain,
             self.max_tech,
-            country,
-            stolen,
+            self.country.as_deref(),
+            self.stolen,
             &self.prices,
-            |techno, producers, output, drain| {
-                catalog_charge_ticks(rules, techno, producers, output, drain)
-            },
+            ticks,
         );
         if self.progressive {
             // The active contract keeps its unpaid balance. Waiting copies
@@ -1174,7 +1220,7 @@ impl Factory {
                         if index != 0 {
                             job.cost = self.prices.price(rules, item);
                         }
-                        job.total = catalog_charge_ticks(rules, item, &producers, output, drain);
+                        job.total = ticks(item);
                         job.remaining = job.billing.remaining(job.total);
                     }
                 }
@@ -1708,10 +1754,7 @@ pub(super) fn live_unit(b: &Battle, id: u32) -> Option<Unit> {
 /// Sparse pending FreeUnit: keep capacity, drop dead/sold/neutral, deliver Ready once.
 pub(super) fn sweep_pending_free(
     pending: &mut Vec<u32>,
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     credit: &mut FreeCredit<'_>,
 ) {
     if pending.is_empty() {
@@ -1721,39 +1764,34 @@ pub(super) fn sweep_pending_free(
     let end = pending.len();
     for idx in 0..end {
         let building_id = pending[idx];
-        let Some(unit) = live_unit(b, building_id) else {
+        let Some(unit) = live_unit(live.battle, building_id) else {
             continue;
         };
         if unit.side == SIDE_NEUTRAL {
             continue;
         }
-        if b.buildup(building_id).is_some() {
+        if live.battle.buildup(building_id).is_some() {
             pending[keep] = building_id;
             keep = keep.saturating_add(1);
             continue;
         }
-        deliver_free_unit(b, rules, meta, next_id, building_id, credit);
+        deliver_free_unit(live, building_id, credit);
     }
     pending.truncate(keep);
 }
 
 impl Factory {
     /// Register sparse FreeUnit for a just-placed building; deliver now if already Ready.
-    fn note_free_unit(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        building_id: u32,
-    ) {
-        let Some(unit) = live_unit(b, building_id) else {
+    fn note_free_unit(&mut self, live: &mut LiveBattle<'_>, building_id: u32) {
+        let rules = live.rules;
+        let Some(unit) = live_unit(live.battle, building_id) else {
             return;
         };
         if unit.side == SIDE_NEUTRAL {
             return;
         }
-        let tid = meta
+        let tid = live
+            .meta
             .get(&building_id)
             .and_then(|m| m.type_id.as_deref())
             .unwrap_or("");
@@ -1761,9 +1799,9 @@ impl Factory {
             return;
         }
         // Zero-length buildup is already Ready — deliver once immediately.
-        if b.buildup(building_id).is_none() {
+        if live.battle.buildup(building_id).is_none() {
             let mut credit = FreeCredit::Player(self.country.as_deref());
-            deliver_free_unit(b, rules, meta, next_id, building_id, &mut credit);
+            deliver_free_unit(live, building_id, &mut credit);
         } else {
             self.pending_free.push(building_id);
         }
@@ -1772,31 +1810,27 @@ impl Factory {
 
 /// Deliver FreeUnit once for a Ready non-neutral building, or refund Soylent/Cost when blocked.
 pub(super) fn deliver_free_unit(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     building_id: u32,
     credit: &mut FreeCredit<'_>,
 ) {
-    let Some(unit) = live_unit(b, building_id) else {
+    let rules = live.rules;
+    let Some(unit) = live_unit(live.battle, building_id) else {
         return;
     };
     if unit.side == SIDE_NEUTRAL || unit.kind != KIND_BUILDING {
         return;
     }
-    let tid = meta
+    let tid = live
+        .meta
         .get(&building_id)
         .and_then(|m| m.type_id.as_deref())
         .unwrap_or("");
     let Some(free) = free_unit_for(rules, tid) else {
         return;
     };
-    let foundation = live_foundation(b, building_id, Some(tid));
+    let foundation = live_foundation(live.battle, building_id, Some(tid));
     let anchor = (unit.x, unit.y);
-    let mut place = |battle: &mut Battle, at| {
-        spawn_named_exact_side(battle, rules, meta, next_id, &free.id, at, unit.side)
-    };
     if free.kind == KIND_VEHICLE && free.mobility == rera21_sim::battle::MOBILITY_LAND {
         let speed = free.speed_class.unwrap_or(match free.locomotor {
             Some(rera21_sim::battle::LocomotorKind::Drive) => SpeedClass::Track,
@@ -1825,35 +1859,37 @@ pub(super) fn deliver_free_unit(
                 Site::Apron => (unit.x + width / 2, unit.y + height / 2 + 1),
                 Site::BareGround | Site::AnyGround => {
                     let bare = matches!(site, Site::BareGround);
-                    let Some(at) = b.nearby_free_vehicle_cell(anchor, walls, bare) else {
+                    let Some(at) = live.battle.nearby_free_vehicle_cell(anchor, walls, bare) else {
                         continue;
                     };
                     at
                 }
             };
-            if !b.free_vehicle_cell_open(cell, speed) {
+            if !live.battle.free_vehicle_cell_open(cell, speed) {
                 continue;
             }
-            match place(b, cell) {
+            match spawn_named_exact_side(live, &free.id, cell, unit.side) {
                 Ok(id) => {
-                    b.orient_free_vehicle(id, matches!(site, Site::Apron));
+                    live.battle
+                        .orient_free_vehicle(id, matches!(site, Site::Apron));
                     return;
                 }
                 Err("cannot_place") => continue,
                 Err(_) => break,
             }
         }
-    } else if radial_back_first_tile(b, anchor, foundation, free.mobility)
-        .is_some_and(|at| place(b, at).is_ok())
+    } else if radial_back_first_tile(live.battle, anchor, foundation, free.mobility)
+        .is_some_and(|at| spawn_named_exact_side(live, &free.id, at, unit.side).is_ok())
     {
         return;
     }
-    let prices = PriceBook::for_country(rules, credit.country(b, &unit));
-    let plants = b
+    let prices = PriceBook::for_country(rules, credit.country(live.battle, &unit));
+    let plants = live
+        .battle
         .completed_structures_of(building_id)
-        .filter_map(|id| super::techno_for(meta, rules, id));
+        .filter_map(|id| super::techno_for(live.meta, rules, id));
     let amount = prices.free_unit_refund(rules, free, plants);
-    credit.refund(b, unit.side, amount);
+    credit.refund(live.battle, unit.side, amount);
 }
 
 /// Infantry and non-land grants retain the perimeter order for their layer.
@@ -1961,10 +1997,7 @@ impl super::BattleSession {
             battle,
             rules,
             &self.unit_meta,
-            x,
-            y,
-            w,
-            h,
+            Foundation { x, y, w, h },
             adjacent,
             self.factory.ally_build(),
         )
@@ -1972,45 +2005,50 @@ impl super::BattleSession {
 }
 
 fn commit_place(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     cell: (i32, i32),
     job: &Job,
     ally_build: bool,
     veteran_types: u8,
 ) -> Result<Option<u32>, &'static str> {
+    let rules = live.rules;
     let (x, y) = cell;
     let w = job.w;
     let h = job.h;
     let techno = rules.get(&job.type_id).ok_or("invalid_type")?;
     let water = techno.water_bound;
-    let adjacent = techno.adjacent;
     let place_ok = if water {
-        b.can_place_water(x, y, w, h)
+        live.battle.can_place_water(x, y, w, h)
     } else {
-        b.can_build(x, y, w, h)
+        live.battle.can_build(x, y, w, h)
     };
     if !place_ok {
         return Err("cannot_place");
     }
-    if !adjacent_to_own(b, rules, meta, x, y, w, h, adjacent, ally_build) {
+    let site = Foundation { x, y, w, h };
+    if !adjacent_to_own(
+        live.battle,
+        rules,
+        live.meta,
+        site,
+        techno.adjacent,
+        ally_build,
+    ) {
         return Err("cannot_place");
     }
     // The queue paid once for the origin. Fillers do not allocate unit IDs,
     // activate building traits, or draw additional credits.
     if let Some(wall) = rules.wall_material(techno) {
-        if !b.build_wall(wall, SIDE_PLAYER, x, y) {
+        if !live.battle.build_wall(wall, SIDE_PLAYER, x, y) {
             return Err("cannot_place");
         }
-        b.score_production(SIDE_PLAYER, techno.kind);
+        live.battle.score_production(SIDE_PLAYER, techno.kind);
         return Ok(None);
     }
-    if !advance_next_id(b, meta, next_id) {
+    if !advance_next_id(live.battle, live.meta, live.next_id) {
         return Err("unit_cap");
     }
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
@@ -2021,21 +2059,21 @@ fn commit_place(
         kind: KIND_BUILDING,
     };
     let mobility = if water { MOBILITY_WATER } else { 0 };
-    if !b.reinforce_as(unit, mobility) {
+    if !live.battle.reinforce_as(unit, mobility) {
         return Err("cannot_place");
     }
-    let placed = b.units().iter().find(|u| u.id == id);
+    let placed = live.battle.units().iter().find(|u| u.id == id);
     if placed.map(|u| u.x != x || u.y != y).unwrap_or(true) {
-        let _ = b.remove_structure(id);
-        meta.remove(&id);
+        let _ = live.battle.remove_structure(id);
+        live.meta.remove(&id);
         return Err("cannot_place");
     }
-    if !b.reserve_structure(id, w, h) {
-        let _ = b.remove_structure(id);
-        meta.remove(&id);
+    if !live.battle.reserve_structure(id, w, h) {
+        let _ = live.battle.remove_structure(id);
+        live.meta.remove(&id);
         return Err("cannot_place");
     }
-    meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -2043,150 +2081,125 @@ fn commit_place(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(b, id, techno);
-    promote_if_veteran(b, rules, techno, id, veteran_types);
-    super::construction::Placement::Player.begin(b, id, rules, techno);
-    b.score_production(SIDE_PLAYER, techno.kind);
-    *next_id = next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    promote_if_veteran(live.battle, rules, techno, id, veteran_types);
+    super::construction::Placement::Player.begin(live.battle, id, rules, techno);
+    live.battle.score_production(SIDE_PLAYER, techno.kind);
+    *live.next_id = live.next_id.saturating_add(1);
     Ok(Some(id))
 }
 
 /// Deliver through the same physical exit for every house. A busy
 /// lane retains the paid product until the producer is available again.
 fn release_aircraft(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     product: &Techno,
     side: u8,
 ) -> Result<u32, &'static str> {
+    let rules = live.rules;
     let allowed = rules.dock_allow_list(&product.id);
-    let (_, _, _, cell) = b
+    let (_, _, _, cell) = live
+        .battle
         .open_airfield_slots(side)
         .find(|&(_, kind, _, _)| allowed.is_none_or(|list| list.contains(&kind)))
         .ok_or("cannot_place")?;
-    spawn_named_exact_side(b, rules, meta, next_id, &product.id, cell, side)
+    spawn_named_exact_side(live, &product.id, cell, side)
 }
 
 fn launch_vessel(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     product: &Techno,
     side: u8,
     berth: (i32, i32),
     assigned: Option<(i32, i32)>,
     automatic: Option<(i32, i32)>,
 ) -> Result<u32, &'static str> {
-    let id = spawn_named_exact_side(b, rules, meta, next_id, &product.id, berth, side)?;
-    b.face_factory_exit(id);
-    let destination =
-        assigned.or_else(|| automatic.and_then(|point| b.shipyard_departure(berth, point)));
+    let id = spawn_named_exact_side(live, &product.id, berth, side)?;
+    live.battle.face_factory_exit(id);
+    let destination = assigned
+        .or_else(|| automatic.and_then(|point| live.battle.shipyard_departure(berth, point)));
     if let Some((x, y)) = destination {
         if side == SIDE_PLAYER {
-            b.move_to(&[id], x, y);
+            live.battle.move_to(&[id], x, y);
         } else {
-            b.ai_move_for(side, &[id], x, y);
+            live.battle.ai_move_for(side, &[id], x, y);
         }
     }
     Ok(id)
 }
 
 pub(super) fn release_computer_product(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     product: &Techno,
     side: u8,
     base: Option<HomeBase>,
     births: &mut Vec<(u32, i32, i32)>,
     launch: &mut Option<u32>,
 ) -> Result<u32, &'static str> {
+    let rules = live.rules;
     let slot = catalog::product_primary_slot(rules, product).ok_or("invalid_type")?;
     if slot == catalog::P_AIR {
-        return release_aircraft(b, rules, meta, next_id, product, side);
+        return release_aircraft(live, product, side);
     }
     if product.kind == KIND_INFANTRY {
-        return computer_barracks_release(b, rules, meta, next_id, product, side, base, births);
+        return computer_barracks_release(live, product, side, base, births);
     }
     let factory = naval::find_preferred_anchor(
-        b,
-        meta,
+        live.battle,
+        live.meta,
         rules,
         side,
         None,
         |t| producer_slot(t) == Some(slot),
         |unit, tid, _| {
             if slot == catalog::P_SHIP {
-                let (w, h) = live_foundation(b, unit.id, Some(tid));
-                b.shipyard_exit(unit.x, unit.y, w, h, None)
+                let (w, h) = live_foundation(live.battle, unit.id, Some(tid));
+                live.battle.shipyard_exit(unit.x, unit.y, w, h, None)
             } else {
                 Some((unit.x, unit.y))
             }
         },
     )
     .ok_or_else(|| match slot {
-        catalog::P_SHIP => naval::launch_refusal(b, meta, rules, side),
+        catalog::P_SHIP => naval::launch_refusal(live.battle, live.meta, rules, side),
         _ => "cannot_place",
     })?;
     if slot == catalog::P_SHIP {
         let (x, y, producer) = factory;
-        let yard = live_unit(b, producer).ok_or("no_factory")?;
-        let rally = b.shipyard_rendezvous(producer, yard.x, yard.y);
-        let id = launch_vessel(b, rules, meta, next_id, product, side, (x, y), None, rally)?;
+        let yard = live_unit(live.battle, producer).ok_or("no_factory")?;
+        let rally = live.battle.shipyard_rendezvous(producer, yard.x, yard.y);
+        let id = launch_vessel(live, product, side, (x, y), None, rally)?;
         *launch = Some(producer);
         return Ok(id);
     }
-    match spawn_via_war_factory(
-        b,
-        rules,
-        meta,
-        next_id,
-        product,
-        side,
-        Some(factory.2),
-        None,
-    ) {
+    match spawn_via_war_factory(live, product, side, Some(factory.2), None) {
         WarExit::Spawned { vehicle } => Ok(vehicle),
         WarExit::Busy => Err(EXIT_BUSY),
         WarExit::Blocked => Err("cannot_place"),
-        WarExit::Compat => spawn_named_near_side(
-            b,
-            rules,
-            meta,
-            next_id,
-            &product.id,
-            (factory.0, factory.1),
-            side,
-        ),
+        WarExit::Compat => spawn_named_near_side(live, &product.id, (factory.0, factory.1), side),
     }
 }
 
 /// A computer house trains in one queue for all its barracks. The first one,
 /// in the order of their ids, that can let the recruit out delivers it.
-#[allow(clippy::too_many_arguments)] // the shared context of one delivery
 fn computer_barracks_release(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     techno: &Techno,
     side: u8,
     base: Option<HomeBase>,
     births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
+    let rules = live.rules;
     let mut refusal = None;
     let mut after = 0;
     loop {
         let trains = |u: &&Unit| {
-            let source = meta.get(&u.id).and_then(|m| m.type_id.as_deref());
+            let source = live.meta.get(&u.id).and_then(|m| m.type_id.as_deref());
             let slot = source.and_then(|id| rules.get(id)).and_then(producer_slot);
-            slot == Some(catalog::P_INFANTRY) && b.buildup(u.id).is_none()
+            slot == Some(catalog::P_INFANTRY) && live.battle.buildup(u.id).is_none()
         };
-        let next = b
+        let next = live
+            .battle
             .units()
             .iter()
             .filter(|u| u.id > after && u.side == side && u.hp > 0 && u.kind == KIND_BUILDING)
@@ -2195,9 +2208,7 @@ fn computer_barracks_release(
             return Err(refusal.unwrap_or("cannot_place"));
         };
         let orders = RecruitOrders::Guard(base);
-        match barracks_release(
-            b, rules, meta, next_id, techno, producer, side, orders, births,
-        ) {
+        match barracks_release(live, techno, producer, side, orders, births) {
             // Waiting makes sense as long as one of them is only busy.
             Err(why @ (EXIT_BUSY | EXIT_SEALED)) => {
                 if refusal != Some(EXIT_BUSY) {
@@ -2220,30 +2231,19 @@ enum RecruitOrders<'a> {
 }
 
 fn barracks_release(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     techno: &Techno,
     producer: u32,
     side: u8,
     orders: RecruitOrders<'_>,
     doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
+    let rules = live.rules;
     // Only the purchased recruit completes a queue or satisfies an AI request.
     // Commit its door first so a refusal cannot mint a set of copies.
-    let recruit = release_infantry(
-        b,
-        rules,
-        meta,
-        next_id,
-        techno,
-        producer,
-        side,
-        orders,
-        doorway_births,
-    )?;
-    let source = meta
+    let recruit = release_infantry(live, techno, producer, side, orders, doorway_births)?;
+    let source = live
+        .meta
         .get(&producer)
         .and_then(|m| m.type_id.as_deref())
         .and_then(|id| rules.get(id));
@@ -2252,19 +2252,9 @@ fn barracks_release(
             && !rules.abilities(t.index).is_some_and(|a| a.cloning)
     }) {
         let mut cursor = 0;
-        while let Some(site) = b.next_cloning_site(side, &mut cursor) {
+        while let Some(site) = live.battle.next_cloning_site(side, &mut cursor) {
             // A refused copy has no paid queue to hold or retry.
-            let _ = release_infantry(
-                b,
-                rules,
-                meta,
-                next_id,
-                techno,
-                site.id,
-                side,
-                orders,
-                doorway_births,
-            );
+            let _ = release_infantry(live, techno, site.id, side, orders, doorway_births);
         }
     }
     Ok(recruit)
@@ -2276,17 +2266,16 @@ pub(super) const EXIT_BUSY: &str = "exit_busy";
 pub(super) const EXIT_SEALED: &str = "exit_sealed";
 
 fn release_infantry(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     techno: &Techno,
     producer: u32,
     side: u8,
     orders: RecruitOrders<'_>,
     doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
-    let source = meta
+    let rules = live.rules;
+    let source = live
+        .meta
         .get(&producer)
         .and_then(|m| m.type_id.as_deref())
         .and_then(|id| rules.get(id));
@@ -2299,11 +2288,12 @@ fn release_infantry(
     };
     // Scenery next to a building in a map file can keep it from reserving its
     // foundation. Its rules still tell where the exits are.
-    let reserved = b.structure_size(producer);
+    let reserved = live.battle.structure_size(producer);
     let size = reserved
         .or_else(|| source.map(techno_foundation))
         .unwrap_or((1, 1));
-    let way = b
+    let way = live
+        .battle
         .barracks_exit(producer, size, door, trainee)
         .map_err(|refusal| match refusal {
             ExitRefusal::Busy => EXIT_BUSY,
@@ -2316,16 +2306,8 @@ fn release_infantry(
     } else {
         (way.outside, Placement::Exact)
     };
-    let id = spawn_named_at(
-        b,
-        rules,
-        meta,
-        next_id,
-        &techno.id,
-        birth,
-        (side, placement),
-    )?;
-    b.face_recruit(id, producer, way);
+    let id = spawn_named_at(live, &techno.id, birth, side, placement)?;
+    live.battle.face_recruit(id, producer, way);
     if reserved.is_some() && techno.jumpjet.is_none() {
         doorway_births.push((id, birth.0, birth.1));
     }
@@ -2334,7 +2316,7 @@ fn release_infantry(
             let copy = source
                 .and_then(|t| rules.abilities(t.index))
                 .is_some_and(|a| a.cloning);
-            b.post_recruit(id, producer, base, copy);
+            live.battle.post_recruit(id, producer, base, copy);
         }
         RecruitOrders::Rally(book) => {
             let rally = book.and_then(|book| book.assigned(producer));
@@ -2348,114 +2330,13 @@ fn release_infantry(
             } else {
                 rally.and(Some(way.outside))
             };
-            b.send_recruit(id, producer, first);
+            live.battle.send_recruit(id, producer, first);
             if let Some((x, y)) = rally.filter(|&cell| !direct && cell != way.outside) {
-                b.order_move(&[id], x, y, true);
+                live.battle.order_move(&[id], x, y, true);
             }
         }
     }
     Ok(id)
-}
-
-fn spawn_mobile(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    type_id: &str,
-    primary: &PrimaryState,
-    rallies: &RallyBook,
-    pads: &mut PadBook,
-    launch_ticks: &mut HashMap<u32, u32>,
-    doorway_births: &mut Vec<(u32, i32, i32)>,
-    veteran_types: u8,
-) -> Result<(), &'static str> {
-    let techno = rules.get(type_id).ok_or("invalid_type")?;
-    // AirportBound / PadAircraft only: book a helipad dock (baseline produceAircraftAt).
-    // Vertical vehicle products are released through the weapons factory roof.
-    if is_pad_aircraft(rules, techno) {
-        let Some((pad, dock, x, y)) = find_air_pad(b, rules, meta, primary, pads) else {
-            return Err("cannot_place");
-        };
-        pads.occupy(pad, dock, 0);
-        match spawn_named_exact_side(b, rules, meta, next_id, type_id, (x, y), SIDE_PLAYER) {
-            Ok(id) => {
-                pads.occupy(pad, dock, id);
-                promote_if_veteran(b, rules, techno, id, veteran_types);
-                // Docked craft stay on the pad (baseline AircraftType does not auto-rally).
-                Ok(())
-            }
-            Err(e) => {
-                pads.release_dock(pad, dock);
-                Err(e)
-            }
-        }
-    } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
-        match spawn_via_war_factory(
-            b,
-            rules,
-            meta,
-            next_id,
-            techno,
-            SIDE_PLAYER,
-            primary.get(catalog::P_WAR),
-            Some(rallies),
-        ) {
-            WarExit::Spawned { vehicle } => {
-                promote_if_veteran(b, rules, techno, vehicle, veteran_types);
-                Ok(())
-            }
-            WarExit::Busy => Err(EXIT_BUSY),
-            WarExit::Blocked => Err("cannot_place"),
-            // Non-weapons producers have no authored exit lane.
-            WarExit::Compat => {
-                let (fx, fy, producer) =
-                    find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
-                let id =
-                    spawn_named_near_side(b, rules, meta, next_id, type_id, (fx, fy), SIDE_PLAYER)?;
-                if let Some((rx, ry)) = rallies.get(producer) {
-                    b.move_to(&[id], rx, ry);
-                }
-                promote_if_veteran(b, rules, techno, id, veteran_types);
-                Ok(())
-            }
-        }
-    } else if techno.kind == KIND_INFANTRY {
-        let (_, _, producer) =
-            find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
-        let id = barracks_release(
-            b,
-            rules,
-            meta,
-            next_id,
-            techno,
-            producer,
-            SIDE_PLAYER,
-            RecruitOrders::Rally(Some(rallies)),
-            doorway_births,
-        )?;
-        promote_if_veteran(b, rules, techno, id, veteran_types);
-        Ok(())
-    } else {
-        // A directed launch and a rendezvous are separate decisions.
-        // An automatic point can be inside the completed yard.
-        let (fx, fy, producer) = naval::shipyard_anchor(b, meta, rules, primary, Some(rallies))
-            .ok_or_else(|| naval::launch_refusal(b, meta, rules, SIDE_PLAYER))?;
-        let id = launch_vessel(
-            b,
-            rules,
-            meta,
-            next_id,
-            techno,
-            SIDE_PLAYER,
-            (fx, fy),
-            rallies.assigned(producer),
-            rallies.get(producer),
-        )?;
-        launch_ticks.insert(producer, b.tick_count().saturating_add(1));
-        promote_if_veteran(b, rules, techno, id, veteran_types);
-        Ok(())
-    }
 }
 
 /// Apply a factory grant without disturbing the newly configured unit.
@@ -2474,44 +2355,22 @@ pub(super) fn promote_if_veteran(
 }
 
 fn spawn_named_near_side(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     type_id: &str,
     cell: (i32, i32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(
-        b,
-        rules,
-        meta,
-        next_id,
-        type_id,
-        cell,
-        (side, Placement::Near),
-    )
+    spawn_named_at(live, type_id, cell, side, Placement::Near)
 }
 
 /// FreeUnit path: exact cell only (no reinforce spiral beyond the chosen ring cell).
 fn spawn_named_exact_side(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     type_id: &str,
     cell: (i32, i32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(
-        b,
-        rules,
-        meta,
-        next_id,
-        type_id,
-        cell,
-        (side, Placement::Exact),
-    )
+    spawn_named_at(live, type_id, cell, side, Placement::Exact)
 }
 
 enum Placement {
@@ -2522,19 +2381,18 @@ enum Placement {
 }
 
 fn spawn_named_at(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     type_id: &str,
     cell: (i32, i32),
-    (side, placement): (u8, Placement),
+    side: u8,
+    placement: Placement,
 ) -> Result<u32, &'static str> {
+    let rules = live.rules;
     let techno = rules.get(type_id).ok_or("invalid_type")?;
-    if !advance_next_id(b, meta, next_id) {
+    if !advance_next_id(live.battle, live.meta, live.next_id) {
         return Err("unit_cap");
     }
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let kind = techno.kind.min(2);
     let (x, y) = cell;
@@ -2547,21 +2405,22 @@ fn spawn_named_at(
         kind,
     };
     let placed = match placement {
-        Placement::Exact => b.reinforce_exact(unit, techno.mobility),
-        Placement::Near => b.reinforce_as(unit, techno.mobility),
+        Placement::Exact => live.battle.reinforce_exact(unit, techno.mobility),
+        Placement::Near => live.battle.reinforce_as(unit, techno.mobility),
         Placement::Door(producer, spot) => {
             let layer = if techno.jumpjet.is_some() {
                 rera21_sim::battle::MOBILITY_LAND
             } else {
                 techno.mobility
             };
-            b.spawn_barracks_infantry(unit, layer, producer, spot)
+            live.battle
+                .spawn_barracks_infantry(unit, layer, producer, spot)
         }
     };
     if !placed {
         return Err("cannot_place");
     }
-    meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -2569,8 +2428,8 @@ fn spawn_named_at(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(b, id, techno);
-    *next_id = next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    *live.next_id = live.next_id.saturating_add(1);
     Ok(id)
 }
 
@@ -3144,10 +3003,7 @@ mod tests {
             let t = rules.get("E1").unwrap();
             let paid = if side == SIDE_PLAYER {
                 barracks_release(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     t,
                     2,
                     side,
@@ -3156,10 +3012,7 @@ mod tests {
                 )
             } else {
                 release_computer_product(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     t,
                     side,
                     None,
@@ -3229,10 +3082,7 @@ mod tests {
             if side != SIDE_PLAYER {
                 assert_eq!(
                     release_computer_product(
-                        &mut b,
-                        &rules,
-                        &mut meta,
-                        &mut next_id,
+                        &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                         e1,
                         side,
                         None,
@@ -3645,10 +3495,7 @@ mod tests {
                 assert!(factory.set_rally(11, x, y));
             }
             let id = barracks_release(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next_id,
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                 rules.get("WARPER").unwrap(),
                 11,
                 SIDE_PLAYER,
@@ -3722,13 +3569,19 @@ mod tests {
     ) -> Result<(u32, (i32, i32)), &'static str> {
         let mut births = Vec::new();
         let e1 = rules.get("E1").unwrap();
-        release_computer_product(b, rules, meta, next_id, e1, 1, base, &mut births, &mut None).map(
-            |id| {
-                assert_eq!(births.len(), 1);
-                assert_eq!(births[0].0, id);
-                (id, (births[0].1, births[0].2))
-            },
+        release_computer_product(
+            &mut LiveBattle::new(b, rules, meta, next_id),
+            e1,
+            1,
+            base,
+            &mut births,
+            &mut None,
         )
+        .map(|id| {
+            assert_eq!(births.len(), 1);
+            assert_eq!(births[0].0, id);
+            (id, (births[0].1, births[0].2))
+        })
     }
 
     #[test]
@@ -3822,10 +3675,7 @@ mod tests {
             b.set_campaign(true);
             let (mut meta, mut next_id) = (HashMap::new(), 1);
             let producer = spawn_named_exact_side(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next_id,
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                 "GAPILE",
                 (18, 18),
                 side,
@@ -3844,10 +3694,7 @@ mod tests {
             let e1 = rules.get("E1").unwrap();
             for _ in 0..3 {
                 let id = barracks_release(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     e1,
                     producer,
                     side,
@@ -8813,7 +8660,10 @@ mod tests {
         assert!(b.buildup(20).is_some());
 
         let units_before = b.units().len();
-        factory.advance_tab(&mut b, &rules, &mut meta, &mut next_id, Q_LAND);
+        factory.advance_tab(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            Q_LAND,
+        );
         assert!(
             factory.tabs[Q_LAND].head().is_some(),
             "under-construction factory must not drop the queue head"
@@ -8824,7 +8674,10 @@ mod tests {
         assert!(b.factory_delivery(20).is_none());
         let credits_blocked = b.credits();
         for _ in 0..8 {
-            factory.advance_tab(&mut b, &rules, &mut meta, &mut next_id, Q_LAND);
+            factory.advance_tab(
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+                Q_LAND,
+            );
         }
         assert_eq!(b.credits(), credits_blocked, "retry must not charge again");
         assert!(factory.tabs[Q_LAND].head().is_some());
@@ -9180,7 +9033,10 @@ mod tests {
             factory.set_country(country);
             next = u32::MAX;
             let before = b.credits();
-            factory.note_free_unit(&mut b, &rules, &mut meta, &mut next, 2);
+            factory.note_free_unit(
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
+                2,
+            );
             assert_eq!(b.credits(), before + expected);
             assert_eq!(count_type(&meta, "CMIN"), 0);
             assert!(factory.pending_free.is_empty());
@@ -9198,7 +9054,10 @@ mod tests {
         seed_building(&mut b, &rules, &mut meta, &mut next, 5, "GAPOWR", (12, 9));
         assert!(b.begin_buildup_for(2, 1));
         let mut factory = Factory::new(0);
-        factory.note_free_unit(&mut b, &rules, &mut meta, &mut next, 2);
+        factory.note_free_unit(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
+            2,
+        );
         assert_eq!(factory.pending_free, [2]);
         assert_eq!(b.scenario_transfer(&[2, 3, 4, 5], 1), vec![2, 3, 4, 5]);
         for id in [2, 3, 4] {
@@ -9215,10 +9074,7 @@ mod tests {
         next = u32::MAX;
         for _ in 0..2 {
             factory.tick_with_side_income(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next,
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
                 Some(FreeCredit::sides(&mut income, &abilities)),
             );
             assert_eq!(income[1], 918);
@@ -9292,7 +9148,11 @@ mod tests {
         let before = b.credits();
         let mut next_id = uid;
         let mut credit = FreeCredit::Player(None);
-        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
+        deliver_free_unit(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            1,
+            &mut credit,
+        );
         assert_eq!(count_type(&meta, "CMIN"), 0, "sealed ring grants nothing");
         assert_eq!(b.credits(), before + 777, "Soylent refund to owner");
     }
@@ -9374,7 +9234,11 @@ mod tests {
             country: None,
             balance: &mut ai_bag,
         };
-        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
+        deliver_free_unit(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            1,
+            &mut credit,
+        );
         assert_eq!(count_type(&meta, "CMIN"), 0);
         assert_eq!(b.credits(), player_before, "must not refund former owner");
         assert_eq!(ai_bag, 100 + 555, "refund follows capture owner");
@@ -9382,7 +9246,11 @@ mod tests {
         // Unknown AI side (ally) with only player sink: drop, never mispay player.
         assert!(b.scenario_transfer(&[1], 2).contains(&1));
         let mut credit_drop = FreeCredit::Player(None);
-        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit_drop);
+        deliver_free_unit(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            1,
+            &mut credit_drop,
+        );
         assert_eq!(
             b.credits(),
             player_before,
@@ -9394,10 +9262,7 @@ mod tests {
         let abilities = SessionAbilities::default();
         let mut credit_sides = FreeCredit::sides(&mut income, &abilities);
         deliver_free_unit(
-            &mut b,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
             1,
             &mut credit_sides,
         );
@@ -9549,10 +9414,7 @@ mod tests {
         )]);
         let mut next = 3;
         deliver_free_unit(
-            b,
-            rules,
-            &mut meta,
-            &mut next,
+            &mut LiveBattle::new(b, rules, &mut meta, &mut next),
             1,
             &mut FreeCredit::Player(None),
         );
@@ -9767,7 +9629,11 @@ mod tests {
         let before = b.credits();
         let mut next_id = uid;
         let mut credit = FreeCredit::Player(None);
-        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
+        deliver_free_unit(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            1,
+            &mut credit,
+        );
         assert_eq!(count_type(&meta, "CMIN"), 1);
         assert_eq!(b.credits(), before);
         let miner = live_unit(&b, uid).unwrap();

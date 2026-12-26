@@ -22,6 +22,7 @@ use rera21_sim::battle::{
     PowerupKind, PowerupWeight, RadiationRules,
 };
 
+use super::live::NewUnit;
 use super::{Rules, UnitMeta};
 
 /// Map overlays and scripted crate creation use the same ordered slots.
@@ -157,16 +158,8 @@ impl super::BattleSession {
             else {
                 return false;
             };
-            self.place_mobile(
-                grant.side,
-                i32::from(grant.x),
-                i32::from(grant.y),
-                t.id.clone(),
-                t.strength.max(1),
-                t.sight,
-                t.kind,
-                t.mobility,
-            )
+            let new = NewUnit::from(t);
+            self.place_mobile(grant.side, i32::from(grant.x), i32::from(grant.y), &new)
         });
         if let Some(battle) = &mut self.battle {
             let credits = battle.field_finish_unit_reward(grant, placed);

@@ -7,6 +7,7 @@ use super::{
     Battle, KIND_BUILDING, KIND_VEHICLE, Rules, Techno, Unit, UnitMeta, advance_next_id,
     configure_techno, live_foundation,
 };
+use crate::battle::live::LiveBattle;
 use crate::rules::FactoryLane;
 
 /// Register aprons for every living building that has a Bib factory lane.
@@ -49,15 +50,13 @@ pub(in crate::battle) enum WarExit {
 /// The delivery owns an explicit rally. Without one, the arriving
 /// vehicle chooses an open cell from the live occupancy at the door.
 pub(in crate::battle) fn spawn_via_war_factory(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     product: &Techno,
     owner: u8,
     prefer: Option<u32>,
     rallies: Option<&super::RallyBook>,
 ) -> WarExit {
+    let rules = live.rules;
     if product.kind != KIND_VEHICLE || needs_shipyard(product) {
         return WarExit::Compat;
     }
@@ -67,13 +66,13 @@ pub(in crate::battle) fn spawn_via_war_factory(
 
     let mut saw_lane = false;
     let mut busy = false;
-    let n = b.units().len();
+    let n = live.battle.units().len();
 
     // Pass 0: try primary first when set. Pass 1: remaining producers by id.
     for pass in u8::from(prefer.is_none())..2 {
         for i in 0..n {
             let (id, fx, fy, side, hp, kind) = {
-                let u = &b.units()[i];
+                let u = &live.battle.units()[i];
                 (u.id, u.x, u.y, u.side, u.hp, u.kind)
             };
             if side != owner || hp <= 0 || kind != KIND_BUILDING {
@@ -86,7 +85,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
             } else if prefer == Some(id) {
                 continue;
             }
-            let Some(tid) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
+            let Some(tid) = live.meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
                 continue;
             };
             let Some(factory_t) = rules.get(tid) else {
@@ -100,20 +99,20 @@ pub(in crate::battle) fn spawn_via_war_factory(
             };
             // Real lane producer present — never Compat from here on.
             saw_lane = true;
-            if b.buildup(id).is_some() {
+            if live.battle.buildup(id).is_some() {
                 continue;
             }
-            if b.factory_delivery(id).is_some() {
+            if live.battle.factory_delivery(id).is_some() {
                 busy = true;
                 continue;
             }
-            let Some(cand) = candidate_from(b, id, fx, fy, tid, lane) else {
+            let Some(cand) = candidate_from(live.battle, id, fx, fy, tid, lane) else {
                 continue;
             };
-            if !advance_next_id(b, meta, next_id) {
+            if !advance_next_id(live.battle, live.meta, live.next_id) {
                 return WarExit::Blocked;
             }
-            let spawn_id = *next_id;
+            let spawn_id = *live.next_id;
             let hp = product.strength.max(1);
             let unit = Unit {
                 id: spawn_id,
@@ -141,9 +140,15 @@ pub(in crate::battle) fn spawn_via_war_factory(
                     };
                     (cand.end_x + 1, edge)
                 });
-                b.spawn_factory_aircraft(unit, id, cand.delay, lane.unload_rate, destination)
+                live.battle.spawn_factory_aircraft(
+                    unit,
+                    id,
+                    cand.delay,
+                    lane.unload_rate,
+                    destination,
+                )
             } else {
-                b.spawn_factory_vehicle_on_ramp(
+                live.battle.spawn_factory_vehicle_on_ramp(
                     unit,
                     product.mobility,
                     id,
@@ -155,7 +160,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
             if !admitted {
                 continue;
             }
-            meta.insert(
+            live.meta.insert(
                 spawn_id,
                 UnitMeta {
                     type_id: Some(product.id.clone()),
@@ -163,9 +168,9 @@ pub(in crate::battle) fn spawn_via_war_factory(
                     sight: Some(product.sight),
                 },
             );
-            let _ = configure_techno(b, spawn_id, product);
-            b.face_factory_exit(spawn_id);
-            *next_id = next_id.saturating_add(1);
+            let _ = configure_techno(live.battle, spawn_id, product);
+            live.battle.face_factory_exit(spawn_id);
+            *live.next_id = live.next_id.saturating_add(1);
             return WarExit::Spawned { vehicle: spawn_id };
         }
     }

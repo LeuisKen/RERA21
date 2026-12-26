@@ -5,8 +5,8 @@ use super::naval::{is_shipyard, is_war_factory, needs_shipyard};
 use super::queues::{Q_AIRCRAFT, Q_DEFENSES, Q_INFANTRY, Q_LAND, Q_NAVAL, Q_STRUCTURES};
 use super::{
     Battle, Card, FACTORY_BUILDING, FACTORY_INFANTRY, KIND_BUILDING, KIND_INFANTRY, KIND_VEHICLE,
-    ProducerCounts, Rules, SIDE_PLAYER, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES,
-    TAB_VEHICLES, Techno, UnitMeta, eq_id, techno_foundation,
+    Rules, SIDE_PLAYER, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLES,
+    Techno, UnitMeta, eq_id, techno_foundation,
 };
 use crate::rules::PrereqCategory;
 
@@ -521,14 +521,11 @@ pub(super) fn limit_needs_roster_tally(limit: i32) -> bool {
 pub(super) fn rebuild_cards(
     faction: u8,
     rules: &Rules,
-    producers: &ProducerCounts,
-    output: i32,
-    drain: i32,
     max_tech: i32,
     country: Option<&str>,
     stolen: u8,
     prices: &super::PriceBook,
-    charge_ticks: impl Fn(&Techno, &ProducerCounts, i32, i32) -> u32,
+    charge_ticks: impl Fn(&Techno) -> u32,
 ) -> (Vec<Card>, Vec<u8>) {
     let mut paired: Vec<(Card, u8)> = Vec::new();
     for techno in rules.iter() {
@@ -538,14 +535,13 @@ pub(super) fn rebuild_cards(
         let (w, h) = techno_foundation(techno);
         let tab = tab_for(rules, techno);
         let qi = prod_queue_for(rules, techno);
-        let ticks = charge_ticks(techno, producers, output, drain);
         paired.push((
             Card {
                 type_id: techno.id.clone(),
                 kind: techno.kind.min(2),
                 tab,
                 cost: prices.price(rules, techno),
-                ticks,
+                ticks: charge_ticks(techno),
                 w,
                 h,
                 unlocked: false,

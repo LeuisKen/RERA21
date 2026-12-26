@@ -113,13 +113,8 @@ impl Opponent {
         }
     }
 
-    pub(super) fn progress_job(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-    ) {
+    pub(super) fn progress_job(&mut self, live: &mut LiveBattle<'_>) {
+        let rules = live.rules;
         if self.job.is_none() && self.mobiles.iter().all(Option::is_none) {
             return;
         }
@@ -138,7 +133,7 @@ impl Opponent {
                 .is_some_and(|job| job.advance(&mut self.credits, self.low_power_skip))
             {
                 let finished = slot.take().expect("finished product");
-                self.deliver_mobile(b, rules, meta, next_id, finished);
+                self.deliver_mobile(live, finished);
             }
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::battle::live::LiveBattle;
 use crate::rules::Sections;
 use rera21_sim::battle::{KIND_BASE, KIND_TANK, Unit};
 
@@ -108,6 +109,13 @@ fn arena() -> (Battle, HashMap<u32, UnitMeta>) {
     (b, meta)
 }
 
+const AMERICANS: TeamOwner<'_> = TeamOwner {
+    country: Some("Americans"),
+    faction: 0,
+    level: 1,
+    max_tech: 10,
+};
+
 #[test]
 fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objective() {
     let rules = rules();
@@ -118,7 +126,7 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     let mut engine = TriggerEngine::default();
     engine.bind_teams(&rules, Some("Americans"), 1);
     let pick = engine.tick(100, 1, Default::default(), true).unwrap();
-    engine.request_support(pick, 100, &rules, Some("Americans"), 0, 1, 10, |_, _| true);
+    engine.request_support(pick, 100, &rules, AMERICANS, |_, _| true);
     assert_eq!(engine.total_team_count(), 2);
     engine.accept_delivery("Guard", false, 7);
     engine.accept_delivery("Scout", false, 6);
@@ -126,31 +134,31 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     assert!(engine.launch_ready(&rules, &b));
     assert_eq!(engine.deployed[0].ids, [5, 6]);
     assert_eq!(engine.deployed[1].ids, [7]);
-    engine.run_scripts(
-        &mut b,
-        &rules,
-        p,
-        &mut meta,
-        4,
-        Some(0),
-        &share,
-        &mut powers,
-    );
+    engine.run_scripts(&mut ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    });
     assert!(b.order_idle(5) && b.order_idle(6));
     assert!(matches!(
         engine.deployed[1].route.as_ref().unwrap().phase,
         Phase::Mission(11)
     ));
-    engine.run_scripts(
-        &mut b,
-        &rules,
-        p,
-        &mut meta,
-        4,
-        Some(0),
-        &share,
-        &mut powers,
-    );
+    engine.run_scripts(&mut ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    });
     assert_eq!(
         engine.deployed[0].route.as_ref().unwrap().attack,
         Some((2, 2))
@@ -160,27 +168,27 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     assert!(b.ai_team_attacking(4, 7, 1));
     assert!(b.order_idle(8));
     b.ai_team_stop(4, &[5, 6]);
-    engine.run_scripts(
-        &mut b,
-        &rules,
-        p,
-        &mut meta,
-        4,
-        Some(0),
-        &share,
-        &mut powers,
-    );
+    engine.run_scripts(&mut ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    });
     assert!(engine.deployed[0].route.as_ref().unwrap().success);
-    engine.run_scripts(
-        &mut b,
-        &rules,
-        p,
-        &mut meta,
-        4,
-        Some(0),
-        &share,
-        &mut powers,
-    );
+    engine.run_scripts(&mut ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    });
     assert_eq!(engine.total_team_count(), 1);
     assert_eq!(engine.deployed[0].team, 1);
     assert_eq!(engine.defense_team_count(), 1);
@@ -196,7 +204,7 @@ fn a_recruit_walks_clear_before_its_team_takes_command() {
         let mut teams = TriggerEngine::default();
         teams.bind_teams(&rules, Some("Americans"), 1);
         let pick = teams.tick(100, 1, Default::default(), true).unwrap();
-        teams.request_support(pick, 100, &rules, Some("Americans"), 0, 1, 10, |_, _| true);
+        teams.request_support(pick, 100, &rules, AMERICANS, |_, _| true);
 
         let base = Unit {
             id: 9,
@@ -268,16 +276,16 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
     engine.total_teams = 1;
     engine.launch(p, 3, None, false, &mut vec![(7, 0), (4, 0), (255, 1)]);
     for _ in 0..3 {
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
     }
     assert_eq!(engine.deployed[0].team, 2);
     assert_eq!(engine.deployed[0].ids, [7]);
@@ -287,28 +295,28 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
     ));
     for _ in 0..15 {
         b.tick();
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
     }
     assert_eq!(engine.deployed[0].route.as_ref().unwrap().pc, 0);
-    engine.run_scripts(
-        &mut b,
-        &rules,
-        p,
-        &mut meta,
-        4,
-        Some(0),
-        &share,
-        &mut powers,
-    );
+    engine.run_scripts(&mut ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    });
     assert!(matches!(
         engine.deployed[0].route.as_ref().unwrap().phase,
         Phase::Guard(30)
@@ -376,34 +384,39 @@ fn charged_team_actions_wait_spend_and_reach_the_battle_once() {
         let share = StrategyShare::default();
         let mut engine = TriggerEngine::default();
         engine.launch(&p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
         assert_eq!(engine.deployed[0].route.as_ref().unwrap().pc, 0);
         assert!(b.combat_visuals().is_empty());
         assert!(powers.gift_by_index(4, weapon, true));
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
         assert_eq!(engine.deployed[0].route.as_ref().unwrap().pc, 1);
         assert!(!powers.team_super_gate(4, weapon == 0).ready);
         assert!(powers.team_super_gate(0, weapon == 0).ready);
         let mut next_id = 20;
-        powers.tick(&mut b, &rules, &mut meta, &mut next_id);
+        powers.tick(&mut LiveBattle::new(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+        ));
         if kind == 55 {
             assert!(b.status_invulnerable(5) && b.status_invulnerable(6));
             assert!(!b.status_invulnerable(8));
@@ -420,16 +433,16 @@ fn charged_team_actions_wait_spend_and_reach_the_battle_once() {
                 .collect();
             assert_eq!(blasts, [(false, 2, 4), (true, 17, 4)]);
         }
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
         assert!(engine.deployed[0].route.as_ref().unwrap().success);
     }
 }
@@ -449,16 +462,16 @@ fn unavailable_power_and_missing_destination_never_spend_another_charge() {
     let mut engine = TriggerEngine::default();
     engine.launch(&p, 0, None, false, &mut vec![(5, 0)]);
     for pc in 1..=2 {
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &StrategyShare::default(),
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &StrategyShare::default(),
+        });
         assert_eq!(engine.deployed[0].route.as_ref().unwrap().pc, pc);
     }
     assert!(powers.team_super_gate(4, false).ready && powers.team_super_gate(0, true).ready);
@@ -525,16 +538,16 @@ fn formation_deployment_waits_for_conversion_then_keeps_the_escort() {
     engine.launch(&p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
     let share = StrategyShare::default();
     for _ in 0..120 {
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
         if engine.deployed[0].route.as_ref().unwrap().success {
             break;
         }
@@ -621,30 +634,30 @@ fn facility_handoff_detaches_only_the_accepted_member_and_finishes_in_world() {
         share.ensure(&b, b.tick_count());
         let mut meta = HashMap::new();
         let mut powers = crate::battle::support::Support::default();
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
         assert_eq!(engine.deployed[0].ids, [6], "action {kind}");
         assert!(!b.is_carried(5) && b.bunker_host(5).is_none());
         assert!(b.order_idle(6));
         b.tick();
-        engine.run_scripts(
-            &mut b,
-            &rules,
-            &p,
-            &mut meta,
-            4,
-            Some(0),
-            &share,
-            &mut powers,
-        );
+        engine.run_scripts(&mut ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: &p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        });
         assert!(engine.deployed[0].route.as_ref().unwrap().success);
         for _ in 0..200 {
             if match kind {

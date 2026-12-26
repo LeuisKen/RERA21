@@ -208,44 +208,49 @@ impl BattleSession {
     }
 }
 
+/// The first silo of `side` that can launch, with the centre of its foundation.
+pub(super) fn launch_silo(
+    battle: &Battle,
+    meta: &HashMap<u32, UnitMeta>,
+    side: u8,
+    silos: &HashMap<String, bool>,
+) -> Option<(u32, (i32, i32))> {
+    let silo = battle
+        .units()
+        .iter()
+        .filter(|u| {
+            u.side == side
+                && u.hp > 0
+                && u.kind == KIND_BASE
+                && !battle.is_controlled(u.id)
+                && meta
+                    .get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|name| silos.keys().any(|id| id.eq_ignore_ascii_case(name)))
+        })
+        .min_by_key(|u| u.id)?;
+    let (w, h) = battle.structure_size(silo.id)?;
+    Some((silo.id, (silo.x + w / 2, silo.y + h / 2)))
+}
+
 impl NukeEffect {
-    #[allow(clippy::too_many_arguments)]
+    /// A missile that rises from `silo`, or a payload that falls at once.
     pub(super) fn new(
+        battle: &Battle,
+        rules: &Rules,
         side: u8,
         (x, y): (i32, i32),
         profile: &Arc<MissileRules>,
-        direct: bool,
-        battle: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        silos: &HashMap<String, bool>,
+        silo: Option<(u32, (i32, i32))>,
         intro: u32,
     ) -> Option<Self> {
         rules.warhead(&profile.warhead)?;
-        let (firer, stage) = if direct {
-            // A one-shot grant or scripted strike drops the payload itself.
-            (0, Stage::Fall(Flight::at(battle, (x, y), 100, 20_000)))
-        } else {
-            profile.up.as_ref()?;
-            let silo = battle
-                .units()
-                .iter()
-                .filter(|u| {
-                    u.side == side
-                        && u.hp > 0
-                        && u.kind == KIND_BASE
-                        && !battle.is_controlled(u.id)
-                        && meta
-                            .get(&u.id)
-                            .and_then(|m| m.type_id.as_deref())
-                            .is_some_and(|name| {
-                                silos.keys().any(|id| id.eq_ignore_ascii_case(name))
-                            })
-                })
-                .min_by_key(|u| u.id)?;
-            let (w, h) = battle.structure_size(silo.id)?;
-            let origin = (silo.x + w / 2, silo.y + h / 2);
-            (silo.id, Stage::Rise(Flight::at(battle, origin, 10, 0)))
+        let (firer, stage) = match silo {
+            None => (0, Stage::Fall(Flight::at(battle, (x, y), 100, 20_000))),
+            Some((id, origin)) => {
+                profile.up.as_ref()?;
+                (id, Stage::Rise(Flight::at(battle, origin, 10, 0)))
+            }
         };
         Some(Self {
             side,
@@ -361,6 +366,7 @@ impl NukeEffect {
 mod tests {
     use super::super::{Support, section_index};
     use super::*;
+    use crate::battle::live::LiveBattle;
     use crate::rules::Sections;
     use rera21_sim::battle::{CombatVisualKind, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit};
 
@@ -523,11 +529,16 @@ mod tests {
         support.warhead_intro_ticks = 21;
         support.sync(&b, &meta, true);
         let mut next = 4;
-        support.tick(&mut b, &rules, &mut meta, &mut next);
+        support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert_eq!(support.housing(1, 0), Some((true, None)));
-        assert!(support.activate("SiloStrike", 10, 10, &mut b, &rules, &mut meta, &mut next));
+        assert!(support.activate(
+            "SiloStrike",
+            10,
+            10,
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+        ));
         for visit in 1..=420 {
-            support.tick(&mut b, &rules, &mut meta, &mut next);
+            support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
             let sample = support.powers.nuclear_samples().next();
             match visit {
                 1..=194 => {
@@ -566,7 +577,7 @@ mod tests {
                 PowerPhase::Warhead
             ]
         );
-        support.tick(&mut b, &rules, &mut meta, &mut next);
+        support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert_eq!(b.units()[1].hp, 600);
     }
 
@@ -578,8 +589,13 @@ mod tests {
         let mut support = Support::new(Some(&sections), 0);
         support.sync(&b, &meta, true);
         let mut next = 4;
-        support.tick(&mut b, &rules, &mut meta, &mut next);
-        assert!(!support.activate("SiloStrike", 10, 10, &mut b, &rules, &mut meta, &mut next));
+        support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
+        assert!(!support.activate(
+            "SiloStrike",
+            10,
+            10,
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+        ));
         assert_eq!(b.units()[1].hp, 1200);
         assert!(support.view().unwrap()[0].ready);
         sections.remove("NukePayload");

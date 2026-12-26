@@ -307,7 +307,12 @@ fn construction_counts_duplicates_and_keeps_moving_on_an_inland_map() {
         let job = ai.job.as_mut().unwrap();
         placed.push(job.type_id.clone());
         job.ready = true;
-        ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
+        ai.try_place(&mut LiveBattle::new(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+        ));
         assert!(ai.job.is_none());
         assert!(placed.len() <= 8, "{placed:?}");
     }
@@ -349,7 +354,12 @@ fn shipyard_is_placed_on_open_water_only_and_cannot_produce_land_units() {
     assert!(ai.try_start(&rules, "Dock"));
     ai.job.as_mut().unwrap().ready = true;
     let mut next_id = 3;
-    ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
+    ai.try_place(&mut LiveBattle::new(
+        &mut b,
+        &rules,
+        &mut meta,
+        &mut next_id,
+    ));
     assert!(ai.job.is_none());
     let dock = b.units().iter().find(|u| u.id == 3).unwrap();
     assert_eq!(
@@ -413,7 +423,7 @@ fn a_house_orders_both_team_classes_while_building_and_refunds_only_the_lost_fac
     for id in ["Gen", "School", "Mill", "Plant"] {
         assert!(ai.try_start(&rules, id));
         ai.job.as_mut().unwrap().ready = true;
-        ai.try_place(&mut b, &rules, &mut meta, &mut next);
+        ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert!(ai.job.is_none());
     }
     let before = ai.credits;
@@ -424,7 +434,7 @@ fn a_house_orders_both_team_classes_while_building_and_refunds_only_the_lost_fac
     assert_eq!(ai.credits, before - 600);
     ai.plan_factories(&mut b, &rules, &mut meta, &StrategyShare::default());
     assert_eq!(ai.credits, before - 600);
-    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     for job in ai.mobiles.iter().flatten() {
         assert_eq!(job.remaining, ticks_for(250) - 1);
     }
@@ -460,7 +470,7 @@ fn a_busy_producer_is_asked_again_after_the_placement_delay() {
     for id in ["Gen", "School"] {
         assert!(ai.try_start(&rules, id));
         ai.job.as_mut().unwrap().ready = true;
-        ai.try_place(&mut b, &rules, &mut meta, &mut next);
+        ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert!(ai.job.is_none());
     }
     let order = |ai: &mut Opponent| {
@@ -468,20 +478,20 @@ fn a_busy_producer_is_asked_again_after_the_placement_delay() {
         ai.mobiles[0].as_mut().unwrap().ready = true;
     };
     order(&mut ai);
-    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     assert!(ai.mobiles[0].is_none());
     // The second one is ready while the first is still inside.
     let (credits, first) = (ai.credits, next);
     order(&mut ai);
-    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     for _ in 1..90 {
         assert!(ai.mobiles[0].is_some());
         b.tick();
-        ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+        ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     }
     assert_eq!((next, ai.mobiles[0].is_some()), (first, true));
     b.tick();
-    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     assert_eq!((next, ai.mobiles[0].is_some()), (first + 1, false));
     assert_eq!(ai.credits, credits - 250);
 }
@@ -498,7 +508,7 @@ fn raise(
         return false;
     }
     ai.job.as_mut().unwrap().ready = true;
-    ai.try_place(b, rules, meta, next);
+    ai.try_place(&mut LiveBattle::new(b, rules, meta, next));
     true
 }
 
@@ -615,7 +625,7 @@ fn a_guard_keeps_its_site_and_its_replacement_goes_near_the_centre() {
     let plan = rules.ai_plan.as_ref().unwrap();
     let expected = ai.rim_site(&b, plan, rules.get("Gun").unwrap(), Preference::Center);
     ai.job.as_mut().unwrap().ready = true;
-    ai.try_place(&mut b, &rules, &mut meta, &mut next);
+    ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     assert_eq!(cell_of(&b, &meta, "Gun").map(|(_, x, y)| (x, y)), expected);
 }
 
@@ -728,9 +738,9 @@ fn a_blocked_foundation_is_asked_for_again_until_the_slot_is_dropped() {
     ai.job.as_mut().unwrap().ready = true;
     let mut attempts = Vec::new();
     for tick in 0..200 {
-        ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+        ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         let waiting = ai.job.as_ref().unwrap().retry;
-        ai.try_place(&mut b, &rules, &mut meta, &mut next);
+        ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         if waiting == 0 {
             attempts.push(tick);
         }
@@ -767,7 +777,7 @@ fn a_finished_wall_segment_moves_on_when_a_unit_holds_its_cell() {
                 break;
             }
             ai.job.as_mut().unwrap().ready = true;
-            ai.try_place(&mut b, &rules, &mut meta, &mut next);
+            ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         }
         let mut kept = 0;
         ai.build_plan.slots.retain(|s| {
@@ -800,8 +810,8 @@ fn a_finished_wall_segment_moves_on_when_a_unit_holds_its_cell() {
         let edge = ai.rim_site(&b, plan, fence, Preference::Center).unwrap();
         for _ in 0..=180 {
             assert!(ai.job.is_some());
-            ai.progress_job(&mut b, &rules, &mut meta, &mut next);
-            ai.try_place(&mut b, &rules, &mut meta, &mut next);
+            ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
+            ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         }
         assert!(ai.job.is_none());
         assert_eq!(ring(&ai), planned[1..]);

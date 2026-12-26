@@ -3,6 +3,7 @@ use super::{
     Battle, GRANT_KEY_CAP, HashMap, KIND_BASE, PowerKind, Rules, Support, UnitMeta, entry_value,
     lookup_type, parse_bool, parse_i32_floor, powers,
 };
+use crate::battle::live::LiveBattle;
 use crate::battle::{SkirmishSeat, opponent::difficulty_row};
 use rera21_sim::battle::{KIND_INFANTRY, MOBILITY_LAND};
 
@@ -341,25 +342,25 @@ impl Support {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::battle) fn fire_strategy(
         &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         side: u8,
         level: usize,
         enemy: Option<u8>,
         rally: Option<Cell>,
         powered: bool,
     ) {
+        let rules = live.rules;
         use PowerKind::*;
-        if self.owned.is_empty() || !b.ai_team_active(side) {
+        if self.owned.is_empty() || !live.battle.ai_team_active(side) {
             return;
         }
         let enemy = enemy.filter(|&s| {
-            s != side && b.is_combatant(s) && !b.skirmish_eliminated(s) && !b.orders_allied(side, s)
+            s != side
+                && live.battle.is_combatant(s)
+                && !live.battle.skirmish_eliminated(s)
+                && !live.battle.orders_allied(side, s)
         });
         for idx in 0..self.catalog.len() {
             let Some(c) = self.owned.get(&(side, idx)) else {
@@ -373,35 +374,36 @@ impl Support {
             if (def.is_powered && !powered)
                 || matches!(kind, IronCurtain | ChronoSphere | ChronoWarp)
                 || (!self.gifts.contains_key(&(side, idx))
-                    && super::grant_host(b, meta, &self.building_grants, idx, side).is_none())
+                    && super::grant_host(live.battle, live.meta, &self.building_grants, idx, side)
+                        .is_none())
             {
                 continue;
             }
             let cell = match kind {
                 LightningStorm if self.powers.storm_owner().is_some() => None,
                 MultiMissile | LightningStorm => {
-                    enemy.and_then(|e| self.strategy.strike(b, meta, side, e, level))
+                    enemy.and_then(|e| self.strategy.strike(live.battle, live.meta, side, e, level))
                 }
                 ParaDrop | AmerParaDrop | SpyPlane | PsychicReveal => {
-                    self.strategy.rally(b, side, rally)
+                    self.strategy.rally(live.battle, side, rally)
                 }
                 PsychicDominator if enemy.is_none() || self.powers.dominator_busy() => None,
                 GeneticConverter | PsychicDominator => self.strategy.crowded(
-                    b,
+                    live.battle,
                     rules,
-                    meta,
+                    live.meta,
                     &self.powers,
                     side,
                     kind == GeneticConverter,
                 ),
-                ForceShield => self.strategy.protection(side, b.tick_count()),
+                ForceShield => self.strategy.protection(side, live.battle.tick_count()),
                 IronCurtain | ChronoSphere | ChronoWarp => None,
             };
             if let Some((x, y)) = cell
                 && (x, y) != (0, 0)
-                && b.power_in_bounds(x, y)
+                && live.battle.power_in_bounds(x, y)
             {
-                self.activate_index(side, idx, x, y, b, rules, meta, next_id);
+                self.activate_index(side, idx, x, y, live);
             }
         }
     }
@@ -512,11 +514,11 @@ mod tests {
         assert!(b.begin_buildup_for(4, 2));
         assert!(b.begin_buildup_for(5, 2));
         sw.sync_grid(&b, &meta, |s| s != 0);
-        sw.tick(&mut b, &rules, &mut meta, &mut 8);
+        sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
         assert!(sw.cues.is_empty());
         b.tick();
         sw.sync_grid(&b, &meta, |_| true);
-        sw.tick(&mut b, &rules, &mut meta, &mut 8);
+        sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
         assert_eq!(
             sw.cues,
             [
@@ -528,13 +530,13 @@ mod tests {
         b.tick();
         for _ in 0..3 {
             sw.sync_grid(&b, &meta, |_| true);
-            sw.tick(&mut b, &rules, &mut meta, &mut 8);
+            sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
         }
         assert_eq!(sw.cues, [PowerCue::Detected { list_index: 2 }]);
         sw.cues.clear();
         sw.sync_grid(&b, &meta, |_| false);
         sw.sync_grid(&b, &meta, |_| true);
-        sw.tick(&mut b, &rules, &mut meta, &mut 8);
+        sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
         assert!(sw.cues.is_empty());
     }
     #[test]
@@ -546,17 +548,38 @@ mod tests {
         assert_eq!(sw.strategy.strike(&mut b, &meta, 1, 0, 0), Some((6, 7)));
         assert_eq!(sw.strategy.strike(&mut b, &meta, 1, 0, 1), Some((3, 4)));
         sw.sync_grid(&b, &meta, |s| s != 1);
-        sw.tick(&mut b, &rules, &mut meta, &mut 8);
-        sw.fire_strategy(&mut b, &rules, &mut meta, &mut 8, 1, 0, Some(0), None, true);
+        sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
+        sw.fire_strategy(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8),
+            1,
+            0,
+            Some(0),
+            None,
+            true,
+        );
         assert_eq!(sw.powers.storm_owner(), None);
         sw.sync_grid(&b, &meta, |_| true);
-        sw.tick(&mut b, &rules, &mut meta, &mut 8);
+        sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
         for (s, e) in [(4, Some(1)), (1, None), (1, Some(1))] {
-            sw.fire_strategy(&mut b, &rules, &mut meta, &mut 8, s, 0, e, None, true);
+            sw.fire_strategy(
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8),
+                s,
+                0,
+                e,
+                None,
+                true,
+            );
             assert_eq!(sw.powers.storm_owner(), None);
         }
         assert!(sw.gift_by_index(1, 1, true));
-        sw.fire_strategy(&mut b, &rules, &mut meta, &mut 8, 1, 0, Some(0), None, true);
+        sw.fire_strategy(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8),
+            1,
+            0,
+            Some(0),
+            None,
+            true,
+        );
         assert_eq!(sw.powers.storm_owner(), Some(1));
         assert!(sw.team_super_gate(1, true).ready);
         assert!(!sw.owned[&(1, sw.by_rule[&2])].ready);
@@ -576,13 +599,25 @@ mod tests {
         sw.strategy.alert(&mut b, &meta, (3, 4));
         assert_eq!(sw.strategy.protection(1, 0), None);
         sw.sync_grid(&b, &meta, |_| true);
-        sw.tick(&mut b, &rules, &mut meta, &mut 8);
-        assert!(sw.activate("Weather", 23, 19, &mut b, &rules, &mut meta, &mut 8));
+        sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
+        assert!(sw.activate(
+            "Weather",
+            23,
+            19,
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8)
+        ));
         assert_eq!(sw.strategy.protection(1, 4), Some((22, 19)));
         assert_eq!(sw.strategy.protection(1, 5), None);
         b.tick();
         assert!(sw.gift_by_index(1, 3, true));
-        sw.fire_strategy(&mut b, &rules, &mut meta, &mut 8, 1, 0, Some(0), None, true);
+        sw.fire_strategy(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8),
+            1,
+            0,
+            Some(0),
+            None,
+            true,
+        );
         assert!(!sw.owned.contains_key(&(1, sw.by_rule[&3])));
     }
     #[test]

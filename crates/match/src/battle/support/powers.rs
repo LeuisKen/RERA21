@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::Battle;
 
-use super::super::UnitMeta;
+use super::super::live::LiveBattle;
 use super::chrono::{ChronoEffect, ChronoGlobals};
 use super::strikes::{
     ForceShieldEffect, GeneticEffect, IronCurtainEffect, NukeEffect, PsychicDominatorEffect,
@@ -319,24 +319,22 @@ impl Powers {
     }
 
     /// Advance shields and every running effect. Paradrop flights stay in `flights`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn tick(
         &mut self,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         globals: &PowerGlobals,
         missile_spawn: &HashMap<String, bool>,
         flights: &Flights,
     ) {
-        let tick = battle.tick_count();
+        let rules = live.rules;
+        let tick = live.battle.tick_count();
         self.warped.retain(|w| tick < w.until);
         self.fade.retain(|&(until, side, x, y)| {
             if until > tick {
                 return true;
             }
-            battle.power_visual(side, x, y, rera21_sim::battle::PowerPhase::ShieldFading);
+            live.battle
+                .power_visual(side, x, y, rera21_sim::battle::PowerPhase::ShieldFading);
             false
         });
 
@@ -344,27 +342,27 @@ impl Powers {
         let mut active = core::mem::take(&mut self.active);
         active.retain_mut(|effect| {
             let ended = match effect {
-                Active::Chrono(e) => e.tick(battle, rules, meta, self, missile_spawn),
-                Active::Storm(e) => e.tick(battle, rules, globals, self),
-                Active::Nuke(e) => e.tick(battle, rules),
+                Active::Chrono(e) => e.tick(live.battle, rules, live.meta, self, missile_spawn),
+                Active::Storm(e) => e.tick(live.battle, rules, globals, self),
+                Active::Nuke(e) => e.tick(live.battle, rules),
                 Active::Iron(e) => {
-                    e.run(battle, rules, meta, globals, missile_spawn, self);
+                    e.run(live.battle, rules, live.meta, globals, missile_spawn, self);
                     true
                 }
                 Active::Shield(e) => {
-                    e.run(battle, rules, meta, globals, self);
+                    e.run(live.battle, rules, live.meta, globals, self);
                     true
                 }
-                Active::Dominator(e) => e.tick(battle, rules, meta, globals, self),
+                Active::Dominator(e) => e.tick(live.battle, rules, live.meta, globals, self),
                 Active::Mutate(e) => {
-                    e.run(battle, rules, meta, next_id, globals, self);
+                    e.run(live.battle, rules, globals);
                     true
                 }
                 Active::Reveal(e) => {
-                    e.run(battle, globals, self);
+                    e.run(live.battle, globals, self);
                     true
                 }
-                Active::Spy(e) => e.tick(battle, meta, globals, self, flights),
+                Active::Spy(e) => e.tick(live.battle, live.meta, globals, self, flights),
             };
             !ended
         });
@@ -457,10 +455,7 @@ mod sky_tests {
         for tick in 1..=426 {
             battle.tick();
             powers.tick(
-                &mut battle,
-                &rules,
-                &mut meta,
-                &mut next,
+                &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next),
                 &globals,
                 &HashMap::new(),
                 &Flights::default(),
@@ -478,7 +473,10 @@ mod sky_tests {
 
     #[test]
     fn dominator_outranks_manifesting_storm() {
-        let weather = WeatherGlobals::parse(Some(0), Some(40), None, None, None, None, None, "");
+        let weather = WeatherGlobals::read(&[
+            ("LightningDeferment".into(), "0".into()),
+            ("LightningStormDuration".into(), "40".into()),
+        ]);
         let mut powers = Powers::default();
         powers.add_storm(LightningEffect::new(1, 3, 3, &weather), 1);
         let blocked = vec![false; 16];
@@ -490,10 +488,7 @@ mod sky_tests {
         let mut next_id = 10u32;
         // First tick: deferment 0 → manifest.
         powers.tick(
-            &mut battle,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
             &globals,
             &HashMap::new(),
             &Flights::default(),

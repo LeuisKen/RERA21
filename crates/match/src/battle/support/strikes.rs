@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, PowerPhase};
 
+use super::super::live::LiveBattle;
 use super::super::{UnitMeta, sight_contributor};
 use super::flights::{Flights, abort_plane, pass_profile, spawn_plane};
 use super::powers::{CAPTURE_BAND_COUNTS, CELL_3X3, PowerGlobals, Powers, capture_rank};
@@ -241,15 +242,7 @@ impl GeneticEffect {
         Self { side, x, y }
     }
 
-    pub(super) fn run(
-        &self,
-        battle: &mut Battle,
-        rules: &Rules,
-        _meta: &mut HashMap<u32, UnitMeta>,
-        _next_id: &mut u32,
-        globals: &PowerGlobals,
-        _powers: &mut Powers,
-    ) {
+    pub(super) fn run(&self, battle: &mut Battle, rules: &Rules, globals: &PowerGlobals) {
         let g = &globals.strike;
         battle.power_visual(
             self.side,
@@ -541,29 +534,27 @@ impl SpyPlaneEffect {
     pub(super) fn launch(
         side: u8,
         (x, y): (i32, i32),
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         flights: &Flights,
     ) -> Option<Self> {
+        let rules = live.rules;
         let techno = rules.get(SPY_PLANE_TYPE)?;
         let camera = techno.primary.as_ref()?;
         let profile = pass_profile(rules, techno);
         if techno.mobility != MOBILITY_FLY
             || profile.speed == 0
-            || !battle.power_in_bounds(x, y)
-            || !battle.cell_playable(x, y)
+            || !live.battle.power_in_bounds(x, y)
+            || !live.battle.cell_playable(x, y)
             || camera.range_256 <= 0
             || camera.damage < 0
         {
             return None;
         }
-        let report = battle.allocate_unit_report();
-        let from = flights.edge(battle, side);
-        let plane = spawn_plane(battle, rules, meta, next_id, &techno.id, side, from, report)?;
-        if !battle.start_airlift(plane, None, (x, y), profile) {
-            abort_plane(battle, meta, plane);
+        let report = live.battle.allocate_unit_report();
+        let from = flights.edge(live.battle, side);
+        let plane = spawn_plane(live, &techno.id, side, from, report)?;
+        if !live.battle.start_airlift(plane, None, (x, y), profile) {
+            abort_plane(live.battle, live.meta, plane);
             return None;
         }
         Some(Self {
@@ -571,7 +562,7 @@ impl SpyPlaneEffect {
             x,
             y,
             plane,
-            next_visit: battle.tick_count().saturating_add(1),
+            next_visit: live.battle.tick_count().saturating_add(1),
             range: camera.range_256,
             radius: camera.damage,
             leaving: false,

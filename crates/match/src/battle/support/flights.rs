@@ -5,6 +5,7 @@ mod campaign;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use super::super::live::LiveBattle;
 use super::super::{UnitMeta, advance_next_id, configure_techno};
 use crate::rules::{ParadropEntry as CargoGroup, Rules};
 use rera21_sim::battle::{AirliftStage, Battle, FixedWingProfile, MOBILITY_FLY, Unit};
@@ -202,6 +203,24 @@ struct Flight {
     right: bool,
 }
 
+/// One transport aircraft with a load for one drop zone.
+struct DropRun<'a> {
+    side: u8,
+    /// Building that granted the drop. It has to stand until the aircraft starts.
+    host: Option<u32>,
+    /// Entry cell that a mission names. Without one, the aircraft enters at an edge.
+    origin: Option<(i32, i32)>,
+    /// Edge of the house, when it differs from the edge of its side.
+    house_edge: Option<Edge>,
+    target: (i32, i32),
+    aircraft: &'a str,
+    profile: FixedWingProfile,
+    /// Passengers on board, including those that follow `cargo`.
+    total: u32,
+    /// The first group that leaves the aircraft.
+    cargo: CargoGroup,
+}
+
 impl Flights {
     pub(super) fn configure(&mut self, req: &super::super::StartRequest) {
         let Some(map) = req.scenario.as_ref() else {
@@ -263,49 +282,33 @@ impl Flights {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn launch(
         &mut self,
         host: u32,
         target: (i32, i32),
         infantry: &[CargoGroup],
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
     ) -> bool {
-        let Some(side) = unit_side(battle, host) else {
+        let Some(side) = unit_side(live.battle, host) else {
             return false;
         };
-        self.launch_for(
-            side,
-            Some(host),
-            target,
-            infantry,
-            battle,
-            rules,
-            meta,
-            next_id,
-        )
+        self.launch_for(side, Some(host), target, infantry, live)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_for(
         &mut self,
         side: u8,
         host: Option<u32>,
         target: (i32, i32),
         infantry: &[CargoGroup],
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
     ) -> bool {
-        if !(0..battle.map_width()).contains(&target.0)
-            || !(0..battle.map_height()).contains(&target.1)
-            || !battle.cell_playable(target.0, target.1)
-            || host.is_some_and(|h| !host_usable(battle, h))
-            || !has_nearby_drop_cell(battle, target)
+        let rules = live.rules;
+        if !(0..live.battle.map_width()).contains(&target.0)
+            || !(0..live.battle.map_height()).contains(&target.1)
+            || !live.battle.cell_playable(target.0, target.1)
+            || host.is_some_and(|h| !host_usable(live.battle, h))
+            || !has_nearby_drop_cell(live.battle, target)
         {
             return false;
         }
@@ -321,60 +324,47 @@ impl Flights {
         }
         let first = self.active.len();
         for cargo in filter_cargo(rules, infantry) {
-            let _ = self.start_run(
+            let run = DropRun {
                 side,
                 host,
-                None,
-                None,
+                origin: None,
+                house_edge: None,
                 target,
                 aircraft,
                 profile,
-                cargo.count,
+                total: cargo.count,
                 cargo,
-                battle,
-                rules,
-                meta,
-                next_id,
-            );
+            };
+            let _ = self.start_run(live, run);
         }
         self.active.len() != first
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_run(
-        &mut self,
-        side: u8,
-        host: Option<u32>,
-        origin: Option<(i32, i32)>,
-        house_edge: Option<Edge>,
-        target: (i32, i32),
-        aircraft: &str,
-        profile: FixedWingProfile,
-        total: u32,
-        cargo: CargoGroup,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-    ) -> Option<u32> {
-        let report = battle.allocate_unit_report();
-        let edge = house_edge
-            .or_else(|| self.edges.get(&side).copied())
+    fn start_run(&mut self, live: &mut LiveBattle<'_>, run: DropRun<'_>) -> Option<u32> {
+        let report = live.battle.allocate_unit_report();
+        let edge = run
+            .house_edge
+            .or_else(|| self.edges.get(&run.side).copied())
             .unwrap_or_default();
-        let at = origin.unwrap_or_else(|| self.entry_cell(battle, edge));
-        let plane = spawn_plane(battle, rules, meta, next_id, aircraft, side, at, report)?;
-        if !battle.start_airlift(plane, host, target, profile) {
-            abort_plane(battle, meta, plane);
+        let at = run
+            .origin
+            .unwrap_or_else(|| self.entry_cell(live.battle, edge));
+        let plane = spawn_plane(live, run.aircraft, run.side, at, report)?;
+        if !live
+            .battle
+            .start_airlift(plane, run.host, run.target, run.profile)
+        {
+            abort_plane(live.battle, live.meta, plane);
             return None;
         }
         self.active.push(Flight {
             plane,
-            side,
+            side: run.side,
             edge,
-            target,
-            reports: battle.board_airlift(total),
-            cargo,
-            visit: battle.tick_count().saturating_add(1),
+            target: run.target,
+            reports: live.battle.board_airlift(run.total),
+            cargo: run.cargo,
+            visit: live.battle.tick_count().saturating_add(1),
             right: false,
         });
         Some(plane)
@@ -405,30 +395,25 @@ impl Flights {
         (!rows.is_empty()).then(|| rows.into_boxed_slice())
     }
 
-    pub(super) fn tick(
-        &mut self,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-    ) {
+    pub(super) fn tick(&mut self, live: &mut LiveBattle<'_>) {
+        let rules = live.rules;
         if self.active.is_empty() && self.descents.is_empty() {
             return;
         }
-        let tick = battle.tick_count();
+        let tick = live.battle.tick_count();
         let mut index = 0;
         while index < self.active.len() {
             let f = &self.active[index];
             let id = f.plane;
-            if !unit_alive(battle, id)
-                || battle.is_controlled(id)
-                || battle.is_crashing(id)
-                || battle.airlift_position(id, None).is_none()
+            if !unit_alive(live.battle, id)
+                || live.battle.is_controlled(id)
+                || live.battle.is_crashing(id)
+                || live.battle.airlift_position(id, None).is_none()
             {
                 // Releases append in activation order and retention is stable.
                 // Only a proven adjacent visit can be displaced. A later
                 // release from this same flight is not necessarily next.
-                if let Some(next) = battle.displaced_airlift_visit(id)
+                if let Some(next) = live.battle.displaced_airlift_visit(id)
                     && let Ok(i) = self.descents.binary_search_by_key(&next, |d| d.activation)
                 {
                     let d = &mut self.descents[i];
@@ -437,9 +422,9 @@ impl Flights {
                         d.end = d.end.saturating_add(1);
                     }
                 }
-                if !battle.is_crashing(id) {
-                    battle.dock_sorties(&[id]);
-                    meta.remove(&id);
+                if !live.battle.is_crashing(id) {
+                    live.battle.dock_sorties(&[id]);
+                    live.meta.remove(&id);
                 }
                 if let Some(team) = self.teams.get_mut(&id) {
                     team.closed = true;
@@ -447,21 +432,21 @@ impl Flights {
                 self.active.remove(index);
                 continue;
             }
-            let stage = battle.airlift_stage(id);
+            let stage = live.battle.airlift_stage(id);
             if stage != Some(AirliftStage::Departing) && tick >= f.visit {
                 if stage == Some(AirliftStage::Handoff) {
-                    let exit = self.entry_cell(battle, f.edge);
-                    battle.leave_airlift(id, exit);
+                    let exit = self.entry_cell(live.battle, f.edge);
+                    live.battle.leave_airlift(id, exit);
                 } else if f.cargo.count == 0 {
-                    battle.finish_airlift_pass(id);
+                    live.battle.finish_airlift_pass(id);
                     self.active[index].visit = tick.saturating_add(1);
                 } else {
                     let f = &mut self.active[index];
-                    let centre @ [x, y, _] = battle.airlift_position(id, None).unwrap();
+                    let centre @ [x, y, _] = live.battle.airlift_position(id, None).unwrap();
                     let near =
                         in_drop_range((x, y), f.target, rules.general.paradrop.radius_leptons);
                     let delay = if stage == Some(AirliftStage::Releasing) && near {
-                        if let Some(drop) = release(battle, rules, meta, next_id, f, tick, centre) {
+                        if let Some(drop) = release(live, f, tick, centre) {
                             f.cargo.count -= 1;
                             if let Some(team) = self.teams.get_mut(&id) {
                                 team.released(drop.id, &mut f.cargo);
@@ -471,10 +456,10 @@ impl Flights {
                         }
                         DROP_INTERVAL
                     } else if near {
-                        battle.set_airlift_release(id, true);
+                        live.battle.set_airlift_release(id, true);
                         1
                     } else {
-                        battle.set_airlift_release(id, false);
+                        live.battle.set_airlift_release(id, false);
                         APPROACH_INTERVAL
                     };
                     f.visit = tick.saturating_add(delay);
@@ -485,7 +470,7 @@ impl Flights {
         // Iterate the active drops, never the whole roster. A killed
         // passenger disappears on this visit, even before its landing time.
         self.descents.retain(|d| {
-            let falling = battle.advance_paratrooper(d.id, d.altitude(tick));
+            let falling = live.battle.advance_paratrooper(d.id, d.altitude(tick));
             if !falling && let Some(team) = self.teams.get_mut(&d.source.0) {
                 team.finish_descent(d.id);
             }
@@ -504,33 +489,32 @@ fn in_drop_range(plane: (i32, i32), target: (i32, i32), radius: u32) -> bool {
 }
 
 fn release(
-    battle: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     f: &mut Flight,
     tick: u32,
     centre: [i32; 3],
 ) -> Option<DescentView> {
-    let [wx, wy, height] = battle.airlift_position(f.plane, Some(f.right))?;
+    let rules = live.rules;
+    let [wx, wy, height] = live.battle.airlift_position(f.plane, Some(f.right))?;
     let p = ((wx + 128).div_euclid(256), (wy + 128).div_euclid(256));
     // The door fixes the cell. A blocked outlet keeps this passenger aboard
     // until the next release visit, when the aircraft has moved on.
     let (x, y) = p;
     let techno = rules.get(&f.cargo.infantry)?;
-    if !battle.cell_playable(x, y)
-        || !battle.spawn_cell_open(x, y, techno.mobility)
-        || !ensure_next_id(battle, meta, next_id)
+    if !live.battle.cell_playable(x, y)
+        || !live.battle.spawn_cell_open(x, y, techno.mobility)
+        || !ensure_next_id(live.battle, live.meta, live.next_id)
     {
         return None;
     }
     let spot = if techno.kind == KIND_INFANTRY {
-        battle.airlift_spot(x, y, (wx - x * 256, wy - y * 256))?
+        live.battle
+            .airlift_spot(x, y, (wx - x * 256, wy - y * 256))?
     } else {
         0
     };
     let height = height.max(0) as u32;
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
@@ -540,7 +524,7 @@ fn release(
         hp,
         kind: techno.kind,
     };
-    let activation = battle.release_paratrooper(
+    let activation = live.battle.release_paratrooper(
         unit,
         techno.mobility,
         spot,
@@ -548,8 +532,8 @@ fn release(
         rules.considered_aircraft(techno.index),
         &mut f.reports,
     )?;
-    *next_id += 1;
-    meta.insert(
+    *live.next_id += 1;
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -557,7 +541,7 @@ fn release(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(battle, id, techno);
+    let _ = configure_techno(live.battle, id, techno);
     let fall_speed = rules.general.paradrop.fall_speed;
     let end = tick.saturating_add(DescentView::landing_delay(height, fall_speed));
     Some(DescentView {
@@ -651,23 +635,21 @@ pub(super) fn pass_profile(rules: &Rules, techno: &crate::rules::Techno) -> Fixe
 }
 
 pub(super) fn spawn_plane(
-    battle: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     aircraft: &str,
     side: u8,
     at: (i32, i32),
     report: u16,
 ) -> Option<u32> {
+    let rules = live.rules;
     let techno = rules.get(aircraft)?;
     if techno.mobility != MOBILITY_FLY {
         return None;
     }
-    if !ensure_next_id(battle, meta, next_id) {
+    if !ensure_next_id(live.battle, live.meta, live.next_id) {
         return None;
     }
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
@@ -677,10 +659,10 @@ pub(super) fn spawn_plane(
         hp,
         kind: techno.kind.min(2),
     };
-    if !battle.place_airlift(unit, report) {
+    if !live.battle.place_airlift(unit, report) {
         return None;
     }
-    meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -688,8 +670,8 @@ pub(super) fn spawn_plane(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(battle, id, techno);
-    *next_id = next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    *live.next_id = live.next_id.saturating_add(1);
     Some(id)
 }
 
@@ -841,10 +823,7 @@ mod tests {
             1,
             (8, 8),
             &["E1".into()],
-            &mut battle,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
         ));
         assert!(flights.active.is_empty());
         assert_eq!(battle.units().len(), before);
@@ -861,10 +840,7 @@ mod tests {
             1,
             (8, 8),
             &["PDPLANE".into(), "MISSING".into()],
-            &mut battle,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
         ));
         assert!(flights.active.is_empty());
         assert_eq!(battle.units().len(), before);
@@ -913,10 +889,7 @@ mod tests {
             1,
             (8, 8),
             &["E1".into()],
-            &mut battle,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
         ));
         assert!(flights.active.is_empty());
         assert_eq!(battle.units().len(), before);
@@ -943,10 +916,7 @@ mod tests {
             1,
             (10, 10),
             &["E1".into()],
-            &mut battle,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
         ));
         assert_eq!(flights.active.len(), 1);
     }
@@ -956,7 +926,12 @@ mod tests {
         let rules = paradrop_rules();
         let (mut b, mut meta, mut next) = battle_host();
         let mut flights = Flights::default();
-        assert!(flights.launch(1, (8, 8), &[team(2)], &mut b, &rules, &mut meta, &mut next));
+        assert!(flights.launch(
+            1,
+            (8, 8),
+            &[team(2)],
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+        ));
         let plane = flights.active[0].plane;
         let outlet = |b: &Battle| {
             let [x, y, _] = b.airlift_position(plane, Some(false)).unwrap();
@@ -964,7 +939,7 @@ mod tests {
         };
         for _ in 0..300 {
             b.tick();
-            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
             if b.airlift_stage(plane) == Some(AirliftStage::Releasing) {
                 break;
             }
@@ -983,7 +958,7 @@ mod tests {
         };
         assert!(b.reinforce_exact(obstacle, 0));
         assert!(b.reserve_structure(next, 1, 1));
-        flights.tick(&mut b, &rules, &mut meta, &mut next);
+        flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert!(flights.descents.is_empty());
         assert_eq!(flights.active[0].cargo.count, 2);
         assert!(!flights.active[0].right);
@@ -992,12 +967,12 @@ mod tests {
         next += 1;
         for _ in 1..DROP_INTERVAL {
             b.tick();
-            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
             assert!(flights.descents.is_empty());
         }
         b.tick();
         let expected = outlet(&b);
-        flights.tick(&mut b, &rules, &mut meta, &mut next);
+        flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert_eq!(flights.descents.len(), 1);
         let d = &flights.descents[0];
         assert_eq!(d.start, blocked_tick + DROP_INTERVAL);
@@ -1174,10 +1149,7 @@ mod tests {
             1,
             (8, 8),
             &[team(8), "E2".into()],
-            &mut b,
-            &rules,
-            &mut meta,
-            &mut next
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
         ));
         assert_eq!(flights.active.len(), 2);
         assert_eq!(flights.active[0].cargo.count, 8);
@@ -1214,10 +1186,7 @@ mod tests {
             None,
             (8, 8),
             &[team(6)],
-            &mut b,
-            &rules,
-            &mut meta,
-            &mut next
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
         ));
         let plane = flights.active[0].plane;
         assert_eq!(unit_pos(&b, plane).unwrap().0, 15);
@@ -1232,7 +1201,12 @@ mod tests {
             let (mut b, mut meta, mut next) = battle_host();
             b.start_object_visits(&[]);
             let mut flights = Flights::default();
-            assert!(flights.launch(1, (8, 8), &[team(3)], &mut b, &rules, &mut meta, &mut next));
+            assert!(flights.launch(
+                1,
+                (8, 8),
+                &[team(3)],
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+            ));
             if between {
                 let other = Unit {
                     id: next,
@@ -1247,7 +1221,7 @@ mod tests {
             }
             for _ in 0..500 {
                 b.tick();
-                flights.tick(&mut b, &rules, &mut meta, &mut next);
+                flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
                 if flights.active.is_empty() {
                     break;
                 }
@@ -1281,10 +1255,7 @@ mod tests {
                 1,
                 (8, 8),
                 &[team(count)],
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
             ));
             let plane = flights.active[0].plane;
             let mut releases = Vec::new();
@@ -1292,7 +1263,7 @@ mod tests {
             let mut moved = false;
             for _ in 0..700 {
                 b.tick();
-                flights.tick(&mut b, &rules, &mut meta, &mut next);
+                flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
                 for drop in flights
                     .descents
                     .iter()
@@ -1325,10 +1296,15 @@ mod tests {
         let rules = paradrop_rules();
         let (mut b, mut meta, mut next) = battle_host();
         let mut flights = Flights::default();
-        assert!(flights.launch(1, (8, 8), &[team(1)], &mut b, &rules, &mut meta, &mut next));
+        assert!(flights.launch(
+            1,
+            (8, 8),
+            &[team(1)],
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+        ));
         for _ in 0..300 {
             b.tick();
-            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
             if !flights.descents.is_empty() {
                 break;
             }
@@ -1339,11 +1315,11 @@ mod tests {
         assert_eq!(meta[&first.id].type_id.as_deref(), Some("E1"));
         b.scenario_destroy(&[first.id]);
         b.tick();
-        flights.tick(&mut b, &rules, &mut meta, &mut next);
+        flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         assert!(flights.descents.is_empty());
         while b.tick_count() <= first.end {
             b.tick();
-            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         }
         assert!(!unit_alive(&b, first.id));
         assert!(b.units().iter().all(|u| u.kind != KIND_INFANTRY));
@@ -1354,11 +1330,16 @@ mod tests {
         let rules = paradrop_rules();
         let (mut b, mut meta, mut next) = battle_host();
         let mut flights = Flights::default();
-        assert!(flights.launch(1, (8, 8), &[team(8)], &mut b, &rules, &mut meta, &mut next));
+        assert!(flights.launch(
+            1,
+            (8, 8),
+            &[team(8)],
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+        ));
         let plane = flights.active[0].plane;
         for _ in 0..300 {
             b.tick();
-            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
             if !flights.descents.is_empty() {
                 break;
             }
@@ -1368,7 +1349,7 @@ mod tests {
         b.scenario_destroy(&[plane]);
         while b.tick_count() <= first.end {
             b.tick();
-            flights.tick(&mut b, &rules, &mut meta, &mut next);
+            flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         }
         assert_eq!(
             b.units().iter().filter(|u| u.kind == KIND_INFANTRY).count(),

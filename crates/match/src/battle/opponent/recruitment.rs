@@ -1,5 +1,6 @@
 //! Observations used only when a house has an opportunity to form a team.
 
+use super::triggers::TeamOwner;
 use super::{Battle, Opponent, Rules, SIDE_NEUTRAL, StrategyShare, TriggerObs, UnitMeta};
 use super::{P_AIR, P_INFANTRY, P_SHIP, P_WAR, Techno, product_primary_slot};
 use super::{legal_produce_with, meets_prerequisites, techno_armed};
@@ -243,10 +244,12 @@ impl Opponent {
                 slot,
                 tick,
                 rules,
-                self.country.as_deref(),
-                self.faction,
-                self.level,
-                self.kit.max_tech,
+                TeamOwner {
+                    country: self.country.as_deref(),
+                    faction: self.faction,
+                    level: self.level,
+                    max_tech: self.kit.max_tech,
+                },
                 |t, count| {
                     rules.meets_stolen_tech(t, self.stolen_mask)
                         && rules.ai_plan.as_ref().is_some_and(|plan| {

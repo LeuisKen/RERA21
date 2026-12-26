@@ -28,6 +28,7 @@ use super::factory::{
     FreeCredit, deliver_free_unit, free_unit_for, live_unit, meets_prerequisites,
     sweep_pending_free, techno_foundation, ticks_for,
 };
+use super::live::LiveBattle;
 use super::{Battle, Rules, Techno, Unit, UnitMeta, advance_next_id, configure_techno};
 
 use self::defense::{
@@ -46,7 +47,9 @@ use self::threat::ThreatState;
 /// Session-reused multi-seat strategy scratch (bases + roster + faction hits).
 /// Re-exported so `battle::BattleSession` can own one instance per match.
 pub(in crate::battle) use self::threat::StrategyShare;
-use self::triggers::{DEFAULT_ASSAULT_INF, DEFAULT_ASSAULT_VEH, TriggerEngine, TriggerObs};
+use self::triggers::{
+    DEFAULT_ASSAULT_INF, DEFAULT_ASSAULT_VEH, ScriptContext, TriggerEngine, TriggerObs,
+};
 
 const SIDE_ENEMY: u8 = 1;
 const SIDE_NEUTRAL: u8 = 3;
@@ -280,10 +283,7 @@ impl Opponent {
         let mut share = StrategyShare::default();
         Self::prepare_strategy_share(&mut share, b);
         self.tick_with_share(
-            b,
-            rules,
-            meta,
-            next_id,
+            &mut LiveBattle::new(b, rules, meta, next_id),
             income,
             &share,
             &mut super::support::Support::default(),
@@ -294,17 +294,15 @@ impl Opponent {
     /// unload this frame. All seats of a frame read the same `share`.
     pub(super) fn tick_with_share(
         &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         income: u32,
         share: &StrategyShare,
         powers: &mut super::support::Support,
     ) {
-        self.settle_base(b, rules, meta);
-        self.act(b, rules, meta, next_id, income, share, powers);
-        self.settle_base(b, rules, meta);
+        let rules = live.rules;
+        self.settle_base(live.battle, rules, live.meta);
+        self.act(live, income, share, powers);
+        self.settle_base(live.battle, rules, live.meta);
     }
 
     /// Follow the last change to the buildings of this house.
@@ -316,17 +314,14 @@ impl Opponent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // the shared match context of one step
     fn act(
         &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         income: u32,
         share: &StrategyShare,
         powers: &mut super::support::Support,
     ) {
+        let rules = live.rules;
         debug_assert!(
             seat_in_range(self.side),
             "opponent side out of skirmish table: {}",
@@ -339,29 +334,26 @@ impl Opponent {
         self.credits = self.credits.saturating_add(income);
         // FreeUnit after battle.tick (session) or same-frame place with zero buildup.
         // Session path may have already swept via [`Self::sweep_pending_into`]; empty is a no-op.
-        self.deliver_pending_free(b, rules, meta, next_id);
-        self.guard_job(b, rules, meta);
-        self.progress_job(b, rules, meta, next_id);
+        self.deliver_pending_free(live);
+        self.guard_job(live.battle, rules, live.meta);
+        self.progress_job(live);
         if self.job.as_ref().is_some_and(|j| j.ready) {
-            self.try_place(b, rules, meta, next_id);
+            self.try_place(live);
         }
         // Damage packets → anger / building-attack latch (faction bucket; timely).
-        self.triggers.settle_responses(b, self.side);
-        self.apply_combat_wounds_from(b, rules, meta, share);
-        if self.advance_threat_with(b, share) {
-            self.refresh(b, rules, meta);
+        self.triggers.settle_responses(live.battle, self.side);
+        self.apply_combat_wounds_from(live.battle, rules, live.meta, share);
+        if self.advance_threat_with(live.battle, share) {
+            self.refresh(live.battle, rules, live.meta);
             // Ownership refresh may move the yard — prefer shared index, else one side.
             self.threat.sync_base_from(&share.bases, self.side);
             if !self.threat.has_base() {
-                self.threat.rebuild_base(b, self.side);
+                self.threat.rebuild_base(live.battle, self.side);
             }
             let enemy = self.threat.enemy();
             let rally = share.bases.cell(enemy.unwrap_or(self.side));
             powers.fire_strategy(
-                b,
-                rules,
-                meta,
-                next_id,
+                live,
                 self.side,
                 difficulty_row(self.level),
                 enemy,
@@ -373,45 +365,45 @@ impl Opponent {
                 || self.has_factory(rules, FACTORY_UNIT);
             if self
                 .strategy
-                .advance_emergency(self.credits, b.tick_count(), has_factory)
+                .advance_emergency(self.credits, live.battle.tick_count(), has_factory)
             {
                 // Fire-sale then hunt with whatever combatants remain.
                 self.triggers.record_outcome(false);
-                self.liquidate_buildings(b, rules, meta);
-                self.issue_attack(b, rules, meta, share);
-            } else if !self.economy_viable(b, rules, meta)
-                && self.recover_economy_sales(b, rules, meta)
+                self.liquidate_buildings(live.battle, rules, live.meta);
+                self.issue_attack(live.battle, rules, live.meta, share);
+            } else if !self.economy_viable(live.battle, rules, live.meta)
+                && self.recover_economy_sales(live.battle, rules, live.meta)
             {
-                self.issue_attack(b, rules, meta, share);
+                self.issue_attack(live.battle, rules, live.meta, share);
             }
-            self.finish_strategy(b);
+            self.finish_strategy(live.battle);
         }
         if self.strategy.emergency.liquidating() {
             return;
         }
-        if b.skirmish_configured() {
+        if live.battle.skirmish_configured() {
             // Real battle clock only — do not advance a local counter past the gate.
-            if b.tick_count() % SKIRMISH_PLAN_MOD == 0 {
-                self.plan(b, rules, meta, share);
+            if live.battle.tick_count() % SKIRMISH_PLAN_MOD == 0 {
+                self.plan(live.battle, rules, live.meta, share);
             }
         } else {
             self.ticks_since_plan = self.ticks_since_plan.saturating_add(1);
             if self.ticks_since_plan >= PLAN_INTERVAL {
                 self.ticks_since_plan = 0;
-                self.plan(b, rules, meta, share);
+                self.plan(live.battle, rules, live.meta, share);
             }
         }
         if let Some(plan) = rules.ai_plan.as_ref() {
-            self.triggers.run_scripts(
-                b,
+            self.triggers.run_scripts(&mut ScriptContext {
+                b: live.battle,
                 rules,
-                &plan.programs,
-                meta,
-                self.side,
-                self.threat.enemy(),
-                share,
+                programs: &plan.programs,
+                meta: live.meta,
                 powers,
-            );
+                side: self.side,
+                enemy: self.threat.enemy(),
+                share,
+            });
         }
     }
 
@@ -420,16 +412,13 @@ impl Opponent {
     /// A→B transfer or when the original seat is skipped as defeated).
     pub(super) fn sweep_pending_into(
         &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         mut credit: FreeCredit<'_>,
     ) {
         if self.pending_free.is_empty() {
             return;
         }
-        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
+        sweep_pending_free(&mut self.pending_free, live, &mut credit);
     }
 }
 
@@ -751,28 +740,22 @@ impl Opponent {
         self.low_power_skip = false;
     }
 
-    fn deliver_mobile(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        mut finished: Job,
-    ) {
-        match spawn_mobile(
-            b,
-            rules,
-            meta,
-            next_id,
-            &finished,
-            self.side,
-            self.base,
-            &mut self.doorway_births,
-            &mut self.ship_launch,
-        ) {
+    fn deliver_mobile(&mut self, live: &mut LiveBattle<'_>, mut finished: Job) {
+        let rules = live.rules;
+        let product = rules.get(&finished.type_id);
+        let released = product.ok_or("invalid_type").and_then(|product| {
+            super::factory::release_computer_product(
+                live,
+                product,
+                self.side,
+                self.base,
+                &mut self.doorway_births,
+                &mut self.ship_launch,
+            )
+        });
+        match released {
             Ok(id) => {
-                b.score_production(self.side, finished.kind);
-                let product = rules.get(&finished.type_id);
+                live.battle.score_production(self.side, finished.kind);
                 let harvester = product.is_some_and(|t| t.harvester);
                 match finished.kind {
                     KIND_INFANTRY => self.produced_inf = self.produced_inf.saturating_add(1),
@@ -782,11 +765,17 @@ impl Opponent {
                     _ => {}
                 }
                 if let Some(product) = product {
-                    super::factory::promote_if_veteran(b, rules, product, id, self.veteran_mask);
+                    super::factory::promote_if_veteran(
+                        live.battle,
+                        rules,
+                        product,
+                        id,
+                        self.veteran_mask,
+                    );
                 }
                 self.triggers
                     .accept_delivery(&finished.type_id, harvester, id);
-                self.note_production_exit(b, rules, false);
+                self.note_production_exit(live.battle, rules, false);
             }
             Err("cannot_place" | super::factory::EXIT_BUSY) => {
                 // A passing obstacle. The product waits before the next attempt.
@@ -808,13 +797,8 @@ impl Opponent {
         self.low_power_skip = false;
     }
 
-    fn try_place(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-    ) {
+    fn try_place(&mut self, live: &mut LiveBattle<'_>) {
+        let rules = live.rules;
         let Some(job) = self.job.as_ref() else {
             return;
         };
@@ -828,40 +812,46 @@ impl Opponent {
             return;
         };
         let (x, y) = if techno.water_bound {
-            let Some(site) = self.claim_dock(b, rules, meta, techno) else {
+            let Some(site) = self.claim_dock(live.battle, rules, live.meta, techno) else {
                 return;
             };
             site
         } else if let Some(plan) = &rules.ai_plan {
-            let Some(site) = self.claim_site(b, rules, plan, techno) else {
+            let Some(site) = self.claim_site(live.battle, rules, plan, techno) else {
                 return;
             };
             site
         } else {
-            let Some(site) =
-                sites::find_site(b, meta, w, h, self.side, self.ai_clock, &mut self.site_miss)
-            else {
+            let Some(site) = sites::find_site(
+                live.battle,
+                live.meta,
+                w,
+                h,
+                self.side,
+                self.ai_clock,
+                &mut self.site_miss,
+            ) else {
                 return;
             };
             site
         };
         if let Some(wall) = rules.wall_material(techno) {
-            if b.build_wall(wall, self.side, x, y) {
-                b.score_production(self.side, techno.kind);
+            if live.battle.build_wall(wall, self.side, x, y) {
+                live.battle.score_production(self.side, techno.kind);
                 self.fill_slot(true);
                 self.job = None;
                 self.low_power_skip = false;
-                self.note_production_exit(b, rules, true);
-                self.refresh(b, rules, meta);
+                self.note_production_exit(live.battle, rules, true);
+                self.refresh(live.battle, rules, live.meta);
             } else if rules.ai_plan.is_some() {
                 self.give_up_site(true);
             }
             return;
         }
-        if !advance_next_id(b, meta, next_id) {
+        if !advance_next_id(live.battle, live.meta, live.next_id) {
             return;
         }
-        let id = *next_id;
+        let id = *live.next_id;
         let hp = techno.strength.max(1);
         let unit = Unit {
             id,
@@ -871,20 +861,20 @@ impl Opponent {
             hp,
             kind: KIND_BUILDING,
         };
-        if !b.reinforce_as(unit, u8::from(techno.water_bound)) {
+        if !live.battle.reinforce_as(unit, u8::from(techno.water_bound)) {
             return;
         }
-        let placed = b.units().iter().find(|u| u.id == id);
+        let placed = live.battle.units().iter().find(|u| u.id == id);
         if placed.map(|u| u.x != x || u.y != y).unwrap_or(true) {
             // Enemy structures cannot use remove_structure; leave orphan only if spiral drifts
             // (should not happen after can_place). Drop the job refund path via meta-less unit
             // is avoided by requiring exact anchor — keep job ready for another site.
             return;
         }
-        if !b.reserve_structure(id, w, h) {
+        if !live.battle.reserve_structure(id, w, h) {
             return;
         }
-        meta.insert(
+        live.meta.insert(
             id,
             UnitMeta {
                 type_id: Some(techno.id.clone()),
@@ -892,69 +882,58 @@ impl Opponent {
                 sight: Some(techno.sight),
             },
         );
-        let _ = configure_techno(b, id, techno);
-        super::factory::promote_if_veteran(b, rules, techno, id, self.veteran_mask);
-        super::construction::Placement::Computer.begin(b, id, rules, techno);
-        b.score_production(self.side, techno.kind);
-        *next_id = next_id.saturating_add(1);
+        let _ = configure_techno(live.battle, id, techno);
+        super::factory::promote_if_veteran(live.battle, rules, techno, id, self.veteran_mask);
+        super::construction::Placement::Computer.begin(live.battle, id, rules, techno);
+        live.battle.score_production(self.side, techno.kind);
+        *live.next_id = live.next_id.saturating_add(1);
         self.remember_plan_id(id);
         self.fill_slot(false);
         self.job = None;
         self.low_power_skip = false;
-        self.note_free_unit(b, rules, meta, next_id, id);
-        self.note_production_exit(b, rules, true);
+        self.note_free_unit(live, id);
+        self.note_production_exit(live.battle, rules, true);
 
         // Keep power / ownership current for the same frame's follow-up plan gates.
-        self.refresh(b, rules, meta);
+        self.refresh(live.battle, rules, live.meta);
     }
 
     /// Register sparse FreeUnit for a just-placed building; deliver now if already Ready.
-    fn note_free_unit(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        building_id: u32,
-    ) {
-        let Some(unit) = live_unit(b, building_id) else {
+    fn note_free_unit(&mut self, live: &mut LiveBattle<'_>, building_id: u32) {
+        let rules = live.rules;
+        let Some(unit) = live_unit(live.battle, building_id) else {
             return;
         };
         if unit.side == SIDE_NEUTRAL {
             return;
         }
-        let tid = meta
+        let tid = live
+            .meta
             .get(&building_id)
             .and_then(|m| m.type_id.as_deref())
             .unwrap_or("");
         if free_unit_for(rules, tid).is_none() {
             return;
         }
-        if b.buildup(building_id).is_none() {
+        if live.battle.buildup(building_id).is_none() {
             let mut credit = FreeCredit::Ai {
                 side: self.side,
                 country: self.country.as_deref(),
                 balance: &mut self.credits,
             };
-            deliver_free_unit(b, rules, meta, next_id, building_id, &mut credit);
+            deliver_free_unit(live, building_id, &mut credit);
         } else {
             self.pending_free.push(building_id);
         }
     }
 
-    fn deliver_pending_free(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-    ) {
+    fn deliver_pending_free(&mut self, live: &mut LiveBattle<'_>) {
         let mut credit = FreeCredit::Ai {
             side: self.side,
             country: self.country.as_deref(),
             balance: &mut self.credits,
         };
-        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
+        sweep_pending_free(&mut self.pending_free, live, &mut credit);
     }
 
     fn wants_harvester(
@@ -2161,23 +2140,6 @@ fn faction_from_yard(type_id: &str) -> Option<u8> {
     }
 }
 
-fn spawn_mobile(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    job: &Job,
-    side: u8,
-    base: Option<rera21_sim::battle::HomeBase>,
-    births: &mut Vec<(u32, i32, i32)>,
-    launch: &mut Option<u32>,
-) -> Result<u32, &'static str> {
-    let techno = rules.get(&job.type_id).ok_or("invalid_type")?;
-    super::factory::release_computer_product(
-        b, rules, meta, next_id, techno, side, base, births, launch,
-    )
-}
-
 #[cfg(test)]
 fn spawn_named_near(
     b: &mut Battle,
@@ -2804,12 +2766,22 @@ mod tests {
         }
         b.set_mineral_present(5 + w, 1 + h, true);
         let id = next_id;
-        ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
+        ai.try_place(&mut LiveBattle::new(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+        ));
         assert!(ai.job.as_ref().is_some_and(|j| j.ready));
         assert_eq!(next_id, id);
         assert!(!enemy_has(&meta, &b, "GAPOWR"));
         b.set_mineral_present(5 + w, 1 + h, false);
-        ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
+        ai.try_place(&mut LiveBattle::new(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+        ));
         assert!(ai.job.is_none());
         assert!(enemy_has(&meta, &b, "GAPOWR"));
         assert!(b.units().iter().any(|u| u.id == id && (u.x, u.y) == (6, 2)));
@@ -2948,10 +2920,7 @@ mod tests {
             }
             b.tick();
             ai.sweep_pending_into(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next_id,
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                 FreeCredit::sides(&mut income, &abilities),
             );
             if !granted
@@ -3102,32 +3071,20 @@ mod tests {
             let mut income = [0u32; 256];
             if b_before_a {
                 c.sweep_pending_into(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     FreeCredit::sides(&mut income, &abilities),
                 );
                 a.sweep_pending_into(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     FreeCredit::sides(&mut income, &abilities),
                 );
             } else {
                 a.sweep_pending_into(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     FreeCredit::sides(&mut income, &abilities),
                 );
                 c.sweep_pending_into(
-                    &mut b,
-                    &rules,
-                    &mut meta,
-                    &mut next_id,
+                    &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                     FreeCredit::sides(&mut income, &abilities),
                 );
             }
@@ -3154,17 +3111,11 @@ mod tests {
             // Repeat sweep+tick: no second refund.
             let mut income2 = [0u32; 256];
             a.sweep_pending_into(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next_id,
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                 FreeCredit::sides(&mut income2, &abilities),
             );
             c.sweep_pending_into(
-                &mut b,
-                &rules,
-                &mut meta,
-                &mut next_id,
+                &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
                 FreeCredit::sides(&mut income2, &abilities),
             );
             assert_eq!(income2[usize::from(SIDE_B)], 0);
@@ -3256,10 +3207,7 @@ mod tests {
         let mut income = [0u32; 256];
         // Defeated A is not ticked; only its pending queue is swept.
         a.sweep_pending_into(
-            &mut b,
-            &rules,
-            &mut meta,
-            &mut next_id,
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
             FreeCredit::sides(&mut income, &abilities),
         );
         assert_eq!(income[usize::from(SIDE_B)], 321);
@@ -3650,7 +3598,12 @@ mod tests {
             let frames = job.remaining;
             for _ in 0..frames {
                 b.tick();
-                ai.progress_job(&mut b, &rules, &mut meta, &mut next_id);
+                ai.progress_job(&mut LiveBattle::new(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                ));
             }
             assert!(ai.job.is_none());
             assert_eq!(ai.triggers.active_produced(), index as u32 + 1);

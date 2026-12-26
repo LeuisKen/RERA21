@@ -1,11 +1,11 @@
 //! Mission reinforcements use one transport per task force. The manifest
 //! and pending assignment outlive the aircraft when it leaves or is lost.
-use super::{CargoGroup, Edge, Flights, UnitMeta, pass_profile, plane_techno};
+use super::{CargoGroup, DropRun, Edge, Flights, pass_profile, plane_techno};
+use crate::battle::live::LiveBattle;
 use crate::battle::support::Support;
 use crate::mission::{AirInsertion, Arrival, Mission};
-use crate::rules::Rules;
 use rera21_sim::battle::{Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(super) struct DropTeam {
     lift: AirInsertion,
@@ -65,20 +65,18 @@ impl Flights {
 }
 
 impl Support {
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::battle) fn launch_air_team(
         &mut self,
         mut lift: AirInsertion,
         arrival: Arrival,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         mission: &mut Mission,
     ) -> Option<u32> {
+        let rules = live.rules;
         let target = (arrival.x, arrival.y);
-        let inside =
-            |(x, y)| (0..battle.map_width()).contains(&x) && (0..battle.map_height()).contains(&y);
+        let inside = |(x, y)| {
+            (0..live.battle.map_width()).contains(&x) && (0..live.battle.map_height()).contains(&y)
+        };
         // A map author can place the entrance in the border outside LocalSize.
         if !inside(target) || lift.origin.is_some_and(|p| !inside(p)) {
             return None;
@@ -106,25 +104,22 @@ impl Support {
             .house_edges
             .get(&arrival.owner.to_ascii_uppercase())
             .copied();
-        let plane = self.flights.start_run(
-            arrival.side,
-            None,
-            lift.origin,
+        let run = DropRun {
+            side: arrival.side,
+            host: None,
+            origin: lift.origin,
             house_edge,
             target,
             aircraft,
             profile,
             total,
-            CargoGroup {
+            cargo: CargoGroup {
                 infantry: arrival.type_id,
                 count: u32::from(arrival.count),
             },
-            battle,
-            rules,
-            meta,
-            next_id,
-        )?;
-        mission.bind_battle_owner(battle, plane, &arrival.owner);
+        };
+        let plane = self.flights.start_run(live, run)?;
+        mission.bind_battle_owner(live.battle, plane, &arrival.owner);
         // Remove the next declared type from the back without shifting the rest.
         lift.remaining.reverse();
         self.flights.teams.insert(
@@ -183,8 +178,11 @@ impl Support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::live::MissionHouses;
     use crate::battle::spawn_arrivals;
     use crate::mission::Sections;
+    use crate::rules::Rules;
+    use std::collections::HashMap;
 
     fn sections() -> Sections {
         [
@@ -277,12 +275,16 @@ mod tests {
         let orders = mission.advance(0);
         let mut next_id = 1;
         spawn_arrivals(
-            &mut battle,
-            Some(&Rules::new(&map)),
-            &mut HashMap::new(),
-            &mut next_id,
-            Some(&mut mission),
-            None,
+            &mut LiveBattle::new(
+                &mut battle,
+                &Rules::new(&map),
+                &mut HashMap::new(),
+                &mut next_id,
+            ),
+            Some(MissionHouses {
+                mission: &mut mission,
+                registered: &mut HashSet::new(),
+            }),
             &mut support,
             orders,
         );
@@ -305,12 +307,11 @@ mod tests {
             let mut next_id = 1;
             let orders = mission.advance(0);
             spawn_arrivals(
-                &mut battle,
-                Some(&rules),
-                &mut meta,
-                &mut next_id,
-                Some(&mut mission),
-                Some(&mut registered),
+                &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
+                Some(MissionHouses {
+                    mission: &mut mission,
+                    registered: &mut registered,
+                }),
                 &mut support,
                 orders,
             );
@@ -323,7 +324,12 @@ mod tests {
             let mut released = Vec::new();
             for _ in 0..1600 {
                 battle.tick();
-                support.visit_transports(&mut battle, &rules, &mut meta, &mut next_id);
+                support.visit_transports(&mut LiveBattle::new(
+                    &mut battle,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                ));
                 support.bind_air_teams(&mut battle, &mut mission, &mut registered);
                 for (drop, _) in support.released_at(battle.tick_count()) {
                     assert_eq!(drop.source.0, carrier.id);
@@ -369,12 +375,16 @@ mod tests {
             let orders = mission.advance(0);
             assert_eq!(orders.len(), 1);
             spawn_arrivals(
-                &mut battle,
-                Some(&Rules::new(&map)),
-                &mut HashMap::new(),
-                &mut next_id,
-                Some(&mut mission),
-                None,
+                &mut LiveBattle::new(
+                    &mut battle,
+                    &Rules::new(&map),
+                    &mut HashMap::new(),
+                    &mut next_id,
+                ),
+                Some(MissionHouses {
+                    mission: &mut mission,
+                    registered: &mut HashSet::new(),
+                }),
                 &mut support,
                 orders,
             );
