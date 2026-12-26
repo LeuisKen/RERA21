@@ -1459,8 +1459,13 @@ impl Hud {
         }
     }
 
-    pub(crate) fn draw_skirmish_outcome(
-        &self, c: &mut Canvas, result: u8, width: i32, height: i32,
+    pub(crate) fn draw_outcome(
+        &self,
+        c: &mut Canvas,
+        result: u8,
+        mission: bool,
+        width: i32,
+        height: i32,
     ) {
         use crate::menu::font;
         for (row, (side, message)) in self.defeat_notices.iter().enumerate() {
@@ -1478,16 +1483,18 @@ impl Hud {
             font::label(c, message, 2, y, w, 15, false, color);
         }
         // The first pair belongs to missions. Multiplayer uses frames 2 and 3.
+        let first = if mission { 0 } else { 2 };
         if let Some(image) = self.sheet("grfxtxt.shp")
-            .and_then(|sheet| sheet.frames.get(2 + usize::from(result)))
+            .and_then(|sheet| sheet.frames.get(first + usize::from(result)))
         {
             c.blit(image, (width - image.w as i32) / 2, (height - image.h as i32) / 2);
             return;
         }
-        let caption = if result == 0 {
-            self.panel_text("txt_victorious", "Victory")
-        } else {
-            self.panel_text("txt_lost", "Game Over")
+        let caption = match (mission, result) {
+            (true, 0) => self.panel_text("txt_scenario_won", "Mission Accomplished"),
+            (true, _) => self.panel_text("txt_scenario_lost", "Mission Failed"),
+            (false, 0) => self.panel_text("txt_victorious", "Victory"),
+            (false, _) => self.panel_text("txt_lost", "Game Over"),
         };
         crate::menu::font::label(c, caption, 0, height / 2 - 16, width, 32, true, [255, 255, 255, 255]);
     }

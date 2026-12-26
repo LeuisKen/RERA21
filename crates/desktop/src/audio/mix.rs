@@ -8,7 +8,7 @@ use std::{
     io::Write,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -141,6 +141,8 @@ pub(super) struct Mixer {
     mode: TrackMode,
     song: Option<usize>,
     current: Arc<AtomicUsize>,
+    /// An announcement is playing or waiting for its turn.
+    pub speaking: Arc<AtomicBool>,
     music_gain: f32,
     movie: Option<(u64, VecDeque<[i16; 2]>)>,
     movie_gain: f32,
@@ -162,6 +164,7 @@ impl Mixer {
             bank,
             settings,
             current,
+            speaking: Default::default(),
             active: Vec::new(),
             pending: Vec::new(),
             random: Random(37817220239),
@@ -532,6 +535,12 @@ impl Mixer {
             }
         }
         self.clock += out.len() as u64;
+        let speaking = self.speech.queued()
+            || self
+                .active
+                .iter()
+                .any(|v| self.catalog.specs[v.play.id].bus == Bus::Speech);
+        self.speaking.store(speaking, Ordering::Release);
         for frame in out.iter_mut() {
             for x in frame {
                 *x = (*x / 32768.).clamp(-1., 1.);

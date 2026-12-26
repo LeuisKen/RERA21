@@ -323,6 +323,8 @@ pub struct Config {
     pub map: String,
     pub campaign: bool,
     pub difficulty: Difficulty,
+    /// Global variables the previous mission of the campaign left set.
+    pub mission_globals: u64,
     pub faction: u8,
     /// Explicit start options and restored games take priority over campaign metadata.
     pub faction_pinned: bool,
@@ -567,6 +569,7 @@ fn parse_with_profile(
         map,
         campaign,
         difficulty: Difficulty::Normal,
+        mission_globals: 0,
         faction,
         faction_pinned: requested_faction.is_some(),
         speed,

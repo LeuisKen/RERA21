@@ -44,6 +44,8 @@ struct Header {
     tick: u32,
     speed: u32,
     assets: u32,
+    /// Global variables the mission started from.
+    mission_globals: u64,
 }
 
 impl Header {
@@ -101,6 +103,7 @@ impl Header {
             difficulty: self.difficulty,
             setup: self.setup.clone(),
             speed: self.speed,
+            mission_globals: self.mission_globals,
             ..host.clone()
         }
     }
@@ -312,7 +315,7 @@ impl Game {
 
     fn save_to(&mut self, store: &Store, name: &str, replace: Option<&str>) -> Result<(), String> {
         if self.is_loading()
-            || self.closing_skirmish()
+            || self.closing()
             || !matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
         {
             return Err("当前战局无法保存。".into());
@@ -333,6 +336,7 @@ impl Game {
             tick: self.tick(),
             speed: self.clock.speed(),
             assets: self.saves.assets.ok_or("无法确认本局所用的地图和规则。")?,
+            mission_globals: self.cfg.mission_globals,
         };
         let view = View {
             elapsed: self.match_time.saved_quanta(self.hud.ui_now()),

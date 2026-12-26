@@ -119,7 +119,8 @@ impl Skin {
         Self::with_backdrop(lib, None)
     }
 
-    pub(super) fn with_backdrop(lib: &Library, results: Option<&str>) -> Self {
+    /// Replace the menu backdrop with another sheet and its palette.
+    pub(super) fn with_backdrop(lib: &Library, results: Option<(&str, &str)>) -> Self {
         let shell = load_pal(lib, "shell.pal");
         let shell2 = load_pal(lib, "shell2.pal");
         let btn_pal = load_pal(lib, "sdbtnanm.pal");
@@ -129,9 +130,8 @@ impl Skin {
         };
 
         Self {
-            mnscrnl: if let Some(stem) = results {
-                let pal = load_pal(lib, &format!("{stem}.pal"));
-                load_frame(lib, &format!("{stem}l.shp"), pal.as_ref(), 0)
+            mnscrnl: if let Some((sheet, pal)) = results {
+                load_frame(lib, sheet, load_pal(lib, pal).as_ref(), 0)
             } else {
                 load_frame(lib, "mnscrnl.shp", shell.as_ref(), 0)
             },

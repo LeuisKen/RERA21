@@ -46,6 +46,61 @@ pub fn label(
     }
 }
 
+/// Glyphs behind the typing position that have not settled into their colour.
+pub(crate) const TYPING_TAIL: usize = 8;
+
+/// Colour of a glyph `age` places behind the newest typed one.
+pub(crate) fn typing_ink([r, g, b]: [u8; 3], age: usize) -> [u8; 4] {
+    if age >= TYPING_TAIL {
+        return [r, g, b, 255];
+    }
+    // The typing highlight starts from the packed display colour.
+    // Use the eight fixed-point steps before returning to the original ink.
+    let opacity = (255 / TYPING_TAIL * (TYPING_TAIL - age)) as u16;
+    let tint = |base: u8, shift: u32| {
+        let base = (u16::from(base) >> shift) << shift;
+        (base + (((255u16 - base) * opacity) >> 8)) as u8
+    };
+    [tint(r, 3), tint(g, 2), tint(b, 3), 255]
+}
+
+/// Draw a line up to its typing position. `typed` runs on past the last glyph
+/// while the highlight fades.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn typed_line(
+    c: &mut Canvas,
+    s: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    size: u32,
+    typed: usize,
+    [r, g, b]: [u8; 3],
+) {
+    let settled = typed.saturating_sub(TYPING_TAIL);
+    let end = s.char_indices().nth(settled).map_or(s.len(), |(i, _)| i);
+    label(c, &s[..end], x, y, w, size, false, [r, g, b, 255]);
+    let mut at = x + line_width(&s[..end], size);
+    for (i, ch) in s[end..].chars().enumerate() {
+        let Some(age) = typed.checked_sub(settled + i + 1) else {
+            break;
+        };
+        let mut buf = [0; 4];
+        let ch = ch.encode_utf8(&mut buf);
+        label(
+            c,
+            ch,
+            at,
+            y,
+            x + w - at,
+            size,
+            false,
+            typing_ink([r, g, b], age),
+        );
+        at += line_width(ch, size);
+    }
+}
+
 pub(crate) fn line_width(s: &str, size: u32) -> i32 {
     measured_width(s, size, Weight::Regular)
 }

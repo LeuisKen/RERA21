@@ -305,6 +305,7 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     let mut audio = Audio {
         settings,
         current,
+        speaking: Default::default(),
         cues,
         catalog,
         path: None,

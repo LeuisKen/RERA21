@@ -48,7 +48,7 @@ fn aligned(canvas: &mut Canvas, text: &str, right: i32, y: i32, color: [u8; 4]) 
     );
 }
 
-fn continue_press(pressed: &mut bool, action: &str, x: i32, y: i32) -> bool {
+pub(super) fn continue_press(pressed: &mut bool, action: &str, x: i32, y: i32) -> bool {
     let (x, y) = to_logic(x, y);
     let hit = rail_row_at(x, y) == Some(8);
     match action {
@@ -85,7 +85,7 @@ impl Results {
             .map(|n| setup::load_pcx(lib, &format!("{stem}lbar{n:02}.pcx")))
             .collect();
         Self {
-            skin: Skin::with_backdrop(lib, Some(stem)),
+            skin: Skin::with_backdrop(lib, Some((&format!("{stem}l.shp"), &format!("{stem}.pal")))),
             bars,
             lines,
             time: clock(elapsed),
