@@ -704,8 +704,8 @@ impl Art {
                 Some(Some(TypeArt {
                     kind: TypeKind::VehicleVxl { kit, rig, .. },
                 })) => {
-                    if let Some((_, tick, _)) = clock {
-                        rig.open(pose.chassis_yaw32, pose.turret_yaw32, pose.incline, tick);
+                    if let Some(age) = clock.and_then(|(_, _, animation)| animation.placement_age) {
+                        rig.open(pose.chassis_yaw32, pose.turret_yaw32, pose.incline, age);
                     }
                     let steps = rig.elevation(pose.chassis_yaw32, pose.turret_yaw32, pose.incline);
                     lowered = (steps != rig.settled()).then_some(steps);
@@ -5093,7 +5093,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
 
 
     #[test]
-    fn split_vehicle_projection_matches_shared_depth_buffer() {
+    fn cached_hull_and_gun_layers_match_one_raster_of_the_whole_vehicle() {
         let mut kit = tiny_vxl_kit(1);
         let mut turret = tiny_vxl_kit(1).parts.pop().unwrap();
         turret.role = Role::Barrel;

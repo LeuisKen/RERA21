@@ -7,7 +7,7 @@ use super::{
     building::mount::elevation, flag_yes, normalize_id, parse_turret_offset, voxel_display_yaw,
     yaw32_to_rad,
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 /// Authored per vehicle type, shared by every pose of that type.
 #[derive(Debug, Default)]
@@ -15,13 +15,15 @@ pub(super) struct Rig {
     /// Without `Turret=yes` a type is one model, even where the archives
     /// hold turret or barrel files under its name.
     pub(super) turreted: bool,
-    /// Distance from the hull centre to the turret axis, in voxels.
-    forward: f32,
+    /// `TurretOffset` along the hull, in voxels. Attack lines start there
+    /// with or without a turret.
+    offset: f32,
     angle: u8,
-    // A barrel needs a few steps to reach its angle. An attitude that is
-    // first drawn earlier keeps that sample, so a mission that opens on a
-    // tank shows the lower barrel whenever its gun returns to that heading.
-    opening: RefCell<Vec<(Attitude, i8)>>,
+    // A barrel is level when its vehicle enters the map and needs a few steps
+    // to reach its angle. All vehicles of a type share the first picture of an
+    // attitude. After a tank rolls off a transport in a heading that no other
+    // one was drawn in, every gun of its type shows the lower barrel there.
+    first: RefCell<HashMap<Attitude, i8>>,
 }
 
 /// Gun and hull headings in 32nds of a turn, and the ground under the hull.
@@ -60,63 +62,90 @@ pub(super) fn display_yaw(yaw: u16) -> u16 {
 
 impl Rig {
     pub(super) fn read(rules: &Ini, art: &Ini, id: &str, section: &str) -> Self {
-        if !flag_yes(rules.get(id, "Turret")) {
-            return Self::default();
-        }
         // The offset is authored in leptons, 256 to a cell.
         let leptons = parse_turret_offset(art.get(section, "TurretOffset"));
+        let offset = leptons as f32 / (256. * UNIT_SCALE);
+        if !flag_yes(rules.get(id, "Turret")) {
+            return Self {
+                offset,
+                ..Self::default()
+            };
+        }
         let angle = rules
             .get(id, "FireAngle")
             .and_then(|v| v.trim().parse::<i32>().ok());
         Self {
             turreted: true,
-            forward: leptons as f32 / (256. * UNIT_SCALE),
+            offset,
             angle: angle.unwrap_or(8) as u8,
-            opening: Default::default(),
+            first: Default::default(),
         }
+    }
+
+    /// Distance from the hull centre to the turret axis. Zero without a
+    /// turret, whose picture has nothing to displace.
+    fn forward(&self) -> f32 {
+        if self.turreted { self.offset } else { 0. }
     }
 
     fn attitude(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline) -> Option<Attitude> {
         let hull = step(hull?);
         Some((
             gun.map_or(hull, step),
-            if self.forward == 0. { 0 } else { hull },
+            if self.forward() == 0. { 0 } else { hull },
             incline.key(),
         ))
     }
 
-    /// Record the first sample of an attitude while barrels are still rising.
-    pub(super) fn open(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline, tick: u32) {
-        let steps = elevation(self.angle, tick);
-        if steps == self.settled() {
+    /// Note the barrel of an attitude the first time it is drawn at rest.
+    /// `age` counts the steps since the vehicle entered the map.
+    pub(super) fn open(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline, age: u32) {
+        if self.settled() == 0 || !incline.resting() {
             return;
         }
-        let Some(attitude) = self.attitude(hull, gun, incline) else {
-            return;
-        };
-        let mut opening = self.opening.borrow_mut();
-        if !opening.iter().any(|(a, _)| *a == attitude) {
-            opening.push((attitude, steps));
+        if let Some(attitude) = self.attitude(hull, gun, incline) {
+            let mut first = self.first.borrow_mut();
+            first
+                .entry(attitude)
+                .or_insert_with(|| elevation(self.angle, age));
         }
     }
 
     pub(super) fn elevation(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline) -> i8 {
-        let opening = self.opening.borrow();
-        (!opening.is_empty())
-            .then(|| self.attitude(hull, gun, incline))
-            .flatten()
-            .and_then(|attitude| opening.iter().find(|(a, _)| *a == attitude))
-            .map_or_else(|| self.settled(), |(_, steps)| *steps)
+        let first = self.first.borrow();
+        self.attitude(hull, gun, incline)
+            .and_then(|attitude| first.get(&attitude).copied())
+            .unwrap_or_else(|| self.settled())
     }
 
     pub(super) fn settled(&self) -> i8 {
         elevation(self.angle, u32::MAX)
     }
 
+    /// Projected distance from the hull centre to the point the offset marks.
+    fn anchor(&self, hull: u16, incline: Incline) -> Option<(i32, i32)> {
+        if self.offset == 0. {
+            return None;
+        }
+        let yaw = yaw32_to_rad(voxel_display_yaw(hull));
+        let axis = Pose {
+            forward: self.offset,
+            ..Pose::default()
+        };
+        let socket = axis.socket(yaw);
+        let [x, y, z] = incline
+            .transform(yaw, 0, 0)
+            .map_or(socket, |t| t.point(socket));
+        Some((
+            (HALF_W * (x - y) * UNIT_SCALE).round() as i32,
+            ((HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE).round() as i32,
+        ))
+    }
+
     pub(super) fn mount(&self, yaw: Option<f32>, steps: i8) -> Pose {
         Pose {
             yaw,
-            forward: self.forward,
+            forward: self.forward(),
             steps,
         }
     }
@@ -135,9 +164,9 @@ impl Pose {
 }
 
 impl Art {
-    /// Projected distance from the hull centre to the turret axis, with the
-    /// same heading steps and ground slope as the drawn hull. `None` until
-    /// the vehicle has been drawn once.
+    /// Projected distance from the hull centre to the point `TurretOffset`
+    /// marks, with the same heading steps and ground slope as the drawn hull.
+    /// `None` until the vehicle has been drawn once.
     pub(crate) fn turret_anchor(
         &self,
         tid: &str,
@@ -151,18 +180,7 @@ impl Art {
         let TypeKind::VehicleVxl { rig, .. } = &entry.as_ref()?.kind else {
             return None;
         };
-        if rig.forward == 0. {
-            return None;
-        }
-        let yaw = yaw32_to_rad(voxel_display_yaw(hull));
-        let socket = rig.mount(None, 0).socket(yaw);
-        let [x, y, z] = incline
-            .transform(yaw, 0, 0)
-            .map_or(socket, |t| t.point(socket));
-        Some((
-            (HALF_W * (x - y) * UNIT_SCALE).round() as i32,
-            ((HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE).round() as i32,
-        ))
+        rig.anchor(hull, incline)
     }
 }
 
@@ -218,6 +236,24 @@ mod tests {
             let fixed = rig(rules, "[Track]\nTurretOffset=-80\n");
             assert!(!fixed.turreted);
             assert_eq!(fixed.mount(None, fixed.settled()), Pose::default());
+            // The hull heading does not split its pictures either.
+            let flat = Incline::default();
+            assert_eq!(
+                fixed.attitude(Some(0), Some(0), flat),
+                fixed.attitude(Some(2880), Some(0), flat)
+            );
+        }
+    }
+
+    #[test]
+    fn attack_lines_start_at_the_offset_with_or_without_a_turret() {
+        let flat = Incline::default();
+        for rules in ["[Track]\nTurret=yes\n", "[Track]\nTurret=no\n", "[Track]\n"] {
+            let craft = rig(rules, "[Track]\nTurretOffset=50\n");
+            // Facing north, east, south and west on the map.
+            let ends = [0, 270, 180, 90].map(|hull| craft.anchor(hull * 32, flat).unwrap());
+            assert_eq!(ends, [(6, -3), (6, 3), (-6, 3), (-6, -3)]);
+            assert_eq!(rig(rules, "[Track]\n").anchor(0, flat), None);
         }
     }
 
@@ -242,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn barrels_rise_once_and_an_attitude_drawn_before_that_stays_low() {
+    fn an_attitude_keeps_the_barrel_of_its_first_picture() {
         let flat = Incline::default();
         let ramp = Incline::sample([3; 4]);
         let tank = rig("[Track]\nTurret=yes\n", "[Track]\n");
@@ -256,6 +292,18 @@ mod tests {
         assert_eq!(tank.elevation(Some(0), Some(360), flat), 1);
         assert_eq!(tank.elevation(Some(2880), Some(2880), flat), 1);
         assert_eq!(tank.elevation(None, None, flat), 1);
+        // A tank that enters later starts level in every new heading, but
+        // shows the raised barrel where another one was drawn before.
+        tank.open(Some(5400), Some(5400), flat, 0);
+        assert_eq!(tank.elevation(Some(5400), Some(5400), flat), 0);
+        tank.open(Some(5400), Some(5400), flat, 900);
+        assert_eq!(tank.elevation(Some(5400), Some(5400), flat), 0);
+        tank.open(Some(2880), Some(2880), flat, 0);
+        assert_eq!(tank.elevation(Some(2880), Some(2880), flat), 1);
+        // A body on the move between two planes has no picture to keep.
+        let climbing = Incline::sample([3, 0, 0, 0]);
+        tank.open(Some(0), Some(0), climbing, 0);
+        assert_eq!(tank.elevation(Some(0), Some(0), climbing), 1);
 
         let track = rig(
             "[Track]\nTurret=yes\nFireAngle=16\n",

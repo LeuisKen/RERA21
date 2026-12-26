@@ -1747,6 +1747,19 @@ mod tests {
     }
 
     #[test]
+    fn a_product_behind_the_door_counts_one_step_ahead_of_other_arrivals() {
+        let mut b = factory_battle();
+        for _ in 0..4 {
+            b.tick();
+        }
+        let product = u(4, SIDE_PLAYER, KIND_TANK, 3, 2);
+        assert!(b.spawn_factory_vehicle(product, MOBILITY_LAND, 1, 5, 0, None));
+        assert!(b.reinforce(u(5, SIDE_PLAYER, KIND_TANK, 0, 0)));
+        let age = |id| b.placement_age_at(b.index_of(id).unwrap());
+        assert_eq!((age(4), age(5)), (Some(2), Some(1)));
+    }
+
+    #[test]
     fn blocked_door_yields_idle_ally_and_retries() {
         let mut b = factory_battle();
         // Ally parked on the door (id 3); product must be > max id → 4.
