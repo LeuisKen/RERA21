@@ -46,7 +46,7 @@ impl Entry {
         }
     }
 
-    fn check_owner(&self, base: &Path) -> Result<()> {
+    pub(super) fn check_owner(&self, base: &Path) -> Result<()> {
         let path = self.path(base)?;
         if !self.managed() {
             return Err("Cannot delete a linked folder".into());
@@ -65,7 +65,7 @@ impl Entry {
     }
 }
 
-fn plain_directory(p: &Path) -> io::Result<bool> {
+pub(super) fn plain_directory(p: &Path) -> io::Result<bool> {
     let meta = fs::symlink_metadata(p)?;
     // Directory junctions are also reparse points on Windows.
     #[cfg(windows)]

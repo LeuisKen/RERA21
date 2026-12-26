@@ -535,10 +535,14 @@ fn parse_with_profile(
             .or_else(|| saved.as_ref().map(|(id, _)| id.name()))
             .unwrap_or(DEFAULT_PROFILE),
     )?;
+    let interactive = !direct && !offscreen && frames.is_none() && script.is_none();
     let roots = if manage {
         Vec::new()
     } else if let Some((_, path)) = saved {
         vec![path]
+    } else if interactive && assets.is_empty() && assets_env.is_none() {
+        // Defer even portable directory discovery until the player opts in.
+        Vec::new()
     } else {
         resolve_roots(&assets, assets_env)?
     };
@@ -610,7 +614,7 @@ fn launcher_profile(exe: &Path) -> Option<&'static str> {
     }
 }
 
-fn default_roots() -> Vec<PathBuf> {
+pub(crate) fn default_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |path: PathBuf| {
         if is_existing_dir(&path) && !roots.iter().any(|p| p == &path) {
@@ -727,7 +731,8 @@ Asset roots (first match wins):
   1. repeated --assets DIR
   2. RERA21_ASSETS (std::env::split_paths)
   3. saved game data for the selected profile
-  4. existing ./assets, ./game, and assets/game beside the executable
+  4. interactive setup offers a local scan. Direct and scripted runs use
+     existing ./assets, ./game, and assets/game beside the executable
 "
     );
 }

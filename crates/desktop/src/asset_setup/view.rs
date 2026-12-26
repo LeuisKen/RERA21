@@ -1,18 +1,18 @@
 //! Fixed logical pixels match the rest of the desktop shell. Both rendering
 //! and hit testing consume the same controls, including the confirmation page.
-use super::{Action, Canvas, Page, ProfileId, Rect, Relaxed, Tab, contains};
+use super::skin::{self, ALERT, DIM, GOLD, Key, LIGHT, RULE, TEXT};
+use super::{Action, Canvas, Discovery, Page, ProfileId, Rect, Relaxed, Tab, contains};
 use crate::menu::font::{label, label_wrap, line_width};
 
-type Color = [u8; 4];
-const INK: Color = [236, 243, 249, 255];
-const MUTED: Color = [156, 176, 192, 255];
-const DIM: Color = [109, 135, 150, 255];
-const MINT: Color = [104, 225, 198, 255];
-const DARK: Color = [8, 23, 30, 255];
-const RULE: Color = [48, 69, 83, 255];
-const RED: Color = [255, 143, 122, 255];
-const SHEET: Color = [18, 32, 44, 255];
 pub(super) const FIELD: Rect = (148, 510, 816, 68);
+
+fn fitted_size(text: &str, width: i32, max: u32) -> u32 {
+    (16..=max)
+        .rev()
+        .find(|&s| line_width(text, s) <= width)
+        .unwrap_or(16)
+}
+
 pub(super) struct Button {
     pub id: Action,
     pub rect: Rect,
@@ -58,6 +58,76 @@ impl Page {
             self.t("English", "中文"),
             false,
         );
+        match &self.discovery {
+            Discovery::Prompt(_) => {
+                // Keep the consent and subsequent launch hit targets disjoint.
+                add(
+                    Cancel,
+                    (108, 832, 280, 70),
+                    self.t("手动选择", "Choose manually"),
+                    false,
+                );
+                add(
+                    AllowScan,
+                    primary,
+                    self.t("允许本次扫描", "Scan this time"),
+                    false,
+                );
+                return controls;
+            }
+            Discovery::Searching(_) => {
+                add(Cancel, back, self.t("取消扫描", "Cancel scan"), false);
+                return controls;
+            }
+            Discovery::Found {
+                folders,
+                index,
+                profile,
+            } => {
+                let folder = &folders[*index];
+                if *index > 0 {
+                    add(
+                        Previous,
+                        (848, 302, 132, 54),
+                        self.t("上一个", "Previous"),
+                        false,
+                    );
+                }
+                if *index + 1 < folders.len() {
+                    add(Next, (994, 302, 136, 54), self.t("下一个", "Next"), false);
+                }
+                if folder.ra2 {
+                    add(
+                        Profile(ProfileId::Ra2),
+                        (392, 542, 364, 58),
+                        self.t("红色警戒 2", "Red Alert 2"),
+                        *profile == ProfileId::Ra2,
+                    );
+                }
+                if folder.yuri {
+                    add(
+                        Profile(ProfileId::Yuri),
+                        (768, 542, 364, 58),
+                        self.t("尤里的复仇", "Yuri’s Revenge"),
+                        *profile == ProfileId::Yuri,
+                    );
+                }
+                add(
+                    Cancel,
+                    (108, 832, 280, 70),
+                    self.t("手动选择", "Choose manually"),
+                    false,
+                );
+                add(
+                    UseFound,
+                    (748, 637, 384, 70),
+                    self.t("校验并启动", "Verify and play"),
+                    false,
+                );
+                return controls;
+            }
+            Discovery::Idle => {}
+        }
         for (i, (tab, title)) in [
             (
                 super::Tab::Local,
@@ -144,6 +214,14 @@ impl Page {
         add(Field, FIELD, "", self.editing);
         add(Paste, (978, 510, 154, 68), self.t("粘贴", "Paste"), false);
         if self.tab == super::Tab::Local {
+            if self.interactive {
+                add(
+                    AskScan,
+                    (338, 832, 260, 70),
+                    self.t("扫描本机…", "Scan computer…"),
+                    false,
+                );
+            }
             add(
                 Folder,
                 (148, 598, 214, 60),
@@ -191,53 +269,95 @@ impl Page {
         controls
     }
 
-    pub(super) fn draw(&self, c: &mut Canvas) {
-        backdrop(c);
+    pub(super) fn draw(&mut self, c: &mut Canvas) {
+        let scope = matches!(
+            self.discovery,
+            Discovery::Prompt(_) | Discovery::Searching(_)
+        ) || self.job.is_some();
+        self.backdrop.paint(c, scope);
         let text = |c: &mut Canvas, s: &str, x, y, w, size, color| {
             label(c, s, x, y, w, size, false, color)
         };
-        text(c, "RERA21", 172, 48, 256, 30, INK);
+        text(c, "RERA21", 173, 46, 173, 34, LIGHT);
+        let message = self.t(
+            "“RERA21”只是游戏引擎，需要依赖游戏美术资源导入",
+            "RERA21 is an engine. Import game artwork to play.",
+        );
+        let (x, y, w, h) = skin::NOTICE;
+        let size = fitted_size(message, w - 20, 22);
+        label(
+            c,
+            message,
+            x + 10,
+            y + (h - size as i32) / 2 - 1,
+            w - 20,
+            size,
+            true,
+            GOLD,
+        );
         let storage = self.tab == Tab::Storage;
-        let (title, subtitle) = if self.confirm {
-            if self.entries[self.index].managed() {
-                (
-                    self.t("移除已导入的副本？", "Remove this copy?"),
-                    self.t(
-                        "将删除下面的游戏副本。原始文件、存档和设置会保留。",
-                        "Only the imported files below will be deleted. Original files, saves and settings are kept.",
-                    ),
-                )
-            } else {
-                (
-                    self.t("解除文件夹关联？", "Unlink this folder?"),
-                    self.t(
-                        "只会从列表中移除该路径，原文件会保留。",
-                        "This removes the saved location. The original files stay where they are.",
-                    ),
-                )
+        let (title, subtitle) = match self.discovery {
+            Discovery::Prompt(_) => (
+                self.t("要在本机查找游戏资源吗？", "Search for game files?"),
+                self.t(
+                    "RERA21 可以帮你找到已安装的《红色警戒 2》和《尤里的复仇》。",
+                    "RERA21 can locate your existing Red Alert 2 or Yuri’s Revenge installation.",
+                ),
+            ),
+            Discovery::Searching(_) => (
+                self.t("正在查找游戏资源…", "Searching for game files…"),
+                self.t(
+                    "依次检查安装记录、常用游戏位置和个人文件夹。",
+                    "Checking installation records, game folders and personal folders.",
+                ),
+            ),
+            Discovery::Found { .. } => (
+                self.t("找到本地游戏资源", "Game files found"),
+                self.t(
+                    "确认游戏目录和版本后，即可直接使用原文件。",
+                    "Check the folder and game version before using these files in place.",
+                ),
+            ),
+            Discovery::Idle if self.confirm => {
+                if self.entries[self.index].managed() {
+                    (
+                        self.t("移除已导入的副本？", "Remove this copy?"),
+                        self.t(
+                            "将删除下面的游戏副本。原始文件、存档和设置会保留。",
+                            "Only the imported files below will be deleted. Original files, saves and settings are kept.",
+                        ),
+                    )
+                } else {
+                    (
+                        self.t("解除文件夹关联？", "Unlink this folder?"),
+                        self.t(
+                            "只会从列表中移除该路径，原文件会保留。",
+                            "This removes the saved location. The original files stay where they are.",
+                        ),
+                    )
+                }
             }
-        } else if storage {
-            (
+            Discovery::Idle if storage => (
                 self.t("资源管理", "Storage"),
                 self.t(
                     "切换游戏资源，检查文件或移除不再使用的副本。",
                     "Switch game data, verify files or remove an imported copy.",
                 ),
-            )
-        } else {
-            (
+            ),
+            Discovery::Idle => (
                 self.t("游戏资源", "Game data"),
                 self.t(
                     "选择你拥有的游戏文件。验证通过后，下次启动会自动载入。",
                     "Choose game files you own. Once verified, they’ll load automatically next time.",
                 ),
-            )
+            ),
         };
-        text(c, title, 108, 128, 1030, 54, INK);
-        text(c, subtitle, 110, 205, 1040, 23, MUTED);
-        c.rect(108, 266, 1064, 474, SHEET);
-        c.outline(108, 266, 1064, 474, RULE);
-        if let Some(job) = &self.job {
+        text(c, title, 110, 131, 1060, 49, [0, 0, 0, 245]);
+        text(c, title, 108, 128, 1060, 49, GOLD);
+        text(c, subtitle, 110, 199, 1060, 22, TEXT);
+        if self.discovery.active() {
+            self.draw_discovery(c);
+        } else if let Some(job) = &self.job {
             let downloading = job.progress.downloading.load(Relaxed);
             let bytes = job.progress.bytes.load(Relaxed);
             let title = if downloading {
@@ -245,27 +365,28 @@ impl Page {
             } else {
                 self.t("正在处理游戏资源…", "Checking game files…")
             };
-            text(c, title, 158, 402, 950, 36, INK);
+            text(c, title, 158, 362, 570, 34, GOLD);
             text(
                 c,
                 &format!("{:.1} MiB", bytes as f64 / 1048576.0),
                 158,
-                485,
-                950,
+                438,
+                560,
                 27,
-                MINT,
+                GOLD,
             );
-            text(
+            label_wrap(
                 c,
                 self.t(
                     "验证完成前不会更改当前资源。",
                     "Your current files stay in use until verification completes.",
                 ),
                 158,
-                573,
-                950,
+                541,
+                564,
+                110,
                 22,
-                MUTED,
+                TEXT,
             );
         } else if storage {
             let managed = self
@@ -293,18 +414,18 @@ impl Page {
                     387,
                     726,
                     22,
-                    MINT,
+                    GOLD,
                 );
                 let name = if e.profile == ProfileId::Ra2 {
                     self.t("红色警戒 2", "Red Alert 2")
                 } else {
                     self.t("尤里的复仇", "Yuri’s Revenge")
                 };
-                text(c, name, 148, 459, 984, 35, INK);
+                text(c, name, 148, 459, 984, 35, GOLD);
                 if let Some(base) = &self.base
                     && let Ok(path) = e.path(base)
                 {
-                    label_wrap(c, &path.to_string_lossy(), 148, 519, 984, 72, 21, MUTED);
+                    label_wrap(c, &path.to_string_lossy(), 148, 519, 984, 72, 21, TEXT);
                 }
                 text(
                     c,
@@ -323,7 +444,7 @@ impl Page {
                         293,
                         936,
                         24,
-                        RED,
+                        ALERT,
                     );
                     c.rect(148, 344, 984, 1, RULE);
                 }
@@ -335,7 +456,7 @@ impl Page {
                     448,
                     972,
                     34,
-                    INK,
+                    GOLD,
                 );
                 text(
                     c,
@@ -347,7 +468,7 @@ impl Page {
                     518,
                     972,
                     23,
-                    MUTED,
+                    TEXT,
                 );
             }
             if !self.confirm {
@@ -362,7 +483,7 @@ impl Page {
                     661,
                     410,
                     22,
-                    MUTED,
+                    TEXT,
                 );
             }
         } else {
@@ -373,7 +494,7 @@ impl Page {
                 389,
                 220,
                 23,
-                INK,
+                GOLD,
             );
             text(
                 c,
@@ -386,7 +507,7 @@ impl Page {
                 457,
                 980,
                 21,
-                MUTED,
+                TEXT,
             );
             let note = if self.tab == Tab::Web {
                 text(
@@ -399,7 +520,7 @@ impl Page {
                     614,
                     984,
                     23,
-                    INK,
+                    GOLD,
                 );
                 self.t(
                     "仅在点击下载时联网。不会保存网址。压缩包和导入文件各限 1 GiB。",
@@ -416,7 +537,7 @@ impl Page {
                     "Read files without copying. You can also drop a folder or ZIP onto this window.",
                 )
             };
-            text(c, note, 148, 685, 986, 21, MUTED);
+            label_wrap(c, note, 148, 678, 986, 52, 21, TEXT);
         }
         for btn in self.buttons() {
             self.button(c, btn);
@@ -426,12 +547,150 @@ impl Page {
                 c,
                 msg,
                 110,
-                756,
+                753,
                 1060,
-                64,
-                22,
-                if *error { RED } else { MINT },
+                50,
+                21,
+                if *error { ALERT } else { GOLD },
             );
+        }
+    }
+
+    fn source_label(&self, origin: super::scan::Origin) -> &'static str {
+        use super::scan::Origin::*;
+        match origin {
+            History => self.t("历史目录", "Previously used"),
+            #[cfg(windows)]
+            Registry => self.t("Windows 注册表", "Windows registry"),
+            Steam => "Steam",
+            Ea => "EA",
+            Common => self.t("常用安装位置", "Game folders"),
+            #[cfg(any(windows, target_os = "macos", test))]
+            Index => {
+                if cfg!(windows) {
+                    "Windows Search"
+                } else {
+                    "Spotlight"
+                }
+            }
+            Personal => self.t("用户目录", "Personal folders"),
+        }
+    }
+
+    fn draw_discovery(&self, c: &mut Canvas) {
+        if let Discovery::Searching(worker) = &self.discovery {
+            let state = &worker.progress;
+            let origin = state.stage.lock().map(|v| *v).unwrap_or_default();
+            let checked = state.checked.load(Relaxed);
+            let hits = state.hits.load(Relaxed);
+            let counts = if self.zh {
+                format!("已检查 {checked} 个目录，找到 {hits} 个可用目录")
+            } else {
+                format!("{checked} folders checked, {hits} installations found")
+            };
+            label(c, self.source_label(origin), 152, 348, 590, 32, false, GOLD);
+            label_wrap(c, &counts, 152, 416, 590, 90, 24, LIGHT);
+            label_wrap(c, self.t("可随时取消扫描。仅保存你选定且通过校验的目录。", "You can cancel at any time. Only a folder you choose and verify will be saved."), 152, 536, 568, 120, 22, TEXT);
+            return;
+        }
+        if let Discovery::Found { folders, index, .. } = &self.discovery {
+            let count = format!(
+                "{}   {} / {}     ·     {}",
+                self.t("游戏目录", "Game folder"),
+                index + 1,
+                folders.len(),
+                self.source_label(folders[*index].origin)
+            );
+            label(c, &count, 152, 316, 680, 26, false, GOLD);
+            c.rect(150, 382, 980, 1, RULE);
+            label_wrap(
+                c,
+                &folders[*index].path.to_string_lossy(),
+                152,
+                411,
+                970,
+                106,
+                23,
+                TEXT,
+            );
+            label(
+                c,
+                self.t("游戏版本", "Game version"),
+                152,
+                556,
+                218,
+                23,
+                false,
+                GOLD,
+            );
+            label_wrap(
+                c,
+                if folders[*index].managed.is_some() {
+                    self.t(
+                        "将重新校验已导入的副本。",
+                        "The imported copy will be verified again.",
+                    )
+                } else {
+                    self.t(
+                        "校验通过后会记住此目录。可在「资源管理」中解除关联。",
+                        "Saves this location after verification. Unlink it in Storage at any time.",
+                    )
+                },
+                152,
+                642,
+                564,
+                76,
+                21,
+                TEXT,
+            );
+            return;
+        }
+        let records = if cfg!(windows) {
+            self.t(
+                "检查以前用过的目录和 Windows 注册表，\n再查询 Steam 和 EA 的安装记录。",
+                "Check saved folders and the Windows registry, then Steam and EA installations.",
+            )
+        } else if cfg!(target_os = "macos") {
+            self.t(
+                "先检查以前用过的资源目录，\n再查询 Steam 和 EA 的安装记录。",
+                "Check saved folders, then look for games installed through Steam and EA.",
+            )
+        } else {
+            self.t(
+                "检查以前用过的目录和 Steam 游戏库。",
+                "Check saved folders and Steam libraries.",
+            )
+        };
+        let folders = if cfg!(any(windows, target_os = "macos")) {
+            self.t(
+                "查找常用游戏目录和系统索引，\n再检查桌面、下载、文档和解压目录。",
+                "Search game folders and the system index, then Desktop, Downloads and Documents.",
+            )
+        } else {
+            self.t(
+                "查找常用游戏目录，再检查桌面、下载、\n文档和解压目录。",
+                "Search game folders, Desktop, Downloads, Documents and unpacked files.",
+            )
+        };
+        let rows = [
+            (self.t("优先查找安装记录", "Installation records"), records),
+            (self.t("查找游戏文件", "Game files"), folders),
+            (
+                self.t("由你选择", "You decide"),
+                self.t(
+                    "仅在本机读取文件，不上传或修改。\n你可以随时取消扫描，自行选择要使用的目录。",
+                    "No files are changed or uploaded. Cancel at any time. You choose which folder to use.",
+                ),
+            ),
+        ];
+        for (i, (heading, note)) in rows.into_iter().enumerate() {
+            let y = 303 + i as i32 * 145;
+            if i != 0 {
+                c.rect(146, y - 24, 573, 1, RULE);
+            }
+            skin::step(c, 147, y - 5, i as i32 + 1);
+            label(c, heading, 210, y, 521, 26, false, GOLD);
+            label_wrap(c, note, 148, y + 44, 571, 74, 22, TEXT);
         }
     }
 
@@ -440,33 +699,20 @@ impl Page {
         let hot = self.hover.is_some_and(|pt| contains(pt, b.rect));
         let down = hot && self.pressed == Some(b.id);
         let tab = matches!(b.id, Action::Tab(_));
-        let primary = matches!(b.id, Action::Launch | Action::Confirm);
-        let accent = if matches!(b.id, Action::Remove | Action::Confirm) {
-            RED
-        } else {
-            MINT
+        let primary = matches!(
+            b.id,
+            Action::Launch | Action::Confirm | Action::AllowScan | Action::UseFound
+        );
+        let kind = match b.id {
+            Action::Field => Key::Field,
+            Action::Remove | Action::Confirm => Key::Destructive,
+            _ if b.selected => Key::Selected,
+            _ if primary => Key::Primary,
+            _ => Key::Normal,
         };
-        let fill = if primary {
-            if hot { INK } else { accent }
-        } else if b.id == Action::Field {
-            DARK
-        } else if b.selected {
-            [27, 60, 66, 255]
-        } else if hot {
-            [40, 61, 76, 255]
-        } else if tab {
-            [13, 24, 34, 255]
-        } else {
-            [25, 43, 57, 255]
-        };
-        c.rect(x, y, w, h, if down { MUTED } else { fill });
-        if !primary {
-            if tab && b.selected {
-                c.rect(x, y, w, 4, MINT);
-            } else if !tab {
-                c.outline(x, y, w, h, if b.selected || hot { accent } else { RULE });
-            }
-        }
+        let focus = matches!(self.discovery, Discovery::Prompt(Some(action)) if action == b.id)
+            || (b.id == Action::Field && self.editing);
+        let ink = skin::key(c, b.rect, kind, hot, down, focus);
         if b.id == Action::Field {
             let width = w - 40;
             let value = self.text();
@@ -479,7 +725,7 @@ impl Page {
             }
             let used = line_width(tail, 22);
             if self.select_all {
-                c.rect(x + 17, y + 15, used + 6, 38, [53, 98, 124, 255]);
+                c.rect(x + 17, y + 15, used + 6, 38, [134, 36, 15, 255]);
             }
             let shown = if !value.is_empty() {
                 tail
@@ -499,59 +745,25 @@ impl Page {
                 width,
                 22,
                 false,
-                if value.is_empty() { DIM } else { INK },
+                if value.is_empty() { DIM } else { GOLD },
             );
             if self.editing {
-                c.rect(x + 20 + used, y + 18, 2, 32, MINT);
+                c.rect(x + 20 + used, y + 18, 2, 32, GOLD);
             }
             return;
         }
-        let size = if primary || tab { 24 } else { 21 };
-        let ink = if primary || down {
-            DARK
-        } else if b.selected || b.id == Action::Remove {
-            accent
-        } else if tab {
-            MUTED
-        } else {
-            INK
-        };
+        let limit = w - if b.selected { 52 } else { 24 };
+        let max = if primary || tab { 25 } else { 22 };
+        let size = fitted_size(&b.title, limit, max);
         label(
             c,
             &b.title,
-            x + 6,
-            y + (h - size) / 2 - 2,
-            w - 12,
-            size as u32,
+            x + (w - limit) / 2 + i32::from(down),
+            y + (h - size as i32) / 2 - 1 + i32::from(down),
+            limit,
+            size,
             true,
             ink,
         );
     }
-}
-
-fn backdrop(c: &mut Canvas) {
-    c.clear([9, 18, 27, 255]);
-    for i in (0..1280).step_by(48) {
-        c.rect(i, 0, 1, 960, [13, 25, 35, 255]);
-    }
-    for j in (0..960).step_by(48) {
-        c.rect(0, j, 1280, 1, [13, 25, 35, 255]);
-    }
-    // A small, self-drawn chevron mark and range rings need no game artwork.
-    for i in 0..38i32 {
-        let y = 52 + (19 - i).abs() / 2;
-        c.rect(109 + i, y, 1, 7, MINT);
-        c.rect(109 + i, y + 13, 1, 7, MINT);
-    }
-    for radius in [76i32, 104, 132, 160, 188] {
-        for dx in -radius..=radius {
-            let dy = ((radius * radius - dx * dx) as f32).sqrt().round() as i32;
-            for sign in [-1, 1] {
-                c.rect(1070 + dx, 266 + dy * sign, 1, 1, [29, 57, 67, 255]);
-                c.rect(1070 + dy * sign, 266 + dx, 1, 1, [29, 57, 67, 255]);
-            }
-        }
-    }
-    c.rect(108, 105, 1064, 1, RULE);
-    c.rect(108, 105, 112, 2, MINT);
 }

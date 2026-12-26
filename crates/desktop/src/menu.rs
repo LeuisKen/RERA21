@@ -16,6 +16,7 @@ mod setup;
 pub(crate) use maps::{battlefield_label, load_csf};
 pub(crate) use setup::{FLAG_FILES, load_pcx};
 mod skin;
+mod title;
 
 use crate::canvas::Canvas;
 use crate::config::Config;

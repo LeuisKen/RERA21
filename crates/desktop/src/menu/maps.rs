@@ -113,7 +113,7 @@ impl Catalog {
         let (scroll_up, scroll_down, scroll_grip) = load_scroll_chrome(lib);
 
         let captions = [
-             "gui:campaignmenu", "gui:difficulty", "txt_easy", "txt_normal", "txt_hard",
+            "gui:loadingex", "gui:campaignmenu", "gui:difficulty", "txt_easy", "txt_normal", "txt_hard",
             "stt:campaignanimallied", "stt:campaignanimtutorial", "stt:campaignanimsoviet",
             "stt:alliedcampaignicon","stt:sovietcampaignicon","stt:campaignsliderdifficulty",
             "gui:audiooptions", "gui:loadmissionmenu", "gui:musicvolume",

@@ -3,7 +3,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
-fn source(path: &Path, profile: ProfileId) {
+pub(super) fn source(path: &Path, profile: ProfileId) {
     fs::create_dir_all(path).unwrap();
     // One five-byte record in a synthetic, unencrypted MIX.
     let mut mix = vec![1, 0];
@@ -301,4 +301,227 @@ fn setup_opens_without_mounting_assets_and_rejects_direct_play() {
     assert!(game.quit);
     let conflict = ["--manage-assets", "--direct"].map(String::from);
     assert!(crate::config::parse_from(conflict, None).is_err());
+}
+
+fn wait_for_scan(page: &mut Page) {
+    let start = Instant::now();
+    while matches!(page.discovery, Discovery::Searching(_)) {
+        page.poll_scan();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn first_run_requires_an_explicit_choice_and_allows_manual_setup() {
+    let tmp = tempdir().unwrap();
+    let mut p = Page::startup(ProfileId::Yuri, true);
+    p.base = Some(tmp.path().into());
+    assert!(matches!(p.discovery, Discovery::Prompt(None)));
+    p.key("Enter");
+    p.choose(tmp.path());
+    p.input("not a path");
+    p.pointer("down", 923, 865);
+    p.pointer("up", 205, 865);
+    assert!(matches!(p.discovery, Discovery::Prompt(None)));
+    assert!(p.local.is_empty());
+    click(&mut p, 174, 864);
+    assert!(!p.discovery.active() && p.job.is_none());
+    assert!(p.tab == Tab::Local);
+    p.choose(tmp.path());
+    click(&mut p, 436, 850);
+    assert!(matches!(p.discovery, Discovery::Prompt(None)));
+    p.key("Tab");
+    p.key("Enter");
+    assert!(!p.discovery.active());
+    assert_eq!(p.local, tmp.path().to_str().unwrap());
+    assert!(tmp.path().read_dir().unwrap().next().is_none());
+
+    let mut headless = Page::startup(ProfileId::Ra2, false);
+    headless.activate(Action::AskScan);
+    assert!(!headless.discovery.active());
+}
+
+#[test]
+fn cancelled_or_empty_scans_do_not_save_or_replace_a_source() {
+    let tmp = tempdir().unwrap();
+    let mut p = page(tmp.path());
+    p.choose(tmp.path());
+    p.activate(Action::AskScan);
+    let (tx, rx) = mpsc::channel();
+    let (finish, wait) = mpsc::channel();
+    p.begin_scan(move |cancel| {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        tx.send(cancel.cancel.load(Relaxed)).unwrap();
+        Vec::new()
+    });
+    p.key("Escape");
+    finish.send(()).unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    p.poll_scan();
+    assert!(!p.discovery.active() && p.status.is_none());
+    p.activate(Action::AskScan);
+    p.begin_scan(|_| Vec::new());
+    wait_for_scan(&mut p);
+    assert!(!p.discovery.active() && p.status.is_some());
+    assert_eq!(p.local, tmp.path().to_str().unwrap());
+    assert!(tmp.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn discovery_saves_only_the_confirmed_directory_after_validation() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let base = root.join("config");
+    let ra2 = root.join("a");
+    let both = root.join("b");
+    source(&ra2, ProfileId::Ra2);
+    source(&both, ProfileId::Ra2);
+    source(&both, ProfileId::Yuri);
+    let mut p = page(&base);
+    p.profile = ProfileId::Yuri;
+    p.activate(Action::AskScan);
+    p.begin_scan(move |flag| scan::search([root], &flag.cancel));
+    wait_for_scan(&mut p);
+    assert!(matches!(
+        p.discovery,
+        Discovery::Found {
+            index: 1,
+            profile: ProfileId::Yuri,
+            ..
+        }
+    ));
+    click(&mut p, 956, 852); // Second click at the consent position must not launch.
+    assert!(p.job.is_none());
+    click(&mut p, 890, 330);
+    assert!(matches!(
+        p.discovery,
+        Discovery::Found {
+            index: 0,
+            profile: ProfileId::Ra2,
+            ..
+        }
+    ));
+    p.key("ArrowRight");
+    click(&mut p, 497, 558);
+    assert!(matches!(
+        p.discovery,
+        Discovery::Found {
+            index: 1,
+            profile: ProfileId::Ra2,
+            ..
+        }
+    ));
+    click(&mut p, 840, 556);
+    assert!(!base.exists());
+    click(&mut p, 950, 662);
+    assert!(
+        matches!(wait(&mut p), Some(Outcome::Start(ProfileId::Yuri, ref path, _)) if *path == both)
+    );
+    assert_eq!(store::saved_in(&base, None), Some((ProfileId::Yuri, both)));
+    assert!(!base.join("packs").exists());
+}
+
+#[test]
+fn setup_repaints_cleanly_after_hover_and_layout_changes() {
+    let dir = tempdir().unwrap();
+    let mut p = page(dir.path());
+    let mut c = Canvas::new();
+    c.labels.begin();
+    p.draw(&mut c);
+    let initial = c.pixels.clone();
+    p.pointer("move", 950, 860);
+    p.draw(&mut c);
+    assert_ne!(c.pixels, initial);
+    p.cancel_press();
+    p.draw(&mut c);
+    assert_eq!(c.pixels, initial);
+    p.activate(Action::AskScan);
+    p.draw(&mut c);
+    assert_ne!(c.pixels, initial);
+    p.key("Escape");
+    p.draw(&mut c);
+    assert_eq!(c.pixels, initial);
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "writes setup previews to RERA21_TEST_OUTPUT"]
+fn capture_asset_pages_without_assets() {
+    use crate::menu::font::Overlay;
+    let dir = tempdir().unwrap();
+    let output = PathBuf::from(std::env::var_os("RERA21_TEST_OUTPUT").unwrap());
+    let mut c = Canvas::new();
+    let mut overlay = Overlay::new(c.w as u32, c.h as u32);
+    let mut capture = |p: &mut Page, name: &str| {
+        c.labels.begin();
+        p.draw(&mut c);
+        overlay.update(&c.labels);
+        let path = output.join(format!("{name}.png"));
+        crate::platform::write_png(&path, &overlay.capture(&c)).unwrap();
+    };
+    let mut p = page(dir.path());
+    p.zh = true;
+    p.profile = ProfileId::Yuri;
+    p.activate(Action::AskScan);
+    capture(&mut p, "consent");
+    p.zh = false;
+    p.key("Tab");
+    capture(&mut p, "consent-en");
+    p.zh = true;
+    let path =
+        PathBuf::from(if cfg!(windows) { r"C:\Games" } else { "/Games" }).join("Red Alert 2");
+    let candidate = scan::Candidate {
+        path: path.clone(),
+        ra2: true,
+        yuri: true,
+        origin: scan::Origin::Steam,
+        managed: None,
+    };
+    p.begin_scan(move |_| vec![candidate]);
+    capture(&mut p, "searching");
+    wait_for_scan(&mut p);
+    capture(&mut p, "found");
+    p.key("Escape");
+    capture(&mut p, "local");
+    p.activate(Action::Tab(Tab::Web));
+    p.input("https://example.org/game.zip");
+    p.key("Ctrl+KeyA");
+    capture(&mut p, "url");
+    p.activate(Action::Tab(Tab::Storage));
+    capture(&mut p, "empty");
+    p.entries.push(
+        serde_json::from_value(serde_json::json!({
+            "profile": "yuri", "source": {"Folder":path}, "bytes":314572800,
+        }))
+        .unwrap(),
+    );
+    capture(&mut p, "storage");
+    p.activate(Action::Remove);
+    capture(&mut p, "confirm");
+    p.key("Escape");
+    p.entries.push(serde_json::from_value(serde_json::json!({
+        "profile": "ra2", "source": {"Import":{"slot":"pack-000000000001","crc":[]}}, "bytes":209715200,
+    })).unwrap());
+    p.activate(Action::Next);
+    p.activate(Action::Remove);
+    capture(&mut p, "remove");
+    p.key("Escape");
+    p.activate(Action::Tab(Tab::Local));
+    p.zh = false;
+    p.error("No game data found in this folder.");
+    capture(&mut p, "local-en");
+    p.status = None;
+    let (_tx, result) = mpsc::channel();
+    p.job = Some(Job {
+        progress: Arc::default(),
+        result,
+        verify_only: true,
+    });
+    capture(&mut p, "checking");
+    let progress = &p.job.as_ref().unwrap().progress;
+    progress.downloading.store(true, Relaxed);
+    progress.bytes.store(18 * 1048576, Relaxed);
+    capture(&mut p, "download");
+    assert!(dir.path().read_dir().unwrap().next().is_none());
 }

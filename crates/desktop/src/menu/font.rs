@@ -2,7 +2,7 @@
 
 use crate::canvas::Canvas;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
@@ -37,13 +37,25 @@ pub fn label(
     if size == 0 || w <= 0 || s.is_empty() {
         return;
     }
-    if !with_engine(|eng| eng.draw(c, s, x, y, w, size, center, color, None)) {
+    if with_weight(c.labels.weight, |eng| {
+        eng.draw(c, s, x, y, w, size, center, color, None)
+    })
+    .is_none()
+    {
         c.bitmap_text(s, x, y, size, color);
     }
 }
 
 pub(crate) fn line_width(s: &str, size: u32) -> i32 {
-    with_engine_value(|eng| eng.fitting(s, size, i32::MAX).1)
+    measured_width(s, size, Weight::Regular)
+}
+
+pub(super) fn bold_line_width(s: &str, size: u32) -> i32 {
+    measured_width(s, size, Weight::Bold)
+}
+
+fn measured_width(s: &str, size: u32, weight: Weight) -> i32 {
+    with_weight(weight, |eng| eng.fitting(s, size, i32::MAX).1)
         .unwrap_or_else(|| (s.chars().count() as i32).saturating_mul(fallback_advance(size)))
 }
 
@@ -177,9 +189,17 @@ enum Op {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Weight {
+    #[default]
+    Regular,
+    Bold,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Labels {
     pub active: bool,
+    weight: Weight,
     // All lines share a reusable UTF-8 buffer, even across a menu transition.
     text: String,
     ops: Vec<Op>,
@@ -218,7 +238,12 @@ impl Labels {
         self.active = true;
         self.clear();
     }
+    pub(super) fn begin_bold(&mut self) {
+        self.begin();
+        self.weight = Weight::Bold;
+    }
     pub fn clear(&mut self) {
+        self.weight = Weight::Regular;
         self.text.clear();
         self.ops.clear();
     }
@@ -319,6 +344,7 @@ impl Overlay {
             return false;
         }
         self.last.active = labels.active;
+        self.last.weight = labels.weight;
         self.last.text.clone_from(&labels.text);
         self.last.ops.clone_from(&labels.ops);
         let c = &mut self.pixels;
@@ -339,7 +365,7 @@ impl Overlay {
         if labels.ops.is_empty() {
             return true;
         }
-        with_engine(|eng| {
+        with_weight(labels.weight, |eng| {
             if eng.last_width != c.w {
                 eng.glyphs.clear();
                 eng.last_width = c.w;
@@ -451,7 +477,7 @@ struct CachedGlyph {
 }
 
 struct FontEngine {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     offset: u32,
     key: CacheKey,
     last_width: usize,
@@ -462,7 +488,10 @@ struct FontEngine {
 
 enum EngineSlot {
     Missing,
-    Ready(Box<FontEngine>),
+    Ready {
+        regular: Box<FontEngine>,
+        bold: Option<Box<FontEngine>>,
+    },
 }
 
 static ENGINE: Mutex<Option<EngineSlot>> = Mutex::new(None);
@@ -472,17 +501,30 @@ fn with_engine(f: impl FnOnce(&mut FontEngine)) -> bool {
 }
 
 fn with_engine_value<R>(f: impl FnOnce(&mut FontEngine) -> R) -> Option<R> {
+    with_weight(Weight::Regular, f)
+}
+
+fn with_weight<R>(weight: Weight, f: impl FnOnce(&mut FontEngine) -> R) -> Option<R> {
     let Ok(mut guard) = ENGINE.lock() else {
         return None;
     };
     if guard.is_none() {
         *guard = Some(match FontEngine::load() {
-            Some(eng) => EngineSlot::Ready(Box::new(eng)),
+            Some(eng) => EngineSlot::Ready {
+                regular: Box::new(eng),
+                bold: None,
+            },
             None => EngineSlot::Missing,
         });
     }
     match guard.as_mut() {
-        Some(EngineSlot::Ready(eng)) => Some(f(eng.as_mut())),
+        Some(EngineSlot::Ready { regular, bold }) => {
+            let face = match weight {
+                Weight::Regular => regular,
+                Weight::Bold => bold.get_or_insert_with(|| Box::new(regular.bold_face())),
+            };
+            Some(f(face))
+        }
         _ => None,
     }
 }
@@ -491,15 +533,44 @@ impl FontEngine {
     fn load() -> Option<Self> {
         let (data, index) = load_font_bytes()?;
         let font = FontRef::from_index(&data, index)?;
-        Some(Self {
-            offset: font.offset,
-            key: font.key,
+        let (offset, key) = (font.offset, font.key);
+        Some(Self::new(Arc::new(data), offset, key))
+    }
+
+    fn new(data: Arc<Vec<u8>>, offset: u32, key: CacheKey) -> Self {
+        Self {
+            offset,
+            key,
             data,
             last_width: 0,
             context: ScaleContext::new(),
             glyphs: HashMap::new(),
             advances: HashMap::new(),
-        })
+        }
+    }
+
+    // Keep separate advances and glyph caches, but share a collection's font bytes.
+    fn bold_face(&self) -> Self {
+        if let Some(font) = FontDataRef::new(&self.data).and_then(|faces| {
+            faces.fonts().find(|face| {
+                face.localized_strings()
+                    .find_by_id(swash::StringId::PostScript, None)
+                    .is_some_and(|s| s.to_string() == "PingFangSC-Semibold")
+            })
+        }) {
+            return Self::new(Arc::clone(&self.data), font.offset, font.key);
+        }
+        if std::env::var_os("RERA21_FONT").is_none() {
+            for path in bold_paths() {
+                if let Some((data, index)) = read_face(path)
+                    && let Some(font) = FontRef::from_index(&data, index)
+                {
+                    let (offset, key) = (font.offset, font.key);
+                    return Self::new(Arc::new(data), offset, key);
+                }
+            }
+        }
+        Self::new(Arc::clone(&self.data), self.offset, self.key)
     }
 
     fn font_ref(&self) -> FontRef<'_> {
@@ -997,6 +1068,16 @@ fn regular_face(data: &[u8]) -> Option<usize> {
     })
 }
 
+fn bold_paths() -> &'static [&'static str] {
+    &[
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "C:\\Windows\\Fonts\\msyhbd.ttc",
+    ]
+}
+
 fn candidate_paths() -> &'static [&'static str] {
     &[
         "/System/Library/Fonts/STHeiti Light.ttc",
@@ -1052,6 +1133,26 @@ fn pick_index(data: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_layer_invalidates_cached_text_and_resets_before_menu() {
+        let mut labels = Labels::default();
+        let mut overlay = Overlay::new(320, 240);
+        let line = |q: &mut Labels| q.line("RERA21", 8, 8, 180, 22, false, [255; 4], None, 320);
+        labels.begin();
+        line(&mut labels);
+        assert!(overlay.update(&labels));
+        let regular = overlay.pixels.pixels.clone();
+        labels.begin_bold();
+        line(&mut labels);
+        assert!(overlay.update(&labels));
+        assert!(!overlay.update(&labels));
+        labels.clear();
+        line(&mut labels);
+        assert!(overlay.update(&labels));
+        assert_eq!(labels.weight, Weight::Regular);
+        assert_eq!(overlay.pixels.pixels, regular);
+    }
 
     #[test]
     fn native_utf8_lines_reuse_storage_and_stop_at_the_row_edge() {

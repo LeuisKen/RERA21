@@ -1,10 +1,14 @@
 //! Asset-independent setup and storage pages. The host supplies paths, text,
 //! pointer or touch events. The game owns drawing and all state transitions.
+mod discovery;
+mod scan;
+mod skin;
 mod store;
 #[cfg(test)]
 mod tests;
 mod view;
 
+use self::discovery::Discovery;
 use crate::canvas::Canvas;
 use crate::library::{Library, ProfileId};
 use crate::menu::dialogs::{Rect, contains};
@@ -23,6 +27,9 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Language,
+    AskScan,
+    AllowScan,
+    UseFound,
     Back,
     Tab(Tab),
     Profile(ProfileId),
@@ -60,6 +67,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Page {
+    backdrop: skin::Backdrop,
     base: Option<PathBuf>,
     profile: ProfileId,
     zh: bool,
@@ -79,6 +87,7 @@ pub(crate) struct Page {
     pressed: Option<Action>,
     status: Option<(String, bool)>,
     job: Option<Job>,
+    discovery: Discovery,
     leave: bool,
 }
 
@@ -111,6 +120,7 @@ impl Page {
             })
             .unwrap_or(0);
         Self {
+            backdrop: skin::Backdrop::default(),
             base,
             profile,
             zh: locale.starts_with("zh"),
@@ -133,6 +143,7 @@ impl Page {
             pressed: None,
             status,
             job: None,
+            discovery: Discovery::Idle,
             leave: false,
         }
     }
@@ -179,7 +190,11 @@ impl Page {
     }
 
     pub(crate) fn paste(&mut self) {
-        if !self.interactive || self.tab == Tab::Storage || self.job.is_some() {
+        if !self.interactive
+            || self.tab == Tab::Storage
+            || self.job.is_some()
+            || self.discovery.active()
+        {
             return;
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -195,7 +210,7 @@ impl Page {
     }
 
     pub(crate) fn choose(&mut self, path: &Path) {
-        if self.job.is_some() || self.confirm || !self.interactive {
+        if self.job.is_some() || self.confirm || !self.interactive || self.discovery.active() {
             return;
         }
         self.tab = Tab::Local;
@@ -270,6 +285,10 @@ impl Page {
     }
 
     pub(crate) fn key(&mut self, key: &str) {
+        if self.discovery.active() {
+            self.scan_key(key);
+            return;
+        }
         if self.job.is_some() || self.confirm {
             if key == "Escape" {
                 self.activate(Action::Cancel);
@@ -304,6 +323,10 @@ impl Page {
     }
 
     fn activate(&mut self, id: Action) {
+        if self.discovery.active() {
+            self.scan_action(id);
+            return;
+        }
         if !self.interactive && matches!(id, Action::Launch | Action::Verify | Action::Confirm) {
             return;
         }
@@ -314,6 +337,8 @@ impl Page {
         }
         match id {
             Action::Language => self.zh = !self.zh,
+            Action::AskScan if self.interactive => self.discovery = Discovery::Prompt(None),
+            Action::AskScan | Action::AllowScan | Action::UseFound => return,
             Action::Back => self.leave = true,
             Action::Tab(tab) => {
                 self.tab = tab;
@@ -368,13 +393,6 @@ impl Page {
         if !self.interactive {
             return;
         }
-        let Some(base) = self.base.clone() else {
-            self.error(self.t(
-                "请将 RERA21_CONFIG_DIR 设置为可写目录。",
-                "Set RERA21_CONFIG_DIR to a writable folder.",
-            ));
-            return;
-        };
         let (profile, request) = match self.tab {
             Tab::Storage => {
                 let Some(entry) = self.entries.get(self.index) else {
@@ -421,6 +439,17 @@ impl Page {
                 (self.profile, req)
             }
         };
+        self.prepare(profile, request, verify_only);
+    }
+
+    fn prepare(&mut self, profile: ProfileId, request: Request, verify_only: bool) {
+        let Some(base) = self.base.clone() else {
+            self.error(self.t(
+                "请将 RERA21_CONFIG_DIR 设置为可写目录。",
+                "Set RERA21_CONFIG_DIR to a writable folder.",
+            ));
+            return;
+        };
         let progress = Arc::new(Progress::default());
         let worker = Arc::clone(&progress);
         let (tx, result) = mpsc::channel();
@@ -451,6 +480,7 @@ impl Page {
                 Outcome::Return
             });
         }
+        self.poll_scan();
         if let Some(job) = &self.job {
             let verify = job.verify_only;
             let result = match job.result.try_recv() {

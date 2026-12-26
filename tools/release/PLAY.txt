@@ -2,8 +2,9 @@ RERA21
 
 Extract the entire folder first. On macOS copy both apps from the disk
 image to the same writable folder. Open RERA21-RA2 or RERA21-Yuri.
-On macOS the app names use a space. On first launch, select your game
-folder or import a ZIP. Reopen Game data with --manage-assets.
+On macOS the app names use a space. On first launch, allow a one-time
+local scan or choose a folder or ZIP manually. Confirm the folder and
+version with Verify and play. Reopen Game data with --manage-assets.
 You can also put the files in a game folder beside the launchers,
 pass --assets DIR or set RERA21_ASSETS.
 This package contains no game data. Install FFmpeg separately for videos.
@@ -11,7 +12,8 @@ Linux requires X11 or XWayland, Vulkan drivers and the ALSA runtime.
 macOS apps are ad-hoc signed and not notarized.
 
 请先解压整个目录。macOS 请将磁盘映像里的两个应用复制到同一个可写目录。
-选择 RA2 或 Yuri 入口启动，首次运行可选择自己的游戏目录或导入 ZIP。
+选择 RA2 或 Yuri 入口启动。首次运行可允许本次扫描，找到资源后确认目录和
+版本并点击「校验并启动」，也可以手动选择游戏目录或导入 ZIP。
 使用 --manage-assets 可重新打开资源设置。也可以把资源放在启动程序旁边的
 game 目录内，用 --assets 指定目录，或设置 RERA21_ASSETS。
 包内不含游戏素材。播放影片需另行安装 FFmpeg。

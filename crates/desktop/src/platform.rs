@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod branding;
+mod title;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     // Mid-run captures activate only with `--frames` + `--script` + `--snapshot`.
     let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some());
 
+    let title = title::Title::new(cfg.interactive(), cfg.direct);
     let game = Game::new(cfg)?;
 
     // Only `--frames` measurement keeps wall samples; capacity is the bound.
@@ -56,6 +58,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     };
 
     let mut app = App {
+        title,
         game,
         canvas: Canvas::new(),
         window: None,
@@ -169,6 +172,7 @@ impl Visibility {
 }
 
 struct App {
+    title: title::Title,
     game: Game,
     canvas: Canvas,
     window: Option<Arc<Window>>,
@@ -321,7 +325,7 @@ impl App {
     }
 
     fn live_input(&self) -> bool {
-        self.script.is_empty() && self.visibility.accepts_input(self.focused)
+        self.script.is_empty() && !self.showing_title() && self.visibility.accepts_input(self.focused)
     }
 
     fn set_focus(&mut self, focused: bool) {
@@ -350,7 +354,11 @@ impl App {
             self.next_paint = now;
         }
         if let Some(hidden_at) = resumed {
-            self.game.resume_after_hide(hidden_at, now);
+            if self.showing_title() {
+                self.title.resume(hidden_at, now);
+            } else {
+                self.game.resume_after_hide(hidden_at, now);
+            }
             self.game.discard_prepared_view();
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -486,6 +494,9 @@ impl App {
     /// about advancing a turn, publishing a frame or sleeping until a deadline.
     fn dispatch(&mut self, active: bool) -> (bool, ControlFlow) {
         let now = Instant::now();
+        if let Some(wake) = self.title.wake(now) {
+            return wake;
+        }
         let advance = !self.fixed_step && active;
         let next_step = if advance && self.presented != 0 {
             self.pump(now)
@@ -572,6 +583,9 @@ impl App {
             }
         }
 
+        if self.present_title()? {
+            return Ok(());
+        }
         let now = Instant::now();
         if self.fixed_step {
             // Fixed captures use the same elapsed time on either surface.
@@ -610,6 +624,11 @@ impl App {
         let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(wall_ms, &mut self.canvas);
+        // Setup can install a new library during this frame. Replace the old
+        // setup canvas immediately, before submitting the handoff to the window.
+        if matches!(self.title, title::Title::Waiting) && self.present_title()? {
+            return Ok(());
+        }
         self.game.timing_ms.1 += between_views.as_secs_f64() * 1000.0;
         let pos = if self.script.is_empty() {
             self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
@@ -726,7 +745,7 @@ impl App {
         // Remember the position for a click that reactivates the window,
         // without forwarding hover or drag events to an inactive game.
         self.cursor_physical = Some((x, y));
-        if !self.focused {
+        if !self.focused || self.showing_title() {
             return;
         }
         match logical(self.surface_w, self.surface_h, x, y) {
@@ -976,6 +995,14 @@ impl ApplicationHandler for App {
             return;
         }
 
+        if self.showing_title() && self.visibility.accepts_input(self.focused)
+            && self.title.dismiss(&event)
+        {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
         let editing = self.game.text_input_area();
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.game.discard_prepared_view();
@@ -1218,7 +1245,7 @@ fn wheel_direction(delta: MouseScrollDelta) -> Option<bool> {
     (dy != 0.0 && dy.is_finite()).then_some(dy > 0.0)
 }
 
-fn write_png(path: &Path, canvas: &Canvas) -> Result<(), String> {
+pub(crate) fn write_png(path: &Path, canvas: &Canvas) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("snapshot mkdir: {e}"))?;

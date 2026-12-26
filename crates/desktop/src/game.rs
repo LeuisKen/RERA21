@@ -71,6 +71,7 @@ pub struct Game {
     pub quit: bool,
     pub(crate) asset_page: Option<Page>,
     audio: crate::audio::Audio,
+    intro_pending: bool,
     bindings: crate::commands::Bindings,
     held: hotkeys::Held,
     nav: selection::Navigation,
@@ -247,7 +248,7 @@ impl Game {
         let (lib, page) = if cfg.roots.is_empty() && !cfg.direct {
             (
                 Library::empty(profile),
-                Some(Page::new(profile, &[], interactive, None)),
+                Some(Page::startup(profile, interactive)),
             )
         } else {
             match Library::open(&cfg.roots, &cfg.profile) {
@@ -267,14 +268,11 @@ impl Game {
         mut lib: Library,
         asset_page: Option<Page>,
     ) -> Result<Self, String> {
-        let mut audio = crate::audio::Audio::open(
+        let audio = crate::audio::Audio::open(
             &mut lib,
             &cfg.profile,
             cfg.offscreen || asset_page.is_some(),
         );
-        if !cfg.direct && asset_page.is_none() {
-            audio.screen("intro");
-        }
         let direct = cfg.direct;
         // Direct mode never builds a Menu (avoids starting the backdrop decoder).
         let menu = if direct || asset_page.is_some() {
@@ -287,6 +285,7 @@ impl Game {
         let mut game = Self {
             quit: false,
             asset_page,
+            intro_pending: menu.is_some(),
             audio,
             bindings: crate::commands::Bindings::load(&lib),
             held: Default::default(),
@@ -348,6 +347,12 @@ impl Game {
                 .map_err(|e| format!("direct start failed: {e}"))?;
         }
         Ok(game)
+    }
+
+    pub(crate) fn draw_title(&self, c: &mut Canvas, width: u32) {
+        if let Some(menu) = &self.menu {
+            menu.draw_title(&self.lib, c, width);
+        }
     }
 
     fn manage_assets(&mut self) {
@@ -560,6 +565,9 @@ impl Game {
                 self.asset_outcome(outcome);
             }
             return None;
+        }
+        if std::mem::take(&mut self.intro_pending) {
+            self.audio.screen("intro");
         }
         if let Some(BattleResponse::State { mission, .. }) = self.state.as_ref() {
             self.hud.post_mission_texts(mission.as_deref());

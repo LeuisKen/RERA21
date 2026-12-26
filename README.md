@@ -76,7 +76,15 @@ cargo fetch --locked
 | Red Alert 2 | `--profile ra2` | `language.mix`, `ra2.mix`, `multi.mix` |
 | Yuri’s Revenge | `--profile yuri` | `langmd.mix`, `ra2md.mix`, `multimd.mix` |
 
-You can also run `./tools/desktop.sh` with no game data. The client opens **Game data** in its own window if it cannot load a game. Choose the game version, then select a folder or one of its MIX files to use the installation in place. **Import copy** copies just the three files listed above. Local ZIPs and direct HTTPS ZIP links use the same importer. Supply your own files or a link you have permission to use. The ZIP and the extracted files are each limited to 1 GiB.
+Run `./tools/desktop.sh` without a configured source to open setup. On first launch, **Scan this time** starts a local, read-only search. It checks the following locations in order.
+
+1. Previously verified locations, Steam libraries including custom libraries, EA installation settings and Windows installation records.
+2. Folders beside the launcher, common game locations such as Games, Westwood, Applications and Program Files, then Spotlight in your macOS home folder or Windows Search where available.
+3. Desktop, Downloads, Documents and common extraction folders. The scan looks for unpacked files and does not open ZIP archives.
+
+The search skips directory links and limits folder traversal to three levels with a separate budget for each personal folder. It can continue when an index is unavailable. Cancel any time. Each result shows its source. Select a folder and version, then **Verify and play** to remember it. For Yuri’s Revenge, discovery checks for the base game archives in the same folder. No search results are uploaded.
+
+**Choose manually** skips the scan. You can request another scan from **Local files**. Choose the game version, then select a folder or one of its MIX files to use the installation in place. **Import copy** copies just the three files listed above. Local ZIPs and direct HTTPS ZIP links use the same importer. Supply your own files or a link you have permission to use. The ZIP and the extracted files are each limited to 1 GiB.
 
 The client remembers the verified local source for offline play. It never saves the download URL. Open **遊戲資源** on the main menu or run with `--manage-assets` to switch sources, verify files or remove an import. Unlinking a folder leaves the original files in place. Imports are stored under `~/.config/rera21/game-data/packs` or `$RERA21_CONFIG_DIR/game-data/packs`.
 
