@@ -986,6 +986,42 @@ impl Teams {
         self.scratch_ids.clear();
     }
 
+    /// Begin a line that sends the team at a building. Returns whether one was
+    /// found, or `None` when the team is over because nobody is left.
+    fn start_building_line(
+        &mut self,
+        group_id: u32,
+        action: Action,
+        battle: &Battle,
+        side: u8,
+        ordinals: &HashMap<u32, usize>,
+    ) -> Option<bool> {
+        let manned = self.load_members(group_id);
+        let g = self.groups.get_mut(&group_id)?;
+        if !manned {
+            g.done = true;
+            return None;
+        }
+        let target = objectives::choose(
+            battle,
+            side,
+            &self.scratch_members,
+            action.kind,
+            action.param,
+            &self.waypoints,
+            ordinals,
+        )
+        .and_then(|(id, _, _)| Some((id, battle.structure_holder(id)?)));
+        if let Some((target, holder)) = target {
+            g.phase = Phase::Engaging {
+                target,
+                holder,
+                rest: 0,
+            };
+        }
+        Some(target.is_some())
+    }
+
     /// Fill `scratch_members` from the group; returns false when missing / done / empty.
     fn load_members(&mut self, group_id: u32) -> bool {
         self.scratch_members.clear();
@@ -1672,19 +1708,22 @@ impl Teams {
                 true
             }
             ACT_ATTACK_WAYPOINT => {
-                let members = &self.groups[&group_id].members;
-                let target = u32::try_from(action.param)
-                    .ok()
-                    .and_then(|wp| self.waypoints.get(&wp))
-                    .and_then(|&(x, y)| battle.script_waypoint_target(side, members, x, y));
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Attacking {
-                        target,
-                        waited: 0,
-                        issued: false,
-                    };
+                let named = self.start_building_line(group_id, action, battle, side, ordinals);
+                if named == Some(false) {
+                    let members = &self.groups[&group_id].members;
+                    let target = u32::try_from(action.param)
+                        .ok()
+                        .and_then(|wp| self.waypoints.get(&wp))
+                        .and_then(|&(x, y)| battle.script_waypoint_target(side, members, x, y));
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.phase = Phase::Attacking {
+                            target,
+                            waited: 0,
+                            issued: false,
+                        };
+                    }
                 }
-                true
+                named.is_some()
             }
             ACT_ASSIGN_MISSION => {
                 // Terminal mission line: enter Assigning and never skip ahead.
@@ -1857,38 +1896,19 @@ impl Teams {
                 true
             }
             ACT_ATTACK_ENEMY_BUILDING | ACT_ATTACK_BUILDING_WP => {
-                if !self.load_members(group_id) {
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.done = true;
-                    }
-                    return false;
-                }
-                let members = std::mem::take(&mut self.scratch_members);
-                let target = objectives::choose(
-                    battle,
-                    side,
-                    &members,
-                    action.kind,
-                    action.param,
-                    &self.waypoints,
-                    ordinals,
-                )
-                .and_then(|(id, _, _)| Some((id, battle.structure_holder(id)?)));
-                self.scratch_members = members;
-                if let Some(g) = self.groups.get_mut(&group_id) {
+                match self.start_building_line(group_id, action, battle, side, ordinals) {
+                    Some(true) => true,
                     // A line without a target still takes its visit.
-                    g.phase = match target {
-                        Some((target, holder)) => Phase::Engaging {
-                            target,
-                            holder,
-                            rest: 0,
-                        },
-                        None => Phase::JumpPending {
-                            index: index.saturating_add(1),
-                        },
-                    };
+                    Some(false) => {
+                        if let Some(g) = self.groups.get_mut(&group_id) {
+                            g.phase = Phase::JumpPending {
+                                index: index.saturating_add(1),
+                            };
+                        }
+                        false
+                    }
+                    None => false,
                 }
-                target.is_some()
             }
             ACT_FOLLOW_FRIENDLIES | ACT_SCOUT => {
                 // Per-member destinations (native Follow/Scout MoveTask per unit).
@@ -5243,6 +5263,47 @@ mod tests {
         }
         assert_eq!(locals.get(&2), Some(&true));
         assert!(!teams.groups.contains_key(&group));
+    }
+
+    #[test]
+    fn an_attack_waypoint_on_a_building_names_that_building() {
+        use rera21_sim::battle::Special;
+        for engineers in [false, true] {
+            let mut teams = Teams::new(&sections(&[
+                ("Waypoints", &[("0", "4004")]),
+                ("ScriptTypes", &[("0", "sc")]),
+                ("sc", &[("0", "1,0"), ("1", "39,2")]),
+                ("TeamTypes", &[("0", "tm")]),
+                ("tm", &[("Script", "sc")]),
+            ]));
+            let group = teams.start("tm", SIDE_ENEMY);
+            let (_, _, mut battle) = named_building(SIDE_ENEMY, KIND_INFANTRY, 2);
+            for id in 1..=2 {
+                teams.attach(group, id);
+                battle.assign_mission_house(id, 5);
+                if engineers {
+                    let engineer = Special {
+                        engineer: true,
+                        ..Special::default()
+                    };
+                    assert!(battle.configure_special(id, engineer));
+                } else {
+                    assert!(battle.configure_quarters(id, quarters_occupier()));
+                }
+            }
+            battle.scenario_damage(4, 4, 100);
+            let hp = |b: &Battle| b.units().iter().find(|u| u.id == 10).map_or(0, |u| u.hp);
+            let hurt = hp(&battle);
+            let mut locals = HashMap::new();
+            for _ in 0..200 {
+                step_named(&mut teams, &mut battle, &mut locals);
+            }
+            let seated = battle.passengers().filter(|p| p.0 == 10).count();
+            assert_eq!(seated, if engineers { 0 } else { 2 });
+            assert_eq!(hp(&battle) > hurt, engineers);
+            // Repairing it changes no owner, so the line stays with the second engineer.
+            assert_eq!(locals.get(&2), (!engineers).then_some(&true));
+        }
     }
 
     #[test]
