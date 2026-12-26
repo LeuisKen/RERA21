@@ -1628,9 +1628,7 @@ impl Game {
             | Request::Infiltrate { .. }
             | Request::EnterFacility { .. }
             | Request::Board { .. }
-            | Request::Dock { .. }
-            | Request::EngineerRepair { .. }
-            | Request::RepairTarget { .. } => Icon::Enter,
+            | Request::Dock { .. } => Icon::Enter,
             _ => Icon::Attack,
         };
         icon.small()

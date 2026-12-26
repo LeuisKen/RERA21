@@ -522,8 +522,8 @@ impl Input {
     }
 
     /// Order for a point of the small map, which already names the unit and the
-    /// cell. The small map does not select, build, repair or sell, and it does
-    /// not aim powers that need an exact spot.
+    /// cell. The small map does not select, deploy, unload, build, repair or
+    /// sell, and it does not aim powers that need an exact spot.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn order_on_map(
         &mut self,
@@ -586,6 +586,7 @@ impl Input {
                     feet_gate: None,
                 };
                 self.handle_click(target, shift, ctrl, &world, cell)
+                    .filter(small_map_gives)
             }
             Mode::Place(_) | Mode::ChronoTarget { .. } | Mode::Repair | Mode::Sell => None,
         }
@@ -1667,6 +1668,29 @@ fn is_engineer(unit: &UnitDto) -> bool {
     tid == "ENG" || tid == "ENGINEER" || tid == "SENGINEER" || tid.contains("ENGINEER")
 }
 
+/// Orders that a click on the small map can give: go somewhere, enter, attack,
+/// gather, capture and sabotage. Any other click there moves the view.
+fn small_map_gives(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Move { .. }
+            | Request::AttackMove { .. }
+            | Request::Gather { .. }
+            | Request::GroupTarget { .. }
+            | Request::Attack { .. }
+            | Request::ForceAttack { .. }
+            | Request::AttackGround { .. }
+            | Request::AttackTerrain { .. }
+            | Request::Dock { .. }
+            | Request::Board { .. }
+            | Request::EnterFacility { .. }
+            | Request::Garrison { .. }
+            | Request::Capture { .. }
+            | Request::Infiltrate { .. }
+            | Request::Demolish { .. }
+    )
+}
+
 pub(crate) fn is_mcv(unit: &UnitDto) -> bool {
     let tid = unit
         .type_id
@@ -2475,6 +2499,45 @@ mod tests {
             let request = Request::Support { key: key(), x, y };
             assert_eq!(aimed, expect(request).filter(|_| allowed), "{kind}");
         }
+    }
+
+    #[test]
+    fn the_small_map_does_not_deploy_the_selected_unit() {
+        let body = serde_json::json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 16,
+            "height": 12,
+            "blocked": [],
+            "rules": {
+                "VehicleTypes": [["0", "AMCV"]],
+                "BuildingTypes": [["0", "GACNST"]],
+                "AMCV": [["Strength", "1000"], ["Speed", "4"], ["DeploysInto", "GACNST"]],
+                "GACNST": [["Strength", "1000"], ["UndeploysInto", "AMCV"]]
+            },
+            "types": { "1": "AMCV", "2": "AMCV" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 6, "y": 6, "hp": 1000},
+                {"id": 2, "side": 1, "kind": 1, "x": 13, "y": 9, "hp": 1000}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("expected state, got {state:?}")
+        };
+        let land = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
+        // On the battlefield, the same click deploys the vehicle.
+        assert!(matches!(
+            input.target_action(&units[0], &session, None),
+            TargetAction::Command(Request::Deploy { id: 1 })
+        ));
+        let order = input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session, &land);
+        assert!(order.is_none(), "{order:?}");
     }
 
     #[test]
