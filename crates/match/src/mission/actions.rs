@@ -695,38 +695,9 @@ impl Mission {
                     self.acts.base_center.remove(&house);
                 }
             }
-            // World-mutating effects (decode in effects.rs, apply in battle/effects.rs).
-            6
-            | 9
-            | 14
-            | 32
-            | 33
-            | 34
-            | 36
-            | 42
-            | 60
-            | 61
-            | 62
-            | 63
-            | 81
-            | 90
-            | 95
-            | 102
-            | 106
-            | 108
-            | 109
-            | 111
-            | 113
-            | 118
-            | 119..=122
-            | 125
-            | 128..=130
-            | 132
-            | 133 => {
-                self.queue_effect(idx, action);
-            }
-            // Factory-unhandled or presentation-only leftovers.
-            _ => {}
+            // The other kinds change the world, or do nothing. `queue_effect` has an
+            // arm for each kind that changes the world.
+            _ => self.queue_effect(idx, action),
         }
     }
 

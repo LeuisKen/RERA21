@@ -509,6 +509,7 @@ impl Mission {
             118 => {
                 self.effects.push(WorldEffect::ClearSmudges);
             }
+            // No effect is implemented for the remaining kinds.
             _ => {}
         }
     }
