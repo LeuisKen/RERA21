@@ -604,7 +604,8 @@ enum ExplicitFire {
     Forced(u8),
     /// Ordinary orders from an additional controller use live house relations.
     Shared,
-    /// Return fire at a map unit, which no automatic search may pick.
+    /// Return fire at an attacker that no automatic search may pick, such as
+    /// a map unit in a skirmish.
     Answer,
     /// A team's script named this building. Its owner need not be a combatant.
     Objective,
@@ -2635,25 +2636,10 @@ impl Battle {
                 self.agents[pi].retaliate = false;
                 continue;
             }
-            let px = self.units[pi].x;
-            let py = self.units[pi].y;
-            let target = if self.base_ai && !self.campaign {
-                // Hold ground: only answer threats already in weapon range.
-                self.nearest_hostile_in_weapon_range(pi)
-            } else if self.agents[pi].no_passive {
-                // No map-wide fallback when passive acquire is off.
-                self.nearest_hostile_in_weapon_range(pi)
-            } else {
-                self.nearest_hostile_in_weapon_range(pi)
-                    .or_else(|| self.nearest_hostile_living(SIDE_PLAYER, px, py, Some(pi)))
-            };
-            if let Some(target) = target {
-                // Base AI hold-ground retaliate stays local (no chase).
-                self.agents[pi].order = if self.base_ai && !self.campaign {
-                    Order::Guard { target }
-                } else {
-                    Order::Attack { target }
-                };
+            // The hit itself may name an attacker that is out of the unit's
+            // power. Then only a contact in reach takes it from its post.
+            if let Some(target) = self.nearest_hostile_in_weapon_range(pi) {
+                self.agents[pi].order = Order::Guard { target };
             }
             self.agents[pi].retaliate = false;
         }

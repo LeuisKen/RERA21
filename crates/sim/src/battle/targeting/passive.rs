@@ -1099,6 +1099,124 @@ mod tests {
         assert!(!bare.map_owner_fights(0) && bare.hostile_contact(0, 1));
     }
 
+    /// The seats of a skirmish pass map units over, so only a reply can start
+    /// this fight. A mission search finds the attacker by itself.
+    #[test]
+    fn a_guard_order_answers_a_map_unit_and_never_chases_it() {
+        use crate::battle::{CombatDamage, SearchTraits};
+        for (campaign, insignificant) in [(false, false), (true, false), (true, true)] {
+            let mut b = wildlife(campaign);
+            b.set_combat_damage(CombatDamage {
+                guard_retaliate: true,
+                ..Default::default()
+            });
+            assert!(b.configure_search(
+                2,
+                SearchTraits {
+                    insignificant,
+                    ..Default::default()
+                }
+            ));
+            b.units[2].y = 7;
+            b.guard(&[1]);
+            let mut engaged = false;
+            for _ in 0..80 {
+                b.tick();
+                let holds = b.agents[0].order == Order::Guard { target: 2 };
+                assert!(holds || !engaged, "a live contact in range is kept");
+                engaged |= holds;
+            }
+            assert!(
+                b.units[0].hp < 100 && b.units[1].hp < 100,
+                "{campaign} {insignificant}"
+            );
+            // The attacker leaves the reach of the held weapon.
+            b.units[1].x = 12;
+            let hp = b.units[1].hp;
+            for _ in 0..20 {
+                b.tick();
+            }
+            assert_eq!(
+                (b.agents[0].order, b.units[0].x, b.units[1].hp),
+                (Order::Idle, 2, hp)
+            );
+        }
+    }
+
+    #[test]
+    fn an_attacker_that_searches_ignore_is_answered() {
+        let mut b = wildlife(false);
+        b.set_combat_damage(crate::battle::CombatDamage {
+            guard_retaliate: true,
+            ..Default::default()
+        });
+        b.units[1].side = SIDE_ENEMY;
+        let harmless = crate::battle::SearchTraits {
+            harmless: true,
+            ..Default::default()
+        };
+        assert!(b.configure_search(2, harmless));
+        b.prepare_targeting_index();
+        assert_eq!(b.nearest_hostile_in_weapon_range(0), None);
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert!(b.units[0].hp < 100 && b.units[1].hp < 100);
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+    }
+
+    #[test]
+    fn a_hit_that_cannot_be_answered_leaves_the_unit_at_its_post() {
+        use crate::battle::{CombatDamage, MOBILITY_FLY};
+        for guard in [false, true] {
+            let mut b = wildlife(true);
+            b.set_combat_damage(CombatDamage {
+                guard_retaliate: true,
+                ..Default::default()
+            });
+            assert!(b.configure_motion(1, 65));
+            // The gun of the sentry cannot reach an aircraft. Its only other
+            // enemy stands at the far end of the map.
+            assert!(b.set_mobility(2, MOBILITY_FLY));
+            b.units[2].y = 7;
+            if guard {
+                b.guard(&[1]);
+            }
+            for _ in 0..200 {
+                b.tick();
+            }
+            assert!(b.units[0].hp < 100 && b.units[1].hp == 100);
+            assert_eq!(
+                (b.units[0].x, b.units[0].y, b.agents[0].order),
+                (2, 2, Order::Idle)
+            );
+        }
+    }
+
+    #[test]
+    fn a_mission_advance_stops_for_a_hostile_map_unit_and_then_moves_on() {
+        let mut b = wildlife(true);
+        b.scenario_sleep(&[2]);
+        b.units[1].x = 6;
+        b.units[2].y = 7;
+        assert!(b.configure_motion(1, 65));
+        b.attack_move(&[1], 12, 2);
+        let mut held = 0;
+        for _ in 0..500 {
+            b.tick();
+            if b.units[1].hp > 0 && matches!(b.agents[0].order, Order::Guard { target: 2 }) {
+                held += 1;
+                assert!(b.units[0].x < 6);
+            }
+        }
+        assert!(
+            held > 100,
+            "the fight lasts until the map unit is dead: {held}"
+        );
+        assert!(b.index_of(2).is_none_or(|i| b.units[i].hp <= 0));
+        assert_eq!((b.units[0].x, b.units[0].y), (12, 2));
+    }
+
     #[test]
     fn mission_treaties_decide_whether_guards_engage_a_map_owner() {
         let mut b = wildlife(true);

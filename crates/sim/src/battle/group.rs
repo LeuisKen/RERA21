@@ -105,7 +105,7 @@ impl Battle {
     /// Return fire names one attacker. It never extends to its neighbors.
     pub(super) fn answers_fire(&self, ui: usize, ti: usize) -> bool {
         self.agents[ui].explicit_fire == Some(super::ExplicitFire::Answer)
-            && self.units[ti].side == SIDE_NEUTRAL
+            && (self.units[ti].side == SIDE_NEUTRAL || self.hostile_contact(ui, ti))
             && self.units[ti].hp > 0
             && matches!(self.agents[ui].order, Order::Attack { target } | Order::Guard { target }
                 if target == self.units[ti].id)

@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::jumpjet::FlightContact;
-use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, turret};
+use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_PLAYER, chebyshev, turret};
 
 /// The navigation order is independent of the active mission. A command
 /// interrupt drops both the navigation and its pending transition.
@@ -847,24 +847,22 @@ impl Battle {
         Some(target)
     }
 
-    /// Living enemy still in selected-weapon range (no chase).
+    /// A contact that a guard or an advance may keep without a chase: one that
+    /// a search could pick, or the attacker that the unit is answering.
     pub(super) fn maneuver_target_valid(&self, ui: usize, target: u32) -> bool {
-        let Some(ti) = self.index_of(target) else {
-            return false;
-        };
-        if self.units[ti].hp <= 0 {
-            return false;
-        }
-        let cpu = self.units[ui].side != SIDE_PLAYER;
-        let foe_ok = if self.skirmish_configured() || cpu || self.is_berserk(self.units[ui].id) {
-            self.combat_may_target(ui, ti)
-        } else {
-            self.units[ti].side == SIDE_ENEMY
-        };
-        if !foe_ok || !self.acquisition_candidate(ui, ti) || !self.tracked_target_visible(ui, ti) {
-            return false;
-        }
-        if !self.can_engage_target(ui, ti) {
+        self.index_of(target).is_some_and(|ti| {
+            (self.answers_fire(ui, ti)
+                || (self.combat_may_target(ui, ti) && self.acquisition_candidate(ui, ti)))
+                && self.fires_from_here(ui, ti)
+        })
+    }
+
+    /// The target is alive, seen and within the reach of the weapon for it.
+    pub(super) fn fires_from_here(&self, ui: usize, ti: usize) -> bool {
+        if self.units[ti].hp <= 0
+            || !self.tracked_target_visible(ui, ti)
+            || !self.can_engage_target(ui, ti)
+        {
             return false;
         }
         let dist = chebyshev(
