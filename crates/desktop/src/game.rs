@@ -1337,6 +1337,7 @@ impl Game {
     /// A mission that follows another one loads without a menu to fall back on.
     fn abandon_load(&mut self, err: String, c: &mut Canvas) {
         self.startup = None;
+        self.cfg.mission_globals = 0;
         self.restore_lobby_countries();
         if self.menu.is_none() {
             self.open_menu();

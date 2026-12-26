@@ -212,10 +212,12 @@ impl Game {
 
     fn perform(&mut self, act: Act, now: Instant) {
         let page = match act {
-            Act::Film(name) => campaign_catalog::play(&self.lib, &name).map(|clip| {
+            Act::Film(name) => {
+                // Opening a film also starts its sound, so end all other
+                // sound before that.
                 self.audio.hush();
-                Page::Film(Box::new(clip))
-            }),
+                campaign_catalog::play(&self.lib, &name).map(|clip| Page::Film(Box::new(clip)))
+            }
             Act::Score => {
                 let tally = Tally {
                     seconds: self.sync_match_time(),
@@ -284,9 +286,9 @@ impl Game {
     }
 
     fn answer_replay(&mut self, again: bool) {
-        // A second attempt starts afresh, as the first one of a campaign does.
+        // A second attempt starts with what the earlier missions left behind.
         let act = if again {
-            Act::Mission(self.cfg.map.clone(), 0)
+            Act::Mission(self.cfg.map.clone(), self.cfg.mission_globals)
         } else {
             Act::Leave
         };
