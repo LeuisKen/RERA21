@@ -318,19 +318,39 @@ mod shortcut_tests {
     }
 
     fn truck(side: u8) -> Battle {
-        let unit = Unit { id: 1, x: 5, y: 5, side, hp: 100, kind: KIND_TANK };
+        let unit = Unit {
+            id: 1,
+            x: 5,
+            y: 5,
+            side,
+            hp: 100,
+            kind: KIND_TANK,
+        };
         let mut b = Battle::new(40, 40, vec![unit], vec![false; 1600]);
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
         b.manage_skirmish_end();
         b.set_worker(1, true);
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 100, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 4,
-            armor: 0, verses: [1000; 11], secondary: None,
-        }));
-        assert!(b.configure_naval(1, NavalProfile {
-            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
-            ..NavalProfile::default()
-        }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_naval(
+            1,
+            NavalProfile {
+                ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+                ..NavalProfile::default()
+            }
+        ));
         assert!(b.configure_locomotor(1, LocomotorKind::Drive));
         assert!(b.configure_motion(1, 65));
         b

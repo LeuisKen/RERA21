@@ -323,7 +323,9 @@ impl Battle {
         if !self.miner_lane_assist() || self.campaign || mover.infantry || mover.facility != 0 {
             return false;
         }
-        let Some(i) = self.index_of(mover.id) else { return false };
+        let Some(i) = self.index_of(mover.id) else {
+            return false;
+        };
         let a = &self.agents[i];
         a.worker
             && self.is_ground_drive(i)
@@ -366,7 +368,13 @@ impl Battle {
         self.shortcut_ground_route(&mut route, mover, lane_assist);
         let at = self.cell_xy(*route.last()? as usize);
         let goal = self.cell_xy(*route.first()? as usize);
-        self.ground_path.routes.insert(mover.id, RetainedRoute { cells: route, lane_assist });
+        self.ground_path.routes.insert(
+            mover.id,
+            RetainedRoute {
+                cells: route,
+                lane_assist,
+            },
+        );
         self.retained_ground_step(at, goal, mover)
     }
 

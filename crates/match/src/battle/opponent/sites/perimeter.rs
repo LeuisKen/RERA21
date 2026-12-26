@@ -118,7 +118,9 @@ pub(super) fn perimeter_site(
                     });
                     // Keep defense priorities authoritative. A clear exit
                     // breaks ties only, and a blocked site remains legal.
-                    if best.is_some_and(|((cost, blocked), _)| score > cost || (score == cost && !blocked)) {
+                    if best.is_some_and(|((cost, blocked), _)| {
+                        score > cost || (score == cost && !blocked)
+                    }) {
                         continue;
                     }
                     let blocked = b.ai_site_blocks_exit(owner, tx, ty, h);

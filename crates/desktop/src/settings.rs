@@ -28,7 +28,9 @@ use rera21_match::battle::SkirmishAssists;
 const ASSISTS_FILE: &str = "skirmish-assists.json";
 
 pub(crate) fn load_assists() -> SkirmishAssists {
-    directory().map(|folder| read_assists(&folder)).unwrap_or_default()
+    directory()
+        .map(|folder| read_assists(&folder))
+        .unwrap_or_default()
 }
 
 fn read_assists(folder: &std::path::Path) -> SkirmishAssists {
@@ -75,7 +77,10 @@ mod tests {
         assert!(read_assists(&folder).disabled());
         for miner_lane in [true, false] {
             for ai_exit in [true, false] {
-                let value = SkirmishAssists { miner_lane, ai_exit };
+                let value = SkirmishAssists {
+                    miner_lane,
+                    ai_exit,
+                };
                 write_assists(&folder, value).unwrap();
                 assert_eq!(read_assists(&folder), value);
             }
