@@ -203,6 +203,29 @@ impl Countdown {
     }
 }
 
+/// Variables that outlive a mission: actions 28 and 29, events 27 and 28.
+const GLOBAL_VARIABLES: u32 = 50;
+
+/// A declared result. The battle plays on for the rules' savour delay, unless
+/// the action that declared it asks for an immediate end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Ending {
+    pub won: bool,
+    at: u32,
+    lingers: bool,
+}
+
+impl Ending {
+    /// `0` for the player, `1` against.
+    pub(crate) fn winner(self) -> u8 {
+        u8::from(!self.won)
+    }
+
+    pub(crate) fn due(self, tick: u32, savour: u32) -> bool {
+        !self.lingers || tick.wrapping_sub(self.at) >= savour
+    }
+}
+
 /// Absolute 15 Hz campaign trigger clock over map INI sections.
 pub struct Mission {
     trigger_radius: i32,
@@ -214,7 +237,7 @@ pub struct Mission {
     task_forces: HashMap<String, Vec<TaskEntry>>,
     waypoints: HashMap<u32, (i32, i32)>,
     locals: HashMap<u32, bool>,
-    /// Per-mission global flags (actions 28/29, events 27/28); never shared with locals.
+    /// Campaign flags (actions 28/29, events 27/28); never shared with locals.
     globals: HashMap<u32, bool>,
     /// CreateTeam / DestroyTeam recruitment queue (actions 4 / 5).
     recruits: recruit::Recruiter,
@@ -243,7 +266,7 @@ pub struct Mission {
     tech_types: HashMap<String, TechTypeObs>,
     last_tick: Option<u32>,
     sight: Vec<SightEffect>,
-    winner: Option<u8>,
+    ending: Option<Ending>,
     texts: Vec<String>,
     text_revision: u32,
     draw_revision: u32,
@@ -715,7 +738,7 @@ impl Mission {
             tech_types,
             last_tick: None,
             sight: Vec::new(),
-            winner: None,
+            ending: None,
             texts: Vec::new(),
             text_revision: 0,
             draw_revision: 0,
@@ -1490,7 +1513,7 @@ impl Mission {
     pub fn status(&self) -> MissionStatus {
         let tick = self.last_tick.unwrap_or(0);
         MissionStatus {
-            winner: self.winner,
+            winner: self.ending.map(Ending::winner),
             timer_seconds: self
                 .countdown
                 .since
@@ -1506,9 +1529,26 @@ impl Mission {
         }
     }
 
-    /// Campaign end flag without cloning `status` texts / cues.
-    pub(crate) fn winner(&self) -> Option<u8> {
-        self.winner
+    /// The declared result. Play goes on until [`Ending::due`].
+    pub(crate) fn ending(&self) -> Option<Ending> {
+        self.ending
+    }
+
+    /// Global variables set so far, one bit each, for the next mission.
+    pub(crate) fn globals(&self) -> u64 {
+        self.globals
+            .iter()
+            .filter(|&(&id, &set)| set && id < GLOBAL_VARIABLES)
+            .fold(0, |bits, (&id, _)| bits | 1 << id)
+    }
+
+    /// Install the variables the previous mission of the campaign left set.
+    pub(crate) fn carry_globals(&mut self, bits: u64) {
+        self.globals.extend(
+            (0..GLOBAL_VARIABLES)
+                .filter(|id| bits >> id & 1 != 0)
+                .map(|id| (id, true)),
+        );
     }
 
     /// Whether campaign actions have locked player battle input.
@@ -1827,10 +1867,21 @@ impl Mission {
         }
     }
 
-    fn apply_scenario_end(&mut self, declare_win_for_named: bool, house_id: i64) {
-        if self.winner.is_some() {
+    /// Declare the result and take the controls away. A loss replaces an earlier
+    /// win while play lingers. Nothing replaces a loss.
+    fn declare(&mut self, won: bool, tick: u32, lingers: bool) {
+        if self.ending.is_some_and(|old| won || !old.won) {
             return;
         }
+        self.ending = Some(Ending {
+            won,
+            at: tick,
+            lingers,
+        });
+        self.input_locked = true;
+    }
+
+    fn apply_scenario_end(&mut self, declare_win_for_named: bool, house_id: i64, tick: u32) {
         let player_won = match self.named_side_includes_player(house_id) {
             Some(on_named) => {
                 if declare_win_for_named {
@@ -1842,10 +1893,11 @@ impl Mission {
             // No resolvable house (and not -1): keep the authored win/lose polarity.
             None => declare_win_for_named,
         };
-        self.winner = Some(if player_won { 0 } else { 1 });
+        self.declare(player_won, tick, true);
     }
 
-    /// `Some(true)` when local player is the named house or allied with it.
+    /// `Some(true)` when the named house is the local player's own. An ally's
+    /// victory is not the player's.
     /// `None` when the house id cannot be resolved (caller keeps raw polarity).
     fn named_side_includes_player(&self, house_id: i64) -> Option<bool> {
         if self.player_keys.is_empty() {
@@ -1855,7 +1907,7 @@ impl Mission {
             return Some(true);
         }
         let key = self.house_by_id.get(&house_id)?;
-        Some(self.player_keys.contains(key) || self.ally_keys.contains(key))
+        Some(self.player_keys.contains(key))
     }
 
     /// All cues emitted since the previous presentation share a single batch.
@@ -3633,26 +3685,69 @@ mod tests {
     }
 
     #[test]
-    fn loser_is_enemy_is_player_win_and_sticky() {
-        // LoserIs(Soviets) → player win; same-tick WinnerIs(Soviets) would lose if not sticky.
-        let mut mission = two_house_mission("2,2,0,1,0,0,0,0,A,1,0,1,0,0,0,0,A");
-        let _ = mission.advance(0);
-        assert_eq!(mission.status().winner, Some(0));
+    fn loser_is_enemy_is_player_win_until_the_enemy_wins() {
+        for (actions, winner) in [
+            ("1,2,0,1,0,0,0,0,A", Some(0)),
+            ("2,2,0,1,0,0,0,0,A,1,0,1,0,0,0,0,A", Some(1)),
+        ] {
+            let mut mission = two_house_mission(actions);
+            let _ = mission.advance(0);
+            assert_eq!(mission.status().winner, winner);
+        }
     }
 
     #[test]
-    fn loser_is_player_ally_is_player_loss() {
-        // GoodGuy is allied with Basic.Player → LoserIs(2) means player loses.
-        let mut mission = two_house_mission(&end_action(2, "2"));
-        let _ = mission.advance(0);
-        assert_eq!(mission.status().winner, Some(1));
+    fn only_the_players_own_house_shares_the_named_result() {
+        // GoodGuy is allied with Basic.Player, but its result is the opposite one.
+        for (action, winner) in [(1, Some(1)), (2, Some(0))] {
+            let mut mission = two_house_mission(&end_action(action, "2"));
+            let _ = mission.advance(0);
+            assert_eq!(mission.status().winner, winner);
+        }
     }
 
     #[test]
-    fn announce_win_lose_do_not_set_winner() {
-        let mut mission = two_house_mission("2,67,0,0,0,0,0,0,A,68,0,0,0,0,0,0,A");
-        let _ = mission.advance(0);
-        assert_eq!(mission.status().winner, None);
+    fn declared_results_lock_input_and_only_a_loss_replaces_a_win() {
+        let end = |actions: &str| {
+            let mut mission = two_house_mission(actions);
+            let _ = mission.advance(0);
+            assert!(mission.input_locked());
+            let ending = mission.ending().unwrap();
+            (ending.won, ending.due(89, 90), ending.due(90, 90))
+        };
+        // Naming a house leaves time to savour the result.
+        assert_eq!(end("1,1,0,0,0,0,0,0,A"), (true, false, true));
+        assert_eq!(end("1,2,0,0,0,0,0,0,A"), (false, false, true));
+        // Declaring it outright does not.
+        assert_eq!(end("1,67,0,0,0,0,0,0,A"), (true, true, true));
+        assert_eq!(end("1,68,0,0,0,0,0,0,A"), (false, true, true));
+        // A forced end is a win unless a result exists already.
+        assert_eq!(end("1,69,0,0,0,0,0,0,A"), (true, false, true));
+        assert_eq!(
+            end("2,2,0,0,0,0,0,0,A,69,0,0,0,0,0,0,A"),
+            (false, false, true)
+        );
+        assert_eq!(
+            end("2,1,0,0,0,0,0,0,A,2,0,0,0,0,0,0,A"),
+            (false, false, true)
+        );
+        assert_eq!(
+            end("2,2,0,0,0,0,0,0,A,1,0,0,0,0,0,0,A"),
+            (false, false, true)
+        );
+    }
+
+    #[test]
+    fn global_variables_pass_to_the_next_mission() {
+        let mut first =
+            two_house_mission("3,28,0,13,0,0,0,0,A,28,0,12,0,0,0,0,A,29,0,12,0,0,0,0,A");
+        let _ = first.advance(0);
+        assert_eq!(first.globals(), 1 << 13);
+        let mut next = two_house_mission("1,28,0,49,0,0,0,0,A");
+        next.carry_globals(first.globals());
+        let _ = next.advance(0);
+        assert_eq!(next.globals(), 1 << 13 | 1 << 49);
+        assert_eq!(two_house_mission("0").globals(), 0);
     }
 
     #[test]
@@ -4449,7 +4544,7 @@ mod tests {
             ),
         ]);
         let mut mission = Mission::new(&secs);
-        assert_eq!(mission.winner(), None);
+        assert_eq!(mission.ending(), None);
         assert!(mission.status().cues.is_empty());
         let rev0 = mission.status().revision;
         let _ = mission.advance(0);
@@ -4547,7 +4642,7 @@ mod tests {
         let mut again = cue_mission(&cue_action(19, "GUN13", "A"));
         let _ = again.advance(0);
         assert_eq!(again.status().cues[0].seq, 1);
-        assert_eq!(again.winner(), None);
+        assert_eq!(again.ending(), None);
     }
 
     #[test]

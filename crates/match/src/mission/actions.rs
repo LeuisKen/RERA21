@@ -74,8 +74,6 @@ pub(super) struct State {
     pub(super) retint: [i32; 3],
     /// Pending RGB channel targets (milliscale) from 142..=144.
     pub(super) pending_rgb: [Option<i32>; 3],
-    /// ForceEnd latched; host ends the session.
-    pub(super) force_ended: bool,
     /// Scratch for sorted waypoint ids (PlaySoundFxRandom); reused.
     pub(super) wp_scratch: Vec<u32>,
 }
@@ -107,7 +105,6 @@ impl Default for State {
             pending_ambient: None,
             retint: [0; 3],
             pending_rgb: [None; 3],
-            force_ended: false,
             wp_scratch: Vec::new(),
         }
     }
@@ -127,11 +124,6 @@ impl State {
 }
 
 impl Mission {
-    /// True after action 69 ForceEnd (independent of WinnerIs / LoserIs).
-    pub(crate) fn force_ended(&self) -> bool {
-        self.acts.force_ended
-    }
-
     pub(crate) fn vein_growth(&self) -> bool {
         self.acts.vein_growth
     }
@@ -329,11 +321,11 @@ impl Mission {
             }
             1 => {
                 let house_id = parse_i64(&action.params[1]).unwrap_or(0);
-                self.apply_scenario_end(true, house_id);
+                self.apply_scenario_end(true, house_id, tick);
             }
             2 => {
                 let house_id = parse_i64(&action.params[1]).unwrap_or(0);
-                self.apply_scenario_end(false, house_id);
+                self.apply_scenario_end(false, house_id, tick);
             }
             11 => {
                 self.push_text(&action.params[1]);
@@ -583,29 +575,11 @@ impl Mission {
                         .queue_building(&action.params[1], tick, duration);
                 }
             }
-            67 => {
-                // AnnounceWin: EVA only when trigger house is local / peer.
-                if self.trigger_owner_is_local(idx) {
-                    self.push_cue(
-                        tick,
-                        67,
-                        "EVA_YouAreVictorious".to_string(),
-                        None,
-                        None,
-                        None,
-                    );
-                }
-            }
-            68 => {
-                if self.trigger_owner_is_local(idx) {
-                    self.push_cue(tick, 68, "EVA_YouHaveLost".to_string(), None, None, None);
-                }
-            }
-            69 => {
-                // Independent of WinnerIs / LoserIs; host reads `force_ended()`.
-                self.acts.force_ended = true;
-                self.push_cue(tick, 69, String::new(), None, None, None);
-            }
+            // These name no house. The player wins or loses, without the delay.
+            67 | 68 => self.declare(action.kind == 67, tick, false),
+            // Forcing the end keeps a declared result. Otherwise it is a win.
+            69 if self.ending.is_none() => self.declare(true, tick, true),
+            69 => {}
             3 | 13 | 30 => {
                 self.apply_house_campaign_flag(idx, action);
             }
@@ -729,17 +703,6 @@ impl Mission {
             // Factory-unhandled or presentation-only leftovers.
             _ => {}
         }
-    }
-
-    fn trigger_owner_is_local(&self, idx: usize) -> bool {
-        let Some(t) = self.triggers.get(idx) else {
-            return false;
-        };
-        let owner = t.owner_name.trim();
-        if owner.is_empty() || is_none(owner) {
-            return false;
-        }
-        self.player_keys.contains(&normalize(owner))
     }
 
     fn trigger_house_key(&self, idx: usize) -> Option<String> {

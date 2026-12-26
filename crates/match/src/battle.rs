@@ -607,6 +607,9 @@ pub struct StartRequest {
     /// Pre-resolved game seed for native callers. Omitted → 0.
     #[serde(default, rename = "simulationSeed")]
     pub simulation_seed: u32,
+    /// Global variables the previous mission left set, one bit each.
+    #[serde(default, rename = "missionGlobals")]
+    pub mission_globals: u64,
 }
 
 impl Default for StartRequest {
@@ -655,6 +658,7 @@ impl Default for StartRequest {
             short_game: false,
             mcv_redeploys: None,
             simulation_seed: 0,
+            mission_globals: 0,
         }
     }
 }
@@ -2662,6 +2666,7 @@ impl BattleSession {
     }
 
     fn start(&mut self, req: StartRequest, opening: Option<NativeOpening<'_>>) -> BattleResponse {
+        let native = opening.is_some();
         let Some(profile) = classic::builtins().resolve(&req.profile_id) else {
             return BattleResponse::error("unknown_profile");
         };
@@ -2877,6 +2882,7 @@ impl BattleSession {
                 );
                 mission.bind_campaign_profile(&profile.module);
                 mission.seed_recruitment(&req.map_recruitment);
+                mission.carry_globals(req.mission_globals);
                 mission
             })
         } else {
@@ -3204,8 +3210,19 @@ impl BattleSession {
         }
 
         if let Some(mission) = mission.as_mut() {
+            // Tick 0 may already declare the result. Only a native battle lingers on it.
+            let savour = rules
+                .as_ref()
+                .filter(|_| native)
+                .map_or(0, |r| r.general.audio_visual.savour_ticks);
+            if let Some(ending) = mission
+                .ending()
+                .filter(|e| e.due(prepared.tick_count(), savour))
+            {
+                prepared.end_campaign(ending.winner());
+            }
             // Tick 0 team scripts after spawn + opening seeds; skip if already ended.
-            if mission.winner().is_none() {
+            if prepared.winner().is_none() {
                 match rules.as_ref() {
                     Some(rules_ref) => {
                         let deploy = ScriptDeploy::new(rules_ref, &mut factory, &mut unit_meta);
@@ -3216,10 +3233,6 @@ impl BattleSession {
             }
             if let Some(rules_ref) = rules.as_ref() {
                 factory.refresh(&prepared, rules_ref, &unit_meta);
-            }
-            // Tick 0 may already declare a campaign winner (AnyEvent / immediate).
-            if let Some(winner) = mission.winner() {
-                prepared.end_campaign(winner);
             }
         }
 
@@ -3686,7 +3699,7 @@ impl BattleSession {
                 }
             }
             let sight = self.apply_mission_tick(selected);
-            self.sync_campaign_winner();
+            self.settle_campaign();
             if !self.campaign_ended() {
                 // AI reads combat_wounds inside tick_economy (shared hit rebuild).
                 self.tick_economy();
@@ -4159,13 +4172,15 @@ impl BattleSession {
             .is_some_and(|battle| battle.winner().is_some())
     }
 
-    /// Mirror `mission.winner()` into sim via `end_campaign` (0 player / 1 enemy).
-    fn sync_campaign_winner(&mut self) {
-        let Some(winner) = self.mission.as_ref().and_then(|m| m.winner()) else {
+    /// End the battle once the declared result has been savoured.
+    fn settle_campaign(&mut self) {
+        let Some(ending) = self.mission.as_ref().and_then(Mission::ending) else {
             return;
         };
-        if let Some(battle) = self.battle.as_mut() {
-            battle.end_campaign(winner);
+        if let Some(battle) = self.battle.as_mut()
+            && ending.due(battle.tick_count(), self.settlement.savour_delay())
+        {
+            battle.end_campaign(ending.winner());
         }
     }
 
@@ -4279,12 +4294,7 @@ impl BattleSession {
         self.battle.as_mut().expect("checked above").clear_campaign_events();
         self.apply_mission_actions(arrivals);
         // After advance + spawn: run team scripts once; stop once the campaign ended.
-        let ended = self.campaign_ended()
-            || self
-                .mission
-                .as_ref()
-                .is_some_and(|mission| mission.winner().is_some());
-        if !ended {
+        if !self.campaign_ended() {
             if let (Some(battle), Some(mission), Some(rules)) = (
                 self.battle.as_mut(),
                 self.mission.as_mut(),
@@ -4330,7 +4340,7 @@ impl BattleSession {
         }
         if fired {
             self.apply_mission_actions(arrivals);
-            self.sync_campaign_winner();
+            self.settle_campaign();
         }
     }
 
@@ -11040,6 +11050,51 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_mission_plays_on_for_the_savour_delay_with_the_controls_locked() {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["campaign"] = json!(true);
+        body["rules"] = rules_sections();
+        let mut scenario = campaign_end_scenario(1, 0, 1);
+        // Declare the result one second in.
+        for row in scenario["Events"].as_array_mut().unwrap() {
+            row[1] = json!("1,13,0,1");
+        }
+        body["scenario"] = scenario;
+        body["types"] = json!({ "1": "E1" });
+        body["units"] = json!([{"id": 1, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100}]);
+        handle(&mut session, &body);
+        session.settlement.set_savour_delay(5);
+        let step = |session: &mut BattleSession| {
+            let BattleResponse::State { tick, winner, .. } =
+                handle(session, &json!({"op": "step", "ticks": 1}))
+            else {
+                panic!("step");
+            };
+            (tick, winner)
+        };
+        while session.mission_announcement().is_none() {
+            assert_eq!(step(&mut session).1, None);
+        }
+        let declared = step(&mut session).0 - 1;
+        assert_eq!(declared, 15);
+        assert_eq!(session.mission_announcement(), Some(0));
+        assert_eq!(
+            handle(
+                &mut session,
+                &json!({"op": "move", "ids": [1], "x": 2, "y": 2})
+            ),
+            BattleResponse::error("input_locked")
+        );
+        for tick in declared + 2..declared + 5 {
+            assert_eq!(step(&mut session), (tick, None));
+        }
+        assert_eq!(step(&mut session), (declared + 5, Some(0)));
+        // The battle is over and stays where it is.
+        assert_eq!(step(&mut session), (declared + 5, Some(0)));
+    }
+
+    #[test]
     fn campaign_end_blocks_mission_and_economy_in_same_and_later_steps() {
         let mut session = BattleSession::new();
         let mut body = start_body();
@@ -11093,7 +11148,7 @@ mod tests {
         assert!(units.iter().all(|u| u.id <= 3));
         assert_eq!(credits, credits_at_end);
 
-        // Error protocol unchanged after end.
+        // The controls stay locked after the end.
         assert_eq!(
             handle(&mut session, &json!({"op": "step", "ticks": 0})),
             BattleResponse::error("invalid_ticks")
@@ -11103,7 +11158,7 @@ mod tests {
                 &mut session,
                 &json!({"op": "move", "ids": [], "x": 1, "y": 1})
             ),
-            BattleResponse::error("invalid_request")
+            BattleResponse::error("input_locked")
         );
     }
 
@@ -14535,7 +14590,7 @@ mod tests {
                 &mut ended,
                 &json!({"op": "support", "key": "ParaDrop", "x": 1, "y": 1})
             ),
-            BattleResponse::error("invalid_support")
+            BattleResponse::error("input_locked")
         );
 
         // Live session: out of bounds / unknown key / cooldown / missing grant.
