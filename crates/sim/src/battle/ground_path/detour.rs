@@ -273,6 +273,7 @@ mod tests {
             hp: 40,
             armor: 6,
             immune: false,
+            legal_target: false,
         };
         assert!(b.terrain_grid_mut().unwrap().place_object(tree));
         b.ground_step(START, GOAL, 1).unwrap();

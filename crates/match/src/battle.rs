@@ -24,6 +24,7 @@ pub use facilities::{InfiltrationCue, InfiltrationKind};
 mod factory;
 mod feedback;
 mod field;
+pub use field::SceneryAction;
 mod environment;
 mod radiation_light;
 pub use radiation_light::{RadiationField, LocalLight};

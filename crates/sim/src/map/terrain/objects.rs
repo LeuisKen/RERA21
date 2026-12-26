@@ -13,6 +13,8 @@ pub struct TerrainObject {
     pub hp: i32,
     pub armor: u8,
     pub immune: bool,
+    /// May be targeted without the force-fire modifier or a terrain weapon.
+    pub legal_target: bool,
 }
 
 impl TerrainObject {
