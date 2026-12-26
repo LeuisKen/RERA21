@@ -39,10 +39,11 @@ use self::dock::{
 use self::dock::{is_refinery, refinery_still_valid};
 use self::ore::{OreField, ResourceKind};
 use self::roster::Roster;
-use self::slaves::SlaveYard;
 #[cfg(test)]
 use self::slaves::is_slave_master_type;
+use self::slaves::{OrePass, SlaveYard};
 
+use super::live::LiveBattle;
 use super::{Battle, Rules, UnitMeta};
 
 /// Re-issue move orders at most this often (matches classic 15-tick harvest pacing).
@@ -511,8 +512,13 @@ impl Harvest {
             }
         }
         self.docks.flush_pass_releases();
+        let mut pass = OrePass {
+            field: &mut self.field,
+            income,
+            vision,
+        };
         self.slaves
-            .tick_spawn(b, rules, &mut self.field, income, meta, next_id, vision);
+            .tick_spawn(&mut LiveBattle::new(b, rules, meta, next_id), &mut pass);
     }
 
     /// A player order temporarily owns these workers.
@@ -593,7 +599,7 @@ impl Harvest {
         if was_seeking {
             self.miners.get_mut(&id).unwrap().clock = WorkClock::LeavingPatch(tick);
         }
-        let Some(anchor) = self.find_pad(b, rules, meta, pos.0, pos.1, side, id) else {
+        let Some(anchor) = self.find_pad(rules, meta, pos, side, id) else {
             return;
         };
         let Some(pad) = self.docks.pad_id(anchor, side) else {
@@ -615,13 +621,11 @@ impl Harvest {
         if !entering && in_range && (profile.teleporter || !driving) {
             return;
         }
-        let (w, h) = self
-            .docks
-            .footprint_at(rules, meta, anchor.0, anchor.1, side, id);
+        let berth = self.docks.footprint_at(rules, meta, anchor, side, id);
         if entering {
             // A truck starts steering on the first Enter visit. Leave occupied
             // berths and stale destinations to the normal queue/retry logic.
-            let tile = docking_tile(anchor.0, anchor.1, w, h);
+            let tile = docking_tile(berth);
             if !in_range
                 || !self.docks.exact_dock(anchor)
                 || tile == pos
@@ -646,7 +650,7 @@ impl Harvest {
         if driving || (!profile.teleporter && b.refinery_in_range(id, pad, 3)) {
             return;
         }
-        if let Some((qx, qy)) = find_queue_cell(b, anchor.0, anchor.1, w, h, id, pos.0, pos.1)
+        if let Some((qx, qy)) = find_queue_cell(b, berth, pos)
             && (qx, qy) != pos
         {
             self.maybe_move(b, id, tick, qx, qy);
@@ -1014,8 +1018,8 @@ impl Harvest {
         self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
         self.docks.rebuild_index(b, &self.roster);
         self.docks
-            .reap_forced(b, rules, meta, |id| self.miners.get(&id).map(|m| m.side));
-        self.reap_stale_dock_holders(b, rules, meta);
+            .reap_forced(rules, meta, |id| self.miners.get(&id).map(|m| m.side));
+        self.reap_stale_dock_holders(rules, meta);
         tick
     }
 
@@ -1226,7 +1230,7 @@ impl Harvest {
             }
             let anchor = if miner.phase == Phase::Idle {
                 self.docks
-                    .find_pad(rules, meta, unit.x, unit.y, side, id, None)
+                    .find_pad(rules, meta, (unit.x, unit.y), side, id, None)
             } else {
                 miner.target_ref
             };
@@ -1241,14 +1245,12 @@ impl Harvest {
                     .is_none_or(|u| u.hp <= 0 || u.side != side || (u.x, u.y) != anchor)
                 || !self
                     .docks
-                    .pad_still_valid(b, rules, meta, anchor.0, anchor.1, side, id)
+                    .pad_still_valid(rules, meta, anchor.0, anchor.1, side, id)
             {
                 continue;
             }
-            let (w, h) = self
-                .docks
-                .footprint_at(rules, meta, anchor.0, anchor.1, side, id);
-            let tile = docking_tile(anchor.0, anchor.1, w, h);
+            let berth = self.docks.footprint_at(rules, meta, anchor, side, id);
+            let tile = docking_tile(berth);
             let free = !self.docks.held_by_other(anchor, id);
             match miner.phase {
                 Phase::Idle => {
@@ -1454,9 +1456,7 @@ impl Harvest {
         }
 
         if has_cargo {
-            if let Some((rx, ry)) =
-                self.find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id)
-            {
+            if let Some((rx, ry)) = self.find_pad(rules, meta, step.pos, step.side, step.id) {
                 if let Some(miner) = self.miners.get_mut(&step.id) {
                     miner.target_ref = Some((rx, ry));
                     miner.phase = Phase::MovingToRefinery;
@@ -1474,22 +1474,21 @@ impl Harvest {
         // loaded peer returning to this dock, without interrupting orders.
         if b.skirmish_configured()
             && !b.worker_order_active(step.id)
-            && let Some((rx, ry)) = self.docks.find_pad(
-                rules, meta, step.pos.0, step.pos.1, step.side, step.id, None,
-            )
+            && let Some((rx, ry)) = self
+                .docks
+                .find_pad(rules, meta, step.pos, step.side, step.id, None)
             && self.docks.exact_dock((rx, ry))
         {
-            let (w, h) = self
+            let berth = self
                 .docks
-                .footprint_at(rules, meta, rx, ry, step.side, step.id);
-            if step.pos == docking_tile(rx, ry, w, h)
+                .footprint_at(rules, meta, (rx, ry), step.side, step.id);
+            if step.pos == docking_tile(berth)
                 && self.miners.values().any(|other| {
                     other.side == step.side
                         && !other.is_empty()
                         && other.target_ref == Some((rx, ry))
                 })
-                && let Some((x, y)) =
-                    find_queue_cell(b, rx, ry, w, h, step.id, step.pos.0, step.pos.1)
+                && let Some((x, y)) = find_queue_cell(b, berth, step.pos)
             {
                 self.maybe_move(b, step.id, step.tick, x, y);
             }
@@ -1851,7 +1850,7 @@ impl Harvest {
         // The idle pass must not replace this decision with a long search.
         if loaded
             && self
-                .find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id)
+                .find_pad(rules, meta, step.pos, step.side, step.id)
                 .is_some()
         {
             if let Some(miner) = self.miners.get_mut(&step.id) {
@@ -1882,23 +1881,15 @@ impl Harvest {
     /// Prefer player-forced pad, else closest ready same-owner dock (index cache).
     fn find_pad(
         &self,
-        _b: &Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        x: i32,
-        y: i32,
+        pos: (i32, i32),
         side: u8,
         miner_id: u32,
     ) -> Option<(i32, i32)> {
-        self.docks.find_pad(
-            rules,
-            meta,
-            x,
-            y,
-            side,
-            miner_id,
-            self.docks.forced_pad(miner_id),
-        )
+        let forced = self.docks.forced_pad(miner_id);
+        self.docks
+            .find_pad(rules, meta, pos, side, miner_id, forced)
     }
 
     fn drive_to_refinery(
@@ -1975,13 +1966,13 @@ impl Harvest {
             Some(t)
                 if self
                     .docks
-                    .pad_still_valid(b, rules, meta, t.0, t.1, step.side, step.id) =>
+                    .pad_still_valid(rules, meta, t.0, t.1, step.side, step.id) =>
             {
                 t
             }
             _ => {
                 self.docks.release_for(step.id);
-                match self.find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id) {
+                match self.find_pad(rules, meta, step.pos, step.side, step.id) {
                     Some(t) => {
                         if let Some(miner) = self.miners.get_mut(&step.id) {
                             miner.target_ref = Some(t);
@@ -2001,23 +1992,19 @@ impl Harvest {
         };
         let anchor = (rx, ry);
 
-        let (fw, fh) = self
+        let berth = self
             .docks
-            .footprint_at(rules, meta, rx, ry, step.side, step.id);
-        let (dock_x, dock_y) = docking_tile(rx, ry, fw, fh);
+            .footprint_at(rules, meta, (rx, ry), step.side, step.id);
+        let (dock_x, dock_y) = docking_tile(berth);
         // Only maps without a registered walkable dock need the adjacency fallback.
         let exact = self.docks.exact_dock(anchor);
-        if step.pos == (dock_x, dock_y)
-            || (!exact && near_refinery(step.pos.0, step.pos.1, rx, ry, fw, fh))
-        {
+        if step.pos == (dock_x, dock_y) || (!exact && near_refinery(step.pos, berth)) {
             if exact && b.worker_in_transit(step.id) {
                 return false;
             }
             if self.docks.held_by_other(anchor, step.id) {
                 // Another miner holds the slot: stay queued beside the pad.
-                if let Some((qx, qy)) =
-                    find_queue_cell(b, rx, ry, fw, fh, step.id, step.pos.0, step.pos.1)
-                {
+                if let Some((qx, qy)) = find_queue_cell(b, berth, step.pos) {
                     if (step.pos.0, step.pos.1) != (qx, qy) {
                         self.maybe_move(b, step.id, step.tick, qx, qy);
                     }
@@ -2063,18 +2050,14 @@ impl Harvest {
                 // too_far alone: release so a closer peer can claim once we queue in.
                 self.docks.release_for(step.id);
             }
-            if let Some((qx, qy)) =
-                find_queue_cell(b, rx, ry, fw, fh, step.id, step.pos.0, step.pos.1)
-            {
+            if let Some((qx, qy)) = find_queue_cell(b, berth, step.pos) {
                 self.maybe_move(b, step.id, step.tick, qx, qy);
             }
             return false;
         }
 
         if !self.docks.try_reserve(anchor, step.id) {
-            if let Some((qx, qy)) =
-                find_queue_cell(b, rx, ry, fw, fh, step.id, step.pos.0, step.pos.1)
-            {
+            if let Some((qx, qy)) = find_queue_cell(b, berth, step.pos) {
                 self.maybe_move(b, step.id, step.tick, qx, qy);
             }
             return false;
@@ -2120,7 +2103,7 @@ impl Harvest {
         };
         if !self
             .docks
-            .pad_still_valid(b, rules, meta, anchor.0, anchor.1, step.side, step.id)
+            .pad_still_valid(rules, meta, anchor.0, anchor.1, step.side, step.id)
             || self.docks.held_by_other(anchor, step.id)
         {
             self.docks.release_for(step.id);
@@ -2131,10 +2114,10 @@ impl Harvest {
             }
             return true;
         }
-        let (fw, fh) = self
+        let berth = self
             .docks
-            .footprint_at(rules, meta, anchor.0, anchor.1, step.side, step.id);
-        if !near_refinery(step.pos.0, step.pos.1, anchor.0, anchor.1, fw, fh) {
+            .footprint_at(rules, meta, anchor, step.side, step.id);
+        if !near_refinery(step.pos, berth) {
             if let Some(miner) = self.miners.get_mut(&step.id) {
                 miner.phase = Phase::MovingToRefinery;
             }
@@ -2246,12 +2229,12 @@ impl Harvest {
         let exact = target.is_some_and(|anchor| self.docks.exact_dock(anchor));
         let tick = b.tick_count();
         let dock_ok = match target {
-            Some((rx, ry)) if self.docks.pad_still_valid(b, rules, meta, rx, ry, side, id) => {
-                let (fw, fh) = self.docks.footprint_at(rules, meta, rx, ry, side, id);
+            Some((rx, ry)) if self.docks.pad_still_valid(rules, meta, rx, ry, side, id) => {
+                let berth = self.docks.footprint_at(rules, meta, (rx, ry), side, id);
                 let in_range = if self.docks.exact_dock((rx, ry)) {
-                    pos == docking_tile(rx, ry, fw, fh)
+                    pos == docking_tile(berth)
                 } else {
-                    near_refinery(pos.0, pos.1, rx, ry, fw, fh)
+                    near_refinery(pos, berth)
                 };
                 in_range && !self.docks.held_by_other((rx, ry), id)
             }
@@ -2476,12 +2459,7 @@ fn eq_id(a: &str, b: &str) -> bool {
 
 impl Harvest {
     /// Drop ore-dock holds whose pad is no longer a ready mining dock.
-    fn reap_stale_dock_holders(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) {
+    fn reap_stale_dock_holders(&mut self, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
         // Reuse sync scratch as (miner_id, ax, ay, side) rows for dead pads.
         self.scratch_sync.clear();
         for (&(ax, ay), &miner_id) in self.docks.holders.iter() {
@@ -2489,7 +2467,7 @@ impl Harvest {
             let alive = match side {
                 Some(side) => self
                     .docks
-                    .pad_still_valid(b, rules, meta, ax, ay, side, miner_id),
+                    .pad_still_valid(rules, meta, ax, ay, side, miner_id),
                 None => false,
             };
             if !alive {
@@ -2539,6 +2517,7 @@ impl Harvest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::foundation::Foundation;
     use crate::rules::Sections;
     use rera21_sim::battle::{KIND_BASE, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit};
     use std::collections::BTreeMap;
@@ -2702,11 +2681,12 @@ mod tests {
         assert!(h.miners.is_empty(), "a crew master must not also auto-mine");
         assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 125);
         assert_eq!(
-            h.docks.find_pad(&rules, &meta, 1, 4, SIDE_ENEMY, 1, None),
+            h.docks.find_pad(&rules, &meta, (1, 4), SIDE_ENEMY, 1, None),
             Some((8, 4))
         );
         assert_eq!(
-            h.docks.find_pad(&rules, &meta, 1, 4, SIDE_PLAYER, 1, None),
+            h.docks
+                .find_pad(&rules, &meta, (1, 4), SIDE_PLAYER, 1, None),
             Some((4, 4))
         );
 
@@ -2718,7 +2698,8 @@ mod tests {
         assert_eq!(h.miners[&1].side, SIDE_PLAYER);
         assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 100);
         assert_eq!(
-            h.docks.find_pad(&rules, &meta, 1, 4, SIDE_PLAYER, 1, None),
+            h.docks
+                .find_pad(&rules, &meta, (1, 4), SIDE_PLAYER, 1, None),
             None
         );
 
@@ -4008,7 +3989,12 @@ mod tests {
         b.set_worker(1, true);
         assert!(b.reserve_structure(2, 4, 3));
 
-        let dock = docking_tile(2, 2, 4, 3);
+        let dock = docking_tile(Foundation {
+            x: 2,
+            y: 2,
+            w: 4,
+            h: 3,
+        });
         assert_eq!(dock, (5, 3));
         assert!(b.refinery_in_range(1, 2, 5));
         assert!(!b.refinery_in_range(1, 2, 4));
@@ -4106,7 +4092,12 @@ mod tests {
         b.set_worker(1, true);
         assert!(b.reserve_structure(2, 4, 3));
 
-        let dock = docking_tile(2, 2, 4, 3);
+        let dock = docking_tile(Foundation {
+            x: 2,
+            y: 2,
+            w: 4,
+            h: 3,
+        });
         assert!(chebyshev(10, 3, dock.0, dock.1) > 3);
 
         let mut harvest = Harvest::new(&[]);
@@ -5344,7 +5335,15 @@ mod tests {
         assert!(h.docks.holders.is_empty());
         // The last truck has no waiting peer and should stay put.
         let last = b.units().iter().find(|u| u.id == 3).unwrap();
-        assert_eq!((last.x, last.y), docking_tile(2, 2, 4, 3));
+        assert_eq!(
+            (last.x, last.y),
+            docking_tile(Foundation {
+                x: 2,
+                y: 2,
+                w: 4,
+                h: 3
+            })
+        );
     }
 
     #[test]
@@ -6222,7 +6221,7 @@ mod tests {
         harvest.prepare(&mut b, &rules, &meta);
         let chosen = harvest
             .docks
-            .find_pad(&rules, &meta, 6, 3, SIDE_PLAYER, 1, None);
+            .find_pad(&rules, &meta, (6, 3), SIDE_PLAYER, 1, None);
         assert_eq!(chosen, Some((2, 8)), "must skip nearer disallowed pad");
         assert!(
             !refinery_still_valid(&b, &rules, &meta, 2, 2, SIDE_PLAYER, 1),
@@ -6295,7 +6294,7 @@ mod tests {
         assert!(
             harvest
                 .docks
-                .find_pad(&rules, &meta, 6, 3, SIDE_PLAYER, 1, None)
+                .find_pad(&rules, &meta, (6, 3), SIDE_PLAYER, 1, None)
                 .is_none(),
             "no allowed pad → keep cargo and wait"
         );
@@ -7349,7 +7348,12 @@ mod tests {
         );
         let _ = harvest.docks.try_reserve((0, 0), 1);
         // Docking tile for 4×3 at (0,0) is (3,1); dist from (10,1) = 7 > max_recall 3.
-        let (dock_x, dock_y) = super::docking_tile(0, 0, 4, 3);
+        let (dock_x, dock_y) = super::docking_tile(Foundation {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 3,
+        });
         let dist = super::chebyshev(10, 1, dock_x, dock_y);
         assert!(dist > 3, "precondition dist={dist}");
         harvest.tick(&mut b, &rules, &meta);
@@ -7401,14 +7405,14 @@ mod tests {
         let mut harvest = Harvest::new(&[[5, 5, 40]]);
         harvest.prepare(&mut b, &rules, &meta);
         assert!(harvest.slaves.is_master(1));
+        let mut pass = OrePass {
+            field: &mut harvest.field,
+            income: &mut [0; 256],
+            vision: None,
+        };
         harvest.slaves.tick_spawn(
-            &mut b,
-            &rules,
-            &mut harvest.field,
-            &mut [0u32; 256],
-            &mut meta,
-            &mut next_id,
-            None,
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            &mut pass,
         );
         let crew: Vec<Unit> = b
             .units()

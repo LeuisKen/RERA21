@@ -1,4 +1,5 @@
 //! Player-directed mining. The same admission checks serve hover and dispatch.
+use super::super::foundation::Foundation;
 use super::super::{
     BattleResponse, BattleSession, OrderKind, OrderTarget, Request, orders, player_owned,
     unit_by_sorted_id, unit_visible, valid_ids_len,
@@ -68,7 +69,12 @@ impl BattleSession {
             return None;
         }
         let (w, h) = battle.structure_size(target)?;
-        Some(dock::docking_tile(pad.x, pad.y, w, h))
+        Some(dock::docking_tile(Foundation {
+            x: pad.x,
+            y: pad.y,
+            w,
+            h,
+        }))
     }
 
     /// Re-selecting the active cutter on its own deposit cannot start a drive.

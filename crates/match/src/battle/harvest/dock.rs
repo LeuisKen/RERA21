@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rera21_sim::battle::{KIND_BASE, Unit};
 
+use super::super::foundation::Foundation;
 use super::super::{Battle, Rules, UnitMeta};
 
 /// Chebyshev distance that counts as "near" a refinery for docking / unload.
@@ -21,11 +22,11 @@ pub(super) const REFINERY_NEAR: i32 = 1;
 /// True when `(px,py)` is within [`REFINERY_NEAR`] of the pad footprint, the
 /// classic docking tile, or the land cell `(dock_x+1, dock_y)`.
 #[inline]
-pub(super) fn near_refinery(px: i32, py: i32, ax: i32, ay: i32, w: i32, h: i32) -> bool {
-    if dist_to_rect(px, py, ax, ay, w, h) <= REFINERY_NEAR {
+pub(super) fn near_refinery((px, py): (i32, i32), pad: Foundation) -> bool {
+    if dist_to_rect(px, py, pad.x, pad.y, pad.w, pad.h) <= REFINERY_NEAR {
         return true;
     }
-    let (dock_x, dock_y) = docking_tile(ax, ay, w, h);
+    let (dock_x, dock_y) = docking_tile(pad);
     if chebyshev(px, py, dock_x, dock_y) <= REFINERY_NEAR {
         return true;
     }
@@ -172,7 +173,7 @@ impl DockBook {
         anchor: (i32, i32),
     ) -> bool {
         // Prefer index; fall back to live roster when cache empty / stale.
-        if !self.pad_still_valid(b, rules, meta, anchor.0, anchor.1, side, miner_id)
+        if !self.pad_still_valid(rules, meta, anchor.0, anchor.1, side, miner_id)
             && !refinery_still_valid(b, rules, meta, anchor.0, anchor.1, side, miner_id)
         {
             return false;
@@ -207,7 +208,6 @@ impl DockBook {
     /// Drop forced pads whose buildings died / finished rebuilding for another owner.
     pub(super) fn reap_forced(
         &mut self,
-        b: &Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         miner_side: impl Fn(u32) -> Option<u8>,
@@ -218,7 +218,7 @@ impl DockBook {
                 self.drop_scratch.push(miner_id);
                 continue;
             };
-            if !self.pad_still_valid(b, rules, meta, ax, ay, side, miner_id) {
+            if !self.pad_still_valid(rules, meta, ax, ay, side, miner_id) {
                 self.drop_scratch.push(miner_id);
             }
         }
@@ -254,8 +254,7 @@ impl DockBook {
         &self,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        x: i32,
-        y: i32,
+        (x, y): (i32, i32),
         side: u8,
         miner_id: u32,
         forced: Option<(i32, i32)>,
@@ -290,7 +289,6 @@ impl DockBook {
     /// Cached continue-lock / approach validity.
     pub(super) fn pad_still_valid(
         &self,
-        _b: &Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         x: i32,
@@ -307,14 +305,13 @@ impl DockBook {
         &self,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        ax: i32,
-        ay: i32,
+        (x, y): (i32, i32),
         side: u8,
         miner_id: u32,
-    ) -> (i32, i32) {
+    ) -> Foundation {
         let allowed = miner_dock_allow(rules, meta, miner_id);
         for pad in &self.ready {
-            if pad.x != ax || pad.y != ay || pad.side != side {
+            if pad.x != x || pad.y != y || pad.side != side {
                 continue;
             }
             if let Some(allow) = allowed {
@@ -322,9 +319,14 @@ impl DockBook {
                     continue;
                 }
             }
-            return (pad.w, pad.h);
+            return Foundation {
+                x,
+                y,
+                w: pad.w,
+                h: pad.h,
+            };
         }
-        (4, 3)
+        Foundation { x, y, w: 4, h: 3 }
     }
 
     /// Purifier millipercent settle using the indexed side count (no roster rescan).
@@ -358,10 +360,10 @@ impl DockBook {
 }
 
 /// Classic docking cell on the footprint edge (not the anchor / not map 0,0).
-pub(super) fn docking_tile(ax: i32, ay: i32, w: i32, h: i32) -> (i32, i32) {
+pub(super) fn docking_tile(pad: Foundation) -> (i32, i32) {
     (
-        ax.saturating_add(w.saturating_sub(1)),
-        ay.saturating_add(h / 2),
+        pad.x.saturating_add(pad.w.saturating_sub(1)),
+        pad.y.saturating_add(pad.h / 2),
     )
 }
 
@@ -380,21 +382,10 @@ pub(super) fn docking_tile_blocked(b: &Battle, dock_x: i32, dock_y: i32, miner_i
 }
 
 /// Queue ring around the pad (ReturnOreTask radial fallback without art.queueingCell).
-pub(super) fn find_queue_cell(
-    b: &Battle,
-    ax: i32,
-    ay: i32,
-    fw: i32,
-    fh: i32,
-    miner_id: u32,
-    from_x: i32,
-    from_y: i32,
-) -> Option<(i32, i32)> {
-    let (dock_x, dock_y) = docking_tile(ax, ay, fw, fh);
+pub(super) fn find_queue_cell(b: &Battle, pad: Foundation, from: (i32, i32)) -> Option<(i32, i32)> {
+    let (dock_x, dock_y) = docking_tile(pad);
     let prefer = (dock_x.saturating_add(1), dock_y);
-    if queue_cell_ok(
-        b, ax, ay, fw, fh, prefer.0, prefer.1, miner_id, from_x, from_y,
-    ) {
+    if queue_cell_ok(b, pad, prefer, from) {
         return Some(prefer);
     }
     let mut best: Option<(i32, i32, i32)> = None;
@@ -406,10 +397,10 @@ pub(super) fn find_queue_cell(
                 }
                 let tx = dock_x.saturating_add(ox);
                 let ty = dock_y.saturating_add(oy);
-                if !queue_cell_ok(b, ax, ay, fw, fh, tx, ty, miner_id, from_x, from_y) {
+                if !queue_cell_ok(b, pad, (tx, ty), from) {
                     continue;
                 }
-                let dist = chebyshev(from_x, from_y, tx, ty);
+                let dist = chebyshev(from.0, from.1, tx, ty);
                 let key = (dist, tx, ty);
                 match best {
                     None => best = Some(key),
@@ -425,30 +416,13 @@ pub(super) fn find_queue_cell(
     best.map(|(_, x, y)| (x, y))
 }
 
-fn queue_cell_ok(
-    b: &Battle,
-    ax: i32,
-    ay: i32,
-    fw: i32,
-    fh: i32,
-    tx: i32,
-    ty: i32,
-    miner_id: u32,
-    from_x: i32,
-    from_y: i32,
-) -> bool {
-    if !b.power_in_bounds(tx, ty) {
+fn queue_cell_ok(b: &Battle, pad: Foundation, cell: (i32, i32), from: (i32, i32)) -> bool {
+    let (x, y) = cell;
+    if !b.power_in_bounds(x, y) || pad.contains(cell) {
         return false;
     }
-    if tx >= ax && ty >= ay && tx < ax.saturating_add(fw) && ty < ay.saturating_add(fh) {
-        return false;
-    }
-    if tx == from_x && ty == from_y {
-        return true;
-    }
-    // Occupancy via can_place; self-cell already handled above.
-    let _ = miner_id;
-    b.can_place(tx, ty, 1, 1)
+    // The miner itself may already wait on the cell.
+    cell == from || b.can_place(x, y, 1, 1)
 }
 
 /// Miner `Dock=` as building techno indices; `None` = unrestricted.
@@ -564,24 +538,37 @@ pub(super) fn dist_to_rect(px: i32, py: i32, ax: i32, ay: i32, w: i32, h: i32) -
 
 #[cfg(test)]
 mod near_tests {
-    use super::{docking_tile, near_refinery};
+    use super::{Foundation, docking_tile, near_refinery};
+
+    /// A 4×3 refinery at the origin, and the same one two cells further on both axes.
+    const ORIGIN: Foundation = Foundation {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 3,
+    };
+    const OFFSET: Foundation = Foundation {
+        x: 2,
+        y: 2,
+        ..ORIGIN
+    };
 
     #[test]
     fn near_band_is_footprint_dock_or_land_within_one() {
         // 4×3 @ (0,0): dock (3,1), land/queue prefer (4,1).
-        assert_eq!(docking_tile(0, 0, 4, 3), (3, 1));
-        assert!(near_refinery(4, 1, 0, 0, 4, 3), "land cell is dock edge");
-        assert!(near_refinery(3, 1, 0, 0, 4, 3), "dock tile");
-        assert!(near_refinery(4, 0, 0, 0, 4, 3), "footprint-adjacent");
+        assert_eq!(docking_tile(ORIGIN), (3, 1));
+        assert!(near_refinery((4, 1), ORIGIN), "land cell is dock edge");
+        assert!(near_refinery((3, 1), ORIGIN), "dock tile");
+        assert!(near_refinery((4, 0), ORIGIN), "footprint-adjacent");
         // (5,3) is the dock tile for a pad at (2,2), not for (0,0) — dist 2.
         assert!(
-            !near_refinery(5, 3, 0, 0, 4, 3),
+            !near_refinery((5, 3), ORIGIN),
             "copy-paste dock coords from pad@(2,2) are outside NEAR=1 for pad@(0,0)"
         );
         // Dock coordinates are relative to the refinery origin.
-        assert_eq!(docking_tile(2, 2, 4, 3), (5, 3));
+        assert_eq!(docking_tile(OFFSET), (5, 3));
         assert!(
-            near_refinery(5, 3, 2, 2, 4, 3),
+            near_refinery((5, 3), OFFSET),
             "same cell is near for pad@(2,2)"
         );
     }

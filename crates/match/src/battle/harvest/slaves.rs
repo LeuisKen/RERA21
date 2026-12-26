@@ -2,7 +2,7 @@
 //!
 //! Deployed buildings with Enslaves + SlavesNumber>0 drive infantry nodes.
 //! Mobile masters complete a field search, drive, then unfold through the normal deploy order.
-//! Spawning needs session `UnitMeta` + `next_id` via [`SlaveBridge`].
+//! Spawning needs session `UnitMeta` + `next_id` via [`LiveBattle`].
 //!
 //! Depositing workers live in depot slots outside the active unit roster.
 //! Master death / sale calls FreeSlaves: stop crew and detach from the yard.
@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use rera21_sim::battle::{KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_PLAYER, Unit};
 
 use super::super::VisionState;
+use super::super::live::LiveBattle;
 use super::super::{Battle, Rules, UnitMeta, advance_next_id, configure_techno, unit_by_sorted_id};
 use super::ore::{OreField, ResourceKind};
 
@@ -64,10 +65,20 @@ struct Master {
     morph_ready: bool,
 }
 
-/// Mutable session handles required to spawn / register slave infantry.
-pub(super) struct SlaveBridge<'a> {
-    pub meta: &'a mut HashMap<u32, UnitMeta>,
-    pub next_id: &'a mut u32,
+/// What the crews share during one economy pass.
+pub(super) struct OrePass<'a> {
+    pub field: &'a mut OreField,
+    /// Unload credits of the computer players, by raw side.
+    pub income: &'a mut [u32; 256],
+    /// What the player has explored.
+    pub vision: Option<&'a VisionState>,
+}
+
+impl<'a> OrePass<'a> {
+    /// Computer houses do not use the human seat's exploration plane.
+    fn sight_of(&self, side: u8) -> Option<&'a VisionState> {
+        self.vision.filter(|_| side == SIDE_PLAYER)
+    }
 }
 
 /// Per-session slave-miner managers keyed by master unit id.
@@ -267,26 +278,14 @@ impl SlaveYard {
     }
 
     /// Economy pass that may spawn / regenerate crew via session id allocator.
-    pub(super) fn tick_spawn(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        field: &mut OreField,
-        income: &mut [u32; 256],
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-        vision: Option<&VisionState>,
-    ) {
-        let tick = b.tick_count();
+    pub(super) fn tick_spawn(&mut self, live: &mut LiveBattle<'_>, pass: &mut OrePass<'_>) {
+        let tick = live.battle.tick_count();
         self.scratch_ids.clear();
         self.scratch_ids.extend(self.masters.keys().copied());
         for i in 0..self.scratch_ids.len() {
             let master_id = self.scratch_ids[i];
-            {
-                let mut bridge = SlaveBridge { meta, next_id };
-                self.ensure_crew(b, rules, &mut bridge, master_id, tick);
-            }
-            self.tick_master(b, rules, meta, field, income, vision, master_id);
+            self.ensure_crew(live, master_id, tick);
+            self.tick_master(live.battle, live.rules, live.meta, pass, master_id);
         }
     }
 
@@ -295,9 +294,7 @@ impl SlaveYard {
         b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        field: &mut OreField,
-        income: &mut [u32; 256],
-        vision: Option<&VisionState>,
+        pass: &mut OrePass<'_>,
         master_id: u32,
     ) {
         let Some(unit) = unit_by_sorted_id(b.units(), master_id).copied() else {
@@ -313,16 +310,12 @@ impl SlaveYard {
             return;
         }
 
-        // Computer houses do not use the human seat's exploration plane.
-        let vision = vision.filter(|_| unit.side == SIDE_PLAYER);
         if unit.kind == KIND_TANK {
             let foundation = rules
                 .get(type_id)
                 .and_then(|from| rules.get(&from.deploys_into))
                 .map(super::super::factory::techno_foundation);
-            self.tick_vehicle(
-                b, rules, field, income, master_id, &unit, foundation, vision,
-            );
+            self.tick_vehicle(b, rules, pass, &unit, foundation);
             return;
         }
 
@@ -331,6 +324,7 @@ impl SlaveYard {
         }
 
         let config = &rules.general.slave_miner;
+        let vision = pass.sight_of(unit.side);
         let Some(master) = self.masters.get_mut(&master_id) else {
             return;
         };
@@ -340,13 +334,30 @@ impl SlaveYard {
             && rules
                 .get(type_id)
                 .is_some_and(|t| !t.undeploys_into.is_empty())
-            && find_ore_in_radius(field, vision, unit.x, unit.y, i32::from(config.short_scan))
-                .is_none()
-            && let Some(ore) =
-                find_ore_in_radius(field, vision, unit.x, unit.y, i32::from(config.long_scan))
+            && find_ore_in_radius(
+                pass.field,
+                vision,
+                unit.x,
+                unit.y,
+                i32::from(config.short_scan),
+            )
+            .is_none()
+            && let Some(ore) = find_ore_in_radius(
+                pass.field,
+                vision,
+                unit.x,
+                unit.y,
+                i32::from(config.long_scan),
+            )
             && let Some(size) = b.structure_size(master_id)
-            && let Some(spot) =
-                parking_cell(b, field, &unit, ore, size, i32::from(config.short_scan))
+            && let Some(spot) = parking_cell(
+                b,
+                pass.field,
+                &unit,
+                ore,
+                size,
+                i32::from(config.short_scan),
+            )
             && distance(spot, ore) + i32::from(config.scan_correction)
                 < distance((unit.x, unit.y), ore)
         {
@@ -354,35 +365,27 @@ impl SlaveYard {
             return;
         }
 
-        let scan = i32::from(rules.general.slave_miner.slave_scan);
         let node_count = self
             .masters
             .get(&master_id)
             .map(|m| m.nodes.len())
             .unwrap_or(0);
         for ni in 0..node_count {
-            self.tick_node(b, rules, field, income, master_id, ni, &unit, scan, vision);
+            self.tick_node(b, rules, pass, &unit, ni);
         }
     }
 
-    fn ensure_crew(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        bridge: &mut SlaveBridge<'_>,
-        master_id: u32,
-        tick: u32,
-    ) {
-        let Some(mu) = unit_by_sorted_id(b.units(), master_id).copied() else {
+    fn ensure_crew(&mut self, live: &mut LiveBattle<'_>, master_id: u32, tick: u32) {
+        let Some(mu) = unit_by_sorted_id(live.battle.units(), master_id).copied() else {
             return;
         };
-        if mu.kind != KIND_BASE || mu.hp <= 0 || b.buildup(master_id).is_some() {
+        if mu.kind != KIND_BASE || mu.hp <= 0 || live.battle.buildup(master_id).is_some() {
             return;
         }
         // Initial fill — one spawn per borrow so slave_of can update.
         let need_init = self.masters.get(&master_id).is_some_and(|m| !m.initialized);
         if need_init {
-            b.watch_worker_depot(master_id);
+            live.battle.watch_worker_depot(master_id);
             loop {
                 let spawned = {
                     let Some(master) = self.masters.get_mut(&master_id) else {
@@ -394,7 +397,7 @@ impl SlaveYard {
                         master.initialized = true;
                         break;
                     }
-                    spawn_slave(b, rules, bridge, master, &mu)
+                    spawn_slave(live, master, &mu)
                 };
                 let Some(id) = spawned else {
                     break;
@@ -409,7 +412,7 @@ impl SlaveYard {
             {
                 break;
             }
-            let Some(id) = spawn_slave(b, rules, bridge, master, &mu) else {
+            let Some(id) = spawn_slave(live, master, &mu) else {
                 break;
             };
             master.regen_at.remove(0);
@@ -421,13 +424,11 @@ impl SlaveYard {
         &mut self,
         b: &mut Battle,
         rules: &Rules,
-        field: &mut OreField,
-        income: &mut [u32; 256],
-        master_id: u32,
+        pass: &mut OrePass<'_>,
         unit: &Unit,
         foundation: Option<(i32, i32)>,
-        vision: Option<&VisionState>,
     ) {
+        let master_id = unit.id;
         let Some(master) = self.masters.get_mut(&master_id) else {
             return;
         };
@@ -442,7 +443,7 @@ impl SlaveYard {
             };
             if chebyshev(su.x, su.y, mx, my) <= 1 && b.store_worker(master_id, node.unit_id) {
                 let value = settle_slave_cargo(rules, node.ore_loads, node.gem_loads, node.cargo);
-                credit_side(b, income, unit.side, value);
+                credit_side(b, pass.income, unit.side, value);
                 node.cargo = 0;
                 node.ore_loads = 0;
                 node.gem_loads = 0;
@@ -483,7 +484,8 @@ impl SlaveYard {
             i32::from(config.long_scan)
         };
         master.kick_left = 0;
-        let Some(ore) = find_ore_in_radius(field, vision, mx, my, radius) else {
+        let Some(ore) = find_ore_in_radius(pass.field, pass.sight_of(unit.side), mx, my, radius)
+        else {
             return;
         };
         // A fresh delivery can unfold on the apron beside a nearby field.
@@ -495,7 +497,7 @@ impl SlaveYard {
             master.morph_ready = true;
             return;
         }
-        let Some(spot) = parking_cell(b, field, unit, ore, size, short) else {
+        let Some(spot) = parking_cell(b, pass.field, unit, ore, size, short) else {
             return;
         };
         if (mx, my) == spot {
@@ -510,14 +512,12 @@ impl SlaveYard {
         &mut self,
         b: &mut Battle,
         rules: &Rules,
-        field: &mut OreField,
-        income: &mut [u32; 256],
-        master_id: u32,
-        ni: usize,
+        pass: &mut OrePass<'_>,
         master_unit: &Unit,
-        scan: i32,
-        vision: Option<&VisionState>,
+        ni: usize,
     ) {
+        let master_id = master_unit.id;
+        let scan = rules.general.slave_miner.slave_scan;
         let snap = {
             let Some(master) = self.masters.get(&master_id) else {
                 return;
@@ -581,7 +581,7 @@ impl SlaveYard {
                     && b.store_worker(master_id, snap.slave_id)
                 {
                     let gained = settle_slave_cargo(rules, snap.ore_l, snap.gem_l, snap.cargo);
-                    credit_side(b, income, snap.side, gained);
+                    credit_side(b, pass.income, snap.side, gained);
                     if let Some(master) = self.masters.get_mut(&master_id) {
                         if let Some(node) = master.nodes.get_mut(ni) {
                             node.cargo = 0;
@@ -614,6 +614,7 @@ impl SlaveYard {
                     return;
                 }
                 let crew = &self.masters[&master_id].nodes;
+                let vision = pass.sight_of(master_unit.side);
                 let reserved = |x: i32, y: i32| {
                     crew.iter().any(|other| {
                         other.unit_id != su.id
@@ -625,12 +626,12 @@ impl SlaveYard {
                             && other.patch == Some((x, y))
                     })
                 };
-                let ore = if field.stock((su.x, su.y)) > 0 && !reserved(su.x, su.y) {
+                let ore = if pass.field.stock((su.x, su.y)) > 0 && !reserved(su.x, su.y) {
                     Some((su.x, su.y))
                 } else {
-                    field.scan(
+                    pass.field.scan(
                         (master_unit.x, master_unit.y),
-                        (scan as u16).saturating_add(1),
+                        scan.saturating_add(1),
                         Some((master_unit.x, master_unit.y)),
                         |x, y| {
                             vision.is_none_or(|v| v.is_explored(x, y))
@@ -686,7 +687,7 @@ impl SlaveYard {
                     return;
                 }
                 let pos = (su.x, su.y);
-                let stock = field.stock(pos);
+                let stock = pass.field.stock(pos);
                 if stock <= 0 {
                     if let Some(master) = self.masters.get_mut(&master_id) {
                         if let Some(node) = master.nodes.get_mut(ni) {
@@ -695,15 +696,15 @@ impl SlaveYard {
                     }
                     return;
                 }
-                let kind = field.kind_at(pos);
-                let price = field.cell_price(rules.ore_value, rules.gem_value, pos);
-                let took = if field.map_prices.contains_key(&pos) {
-                    match field.take_map_action(b, pos) {
+                let kind = pass.field.kind_at(pos);
+                let price = pass.field.cell_price(rules.ore_value, rules.gem_value, pos);
+                let took = if pass.field.map_prices.contains_key(&pos) {
+                    match pass.field.take_map_action(b, pos) {
                         Some((true, _)) => price,
                         _ => 0,
                     }
                 } else {
-                    field.take_stock(b, pos, price.max(1) as i32) as u32
+                    pass.field.take_stock(b, pos, price.max(1) as i32) as u32
                 };
                 if let Some(master) = self.masters.get_mut(&master_id) {
                     if let Some(node) = master.nodes.get_mut(ni) {
@@ -783,20 +784,15 @@ pub(super) fn is_slave_master_type(rules: &Rules, type_id: &str) -> bool {
     !ability.enslaves.is_empty() && ability.slaves_number > 0
 }
 
-fn spawn_slave(
-    b: &mut Battle,
-    rules: &Rules,
-    bridge: &mut SlaveBridge<'_>,
-    master: &mut Master,
-    master_unit: &Unit,
-) -> Option<u32> {
+fn spawn_slave(live: &mut LiveBattle<'_>, master: &mut Master, master_unit: &Unit) -> Option<u32> {
+    let rules = live.rules;
     let techno = rules.get(&master.slave_type)?;
-    if !advance_next_id(b, bridge.meta, bridge.next_id) {
+    if !advance_next_id(live.battle, live.meta, live.next_id) {
         return None;
     }
-    let id = *bridge.next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
-    let (sx, sy) = find_spawn_cell(b, master_unit.x, master_unit.y, 2, 2)?;
+    let (sx, sy) = find_spawn_cell(live.battle, master_unit.x, master_unit.y, 2, 2)?;
     let unit = Unit {
         id,
         side: master.side,
@@ -805,10 +801,10 @@ fn spawn_slave(
         hp,
         kind: KIND_INFANTRY,
     };
-    if !b.reinforce_as(unit, techno.mobility) {
+    if !live.battle.reinforce_as(unit, techno.mobility) {
         return None;
     }
-    bridge.meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -816,9 +812,9 @@ fn spawn_slave(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(b, id, techno);
-    b.set_worker(id, true);
-    *bridge.next_id = bridge.next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    live.battle.set_worker(id, true);
+    *live.next_id = live.next_id.saturating_add(1);
 
     let ability = rules.abilities(techno.index);
     let capacity = ability.map(|a| a.storage.max(1)).unwrap_or(1);

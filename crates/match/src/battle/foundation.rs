@@ -9,3 +9,12 @@ pub(super) struct Foundation {
     pub w: i32,
     pub h: i32,
 }
+
+impl Foundation {
+    pub fn contains(self, (x, y): (i32, i32)) -> bool {
+        x >= self.x
+            && y >= self.y
+            && x < self.x.saturating_add(self.w)
+            && y < self.y.saturating_add(self.h)
+    }
+}
