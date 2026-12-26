@@ -403,7 +403,9 @@ fn vision_party(side: u8, defeated: bool, campaign: bool) -> VisionParty {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rera21_sim::battle::{KIND_BASE, KIND_INFANTRY, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
+    use rera21_sim::battle::{
+        KIND_BASE, KIND_INFANTRY, SIDE_ENEMY, SIDE_PLAYER, SensorBind, Unit, default_hp,
+    };
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
         Unit {
@@ -653,7 +655,15 @@ mod tests {
             Some(&explored),
             false,
         ));
-        assert!(b.configure_sensors(1, true, 5, false, 0, true, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 5,
+                needs_power: true,
+                ..Default::default()
+            }
+        ));
         b.detection_set_power(SIDE_PLAYER, true);
         b.tick_detection();
         assert!(!b.is_cloaked(2));

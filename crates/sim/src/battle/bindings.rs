@@ -15,22 +15,18 @@ pub(super) enum BuildingGuard {
     Service(u32),
 }
 
-/// Optional sensor / gap / radar / psychic bind for one living unit.
+/// What one unit detects around itself.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SensorBind {
     pub sensors: bool,
     pub sensor_range: u16,
     pub detect_disguise: bool,
     pub detect_disguise_range: u16,
+    /// Buildings detect only while their house has power.
     pub needs_power: bool,
+    /// Ground plan that the ranges start from. Zero counts as one cell.
     pub footprint_w: i32,
     pub footprint_h: i32,
-    /// Gap radius; `0` skips gap bind.
-    pub gap_radius: u16,
-    pub gap_spy_sat: bool,
-    pub radar: bool,
-    pub radar_warped: bool,
-    pub psychic_radius: u16,
 }
 
 /// Optional locomotor bind.
@@ -172,7 +168,7 @@ impl Battle {
             return false;
         }
         if let Some(sensors) = pack.sensors
-            && !self.bind_sensors(id, sensors)
+            && !self.configure_sensors(id, sensors)
         {
             return false;
         }
@@ -230,17 +226,7 @@ impl Battle {
             self.agents[i].wing_slots = slots;
         }
         if let Some(status) = pack.status
-            && !self.configure_status(
-                id,
-                status.size,
-                status.parasiteable,
-                status.drainable,
-                status.warpable,
-                status.bombable,
-                status.organic,
-                status.immune_psionics,
-                status.immune_poison,
-            )
+            && !self.configure_status(id, status)
         {
             return false;
         }
@@ -360,31 +346,6 @@ impl Battle {
         // Birth: claim a free sub-cell without covering a stayer.
         if kind == KIND_INFANTRY {
             let _ = self.infantry_claim_at(id, x, y, None);
-        }
-        true
-    }
-
-    fn bind_sensors(&mut self, id: u32, s: SensorBind) -> bool {
-        if !self.configure_sensors(
-            id,
-            s.sensors,
-            s.sensor_range,
-            s.detect_disguise,
-            s.detect_disguise_range,
-            s.needs_power,
-            s.footprint_w.max(1),
-            s.footprint_h.max(1),
-        ) {
-            return false;
-        }
-        if s.gap_radius > 0 && !self.configure_gap(id, s.gap_radius, s.gap_spy_sat) {
-            return false;
-        }
-        if s.radar && !self.configure_radar(id, true, s.radar_warped) {
-            return false;
-        }
-        if s.psychic_radius > 0 && !self.configure_psychic(id, s.psychic_radius) {
-            return false;
         }
         true
     }

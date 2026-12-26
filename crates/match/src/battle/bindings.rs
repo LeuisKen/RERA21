@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::{
     Battle, CrateGrant, GasParticleView, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY,
-    MOBILITY_WATER, PowerupKind, WarheadEffects,
+    MOBILITY_WATER, PowerupKind, SensorBind, StatusBind, WarheadEffects,
 };
 use rera21_sim::map::terrain::Grid as TerrainGrid;
 
@@ -588,13 +588,15 @@ pub fn bind_sensors(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32
     };
     let _ = battle.configure_sensors(
         id,
-        sensors,
-        sensor_range,
-        profile.detect_disguise,
-        profile.detect_disguise_range,
-        techno.special.powered,
-        fw,
-        fh,
+        SensorBind {
+            sensors,
+            sensor_range,
+            detect_disguise: profile.detect_disguise,
+            detect_disguise_range: profile.detect_disguise_range,
+            needs_power: techno.special.powered,
+            footprint_w: fw,
+            footprint_h: fh,
+        },
     );
     if kind == KIND_BASE {
         let _ = battle.configure_spy_sat(id, profile.spy_sat);
@@ -618,14 +620,16 @@ pub fn bind_status(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32)
         .unwrap_or_else(AbilityProfile::default);
     let _ = battle.configure_status(
         id,
-        techno.size,
-        profile.parasiteable,
-        profile.drainable,
-        profile.warpable,
-        profile.bombable,
-        profile.organic,
-        profile.immune || techno.special.immune,
-        profile.immune_to_poison,
+        StatusBind {
+            size: techno.size,
+            parasiteable: profile.parasiteable,
+            drainable: profile.drainable,
+            warpable: profile.warpable,
+            bombable: profile.bombable,
+            organic: profile.organic,
+            immune_psionics: profile.immune || techno.special.immune,
+            immune_poison: profile.immune_to_poison,
+        },
     );
     battle.configure_bomb_sight(id, profile.bomb_sight);
     battle.configure_drain_target(id, techno.refinery, techno.power > 0);

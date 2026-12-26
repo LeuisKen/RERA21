@@ -22,6 +22,7 @@
 use super::super::{
     Battle, CrashPayload, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order,
 };
+use super::status::ParasiteBite;
 use crate::combat::debris::Blast;
 
 /// Compact special-effect flags for one weapon slot (no string names on the hot path).
@@ -353,13 +354,15 @@ impl Battle {
                 let _ = self.status_infest(
                     ai,
                     ti,
-                    damage.max(0) as u16,
-                    // Status stores intervening idle ticks. The pulse
-                    // itself occupies one step of the grapple cycle.
-                    if period == 0 { rof } else { period - 1 },
-                    effects.paralyzes > 0,
-                    effects.culling,
-                    effects.rocker,
+                    ParasiteBite {
+                        damage: damage.max(0) as u16,
+                        // Status stores intervening idle ticks. The pulse
+                        // itself occupies one step of the grapple cycle.
+                        period: if period == 0 { rof } else { period - 1 },
+                        paralyzes: effects.paralyzes > 0,
+                        culling: effects.culling,
+                        rocker: effects.rocker,
+                    },
                 );
             }
             return result;
@@ -479,7 +482,8 @@ pub(super) fn clear_orders_at(battle: &mut Battle, ui: usize) {
 mod tests {
     use super::*;
     use crate::battle::{
-        KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Special, Unit, UnitSpec, default_hp,
+        KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Special, StatusBind, Unit, UnitSpec,
+        default_hp,
     };
     use alloc::vec;
 
@@ -576,7 +580,14 @@ mod tests {
             psychedelic: true,
             ..Default::default()
         };
-        assert!(b.configure_status(2, 1, false, false, true, true, false, true, false));
+        assert!(b.configure_status(
+            2,
+            StatusBind {
+                parasiteable: false,
+                immune_psionics: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_warhead(1, 1, gas));
         assert!(b.select_engage_weapon(0, 1).is_some());
         assert!(b.configure_warhead(1, 0, gas));

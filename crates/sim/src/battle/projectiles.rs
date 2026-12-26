@@ -3348,7 +3348,8 @@ fn isqrt_u64(n: u64) -> u64 {
 mod tests {
     use super::super::{
         CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
-        SIDE_PLAYER, TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec, default_hp,
+        SIDE_PLAYER, StatusBind, TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec,
+        default_hp,
     };
     use super::*;
     use alloc::vec;
@@ -6926,7 +6927,13 @@ mod tests {
             for id in 2..=5 {
                 b.configure(id, unarmed());
             }
-            b.configure_status(4, 1, true, false, true, true, false, true, false);
+            b.configure_status(
+                4,
+                StatusBind {
+                    immune_psionics: true,
+                    ..Default::default()
+                },
+            );
             b.configure_warhead(
                 1,
                 0,
@@ -7036,7 +7043,13 @@ mod tests {
                 }
             ));
         }
-        assert!(b.configure_status(4, 1, true, false, true, true, false, true, false));
+        assert!(b.configure_status(
+            4,
+            StatusBind {
+                immune_psionics: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_warhead(
             1,
             0,
@@ -7146,7 +7159,15 @@ mod tests {
             ],
             open_map(6, 3),
         );
-        b.configure_status(2, 1, false, true, false, true, false, false, false);
+        b.configure_status(
+            2,
+            StatusBind {
+                parasiteable: false,
+                drainable: true,
+                warpable: false,
+                ..Default::default()
+            },
+        );
         b.configure_drain_target(2, false, true);
         let initial = b.credits();
         assert!(b.drain_attach(1, 2, 2));
@@ -7344,8 +7365,16 @@ mod tests {
         );
         assert!(b.configure(1, gunner(25, 8)));
         assert!(b.configure_drain_weapon(1, true, false));
-        // size, parasiteable, drainable, warpable, bombable, organic, immune_psionics, immune_poison
-        assert!(b.configure_status(2, 1, false, true, false, false, false, false, false));
+        assert!(b.configure_status(
+            2,
+            StatusBind {
+                parasiteable: false,
+                drainable: true,
+                warpable: false,
+                bombable: false,
+                ..Default::default()
+            }
+        ));
         let ei = ai(&b, 2);
         let hp_before = b.units[ei].hp;
         b.shot_buf.push(Shot {
