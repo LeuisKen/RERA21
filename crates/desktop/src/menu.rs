@@ -824,7 +824,7 @@ impl Menu {
                 _ => false,
             },
             "gallery" => match row {
-                0 | 1 | 2 => {
+                0..=2 => {
                     // Feature clip / credits must not share a decoder with the backdrop.
                     self.movie.stop();
                     let _ = self.gallery.activate(lib, row, self.ui_now_ms());
@@ -2727,7 +2727,7 @@ mod tests {
         );
         write_bytes(&root.join("ra2md.mix"), &ra2md);
         write_bytes(&root.join("multimd.mix"), &td_mix(&[("m.ini", b"M")]));
-        let lib = Library::open(&[root.to_path_buf()], "yuri").expect("open");
+        let lib = Library::open(std::slice::from_ref(&root), "yuri").expect("open");
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
 
@@ -2802,7 +2802,7 @@ mod tests {
         csf.extend_from_slice(&inverted);
         write_bytes(&root.join("ra2md.csf"), &csf);
 
-        let lib = Library::open(&[root.to_path_buf()], "yuri").expect("open");
+        let lib = Library::open(std::slice::from_ref(&root), "yuri").expect("open");
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
         let mut canvas = Canvas::new();

@@ -252,69 +252,57 @@ mod tests {
     #[test]
     fn object_mode_defaults_and_overrides() {
         use crate::lighting::Mode;
+        use ObjectKind::{Building, Overlay, Terrain};
 
         let bare = LightHints::default();
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &bare), Mode::Full);
-        assert_eq!(resolve_object_mode(ObjectKind::Terrain, &bare), Mode::Full);
-        assert_eq!(
-            resolve_object_mode(ObjectKind::Building, &bare),
-            Mode::Ambient
-        );
-
-        let mut ore = LightHints::default();
-        ore.tiberium = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &ore), Mode::None);
-
-        let mut wall = LightHints::default();
-        wall.wall = true;
-        assert_eq!(
-            resolve_object_mode(ObjectKind::Overlay, &wall),
-            Mode::Ambient
-        );
-        assert_eq!(
-            resolve_object_mode(ObjectKind::Building, &wall),
-            Mode::Ambient
-        );
-
-        // Wall after AnimPalette: Ambient wins (engine apply order).
-        let mut wall_anim = wall;
-        wall_anim.anim_palette = true;
-        assert_eq!(
-            resolve_object_mode(ObjectKind::Overlay, &wall_anim),
-            Mode::Ambient
-        );
-
-        // Tiberium after wall: None wins.
-        let mut wall_ore = wall;
-        wall_ore.tiberium = true;
-        assert_eq!(
-            resolve_object_mode(ObjectKind::Overlay, &wall_ore),
-            Mode::None
-        );
-
-        let mut tree = LightHints::default();
-        tree.spawns_tiberium = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Terrain, &tree), Mode::None);
-        // SpawnsTiberium only applies to terrain objects.
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &tree), Mode::Full);
-
-        let mut veins = LightHints::default();
-        veins.veins = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &veins), Mode::None);
-
-        let mut crate_land = LightHints::default();
-        crate_land.crate_flag = true;
-        assert_eq!(
-            resolve_object_mode(ObjectKind::Overlay, &crate_land),
-            Mode::Full
-        );
-
-        let mut rail = LightHints::default();
-        rail.railroad = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &rail), Mode::Full);
-
-        let mut anim = LightHints::default();
-        anim.anim_palette = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Building, &anim), Mode::None);
+        let anim = LightHints {
+            anim_palette: true,
+            ..bare
+        };
+        let ore = LightHints {
+            tiberium: true,
+            ..bare
+        };
+        let wall = LightHints { wall: true, ..bare };
+        let tree = LightHints {
+            spawns_tiberium: true,
+            ..bare
+        };
+        let veins = LightHints {
+            veins: true,
+            ..bare
+        };
+        let loot = LightHints {
+            crate_flag: true,
+            ..bare
+        };
+        let rail = LightHints {
+            railroad: true,
+            ..bare
+        };
+        for (kind, hints, mode) in [
+            (Overlay, bare, Mode::Full),
+            (Terrain, bare, Mode::Full),
+            (Building, bare, Mode::Ambient),
+            (Building, anim, Mode::None),
+            (Overlay, ore, Mode::None),
+            (Overlay, wall, Mode::Ambient),
+            (Building, wall, Mode::Ambient),
+            // A wall outranks its animation palette, and ore outranks a wall.
+            (Overlay, LightHints { wall: true, ..anim }, Mode::Ambient),
+            (Overlay, LightHints { wall: true, ..ore }, Mode::None),
+            // Only terrain objects can grow ore.
+            (Terrain, tree, Mode::None),
+            (Overlay, tree, Mode::Full),
+            (Overlay, veins, Mode::None),
+            (Overlay, loot, Mode::Full),
+            (Overlay, rail, Mode::Full),
+        ] {
+            assert_eq!(
+                resolve_object_mode(kind, &hints),
+                mode,
+                "{kind:?} {hints:?}"
+            );
+        }
     }
 }

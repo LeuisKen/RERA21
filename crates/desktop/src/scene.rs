@@ -1852,49 +1852,44 @@ fn draw_cursors(
         return;
     };
 
-    match &input.mode {
-        Mode::Place(type_id) => {
-            let spec = place_spec(state, type_id);
-            let (cx, cy) = spec.origin((cx, cy));
-            let catalog = catalog_slice(state);
-            let shroud = if session.is_none() {
-                vision_shroud(state)
-            } else {
-                None
-            };
-            let adjacent = match session {
-                Some(s) => s.placement_adjacent(cx, cy, spec.w, spec.h, spec.adjacent),
-                None => {
-                    adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent)
-                }
-            };
-            let wall = session.filter(|s| s.is_wall_type(type_id));
-            let mut all_clear = adjacent;
-            for dy in 0..spec.h {
-                for dx in 0..spec.w {
-                    let (x, y) = (cx + dx, cy + dy);
-                    let clear = adjacent
-                        && match (wall, session) {
-                            (Some(s), _) => s.can_place_wall(x, y),
-                            (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
-                            _ => {
-                                place_terrain_ok(land, x, y, spec.water_bound)
-                                    && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
-                                    && !cell_occupied(units, catalog, None, x, y)
-                            }
-                        };
-                    all_clear &= clear;
-                    let color = if clear { PLACE_OK } else { PLACE_BAD };
-                    draw_iso_cell(c, land, cam, (x, y), color);
-                }
-            }
-            if all_clear && let Some(s) = wall {
-                s.wall_preview(type_id, cx, cy, |x, y| {
-                    draw_iso_cell(c, land, cam, (x, y), WALL_LINK);
-                });
+    if let Mode::Place(type_id) = &input.mode {
+        let spec = place_spec(state, type_id);
+        let (cx, cy) = spec.origin((cx, cy));
+        let catalog = catalog_slice(state);
+        let shroud = if session.is_none() {
+            vision_shroud(state)
+        } else {
+            None
+        };
+        let adjacent = match session {
+            Some(s) => s.placement_adjacent(cx, cy, spec.w, spec.h, spec.adjacent),
+            None => adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent),
+        };
+        let wall = session.filter(|s| s.is_wall_type(type_id));
+        let mut all_clear = adjacent;
+        for dy in 0..spec.h {
+            for dx in 0..spec.w {
+                let (x, y) = (cx + dx, cy + dy);
+                let clear = adjacent
+                    && match (wall, session) {
+                        (Some(s), _) => s.can_place_wall(x, y),
+                        (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
+                        _ => {
+                            place_terrain_ok(land, x, y, spec.water_bound)
+                                && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
+                                && !cell_occupied(units, catalog, None, x, y)
+                        }
+                    };
+                all_clear &= clear;
+                let color = if clear { PLACE_OK } else { PLACE_BAD };
+                draw_iso_cell(c, land, cam, (x, y), color);
             }
         }
-        _ => {}
+        if all_clear && let Some(s) = wall {
+            s.wall_preview(type_id, cx, cy, |x, y| {
+                draw_iso_cell(c, land, cam, (x, y), WALL_LINK);
+            });
+        }
     }
 }
 
@@ -3513,7 +3508,7 @@ mod tests {
         );
         if let BattleResponse::State { tick, shots, .. } = &mut state {
             *tick = 3;
-            *shots = Box::new(vec![beam_shot.clone()]);
+            **shots = vec![beam_shot.clone()];
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut c = Canvas::new();
@@ -3544,7 +3539,7 @@ mod tests {
         // Later ticks: shot list empty, retained beam still draws until life ends.
         if let BattleResponse::State { tick, shots, .. } = &mut state {
             *tick = 3 + crate::art::BEAM_LIFE_TICKS - 1;
-            *shots = Box::new(Vec::new());
+            shots.clear();
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut mid = Canvas::new();
@@ -3652,7 +3647,7 @@ mod tests {
         } = &mut state
         {
             *tick = 5;
-            *out = Box::new(shots);
+            **out = shots;
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut c = Canvas::new();
@@ -3750,12 +3745,12 @@ mod tests {
         let mut state_a = state_with(vec![], vec![]);
         if let BattleResponse::State { tick, shots, .. } = &mut state_a {
             *tick = 4;
-            *shots = Box::new(vec![shot_a]);
+            **shots = vec![shot_a];
         }
         let mut state_b = state_with(vec![], vec![]);
         if let BattleResponse::State { tick, shots, .. } = &mut state_b {
             *tick = 4;
-            *shots = Box::new(vec![shot_b]);
+            **shots = vec![shot_b];
         }
         let snap_a = Snapshot::from(&state_a).expect("a");
         let snap_b = Snapshot::from(&state_b).expect("b");

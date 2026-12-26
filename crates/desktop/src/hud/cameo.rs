@@ -221,9 +221,7 @@ pub(super) fn resolve_cameo_rules_meta(
     type_id: &str,
 ) -> CameoRulesMeta {
     let id = normalize_type_id(type_id);
-    let planning_side = rules
-        .get(&id, "AIBasePlanningSide")
-        .and_then(|v| parse_ini_i32(v));
+    let planning_side = rules.get(&id, "AIBasePlanningSide").and_then(parse_ini_i32);
     let considered_aircraft = match rules.get(&id, "ConsideredAircraft") {
         Some(v) => ini_flag_yes(Some(v)),
         None => rules
@@ -522,8 +520,7 @@ pub(super) fn cameo_page_max_offset(total: usize, slots: usize, columns: usize) 
         return 0;
     }
     let min_needed = total - slots;
-    let step = columns;
-    ((min_needed + step - 1) / step).saturating_mul(step)
+    min_needed.div_ceil(columns).saturating_mul(columns)
 }
 
 /// Clamp a column-stepped page offset into the reachable window.

@@ -571,7 +571,7 @@ mod tests {
             flash_until: 0,
         };
         assert!(!RadarSources::default().online(
-            &[unit.clone()],
+            std::slice::from_ref(&unit),
             &Power {
                 output: 10,
                 drain: 50

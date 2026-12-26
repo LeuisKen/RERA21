@@ -267,7 +267,10 @@ mod tests {
             format!(r#""Other" {{ "1" "{}" }}"#, escaped(&other)),
         ] {
             fs::write(apps.join("libraryfolders.vdf"), contents).unwrap();
-            assert_eq!(libraries(&steam, &AtomicBool::new(false)), [common.clone()]);
+            assert_eq!(
+                libraries(&steam, &AtomicBool::new(false)),
+                std::slice::from_ref(&common)
+            );
         }
         #[cfg(unix)]
         {

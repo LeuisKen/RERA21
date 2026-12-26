@@ -129,8 +129,7 @@ impl Page {
                         self.tab = Tab::Local;
                         self.copy = false;
                         self.choose(&path);
-                        let request =
-                            managed.map_or_else(|| Request::Link(path), Request::Existing);
+                        let request = managed.map_or(Request::Link(path), Request::Existing);
                         self.prepare(self.profile, request, false);
                     }
                     _ => {}

@@ -300,9 +300,11 @@ mod tests {
 
     #[test]
     fn setup_budget_is_not_capped_again_during_placement() {
-        let mut setup = Setup::default();
-        setup.credits = 600_000;
-        setup.unit_count = 512;
+        let mut setup = Setup {
+            credits: 600_000,
+            unit_count: 512,
+            ..Setup::default()
+        };
         setup.rows[0].color = 1;
         let seats = [(0, setup.rows[0]), (1, setup.rows[1])];
         let plan = build_plan(&setup, "map", &seats, true).unwrap();
@@ -403,8 +405,10 @@ mod tests {
     #[test]
     fn stock_escorts_reject_fixed_three_tank_seven_infantry() {
         let sections = sample_sections();
-        let mut setup = Setup::default();
-        setup.unit_count = 10;
+        let mut setup = Setup {
+            unit_count: 10,
+            ..Setup::default()
+        };
         setup.rows[0].country = 0;
         setup.rows[0].start = 1;
         setup.rows[1].cpu = 2;
@@ -451,8 +455,10 @@ mod tests {
     #[test]
     fn classic_zero_unit_count_yields_no_escorts() {
         let sections = sample_sections();
-        let mut setup = Setup::default();
-        setup.unit_count = 0;
+        let mut setup = Setup {
+            unit_count: 0,
+            ..Setup::default()
+        };
         setup.rows[1].cpu = 1;
         setup.rows[1].team = 2;
         setup.rows[0].start = 1;
@@ -481,8 +487,10 @@ mod tests {
     #[test]
     fn tiny_map_placement_stays_in_bounds() {
         let sections = sample_sections();
-        let mut setup = Setup::default();
-        setup.unit_count = 4;
+        let mut setup = Setup {
+            unit_count: 4,
+            ..Setup::default()
+        };
         setup.rows[1].cpu = 1;
         setup.rows[1].team = 2;
         setup.rows[0].country = 0;
@@ -527,8 +535,10 @@ mod tests {
     #[test]
     fn resolved_countries_drive_budget_owners_not_seat_row() {
         let sections = sample_sections();
-        let mut setup = Setup::default();
-        setup.unit_count = 4;
+        let mut setup = Setup {
+            unit_count: 4,
+            ..Setup::default()
+        };
         // Row 1 would have been forced to country 1 under seat_row % 10; use Russia (4).
         setup.rows[0].country = 0;
         setup.rows[0].start = 1;

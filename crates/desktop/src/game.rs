@@ -3186,8 +3186,10 @@ mod tests {
                 occupied: false,
             }],
         };
-        let mut views = BattleViews::default();
-        views.ready = Some(view(19, 450));
+        let mut views = BattleViews {
+            ready: Some(view(19, 450)),
+            ..BattleViews::default()
+        };
         assert!(views.publish());
         views.ready = Some(view(20, 560));
         assert!(views.take_current(20, (590, 25)).is_none());
@@ -4037,8 +4039,10 @@ mod tests {
 
     #[test]
     fn report_seats_show_seeded_random_country_not_sentinel() {
-        let mut setup = Setup::default();
-        setup.seed = Some(42);
+        let mut setup = Setup {
+            seed: Some(42),
+            ..Setup::default()
+        };
         setup.rows[1].country = crate::config::RANDOM_COUNTRY;
         let resolved = setup.resolve_random_countries(42, country_count_for_profile("yuri"));
         setup.apply_countries(&resolved);

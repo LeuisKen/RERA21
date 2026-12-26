@@ -850,8 +850,9 @@ impl Art {
             WarheadIntro => return self.clip(lib, "NUKEBALL"),
             Warhead => {
                 let wh = self.rules.get("SpecialWeapons", "NukeWarhead")?.trim();
-                let name = self.rules.get(wh, "AnimList")?.split(',').next()?.trim();
-                return self.clip(lib, &name.to_owned());
+                let list = self.rules.get(wh, "AnimList")?;
+                let name = list.split(',').next()?.trim().to_owned();
+                return self.clip(lib, &name);
             }
             IonBlast(_) => ("IonBlast", 0),
             Mutate => return None,
@@ -863,7 +864,8 @@ impl Art {
         if let Some(clip) = self.effects.clips.get(name) {
             return clip.clone();
         }
-        self.clip(lib, &name.to_owned())
+        let name = name.to_owned();
+        self.clip(lib, &name)
     }
 
     fn clip_palette(&self, lib: &Library, key: &str) -> Option<Palette> {
@@ -955,7 +957,8 @@ impl Art {
         if let Some(cached) = self.effects.clips.get(name) {
             return cached.clone();
         }
-        self.clip(lib, &name.to_owned())
+        let name = name.to_owned();
+        self.clip(lib, &name)
     }
 
     /// Releasing a held animation plays the frames following LoopEnd.

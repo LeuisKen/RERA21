@@ -130,13 +130,14 @@ static WORDMARK: LazyLock<Image> = LazyLock::new(|| {
                     }
                 }
             }
-            if alpha != 0 {
-                let area = ((end - x) * (rows.len() / (w * 4))) as u32;
-                for i in 0..3 {
-                    dst[i] = ((rgb[i] + alpha / 2) / alpha) as u8;
-                }
-                dst[3] = ((alpha + area / 2) / area) as u8;
+            if alpha == 0 {
+                continue;
             }
+            let area = ((end - x) * (rows.len() / (w * 4))) as u32;
+            for i in 0..3 {
+                dst[i] = ((rgb[i] + alpha / 2) / alpha) as u8;
+            }
+            dst[3] = ((alpha + area / 2) / area) as u8;
         }
     }
     image

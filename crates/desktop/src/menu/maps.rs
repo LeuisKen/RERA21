@@ -1365,7 +1365,7 @@ fn is_coop_map(name: &str) -> bool {
                         nums = true;
                         continue;
                     }
-                    return nums && matches!(d, 'a' | 'b' | 'c') && chars.next().is_none();
+                    return nums && matches!(d, 'a'..='c') && chars.next().is_none();
                 }
             }
             break;

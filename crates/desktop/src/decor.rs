@@ -3018,7 +3018,7 @@ mod tests {
     fn state_with_units(units: Vec<UnitDto>) -> BattleResponse {
         let mut state = state_at_tick(0, vec![]);
         if let BattleResponse::State { units: slot, .. } = &mut state {
-            *slot = Box::new(units);
+            **slot = units;
         }
         state
     }

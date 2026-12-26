@@ -3308,8 +3308,10 @@ mod tests {
                 ],
             );
         }
-        let mut setup = Setup::default();
-        setup.unit_count = 10;
+        let mut setup = Setup {
+            unit_count: 10,
+            ..Setup::default()
+        };
         setup.rows[0].country = 0;
         setup.rows[0].start = 1;
         setup.rows[1].cpu = 2;

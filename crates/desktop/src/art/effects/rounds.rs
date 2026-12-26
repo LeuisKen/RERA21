@@ -667,14 +667,12 @@ impl Art {
         // during the existing flight pass, including simultaneous volleys.
         let mut contacts = std::mem::take(&mut rounds.contacts);
         contacts.clear();
-        contacts.extend(impacts.iter().filter_map(|hit| {
-            (hit.style == 1 && hit.projectile_position.is_some()).then(|| {
-                (
-                    hit.tick.saturating_sub(u32::from(hit.flight)),
-                    hit.from,
-                    hit.slot,
-                )
-            })
+        let intercepted = impacts
+            .iter()
+            .filter(|hit| hit.style == 1 && hit.projectile_position.is_some());
+        contacts.extend(intercepted.map(|hit| {
+            let launched = hit.tick.saturating_sub(u32::from(hit.flight));
+            (launched, hit.from, hit.slot)
         }));
         contacts.sort_unstable();
         // Reuse capacity while allowing the particle system to access Art.
@@ -1076,7 +1074,7 @@ impl Segment {
         // depth samples can cover the same pixel, each contributing light.
         let (dx, dy) = (i64::from(tx - x), i64::from(ty - y));
         let count = dx.abs().max(dy.abs()).max(i64::from(self.depth_steps));
-        let add = self.line.color.map(|v| u32::from(v) * strength >> 8);
+        let add = self.line.color.map(|v| (u32::from(v) * strength) >> 8);
         let (mut px, mut py) = (x, y);
         let (mut ex, mut ey) = (-count, -count);
         for _ in 0..count {
@@ -1087,8 +1085,8 @@ impl Segment {
                     .zip(add)
                     .zip([248, 252, 248])
                 {
-                    let base = u32::from(*v & mask) * (256 - strength) >> 8;
-                    *v = ((base + src) * 127 >> 7) as u8 & mask;
+                    let base = (u32::from(*v & mask) * (256 - strength)) >> 8;
+                    *v = (((base + src) * 127) >> 7) as u8 & mask;
                 }
             }
             ex += dx.abs() * 2;

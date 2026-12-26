@@ -517,7 +517,7 @@ impl Art {
             .get(side as usize)
             .copied()
             .flatten()
-            .or_else(|| match side {
+            .or(match side {
                 0 => Some(self.player_color),
                 1 => Some(1),
                 _ => None,
@@ -3566,13 +3566,13 @@ pub(crate) fn beam_for_each_wave_point(
     let dy = target.1 - source.1;
     let dz = target.2 - source.2;
     let len = (dx * dx + dy * dy + dz * dz).sqrt();
-    if !(len > 0.0) {
+    if len.is_nan() || len <= 0.0 {
         visit(source.0, source.1, source.2);
         return;
     }
     let distance = len / BEAM_LEPTONS_PER_TILE;
     let sample_count = 15.0 * distance;
-    if !(sample_count > 0.0) {
+    if sample_count.is_nan() || sample_count <= 0.0 {
         visit(source.0, source.1, source.2);
         visit(target.0, target.1, target.2);
         return;

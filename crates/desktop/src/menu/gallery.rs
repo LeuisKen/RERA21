@@ -144,7 +144,7 @@ pub fn parse_credits_rows(text: &str, csf: &HashMap<String, String>) -> Vec<Cred
 }
 
 enum Present {
-    Clip(Clip),
+    Clip(Box<Clip>),
     Credits(CreditsRoll),
 }
 
@@ -203,14 +203,13 @@ impl CreditsRoll {
         let last = ((scroll + CREDITS_LINE_H - 1) / CREDITS_LINE_H) as usize;
         let last = last.min(n.saturating_sub(1));
         let first = first.min(last);
-        for i in first..=last {
+        for (i, row) in self.lines.iter().enumerate().take(last + 1).skip(first) {
             let y = ch
                 .saturating_add((i as i32).saturating_mul(CREDITS_LINE_H))
                 .saturating_sub(scroll);
             if y + CREDITS_LINE_H < 0 || y >= ch {
                 continue;
             }
-            let row = &self.lines[i];
             if row.is_blank() {
                 continue;
             }
@@ -324,7 +323,7 @@ impl Gallery {
                 let name = slot.clip_name().expect("clip slot");
                 match Clip::open(lib, name) {
                     Ok(clip) => {
-                        self.present = Some(Present::Clip(clip));
+                        self.present = Some(Present::Clip(Box::new(clip)));
                         true
                     }
                     Err(_) => false,
@@ -347,9 +346,7 @@ impl Gallery {
 
     /// Activate a gallery rail row. Row 8 is back (caller navigates).
     pub fn activate(&mut self, lib: &Library, row: usize, now_ms: u128) -> Option<bool> {
-        let Some(slot) = Slot::from_row(row) else {
-            return None;
-        };
+        let slot = Slot::from_row(row)?;
         Some(self.play(lib, slot, now_ms))
     }
 
