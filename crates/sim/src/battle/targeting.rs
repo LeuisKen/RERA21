@@ -337,6 +337,10 @@ impl Battle {
             }
             let i = contact.index;
             let u = self.units[i];
+            let island = area.and_then(|search| search.island);
+            if cell.ground && island.is_some() && self.selected_island(i) != island {
+                continue;
+            }
             let d = chebyshev(origin.x, origin.y, u.x, u.y);
             if (!mends
                 && (!self.acquisition_candidate(attacker, i)

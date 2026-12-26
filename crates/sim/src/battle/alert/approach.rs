@@ -206,6 +206,16 @@ impl Battle {
                 || self.clear_from(point.0, point.1, deck, ti, gun))
     }
 
+    /// Whether `ui` could fire at `ti` from another cell with the weapon that
+    /// it uses for this target.
+    pub(in crate::battle) fn fires_from_cell(&self, ui: usize, ti: usize, point: Cell) -> bool {
+        self.tracked_weapon(ui, ti).is_some_and(|(slot, weapon)| {
+            let gun = self.agents[ui].ballistics[usize::from(slot)];
+            let target = self.fire_target_position(ui, ti);
+            self.hunt_firing_cell(ui, Some(ti), target, point, weapon.range_256, gun)
+        })
+    }
+
     fn hunt_nearby(&mut self, ai: usize, centre: Cell) -> Option<Cell> {
         if self.hunt_cell_open(ai, centre) {
             return Some(centre);

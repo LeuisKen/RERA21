@@ -273,6 +273,20 @@ impl Battle {
         TerrainGrid::island_at(self.ground_path.islands.active(), width, x, y, on_bridge)
     }
 
+    /// Island of the ground below an object, in the plane that the last
+    /// [`Self::island_id`] call selected.
+    pub(super) fn selected_island(&self, i: usize) -> Option<u16> {
+        let width = self.ground_path.terrain.as_ref()?.width();
+        let [x, y, _] = self.object_center_256(i);
+        TerrainGrid::island_at(
+            self.ground_path.islands.active(),
+            width,
+            (x + 128).div_euclid(256),
+            (y + 128).div_euclid(256),
+            self.agents[i].motion.flags & super::FLAG_ON_BRIDGE != 0,
+        )
+    }
+
     /// Whether two deck nodes share a passability island for `id`'s speed class.
     pub fn same_island(
         &mut self,
