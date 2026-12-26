@@ -487,7 +487,7 @@ mod tests {
         assert!(!clip.blocks(80 * 80 + 2));
         let mut canvas = Canvas::new();
         canvas.clear([100, 100, 100, 255]);
-        blit_shadow(&mut canvas, &shadow, 0, 0, Some(&clip));
+        blit_shadow(&mut canvas, &shadow, 0, 0, Some(&clip), None);
         assert_eq!(canvas.pixels[(80 * canvas.w + 40) * 4], 100);
         assert_eq!(canvas.pixels[(80 * canvas.w + 2) * 4], 0);
     }

@@ -1,6 +1,7 @@
 //! Fixed-size RGBA8 software canvas and image blit helpers.
 
 pub(crate) mod depth;
+pub(crate) mod shade;
 
 const CANVAS_W: usize = 1280;
 const CANVAS_H: usize = 960;

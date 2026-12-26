@@ -536,11 +536,15 @@ impl Support {
             }));
             if let Some((idx, Some(limit))) = primary {
                 let key = (unit.side, idx);
+                // A scenario building precedes the weapon of its house. It
+                // stands open until the countdown exists and then closes.
+                let open = self.catalog[idx].total < 15;
+                let closing = !open && !self.initialized && !self.owned.contains_key(&key);
                 let shell = self.housings.entry(unit.id).or_insert_with(|| Housing {
                     key,
                     limit,
-                    open: self.catalog[idx].total < 15,
-                    transition: None,
+                    open,
+                    transition: closing.then(|| battle.tick_count()),
                     present: true,
                 });
                 shell.key = key;
@@ -625,6 +629,16 @@ impl Support {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) {
+        // A building reads the countdown before the house advances it.
+        for shell in self.housings.values_mut() {
+            if let Some(charge) = self.owned.get(&shell.key) {
+                let open = charge.remaining <= shell.limit;
+                if open != shell.open {
+                    shell.open = open;
+                    shell.transition = Some(battle.tick_count());
+                }
+            }
+        }
         for (&(side, idx), charge) in &mut self.owned {
             if !charge.timer {
                 continue;
@@ -636,15 +650,6 @@ impl Support {
                 charge.ready = true;
                 if side == SIDE_PLAYER {
                     self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
-                }
-            }
-        }
-        for shell in self.housings.values_mut() {
-            if let Some(charge) = self.owned.get(&shell.key) {
-                let open = charge.remaining <= shell.limit;
-                if open != shell.open {
-                    shell.open = open;
-                    shell.transition = Some(battle.tick_count());
                 }
             }
         }
@@ -2263,6 +2268,38 @@ mod tests {
         assert!(support.view().unwrap()[0].paused);
         support.tick(&mut b, &rules, &mut meta, &mut next_id);
         assert_eq!(support.view().unwrap()[0].remaining, held - 1);
+    }
+
+    #[test]
+    fn a_housing_reads_the_countdown_before_it_advances() {
+        let mut sections = para_sections("1", "yes");
+        sections
+            .get_mut("GAPAD")
+            .unwrap()
+            .push(("ChargedAnimTime".into(), ".5".into()));
+        let mut b = open_battle(vec![player_pad(1), foe(2)]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        insert_meta(&mut meta, 3, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        support.sync(&b, &meta, true);
+        // The countdown did not exist yet when the scenario placed the building.
+        assert_eq!(support.housing(1, 5), Some((false, Some(5))));
+        let rules = Rules::new(&sections);
+        let mut next_id = 10;
+        for _ in 0..450 {
+            support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(support.view().unwrap()[0].remaining, 450);
+        assert!(!support.housing(1, 0).unwrap().0);
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(support.housing(1, 0).unwrap().0);
+        // A second building joins a running countdown and has nothing to close.
+        let mut grown = open_battle(vec![player_pad(1), foe(2), player_pad(3)]);
+        support.sync(&grown, &meta, true);
+        assert_eq!(support.housing(3, 0), Some((false, None)));
+        support.tick(&mut grown, &rules, &mut meta, &mut next_id);
+        assert_eq!(support.housing(3, 0), Some((true, Some(0))));
     }
 
     #[test]

@@ -68,6 +68,7 @@ impl Profile {
             sheet,
             building_up,
         );
+        sprite.image.cache_casts(None);
         sprite.bytes = sprite.image.storage_bytes();
     }
 

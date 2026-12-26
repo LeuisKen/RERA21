@@ -1578,6 +1578,21 @@ impl Battle {
     /// Operational state of a living building. Powered weapons and working
     /// effects share the grid, drain, scenario switch and charger gates.
     pub fn building_operational(&self, id: u32, needs_engineer: bool) -> Option<bool> {
+        self.building_state(id, needs_engineer, Self::weapon_powered)
+    }
+
+    /// Supply of a living building's attachments. A drain takes the output of
+    /// the victim but does not cut the supply of the victim itself.
+    pub fn building_supplied(&self, id: u32, needs_engineer: bool) -> Option<bool> {
+        self.building_state(id, needs_engineer, Self::supplied)
+    }
+
+    fn building_state(
+        &self,
+        id: u32,
+        needs_engineer: bool,
+        powered: impl Fn(&Self, usize) -> bool,
+    ) -> Option<bool> {
         let i = self.index_of(id)?;
         let unit = self.units[i];
         if unit.kind != KIND_BASE || unit.hp <= 0 {
@@ -1586,7 +1601,7 @@ impl Battle {
         Some(
             (!needs_engineer || self.agents[i].commissioned)
                 && !self.building_up(i)
-                && self.weapon_powered(i),
+                && powered(self, i),
         )
     }
 

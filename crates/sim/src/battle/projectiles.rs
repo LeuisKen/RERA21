@@ -6445,6 +6445,11 @@ mod tests {
         assert_eq!(b.units[ei].hp, hp_before, "DrainWeapon must not deal HP");
         assert!(b.is_draining(1), "drain_attach must arm the link");
         assert!(b.is_drain_victim(2));
+        // The victim stops working but its own supply is not cut.
+        assert!(!b.weapon_powered(ei));
+        assert_eq!(b.building_operational(2, false), Some(false));
+        assert_eq!(b.building_supplied(2, false), Some(true));
+        assert_eq!(b.building_supplied(2, true), Some(false), "never captured");
     }
 
     #[test]

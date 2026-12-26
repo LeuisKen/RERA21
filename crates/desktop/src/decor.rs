@@ -15,7 +15,7 @@ mod lighting;
 mod cell_lights;
 pub(crate) use cell_lights::CellLights;
 
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, shade::Shade};
 use crate::library::Library;
 use crate::terrain::Terrain;
 use alpha::{
@@ -258,6 +258,8 @@ pub struct Decor {
     lamp_recipes: HashMap<String, LampRecipe>,
     /// Living KIND_BASE lamps synced from battle state (create / destroy / sell).
     live_lamps: RefCell<LiveLamps>,
+    /// Shadows on the ground of the current frame.
+    shade: RefCell<Shade>,
     next_lamps: Vec<Lamp>,
     static_emitters: HashMap<(i32, i32), String>,
     cell_lights: CellLights,
@@ -769,12 +771,18 @@ impl Decor {
             lamps,
             lamp_recipes,
             live_lamps: RefCell::new(LiveLamps::default()),
+            shade: RefCell::default(),
             next_lamps: Vec::new(),
             static_emitters,
             cell_lights: CellLights::default(),
             alphas,
             alpha_recipes,
         }
+    }
+
+    /// Take back the plane that the structures of this frame have finished with.
+    pub(crate) fn keep_shade(&self, shade: Shade) {
+        self.shade.replace(shade);
     }
 
     pub(crate) fn crate_at(
@@ -806,7 +814,7 @@ impl Decor {
             let image = &self.frames[sprite.body];
             let (left, top) = crate_origin(image, (ORIGIN_X + wx - cam.0, ORIGIN_Y + wy - cam.1));
             if let Some(shadow) = sprite.shadow {
-                blit_shadow(c, &self.frames[shadow], left, top, None);
+                blit_shadow(c, &self.frames[shadow], left, top, None, None);
             }
             let gain = light.at(x, y, land.z_at(x, y), sprite.light, 0);
             c.blit_faded(image, left, top, gain, 255);
@@ -824,7 +832,7 @@ impl Decor {
         let left = x - image.w as i32 / 2;
         let top = y - image.h as i32 / 2;
         if let Some(shadow) = sprite.shadow {
-            blit_shadow(c, &self.frames[shadow], left, top, None);
+            blit_shadow(c, &self.frames[shadow], left, top, None, None);
         }
         let z = land.z_at(form.x, form.y).saturating_add(form.lift);
         let gain = light.at(form.x, form.y, z, sprite.light, 0);
@@ -1013,6 +1021,8 @@ impl Decor {
         decks.origin = viewport_top(cam);
         decks.scroll_y = decks.origin - self.bridges.depth_origin;
         decks.scenery.begin_scene(decks.scroll_y);
+        decks.scenery.shade = self.shade.take();
+        decks.scenery.shade.begin(c.w * c.h);
         decks.scenery.surface = surface.cloned();
         decks.left = cam.0 - ORIGIN_X;
         if self.items.is_empty() && session.is_none() {
@@ -1134,7 +1144,14 @@ impl Decor {
                     } else {
                         None
                     };
-                    blit_shadow(c, &self.frames[frame.shadow], dx, dy, bank);
+                    let tree = (item.overlay == OverlayState::Terrain).then(|| {
+                        let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry));
+                        TreeShadow {
+                            shade: &mut decks.scenery.shade,
+                            lift: lift * crate::terrain::HALF_H,
+                        }
+                    });
+                    blit_shadow(c, &self.frames[frame.shadow], dx, dy, bank, tree);
                 }
                 if item.deck_elev != 0 {
                     decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
@@ -1189,7 +1206,7 @@ impl Decor {
                 }
                 if let Some(&shadow_id) = layer.shadows.get(rel) {
                     if shadow_id < self.frames.len() {
-                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None);
+                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
                     }
                 }
                 match body_gain {
@@ -2509,7 +2526,20 @@ fn raster_frame(
     image
 }
 
-fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32, bank: Option<&bridges::BankMask>) {
+/// A map object whose shadow does not add to others on the same ground.
+struct TreeShadow<'a> {
+    shade: &'a mut Shade,
+    lift: i32,
+}
+
+fn blit_shadow(
+    c: &mut Canvas,
+    img: &Image,
+    x: i32,
+    y: i32,
+    bank: Option<&bridges::BankMask>,
+    mut tree: Option<TreeShadow<'_>>,
+) {
     if img.w == 0 || img.h == 0 {
         return;
     }
@@ -2537,7 +2567,11 @@ fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32, bank: Option<&bridge
             if cover == 0 || bank.is_some_and(|mask| mask.blocks(si / 4)) {
                 continue;
             }
-            let di = (dy * c.w + dx) * 4;
+            let pixel = dy * c.w + dx;
+            if tree.as_mut().is_some_and(|t| !t.shade.tree(pixel, t.lift)) {
+                continue;
+            }
+            let di = pixel * 4;
             let a = u32::from(cover);
             let inv = 255 - a;
             let dst = &mut c.pixels[di..di + 4];

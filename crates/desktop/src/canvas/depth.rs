@@ -1,6 +1,7 @@
 //! Upright sprites and the depth relief of structures share a ground-relative
 //! axis. Smaller values are nearer. Only test pixels where two sheets overlap.
 
+use super::shade::{Cast, Shade};
 use super::{Canvas, Image, SHADOW_A};
 use crate::terrain::occlusion::Surface;
 use std::borrow::Cow;
@@ -44,6 +45,15 @@ struct ShadowRun {
     right: i32,
 }
 
+/// Consecutive shadow pixels of one origin in a row of the composite.
+#[derive(Debug, PartialEq)]
+struct CastRun {
+    row: i32,
+    left: i32,
+    right: i32,
+    cast: Cast,
+}
+
 /// The finite set of animated art slots shares a one-byte material plane.
 /// Slot zero is the regular structure. Only the body writes depth for
 /// following units, but each attachment tests its own depth when drawn.
@@ -60,6 +70,7 @@ pub(super) struct Relief {
     spans: Box<[Span]>,
     samples: Box<[i16]>,
     layers: Option<Layers>,
+    casts: Vec<CastRun>,
     adjust: i32,
     upright: Option<i32>,
 }
@@ -69,6 +80,7 @@ impl Relief {
         std::mem::size_of::<Self>()
             + std::mem::size_of_val(&*self.samples)
             + std::mem::size_of_val(&*self.spans)
+            + self.casts.capacity() * std::mem::size_of::<CastRun>()
             + self.layers.as_ref().map_or(0, |l| {
                 l.slots.len()
                     + l.profiles.capacity() * std::mem::size_of::<(i32, i32, bool)>()
@@ -128,10 +140,73 @@ impl Image {
                 spans: spans.into_boxed_slice(),
                 samples: samples.into_boxed_slice(),
                 layers: None,
+                casts: Vec::new(),
                 adjust,
                 upright,
             }));
         }
+    }
+
+    /// Remove the pixels of an attachment that lie behind the relief of its own
+    /// structure. `dx` and `dy` lead from the body to the attachment.
+    pub(crate) fn hide_behind(&mut self, body: &Image, (dx, dy): (i32, i32), adjust: i32) {
+        let (Some(relief), Some(bottom)) = (&body.relief, self.shp_bottom) else {
+            return;
+        };
+        let base = relief.base(0, 0, 0);
+        let upright = Upright::new(dy + bottom, crate::art::SHP_BODY_BIAS - adjust, 0);
+        for (row, line) in (dy..).zip(self.pixels.chunks_exact_mut(self.w * 4)) {
+            let Some(span) = relief.spans.get(row as usize) else {
+                continue;
+            };
+            let depth = upright.at(row) - base;
+            let first = span.first.max(dx);
+            for col in first..(span.first + span.len).min(dx + self.w as i32) {
+                let sample = relief.samples[span.start + (col - span.first) as usize];
+                let alpha = &mut line[4 * (col - dx) as usize + 3];
+                if sample != CLEAR && *alpha > SHADOW_A && depth >= i32::from(sample) {
+                    *alpha = 0;
+                }
+            }
+        }
+    }
+
+    /// Separate the shadow of the body from those of its attachments, while
+    /// the composite is still private. Without a body, all of it is the body.
+    pub(crate) fn cache_casts(&mut self, body: Option<(&Image, (i32, i32))>) {
+        let Some(r) = self.relief.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        let shadow = |alpha: u8| alpha != 0 && alpha <= SHADOW_A;
+        let mut casts: Vec<CastRun> = Vec::new();
+        for (row, line) in (0..).zip(self.pixels.chunks_exact(self.w * 4)) {
+            for (col, pixel) in (0..).zip(line.chunks_exact(4)) {
+                let own = shadow(pixel[3]);
+                let below = body.map_or(own, |(body, (dx, dy))| {
+                    let (x, y) = ((col - dx) as usize, (row - dy) as usize);
+                    x < body.w && y < body.h && shadow(body.pixels[(y * body.w + x) * 4 + 3])
+                });
+                let cast = match (own, below) {
+                    (true, true) => Cast::Body,
+                    (true, false) => Cast::Attachment,
+                    (false, true) => Cast::Covered,
+                    (false, false) => continue,
+                };
+                match casts.last_mut() {
+                    Some(run) if run.row == row && run.right == col && run.cast == cast => {
+                        run.right += 1;
+                    }
+                    _ => casts.push(CastRun {
+                        row,
+                        left: col,
+                        right: col + 1,
+                        cast,
+                    }),
+                }
+            }
+        }
+        casts.shrink_to_fit();
+        r.casts = casts;
     }
 
     /// Record the top material while the composite is still private. Layers
@@ -251,6 +326,8 @@ impl Wall {
 #[derive(Default)]
 pub(crate) struct Walls {
     pub(crate) surface: Option<Arc<Surface>>,
+    /// Lent by the scenery for one frame.
+    pub(crate) shade: Shade,
     // A cache eviction during the pass must not invalidate an earlier layer.
     painted: Vec<Wall>,
     // Ground scenery precedes the unit pass. Later structures must not
@@ -398,6 +475,39 @@ fn hide_shadow(mask: &mut Occlusion, image: &Image, first: usize, samples: &[i16
     }
 }
 
+/// Shadows that find the ground already dark do not darken it again.
+fn hide_dark_ground(
+    shade: &mut Shade,
+    (w, h): (usize, usize),
+    mask: &mut Occlusion,
+    casts: &[CastRun],
+    (stride, x, y): (usize, i32, i32),
+    lift: i32,
+) {
+    for run in casts {
+        let row = y + run.row;
+        if row < 0 || row >= h as i32 {
+            continue;
+        }
+        let mut dark = None;
+        let last = (x + run.right).min(w as i32);
+        for col in (x + run.left).max(0)..last {
+            let pixel = row as usize * w + col as usize;
+            let byte = 4 * (run.row as usize * stride + (col - x) as usize);
+            if shade.structure(pixel, lift, run.cast) || run.cast == Cast::Covered {
+                if let Some(from) = dark.take() {
+                    mask.hide(from, byte);
+                }
+            } else {
+                dark.get_or_insert(byte);
+            }
+        }
+        if let Some(from) = dark {
+            mask.hide(from, 4 * (run.row as usize * stride + (last - x) as usize));
+        }
+    }
+}
+
 impl Walls {
     pub(crate) fn begin_scene(&mut self, scroll: i32) {
         self.scroll = scroll;
@@ -541,6 +651,12 @@ impl Walls {
                     });
                 }
             }
+        }
+        if opacity != 0
+            && let Some(relief) = &img.relief
+        {
+            let shade = &mut self.shade;
+            hide_dark_ground(shade, (c.w, c.h), mask, &relief.casts, (img.w, x, y), lift);
         }
         if mask.runs.is_empty() {
             c.blit_faded(img, x, y, light, opacity);
@@ -922,6 +1038,31 @@ mod tests {
     }
 
     #[test]
+    fn an_attachment_shows_only_in_front_of_its_own_body() {
+        // The third column of the body is a hole.
+        let mut body = Image::new(4, 1, BODY.repeat(4));
+        body.pixels[11] = 0;
+        body.cache_relief(0, None, |x, _| [-4, -9, 0, -20][x as usize]);
+        let visible = |adjust| {
+            let mut glow = Image::new(5, 1, WALL.repeat(5));
+            glow.pixels[4..8].copy_from_slice(&[0, 0, 0, SHADOW_A]);
+            glow.shp_bottom = Some(1);
+            glow.hide_behind(&body, (0, 0), adjust);
+            [0, 1, 2, 3, 4].map(|x| glow.pixels[4 * x + 3])
+        };
+        // Its shadow stays, and nothing hides it over the hole or beside the body.
+        assert_eq!(visible(0), [255, SHADOW_A, 255, 0, 255]);
+        assert_eq!(visible(3), [0, SHADOW_A, 255, 0, 255]);
+        assert_eq!(visible(-24), [255, SHADOW_A, 255, 255, 255]);
+
+        // A taller sheet reaches above the body by its first row.
+        let mut tall = Image::new(1, 2, WALL.repeat(2));
+        tall.shp_bottom = Some(2);
+        tall.hide_behind(&body, (3, -1), 0);
+        assert_eq!([tall.pixels[3], tall.pixels[7]], [255, 0]);
+    }
+
+    #[test]
     fn animated_layers_test_their_own_depth_but_only_the_body_blocks_units() {
         let mut obstacle = Image::new(5, 1, WALL.repeat(5));
         obstacle.cache_relief(0, None, |_, _| -15);
@@ -994,6 +1135,34 @@ mod tests {
                 [read(&c, 1), read(&c, 2), read(&c, 3)],
                 [WALL, [230, 30, 70, 255], WALL]
             );
+        }
+    }
+
+    #[test]
+    fn overlapping_shadows_of_two_structures_darken_the_ground_once() {
+        // A body pixel, two shadow pixels of the body and one of an attachment.
+        let mut body = Image::new(4, 1, BODY.to_vec());
+        body.pixels.resize(16, 0);
+        let mut house = body.clone();
+        for (col, own) in [(1, true), (2, true), (3, false)] {
+            house.pixels[4 * col + 3] = SHADOW_A;
+            body.pixels[4 * col + 3] = if own { SHADOW_A } else { 0 };
+        }
+        house.cache_relief(0, None, |_, _| -10);
+        house.cache_casts(Some((&body, (0, 0))));
+        let mut c = Canvas::new();
+        for _ in 0..2 {
+            c.clear([200, 200, 200, 255]);
+            let mut walls = Walls::default();
+            walls.shade.begin(c.w * c.h);
+            for x in [20, 19, 21] {
+                walls.begin_structure();
+                walls.blit_structure(&mut c, &house, (x, 5), 0, [4096; 3], 255);
+                walls.register(&house, (x, 5), 0);
+            }
+            let row = [19, 20, 21, 22, 23, 24].map(|x| pixel(&c, x, 5)[0]);
+            // Bodies and attachments share these columns in different orders.
+            assert_eq!(row, [BODY[0], BODY[0], BODY[0], 99, 99, 99]);
         }
     }
 
