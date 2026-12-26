@@ -412,7 +412,7 @@ impl TriggerEngine {
             });
         }
         if let Some(wing) = &mut self.support {
-            changed |= wing.repair_roster(&alive);
+            changed |= wing.repair_roster(alive);
         }
         self.deployed.retain_mut(|team| {
             if team.route.is_some() {
@@ -982,7 +982,7 @@ fn diff_allows(t: &TriggerDef, level: u8) -> bool {
 }
 
 fn side_matches(side_index: i32, country_side: u8) -> bool {
-    if side_index < 1 || side_index > 3 {
+    if !(1..=3).contains(&side_index) {
         return true;
     }
     i32::from(country_side) == side_index - 1
@@ -1231,8 +1231,10 @@ mod tests {
 
     #[test]
     fn defense_full_blocks_defense_triggers() {
-        let mut eng = TriggerEngine::default();
-        eng.use_min_defense = true;
+        let mut eng = TriggerEngine {
+            use_min_defense: true,
+            ..TriggerEngine::default()
+        };
         let member = ForceMember {
             class: 0,
             count: 1,

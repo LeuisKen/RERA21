@@ -88,7 +88,7 @@ impl Opponent {
                 .producer
                 .and_then(|id| live_unit(b, id))
                 .as_ref()
-                .is_some_and(&matches)
+                .is_some_and(matches)
             {
                 continue;
             }

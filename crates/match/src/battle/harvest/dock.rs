@@ -466,10 +466,7 @@ pub(super) fn is_ready_mining_dock(
         }
     }
     // miningDockRules: warpedOutTrait?.isActive() excludes the pad.
-    if b.is_warped(unit.id) {
-        return false;
-    }
-    true
+    !b.is_warped(unit.id)
 }
 
 /// True when the miner still needs ReturnOre Docking facing (engine 270° / east).

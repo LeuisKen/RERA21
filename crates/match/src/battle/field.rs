@@ -24,6 +24,7 @@ use rera21_sim::battle::{
 
 use super::live::NewUnit;
 use super::{Rules, UnitMeta};
+use crate::rules::CrateOverlay;
 
 /// Map overlays and scripted crate creation use the same ordered slots.
 const CRATE_SLOTS: [PowerupKind; 19] = {
@@ -63,7 +64,7 @@ pub(super) fn seed_crate_overlays(
         return;
     }
     overlays.retain(|&(x, y, id, data)| {
-        let Some(&(water, solo)) = rules.crate_overlays.get(&id) else {
+        let Some(&CrateOverlay { water, solo }) = rules.crate_overlays.get(&id) else {
             return true;
         };
         let default_slot = campaign && data == 0;

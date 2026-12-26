@@ -315,7 +315,7 @@ impl Default for HoverGlobals {
 }
 
 /// Survivor / crew ejection names and divisors.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CrewGlobals {
     pub allied_crew: String,
     pub soviet_crew: String,
@@ -328,25 +328,10 @@ pub struct CrewGlobals {
     pub survivor_rate_1000: u16,
 }
 
-impl Default for CrewGlobals {
-    fn default() -> Self {
-        Self {
-            allied_crew: String::new(),
-            soviet_crew: String::new(),
-            third_crew: String::new(),
-            allied_survivor_divisor: 0,
-            soviet_survivor_divisor: 0,
-            third_survivor_divisor: 0,
-            crew_escape: 0,
-            survivor_rate_1000: 0,
-        }
-    }
-}
-
 pub use rera21_sim::battle::ThreatGlobals;
 
 /// Lightning storm superweapon globals.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct LightningGlobals {
     pub deferment: u16,
     pub damage: i32,
@@ -358,23 +343,8 @@ pub struct LightningGlobals {
     pub separation: u16,
 }
 
-impl Default for LightningGlobals {
-    fn default() -> Self {
-        Self {
-            deferment: 0,
-            damage: 0,
-            duration: 0,
-            warhead: String::new(),
-            hit_delay: 0,
-            scatter_delay: 0,
-            cell_spread: 0,
-            separation: 0,
-        }
-    }
-}
-
 /// Radar event animation / flash knobs (INI arrays kept compact).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RadarGlobals {
     pub suppression_distances: Vec<u16>,
     pub visibility_durations: Vec<u16>,
@@ -385,22 +355,6 @@ pub struct RadarGlobals {
     pub event_speed_q16: i64,
     pub event_rotation_speed_q16: i64,
     pub event_color_speed_q16: i64,
-}
-
-impl Default for RadarGlobals {
-    fn default() -> Self {
-        Self {
-            suppression_distances: Vec::new(),
-            visibility_durations: Vec::new(),
-            durations: Vec::new(),
-            flash_frame_time: 0,
-            combat_flash_time: 0,
-            event_min_radius_q16: 0,
-            event_speed_q16: 0,
-            event_rotation_speed_q16: 0,
-            event_color_speed_q16: 0,
-        }
-    }
 }
 
 /// AudioVisual ambient / intel-share knobs used by field lighting and vision.
@@ -1223,13 +1177,8 @@ pub(super) fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> 
         return defaults;
     };
     let mut out = [0u32; 3];
-    let mut i = 0usize;
-    for part in raw.split(',') {
-        if i >= 3 {
-            break;
-        }
-        let trimmed = part.trim();
-        out[i] = match parse_number(trimmed) {
+    for (slot, part) in out.iter_mut().zip(raw.split(',')) {
+        *slot = match parse_number(part.trim()) {
             Some(n) if n.is_finite() && n >= 0.0 => {
                 let v = n.trunc() as i64;
                 if v > i64::from(u32::MAX) {
@@ -1240,7 +1189,6 @@ pub(super) fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> 
             }
             _ => 0,
         };
-        i += 1;
     }
     // Key present with a short list → remaining slots stay 0 (not defaults).
     out
@@ -1328,85 +1276,7 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
 }
 
 fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
-    let mut c = CombatGlobals::default();
-    c.player_scatter = parse_bool(
-        lookup.value("CombatDamage", "PlayerScatter").unwrap_or(""),
-        false,
-    );
-    c.guard_scatter = parse_bool(lookup.value("Guard", "Scatter").unwrap_or(""), true);
-    c.guard_retaliate = parse_bool(lookup.value("Guard", "Retaliate").unwrap_or(""), true);
-    c.c4_delay_ticks =
-        parse_nonneg_minutes_ticks_900(lookup.value("CombatDamage", "C4Delay").unwrap_or(""))
-            .unwrap_or(0);
-    c.c4_warhead = clamp_name(
-        lookup
-            .value("CombatDamage", "C4Warhead")
-            .unwrap_or("")
-            .trim(),
-    );
-    c.occupy_weapon_range_cells = parse_i32_floor(
-        lookup
-            .value("CombatDamage", "OccupyWeaponRange")
-            .unwrap_or(""),
-    )
-    .unwrap_or(DEFAULT_OCCUPY_RANGE_CELLS)
-    .max(0);
-    c.occupy_damage_1000 = parse_millipercent_u16(
-        lookup
-            .value("CombatDamage", "OccupyDamageMultiplier")
-            .unwrap_or(""),
-        1000,
-        u16::MAX,
-    );
-    c.occupy_rof_1000 = parse_millipercent_u16(
-        lookup
-            .value("CombatDamage", "OccupyROFMultiplier")
-            .unwrap_or(""),
-        1000,
-        u16::MAX,
-    )
-    .max(1);
-    c.open_topped_damage_1000 = parse_millipercent_u16(
-        lookup
-            .value("CombatDamage", "OpenToppedDamageMultiplier")
-            .unwrap_or(""),
-        1000,
-        u16::MAX,
-    );
-    c.open_topped_range_bonus_cells = parse_i32_floor(
-        lookup
-            .value("CombatDamage", "OpenToppedRangeBonus")
-            .unwrap_or(""),
-    )
-    .unwrap_or(0)
-    .max(0);
-    c.bunker_damage_1000 = parse_millipercent_u16(
-        lookup
-            .value("CombatDamage", "BunkerDamageMultiplier")
-            .unwrap_or(""),
-        1000,
-        u16::MAX,
-    );
-    c.bunker_rof_1000 = parse_millipercent_u16(
-        lookup
-            .value("CombatDamage", "BunkerROFMultiplier")
-            .unwrap_or(""),
-        1000,
-        u16::MAX,
-    )
-    .max(1);
-    c.bunker_range_bonus_cells = parse_i32_floor(
-        lookup
-            .value("CombatDamage", "BunkerWeaponRangeBonus")
-            .unwrap_or(""),
-    )
-    .unwrap_or(0)
-    .max(0);
-    c.bridge_strength =
-        parse_i32_floor(lookup.value("CombatDamage", "BridgeStrength").unwrap_or(""))
-            .unwrap_or(1000)
-            .clamp(1, i32::from(u16::MAX)) as u16;
-    c.iron_curtain_frames = trunc_u32_clamped(
+    let iron_curtain_frames = trunc_u32_clamped(
         lookup
             .value("CombatDamage", "IronCurtainDuration")
             .unwrap_or(""),
@@ -1420,98 +1290,179 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
         0,
         1_000_000,
     );
-    c.force_shield_frames = if force > 0 {
-        force
-    } else {
-        c.iron_curtain_frames
-    };
-    c.drain_money_frame_delay = trunc_u32_clamped(
-        lookup
-            .value("CombatDamage", "DrainMoneyFrameDelay")
-            .unwrap_or(""),
-        0,
-        1_000_000,
-    );
-    c.drain_money_amount = trunc_u32_clamped(
-        lookup
-            .value("CombatDamage", "DrainMoneyAmount")
-            .unwrap_or(""),
-        0,
-        1_000_000_000,
-    );
-    c.mind_control_attack_line_frames = parse_u16_clamped(
-        lookup
-            .value("CombatDamage", "MindControlAttackLineFrames")
-            .unwrap_or("20"),
-    )
-    .unwrap_or(20);
-    c.ivan_damage =
-        parse_i32_floor(lookup.value("CombatDamage", "IvanDamage").unwrap_or("")).unwrap_or(100);
-    c.ivan_timed_delay = trunc_u32_clamped(
-        lookup.value("CombatDamage", "IvanTimedDelay").unwrap_or(""),
-        450,
-        1_000_000,
-    );
-    c.ivan_warhead = clamp_name(
-        lookup
-            .value("CombatDamage", "IvanWarhead")
-            .unwrap_or("")
-            .trim(),
-    );
-    c.death_weapon = clamp_name(
-        lookup
-            .value("CombatDamage", "DeathWeapon")
-            .unwrap_or("")
-            .trim(),
-    );
-    c.crush_warhead = clamp_name(
-        lookup
-            .value("CombatDamage", "CrushWarhead")
-            .unwrap_or("")
-            .trim(),
-    );
-    c.psychic_reveal_radius = parse_u16_clamped(
-        lookup
-            .value("CombatDamage", "PsychicRevealRadius")
-            .unwrap_or(""),
-    )
-    .unwrap_or(0);
-    c
+    CombatGlobals {
+        player_scatter: parse_bool(
+            lookup.value("CombatDamage", "PlayerScatter").unwrap_or(""),
+            false,
+        ),
+        guard_scatter: parse_bool(lookup.value("Guard", "Scatter").unwrap_or(""), true),
+        guard_retaliate: parse_bool(lookup.value("Guard", "Retaliate").unwrap_or(""), true),
+        c4_delay_ticks: parse_nonneg_minutes_ticks_900(
+            lookup.value("CombatDamage", "C4Delay").unwrap_or(""),
+        )
+        .unwrap_or(0),
+        c4_warhead: clamp_name(
+            lookup
+                .value("CombatDamage", "C4Warhead")
+                .unwrap_or("")
+                .trim(),
+        ),
+        occupy_weapon_range_cells: parse_i32_floor(
+            lookup
+                .value("CombatDamage", "OccupyWeaponRange")
+                .unwrap_or(""),
+        )
+        .unwrap_or(DEFAULT_OCCUPY_RANGE_CELLS)
+        .max(0),
+        occupy_damage_1000: parse_millipercent_u16(
+            lookup
+                .value("CombatDamage", "OccupyDamageMultiplier")
+                .unwrap_or(""),
+            1000,
+            u16::MAX,
+        ),
+        occupy_rof_1000: parse_millipercent_u16(
+            lookup
+                .value("CombatDamage", "OccupyROFMultiplier")
+                .unwrap_or(""),
+            1000,
+            u16::MAX,
+        )
+        .max(1),
+        open_topped_damage_1000: parse_millipercent_u16(
+            lookup
+                .value("CombatDamage", "OpenToppedDamageMultiplier")
+                .unwrap_or(""),
+            1000,
+            u16::MAX,
+        ),
+        open_topped_range_bonus_cells: parse_i32_floor(
+            lookup
+                .value("CombatDamage", "OpenToppedRangeBonus")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0)
+        .max(0),
+        bunker_damage_1000: parse_millipercent_u16(
+            lookup
+                .value("CombatDamage", "BunkerDamageMultiplier")
+                .unwrap_or(""),
+            1000,
+            u16::MAX,
+        ),
+        bunker_rof_1000: parse_millipercent_u16(
+            lookup
+                .value("CombatDamage", "BunkerROFMultiplier")
+                .unwrap_or(""),
+            1000,
+            u16::MAX,
+        )
+        .max(1),
+        bunker_range_bonus_cells: parse_i32_floor(
+            lookup
+                .value("CombatDamage", "BunkerWeaponRangeBonus")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0)
+        .max(0),
+        bridge_strength: parse_i32_floor(
+            lookup.value("CombatDamage", "BridgeStrength").unwrap_or(""),
+        )
+        .unwrap_or(1000)
+        .clamp(1, i32::from(u16::MAX)) as u16,
+        iron_curtain_frames,
+        force_shield_frames: if force > 0 {
+            force
+        } else {
+            iron_curtain_frames
+        },
+        drain_money_frame_delay: trunc_u32_clamped(
+            lookup
+                .value("CombatDamage", "DrainMoneyFrameDelay")
+                .unwrap_or(""),
+            0,
+            1_000_000,
+        ),
+        drain_money_amount: trunc_u32_clamped(
+            lookup
+                .value("CombatDamage", "DrainMoneyAmount")
+                .unwrap_or(""),
+            0,
+            1_000_000_000,
+        ),
+        mind_control_attack_line_frames: parse_u16_clamped(
+            lookup
+                .value("CombatDamage", "MindControlAttackLineFrames")
+                .unwrap_or("20"),
+        )
+        .unwrap_or(20),
+        ivan_damage: parse_i32_floor(lookup.value("CombatDamage", "IvanDamage").unwrap_or(""))
+            .unwrap_or(100),
+        ivan_timed_delay: trunc_u32_clamped(
+            lookup.value("CombatDamage", "IvanTimedDelay").unwrap_or(""),
+            450,
+            1_000_000,
+        ),
+        ivan_warhead: clamp_name(
+            lookup
+                .value("CombatDamage", "IvanWarhead")
+                .unwrap_or("")
+                .trim(),
+        ),
+        death_weapon: clamp_name(
+            lookup
+                .value("CombatDamage", "DeathWeapon")
+                .unwrap_or("")
+                .trim(),
+        ),
+        crush_warhead: clamp_name(
+            lookup
+                .value("CombatDamage", "CrushWarhead")
+                .unwrap_or("")
+                .trim(),
+        ),
+        psychic_reveal_radius: parse_u16_clamped(
+            lookup
+                .value("CombatDamage", "PsychicRevealRadius")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+    }
 }
 
 fn parse_engineer(lookup: &SectionIndex<'_>) -> EngineerGlobals {
-    let mut e = EngineerGlobals::default();
-    e.capture_level_1000 = parse_millipercent_u16(
-        lookup
-            .value("General", "EngineerCaptureLevel")
-            .unwrap_or(""),
-        250,
-        1000,
-    );
-    e.capture_delay = parse_u16_clamped(
-        lookup
-            .value("General", "EngineerCaptureDelay")
-            .unwrap_or("12"),
-    )
-    .unwrap_or(12);
-    e.damage_1000 = parse_millipercent_u16(
-        lookup.value("General", "EngineerDamage").unwrap_or(""),
-        437,
-        1000,
-    );
-    e.always_capture_tech = parse_bool(
-        lookup
-            .value("General", "EngineerAlwaysCaptureTech")
-            .unwrap_or("yes"),
-        true,
-    );
-    e.tech_secure_time = parse_u16_clamped(
-        lookup
-            .value("General", "EngineerTechSecureTime")
-            .unwrap_or("4"),
-    )
-    .unwrap_or(4);
-    e
+    EngineerGlobals {
+        capture_level_1000: parse_millipercent_u16(
+            lookup
+                .value("General", "EngineerCaptureLevel")
+                .unwrap_or(""),
+            250,
+            1000,
+        ),
+        capture_delay: parse_u16_clamped(
+            lookup
+                .value("General", "EngineerCaptureDelay")
+                .unwrap_or("12"),
+        )
+        .unwrap_or(12),
+        damage_1000: parse_millipercent_u16(
+            lookup.value("General", "EngineerDamage").unwrap_or(""),
+            437,
+            1000,
+        ),
+        always_capture_tech: parse_bool(
+            lookup
+                .value("General", "EngineerAlwaysCaptureTech")
+                .unwrap_or("yes"),
+            true,
+        ),
+        tech_secure_time: parse_u16_clamped(
+            lookup
+                .value("General", "EngineerTechSecureTime")
+                .unwrap_or("4"),
+        )
+        .unwrap_or(4),
+    }
 }
 
 fn parse_slave_miner(lookup: &SectionIndex<'_>) -> SlaveMinerGlobals {
@@ -1540,48 +1491,45 @@ fn parse_slave_miner(lookup: &SectionIndex<'_>) -> SlaveMinerGlobals {
 }
 
 fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
-    let mut p = ParadropGlobals::default();
-    p.ally = parse_paradrop_squad(
-        lookup.value("General", "AllyParaDropInf").unwrap_or(""),
-        lookup.value("General", "AllyParaDropNum").unwrap_or(""),
-    );
-    p.amer = parse_paradrop_squad(
-        lookup.value("General", "AmerParaDropInf").unwrap_or(""),
-        lookup.value("General", "AmerParaDropNum").unwrap_or(""),
-    );
-    p.sov = parse_paradrop_squad(
-        lookup.value("General", "SovParaDropInf").unwrap_or(""),
-        lookup.value("General", "SovParaDropNum").unwrap_or(""),
-    );
-    p.yuri = parse_paradrop_squad(
-        lookup.value("General", "YuriParaDropInf").unwrap_or(""),
-        lookup.value("General", "YuriParaDropNum").unwrap_or(""),
-    );
+    let defaults = ParadropGlobals::default();
     let plane = clamp_name(
         lookup
             .value("General", "ParadropPlane")
             .unwrap_or("")
             .trim(),
     );
-    p.plane = if plane.is_empty() {
-        "PDPLANE".to_string()
-    } else {
-        plane
-    };
-    if let Some(radius) = lookup
-        .value("General", "ParadropRadius")
-        .and_then(super::parse_u32_clamped)
-    {
-        p.radius_leptons = radius;
+    ParadropGlobals {
+        ally: parse_paradrop_squad(
+            lookup.value("General", "AllyParaDropInf").unwrap_or(""),
+            lookup.value("General", "AllyParaDropNum").unwrap_or(""),
+        ),
+        amer: parse_paradrop_squad(
+            lookup.value("General", "AmerParaDropInf").unwrap_or(""),
+            lookup.value("General", "AmerParaDropNum").unwrap_or(""),
+        ),
+        sov: parse_paradrop_squad(
+            lookup.value("General", "SovParaDropInf").unwrap_or(""),
+            lookup.value("General", "SovParaDropNum").unwrap_or(""),
+        ),
+        yuri: parse_paradrop_squad(
+            lookup.value("General", "YuriParaDropInf").unwrap_or(""),
+            lookup.value("General", "YuriParaDropNum").unwrap_or(""),
+        ),
+        plane: if plane.is_empty() {
+            defaults.plane
+        } else {
+            plane
+        },
+        radius_leptons: lookup
+            .value("General", "ParadropRadius")
+            .and_then(super::parse_u32_clamped)
+            .unwrap_or(defaults.radius_leptons),
+        fall_speed: lookup
+            .value("General", "ParachuteMaxFallRate")
+            .and_then(parse_i32_floor)
+            .filter(|rate| *rate < 0)
+            .map_or(defaults.fall_speed, i32::unsigned_abs),
     }
-    if let Some(rate) = lookup
-        .value("General", "ParachuteMaxFallRate")
-        .and_then(parse_i32_floor)
-        && rate < 0
-    {
-        p.fall_speed = rate.unsigned_abs();
-    }
-    p
 }
 
 fn parse_paradrop_squad(inf_raw: &str, num_raw: &str) -> Vec<ParadropEntry> {
@@ -2050,13 +1998,7 @@ fn parse_millipercent_u16(raw: &str, default: u16, max: u16) -> u16 {
     match parse_millipercent(raw) {
         Some(v) if v >= 0 => v.min(i32::from(max)) as u16,
         Some(_) => 0,
-        None => {
-            if raw.trim().is_empty() {
-                default
-            } else {
-                default
-            }
-        }
+        None => default,
     }
 }
 

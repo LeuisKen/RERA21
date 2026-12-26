@@ -1496,12 +1496,6 @@ impl BattleSession {
         battle.vehicle_mount(id)
     }
 
-    /// Fetch the mount and recent ground contacts under one visibility check.
-    pub fn vehicle_pose(&self, id: u32) -> Option<(Option<(u16, u16)>, [u8; 4])> {
-        self.vehicle_attitude(id)
-            .map(|pose| (pose.mount, pose.contacts))
-    }
-
     pub fn vehicle_attitude(&self, id: u32) -> Option<VehicleAttitude> {
         let battle = self.battle.as_ref()?;
         let i = battle
@@ -4097,7 +4091,6 @@ impl BattleSession {
                         }
                     }
                 }
-                drop(battle);
                 for &(owner_neutral, owner_defeated, wall, insignificant) in &self.destroy_notes {
                     self.settlement.note_destroy_building(
                         owner_neutral,
@@ -5979,8 +5972,6 @@ impl BattleSession {
             }
         }
         let spawned = produced || self.next_id > id_before;
-        drop(battle);
-        drop(rules);
         self.bind_additions(first_new_id);
         // Consume infiltrate follow-ups: shroud reset, AI credit losses, AI blackouts.
         self.apply_infiltrate_effects();
@@ -6130,7 +6121,6 @@ impl BattleSession {
                 jobs.push((viewer, peers));
             }
         }
-        drop(battle);
         for (viewer, peers) in jobs {
             let _ = self.bindings.sync_shared_vision(viewer, &peers);
             for &peer in &peers {
@@ -6180,7 +6170,6 @@ impl BattleSession {
                 }
             }
         }
-        drop(battle);
         let mut touch_player = false;
         for (viewer, peers) in &jobs {
             if self.bindings.sync_shared_vision(*viewer, peers)
@@ -6255,7 +6244,6 @@ impl BattleSession {
             self.ally_vision_pairs = current;
             return;
         }
-        drop(battle);
         for &(a, b) in &fresh {
             let peers_a = [a, b];
             let _ = self.bindings.sync_shared_vision(a, &peers_a);
@@ -6277,7 +6265,6 @@ impl BattleSession {
                         jobs.push((viewer, peers));
                     }
                 }
-                drop(battle);
                 for (viewer, peers) in jobs {
                     let _ = self.bindings.sync_shared_vision(viewer, &peers);
                 }
@@ -6342,7 +6329,6 @@ impl BattleSession {
                 jobs.push((b, unit.x, unit.y, radius));
             }
         }
-        drop(battle);
         for (viewer, x, y, radius) in jobs {
             self.reveal_building_to(viewer, x, y, radius);
         }
@@ -6394,7 +6380,6 @@ impl BattleSession {
                 viewers.push(side);
             }
         }
-        drop(battle);
         for viewer in viewers {
             self.reveal_building_to(viewer, x, y, radius);
         }

@@ -21,7 +21,7 @@ pub(super) const ACT_CHRONO_ATTACK_BUILDING: u32 = 56;
 pub(super) const ACT_CHRONO_ATTACK: u32 = 57;
 
 /// Superweapon gate for one House pop index (synchronized by Support).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(super) struct SuperGate {
     /// Weapon exists for this house.
     pub present: bool,
@@ -29,16 +29,6 @@ pub(super) struct SuperGate {
     pub ready: bool,
     /// Nearly charged (charge/recharge ≤ 1 − aiMinorSuperReadyPercent) → wait.
     pub nearly: bool,
-}
-
-impl Default for SuperGate {
-    fn default() -> Self {
-        Self {
-            present: false,
-            ready: false,
-            nearly: false,
-        }
-    }
 }
 
 impl From<TeamSuperGate> for SuperGate {

@@ -13,21 +13,12 @@ use super::super::UnitMeta;
 const MAX_STEAL_1000: u32 = 1000;
 
 /// Once-parsed spy globals from `[General]`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SpyGlobals {
     /// Frames of house power blackout when a power plant is infiltrated.
     pub blackout_frames: u32,
     /// Steal share as millipercent of victim credits (0..=1000).
     pub steal_1000: u32,
-}
-
-impl Default for SpyGlobals {
-    fn default() -> Self {
-        Self {
-            blackout_frames: 0,
-            steal_1000: 0,
-        }
-    }
 }
 
 /// Per-building marks needed to resolve an infiltrate pulse.

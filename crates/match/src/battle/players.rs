@@ -465,8 +465,7 @@ impl Players {
         // Highest score wins the units; credits split evenly.
         let mut best = plan.allies[0];
         let mut best_score = self.seat(best).score;
-        for i in 1..len as usize {
-            let side = plan.allies[i];
+        for &side in &plan.allies[1..usize::from(len)] {
             let score = self.seat(side).score;
             if score > best_score {
                 best = side;

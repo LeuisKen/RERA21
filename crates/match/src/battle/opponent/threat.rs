@@ -248,9 +248,7 @@ impl FactionHits {
         self.packets.resize(total as usize, HitPacket::default());
         // Cursor table starts at each bucket start (= previous end).
         let mut cursor = [0u32; SIDE_SLOTS];
-        for i in 0..SIDE_SLOTS {
-            cursor[i] = self.offsets[i];
-        }
+        cursor.copy_from_slice(&self.offsets[..SIDE_SLOTS]);
         // Pass 2: place in wound order so relative order inside a side is stable.
         for &(victim_id, victim_side, victim_kind, firer_id, firer_side, damage) in wounds {
             if damage <= 0 || !side_ok(victim_side) {
@@ -344,9 +342,7 @@ impl SideRoster {
         }
         self.entries.resize(total as usize, RosterEntry::default());
         let mut cursor = [0u32; SIDE_SLOTS];
-        for i in 0..SIDE_SLOTS {
-            cursor[i] = self.offsets[i];
-        }
+        cursor.copy_from_slice(&self.offsets[..SIDE_SLOTS]);
         // Stable: fill in unit-list order within each side.
         for u in b.units() {
             if u.hp <= 0 || !side_ok(u.side) {
@@ -966,8 +962,8 @@ mod tests {
         let mut seats = [0u8; 24];
         seats[0] = 0;
         seats[1] = 1;
-        for i in 2..24 {
-            seats[i] = (i as u8).saturating_add(2); // 4..=25
+        for (i, seat) in seats.iter_mut().enumerate().skip(2) {
+            *seat = (i as u8).saturating_add(2); // 4..=25
         }
         let mut units = Vec::new();
         let mut teams = Vec::new();
@@ -1013,14 +1009,7 @@ mod tests {
         let mut wounds = Vec::with_capacity(96);
         for i in 0..96 {
             let victim_side = (i % 12) as u8;
-            wounds.push((
-                1000 + i as u32,
-                victim_side,
-                1u8,
-                50u32,
-                4u8,
-                1i32 + (i % 7) as i32,
-            ));
+            wounds.push((1000 + i as u32, victim_side, 1u8, 50u32, 4u8, 1 + i % 7));
         }
         let mut hits = FactionHits::default();
         hits.rebuild(&wounds, 9);

@@ -117,6 +117,26 @@ pub fn civilian_structure(rules: &crate::mission::Sections, name: &str) -> bool 
         && !yes("InvisibleInGame")
 }
 
+/// A crate drawn on the map as an overlay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CrateOverlay {
+    /// The crate floats on water.
+    pub water: bool,
+    /// Bonus of this crate image in a single player mission.
+    pub solo: Option<PowerupKind>,
+}
+
+/// What the rules say about the types in `[OverlayTypes]`.
+#[derive(Default)]
+struct OverlayTypes {
+    /// One entry for each map overlay slot. Overlays that are not walls have strength 0.
+    walls: Vec<WallMaterial>,
+    /// Wall building index → overlay slot.
+    wall_links: BTreeMap<u16, u16>,
+    /// Overlay slot → crate.
+    crates: BTreeMap<u16, CrateOverlay>,
+}
+
 /// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
 #[derive(Debug)]
 pub struct Rules {
@@ -131,7 +151,7 @@ pub struct Rules {
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<WallMaterial>,
-    pub(crate) crate_overlays: BTreeMap<u16, (bool, Option<PowerupKind>)>,
+    pub(crate) crate_overlays: BTreeMap<u16, CrateOverlay>,
     pub(crate) crate_unit: Option<u16>,
     pub(crate) crate_candidates: Vec<(u16, bool)>,
     /// Wall building index → ToOverlay slot, resolved once at load.
@@ -465,7 +485,7 @@ impl Rules {
                 Some((index, base))
             })
             .collect();
-        let (overlay_walls, wall_links, crate_overlays) = parse_overlays(&lookup, &by_id);
+        let overlays = parse_overlays(&lookup, &by_id);
         Self {
             skirmish_teams: teams::load(&lookup, &by_id),
             has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
@@ -487,11 +507,11 @@ impl Rules {
             overload: parse_overload(&lookup),
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
-            overlay_walls,
-            crate_overlays,
+            overlay_walls: overlays.walls,
+            crate_overlays: overlays.crates,
             crate_unit,
             crate_candidates,
-            wall_links,
+            wall_links: overlays.wall_links,
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
                 DEFAULT_ORE_VALUE,
@@ -888,9 +908,7 @@ impl Rules {
 
     /// Crew occupy-fire weapon name for garrison swap (`elite` = Elite rank).
     pub fn crew_occupy_weapon(&self, techno: &Techno, elite: bool) -> Option<String> {
-        let Some(ab) = self.abilities.get(&techno.index) else {
-            return None;
-        };
+        let ab = self.abilities.get(&techno.index)?;
         crew_occupy_weapon_name(
             &ab.occupy_weapon,
             &ab.elite_occupy_weapon,
@@ -2591,16 +2609,9 @@ fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
 
 /// Map IDs index the ordered, case-insensitively deduplicated type list.
 /// Numeric keys in the INI are labels and can start at one or have gaps.
-fn parse_overlays(
-    lookup: &SectionIndex<'_>,
-    by_id: &BTreeMap<String, Techno>,
-) -> (
-    Vec<WallMaterial>,
-    BTreeMap<u16, u16>,
-    BTreeMap<u16, (bool, Option<PowerupKind>)>,
-) {
+fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -> OverlayTypes {
     let Some(types) = lookup.get("OverlayTypes") else {
-        return Default::default();
+        return OverlayTypes::default();
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
@@ -2646,7 +2657,7 @@ fn parse_overlays(
                         .and_then(powerup_kind_from_name);
                 }
             }
-            crates.insert(overlay, (water, solo));
+            crates.insert(overlay, CrateOverlay { water, solo });
         }
         if hp != 0 {
             slots.insert(name.to_ascii_lowercase(), overlay);
@@ -2667,7 +2678,7 @@ fn parse_overlays(
             range: 0,
         });
     }
-    let mut links = BTreeMap::new();
+    let mut wall_links = BTreeMap::new();
     let mut bound = BTreeSet::new();
     for (_, building) in lookup.get("BuildingTypes").unwrap_or_default() {
         let Some(t) = map_get_normalized(by_id, building).filter(|t| t.kind == 2 && t.wall) else {
@@ -2677,14 +2688,18 @@ fn parse_overlays(
             continue;
         };
         if let Some(&id) = map_get_normalized(&slots, target) {
-            links.insert(t.index, id);
+            wall_links.insert(t.index, id);
             // Sale checks the first building that declares the overlay.
             if bound.insert(id) {
                 walls[usize::from(id)].sellable = !t.unsellable;
             }
         }
     }
-    (walls, links, crates)
+    OverlayTypes {
+        walls,
+        wall_links,
+        crates,
+    }
 }
 
 /// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.

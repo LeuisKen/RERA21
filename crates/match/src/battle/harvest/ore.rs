@@ -45,10 +45,11 @@ pub(super) struct OreField {
 impl OreField {
     /// Build from start payload `ore: [[x, y, amount], ...]`.
     pub(super) fn from_start(rows: &[[i32; 3]]) -> Self {
-        let mut field = Self::default();
-        // Skirmish maps grow by default; campaign scripts may clear the flags.
-        field.tiberium_growth = true;
-        field.vein_growth = false;
+        let mut field = Self {
+            // Skirmish maps grow by default; campaign scripts may clear the flag.
+            tiberium_growth: true,
+            ..Self::default()
+        };
         for row in rows {
             let x = row[0];
             let y = row[1];
@@ -173,12 +174,14 @@ impl OreField {
         if exclude != Some((x, y)) && self.stock((x, y)) > 0 {
             return Some((x, y));
         }
-        let mut limit = i32::from(radius) - 1;
-        if limit < 1 || self.ore.is_empty() {
+        let reach = i32::from(radius) - 1;
+        if reach < 1 || self.ore.is_empty() {
             return None;
         }
+        // The ring of the best cell so far. No column beyond it can be closer.
+        let mut limit = reach;
         let mut best = None;
-        for offset in 0..=limit {
+        for offset in 0..=reach {
             if offset > limit {
                 break;
             }

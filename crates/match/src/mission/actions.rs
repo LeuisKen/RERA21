@@ -351,26 +351,25 @@ impl Mission {
                 }
             }
             53 => {
-                if let Some(tidx) = self.find_trigger(&action.params[1]) {
-                    if !self.difficulty_allows(tidx) {
-                    } else if self.triggers[tidx].destroyed {
-                    } else {
-                        let was_finished = {
-                            let t = &mut self.triggers[tidx];
-                            // Every enable restarts relative time, including
-                            // an already-running countdown. Preserve live tag progress.
-                            t.timer_origin = tick;
-                            let was_finished = t.finished;
-                            if t.disabled || was_finished {
-                                t.disabled = false;
-                                t.fired_edge = false;
-                                t.finished = false;
-                            }
-                            was_finished
-                        };
-                        if was_finished {
-                            self.world.restart_once_all(tidx);
+                let target = self
+                    .find_trigger(&action.params[1])
+                    .filter(|&t| self.difficulty_allows(t) && !self.triggers[t].destroyed);
+                if let Some(tidx) = target {
+                    let was_finished = {
+                        let t = &mut self.triggers[tidx];
+                        // Every enable restarts relative time, including
+                        // an already-running countdown. Preserve live tag progress.
+                        t.timer_origin = tick;
+                        let was_finished = t.finished;
+                        if t.disabled || was_finished {
+                            t.disabled = false;
+                            t.fired_edge = false;
+                            t.finished = false;
                         }
+                        was_finished
+                    };
+                    if was_finished {
+                        self.world.restart_once_all(tidx);
                     }
                 }
             }
@@ -644,7 +643,7 @@ impl Mission {
                     self.recruits.set_ai_ratio(&house, value);
                 }
             }
-            77 | 78 | 79 => {
+            77..=79 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     let value = parse_i64(&action.params[1]).unwrap_or(0) as i32;
                     let map = match action.kind {
@@ -661,7 +660,7 @@ impl Mission {
             86 => {
                 self.acts.tiberium_growth = parse_i64(&action.params[1]).unwrap_or(0) != 0;
             }
-            142 | 143 | 144 => {
+            142..=144 => {
                 // RetintRed/Green/Blue: P2 percent → channel target; keep presentation cue.
                 let channel = (action.kind - 142) as usize;
                 let percent = parse_i64(&action.params[1]).unwrap_or(0);

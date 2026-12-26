@@ -499,10 +499,9 @@ impl Opponent {
         let combat = count_army_roster(&share.roster, b, rules, meta, self.side);
 
         // Release a filled assault team before queuing another mobile.
-        if self.triggers.team_ready_to_attack(combat) {
-            if self.release_assault(b, rules, meta, share) {
-                return;
-            }
+        if self.triggers.team_ready_to_attack(combat) && self.release_assault(b, rules, meta, share)
+        {
+            return;
         }
 
         // Defense recruit: form in place (no hunt) so MinimumAIDefensiveTeams can clear.
@@ -520,14 +519,12 @@ impl Opponent {
         }
 
         // Active assault recruit but dry budget: release whatever is already fielded.
-        if self.triggers.active_desired().is_some()
+        let recruit_stalled = self.triggers.active_desired().is_some()
             && !self.triggers.active_is_defense()
             && self.triggers.active_produced() > 0
-            && !self.squad_need_affordable(rules)
-        {
-            if self.release_assault(b, rules, meta, share) {
-                return;
-            }
+            && !self.squad_need_affordable(rules);
+        if recruit_stalled && self.release_assault(b, rules, meta, share) {
+            return;
         }
 
         // Units-first: try army before remaining build nodes.

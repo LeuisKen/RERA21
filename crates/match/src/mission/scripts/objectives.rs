@@ -102,7 +102,7 @@ fn pick_follow_friendly(
         if u.hp <= 0 || u.side != side {
             continue;
         }
-        if members.iter().any(|&m| m == u.id) {
+        if members.contains(&u.id) {
             continue;
         }
         if let (Some(want), Some(map)) = (house, owners) {

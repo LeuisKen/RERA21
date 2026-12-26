@@ -387,9 +387,11 @@ impl Support {
         faction: u8,
         rules: Option<&Rules>,
     ) -> Self {
-        let mut support = Self::default();
-        support.minor_super_ready_1000 = 120;
-        support.iron_frames = 750;
+        let mut support = Self {
+            minor_super_ready_1000: 120,
+            iron_frames: 750,
+            ..Self::default()
+        };
         let Some(sections) = sections else {
             return support;
         };
@@ -451,7 +453,7 @@ impl Support {
     }
 
     fn team_weapon_idx(&self, side: u8, want: PowerKind) -> Option<usize> {
-        for (&(s, idx), _) in &self.owned {
+        for &(s, idx) in self.owned.keys() {
             if s == side && self.catalog.get(idx).is_some_and(|d| d.kind == want) {
                 return Some(idx);
             }
@@ -1339,65 +1341,58 @@ impl Support {
 
         self.globals.weather = WeatherGlobals::read(general);
 
-        if let Some(p) =
-            entry_value(general, "AIMinorSuperReadyPercent").and_then(|v| parse_number(v))
-        {
+        if let Some(p) = entry_value(general, "AIMinorSuperReadyPercent").and_then(parse_number) {
             // Store as 0..=1000 millipercent of 1.0.
-            let clamped = if p <= 0.0 {
-                0.0
-            } else if p >= 1.0 {
-                1.0
-            } else {
-                p
-            };
-            self.minor_super_ready_1000 = (clamped * 1000.0).round() as u32;
+            self.minor_super_ready_1000 = (p.clamp(0.0, 1.0) * 1000.0).round() as u32;
         }
-        let mut strike = StrikeGlobals::default();
-        strike.iron_frames = entry_value(combat, "IronCurtainDuration")
-            .and_then(parse_i32_floor)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(0);
+        let mut strike = StrikeGlobals {
+            iron_frames: entry_value(combat, "IronCurtainDuration")
+                .and_then(parse_i32_floor)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32)
+                .unwrap_or(0),
+            force_frames: entry_value(general, "ForceShieldDuration")
+                .and_then(parse_i32_floor)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32)
+                .unwrap_or(0),
+            force_radius: entry_value(general, "ForceShieldRadius")
+                .and_then(parse_i32_floor)
+                .unwrap_or(0),
+            force_blackout: entry_value(general, "ForceShieldBlackoutDuration")
+                .and_then(parse_i32_floor)
+                .unwrap_or(800)
+                .max(0) as u32,
+            force_fade: entry_value(general, "ForceShieldPlayFadeSoundTime")
+                .and_then(parse_i32_floor)
+                .unwrap_or(50)
+                .max(0) as u32,
+            dominator_range: entry_value(general, "DominatorCaptureRange")
+                .and_then(parse_i32_floor)
+                .unwrap_or(2),
+            dominator_damage: entry_value(general, "DominatorDamage")
+                .and_then(parse_i32_floor)
+                .unwrap_or(50),
+            dominator_warhead: entry_value(general, "DominatorWarhead")
+                .map(|v| clamp_name(v.trim()))
+                .unwrap_or_default(),
+            dominator_fire_pct: entry_value(general, "DominatorFireAtPercentage")
+                .or_else(|| {
+                    index
+                        .get("audiovisual")
+                        .and_then(|e| entry_value(e, "DominatorFireAtPercentage"))
+                })
+                .and_then(parse_i32_floor)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32)
+                .unwrap_or(75),
+            ..StrikeGlobals::default()
+        };
         self.iron_frames = if strike.iron_frames == 0 {
             750
         } else {
             strike.iron_frames
         };
-        strike.force_frames = entry_value(general, "ForceShieldDuration")
-            .and_then(parse_i32_floor)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(0);
-        strike.force_radius = entry_value(general, "ForceShieldRadius")
-            .and_then(parse_i32_floor)
-            .unwrap_or(0);
-        strike.force_blackout = entry_value(general, "ForceShieldBlackoutDuration")
-            .and_then(parse_i32_floor)
-            .unwrap_or(800)
-            .max(0) as u32;
-        strike.force_fade = entry_value(general, "ForceShieldPlayFadeSoundTime")
-            .and_then(parse_i32_floor)
-            .unwrap_or(50)
-            .max(0) as u32;
-        strike.dominator_range = entry_value(general, "DominatorCaptureRange")
-            .and_then(parse_i32_floor)
-            .unwrap_or(2);
-        strike.dominator_damage = entry_value(general, "DominatorDamage")
-            .and_then(parse_i32_floor)
-            .unwrap_or(50);
-        strike.dominator_warhead = entry_value(general, "DominatorWarhead")
-            .map(|v| clamp_name(v.trim()))
-            .unwrap_or_default();
-        strike.dominator_fire_pct = entry_value(general, "DominatorFireAtPercentage")
-            .or_else(|| {
-                index
-                    .get("audiovisual")
-                    .and_then(|e| entry_value(e, "DominatorFireAtPercentage"))
-            })
-            .and_then(parse_i32_floor)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or(75);
         let audiovisual = index.get("audiovisual").copied().unwrap_or(&[]);
         self.globals.weather.sound_count = entry_value(audiovisual, "LightningSounds")
             .map_or(0, |v| v.split(',').filter(|s| !s.trim().is_empty()).count());
@@ -1527,7 +1522,7 @@ fn lookup_type<'a, T>(
         lower[i] = b.to_ascii_lowercase();
     }
     let key = std::str::from_utf8(&lower[..bytes.len()]).ok()?;
-    grants.get(key).map(|indices| indices)
+    grants.get(key)
 }
 
 fn apply_power(charge: &mut Charge, is_powered: bool, powered: bool) {

@@ -1287,8 +1287,7 @@ impl Recruiter {
                 (&mut picks, &mut ranked),
             );
             self.scratch_ranked = ranked;
-            for i in 0..picks.len() {
-                let id = picks[i];
+            for &id in &picks {
                 let Some(&type_idx) = self.unit_types.get(&id) else {
                     continue;
                 };

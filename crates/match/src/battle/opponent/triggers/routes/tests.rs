@@ -272,8 +272,10 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
     let (mut b, mut meta) = arena();
     let mut powers = crate::battle::support::Support::default();
     let share = StrategyShare::default();
-    let mut engine = TriggerEngine::default();
-    engine.total_teams = 1;
+    let mut engine = TriggerEngine {
+        total_teams: 1,
+        ..TriggerEngine::default()
+    };
     engine.launch(p, 3, None, false, &mut vec![(7, 0), (4, 0), (255, 1)]);
     for _ in 0..3 {
         engine.run_scripts(&mut ScriptContext {

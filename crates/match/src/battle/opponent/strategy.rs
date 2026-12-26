@@ -8,19 +8,14 @@
 //! supplies already-indexed inputs and asserts side bounds.
 
 /// Production bias after a factory exit (0 build-first … 3 credit-starved).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 #[repr(u8)]
 pub(super) enum ProductionMode {
+    #[default]
     BuildFirst = 0,
     Mixed = 1,
     UnitsFirst = 2,
     Starved = 3,
-}
-
-impl Default for ProductionMode {
-    fn default() -> Self {
-        Self::BuildFirst
-    }
 }
 
 impl ProductionMode {
@@ -31,19 +26,14 @@ impl ProductionMode {
 }
 
 /// Emergency posture (0 calm, 1 broke, 3 under attack, 4 liquidating).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 #[repr(u8)]
 pub(super) enum EmergencyMode {
+    #[default]
     Calm = 0,
     Broke = 1,
     UnderAttack = 3,
     Liquidating = 4,
-}
-
-impl Default for EmergencyMode {
-    fn default() -> Self {
-        Self::Calm
-    }
 }
 
 impl EmergencyMode {
@@ -119,11 +109,12 @@ impl HouseStrategy {
         }
         // No factory: liquidate only after a known base loss / broke wallet.
         // Fresh undeployed seats (MCV only) must still be allowed to expand.
-        if self.emergency != EmergencyMode::UnderAttack && !has_any_factory {
-            if self.emergency == EmergencyMode::Broke || self.last_building_attack > 0 {
-                self.emergency = EmergencyMode::Liquidating;
-                return true;
-            }
+        if self.emergency != EmergencyMode::UnderAttack
+            && !has_any_factory
+            && (self.emergency == EmergencyMode::Broke || self.last_building_attack > 0)
+        {
+            self.emergency = EmergencyMode::Liquidating;
+            return true;
         }
         false
     }
@@ -185,9 +176,7 @@ pub(super) fn next_production_mode(
             }
         }
         ProductionMode::UnitsFirst => {
-            if has_barracks_factory_power && roll_bit {
-                ProductionMode::UnitsFirst
-            } else if building_exit {
+            if building_exit || (has_barracks_factory_power && roll_bit) {
                 ProductionMode::UnitsFirst
             } else {
                 ProductionMode::Mixed

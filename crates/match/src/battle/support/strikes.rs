@@ -765,7 +765,7 @@ mod sky_tests {
             let done = done_at.expect("fade must finish");
             assert_eq!(fx.sky_light().0, 1000);
             // Reach distance needs ceil(|from-base|/step) steps × interval elapsed ticks.
-            let steps = ((from - 1000) as u32 + 199) / 200;
+            let steps = ((from - 1000) as u32).div_ceil(200);
             assert_eq!(done, steps.saturating_mul(interval).max(1));
         }
     }

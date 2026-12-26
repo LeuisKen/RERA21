@@ -479,7 +479,7 @@ fn find_product_producer_free(
         if unit.hp <= 0 || unit.kind != KIND_BUILDING {
             continue;
         }
-        if busy.iter().any(|&id| id == unit.id) {
+        if busy.contains(&unit.id) {
             continue;
         }
         if !mission.owns(unit.id, owner) {

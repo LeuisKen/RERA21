@@ -715,10 +715,7 @@ impl VisionState {
                 continue;
             }
             let remain = limit - dy2;
-            let dx_max = match i32::try_from(remain.isqrt()) {
-                Ok(v) => v,
-                Err(_) => i32::MAX,
-            };
+            let dx_max = i32::try_from(remain.isqrt()).unwrap_or(i32::MAX);
             let lo = cx.saturating_sub(dx_max).max(min_x);
             let hi = right.saturating_add(dx_max).min(max_x);
             if lo > hi {

@@ -445,9 +445,7 @@ fn farthest_from_single(
     if origin >= order.len() || from >= order.len() {
         return None;
     }
-    let Some(o) = start_coord(coords, order[origin]) else {
-        return None;
-    };
+    let o = start_coord(coords, order[origin])?;
     let mut best_i = from;
     let mut best_d = i64::MIN;
     for (i, &idx) in order.iter().enumerate().skip(from) {
@@ -501,8 +499,8 @@ pub fn native_budget(unit_count: u32, candidates: &[StartCandidate], country_mas
 }
 
 /// Filter multiplayer-allowed infantry / vehicles under tech level.
-pub fn native_starting_types<'a>(
-    rules: &'a [StartCandidate],
+pub fn native_starting_types(
+    rules: &[StartCandidate],
     base_unit_indices: &[u16],
     tech_level: i8,
 ) -> Vec<StartCandidate> {

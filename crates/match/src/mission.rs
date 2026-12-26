@@ -1311,9 +1311,8 @@ impl Mission {
         // Pending DestroyTeam failures are recorded inside Recruiter::apply_cancels.
         team_outcome_scratch.clear();
         scripted.drain_team_outcomes(team_outcome_scratch);
-        for i in 0..team_outcome_scratch.len() {
-            let (ref team, ok) = team_outcome_scratch[i];
-            recruits.record_team_outcome(team, ok);
+        for (team, ok) in team_outcome_scratch.iter() {
+            recruits.record_team_outcome(team, *ok);
         }
         team_outcome_scratch.clear();
     }

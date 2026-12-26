@@ -274,7 +274,7 @@ fn coverage_at(building: (i32, i32), cell: (i32, i32), value: i32) -> i32 {
     }
     // Keep the fractional cell distance until the final truncation.
     let distance = (i64::from(squared.max(1)) << 32).isqrt();
-    ((i64::from(value.max(1)) * 10 << 16) / ((9 << 16) + distance)) as i32
+    (((i64::from(value.max(1)) * 10) << 16) / ((9 << 16) + distance)) as i32
 }
 
 /// Site weight: coverage<<7 plus facing turn toward the weak quadrant.

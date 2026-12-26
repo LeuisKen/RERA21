@@ -126,11 +126,9 @@ impl PrimaryState {
 
     /// Drop crowns whose producer is no longer live.
     pub(super) fn retain_live(&mut self, live: &[u32]) {
-        for slot in 0..PRIMARY_SLOTS {
-            if let Some(id) = self.crown[slot] {
-                if live.binary_search(&id).is_err() {
-                    self.crown[slot] = None;
-                }
+        for crown in &mut self.crown {
+            if crown.is_some_and(|id| live.binary_search(&id).is_err()) {
+                *crown = None;
             }
         }
     }
@@ -196,12 +194,7 @@ impl PadBook {
 
     /// First free dock index on `pad` given `capacity`, or `None`.
     pub(super) fn first_free(&self, pad: u32, capacity: u8) -> Option<u8> {
-        for dock in 0..capacity {
-            if !self.is_taken(pad, dock) {
-                return Some(dock);
-            }
-        }
-        None
+        (0..capacity).find(|&dock| !self.is_taken(pad, dock))
     }
 
     /// Release docks whose craft left the pad cell (takeoff) or died.

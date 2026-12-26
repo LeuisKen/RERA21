@@ -582,7 +582,7 @@ impl SessionAbilities {
         }
         // Second pass: PowersUnit name → vehicle type_key.
         let mut fill: Vec<(String, u16)> = Vec::new();
-        for (name, _) in self.powers_lookup.iter() {
+        for name in self.powers_lookup.keys() {
             if let Some(&idx) = self.type_index.get(name) {
                 if let Some(&tk) = self.type_keys.get(&idx) {
                     fill.push((name.clone(), tk));
@@ -778,35 +778,35 @@ impl SessionAbilities {
 }
 
 fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
-    let mut ag = AbilityGlobals::default();
-    ag.veteran = g.veteran.effects;
-    ag.threat = g.threat;
-    ag.hunt_ticks = Some(g.hunt_ticks);
-    ag.repair = repair_from(g.repair);
-    ag.cloak_delay_ticks = g.cloak_delay;
-    ag.c4_delay_ticks = g.combat.c4_delay_ticks;
-    ag.condition_yellow_1000 = 500;
-    ag.condition_red_1000 = 250;
-    ag.disguise_blink_ticks = g.infantry_blink_ticks;
-    ag.mirage_len = g.mirage_disguises.len() as u32;
     let [allied, soviet, third] = g.infantry_disguises.each_ref().map(|name| {
         rules
             .get(name)
             .filter(|t| t.kind == KIND_INFANTRY)
             .map_or(0, |t| t.index.saturating_add(1))
     });
-    ag.infantry_disguise = [allied, soviet, third, third, third];
-    ag.crew = CrewTables {
-        allied_divisor: g.crew.allied_survivor_divisor,
-        soviet_divisor: g.crew.soviet_survivor_divisor,
-        third_divisor: g.crew.third_survivor_divisor,
-        allied_crew: type_index_of(rules, &g.crew.allied_crew),
-        soviet_crew: type_index_of(rules, &g.crew.soviet_crew),
-        third_crew: type_index_of(rules, &g.crew.third_crew),
-        engineer: type_index_of(rules, &g.engineer_type),
-        technician: type_index_of(rules, &g.technician_type),
-    };
-    ag
+    AbilityGlobals {
+        veteran: g.veteran.effects,
+        threat: g.threat,
+        hunt_ticks: Some(g.hunt_ticks),
+        repair: repair_from(g.repair),
+        cloak_delay_ticks: g.cloak_delay,
+        c4_delay_ticks: g.combat.c4_delay_ticks,
+        condition_yellow_1000: 500,
+        condition_red_1000: 250,
+        disguise_blink_ticks: g.infantry_blink_ticks,
+        mirage_len: g.mirage_disguises.len() as u32,
+        infantry_disguise: [allied, soviet, third, third, third],
+        crew: CrewTables {
+            allied_divisor: g.crew.allied_survivor_divisor,
+            soviet_divisor: g.crew.soviet_survivor_divisor,
+            third_divisor: g.crew.third_survivor_divisor,
+            allied_crew: type_index_of(rules, &g.crew.allied_crew),
+            soviet_crew: type_index_of(rules, &g.crew.soviet_crew),
+            third_crew: type_index_of(rules, &g.crew.third_crew),
+            engineer: type_index_of(rules, &g.engineer_type),
+            technician: type_index_of(rules, &g.technician_type),
+        },
+    }
 }
 
 fn repair_from(r: RepairGlobals) -> SimRepairGlobals {

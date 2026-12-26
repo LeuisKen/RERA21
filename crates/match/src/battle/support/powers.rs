@@ -408,100 +408,6 @@ impl Powers {
     }
 }
 
-#[cfg(test)]
-mod sky_tests {
-    use super::super::weather::{LightningEffect, WeatherGlobals};
-    use super::*;
-    use crate::rules::Rules;
-    use rera21_sim::battle::Battle;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn simultaneous_powers_and_protections_keep_early_and_late_targets() {
-        let mut powers = Powers::default();
-        for id in 1..=513 {
-            powers.set_warped(id, 120);
-            powers.add_iron(IronCurtainEffect::new(1, id as i32, 0));
-        }
-        let views = powers.views().unwrap();
-        assert_eq!(views.len(), 513);
-        for id in 1..=513 {
-            assert_eq!(views[id as usize - 1].x, id as i32);
-            assert!(powers.is_warped(id, 119));
-            assert!(!powers.is_warped(id, 120));
-        }
-        powers.clear_warped(1);
-        assert!(powers.allows_hit(1, 100));
-        assert!(!powers.allows_hit(2, 100));
-    }
-
-    #[test]
-    fn shields_notify_each_caster_at_the_authored_lead_time_once() {
-        use rera21_sim::battle::{CombatVisualKind, PowerPhase};
-        let mut powers = Powers::default();
-        let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
-        battle.set_campaign(true);
-        let rules = Rules::new(&BTreeMap::new());
-        let mut globals = PowerGlobals::default();
-        globals.strike.force_frames = 500;
-        globals.strike.force_fade = 75;
-        globals.strike.force_blackout = 1000;
-        for side in [0, 1] {
-            powers.shield_timers(0, side, 1, 1, &globals.strike);
-        }
-        assert_eq!(powers.blackout_pending, [(0, 1000), (1, 1000)]);
-        let mut meta = HashMap::new();
-        let mut next = 10;
-        for tick in 1..=426 {
-            battle.tick();
-            powers.tick(
-                &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next),
-                &globals,
-                &HashMap::new(),
-                &Flights::default(),
-            );
-            let mut voices = battle.combat_visuals().iter().filter_map(|e| {
-                (e.kind == CombatVisualKind::Power(PowerPhase::ShieldFading)).then_some(e.side)
-            });
-            if tick == 425 {
-                assert_eq!(voices.next(), Some(0));
-                assert_eq!(voices.next(), Some(1));
-            }
-            assert_eq!(voices.next(), None);
-        }
-    }
-
-    #[test]
-    fn dominator_outranks_manifesting_storm() {
-        let weather = WeatherGlobals::read(&[
-            ("LightningDeferment".into(), "0".into()),
-            ("LightningStormDuration".into(), "40".into()),
-        ]);
-        let mut powers = Powers::default();
-        powers.add_storm(LightningEffect::new(1, 3, 3, &weather), 1);
-        let blocked = vec![false; 16];
-        let mut battle = Battle::new(4, 4, vec![], blocked);
-        let rules = Rules::new(&BTreeMap::new());
-        let mut globals = PowerGlobals::default();
-        globals.weather = weather;
-        let mut meta = HashMap::new();
-        let mut next_id = 10u32;
-        // First tick: deferment 0 → manifest.
-        powers.tick(
-            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
-            &globals,
-            &HashMap::new(),
-            &Flights::default(),
-        );
-        assert!(matches!(powers.sky_overlay(), SkyOverlay::Storm));
-        powers.add_dominator(PsychicDominatorEffect::new(0, 1, 1));
-        assert!(matches!(
-            powers.sky_overlay(),
-            SkyOverlay::Dominator { fading: false, .. }
-        ));
-    }
-}
-
 /// Iron Curtain / Genetic 3×3 launch order (baseline SuperClass::Launch).
 pub(super) const CELL_3X3: [(i32, i32); 9] = [
     (0, 0),
@@ -852,4 +758,100 @@ const fn include_spread() -> [(i32, i32); 309] {
         (0, 10),
         (1, 10),
     ]
+}
+
+#[cfg(test)]
+mod sky_tests {
+    use super::super::weather::{LightningEffect, WeatherGlobals};
+    use super::*;
+    use crate::rules::Rules;
+    use rera21_sim::battle::Battle;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn simultaneous_powers_and_protections_keep_early_and_late_targets() {
+        let mut powers = Powers::default();
+        for id in 1..=513 {
+            powers.set_warped(id, 120);
+            powers.add_iron(IronCurtainEffect::new(1, id as i32, 0));
+        }
+        let views = powers.views().unwrap();
+        assert_eq!(views.len(), 513);
+        for id in 1..=513 {
+            assert_eq!(views[id as usize - 1].x, id as i32);
+            assert!(powers.is_warped(id, 119));
+            assert!(!powers.is_warped(id, 120));
+        }
+        powers.clear_warped(1);
+        assert!(powers.allows_hit(1, 100));
+        assert!(!powers.allows_hit(2, 100));
+    }
+
+    #[test]
+    fn shields_notify_each_caster_at_the_authored_lead_time_once() {
+        use rera21_sim::battle::{CombatVisualKind, PowerPhase};
+        let mut powers = Powers::default();
+        let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
+        battle.set_campaign(true);
+        let rules = Rules::new(&BTreeMap::new());
+        let mut globals = PowerGlobals::default();
+        globals.strike.force_frames = 500;
+        globals.strike.force_fade = 75;
+        globals.strike.force_blackout = 1000;
+        for side in [0, 1] {
+            powers.shield_timers(0, side, 1, 1, &globals.strike);
+        }
+        assert_eq!(powers.blackout_pending, [(0, 1000), (1, 1000)]);
+        let mut meta = HashMap::new();
+        let mut next = 10;
+        for tick in 1..=426 {
+            battle.tick();
+            powers.tick(
+                &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next),
+                &globals,
+                &HashMap::new(),
+                &Flights::default(),
+            );
+            let mut voices = battle.combat_visuals().iter().filter_map(|e| {
+                (e.kind == CombatVisualKind::Power(PowerPhase::ShieldFading)).then_some(e.side)
+            });
+            if tick == 425 {
+                assert_eq!(voices.next(), Some(0));
+                assert_eq!(voices.next(), Some(1));
+            }
+            assert_eq!(voices.next(), None);
+        }
+    }
+
+    #[test]
+    fn dominator_outranks_manifesting_storm() {
+        let weather = WeatherGlobals::read(&[
+            ("LightningDeferment".into(), "0".into()),
+            ("LightningStormDuration".into(), "40".into()),
+        ]);
+        let mut powers = Powers::default();
+        powers.add_storm(LightningEffect::new(1, 3, 3, &weather), 1);
+        let blocked = vec![false; 16];
+        let mut battle = Battle::new(4, 4, vec![], blocked);
+        let rules = Rules::new(&BTreeMap::new());
+        let globals = PowerGlobals {
+            weather,
+            ..PowerGlobals::default()
+        };
+        let mut meta = HashMap::new();
+        let mut next_id = 10u32;
+        // First tick: deferment 0 → manifest.
+        powers.tick(
+            &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
+            &globals,
+            &HashMap::new(),
+            &Flights::default(),
+        );
+        assert!(matches!(powers.sky_overlay(), SkyOverlay::Storm));
+        powers.add_dominator(PsychicDominatorEffect::new(0, 1, 1));
+        assert!(matches!(
+            powers.sky_overlay(),
+            SkyOverlay::Dominator { fading: false, .. }
+        ));
+    }
 }

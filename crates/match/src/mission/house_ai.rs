@@ -926,7 +926,7 @@ impl HouseAi {
     }
 
     fn side_matches(&self, side_index: i32, country_side: u8) -> bool {
-        if side_index < 1 || side_index > 3 {
+        if !(1..=3).contains(&side_index) {
             return true;
         }
         country_side as i32 == side_index - 1
@@ -1095,9 +1095,7 @@ fn parse_trigger(
     }
     let owner = {
         let o = fields[2].trim();
-        if o.is_empty() || is_none(o) {
-            "<ALL>".to_string()
-        } else if o.eq_ignore_ascii_case("<all>") {
+        if o.is_empty() || is_none(o) || o.eq_ignore_ascii_case("<all>") {
             "<ALL>".to_string()
         } else {
             normalize(o)
@@ -1168,7 +1166,7 @@ fn parse_trigger(
 fn parse_weight(raw: &str) -> Option<u32> {
     let n = raw.trim().parse::<f64>().ok()?;
     let lower = i64::MIN as f64;
-    (lower..-lower).contains(&n).then(|| n as i64 as u32)
+    (lower..-lower).contains(&n).then_some(n as i64 as u32)
 }
 
 fn parse_scalar(raw: &str) -> Option<f64> {
@@ -1187,9 +1185,9 @@ fn read_i32_le_hex(hex: &str, byte_offset: usize) -> Option<i32> {
         return None;
     }
     let mut bytes = [0u8; 4];
-    for i in 0..4 {
+    for (i, byte) in bytes.iter_mut().enumerate() {
         let s = start + i * 2;
-        bytes[i] = u8::from_str_radix(&hex[s..s + 2], 16).ok()?;
+        *byte = u8::from_str_radix(&hex[s..s + 2], 16).ok()?;
     }
     Some(i32::from_le_bytes(bytes))
 }

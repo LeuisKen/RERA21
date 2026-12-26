@@ -81,7 +81,7 @@ fn collect_anchors(
             .wrapping_mul(0x1000_0000_01b3)
             .wrapping_add(unit.id as u64)
             .wrapping_add((unit.x as u64).wrapping_mul(0x1_0003))
-            .wrapping_add((unit.y as u64).wrapping_mul(0x1_0000_03))
+            .wrapping_add((unit.y as u64).wrapping_mul(0x100_0003))
             .wrapping_add((unit.hp.max(0) as u64) << 8)
             .wrapping_add(u64::from(unit.kind));
         if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
@@ -503,10 +503,7 @@ mod tests {
     #[test]
     fn layout_key_change_invalidates_miss_gate_immediately() {
         // Terrain-sealed yard: adjacency exists but no free pad.
-        let mut blocked = open_map(8, 8);
-        for i in 0..(8 * 8) {
-            blocked[i] = true;
-        }
+        let mut blocked = vec![true; 8 * 8];
         for dy in 0..2 {
             for dx in 0..2 {
                 blocked[((2 + dy) * 8 + (2 + dx)) as usize] = false;

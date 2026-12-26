@@ -816,14 +816,12 @@ impl Wings {
                         }
                         // No remote docking or replacement of a living aircraft.
                         // Keep an active route intact while the pad remains still.
-                        if carrier.flight_level == 0
+                        let needs_order = carrier.flight_level == 0
                             && (slot.return_to != host_pos
-                                || (refresh && battle.order_idle(craft_id)))
-                        {
-                            if battle.sortie_land(craft_id, hx, hy) {
-                                slot.return_to = host_pos;
-                                slot.last_refresh = tick;
-                            }
+                                || (refresh && battle.order_idle(craft_id)));
+                        if needs_order && battle.sortie_land(craft_id, hx, hy) {
+                            slot.return_to = host_pos;
+                            slot.last_refresh = tick;
                         }
                     }
                 }
@@ -1459,7 +1457,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1604,7 +1602,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 2, 3);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             // A still outbound (has ammo, target live) so it does not dock this tick.
             assert!(air_push(
                 carrier,
@@ -1715,7 +1713,7 @@ mod tests {
         // Empty hangar (no Ready) must drop the shared reload clock.
         {
             let c = wings.carriers.get_mut(&1).unwrap();
-            c.hangar.truncate(0);
+            c.hangar.clear();
             c.regen_left = vec![5, 2];
         }
         wings.tick(&mut battle, None, &mut meta, &mut next_id);
@@ -1813,7 +1811,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1847,7 +1845,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1904,7 +1902,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1949,7 +1947,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {

@@ -141,7 +141,7 @@ impl Flight {
             let magnitude = ((square >> drop_bits) << drop_bits).isqrt();
             let next = (magnitude >> 16) + u64::from(acceleration);
             self.speed =
-                ((u64::from(self.speed) * next << 16) / magnitude).min(u64::from(LIMIT)) as u32;
+                (((u64::from(self.speed) * next) << 16) / magnitude).min(u64::from(LIMIT)) as u32;
         }
         self.z = self.z.saturating_add(direction * (self.speed >> 16) as i32);
         self.age += 1;

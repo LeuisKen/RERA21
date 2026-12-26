@@ -709,9 +709,7 @@ impl Teams {
 
     /// Rebuild dense active counts from live groups (call once per recruit pass).
     pub(super) fn rebuild_active_counts(&mut self) {
-        for c in &mut self.active_by_team {
-            *c = 0;
-        }
+        self.active_by_team.fill(0);
         for g in self.groups.values() {
             if g.done {
                 continue;
@@ -7157,7 +7155,7 @@ mod tests {
             "vacancies must hold WaitUntilFullyLoaded"
         );
         assert!(
-            locals.get(&3).is_none(),
+            !locals.contains_key(&3),
             "must not advance while seats remain"
         );
         // Fill the carrier; next tick must continue.
@@ -7188,7 +7186,7 @@ mod tests {
             !teams2.groups.contains_key(&g2),
             "member disappearance must end WaitingFull, not spin"
         );
-        assert!(locals2.get(&3).is_none());
+        assert!(!locals2.contains_key(&3));
     }
 
     #[test]
@@ -7459,7 +7457,7 @@ mod tests {
             if locals.contains_key(&9) {
                 break;
             }
-            let _ = battle.script_stop(SIDE_ENEMY, &[1]);
+            battle.script_stop(SIDE_ENEMY, &[1]);
             fx.tick = battle.tick_count();
             teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
             battle.tick();
