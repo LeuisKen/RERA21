@@ -22,7 +22,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto,
 };
 
-use crate::art::{Art, Playback, SpritePose, UnitAction};
+use crate::art::{Art, DoorPose, Playback, SpritePose, StructurePose, UnitAction};
 use crate::canvas::{Canvas, Image};
 use crate::decor::{Decks, Decor};
 use crate::fog::Fog;
@@ -1529,13 +1529,18 @@ fn unit_sprite<'a>(
             && let Some((_, elapsed)) = door::unit_factory_delivery(session, unit)
         {
             let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
-            if let Some(age) = door::door_age(roof, elapsed) {
-                let time = (Playback::of(tick, unit.id), age);
+            if let Some(elapsed) = door::door_age(roof, elapsed) {
+                let clock = Playback::of(tick, unit.id);
+                let door = DoorPose {
+                    elapsed,
+                    damaged,
+                    roof,
+                };
                 if art
-                    .factory_door(lib, type_id, owner, damaged, time, true, roof)
+                    .factory_door(lib, type_id, owner, clock, door, true)
                     .is_some()
                 {
-                    return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
+                    return art.factory_door(lib, type_id, owner, clock, door, true);
                 }
             }
         }
@@ -1546,30 +1551,32 @@ fn unit_sprite<'a>(
             type_id,
             owner,
             Playback::of(tick, unit.id),
-            buildup,
-            damaged,
-            delivery,
-            pose.occupied,
-            session
-                .and_then(|s| s.turret_pose(unit.id))
-                .map(|(yaw, age)| (unit.id, yaw, age)),
-            session.and_then(|s| s.prism_head(unit.id)),
-            session.and_then(|s| {
-                let facility = s.facility_pose(unit.id)?;
-                let delta = match facility {
-                    rera21_match::battle::FacilityPose::Berth {
-                        departing: Some(id),
-                        ..
-                    } => {
-                        let vehicle = crate::input::pose_by_id(poses, id)?;
-                        let (w, h) = s.structure_size(unit.id)?;
-                        let (cx, cy) = crate::input::building_art_center(pose, w, h);
-                        (vehicle.x - cx, vehicle.y - cy)
-                    }
-                    _ => (0, 0),
-                };
-                Some((facility, delta))
-            }),
+            StructurePose {
+                buildup,
+                damaged,
+                occupied: pose.occupied,
+                delivery,
+                mount: session
+                    .and_then(|s| s.turret_pose(unit.id))
+                    .map(|(yaw, age)| (unit.id, yaw, age)),
+                head: session.and_then(|s| s.prism_head(unit.id)),
+                facility: session.and_then(|s| {
+                    let facility = s.facility_pose(unit.id)?;
+                    let delta = match facility {
+                        rera21_match::battle::FacilityPose::Berth {
+                            departing: Some(id),
+                            ..
+                        } => {
+                            let vehicle = crate::input::pose_by_id(poses, id)?;
+                            let (w, h) = s.structure_size(unit.id)?;
+                            let (cx, cy) = crate::input::building_art_center(pose, w, h);
+                            (vehicle.x - cx, vehicle.y - cy)
+                        }
+                        _ => (0, 0),
+                    };
+                    Some((facility, delta))
+                }),
+            },
         );
     }
     let type_id = uniform.map_or(type_id, |form| form.type_id);

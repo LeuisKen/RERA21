@@ -2,7 +2,7 @@
 
 mod building;
 pub(crate) use building::depth::{Profile as StructureDepth, load_relief};
-pub(crate) use building::{Playback, SavedAttachments};
+pub(crate) use building::{DoorPose, Playback, SavedAttachments, StructurePose};
 mod effects;
 pub(crate) use effects::hidden::Cover;
 pub(crate) use effects::{Attachment, Fuse, LossArt, death_name};

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use rera21_match::battle::{BattleSession, UnitDto};
 
-use crate::art::{Art, Playback};
+use crate::art::{Art, DoorPose, Playback};
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::motion::Pose;
@@ -128,12 +128,17 @@ pub(super) fn plan_factory_door(
         return;
     };
     let damaged = art.building_damaged(ctx.unit.hp, unit_hp_max(ctx.unit));
-    let time = (Playback::of(ctx.tick, ctx.unit.id), elapsed);
+    let clock = Playback::of(ctx.tick, ctx.unit.id);
+    let door = DoorPose {
+        elapsed,
+        damaged,
+        roof,
+    };
     let owner = art.unit_owner(Some(ctx.session), ctx.unit);
     // Short-lived probe — borrow ends before maps are updated.
     // Either layer missing → Art returns None for both; fall back to body sprite.
     if art
-        .factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
+        .factory_door(lib, ctx.type_id, owner, clock, door, false)
         .is_none()
     {
         return;
@@ -201,12 +206,16 @@ pub(super) fn blit_factory_door_sandwich(
         ..
     } = *ctx.view;
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
-    let time = (Playback::of(tick, ctx.factory.id), ctx.plan.elapsed);
+    let clock = Playback::of(tick, ctx.factory.id);
     let owner = art.unit_owner(session, ctx.factory);
     let roof = session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));
+    let door = DoorPose {
+        elapsed: ctx.plan.elapsed,
+        damaged,
+        roof,
+    };
 
-    let Some((under, uox, uoy)) =
-        art.factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
+    let Some((under, uox, uoy)) = art.factory_door(lib, ctx.type_id, owner, clock, door, false)
     else {
         return false;
     };
@@ -257,8 +266,7 @@ pub(super) fn blit_factory_door_sandwich(
         }
     }
 
-    let Some((front, fox, foy)) =
-        art.factory_door(lib, ctx.type_id, owner, damaged, time, true, roof)
+    let Some((front, fox, foy)) = art.factory_door(lib, ctx.type_id, owner, clock, door, true)
     else {
         // Under already painted; contract says both-or-neither after probe, but if
         // front vanishes mid-frame leave under and treat as handled (no double body).
