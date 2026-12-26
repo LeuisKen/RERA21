@@ -85,6 +85,8 @@ struct WeaponDef {
 
 #[derive(Clone, Debug)]
 struct Charge {
+    /// The mission house that owns the granting building.
+    house: Option<u32>,
     order: u64,
     remaining: u32,
     ready: bool,
@@ -107,6 +109,13 @@ pub(crate) struct TeamSuperGate {
     pub present: bool,
     pub ready: bool,
     pub nearly: bool,
+}
+
+/// A power that a side holds in this step.
+#[derive(Clone, Copy)]
+struct Grant {
+    key: (u8, usize),
+    house: Option<u32>,
 }
 
 struct Housing {
@@ -171,7 +180,7 @@ pub(crate) struct Support {
     /// Catalog index of ChronoWarp (post-click), if any.
     chrono_warp_idx: Option<usize>,
     /// Sorted distinct grants, reused across ticks in side and catalog order.
-    sync_granted: Vec<(u8, usize)>,
+    sync_granted: Vec<Grant>,
     /// General.AIMinorSuperReadyPercent (0..=1 millipercent as 0..=1000). Default 120.
     minor_super_ready_1000: u32,
     /// CombatDamage.IronCurtainDuration ticks for script fallback clocks.
@@ -181,6 +190,8 @@ pub(crate) struct Support {
 /// Public tactical clocks. A hidden ability never exposes its cooldown.
 pub struct TacticalClock<'a> {
     pub side: u8,
+    /// The mission house whose color the line takes.
+    pub house: Option<u32>,
     pub order: u64,
     pub weapon: Option<&'a str>,
     pub remaining: u32,
@@ -195,14 +206,18 @@ impl super::BattleSession {
                 && charge.remaining == support.full_total(side, idx)) {
                 return None;
             }
-            Some(TacticalClock { side, order: charge.order, weapon: Some(&def.key),
+            Some(TacticalClock { side, house: charge.house, order: charge.order, weapon: Some(&def.key),
                 remaining: charge.remaining })
         });
         let outages = std::iter::once((SIDE_PLAYER, self.factory.blackout_frames()))
             .chain(self.opponents.iter().map(|o| (o.side(), o.blackout_frames())))
             .filter(|&(_, remaining)| remaining > 0)
             .map(|(side, remaining)| TacticalClock {
-                side, order: u64::MAX, weapon: None, remaining,
+                side,
+                house: None,
+                order: u64::MAX,
+                weapon: None,
+                remaining,
             });
         powers.chain(outages)
     }
@@ -510,7 +525,11 @@ impl Support {
             if battle.is_controlled(unit.id) {
                 continue;
             }
-            self.sync_granted.extend(indices.iter().map(|&idx| (unit.side, idx)));
+            let house = battle.mission_house(unit.id);
+            self.sync_granted.extend(indices.iter().map(|&idx| Grant {
+                key: (unit.side, idx),
+                house,
+            }));
             if let Some((idx, Some(limit))) = primary {
                 let key = (unit.side, idx);
                 let shell = self.housings.entry(unit.id).or_insert_with(|| Housing {
@@ -528,13 +547,25 @@ impl Support {
         std::mem::swap(&mut self.live_hosts, &mut self.completed_hosts);
         self.initialized = true;
         self.housings.retain(|_, shell| shell.present);
-        self.sync_granted.extend(self.gifts.keys().copied());
-        self.sync_granted.sort_unstable();
-        self.sync_granted.dedup();
+        self.sync_granted
+            .extend(self.gifts.keys().map(|&key| Grant {
+                key,
+                house: None,
+            }));
+        // Houses of one side share the charge. It follows the first one with a
+        // building.
+        self.sync_granted
+            .sort_unstable_by_key(|grant| (grant.key, grant.house.is_none(), grant.house));
+        self.sync_granted.dedup_by_key(|grant| grant.key);
         let granted = &self.sync_granted;
-        self.owned.retain(|key, _| granted.binary_search(key).is_ok());
+        self.owned
+            .retain(|key, _| granted.binary_search_by_key(key, |grant| grant.key).is_ok());
 
-        for &(side, idx) in granted {
+        for &Grant {
+            key: (side, idx),
+            house,
+        } in granted
+        {
             let side_powered = powered(side);
             if idx >= self.catalog.len() {
                 continue;
@@ -544,10 +575,14 @@ impl Support {
             let key = (side, idx);
             let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
             match self.owned.get_mut(&key) {
-                Some(charge) => apply_power(charge, is_powered, side_powered),
+                Some(charge) => {
+                    charge.house = house;
+                    apply_power(charge, is_powered, side_powered);
+                }
                 None => {
                     self.grant_order += 1;
                     let mut charge = Charge {
+                        house,
                         order: self.grant_order,
                         remaining: if gift_ready { 0 } else { total },
                         ready: gift_ready,
@@ -748,6 +783,7 @@ impl Support {
                 self.owned.insert(
                     key,
                     Charge {
+                        house: None,
                         order: self.grant_order,
                         remaining: if one_time { 0 } else { total },
                         ready: one_time,

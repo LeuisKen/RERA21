@@ -37,6 +37,14 @@ impl Owner {
     }
 }
 
+/// Colours of a campaign house, by its slot.
+#[derive(Clone, Copy)]
+pub(super) struct HousePaint {
+    paint: Paint,
+    /// Unshaded colour for text, if the rules give a valid one.
+    text: Option<[u8; 3]>,
+}
+
 /// Map-defined colours need not have a matching multiplayer slot.
 #[derive(Clone, Copy)]
 pub(super) struct LocalHouse {
@@ -119,13 +127,27 @@ impl Art {
             if self.campaign_paints.len() <= slot {
                 self.campaign_paints.resize(slot + 1, None);
             }
-            self.campaign_paints[slot] = Some(Paint(idx));
+            self.campaign_paints[slot] = Some(HousePaint {
+                paint: Paint(idx),
+                text: message_rgb(hsv),
+            });
         }
     }
 
     pub(crate) fn owner_for_slot(&self, side: u8, slot: Option<u32>) -> Owner {
-        let campaign = slot.and_then(|s| self.campaign_paints.get(s as usize)).copied().flatten();
+        let campaign = slot
+            .and_then(|s| self.house_paint(s))
+            .map(|house| house.paint);
         Owner { side, campaign }
+    }
+
+    fn house_paint(&self, slot: u32) -> Option<HousePaint> {
+        self.campaign_paints.get(slot as usize).copied().flatten()
+    }
+
+    /// Text in the colour of one campaign house, whatever side it is on.
+    pub(crate) fn house_text(&self, slot: u32) -> Option<[u8; 3]> {
+        self.house_paint(slot)?.text
     }
 
     pub(crate) fn unit_owner(&self, session: Option<&BattleSession>, unit: &UnitDto) -> Owner {
@@ -383,6 +405,8 @@ mod tests {
         let map = Ini::parse(b"[Basic]\nPlayer=Guest\n[Guest]\nCountry=B\n").unwrap();
         art.bind_house_palettes(&map, |name| (name == "Guest").then_some(3));
         let house = art.owner_for_slot(0, Some(3)).campaign.unwrap();
+        assert_eq!(art.house_text(3), message_rgb("104,241,195"));
+        assert_eq!(art.house_text(0), None);
         assert_eq!(art.paint(0), house);
         assert_eq!(art.house_palettes[house.0].colors[16], [53, 191, 115]);
         assert_eq!(art.beam_house_rgb(0), super::super::house_light("104,241,195").unwrap());
