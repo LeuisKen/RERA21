@@ -56,7 +56,10 @@ pub(super) fn draw_charges(
             ..Default::default()
         };
         let body = session.render_body_yaw32(source).unwrap_or_default();
-        let [dx, dy, z] = gun.offset(session.turret_yaw32(source).unwrap_or(body), body);
+        let yaw = session.turret_yaw32(source).unwrap_or(body);
+        let Some([dx, dy, z]) = session.mount_offset(source, gun, yaw, body) else {
+            continue;
+        };
         let (x, y) = crate::art::beam_world3_to_iso(dx.into(), z.into(), dy.into());
         super::beams::draw_field(c, (start.x+x, start.y+y), (end.x, end.y), color, elapsed);
     }

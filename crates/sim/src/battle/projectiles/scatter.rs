@@ -38,7 +38,7 @@ impl Battle {
             };
             let range = u32::try_from(weapon.range_256).ok().filter(|&r| r != 0)?;
             let base = self.missile_target(Some(ai), 0, 0);
-            let offset = rules.mount.offset(bearings.0, bearings.1);
+            let offset = self.mount_offset(ai, rules.mount, bearings.0, bearings.1);
             let origin = core::array::from_fn(|i| base[i].saturating_add(offset[i]));
             let draws = &mut self.scenario_rng;
             let radial = draws.range(0..=limit);

@@ -32,6 +32,8 @@ pub use guidance::MissileSample;
 pub use arc::GunMount;
 mod reflections;
 mod scatter;
+mod tilt;
+pub use tilt::slope_change;
 // ImpactProfile lives in public `combat` so callers need no battle.rs re-export.
 
 use super::{
@@ -1074,7 +1076,7 @@ impl Battle {
         let flight = if ballistic {
             let (flight, step) = if let Some(position) = scattered {
                 let base = self.missile_target(Some(ai), 0, 0);
-                let offset = ballistics.mount.offset(yaw32, hull_yaw32);
+                let offset = self.mount_offset(ai, ballistics.mount, yaw32, hull_yaw32);
                 let delta = |i: usize| i64::from(position[i]) - i64::from(base[i]) - i64::from(offset[i]);
                 arc::solve(delta(0), delta(1), delta(2), i64::from(ballistics.gravity))
             } else if let Some(ti) = ti && !impact.inaccurate && collision != ImpactCollision::Wall
@@ -1156,12 +1158,13 @@ impl Battle {
         } else {
             None
         };
-        if ((rider.is_some() || occupied || ballistics.particle_stream)
+        if ((rider.is_some() || occupied || ballistics.particle_stream || self.body_tilted(ai))
             && self.shot_buf[index].effect.projectile_position.is_none())
             || (!delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0)
         {
             // Invisible rounds have no in-flight sample. Their muzzle flashes
-            // and sparks still need the launch socket of this particular shot.
+            // and sparks still need the launch socket of this particular shot,
+            // and only the simulation knows how the body leaned at release.
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
             self.shot_buf[index].effect.projectile_position = Some(position);
         }
