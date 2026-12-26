@@ -134,6 +134,30 @@ impl Image {
         }
     }
 
+    /// Remove the pixels of an attachment that lie behind the relief of its own
+    /// structure. `dx` and `dy` lead from the body to the attachment.
+    pub(crate) fn hide_behind(&mut self, body: &Image, (dx, dy): (i32, i32), adjust: i32) {
+        let (Some(relief), Some(bottom)) = (&body.relief, self.shp_bottom) else {
+            return;
+        };
+        let base = relief.base(0, 0, 0);
+        let upright = Upright::new(dy + bottom, crate::art::SHP_BODY_BIAS - adjust, 0);
+        for (row, line) in (dy..).zip(self.pixels.chunks_exact_mut(self.w * 4)) {
+            let Some(span) = relief.spans.get(row as usize) else {
+                continue;
+            };
+            let depth = upright.at(row) - base;
+            let first = span.first.max(dx);
+            for col in first..(span.first + span.len).min(dx + self.w as i32) {
+                let sample = relief.samples[span.start + (col - span.first) as usize];
+                let alpha = &mut line[4 * (col - dx) as usize + 3];
+                if sample != CLEAR && *alpha > SHADOW_A && depth >= i32::from(sample) {
+                    *alpha = 0;
+                }
+            }
+        }
+    }
+
     /// Record the top material while the composite is still private. Layers
     /// with no animation profile restore ordinary structure depth.
     pub(crate) fn cache_layer_depth(
@@ -919,6 +943,31 @@ mod tests {
         let c = draw(true);
         assert_ne!(shaded(&c, 127), WALL);
         assert_eq!(shaded(&c, 130), half);
+    }
+
+    #[test]
+    fn an_attachment_shows_only_in_front_of_its_own_body() {
+        // The third column of the body is a hole.
+        let mut body = Image::new(4, 1, BODY.repeat(4));
+        body.pixels[11] = 0;
+        body.cache_relief(0, None, |x, _| [-4, -9, 0, -20][x as usize]);
+        let visible = |adjust| {
+            let mut glow = Image::new(5, 1, WALL.repeat(5));
+            glow.pixels[4..8].copy_from_slice(&[0, 0, 0, SHADOW_A]);
+            glow.shp_bottom = Some(1);
+            glow.hide_behind(&body, (0, 0), adjust);
+            [0, 1, 2, 3, 4].map(|x| glow.pixels[4 * x + 3])
+        };
+        // Its shadow stays, and nothing hides it over the hole or beside the body.
+        assert_eq!(visible(0), [255, SHADOW_A, 255, 0, 255]);
+        assert_eq!(visible(3), [0, SHADOW_A, 255, 0, 255]);
+        assert_eq!(visible(-24), [255, SHADOW_A, 255, 255, 255]);
+
+        // A taller sheet reaches above the body by its first row.
+        let mut tall = Image::new(1, 2, WALL.repeat(2));
+        tall.shp_bottom = Some(2);
+        tall.hide_behind(&body, (3, -1), 0);
+        assert_eq!([tall.pixels[3], tall.pixels[7]], [255, 0]);
     }
 
     #[test]

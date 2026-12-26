@@ -1182,6 +1182,16 @@ fn composite_structure(mut parts: Vec<LayerBlit>, art: &Art, plan: &BuildingPlan
         return composite_layers(parts);
     }
     order_attachments(&mut parts[1..]);
+    let (ox, oy) = (parts[0].ox, parts[0].oy);
+    let mut body = parts[0].image.clone();
+    plan.depth
+        .bake_image(&mut body, (ox, oy), art.building_relief.as_ref(), false);
+    for layer in &mut parts[1..] {
+        if let Some(place) = layer.animation {
+            let offset = (layer.ox - ox, layer.oy - oy);
+            layer.image.hide_behind(&body, offset, place.z_adjust);
+        }
+    }
     let mut sprite = merge_layers(&parts);
     plan.depth.bake(&mut sprite, art.building_relief.as_ref(), false);
     let offset = |p: &LayerBlit| (p.ox - sprite.ox, p.oy - sprite.oy);
