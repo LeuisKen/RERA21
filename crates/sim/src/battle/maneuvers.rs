@@ -392,6 +392,11 @@ impl Battle {
         }
     }
 
+    /// Send one unit off a foundation, whoever controls it.
+    pub(super) fn clear_site_member(&mut self, side: u8, id: u32) {
+        self.scatter_team_member(side, id, &mut |b, count| b.next_ai_choice(0..=count - 1));
+    }
+
     fn scatter_team_member(
         &mut self,
         side: u8,

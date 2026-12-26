@@ -77,6 +77,15 @@ impl Battle {
     }
 }
 
+/// What a house finds on the ground it picked for a finished building.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiteAnswer {
+    Open,
+    /// Only allied mobile units stand there, and they are on their way out.
+    Busy,
+    Shut,
+}
+
 /// Reserved multi-cell footprint for a living kind-2 unit (anchor = unit.x/y).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct StructureFootprint {
@@ -119,6 +128,42 @@ impl Battle {
         self.can_place_rect((x, y, w, h), ignore, false, SiteUse::Construction)
     }
 
+    /// Look at a foundation again right before a building goes up on it. Allied
+    /// mobile units are told to leave, and the house can ask again later.
+    pub fn ask_for_site(&mut self, side: u8, x: i32, y: i32, w: i32, h: i32) -> SiteAnswer {
+        if self.can_build(x, y, w, h) {
+            return SiteAnswer::Open;
+        }
+        if !self.rect_extent_ok(x, y, w, h) {
+            return SiteAnswer::Shut;
+        }
+        let stays = |u: &Unit| u.kind == KIND_BASE || !self.allied(side, u.side);
+        let free = |(cx, cy)| {
+            self.foundation_cell(cx, cy, false, SiteUse::Construction)
+                && !self.cell_held_where(cx, cy, stays)
+        };
+        if !(y..y + h).all(|cy| (x..x + w).all(|cx| free((cx, cy)))) {
+            return SiteAnswer::Shut;
+        }
+        let parked: Vec<(u32, u8)> = self
+            .units
+            .iter()
+            .zip(&self.agents)
+            .filter(|(u, a)| {
+                u.hp > 0
+                    && a.mobility != MOBILITY_FLY
+                    && (x..x + w).contains(&u.x)
+                    && (y..y + h).contains(&u.y)
+                    && !matches!(a.order, Order::Move { x, y } if (x, y) != (u.x, u.y))
+            })
+            .map(|(u, _)| (u.id, u.side))
+            .collect();
+        for (id, owner) in parked {
+            self.clear_site_member(owner, id);
+        }
+        SiteAnswer::Busy
+    }
+
     /// Whether a `w×h` water footprint with inclusive origin `(x,y)` is free.
     /// Requires explicit surfaces: every cell water and non-void, plus clear ground occupancy.
     /// Honours the playable mask when bound.
@@ -153,6 +198,21 @@ impl Battle {
             }
         }
         None
+    }
+
+    /// Open water for a dock of a computer house, one clear cell wider than the
+    /// foundation on two sides. The search goes ring by ring from `(x, y)`, and
+    /// the frame selects among the first cells of the nearest ring.
+    pub fn dock_site(&self, x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32)> {
+        const RINGS: i32 = 32;
+        const CHOICES: usize = 24;
+        (0..RINGS).find_map(|radius| {
+            let mut open = launch_ring(x, y, radius)
+                .filter(|&(tx, ty)| self.can_place_water(tx, ty, w + 2, h + 2))
+                .take(CHOICES);
+            let count = open.clone().count();
+            (count != 0).then(|| open.nth(self.tick.saturating_sub(1) as usize % count))?
+        })
     }
 
     /// Initial naval rendezvous is the centre of a clear five-cell-wide
@@ -1171,12 +1231,13 @@ impl Battle {
         self.water[i] && !self.voids[i] && !self.blocked[i]
     }
 
-    /// True when a living ground unit or reserved footprint other than `ignore_id` covers the cell.
-    /// Air (`MOBILITY_FLY`) units share the cell with buildings and never block placement/morph.
-    pub(super) fn structure_on_cell(&self, x: i32, y: i32) -> bool {
+    /// Whether the footprint of a living building covers the cell.
+    pub fn structure_on_cell(&self, x: i32, y: i32) -> bool {
         self.cell_held_where(x, y, |u| u.kind == KIND_BASE)
     }
 
+    /// True when a living ground unit or reserved footprint other than `ignore_id` covers the cell.
+    /// Air (`MOBILITY_FLY`) units share the cell with buildings and never block placement/morph.
     fn cell_held_by_other(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
         self.cell_held_where(x, y, |unit| Some(unit.id) != ignore_id)
     }
@@ -1302,6 +1363,45 @@ mod tests {
             ],
             open_map(10, 10),
         )
+    }
+
+    #[test]
+    fn a_dock_goes_to_the_nearest_open_water_of_its_size() {
+        let mut water = open_map(20, 20);
+        for (x, y, w, h) in [(6, 2, 3, 3), (10, 6, 6, 6)] {
+            for i in 0..w * h {
+                water[((y + i / w) * 20 + x + i % w) as usize] = true;
+            }
+        }
+        let mut b = Battle::new(20, 20, Vec::new(), open_map(20, 20));
+        assert_eq!(b.dock_site(2, 2, 2, 2), None, "no water at all");
+        b.set_surfaces(water, open_map(20, 20));
+        // The near pond has no room for the foundation and its clear border.
+        assert_eq!(b.dock_site(2, 2, 2, 2), Some((10, 6)));
+        assert_eq!(b.dock_site(2, 2, 1, 1), Some((6, 2)));
+    }
+
+    #[test]
+    fn a_reserved_site_is_open_busy_or_shut() {
+        let mut b = base_duel();
+        assert_eq!(b.ask_for_site(SIDE_ENEMY, 4, 4, 2, 2), SiteAnswer::Open);
+        assert_eq!(b.ask_for_site(SIDE_ENEMY, 6, 6, 2, 2), SiteAnswer::Shut);
+        assert_eq!(b.ask_for_site(SIDE_ENEMY, 9, 4, 2, 2), SiteAnswer::Shut);
+        assert!(b.reinforce(u(3, SIDE_ENEMY, KIND_INFANTRY, 5, 5)));
+        assert!(b.order_idle(3));
+        assert_eq!(b.ask_for_site(SIDE_ENEMY, 4, 4, 2, 2), SiteAnswer::Busy);
+        // The unit was told to step aside, and is not told twice.
+        let order = b.agents[2].order;
+        assert!(matches!(order, Order::Move { .. }), "{order:?}");
+        assert_eq!(b.ask_for_site(SIDE_ENEMY, 4, 4, 2, 2), SiteAnswer::Busy);
+        assert_eq!(b.agents[2].order, order);
+        assert_eq!(
+            b.ask_for_site(SIDE_PLAYER, 4, 4, 2, 2),
+            SiteAnswer::Shut,
+            "hostile unit"
+        );
+        b.set_mineral_present(4, 4, true);
+        assert_eq!(b.ask_for_site(SIDE_ENEMY, 4, 4, 2, 2), SiteAnswer::Shut);
     }
 
     #[test]

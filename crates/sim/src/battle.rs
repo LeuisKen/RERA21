@@ -84,7 +84,7 @@ mod sorties;
 mod stance;
 mod structures;
 mod buildable;
-pub use structures::BaseRefresh;
+pub use structures::{BaseRefresh, SiteAnswer};
 mod targeting;
 mod tasks;
 mod transport;

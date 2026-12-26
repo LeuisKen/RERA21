@@ -76,7 +76,8 @@ const WAVE_INF: u32 = DEFAULT_ASSAULT_INF;
 const WAVE_VEH: u32 = DEFAULT_ASSAULT_VEH;
 #[derive(Clone)]
 struct Job {
-    defense: Option<DefenseChoice>,
+    /// Build-plan slot this product was started for.
+    slot: Option<usize>,
     type_id: String,
     producer: Option<u32>,
     factory_slot: usize,
@@ -111,7 +112,9 @@ pub(super) struct Opponent {
     air_slots: Vec<u16>,
     owned: Vec<String>,
     build_plan: plan::BuildPlan,
-    water_sites: sites::WaterSites,
+    area: sites::BaseArea,
+    /// A finished shipyard found no water within reach.
+    inland: bool,
     prices: super::factory::PriceBook,
     /// Where recruits are posted. It changes only with the buildings.
     base: Option<rera21_sim::battle::HomeBase>,
@@ -553,6 +556,9 @@ impl Opponent {
         self.expanding.clear();
         self.power_out = 0;
         self.power_drain = 0;
+        if let Some(plan) = &rules.ai_plan {
+            self.area.sync(b, rules, plan, meta, self.side);
+        }
         let mut yard_faction = None;
         for unit in b.units() {
             if unit.side != self.side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
@@ -565,7 +571,7 @@ impl Opponent {
             }
             if let Some(techno) = rules.get(tid) {
                 if rules.ai_plan.is_some() {
-                    self.build_plan.note(techno.index);
+                    self.build_plan.note_at(techno.index, unit.x, unit.y);
                 }
                 if b.buildup(unit.id).is_some() {
                     self.expanding.push(tid.clone());
@@ -636,9 +642,12 @@ impl Opponent {
 
     /// Check the production requirements before spending or selling anything.
     fn production_slot(&self, rules: &Rules, techno: &Techno) -> Option<(usize, u32)> {
-        if !legal_produce_with(&self.kit, techno)
-            || !rules.available_to_country(techno, self.country.as_deref())
-        {
+        let legal = if techno.kind == KIND_BUILDING && rules.ai_plan.is_some() {
+            self.plans(techno)
+        } else {
+            legal_produce_with(&self.kit, techno)
+        };
+        if !legal || !rules.available_to_country(techno, self.country.as_deref()) {
             return None;
         }
         let slot = product_primary_slot(rules, techno)?;
@@ -695,7 +704,7 @@ impl Opponent {
             price
         };
         *self.product_slot(rules, slot) = Some(Job {
-            defense: None,
+            slot: None,
             factory_slot: slot,
             type_id: techno.id.clone(),
             producer: None,
@@ -795,20 +804,24 @@ impl Opponent {
             return;
         };
         let (x, y) = if techno.water_bound {
-            let Some(site) = self.water_sites.find(b, rules, meta, techno, self.side) else {
-                self.refund_job();
+            let Some(site) = self.claim_dock(b, rules, meta, techno) else {
+                return;
+            };
+            site
+        } else if let Some(plan) = &rules.ai_plan {
+            let Some(site) = self.claim_site(b, plan, techno) else {
                 return;
             };
             site
         } else {
-            let policy = rules.ai_plan.as_ref().map(|plan| sites::Spacing {
-                center: self.threat.base_cell(),
-                gap: plan.spacing,
-                extra: plan.extra_border(techno.index),
-                defense: job.defense,
-            });
             let Some(site) = sites::find_site(
-                b, meta, w, h, self.side, self.ai_clock, &mut self.site_miss, policy.map(|p| (rules, p)),
+                b,
+                meta,
+                w,
+                h,
+                self.side,
+                self.ai_clock,
+                &mut self.site_miss,
             ) else {
                 return;
             };
@@ -817,10 +830,13 @@ impl Opponent {
         if let Some(wall) = rules.wall_material(techno) {
             if b.build_wall(wall, self.side, x, y) {
                 b.score_production(self.side, techno.kind);
+                self.fill_slot(true);
                 self.job = None;
                 self.low_power_skip = false;
                 self.note_production_exit(b, rules, true);
                 self.refresh(b, rules, meta);
+            } else if rules.ai_plan.is_some() {
+                self.give_up_site(true);
             }
             return;
         }
@@ -864,6 +880,7 @@ impl Opponent {
         b.score_production(self.side, techno.kind);
         *next_id = next_id.saturating_add(1);
         self.remember_plan_id(id);
+        self.fill_slot(false);
         self.job = None;
         self.low_power_skip = false;
         self.note_free_unit(b, rules, meta, next_id, id);
@@ -982,6 +999,12 @@ impl Opponent {
         self.threat
             .base_cell()
             .or_else(|| threat::base_center(b, self.side))
+    }
+
+    /// Centre of the build plan: the yard this house put up last. It stays
+    /// where it is when the yard is lost.
+    fn base_focus(&self, b: &Battle) -> Option<(i32, i32)> {
+        self.area.center().or_else(|| self.own_base_cell(b))
     }
 
     #[cfg(test)]
@@ -1210,7 +1233,7 @@ impl Opponent {
         if !self.has_factory(rules, FACTORY_BUILDING) {
             return None;
         }
-        let center = self.own_base_cell(b)?;
+        let center = self.base_focus(b)?;
         let enemy = self.threat.enemy();
         let mut force = [0i32; 3];
         if let Some(peer) = enemy {
@@ -1281,7 +1304,7 @@ impl Opponent {
             let values = plan.defense(techno.index);
             if values.iter().all(|&v| v <= 0)
                 || !self.admits_building(rules, plan, techno)
-                || !legal_produce_with(&self.kit, techno)
+                || !self.plans(techno)
                 || !self.prerequisites_met(rules, techno)
                 || !rules.meets_stolen_tech(techno, self.stolen_mask)
                 || !self.within_build_limit(rules, techno)
