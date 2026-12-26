@@ -203,7 +203,7 @@ impl Battle {
 
     /// Socket of unit `i` relative to its body, in map axes. Rounds, scatter,
     /// beams and muzzle flashes all start here.
-    pub fn mount_offset(&self, i: usize, mount: GunMount, yaw: u16, hull: u16) -> [i32; 3] {
+    pub(super) fn mount_offset(&self, i: usize, mount: GunMount, yaw: u16, hull: u16) -> [i32; 3] {
         self.tilted_mount(i, mount, yaw, hull)
             .unwrap_or_else(|| mount.offset(yaw, hull))
     }

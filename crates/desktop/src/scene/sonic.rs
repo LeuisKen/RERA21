@@ -1,11 +1,13 @@
 //! Screen-space refraction inside a travelling band projected from the world.
 //! Draw before solid decks and hulls. Alpha, the red channel and fog are
 //! independent of the blue-green gain applied to the refracted sample.
-use super::{Canvas, Fog, VIEW_H, VIEW_W, world_to_screen};
+use super::waves::{Band, Point, Rings, neighbour};
+use super::{Canvas, Fog, world_to_screen};
 use crate::motion::project_leptons;
 use rera21_match::battle::SonicSpan;
+use std::sync::LazyLock;
 
-type Point = (i32, i32);
+static RINGS: LazyLock<Rings> = LazyLock::new(|| Rings::new(0.125, 12));
 
 fn project(cam: Point, at: [f64; 3]) -> Point {
     world_to_screen(cam, project_leptons(at[0], at[1], at[2]))
@@ -62,73 +64,29 @@ fn refract(c: &mut Canvas, cam: Point, fog: &Fog, span: SonicSpan) {
     let dir = (delta[0] / distance, delta[1] / distance);
     let [l, m, r] = section(a, delta, dir, span.front, cam);
     let [p, q, s] = section(a, delta, dir, span.tail, cam);
-    let vertices = [l, m, r, s, q, p];
     let start = project(cam, a);
-    let end = project(cam, b);
-    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
-    let octant = |x: i32, y: i32| {
-        if f64::from(x.abs()) < f64::from(y.abs()) * (std::f64::consts::SQRT_2 - 1.0) {
-            0
-        } else {
-            x.signum()
-        }
+    let band = Band {
+        corners: &[l, m, r, s, q, p],
+        centre: start,
+        rings: &RINGS,
+        phase: 100 - i32::from(span.age),
+        step: neighbour(start, project(cam, b)),
     };
-    let (sx, sy) = (octant(dx, dy), octant(dy, dx));
-    let sample = (sy * c.w as i32 + sx) * 4;
-    let y0 = vertices.iter().map(|p| p.1).min().unwrap().max(3);
-    let y1 = vertices
-        .iter()
-        .map(|p| p.1)
-        .max()
-        .unwrap()
-        .min(VIEW_H.min(c.h as i32) - 3);
-    let limit = VIEW_W.min(c.w as i32) - 3;
-    // Walk towards the source of each tap to avoid feeding tinted
-    // pixels back into the next sample. Only the band is rasterised.
-    for row in y0..y1 {
-        let y = if sy < 0 { y1 - 1 - (row - y0) } else { row };
-        let mut cuts = [0; 6];
-        let mut n = 0;
-        let mut prev = p;
-        for cur in vertices {
-            if (cur.1 > y) != (prev.1 > y) {
-                cuts[n] = prev.0 + (y - prev.1) * (cur.0 - prev.0) / (cur.1 - prev.1);
-                n += 1;
-            }
-            prev = cur;
-        }
-        cuts[..n].sort_unstable();
-        for pair in cuts[..n].chunks_exact(2) {
-            let (x0, x1) = (pair[0].max(3), pair[1].min(limit));
-            for col in x0..x1 {
-                let x = if sx < 0 { x1 - 1 - (col - x0) } else { col };
-                let radius = ((x - start.0).pow(2) + (y - start.1).pow(2)).isqrt();
-                let phase = (radius + 100 - i32::from(span.age)) as f32 * 0.125;
-                let amplitude = ((phase.sin() * 12.0 + 0.49) as i32).abs();
-                let shift = match amplitude {
-                    0..=1 => 0,
-                    2..=6 => 1,
-                    7..=9 => 2,
-                    _ => 3,
-                };
-                let at = (y * c.w as i32 + x) * 4;
-                if shift != 0 && fog.opaque_at(x + shift * sx, y + shift * sy) {
-                    continue;
-                }
-                let src = (at + shift * sample) as usize;
-                let at = at as usize;
-                let gain = 110 + amplitude * 8;
-                let tint = |v: u8| (i32::from(v) * (256 + gain) / 256).min(255) as u8;
-                c.pixels[at] = c.pixels[src];
-                c.pixels[at + 1] = tint(c.pixels[src + 1]);
-                c.pixels[at + 2] = tint(c.pixels[src + 2]);
-            }
-        }
-    }
+    band.draw(
+        c,
+        fog,
+        |_, _, _| {},
+        |[r, g, b], strength| {
+            let gain = 366 + i32::from(strength) * 8;
+            let tint = |v: u8| (i32::from(v) * gain / 256).min(255) as u8;
+            [r, tint(g), tint(b)]
+        },
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{VIEW_H, VIEW_W};
     use super::*;
 
     #[test]

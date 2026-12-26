@@ -94,7 +94,7 @@ pub use opening::{
 };
 pub use settlement::{ExitKind, LifeEvent};
 pub use rera21_sim::map::terrain::{TerrainObject, ramp_rise};
-pub use rera21_sim::battle::{Ballistics, SonicSpan};
+pub use rera21_sim::battle::{Ballistics, FieldSpan, SonicSpan};
 pub use rera21_sim::battle::{PowerupKind, PowerPhase, BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, slope_change, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
 pub use rera21_sim::time::random::Random;
@@ -1396,18 +1396,6 @@ impl BattleSession {
         self.vehicle_attitude(id).map(|pose| (pose.mount, pose.contacts))
     }
 
-    /// Socket of a visible unit relative to its body, in map axes. The body
-    /// tilts with the ground below it, also between two shots of a held beam.
-    pub fn mount_offset(&self, id: u32, mount: GunMount, yaw: u16, hull: u16) -> Option<[i32; 3]> {
-        let battle = self.battle.as_ref()?;
-        let i = battle
-            .units()
-            .binary_search_by_key(&id, |unit| unit.id)
-            .ok()?;
-        unit_visible(&battle.units()[i], self.vision.as_ref(), battle)
-            .then(|| battle.mount_offset(i, mount, yaw, hull))
-    }
-
     pub fn vehicle_attitude(&self, id: u32) -> Option<VehicleAttitude> {
         let battle = self.battle.as_ref()?;
         let i = battle.units().binary_search_by_key(&id, |unit| unit.id).ok()?;
@@ -1478,6 +1466,11 @@ impl BattleSession {
 
     pub fn sonic_waves(&self) -> impl Iterator<Item = (u32, u32, SonicSpan)> + '_ {
         self.battle.iter().flat_map(|b| b.sonic_waves())
+    }
+
+    /// Fields are cut off by the shroud, not by the visibility of their ends.
+    pub fn magnetic_fields(&self) -> impl Iterator<Item = (u32, u32, FieldSpan)> + '_ {
+        self.battle.iter().flat_map(|b| b.magnetic_fields())
     }
 
     pub fn attack_slot(&self, id: u32, request: &Request) -> Option<u8> {
@@ -1761,12 +1754,6 @@ impl BattleSession {
 
     pub fn visible_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
         self.visible_control_markers().filter_map(|(source, target, age)| Some((source?, target, age)))
-    }
-
-    pub fn visible_magnets(&self) -> impl Iterator<Item = (u32, u32, u8, [u8; 3], u32)> + '_ {
-        self.battle.iter().flat_map(move |b| b.magnetic_links().filter(move |&(owner, target, ..)| {
-            self.visible_body(owner).is_some() && self.visible_body(target).is_some()
-        }))
     }
 
     pub fn visible_drains(&self) -> impl Iterator<Item = (u32, u32)> + '_ {

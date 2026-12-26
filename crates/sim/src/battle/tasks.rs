@@ -102,6 +102,7 @@ impl Battle {
         self.abilities_on_combat_wounds();
         // Turret step then body TurnTask step in one pass (see turn_turrets).
         self.turn_turrets();
+        self.advance_fields();
         self.target_watch_ready = false;
         self.settle_field();
         self.tick_order_queues();

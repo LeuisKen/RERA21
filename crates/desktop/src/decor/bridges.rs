@@ -366,6 +366,27 @@ impl<'a> Decks<'a> {
         result
     }
 
+    /// Mark the columns of one row where a deck is level with the plane at
+    /// height `lift` or above it. A vehicle in front of the deck leaves no
+    /// hole in it.
+    pub(crate) fn cover_plane(&self, row: i32, first: i32, lift: i32, hidden: &mut [bool]) {
+        let end = first + hidden.len() as i32;
+        for deck in self.pending.iter().filter(|deck| deck.lift >= lift) {
+            let body = deck.body;
+            let rows = deck.y..deck.y + body.h as i32;
+            let (left, right) = (first.max(deck.x), end.min(deck.x + body.w as i32));
+            if !rows.contains(&row) || left >= right {
+                continue;
+            }
+            let start = (row - deck.y) as usize * body.w + (left - deck.x) as usize;
+            let pixels = &body.pixels[start * 4..(start + (right - left) as usize) * 4];
+            let hidden = hidden[(left - first) as usize..].iter_mut();
+            for (hide, pixel) in hidden.zip(pixels.chunks_exact(4)) {
+                *hide |= pixel[3] != 0;
+            }
+        }
+    }
+
     /// Interleave deck pixels with the ground pass. True means an opaque
     /// section obscured the previous candidate under the pointer.
     pub(crate) fn paint_before(
@@ -536,5 +557,40 @@ mod tests {
         assert!(!decks.is_empty());
         assert!(decks.paint_before(&mut c, 110, Some((4, 0))));
         assert!(decks.is_empty());
+    }
+
+    #[test]
+    fn a_deck_covers_its_own_level_and_everything_below_it() {
+        let mut body = Image::new(4, 3, [9, 9, 9, 255].repeat(12));
+        body.pixels[4 * 4 + 3] = 0;
+        let mut decks = Decks::default();
+        // Four levels up, that is 60 pixels.
+        decks.push(&body, 10, 20, 90, 4, None);
+        let covered = |decks: &Decks<'_>, row, first, lift| {
+            let mut hidden = [false; 6];
+            decks.cover_plane(row, first, lift, &mut hidden);
+            hidden
+        };
+        for painted in [false, true] {
+            if painted {
+                decks.paint_before(&mut Canvas::new(), i32::MAX, None);
+            }
+            let whole = [false, true, true, true, true, false];
+            assert_eq!(covered(&decks, 20, 9, 60), whole);
+            assert_eq!(covered(&decks, 20, 9, 0), whole);
+            assert_eq!(covered(&decks, 20, 9, 61), [false; 6]);
+            // The second row starts with a hole.
+            assert_eq!(
+                covered(&decks, 21, 9, 60),
+                [false, false, true, true, true, false]
+            );
+            assert_eq!(
+                covered(&decks, 22, 12, 60),
+                [true, true, false, false, false, false]
+            );
+            for row in [19, 23] {
+                assert_eq!(covered(&decks, row, 9, 60), [false; 6]);
+            }
+        }
     }
 }

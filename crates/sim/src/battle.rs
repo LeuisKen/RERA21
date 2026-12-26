@@ -118,7 +118,7 @@ pub use garrison::{FacilityCue, GarrisonCue, Quarters};
 pub use transport::GunnerMode;
 pub use gattling::{SpinProfile, SpinStage};
 pub use jumpjet::{InfantryFall, JumpjetProfile, WreckPose};
-pub use projectiles::{CrashPayload, SonicSpan};
+pub use projectiles::{CrashPayload, FieldSpan, SonicSpan};
 pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
 pub use motion::loco::{
     ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,

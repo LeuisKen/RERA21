@@ -21,6 +21,8 @@ pub use fragments::{FragmentEffect, FragmentSample};
 pub use animation::ImpactTiming;
 mod arc;
 mod guidance;
+mod magnetic;
+pub use magnetic::FieldSpan;
 mod rocket;
 mod sonic;
 pub use sonic::SonicSpan;
@@ -184,6 +186,8 @@ pub struct Ballistics {
     pub sonic_damage: Option<i32>,
     /// The shot opens a spark, flame or rail stream at the muzzle.
     pub particle_stream: bool,
+    /// The shot opens a magnetic field that lasts as long as the order.
+    pub magnetic: bool,
     pub acceleration_q8: u16,
     /// Fire-tracer RGB when the bound weapon slot has `IsRadBeam`; else `None`.
     pub beam: Option<[u8; 3]>,
@@ -282,6 +286,7 @@ pub(super) struct Projectiles {
     flights: Vec<Flight>,
     landings: Vec<boarding::Landing>,
     waves: Vec<sonic::Wave>,
+    fields: Vec<magnetic::Field>,
     wave_rounds: Vec<sonic::Companion>,
     racks: BTreeMap<u32, rocket::Rack>,
     rockets: rocket::Rockets,
@@ -1272,6 +1277,9 @@ impl Battle {
                 self.start_boarding(ai, to_id);
             }
             self.projectiles.flights.push(record);
+        }
+        if ballistics.magnetic {
+            self.open_field(from_id, to_id, cell);
         }
         // This animation follows the round in object order. Its removal can
         // postpone the first visit of a later round, even with no image.

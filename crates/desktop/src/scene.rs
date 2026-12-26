@@ -5,8 +5,10 @@
 mod beams;
 mod door;
 mod groups;
+mod magnetic;
 mod ranges;
 mod sonic;
+mod waves;
 pub(crate) use ranges::RangeClock;
 mod hazards;
 
@@ -229,7 +231,7 @@ pub fn draw(
         }
     }
     let markers = draw_units(
-        c, lib, art, &snap, input, poses, drawn, session, land, cam, decor, &mut decks,
+        c, lib, art, &snap, input, poses, drawn, session, land, cam, fog, decor, &mut decks,
     );
     // Alpha sprites composite after the objects that receive their light.
     decor.draw_alpha_layer(c, land, cam, session);
@@ -314,6 +316,10 @@ impl<'a> Snapshot<'a> {
     }
 }
 
+/// Height above the ground at which an object leaves the ground layer: two
+/// levels. Magnetic fields cover everything below it.
+const AIR_LAYER: u32 = 2 * 104;
+
 /// Pair poses with this snapshot before sorting. The motion sampler normally
 /// emits units in snapshot order, but may omit dead or missing tracks.
 fn visible_order<'a>(
@@ -346,7 +352,11 @@ fn visible_order<'a>(
     let first_above = order.len();
     above.sort_by_key(|(pose, unit)| {
         let flying = unit.air_height > 0;
-        (flying, depth_key(pose, !flying && unit.sortie))
+        (
+            flying,
+            unit.air_height >= AIR_LAYER,
+            depth_key(pose, !flying && unit.sortie),
+        )
     });
     order.extend(above);
     (order, first_above)
@@ -426,6 +436,7 @@ fn draw_units<'a>(
     session: Option<&BattleSession>,
     land: &Terrain,
     cam: (i32, i32),
+    fog: &Fog,
     decor: &Decor,
     decks: &mut Decks<'_>,
 ) -> UnitMarkers<'a> {
@@ -558,6 +569,16 @@ fn draw_units<'a>(
         hover.surface = land.pointer_cell(wx, wy, session);
     }
     let mut air_pending = true;
+    let paint_fields = |c: &mut Canvas, walls: &crate::canvas::depth::Walls, decks: &Decks<'_>| {
+        if let Some(session) = session {
+            let cover = |row, first, lift, hidden: &mut [bool]| {
+                walls.cover_plane(row, first, lift, hidden);
+                decks.cover_plane(row, first, lift, hidden);
+            };
+            magnetic::draw(c, cam, fog, session.magnetic_fields(), cover);
+        }
+    };
+    let mut fields_pending = true;
     for (index, &(pose, unit)) in order.iter().enumerate() {
         let key = (index >= first_above, pose.y, pose.x);
         while let Some(((upper, y, x), form)) = terrain.next_if(|(k, _)| unit.air_height != 0 || *k <= key) {
@@ -577,6 +598,10 @@ fn draw_units<'a>(
         if air_pending && unit.air_height != 0 {
             art.paint_air_impacts(c, cam, snap.tick, light);
             air_pending = false;
+        }
+        if fields_pending && unit.air_height >= AIR_LAYER {
+            paint_fields(c, &walls, decks);
+            fields_pending = false;
         }
         let mut flash = pose.flash_q8;
         let descending = unit.air_height != 0 && session.is_some_and(|s| s.parachuting(unit.id));
@@ -830,6 +855,9 @@ fn draw_units<'a>(
     art.paint_debris(c, lib, cam, true);
     art.paint_behind_wrecks(c, land, cam, snap.tick, light, &walls, decks.scroll_y);
     paint_wrecks(c, lib, art, session, cam, snap.tick, light, Some((&walls, decks.scroll_y)));
+    if fields_pending {
+        paint_fields(c, &walls, decks);
+    }
     markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
@@ -2687,6 +2715,25 @@ mod tests {
         let (order, first_above) = visible_order(&poses, &units, &art, |u| u.id == 2);
         assert_eq!(first_above, 2);
         assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_lifted_vehicle_stays_below_the_air_layer_for_two_levels() {
+        let art = Art::bare_beams_host();
+        let mut units = [1, 2, 3].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "X"));
+        units[0].air_height = AIR_LAYER;
+        units[1].air_height = AIR_LAYER - 1;
+        let poses = [
+            pick_pose(1, 20, 20),
+            pick_pose(2, 20, 90),
+            pick_pose(3, 20, 60),
+        ];
+        let (order, first_above) = visible_order(&poses, &units, &art, |_| false);
+        assert_eq!(first_above, 1);
+        assert_eq!(
+            order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
     }
 
     #[test]

@@ -596,6 +596,50 @@ impl Walls {
         false
     }
 
+    /// Mark the columns of one row where the ground or a structure rises
+    /// above the level plane at height `lift`.
+    pub(crate) fn cover_plane(&self, row: i32, first: i32, lift: i32, hidden: &mut [bool]) {
+        if hidden.is_empty() {
+            return;
+        }
+        if let Some(surface) = &self.surface {
+            surface.visit(
+                (hidden.len(), 1),
+                (first, row),
+                lift,
+                |_, start, samples| {
+                    for (hide, &sample) in hidden[start..].iter_mut().zip(samples) {
+                        *hide |= Surface::raised(sample, lift);
+                    }
+                },
+            );
+        }
+        let plane = -row - lift - 2;
+        let end = first + hidden.len() as i32;
+        for column in band(first)..=band(end - 1) {
+            for &idx in &self.bands[column] {
+                let wall = &self.painted[idx];
+                if band(wall.x.max(first)) != column {
+                    continue;
+                }
+                let Some(span) = wall.relief.spans.get((row - wall.y) as usize) else {
+                    continue;
+                };
+                let origin = wall.x + span.first;
+                let (left, right) = (first.max(origin), end.min(origin + span.len));
+                if left >= right {
+                    continue;
+                }
+                let near = wall.depth_base(self.scroll);
+                let start = span.start + (left - origin) as usize;
+                let samples = &wall.relief.samples[start..start + (right - left) as usize];
+                for (hide, &sample) in hidden[(left - first) as usize..].iter_mut().zip(samples) {
+                    *hide |= sample != CLEAR && near + i32::from(sample) <= plane;
+                }
+            }
+        }
+    }
+
     pub(crate) fn register(&mut self, img: &Image, (x, y): (i32, i32), lift: i32) {
         if let Some(relief) = &img.relief {
             for strip in &mut self.bands[band(x)..=band(x + img.w as i32 - 1)] {

@@ -554,15 +554,13 @@ impl Battle {
         }
     }
 
-    /// Only an energized field carries a beam. Falling objects no longer have a source.
-    pub fn magnetic_links(&self) -> impl Iterator<Item = (u32, u32, u8, [u8; 3], u32)> + '_ {
-        self.control.status.magnets.iter().filter_map(|row| {
-            if row.dropping { return None; }
-            let source = self.index_of(row.attacker)?;
-            let (slot, color) = self.agents[source].ballistics.iter().enumerate()
-                .find_map(|(slot, gun)| Some((slot as u8, gun.beam?)))?;
-            Some((row.attacker, row.victim, slot, color, self.tick.saturating_sub(row.attached)))
-        })
+    /// A vehicle on its way down no longer hangs on its emitter.
+    pub(in crate::battle) fn magnet_released(&self, attacker: u32, victim: u32) -> bool {
+        self.control
+            .status
+            .magnets
+            .iter()
+            .any(|row| row.dropping && (row.attacker, row.victim) == (attacker, victim))
     }
 
     /// Cell-targeted vertical weapons stop at the outer edge of their
@@ -889,7 +887,7 @@ impl Battle {
         true
     }
 
-    pub(super) fn status_magnetic_acquire(
+    pub(in crate::battle) fn status_magnetic_acquire(
         &mut self,
         ai: usize,
         ti: usize,
