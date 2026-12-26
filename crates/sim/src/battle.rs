@@ -40,6 +40,8 @@ mod gattling;
 mod bridge_path;
 mod ground_path;
 pub use ground_path::{CellEdit, TerrainEdit};
+mod home_base;
+pub use home_base::{BaseSite, HomeBase, mean_cell};
 mod idle;
 mod infantry_fire;
 mod infantry_scatter;
@@ -996,8 +998,8 @@ pub struct Battle {
     flow: flow::Field,
     /// Skirmish seat / team tables (see [`diplomacy::Diplomacy`]).
     diplomacy: diplomacy::Diplomacy,
-    /// Camera metadata. Never read by orders, pathfinding or the scenario RNG.
-    base_refresh: Option<BaseRefresh>,
+    /// The last change to the buildings of each house, until its owner takes it.
+    base_refreshes: Vec<(u8, BaseRefresh)>,
     /// Scratch for rules-ground 8-neighbor steps (see [`ground_path`]).
     ground_path: ground_path::Scratch,
     /// Per-cell ground height (tile.z), row-major. Empty = height checks off.
@@ -1144,7 +1146,7 @@ impl Battle {
             control: control::Control::default(),
             flow: flow::Field::default(),
             diplomacy: diplomacy::Diplomacy::default(),
-            base_refresh: None,
+            base_refreshes: Vec::new(),
             ground_path: ground_path::Scratch::default(),
             ground_levels: Vec::new(),
             playable: Vec::new(),
@@ -2143,6 +2145,7 @@ impl Battle {
                 let (dx, dy) = if waypoint { (x, y) } else { self.dests[n] };
                 // script_move / ai_move: braced units undeploy on a valid move order.
                 self.leave_stance(i);
+                self.interrupt_watch(i);
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
@@ -2199,6 +2202,7 @@ impl Battle {
             let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
                 turret::cancel_body_turning(&mut self.agents[i].body);
+                self.interrupt_watch(i);
                 self.assign_explicit_attack(i, target);
             }
         }
@@ -2247,6 +2251,13 @@ impl Battle {
             Some(i) => matches!(self.agents[i].order, Order::Idle),
             None => false,
         }
+    }
+
+    /// Whether a computer house can give the unit a task. A guard on its way
+    /// to a post has none.
+    pub fn free_for_task(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.agents[i].order == Order::Idle || self.walking_to_post(i))
     }
 
     /// A demolition approach is still an attack command for a mixed squad.
@@ -2329,10 +2340,10 @@ impl Battle {
             self.run_tick_tasks(explored, apply);
             // A refresh inside the object pass belongs to the frame being
             // processed. Orders between passes use the completed step count.
-            if let Some(refresh) = &mut self.base_refresh
-                && refresh.tick == self.tick
-            {
-                refresh.tick = frame;
+            for (_, refresh) in &mut self.base_refreshes {
+                if refresh.tick == self.tick {
+                    refresh.tick = frame;
+                }
             }
         }
     }
@@ -3399,8 +3410,8 @@ impl Battle {
         for i in 0..self.units.len() {
             if self.units[i].hp <= 0 {
                 let id = self.units[i].id;
-                if self.units[i].kind == KIND_BASE && self.units[i].side == SIDE_PLAYER {
-                    self.note_base_refresh(None);
+                if self.units[i].kind == KIND_BASE {
+                    self.note_base_refresh(self.units[i].side, None);
                 }
                 self.detach_deployment(i);
                 self.forget_unit_systems(id);

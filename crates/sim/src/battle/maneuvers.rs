@@ -69,14 +69,22 @@ impl Battle {
             && !agent.hunting
             && agent.garrison_target.is_none()
             && agent.engineer_target.is_none()
-            && matches!(agent.order, Order::Idle)
-            && agent.maneuver == Maneuver::None
+            && ((agent.order == Order::Idle && agent.maneuver == Maneuver::None)
+                || self.walking_to_post(i))
             && !self.in_factory_exit(i)
             && self.unit_mobile(i)
             && self.has_weapon(i)
             && (agent.special.capacity == 0 || self.control_can_auto_acquire(i))
             && (!self.is_deployed(id) || self.can_pack_for_mission(i)))
         .then_some(i)
+    }
+
+    /// An area guard on its way to its post follows no order of its own.
+    pub(super) fn walking_to_post(&self, i: usize) -> bool {
+        let agent = &self.agents[i];
+        matches!(agent.order, Order::Move { .. })
+            && agent.maneuver == Maneuver::GuardMove
+            && self.is_area_watch(i)
     }
 
     /// A recruited weapon without passive acquisition needs a specific order.
@@ -159,6 +167,7 @@ impl Battle {
                 self.leave_stance(i);
             }
             self.clear_maneuver(i);
+            self.interrupt_watch(i);
             let agent = &mut self.agents[i];
             agent.order = Order::Move { x, y };
             agent.maneuver = Maneuver::Advance { x, y };
@@ -260,6 +269,12 @@ impl Battle {
         if !self.player_command_ids_ok(ids) {
             return;
         }
+        let clear: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| !self.leaving_producer(id))
+            .collect();
+        let ids = &clear[..];
         self.cancel_boarding(ids);
         self.cancel_capture(ids);
         for &id in ids {

@@ -1308,7 +1308,7 @@ impl Battle {
             TerrainGrid::island_at(self.ground_path.islands.active(), width, anchor.0, anchor.1, false)
         });
         let frame = self.tick.saturating_sub(1);
-        self.nearby_ground_for(anchor, &wheel, true, frame, |cell, x, y| {
+        self.nearby_ground_for(anchor, &wheel, true, 1, frame, |cell, x, y| {
             // A drive-through bib is still part of a building at placement.
             if self.apron_cells.contains_key(&cell) {
                 return None;

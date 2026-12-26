@@ -245,15 +245,27 @@ impl Battle {
         }
     }
 
+    /// Guard the area around `post`, starting with the way there.
+    pub(in crate::battle) fn scenario_area_guard_at(&mut self, id: u32, post: (i32, i32)) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY
+        {
+            self.watch_area(i, post, self.tick.saturating_add(1));
+        }
+    }
+
     pub(super) fn begin_area_watch(&mut self, i: usize, visit: u32) {
-        let post = (self.units[i].x, self.units[i].y);
+        self.watch_area(i, (self.units[i].x, self.units[i].y), visit);
+    }
+
+    fn watch_area(&mut self, i: usize, post: (i32, i32), visit: u32) {
         let a = &mut self.agents[i];
         a.ground_guard = Some(GroundGuard {
             watch: Watch::Area(post),
             ..GroundGuard::new(self.area_guard_ticks)
         });
         a.scan.visit = visit;
-        self.set_sentry_post(i, true);
+        self.set_sentry_post(i, Some(post));
     }
 
     pub(in crate::battle) fn is_area_watch(&self, i: usize) -> bool {
@@ -277,14 +289,14 @@ impl Battle {
         if a.ground_guard.is_none_or(|guard| guard.watch != watch) {
             a.ground_guard = Some(GroundGuard { watch, ..GroundGuard::new(rate) });
             a.scan.visit = self.tick.saturating_add(1);
-            self.set_sentry_post(i, false);
+            self.set_sentry_post(i, None);
         }
     }
 
     pub(in crate::battle) fn leave_sentry_post(&mut self, i: usize) {
         if let Some(guard) = &mut self.agents[i].ground_guard && guard.watch != Watch::Local {
             *guard = GroundGuard::new(self.infantry_guard_ticks.unwrap_or(guard.rate));
-            self.set_sentry_post(i, false);
+            self.set_sentry_post(i, None);
         }
     }
 

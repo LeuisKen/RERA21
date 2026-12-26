@@ -725,8 +725,8 @@ pub(super) fn default_rally_for(
     if is_aircraft_factory(factory_t) {
         return Some((fx.saturating_add(w / 2), fy.saturating_add(h / 2)));
     }
-    // Infantry factories use the barracks exterior rally (south / SE of exit), not the
-    // war-factory door-east default — that lands units behind the pad or through walls.
+    // A barracks points at its tagged exit, which lies in front of an Allied or
+    // Soviet one and beside a Yuri one.
     if eq_id(&factory_t.factory, FACTORY_INFANTRY) {
         let door = rules.barracks_door(factory_t.index);
         let (dx, dy) = door.exits.into_iter().flatten().next().unwrap_or((0, h));
