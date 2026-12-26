@@ -46,6 +46,8 @@ pub(super) struct SiteOut<'a> {
     pub types: &'a mut BTreeMap<String, String>,
     pub foundations: &'a mut BTreeMap<String, [i32; 2]>,
     pub facings: &'a mut HashMap<u32, u8>,
+    /// Ground under buildings that are never shown.
+    pub hidden: Option<&'a mut Vec<[i32; 2]>>,
     pub placements: Option<&'a mut crate::campaign::PlacementOrder>,
     pub owners: Option<&'a mut BTreeMap<String, String>>,
     pub object_tags: Option<&'a mut BTreeMap<String, String>>,
@@ -74,6 +76,7 @@ pub(super) fn adopt_campaign_sites(
             types: &mut req.types,
             foundations: &mut req.foundations,
             facings,
+            hidden: Some(&mut req.hidden_cells),
             placements: Some(order),
             owners: Some(&mut req.owners),
             object_tags: Some(&mut req.object_tags),
@@ -120,6 +123,9 @@ pub(super) fn adopt_neutral_sites(
         }
     }
 
+    if let Some(hidden) = out.hidden.as_deref_mut() {
+        hidden.clear();
+    }
     // Map file order only — do not sort by cell or split classes for id order.
     let rows = collect_structure_rows(map);
     for row in &rows {
@@ -129,16 +135,21 @@ pub(super) fn adopt_neutral_sites(
         if !building_types.contains(&row.type_id.to_ascii_lowercase()) {
             continue;
         }
-        // Classify against live rules (map overlay may clear occupy / capturable).
-        if classify_site(rules, &row.type_id).is_none() {
+        let (fw, fh) = site_foundation(rules, &row.type_id);
+        if !valid_foundation_axes(fw, fh) {
             continue;
         }
         if is_excluded_light(rules, &row.type_id) {
+            // The post has no entity, but nothing can be built over it.
+            if let Some(hidden) = out.hidden.as_deref_mut() {
+                for dy in 0..fh {
+                    hidden.extend((0..fw).map(|dx| [row.rx + dx, row.ry + dy]));
+                }
+            }
             continue;
         }
-
-        let (fw, fh) = site_foundation(rules, &row.type_id);
-        if !valid_foundation_axes(fw, fh) {
+        // Classify against live rules (map overlay may clear occupy / capturable).
+        if classify_site(rules, &row.type_id).is_none() {
             continue;
         }
 
@@ -815,6 +826,7 @@ mod tests {
             types,
             foundations,
             facings,
+            hidden: None,
             placements: None,
             owners: Some(owners),
             object_tags: Some(object_tags),
@@ -865,6 +877,34 @@ Player=Local
         assert_eq!(req.map_health.get(&5), Some(&128));
         assert_eq!(req.owners["4"], "Special");
         assert_eq!(req.owners["5"], "Neutral");
+    }
+
+    #[test]
+    fn a_hidden_post_has_no_entity_but_keeps_its_ground() {
+        let map = Ini::parse(
+            b"[Basic]\nPlayer=Local\n[Infantry]\n0=Local,SCOUT,256,36,36,1,Guard,0,None,0,-1,0,1,0\n\
+[Structures]\n0=Neutral,POST,256,31,33,0,None\n1=Neutral,DEPOT,256,34,33,0,None\n",
+        )
+        .unwrap();
+        let mut rules = rules_with(&[
+            ("POST", &[("Foundation", "1x2"), ("InvisibleInGame", "yes")]),
+            ("DEPOT", &[("Foundation", "1x1"), ("Capturable", "yes")]),
+        ]);
+        rules.insert("InfantryTypes".into(), vec![("0".into(), "SCOUT".into())]);
+        let mut req = rera21_match::battle::StartRequest {
+            width: HARNESS_W,
+            height: HARNESS_H,
+            rules: Some(rules),
+            ..Default::default()
+        };
+        let mut land = harness_land();
+        let (mut facings, mut order) = crate::campaign::populate(&mut req, &map, &land).unwrap();
+        for _ in 0..2 {
+            adopt_campaign_sites(&mut req, &mut land, &map, &mut facings, &mut order);
+        }
+        assert_eq!(req.units.len(), 2);
+        assert_eq!(req.types["2"], "DEPOT");
+        assert_eq!(req.hidden_cells, [[31, 33], [31, 34]]);
     }
 
     #[test]
