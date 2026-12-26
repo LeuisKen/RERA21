@@ -293,7 +293,7 @@ fn online(session: &BattleSession, id: u32, supply: Supply) -> Option<bool> {
         Supply::Constant => Some(true),
         Supply::Switched => session.structure_switched_on(id),
         Supply::Commissioned | Supply::Grid => {
-            session.building_operational(id, supply == Supply::Commissioned)
+            session.structure_supplied(id, supply == Supply::Commissioned)
         }
     }
 }
@@ -543,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_head_starts_over_without_touching_other_layers() {
+    fn a_replaced_head_restarts_both_active_layers_but_not_the_idle_one() {
         let (_root, lib, mut art) = yard();
         let plan = art.building_plan(&lib, "POLE").unwrap();
         let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);

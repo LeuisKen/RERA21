@@ -200,18 +200,21 @@ impl Battle {
         Some(rows[i].1 >= 0)
     }
 
+    /// A drained building cannot fire or work, whatever its supply.
+    pub(super) fn weapon_powered(&self, ui: usize) -> bool {
+        self.supplied(ui)
+            && (self.units[ui].kind != KIND_BASE || !self.is_drain_victim(self.units[ui].id))
+    }
+
     /// Both the scenario switch and insufficient grid output can be bypassed by
     /// a charged tower. Power follows the current owner on capture or release.
-    pub(super) fn weapon_powered(&self, ui: usize) -> bool {
+    pub(super) fn supplied(&self, ui: usize) -> bool {
         if ui >= self.units.len() || ui >= self.agents.len() || self.offline_at(ui) {
             return false;
         }
         let u = self.units[ui];
         if u.kind != KIND_BASE {
             return true;
-        }
-        if self.is_drain_victim(u.id) {
-            return false;
         }
         if let Some(row) = self.abilities.rows.get(ui) {
             if row.overpower.has_chargers_to_power_on() {

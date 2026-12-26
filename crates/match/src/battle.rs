@@ -1826,7 +1826,20 @@ impl BattleSession {
     pub fn building_operational(&self, id: u32, needs_engineer: bool) -> Option<bool> {
         let battle = self.visible_body(id)?;
         let working = battle.building_operational(id, needs_engineer)?;
-        Some(working && self.sale_animation(id).is_none() && !self.packing.iter().any(|p| p.id == id))
+        Some(working && !self.folding(id))
+    }
+
+    /// Supply of the animations attached to a visible structure. A Floating
+    /// Disc stops the work of its victim but not these animations.
+    pub fn structure_supplied(&self, id: u32, needs_engineer: bool) -> Option<bool> {
+        let supplied = self
+            .visible_body(id)?
+            .building_supplied(id, needs_engineer)?;
+        Some(supplied && !self.folding(id))
+    }
+
+    fn folding(&self, id: u32) -> bool {
+        self.sale_animation(id).is_some() || self.packing.iter().any(|p| p.id == id)
     }
 
     /// In-progress kind-2 buildup `(elapsed, total)` sim ticks, if any.
@@ -16052,8 +16065,11 @@ mod tests {
         assert_eq!(session.building_operational(1, false), Some(false));
         session.battle.as_mut().unwrap().set_control_power(true);
         assert_eq!(session.building_operational(1, false), Some(true));
+        assert_eq!(session.structure_supplied(1, false), Some(true));
         assert!(session.battle.as_mut().unwrap().set_building_turned_on(1, false));
         assert_eq!(session.building_operational(1, false), Some(false));
+        assert_eq!(session.structure_supplied(1, false), Some(false));
+        assert_eq!(session.structure_supplied(2, true), Some(false));
     }
 
     #[test]
