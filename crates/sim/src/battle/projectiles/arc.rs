@@ -2,6 +2,7 @@
 //! Launch, collision timing and presentation must use the same muzzle.
 use super::super::{Battle, turret};
 use super::guidance;
+use super::tilt::{self, Attitude};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GunMount {
@@ -71,10 +72,7 @@ impl GunMount {
                 return (x, y);
             }
             let phase = (i64::from(angle) * 8192 / 360_000).rem_euclid(8192);
-            let (s, c) = guidance::phase_wave(phase as usize);
-            let component = |a: i64, b: i64| ((i128::from(a) * i128::from(c)
-                + i128::from(b) * i128::from(s)) / i128::from(SCALE)) as i64;
-            (component(x, -y), component(y, x))
+            tilt::turn(x, y, guidance::phase_wave(phase as usize))
         };
         let (l, h) = rotate_plane(l, h, pose.roll);
         let (f, h) = rotate_plane(f, h, pose.pitch);
@@ -82,6 +80,25 @@ impl GunMount {
         let project = |x: i64, y: i64| ((i128::from(x) * i128::from(c)
             + i128::from(y) * i128::from(s)) / i128::from(SCALE).pow(2)) as i32;
         [project(f, -l), -project(l, f), (h / SCALE) as i32]
+    }
+
+    /// The socket of a body that is not level. The mount turns on the hull,
+    /// the suspension pitches the hull, and the slope tilts all of them
+    /// after the heading. Only the finished point is truncated.
+    pub(super) fn tilted_offset(self, yaw: u16, hull: u16, body: Attitude) -> [i32; 3] {
+        use super::guidance::SCALE;
+        let hull = Self::facing(hull);
+        let mount = if self.hull_fixed {
+            hull
+        } else {
+            Self::facing(yaw)
+        };
+        let [forward, left, height] = self.flh.map(|v| i64::from(v) * SCALE);
+        let (x, y) = tilt::turn(forward, left, Self::rotation(mount - hull));
+        let [x, y, z] = body.rock([x + i64::from(self.pivot) * SCALE, y, height]);
+        let (x, y) = tilt::turn(x, y, Self::rotation(hull - 8));
+        let [x, y, z] = body.lean([x, y, z]);
+        [x, -y, z].map(|v| (v / SCALE) as i32)
     }
 
     /// Map axes (x, y, height), relative to the cell centre.
@@ -177,13 +194,33 @@ impl Shell {
 }
 
 impl Battle {
+    /// `None` while the body is level, and for everything that does not
+    /// roll on its slope: infantry, buildings, hovercraft and aircraft.
+    fn tilted_mount(&self, i: usize, mount: GunMount, yaw: u16, hull: u16) -> Option<[i32; 3]> {
+        let body = Attitude::new(self.vehicle_surfaces_at(i), self.vehicle_pitch_mrad_at(i));
+        (!body.is_level()).then(|| mount.tilted_offset(yaw, hull, body))
+    }
+
+    /// Socket of unit `i` relative to its body, in map axes. Rounds, scatter,
+    /// beams and muzzle flashes all start here.
+    pub fn mount_offset(&self, i: usize, mount: GunMount, yaw: u16, hull: u16) -> [i32; 3] {
+        self.tilted_mount(i, mount, yaw, hull)
+            .unwrap_or_else(|| mount.offset(yaw, hull))
+    }
+
+    pub(super) fn body_tilted(&self, i: usize) -> bool {
+        !Attitude::new(self.vehicle_surfaces_at(i), self.vehicle_pitch_mrad_at(i)).is_level()
+    }
+
     pub(super) fn shell_origin(&self, ai: usize, mount: GunMount, yaw: u16, hull: u16) -> [i32; 3] {
         let base = self.missile_target(Some(ai), 0, 0);
-        let offset = if self.is_ground_drive(ai) && self.agents[ai].turret.is_some() {
-            mount.vehicle_offset(yaw, hull)
-        } else {
-            mount.offset(yaw, hull)
-        };
+        let offset = self.tilted_mount(ai, mount, yaw, hull).unwrap_or_else(|| {
+            if self.is_ground_drive(ai) && self.agents[ai].turret.is_some() {
+                mount.vehicle_offset(yaw, hull)
+            } else {
+                mount.offset(yaw, hull)
+            }
+        });
         core::array::from_fn(|n| base[n].saturating_add(offset[n]))
     }
 

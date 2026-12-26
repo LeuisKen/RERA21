@@ -127,7 +127,7 @@ pub use motion::loco::{
 pub use naval::NavalProfile;
 pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
-pub use projectiles::{DamageCue, FireSight, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
+pub use projectiles::{DamageCue, FireSight, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold, slope_change};
 pub use sorties::AirLaunch;
 pub use stance::{DeploymentChange, DeploymentCue, InfantryDeploy, InfantryStance};
 

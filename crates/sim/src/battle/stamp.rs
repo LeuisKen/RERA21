@@ -59,6 +59,7 @@ impl Battle {
         self.stamp_wing_missions(&mut state);
         self.stamp_sinking(&mut state);
         self.stamp_deck_flights(&mut state);
+        self.stamp_attitudes(&mut state);
         state.finish()
     }
 }

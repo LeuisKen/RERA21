@@ -492,7 +492,11 @@ impl Battle {
                 let z = self.missile_target(None, grid_cell(x), grid_cell(y))[2];
                 ([x, y, h.saturating_add(z)], bearing, rules.mount.airborne_offset(bearing, pose))
             }
-            None => (self.missile_target(Some(ai), 0, 0), yaw, rules.mount.offset(yaw, hull)),
+            None => (
+                self.missile_target(Some(ai), 0, 0),
+                yaw,
+                self.mount_offset(ai, rules.mount, yaw, hull),
+            ),
         };
         let origin = core::array::from_fn(|i| base[i].saturating_add(mount[i]));
         let mut missile = Missile::new(self.tick, origin, yaw, rules);
