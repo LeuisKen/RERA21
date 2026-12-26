@@ -645,7 +645,11 @@ impl Input {
                     };
                 }
                 if carrier_has_cargo(cargo, t.id) {
-                    return TargetAction::Command(Request::Unload { id: t.id });
+                    return if session.can_unload_here(t.id) {
+                        TargetAction::Command(Request::Unload { id: t.id })
+                    } else {
+                        TargetAction::Blocked(crate::cursor::Icon::NoDeploy)
+                    };
                 }
             }
             if self.is_hostile(t.side) && session.can_attack(ids, t.id) {

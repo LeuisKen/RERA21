@@ -553,7 +553,7 @@ impl Battle {
         true
     }
 
-    /// Soft unload living cargo of a living player tank onto adjacent free cells.
+    /// Soft unload of a living player transport. The riders get out one at a time.
     /// Gunner IFVs keep the last passenger (baseline EvacuateTransportTask soft).
     /// Player API only; campaign sides use [`Self::scenario_unload_one`].
     pub fn unload(&mut self, target: u32) -> bool {
@@ -660,10 +660,14 @@ impl Battle {
         if self.agents[ti].motion.jet != 0 {
             return self.begin_landed_unload(ti, keep_last);
         }
+        if self.ground_carrier(ti) {
+            return self.order_ground_unload(ti, keep_last);
+        }
 
         self.ensure_occupancy();
         let cx = carrier.x;
         let cy = carrier.y;
+        // Carriers without a drive let everyone out at once.
         // LIFO exit (last boarded first), matching evacuate pop-from-end.
         while let Some(ci) = self
             .transport

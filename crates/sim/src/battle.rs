@@ -2041,6 +2041,9 @@ impl Battle {
         self.cancel_boarding(&ids);
         self.cancel_entry(&ids);
         self.cancel_unit_orders(&ids);
+        if !stopping {
+            self.cancel_unloading(&ids);
+        }
         for &id in &ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;

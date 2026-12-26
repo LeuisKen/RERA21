@@ -757,7 +757,10 @@ impl Battle {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i) && !self.leaving_producer(id) {
+                if self.player_controls_at(i)
+                    && !self.leaving_producer(id)
+                    && !self.unloading_on_ground(id)
+                {
                     self.order_ids.push(id);
                 }
             }

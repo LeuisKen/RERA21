@@ -241,6 +241,7 @@ impl Battle {
         }
         self.cancel_boarding(ids);
         self.cancel_capture(ids);
+        self.cancel_unloading(ids);
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
@@ -272,7 +273,7 @@ impl Battle {
         let clear: Vec<u32> = ids
             .iter()
             .copied()
-            .filter(|&id| !self.leaving_producer(id))
+            .filter(|&id| !self.leaving_producer(id) && !self.unloading_on_ground(id))
             .collect();
         let ids = &clear[..];
         self.cancel_boarding(ids);

@@ -39,6 +39,11 @@ impl super::BattleSession {
         Some(ready && (!plan.deploying || self.can_deploy_mcv(id)))
     }
 
+    /// Whether a loaded carrier stands where its riders may get out.
+    pub fn can_unload_here(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.unload_ground_ok(id))
+    }
+
     /// Use the same rules and live footprint for the cursor and the order.
     pub fn can_deploy_mcv(&self, id: u32) -> bool {
         let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else { return false };
