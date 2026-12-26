@@ -24,6 +24,14 @@ struct Strike {
     brightness: Option<u8>,
 }
 
+impl Strike {
+    fn order(&self) -> (u32, u64) {
+        // Contacts without a simulation clock retain their old position
+        // after casualties of the same tick.
+        (self.tick, if self.animation_id == 0 { u64::MAX } else { self.animation_id })
+    }
+}
+
 fn contact_origin([x, y, z]: [i32; 3]) -> (i32, i32) {
     crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z))
 }
@@ -198,15 +206,25 @@ impl Art {
         self.effects.bursts.airborne.retain(keep);
     }
 
+    pub(super) fn paint_ground_contacts(
+        &mut self, canvas: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32, light: FrameLight<'_>,
+    ) {
+        self.paint_strikes(canvas, cam, now, light, false, Some(land));
+    }
+
+    #[cfg(test)]
     pub(crate) fn paint_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>) {
-        self.paint_strikes(canvas, cam, now, light, false);
+        self.paint_strikes(canvas, cam, now, light, false, None);
     }
 
     pub(crate) fn paint_air_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>) {
-        self.paint_strikes(canvas, cam, now, light, true);
+        self.paint_strikes(canvas, cam, now, light, true, None);
     }
 
-    fn paint_strikes(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>, airborne: bool) {
+    fn paint_strikes(
+        &mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>,
+        airborne: bool, ground: Option<&Terrain>,
+    ) {
         let fx = &mut self.effects;
         let bursts = &mut fx.bursts;
         let (events, lights) = if airborne {
@@ -214,8 +232,26 @@ impl Art {
         } else {
             (&mut bursts.events, &mut bursts.painted_lights)
         };
+        // Impact records open before damage. Their animations are admitted
+        // after damage, so a nested blast can precede its parent on screen.
+        // Merge the two batches by actual animation creation on this layer.
+        let order = |p: &super::Playing| (p.event.tick, p.animation_id);
+        if ground.is_some() {
+            if !events.is_sorted_by_key(Strike::order) {
+                events.sort_by_key(Strike::order);
+            }
+            if !fx.victims.is_sorted_by_key(order) {
+                fx.victims.sort_by_key(order);
+            }
+        }
+        let mut victims = fx.victims.iter().peekable();
         *lights = 0;
         events.retain(|event| {
+            if let Some(land) = ground {
+                while let Some(p) = victims.next_if(|p| order(p) <= event.order()) {
+                    p.paint(canvas, &mut fx.drawn, land, cam, now, light);
+                }
+            }
             let age = now.wrapping_sub(event.tick);
             let cel_age = if event.animation_id == 0 { age } else { event.animation_age };
             let x = 556 + event.origin.0 - cam.0;
@@ -241,6 +277,11 @@ impl Art {
             }
             active
         });
+        if let Some(land) = ground {
+            for p in victims {
+                p.paint(canvas, &mut fx.drawn, land, cam, now, light);
+            }
+        }
     }
 
     pub(crate) fn painted_impact_lights(&self) -> usize {

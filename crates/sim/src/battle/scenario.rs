@@ -265,12 +265,13 @@ impl Battle {
             self.agents[i].engineer_target = None;
             self.occ_clear_unit_cells(i);
             self.units[i].hp = 0;
-            // Silent script removal only — not combat Destroyed / scenario_destroy.
+            // A departure also takes its attached charge off the map.
+            self.take_charge(id);
             self.record_campaign_event(super::CampaignEvent::Deleted { id });
         }
-        self.order_ids = doomed;
         self.release_lost_control();
-        self.cull_passengers();
+        self.cull_passengers_without_escape(&doomed);
+        self.order_ids = doomed;
         self.cull_dead();
     }
 

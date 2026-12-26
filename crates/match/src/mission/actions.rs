@@ -516,10 +516,13 @@ impl Mission {
                 }
             }
             48 | 112 => {
-                if let Some((x, y)) = self
-                    .waypoint_xy_from_action_param(&action.params[6])
-                    .or_else(|| self.waypoint_xy_from_action_param(&action.params[1]))
-                {
+                // Only the instant centre accepts a legacy waypoint in P2.
+                // On a pan that field is a speed, even when waypoint 0 exists.
+                let mut target = self.waypoint_xy_from_action_param(&action.params[6]);
+                if target.is_none() && action.kind == 112 {
+                    target = self.waypoint_xy_from_action_param(&action.params[1]);
+                }
+                if let Some((x, y)) = target {
                     let value = sanitize_cue_value(&action.params[1]).unwrap_or_default();
                     self.push_cue(tick, action.kind, value, Some(x), Some(y), None);
                 }

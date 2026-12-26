@@ -158,6 +158,7 @@ impl Game {
         }
         match cmd {
             Speed(delta) => self.adjust_speed(delta.into()),
+            CenterBase | CenterView | View(_) | CenterOnRadarEvent | Follow if self.camera_locked() => {}
             CenterBase => {
                 self.nav.follow = None;
                 self.focus_player_base_cam();
@@ -188,9 +189,6 @@ impl Game {
                 } else {
                     target
                 };
-                if self.nav.follow.is_some() {
-                    self.script_cam.cancel_manual();
-                }
             }
             NextObject | PreviousObject | TypeSelect | CombatantSelect | HealthNav
             | VeterancyNav => {

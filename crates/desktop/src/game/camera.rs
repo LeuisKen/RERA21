@@ -1,207 +1,142 @@
-//! Campaign MissionStatus camera cues (actions 48 / 112).
-//!
-//! Presentation-only: wall-clock smooth pan for 48, immediate center for 112.
-//! Does not touch the battle clock. Parent `game` wires `mod camera`.
+//! Mission camera commands are dated by simulation step. Rendering a frame
+//! twice must not move the view, and a batch may contain several commands.
 
+use super::{BAR_Y0, BATTLE_W, clamp_cam, field_centered_camera};
+use crate::motion::project_leptons;
 use crate::terrain::{SURFACE_VOID, Terrain};
-use rera21_match::mission::{MissionCue, MissionStatus};
+use rera21_match::mission::MissionCue;
+use serde::{Deserialize, Serialize};
 
-/// Battlefield half-cell Y used when centering on a tile midpoint
-/// (`tile3dToScreen(rx+0.5, ry+0.5, z)` vs cell corner world).
-const TILE_CENTER_DY: i32 = 15;
+type Point = (i32, i32);
+type Limits = (Point, Point);
 
-/// Cue kinds consumed here (MoveCamera / CenterCamera).
-const CUE_MOVE: u32 = 48;
-const CUE_CENTER: u32 = 112;
+const MOVE: u32 = 48;
+const CENTER: u32 = 112;
+/// Fraction of the original distance travelled per simulation step.
+const RATES: [f32; 5] = [0.0015, 0.003, 0.0075, 0.03, 0.06];
 
-/// Verified MoveCamera duration (ms): `max(180, 1100 - max(1, speed) * 180)`.
-pub(super) fn pan_duration_ms(speed: i32) -> u32 {
-    let paced = 1_100i32.saturating_sub(speed.max(1).saturating_mul(180));
-    paced.max(180) as u32
+pub(super) fn limits(land: &Terrain) -> Limits {
+    let (min, max) = land.campaign_camera_limits(BATTLE_W, BAR_Y0);
+    (field_centered_camera(min), field_centered_camera(max))
 }
 
-/// Smoothstep ease `t²(3-2t)` for script pan progress in `0..=1`.
-fn ease_smoothstep(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn lerp_i32(a: i32, b: i32, t: f64) -> i32 {
-    let v = f64::from(a) + (f64::from(b) - f64::from(a)) * t;
-    v.round() as i32
-}
-
-fn parse_speed(value: &str) -> i32 {
-    value.trim().parse::<i32>().unwrap_or(0)
-}
-
-/// Camera target for a map cell: world of cell corner + half-cell Y (tile center).
-pub(super) fn cam_from_cell(land: &Terrain, x: i32, y: i32) -> Option<(i32, i32)> {
+/// A waypoint is already at the centre of its cell. A team can be partway
+/// through a stride when the script captures its position.
+pub(super) fn focus(land: &Terrain, (x, y): Point, (dx, dy): Point, deck: u8) -> Option<Point> {
     if land.surface(x, y) == SURFACE_VOID {
         return None;
     }
-    let (wx, wy) = land.world(x, y);
-    Some((wx, wy.saturating_add(TILE_CENTER_DY)))
+    let floor = (i32::from(land.z_at(x, y)) + i32::from(deck)) * 104 + land.rise(x, y, dx, dy);
+    Some(project_leptons(
+        f64::from(x * 256 + dx),
+        f64::from(y * 256 + dy),
+        f64::from(floor),
+    ))
 }
 
-fn clamp_cam(lim: ((i32, i32), (i32, i32)), cam: (i32, i32)) -> (i32, i32) {
-    let ((min_x, min_y), (max_x, max_y)) = lim;
-    (
-        cam.0.clamp(min_x.min(max_x), min_x.max(max_x)),
-        cam.1.clamp(min_y.min(max_y), min_y.max(max_y)),
-    )
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Pan {
+    from: Point,
+    to: Point,
+    tick: u32,
+    speed: u8,
+    progress: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SmoothPan {
-    from: (i32, i32),
-    to: (i32, i32),
-    elapsed_ms: f64,
-    duration_ms: f64,
+impl Pan {
+    fn advance(&mut self, tick: u32) -> Point {
+        let rate = RATES[usize::from(self.speed)];
+        // Preserve per-step rounding across a skipped paint. At the slowest
+        // setting even a very large jump takes at most 667 additions.
+        while self.tick < tick && self.progress < 1.0 {
+            self.progress += rate;
+            self.tick += 1;
+        }
+        if self.progress >= 1.0 {
+            return self.to;
+        }
+        let t = f64::from(self.progress);
+        let interpolate = |a, b| (f64::from(a) * (1.0 - t) + f64::from(b) * t) as i32;
+        (
+            interpolate(self.from.0, self.to.0),
+            interpolate(self.from.1, self.to.1),
+        )
+    }
 }
 
-/// Consumes real MissionStatus cues 48 / 112 into the live camera.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(super) struct CampaignCamera {
     last_seq: u32,
-    pan: Option<SmoothPan>,
+    pan: Option<Pan>,
 }
 
 impl CampaignCamera {
-    /// Drop in-flight pan and seq cursor (leave / reopen / fresh deliver).
+    pub(super) fn valid(&self, tick: u32) -> bool {
+        self.pan.is_none_or(|pan| {
+            pan.tick <= tick
+                && usize::from(pan.speed) < RATES.len()
+                && (0.0..1.0).contains(&pan.progress)
+        })
+    }
+
     pub(super) fn clear(&mut self) {
-        self.last_seq = 0;
-        self.pan = None;
+        *self = Self::default();
     }
 
-    /// Player / HUD moved the view: abort script pan, keep seq so cues stay once.
-    pub(super) fn cancel_manual(&mut self) {
-        self.pan = None;
-    }
-
-    /// True while a MoveCamera ease is still running.
-    ///
-    /// Test-only helper; production path observes `pan` via [`Self::apply`].
-    #[cfg(test)]
-    pub(super) fn animating(&self) -> bool {
-        self.pan.is_some()
-    }
-
-    /// Apply new cues then advance any smooth pan. Returns the camera to use.
-    ///
-    /// `dt_ms` is wall-clock presentation time (capped by caller); never steps sim.
     pub(super) fn apply(
         &mut self,
-        cam: (i32, i32),
-        lim: ((i32, i32), (i32, i32)),
-        land: &Terrain,
-        mission: Option<&MissionStatus>,
-        dt_ms: f64,
-    ) -> (i32, i32) {
-        let mut cam = cam;
-        if let Some(mission) = mission {
-            cam = self.consume(cam, lim, land, mission);
-        }
-        self.tick(cam, lim, dt_ms)
-    }
-
-    fn consume(
-        &mut self,
-        mut cam: (i32, i32),
-        lim: ((i32, i32), (i32, i32)),
-        land: &Terrain,
-        mission: &MissionStatus,
-    ) -> (i32, i32) {
-        for cue in &mission.cues {
-            if cue.seq == 0 || cue.seq <= self.last_seq {
+        mut cam: Point,
+        bounds: Limits,
+        tick: u32,
+        cues: &[MissionCue],
+        focus: impl Fn(Point, Point) -> Option<Point>,
+    ) -> Point {
+        for cue in cues {
+            if cue.seq <= self.last_seq || cue.tick > tick {
                 continue;
             }
-            self.last_seq = self.last_seq.max(cue.seq);
-            cam = self.apply_cue(cam, lim, land, cue);
+            self.last_seq = cue.seq;
+            if !matches!(cue.kind, MOVE | CENTER) {
+                continue;
+            }
+            let (Some(x), Some(y)) = (cue.x, cue.y) else {
+                continue;
+            };
+            let Some(world) = focus((x, y), cue.camera_offset) else {
+                continue;
+            };
+            let target = field_centered_camera(world);
+            cam = self.advance(cam, bounds, cue.tick);
+            if cue.kind == CENTER {
+                // A direct reposition, like manual scrolling, changes the live
+                // view without discarding a pan scheduled for subsequent steps.
+                cam = clamp_cam(bounds, target);
+            } else {
+                let speed = cue.value.trim().parse::<i32>().unwrap_or_default();
+                self.pan = Some(Pan {
+                    from: cam,
+                    to: target,
+                    speed: speed.clamp(0, RATES.len() as i32 - 1) as u8,
+                    tick: cue.tick,
+                    progress: 0.0,
+                });
+            }
         }
-        cam
+        self.advance(cam, bounds, tick)
     }
 
-    fn apply_cue(
-        &mut self,
-        cam: (i32, i32),
-        lim: ((i32, i32), (i32, i32)),
-        land: &Terrain,
-        cue: &MissionCue,
-    ) -> (i32, i32) {
-        match cue.kind {
-            CUE_CENTER => self.apply_center(cam, lim, land, cue),
-            CUE_MOVE => self.apply_move(cam, lim, land, cue),
-            _ => cam,
+    fn advance(&mut self, cam: Point, bounds: Limits, tick: u32) -> Point {
+        let Some(pan) = &mut self.pan else {
+            return cam;
+        };
+        if tick <= pan.tick {
+            return cam;
         }
-    }
-
-    fn apply_center(
-        &mut self,
-        cam: (i32, i32),
-        lim: ((i32, i32), (i32, i32)),
-        land: &Terrain,
-        cue: &MissionCue,
-    ) -> (i32, i32) {
-        let (Some(x), Some(y)) = (cue.x, cue.y) else {
-            return cam;
-        };
-        let Some(target) = cam_from_cell(land, x, y) else {
-            return cam;
-        };
-        // Immediate center replaces any in-flight MoveCamera.
-        self.pan = None;
-        clamp_cam(lim, target)
-    }
-
-    fn apply_move(
-        &mut self,
-        cam: (i32, i32),
-        lim: ((i32, i32), (i32, i32)),
-        land: &Terrain,
-        cue: &MissionCue,
-    ) -> (i32, i32) {
-        let (Some(x), Some(y)) = (cue.x, cue.y) else {
-            return cam;
-        };
-        let Some(target) = cam_from_cell(land, x, y) else {
-            return cam;
-        };
-        let to = clamp_cam(lim, target);
-        let speed = parse_speed(&cue.value);
-        let duration_ms = f64::from(pan_duration_ms(speed));
-        // Newer MoveCamera overrides an older in-flight pan from the live cam.
-        self.pan = Some(SmoothPan {
-            from: cam,
-            to,
-            elapsed_ms: 0.0,
-            duration_ms,
-        });
-        cam
-    }
-
-    fn tick(&mut self, cam: (i32, i32), lim: ((i32, i32), (i32, i32)), dt_ms: f64) -> (i32, i32) {
-        let Some(pan) = self.pan.as_mut() else {
-            return cam;
-        };
-        let dt = if dt_ms.is_finite() && dt_ms > 0.0 {
-            dt_ms
-        } else {
-            0.0
-        };
-        pan.elapsed_ms += dt;
-        let duration = pan.duration_ms.max(1.0);
-        let progress = (pan.elapsed_ms / duration).clamp(0.0, 1.0);
-        let eased = ease_smoothstep(progress);
-        let next = (
-            lerp_i32(pan.from.0, pan.to.0, eased),
-            lerp_i32(pan.from.1, pan.to.1, eased),
-        );
-        let next = clamp_cam(lim, next);
-        if progress >= 1.0 {
-            let to = pan.to;
+        // The path runs toward the actual focus, even beyond the playable
+        // rectangle. Clipping the destination first changes the whole path.
+        let next = clamp_cam(bounds, pan.advance(tick));
+        if pan.progress >= 1.0 {
             self.pan = None;
-            return clamp_cam(lim, to);
         }
         next
     }
@@ -212,175 +147,155 @@ mod tests {
     use super::*;
     use crate::terrain::test_terrain_with_map;
 
-    fn land_grid() -> Terrain {
-        // Wide map so clamp leaves room for edge targets.
-        let mut cells = Vec::new();
-        for ry in 0..40 {
-            for rx in 0..40 {
-                cells.push((rx, ry, 0u8, 0u8));
-            }
-        }
-        test_terrain_with_map(50, 50, [2, 4, 40, 40], cells)
-    }
+    const WIDE: Limits = ((-20_000, 0), (20_000, 20_000));
 
-    fn lim_for(land: &Terrain) -> ((i32, i32), (i32, i32)) {
-        land.camera_limits(1112, 960)
-    }
-
-    fn cue(seq: u32, kind: u32, value: &str, x: Option<i32>, y: Option<i32>) -> MissionCue {
+    fn cue(seq: u32, tick: u32, kind: u32, speed: &str, at: Point) -> MissionCue {
         MissionCue {
             seq,
-            tick: 0,
+            tick,
             kind,
-            value: value.to_string(),
-            x,
-            y,
+            value: speed.into(),
+            x: Some(at.0),
+            y: Some(at.1),
+            camera_offset: (0, 0),
             duration: None,
         }
     }
 
-    fn status(cues: Vec<MissionCue>) -> MissionStatus {
-        MissionStatus {
-            winner: None,
-            timer_seconds: None,
-            timer_label: None,
-            texts: Vec::new(),
-            revision: 0,
-            draw_revision: 0,
-            cues,
-            input_locked: false,
-            chrono_white: 0,
-            radar_offline: false,
+    // Supply synthetic world points for tests of timing and command order.
+    fn world(at: Point, _: Point) -> Option<Point> {
+        Some(at)
+    }
+
+    #[test]
+    fn opening_and_center_use_the_visible_field_and_full_edges() {
+        let land = test_terrain_with_map(
+            80,
+            90,
+            [4, 7, 60, 50],
+            vec![(66, 67, 2, 13), (110, 104, 0, 13)],
+        );
+        let bounds = limits(&land);
+        assert_eq!(bounds, ((-1604, 1800), (884, 2507)));
+        let at = (66, 67);
+        let target = focus(&land, at, (0, 0), 0).unwrap();
+        assert_eq!(target, (-30, 1965));
+        let mut camera = CampaignCamera::default();
+        let project = |cell, offset| focus(&land, cell, offset, 0);
+        let center = cue(1, 9, CENTER, "37", at);
+        let cam = camera.apply(bounds.0, bounds, 9, &[center], project);
+        assert_eq!(cam, field_centered_camera(target));
+        let south = cue(2, 9, CENTER, "", (110, 104));
+        assert_eq!(camera.apply(cam, bounds, 9, &[south], project), (180, 2507));
+        assert!(camera.pan.is_none());
+
+        let small = test_terrain_with_map(20, 20, [2, 4, 12, 8], vec![]);
+        let (min, max) = limits(&small);
+        assert_eq!(min, max);
+    }
+
+    #[test]
+    fn all_speeds_advance_by_step_and_stop_at_the_exact_destination() {
+        let from = (0, 320);
+        let to = (10_001, 304);
+        for (speed, after_ten, duration) in [
+            ("0", 150, 667),
+            ("1", 300, 334),
+            ("2", 750, 134),
+            ("3", 3000, 34),
+            ("4", 6000, 17),
+        ] {
+            let mut camera = CampaignCamera::default();
+            let commands = [cue(1, 25, MOVE, speed, to)];
+            assert_eq!(camera.apply(from, WIDE, 25, &commands, world), from);
+            let at_ten = camera.apply(from, WIDE, 35, &commands, world);
+            assert_eq!(at_ten, (after_ten, 320));
+            assert_eq!(camera.apply(at_ten, WIDE, 35, &commands, world), at_ten);
+            let before = camera.apply(at_ten, WIDE, 25 + duration - 1, &[], world);
+            assert!(before.0 < to.0);
+            assert!(camera.pan.is_some());
+            let end = camera.apply(before, WIDE, 25 + duration, &[], world);
+            assert_eq!(end, (to.0, 320));
+            assert!(camera.pan.is_none());
         }
     }
 
     #[test]
-    fn pan_duration_matches_verified_speed_curve() {
-        assert_eq!(pan_duration_ms(0), 920);
-        assert_eq!(pan_duration_ms(1), 920);
-        assert_eq!(pan_duration_ms(2), 740);
-        assert_eq!(pan_duration_ms(5), 200);
-        assert_eq!(pan_duration_ms(6), 180);
-        assert_eq!(pan_duration_ms(99), 180);
+    fn negative_coordinates_truncate_after_interpolation_and_survive_save() {
+        let mut camera = CampaignCamera::default();
+        let pan = [cue(1, 7, MOVE, "0", (-521, 1264))];
+        let start = (-1000, 1280);
+        let before = camera.apply(start, WIDE, 107, &pan, world);
+        assert_eq!(before, (-928, 1280));
+        let mut restored: CampaignCamera =
+            serde_json::from_slice(&serde_json::to_vec(&camera).unwrap()).unwrap();
+        assert!(restored.valid(107));
+        assert!(!restored.valid(106));
+        let after = restored.apply(before, WIDE, 207, &pan, world);
+        assert_eq!(after, (-856, 1280));
+        assert_eq!(after, camera.apply(before, WIDE, 207, &[], world));
     }
 
     #[test]
-    fn center_112_jumps_immediately_and_clamps() {
-        let land = land_grid();
-        let lim = lim_for(&land);
-        let mut cam_ctl = CampaignCamera::default();
-        let start = (0_i32, 0_i32);
-        let mission = status(vec![cue(1, CUE_CENTER, "", Some(1), Some(1))]);
-        let cam = cam_ctl.apply(start, lim, &land, Some(&mission), 0.0);
-        let expect = clamp_cam(lim, cam_from_cell(&land, 1, 1).unwrap());
-        assert_eq!(cam, expect);
-        assert!(!cam_ctl.animating());
+    fn edge_clips_the_sample_instead_of_shortening_the_path() {
+        let mut camera = CampaignCamera::default();
+        let bounds = ((0, 0), (350, 500));
+        let cmds = [cue(1, 0, MOVE, "3", (1001, 585))];
+        let early = camera.apply((0, 0), bounds, 10, &cmds, world);
+        assert_eq!(early, (300, 180));
+        let edge = camera.apply(early, bounds, 20, &[], world);
+        assert_eq!(edge, (350, 360));
+        assert_eq!(camera.apply(edge, bounds, u32::MAX, &[], world), bounds.1);
+        assert!(camera.pan.is_none());
     }
 
     #[test]
-    fn move_48_smooths_from_live_cam_and_completes() {
-        let land = land_grid();
-        let lim = lim_for(&land);
-        let mut cam_ctl = CampaignCamera::default();
-        // Same-diagonal cells share world X and both clamp to min Y → identical
-        // cams. Use distinct (rx-ry) columns so clamped endpoints differ.
-        let start = clamp_cam(lim, cam_from_cell(&land, 8, 2).unwrap());
-        let target = clamp_cam(lim, cam_from_cell(&land, 2, 18).unwrap());
-        assert_ne!(start, target, "clamped move endpoints must differ");
-        let mission = status(vec![cue(1, CUE_MOVE, "5", Some(2), Some(18))]);
-        let mid = cam_ctl.apply(start, lim, &land, Some(&mission), 0.0);
-        assert_eq!(mid, start, "first frame only arms the pan");
-        assert!(cam_ctl.animating());
-        // Half duration of speed 5 → 100ms into 200ms.
-        let half = cam_ctl.apply(mid, lim, &land, Some(&status(vec![])), 100.0);
-        assert_ne!(half, start);
-        assert_ne!(half, target);
-        // Large dt (frame skip) finishes without overshoot past clamped target.
-        let done = cam_ctl.apply(half, lim, &land, Some(&status(vec![])), 10_000.0);
-        assert_eq!(done, target);
-        assert!(!cam_ctl.animating());
+    fn manual_scroll_and_instant_centre_leave_the_script_clock_running() {
+        let mut camera = CampaignCamera::default();
+        let pan = [cue(1, 0, MOVE, "4", (1001, 184))];
+        let start = (0, 200);
+        assert_eq!(camera.apply(start, WIDE, 3, &pan, world), (180, 200));
+        let manual = (-40, 290);
+        assert_eq!(camera.apply(manual, WIDE, 3, &pan, world), manual);
+        assert_eq!(camera.apply(manual, WIDE, 4, &pan, world), (240, 200));
+        let center = [cue(2, 5, CENTER, "", (900, 444))];
+        let jump = camera.apply((240, 200), WIDE, 5, &center, world);
+        assert_eq!(jump, (900, 460));
+        assert_eq!(camera.apply(jump, WIDE, 6, &center, world), (360, 200));
     }
 
     #[test]
-    fn invalid_coords_ignored_manual_seq_still_advances() {
-        let land = land_grid();
-        let lim = lim_for(&land);
-        let mut cam_ctl = CampaignCamera::default();
-        let start = (100_i32, 200_i32);
-        let mission = status(vec![
-            cue(1, CUE_CENTER, "", None, Some(1)),
-            cue(2, CUE_MOVE, "1", Some(9999), Some(9999)),
-            cue(3, CUE_CENTER, "", Some(2), Some(2)),
-        ]);
-        let cam = cam_ctl.apply(start, lim, &land, Some(&mission), 0.0);
-        let expect = clamp_cam(lim, cam_from_cell(&land, 2, 2).unwrap());
-        assert_eq!(cam, expect);
-        // Same cues again: dedupe, no re-apply.
-        let again = cam_ctl.apply(cam, lim, &land, Some(&mission), 0.0);
-        assert_eq!(again, cam);
-    }
-
-    #[test]
-    fn later_cue_overrides_in_flight_pan() {
-        let land = land_grid();
-        let lim = lim_for(&land);
-        let mut cam_ctl = CampaignCamera::default();
-        let start = clamp_cam(lim, cam_from_cell(&land, 4, 4).unwrap());
-        let first = status(vec![cue(1, CUE_MOVE, "1", Some(30), Some(30))]);
-        let _ = cam_ctl.apply(start, lim, &land, Some(&first), 0.0);
-        assert!(cam_ctl.animating());
-        // Cross-step batch: 112 cancels the smooth pan.
-        let second = status(vec![
-            cue(1, CUE_MOVE, "1", Some(30), Some(30)),
-            cue(2, CUE_CENTER, "", Some(8), Some(8)),
-        ]);
-        let cam = cam_ctl.apply(start, lim, &land, Some(&second), 16.0);
-        assert!(!cam_ctl.animating());
-        assert_eq!(cam, clamp_cam(lim, cam_from_cell(&land, 8, 8).unwrap()));
-    }
-
-    #[test]
-    fn edge_cell_clamped_and_restart_clears() {
-        let land = land_grid();
-        let lim = lim_for(&land);
-        let mut cam_ctl = CampaignCamera::default();
-        let start = (0_i32, 0_i32);
-        // Far corner still clamps inside lim.
-        let mission = status(vec![cue(1, CUE_CENTER, "", Some(39), Some(39))]);
-        let cam = cam_ctl.apply(start, lim, &land, Some(&mission), 0.0);
-        let raw = cam_from_cell(&land, 39, 39).unwrap();
-        assert_eq!(cam, clamp_cam(lim, raw));
-        assert_ne!(cam, raw);
-        let _ = cam_ctl.apply(
-            cam,
-            lim,
-            &land,
-            Some(&status(vec![cue(2, CUE_MOVE, "0", Some(10), Some(10))])),
-            0.0,
+    fn replacement_in_a_batch_starts_from_the_intermediate_camera() {
+        let cmds = [
+            cue(1, 12, MOVE, "2", (1001, 184)),
+            cue(2, 32, MOVE, "4", (2151, 184)),
+        ];
+        let mut camera = CampaignCamera::default();
+        let mut single = CampaignCamera::default();
+        let mut cam = (0, 200);
+        for tick in 12..=42 {
+            cam = single.apply(cam, WIDE, tick, &cmds, world);
+        }
+        assert_eq!(cam, (1350, 200));
+        assert_eq!(camera.apply((0, 200), WIDE, 42, &cmds, world), cam);
+        camera.clear();
+        assert_eq!(
+            camera.apply((0, 200), WIDE, 32, &cmds[..1], world),
+            (150, 200)
         );
-        assert!(cam_ctl.animating());
-        cam_ctl.clear();
-        assert!(!cam_ctl.animating());
-        assert_eq!(cam_ctl.last_seq, 0);
-        // After reopen clear, same seq 1 applies again.
-        let again = cam_ctl.apply(start, lim, &land, Some(&mission), 0.0);
-        assert_eq!(again, cam);
     }
 
     #[test]
-    fn manual_cancel_keeps_seq_without_breaking_live_cam() {
-        let land = land_grid();
-        let lim = lim_for(&land);
-        let mut cam_ctl = CampaignCamera::default();
-        let start = clamp_cam(lim, cam_from_cell(&land, 3, 3).unwrap());
-        let mission = status(vec![cue(1, CUE_MOVE, "2", Some(25), Some(25))]);
-        let _ = cam_ctl.apply(start, lim, &land, Some(&mission), 0.0);
-        assert!(cam_ctl.animating());
-        cam_ctl.cancel_manual();
-        assert!(!cam_ctl.animating());
-        // Manual cam stays where the player left it; cue 1 not replayed.
-        let held = (123_i32, 456_i32);
-        let out = cam_ctl.apply(held, lim, &land, Some(&mission), 50.0);
-        assert_eq!(out, held);
+    fn team_focus_keeps_subcell_and_bridge_height_and_invalid_targets_are_ignored() {
+        let land = test_terrain_with_map(64, 60, [2, 4, 58, 50], vec![(40, 42, 1, 13)]);
+        let mut camera = CampaignCamera::default();
+        let mut team = cue(1, 12, MOVE, "4", (40, 42));
+        team.camera_offset = (64, -64);
+        let invalid = cue(2, 14, CENTER, "", (40, 46));
+        let cam = camera.apply((0, 800), WIDE, 30, &[team, invalid], |at, offset| {
+            focus(&land, at, offset, 4)
+        });
+        assert_eq!(cam, (-45, 1171));
+        assert_eq!(camera.last_seq, 2);
     }
 }

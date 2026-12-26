@@ -70,7 +70,7 @@ struct PendingEnter {
     side: u8,
     /// Player reservations; script approaches keep path_outside.
     player: bool,
-    next_service: Option<u32>,
+    next_service: Option<service::Visit>,
     landed: Option<u32>,
 }
 
@@ -90,6 +90,8 @@ pub(super) struct Entries {
     pub(super) cloning_sites: Vec<u32>,
     recycle_at_cloning_sites: bool,
     pending: Vec<PendingEnter>,
+    /// Number of queued depot exits in pending. Only these need a pre-drive visit.
+    service_departures: usize,
     departures: Vec<bunker::Departure>,
     tracks: Vec<bunker::Track>,
     hospital: Vec<HospitalJob>,
@@ -845,11 +847,8 @@ impl Battle {
                 continue;
             }
             if pending.kind == BuildingUse::Service {
-                if self.tick_service(ui, ti, i) {
-                    self.release_entry(i);
-                } else {
-                    i += 1;
-                }
+                self.tick_service(ui, ti, i);
+                i += 1;
                 continue;
             }
             if pending.kind == BuildingUse::BioReactor

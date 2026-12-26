@@ -258,21 +258,47 @@ impl Battle {
         id
     }
 
-    pub(in crate::battle) fn admit_combat_loss(&mut self, ui: usize) {
-        let Some(row) = self.abilities.rows.get(ui) else { return };
-        self.admit_loss_at(row.type_key, self.units[ui], self.surface_position_at(ui).0);
+    /// A ground vehicle throws its pieces before its payload detonates.
+    /// Aircraft and sinking ships have separate wreck and landing paths.
+    pub(super) fn launch_vehicle_pieces(&mut self, ui: usize) -> Option<Loss> {
+        let unit = self.units[ui];
+        let agent = &self.agents[ui];
+        if unit.kind != crate::battle::KIND_TANK || agent.mobility == crate::battle::MOBILITY_FLY
+            || agent.naval.sinks_on_water
+        {
+            return None;
+        }
+        let key = self.abilities.rows.get(ui)?.type_key;
+        let profile = self.loss_profiles.get(&key).filter(|p| p.max != 0 || p.min != 0)?;
+        let mut loss = profile.roll_pieces(&mut || self.scenario_rng.next_u32());
+        loss.origin = self.surface_position_at(ui).0;
+        self.launch_loss_pieces(key, unit, &mut loss);
+        Some(loss)
     }
 
-    pub(in crate::battle) fn admit_loss_at(&mut self, key: u16, unit: crate::battle::Unit, mut origin: [i32; 3]) {
+    pub(in crate::battle) fn admit_combat_loss(&mut self, ui: usize) {
+        self.admit_loss_with_pieces(ui, None);
+    }
+
+    pub(in crate::battle) fn admit_loss_with_pieces(&mut self, ui: usize, pieces: Option<Loss>) {
+        let Some(row) = self.abilities.rows.get(ui) else { return };
+        self.complete_loss(row.type_key, self.units[ui], self.surface_position_at(ui).0, pieces);
+    }
+
+    pub(in crate::battle) fn admit_loss_at(&mut self, key: u16, unit: crate::battle::Unit, origin: [i32; 3]) {
+        self.complete_loss(key, unit, origin, None);
+    }
+
+    fn complete_loss(&mut self, key: u16, unit: crate::battle::Unit, mut origin: [i32; 3], pieces: Option<Loss>) {
         let Some(profile) = self.loss_profiles.get(&key) else { return };
         let target = unit.id;
         let structure = unit.kind == crate::battle::KIND_BASE;
         let mut next = || self.scenario_rng.next_u32();
-        let mut loss = if structure {
-            profile.roll_pieces(&mut next)
-        } else {
-            profile.roll(&mut next)
-        };
+        let launched = pieces.is_some();
+        let mut loss = pieces.unwrap_or_else(|| profile.roll_pieces(&mut next));
+        if !structure {
+            loss.explosion = crate::combat::debris::pick_explosion(profile.explosions, profile.force_last, &mut next);
+        }
         let explosion = loss.explosion.and_then(|i| profile.explosions_ticks.get(i)).copied();
         if structure {
             let variants = profile.explosions;
@@ -315,17 +341,9 @@ impl Battle {
             origin[0] += (w - 1) * 128;
             origin[1] += (h - 1) * 128;
         }
-        loss.origin = origin;
-        for &(index, motion) in &loss.pieces {
-            let material = self.loss_profiles[&key]
-                .materials
-                .get(index)
-                .copied()
-                .unwrap_or_default();
-            let id = self.launch_fragment(target, unit.side, origin, motion, material);
-            if loss.first_piece_id == 0 {
-                loss.first_piece_id = id;
-            }
+        if !launched {
+            loss.origin = origin;
+            self.launch_loss_pieces(key, unit, &mut loss);
         }
         if let Some(duration) = explosion {
             loss.explosion_id = self.queue_animation(duration);
@@ -340,6 +358,16 @@ impl Battle {
             loss.explosion_id = first.animation_id;
         }
         self.losses.insert(target, loss);
+    }
+
+    fn launch_loss_pieces(&mut self, key: u16, unit: crate::battle::Unit, loss: &mut Loss) {
+        for &(index, motion) in &loss.pieces {
+            let material = self.loss_profiles[&key].materials.get(index).copied().unwrap_or_default();
+            let id = self.launch_fragment(unit.id, unit.side, loss.origin, motion, material);
+            if loss.first_piece_id == 0 {
+                loss.first_piece_id = id;
+            }
+        }
     }
 }
 

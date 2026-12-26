@@ -4,39 +4,35 @@
 use alloc::vec::Vec;
 
 use super::{
-    Battle, CombatVisualKind, KIND_BASE, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
+    Battle, CombatVisualKind, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
     SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
 };
 use crate::combat::debris::Blast;
 
 impl Battle {
-    /// Remove living units by id. Campaign only; clears occupancy, control, and cargo.
+    /// Force a campaign loss without a specific infantry death sequence.
     pub fn scenario_destroy(&mut self, ids: &[u32]) {
+        self.scenario_destroy_with(ids, 1);
+    }
+
+    /// A direct trigger deals the remaining health as damage, bypassing defenses.
+    /// Its warhead selects the infantry sequence, but adds no splash of its own.
+    pub fn scenario_destroy_with(&mut self, ids: &[u32], infantry_death: u8) {
         if !self.campaign || self.winner.is_some() || ids.is_empty() {
             return;
         }
         self.order_ids.clear();
         for &id in ids {
-            let Some(i) = self.index_of(id) else {
-                continue;
-            };
-            if self.units[i].hp > 0 {
+            if self.index_of(id).is_some_and(|i| self.units[i].hp > 0) || self.is_carried(id) {
                 self.order_ids.push(id);
             }
         }
         self.order_ids.sort_unstable();
         self.order_ids.dedup();
         let doomed = core::mem::take(&mut self.order_ids);
-        // Listed limbo passengers are removed without restoring or touching the carrier.
-        // Source-free Destroyed (attacker 0) — never invent a firer for script kill.
-        let cargo_hit = self.scenario_cargo(ids, None);
-        for &id in &cargo_hit {
-            self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
+        if !doomed.is_empty() {
+            self.kill_scenario_ids(&doomed, Some((LossCause::Forced, infantry_death)));
         }
-        if doomed.is_empty() {
-            return;
-        }
-        self.kill_scenario_ids(&doomed);
         self.order_ids = doomed;
     }
 
@@ -112,8 +108,28 @@ impl Battle {
         for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
             let point = [x * 256 + dx * THIRD, y * 256 + dy * THIRD, floor];
             for (id, applied) in self.scripted_hits(point, blast, prone) {
-                self.scenario_wound(id, applied);
+                self.scenario_wound(id, applied, blast.infantry_death);
             }
+        }
+    }
+
+    /// A weapon detonated by a trigger hits once at the waypoint, on the
+    /// bridge deck when present. It has no primary target or firing unit.
+    pub fn scenario_detonate(&mut self, x: i32, y: i32, blast: Blast, prone: Option<u16>) {
+        if !self.campaign || self.winner.is_some() || blast.damage <= 0 {
+            return;
+        }
+        let Some(cell) = self.cell_index(x, y) else { return };
+        self.ensure_occupancy();
+        let deck = self.high_deck_at(cell);
+        let z = self.terrain_grid().and_then(|g| g.get(x, y))
+            .map_or(0, |c| c.surface_z(deck, 0, 0));
+        let hits = self.scripted_hits([x * 256, y * 256, z], blast, prone);
+        if hits.is_empty() {
+            let _ = self.scenario_bridge_cell_damage(x, y);
+        }
+        for (id, applied) in hits {
+            self.scenario_wound(id, applied, blast.infantry_death);
         }
     }
 
@@ -146,10 +162,10 @@ impl Battle {
             let _ = self.scenario_bridge_cell_damage(x, y);
             return;
         }
-        self.scenario_wound(self.units[ui].id, amount);
+        self.scenario_wound(self.units[ui].id, amount, 1);
     }
 
-    fn scenario_wound(&mut self, id: u32, amount: i32) {
+    fn scenario_wound(&mut self, id: u32, amount: i32, infantry_death: u8) {
         let Some(ui) = self.index_of(id) else { return };
         let before = self.units[ui].hp;
         if before <= 0 {
@@ -158,14 +174,12 @@ impl Battle {
         let after = before.saturating_sub(amount);
         // Script damage is attacker-less (`is_combat=false`); defer to pending so
         // post-observe calls survive until the next advance_projectiles cleanup.
-        self.push_campaign_health_change(id, ui, before, after, false);
         if after > 0 {
+            self.push_campaign_health_change(id, ui, before, after, false);
             self.units[ui].hp = after;
             return;
         }
-        // Lethal: keep the unit living for kill_scenario_ids. Zeroing HP first would
-        // skip occupancy clear + unsourced Destroyed (attacker 0) inside that path.
-        self.kill_scenario_ids(&[id]);
+        self.kill_scenario_ids(&[id], Some((LossCause::Damage, infantry_death)));
     }
 
     /// Script / empty-cell damage against a bridge deck at `(x, y)`.
@@ -413,7 +427,7 @@ impl Battle {
                 self.neutralize_skirmish_building(id);
             }
             if !doomed.is_empty() {
-                self.kill_scenario_ids(&doomed);
+                self.kill_scenario_ids(&doomed, None);
             }
         } else {
             // Links present: reconfirm ownership before each action.
@@ -434,7 +448,7 @@ impl Battle {
                     self.neutralize_skirmish_building(id);
                     continue;
                 }
-                self.kill_scenario_ids(&[id]);
+                self.kill_scenario_ids(&[id], None);
             }
         }
 
@@ -458,7 +472,7 @@ impl Battle {
             return;
         }
         let _ = self.scenario_cargo(&doomed, None);
-        self.kill_scenario_ids(&doomed);
+        self.kill_scenario_ids(&doomed, None);
     }
 
     /// Listed returnable / wall building: detach control, clear orders, flip to neutral.
@@ -507,11 +521,14 @@ impl Battle {
         true
     }
 
-    fn kill_scenario_ids(&mut self, ids: &[u32]) {
+    /// Elimination removes a defeated side without an incoming hit. Campaign
+    /// damage carries the cause and the warhead's infantry death sequence.
+    fn kill_scenario_ids(&mut self, ids: &[u32], hit: Option<(LossCause, u8)>) {
         self.cancel_boarding(ids);
         self.cancel_capture(ids);
         self.cancel_garrison(ids);
         self.cancel_entry(ids);
+        let mut forced_carriers = Vec::new();
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
@@ -519,16 +536,35 @@ impl Battle {
             if self.units[i].hp <= 0 {
                 continue;
             }
+            let before = self.units[i].hp;
+            self.units[i].hp = 0;
+            if let Some((cause, code)) = hit {
+                // The next target can already be dead when a payload chains.
+                // Resolve each loss before compacting the roster or unbinding cargo.
+                if self.units[i].in_parasite_limbo() {
+                    self.take_charge(id);
+                } else {
+                    if cause == LossCause::Forced && self.carried_count() != 0 {
+                        forced_carriers.push(id);
+                    }
+                    self.push_campaign_health_change(id, i, before, 0, false);
+                    self.scripted_fall(i, code, cause);
+                }
+            }
             self.clear_scenario_orders(i);
             self.occ_clear_unit_cells(i);
-            self.units[i].hp = 0;
-            // Script / cell-damage kill has no firer — attacker 0 raises 29/48, not 7.
-            // Attacker 0 also marks silent loss so cull_passengers liquidates cargo
-            // (no ground survivors) and inherits unsourced Destroyed for riders.
             self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
         }
+        // A house-wide purge can name passengers too. Keep gunners through
+        // the carrier's death blast, then remove named riders before any
+        // transport killed by a chain reaction can eject them.
+        if matches!(hit, Some((LossCause::Forced, _))) {
+            for id in self.scenario_cargo(ids, None) {
+                self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
+            }
+        }
         self.release_lost_control();
-        self.cull_passengers();
+        self.cull_passengers_without_escape(&forced_carriers);
         self.cull_dead();
     }
 

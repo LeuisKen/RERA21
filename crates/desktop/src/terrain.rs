@@ -85,44 +85,46 @@ struct Cell {
 #[derive(Default)]
 pub(crate) struct GroundFrame {
     lighting: (Option<rera21_match::battle::SceneLight>, u64, u64),
-    frame: Option<((i32, i32), Canvas)>,
+    frame: Option<((i32, i32), Vec<u8>)>,
+    /// Byte offset of the viewport origin in the circular RGBA buffer.
+    start: usize,
     pub(crate) surface: std::sync::Arc<occlusion::Surface>,
 }
 
 impl GroundFrame {
     pub(crate) fn paint(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), light: crate::lighting::FrameLight<'_>) {
         let key = light.key();
-        if self.lighting != key {
-            self.lighting = key;
-            if let Some((prior, cached)) = &mut self.frame {
-                c.clear([0,0,0,255]);
-                let surface = std::sync::Arc::make_mut(&mut self.surface);
-                surface.reset();
-                land.draw(c,cam,None,light,surface);
-                cached.pixels.copy_from_slice(&c.pixels);
-                *prior = cam;
-                return;
-            }
-        }
-        if let Some((prior, cached)) = &self.frame {
-            if *prior == cam {
-                c.pixels.copy_from_slice(&cached.pixels);
-                return;
-            }
-        }
-        let surface = std::sync::Arc::make_mut(&mut self.surface);
-        let Some((origin, frame)) = &mut self.frame else {
+        let relight = self.lighting != key;
+        self.lighting = key;
+        let Some((origin, pixels)) = &mut self.frame else {
             c.clear([0, 0, 0, 255]);
+            let surface = std::sync::Arc::make_mut(&mut self.surface);
             surface.reset();
-            land.draw(c, cam, None, light, surface);
-            self.frame = Some((cam, c.clone()));
+            land.draw(c, cam, None, light, Some(surface));
+            self.frame = Some((cam, c.pixels.clone()));
             return;
         };
+        if *origin == cam {
+            if relight {
+                // Only the colours changed. Depth is a property of the terrain.
+                c.clear([0, 0, 0, 255]);
+                land.draw(c, cam, None, light, None);
+                pixels.copy_from_slice(&c.pixels);
+                self.start = 0;
+            } else {
+                let (end, begin) = pixels.split_at(self.start);
+                let (head, tail) = c.pixels.split_at_mut(begin.len());
+                head.copy_from_slice(begin);
+                tail.copy_from_slice(end);
+            }
+            return;
+        }
+        let surface = std::sync::Arc::make_mut(&mut self.surface);
         let dx = cam.0.saturating_sub(origin.0);
         let dy = cam.1.saturating_sub(origin.1);
         let w = VIEW_W.min(c.w as i32);
         let h = VIEW_H.min(c.h as i32);
-        if dx.unsigned_abs() < w as u32 && dy.unsigned_abs() < h as u32 {
+        if !relight && dx.unsigned_abs() < w as u32 && dy.unsigned_abs() < h as u32 {
             let left = (-dx).max(0);
             let top = (-dy).max(0);
             let right = w - dx.max(0);
@@ -138,19 +140,44 @@ impl GroundFrame {
             // Render only tiles intersecting an exposed edge, then overwrite
             // the retained rectangle to avoid double blending clipped edges.
             surface.scroll(dx, dy);
-            land.draw(c, cam, Some((left, top, right, bottom)), light, surface);
-            let bytes = (right - left) as usize * 4;
-            for y in top..bottom {
-                let dst = (y as usize * c.w + left as usize) * 4;
-                let src = ((y + dy) as usize * frame.w + (left + dx) as usize) * 4;
-                c.pixels[dst..dst + bytes].copy_from_slice(&frame.pixels[src..src + bytes]);
+            land.draw(c, cam, Some((left, top, right, bottom)), light, Some(surface));
+
+            // Scroll the origin, leaving retained texels in place. Split once
+            // at the wrap point, then update only the newly exposed margins.
+            let stride = c.w * 4;
+            let delta = dy as isize * stride as isize + dx as isize * 4;
+            self.start = (self.start as isize + delta).rem_euclid(pixels.len() as isize) as usize;
+            let (end, begin) = pixels.split_at_mut(self.start);
+            let (head, tail) = c.pixels.split_at_mut(begin.len());
+            let mut offset = 0;
+            for (dst, src) in [(head, begin), (tail, end)] {
+                let mut at = 0;
+                while at < dst.len() {
+                    let row = offset / stride;
+                    let x = offset % stride;
+                    let n = (stride - x).min(dst.len() - at);
+                    let target = &mut dst[at..at+n];
+                    let cache = &mut src[at..at+n];
+                    if (top as usize..bottom as usize).contains(&row) {
+                        let l = (left as usize * 4).saturating_sub(x).min(n);
+                        let r = (right as usize * 4).saturating_sub(x).min(n);
+                        cache[..l].copy_from_slice(&target[..l]);
+                        target[l..r].copy_from_slice(&cache[l..r]);
+                        cache[r..].copy_from_slice(&target[r..]);
+                    } else {
+                        cache.copy_from_slice(target);
+                    }
+                    at += n;
+                    offset += n;
+                }
             }
         } else {
             c.clear([0, 0, 0, 255]);
             surface.reset();
-            land.draw(c, cam, None, light, surface);
+            land.draw(c, cam, None, light, Some(surface));
+            pixels.copy_from_slice(&c.pixels);
+            self.start = 0;
         }
-        frame.pixels.copy_from_slice(&c.pixels);
         *origin = cam;
     }
 }
@@ -620,6 +647,12 @@ impl Terrain {
         bounds::camera_center_limits(self.cam_l, map_w, view_w, view_h)
     }
 
+    /// Campaign limits in field coordinates, before accounting for HUD placement.
+    pub(crate) fn campaign_camera_limits(&self, view_w: i32, view_h: i32) -> ((i32, i32), (i32, i32)) {
+        let map_w = i32::try_from(self.map.width).unwrap_or(i32::MAX);
+        bounds::campaign_center_limits(self.cam_l, map_w, view_w, view_h)
+    }
+
     /// Record a successfully materialized initial neutral building footprint.
     ///
     /// Stores width/height by anchor only — does not alter surface or pathing.
@@ -742,7 +775,7 @@ impl Terrain {
 
     /// Draw visible tiles onto `c`. `cam` is battlefield-center world pixels;
     /// screen = world − cam + (556, 480).
-    fn draw(&self, c: &mut Canvas, cam: (i32, i32), retained: Option<(i32,i32,i32,i32)>, light: crate::lighting::FrameLight<'_>, surface: &mut occlusion::Surface) {
+    fn draw(&self, c: &mut Canvas, cam: (i32, i32), retained: Option<(i32,i32,i32,i32)>, light: crate::lighting::FrameLight<'_>, mut surface: Option<&mut occlusion::Surface>) {
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
         let right = VIEW_W + VIEW_PAD;
@@ -798,9 +831,9 @@ impl Terrain {
             let art = &self.arts[cell.art];
             let gain = light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0);
             c.blit_gain(&art.image, dx, dy, gain);
-            surface.tile(art, dx, dy, cell.z);
+            if let Some(depth) = surface.as_deref_mut() { depth.tile(art, dx, dy, cell.z); }
         }
-        surface.finish();
+        if let Some(depth) = surface { depth.finish(); }
     }
 
     pub(crate) fn z_at(&self, x: i32, y: i32) -> u8 {
@@ -1487,13 +1520,37 @@ mod tests {
         let mut cache = GroundFrame::default();
         let mut actual = Canvas::new();
         let mut expected = Canvas::new();
-        for cam in [(0,750), (0,750), (7,750), (7,738), (-14,752), (-44,722), (1210,610), (0,750)] {
+        let mut prev = None;
+        let mut prior_pixels = Vec::new();
+        let mut prior_gain = None;
+        for (x, y, ambient) in [
+            (0,750,0), (1,750,0), (1,750,0), (0,750,0), (7,750,0), (7,738,0),
+            (-14,752,0), (-44,722,0), (-44,722,650), (-44,722,1000), (-44,722,0),
+            (0,750,0), (555,1200,0), (0,750,0), (1210,610,0), (0,750,0),
+            (44,722,650), (44,721,650), (44,721,650), (44,722,1000),
+        ] {
+            let cam = (x, y);
+            let light = if ambient == 0 {
+                crate::lighting::FrameLight::default()
+            } else {
+                crate::lighting::FrameLight::test_ambient(ambient)
+            };
+            let retained = (prev == Some(cam)).then(|| cache.surface.clone());
+            // The fixture is flat. Default lighting and full ambient both have unit gain.
+            let gain = light.at(0, 0, 0, crate::lighting::Mode::Full, 0);
             actual.clear([255, 0, 0, 255]);
-            cache.paint(&mut actual, &land, cam, Default::default());
+            cache.paint(&mut actual, &land, cam, light);
+            if let Some(before) = retained {
+                assert!(std::sync::Arc::ptr_eq(&before, &cache.surface));
+                assert_eq!(actual.pixels != prior_pixels, prior_gain != Some(gain));
+            }
+            prior_pixels.clone_from(&actual.pixels);
+            prev = Some(cam);
+            prior_gain = Some(gain);
             expected.clear([0, 0, 0, 255]);
             let mut surface = occlusion::Surface::default();
             surface.reset();
-            land.draw(&mut expected, cam, None, Default::default(), &mut surface);
+            land.draw(&mut expected, cam, None, light, Some(&mut surface));
             assert!(*cache.surface == surface, "cached terrain depth drifted at {cam:?}");
             assert!(expected.pixels.chunks_exact(4).any(|p| p[0] != 0));
             assert!(expected.pixels == actual.pixels, "ground diverged at {cam:?}");

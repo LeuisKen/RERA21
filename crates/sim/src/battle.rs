@@ -231,6 +231,8 @@ enum LossCause {
     /// The death weapon fires, then an attached charge explodes.
     Damage,
     Demolition,
+    /// A trigger forces destruction without allowing occupants to escape.
+    Forced,
     /// A fall from a bridge into water. Only an attached charge explodes.
     Drowned,
     /// Taken off the map without damage. Nothing explodes.
@@ -1622,7 +1624,7 @@ impl Battle {
     }
 
     /// Only a lethal damage transition calls this. Removing a unit for
-    /// transport, deployment or a script must not create a wreck.
+    /// transport, deployment or a scripted departure must not create a wreck.
     fn combat_fell(&mut self, ui: usize, infantry_code: u8) {
         self.combat_fell_by(ui, infantry_code, self.units[ui].side);
     }
@@ -1635,9 +1637,16 @@ impl Battle {
         self.expire_combat_target(self.units[ui].id);
         if cause == LossCause::Crush {
             self.take_charge(self.units[ui].id);
-        } else {
-            self.release_death_payloads(ui, cause != LossCause::Drowned);
+        } else if self.release_death_payloads(ui, infantry_code, source, cause) {
+            return;
         }
+        self.finish_fall(ui, infantry_code, source, cause, None);
+    }
+
+    fn finish_fall(
+        &mut self, ui: usize, infantry_code: u8, source: u8, cause: LossCause,
+        pieces: Option<crate::combat::debris::Loss>,
+    ) {
         if let Some(fall) = self.begin_infantry_fall(ui) {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
             return;
@@ -1719,14 +1728,16 @@ impl Battle {
                 // Resolve the whole loss before visibility filtering. Drawing the
                 // wreck, skipping a frame or observing another house cannot
                 // change the next combat roll.
-                self.admit_combat_loss(ui);
+                self.admit_loss_with_pieces(ui, pieces);
                 self.emit_surface_loss(ui, CombatVisualKind::VehicleDeath, position, deck);
             }
             KIND_BASE => {
                 // The foundation and type row still exist here. Selling,
                 // capturing and packing up never enter the lethal-hit path.
                 self.admit_combat_loss(ui);
-                self.record_crew_site(ui, cause == LossCause::Demolition);
+                if cause != LossCause::Forced {
+                    self.record_crew_site(ui, cause == LossCause::Demolition);
+                }
                 self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }
             _ => {}
@@ -2645,6 +2656,7 @@ impl Battle {
     fn resolve_movement(&mut self) {
         // Occupancy is maintained across moves; rebuild only when marked dirty.
         self.ensure_occupancy();
+        self.release_serviced_vehicles();
         self.resolve_movers(0..self.units.len(), false);
     }
 

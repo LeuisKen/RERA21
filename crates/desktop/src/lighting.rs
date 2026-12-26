@@ -19,6 +19,17 @@ pub(crate) struct FrameLight<'a> {
 }
 
 impl<'a> FrameLight<'a> {
+    #[cfg(test)]
+    pub(crate) fn test_ambient(ambient: i32) -> Self {
+        Self {
+            state: Some(SceneLight {
+                ambient, ground: 0, level: 8, tint: [1000; 3], force_tint: false,
+                extra_vehicle: 0, extra_air: 0, extra_infantry: 0,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn new(session: Option<&'a BattleSession>) -> Self {
         let state = session.map(BattleSession::scene_light);
         let field = session.and_then(BattleSession::radiation_field);

@@ -1065,6 +1065,12 @@ impl Battle {
     /// Uses last-known carrier cell (refreshed each boarding tick). Air / blocked
     /// landings still inherit the carrier's campaign loss (`Destroyed` / `Deleted`).
     pub(super) fn cull_passengers(&mut self) {
+        self.cull_passengers_without_escape(&[]);
+    }
+
+    /// Direct destruction and deletion suppress escape on the listed carriers.
+    /// An unsourced blast can still leave survivors in another transport.
+    pub(super) fn cull_passengers_without_escape(&mut self, forced: &[u32]) {
         if self.transport.cargo.is_empty() && self.transport.pending.is_empty() {
             return;
         }
@@ -1083,7 +1089,7 @@ impl Battle {
             missing.push((e.carrier_id, e.last_x, e.last_y, e.last_mobility));
         }
         for (carrier, cx, cy, mobility) in missing {
-            self.release_dying_cargo(carrier, cx, cy, mobility);
+            self.release_dying_cargo(carrier, cx, cy, mobility, forced.binary_search(&carrier).is_ok());
         }
         // Any leftover (cap / still missing) dies with the vehicle.
         let mut c = 0;
@@ -1165,14 +1171,12 @@ impl Battle {
             ));
         }
         for (carrier, cx, cy, mobility) in dying {
-            self.release_dying_cargo(carrier, cx, cy, mobility);
+            self.release_dying_cargo(carrier, cx, cy, mobility, false);
         }
     }
 
-    fn release_dying_cargo(&mut self, carrier: u32, cx: i32, cy: i32, mobility: u8) {
-        // Air, silent script destroy (attacker 0), and script delete liquidate cargo.
-        // Combat / hp-only ground deaths still try to spawn survivors (baseline TransportTrait).
-        let kill_all = mobility == MOBILITY_FLY || self.carrier_silent_loss(carrier)
+    fn release_dying_cargo(&mut self, carrier: u32, cx: i32, cy: i32, mobility: u8, forced: bool) {
+        let kill_all = forced || mobility == MOBILITY_FLY
             || self.index_of(carrier).is_some_and(|i| self.explodes_on_loss(i));
         self.ensure_occupancy();
         while let Some(ci) = self
@@ -1205,20 +1209,6 @@ impl Battle {
 
         }
         self.transport.open_topped.retain(|&id| id != carrier);
-    }
-
-    /// Script / unsourced carrier loss already recorded → no survivor eject.
-    fn carrier_silent_loss(&self, carrier: u32) -> bool {
-        for event in self.campaign_events() {
-            match *event {
-                super::CampaignEvent::Destroyed { id, attacker: 0 } if id == carrier => {
-                    return true;
-                }
-                super::CampaignEvent::Deleted { id } if id == carrier => return true,
-                _ => {}
-            }
-        }
-        false
     }
 
     /// Prefer the carrier's own cell when free for `mode` (baseline unlimbo on tile).

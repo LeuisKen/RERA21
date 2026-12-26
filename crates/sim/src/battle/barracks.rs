@@ -59,7 +59,7 @@ pub(super) struct Recruit {
 /// Neighbours of a `w×h` foundation in visiting order: the front edge, the two
 /// sides from front to back, then the rear edge. The cells directly facing the
 /// foundation come before the corners of the same edge.
-fn exit_ring(w: i32, h: i32) -> impl Iterator<Item = (i32, i32)> {
+pub(super) fn exit_ring(w: i32, h: i32) -> impl Iterator<Item = (i32, i32)> {
     let edge = move |y| (0..w).chain([-1, w]).map(move |x| (x, y));
     let sides = (0..h).rev().flat_map(move |y| [(-1, y), (w, y)]);
     edge(h).chain(sides).chain(edge(-1))

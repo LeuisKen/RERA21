@@ -1067,12 +1067,7 @@ impl Art {
         now: u32,
         light: FrameLight<'_>,
     ) {
-        // A lethal hit creates the animation of its victim before its own
-        // contact animation, so an explosion covers the bodies it leaves.
-        let fx = &mut self.effects;
-        fx.victims
-            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
-        self.paint_impacts(c, cam, now, light);
+        self.paint_ground_contacts(c, land, cam, now, light);
         let fx = &mut self.effects;
         fx.falling
             .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now, light));

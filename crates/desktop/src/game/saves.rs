@@ -111,6 +111,7 @@ struct View {
     elapsed: u64,
     paused: bool,
     camera: (i32, i32),
+    script_camera: super::camera::CampaignCamera,
     bookmarks: [Option<(i32, i32)>; 4],
     follow: Option<u32>,
     groups: [Vec<u32>; 10],
@@ -341,6 +342,7 @@ impl Game {
                 self.hud.paused
             },
             camera: self.cam,
+            script_camera: self.script_cam,
             bookmarks: self.nav.views,
             follow: self.nav.follow,
             groups: self.input.groups.clone(),
@@ -495,6 +497,7 @@ impl Game {
             self.input.sync_live_selection(units, cargo.as_deref());
         }
         self.set_camera(view.camera);
+        self.script_cam = view.script_camera;
         self.hud.paused = view.paused;
         self.hud.restore_sidebar(view.sidebar, ui_now);
         self.match_time = MatchTime::restored(view.elapsed);

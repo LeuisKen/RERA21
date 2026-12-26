@@ -632,9 +632,9 @@ impl Game {
             self.apply_edge_scroll(cam_dt);
         }
 
-        // Mission camera cues: wall-clock only; never advances LocalPace.
+        // Mission movement follows simulation steps even when paints are skipped.
         if !self.hud.menu {
-            self.apply_script_camera(cam_dt);
+            (self.cam, self.script_cam) = self.project_script_camera();
             self.follow_camera();
         }
 
@@ -1149,9 +1149,13 @@ impl Game {
         } = parts;
         art.start_ore_twinkles(&self.lib, &mut session);
         session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
-        let lim = land.camera_limits(CAM_ORIGIN_X * 2, CAM_ORIGIN_Y * 2);
+        let lim = if self.cfg.campaign {
+            camera::limits(&land)
+        } else {
+            land.camera_limits(BATTLE_W, BATTLE_H)
+        };
         let focus = home.and_then(|id| land.map.waypoints.get(&id))
-            .map(|&(x, y)| land.world(x, y))
+            .and_then(|&at| camera::focus(&land, at, (0, 0), 0))
             .or_else(|| player_home_world(&session))
             .or_else(|| opening_unit(&state).map(|u| land.world(u.x, u.y)))
             .unwrap_or_default();
@@ -1389,18 +1393,19 @@ impl Game {
         }
     }
 
-    /// Drain MissionStatus cues 48 / 112 into `self.cam` (presentation only).
-    fn apply_script_camera(&mut self, dt_ms: f64) {
-        let Some(land) = self.land.as_ref() else {
-            return;
+    fn project_script_camera(&self) -> ((i32, i32), CampaignCamera) {
+        let mut next = self.script_cam;
+        let Some(BattleResponse::State { tick, mission: Some(mission), .. }) = &self.state else {
+            return (self.cam, next);
         };
-        let mission = match self.state.as_ref() {
-            Some(BattleResponse::State { mission, .. }) => mission.as_deref(),
-            _ => None,
+        let (Some(land), Some(session)) = (&self.land, &self.session) else {
+            return (self.cam, next);
         };
-        self.cam = self
-            .script_cam
-            .apply(self.cam, self.cam_lim, land, mission, dt_ms);
+        let cam = next.apply(self.cam, self.cam_lim, *tick, &mission.cues, |at, offset| {
+            let deck = session.bridge_height(at.0, at.1).unwrap_or_default();
+            camera::focus(land, at, offset, deck)
+        });
+        (cam, next)
     }
 
     fn adjust_speed(&mut self, delta: i32) {
@@ -1410,11 +1415,14 @@ impl Game {
         self.cfg.speed = next;
     }
 
+    fn camera_locked(&self) -> bool {
+        matches!(&self.state, Some(BattleResponse::State { mission: Some(m), .. }) if m.input_locked)
+    }
+
     fn pan_cam(&mut self, dx: i32, dy: i32) {
-        if self.in_shell() || self.hud.menu {
+        if self.in_shell() || self.hud.menu || self.camera_locked() {
             return;
         }
-        self.script_cam.cancel_manual();
         self.nav.follow=None;
         self.cam.0 = self.cam.0.wrapping_add(dx);
         self.cam.1 = self.cam.1.wrapping_add(dy);
@@ -1429,6 +1437,10 @@ impl Game {
     }
 
     fn apply_edge_scroll(&mut self, dt_ms: f64) {
+        if self.camera_locked() {
+            self.mouse_scroll.stop();
+            return;
+        }
         if self.key_pan != (0, 0) {
             let (dx, dy) = scroll_pixels(self.key_pan, dt_ms, &mut self.pan_fraction);
             self.pan_cam(dx, dy);
@@ -1535,8 +1547,8 @@ impl Game {
         if was_menu != self.hud.menu || was_paused != self.hud.paused {
             self.sync_match_time();
         }
-        if self.cam != cam_before {
-            self.script_cam.cancel_manual();
+        if self.camera_locked() {
+            self.cam = cam_before;
         }
         self.cam = clamp_cam(self.cam_lim, self.cam);
         if speed != self.clock.speed() {
@@ -2054,17 +2066,19 @@ impl Game {
     /// Only compose the world during an intermediate turn. Input, HUD,
     /// camera integration and acknowledgements belong to the shown frame.
     pub(crate) fn prepare_world(&mut self, c: &mut Canvas) {
-        self.views.ready = self.paint_world(c);
+        // Project the scripted view without consuming cues or changing picking.
+        // A different camera after input still invalidates this frame.
+        let cam = if self.hud.menu { self.cam } else { self.project_script_camera().0 };
+        self.views.ready = self.paint_world(c, cam);
     }
 
-    fn paint_world(&mut self, c: &mut Canvas) -> Option<BattleView> {
+    fn paint_world(&mut self, c: &mut Canvas, cam: (i32, i32)) -> Option<BattleView> {
         if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
         {
             c.clear([0, 0, 0, 255]);
             return None;
         }
         let alpha = self.clock.alpha();
-        let cam = self.cam;
         let poses = {
             let state = self.state.as_ref().unwrap();
             let land = self.land.as_ref().unwrap();
@@ -2112,7 +2126,7 @@ impl Game {
         let observer = self.session.as_ref().is_some_and(BattleSession::local_is_observer);
         let cam = self.cam;
         let speed = self.clock.speed();
-        let Some(view) = self.views.take_current(self.tick(), cam).or_else(|| self.paint_world(c)) else {
+        let Some(view) = self.views.take_current(self.tick(), cam).or_else(|| self.paint_world(c, cam)) else {
             return false;
         };
         let poses = &view.poses;
@@ -2456,8 +2470,7 @@ fn mode_json(mode: &Mode) -> serde_json::Value {
 
 /// Clamp camera so the full battlefield view stays inside map projection bounds.
 ///
-/// Limits are precomputed once per battle (`Terrain::camera_limits`) — edge pan
-/// must not walk tiles every frame.
+/// Limits are precomputed once per battle so edge pan never walks tiles.
 fn clamp_cam(lim: ((i32, i32), (i32, i32)), cam: (i32, i32)) -> (i32, i32) {
     let ((min_x, min_y), (max_x, max_y)) = lim;
     (
@@ -2520,7 +2533,7 @@ fn sync_selection_after_state(input: &mut Input, resp: &BattleResponse, session:
 }
 
 /// Historical full-map camera AABB helper retained for regression tests.
-/// Live battles use [`Terrain::camera_limits`] with view `(1112, 960)`.
+/// Live battles use terrain bounds and the appropriate viewport for each mode.
 #[cfg(test)]
 fn cam_limits_wh(w: i32, h: i32, max_z: i32) -> ((i32, i32), (i32, i32)) {
     if w <= 0 || h <= 0 {
@@ -2883,7 +2896,7 @@ mod tests {
 
     #[test]
     fn camera_limits_view_args_match_battlefield() {
-        // Live path: land.camera_limits(CAM_ORIGIN_X*2, CAM_ORIGIN_Y*2).
+        // The renderer keeps its full canvas origin even with a command bar.
         assert_eq!(CAM_ORIGIN_X * 2, BATTLE_W);
         assert_eq!(CAM_ORIGIN_Y * 2, BATTLE_H);
     }

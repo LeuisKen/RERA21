@@ -1218,7 +1218,13 @@ impl Art {
         }
     }
 
-    pub(super) fn insert_cache(&mut self, key: String, entry: CachedSprite) {
+    pub(super) fn insert_cache(&mut self, key: String, mut entry: CachedSprite) {
+        // Composite layers can extend beyond the depth relief. Index the finished
+        // alpha plane, including shadows, before charging it to the sprite cache.
+        if entry.image.has_relief() {
+            entry.image.index_coverage();
+            entry.bytes = entry.image.storage_bytes();
+        }
         if let Some(old) = self.cache.remove(&key) {
             self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
             self.order.retain(|k| k != &key);
