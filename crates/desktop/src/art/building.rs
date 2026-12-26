@@ -2106,8 +2106,10 @@ fn resolve_anim_frame_range(cfg: &AnimArtConfig, body_count: usize) -> AnimTimin
         }
     } else if cfg.start.is_some() || cfg.end.is_some() {
         start = cfg.start.unwrap_or(0).max(0) as usize;
-        if let Some(e) = cfg.end {
-            last = e.max(0) as usize;
+        if let Some(cels) = cfg.end {
+            // `End` counts the cels played from `Start`. The damaged half of
+            // a sheet often names a larger number and stops with the sheet.
+            last = start.saturating_add(cels.max(1) as usize - 1);
         }
     }
 
@@ -3154,7 +3156,7 @@ ActiveAnim=GLOW\n\
     }
 
     #[test]
-    fn loop_end_exclusive_and_start_end_inclusive() {
+    fn loop_end_is_a_frame_and_end_counts_from_the_start() {
         let mut cfg = AnimArtConfig {
             image_stem: "x".into(),
             use_theater: false,
@@ -3173,11 +3175,21 @@ ActiveAnim=GLOW\n\
         assert_eq!(r.count, 58); // LoopEnd 58 exclusive → last index 57 → 58 frames
         cfg.loop_start = None;
         cfg.loop_end = None;
-        cfg.start = Some(2);
-        cfg.end = Some(4);
-        let r2 = resolve_anim_frame_range(&cfg, 10);
-        assert_eq!(r2.start, 2);
-        assert_eq!(r2.count, 3);
+        for (start, end, frames, count) in [
+            (0, 10, 84, 10),
+            (2, 4, 10, 4),
+            (50, 22, 100, 22),
+            (15, 29, 30, 15),
+        ] {
+            cfg.start = Some(start);
+            cfg.end = Some(end);
+            let once = resolve_anim_frame_range(&cfg, frames);
+            assert_eq!(
+                (once.start, once.count),
+                (start as usize, count),
+                "{start} {end}"
+            );
+        }
     }
 
     #[test]
