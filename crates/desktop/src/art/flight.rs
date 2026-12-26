@@ -325,6 +325,7 @@ impl Art {
             let (w, h) = (shp.width.max(1), shp.height.max(1));
             let mut image = Image::new(w, h, Vec::new());
             blit_frame_indices(&mut image, &fr, self.palette.as_ref()?, super::FrameKind::Shadow);
+            image.shp_bottom = Some(fr.y + fr.height as i32);
             let (ox, oy) = shp_sprite_offset(anchor, w, h);
             Some(CachedSprite {
                 bytes: image.storage_bytes(),

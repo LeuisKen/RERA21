@@ -364,7 +364,7 @@ impl Structure<'_> {
                                 last_layer.1
                             }
                         }
-                        _ => -row - self.lift - 3,
+                        _ => flat(row, self.lift),
                     };
                     depth >= near
                 });
@@ -623,14 +623,32 @@ impl Walls {
         scroll: i32,
         lift: impl FnOnce() -> i32,
     ) {
-        let Some(bottom) = sprite
-            .model_bottom
-            .map(|b| pivot + b)
-            .or_else(|| sprite.shp_bottom.map(|b| y + b))
-        else {
+        let Some(bottom) = foot(sprite, y, pivot) else {
             return;
         };
         self.clip_from(sprite, (x, y), bottom, scroll, lift);
+    }
+
+    /// The detached shadow of a body above the ground, drawn at the spot
+    /// `pivot` below it. The shadow keeps the height of the body, `lift`, so
+    /// the higher the body, the more of a structure it falls on.
+    pub(crate) fn clip_cast(
+        &self,
+        shadow: &mut Cow<'_, Image>,
+        (x, y): (i32, i32),
+        pivot: i32,
+        scroll: i32,
+        lift: i32,
+    ) {
+        let bottom = foot(shadow, y, pivot).unwrap_or(y + shadow.h as i32);
+        let upright = Upright::new(bottom, lift, scroll);
+        self.cut(
+            shadow,
+            (x, y),
+            scroll,
+            || lift,
+            |row| Row::all(upright.at(row)),
+        );
     }
 
     /// `bottom` is the screen row of the point that stands at height `lift`.
@@ -646,22 +664,64 @@ impl Walls {
     ) {
         let lift = std::cell::LazyCell::new(lift);
         let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, scroll));
+        // The attached shadow of a body falls on the ground around it, never
+        // on a structure.
+        self.cut(
+            sprite,
+            (x, y),
+            scroll,
+            || *lift,
+            |row| Row {
+                body: upright.at(row),
+                on_ground: flat(row, *lift),
+                on_wall: i32::MAX,
+            },
+        );
+    }
+
+    /// A wake lies flat on the water at height `lift`.
+    pub(crate) fn clip_flat(
+        &self,
+        sprite: &mut Cow<'_, Image>,
+        at: (i32, i32),
+        scroll: i32,
+        lift: i32,
+    ) {
+        self.cut(sprite, at, scroll, || lift, |row| Row::all(flat(row, lift)));
+    }
+
+    /// Clear the pixels of a sprite that lie behind raised ground or behind a
+    /// registered structure. `depths` gives the depth of the sprite in a row.
+    fn cut(
+        &self,
+        sprite: &mut Cow<'_, Image>,
+        (x, y): (i32, i32),
+        scroll: i32,
+        lift: impl FnOnce() -> i32,
+        depths: impl Fn(i32) -> Row,
+    ) {
         let w = sprite.w;
         let h = sprite.h;
         if w == 0 || h == 0 {
             return;
         }
         if let Some(surface) = &self.surface {
-            surface.visit((w, h), (x, y), *lift, |row, first, samples| {
-                let body = -row - upright.at(row);
+            let lift = lift();
+            surface.visit((w, h), (x, y), lift, |row, first, samples| {
+                let own = depths(row);
                 for (offset, &sample) in samples.iter().enumerate() {
-                    if !Surface::raised(sample, *lift) {
+                    if !Surface::raised(sample, lift) {
                         continue;
                     }
-                    let raised = i32::from(sample);
+                    let near = -row - i32::from(sample);
                     let at = (first + offset) * 4 + 3;
                     let alpha = sprite.pixels[at];
-                    if alpha != 0 && raised >= if alpha <= SHADOW_A { *lift + 3 } else { body } {
+                    let depth = if alpha <= SHADOW_A {
+                        own.on_ground
+                    } else {
+                        own.body
+                    };
+                    if alpha != 0 && near <= depth {
                         sprite.to_mut().pixels[at] = 0;
                     }
                 }
@@ -689,14 +749,16 @@ impl Walls {
                     if left >= right {
                         continue;
                     }
-                    let level = upright.at(row) - base;
+                    let own = depths(row);
                     let start = span.start + (left - origin) as usize;
                     let line = &wall.relief.samples[start..start + (right - left) as usize];
                     let mut alpha = ((row - y) as usize * w + (left - x) as usize) * 4 + 3;
                     for &surface in line {
                         if surface != CLEAR {
                             let a = sprite.pixels[alpha];
-                            if a != 0 && (a <= SHADOW_A || level >= i32::from(surface)) {
+                            let near = base + i32::from(surface);
+                            let depth = if a <= SHADOW_A { own.on_wall } else { own.body };
+                            if a != 0 && near <= depth {
                                 sprite.to_mut().pixels[alpha] = 0;
                             }
                         }
@@ -706,6 +768,37 @@ impl Walls {
             }
         }
     }
+}
+
+/// Depth of one sprite row, for its body and for its shadow where that meets
+/// raised ground and where it meets a structure.
+struct Row {
+    body: i32,
+    on_ground: i32,
+    on_wall: i32,
+}
+
+impl Row {
+    fn all(depth: i32) -> Self {
+        Self {
+            body: depth,
+            on_ground: depth,
+            on_wall: depth,
+        }
+    }
+}
+
+/// Screen row of the lower end of an upright sprite whose image starts at `y`.
+fn foot(sprite: &Image, y: i32, pivot: i32) -> Option<i32> {
+    sprite
+        .model_bottom
+        .map(|b| pivot + b)
+        .or_else(|| sprite.shp_bottom.map(|b| y + b))
+}
+
+/// Depth of something lying on level ground.
+fn flat(row: i32, lift: i32) -> i32 {
+    -row - lift - 3
 }
 
 #[cfg(test)]
@@ -953,6 +1046,41 @@ mod tests {
             walls.clip_from(&mut shown, (10, 60), 50, 0, || lift);
             assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
         }
+    }
+
+    #[test]
+    fn a_cast_shadow_reaches_a_structure_only_from_a_body_high_enough() {
+        // The front of the structure is 30 rows nearer than the shaded spot.
+        let mut deck = Image::new(1, 1, vec![255; 4]);
+        deck.cache_relief(0, None, |_, _| -30);
+        let mut shadow = Image::new(1, 1, vec![0, 0, 0, SHADOW_A]);
+        shadow.model_bottom = Some(0);
+        for scroll in [0, 17] {
+            let row = 60 - scroll;
+            let mut walls = Walls::default();
+            walls.register(&deck, (10, row), 0);
+            for (lift, visible) in [(13, false), (27, false), (36, true), (150, true)] {
+                let mut shown = Cow::Borrowed(&shadow);
+                walls.clip_cast(&mut shown, (10, row), row, scroll, lift);
+                assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
+            }
+            // The shadow a body carries itself never climbs a structure.
+            let mut shown = Cow::Borrowed(&shadow);
+            walls.clip(&mut shown, (10, row), row, scroll, || 150);
+            assert_eq!(shown.pixels[3], 0);
+        }
+    }
+
+    #[test]
+    fn a_wake_passes_behind_the_structure_and_in_front_of_its_far_side() {
+        let mut bridge = Image::new(2, 1, vec![255; 8]);
+        bridge.cache_relief(0, None, |x, _| if x == 0 { -20 } else { 20 });
+        let mut walls = Walls::default();
+        walls.register(&bridge, (10, 80), 0);
+        let wake = Image::new(3, 1, vec![160; 12]);
+        let mut shown = Cow::Borrowed(&wake);
+        walls.clip_flat(&mut shown, (10, 80), 0, 0);
+        assert_eq!([3, 7, 11].map(|i| shown.pixels[i]), [0, 160, 160]);
     }
 
     #[test]

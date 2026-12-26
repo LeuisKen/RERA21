@@ -1560,16 +1560,22 @@ fn rasterize_voxel_parts(
                     transform.map_or(socket, |t| t.point(socket)),
                 );
             }
-            if matches!(pass, VoxelPass::Vehicle(_)) {
+            if !matches!(pass, VoxelPass::Mount(_)) {
                 // Depth follows the projected section boxes, including empty
-                // space inside the model. Soft shadows have their own plane.
+                // space inside the model. A detached shadow is the same box
+                // pressed flat.
+                let height = if matches!(pass, VoxelPass::GroundProjection(_)) {
+                    0.
+                } else {
+                    HEIGHT
+                };
                 for x in [section.min[0], section.max[0]] {
                     for y in [section.min[1], section.max[1]] {
                         for z in [section.min[2], section.max[2]] {
                             let [u, v, w] = mul_mat_point(&mat, x, y, z);
                             let point = [ox + u * cos + v * sin, oy + u * sin - v * cos, w];
                             let [x, y, z] = transform.map_or(point, |t| t.point(point));
-                            let row = (HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE;
+                            let row = (HALF_H * (x + y) - height * z) * UNIT_SCALE;
                             extent.0 = extent.0.min(row);
                             extent.1 = extent.1.max(row);
                         }
@@ -5271,6 +5277,31 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                 rasterize_vxl(&parts[..1], colors, 0., mount, 0, Incline::default()).unwrap();
             let hull = alone.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 0);
             assert!(count(0) < hull.count(), "{heading}");
+        }
+    }
+
+    #[test]
+    fn a_floating_hull_and_its_shadow_keep_the_extent_that_decides_occlusion() {
+        let mut parts = tiny_vxl_kit(1).parts;
+        let section = &mut parts[0].sections[0];
+        section.min = [-8., -4., 0.];
+        section.max = [8., 4., 6.];
+        let pal = Palette::parse(&[63; 768]).unwrap();
+        let colors = VoxelPalette {
+            colors: &pal,
+            pages: None,
+        };
+        for yaw in [0., 1., 2.5] {
+            let extent = |pass| {
+                let mount = turret::Pose::default();
+                let plane = rasterize_voxel_parts(&parts, colors, yaw, mount, 0, pass).unwrap();
+                (plane.model_top, plane.model_bottom.unwrap())
+            };
+            let resting = extent(VoxelPass::Vehicle(Incline::default()));
+            assert_eq!(extent(VoxelPass::Airframe(Incline::default())), resting);
+            let flat = extent(VoxelPass::GroundProjection(0));
+            // The floor of this hull is level with the ground.
+            assert!((flat.1 - resting.1).abs() <= 1 && flat.0 > resting.0);
         }
     }
 

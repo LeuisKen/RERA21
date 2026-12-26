@@ -1,6 +1,7 @@
 //! Surface trails stay at the water position sampled on the movement step.
-use super::{Art, Canvas, Clip, FrameLight, Library, Rc, Terrain, paint_at};
+use super::{Art, Canvas, Clip, FrameLight, Library, Rc, Terrain, paint_frame};
 use rera21_match::battle::WakeSample;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct Wakes {
@@ -65,6 +66,7 @@ impl Art {
         cam: (i32, i32),
         tick: u32,
         light: FrameLight<'_>,
+        (walls, scroll): (&crate::canvas::depth::Walls, i32),
     ) {
         let fx = &mut self.effects;
         for sample in &fx.wakes.live {
@@ -76,18 +78,33 @@ impl Art {
                 continue;
             };
             let (x, y) = project(sample.position);
-            let [wx, wy, _] = sample.position;
+            let [wx, wy, z] = sample.position;
             let cx = wx.saturating_add(128).div_euclid(256);
             let cy = wy.saturating_add(128).div_euclid(256);
             let cell = (cx, cy, land.z_at(cx, cy));
-            paint_at(
-                c,
+            let gain = if clip.full_light {
+                4096
+            } else {
+                light.animation_gain(cell)
+            };
+            let at = (556 + x - cam.0, 480 + y - cam.1);
+            let lift = crate::motion::height_pixels(z.into());
+            paint_frame(
                 &mut fx.drawn,
                 clip,
                 sample.from,
                 frame,
-                (556 + x - cam.0, 480 + y - cam.1),
-                Some((light, cell)),
+                at,
+                |image, left, top| {
+                    let mut shown = Cow::Borrowed(image);
+                    // The wake lies on the water. A splash rises from it.
+                    if sample.splash.is_none() {
+                        walls.clip_flat(&mut shown, (left, top), scroll, lift);
+                    } else {
+                        walls.clip_from(&mut shown, (left, top), at.1, scroll, || lift);
+                    }
+                    c.blit_animation(&shown, left, top, gain);
+                },
             );
         }
     }
