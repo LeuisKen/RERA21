@@ -46,6 +46,7 @@ const LAYER_KEYS: &[&str] = &[
     "SuperAnimTwo",
     "SuperAnimThree",
     "SuperAnimFour",
+    "LowPower",
     "SuperLowPower",
 ];
 
@@ -72,6 +73,8 @@ struct LayerSpec {
     z_adjust: i32,
     y_sort: i32,
     outage: Outage,
+    /// `*PoweredSpecial`: gives way to `LowPower` during a blackout of the house.
+    blackout: bool,
 }
 
 /// What a cut supply does to a layer. The first flag set in the art decides.
@@ -178,6 +181,7 @@ struct OverlayLayer {
     damaged: Option<AnimVariant>,
     garrisoned: Option<AnimVariant>,
     outage: Outage,
+    blackout: bool,
 }
 
 /// Independent BibShape underlay (own canvas; never composited into `building_sprite`).
@@ -357,6 +361,8 @@ pub(super) struct BuildingPlan {
     turret: Option<TurretLayer>,
     overlays: Vec<OverlayLayer>,
     supply: Supply,
+    /// `PoweredSpecial` of the type: a generator that shows a blackout.
+    blackout: bool,
     /// Loaded and empty states use different Active layers.
     absorbs: bool,
 }
@@ -1374,6 +1380,7 @@ fn load_building_plan(
             damaged,
             garrisoned,
             outage: spec.outage,
+            blackout: spec.blackout,
         });
     }
 
@@ -1396,6 +1403,7 @@ fn load_building_plan(
         turret: load_turret(lib, rules, art_ini, theater, raw, &art_name),
         overlays,
         supply: power_supply(rules, raw),
+        blackout: flag_yes(rules.get(raw, "PoweredSpecial")),
         absorbs: flag_yes(rules.get(raw, "InfantryAbsorb")),
     })
 }
@@ -1671,6 +1679,7 @@ fn load_named_overlay_layer(
         damaged,
         garrisoned: None,
         outage: Outage::Hold,
+        blackout: false,
     })
 }
 
@@ -2169,6 +2178,7 @@ fn layer_specs(section: Option<&[(String, String)]>) -> Vec<LayerSpec> {
             z_adjust: bounded_i32(section_get(section, &format!("{key}ZAdjust")), 0),
             y_sort: bounded_i32(section_get(section, &format!("{key}YSort")), 0),
             outage: Outage::read(section, key),
+            blackout: read_bool_flag(section_get(section, &format!("{key}PoweredSpecial")), false),
         });
     }
     out
@@ -3239,8 +3249,10 @@ ActiveAnim=GLOW\n\
                 damaged: None,
                 garrisoned: None,
                 outage: Outage::Hold,
+                blackout: false,
             }],
             supply: Supply::Constant,
+            blackout: false,
             absorbs: false,
         }
     }
@@ -3281,6 +3293,7 @@ ActiveAnim=GLOW\n\
                 }),
                 garrisoned: None,
                 outage: Outage::Hold,
+                blackout: false,
             },
             deploying: OverlayLayer {
                 z_adjust: 0,
@@ -3316,6 +3329,7 @@ ActiveAnim=GLOW\n\
                 }),
                 garrisoned: None,
                 outage: Outage::Hold,
+                blackout: false,
             },
         }
     }
@@ -3344,6 +3358,7 @@ ActiveAnim=GLOW\n\
             damaged: None,
             garrisoned: None,
             outage: Outage::Hold,
+            blackout: false,
         });
         // Active stays while production replaces Idle.
         plan.overlays.push(OverlayLayer {
@@ -3368,6 +3383,7 @@ ActiveAnim=GLOW\n\
             damaged: None,
             garrisoned: None,
             outage: Outage::Hold,
+            blackout: false,
         });
         plan
     }
@@ -3607,6 +3623,7 @@ ActiveAnim=GLOW\n\
                 normal_light: false,
             }),
             outage: Outage::Hold,
+            blackout: false,
         };
         assert_eq!(overlay_draw_variant(&layer, true, true).shp, "d.shp");
         assert_eq!(overlay_draw_variant(&layer, false, true).shp, "g.shp");
@@ -4199,6 +4216,7 @@ ActiveAnim=GLOW\n\
             damaged: None,
             garrisoned: None,
             outage: Outage::Hold,
+            blackout: false,
         });
 
         // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.

@@ -248,6 +248,7 @@ mod tests {
                 now,
                 online,
                 look: Look::Normal,
+                blackout: false,
                 weapon: Some(self.weapon),
                 replaced: None,
             }

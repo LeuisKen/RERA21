@@ -1842,6 +1842,22 @@ impl BattleSession {
         self.sale_animation(id).is_some() || self.packing.iter().any(|p| p.id == id)
     }
 
+    /// The house of a visible structure lost all generator output to a spy, its
+    /// own Force Shield or a drained generator. A shortage does not count.
+    pub fn structure_blacked_out(&self, id: u32) -> Option<bool> {
+        let battle = self.visible_body(id)?;
+        let side = unit_by_sorted_id(battle.units(), id)?.side;
+        let frames = if side == SIDE_PLAYER {
+            self.factory.blackout_frames()
+        } else {
+            self.opponents
+                .iter()
+                .find(|o| o.side() == side)
+                .map_or(0, |o| o.blackout_frames())
+        };
+        Some(frames > 0 || battle.grid_drained(side))
+    }
+
     /// In-progress kind-2 buildup `(elapsed, total)` sim ticks, if any.
     ///
     /// Resolves via [`unit_by_sorted_id`] and withholds when the unit fails
@@ -16070,6 +16086,81 @@ mod tests {
         assert_eq!(session.building_operational(1, false), Some(false));
         assert_eq!(session.structure_supplied(1, false), Some(false));
         assert_eq!(session.structure_supplied(2, true), Some(false));
+    }
+
+    #[test]
+    fn a_blackout_marks_every_structure_of_its_house_but_a_shortage_does_not() {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["rules"] = json!({
+            "BuildingTypes": [["0", "PLANT"], ["1", "DEF"]],
+            "PLANT": [["Strength", "800"], ["Power", "20"]],
+            "DEF": [["Strength", "800"], ["Powered", "yes"], ["Power", "-50"]]
+        });
+        body["types"] = json!({ "1": "PLANT", "2": "PLANT", "3": "DEF", "4": "PLANT" });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 2, "x": 1, "y": 1, "hp": 800},
+            {"id": 2, "side": 0, "kind": 2, "x": 4, "y": 1, "hp": 800},
+            {"id": 3, "side": 0, "kind": 2, "x": 7, "y": 1, "hp": 800},
+            {"id": 4, "side": 1, "kind": 2, "x": 7, "y": 4, "hp": 800}
+        ]);
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        let dark =
+            |session: &BattleSession| [1, 2, 3, 4].map(|id| session.structure_blacked_out(id));
+        assert!(!session.factory.control_powered(), "40 of 50");
+        assert_eq!(dark(&session), [Some(false); 4]);
+        session.factory.apply_power_blackout(2);
+        assert_eq!(
+            dark(&session),
+            [Some(true), Some(true), Some(true), Some(false)]
+        );
+        session.factory.decay_blackout();
+        session.factory.decay_blackout();
+        assert_eq!(dark(&session), [Some(false); 4]);
+        assert_eq!(session.structure_blacked_out(99), None);
+    }
+
+    #[test]
+    fn a_spy_in_one_plant_blacks_out_the_whole_computer_house_for_a_while() {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["skirmishAi"] = json!(true);
+        body["rules"] = json!({
+            "General": [["SpyPowerBlackout", "6"]],
+            "BuildingTypes": [["0", "PLANT"]],
+            "InfantryTypes": [["0", "SPY"]],
+            "PLANT": [["Strength", "800"], ["Power", "20"], ["Spyable", "yes"]],
+            "SPY": [["Strength", "100"], ["Infiltrate", "yes"], ["Speed", "4"]]
+        });
+        body["types"] = json!({ "1": "PLANT", "2": "PLANT", "3": "PLANT", "4": "SPY" });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 2, "x": 1, "y": 1, "hp": 800},
+            {"id": 2, "side": 1, "kind": 2, "x": 5, "y": 3, "hp": 800},
+            {"id": 3, "side": 1, "kind": 2, "x": 5, "y": 1, "hp": 800},
+            {"id": 4, "side": 0, "kind": 0, "x": 4, "y": 3, "hp": 100}
+        ]);
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        assert!(session.battle.as_mut().unwrap().infiltrate(4, 2));
+        let dark = |session: &BattleSession| [1, 2, 3].map(|id| session.structure_blacked_out(id));
+        let mut steps = 0;
+        for _ in 0..40 {
+            handle(&mut session, &json!({"op": "step", "ticks": 1}));
+            if dark(&session) == [Some(false), Some(true), Some(true)] {
+                steps += 1;
+            } else {
+                assert_eq!(dark(&session), [Some(false); 3]);
+            }
+        }
+        assert!((5..=6).contains(&steps), "{steps}");
+        assert_eq!(dark(&session), [Some(false); 3]);
     }
 
     #[test]

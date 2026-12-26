@@ -25,9 +25,11 @@ const SLOTS: [&str; 5] = [
     "ActiveAnimThree",
     "ActiveAnimFour",
 ];
-/// Still picture on an open superweapon housing without power.
-const STANDBY: [&str; 1] = ["SuperLowPower"];
-const DARK_HOUSING: usize = 0;
+/// Still pictures that take the place of other layers: during a blackout of
+/// the house, and on an open superweapon housing without power.
+const STANDBY: [&str; 2] = ["LowPower", "SuperLowPower"];
+const BLACKOUT: usize = 0;
+const DARK_HOUSING: usize = 1;
 /// Layers replaced as a whole when a tower fires or a reactor is loaded.
 const RESTARTED: core::ops::RangeInclusive<usize> = 1..=2;
 /// Scenario structures are complete before the first step.
@@ -200,6 +202,8 @@ struct Traits {
     supply: Supply,
     garrison: bool,
     restarts: bool,
+    /// A generator that shows a blackout of its house.
+    blackout: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +215,7 @@ struct Row {
     restart: u32,
     clocks: [Clock; SLOTS.len()],
     standby: [Clock; STANDBY.len()],
+    blackout: bool,
     housing: Option<Housing>,
 }
 
@@ -220,6 +225,7 @@ struct Report {
     now: u32,
     online: bool,
     look: Look,
+    blackout: bool,
     weapon: Option<Readiness>,
     replaced: Option<u32>,
 }
@@ -229,6 +235,8 @@ struct Report {
 pub(crate) struct Attachments {
     rows: Vec<Row>,
     next: Vec<Row>,
+    /// Tick of the latest visit.
+    visited: u32,
 }
 
 /// Saved positions. They cannot be derived again from the final match state.
@@ -290,6 +298,7 @@ impl Row {
             supply: plan.supply,
             garrison: garrison_art(plan),
             restarts: plan.special.is_some() || plan.absorbs,
+            blackout: plan.blackout,
         };
         for (slot, layer) in slots(plan) {
             if online || !row.leaves(layer) {
@@ -333,6 +342,7 @@ impl Row {
     fn settled(&self, report: Report) -> bool {
         self.online == report.online
             && self.look == report.look
+            && self.blackout == report.blackout
             && report.replaced.is_none()
             && self
                 .housing
@@ -352,6 +362,9 @@ impl Row {
         }
         if let Some(since) = report.replaced {
             self.restart(plan, since, speed);
+        }
+        if self.blackout != report.blackout {
+            self.black_out(plan, report.blackout, now, speed);
         }
         self.advance(plan, report.weapon, now, speed);
     }
@@ -395,6 +408,21 @@ impl Row {
                 .housing
                 .is_some_and(|housing| housing.shows_standby(plan));
         self.standby[DARK_HOUSING] = still(plan, DARK_HOUSING, dark, now, self.setting(speed));
+    }
+
+    /// A blackout removes the marked layers of a generator in favour of one
+    /// picture. They start over when the power returns.
+    fn black_out(&mut self, plan: &BuildingPlan, on: bool, now: u32, speed: u32) {
+        let setting = self.setting(speed);
+        self.blackout = on;
+        self.standby[BLACKOUT] = still(plan, BLACKOUT, on, now, setting);
+        for (slot, layer) in slots(plan).filter(|(_, layer)| layer.blackout) {
+            self.clocks[slot] = if on {
+                Clock::default()
+            } else {
+                Clock::start(now, setting.interval(layer), setting.runs(layer))
+            };
+        }
     }
 
     fn refit(&mut self, plan: &BuildingPlan, look: Look, now: u32, speed: u32) {
@@ -505,6 +533,7 @@ impl Art {
         let (now, speed) = (*tick, self.animation_speed);
         let cargo = cargo.as_deref().unwrap_or_default();
         let yellow = super::condition_yellow(&self.rules);
+        let visited = self.attachments.visited;
         let rows = core::mem::take(&mut self.attachments.rows);
         let mut next = core::mem::take(&mut self.attachments.next);
         next.clear();
@@ -529,6 +558,7 @@ impl Art {
                 }
                 false => Look::Normal,
             };
+            let blackout = || session.structure_blacked_out(unit.id).unwrap_or(false);
             let mut row = match previous {
                 Some(row) => row,
                 None if session.buildup(unit.id).is_some() => continue,
@@ -542,6 +572,9 @@ impl Art {
                         .min(now);
                     let look = look(plan.as_deref().is_some_and(garrison_art));
                     let mut row = Row::attach(unit.id, since, online, look, plan.as_deref(), speed);
+                    // One completed in the dark keeps its ordinary layers. One
+                    // that only comes into view already shows the blackout.
+                    row.blackout = row.traits.blackout && since > visited && blackout();
                     if let Some(plan) = plan.as_deref()
                         && let Some(weapon) = readiness(session, unit.id, now)
                     {
@@ -554,6 +587,7 @@ impl Art {
                 now,
                 online: online(session, unit.id, row.traits.supply).unwrap_or(row.online),
                 look: look(row.traits.garrison),
+                blackout: row.traits.blackout && blackout(),
                 weapon: row.housing.and_then(|_| readiness(session, unit.id, now)),
                 replaced: row
                     .traits
@@ -572,6 +606,7 @@ impl Art {
         self.attachments = Attachments {
             rows: next,
             next: rows,
+            visited: now,
         };
     }
 }
@@ -593,7 +628,9 @@ mod tests {
             ("body.shp", &raw_shp(4, 4, &[&px])),
             ("lamp.shp", &raw_shp(4, 4, &[&px])),
             ("both.shp", &raw_shp(4, 4, &[&px])),
+            ("plant.shp", &raw_shp(4, 4, &[&px])),
             ("crane.shp", &raw_shp(4, 4, &[px.as_slice(); 16])),
+            ("grey.shp", &raw_shp(4, 4, &[px.as_slice(); 2])),
             ("cloth.shp", &raw_shp(4, 4, &[px.as_slice(); 15])),
         ]);
         let art = Ini::parse(
@@ -602,6 +639,10 @@ mod tests {
               [LAMP]\nShadow=no\nActiveAnim=CRANE\nActiveAnimPowered=no\nActiveAnimPoweredLight=yes\n\
               [BOTH]\nShadow=no\nActiveAnim=CRANE\nActiveAnimPoweredLight=yes\nActiveAnimTwo=CLOTH\n\
               ActiveAnimTwoPowered=no\nActiveAnimTwoPoweredEffect=yes\n\
+              [PLANT]\nShadow=no\nActiveAnim=CRANE\nActiveAnimDamaged=CRANED\nActiveAnimPowered=no\n\
+              ActiveAnimPoweredSpecial=yes\nActiveAnimTwo=CLOTH\nLowPower=GREY\nLowPowerDamaged=GREYD\nLowPowerPowered=no\n\
+              [GREY]\nLoopEnd=1\nLoopCount=-1\nRate=400\n\
+              [GREYD]\nImage=GREY\nStart=1\nLoopStart=1\nLoopEnd=2\nLoopCount=-1\nRate=400\n\
               [CRANE]\nLoopEnd=8\nLoopCount=-1\nRate=220\n\
               [CRANED]\nImage=CRANE\nStart=8\nLoopStart=8\nLoopEnd=16\nLoopCount=-1\nRate=220\n\
               [CLOTH]\nLoopEnd=15\nLoopCount=-1\nRate=250\n",
@@ -610,7 +651,8 @@ mod tests {
             b"[POLE]\nImage=BODY\n[WELL]\nImage=BODY\nNeedsEngineer=yes\n\
               [DISH]\nImage=BODY\nPowered=yes\nPower=-50\n[MILL]\nImage=BODY\nPower=-50\n\
               [COIL]\nImage=LAMP\nPowered=yes\nPower=-75\n\
-              [TWIN]\nImage=BOTH\nPowered=yes\nPower=-75\n",
+              [TWIN]\nImage=BOTH\nPowered=yes\nPower=-75\n\
+              [REACTOR]\nImage=PLANT\nPoweredSpecial=yes\nPower=200\n",
         )
         .unwrap();
         (root, lib, test_art_with_palette(rules, art))
@@ -621,6 +663,7 @@ mod tests {
             now,
             online: row.online,
             look: row.look,
+            blackout: false,
             weapon: None,
             replaced: None,
         }
@@ -703,6 +746,61 @@ mod tests {
         assert_eq!(cels(&row, &plan, 45), [Some(2), Some(1)]);
         row.switch(&plan, false, 46, SPEED);
         assert_eq!(cels(&row, &plan, 90), [Some(2), None]);
+    }
+
+    #[test]
+    fn a_blackout_swaps_the_marked_layers_for_one_picture() {
+        let (_root, lib, mut art) = yard();
+        let plan = art.building_plan(&lib, "REACTOR").unwrap();
+        let look = |row: &Row, now| {
+            let dark = plan
+                .overlays
+                .iter()
+                .find(|layer| layer.key == "LowPower")
+                .unwrap();
+            let step = row.standby[BLACKOUT].step(now);
+            (
+                cels(row, &plan, now),
+                step.map(|step| variant(dark, row.look).cel(step)),
+            )
+        };
+        let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);
+        row.update(&plan, report(9, &row), SPEED);
+        assert_eq!(look(&row, 9), (vec![Some(2), Some(2)], None));
+        let dark = Report {
+            blackout: true,
+            ..report(10, &row)
+        };
+        assert!(!row.settled(dark));
+        row.update(&plan, dark, SPEED);
+        assert!(row.settled(dark));
+        assert_eq!(look(&row, 10), (vec![None, Some(3)], Some(0)));
+        // Damage selects the other picture, and later the other sequence.
+        row.update(
+            &plan,
+            Report {
+                look: Look::Damaged,
+                blackout: true,
+                ..report(20, &row)
+            },
+            SPEED,
+        );
+        assert_eq!(look(&row, 20), (vec![None, Some(6)], Some(1)));
+        row.update(&plan, report(1010, &row), SPEED);
+        assert_eq!(look(&row, 1010).1, None);
+        assert_eq!(cels(&row, &plan, 1010)[0], Some(8));
+        assert_eq!(cels(&row, &plan, 1014)[0], Some(9));
+
+        // Completed in the dark: nothing to remove, but it starts over with the rest.
+        let mut late = Row::attach(8, 50, true, Look::Normal, Some(&plan), SPEED);
+        late.blackout = true;
+        assert!(late.settled(Report {
+            blackout: true,
+            ..report(58, &late)
+        }));
+        assert_eq!(look(&late, 58), (vec![Some(2), Some(2)], None));
+        late.update(&plan, report(60, &late), SPEED);
+        assert_eq!(cels(&late, &plan, 60)[0], Some(0));
     }
 
     #[test]
