@@ -869,16 +869,8 @@ impl Mission {
 
     /// Push `acts` / Allies= seeds onto the recruiter after a rebuild.
     fn resync_recruits_control(&mut self) {
-        self.recruits.resync_from_acts(
-            &self.acts.ai_triggers,
-            &self.acts.ai_ratio,
-            &self.acts.preferred_target,
-            &self.acts.production,
-            &self.acts.autocreate,
-            &self.acts.alliances,
-            &self.player_keys,
-            &self.ally_keys,
-        );
+        self.recruits
+            .resync_from_acts(&self.acts, &self.player_keys, &self.ally_keys);
     }
 
     /// Reset the campaign script RNG once per mission load / replay.
@@ -1033,7 +1025,7 @@ impl Mission {
         }
     }
 
-    /// Mark TRUCKA/TRUCKB and AbilityProfile facilities from live type ids.
+    /// Mark the buildings that scripts may enter, by the ids of their types.
     fn auto_mark_script_assets(&mut self, battle: &rera21_sim::battle::Battle) {
         let mut facility: Vec<(u32, FacilityBits)> = Vec::new();
         for unit in battle.units() {

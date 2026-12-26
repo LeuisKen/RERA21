@@ -1042,8 +1042,7 @@ impl Teams {
             battle,
             side,
             &self.scratch_members,
-            action.kind,
-            action.param,
+            action,
             &self.waypoints,
             ordinals,
         )
@@ -2020,8 +2019,7 @@ impl Teams {
                         battle,
                         side,
                         &one,
-                        action.kind,
-                        action.param,
+                        action,
                         &self.waypoints,
                         ordinals,
                         owners,
@@ -2069,8 +2067,7 @@ impl Teams {
                     battle,
                     side,
                     &members,
-                    action.kind,
-                    action.param,
+                    action,
                     &self.waypoints,
                     ordinals,
                     None,
@@ -2216,15 +2213,9 @@ impl Teams {
             }
             ACT_BEGIN_PRODUCTION => self.apply_begin_production(group_id, fx),
             ACT_IRON_CURTAIN => self.apply_iron_curtain(group_id, battle, side, fx),
-            ACT_CHRONO_ATTACK_BUILDING | ACT_CHRONO_ATTACK => self.apply_chrono(
-                group_id,
-                battle,
-                side,
-                action.kind,
-                action.param,
-                ordinals,
-                fx,
-            ),
+            ACT_CHRONO_ATTACK_BUILDING | ACT_CHRONO_ATTACK => {
+                self.apply_chrono(group_id, battle, side, action, ordinals, fx)
+            }
             _ => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);

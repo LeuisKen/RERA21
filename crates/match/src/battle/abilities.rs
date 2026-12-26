@@ -494,7 +494,7 @@ impl SessionAbilities {
         battle.clear_ability_pulses();
     }
 
-    /// Pulses from the last [`Self::tick`].
+    /// Pulses of the last [`Self::settle_after_sim`].
     pub(super) fn pulses(&self) -> &[AbilityPulse] {
         &self.pulses
     }

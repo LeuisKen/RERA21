@@ -9,7 +9,7 @@
 //! `OrderEffect` buffer after drain; [`SessionFeedback::drain_orders`] /
 //! [`SessionFeedback::drain_pings`] consume HUD pulses exactly once.
 
-use rera21_sim::orders::OrderKind;
+use rera21_sim::orders::{OrderFocus, OrderKind};
 
 /// Cursor / voice class for one accepted player order (baseline enum order).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -124,16 +124,15 @@ impl SessionFeedback {
         kind: OrderKind,
         tick: u32,
         unit: u32,
-        x: i32,
-        y: i32,
-        target: u32,
+        focus: OrderFocus,
         special: bool,
     ) {
         let mut fb = OrderFeedback::from_order(kind);
         if special {
             fb = fb.special_attack();
         }
-        self.record_class(fb, tick, unit, x, y, target);
+        let (x, y) = focus.cell().unwrap_or((-1, -1));
+        self.record_class(fb, tick, unit, x, y, focus.unit().unwrap_or(0));
     }
 
     /// Record feedback from a JSON request path where only the class is known.
@@ -243,13 +242,31 @@ mod tests {
     #[test]
     fn same_class_keeps_new_destinations() {
         let mut fb = SessionFeedback::default();
-        fb.record_order(OrderKind::Move, 10, 1, 2, 3, 0, false);
+        fb.record_order(
+            OrderKind::Move,
+            10,
+            1,
+            OrderFocus::Cell { x: 2, y: 3 },
+            false,
+        );
         assert_eq!(fb.pulses.len(), 1);
-        fb.record_order(OrderKind::Move, 11, 1, 4, 5, 0, false);
+        fb.record_order(
+            OrderKind::Move,
+            11,
+            1,
+            OrderFocus::Cell { x: 4, y: 5 },
+            false,
+        );
         assert_eq!(fb.pulses.len(), 2);
-        fb.record_order(OrderKind::Attack, 11, 1, 0, 0, 9, false);
+        fb.record_order(OrderKind::Attack, 11, 1, OrderFocus::Unit { id: 9 }, false);
         assert_eq!(fb.pulses.len(), 3);
-        fb.record_order(OrderKind::Move, 20, 1, 0, 0, 0, false);
+        fb.record_order(
+            OrderKind::Move,
+            20,
+            1,
+            OrderFocus::Cell { x: 0, y: 0 },
+            false,
+        );
         assert_eq!(fb.pulses.len(), 4);
         let drained = fb.drain_orders();
         assert_eq!(drained.len(), 4);
@@ -266,7 +283,7 @@ mod tests {
             } else {
                 OrderKind::Move
             };
-            fb.record_order(order, 7, i + 1, 0, 0, 0, false);
+            fb.record_order(order, 7, i + 1, OrderFocus::Cell { x: 0, y: 0 }, false);
             fb.record_ping(7, i as i32, 0);
         }
         let orders = fb.drain_orders();
@@ -276,9 +293,21 @@ mod tests {
         assert_eq!(fb.pings[0].x, 0);
         fb.finish_frame();
         assert!(is_clear(&fb));
-        fb.record_order(OrderKind::Move, 8, 1, 9, 0, 0, false);
+        fb.record_order(
+            OrderKind::Move,
+            8,
+            1,
+            OrderFocus::Cell { x: 9, y: 0 },
+            false,
+        );
         assert_eq!(fb.pulses.len(), 1);
-        fb.record_order(OrderKind::Move, 11, 1, 9, 0, 0, false);
+        fb.record_order(
+            OrderKind::Move,
+            11,
+            1,
+            OrderFocus::Cell { x: 9, y: 0 },
+            false,
+        );
         assert_eq!(fb.pulses.len(), 2);
         fb.finish_frame();
         assert!(is_clear(&fb));
@@ -297,7 +326,7 @@ mod tests {
     #[test]
     fn drain_consumes_once() {
         let mut fb = SessionFeedback::default();
-        fb.record_order(OrderKind::Attack, 1, 9, 0, 0, 2, false);
+        fb.record_order(OrderKind::Attack, 1, 9, OrderFocus::Unit { id: 2 }, false);
         fb.record_ping(1, 3, 4);
         assert!(!is_clear(&fb));
         assert_eq!(fb.drain_orders().len(), 1);

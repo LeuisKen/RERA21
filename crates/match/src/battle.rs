@@ -73,8 +73,8 @@ use rera21_sim::battle::{
     Battle, CampaignEvent, KIND_BASE, MOBILITY_FLY, MOBILITY_WATER, SIDE_PLAYER, Shot, SpinProfile,
     SpinStage, Unit, UnitSpec, WeaponSpec, default_hp,
 };
-use rera21_sim::orders::OrderKind;
 use rera21_sim::orders::admission::{Limits, QueueUpdate};
+use rera21_sim::orders::{OrderFocus, OrderKind, OrderSpec};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1016,7 +1016,6 @@ pub struct BattleSession {
     sight_scratch: Vec<SightSource>,
     /// Sorted `(lo, hi)` ally pairs already shared-vision / AllyReveal synced.
     ally_vision_pairs: Vec<(u8, u8)>,
-    /// Local radar HUD (lamp + recent pulses); fed after each sim tick.
     /// Bridge repairs that the client has not presented yet.
     bridge_repairs: Vec<BridgeRepairCue>,
     /// True when the map grants radar or indexed buildings declare radar policy.
@@ -2470,41 +2469,32 @@ impl BattleSession {
         self.battle.as_ref()?.ground_attack_reach(ids, x, y)
     }
 
-    fn force_attack(
-        &mut self,
-        mut ids: Vec<u32>,
-        focus: rera21_sim::orders::OrderFocus,
-    ) -> BattleResponse {
-        use rera21_sim::orders::OrderFocus;
+    fn force_attack(&mut self, mut ids: Vec<u32>, focus: OrderFocus) -> BattleResponse {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
         if !valid_ids_len(&ids) || !player_owned(battle, &ids) {
             return BattleResponse::error("invalid_request");
         }
-        let (target, x, y) = match focus {
+        match focus {
             OrderFocus::Unit { id }
                 if unit_by_sorted_id(battle.units(), id)
                     .is_some_and(|t| unit_visible(t, self.vision.as_ref(), battle)) =>
             {
                 ids.retain(|&unit| battle.can_force_attack(&[unit], id));
-                (id, -1, -1)
             }
             OrderFocus::Cell { x, y } => {
                 ids.retain(|&unit| battle.ground_attack_reach(&[unit], x, y).is_some());
-                (0, x, y)
             }
             _ => return BattleResponse::error("invalid_request"),
-        };
+        }
         let Some(&unit) = ids.first() else {
             return BattleResponse::error("invalid_request");
         };
         let result = orders::dispatch_order(
             battle,
             &ids,
-            OrderKind::ForceAttack,
-            focus,
-            false,
+            OrderSpec::immediate(OrderKind::ForceAttack, focus),
             self.width,
             self.height,
         );
@@ -2517,7 +2507,7 @@ impl BattleSession {
             mission.detach_orders(&ids);
         }
         self.feedback
-            .record_order(OrderKind::ForceAttack, tick, unit, x, y, target, false);
+            .record_order(OrderKind::ForceAttack, tick, unit, focus, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -2553,11 +2543,21 @@ impl BattleSession {
                         .and_then(|tid| self.rules.as_ref().and_then(|r| r.get(tid)))
                         .is_some_and(|t| t.special.capacity > 0)
                 });
-                self.feedback
-                    .record_order(OrderKind::Attack, tick, unit, -1, -1, target, control);
+                self.feedback.record_order(
+                    OrderKind::Attack,
+                    tick,
+                    unit,
+                    OrderFocus::Unit { id: target },
+                    control,
+                );
             } else if battle.player_interaction_target(first) == Some(target) {
-                self.feedback
-                    .record_order(OrderKind::Occupy, tick, first, -1, -1, target, false);
+                self.feedback.record_order(
+                    OrderKind::Occupy,
+                    tick,
+                    first,
+                    OrderFocus::Unit { id: target },
+                    false,
+                );
             }
             self.refresh_session_vision();
         }
@@ -2960,10 +2960,10 @@ impl BattleSession {
             Request::Dock { ids, target } => self.dock_miners(&ids, target),
             Request::Attack { ids, target } => self.attack_units(&ids, target, false),
             Request::ForceAttack { ids, target } => {
-                self.force_attack(ids, rera21_sim::orders::OrderFocus::Unit { id: target })
+                self.force_attack(ids, OrderFocus::Unit { id: target })
             }
             Request::AttackGround { ids, x, y } => {
-                self.force_attack(ids, rera21_sim::orders::OrderFocus::Cell { x, y })
+                self.force_attack(ids, OrderFocus::Cell { x, y })
             }
             Request::AttackTerrain { ids, x, y, force } => self.attack_terrain(ids, x, y, force),
             Request::Produce { kind } => self.produce_unit(kind),
@@ -3474,13 +3474,17 @@ impl BattleSession {
             }
             session_bindings.seed_field(
                 &mut prepared,
-                w,
-                h,
-                &pending_terrain,
-                &pending_levels,
-                &pending_overlays,
-                &pending_smudges,
-                &pending_bridges,
+                bindings::MapSurface {
+                    width: w,
+                    height: h,
+                    terrain: &pending_terrain,
+                    levels: &pending_levels,
+                },
+                field::MapPieces {
+                    overlays: &pending_overlays,
+                    smudges: &pending_smudges,
+                    bridges: &pending_bridges,
+                },
             );
         }
         for &id in &req.bridge_units {
@@ -5090,9 +5094,8 @@ impl BattleSession {
             return BattleResponse::error("invalid_request");
         }
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_move(battle, ids, x, y, false, false, width, height);
+        let spec = OrderSpec::immediate(OrderKind::Move, OrderFocus::Cell { x, y });
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5103,8 +5106,13 @@ impl BattleSession {
             mission.detach_orders(ids);
         }
         let unit = ids.first().copied().unwrap_or(0);
-        self.feedback
-            .record_order(OrderKind::Move, tick, unit, x, y, 0, false);
+        self.feedback.record_order(
+            OrderKind::Move,
+            tick,
+            unit,
+            OrderFocus::Cell { x, y },
+            false,
+        );
         self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5155,8 +5163,13 @@ impl BattleSession {
                 target,
             );
         } else {
-            self.feedback
-                .record_order(OrderKind::Attack, tick, unit, -1, -1, target, false);
+            self.feedback.record_order(
+                OrderKind::Attack,
+                tick,
+                unit,
+                OrderFocus::Unit { id: target },
+                false,
+            );
         }
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5212,9 +5225,8 @@ impl BattleSession {
             return BattleResponse::error("no_session");
         };
         let pending = battle.order_effects().len();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_stop(battle, ids, width, height);
+        let spec = OrderSpec::immediate(OrderKind::Stop, OrderFocus::None);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5244,9 +5256,8 @@ impl BattleSession {
             return BattleResponse::error("invalid_request");
         }
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_attack_move(battle, ids, x, y, None, false, width, height);
+        let spec = OrderSpec::immediate(OrderKind::AttackMove, OrderFocus::Cell { x, y });
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5256,8 +5267,13 @@ impl BattleSession {
             mission.detach_orders(ids);
         }
         let unit = ids.first().copied().unwrap_or(0);
-        self.feedback
-            .record_order(OrderKind::AttackMove, tick, unit, x, y, 0, false);
+        self.feedback.record_order(
+            OrderKind::AttackMove,
+            tick,
+            unit,
+            OrderFocus::Cell { x, y },
+            false,
+        );
         self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5270,9 +5286,8 @@ impl BattleSession {
             return BattleResponse::error("no_session");
         };
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_guard(battle, ids, None, false, width, height);
+        let spec = OrderSpec::immediate(OrderKind::Guard, OrderFocus::None);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5283,7 +5298,7 @@ impl BattleSession {
         }
         let unit = ids.first().copied().unwrap_or(0);
         self.feedback
-            .record_order(OrderKind::Guard, tick, unit, -1, -1, 0, false);
+            .record_order(OrderKind::Guard, tick, unit, OrderFocus::None, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -5295,17 +5310,8 @@ impl BattleSession {
             return BattleResponse::error("no_session");
         };
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_order(
-            battle,
-            ids,
-            OrderKind::Scatter,
-            rera21_sim::orders::OrderFocus::None,
-            false,
-            width,
-            height,
-        );
+        let spec = OrderSpec::immediate(OrderKind::Scatter, OrderFocus::None);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5316,7 +5322,7 @@ impl BattleSession {
         }
         let unit = ids.first().copied().unwrap_or(0);
         self.feedback
-            .record_order(OrderKind::Scatter, tick, unit, -1, -1, 0, false);
+            .record_order(OrderKind::Scatter, tick, unit, OrderFocus::None, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 

@@ -3,9 +3,9 @@
 use rera21_sim::battle::Battle;
 use rera21_sim::orders::admission::{Limits, QueueUpdate, admit_queue_update};
 use rera21_sim::orders::batch::ActorQueue;
-use rera21_sim::orders::{ActionKind, OrderFocus, OrderKind};
+use rera21_sim::orders::{ActionKind, OrderFocus, OrderKind, OrderSpec};
 
-use super::orders::{OrderResult, dispatch_alliance, dispatch_order, dispatch_stop};
+use super::orders::{OrderResult, dispatch_alliance, dispatch_order};
 
 /// Decoded player action (strong types — no script objects).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,13 +185,16 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
             ids,
         } => {
             // Stop is never queued.
-            let result = if *kind == OrderKind::Stop {
-                dispatch_stop(ctx.battle, ids, ctx.width, ctx.height)
+            let spec = if *kind == OrderKind::Stop {
+                OrderSpec::immediate(OrderKind::Stop, OrderFocus::None)
             } else {
-                dispatch_order(
-                    ctx.battle, ids, *kind, *focus, *queued, ctx.width, ctx.height,
-                )
+                OrderSpec {
+                    kind: *kind,
+                    focus: *focus,
+                    queued: *queued,
+                }
             };
+            let result = dispatch_order(ctx.battle, ids, spec, ctx.width, ctx.height);
             match result {
                 OrderResult::Ok { .. } => ApplyOne::Ok,
                 OrderResult::Err(_) => ApplyOne::Rejected,

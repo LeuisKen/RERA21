@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rera21_sim::battle::{Battle, KIND_BASE, RecruitMission};
 
 use super::Sections;
+use super::actions;
 use super::scripts::Teams;
 
 #[path = "house_ai.rs"]
@@ -581,31 +582,26 @@ impl Recruiter {
     /// Replay campaign-control flags after the recruiter is rebuilt (`with_rules`).
     pub(super) fn resync_from_acts(
         &mut self,
-        ai_triggers: &HashMap<String, bool>,
-        ai_ratio: &HashMap<String, i32>,
-        preferred_target: &HashMap<String, i32>,
-        production: &HashSet<String>,
-        autocreate: &HashMap<String, bool>,
-        alliances: &HashSet<(String, String)>,
+        acts: &actions::State,
         player_keys: &HashSet<String>,
         ally_keys: &HashSet<String>,
     ) {
-        for (house, &on) in ai_triggers {
+        for (house, &on) in &acts.ai_triggers {
             self.set_ai_triggers(house, on);
         }
-        for (house, &ratio) in ai_ratio {
+        for (house, &ratio) in &acts.ai_ratio {
             self.set_ai_ratio(house, ratio);
         }
-        for (house, &ty) in preferred_target {
+        for (house, &ty) in &acts.preferred_target {
             self.set_preferred_target(house, ty);
         }
-        for house in production {
+        for house in &acts.production {
             self.set_production(house, true);
         }
-        for (house, &on) in autocreate {
+        for (house, &on) in &acts.autocreate {
             self.set_autocreate(house, on);
         }
-        for (a, b) in alliances {
+        for (a, b) in &acts.alliances {
             self.make_ally(a, b);
         }
         for p in player_keys {

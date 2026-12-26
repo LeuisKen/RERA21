@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rera21_sim::battle::Battle;
 
-use super::{Phase, ScriptFx, Teams, objectives};
+use super::{Action, Phase, ScriptFx, Teams, objectives};
 use crate::battle::support::{Support, TeamSuperGate, TeamSuperStep};
 
 /// BeginProduction
@@ -217,8 +217,7 @@ impl Teams {
         group_id: u32,
         battle: &mut Battle,
         side: u8,
-        kind: u32,
-        param: i32,
+        action: Action,
         ordinals: &HashMap<u32, usize>,
         fx: &mut ScriptFx<'_>,
     ) -> bool {
@@ -257,19 +256,21 @@ impl Teams {
                     return false;
                 }
                 let members = std::mem::take(&mut self.scratch_members);
-                let target = if kind == ACT_CHRONO_ATTACK_BUILDING {
+                let target = if action.kind == ACT_CHRONO_ATTACK_BUILDING {
                     objectives::choose(
                         battle,
                         side,
                         &members,
-                        46, // AttackEnemyBuilding selector
-                        param,
+                        Action {
+                            kind: 46, // AttackEnemyBuilding selector
+                            param: action.param,
+                        },
                         &self.waypoints,
                         ordinals,
                     )
                     .map(|(id, _, _)| id)
                 } else {
-                    super::pick_quarry_target(battle, side, &members, param)
+                    super::pick_quarry_target(battle, side, &members, action.param)
                 };
                 let dest = target.and_then(|id| battle.script_chrono_destination(id));
                 let source = self.team_center_from_members(battle, &members);

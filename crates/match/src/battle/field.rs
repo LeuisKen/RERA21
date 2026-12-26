@@ -184,6 +184,17 @@ pub struct FieldSink<'a> {
     pub place_ore: &'a mut dyn FnMut(i32, i32, u8),
 }
 
+/// What a map file puts on the ground, as rows of cell and properties.
+#[derive(Clone, Copy, Default)]
+pub struct MapPieces<'a> {
+    /// `(x, y, overlay id, value)`
+    pub overlays: &'a [(i32, i32, u16, u8)],
+    /// `(x, y, kind, width, height, crater, burn)`
+    pub smudges: &'a [(i32, i32, u16, u8, u8, bool, bool)],
+    /// `(x, y, overlay id, strength)`
+    pub bridges: &'a [(i32, i32, u16, u16)],
+}
+
 /// Match-owned field driver.
 #[derive(Debug, Default)]
 pub struct FieldHost {
@@ -229,19 +240,13 @@ impl FieldHost {
     }
 
     /// Seed authored overlays / smudges / bridge pieces from the map pack.
-    pub fn seed_map(
-        &self,
-        battle: &mut Battle,
-        overlays: &[(i32, i32, u16, u8)],
-        smudges: &[(i32, i32, u16, u8, u8, bool, bool)],
-        bridges: &[(i32, i32, u16, u16)],
-    ) {
+    pub fn seed_map(&self, battle: &mut Battle, pieces: MapPieces<'_>) {
         if !self.bound {
             return;
         }
         battle.configure_bridge_damage(self.bridge_destruction, self.bridge_strength);
-        battle.field_seed_bridges(overlays, self.bridge_strength);
-        for &(x, y, id, value) in overlays {
+        battle.field_seed_bridges(pieces.overlays, self.bridge_strength);
+        for &(x, y, id, value) in pieces.overlays {
             if is_bridge_overlay(id) {
                 continue;
             }
@@ -257,7 +262,7 @@ impl FieldHost {
             };
             let _ = battle.field_add_overlay_with_crushability(overlay, crushable);
         }
-        for &(x, y, kind, w, h, crater, burn) in smudges {
+        for &(x, y, kind, w, h, crater, burn) in pieces.smudges {
             let _ = battle.field_add_smudge(FieldSmudge {
                 x: x as i16,
                 y: y as i16,
@@ -268,7 +273,7 @@ impl FieldHost {
                 burn,
             });
         }
-        for &(x, y, overlay_id, max_hp) in bridges {
+        for &(x, y, overlay_id, max_hp) in pieces.bridges {
             let _ = battle.field_add_bridge(x, y, overlay_id, max_hp.max(1));
         }
     }
@@ -894,15 +899,22 @@ mod tests {
         let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
         host.seed_map(
             &mut battle,
-            &[(0, 0, 0, 0), (1, 0, 1, 0), (2, 0, 2, 0), (3, 0, 3, 0)],
-            &[],
-            &[],
+            MapPieces {
+                overlays: &[(0, 0, 0, 0), (1, 0, 1, 0), (2, 0, 2, 0), (3, 0, 3, 0)],
+                ..MapPieces::default()
+            },
         );
         let cells = battle.terrain_grid().unwrap().cells();
         assert!(cells[0].wall_crushable && cells[1].wall_crushable);
         assert!(cells[2].wall && !cells[2].wall_crushable);
         assert!(!cells[3].wall && !cells[3].wall_crushable);
-        host.seed_map(&mut battle, &[(0, 0, 2, 0), (1, 0, 3, 0)], &[], &[]);
+        host.seed_map(
+            &mut battle,
+            MapPieces {
+                overlays: &[(0, 0, 2, 0), (1, 0, 3, 0)],
+                ..MapPieces::default()
+            },
+        );
         let cells = battle.terrain_grid().unwrap().cells();
         assert!(cells[0].wall && !cells[0].wall_crushable);
         assert!(!cells[1].wall && !cells[1].wall_crushable);
@@ -921,7 +933,13 @@ mod tests {
         let rules = Rules::new(&ini);
         let mut battle = Battle::new(8, 8, vec![], vec![false; 64]);
         let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
-        host.seed_map(&mut battle, &[(1, 1, 26, 0), (2, 1, 27, 11)], &[], &[]);
+        host.seed_map(
+            &mut battle,
+            MapPieces {
+                overlays: &[(1, 1, 26, 0), (2, 1, 27, 11)],
+                ..MapPieces::default()
+            },
+        );
         let overlays = battle.field_overlays();
         assert_eq!(overlays[0].wall_hp, 900);
         assert_eq!(overlays[1].wall_hp, 0);
@@ -1007,7 +1025,13 @@ mod tests {
         grid.resize(4, 4);
         assert!(battle.bind_terrain(grid));
         let field = FieldHost::bind(&mut battle, Some(&rules), 1, false, 1);
-        field.seed_map(&mut battle, &[(1, 1, 0, 0), (2, 1, 1, 0)], &[], &[]);
+        field.seed_map(
+            &mut battle,
+            MapPieces {
+                overlays: &[(1, 1, 0, 0), (2, 1, 1, 0)],
+                ..MapPieces::default()
+            },
+        );
         session.bindings.field = field;
         session.width = 4;
         session.height = 4;

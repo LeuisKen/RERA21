@@ -22,7 +22,7 @@ use rera21_sim::battle::{
 use rera21_sim::map::terrain::Grid as TerrainGrid;
 
 use super::abilities::SessionAbilities;
-use super::field::{FieldHost, FieldSink};
+use super::field::{FieldHost, FieldSink, MapPieces};
 use super::vision::VisionBank;
 use super::{Rules, Techno, UnitMeta};
 use crate::rules::{AbilityProfile, WarheadProfile};
@@ -51,6 +51,15 @@ pub struct BindContext {
     pub grid_powered: bool,
 }
 
+/// The imported ground of a map: land type and height of every cell, row by row.
+#[derive(Clone, Copy)]
+pub struct MapSurface<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub terrain: &'a [u8],
+    pub levels: &'a [u8],
+}
+
 /// Session binder: abilities + field hosts and reusable scratch.
 #[derive(Default)]
 pub struct SessionBindings {
@@ -60,7 +69,7 @@ pub struct SessionBindings {
     vision_bank: Option<VisionBank>,
     open: FieldOpen,
     ctx: BindContext,
-    /// True after a successful [`Self::open`].
+    /// True after a successful [`Self::open_with_context`].
     live: bool,
     /// Building id → (wall, insignificant); stamped at bind (no per-tick rules string lookup).
     building_marks: HashMap<u32, (bool, bool)>,
@@ -140,49 +149,36 @@ impl SessionBindings {
 
     /// Bind imported theater surface into the sim terrain grid (opening path).
     ///
-    /// `terrain` / `levels` are row-major `width × height`. Builds a fresh
-    /// [`TerrainGrid`] and calls [`Battle::bind_terrain`]. Bridge / wall decks
+    /// Builds a fresh [`TerrainGrid`] and calls [`Battle::bind_terrain`]. Bridge / wall decks
     /// are applied afterward via [`Self::seed_field`].
-    pub fn bind_terrain(
-        &self,
-        battle: &mut Battle,
-        width: u16,
-        height: u16,
-        terrain: &[u8],
-        levels: &[u8],
-    ) -> bool {
+    pub fn bind_terrain(&self, battle: &mut Battle, surface: MapSurface<'_>) -> bool {
         if !self.live {
             return false;
         }
+        let MapSurface {
+            width,
+            height,
+            terrain,
+            levels,
+        } = surface;
         let Some(grid) = TerrainGrid::from_surface(width, height, terrain, levels) else {
             return false;
         };
         battle.bind_terrain(grid)
     }
 
-    /// Authored map overlays / smudges / bridges after [`Self::open`].
+    /// Authored map overlays / smudges / bridges after [`Self::open_with_context`].
     ///
-    /// When `terrain` + `levels` match the battle cell count and no grid is
-    /// bound yet, binds the imported surface first so bridge / wall overlays
-    /// can stamp decks onto real land. Otherwise only seeds field pieces.
-    pub fn seed_field(
-        &self,
-        battle: &mut Battle,
-        width: u16,
-        height: u16,
-        terrain: &[u8],
-        levels: &[u8],
-        overlays: &[(i32, i32, u16, u8)],
-        smudges: &[(i32, i32, u16, u8, u8, bool, bool)],
-        bridges: &[(i32, i32, u16, u16)],
-    ) {
+    /// Without a terrain grid, the surface is bound first, so that bridges and
+    /// walls find real land below them.
+    pub fn seed_field(&self, battle: &mut Battle, surface: MapSurface<'_>, pieces: MapPieces<'_>) {
         if !self.live {
             return;
         }
         if battle.terrain_grid().is_none() {
-            let _ = self.bind_terrain(battle, width, height, terrain, levels);
+            let _ = self.bind_terrain(battle, surface);
         }
-        self.field.seed_map(battle, overlays, smudges, bridges);
+        self.field.seed_map(battle, pieces);
     }
 
     /// Bind one living unit after spawn / reinforce / capture.

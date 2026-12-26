@@ -2,7 +2,7 @@
 //! queues / typed helpers. Applies harvest / wing / board / deploy side effects.
 
 use rera21_sim::battle::Battle;
-use rera21_sim::orders::{OrderFocus, OrderKind, OrderSpec};
+use rera21_sim::orders::OrderSpec;
 
 use super::player_owned;
 
@@ -27,17 +27,8 @@ impl OrderResult {
 }
 
 /// Static gates shared by every player order (length, ownership, session).
-pub fn validate_ids(
-    battle: &Battle,
-    ids: &[u32],
-    width: i32,
-    height: i32,
-) -> Result<(), &'static str> {
-    let _ = (width, height);
-    if ids.is_empty() {
-        return Err("invalid_request");
-    }
-    if !player_owned(battle, ids) {
+pub fn validate_ids(battle: &Battle, ids: &[u32]) -> Result<(), &'static str> {
+    if ids.is_empty() || !player_owned(battle, ids) {
         return Err("invalid_request");
     }
     Ok(())
@@ -52,168 +43,23 @@ pub fn in_map(x: i32, y: i32, width: i32, height: i32) -> bool {
 pub fn dispatch_order(
     battle: &mut Battle,
     ids: &[u32],
-    kind: OrderKind,
-    focus: OrderFocus,
-    queued: bool,
+    spec: OrderSpec,
     width: i32,
     height: i32,
 ) -> OrderResult {
-    if let Err(code) = validate_ids(battle, ids, width, height) {
+    if let Err(code) = validate_ids(battle, ids) {
         return OrderResult::Err(code);
     }
-    if let Some((x, y)) = focus.cell() {
+    if let Some((x, y)) = spec.focus.cell() {
         if !in_map(x, y, width, height) {
             return OrderResult::Err("invalid_request");
         }
     }
-    let spec = OrderSpec {
-        kind,
-        focus,
-        queued,
-    };
     let accepted = battle.issue_player_orders(ids, spec);
     if accepted == 0 {
         return OrderResult::Err("invalid_request");
     }
     OrderResult::Ok { accepted }
-}
-
-/// Move / force-move.
-pub fn dispatch_move(
-    battle: &mut Battle,
-    ids: &[u32],
-    x: i32,
-    y: i32,
-    force: bool,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    let kind = if force {
-        OrderKind::ForceMove
-    } else {
-        OrderKind::Move
-    };
-    dispatch_order(
-        battle,
-        ids,
-        kind,
-        OrderFocus::Cell { x, y },
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Attack-move (optional object under cursor upgrades to attack).
-pub fn dispatch_attack_move(
-    battle: &mut Battle,
-    ids: &[u32],
-    x: i32,
-    y: i32,
-    target: Option<u32>,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    let focus = match target {
-        Some(id) => OrderFocus::CellUnit { x, y, id },
-        None => OrderFocus::Cell { x, y },
-    };
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::AttackMove,
-        focus,
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Hold-ground or area guard.
-pub fn dispatch_guard(
-    battle: &mut Battle,
-    ids: &[u32],
-    area: Option<(i32, i32)>,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    match area {
-        Some((x, y)) => dispatch_order(
-            battle,
-            ids,
-            OrderKind::GuardArea,
-            OrderFocus::Cell { x, y },
-            queued,
-            width,
-            height,
-        ),
-        None => dispatch_order(
-            battle,
-            ids,
-            OrderKind::Guard,
-            OrderFocus::None,
-            queued,
-            width,
-            height,
-        ),
-    }
-}
-
-/// Stop — clears queues and harvest.
-pub fn dispatch_stop(battle: &mut Battle, ids: &[u32], width: i32, height: i32) -> OrderResult {
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::Stop,
-        OrderFocus::None,
-        false,
-        width,
-        height,
-    )
-}
-
-/// Designated gather (ore cell).
-pub fn dispatch_gather(
-    battle: &mut Battle,
-    ids: &[u32],
-    x: i32,
-    y: i32,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::Gather,
-        OrderFocus::Cell { x, y },
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Dock / rearm (wing ammo, ground depot, or harvester return-ore pad).
-pub fn dispatch_dock_rearm(
-    battle: &mut Battle,
-    ids: &[u32],
-    dock: u32,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::Dock,
-        OrderFocus::Unit { id: dock },
-        queued,
-        width,
-        height,
-    )
 }
 
 /// Diplomacy toggle via sim overlay + intent drain.
