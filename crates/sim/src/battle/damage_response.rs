@@ -117,6 +117,7 @@ impl Battle {
         }
         if self.factory_delivering(i)
             || self.facility_contact(u.id)
+            || self.unloading_on_ground(u.id)
             || self.boarding_destination(u.id).is_some()
             || self.unit_order_depth(u.id) != 0
             || self.is_deployed(u.id)

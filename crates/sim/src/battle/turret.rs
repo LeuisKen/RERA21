@@ -695,6 +695,26 @@ impl Battle {
         self.sync_turret_hull(ui, yaw);
     }
 
+    /// Turn a parked hull with its own turn rate. Returns at once.
+    pub(super) fn turn_parked_hull(&mut self, ui: usize, yaw: u16) {
+        if self.is_ground_drive(ui) {
+            if self.agents[ui].body.is_some_and(|body| body.yaw32 != yaw) {
+                self.begin_drive_turn(ui, yaw, false);
+            }
+            return;
+        }
+        let Some(body) = self.agents[ui].body.as_mut() else {
+            return;
+        };
+        if body.step32 == 0 {
+            self.set_rolling_heading(ui, yaw);
+            return;
+        }
+        body.desired_yaw32 = yaw;
+        body.turning = body.yaw32 != yaw;
+        body.scripted |= body.turning;
+    }
+
     /// The destination structure supplies the required hull orientation.
     /// Use the same signed arc and whole-tick timing as a stationary pivot.
     pub(super) fn face_for_unfold(&mut self, ui: usize, facing: u8) -> bool {
