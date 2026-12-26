@@ -198,7 +198,8 @@ impl Canvas {
     /// Brighten what is already drawn in proportion to the mask's alpha. A
     /// dark hull keeps its contrast, unlike under a white overlay.
     pub(crate) fn blit_glow(&mut self, mask: &Image, x: i32, y: i32) {
-        let Some((x0, y0, x1, y1)) = clip_bounds(x, y, mask.w as i32, mask.h as i32, self.w, self.h)
+        let Some((x0, y0, x1, y1)) =
+            clip_bounds(x, y, mask.w as i32, mask.h as i32, self.w, self.h)
         else {
             return;
         };
@@ -796,13 +797,20 @@ mod tests {
     fn glow_scales_the_canvas_and_clips_at_its_edges() {
         let mut c = Canvas::new();
         c.clear([40, 100, 200, 255]);
-        let mask = Image::new(3, 1, vec![255, 255, 255, 0, 255, 255, 255, 51, 255, 255, 255, 255]);
+        let mask = Image::new(
+            3,
+            1,
+            vec![255, 255, 255, 0, 255, 255, 255, 51, 255, 255, 255, 255],
+        );
         c.blit_glow(&mask, 4, 0);
         assert_eq!(px(&c, 4, 0), [40, 100, 200, 255]);
         assert_eq!(px(&c, 5, 0), [48, 120, 240, 255]);
         assert_eq!(px(&c, 6, 0), [80, 200, 255, 255]);
         c.blit_glow(&mask, -2, 1);
-        assert_eq!((px(&c, 0, 1), px(&c, 1, 1)), ([80, 200, 255, 255], [40, 100, 200, 255]));
+        assert_eq!(
+            (px(&c, 0, 1), px(&c, 1, 1)),
+            ([80, 200, 255, 255], [40, 100, 200, 255])
+        );
         c.blit_glow(&mask, 1278, 959);
         assert_eq!(px(&c, 1279, 959), [48, 120, 240, 255]);
         c.blit_glow(&mask, 1280, 0);

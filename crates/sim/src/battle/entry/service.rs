@@ -137,7 +137,12 @@ impl Battle {
 
     fn push_service_cue(&mut self, pad: Unit, finished: bool) {
         self.facility_cues.push(FacilityCue::Serviced {
-            tick: self.tick, building: pad.id, side: pad.side, x: pad.x, y: pad.y, finished,
+            tick: self.tick,
+            building: pad.id,
+            side: pad.side,
+            x: pad.x,
+            y: pad.y,
+            finished,
         });
     }
 

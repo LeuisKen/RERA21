@@ -1444,7 +1444,9 @@ mod tests {
         assert_eq!(track.flash_start, Some(10));
         assert_eq!(track.flash_armed, 40);
         let lit = (10..20).map(|tick| flash_q8_at(10, tick) == FLASH_Q8_ON);
-        assert!(lit.eq([true, true, false, false, true, true, false, false, false, false]));
+        assert!(lit.eq([
+            true, true, false, false, true, true, false, false, false, false
+        ]));
         assert!(!flash_finished(10, 16));
         assert!(flash_finished(10, 17));
 
@@ -1466,8 +1468,13 @@ mod tests {
         for tick in [10, 13] {
             motion.note_restored(1, tick);
             let land = flat_land();
-            let pose = |now| motion.poses(&state_with(now, vec![u.clone()]), &land, (0, 0), 0.0)[0].flash_q8;
-            assert_eq!([pose(tick), pose(tick + 2), pose(tick + 4)], [FLASH_Q8_ON, 0, FLASH_Q8_ON]);
+            let pose = |now| {
+                motion.poses(&state_with(now, vec![u.clone()]), &land, (0, 0), 0.0)[0].flash_q8
+            };
+            assert_eq!(
+                [pose(tick), pose(tick + 2), pose(tick + 4)],
+                [FLASH_Q8_ON, 0, FLASH_Q8_ON]
+            );
         }
         motion.update(&state_with(20, vec![u]));
         assert_eq!(motion.tracks[&1].flash_start, None);

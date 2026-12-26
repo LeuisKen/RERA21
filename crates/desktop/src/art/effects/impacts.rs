@@ -55,7 +55,10 @@ impl Bursts {
     pub(super) fn paint_light(&mut self, canvas: &mut Canvas, level: u8, (x, y): (i32, i32)) {
         let radius = i32::from(level) * 2 + 1;
         if in_view(radius, (x, y)) {
-            let mask = self.gradients.entry(level).or_insert_with(|| gradient(level));
+            let mask = self
+                .gradients
+                .entry(level)
+                .or_insert_with(|| gradient(level));
             canvas.blit_glow(mask, x - radius, y - radius / 2);
         }
     }

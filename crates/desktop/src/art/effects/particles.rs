@@ -301,7 +301,11 @@ impl SparkStyle {
             return None;
         }
         let system = rules.get(weapon, "AttachedParticleSystem")?.trim();
-        if !rules.get(system, "BehavesLike")?.trim().eq_ignore_ascii_case("Spark") {
+        if !rules
+            .get(system, "BehavesLike")?
+            .trim()
+            .eq_ignore_ascii_case("Spark")
+        {
             return None;
         }
         Self::read(rules, system, rules.get(system, "HoldsWhat")?.trim()).map(Rc::new)
@@ -340,15 +344,28 @@ impl SparkStyle {
                 let life = (1..self.life)
                     .find(|&n| origin[2] + self.lift(vz, n) <= floor)
                     .unwrap_or(self.life);
-                jets.push(Jet { velocity: [vx, vy, vz], first, born: born + frame, life });
+                jets.push(Jet {
+                    velocity: [vx, vy, vz],
+                    first,
+                    born: born + frame,
+                    life,
+                });
             }
         }
-        let end = jets.iter().map(|j| j.born + j.life - 1).max().unwrap_or(born);
+        let end = jets
+            .iter()
+            .map(|j| j.born + j.life - 1)
+            .max()
+            .unwrap_or(born);
         // The light wanders between two sizes for as long as sparks are thrown.
         let mut phase = 29;
         let glow = (born..end)
             .map(|now| {
-                let step = if now - born < u32::from(self.duration) { draw() } else { 1. };
+                let step = if now - born < u32::from(self.duration) {
+                    draw()
+                } else {
+                    1.
+                };
                 if step < 0.3 {
                     phase = (phase - 3).max(17);
                 } else if step < 0.6 {
@@ -362,7 +379,13 @@ impl SparkStyle {
                 ((share * f64::from(self.glow)) as i32 * (79 - phase) / 64) as u8
             })
             .collect();
-        Fountain { origin, born, style: self.clone(), jets, glow }
+        Fountain {
+            origin,
+            born,
+            style: self.clone(),
+            jets,
+            glow,
+        }
     }
 
     /// A spark cools through the listed colors and keeps the last one until it
@@ -377,7 +400,11 @@ impl SparkStyle {
         } else {
             (index, f64::from(steps % span) * rate)
         };
-        let from = if index == 0 { first } else { self.colors[index] };
+        let from = if index == 0 {
+            first
+        } else {
+            self.colors[index]
+        };
         mix(from, self.colors[index + 1], share)
     }
 
@@ -457,7 +484,8 @@ impl Clouds {
         };
         self.puffs.retain(alive);
         self.surface_puffs.retain(alive);
-        self.fountains.retain(|f| (now.saturating_sub(f.born) as usize) < f.glow.len());
+        self.fountains
+            .retain(|f| (now.saturating_sub(f.born) as usize) < f.glow.len());
         self.sparks.retain(|s| {
             let age = now.saturating_sub(s.born);
             age < s.style.life
@@ -588,9 +616,17 @@ impl Art {
 
     /// The muzzle is fixed in the world: a turn or a move leaves it behind.
     pub(super) fn throw_sparks(
-        &mut self, style: &Rc<SparkStyle>, owner: u32, tick: u32, origin: [i32; 3], floor: i32,
+        &mut self,
+        style: &Rc<SparkStyle>,
+        owner: u32,
+        tick: u32,
+        origin: [i32; 3],
+        floor: i32,
     ) {
-        self.effects.particles.fountains.push(style.fountain(owner, tick, origin, floor));
+        self.effects
+            .particles
+            .fountains
+            .push(style.fountain(owner, tick, origin, floor));
     }
 
     pub(crate) fn trail_particle(
@@ -744,7 +780,9 @@ impl Art {
             if !fx.detail.admits(f.style.damaging) {
                 continue;
             }
-            let Some(&level) = now.checked_sub(f.born).and_then(|age| f.glow.get(age as usize))
+            let Some(&level) = now
+                .checked_sub(f.born)
+                .and_then(|age| f.glow.get(age as usize))
             else {
                 continue;
             };
@@ -757,7 +795,9 @@ impl Art {
                 fx.bursts.paint_light(c, level, screen(f.origin));
             }
             for jet in &f.jets {
-                let Some(steps) = jet.steps(now) else { continue };
+                let Some(steps) = jet.steps(now) else {
+                    continue;
+                };
                 let [vx, vy, vz] = jet.velocity;
                 let n = steps as i32;
                 let [x, y, z] = f.origin;
@@ -851,14 +891,17 @@ mod tests {
 
     #[test]
     fn thrown_sparks_fill_the_window_and_go_out_on_the_ground() {
-        let rules = Ini::parse(b"[AudioVisual]\nGravity=6\n\
+        let rules = Ini::parse(
+            b"[AudioVisual]\nGravity=6\n\
             [Tool]\nUseSparkParticles=yes\nAttachedParticleSystem=Weld\n\
             [Gun]\nAttachedParticleSystem=Weld\n\
             [Weld]\nHoldsWhat=Bead\nBehavesLike=Spark\nParticleCap=15\nSparkSpawnFrames=20\n\
             LightSize=25\nOneFrameLight=true\nSpawnSparkPercentage=.4\n\
             [Bead]\nMaxEC=500\nXVelocity=16\nYVelocity=16\nMinZVelocity=40\nZVelocityRange=15\n\
             ColorList=(0,128,255),(255,255,255),(200,200,150),(80,80,80),(0,0,0)\n\
-            StartColor1=80,255,255\nStartColor2=255,255,100\nColorSpeed=.13\n").unwrap();
+            StartColor1=80,255,255\nStartColor2=255,255,100\nColorSpeed=.13\n",
+        )
+        .unwrap();
         assert!(SparkStyle::attached(&rules, "Gun").is_none());
         let style = SparkStyle::attached(&rules, "Tool").unwrap();
         for owner in 0..200 {
@@ -867,7 +910,10 @@ mod tests {
             assert_eq!((f.jets.len(), &f.glow), (again.jets.len(), &again.glow));
             let thrown = |step| f.jets.iter().filter(|j| j.born == step).count();
             assert!((100..119).all(|step| matches!(thrown(step), 0 | 7..=13)));
-            assert!((7..=13).contains(&thrown(119)), "the last step always throws");
+            assert!(
+                (7..=13).contains(&thrown(119)),
+                "the last step always throws"
+            );
             for jet in &f.jets {
                 let [x, y, z] = jet.velocity;
                 assert!(x.abs() < 16 && y.abs() < 16 && (40..55).contains(&z));

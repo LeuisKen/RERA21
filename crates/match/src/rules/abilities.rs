@@ -1552,12 +1552,24 @@ mod tests {
         assert_eq!(ab.gunner_elite_modes[1].primary.damage, 25, "EliteWeapon2");
         assert_eq!(ab.gunner_elite_modes[0].primary.damage, 40, "fallback to Weapon1");
         let socket = |modes: &[super::GunnerWeaponMode]| {
-            modes.iter().map(|m| (m.primary_ballistics.mount.flh, m.primary_ballistics.mount.pivot))
+            modes
+                .iter()
+                .map(|m| {
+                    (
+                        m.primary_ballistics.mount.flh,
+                        m.primary_ballistics.mount.pivot,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(socket(&ab.gunner_modes), [([64, 48, 180], -12), ([88, 0, 176], -12), ([0; 3], -12)]);
-        assert_eq!(socket(&ab.gunner_elite_modes),
-            [([64, 48, 180], -12), ([90, 4, 170], -12), ([0; 3], -12)]);
+        assert_eq!(
+            socket(&ab.gunner_modes),
+            [([64, 48, 180], -12), ([88, 0, 176], -12), ([0; 3], -12)]
+        );
+        assert_eq!(
+            socket(&ab.gunner_elite_modes),
+            [([64, 48, 180], -12), ([90, 4, 170], -12), ([0; 3], -12)]
+        );
         assert_eq!(ab.elite_primary_weapon.as_ref().unwrap().damage, 60);
         assert!(fv.open_topped);
 

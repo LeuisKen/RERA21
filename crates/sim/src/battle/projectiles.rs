@@ -1157,7 +1157,7 @@ impl Battle {
             None
         };
         if ((rider.is_some() || occupied || ballistics.particle_stream)
-                && self.shot_buf[index].effect.projectile_position.is_none())
+            && self.shot_buf[index].effect.projectile_position.is_none())
             || (!delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0)
         {
             // Invisible rounds have no in-flight sample. Their muzzle flashes

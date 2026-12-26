@@ -908,11 +908,20 @@ pub(super) fn mount(lookup: &SectionIndex<'_>, id: &str, secondary: bool, buildi
 
 /// A numbered armament fires from its own socket. The promoted weapon shares
 /// it unless the art names a separate one.
-pub(super) fn numbered_mount(lookup: &SectionIndex<'_>, id: &str, number: usize, elite: bool)
-    -> rera21_sim::battle::GunMount {
+pub(super) fn numbered_mount(
+    lookup: &SectionIndex<'_>,
+    id: &str,
+    number: usize,
+    elite: bool,
+) -> rera21_sim::battle::GunMount {
     let regular = format!("Weapon{number}FLH");
     let promoted = format!("EliteWeapon{number}FLH");
-    socket(lookup, id, [if elite { &promoted } else { &regular }, &regular], false)
+    socket(
+        lookup,
+        id,
+        [if elite { &promoted } else { &regular }, &regular],
+        false,
+    )
 }
 
 fn socket(lookup: &SectionIndex<'_>, id: &str, [first, other]: [&str; 2], building: bool)

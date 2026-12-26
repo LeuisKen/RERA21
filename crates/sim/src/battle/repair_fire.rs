@@ -1,8 +1,8 @@
 //! Player-directed restorative fire. The active armament (including an
 //! embarked gunner) determines the eligible armor, dose, reach and reload.
 use super::{
-    Battle, CombatVisualKind, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER,
-    WeaponRef, maneuvers::Maneuver, select_slot, targets_match, turret,
+    Battle, CombatVisualKind, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
+    maneuvers::Maneuver, select_slot, targets_match, turret,
 };
 
 impl Battle {
@@ -290,7 +290,11 @@ mod tests {
     #[test]
     fn each_dose_releases_one_reported_round_and_no_combat_events() {
         let mut b = fixture(3, 4);
-        let shot = Ballistics { inviso: true, particle_stream: true, ..Default::default() };
+        let shot = Ballistics {
+            inviso: true,
+            particle_stream: true,
+            ..Default::default()
+        };
         assert!(b.configure_ballistics(1, shot, Ballistics::default()));
         b.agents[0].report_variant = 7;
         assert_eq!(b.order_repair_target(&[1], 2), &[1]);
@@ -300,7 +304,9 @@ mod tests {
             b.tick();
             assert!(b.hits().is_empty() && b.combat_wounds().is_empty());
             assert!(b.projectiles.disclosures.is_empty());
-            let restored = b.combat_visuals().iter()
+            let restored = b
+                .combat_visuals()
+                .iter()
                 .filter(|e| e.kind == CombatVisualKind::Restored)
                 .map(|e| (e.target, e.tick));
             if b.units[1].hp == before {
@@ -311,9 +317,14 @@ mod tests {
             }
             assert!(restored.eq([(2, b.tick_count())]));
             b.combat_visuals.clear();
-            let [round] = b.shots() else { panic!("one round per dose") };
+            let [round] = b.shots() else {
+                panic!("one round per dose")
+            };
             assert_eq!((round.from, round.to, round.tick), (1, 2, b.tick_count()));
-            assert_eq!((round.effect.damage, round.flight, round.style), (-50, 0, 0));
+            assert_eq!(
+                (round.effect.damage, round.flight, round.style),
+                (-50, 0, 0)
+            );
             assert_eq!(round.effect.report.map(|(_, variant)| variant), Some(7));
             assert!(round.effect.projectile_position.is_some());
             doses += 1;
@@ -329,7 +340,10 @@ mod tests {
         for (stream, reload) in [(true, 80), (false, 48)] {
             let mut b = fixture(3, 4);
             b.agents[0].spec.as_mut().unwrap().rof = 80;
-            let shot = Ballistics { particle_stream: stream, ..Default::default() };
+            let shot = Ballistics {
+                particle_stream: stream,
+                ..Default::default()
+            };
             assert!(b.configure_ballistics(1, shot, Ballistics::default()));
             let rates = &mut b.abilities.globals.veteran;
             rates.rof = VeteranRate::from_parts(VeteranRate::SCALE * 6 / 10);

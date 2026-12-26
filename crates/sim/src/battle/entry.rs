@@ -1293,14 +1293,29 @@ mod tests {
         assert_eq!(tank.hp, default_hp(KIND_TANK) - 13);
         assert_eq!(b.cargo_count(1), 0);
         assert_eq!(b.entry_destination(2), Some(1));
-        assert!(b.facility_cues().is_empty(), "an unpaid visit is not announced");
+        assert!(
+            b.facility_cues().is_empty(),
+            "an unpaid visit is not announced"
+        );
         b.set_economy(100);
         for _ in 0..90 {
             let before = b.units[1].hp;
             b.tick();
-            if b.facility_cues().is_empty() { continue; }
-            let [FacilityCue::Serviced { tick, building: 1, side: SIDE_PLAYER, finished, .. }] =
-                *b.facility_cues() else { panic!("{:?}", b.facility_cues()) };
+            if b.facility_cues().is_empty() {
+                continue;
+            }
+            let [
+                FacilityCue::Serviced {
+                    tick,
+                    building: 1,
+                    side: SIDE_PLAYER,
+                    finished,
+                    ..
+                },
+            ] = *b.facility_cues()
+            else {
+                panic!("{:?}", b.facility_cues())
+            };
             // Both fall on a step that added health, the first and the last.
             assert_eq!(tick, b.tick_count());
             assert_eq!(finished, before != default_hp(KIND_TANK) - 13);

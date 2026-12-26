@@ -3758,7 +3758,8 @@ impl BattleSession {
     pub fn drain_garrison_cues(&mut self) -> impl Iterator<Item = GarrisonCue> + '_ {
         self.drain_facility_cues().filter_map(|(cue, _)| match cue {
             FacilityCue::Garrison(garrison) => Some(garrison),
-            FacilityCue::Recycled { .. } | FacilityCue::Repaired { .. }
+            FacilityCue::Recycled { .. }
+            | FacilityCue::Repaired { .. }
             | FacilityCue::Serviced { .. } => None,
         })
     }
@@ -11996,7 +11997,9 @@ mod tests {
         let mut reports = 0;
         for _ in 0..64 {
             let before = truck_hp(&session);
-            let BattleResponse::State { shots, tick, .. } = session.step(1, &[]) else { panic!() };
+            let BattleResponse::State { shots, tick, .. } = session.step(1, &[]) else {
+                panic!()
+            };
             let after = truck_hp(&session);
             let batch = session.round_batch();
             if after == before {
@@ -12004,10 +12007,16 @@ mod tests {
                 continue;
             }
             // The gunner's weapon reports from the vehicle, once per dose.
-            let [(cue, source)] = batch.weapon_cues().collect::<Vec<_>>()[..] else { panic!() };
+            let [(cue, source)] = batch.weapon_cues().collect::<Vec<_>>()[..] else {
+                panic!()
+            };
             assert_eq!((cue.tick, cue.from, cue.gunner_mode), (tick, 1, Some(1)));
             assert_eq!(source, Some("rig"));
-            assert!(shots.iter().any(|s| s.from == 1 && s.projectile_position.is_some()));
+            assert!(
+                shots
+                    .iter()
+                    .any(|s| s.from == 1 && s.projectile_position.is_some())
+            );
             reports += 1;
         }
         assert_eq!((truck_hp(&session), reports), (300, 1));
