@@ -704,8 +704,8 @@ impl Art {
                 Some(Some(TypeArt {
                     kind: TypeKind::VehicleVxl { kit, rig, .. },
                 })) => {
-                    if let Some((_, tick, _)) = clock {
-                        rig.open(pose.chassis_yaw32, pose.turret_yaw32, pose.incline, tick);
+                    if let Some(age) = clock.and_then(|(_, _, animation)| animation.placement_age) {
+                        rig.open(pose.chassis_yaw32, pose.turret_yaw32, pose.incline, age);
                     }
                     let steps = rig.elevation(pose.chassis_yaw32, pose.turret_yaw32, pose.incline);
                     lowered = (steps != rig.settled()).then_some(steps);

@@ -60,6 +60,11 @@ impl Incline {
         self
     }
 
+    /// The body has settled on its plane and its suspension is still.
+    pub(super) fn resting(self) -> bool {
+        self.from == self.to && !self.rocking()
+    }
+
     pub(super) fn rocking(self) -> bool {
         self.pitch_mrad != 0 || self.roll_mrad != 0
     }

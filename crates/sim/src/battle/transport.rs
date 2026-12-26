@@ -1760,6 +1760,8 @@ impl Battle {
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent);
         self.activate_object(pos);
+        // A player's order lets the riders out between two steps.
+        self.agents[pos].placed = self.tick;
         // occ_note_insert pads a default ability row; replace with the limbo-owned row
         // so veteran / purchase / auto-repair stay aligned with this id after exit.
         self.occ_note_insert(pos, x, y);
@@ -2211,6 +2213,34 @@ mod tests {
         assert!(!(p1.x == p2.x && p1.y == p2.y));
         assert!(!(p1.x == tank.x && p1.y == tank.y));
         assert!(!(p2.x == tank.x && p2.y == tank.y));
+    }
+
+    #[test]
+    fn every_entry_on_the_map_restarts_the_placement_age() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        let age = |b: &Battle, id| b.placement_age_at(b.index_of(id).unwrap());
+        for expected in 1..=5 {
+            b.tick();
+            assert_eq!(age(&b, 1), Some(expected));
+        }
+        assert!(b.reinforce(u(10, SIDE_PLAYER, KIND_TANK, 4, 0)));
+        assert_eq!(age(&b, 10), Some(1));
+        assert!(b.board(&[(1, 1)], 3, 5, 1));
+        assert!(b.is_carried(1));
+        b.tick();
+        assert_eq!((age(&b, 3), age(&b, 10)), (Some(6), Some(2)));
+        assert!(b.unload(3));
+        assert_eq!((age(&b, 1), age(&b, 3)), (Some(0), Some(6)));
+        assert_eq!(b.placement_age_at(9), None);
     }
 
     #[test]

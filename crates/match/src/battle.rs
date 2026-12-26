@@ -863,6 +863,8 @@ pub struct VehicleAttitude {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VehicleAnimation {
+    /// Steps since the vehicle entered the map. Its barrel starts level.
+    pub placement_age: Option<u32>,
     pub rotary_frame: Option<u32>,
     pub reentry_age: Option<u32>,
     pub frame: Option<u32>,
@@ -1402,6 +1404,7 @@ impl BattleSession {
             pitch_mrad: battle.vehicle_pitch_mrad_at(i),
             roll_mrad: battle.grapple_pose(id).map_or(0, |grip| grip.roll_mrad),
             animation: VehicleAnimation {
+                placement_age: battle.placement_age_at(i),
                 rotary_frame: battle.rotary_frame_at(i),
                 reentry_age: battle.reentry_age_at(i),
                 frame: battle.body_frame(id),

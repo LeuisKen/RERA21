@@ -609,6 +609,8 @@ enum ExplicitFire {
 struct Agent {
     /// Stable across id-sorted roster shifts. Reassigned on entry or replacement.
     activation: u64,
+    /// Step on which the unit last entered the map, also out of a transport.
+    placed: u32,
     /// Map house and the control side at the time of the permanent assignment.
     /// This moves with the unit, including while it is in transport cargo.
     house: Option<(u32, u8)>,
@@ -750,6 +752,7 @@ impl Agent {
 fn idle_agent() -> Agent {
     Agent {
         activation: 0,
+        placed: 0,
         house: None,
         common_ally: false,
         commissioned: false,
@@ -1523,7 +1526,20 @@ impl Battle {
         serial
     }
 
+    /// Steps since the unit last entered the map: at the start of the match,
+    /// from a factory, as a reinforcement or out of a transport. A barrel is
+    /// level at zero.
+    pub fn placement_age_at(&self, i: usize) -> Option<u32> {
+        self.agents
+            .get(i)
+            .map(|a| self.tick.saturating_sub(a.placed))
+    }
+
     fn activate_object(&mut self, i: usize) {
+        // Scripts and factories act within the step that was just counted. A
+        // vehicle behind a factory door is first seen one step after others.
+        let unseen = u32::from(self.agents[i].factory_producer.is_some());
+        self.agents[i].placed = self.tick.saturating_sub(1 + unseen);
         let serial = self.reserve_object_visit();
         if serial != 0 {
             self.agents[i].activation = serial;

@@ -7,7 +7,7 @@ use super::{
     building::mount::elevation, flag_yes, normalize_id, parse_turret_offset, voxel_display_yaw,
     yaw32_to_rad,
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 /// Authored per vehicle type, shared by every pose of that type.
 #[derive(Debug, Default)]
@@ -19,10 +19,11 @@ pub(super) struct Rig {
     /// with or without a turret.
     offset: f32,
     angle: u8,
-    // A barrel needs a few steps to reach its angle. An attitude that is
-    // first drawn earlier keeps that sample, so a mission that opens on a
-    // tank shows the lower barrel whenever its gun returns to that heading.
-    opening: RefCell<Vec<(Attitude, i8)>>,
+    // A barrel is level when its vehicle enters the map and needs a few steps
+    // to reach its angle. All vehicles of a type share the first picture of an
+    // attitude. After a tank rolls off a transport in a heading that no other
+    // one was drawn in, every gun of its type shows the lower barrel there.
+    first: RefCell<HashMap<Attitude, i8>>,
 }
 
 /// Gun and hull headings in 32nds of a turn, and the ground under the hull.
@@ -77,7 +78,7 @@ impl Rig {
             turreted: true,
             offset,
             angle: angle.unwrap_or(8) as u8,
-            opening: Default::default(),
+            first: Default::default(),
         }
     }
 
@@ -96,28 +97,25 @@ impl Rig {
         ))
     }
 
-    /// Record the first sample of an attitude while barrels are still rising.
-    pub(super) fn open(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline, tick: u32) {
-        let steps = elevation(self.angle, tick);
-        if steps == self.settled() {
+    /// Note the barrel of an attitude the first time it is drawn at rest.
+    /// `age` counts the steps since the vehicle entered the map.
+    pub(super) fn open(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline, age: u32) {
+        if self.settled() == 0 || !incline.resting() {
             return;
         }
-        let Some(attitude) = self.attitude(hull, gun, incline) else {
-            return;
-        };
-        let mut opening = self.opening.borrow_mut();
-        if !opening.iter().any(|(a, _)| *a == attitude) {
-            opening.push((attitude, steps));
+        if let Some(attitude) = self.attitude(hull, gun, incline) {
+            let mut first = self.first.borrow_mut();
+            first
+                .entry(attitude)
+                .or_insert_with(|| elevation(self.angle, age));
         }
     }
 
     pub(super) fn elevation(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline) -> i8 {
-        let opening = self.opening.borrow();
-        (!opening.is_empty())
-            .then(|| self.attitude(hull, gun, incline))
-            .flatten()
-            .and_then(|attitude| opening.iter().find(|(a, _)| *a == attitude))
-            .map_or_else(|| self.settled(), |(_, steps)| *steps)
+        let first = self.first.borrow();
+        self.attitude(hull, gun, incline)
+            .and_then(|attitude| first.get(&attitude).copied())
+            .unwrap_or_else(|| self.settled())
     }
 
     pub(super) fn settled(&self) -> i8 {
@@ -280,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn barrels_rise_once_and_an_attitude_drawn_before_that_stays_low() {
+    fn an_attitude_keeps_the_barrel_of_its_first_picture() {
         let flat = Incline::default();
         let ramp = Incline::sample([3; 4]);
         let tank = rig("[Track]\nTurret=yes\n", "[Track]\n");
@@ -294,6 +292,18 @@ mod tests {
         assert_eq!(tank.elevation(Some(0), Some(360), flat), 1);
         assert_eq!(tank.elevation(Some(2880), Some(2880), flat), 1);
         assert_eq!(tank.elevation(None, None, flat), 1);
+        // A tank that enters later starts level in every new heading, but
+        // shows the raised barrel where another one was drawn before.
+        tank.open(Some(5400), Some(5400), flat, 0);
+        assert_eq!(tank.elevation(Some(5400), Some(5400), flat), 0);
+        tank.open(Some(5400), Some(5400), flat, 900);
+        assert_eq!(tank.elevation(Some(5400), Some(5400), flat), 0);
+        tank.open(Some(2880), Some(2880), flat, 0);
+        assert_eq!(tank.elevation(Some(2880), Some(2880), flat), 1);
+        // A body on the move between two planes has no picture to keep.
+        let climbing = Incline::sample([3, 0, 0, 0]);
+        tank.open(Some(0), Some(0), climbing, 0);
+        assert_eq!(tank.elevation(Some(0), Some(0), climbing), 1);
 
         let track = rig(
             "[Track]\nTurret=yes\nFireAngle=16\n",
