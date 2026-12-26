@@ -164,35 +164,243 @@ fn disc_controls_the_load_scheme_independently_of_faction() {
     assert_eq!(load_scheme(&ini, "b.map"), "AlliedLoad");
 }
 
+fn authored(ini: &Ini, section: &str, field: &str) -> Option<String> {
+    ini.get(section, field)
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty() && !v.eq_ignore_ascii_case("<none>") && !v.eq_ignore_ascii_case("none")
+        })
+        .map(str::to_owned)
+}
+
+fn film(ini: &Ini, section: &str, field: &str) -> Option<String> {
+    authored(ini, section, field).map(|v| {
+        if v.to_ascii_lowercase().ends_with(".bik") {
+            v
+        } else {
+            format!("{v}.bik")
+        }
+    })
+}
+
 fn clip_name(map: &Ini) -> Option<String> {
     ["Intro", "Brief"]
         .into_iter()
-        .filter_map(|field| map.get("Basic", field))
-        .map(str::trim)
-        .find(|v| {
-            !v.is_empty() && !v.eq_ignore_ascii_case("<none>") && !v.eq_ignore_ascii_case("none")
-        })
-        .map(|v| {
-            if v.to_ascii_lowercase().ends_with(".bik") {
-                v.into()
-            } else {
-                format!("{v}.bik")
-            }
-        })
+        .find_map(|field| film(map, "Basic", field))
+}
+
+/// The film that opens a mission.
+pub(crate) fn opening_film(lib: &Library, map: &str) -> Option<String> {
+    clip_name(&read_ini(lib, map))
 }
 
 pub(super) fn clip(lib: &Library, map: &str) -> Option<super::movie::Clip> {
-    let name = clip_name(&read_ini(lib, map))?;
-    if !lib.has(&name) {
+    play(lib, &opening_film(lib, map)?)
+}
+
+/// A film the player does not have is skipped.
+pub(crate) fn play(lib: &Library, name: &str) -> Option<super::movie::Clip> {
+    if !lib.has(name) {
         return None;
     }
-    match super::movie::Clip::open(lib, &name) {
+    match super::movie::Clip::open(lib, name) {
         Ok(clip) => Some(clip),
         Err(e) => {
             eprintln!("Campaign video: {e}");
             None
         }
     }
+}
+
+/// One of the two verdicts on the score page, as string table keys.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Verdict {
+    pub title: String,
+    pub message: String,
+}
+
+/// How a scenario file wants its mission to close.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Closing {
+    pub won: Option<String>,
+    pub lost: Option<String>,
+    pub scored: Option<String>,
+    pub departing: Option<String>,
+    pub skip_score: bool,
+    /// The mission stands alone. Nothing follows it.
+    pub once: bool,
+    /// The campaign ends here.
+    pub finale: bool,
+    pub skip_map: bool,
+    pub next: [Option<String>; 2],
+    /// Seconds by difficulty.
+    pub par: [u32; 3],
+    pub within_par: Verdict,
+    pub over_par: Verdict,
+}
+
+impl Closing {
+    pub(crate) fn load(lib: &Library, map: &str) -> Self {
+        Self::from_ini(&read_ini(lib, map))
+    }
+
+    fn from_ini(map: &Ini) -> Self {
+        let flag = |field| map.get("Basic", field).is_some_and(is_truthy);
+        let verdict = |kind| Verdict {
+            title: authored(map, "Ranking", &format!("{kind}ParTitle")).unwrap_or_default(),
+            message: authored(map, "Ranking", &format!("{kind}ParMessage")).unwrap_or_default(),
+        };
+        Self {
+            won: film(map, "Basic", "Win"),
+            lost: film(map, "Basic", "Lose"),
+            scored: film(map, "Basic", "PostScore"),
+            departing: film(map, "Basic", "PreMapSelect"),
+            skip_score: flag("SkipScore"),
+            once: flag("OneTimeOnly"),
+            finale: flag("EndOfGame"),
+            skip_map: flag("SkipMapSelect"),
+            next: ["NextScenario", "AltNextScenario"].map(|field| authored(map, "Basic", field)),
+            par: ["Easy", "Medium", "Hard"].map(|level| {
+                map.get("Ranking", &format!("ParTime{level}"))
+                    .and_then(clock_seconds)
+                    .unwrap_or(60)
+            }),
+            within_par: verdict("Under"),
+            over_par: verdict("Over"),
+        }
+    }
+
+    /// The scenario after `map`, for a campaign of `side`. A scenario may name
+    /// it outright, and its second global variable selects the alternative.
+    /// Otherwise the side's progression file does.
+    pub(crate) fn next_mission(
+        &self,
+        lib: &Library,
+        profile: &str,
+        side: u8,
+        map: &str,
+        globals: u64,
+    ) -> Option<String> {
+        if self.skip_map {
+            return normalize_logical_path(self.next[(globals >> 1 & 1) as usize].as_deref()?);
+        }
+        let file = if profile == "yuri" {
+            "mapselmd.ini"
+        } else {
+            "mapsel.ini"
+        };
+        following(&read_ini(lib, file), side, map)
+    }
+}
+
+/// `HH:MM:SS`, or fewer fields from the right.
+fn clock_seconds(text: &str) -> Option<u32> {
+    text.trim().split(':').try_fold(0_u32, |total, part| {
+        total
+            .checked_mul(60)?
+            .checked_add(part.trim().parse().ok()?)
+    })
+}
+
+/// A side lists its stages in order. The current one is known by its scenario,
+/// and its first numbered entry names the stage that follows.
+fn following(progress: &Ini, side: u8, map: &str) -> Option<String> {
+    let numbered = |section: &str| {
+        let mut rows: Vec<(u32, &str)> = progress
+            .section(section)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| Some((key.trim().parse().ok()?, value.trim())))
+            .filter(|(_, value)| !value.is_empty())
+            .collect();
+        rows.sort_by_key(|(order, _)| *order);
+        rows
+    };
+    let here = normalize_logical_path(map)?;
+    let scenario = |stage: &str| progress.get(stage, "Scenario").map(str::trim);
+    let stages = numbered(["GDI", "Nod", "ThirdSide"].get(usize::from(side))?);
+    let (_, current) = stages.iter().find(|(_, stage)| {
+        scenario(stage)
+            .and_then(normalize_logical_path)
+            .is_some_and(|name| matches_registration(&here, &name))
+    })?;
+    let (_, next) = *numbered(current).first()?;
+    scenario(next).and_then(normalize_logical_path)
+}
+
+/// The film that closes the campaign this mission belongs to.
+pub(crate) fn final_film(lib: &Library, profile: &str, side: u8) -> Option<String> {
+    let battle = battle_ini(lib, profile);
+    film(
+        &battle,
+        ["ALL1", "SOV1"].get(usize::from(side))?,
+        "FinalMovie",
+    )
+}
+
+#[test]
+fn closing_fields_read_films_flags_and_the_ranking() {
+    let read = |s: &[u8]| Closing::from_ini(&Ini::parse(s).unwrap());
+    let plain = read(b"[Basic]\nWin=<none>\nPostScore=<none>\nEndOfGame=no");
+    assert_eq!(
+        plain,
+        Closing {
+            par: [60; 3],
+            ..Closing::default()
+        }
+    );
+    let last = read(
+        b"[Basic]\nWin=W1\nLose=L1.BIK\nPostScore=P1\nPreMapSelect=M1\nEndOfGame=yes\nSkipScore=yes\nOneTimeOnly=1\n\
+          [Ranking]\nParTimeEasy=01:00:05\nParTimeMedium=20:00\nParTimeHard=x\n\
+          UnderParTitle=GUI:A\nUnderParMessage=GUI:B\nOverParTitle=GUI:C\nOverParMessage=GUI:D",
+    );
+    let films = [&last.won, &last.lost, &last.scored, &last.departing].map(|f| f.as_deref());
+    assert_eq!(
+        films,
+        [
+            Some("W1.bik"),
+            Some("L1.BIK"),
+            Some("P1.bik"),
+            Some("M1.bik")
+        ]
+    );
+    assert!(last.finale && last.skip_score && last.once);
+    assert_eq!(last.par, [3605, 1200, 60]);
+    assert_eq!(
+        last.within_par,
+        Verdict {
+            title: "GUI:A".into(),
+            message: "GUI:B".into()
+        }
+    );
+    assert_eq!(
+        last.over_par,
+        Verdict {
+            title: "GUI:C".into(),
+            message: "GUI:D".into()
+        }
+    );
+}
+
+#[test]
+fn the_progression_file_orders_each_side_on_its_own() {
+    let ini = Ini::parse(
+        b"[GDI]\nAnims=x\n1=T1\n2=A1\n3=A2\n[Nod]\n1=S1\n[Spare]\nScenario=spare.map\n9=A1\n\
+          [T1]\nScenario=trn.MAP\n1=A1\n[A1]\nScenario=ALL01.MAP\nDescription=768\n3=S1\n2=A2\n\
+          [A2]\nScenario=All02.map\n[S1]\nScenario=sov01.MAP\n1=Gone\n",
+    )
+    .unwrap();
+    let next = |side, map| following(&ini, side, map);
+    assert_eq!(next(0, "trn.map").as_deref(), Some("all01.map"));
+    // The lowest number wins, whatever the order in the file.
+    assert_eq!(next(0, "all01.map").as_deref(), Some("all02.map"));
+    assert_eq!(next(0, "campaign/ALL01.map").as_deref(), Some("all02.map"));
+    // The last stage, a stage without a section, another side's and an unlisted map.
+    assert_eq!(next(0, "all02.map"), None);
+    assert_eq!(next(1, "sov01.map"), None);
+    assert_eq!(next(1, "all01.map"), None);
+    assert_eq!(next(0, "spare.map"), None);
+    assert_eq!(next(7, "all01.map"), None);
 }
 
 #[test]

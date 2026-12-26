@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 const CHARACTER_MS: u32 = 16;
 const LIFETIME: Duration = Duration::from_millis(150 * CHARACTER_MS as u64);
-const HIGHLIGHT: usize = 8;
+const HIGHLIGHT: usize = font::TYPING_TAIL;
 
 /// Rules express a fraction of a minute, truncated to whole game units
 /// before conversion to the independent message clock.
@@ -75,20 +75,7 @@ impl Notice {
 
     fn ink(&self, index: usize) -> Option<[u8; 4]> {
         let age = self.cursor.checked_sub(index + 1)?;
-        if age >= HIGHLIGHT {
-            let [r, g, b] = self.color;
-            return Some([r, g, b, 255]);
-        }
-        // The typing highlight starts from the packed display colour.
-        // Use the eight fixed-point steps before returning to the original ink.
-        let opacity = (255 / HIGHLIGHT * (HIGHLIGHT - age)) as u16;
-        let tint = |base: u8, shift: u32| {
-            let base = (u16::from(base) >> shift) << shift;
-            (base + (((255u16 - base) * opacity) >> 8)) as u8
-        };
-        let [r, g, b] = self.color;
-        let (r, g, b) = (tint(r, 3), tint(g, 2), tint(b, 3));
-        Some([r, g, b, 255])
+        Some(font::typing_ink(self.color, age))
     }
 }
 
@@ -228,34 +215,16 @@ impl Hud {
                 y += face.height() + 1;
             } else {
                 let size = if notice.height > 0 { SIZE } else { 15 };
-                let settled = notice.cursor.saturating_sub(HIGHLIGHT);
-                let end = notice
-                    .text
-                    .char_indices()
-                    .nth(settled)
-                    .map_or(notice.text.len(), |(i, _)| i);
-                let base = &notice.text[..end];
-                let [r, g, b] = notice.color;
-                font::label(
+                font::typed_line(
                     canvas,
-                    base,
+                    &notice.text,
                     3,
                     y,
                     BATTLE_W - 3,
                     size,
-                    false,
-                    [r, g, b, 255],
+                    notice.cursor,
+                    notice.color,
                 );
-                let mut x = 3 + font::line_width(base, size);
-                for (i, ch) in notice.text[end..].chars().enumerate() {
-                    let Some(color) = notice.ink(settled + i) else {
-                        break;
-                    };
-                    let mut buf = [0; 4];
-                    let ch = ch.encode_utf8(&mut buf);
-                    font::label(canvas, ch, x, y, BATTLE_W - x, size, false, color);
-                    x += font::line_width(ch, size);
-                }
                 y += if notice.height > 0 { notice.height } else { 16 };
             }
         }

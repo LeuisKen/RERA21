@@ -89,6 +89,10 @@ impl Settlement {
         self.savour_ticks = ticks;
     }
 
+    pub(super) fn savour_delay(&self) -> u32 {
+        self.savour_ticks
+    }
+
     pub(super) fn announcement(&self) -> Option<u8> {
         self.decision.as_ref().map(|d| d.result)
     }

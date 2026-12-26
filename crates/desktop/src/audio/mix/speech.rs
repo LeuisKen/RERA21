@@ -108,6 +108,13 @@ impl Speech {
         self.available = u64::MAX;
     }
 
+    pub(super) fn queued(&self) -> bool {
+        self.pending.is_some()
+            || !self.urgent.is_empty()
+            || !self.critical.is_empty()
+            || self.queues.iter().any(|list| !list.is_empty())
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.queues.iter().map(VecDeque::len).sum::<usize>()
@@ -118,7 +125,8 @@ impl Speech {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.len() == 0
+        assert_eq!(self.queued(), self.len() != 0);
+        !self.queued()
     }
 }
 

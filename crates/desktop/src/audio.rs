@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::Sender,
     },
 };
@@ -153,6 +153,7 @@ pub(crate) struct Audio {
     music_enabled: bool,
     catalog: Arc<Catalog>,
     current: Arc<AtomicUsize>,
+    speaking: Arc<AtomicBool>,
     out: output::Output,
     cues: events::Cues,
 }
@@ -193,6 +194,12 @@ impl Audio {
         let rate = device.as_ref().map_or(44100, |d| d.rate);
         let current = Arc::new(AtomicUsize::new(usize::MAX));
         let mixer = mix::Mixer::new(rate, catalog.clone(), bank, settings, current.clone());
+        // Nobody waits for a mixer that nobody hears.
+        let speaking = if device.is_some() || capture.is_some() {
+            mixer.speaking.clone()
+        } else {
+            Default::default()
+        };
         let out = output::Output::new(mixer, device, capture.as_deref());
         lib.movie_audio = Some(MoviePort {
             rate,
@@ -205,6 +212,7 @@ impl Audio {
             music_enabled,
             catalog,
             current,
+            speaking,
             out,
             cues,
         }
@@ -237,6 +245,14 @@ impl Audio {
                 .as_deref()
                 .ok_or("Missing audio settings folder")?,
         )
+    }
+    /// An announcement is playing or waiting for its turn.
+    pub fn speaking(&self) -> bool {
+        self.speaking.load(Ordering::Acquire)
+    }
+    /// Silence the battle before a film.
+    pub fn hush(&mut self) {
+        self.clear_battle_audio();
     }
     pub fn stop_music(&self) {
         self.send(Command::Music(TrackMode::Stop));
@@ -290,6 +306,7 @@ mod tests {
         let mut audio = Audio {
             settings,
             current,
+            speaking: Default::default(),
             cues: events::Cues::new(&catalog, &lib),
             catalog,
             path: None,
@@ -340,6 +357,7 @@ mod tests {
         let mut audio = Audio {
             settings,
             current,
+            speaking: Default::default(),
             cues: events::Cues::new(&catalog, &lib),
             catalog,
             path: None,

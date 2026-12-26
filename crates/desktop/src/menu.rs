@@ -2,9 +2,10 @@
 
 pub(crate) mod dialogs;
 pub(crate) mod font;
-mod gallery;
-mod campaign_catalog;
+pub(crate) mod gallery;
+pub(crate) mod campaign_catalog;
 mod campaign_page;
+pub(crate) mod debrief;
 use crate::audio::Settings;
 use crate::game::saves::SaveInfo;
 use dialogs::{Channel, Pick, SHELL_BARS, SHELL_LIST, ShellAssets, Slots, Storage};
@@ -1728,6 +1729,7 @@ mod tests {
             map: "xmp29u2.map".into(),
             campaign: false,
             difficulty: Default::default(),
+            mission_globals: 0,
             faction_pinned: false,
             faction: 0,
             speed: 6,

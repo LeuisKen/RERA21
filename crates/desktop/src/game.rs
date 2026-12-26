@@ -8,6 +8,7 @@ mod plan;
 pub(crate) mod selection;
 mod pointer;
 mod panels;
+mod debrief;
 mod results;
 pub(crate) mod saves;
 mod startup;
@@ -112,6 +113,11 @@ pub struct Game {
     match_time: MatchTime,
     range_clock: scene::RangeClock,
     results: Option<crate::menu::results::Results>,
+    /// What follows a mission, from its films to the next scenario.
+    debrief: Option<debrief::Debrief>,
+    /// When the result was announced, and when the battle then stopped.
+    declared_at: Option<Instant>,
+    over_at: Option<Instant>,
     host_available: bool,
     show_clock: bool,
     show_action_lines: bool,
@@ -321,6 +327,9 @@ impl Game {
             match_time: MatchTime::default(),
             range_clock: scene::RangeClock::default(),
             results: None,
+            debrief: None,
+            declared_at: None,
+            over_at: None,
             host_available: true,
             show_clock: std::env::var_os("RERA21_SHOW_CLOCK").is_some_and(|v| v == "1"),
             pending_order_tick: None,
@@ -396,6 +405,7 @@ impl Game {
         if let Some(results) = &mut self.results {
             results.cancel_press();
         }
+        self.cancel_debrief_press();
         if let Some(menu) = self.menu.as_mut() {
             menu.cancel_press();
         }
@@ -618,7 +628,7 @@ impl Game {
             return None;
         }
 
-        if self.draw_results(c) {
+        if self.draw_results(c) || self.draw_debrief(c) {
             return None;
         }
 
@@ -628,7 +638,7 @@ impl Game {
             0.0
         };
         // Focus loss clears held keys and hover without stopping camera cues.
-        if !self.hud.menu && !self.hud.paused && !self.closing_skirmish() && cam_dt > 0.0 {
+        if !self.hud.menu && !self.hud.paused && !self.closing() && cam_dt > 0.0 {
             self.apply_edge_scroll(cam_dt);
         }
 
@@ -987,6 +997,9 @@ impl Game {
         if self.results.is_some() {
             return "score";
         }
+        if let Some(page) = self.debrief_page() {
+            return page;
+        }
         if self.is_loading() {
             return "loading";
         }
@@ -1217,11 +1230,7 @@ impl Game {
                         self.deliver_parts(parts);
                         self.draw_battle(c);
                     }
-                    Err(err) => {
-                        self.restore_lobby_countries();
-                        self.message = Some(err);
-                        self.draw_shell_message(c);
-                    }
+                    Err(err) => self.abandon_load(err, c),
                 },
                 None => self.draw_shell_message(c),
             }
@@ -1253,13 +1262,7 @@ impl Game {
         };
         match result {
             Ok(_) => {}
-            Err(err) => {
-                self.startup = None;
-                self.restore_lobby_countries();
-                self.message = Some(err);
-                // Fail back to menu + error on the same frame.
-                self.draw_shell_message(c);
-            }
+            Err(err) => self.abandon_load(err, c),
         }
     }
 
@@ -1273,9 +1276,13 @@ impl Game {
         }
     }
 
-    fn leave_battle(&mut self) {
+    /// Release everything that belongs to one battle.
+    fn clear_battle(&mut self) {
         self.saves = Default::default();
         self.results = None;
+        self.debrief = None;
+        self.declared_at = None;
+        self.over_at = None;
         self.session = None;
         self.land = None;
         self.ground = Default::default();
@@ -1299,8 +1306,24 @@ impl Game {
         self.target_lines = TargetLines::default();
         self.chrono.release();
         self.script_cam.clear();
+        self.message = None;
+        self.press_origin = None;
+        self.hover = None;
+        self.body_hit = None;
+        self.views = BattleViews::default();
+        self.skip_frame_dt = true;
+        self.pause_held = false;
+    }
+
+    fn leave_battle(&mut self) {
+        self.clear_battle();
         // Restore Random sentinel / fixed lobby picks before Menu rebuild.
         self.restore_lobby_countries();
+        self.cfg.mission_globals = 0;
+        self.open_menu();
+    }
+
+    fn open_menu(&mut self) {
         // Lobby chrome is always Allied; --direct never rebuilds a Menu.
         let _ = self.lib.select_side(0);
         self.audio.screen("intro");
@@ -1309,13 +1332,19 @@ impl Game {
         } else {
             Some(Menu::new(&self.lib, &self.cfg))
         };
-        self.message = None;
-        self.press_origin = None;
-        self.hover = None;
-        self.body_hit = None;
-        self.views = BattleViews::default();
-        self.skip_frame_dt = true;
-        self.pause_held = false;
+    }
+
+    /// A mission that follows another one loads without a menu to fall back on.
+    fn abandon_load(&mut self, err: String, c: &mut Canvas) {
+        self.startup = None;
+        self.cfg.mission_globals = 0;
+        self.restore_lobby_countries();
+        if self.menu.is_none() {
+            self.open_menu();
+        }
+        self.message = Some(err);
+        // Fail back to menu + error on the same frame.
+        self.draw_shell_message(c);
     }
 
     fn handle_return_to_menu(&mut self) {
@@ -1757,12 +1786,12 @@ impl Game {
         };
         let sound = self.audio.receipt(&request, self.state.as_ref(), session);
         self.saves.record(tick, &request, self.cfg.campaign, session);
-        let announcing = session.skirmish_announcement().is_some();
+        let announced = debrief::announced(session);
         let resp = session.dispatch(request);
         if let BattleResponse::State { tick: now, .. } = &resp {
             self.saves.checkpoint(tick, *now, session);
         }
-        let begin_announcement = !announcing && session.skirmish_announcement().is_some();
+        let news = debrief::announced(session).filter(|_| debrief::announced(session) != announced);
         match resp {
             BattleResponse::State { .. } => {
                 if !stepping {
@@ -1890,8 +1919,11 @@ impl Game {
                         decor.apply_mineral_update(x, y, id, data);
                     });
                 }
-                if begin_announcement {
-                    self.begin_skirmish_announcement();
+                if let Some(result) = news {
+                    self.begin_announcement(result);
+                }
+                if self.mission_over() {
+                    self.over_at.get_or_insert(self.hud.ui_now());
                 }
             }
             BattleResponse::Error { error } => {
@@ -2226,8 +2258,9 @@ impl Game {
             );
         }
         self.hud.draw_notices(c);
-        if let Some(result) = self.session.as_ref().and_then(BattleSession::skirmish_announcement) {
-            self.hud.draw_skirmish_outcome(c, result, BATTLE_W, BAR_Y0);
+        if let Some(result) = self.verdict() {
+            self.hud
+                .draw_outcome(c, result, self.cfg.campaign, BATTLE_W, BAR_Y0);
         }
         self.views.ready = Some(view);
         new_move
@@ -3483,6 +3516,7 @@ mod tests {
             map: "XMP29U2.map".into(),
             campaign: false,
             difficulty: Default::default(),
+            mission_globals: 0,
             faction_pinned: false,
             faction: 0,
             speed: 6,

@@ -912,6 +912,7 @@ pub struct Battle {
     miner_lane_assist: bool,
     ai_exit_assist: bool,
     score_events: Vec<ScoreEvent>,
+    mission_kills: u32,
     /// Skirmish hold/defend AI (local fire + delayed map chase). Off by default.
     base_ai: bool,
     drive_stop_radius: u32,
@@ -1086,6 +1087,7 @@ impl Battle {
             miner_lane_assist: false,
             ai_exit_assist: false,
             score_events: Vec::new(),
+            mission_kills: 0,
             base_ai: false,
             drive_stop_radius: 576,
             strict_garrison: false,
@@ -1329,13 +1331,20 @@ impl Battle {
         if let CampaignEvent::Destroyed { id, attacker } = event {
             self.note_depot_loss(id, attacker);
         }
+        let killer = |b: &Self, attacker| {
+            b.index_of(attacker)
+                .filter(|_| attacker != 0)
+                .map(|i| b.units[i].side)
+        };
         if self.campaign {
+            if let CampaignEvent::Destroyed { id, attacker } = event {
+                self.count_mission_kill(id, killer(self, attacker));
+            }
             self.campaign_events.push(event);
         } else if self.skirmish_end_managed
             && let CampaignEvent::Destroyed { id, attacker } = event
         {
-            let origin = self.index_of(attacker).filter(|_| attacker != 0).map(|i| self.units[i].side);
-            self.score_loss(id, origin);
+            self.score_loss(id, killer(self, attacker));
         }
     }
 

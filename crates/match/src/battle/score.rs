@@ -67,6 +67,27 @@ impl BattleSession {
         self.settlement.announcement()
     }
 
+    /// A mission's declared result, `0` for the player. The battle itself has
+    /// a winner only after the same delay. A later loss can replace a win.
+    pub fn mission_announcement(&self) -> Option<u8> {
+        self.mission
+            .as_ref()?
+            .ending()
+            .map(crate::mission::Ending::winner)
+    }
+
+    /// Objects the player destroyed in this mission.
+    pub fn mission_kills(&self) -> u32 {
+        self.battle.as_ref().map_or(0, Battle::mission_kills)
+    }
+
+    /// Global variables to hand to the next mission, one bit each.
+    pub fn mission_globals(&self) -> u64 {
+        self.mission
+            .as_ref()
+            .map_or(0, crate::mission::Mission::globals)
+    }
+
     /// Seats eliminated on the deciding turn only, in notification order.
     pub fn skirmish_announced_defeats(&self) -> &[u8] {
         self.settlement.announced_defeats()

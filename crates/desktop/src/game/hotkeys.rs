@@ -37,7 +37,7 @@ impl Game {
             return;
         }
         if let Some(chord) = Chord::script(key) {
-            if self.hud.menu || self.closing_skirmish() {
+            if self.hud.menu || self.closing() {
                 self.key_event(chord, true);
                 self.key_event(chord, false);
                 return;

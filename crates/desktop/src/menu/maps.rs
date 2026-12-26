@@ -1607,6 +1607,7 @@ mod tests {
             map: String::new(),
             campaign: false,
             difficulty: Default::default(),
+            mission_globals: 0,
             faction_pinned: false,
             faction: 0,
             speed: 6,

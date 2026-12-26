@@ -1566,7 +1566,6 @@ impl Audio {
             cargo,
             queues,
             credits,
-            winner,
             ..
         } = state
         else {
@@ -1617,7 +1616,6 @@ impl Audio {
             cargo: riders,
             queues: previous,
             credits: money,
-            winner: last,
             ..
         }) = old
         else {
@@ -1637,15 +1635,6 @@ impl Audio {
             cargo.as_deref().unwrap_or_default(),
             past, units, land, cam,
         );
-        if winner != last
-            && let Some(side) = winner
-        {
-            self.eva(if *side == 0 {
-                "eva_youarevictorious"
-            } else {
-                "eva_youhavelost"
-            });
-        }
         if power.output < power.drain && prior.output >= prior.drain {
             self.eva("eva_lowpower");
         }

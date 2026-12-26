@@ -309,6 +309,7 @@ mod tests {
             tick: 12,
             speed: 5,
             assets: 42,
+            mission_globals: 1 << 13,
         };
         let view = View {
             elapsed: 143,
@@ -440,6 +441,7 @@ mod tests {
                 map: default_map_for_profile(profile).into(),
                 campaign: false,
                 difficulty: Default::default(),
+                mission_globals: 0,
                 faction_pinned: false,
                 faction: 0,
                 speed: 6,

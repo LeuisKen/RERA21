@@ -28,7 +28,7 @@ impl Game {
         true
     }
 
-    fn settled_skirmish(&self) -> bool {
+    pub(super) fn settled_skirmish(&self) -> bool {
         !self.cfg.campaign
             && matches!(
                 self.state,
@@ -39,7 +39,18 @@ impl Game {
             )
     }
 
-    pub(super) fn begin_skirmish_announcement(&mut self) {
+    /// The battle has a result, `0` for the player. Announce it and take the
+    /// controls away while the last moments play out.
+    pub(super) fn begin_announcement(&mut self, result: u8) {
+        self.audio.eva(match (self.cfg.campaign, result) {
+            (true, 0) => "eva_missionaccomplished",
+            (true, _) => "eva_missionfailed",
+            (false, 0) => "eva_youarevictorious",
+            (false, _) => "eva_youhavelost",
+        });
+        let now = self.hud.ui_now();
+        self.declared_at = Some(now);
+        self.over_at = self.mission_over().then_some(now);
         self.leave_canvas();
         self.clear_keys();
         self.nav = Default::default();
@@ -51,11 +62,6 @@ impl Game {
         if let Some(session) = &self.session {
             self.hud.announce_defeats(session.skirmish_announced_defeats());
         }
-    }
-
-    pub(super) fn closing_skirmish(&self) -> bool {
-        self.settled_skirmish()
-            || self.session.as_ref().and_then(BattleSession::skirmish_announcement).is_some()
     }
 
     pub(super) fn draw_results(&mut self, c: &mut Canvas) -> bool {
@@ -86,14 +92,20 @@ impl Game {
     }
 
     pub(super) fn results_key(&mut self, key: crate::commands::Chord) -> bool {
+        if self.debrief_key(key.index()) {
+            return true;
+        }
         if self.results.is_some() && matches!(key.index(), 13 | 27) {
             self.return_from_skirmish();
             return true;
         }
-        self.closing_skirmish()
+        self.closing()
     }
 
     pub(super) fn results_pointer(&mut self, action: &str, x: i32, y: i32) -> bool {
+        if self.debrief_pointer(action, x, y) {
+            return true;
+        }
         if let Some(results) = &mut self.results {
             self.hover = Some((x, y));
             if results.pointer(action, x, y) {
@@ -102,6 +114,6 @@ impl Game {
             return true;
         }
         // A click begun before the outcome must not dismiss the new page.
-        self.closing_skirmish()
+        self.closing()
     }
 }
