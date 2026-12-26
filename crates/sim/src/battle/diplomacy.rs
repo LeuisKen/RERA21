@@ -307,6 +307,11 @@ impl Battle {
         self.diplomacy.ally_reveal = enabled;
     }
 
+    /// Houses that never play, such as the owners of civilian buildings.
+    pub fn passive_house(&self, slot: u32) -> bool {
+        self.diplomacy.passive_houses.get(slot as usize) == Some(&true)
+    }
+
     /// A source grants sight to its own house and, when enabled, the houses
     /// it lists as allies. Only scenarios with no house binding need a side fallback.
     #[inline]

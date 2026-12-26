@@ -24,7 +24,7 @@ pub use facilities::{InfiltrationCue, InfiltrationKind};
 mod factory;
 mod feedback;
 mod field;
-pub use field::SceneryAction;
+pub use field::{GroundCover, SceneryAction};
 mod environment;
 mod radiation_light;
 pub use radiation_light::{RadiationField, LocalLight};
@@ -39,6 +39,8 @@ pub use rera21_sim::combat::debris;
 pub use environment::SceneLight;
 mod harvest;
 mod home;
+mod map_view;
+pub use map_view::MapView;
 mod opening;
 mod reinforcement;
 mod opponent;
@@ -906,6 +908,8 @@ pub struct BattleSession {
     stock: bool,
     width: i32,
     height: i32,
+    /// Part of the map that is open to the players. Missions can move it.
+    map_view: Option<MapView>,
     rules: Option<Rules>,
     mission: Option<Mission>,
     unit_meta: HashMap<u32, UnitMeta>,
@@ -999,6 +1003,7 @@ impl Default for BattleSession {
             stock: false,
             width: 0,
             height: 0,
+            map_view: None,
             rules: None,
             mission: None,
             unit_meta: HashMap::new(),
@@ -1439,6 +1444,14 @@ impl BattleSession {
     pub fn campaign_unit_house(&self, id: u32) -> Option<u32> {
         self.mission.as_ref()?;
         self.battle.as_ref()?.mission_house(id)
+    }
+
+    /// Whether a unit on this side belongs to a house that never plays.
+    pub fn passive_owner(&self, id: u32, side: u8) -> bool {
+        match (self.campaign_unit_house(id), self.battle.as_ref()) {
+            (Some(slot), Some(battle)) => battle.passive_house(slot),
+            _ => side == SIDE_NEUTRAL,
+        }
     }
 
     /// A visible opponent may be inspected, but its cargo is private.
@@ -2495,6 +2508,34 @@ impl BattleSession {
         battle.set_playable(cells)
     }
 
+    /// The area that is open to the players at the current step.
+    pub fn map_view(&self) -> Option<MapView> {
+        self.map_view
+    }
+
+    /// Take over the area a mission action has opened.
+    fn apply_map_view(&mut self) {
+        let Some(rect) = self.mission.as_mut().and_then(Mission::take_map_view) else {
+            return;
+        };
+        let (Some(view), Some(battle)) = (self.map_view.as_mut(), self.battle.as_mut()) else {
+            return;
+        };
+        *view = MapView::new(view.map, rect);
+        let grid = battle.terrain_grid();
+        let mut open = Vec::with_capacity((self.width * self.height).max(0) as usize);
+        for y in 0..self.height {
+            open.extend((0..self.width).map(|x| {
+                let (level, ramp) = grid
+                    .and_then(|g| g.get(x, y))
+                    .map_or((0, 0), |c| (c.z, c.ramp));
+                view.contains(x, y, level, ramp)
+            }));
+        }
+        battle.reopen_playable(open);
+        self.support.reopen_edges(*view);
+    }
+
     /// Retained footprint `(w, h)` for a living, visible kind-2 structure.
     ///
     /// Resolves via [`unit_by_sorted_id`], requires `hp > 0`, and withholds when
@@ -2889,6 +2930,7 @@ impl BattleSession {
         let mut registered_owners = HashSet::new();
 
         let environment = environment::Environment::read(req.scenario.as_ref(), req.rules.as_ref());
+        let map_view = req.scenario.as_ref().and_then(MapView::from_scenario);
         let mut mission = if req.campaign {
             req.scenario.map(|sections| {
                 let mut mission = Mission::with_rules(
@@ -3317,6 +3359,7 @@ impl BattleSession {
         self.stock = stock;
         self.width = req.width;
         self.height = req.height;
+        self.map_view = map_view;
         self.rules = rules;
         self.mission = mission;
         self.unit_meta = unit_meta;
@@ -3373,6 +3416,7 @@ impl BattleSession {
             let sight = mission.drain_sight();
             self.apply_mission_sight(sight);
         }
+        self.apply_map_view();
         // Seed shared vision + AllyReveal for seats that already share alliances.
         self.sync_opening_shared_vision();
         self.sync_diplomacy_vision(true);
@@ -4308,6 +4352,7 @@ impl BattleSession {
         self.registered_owners.extend(defaults);
         // Only the ordinary step consumes the preceding event window.
         self.battle.as_mut().expect("checked above").clear_campaign_events();
+        self.apply_map_view();
         self.apply_mission_actions(arrivals);
         // After advance + spawn: run team scripts once; stop once the campaign ended.
         if !self.campaign_ended() {
@@ -18162,6 +18207,65 @@ mod tests {
             handle(&mut locked, &json!({"op": "deploySelected", "ids": [1]})),
             BattleResponse::error("input_locked")
         );
+    }
+
+    /// A map action replaces the open area for the picture and for orders. The
+    /// last one of a step counts.
+    #[test]
+    fn a_mission_action_opens_another_part_of_the_map() {
+        let mut session = BattleSession::new();
+        let first = MapView::new((20, 26), [3, 2, 14, 8]);
+        let mask = (0..48 * 48)
+            .map(|i| first.contains(i % 48, i / 48, 0, 0))
+            .collect::<Vec<_>>();
+        let started = handle(
+            &mut session,
+            &json!({
+                "op": "start",
+                "profileId": "yuri",
+                "width": 48,
+                "height": 48,
+                "blocked": [],
+                "campaign": true,
+                "rules": {
+                    "InfantryTypes": [["0", "E1"]],
+                    "E1": [["Strength", "125"], ["Sight", "4"], ["Speed", "4"], ["TechLevel", "1"]]
+                },
+                "types": { "1": "E1", "2": "E1" },
+                "owners": { "1": "Greece", "2": "Soviets" },
+                "units": [
+                    {"id": 1, "side": 0, "kind": 0, "x": 14, "y": 14, "hp": 125},
+                    {"id": 2, "side": 1, "kind": 0, "x": 15, "y": 19, "hp": 125}
+                ],
+                "scenario": {
+                    "Map": [["Size", "0,0,20,26"], ["LocalSize", "3,2,14,8"]],
+                    "Basic": [["Player", "Greece"]],
+                    "Greece": [["Country", "Greeks"], ["Allies", "Greece"]],
+                    "Soviets": [["Country", "Russians"], ["Allies", "Soviets"]],
+                    "Houses": [["0", "Greece"], ["1", "Soviets"]],
+                    "Tags": [["tagOpen", "0,Open,openTrig"]],
+                    "Triggers": [["openTrig", "Greece,<none>,Open,0,1,1,1,0"]],
+                    "Events": [["openTrig", "1,13,0,1"]],
+                    "Actions": [["openTrig", "2,40,0,0,3,2,14,9,A,40,0,0,3,12,20,30,A"]]
+                }
+            }),
+        );
+        assert!(
+            matches!(started, BattleResponse::State { .. }),
+            "{started:?}"
+        );
+        let rect = |s: &BattleSession| s.map_view().map(|v| (v.x, v.y, v.w, v.h));
+        let playable = |s: &BattleSession, x, y| s.battle.as_ref().unwrap().cell_playable(x, y);
+        assert!(session.set_playable(mask));
+        assert_eq!(rect(&session), Some((3, 2, 14, 8)));
+        assert!(playable(&session, 14, 14) && !playable(&session, 26, 26));
+        for _ in 0..40 {
+            session.step(1, &[]);
+        }
+        // Width and height end at the usable border of the map.
+        assert_eq!(rect(&session), Some((3, 12, 15, 8)));
+        assert!(!playable(&session, 14, 14), "the first area is closed");
+        assert!(playable(&session, 26, 26), "the second area is open");
     }
 
     /// Tick-0 CreateTeam → Deploy must receive live ScriptDeploy and morph AMCV.

@@ -151,6 +151,16 @@ impl Airspace {
         })
     }
 
+    fn opened(view: crate::battle::MapView) -> Self {
+        Self {
+            width: view.map.0,
+            left: view.x,
+            top: 2 * view.y - 4,
+            span: view.w,
+            rows: 2 * view.h,
+        }
+    }
+
     fn edge_cell(self, b: &mut Battle, edge: Edge) -> (i32, i32) {
         let horizontal = matches!(edge, Edge::North | Edge::South);
         let index =
@@ -211,6 +221,13 @@ impl Flights {
             };
             let Some(edge) = Edge::parse(value) else { continue };
             self.edges.entry(u.side).or_insert(edge);
+        }
+    }
+
+    /// Later arrivals enter at the border of the area that is open now.
+    pub(super) fn reopen(&mut self, view: crate::battle::MapView) {
+        if self.map.is_some() && view.w > 0 && view.h > 0 {
+            self.map = Some(Airspace::opened(view));
         }
     }
 

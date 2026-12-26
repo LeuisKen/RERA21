@@ -74,6 +74,8 @@ pub(super) struct State {
     pub(super) retint: [i32; 3],
     /// Pending RGB channel targets (milliscale) from 142..=144.
     pub(super) pending_rgb: [Option<i32>; 3],
+    /// New open map area from action 40, as authored.
+    pub(super) map_view: Option<[i32; 4]>,
     /// Scratch for sorted waypoint ids (PlaySoundFxRandom); reused.
     pub(super) wp_scratch: Vec<u32>,
 }
@@ -105,6 +107,7 @@ impl Default for State {
             pending_ambient: None,
             retint: [0; 3],
             pending_rgb: [None; 3],
+            map_view: None,
             wp_scratch: Vec::new(),
         }
     }
@@ -124,6 +127,11 @@ impl State {
 }
 
 impl Mission {
+    /// The area the last action 40 opened, until the session takes it over.
+    pub(crate) fn take_map_view(&mut self) -> Option<[i32; 4]> {
+        self.acts.map_view.take()
+    }
+
     pub(crate) fn vein_growth(&self) -> bool {
         self.acts.vein_growth
     }
@@ -598,11 +606,12 @@ impl Mission {
                 self.apply_alliance(idx, &action.params[1], false);
             }
             40 => {
-                // ResizePlayerView: presentation cue with P2..P7 payload.
-                let value = action.params[1].trim().to_string();
-                if !value.is_empty() && !is_none(&value) {
-                    self.push_cue(tick, 40, value, None, None, None);
-                }
+                // The first two parameters are unused. Then x, y, width, height.
+                self.acts.map_view = Some(core::array::from_fn(|i| {
+                    parse_i64(&action.params[i + 2])
+                        .unwrap_or(0)
+                        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32
+                }));
             }
             44 => {
                 let dur = parse_i64(&action.params[1]).unwrap_or(0).max(0) as u32;

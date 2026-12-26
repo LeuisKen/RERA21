@@ -404,6 +404,21 @@ impl FieldHost {
     }
 }
 
+/// What stands on a cell for the small map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundCover {
+    /// Nothing has changed the overlay or object of the map file.
+    Authored,
+    /// The tree of the map file is gone.
+    Felled,
+    /// The overlay of the map file is gone.
+    Bare,
+    HighDeck,
+    LowDeck(u16),
+    /// Overlay and frame, with joins and damage.
+    Wall(u16, u8),
+}
+
 /// An occupied ground cell can forbid entry while still accepting a
 /// movement order. The pathfinder chooses the reachable approach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,6 +460,45 @@ impl super::BattleSession {
         } else {
             SceneryAction::Approach
         })
+    }
+
+    /// Changes whenever a wall, a bridge or a terrain object does.
+    pub fn ground_generation(&self) -> Option<u32> {
+        Some(self.battle.as_ref()?.terrain_grid()?.generation())
+    }
+
+    /// Live state of a cell that the map covers with something. The answer is
+    /// not filtered by sight. It is for the small map, which leaves unexplored
+    /// ground black.
+    pub fn ground_cover(&self, x: i32, y: i32) -> GroundCover {
+        let Some(battle) = self.battle.as_ref() else {
+            return GroundCover::Authored;
+        };
+        let Some(grid) = battle.terrain_grid() else {
+            return GroundCover::Authored;
+        };
+        if grid.object_destroyed(x, y) {
+            return GroundCover::Felled;
+        }
+        if grid.get(x, y).is_some_and(|c| c.is_high_bridge()) {
+            return GroundCover::HighDeck;
+        }
+        if let Some(wall) = battle.field_wall(x, y) {
+            return GroundCover::Wall(wall.overlay_id, wall.value);
+        }
+        match battle.field_bridge_overlay(x, y) {
+            Some((id, _, true)) => GroundCover::LowDeck(id),
+            Some(_) => GroundCover::Bare,
+            None => GroundCover::Authored,
+        }
+    }
+
+    /// Cells with a wall that was built during the battle.
+    pub fn built_walls(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.battle
+            .iter()
+            .flat_map(|b| b.placed_walls((0, 0), (i32::MAX, i32::MAX)))
+            .map(|(wall, _)| (i32::from(wall.x), i32::from(wall.y)))
     }
 
     /// The authored sprite stays under unexplored shroud until the cell is revealed.
@@ -497,6 +551,12 @@ impl super::BattleSession {
                 u8::try_from(rules.wall_material(techno)?.overlay).ok()
             })
         })
+    }
+
+    pub fn is_wall_overlay(&self, id: u8) -> bool {
+        self.battle
+            .as_ref()
+            .is_some_and(|b| b.wall_type(id.into()).is_some())
     }
 
     pub fn is_wall_type(&self, type_id: &str) -> bool {
