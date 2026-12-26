@@ -1426,6 +1426,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         harmless: kind == 2
             && !folded_vehicle
             && (threat_posed.unwrap_or(0) == 0 || (primary.is_none() && secondary.is_none())),
+        sight: Some(sight),
     };
     let can_be_occupied = parse_bool(lookup.value(section, "CanBeOccupied").unwrap_or(""), false);
     let construction_yard = parse_bool(

@@ -17,6 +17,9 @@ pub struct SearchTraits {
     /// A building that has no weapon or poses no threat. A person's units
     /// leave it to orders. Computer houses and map owners do attack it.
     pub harmless: bool,
+    /// `Sight` in cells. A person's unit answers an attacker beyond it only
+    /// within weapon range. Without a value it answers from any distance.
+    pub sight: Option<u16>,
 }
 
 impl Battle {
@@ -115,6 +118,7 @@ mod tests {
         barred: false,
         insignificant: false,
         harmless: true,
+        sight: None,
     };
 
     fn gun(verses: i32) -> UnitSpec {
