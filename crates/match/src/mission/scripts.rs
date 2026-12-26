@@ -5373,6 +5373,8 @@ mod tests {
             }
         }
         assert_eq!((line_ended_at, seated(&battle)), (Some(1), 2));
+        // The building now belongs to the house of its guests.
+        assert_eq!(battle.mission_house(10), Some(5));
     }
 
     #[test]

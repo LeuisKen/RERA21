@@ -926,7 +926,7 @@ impl Battle {
 
     /// The building passed to a friend of these engineers. Those of the
     /// computer notice at their next mission visit.
-    fn lapse_errands(&mut self, building: u32) {
+    pub(super) fn lapse_errands(&mut self, building: u32) {
         let Some(ti) = self.index_of(building) else {
             return;
         };
