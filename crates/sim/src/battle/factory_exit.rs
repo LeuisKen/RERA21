@@ -1076,6 +1076,84 @@ impl Battle {
         true
     }
 
+    /// Soft preference for an already legal land foundation. It cannot overlap
+    /// a registered apron, so only its west edge can cut an eastbound exit.
+    /// The dock also needs the incoming edge to its preferred queue cell.
+    /// Never reserve cells or issue movement orders from a placement probe.
+    pub fn ai_site_blocks_exit(&self, side: u8, x: i32, y: i32, h: i32) -> bool {
+        if !self.ai_exit_assist() || self.apron_cells.is_empty() || !self.ai_team_active(side)
+            || x <= 0 || x >= self.width || y < 0 || h <= 0 || h > self.height - y
+        {
+            return false;
+        }
+        for row in y..y + h {
+            let Some(approach) = self.cell_index(x - 1, row) else { continue };
+            // Look up the door or the berth behind the queue, independent of
+            // the number of factories and other houses on the map.
+            for door in [x - 1, x - 2] {
+                let Some(cell) = self.cell_index(door, row) else { continue };
+                let Some(&id) = self.apron_cells.get(&cell) else { continue };
+                let Some(i) = self.index_of(id) else { continue };
+                let owner = self.units[i];
+                if owner.side != side || owner.hp <= 0 {
+                    continue;
+                }
+                let Some(fp) = self.footprint(id) else { continue };
+                if row != owner.y + fp.h / 2 {
+                    continue;
+                }
+                if cell != approach {
+                    if !self.has_refinery_dock(id) || self.apron_cells.contains_key(&approach) {
+                        continue;
+                    }
+                    // Stationary structures can close the queue. A passing
+                    // miner or an idle defender does not alter the layout.
+                    if self.layer_mark(approach, MOBILITY_LAND).checked_sub(1)
+                        .and_then(|mark| self.units.get(mark as usize))
+                        .is_some_and(|u| u.kind == KIND_BASE && u.hp > 0)
+                    {
+                        continue;
+                    }
+                }
+                if self.exit_approach_open(door, x, row) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Test the continuous ground route for one vehicle class at a time.
+    /// Slopes and resources may forbid construction while still allowing travel.
+    fn exit_approach_open(&self, door: i32, end: i32, row: i32) -> bool {
+        use crate::map::terrain::{EdgeLink, SpeedClass};
+        let grid = self.terrain_grid();
+        let mut wheel = true;
+        let mut track = true;
+        for x in door..=end {
+            if !self.factory_cell_passable(x, row, MOBILITY_LAND) {
+                return false;
+            }
+            if let Some(grid) = grid {
+                if x != door && grid.edge_ok((x - 1, row), false, (x, row), false) == EdgeLink::Blocked {
+                    return false;
+                }
+                let open = |speed| grid.passable_speed(x, row, speed, false, false, false) != 0;
+                wheel = wheel && open(SpeedClass::Wheel);
+                track = track && open(SpeedClass::Track);
+                if !wheel && !track {
+                    return false;
+                }
+            } else if x != door {
+                let Some(to) = self.cell_index(x, row) else { return false };
+                if !self.factory_height_ok(to - 1, to) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// A congested exit first needs room in the outer rank. Do not
     /// redirect a group while a blocker is already walking away.
     pub fn request_exit_clearance(&mut self, producer: u32, door: (i32, i32)) {

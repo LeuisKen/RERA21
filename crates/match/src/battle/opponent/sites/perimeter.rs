@@ -54,6 +54,7 @@ pub(super) fn perimeter_site(
     h: i32,
     policy: Spacing,
     defenses: &[DefenseBuilding],
+    owner: u8,
 ) -> Option<(i32, i32)> {
     let &(ax, ay, aw, ah) = anchors.first()?;
     let (cx, cy) = policy.center.unwrap_or((ax + aw / 2, ay + ah / 2));
@@ -77,7 +78,7 @@ pub(super) fn perimeter_site(
     }
     rim.sort_unstable();
     rim.dedup();
-    let mut best = None;
+    let mut best: Option<((i32, bool), (i32, i32))> = None;
     let extra = i32::from(policy.extra);
     let margin = policy.gap.checked_add(extra)?;
     let full_w = w.checked_add(margin.checked_mul(2)?)?;
@@ -111,17 +112,22 @@ pub(super) fn perimeter_site(
                     && level.abs_diff(height(tx, ty)) < 3
                 {
                     let cell = (tx, ty);
-                    let Some(choice) = policy.defense else {
-                        return Some(cell);
-                    };
-                    // Score the actual foundation, including clearance and tangent offsets.
-                    let coverage = coverage_influence(defenses, cell, choice.category);
-                    let score = site_weight(cell, (cx, cy), coverage, choice.quadrant);
-                    if score == 0 {
+                    let score = policy.defense.map_or(0, |choice| {
+                        let coverage = coverage_influence(defenses, cell, choice.category);
+                        site_weight(cell, (cx, cy), coverage, choice.quadrant)
+                    });
+                    // Keep defense priorities authoritative. A clear exit
+                    // breaks ties only, and a blocked site remains legal.
+                    if best.is_some_and(|((cost, blocked), _)| score > cost || (score == cost && !blocked)) {
+                        continue;
+                    }
+                    let blocked = b.ai_site_blocks_exit(owner, tx, ty, h);
+                    let rank = (score, blocked);
+                    if rank == (0, false) {
                         return Some(cell);
                     }
-                    if best.is_none_or(|(weight, _)| score < weight) {
-                        best = Some((score, cell));
+                    if best.is_none_or(|(weight, _)| rank < weight) {
+                        best = Some((rank, cell));
                     }
                 }
             }
