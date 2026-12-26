@@ -3014,6 +3014,7 @@ mod tests {
         assert!(b.configure_quarters(1, quarters_map(3, false, 25)));
         assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
         assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(b.configure_body_turn(2, 0) && b.configure_body_turn(3, 0));
         assert!(b.garrison(&[2, 3], 1));
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 2);
@@ -3027,6 +3028,16 @@ mod tests {
         );
         assert!(!b.is_carried(2));
         assert!(!b.is_carried(3));
+        for id in [2, 3] {
+            let i = b.index_of(id).unwrap();
+            let outward = (b.units[i].x - 4, b.units[i].y - 4);
+            assert_ne!(outward, (0, 0));
+            assert_eq!(
+                b.agents[i].body.unwrap().yaw32,
+                super::super::turret::yaw32_from_delta(outward.0, outward.1),
+                "unit {id} looks away from the shelter"
+            );
+        }
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
     }
 

@@ -1256,6 +1256,47 @@ mod tests {
     }
 
     #[test]
+    fn sale_crew_follows_the_refund_and_the_construction_yard() {
+        use crate::battle::{AbilityGlobals, UnitAbilityBind};
+        let plan = |bind, refund| {
+            let mut b = open(vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 2,
+                hp: 500,
+                kind: KIND_BASE,
+            }]);
+            let mut globals = AbilityGlobals::default();
+            globals.crew.allied_divisor = 100;
+            b.set_ability_globals(globals);
+            assert!(b.configure_abilities(1, bind));
+            let mut plans = Vec::new();
+            let queued = b.queue_sale_crew(1, refund, 0);
+            b.drain_survivors(&mut plans);
+            assert_eq!(queued, !plans.is_empty());
+            plans.pop()
+        };
+        let crewed = UnitAbilityBind {
+            crewed: true,
+            ..Default::default()
+        };
+        let yard = UnitAbilityBind {
+            construction_yard: true,
+            ..crewed
+        };
+        for (refund, count) in [(1, 1), (250, 2), (900, 5)] {
+            let p = plan(crewed, refund).unwrap();
+            assert_eq!((p.crew_count, p.last_is_engineer), (count, false));
+            assert_eq!((p.x, p.y, p.side, p.source), (1, 2, SIDE_PLAYER, 1));
+            assert!(p.from_building);
+        }
+        assert!(plan(yard, 250).unwrap().last_is_engineer);
+        assert_eq!(plan(crewed, 0), None);
+        assert_eq!(plan(UnitAbilityBind::default(), 250), None);
+    }
+
+    #[test]
     fn permanent_capture_keeps_the_ring_until_the_victim_is_removed() {
         let mut b = open(vec![Unit {
             id: 2,
