@@ -412,10 +412,19 @@ impl Motion {
             {
                 // Both drives and walkers reserve cells ahead of the displayed
                 // position. The walk samples already include the subcell spot.
-                let (cx, cy) = (
-                    (map_foot.0 + 0.5).floor() as i32,
-                    (map_foot.1 + 0.5).floor() as i32,
-                );
+                // At a diagonal corner, rounding the two axes independently can
+                // select an unrelated surface. Both axes leave the old tile together.
+                let corner = unit.kind == KIND_VEHICLE
+                    && (map_foot.0 - f64::from(unit.x)).abs() == 0.5
+                    && (map_foot.1 - f64::from(unit.y)).abs() == 0.5;
+                let (cx, cy) = if corner {
+                    ((2.0 * map_foot.0) as i32 - unit.x, (2.0 * map_foot.1) as i32 - unit.y)
+                } else {
+                    (
+                        (map_foot.0 + 0.5).floor() as i32,
+                        (map_foot.1 + 0.5).floor() as i32,
+                    )
+                };
                 // The host can already be off the bridge in the simulation
                 // while its displayed position still lies on the last span.
                 let lift = match track {
@@ -1999,6 +2008,36 @@ mod tests {
             assert!(hit(&after), "the hull crossed into the cursor cell");
             assert_eq!(before.x + before.cell_offset.0, center.0 + i32::from(dir) * 60);
             assert_eq!(after.x + after.cell_offset.0, center.0);
+        }
+    }
+
+    #[test]
+    fn diagonal_vehicle_keeps_the_departure_surface_at_the_shared_corner() {
+        let land = flat_land();
+        for (dx, dy) in [(1, -1), (-1, 1), (1, 1), (-1, -1)] {
+            let start = (4 - dx, 4 - dy);
+            let mut motion = Motion::default();
+            let before = state_with(1, vec![vehicle(1, start.0, start.1)]);
+            motion.update_with_deck_fn(&before, |_, _, _| 4);
+            let mut unit = vehicle(1, 4, 4);
+            unit.stride = 15;
+            let state = state_with(2, vec![unit]);
+            motion.update_with_deck_fn(&state, |_, _, _| 0);
+            for (from, to, frac, cell) in [
+                (129, 127, 0.0, start),
+                (129, 127, 0.5, start),
+                (128, 110, 0.0, start),
+                (129, 127, 1.0, (4, 4)),
+            ] {
+                let sample = |k| ((-dx * k) as i16, (-dy * k) as i16);
+                let pose = motion.sample_poses(
+                    &state, &land, (0, 0), frac, |_, _, _| 0,
+                    |_| Some(([sample(from), sample(to)], None)),
+                )[0];
+                let surface = pose.surface.unwrap();
+                assert_eq!(surface.xy, cell, "heading {dx},{dy} from {from} at {frac}");
+                assert_eq!(surface.lift, if cell == start { 4 } else { 0 });
+            }
         }
     }
 
