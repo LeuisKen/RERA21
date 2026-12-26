@@ -65,6 +65,7 @@ impl Battle {
         self.target_watch_ready = false;
         self.invalidate_targeting_index();
         self.tick_factory_exits();
+        self.tick_recruits();
         // Factory lane spawns via stacked occ insert; keep ability rows aligned.
         self.sync_binding_rows();
         self.resolve_movement();

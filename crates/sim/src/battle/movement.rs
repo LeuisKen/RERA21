@@ -42,6 +42,7 @@ fn doorway_exit_ground_step_clears_blocked_preferred_diagonal() {
         },
         0,
         1,
+        0,
     ));
     assert_eq!(b.agents[b.index_of(3).unwrap()].motion.scale, 0);
     b.move_to(&[3], 8, 6);

@@ -11,6 +11,7 @@
 pub(super) mod loco;
 
 mod walking;
+pub(in crate::battle) use walking::offset as spot_offset;
 
 use super::{Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_LAND};
 

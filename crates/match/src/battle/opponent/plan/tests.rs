@@ -423,3 +423,53 @@ fn a_house_orders_both_team_classes_while_building_and_refunds_only_the_lost_fac
     ai.refund_all_jobs();
     assert_eq!(ai.credits, before);
 }
+
+#[test]
+fn a_busy_producer_is_asked_again_after_the_placement_delay() {
+    let mut table = sections();
+    table.insert("InfantryTypes".into(), vec![("1".into(), "Guard".into())]);
+    table.insert(
+        "Guard".into(),
+        [
+            ("Cost", "250"),
+            ("Strength", "100"),
+            ("Speed", "4"),
+            ("Primary", "GunShot"),
+            ("Prerequisite", "BARRACKS"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into(),
+    );
+    let general = table.entry("General".into()).or_default();
+    general.push(("PlacementDelay".into(), ".1".into()));
+    let rules = Rules::new(&table);
+    let (mut ai, mut b, mut meta) = house(&rules, 1);
+    let mut next = 3;
+    for id in ["Gen", "School"] {
+        assert!(ai.try_start(&rules, id));
+        ai.job.as_mut().unwrap().ready = true;
+        ai.try_place(&mut b, &rules, &mut meta, &mut next);
+        assert!(ai.job.is_none());
+    }
+    let order = |ai: &mut Opponent| {
+        assert!(ai.try_start(&rules, "Guard"));
+        ai.mobiles[0].as_mut().unwrap().ready = true;
+    };
+    order(&mut ai);
+    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    assert!(ai.mobiles[0].is_none());
+    // The second one is ready while the first is still inside.
+    let (credits, first) = (ai.credits, next);
+    order(&mut ai);
+    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    for _ in 1..90 {
+        assert!(ai.mobiles[0].is_some());
+        b.tick();
+        ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    }
+    assert_eq!((next, ai.mobiles[0].is_some()), (first, true));
+    b.tick();
+    ai.progress_job(&mut b, &rules, &mut meta, &mut next);
+    assert_eq!((next, ai.mobiles[0].is_some()), (first + 1, false));
+    assert_eq!(ai.credits, credits - 250);
+}

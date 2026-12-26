@@ -190,17 +190,21 @@ impl Battle {
     }
 
     /// Launch toward an assigned rally from the centre of the water foundation.
-    /// Without an open directed exit, select among the nearest free berth cells
-    /// in frame order. A sealed yard keeps the product until a berth opens.
+    /// Without an open directed exit, select in frame order among the free
+    /// water of the nearest ring. Moored ships push the launch further out.
     pub fn shipyard_exit(
         &self, x: i32, y: i32, w: i32, h: i32, rally: Option<(i32, i32)>,
     ) -> Option<(i32, i32)> {
+        /// The nearby-cell search gives up beyond this ring.
+        const REACH: i32 = 32;
+        /// It also compares no more than this many cells of one ring.
+        const CHOICES: usize = 24;
         if !self.rect_extent_ok(x, y, w, h) {
             return None;
         }
         let (cx, cy) = (x + w / 2, y + h / 2);
         let free = |&(tx, ty): &(i32, i32)| {
-            chebyshev_to_rect(tx, ty, x, y, w, h) == 1
+            chebyshev_to_rect(tx, ty, x, y, w, h) != 0
                 && self.cell_playable(tx, ty)
                 && self.structure_water_terrain_ok(tx, ty)
                 && !self.cell_held_by_other(tx, ty, None)
@@ -217,8 +221,8 @@ impl Battle {
                 return Some((tx, ty));
             }
         }
-        for r in (w.min(h) + 1) / 2..=w.max(h) / 2 + 1 {
-            let mut berths = launch_ring(cx, cy, r).filter(free);
+        for r in (w.min(h) + 1) / 2..REACH {
+            let mut berths = launch_ring(cx, cy, r).filter(free).take(CHOICES);
             let count = berths.clone().count();
             if count != 0 {
                 return berths.nth(self.tick.saturating_sub(1) as usize % count);
@@ -2091,6 +2095,14 @@ mod tests {
             );
         }
         assert!(b.water_exit(3, 3, 2, 2).is_none(), "sealed ring");
+        // A launch passes the moored ships. The next ring holds the last water.
+        assert_eq!(b.shipyard_exit(3, 3, 2, 2, Some((5, 5))), Some((2, 6)));
+        for (nid, y) in (30u32..).zip(2..7) {
+            assert!(b.reinforce_exact(u(nid, SIDE_PLAYER, KIND_TANK, 6, y), MOBILITY_WATER));
+        }
+        for (nid, x) in (40u32..).zip(2..6) {
+            assert!(b.reinforce_exact(u(nid, SIDE_PLAYER, KIND_TANK, x, 6), MOBILITY_WATER));
+        }
         assert!(b.shipyard_exit(3, 3, 2, 2, Some((5, 5))).is_none());
     }
 

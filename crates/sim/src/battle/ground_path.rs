@@ -695,6 +695,24 @@ impl Battle {
         }
     }
 
+    /// A walker that is still in training. It crosses no walls, shares a
+    /// cell with allied infantry, and owns no occupancy or preferred spot.
+    pub(super) fn recruit_facts(
+        &self,
+        mode: u8,
+        speed: Option<SpeedClass>,
+        side: u8,
+    ) -> MoverFacts {
+        let mut mover = self.ground_mover_at(0, mode, None);
+        mover.infantry = true;
+        mover.walker_side = Some(side);
+        mover.speed = speed.unwrap_or(match mode {
+            MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
+            _ => SpeedClass::Foot,
+        });
+        mover
+    }
+
     /// Full-run clear cardinal or pure-diagonal corridor → first step + deck.
     fn ground_clear_line(
         &mut self,
@@ -1533,7 +1551,7 @@ impl Battle {
     }
 
     #[inline]
-    fn ground_cell_ok_at(&self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> bool {
+    pub(super) fn ground_cell_ok_at(&self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> bool {
         self.ground_cell_probe(cell, self.cell_xy(cell), on_bridge, mover).0
     }
 

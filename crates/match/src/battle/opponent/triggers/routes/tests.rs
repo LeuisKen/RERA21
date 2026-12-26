@@ -211,7 +211,7 @@ fn a_recruit_walks_clear_before_its_team_takes_command() {
         assert!(b.reinforce_exact(base, MOBILITY_LAND));
         assert!(b.reserve_structure(9, 3, 2));
         let foot = Unit { id: 10, kind: KIND_INFANTRY, x: 12, y: 4, hp: 100, ..base };
-        assert!(b.spawn_barracks_infantry(foot, MOBILITY_LAND, 9));
+        assert!(b.spawn_barracks_infantry(foot, MOBILITY_LAND, 9, 0));
         assert!(b.configure(10, UnitSpec {
             max_hp: 100, speed: 4, targets: 1, damage: 1, range_256: 256, rof: 10,
             armor: 0, verses: [1000; 11], secondary: None,
@@ -238,7 +238,7 @@ fn a_recruit_walks_clear_before_its_team_takes_command() {
         assert!(teams.launch_ready(&rules, &b));
         assert!(teams.deployed[1].ids.contains(&10));
         assert!(!teams.launch_ready(&rules, &b));
-        assert!(b.spawn_barracks_infantry(Unit { id: 11, ..foot }, MOBILITY_LAND, 9));
+        assert!(b.spawn_barracks_infantry(Unit { id: 11, ..foot }, MOBILITY_LAND, 9, 0));
     }
 }
 

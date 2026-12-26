@@ -31,7 +31,9 @@ pub(in crate::battle) fn register_starting_aprons(
 pub(in crate::battle) enum WarExit {
     /// Unit spawned; meta / configure / `next_id` already applied.
     Spawned { vehicle: u32 },
-    /// Lane producers exist but none could spawn — keep the paid queue head.
+    /// Every open producer is still releasing an earlier product.
+    Busy,
+    /// Lane producers exist, but none of them has opened its door yet.
     Blocked,
     /// No lane producer in this ruleset.
     Compat,
@@ -40,7 +42,8 @@ pub(in crate::battle) enum WarExit {
 /// Door and roof share a producer reservation but take different paths out.
 ///
 /// Prefers the crowned primary war factory when it has a free lane; otherwise
-/// walks producers in id order. Under construction / blocked door → `Blocked`.
+/// walks producers in id order. Traffic at the door does not matter here: the
+/// product is held inside until its lane is clear.
 ///
 /// The delivery owns an explicit rally. Without one, the arriving
 /// vehicle chooses an open cell from the live occupancy at the door.
@@ -62,6 +65,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
     let vertical = product.jumpjet.is_some();
 
     let mut saw_lane = false;
+    let mut busy = false;
     let n = b.units().len();
 
     // Pass 0: try primary first when set. Pass 1: remaining producers by id.
@@ -99,6 +103,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
                 continue;
             }
             if b.factory_delivery(id).is_some() {
+                busy = true;
                 continue;
             }
             let Some(cand) = candidate_from(b, id, fx, fy, tid, lane) else {
@@ -161,7 +166,9 @@ pub(in crate::battle) fn spawn_via_war_factory(
             return WarExit::Spawned { vehicle: spawn_id };
         }
     }
-    if saw_lane {
+    if busy {
+        WarExit::Busy
+    } else if saw_lane {
         WarExit::Blocked
     } else {
         WarExit::Compat

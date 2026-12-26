@@ -485,7 +485,7 @@ impl Battle {
         }
     }
 
-    fn send_factory_product(&mut self, vi: usize, x: i32, y: i32) {
+    pub(super) fn send_factory_product(&mut self, vi: usize, x: i32, y: i32) {
         let u = self.units[vi];
         if u.side == super::SIDE_PLAYER {
             self.move_to(&[u.id], x, y);
@@ -872,8 +872,8 @@ impl Battle {
         }
     }
 
-    /// A timed delivery can reserve the interior while an allied mobile
-    /// occupies the door. The unload visit itself requires a clear lane.
+    /// A timed delivery can reserve the interior while any mobile stands on
+    /// the door cell. The unload visit itself requires a clear lane.
     fn factory_lane_clear(
         &mut self,
         exit: &FactoryExit,
@@ -889,11 +889,7 @@ impl Battle {
                 self.factory_lane_blocker(x, exit.lane_y, exit.mode, exit.producer, exit.vehicle)
             {
                 let pending_bib = !yield_blockers && x == exit.end_x && x > from_x
-                    && self.index_of(blocker).is_some_and(|bi| {
-                        self.unit_mobile(bi) && self.index_of(exit.producer).is_some_and(|pi| {
-                            self.allied(self.units[bi].side, self.units[pi].side)
-                        })
-                    });
+                    && self.index_of(blocker).is_some_and(|bi| self.units[bi].kind != KIND_BASE);
                 if !pending_bib {
                     clear = false;
                     if yield_blockers {
@@ -1156,7 +1152,7 @@ impl Battle {
 
     /// A congested exit first needs room in the outer rank. Do not
     /// redirect a group while a blocker is already walking away.
-    pub fn request_exit_clearance(&mut self, producer: u32, door: (i32, i32)) {
+    fn request_exit_clearance(&mut self, producer: u32, door: (i32, i32)) {
         let Some(pi) = self.index_of(producer) else { return };
         let building = self.units[pi];
         if building.kind != KIND_BASE || building.hp <= 0 { return; }
@@ -1628,7 +1624,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_barracks_clears_the_outer_rank_without_teleporting() {
+    fn congested_exit_clears_the_outer_rank_without_teleporting() {
         let mut blocked = vec![true; 10 * 6];
         for x in 1..=8 { blocked[3 * 10 + x] = false; }
         blocked[2 * 10 + 2] = false;
@@ -1644,19 +1640,6 @@ mod tests {
         let ui = b.index_of(5).unwrap();
         assert_eq!(b.units[ui].x, 4);
         assert_eq!(b.agents[ui].order, Order::Move { x: 5, y: 3 });
-    }
-
-    #[test]
-    fn barracks_accepts_an_allied_slot_but_rejects_a_hostile_or_vehicle() {
-        let mut b = Battle::new(8, 6, vec![
-            u(1, SIDE_ENEMY, KIND_INFANTRY, 3, 2),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 4, 2),
-            u(3, SIDE_ENEMY, KIND_TANK, 5, 2),
-        ], open(8, 6));
-        assert!(!b.spawn_cell_open(3, 2, MOBILITY_LAND));
-        assert!(b.barracks_step_open(3, 2, MOBILITY_LAND, SIDE_ENEMY));
-        assert!(!b.barracks_step_open(4, 2, MOBILITY_LAND, SIDE_ENEMY));
-        assert!(!b.barracks_step_open(5, 2, MOBILITY_LAND, SIDE_ENEMY));
     }
 
     #[test]

@@ -60,7 +60,14 @@ impl Battle {
         if (x, y) == (unit.x, unit.y) && leg.turn.is_none() {
             return false;
         }
-        let offset = self.jumpjet_samples(ui).map_or((0, 0), |pair| pair[0]);
+        let offset = self.jumpjet_samples(ui).map_or_else(
+            || {
+                // The first lift-off rises from the soldier's own spot.
+                let (x, y) = self.walk_spot_offset(ui);
+                (x as i16, y as i16)
+            },
+            |pair| pair[0],
+        );
         let heading = if a.mobility == MOBILITY_FLY {
             leg.station_heading()
                 .unwrap_or_else(|| JetHeading::new(DriveTurn::heading(body.yaw32)))

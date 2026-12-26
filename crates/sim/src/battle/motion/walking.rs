@@ -56,7 +56,7 @@ impl Walk {
 }
 
 /// Spot coordinates relative to the cell center, in leptons.
-fn offset(spot: u8) -> (i32, i32) {
+pub(in crate::battle) fn offset(spot: u8) -> (i32, i32) {
     match spot {
         2 => (64, -64),
         3 => (-64, 64),

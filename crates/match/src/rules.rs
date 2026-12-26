@@ -14,12 +14,6 @@ mod teams;
 mod weapons;
 mod wing;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BarracksDoor {
-    South,
-    Corner,
-}
-
 pub use abilities::{
     AbilityProfile, CostBonus, Country, CountrySide, ProduceCash, veteran_bit,
 };
@@ -45,7 +39,7 @@ pub(crate) use weapons::{parse_ballistics, resolve_weapon};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rera21_sim::battle::{
-    Ballistics, CrateRules, InfantryDeploy, LocomotorKind, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
+    Ballistics, BarracksDoor, CrateRules, InfantryDeploy, LocomotorKind, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
     RadiationRules, Special, WallMaterial, WeaponSpec,
 };
 
@@ -580,8 +574,9 @@ impl Rules {
         self.refinery_aprons.contains(&index)
     }
 
-    pub(crate) fn barracks_door(&self, index: u16) -> Option<BarracksDoor> {
-        self.barracks.get(&index).copied()
+    /// Exits tried before the general search. Empty for an untagged producer.
+    pub(crate) fn barracks_door(&self, index: u16) -> BarracksDoor {
+        self.barracks.get(&index).copied().unwrap_or_default()
     }
 
     /// Ground weapons-factory exit lane for `Techno.index`, if any.

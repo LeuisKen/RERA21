@@ -299,27 +299,6 @@ impl Battle {
         self.hover_neighbor((unit.x, unit.y), unit.kind == KIND_INFANTRY)
     }
 
-    /// Plan a door departure without spending a subcell draw on failed
-    /// production retries. A commanded rally goes straight to the flight
-    /// controller, otherwise use the same local scatter as other hovers.
-    pub fn barracks_flight_destination(
-        &mut self,
-        door: (i32, i32),
-        rally: Option<(i32, i32)>,
-    ) -> Option<(i32, i32)> {
-        if !self.spawn_cell_open(door.0, door.1, MOBILITY_FLY) {
-            return None;
-        }
-        if let Some((x, y)) = rally
-            && (x, y) != door
-            && self.player_dest_playable(x, y)
-        {
-            return Some((x, y));
-        }
-        let (dx, dy) = self.hover_neighbor(door, true)?;
-        Some((door.0 + i32::from(dx), door.1 + i32::from(dy)))
-    }
-
     fn hover_neighbor(&self, origin: (i32, i32), infantry: bool) -> Option<(i8, i8)> {
         // Enumerate top and bottom edges column by column, then the sides.
         // The frame selects among legal cells. Only the subcell draws from
@@ -1518,6 +1497,9 @@ mod tests {
         assert!(b.configure_jumpjet(1, profile));
         assert!(b.configure_body_turn(1, profile.turn_rate * 45));
         assert!(b.seed_body_yaw(1, 192));
+        // The samples are measured from the centre of the cell.
+        b.infantry_release_at(1, 12, 10);
+        assert_eq!(b.infantry_claim_at(1, 12, 10, Some(0)), Some(0));
         b.scenario_rng = crate::time::scenario::ScenarioRng::new(0);
         let mut rng = b.scenario_rng.clone();
         assert_eq!(rng.range(0..=3), 3);
@@ -1551,6 +1533,31 @@ mod tests {
         assert_eq!(b.scenario_rng, rng);
         assert_eq!(b.layer_mark(10 * 28 + 5, MOBILITY_FLY), 1);
         assert!(!b.locomotion_active(1), "holding at the reserved spot");
+    }
+
+    #[test]
+    fn a_first_lift_off_rises_from_the_soldiers_own_spot() {
+        for (spot, offset) in [(0, (0, 0)), (2, (64, -64)), (3, (-64, 64)), (4, (64, 64))] {
+            let mut flyer = unit(1, KIND_INFANTRY, 12);
+            flyer.y = 10;
+            let units = vec![flyer, unit(2, KIND_TANK, 25)];
+            let mut b = Battle::new(28, 24, units, vec![false; 28 * 24]);
+            let profile = JumpjetProfile {
+                climb: 20,
+                balloon_hover: true,
+                ..craft()
+            };
+            assert!(b.configure_motion(1, 100));
+            assert!(b.configure_jumpjet(1, profile));
+            assert!(b.configure_body_turn(1, profile.turn_rate * 45));
+            b.infantry_release_at(1, 12, 10);
+            assert_eq!(b.infantry_claim_at(1, 12, 10, Some(spot)), Some(spot));
+            b.move_to(&[1], 5, 10);
+            for step in 0..8 {
+                assert!(b.advance_jumpjet(0) && b.advance_rotor_move(0));
+                assert_eq!(position(&b), offset, "spot {spot}, step {step}");
+            }
+        }
     }
 
     #[test]
