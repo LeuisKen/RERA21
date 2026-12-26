@@ -476,6 +476,9 @@ impl Game {
 
     pub(crate) fn set_capture_time(&mut self, time: std::time::Instant) {
         self.hud.set_capture_time(time);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.set_capture_time(time);
+        }
     }
 
     /// Render current orders before advancing the battle. Use the same phase

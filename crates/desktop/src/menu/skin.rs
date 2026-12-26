@@ -4,7 +4,6 @@ use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
-use std::time::Instant;
 
 const LOGIC_W: i32 = 800;
 const LOGIC_H: i32 = 600;
@@ -69,6 +68,8 @@ const WARN_FRAME_MS: u128 = 1000 / 30;
 /// Per-draw navigation overlay for sidebar slide transitions.
 #[derive(Clone, Copy, Debug)]
 pub struct RailNav {
+    /// The page's presentation clock, including fixed-step capture.
+    pub elapsed_ms: u128,
     /// When set, force each row's `sdbtnanm` frame (including empty rows).
     pub slot_frames: Option<[usize; BTN_ROWS]>,
     /// Draw button labels (hidden while leaving / until expand finishes).
@@ -86,6 +87,7 @@ pub struct RailNav {
 impl Default for RailNav {
     fn default() -> Self {
         Self {
+            elapsed_ms: 0,
             slot_frames: None,
             show_labels: true,
             show_title: true,
@@ -109,7 +111,6 @@ pub struct Skin {
     sdbtnbkgd: Option<Image>,
     sdbtnanm: Vec<Image>,
     sdbtm: Option<Image>,
-    warn_origin: Instant,
 }
 
 impl Skin {
@@ -144,7 +145,6 @@ impl Skin {
             sdbtnbkgd: load_frame(lib, "sdbtnbkgd.shp", shell2.as_ref(), 0),
             sdbtnanm: load_frames(lib, "sdbtnanm.shp", btn_pal.as_ref()),
             sdbtm: load_frame(lib, "sdbtm.shp", shell.as_ref(), 0),
-            warn_origin: Instant::now(),
         }
     }
 
@@ -260,7 +260,7 @@ impl Skin {
 
         if warn_pages && nav.preview_anim_frame.is_none() && !self.sdwrnanm.is_empty() {
             let n = self.sdwrnanm.len();
-            let idx = ((self.warn_origin.elapsed().as_millis() / WARN_FRAME_MS) as usize) % n;
+            let idx = ((nav.elapsed_ms / WARN_FRAME_MS) as usize) % n;
             if let Some(img) = self.sdwrnanm.get(idx) {
                 blit_abs(
                     c,

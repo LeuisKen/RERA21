@@ -148,6 +148,7 @@ pub struct Menu {
     press_rail: bool,
     /// Wall-clock origin for the independent 30fps UI animation clock.
     ui_origin: Instant,
+    capture_time: Option<Instant>,
     /// Explicit bias added by [`Self::advance_ui_clock`] (tests); does not touch `Instant`.
     ui_bias_ms: u128,
     nav: NavAnim,
@@ -186,6 +187,7 @@ impl Menu {
             press_row: None,
             press_rail: false,
             ui_origin: Instant::now(),
+            capture_time: None,
             ui_bias_ms: 0,
             nav: NavAnim::idle(),
         }
@@ -514,7 +516,11 @@ impl Menu {
                         && target == Some(pick)
                     {
                         self.error = None;
-                        if self.saves.pick(pick, SHELL_LIST, Some(Instant::now())) {
+                        if self.saves.pick(
+                            pick,
+                            SHELL_LIST,
+                            Some(self.capture_time.unwrap_or_else(Instant::now)),
+                        ) {
                             self.request_load();
                         }
                     }
@@ -1002,12 +1008,21 @@ impl Menu {
 
     /// Navigation, credits and both video players use visible menu time.
     pub(crate) fn resume_after_hide(&mut self, hidden_at: Instant, now: Instant) {
-        self.ui_origin += now.saturating_duration_since(hidden_at.max(self.ui_origin));
+        if self.capture_time.is_none() {
+            self.ui_origin += now.saturating_duration_since(hidden_at.max(self.ui_origin));
+        }
+    }
+
+    pub(crate) fn set_capture_time(&mut self, now: Instant) {
+        if self.capture_time.replace(now).is_none() {
+            self.ui_origin = now;
+        }
     }
 
     fn ui_now_ms(&self) -> u128 {
-        self.ui_origin
-            .elapsed()
+        self.capture_time
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.ui_origin)
             .as_millis()
             .saturating_add(self.ui_bias_ms)
     }
@@ -1060,8 +1075,10 @@ impl Menu {
 
     fn rail_nav(&self, _cfg: &Config) -> RailNav {
         let preview_open = page_has_preview(self.page);
+        let elapsed_ms = self.ui_now_ms();
         if self.nav.phase == NavPhase::Idle {
             return RailNav {
+                elapsed_ms,
                 show_labels: self.nav.show_labels,
                 show_title: self.nav.show_labels,
                 sdtp_open: preview_open,
@@ -1069,6 +1086,7 @@ impl Menu {
             };
         }
         let mut nav = RailNav {
+            elapsed_ms,
             slot_frames: None,
             show_labels: false,
             show_title: false,
@@ -1077,7 +1095,7 @@ impl Menu {
             sdtp_open: preview_open,
         };
 
-        let ticks = ui_ticks(self.ui_now_ms().saturating_sub(self.nav.phase_origin_ms));
+        let ticks = ui_ticks(elapsed_ms.saturating_sub(self.nav.phase_origin_ms));
         let leaving = self.nav.phase == NavPhase::Out || self.nav.phase == NavPhase::ExitOut;
         let occupied = if leaving {
             &self.nav.out_occupied
@@ -2260,6 +2278,28 @@ mod tests {
 
     /// One phase needs row-8 delay (8) + 6 slide frames at 30fps → 14 ticks ≈ 467ms.
     const PHASE_MS: u128 = 500;
+
+    #[test]
+    fn capture_time_drives_navigation_and_rail_together() {
+        let root = temp_root("fixed-ui");
+        install_nav_sheets(&root);
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        let start = Instant::now();
+        menu.set_capture_time(start);
+        assert_eq!(menu.rail_nav(&cfg).elapsed_ms, 0);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        for step in [0, 1, 2] {
+            let ms = PHASE_MS * step;
+            menu.set_capture_time(start + std::time::Duration::from_millis(ms as u64));
+            menu.tick_nav();
+            assert_eq!(menu.rail_nav(&cfg).elapsed_ms, ms);
+            assert_eq!(menu.transitioning(), step < 2);
+        }
+        assert_eq!(menu.page(), "single");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn hidden_time_does_not_advance_the_menu_or_confirm_an_old_press() {
