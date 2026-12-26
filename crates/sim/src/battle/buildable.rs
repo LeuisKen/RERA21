@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 pub(super) struct Construction {
     permitted: u16,
     minerals: Vec<u64>,
+    /// Cells under map buildings that are never shown and never leave.
+    hidden: Vec<usize>,
     revision: u64,
 }
 
@@ -17,6 +19,7 @@ impl Default for Construction {
                 | (1 << LandKind::Road as u8)
                 | (1 << LandKind::Rough as u8),
             minerals: Vec::new(),
+            hidden: Vec::new(),
             revision: 0,
         }
     }
@@ -30,6 +33,19 @@ impl Battle {
         if old != self.construction.permitted {
             self.construction.revision = self.construction.revision.wrapping_add(1);
         }
+    }
+
+    /// Keep buildings off the cells of light posts and other hidden map
+    /// buildings. Units pass over them.
+    pub fn reserve_hidden_cells(&mut self, cells: &[[i32; 2]]) {
+        let mut hidden: Vec<usize> = cells
+            .iter()
+            .filter_map(|&[x, y]| self.cell_index(x, y))
+            .collect();
+        hidden.sort_unstable();
+        hidden.dedup();
+        self.construction.hidden = hidden;
+        self.construction.revision = self.construction.revision.wrapping_add(1);
     }
 
     /// Only changes in presence invalidate a failed search. Density and art do not.
@@ -69,7 +85,7 @@ impl Battle {
         };
         // A live resource overlay occupies a foundation even when its underlying
         // land class is buildable. It does not occupy the movement grid.
-        if self.mineral_present_at(i) {
+        if self.mineral_present_at(i) || self.construction.hidden.binary_search(&i).is_ok() {
             return false;
         }
         // Foundations need flat ground. Vehicles may still cross the ramp.
@@ -84,6 +100,17 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_map_building_only_keeps_foundations_away() {
+        let mut b = Battle::new(10, 10, Vec::new(), alloc::vec![false; 100]);
+        let revision = b.construction_revision();
+        b.reserve_hidden_cells(&[[4, 5], [4, 5], [-1, 3]]);
+        assert_ne!(b.construction_revision(), revision);
+        assert!(!b.can_build(3, 4, 2, 2));
+        assert!(b.can_build(5, 4, 2, 2));
+        assert!(b.can_place(3, 4, 2, 2), "units still pass");
+    }
 
     #[test]
     fn live_overlays_are_independent_of_terrain_and_visibility() {

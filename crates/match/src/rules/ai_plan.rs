@@ -26,6 +26,8 @@ enum Requirement {
 struct Entry {
     side: Option<u8>,
     defense: [i32; 3],
+    /// Computer players may ring a standing one with walls.
+    walled: bool,
     extra_border: bool,
     mobile_base: bool,
     base_override: Option<bool>,
@@ -43,13 +45,20 @@ pub(crate) struct PlanRules {
     pub(crate) defenses: [Vec<u16>; 3],
     pub(crate) prediction_fudge: [i32; 3],
     pub(crate) defense_counts: [[u32; 3]; 3],
+    /// Chance in percent that a defense slot becomes a ring of walls instead.
+    pub(crate) wall_chance: [u32; 3],
+    pub(crate) walls: Vec<u16>,
     pub(crate) extra_refineries: [u32; 3],
     pub(crate) generators: [Option<u16>; 3],
     pub(crate) advanced_power: Option<u16>,
     pub(crate) surplus: i32,
     pub(crate) spacing: i32,
+    /// Largest distance in cells from the construction yard to a shipyard.
+    pub(crate) dock_reach: i32,
     /// Ticks before a computer player offers a held product again.
     pub(crate) placement_delay: u32,
+    /// Offers of a building that mobile units may block before its slot is dropped.
+    pub(crate) placement_failures: u32,
 }
 
 impl PlanRules {
@@ -81,11 +90,13 @@ impl PlanRules {
                 .and_then(|v| u8::try_from(v).ok());
             e.base_override = lookup.value(&t.id, "AIBaseNormal").map(|v| parse_bool(v, true));
             e.mobile_base = lookup.value(&t.id, "UndeploysInto").and_then(index).is_some();
-            e.extra_border = ["ProtectWithWall", "WantsExtraSpace"].iter().any(|key| {
+            let flag = |key| {
                 lookup
                     .value(&t.id, key)
                     .is_some_and(|value| parse_bool(value, false))
-            });
+            };
+            e.walled = flag("ProtectWithWall");
+            e.extra_border = e.walled || flag("WantsExtraSpace");
             e.prerequisites = t
                 .prerequisites
                 .iter()
@@ -137,6 +148,11 @@ impl PlanRules {
                 "ThirdBaseDefenseCounts",
             ]
             .map(|key| parse_difficulty_triple(lookup.value("General", key), [0; 3])),
+            wall_chance: parse_difficulty_triple(
+                lookup.value("General", "AIPickWallDefensePercent"),
+                [0; 3],
+            ),
+            walls: ai("ConcreteWalls"),
             extra_refineries: parse_difficulty_triple(
                 lookup.value("General", "AIExtraRefineries"),
                 [2, 1, 0],
@@ -148,10 +164,18 @@ impl PlanRules {
                 .and_then(parse_i32_floor)
                 .unwrap_or(1)
                 .max(0),
+            dock_reach: lookup
+                .value("General", "AINavalYardAdjacency")
+                .and_then(parse_i32_floor)
+                .unwrap_or(20),
             placement_delay: lookup
                 .value("General", "PlacementDelay")
                 .and_then(parse_nonneg_minutes_ticks_900)
                 .unwrap_or(45),
+            placement_failures: lookup
+                .value("General", "MaximumBuildingPlacementFailures")
+                .and_then(super::parse_u32_clamped)
+                .unwrap_or(5),
             surplus: lookup
                 .value("AI", "PowerSurplus")
                 .and_then(parse_i32_floor)
@@ -168,6 +192,12 @@ impl PlanRules {
     /// Air, armor and infantry coverage in the same order as the threat ledger.
     pub(crate) fn defense(&self, index: u16) -> [i32; 3] {
         self.entries[usize::from(index)].defense
+    }
+
+    pub(crate) fn walled(&self, index: u16) -> bool {
+        self.entries
+            .get(usize::from(index))
+            .is_some_and(|e| e.walled)
     }
 
     pub(crate) fn extra_border(&self, index: u16) -> bool {

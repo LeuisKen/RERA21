@@ -429,6 +429,12 @@ impl AiRuleKit {
         }
     }
 
+    /// The build plan only has an upper limit. A negative level takes a building
+    /// away from human players and leaves it in the plan.
+    pub(super) fn plans_tech(&self, tech_level: i32) -> bool {
+        tech_level <= self.max_tech
+    }
+
     pub(super) fn admits_tech(&self, tech_level: i32) -> bool {
         tech_level >= 0 && tech_level <= self.max_tech
     }

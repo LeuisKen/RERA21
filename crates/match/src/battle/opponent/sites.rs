@@ -1,12 +1,16 @@
-//! AI building-site search: expanding boxes around own foundations.
-//! Keeps the legacy (y, x) min pick while skipping already-failed interiors and
-//! suppressing identical full misses until the field layout changes.
+//! AI building-site search. A house with a build plan places along the rim of
+//! the ground it claims, see [`BaseArea`]. Small catalogs without AI data use
+//! expanding boxes around own foundations: the (y, x) min pick, skipping
+//! already-failed interiors and suppressing identical full misses until the
+//! field layout changes.
 
 use std::collections::HashMap;
 
 use super::super::factory::live_foundation;
-use super::defense::{DefenseBuilding, DefenseChoice};
 use super::{Battle, UnitMeta};
+
+mod area;
+pub(super) use area::{BaseArea, Footprint, Preference};
 
 const KIND_BUILDING: u8 = 2;
 
@@ -41,25 +45,17 @@ pub(super) fn find_site(
     side: u8,
     clock: u32,
     miss: &mut SiteMiss,
-    policy: Option<(&super::Rules, Spacing)>,
 ) -> Option<(i32, i32)> {
-    let (anchors, layout_key, defenses) = collect_anchors(b, meta, w, h, side, policy);
+    let (anchors, layout_key) = collect_anchors(b, meta, w, h, side);
     if anchors.is_empty() {
         miss.clear();
         return None;
     }
-    let layout_key = match policy {
-        Some((_, s)) => layout_key ^ (s.gap as u64).rotate_left(29) ^ u64::from(s.extra).rotate_left(57),
-        None => layout_key,
-    };
     let layout_key = layout_key ^ b.construction_revision().rotate_left(17);
     if clock < miss.retry_at && layout_key == miss.key {
         return None;
     }
-    let found = match policy {
-        Some((_, spacing)) => perimeter_site(b, &anchors, w, h, spacing, &defenses, side),
-        None => search_site(b, &anchors, w, h, side),
-    };
+    let found = search_site(b, &anchors, w, h, side);
     if found.is_some() {
         miss.clear();
     } else {
@@ -75,9 +71,7 @@ fn collect_anchors(
     w: i32,
     h: i32,
     side: u8,
-    policy: Option<(&super::Rules, Spacing)>,
-) -> (Vec<(i32, i32, i32, i32)>, u64, Vec<DefenseBuilding>) {
-    let mut defenses = Vec::new();
+) -> (Vec<(i32, i32, i32, i32)>, u64) {
     let mut anchors = Vec::new();
     // Layout stamp folds every living unit so movers open the miss gate without
     // waiting out the cooldown (build speed when a cell frees stays immediate).
@@ -95,30 +89,10 @@ fn collect_anchors(
         }
         let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
         let (ow, oh) = live_foundation(b, unit.id, tid);
-        let mut pad = 0;
-        if let Some((rules, spacing)) = policy && let Some(plan) = rules.ai_plan.as_ref() {
-            let building = tid.and_then(|name| rules.get(name));
-            // Coverage includes one-cell emplacements even if they cannot extend the base.
-            if spacing.defense.is_some()
-                && spacing.center != Some((unit.x, unit.y))
-                && let Some(t) = building
-                && let Some(row) = DefenseBuilding::new((unit.x, unit.y), plan.defense(t.index))
-            {
-                defenses.push(row);
-            }
-            if let Some(t) = building
-                && !plan.reserves_base(t.index, ow == 1 && oh == 1, rules.resource_flags(t.index).gatherer)
-            {
-                continue;
-            }
-            // The house reserves the existing building's border even when
-            // the candidate is allowed to reduce its own search margin.
-            pad = plan.spacing.min(b.map_width().max(b.map_height()));
-        }
-        anchors.push((unit.x - pad, unit.y - pad, ow + 2 * pad, oh + 2 * pad));
+        anchors.push((unit.x, unit.y, ow, oh));
     }
     if anchors.is_empty() {
-        return (anchors, key, defenses);
+        return (anchors, key);
     }
     anchors.sort_by_key(|&(x, y, _, _)| (y, x));
     for &(x, y, ow, oh) in &anchors {
@@ -129,19 +103,8 @@ fn collect_anchors(
             .wrapping_add(((ow as u64) & 0xff) << 32)
             .wrapping_add(((oh as u64) & 0xff) << 40);
     }
-    (anchors, key, defenses)
+    (anchors, key)
 }
-
-#[derive(Clone, Copy)]
-pub(super) struct Spacing {
-    pub center: Option<(i32, i32)>,
-    pub gap: i32,
-    pub extra: bool,
-    pub defense: Option<DefenseChoice>,
-}
-
-mod perimeter;
-use perimeter::perimeter_site;
 
 fn search_site(
     b: &Battle,
@@ -404,45 +367,16 @@ mod tests {
         assert!(!b.ai_exit_assist());
         assert!(b.set_refinery_access(2, true));
         let meta = meta_yard(2, "GAREFN");
-        let anchors = [(4, 5, 3, 3)];
-        let policy = Spacing {
-            center: Some((6, 6)),
-            gap: 0,
-            extra: false,
-            defense: None,
-        };
         let check = |b: &Battle, site| {
             let mut miss = SiteMiss::default();
             assert_eq!(
-                find_site(b, &meta, 1, 1, SIDE_ENEMY, 0, &mut miss, None),
-                Some(site)
-            );
-            assert_eq!(
-                perimeter_site(b, &anchors, 1, 1, policy, &[], SIDE_ENEMY),
+                find_site(b, &meta, 1, 1, SIDE_ENEMY, 0, &mut miss),
                 Some(site)
             );
         };
         check(&b, (7, 6));
         b.set_ai_exit_assist(true);
         check(&b, (5, 8));
-        let east = Spacing {
-            defense: Some(DefenseChoice { index: 4, category: 1, quadrant: 1 }),
-            ..policy
-        };
-        assert_eq!(
-            perimeter_site(&b, &anchors, 1, 1, east, &[], SIDE_ENEMY),
-            Some((7, 6)),
-            "the best defense direction still wins"
-        );
-        let tied = Spacing {
-            defense: Some(DefenseChoice { index: 4, category: 1, quadrant: -1 }),
-            ..policy
-        };
-        assert_eq!(
-            perimeter_site(&b, &anchors, 1, 1, tied, &[], SIDE_ENEMY),
-            Some((5, 8)),
-            "equal defense scores prefer the clear site"
-        );
         b.set_mineral_present(5, 8, true);
         check(&b, (7, 6));
         b.set_ai_exit_assist(false);
@@ -485,13 +419,19 @@ mod tests {
         let mut levels = vec![0; 256];
         levels[6 * 16 + 7] = 3;
         assert!(b.set_ground_levels(levels));
-        assert!(!b.ai_site_blocks_exit(SIDE_ENEMY, 8, 6, 1), "disconnected queue");
+        assert!(
+            !b.ai_site_blocks_exit(SIDE_ENEMY, 8, 6, 1),
+            "disconnected queue"
+        );
 
         let grid = Grid::from_surface(16, 16, &[13; 256], &[0; 256]).unwrap();
         assert!(b.bind_terrain(grid));
         b.terrain_grid_mut().unwrap().get_mut(7, 6).unwrap().ramp = 1;
         b.set_mineral_present(7, 6, true);
-        assert!(b.ai_site_blocks_exit(SIDE_ENEMY, 8, 6, 1), "driveable ramp and ore");
+        assert!(
+            b.ai_site_blocks_exit(SIDE_ENEMY, 8, 6, 1),
+            "driveable ramp and ore"
+        );
         b.set_mineral_present(9, 10, true);
         b.terrain_grid_mut().unwrap().get_mut(11, 10).unwrap().ramp = 1;
         assert!(b.can_build(10, 10, 1, 1));
@@ -514,7 +454,7 @@ mod tests {
         );
         assert!(b.reserve_structure(2, 2, 2));
         let meta = meta_yard(2, "GACNST");
-        let (anchors, _, _) = collect_anchors(&b, &meta, 2, 2, SIDE_ENEMY, None);
+        let (anchors, _) = collect_anchors(&b, &meta, 2, 2, SIDE_ENEMY);
         assert!(!anchors.is_empty());
         let band = search_site(&b, &anchors, 2, 2, SIDE_ENEMY);
         let legacy = legacy_search(&b, &meta, &anchors, 2, 2, SIDE_ENEMY);
@@ -547,16 +487,16 @@ mod tests {
         );
         let meta = meta_yard(2, "GACNST");
         let mut miss = SiteMiss::default();
-        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss, None).is_none());
+        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss).is_none());
         assert!(miss.retry_at > 1, "miss must arm a retry clock");
         let armed = miss.retry_at;
         let key = miss.key;
         // Same layout before retry: no site, gate stays armed.
-        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 2, &mut miss, None).is_none());
+        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 2, &mut miss).is_none());
         assert_eq!(miss.retry_at, armed);
         assert_eq!(miss.key, key);
         // After the gap, a fresh sealed scan is allowed and re-arms.
-        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, armed, &mut miss, None).is_none());
+        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, armed, &mut miss).is_none());
         assert!(miss.retry_at >= armed.saturating_add(PLACE_MISS_GAP));
     }
 
@@ -585,61 +525,14 @@ mod tests {
         );
         let meta = meta_yard(2, "GACNST");
         let mut miss = SiteMiss::default();
-        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss, None).is_none());
+        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss).is_none());
         let old_key = miss.key;
         assert!(miss.retry_at > 1);
         // New living unit changes the layout stamp → probe before retry_at.
         assert!(b.reinforce(u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 7)));
-        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 2, &mut miss, None).is_none());
+        assert!(find_site(&b, &meta, 2, 2, SIDE_ENEMY, 2, &mut miss).is_none());
         assert_ne!(miss.key, old_key, "roster change must refresh the miss key");
         assert_eq!(miss.retry_at, 2u32.saturating_add(PLACE_MISS_GAP));
-    }
-
-    #[test]
-    fn defensive_sites_follow_the_weak_direction_and_live_coverage() {
-        let mut b = Battle::new(40, 40, Vec::new(), vec![false; 1600]);
-        let anchors = [(17, 17, 7, 7)];
-        let mut policy = Spacing {
-            center: Some((20, 20)), gap: 0, extra: false,
-            defense: Some(DefenseChoice { index: 4, category: 1, quadrant: 0 }),
-        };
-        let north = perimeter_site(&b, &anchors, 1, 1, policy, &[], SIDE_ENEMY).unwrap();
-        assert_eq!(north, (20, 16));
-        policy.defense.as_mut().unwrap().quadrant = 1;
-        let east = perimeter_site(&b, &anchors, 1, 1, policy, &[], SIDE_ENEMY).unwrap();
-        assert_eq!(east, (24, 20));
-        let covered = [DefenseBuilding { cell: east, values: [0, 20, 10] }];
-        let other = perimeter_site(&b, &anchors, 1, 1, policy, &covered, SIDE_ENEMY).unwrap();
-        assert_ne!(other, east);
-        let (x, y) = perimeter_site(&b, &anchors, 2, 2, policy, &[], SIDE_ENEMY).unwrap();
-        b.set_mineral_present(x + 1, y + 1, true);
-        let alternative = perimeter_site(&b, &anchors, 2, 2, policy, &[], SIDE_ENEMY).unwrap();
-        assert_ne!(alternative, (x, y));
-        assert!(b.can_build(alternative.0, alternative.1, 2, 2));
-    }
-
-    #[test]
-    fn clear_perimeter_respects_the_plan_gap_and_the_protected_border() {
-        let mut b = Battle::new(
-            36, 36,
-            vec![
-                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
-                u(2, SIDE_ENEMY, KIND_BASE, 15, 15),
-            ], open_map(36, 36),
-        );
-        assert!(b.reserve_structure(2, 4, 4));
-        for (gap, extra) in [(0, false), (1, false), (1, true), (3, false)] {
-            let anchors = [(15-gap,15-gap,4+2*gap,4+2*gap)];
-            let policy = Spacing { center: Some((17, 17)), gap, extra, defense: None };
-            let (x, y) = perimeter_site(&b, &anchors, 4, 3, policy, &[], SIDE_ENEMY).unwrap();
-            let margin = gap + i32::from(extra);
-            assert!(b.can_place(x-margin, y-margin, 4+2*margin, 3+2*margin));
-            assert!(x+4 <= 15-gap || y+3 <= 15-gap || x >= 19+gap || y >= 19+gap);
-            assert_eq!(
-                perimeter_site(&b, &anchors, 4, 3, policy, &[], SIDE_ENEMY),
-                Some((x, y))
-            );
-        }
     }
 
     #[test]
@@ -659,7 +552,7 @@ mod tests {
             retry_at: 99,
             key: 0xdead,
         };
-        let site = find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss, None);
+        let site = find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss);
         assert!(site.is_some());
         assert_eq!(miss.retry_at, 0);
         assert_eq!(miss.key, 0);
@@ -696,68 +589,5 @@ mod tests {
                 assert_eq!(band, full, "anchor=({ax},{ay},{ow},{oh}) r={r}");
             }
         }
-    }
-}
-
-/// Cache shoreline candidates across production opportunities, but recheck
-/// unit occupancy at queue and placement time. A new base anchor changes reach.
-#[derive(Default)]
-pub(super) struct WaterSites {
-    kind: Option<u16>,
-    anchors: Vec<(i32, i32, i32, i32)>,
-    scratch: Vec<(i32, i32, i32, i32)>,
-    candidates: Vec<(i32, i32, i32)>,
-}
-
-impl WaterSites {
-    pub(super) fn find(
-        &mut self,
-        b: &Battle,
-        rules: &super::Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        t: &super::Techno,
-        side: u8,
-    ) -> Option<(i32, i32)> {
-        self.scratch.clear();
-        for unit in b.units() {
-            if unit.hp <= 0 || unit.side != side || unit.kind != KIND_BUILDING {
-                continue;
-            }
-            let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
-            if tid.and_then(|id| rules.get(id)).is_some_and(|ty| !rules.base_normal(ty.index)) {
-                continue;
-            }
-            let (w, h) = live_foundation(b, unit.id, tid);
-            self.scratch.push((unit.x, unit.y, w, h));
-        }
-        let (w, h) = super::techno_foundation(t);
-        if self.kind != Some(t.index) || self.scratch != self.anchors {
-            self.kind = Some(t.index);
-            core::mem::swap(&mut self.scratch, &mut self.anchors);
-            self.candidates.clear();
-            let reach = t.adjacent.min(b.map_width().max(b.map_height()));
-            for &(ax, ay, aw, ah) in &self.anchors {
-                let x0 = ax.saturating_sub(w).saturating_sub(reach).max(0);
-                let x1 = ax.saturating_add(aw).saturating_add(reach).min(b.map_width() - w);
-                let y0 = ay.saturating_sub(h).saturating_sub(reach).max(0);
-                let y1 = ay.saturating_add(ah).saturating_add(reach).min(b.map_height() - h);
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        if !crate::rules::within_build_reach((x,y,w,h), (ax,ay,aw,ah), reach)
-                            || !b.placement_cell_clear(x, y, true, |_| false)
-                        {
-                            continue;
-                        }
-                        let distance = (ax - x - w).max(x - ax - aw).max(ay - y - h).max(y - ay - ah);
-                        self.candidates.push((distance, y, x));
-                    }
-                }
-            }
-            self.candidates.sort_unstable();
-            self.candidates.dedup();
-        }
-        self.candidates.iter().find_map(|&(_, y, x)| {
-            b.can_place_water(x, y, w, h).then_some((x, y))
-        })
     }
 }

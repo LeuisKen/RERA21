@@ -2034,6 +2034,7 @@ fn skirmish_units_with_sites(
             types: &mut req.types,
             foundations: &mut req.foundations,
             facings: &mut facings,
+            hidden: Some(&mut req.hidden_cells),
             placements: Some(&mut order),
             owners: Some(&mut req.owners),
             object_tags: None,
