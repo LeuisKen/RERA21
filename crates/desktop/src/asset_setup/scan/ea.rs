@@ -2,7 +2,7 @@
 use super::allowed_root;
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const MAX_CONFIG: u64 = 1024 * 1024;
@@ -11,7 +11,6 @@ fn local(path: &Path) -> bool {
     path.is_absolute()
         && path.parent().is_some()
         && !path.as_os_str().as_encoded_bytes().starts_with(b"//")
-        && !path.components().any(|c| c == Component::ParentDir)
         && allowed_root(path)
 }
 

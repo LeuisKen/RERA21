@@ -26,6 +26,19 @@ fn detects_whole_installations_in_order_without_combining_directories() {
 }
 
 #[test]
+fn a_root_never_steps_back_to_a_parent_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["Games", "Other", "..Games.."] {
+        fs::create_dir(root.join(name)).unwrap();
+        assert!(allowed_root(&root.join(name)), "{name}");
+    }
+    let mut text = root.join("Games").into_os_string();
+    text.push("/../Other");
+    assert!(!allowed_root(Path::new(&text)));
+}
+
+#[test]
 fn games_libraries_check_renamed_installations_but_skip_unrelated_subtrees() {
     let tmp = tempfile::tempdir().unwrap();
     let games = tmp.path().canonicalize().unwrap().join("Games");

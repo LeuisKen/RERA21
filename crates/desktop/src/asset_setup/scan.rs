@@ -114,11 +114,18 @@ fn game_folder(name: &str) -> bool {
     .any(|s| lower.contains(s))
 }
 
+/// Whether a path contains a step back to a parent folder. Below a `\\?\`
+/// prefix, `components` does not split at `/`, while a join still resolves the
+/// step. The text shows it in both cases.
+fn steps_back(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .split(|&b| b == b'/' || cfg!(windows) && b == b'\\')
+        .any(|part| part == b"..")
+}
+
 fn allowed_root(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path.parent().is_none()
-        || path.components().any(|p| p == Component::ParentDir)
-    {
+    if !path.is_absolute() || path.parent().is_none() || steps_back(path) {
         return false;
     }
     #[cfg(windows)]
