@@ -401,7 +401,7 @@ impl Battle {
             // No forged attacker when provenance is missing — Demolition still uses 0.
             let before = self.units[ti].hp;
             self.units[ti].hp = 0;
-            self.record_fall(ti, 0, owner, true);
+            self.record_fall(ti, 0, owner, super::LossCause::Demolition);
             self.demolitions.push(Demolition {
                 target: id,
                 attacker: attacker.unwrap_or(0),

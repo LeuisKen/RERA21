@@ -2026,13 +2026,6 @@ impl BattleSession {
         self.battle.as_ref().map_or(0, |b| b.rad_level_at(x, y))
     }
 
-    pub fn charge_animation(&self) -> Option<&str> {
-        let rules = self.rules.as_ref()?;
-        let animation = &rules.warhead(&rules.general.combat.ivan_warhead)?.impact_anim;
-        let name = core::str::from_utf8(animation).ok()?.trim_end_matches('\0');
-        (!name.is_empty()).then_some(name)
-    }
-
     pub fn charge_duration(&self) -> u32 {
         self.rules.as_ref().map_or(0, |r| r.general.combat.ivan_timed_delay)
     }
@@ -4077,7 +4070,6 @@ impl BattleSession {
                 }),
                 CombatVisualKind::CratePickup(kind) => self.rules.as_ref()
                     .and_then(|r| r.pickup_animation(kind)).map(str::to_owned),
-                CombatVisualKind::ChargeBlast => self.charge_animation().map(str::to_owned),
                 CombatVisualKind::ControlReleased
                 | CombatVisualKind::Crushed
                 | CombatVisualKind::ShipSinking

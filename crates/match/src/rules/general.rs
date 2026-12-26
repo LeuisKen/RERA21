@@ -1351,12 +1351,12 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     )
     .unwrap_or(20);
     c.ivan_damage =
-        parse_i32_floor(lookup.value("CombatDamage", "IvanDamage").unwrap_or("")).unwrap_or(0);
+        parse_i32_floor(lookup.value("CombatDamage", "IvanDamage").unwrap_or("")).unwrap_or(100);
     c.ivan_timed_delay = trunc_u32_clamped(
         lookup
             .value("CombatDamage", "IvanTimedDelay")
             .unwrap_or(""),
-        0,
+        450,
         1_000_000,
     );
     c.ivan_warhead =

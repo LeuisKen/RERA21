@@ -153,7 +153,7 @@ impl Art {
             blast.animation_age = current;
             true
         };
-        self.effects.vehicle_blasts.retain_mut(&mut sync);
+        self.effects.victims.retain_mut(&mut sync);
         self.effects.behind_wrecks.retain_mut(&mut sync);
         self.effects.top.retain_mut(&mut sync);
         self.effects.active.retain_mut(sync);

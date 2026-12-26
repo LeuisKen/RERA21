@@ -101,7 +101,7 @@ pub use abilities::{
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{
-    CombatDamage, ControlChange, ControlLoad, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
+    CombatDamage, ControlChange, ControlLoad, Overload, Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
@@ -204,7 +204,8 @@ pub enum CombatVisualKind {
     /// A projectile can eject fragments without destroying its target.
     ImpactDebris,
     BuildingDeath,
-    ChargeBlast,
+    /// A dying bomber armed a charge on its own body.
+    ChargeAttached,
     BridgeBlast,
     /// Loop changes belong to simulation steps, including steps between draws.
     RotaryReport { stage: Option<u8>, elite: bool },
@@ -218,6 +219,18 @@ pub enum CombatVisualKind {
     ChronoSparkle([i32; 3]),
     ChronoBlast { destination: bool },
     Power(PowerPhase),
+}
+
+/// How a combatant was lost, which decides what the body sets off.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LossCause {
+    /// The death weapon fires, then an attached charge explodes.
+    Damage,
+    Demolition,
+    /// A fall from a bridge into water. Only an attached charge explodes.
+    Drowned,
+    /// Taken off the map without damage. Nothing explodes.
+    Crush,
 }
 
 /// Presentation edge on the simulation clock. A delayed sound has its own
@@ -965,7 +978,6 @@ pub struct Battle {
     loss_profiles: BTreeMap<u16, crate::combat::debris::Profile>,
     losses: BTreeMap<u32, crate::combat::debris::Loss>,
     site_death: u8,
-    charge_death: u8,
     /// Wing launch requests from the latest combat apply phase (see [`sorties`]).
     launches: Vec<AirLaunch>,
     /// Accepted flight orders outlive changes to the host's navigation.
@@ -1122,7 +1134,6 @@ impl Battle {
             loss_profiles: BTreeMap::new(),
             losses: BTreeMap::new(),
             site_death: 0,
-            charge_death: 0,
             launches: Vec::new(),
             wing_missions: BTreeMap::new(),
             projectiles: projectiles::Projectiles::default(),
@@ -1590,10 +1601,6 @@ impl Battle {
         self.site_death = code;
     }
 
-    pub fn set_charge_death(&mut self, code: u8) {
-        self.charge_death = code;
-    }
-
     /// Only a lethal damage transition calls this. Removing a unit for
     /// transport, deployment or a script must not create a wreck.
     fn combat_fell(&mut self, ui: usize, infantry_code: u8) {
@@ -1601,12 +1608,16 @@ impl Battle {
     }
 
     fn combat_fell_by(&mut self, ui: usize, infantry_code: u8, source: u8) {
-        self.record_fall(ui, infantry_code, source, false);
+        self.record_fall(ui, infantry_code, source, LossCause::Damage);
     }
 
-    fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, demolition: bool) {
+    fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, cause: LossCause) {
         self.expire_combat_target(self.units[ui].id);
-        self.fire_death_weapon(ui);
+        if cause == LossCause::Crush {
+            self.take_charge(self.units[ui].id);
+        } else {
+            self.release_death_payloads(ui, cause != LossCause::Drowned);
+        }
         if let Some(fall) = self.begin_infantry_fall(ui) {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
             return;
@@ -1695,7 +1706,7 @@ impl Battle {
                 // The foundation and type row still exist here. Selling,
                 // capturing and packing up never enter the lethal-hit path.
                 self.admit_combat_loss(ui);
-                self.record_crew_site(ui, demolition);
+                self.record_crew_site(ui, cause == LossCause::Demolition);
                 self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }
             _ => {}

@@ -20,8 +20,9 @@
 //! from combat collect; `warhead_hit` also routes `mind_control` there.
 
 use super::super::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order,
+    Battle, CrashPayload, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order,
 };
+use crate::combat::debris::Blast;
 
 /// Compact special-effect flags for one weapon slot (no string names on the hot path).
 /// Aligns with match `WarheadProfile` gates plus psychedelic (berserk).
@@ -132,27 +133,7 @@ impl Default for CombatDamage {
     }
 }
 
-/// Fuse / death splash profile for planted charges (CellSpread + PercentAtMax).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IvanDetonation {
-    pub verses: [i32; 11],
-    pub spread_256: u16,
-    pub edge_1000: u16,
-}
-
-impl Default for IvanDetonation {
-    fn default() -> Self {
-        // CellSpread 1.5 → 384/256; PercentAtMax 0.25 → 250.
-        Self {
-            verses: [1000; 11],
-            spread_256: 384,
-            edge_1000: 250,
-        }
-    }
-}
-
 /// Sparse weapon-slot bindings + combat-damage table. Empty vecs allocate nothing.
-#[derive(Default)]
 pub(super) struct Warheads {
     /// Sorted by unit id; each row holds primary / secondary effects.
     bindings: alloc::vec::Vec<BoundEffects>,
@@ -160,9 +141,29 @@ pub(super) struct Warheads {
     /// Optional verses for mind-control overload (C4 warhead stand-in). Empty = raw table damage.
     pub(super) overload_verses: [i32; 11],
     pub(super) overload_verses_set: bool,
-    /// Splash knobs for fuse / death explosions (readable from chase / status).
-    pub(crate) ivan_detonate: IvanDetonation,
-    pub(crate) ivan_detonate_set: bool,
+    /// Explosion of an attached charge. Its damage is `combat.ivan_damage`.
+    charge: CrashPayload,
+}
+
+impl Default for Warheads {
+    fn default() -> Self {
+        Self {
+            bindings: alloc::vec::Vec::new(),
+            combat: CombatDamage::default(),
+            overload_verses: [0; 11],
+            overload_verses_set: false,
+            charge: CrashPayload {
+                blast: Blast {
+                    verses: [1000; 11],
+                    spread_256: 384,
+                    edge_1000: 250,
+                    affects_allies: true,
+                    ..Blast::default()
+                },
+                ..CrashPayload::default()
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -191,21 +192,14 @@ impl Battle {
         self.control.overload_verses = if any { Some(verses) } else { None };
     }
 
-    pub(in crate::battle) fn charge_profile(&self) -> IvanDetonation {
-        self.control.warheads.ivan_detonate
+    pub(in crate::battle) fn charge_payload(&self) -> &CrashPayload {
+        &self.control.warheads.charge
     }
 
-    /// Bind splash verses / CellSpread / PercentAtMax for planted-charge explosions.
-    /// `verses[armor]` are millipercent (1000 = 100%). All-zero verses keep 100% scaling.
-    /// `spread_256 == 0` damages only the charged unit.
-    pub fn set_ivan_detonation(&mut self, verses: [i32; 11], spread_256: u16, edge_1000: u16) {
-        let any = verses.iter().any(|&v| v != 0);
-        self.control.warheads.ivan_detonate = IvanDetonation {
-            verses: if any { verses } else { [1000; 11] },
-            spread_256,
-            edge_1000: edge_1000.min(1000),
-        };
-        self.control.warheads.ivan_detonate_set = any || spread_256 > 0 || edge_1000 > 0;
+    /// Bind the global charge warhead: its blast, special effects and artwork.
+    /// Without CellSpread only the carrier of the charge is hurt.
+    pub fn set_charge_payload(&mut self, payload: CrashPayload) {
+        self.control.warheads.charge = payload;
     }
 
     /// Bind special warhead flags on a living unit's primary (`slot == 0`) or secondary (`1`).

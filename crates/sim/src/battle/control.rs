@@ -9,7 +9,7 @@ pub(super) mod warheads;
 #[path = "status.rs"]
 pub(super) mod status;
 
-pub use warheads::{CombatDamage, IvanDetonation, WarheadEffects, WarheadHitResult};
+pub use warheads::{CombatDamage, WarheadEffects, WarheadHitResult};
 
 use alloc::vec::Vec;
 
@@ -473,6 +473,7 @@ impl Battle {
                     // Lethal overload: release victims this tick before continuing.
                     self.release_owner_links(owner);
                     self.control.overload.remove(i);
+                    self.combat_fell(ai, 0);
                     continue;
                 }
             }
