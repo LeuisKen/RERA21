@@ -625,7 +625,11 @@ impl Battle {
         {
             // A hovering gunner can strafe sideways. Sample the target from
             // the current position without steering the flight or fire gate.
-            if let Order::Attack { target } | Order::Guard { target } = agent.order
+            let contact = match agent.order {
+                Order::Attack { target } | Order::Guard { target } => Some(target),
+                _ => self.arrival_fire_target(i),
+            };
+            if let Some(target) = contact
                 && self.units[i].hp > 0
                 && let Some(ti) = self.index_of(target)
                 && self.units[ti].hp > 0
@@ -931,6 +935,7 @@ impl Battle {
             {
                 continue;
             }
+            let arrival = self.arrival_fire_target(ui);
             let (x, y, target_index) = if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
                 if !self.in_ground_range(ui, x, y)
                     || self.ground_weapon(ui, x, y).is_some_and(|(slot,_)|
@@ -942,6 +947,10 @@ impl Battle {
             } else {
                 let target = match self.agents[ui].order {
                     Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
+                    Order::Move { .. } => {
+                        let Some(id) = arrival else { continue };
+                        id
+                    }
                     _ => continue,
                 };
                 let Some(ti) = self.index_of(target) else {
@@ -1012,7 +1021,9 @@ impl Battle {
             let grounded = self.units[ui].kind == super::KIND_INFANTRY
                 && self.agents[ui].motion.jet != 0
                 && self.agents[ui].motion.air_height == 0;
-            if step32 == 0 || grounded {
+            // The firing action faces its own contact. The approach keeps
+            // steering independently toward the reserved subcell.
+            if step32 == 0 || grounded || arrival.is_some() {
                 if let Some(b) = self.agents[ui].body.as_mut() {
                     b.yaw32 = desired;
                     b.desired_yaw32 = desired;

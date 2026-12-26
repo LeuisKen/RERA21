@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use super::jumpjet::FlightContact;
 use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, turret};
 
 /// The navigation order is independent of the active mission. A command
@@ -560,6 +561,7 @@ impl Battle {
                 self.agents[ui].scan.visit = self.tick.saturating_add(1);
             }
             self.agents[ui].maneuver = Maneuver::None;
+            self.agents[ui].scan.flight = FlightContact::None;
             self.agents[ui].motion.end_run();
             self.agents[ui].motion.flags &= !super::motion::loco::FLAG_STEP_PENDING;
             turret::cancel_body_turning(&mut self.agents[ui].body);
@@ -652,6 +654,9 @@ impl Battle {
             if pending {
                 self.visit_mobile_mission(ui, explored);
             }
+            if self.agents[ui].motion.jet != 0 && self.visit_flight_contact(ui) {
+                continue;
+            }
             match self.agents[ui].maneuver {
                 Maneuver::None => {}
                 Maneuver::ChargeApproach { target }
@@ -704,6 +709,36 @@ impl Battle {
                 let _ = self.update_air_ground(id);
             }
         }
+    }
+
+    /// The active Move owns the entire physical leg. An attack request
+    /// cannot replace it while the locomotor is still approaching its spot.
+    fn visit_flight_contact(&mut self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        let advance = matches!(a.maneuver, Maneuver::Advance { .. });
+        let previous = a.scan.flight;
+        let moving = matches!(a.order, Order::Move { .. }) && self.infantry_flight_leg(ui);
+        if !moving || (!advance && a.maneuver != Maneuver::None) {
+            self.agents[ui].scan.flight = FlightContact::None;
+            return false;
+        }
+        let unit = self.units[ui];
+        let arriving = matches!(a.order, Order::Move { x, y } if (x, y) == (unit.x, unit.y));
+        if !(advance || arriving) || a.sleeping || a.hunting || a.worker
+            || self.guard_unavailable(ui) || (!advance && a.no_passive && !self.is_berserk(unit.id))
+        {
+            self.agents[ui].scan.flight = FlightContact::None;
+            return true;
+        }
+        let target = previous.target().filter(|&id| self.maneuver_target_valid(ui, id))
+            .or_else(|| self.pick_maneuver_target(ui));
+        self.agents[ui].scan.flight = match target {
+            Some(id) if advance => FlightContact::Queued(id),
+            Some(id) => FlightContact::Approach(id),
+            None if advance => previous.lost(),
+            None => FlightContact::None,
+        };
+        true
     }
 
     fn update_advance(&mut self, ui: usize, dest_x: i32, dest_y: i32) {

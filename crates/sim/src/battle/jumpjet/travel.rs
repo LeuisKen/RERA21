@@ -127,29 +127,11 @@ impl Battle {
 
     pub(super) fn prepare_rotor_turn(&mut self, ui: usize, profile: JumpjetProfile) -> bool {
         let unit = self.units[ui];
-        let a = &mut self.agents[ui];
+        let a = &self.agents[ui];
         let Some(body) = a.body else {
-            a.motion.jet_leg.turn = None;
+            self.agents[ui].motion.jet_leg.turn = None;
             return false;
         };
-        // Attack-move temporarily guards a target. The reserved destination
-        // spot is not the current position. Keep the leg for the next Move.
-        if unit.kind == KIND_INFANTRY
-            && profile.balloon_hover
-            && !body.scripted
-            && matches!(a.order, Order::Guard { .. })
-            && matches!(
-                a.maneuver,
-                crate::battle::maneuvers::Maneuver::Advance { .. }
-            )
-            && let Some(turn) = &mut a.motion.jet_leg.turn
-        {
-            turn.delta = (0, 0);
-            a.motion.jet_leg.velocity = 0;
-            a.motion.pace = 0;
-            return false;
-        }
-        let a = &self.agents[ui];
         if unit.kind == KIND_INFANTRY
             || profile.speed == 0
             || body.step32 == 0
@@ -384,15 +366,19 @@ impl Battle {
         }
         if arrived {
             let moving = matches!(self.agents[ui].order, Order::Move { .. });
-            if moving {
-                self.agents[ui].order = Order::Idle;
-                self.agents[ui].path_outside = false;
-                self.clear_maneuver(ui);
-            }
             if unit.kind == KIND_INFANTRY {
                 self.agents[ui].motion.jet_leg.turn = None;
             } else {
                 self.agents[ui].motion.jet_leg = FlightLeg::default();
+            }
+            if moving {
+                // Revalidate from the settled subcell. A lost attack has no
+                // chase destination and the saved Move has already arrived.
+                let target = self.agents[ui].scan.flight.target()
+                    .filter(|&id| self.maneuver_target_valid(ui, id));
+                self.agents[ui].order = target.map_or(Order::Idle, |target| Order::Guard { target });
+                self.agents[ui].path_outside = false;
+                self.clear_maneuver(ui);
             }
             self.agents[ui].motion.pace = 0;
         } else {
@@ -617,144 +603,210 @@ mod script_flights {
 #[cfg(test)]
 mod hover_tests {
     use super::*;
-    use crate::battle::{SIDE_PLAYER, Unit, maneuvers::Maneuver};
+    use crate::battle::{
+        SIDE_ENEMY, SIDE_PLAYER, TARGETS_GROUND, Unit, UnitSpec, jumpjet::FlightContact,
+        maneuvers::Maneuver,
+    };
     use alloc::vec;
 
-    #[test]
-    fn attack_move_pauses_at_contact_and_resumes_without_a_subcell_jump() {
-        let jet = Unit {
-            id: 1,
-            side: SIDE_PLAYER,
-            kind: KIND_INFANTRY,
-            x: 5,
-            y: 5,
-            hp: 125,
-        };
-        let enemy = Unit {
-            id: 2,
-            side: crate::battle::SIDE_ENEMY,
-            x: 4,
-            y: 0,
-            ..jet
-        };
-        let mut b = Battle::new(10, 10, vec![jet, enemy], vec![false; 100]);
-        let profile = JumpjetProfile {
-            balloon_hover: true,
-            ..super::super::tests::craft()
-        };
-        assert!(b.configure_jumpjet(1, profile));
-        assert!(b.configure_body_turn(1, 4));
-        assert!(b.set_mobility(1, MOBILITY_FLY));
-        let a = &mut b.agents[0];
-        a.motion.air_height = profile.height;
-        a.maneuver = Maneuver::Advance { x: 4, y: 3 };
-        a.order = Order::Move { x: 4, y: 3 };
-        assert!(b.prepare_hover_move(0, profile));
-        let leg = &mut b.agents[0].motion.jet_leg;
-        leg.to_spot = 3;
-        let offset = (-53, -87);
-        leg.turn.as_mut().unwrap().offset = offset;
-        leg.turn.as_mut().unwrap().delta = (-16, -21);
-        leg.velocity = 26;
-        b.agents[0].order = Order::Guard { target: 2 };
-        for _ in 0..3 {
-            assert!(b.advance_jumpjet(0));
-            assert!(!b.advance_rotor_move(0));
-            assert_eq!(b.jumpjet_samples(0), Some([offset; 2]));
-        }
-        assert!(!b.agents[0].motion.jet_leg.infantry_in_motion());
-        b.agents[0].order = Order::Move { x: 4, y: 3 };
-        assert!(b.advance_jumpjet(0));
-        assert_eq!(b.jumpjet_samples(0).unwrap()[0], offset);
-        assert!(b.advance_rotor_move(0));
-        assert_ne!(b.jumpjet_samples(0).unwrap()[0], offset);
-        b.stop(&[1]);
-        b.advance_jumpjet(0);
-        assert!(b.agents[0].motion.jet_leg.turn.is_none());
-    }
+    const ROW: i32 = 3;
+    const NEAR: i32 = 13;
+    const FAR: i32 = 19;
 
-    #[test]
-    fn player_attack_move_holds_at_contact_then_flies_to_the_original_goal() {
-        use crate::battle::{SIDE_ENEMY, UnitSpec};
-        let jet = Unit {
+    fn flight(advance: bool, destination: i32) -> Battle {
+        let flyer = Unit {
             id: 1,
             side: SIDE_PLAYER,
             kind: KIND_INFANTRY,
-            x: 1,
-            y: 2,
+            x: 2,
+            y: ROW,
             hp: 125,
         };
-        let target = Unit {
-            id: 2,
-            side: SIDE_ENEMY,
-            x: 6,
-            hp: 40,
-            ..jet
-        };
-        let mut b = Battle::new(14, 5, vec![jet, target], vec![false; 70]);
+        let target = Unit { id: 2, side: SIDE_ENEMY, x: 11, ..flyer };
+        let mut b = Battle::new(23, 7, vec![flyer, target], vec![false; 23 * 7]);
         b.set_campaign(true);
+        b.seed_scenario(3);
         let gun = UnitSpec {
-            max_hp: jet.hp,
-            targets: 1,
-            range_256: 2 * 256,
-            damage: 20,
-            rof: 5,
-            speed: 4,
+            max_hp: flyer.hp,
+            targets: TARGETS_GROUND,
+            range_256: 5 * CELL,
+            damage: 25,
+            rof: 30,
+            speed: 9,
             armor: 0,
             verses: [1000; 11],
             secondary: None,
         };
         assert!(b.configure(1, gun));
-        assert!(b.configure(
-            2,
-            UnitSpec {
-                max_hp: target.hp,
-                speed: 0,
-                targets: 0,
-                damage: 0,
-                ..gun
-            }
-        ));
+        assert!(b.configure(2, UnitSpec { speed: 0, targets: 0, damage: 0, ..gun }));
+        b.scenario_sleep(&[2]);
+        let profile = JumpjetProfile {
+            balloon_hover: true,
+            climb: 20,
+            ..super::super::tests::craft()
+        };
         assert!(b.configure_motion(1, 100));
-        assert!(b.configure_body_turn(1, 4));
-        assert!(b.configure_jumpjet(
-            1,
-            JumpjetProfile {
-                balloon_hover: true,
-                ..super::super::tests::craft()
-            }
-        ));
+        assert!(b.configure_body_turn(1, profile.turn_rate * 45));
+        assert!(b.configure_jumpjet(1, profile));
+        assert!(b.seed_jumpjet_spot(1, 2));
+        let accepted = if advance {
+            b.order_attack_move(&[1], destination, ROW, false)
+        } else {
+            b.order_move(&[1], destination, ROW, false)
+        };
+        assert_eq!(accepted, 1);
+        b
+    }
 
-        assert_eq!(b.order_attack_move(&[1], 11, 2, false), 1);
-        let mut held_ticks = 0;
-        let mut fired = false;
-        let mut resumed = false;
+    fn contact() -> Battle {
+        let mut b = flight(true, FAR);
         for _ in 0..300 {
-            let before = b.jumpjet_samples(0).map(|s| s[0]);
-            let spot = b.agents[0].motion.jet_leg.to_spot;
-            let cell = (b.units[0].x, b.units[0].y);
             b.tick();
-            let unit = b.units[0];
-            let a = &b.agents[0];
-            fired |= b.shots().iter().any(|s| s.from == 1 && s.to == 2);
-            if matches!(a.order, Order::Guard { target: 2 }) {
-                let offset = before.expect("contact during flight");
-                assert_eq!((unit.x, unit.y), cell);
-                assert_ne!(spot, 0);
-                assert_eq!(a.motion.jet_leg.to_spot, spot);
-                held_ticks += 1;
-                assert_eq!(b.jumpjet_samples(0), Some([offset; 2]));
-            }
-            if held_ticks > 0 && matches!(a.order, Order::Move { x: 11, y: 2 }) {
-                resumed = true;
-            }
-            if (unit.x, unit.y) == (11, 2) && a.maneuver == Maneuver::None {
-                break;
+            if b.agents[0].scan.flight == FlightContact::Queued(2) {
+                assert_eq!(b.agents[0].order, Order::Move { x: FAR, y: ROW });
+                assert!(b.agents[0].motion.jet_leg.turn.is_some());
+                return b;
             }
         }
-        assert!(held_ticks > 1 && fired && resumed);
-        assert!(!b.units.iter().any(|u| u.id == 2 && u.hp > 0));
-        assert_eq!((b.units[0].x, b.units[0].y), (11, 2));
-        assert_eq!(b.agents[0].maneuver, Maneuver::None);
+        panic!("enemy was never acquired on the active leg");
+    }
+
+    #[test]
+    fn attack_move_flies_past_a_contact_on_the_same_route_as_move() {
+        let mut advance = flight(true, FAR);
+        let mut plain = flight(false, FAR);
+        let mut queued = false;
+        let mut lost = false;
+        let mut settling = false;
+        for _ in 0..320 {
+            advance.tick();
+            plain.tick();
+            let a = &advance.agents[0];
+            let u = advance.units[0];
+            assert_eq!((u.x, u.y), (plain.units[0].x, plain.units[0].y));
+            assert_eq!(advance.jumpjet_samples(0), plain.jumpjet_samples(0));
+            assert_eq!(advance.air_height(1), plain.air_height(1));
+            assert_eq!(a.motion.jet_leg.velocity, plain.agents[0].motion.jet_leg.velocity);
+            assert_eq!(plain.agents[0].scan.flight, FlightContact::None);
+            assert_eq!(advance.units[1].hp, 125);
+            assert_eq!(plain.units[1].hp, 125);
+            assert!(advance.shots().is_empty() && plain.shots().is_empty());
+            assert_eq!(advance.order_bank.pending_total(), 0);
+            if a.order == Order::Idle {
+                assert_eq!((u.x, u.y), (FAR, ROW));
+                assert_eq!(a.maneuver, Maneuver::None);
+                assert_eq!(a.scan.flight, FlightContact::None);
+                assert!(a.motion.jet_leg.turn.is_none());
+                assert!(queued && lost && settling);
+                return;
+            }
+            assert_eq!(a.order, Order::Move { x: FAR, y: ROW });
+            assert_eq!(a.maneuver, Maneuver::Advance { x: FAR, y: ROW });
+            queued |= a.scan.flight == FlightContact::Queued(2);
+            lost |= queued && a.scan.flight == FlightContact::Lost;
+            settling |= (u.x, u.y) == (FAR, ROW) && a.motion.jet_leg.turn.is_some();
+        }
+        panic!("flight did not reach the reserved spot");
+    }
+
+    #[test]
+    fn both_commands_can_fire_at_a_near_destination_after_braking() {
+        for advance in [false, true] {
+            let mut b = flight(advance, NEAR);
+            let mut tracked = false;
+            let mut fired = false;
+            for _ in 0..320 {
+                b.tick();
+                let a = &b.agents[0];
+                if a.scan.flight.target() == Some(2) {
+                    tracked = true;
+                    assert_eq!(a.order, Order::Move { x: NEAR, y: ROW });
+                    if !advance {
+                        assert_eq!((b.units[0].x, b.units[0].y), (NEAR, ROW));
+                    }
+                }
+                if b.shots().iter().any(|s| s.from == 1 && s.to == 2) {
+                    assert!(!a.motion.jet_leg.infantry_in_motion());
+                    assert_eq!((b.units[0].x, b.units[0].y), (NEAR, ROW));
+                    fired = true;
+                }
+                if fired && a.motion.jet_leg.turn.is_none() {
+                    assert_eq!(a.maneuver, Maneuver::None);
+                    assert_eq!(a.scan.flight, FlightContact::None);
+                    assert_eq!(a.order, Order::Guard { target: 2 });
+                    break;
+                }
+            }
+            assert!(tracked && fired);
+            assert!(b.units[1].hp < 125);
+        }
+    }
+
+    #[test]
+    fn an_expired_target_does_not_clear_or_redraw_the_flight_leg() {
+        let mut b = contact();
+        let spot = b.agents[0].motion.jet_leg.to_spot;
+        assert_eq!(b.scenario_teleport(&[2], 0, 0), vec![2]);
+        b.tick();
+        assert_eq!(b.agents[0].scan.flight, FlightContact::Lost);
+        let rng = b.scenario_rng.clone();
+        let profile = b.jet_profile(0);
+        assert!(b.prepare_hover_move(0, profile));
+        assert_eq!(b.scenario_rng, rng);
+        assert_eq!(b.agents[0].motion.jet_leg.to_spot, spot);
+        assert_eq!(b.scenario_teleport(&[2], 10, ROW), vec![2]);
+        b.tick();
+        assert_eq!(b.agents[0].scan.flight, FlightContact::Queued(2));
+        assert_eq!(b.agents[0].order, Order::Move { x: FAR, y: ROW });
+        assert!(b.shots().is_empty());
+    }
+
+    #[test]
+    fn stop_and_new_orders_discard_the_queued_contact() {
+        for stop in [false, true] {
+            let mut b = contact();
+            let queued_stamp = b.sync_stamp();
+            b.agents[0].scan.flight = FlightContact::Lost;
+            assert_ne!(b.sync_stamp(), queued_stamp);
+            b.agents[0].scan.flight = FlightContact::Queued(2);
+            assert_eq!(b.order_move(&[1], -1, ROW, false), 0);
+            assert_eq!(b.agents[0].scan.flight, FlightContact::Queued(2));
+            if stop {
+                assert_eq!(b.order_stop(&[1]), 1);
+                assert_eq!(b.agents[0].order, Order::Idle);
+            } else {
+                let at = b.jumpjet_samples(0).unwrap()[0];
+                assert_eq!(b.order_move(&[1], 3, ROW, false), 1);
+                assert_eq!(b.jumpjet_samples(0).unwrap()[0], at);
+            }
+            assert_eq!(b.agents[0].scan.flight, FlightContact::None);
+            assert_eq!(b.agents[0].maneuver, Maneuver::None);
+            assert_eq!(b.scenario_teleport(&[2], 0, 0), vec![2]);
+            for _ in 0..20 {
+                b.tick();
+                assert_ne!(b.agents[0].order, Order::Move { x: FAR, y: ROW });
+                assert_eq!(b.agents[0].scan.flight, FlightContact::None);
+                assert!(b.shots().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn firing_action_needs_the_approach_speed_and_full_windup() {
+        let mut b = contact();
+        let profile = b.jet_profile(0);
+        assert_eq!(b.arrival_fire_target(0), None);
+        b.agents[0].motion.jet_leg.velocity = profile.speed / 10 + 1;
+        assert!(!b.flight_infantry_ready(0, 2, (0, 0)));
+        assert_eq!(b.infantry_fire_stage(1), None);
+        b.agents[0].motion.jet_leg.velocity = profile.speed / 10;
+        assert_eq!(b.arrival_fire_target(0), None);
+        assert!(!b.flight_infantry_ready(0, 2, (0, 0)));
+        assert_eq!(b.infantry_fire_stage(1), Some(0));
+        let due = b.tick + u32::from(profile.ground_fire_up);
+        while b.tick < due {
+            b.tick += 1;
+            assert_eq!(b.flight_infantry_ready(0, 2, (2, due)), b.tick == due);
+        }
     }
 }

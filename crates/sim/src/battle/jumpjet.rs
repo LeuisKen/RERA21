@@ -101,6 +101,34 @@ enum LandingVisit {
     Hold,
 }
 
+/// A moving infantryman may track a weapon contact before the flight
+/// controller can hand over navigation. Losing that contact leaves a
+/// queued attack awaiting a replacement until the end of the leg.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FlightContact {
+    #[default]
+    None,
+    Approach(u32),
+    Queued(u32),
+    Lost,
+}
+
+impl FlightContact {
+    pub(super) fn target(self) -> Option<u32> {
+        match self {
+            Self::Approach(id) | Self::Queued(id) => Some(id),
+            Self::None | Self::Lost => None,
+        }
+    }
+
+    pub(super) fn lost(self) -> Self {
+        match self {
+            Self::Queued(_) | Self::Lost => Self::Lost,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Current progress toward a reserved cell. Advance once per simulation
 /// step. Rendering samples a copy so drawing cannot advance the craft.
 #[derive(Clone, Copy, Debug, Default)]
@@ -481,6 +509,29 @@ impl Battle {
             profile.balloon_hover || profile.deploy_to_land
                 || (a.mobility != MOBILITY_FLY && a.motion.air_height == 0 && a.move_cooldown == 0)
         })
+    }
+
+    pub(super) fn infantry_flight_leg(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.motion.jet != 0
+            && self.units[i].kind == KIND_INFANTRY
+            && a.motion.jet_leg.turn.is_some()
+            && !a.path_outside
+            && a.body.is_some_and(|body| !body.scripted)
+            && self.jet_profile(i).balloon_hover
+    }
+
+    /// On the final approach the gun can act independently of navigation.
+    /// A blocked leg or a slow climb short of the destination is still transit.
+    pub(super) fn arrival_fire_target(&self, i: usize) -> Option<u32> {
+        let a = &self.agents[i];
+        let target = a.scan.flight.target()?;
+        let Order::Move { x, y } = a.order else { return None };
+        let unit = self.units[i];
+        ((unit.x, unit.y) == (x, y)
+            && self.infantry_flight_leg(i)
+            && !a.motion.jet_leg.infantry_in_motion())
+            .then_some(target)
     }
 
     pub(super) fn jumpjet_in_motion(&self, i: usize) -> bool {

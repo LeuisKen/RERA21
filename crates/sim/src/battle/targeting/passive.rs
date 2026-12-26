@@ -1,6 +1,7 @@
 //! Passive target searches, guard mission visits, and weapon readiness use
 //! separate simulation clocks. None of these timers rate-limit player orders.
 use super::super::{Battle, KIND_BASE, Order, chebyshev};
+use super::super::jumpjet::FlightContact;
 use crate::time::scenario::ScenarioRng;
 
 const INITIAL_DELAY: u32 = 45;
@@ -51,6 +52,7 @@ pub(in crate::battle) struct PassiveScan {
     pub(super) next: u32,
     pub(in crate::battle) visit: u32,
     pending: u32,
+    pub(in crate::battle) flight: FlightContact,
     /// A weapon contact never takes the place of a navigation order.
     opportunity: u32,
     /// A committed foot Attack owns the visit timer even after losing its target.
@@ -74,6 +76,7 @@ impl PassiveScan {
             next: first.saturating_add(INITIAL_DELAY),
             visit: first,
             pending: 0,
+            flight: FlightContact::None,
             opportunity: 0,
             foot_attack: FootAttack::Inactive,
             drive_response: false,
@@ -102,6 +105,7 @@ impl PassiveScan {
             self.foot_attack = FootAttack::Inactive;
         }
         self.pending = 0;
+        self.flight = FlightContact::None;
         self.opportunity = 0;
         self.drive_response = false;
         self.fire_at = 0;
@@ -151,6 +155,10 @@ impl Battle {
             state.word(scan.next);
             state.word(scan.visit);
             state.word(scan.pending);
+            if scan.flight != FlightContact::None {
+                state.word(u32::from(matches!(scan.flight, FlightContact::Approach(_))));
+                state.optional(scan.flight.target());
+            }
             state.word(scan.opportunity);
             state.word(scan.foot_attack as u32);
             state.word(u32::from(scan.drive_response));
@@ -719,6 +727,9 @@ impl Battle {
 
     pub(in crate::battle) fn weapon_order(&self, ui: usize) -> Order {
         let a = &self.agents[ui];
+        if let Some(target) = self.arrival_fire_target(ui) {
+            return Order::Guard { target };
+        }
         match a.order {
             Order::Idle | Order::Move { .. } if a.opportunity_fire && a.scan.opportunity != 0 =>
                 Order::Guard { target: a.scan.opportunity },
@@ -727,6 +738,11 @@ impl Battle {
     }
 
     pub(in crate::battle) fn release_weapon_contact(&mut self, ui: usize) {
+        if self.arrival_fire_target(ui).is_some() {
+            let scan = &mut self.agents[ui].scan;
+            scan.flight = scan.flight.lost();
+            return;
+        }
         let a = &mut self.agents[ui];
         if a.scan.opportunity != 0 && matches!(a.order, Order::Idle | Order::Move { .. }) {
             a.scan.opportunity = 0;
