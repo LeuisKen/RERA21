@@ -1,6 +1,6 @@
 //! Waterlines belong to the renderer. A first visible draw records the
 //! composite hull extent; subsequent draws can pitch and move below it.
-use super::{Art, BattleSession, Canvas, FrameLight, HashMap, Library};
+use super::{Art, Canvas, HashMap, Library, View};
 use crate::art::{Incline, KIND_VEHICLE, SpritePose};
 use crate::motion::{map_facing_from_yaw32, project_leptons};
 use crate::scene::{unit_near_view, world_to_screen};
@@ -49,13 +49,13 @@ impl Art {
         &mut self,
         c: &mut Canvas,
         lib: &Library,
-        session: Option<&BattleSession>,
-        cam: (i32, i32),
-        light: FrameLight<'_>,
+        view: &View<'_>,
         scene: &mut crate::canvas::depth::Walls,
     ) {
         self.effects.waterlines.begin_frame();
-        let Some((session, oldest)) = session.and_then(|s| Some((s, s.oldest_sinking_tick()?)))
+        let Some((session, oldest)) = view
+            .session
+            .and_then(|s| Some((s, s.oldest_sinking_tick()?)))
         else {
             self.effects.waterlines.rows.clear();
             return;
@@ -65,7 +65,7 @@ impl Art {
         for (body, tid) in session.visible_sinking() {
             let [x, y, z] = body.position;
             let world = project_leptons(x.into(), y.into(), z.into());
-            let at = world_to_screen(cam, world);
+            let at = view.on_canvas(world);
             if !unit_near_view(at.0, at.1) {
                 continue;
             }
@@ -126,7 +126,7 @@ impl Art {
                 (at.0 + ox, at.1 + oy),
                 (at.1 + bottom, line),
                 lift,
-                light.falling_vehicle(cell, false),
+                view.light.falling_vehicle(cell, false),
             );
         }
         self.effects.waterlines = lines;

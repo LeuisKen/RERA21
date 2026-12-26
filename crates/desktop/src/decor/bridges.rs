@@ -224,7 +224,7 @@ struct Deck<'a> {
     y: i32,
     depth: i32,
     lift: i32,
-    gain: Option<[u32; 3]>,
+    gain: [u32; 3],
 }
 
 /// A vertical composite advances one depth unit per three rows down the
@@ -275,7 +275,7 @@ impl<'a> Decks<'a> {
         y: i32,
         ground_y: i32,
         level: u8,
-        gain: Option<[u32; 3]>,
+        gain: [u32; 3],
     ) {
         self.pending.push(Deck {
             body,
@@ -407,10 +407,7 @@ impl<'a> Decks<'a> {
                 let (x, y) = ((x - deck.x) as usize, (y - deck.y) as usize);
                 covered |= x < img.w && y < img.h && img.pixels[(y * img.w + x) * 4 + 3] != 0;
             }
-            match deck.gain {
-                Some(gain) => c.blit_gain(img, deck.x, deck.y, gain),
-                None => c.blit(img, deck.x, deck.y),
-            }
+            c.blit_gain(img, deck.x, deck.y, deck.gain);
         }
         covered
     }
@@ -528,7 +525,7 @@ mod tests {
         let mut canvas = Canvas::new();
         for paint_first in [false, true] {
             let mut decks = Decks::default();
-            decks.push(&bridge, 0, 68, 128, 4, None);
+            decks.push(&bridge, 0, 68, 128, 4, [4096; 3]);
             if paint_first {
                 decks.paint_before(&mut canvas, i32::MAX, None);
             }
@@ -552,8 +549,8 @@ mod tests {
         let body = Image::new(2, 1, vec![40, 90, 140, 255, 0, 0, 0, 0]);
         let mut c = Canvas::new();
         let mut decks = Decks::default();
-        decks.push(&body, 4, 0, 90, 4, None);
-        decks.push(&body, 0, 0, 40, 4, None);
+        decks.push(&body, 4, 0, 90, 4, [4096; 3]);
+        decks.push(&body, 0, 0, 40, 4, [4096; 3]);
         decks.sort();
         c.clear([10, 20, 30, 255]);
         assert!(!decks.paint_before(&mut c, 80, Some((1, 0))));
@@ -569,7 +566,7 @@ mod tests {
         body.pixels[4 * 4 + 3] = 0;
         let mut decks = Decks::default();
         // Four levels up, that is 60 pixels.
-        decks.push(&body, 10, 20, 90, 4, None);
+        decks.push(&body, 10, 20, 90, 4, [4096; 3]);
         let covered = |decks: &Decks<'_>, row, first, lift| {
             let mut hidden = [false; 6];
             decks.cover_plane(row, first, lift, &mut hidden);

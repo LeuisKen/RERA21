@@ -416,13 +416,13 @@ mod tests {
         let mut moving = apron;
         moving.model_bottom = Some(3);
         let mut low = Cow::Borrowed(&moving);
-        walls.clip(&mut low, (125, 32), 32, 0, || 0);
+        walls.clip(&mut low, (125, 32), 32, || 0);
         assert_eq!(
             [low.pixels[3], low.pixels[15], low.pixels[23]],
             [0, 255, 255]
         );
         let mut high = Cow::Borrowed(&moving);
-        walls.clip(&mut high, (125, 32), 32, 0, || 15);
+        walls.clip(&mut high, (125, 32), 32, || 15);
         assert!(matches!(high, Cow::Borrowed(_)));
     }
 

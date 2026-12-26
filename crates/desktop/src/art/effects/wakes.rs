@@ -1,5 +1,5 @@
 //! Surface trails stay at the water position sampled on the movement step.
-use super::{Art, Canvas, Clip, FrameLight, Library, Rc, Terrain, paint_frame};
+use super::{Art, Canvas, Clip, Library, Rc, View, paint_frame};
 use rera21_match::battle::WakeSample;
 use std::borrow::Cow;
 
@@ -71,34 +71,25 @@ impl Art {
     pub(crate) fn paint_wakes(
         &mut self,
         c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        tick: u32,
-        light: FrameLight<'_>,
-        (walls, scroll): (&crate::canvas::depth::Walls, i32),
+        view: &View<'_>,
+        walls: &crate::canvas::depth::Walls,
     ) {
         let fx = &mut self.effects;
         for sample in &fx.wakes.live {
             let Some(clip) = fx.wakes.lookup(sample) else {
                 continue;
             };
-            let Some(age) = tick.checked_sub(sample.tick) else {
+            let Some(age) = view.tick.checked_sub(sample.tick) else {
                 continue;
             };
             let Some(frame) = clip.index(age, false) else {
                 continue;
             };
-            let (x, y) = project(sample.position);
+            let at = view.on_canvas(project(sample.position));
             let [wx, wy, z] = sample.position;
             let cx = wx.saturating_add(128).div_euclid(256);
             let cy = wy.saturating_add(128).div_euclid(256);
-            let cell = (cx, cy, land.z_at(cx, cy));
-            let gain = if clip.full_light {
-                4096
-            } else {
-                light.animation_gain(cell)
-            };
-            let at = (556 + x - cam.0, 480 + y - cam.1);
+            let gain = clip.gain(view, view.ground(cx, cy));
             let lift = crate::motion::height_pixels(z.into());
             paint_frame(
                 &mut fx.drawn,
@@ -110,9 +101,9 @@ impl Art {
                     let mut shown = Cow::Borrowed(image);
                     // The wake lies on the water. A splash rises from it.
                     if sample.splash.is_none() {
-                        walls.clip_flat(&mut shown, (left, top), scroll, lift);
+                        walls.clip_flat(&mut shown, (left, top), lift);
                     } else {
-                        walls.clip_from(&mut shown, (left, top), at.1, scroll, || lift);
+                        walls.clip_from(&mut shown, (left, top), at.1, || lift);
                     }
                     c.blit_animation(&shown, left, top, gain);
                 },

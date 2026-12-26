@@ -1,7 +1,5 @@
 //! The impact, airborne sequence and landing share a single simulation clock.
-use super::{
-    Art, Canvas, Clip, CombatVisual, Drawn, FrameLight, Library, Rc, Terrain, paint_frame,
-};
+use super::{Art, Canvas, Clip, CombatVisual, Drawn, Library, Rc, Terrain, View, paint_frame};
 use crate::art::flight::{infantry_contact_shadow, shadow_index};
 use crate::art::{
     KIND_INFANTRY, Seq, TypeKind, clamp_seq, parse_seq, resolve_art_section, resolve_rules_image,
@@ -87,19 +85,16 @@ impl Loss {
         &mut self,
         canvas: &mut Canvas,
         drawn: &mut Option<Vec<Drawn>>,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
+        view: &View<'_>,
     ) -> bool {
-        let Some(age) = now.checked_sub(self.tick) else {
+        let Some(age) = view.tick.checked_sub(self.tick) else {
             return true;
         };
         let landing = self.flight.touchdown();
         if age >= landing && ((age - landing) / 3) as usize >= self.strips[2].frames {
             return false;
         }
-        let (x, y, yaw) = self.sample(land, cam, age, self.flight.height_at(age));
+        let (x, y, yaw) = self.sample(view.land, view.cam, age, self.flight.height_at(age));
         let frame = if age == 0 {
             self.initial
         } else {
@@ -116,8 +111,8 @@ impl Loss {
             (x, y),
             |image, left, top| {
                 let (cx, cy, deck) = self.cell;
-                let cell = (cx, cy, land.z_at(cx, cy).saturating_add(deck));
-                canvas.blit_gain(image, left, top, light.falling_infantry(cell));
+                let cell = (cx, cy, view.land.z_at(cx, cy).saturating_add(deck));
+                canvas.blit_gain(image, left, top, view.light.falling_infantry(cell));
             },
         );
         true

@@ -1,7 +1,7 @@
 //! Keep impact animations and their transient light on the same simulation
 //! timeline. Projection is deferred so moving the camera also moves the light.
 use super::{
-    Art, Canvas, Clip, CombatVisual, FrameLight, Image, Library, Rc, Terrain, falling, paint_at,
+    Art, Canvas, Clip, CombatVisual, Image, Library, Rc, Terrain, View, falling, paint_at,
 };
 use rera21_match::battle::{InfantryFall, ShotDto};
 use std::collections::HashMap;
@@ -239,47 +239,17 @@ impl Art {
         self.effects.bursts.airborne.retain(keep);
     }
 
-    pub(super) fn paint_ground_contacts(
-        &mut self,
-        canvas: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) {
-        self.paint_strikes(canvas, cam, now, light, false, Some(land));
+    pub(super) fn paint_ground_contacts(&mut self, canvas: &mut Canvas, view: &View<'_>) {
+        self.paint_strikes(canvas, view, false);
     }
 
-    #[cfg(test)]
-    pub(crate) fn paint_impacts(
-        &mut self,
-        canvas: &mut Canvas,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) {
-        self.paint_strikes(canvas, cam, now, light, false, None);
+    pub(crate) fn paint_air_impacts(&mut self, canvas: &mut Canvas, view: &View<'_>) {
+        self.paint_strikes(canvas, view, true);
     }
 
-    pub(crate) fn paint_air_impacts(
-        &mut self,
-        canvas: &mut Canvas,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) {
-        self.paint_strikes(canvas, cam, now, light, true, None);
-    }
-
-    fn paint_strikes(
-        &mut self,
-        canvas: &mut Canvas,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-        airborne: bool,
-        ground: Option<&Terrain>,
-    ) {
+    /// Paint the contacts of one layer. The victims on the ground belong to
+    /// the ground layer.
+    fn paint_strikes(&mut self, canvas: &mut Canvas, view: &View<'_>, airborne: bool) {
         let fx = &mut self.effects;
         let bursts = &mut fx.bursts;
         let (events, lights) = if airborne {
@@ -291,7 +261,7 @@ impl Art {
         // after damage, so a nested blast can precede its parent on screen.
         // Merge the two batches by actual animation creation on this layer.
         let order = |p: &super::Playing| (p.event.tick, p.animation_id);
-        if ground.is_some() {
+        if !airborne {
             if !events.is_sorted_by_key(Strike::order) {
                 events.sort_by_key(Strike::order);
             }
@@ -302,19 +272,18 @@ impl Art {
         let mut victims = fx.victims.iter().peekable();
         *lights = 0;
         events.retain(|event| {
-            if let Some(land) = ground {
+            if !airborne {
                 while let Some(p) = victims.next_if(|p| order(p) <= event.order()) {
-                    p.paint(canvas, &mut fx.drawn, land, cam, now, light);
+                    p.paint(canvas, &mut fx.drawn, view);
                 }
             }
-            let age = now.wrapping_sub(event.tick);
+            let age = view.tick.wrapping_sub(event.tick);
             let cel_age = if event.animation_id == 0 {
                 age
             } else {
                 event.animation_age
             };
-            let x = 556 + event.origin.0 - cam.0;
-            let y = 480 + event.origin.1 - cam.1;
+            let (x, y) = view.on_canvas(event.origin);
             let mut active = false;
             if let Some(clip) = &event.anim
                 && let Some(index) = clip.index(cel_age, false)
@@ -326,7 +295,7 @@ impl Art {
                     event.target,
                     index,
                     (x, y),
-                    Some((light, event.cell)),
+                    Some((view, event.cell)),
                 );
                 active = true;
             }
@@ -344,9 +313,9 @@ impl Art {
             }
             active
         });
-        if let Some(land) = ground {
+        if !airborne {
             for p in victims {
-                p.paint(canvas, &mut fx.drawn, land, cam, now, light);
+                p.paint(canvas, &mut fx.drawn, view);
             }
         }
     }
@@ -404,10 +373,11 @@ mod tests {
                 brightness: Some(25),
             });
         }
-        art.paint_impacts(&mut canvas, (0, 0), 9, Default::default());
+        let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![]);
+        art.paint_ground_contacts(&mut canvas, &View::unlit(&land, (0, 0), 9));
         assert_eq!(art.painted_impact_lights(), 128);
         assert_eq!(art.effects.bursts.gradients.len(), 1);
-        art.paint_impacts(&mut canvas, (9000, 9000), 10, Default::default());
+        art.paint_ground_contacts(&mut canvas, &View::unlit(&land, (9000, 9000), 10));
         assert_eq!(art.painted_impact_lights(), 0);
         assert_eq!(art.effects.bursts.events.len(), 128);
         art.expire_combat_effects(17);

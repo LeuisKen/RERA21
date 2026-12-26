@@ -511,6 +511,7 @@ fn hide_dark_ground(
 }
 
 impl Walls {
+    /// `scroll` is the row of the depth plane at the top of the canvas.
     pub(crate) fn begin_scene(&mut self, scroll: i32) {
         self.scroll = scroll;
     }
@@ -787,13 +788,12 @@ impl Walls {
         sprite: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
         pivot: i32,
-        scroll: i32,
         lift: impl FnOnce() -> i32,
     ) {
         let Some(bottom) = foot(sprite, y, pivot) else {
             return;
         };
-        self.clip_from(sprite, (x, y), bottom, scroll, lift);
+        self.clip_from(sprite, (x, y), bottom, lift);
     }
 
     /// The detached shadow of a body above the ground, drawn at the spot
@@ -804,18 +804,11 @@ impl Walls {
         shadow: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
         pivot: i32,
-        scroll: i32,
         lift: i32,
     ) {
         let bottom = foot(shadow, y, pivot).unwrap_or(y + shadow.h as i32);
-        let upright = Upright::new(bottom, lift, scroll);
-        self.cut(
-            shadow,
-            (x, y),
-            scroll,
-            || lift,
-            |row| Row::all(upright.at(row)),
-        );
+        let upright = Upright::new(bottom, lift, self.scroll);
+        self.cut(shadow, (x, y), || lift, |row| Row::all(upright.at(row)));
     }
 
     /// `bottom` is the screen row of the point that stands at height `lift`.
@@ -826,17 +819,15 @@ impl Walls {
         sprite: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
         bottom: i32,
-        scroll: i32,
         lift: impl FnOnce() -> i32,
     ) {
         let lift = std::cell::LazyCell::new(lift);
-        let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, scroll));
+        let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, self.scroll));
         // The attached shadow of a body falls on the ground around it, never
         // on a structure.
         self.cut(
             sprite,
             (x, y),
-            scroll,
             || *lift,
             |row| Row {
                 body: upright.at(row),
@@ -847,14 +838,8 @@ impl Walls {
     }
 
     /// A wake lies flat on the water at height `lift`.
-    pub(crate) fn clip_flat(
-        &self,
-        sprite: &mut Cow<'_, Image>,
-        at: (i32, i32),
-        scroll: i32,
-        lift: i32,
-    ) {
-        self.cut(sprite, at, scroll, || lift, |row| Row::all(flat(row, lift)));
+    pub(crate) fn clip_flat(&self, sprite: &mut Cow<'_, Image>, at: (i32, i32), lift: i32) {
+        self.cut(sprite, at, || lift, |row| Row::all(flat(row, lift)));
     }
 
     /// Clear the pixels of a sprite that lie behind raised ground or behind a
@@ -863,7 +848,6 @@ impl Walls {
         &self,
         sprite: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
-        scroll: i32,
         lift: impl FnOnce() -> i32,
         depths: impl Fn(i32) -> Row,
     ) {
@@ -907,7 +891,7 @@ impl Walls {
                 if left >= right || top >= end {
                     continue;
                 }
-                let base = wall.depth_base(scroll);
+                let base = wall.depth_base(self.scroll);
                 for row in top..end {
                     let span = &wall.relief.spans[(row - wall.y) as usize];
                     let origin = wall.x + span.first;
@@ -1101,11 +1085,12 @@ mod tests {
             );
 
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&composite, at, 0);
             let mut moving = Image::new(5, 1, BODY.repeat(5));
             moving.shp_bottom = Some(1);
             let mut visible = Cow::Borrowed(&moving);
-            walls.clip(&mut visible, at, at.1, scroll, || 0);
+            walls.clip(&mut visible, at, at.1, || 0);
             assert_eq!(
                 [0, 1, 2, 3, 4].map(|i| visible.pixels[i * 4 + 3]),
                 [0, 0, 0, 0, 255]
@@ -1187,7 +1172,7 @@ mod tests {
             let mut walls = Walls::default();
             walls.register(&tree, (x, 40), 0);
             let mut rear = Cow::Borrowed(&unit);
-            walls.clip(&mut rear, (x, 40), 40, 0, || 0);
+            walls.clip(&mut rear, (x, 40), 40, || 0);
             assert_eq!(
                 as_pixels(&rear.pixels)
                     .iter()
@@ -1196,7 +1181,7 @@ mod tests {
                 [0, 255, 0, 255, 0]
             );
             let mut front = Cow::Borrowed(&unit);
-            walls.clip(&mut front, (x, 40), 40, 0, || 60);
+            walls.clip(&mut front, (x, 40), 40, || 60);
             assert!(matches!(front, Cow::Borrowed(_)));
         }
     }
@@ -1212,7 +1197,7 @@ mod tests {
         let mut body = Image::new(6, 1, vec![255; 24]);
         body.model_bottom = Some(4);
         let mut visible = Cow::Borrowed(&body);
-        walls.clip(&mut visible, (49, 40), 40, 0, || 0);
+        walls.clip(&mut visible, (49, 40), 40, || 0);
         assert_eq!(
             as_pixels(&visible.pixels)
                 .iter()
@@ -1222,7 +1207,7 @@ mod tests {
         );
         assert_eq!(body.pixels[7], 255);
         let mut front = Cow::Borrowed(&body);
-        walls.clip(&mut front, (49, 40), 56, 0, || 0);
+        walls.clip(&mut front, (49, 40), 56, || 0);
         assert!(matches!(front, Cow::Borrowed(_)));
     }
 
@@ -1240,7 +1225,7 @@ mod tests {
         sprite.pixels[3] = 0;
         sprite.shp_bottom = Some(1);
         let mut shown = Cow::Borrowed(&sprite);
-        walls.clip(&mut shown, (57, 24), 24, 0, || 0);
+        walls.clip(&mut shown, (57, 24), 24, || 0);
         assert_eq!(
             as_pixels(&shown.pixels)
                 .iter()
@@ -1248,7 +1233,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 0, 0, 255, 0, 255]
         );
-        walls.clip(&mut shown, (70, 24), 24, 0, || panic!("empty margin"));
+        walls.clip(&mut shown, (70, 24), 24, || panic!("empty margin"));
     }
 
     #[test]
@@ -1262,7 +1247,7 @@ mod tests {
         // stands in front of it and is higher up.
         for (lift, visible) in [(0, false), (30, true), (150, true)] {
             let mut shown = Cow::Borrowed(&body);
-            walls.clip_from(&mut shown, (10, 60), 50, 0, || lift);
+            walls.clip_from(&mut shown, (10, 60), 50, || lift);
             assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
         }
     }
@@ -1277,15 +1262,16 @@ mod tests {
         for scroll in [0, 17] {
             let row = 60 - scroll;
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&deck, (10, row), 0);
             for (lift, visible) in [(13, false), (27, false), (36, true), (150, true)] {
                 let mut shown = Cow::Borrowed(&shadow);
-                walls.clip_cast(&mut shown, (10, row), row, scroll, lift);
+                walls.clip_cast(&mut shown, (10, row), row, lift);
                 assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
             }
             // The shadow a body carries itself never climbs a structure.
             let mut shown = Cow::Borrowed(&shadow);
-            walls.clip(&mut shown, (10, row), row, scroll, || 150);
+            walls.clip(&mut shown, (10, row), row, || 150);
             assert_eq!(shown.pixels[3], 0);
         }
     }
@@ -1298,7 +1284,7 @@ mod tests {
         walls.register(&bridge, (10, 80), 0);
         let wake = Image::new(3, 1, vec![160; 12]);
         let mut shown = Cow::Borrowed(&wake);
-        walls.clip_flat(&mut shown, (10, 80), 0, 0);
+        walls.clip_flat(&mut shown, (10, 80), 0);
         assert_eq!([3, 7, 11].map(|i| shown.pixels[i]), [0, 160, 160]);
     }
 
@@ -1311,11 +1297,12 @@ mod tests {
         for (lift, scroll) in [(0, 0), (15, 7), (45, -13)] {
             let top = 90 - lift - scroll;
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&wall, (-1, top), lift);
             let mut shown = Cow::Borrowed(&person);
-            walls.clip(&mut shown, (-1, top), top, scroll, || lift);
+            walls.clip(&mut shown, (-1, top), top, || lift);
             assert_eq!((shown.pixels[3], shown.pixels[7]), (0, 255));
-            walls.clip(&mut shown, (1, top), top, scroll, || panic!("disjoint"));
+            walls.clip(&mut shown, (1, top), top, || panic!("disjoint"));
         }
     }
 }

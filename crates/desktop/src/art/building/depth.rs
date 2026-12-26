@@ -157,11 +157,12 @@ mod tests {
         for (lift, scroll) in [(0, 0), (15, 7), (45, -13)] {
             let top = 100 - lift - scroll;
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&building, (100 - 70, top - 50), lift);
             let shown = |x: i32, y: i32| {
                 let foot = top + y;
                 let mut shown = Cow::Borrowed(&soldier);
-                walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || {
+                walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, || {
                     lift + crate::art::SHP_BODY_BIAS + 10
                 });
                 as_pixels(&shown.pixels)
@@ -220,7 +221,7 @@ mod tests {
         let mut tank = Image::new(2, 1, vec![255; 8]);
         tank.model_bottom = Some(3);
         let mut shown = Cow::Borrowed(&tank);
-        walls.clip(&mut shown, (40, 40), 40, 0, || 0);
+        walls.clip(&mut shown, (40, 40), 40, || 0);
         assert_eq!((shown.pixels[3], shown.pixels[7]), (0, 255));
     }
 }

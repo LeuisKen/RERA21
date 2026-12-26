@@ -6,11 +6,11 @@
 //! same asset is never decoded twice.
 
 use crate::canvas::{Canvas, Image, as_pixels, as_pixels_mut};
-use crate::terrain::Terrain;
+use crate::scene::View;
 use rera21_assets::shp::Shp;
 use std::collections::HashMap;
 
-use super::{ORIGIN_X, ORIGIN_Y, VIEW_H, VIEW_W};
+use super::{VIEW_H, VIEW_W};
 /// Diamond-top lift: floor((iso tile size + 1) / 2).
 pub const ALPHA_LIFT: i32 = 15;
 
@@ -178,43 +178,30 @@ pub fn blend_alpha(dst: &mut [u8], sr: u8, sg: u8, sb: u8) {
 }
 
 /// Project cached AlphaImage sprites onto the battlefield viewport.
-pub fn draw_alpha_items(
-    alphas: &Alphas,
-    items: &[AlphaSprite],
-    c: &mut Canvas,
-    land: &Terrain,
-    cam: (i32, i32),
-    session: Option<&rera21_match::battle::BattleSession>,
-) {
+pub fn draw_alpha_items(alphas: &Alphas, items: &[AlphaSprite], c: &mut Canvas, view: &View<'_>) {
     if items.is_empty() {
         return;
     }
     for sprite in items {
         if sprite.terrain
-            && session.is_some_and(|s| !s.scenery_visible(sprite.rx as i32, sprite.ry as i32))
+            && view
+                .session
+                .is_some_and(|s| !s.scenery_visible(sprite.rx as i32, sprite.ry as i32))
         {
             continue;
         }
         let Some(frame) = alphas.frames.get(sprite.frame) else {
             continue;
         };
-        blit_alpha(c, land, cam, sprite, frame);
+        blit_alpha(c, view, sprite, frame);
     }
 }
 
-fn blit_alpha(
-    c: &mut Canvas,
-    land: &Terrain,
-    cam: (i32, i32),
-    sprite: &AlphaSprite,
-    frame: &Image,
-) {
+fn blit_alpha(c: &mut Canvas, view: &View<'_>, sprite: &AlphaSprite, frame: &Image) {
     if frame.w == 0 || frame.h == 0 {
         return;
     }
-    let (wx, wy) = super::project_point(land, sprite.rx, sprite.ry);
-    let sx = wx - cam.0 + ORIGIN_X;
-    let sy = wy - cam.1 + ORIGIN_Y;
+    let (sx, sy) = view.on_canvas(super::project_point(view.land, sprite.rx, sprite.ry));
     let fw = frame.w as i32;
     let fh = frame.h as i32;
     let dx = sx - fw / 2;
@@ -258,6 +245,7 @@ fn blit_alpha(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decor::{ORIGIN_X, ORIGIN_Y};
 
     #[test]
     fn alpha_palette_is_black_then_rising_gray() {
@@ -361,7 +349,7 @@ mod tests {
         c.clear([50, 50, 50, 255]);
         let (wx, wy) = land.world(1, 1);
         let cam = (wx + ORIGIN_X - VIEW_W, wy + ORIGIN_Y - ALPHA_LIFT - 100);
-        blit_alpha(&mut c, &land, cam, &sprite, &frame);
+        blit_alpha(&mut c, &View::unlit(&land, cam, 0), &sprite, &frame);
         let boundary = (100 * c.w + VIEW_W as usize) * 4;
         assert_eq!(&c.pixels[boundary - 4..boundary], &[100, 100, 100, 255]);
         assert_eq!(&c.pixels[boundary..boundary + 4], &[50, 50, 50, 255]);

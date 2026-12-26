@@ -576,7 +576,7 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::art::effects::Cel;
+    use crate::art::effects::{Cel, View};
     use crate::terrain::test_terrain_with_map;
     use rera21_assets::pal::Palette;
     use rera21_match::battle::debris::{Flight, Motion};
@@ -831,12 +831,12 @@ mod tests {
         for _ in 0..2 {
             art.reset_effect_report();
             art.sync_impact_clocks(|id| (id == 8).then_some(0));
-            art.paint_combat(&mut canvas, &land, (0, 0), e.tick, Default::default());
+            art.paint_combat(&mut canvas, &View::unlit(&land, (0, 0), e.tick));
             assert_eq!(art.effect_report(), [(41, "Blast", 0, 571, 742)]);
         }
         art.sync_impact_clocks(|_| None);
         art.reset_effect_report();
-        art.paint_combat(&mut canvas, &land, (0, 0), e.tick + 1, Default::default());
+        art.paint_combat(&mut canvas, &View::unlit(&land, (0, 0), e.tick + 1));
         assert!(art.effect_report().is_empty());
     }
 
@@ -873,7 +873,7 @@ mod tests {
         for (last, top) in [(9, red), (8, blue), (8, blue), (7, green)] {
             art.sync_impact_clocks(|id| (id <= last).then_some(0));
             art.reset_effect_report();
-            art.paint_combat(&mut canvas, &land, (0, 0), e.tick, Default::default());
+            art.paint_combat(&mut canvas, &View::unlit(&land, (0, 0), e.tick));
             let pixel = (480 * canvas.w + 556) * 4;
             assert_eq!(canvas.pixels[pixel..pixel + 4], top);
             let drawn = art.effect_report();
@@ -915,7 +915,7 @@ mod tests {
             art.sync_impact_clocks(|id| (age == 0 || (age == 1 && id == 8)).then_some(0));
             art.expire_combat_effects(tick);
             art.reset_effect_report();
-            art.paint_combat(&mut canvas, &land, (-420, 1980), tick, Default::default());
+            art.paint_combat(&mut canvas, &View::unlit(&land, (-420, 1980), tick));
             let report = art.effect_report();
             assert_eq!(report.len(), expected);
             if expected > 0 {
@@ -962,6 +962,7 @@ mod tests {
         let mut art = Art::bare_beams_host();
         art.enable_effect_report();
         let e = event();
+        let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![]);
         let mut canvas = Canvas::new();
         for (offset, id, name) in [(2, 1, "Trail"), (4, 2, "Trail"), (6, 3, "Landing")] {
             art.note_debris_animation(
@@ -976,12 +977,12 @@ mod tests {
         art.sync_impact_clocks(|id| (id == 3).then_some(0));
         for _ in 0..2 {
             art.reset_effect_report();
-            art.paint_impacts(&mut canvas, (0, 0), e.tick + 6, Default::default());
+            art.paint_ground_contacts(&mut canvas, &View::unlit(&land, (0, 0), e.tick + 6));
             assert_eq!(art.effect_report(), vec![(41, "Landing", 0, 556, 690)]);
         }
         art.sync_impact_clocks(|_| None);
         art.reset_effect_report();
-        art.paint_impacts(&mut canvas, (0, 0), e.tick + 7, Default::default());
+        art.paint_ground_contacts(&mut canvas, &View::unlit(&land, (0, 0), e.tick + 7));
         assert!(art.effect_report().is_empty());
     }
 
@@ -1101,7 +1102,7 @@ mod tests {
         let n = art.effects.debris.flying.len();
         assert!((1..=16).contains(&n));
         assert_eq!(visible, n);
-        art.paint_combat(&mut canvas, &land, (0, 0), now, Default::default());
+        art.paint_combat(&mut canvas, &View::unlit(&land, (0, 0), now));
         let report = art.effect_report();
         let (blasts, trails) = report.split_at(16);
         for (target, &(id, name, ..)) in (1..=16).zip(blasts) {

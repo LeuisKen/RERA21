@@ -18,6 +18,7 @@ pub(crate) use cell_lights::CellLights;
 
 use crate::canvas::{Canvas, Image, shade::Shade};
 use crate::library::Library;
+use crate::scene::View;
 use crate::terrain::Terrain;
 use alpha::{AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items};
 use lighting::{
@@ -923,26 +924,23 @@ impl Decor {
         })
     }
 
-    pub(crate) fn paint_crates(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        session: &BattleSession,
-        light: crate::lighting::FrameLight<'_>,
-    ) {
-        for row in session.live_crates() {
+    pub(crate) fn paint_crates(&self, c: &mut Canvas, view: &View<'_>) {
+        for row in view
+            .session
+            .into_iter()
+            .flat_map(BattleSession::live_crates)
+        {
             let Some(sprite) = &self.crates[usize::from(row.water)] else {
                 continue;
             };
             let (x, y) = (i32::from(row.x), i32::from(row.y));
-            let (wx, wy) = land.world_lifted(x, y, 0);
+            let center = view.on_canvas(view.land.world_lifted(x, y, 0));
             let image = &self.frames[sprite.body];
-            let (left, top) = crate_origin(image, (ORIGIN_X + wx - cam.0, ORIGIN_Y + wy - cam.1));
+            let (left, top) = crate_origin(image, center);
             if let Some(shadow) = sprite.shadow {
                 blit_shadow(c, &self.frames[shadow], left, top, None, None);
             }
-            let gain = light.at(x, y, land.z_at(x, y), sprite.light, 0);
+            let gain = view.light.gain(view.land, x, y, sprite.light);
             c.blit_faded(image, left, top, gain, 255);
         }
     }
@@ -952,8 +950,7 @@ impl Decor {
     pub(crate) fn paint_disguise(
         &self,
         c: &mut Canvas,
-        land: &Terrain,
-        light: crate::lighting::FrameLight<'_>,
+        view: &View<'_>,
         form: rera21_match::battle::TerrainImage<'_>,
         (x, y): (i32, i32),
         opacity: u8,
@@ -967,8 +964,8 @@ impl Decor {
         if let Some(shadow) = sprite.shadow {
             blit_shadow(c, &self.frames[shadow], left, top, None, None);
         }
-        let z = land.z_at(form.x, form.y).saturating_add(form.lift);
-        let gain = light.at(form.x, form.y, z, sprite.light, 0);
+        let z = view.land.z_at(form.x, form.y).saturating_add(form.lift);
+        let gain = view.light.at(form.x, form.y, z, sprite.light, 0);
         c.blit_faded(image, left, top, gain, opacity);
         true
     }
@@ -1024,15 +1021,9 @@ impl Decor {
 
     /// Brighten the battle viewport with the AlphaImage sprites of the map and
     /// of living buildings.
-    pub(crate) fn draw_alpha_layer(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        session: Option<&BattleSession>,
-    ) {
-        draw_alpha_items(&self.alphas, &self.alphas.items, c, land, cam, session);
-        draw_alpha_items(&self.alphas, &self.live_lamps.alphas, c, land, cam, session);
+    pub(crate) fn draw_alpha_layer(&self, c: &mut Canvas, view: &View<'_>) {
+        draw_alpha_items(&self.alphas, &self.alphas.items, c, view);
+        draw_alpha_items(&self.alphas, &self.live_lamps.alphas, c, view);
     }
 
     /// Resolve only culled-in items. A removed piece must skip the entire
@@ -1069,18 +1060,20 @@ impl Decor {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Paint the ground objects in view and return the bridge decks, which
+    /// units can still pass under. Cells in `state.depleted` have no ore.
+    /// `visible_rows` leaves out sprites that the shroud covers completely.
     pub(crate) fn paint_items(
         &self,
         c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
+        view: &View<'_>,
         state: &BattleResponse,
-        light: Option<crate::lighting::FrameLight<'_>>,
-        session: Option<&BattleSession>,
         surface: Option<&std::sync::Arc<crate::terrain::occlusion::Surface>>,
         visible_rows: &[(u16, u16)],
     ) -> Decks<'_> {
+        let View {
+            land, session, cam, ..
+        } = *view;
         let mut decks = Decks::default();
         decks.origin = viewport_top(cam);
         decks.scroll_y = decks.origin - self.bridges.depth_origin;
@@ -1094,7 +1087,6 @@ impl Decor {
         }
         // Only initialize the index if a visible ore sprite needs a lookup.
         let mut depleted = None;
-        let tick = battle_tick(state);
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
         let right = VIEW_W + VIEW_PAD;
@@ -1137,9 +1129,7 @@ impl Decor {
                     if item.ore && item.ore_gone {
                         continue;
                     }
-                    let (wx, wy) = project_point(land, item.rx, item.ry);
-                    let sx = wx - cam.0 + ORIGIN_X;
-                    let sy = wy - cam.1 + ORIGIN_Y;
+                    let (sx, sy) = view.on_canvas(project_point(land, item.rx, item.ry));
                     if sx < left || sx > right || sy < top || sy > bottom {
                         continue;
                     }
@@ -1185,25 +1175,17 @@ impl Decor {
             let Some(body) = self.frames.get(frame.body) else {
                 continue;
             };
-            let (wx, wy) = project_point(land, item.rx, item.ry);
-            let sx = wx - cam.0 + ORIGIN_X;
-            let sy = wy - cam.1 + ORIGIN_Y;
+            let (sx, sy) = view.on_canvas(project_point(land, item.rx, item.ry));
             let dw = body.w as i32;
             let dh = body.h as i32;
             let (dx, dy) = (sx - dw / 2, item.anchor.top(sy, dh));
-            let body_gain = light.map(|l| {
-                if item.deck_elev == 0 {
-                    l.gain(land, item.cell_rx, item.cell_ry, item.light)
-                } else {
-                    l.at(
-                        item.cell_rx,
-                        item.cell_ry,
-                        item_light_z(land, item),
-                        item.light,
-                        0,
-                    )
-                }
-            });
+            let gain = view.light.at(
+                item.cell_rx,
+                item.cell_ry,
+                item_light_z(land, item),
+                item.light,
+                0,
+            );
             if dx + dw <= 0
                 || dy + dh <= 0
                 || dx > VIEW_W
@@ -1232,18 +1214,13 @@ impl Decor {
                     blit_shadow(c, &self.frames[frame.shadow], dx, dy, bank, tree);
                 }
                 if item.deck_elev != 0 {
-                    decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
+                    decks.push(body, dx, dy, sy, item_light_z(land, item), gain);
                 } else if item.anchor == Anchor::Foundation {
                     let lift =
                         i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
-                    decks.scenery.blit_structure(
-                        c,
-                        body,
-                        (dx, dy),
-                        lift,
-                        body_gain.unwrap_or([4096; 3]),
-                        255,
-                    );
+                    decks
+                        .scenery
+                        .blit_structure(c, body, (dx, dy), lift, gain, 255);
                     decks.scenery.register_scenery(body, (dx, dy), lift);
                 } else {
                     if body.has_relief() {
@@ -1251,10 +1228,7 @@ impl Decor {
                             * crate::terrain::HALF_H;
                         decks.scenery.register_scenery(body, (dx, dy), lift);
                     }
-                    match body_gain {
-                        Some(gain) => c.blit_gain(body, dx, dy, gain),
-                        None => c.blit(body, dx, dy),
-                    }
+                    c.blit_gain(body, dx, dy, gain);
                 }
             }
             for &layer_id in &item.anims {
@@ -1269,7 +1243,7 @@ impl Decor {
                     layer.interval(self.animation_speed),
                     layer.reverse,
                     layer.loop_count,
-                    tick,
+                    view.tick,
                 );
                 let Some(&body_id) = layer.bodies.get(rel) else {
                     continue;
@@ -1295,9 +1269,10 @@ impl Decor {
                 {
                     blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
                 }
-                match body_gain {
-                    Some(gain) if !layer.normal_light => c.blit_gain(frame, ldx, ldy, gain),
-                    _ => c.blit(frame, ldx, ldy),
+                if layer.normal_light {
+                    c.blit(frame, ldx, ldy);
+                } else {
+                    c.blit_gain(frame, ldx, ldy, gain);
                 }
             }
         }
@@ -1354,13 +1329,6 @@ impl<'a> DepletedCells<'a> {
             Self::Sorted(cells) => cells.binary_search(&cell).is_ok(),
             Self::Unsorted(cells) => cells.contains(&cell),
         }
-    }
-}
-
-fn battle_tick(state: &BattleResponse) -> u32 {
-    match state {
-        BattleResponse::State { tick, .. } => *tick,
-        BattleResponse::Error { .. } => 0,
     }
 }
 
@@ -3006,7 +2974,11 @@ mod tests {
     impl Decor {
         /// Paint the scenery without light, shroud or a running battle.
         fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-            self.paint_items(c, land, cam, state, None, None, None, &[])
+            let BattleResponse::State { tick, .. } = state else {
+                panic!("{state:?}");
+            };
+            let view = View::unlit(land, cam, *tick);
+            self.paint_items(c, &view, state, None, &[])
                 .paint_before(c, i32::MAX, None);
         }
     }
@@ -4645,7 +4617,13 @@ ActiveAnim=GAPOLE_A\n\
             lift: 0,
             type_id: "TREE01",
         };
-        assert!(decor.paint_disguise(&mut canvas, &land, Default::default(), form, (60, 50), 255));
+        assert!(decor.paint_disguise(
+            &mut canvas,
+            &View::unlit(&land, (0, 0), 0),
+            form,
+            (60, 50),
+            255
+        ));
         assert!(
             as_pixels(&canvas.pixels)
                 .iter()
@@ -5108,8 +5086,11 @@ UseNormalLight=yes\nShadow=no\n",
             let point = (ORIGIN_X, ORIGIN_Y + bridges::origin_y(24));
             let bg = [7, 7, 7, 255];
             canvas.clear(bg);
-            let mut decks =
-                decor.paint_items(&mut canvas, &land, cam, state, None, session, None, &[]);
+            let view = View {
+                session,
+                ..View::unlit(&land, cam, 0)
+            };
+            let mut decks = decor.paint_items(&mut canvas, &view, state, None, &[]);
             let covered = decks.paint_before(&mut canvas, i32::MAX, Some(point));
             assert_eq!(pixel_at(&canvas, point.0, point.1) != bg, covered);
             covered
@@ -5253,16 +5234,8 @@ UseNormalLight=yes\nShadow=no\n",
         let ground = [0, 0, 80, 255];
         c.clear(ground);
         let cam = land.world(2, 2);
-        let mut decks = decor.paint_items(
-            &mut c,
-            &land,
-            cam,
-            &state_depleted(vec![]),
-            None,
-            None,
-            None,
-            &[],
-        );
+        let state = state_depleted(vec![]);
+        let mut decks = decor.paint_items(&mut c, &View::unlit(&land, cam, 0), &state, None, &[]);
         let (sx, sy) = (ORIGIN_X, ORIGIN_Y - 16);
         let (lx, ly) = land.world(4, 4);
         assert_eq!(
@@ -5283,8 +5256,8 @@ UseNormalLight=yes\nShadow=no\n",
         decor.set_depth_origin(cam);
         for scroll in [0, 7, -13] {
             let cam = (cam.0, cam.1 + scroll);
-            let state = state_depleted(vec![]);
-            let decks = decor.paint_items(&mut c, &land, cam, &state, None, None, None, &[]);
+            let view = View::unlit(&land, cam, 0);
+            let decks = decor.paint_items(&mut c, &view, &state, None, &[]);
             assert_eq!(decks.scroll_y, scroll);
         }
         let _ = fs::remove_dir_all(&root);
@@ -5401,7 +5374,7 @@ UseNormalLight=yes\nShadow=no\n",
         let bg = [80u8, 80, 80, 255];
         let mut c = Canvas::new();
         c.clear(bg);
-        decor.draw_alpha_layer(&mut c, &land, cam, None);
+        decor.draw_alpha_layer(&mut c, &View::unlit(&land, cam, 0));
         let (wx, wy) = land.world(2, 2);
         // Sprite center after diamond-top lift.
         let sx = wx - cam.0 + ORIGIN_X;
@@ -5438,7 +5411,7 @@ UseNormalLight=yes\nShadow=no\n",
             decor.prepare_lights(&land, state);
             let mut c = Canvas::new();
             c.clear([70, 70, 70, 255]);
-            decor.draw_alpha_layer(&mut c, &land, cam, None);
+            decor.draw_alpha_layer(&mut c, &View::unlit(&land, cam, 0));
             c.pixels
         };
         let before = paint(&state_depleted(vec![]));
@@ -5473,7 +5446,7 @@ UseNormalLight=yes\nShadow=no\n",
         };
         let mut c = paint(&decor);
         let scenery = c.pixels.clone();
-        decor.draw_alpha_layer(&mut c, &land, cam, None);
+        decor.draw_alpha_layer(&mut c, &View::unlit(&land, cam, 0));
         assert!(c.pixels != scenery);
         decor.alphas.items.clear();
         assert!(paint(&decor).pixels == scenery);
