@@ -1181,6 +1181,8 @@ mod tests {
         b.assign_mission_house(2, 20);
         let mut visits = 0;
         let mut inside = false;
+        assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
+        assert!(b.recruit_mission(1, false) == Some(crate::battle::RecruitMission::Capture));
         for _ in 0..600 {
             assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
             b.tick();

@@ -12,6 +12,8 @@ use super::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecruitMission {
     Sleep, Hunt, Sticky, AreaGuard, Guard, Enter, Move, Attack, Unload, Harvest,
+    /// On the way into a building: occupiers, spies and engineers.
+    Capture,
 }
 
 /// Who holds a building. A house can place units on more than one side, and
@@ -104,6 +106,8 @@ impl Battle {
             RecruitMission::Sleep
         } else if entering || self.scenario_pending(id) {
             RecruitMission::Enter
+        } else if self.entering_structure(i) {
+            RecruitMission::Capture
         } else if self.landed_unload_active(i) {
             RecruitMission::Unload
         } else if a.hunting {
