@@ -86,28 +86,37 @@ struct StampKey {
     vis_bits: u64,
 }
 
-/// Pre-projected lamp RGB for local screen offsets in `[-half_w, half_w) × [-half_h, half_h)`.
+/// Only the projected diamond is stored. Strip black margins at bake time
+/// so even a clipped row needs just one contiguous blend.
+#[derive(Clone, Debug)]
+struct LampRow {
+    start: usize,
+    left: i32,
+    right: i32,
+}
+
 #[derive(Clone, Debug)]
 struct LampStamp {
-    half_w: i64,
     half_h: i64,
-    /// Row-major RGB; zero triple skips the same way as a live black sample.
-    rgb: Vec<u8>,
+    rows: Vec<LampRow>,
+    /// Zero in the fourth channel leaves destination alpha unchanged.
+    rgb0: Vec<u8>,
 }
 
 impl LampStamp {
     #[inline]
     fn bytes(&self) -> usize {
-        self.rgb.len()
+        self.rgb0.len() + self.rows.len() * std::mem::size_of::<LampRow>()
     }
 
     #[cfg(test)]
     fn sample(&self, lx: i64, ly: i64) -> (u8, u8, u8) {
-        let ix = (lx + self.half_w) as usize;
-        let iy = (ly + self.half_h) as usize;
-        let w = (self.half_w as usize).saturating_mul(2);
-        let i = (iy * w + ix) * 3;
-        (self.rgb[i], self.rgb[i + 1], self.rgb[i + 2])
+        let row = &self.rows[(ly + self.half_h) as usize];
+        if lx < i64::from(row.left) || lx >= i64::from(row.right) {
+            return (0, 0, 0);
+        }
+        let i = row.start + (lx - i64::from(row.left)) as usize * 4;
+        (self.rgb0[i], self.rgb0[i + 1], self.rgb0[i + 2])
     }
 }
 
@@ -430,6 +439,14 @@ fn blit_clipped_lamp(
         bounds: (x0, y0, x1, y1),
         visible_rows,
     };
+    if !visible_rows.is_empty()
+        && !(y0..y1).any(|y| {
+            let (left, right) = area.span(y);
+            left < right
+        })
+    {
+        return;
+    }
     if let Some(cell) = stamps {
         let key = StampKey {
             tex: lamp.tex as u32,
@@ -496,9 +513,15 @@ fn stamp_dims(visibility: f64) -> Option<(i64, i64, usize)> {
     if half_w <= 0 || half_h <= 0 {
         return None;
     }
-    let w = usize::try_from(half_w.checked_mul(2)?).ok()?;
-    let h = usize::try_from(half_h.checked_mul(2)?).ok()?;
-    let need = w.checked_mul(h)?.checked_mul(3)?;
+    // On each side of the center there are n non-empty rows, with
+    // half-widths w - 1, w - 3, ... summing to n * (w - n).
+    let w = usize::try_from(half_w).ok()?;
+    let n = w / 2;
+    let pixels = n.checked_mul(w - n)?.checked_mul(4)?;
+    let rows = usize::try_from(2 * half_h).ok()?;
+    let need = pixels
+        .checked_mul(4)?
+        .checked_add(rows.checked_mul(std::mem::size_of::<LampRow>())?)?;
     if need > STAMP_MAX_BYTES || need > STAMP_CACHE_BYTES {
         return None;
     }
@@ -508,19 +531,33 @@ fn stamp_dims(visibility: f64) -> Option<(i64, i64, usize)> {
 fn bake_lamp_stamp(tex: &Image, visibility: f64) -> Option<LampStamp> {
     let (half_w, half_h, need) = stamp_dims(visibility)?;
     let (_, _, inv_span) = lamp_extent(visibility)?;
-    let w = (half_w as usize).saturating_mul(2);
-    let mut rgb = vec![0u8; need];
+    let row_count = (2 * half_h) as usize;
+    let mut rows = Vec::with_capacity(row_count);
+    let mut rgb0 = vec![0; need - row_count * std::mem::size_of::<LampRow>()];
+    let mut cursor = 0;
     for ly in -half_h..half_h {
-        let row = ((ly + half_h) as usize) * w * 3;
-        for lx in -half_w..half_w {
+        // Texture coordinates bound |x + 0.5| + 2|y + 0.5|.
+        let reach = (half_w - (2 * ly + 1).abs()).max(0);
+        let mut left = reach;
+        let mut right = -reach;
+        for lx in -reach..reach {
             let (sr, sg, sb) = sample_lamp_local(tex, inv_span, lx, ly);
-            let i = row + ((lx + half_w) as usize) * 3;
-            rgb[i] = sr;
-            rgb[i + 1] = sg;
-            rgb[i + 2] = sb;
+            if sr | sg | sb != 0 {
+                let i = cursor + ((lx + reach) as usize) * 4;
+                rgb0[i..i + 4].copy_from_slice(&[sr, sg, sb, 0]);
+                left = left.min(lx);
+                right = lx + 1;
+            }
         }
+        rows.push(LampRow {
+            start: cursor + (left + reach) as usize * 4,
+            left: left as i32,
+            right: right.max(left) as i32,
+        });
+        cursor += reach as usize * 8;
     }
-    Some(LampStamp { half_w, half_h, rgb })
+    debug_assert_eq!(cursor, rgb0.len());
+    Some(LampStamp { half_h, rows, rgb0 })
 }
 
 fn blit_lamp_stamp(
@@ -531,24 +568,20 @@ fn blit_lamp_stamp(
     stamp: &LampStamp,
     positive: bool,
 ) {
-    let pitch = stamp.half_w as usize * 2;
     let (_, y0, _, y1) = area.bounds;
     for sy in y0..y1 {
         let (x0, x1) = area.span(sy);
-        let ly = sy - cy;
-        // The two texture coordinates bound |x + 0.5| + 2|y + 0.5|.
-        // The projected extent includes a pixel of padding for rounding.
-        let reach = stamp.half_w - (2 * ly + 1).abs();
-        let left = x0.max(cx - reach);
-        let right = x1.min(cx + reach);
+        let row = &stamp.rows[(sy - cy + stamp.half_h) as usize];
+        let row_left = cx + i64::from(row.left);
+        let left = x0.max(row_left);
+        let right = x1.min(cx + i64::from(row.right));
         if left >= right {
             continue;
         }
         let width = (right - left) as usize;
-        let start = ((ly + stamp.half_h) as usize * pitch
-            + (left - cx + stamp.half_w) as usize) * 3;
+        let start = row.start + (left - row_left) as usize * 4;
         let offset = (sy as usize * c.w + left as usize) * 4;
-        let src = &stamp.rgb[start..start + width * 3];
+        let src = &stamp.rgb0[start..start + width * 4];
         let dst = &mut c.pixels[offset..offset + width * 4];
         if positive {
             blend_row::<true>(dst, src);
@@ -561,8 +594,8 @@ fn blit_lamp_stamp(
 // A zero channel is an identity operation for either polarity. Keep the
 // inner loop branch-free, with one bounds check per clipped row.
 fn blend_row<const ADD: bool>(dst: &mut [u8], src: &[u8]) {
-    for (pixel, rgb) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
-        blend_lamp(pixel, rgb[0], rgb[1], rgb[2], ADD);
+    for (channel, &light) in dst.iter_mut().zip(src) {
+        *channel = blend_channel(*channel, light, ADD);
     }
 }
 
@@ -618,9 +651,17 @@ fn lamp_view_rect(cx: i64, cy: i64, half_w_f: f64, half_h_f: f64) -> (i64, i64, 
 #[inline]
 fn blend_lamp(dst: &mut [u8], sr: u8, sg: u8, sb: u8, positive: bool) {
     for (i, s) in [sr, sg, sb].into_iter().enumerate() {
-        let v = dst[i];
-        let amount = ((u16::from(v) * u16::from(s) + 127) / 255) as u8;
-        dst[i] = if positive { v.saturating_add(amount) } else { v.saturating_sub(amount) };
+        dst[i] = blend_channel(dst[i], s, positive);
+    }
+}
+
+#[inline]
+fn blend_channel(v: u8, s: u8, positive: bool) -> u8 {
+    let amount = ((u16::from(v) * u16::from(s) + 127) / 255) as u8;
+    if positive {
+        v.saturating_add(amount)
+    } else {
+        v.saturating_sub(amount)
     }
 }
 
@@ -1002,14 +1043,17 @@ mod tests {
 
     #[test]
     fn projected_stamp_matches_live_local_samples() {
-        let (tex, lamp) = sample_fixture_lamp(256.0, true);
-        let stamp = bake_lamp_stamp(&tex, lamp.visibility).expect("small stamp");
-        let inv_span = 1.0 / (2.0 * lamp.visibility);
-        for ly in -stamp.half_h..stamp.half_h {
-            for lx in -stamp.half_w..stamp.half_w {
-                let live = sample_lamp_local(&tex, inv_span, lx, ly);
-                let baked = stamp.sample(lx, ly);
-                assert_eq!(baked, live, "lx={lx} ly={ly}");
+        for radius in [0.25, 37.0, 256.0, 257.5, 517.0] {
+            let (tex, lamp) = sample_fixture_lamp(radius, true);
+            let (half_w, half_h, bytes) = stamp_dims(radius).unwrap();
+            let stamp = bake_lamp_stamp(&tex, lamp.visibility).expect("small stamp");
+            assert_eq!(stamp.bytes(), bytes);
+            let inv_span = 1.0 / (2.0 * lamp.visibility);
+            for ly in -half_h..half_h {
+                for lx in -half_w..half_w {
+                    let live = sample_lamp_local(&tex, inv_span, lx, ly);
+                    assert_eq!(stamp.sample(lx, ly), live, "r={radius} lx={lx} ly={ly}");
+                }
             }
         }
     }
@@ -1046,8 +1090,22 @@ mod tests {
         let (tex, lamp) = sample_fixture_lamp(1024.0, true);
         let stamps = RefCell::new(StampCache::default());
         let mut visible = vec![(0, 0); VIEW_H as usize];
-        visible[200] = (220, 241);
         let mut baseline = Canvas::new();
+        blit_clipped_lamp(
+            &mut baseline,
+            200,
+            200,
+            &lamp,
+            &tex,
+            Some(&stamps),
+            &visible,
+        );
+        assert_eq!(
+            stamps.borrow().bakes,
+            0,
+            "fully hidden lamps need no pattern"
+        );
+        visible[200] = (220, 241);
         fill_view(&mut baseline, [40, 80, 120]);
         let mut expected = baseline.pixels.clone();
         blit_lamp_at(&mut baseline, 200, 200, &lamp, &tex, None);
@@ -1182,18 +1240,24 @@ mod tests {
     fn stamp_dims_accounts_5000_before_bake() {
         let (_, _, need) = stamp_dims(5000.0).expect("5000 dims");
         assert!(need <= STAMP_MAX_BYTES);
-        assert!(need * 3 <= STAMP_CACHE_BYTES, "three 5000 patterns must fit");
+        assert!(need * 4 <= STAMP_CACHE_BYTES, "four 5000 patterns must fit");
         assert!(
-            need * 4 > STAMP_CACHE_BYTES,
-            "four 5000 patterns must exceed the hard byte budget"
+            need * 5 > STAMP_CACHE_BYTES,
+            "five 5000 patterns must exceed the hard byte budget"
         );
     }
 
     #[test]
-    fn four_large_lamps_admit_without_evict_thrash() {
-        // Four distinct 5000-radius sheets: budget admits a prefix, rest stay live.
+    fn large_lamps_admit_without_evict_thrash() {
+        // Five distinct 5000-radius sheets: budget admits a prefix, rest stay live.
         let mut lamps = Lamps::default();
-        let colors = [(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9), (0.9, 0.9, 0.1)];
+        let colors = [
+            (0.9, 0.1, 0.1),
+            (0.1, 0.9, 0.1),
+            (0.1, 0.1, 0.9),
+            (0.9, 0.9, 0.1),
+            (0.9, 0.1, 0.9),
+        ];
         let mut items = Vec::new();
         for (i, &(r, g, b)) in colors.iter().enumerate() {
             let mut rules = HashMap::new();
@@ -1208,7 +1272,7 @@ mod tests {
         }
         let (_, _, need) = stamp_dims(5000.0).expect("dims");
         let admit = STAMP_CACHE_BYTES / need;
-        assert!(admit >= 2 && admit < 4);
+        assert_eq!(admit, 4);
 
         let mut live_c = Canvas::new();
         let mut stamp_c = Canvas::new();
