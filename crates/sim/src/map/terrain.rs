@@ -868,6 +868,24 @@ const ISLAND_NEIGH8: [(i32, i32); 8] = [
     (-1, -1),
 ];
 
+/// One level of a cell: its ground, or the bridge deck above the ground.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellLevel {
+    pub x: i32,
+    pub y: i32,
+    pub bridge: bool,
+}
+
+impl CellLevel {
+    pub fn ground(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            bridge: false,
+        }
+    }
+}
+
 #[inline]
 pub fn pack_deck(cell: usize, on_bridge: bool) -> usize {
     (cell << 1) | usize::from(on_bridge)

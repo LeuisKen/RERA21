@@ -45,8 +45,8 @@ use super::{
 };
 use crate::map::occupancy::TileMap;
 use crate::map::terrain::{
-    BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass,
-    WallPass, pack_deck, unpack_deck,
+    BridgeDeck, CellLevel, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind,
+    SpeedClass, WallPass, pack_deck, unpack_deck,
 };
 use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec::Vec;
@@ -282,19 +282,10 @@ impl Battle {
     }
 
     /// Whether two deck nodes share a passability island for `id`'s speed class.
-    pub fn same_island(
-        &mut self,
-        ax: i32,
-        ay: i32,
-        a_bridge: bool,
-        bx: i32,
-        by: i32,
-        b_bridge: bool,
-        id: u32,
-    ) -> bool {
+    pub fn same_island(&mut self, a: CellLevel, b: CellLevel, id: u32) -> bool {
         match (
-            self.island_id(ax, ay, a_bridge, id),
-            self.island_id(bx, by, b_bridge, id),
+            self.island_id(a.x, a.y, a.bridge, id),
+            self.island_id(b.x, b.y, b.bridge, id),
         ) {
             (Some(a), Some(b)) => a == b,
             _ => false,
@@ -1866,6 +1857,7 @@ mod tests {
         Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_PLAYER,
         Unit, default_hp,
     };
+    use crate::map::terrain::CellLevel;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -2819,15 +2811,15 @@ mod tests {
         g.cells_mut()[1].land = LandKind::Water;
         g.cells_mut()[2].land = LandKind::Clear;
         assert!(b.bind_terrain(g));
-        assert!(!b.same_island(0, 0, false, 2, 0, false, 1));
+        assert!(!b.same_island(CellLevel::ground(0, 0), CellLevel::ground(2, 0), 1));
         assert!(b.ground_step((0, 0), (2, 0), 1).is_none());
         // Amphibious joins shores through water without a bridge.
         assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
-        assert!(b.same_island(0, 0, false, 2, 0, false, 1));
+        assert!(b.same_island(CellLevel::ground(0, 0), CellLevel::ground(2, 0), 1));
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
         assert!(b.set_mobility(1, 0)); // land foot again
         assert!(b.set_terrain_bridge(1, 0, BridgeDeck::Low, 0, Some(LandKind::Road)));
-        assert!(b.same_island(0, 0, false, 2, 0, false, 1));
+        assert!(b.same_island(CellLevel::ground(0, 0), CellLevel::ground(2, 0), 1));
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
         assert!(b.last_path_on_bridge());
     }
@@ -2865,8 +2857,14 @@ mod tests {
             assert_eq!(b.can_crush_wall_at(0, 1, 0), soft);
             assert_eq!(b.can_crush_wall_at(0, 3, 0), hard);
             assert!(!b.can_crush_wall_at(0, 2, 0));
-            assert_eq!(b.same_island(0, 0, false, 2, 0, false, 1), soft);
-            assert_eq!(b.same_island(0, 0, false, 4, 0, false, 1), hard);
+            assert_eq!(
+                b.same_island(CellLevel::ground(0, 0), CellLevel::ground(2, 0), 1),
+                soft
+            );
+            assert_eq!(
+                b.same_island(CellLevel::ground(0, 0), CellLevel::ground(4, 0), 1),
+                hard
+            );
             assert_eq!(b.ground_step((0, 0), (2, 0), 1), soft.then_some((1, 0)));
             assert_eq!(b.ground_step((0, 0), (4, 0), 1), hard.then_some((1, 0)));
             let (grid, walls) = (b.terrain_grid().unwrap(), b.path_wall_pass(Some(0)));
@@ -2876,7 +2874,7 @@ mod tests {
             );
         }
         b.set_crush_walls(true);
-        assert!(b.same_island(0, 0, false, 4, 0, false, 1));
+        assert!(b.same_island(CellLevel::ground(0, 0), CellLevel::ground(4, 0), 1));
         assert!(!b.can_crush_wall_at(0, 3, 0));
         b.set_crush_walls(false);
         assert!(b.damage_terrain_wall(1, 0, 50));

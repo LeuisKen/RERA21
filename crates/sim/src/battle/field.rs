@@ -730,14 +730,12 @@ impl Battle {
 
     // --- Gas clouds ---------------------------------------------------------
 
-    /// Schedule a gas emission (animation spawn or immediate).
+    /// Release a cloud of gas at the centre of a cell in this step.
     pub fn field_spawn_gas(
         &mut self,
         x: i32,
         y: i32,
-        _kind: u16,
         count: u8,
-        delay: u16,
         damage: u16,
         damage_period: u16,
         lifetime: u16,
@@ -745,11 +743,10 @@ impl Battle {
         if !self.in_bounds(x, y) || count == 0 {
             return false;
         }
-        let tick = self.tick.saturating_add(u32::from(delay));
         self.field.gas_pending.push(GasPending {
             animation: 0,
             contact_age: 0,
-            tick,
+            tick: self.tick,
             count: u16::from(count),
             mark: None,
             damage,
@@ -1034,10 +1031,10 @@ mod tests {
     fn particles_alive_during_fire_are_not_advanced_again_on_field_settlement() {
         let mut b = Battle::new(4, 4, vec![], vec![false; 16]);
         b.set_campaign(true);
-        assert!(b.field_spawn_gas(0, 0, 0, 1, 0, 0, 2, 8));
+        assert!(b.field_spawn_gas(0, 0, 1, 0, 2, 8));
         b.tick();
         let old = b.field.gas[0].remaining;
-        assert!(b.field_spawn_gas(1, 1, 0, 1, 0, 0, 2, 8));
+        assert!(b.field_spawn_gas(1, 1, 1, 0, 2, 8));
         b.tick();
         assert_eq!(b.field.gas.len(), 2);
         let mut events = Vec::new();
@@ -1050,10 +1047,10 @@ mod tests {
     #[test]
     fn overlapping_gas_batches_keep_their_lifetimes_and_all_expiry_events() {
         let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
-        for kind in 0..65 {
-            assert!(b.field_spawn_gas(0, 0, kind, 8, 0, 0, 1, 2));
+        for _ in 0..65 {
+            assert!(b.field_spawn_gas(0, 0, 8, 0, 1, 2));
         }
-        assert!(b.field_spawn_gas(0, 0, 0, 100, 0, 0, 1, 1));
+        assert!(b.field_spawn_gas(0, 0, 100, 0, 1, 1));
         b.tick_gas();
         assert_eq!(b.field.gas.len(), 520);
         b.tick += 1;
@@ -1094,7 +1091,7 @@ mod tests {
                 ..Default::default()
             });
             b.scenario_ground_guard(1, 26);
-            assert!(b.field_spawn_gas(4, 4, 0, 3, 0, 5, 1, 1));
+            assert!(b.field_spawn_gas(4, 4, 3, 5, 1, 1));
             b.tick_gas();
             assert_eq!(b.units[0].hp, 85);
             assert_eq!(matches!(b.agents[0].order, Order::Move { .. }), moves);
@@ -1393,7 +1390,7 @@ mod tests {
             "spatial query must list every sub-cell holder"
         );
         // Gas damage path uses the same collector — all three must be reachable.
-        assert!(b.field_spawn_gas(1, 0, 0, 1, 0, 1, 1, 1));
+        assert!(b.field_spawn_gas(1, 0, 1, 1, 1, 1));
         b.tick_gas();
         assert!(
             b.units

@@ -3,6 +3,7 @@
 //! the locomotor, including the stride in progress when the command arrives.
 
 use super::{Battle, MOBILITY_FLY, MOBILITY_LAND};
+use crate::map::terrain::CellLevel;
 
 type Cell = (i32, i32);
 
@@ -220,7 +221,7 @@ impl Battle {
             else {
                 continue;
             };
-            if !self.same_island(x, y, false, cx, cy, false, id) {
+            if !self.same_island(CellLevel::ground(x, y), CellLevel::ground(cx, cy), id) {
                 continue;
             }
             if claimed[mark(candidate)] {

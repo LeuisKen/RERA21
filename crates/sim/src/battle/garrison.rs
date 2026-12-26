@@ -1477,6 +1477,10 @@ impl Battle {
                 break;
             };
             let (bx, by, w, h) = self.shelter_footprint(ti);
+            let center = (
+                bx.saturating_add(w.saturating_sub(1) / 2),
+                by.saturating_add(h.saturating_sub(1) / 2),
+            );
             let Some((x, y)) = door::first_free_ring(self, bx, by, w, h, MOBILITY_LAND) else {
                 break;
             };
@@ -1486,7 +1490,8 @@ impl Battle {
             if !self.exit_passenger(carrier, x, y) {
                 break;
             }
-            self.face_evacuee_outward(pid, bx, by, w, h, x, y);
+            // The occupant looks away from the middle of the shelter.
+            self.face_exiting_infantry(pid, x.saturating_sub(center.0), y.saturating_sub(center.1));
             exited.push(pid);
         }
         if !exited.is_empty() {
@@ -1498,15 +1503,6 @@ impl Battle {
         {
             self.finish_empty_shelter(ti);
         }
-    }
-
-    /// Face an unloaded occupant away from the shelter footprint center.
-    fn face_evacuee_outward(&mut self, id: u32, bx: i32, by: i32, w: i32, h: i32, x: i32, y: i32) {
-        let cx = bx.saturating_add(w.saturating_sub(1) / 2);
-        let cy = by.saturating_add(h.saturating_sub(1) / 2);
-        let dx = x.saturating_sub(cx);
-        let dy = y.saturating_sub(cy);
-        self.face_exiting_infantry(id, dx, dy);
     }
 
     /// Last living passenger id for `carrier` (matches [`Self::exit_passenger`] pop order).

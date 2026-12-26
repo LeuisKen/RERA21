@@ -1,6 +1,7 @@
 //! Ground vehicle fire and repair keep a navigation cell separately from the weapon target.
 
 use crate::battle::{Battle, KIND_BASE, airfield::steering, chebyshev, range_square};
+use crate::map::terrain::CellLevel;
 
 type Cell = (i32, i32);
 
@@ -163,7 +164,15 @@ impl Battle {
             return false;
         }
         self.terrain_grid().is_none()
-            || self.same_island(a.x, a.y, self.unit_on_bridge(a.id), x, y, deck, a.id)
+            || self.same_island(
+                CellLevel {
+                    x: a.x,
+                    y: a.y,
+                    bridge: self.unit_on_bridge(a.id),
+                },
+                CellLevel { x, y, bridge: deck },
+                a.id,
+            )
     }
 
     pub(in crate::battle) fn seek_ground_firing_cell(

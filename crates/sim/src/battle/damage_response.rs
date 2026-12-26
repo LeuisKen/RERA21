@@ -260,7 +260,7 @@ mod tests {
             let mut b = engineer_pair();
             b.tick = tick;
             let before = [b.surface_position_at(0), b.surface_position_at(1)];
-            assert!(b.field_spawn_gas(4, 4, 0, 3, 0, 5, 1, 1));
+            assert!(b.field_spawn_gas(4, 4, 3, 5, 1, 1));
             b.tick_field();
             assert_eq!((b.units[0].hp, b.units[1].hp, b.units[2].hp), (60, 60, 75));
             assert_eq!((b.units[1].x, b.units[1].y), second);
@@ -272,7 +272,7 @@ mod tests {
                 assert_eq!(b.agents[i].scan.visit, tick + 1);
             }
             // A pulse over the reserved spot cannot hit the departing body.
-            assert!(b.field_spawn_gas(second.0, second.1, 0, 1, 0, 5, 1, 1));
+            assert!(b.field_spawn_gas(second.0, second.1, 1, 5, 1, 1));
             b.tick += 1;
             b.tick_cooldowns();
             b.tick_field();

@@ -896,7 +896,7 @@ impl Battle {
                 ok = true;
             }
             PowerupKind::Gas => {
-                ok = self.field_spawn_gas(cx, cy, 1, 4, 0, 50, 15, 90);
+                ok = self.field_spawn_gas(cx, cy, 4, 50, 15, 90);
             }
             PowerupKind::Reveal
             | PowerupKind::Darkness

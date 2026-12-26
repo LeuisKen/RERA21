@@ -37,6 +37,19 @@ pub(super) struct FactoryExit {
     pub rally_y: i32,
 }
 
+/// How a producer hands over one finished vehicle.
+struct Handover {
+    producer: u32,
+    /// Column where the lane ends.
+    end_x: i32,
+    /// Ticks before the vehicle leaves.
+    delay: u32,
+    /// Ticks between two visits of the door controller, or zero without a door.
+    unload_rate: u32,
+    /// Holding position on the exit ramp. Other lanes start at the unit's cell.
+    rest: Option<[i16; 3]>,
+}
+
 /// The forced drive follows the producer, independently of the holding pose.
 /// Longitudinal and lateral travel in leptons, measured back from the door.
 /// One track sample advances ten leptons out and one across. The final
@@ -184,15 +197,14 @@ impl Battle {
         if !self.factory_spawn_mode_ok(mode) {
             return false;
         }
-        self.spawn_factory_product(
-            unit,
-            mode,
+        let handover = Handover {
             producer,
             end_x,
-            (delay, unload_rate),
-            rally,
-            None,
-        )
+            delay,
+            unload_rate,
+            rest: None,
+        };
+        self.spawn_factory_product(unit, mode, handover, rally)
     }
 
     /// A configured ground producer holds its product at ExitCoord. Its exit
@@ -204,7 +216,7 @@ impl Battle {
         mode: u8,
         producer: u32,
         rest: [i16; 3],
-        timing: (u32, u32),
+        (delay, unload_rate): (u32, u32),
         rally: Option<(i32, i32)>,
     ) -> bool {
         let Some(pi) = self.index_of(producer) else {
@@ -216,8 +228,14 @@ impl Battle {
         if !self.factory_spawn_mode_ok(mode) {
             return false;
         }
-        let end = self.units[pi].x + fp.w - 1;
-        self.spawn_factory_product(unit, mode, producer, end, timing, rally, Some(rest))
+        let handover = Handover {
+            producer,
+            end_x: self.units[pi].x + fp.w - 1,
+            delay,
+            unload_rate,
+            rest: Some(rest),
+        };
+        self.spawn_factory_product(unit, mode, handover, rally)
     }
 
     /// Reserve the launch cell inside the producer. The aircraft starts
@@ -233,27 +251,30 @@ impl Battle {
         if !self.in_bounds(destination.0, destination.1) {
             return false;
         }
-        self.spawn_factory_product(
-            unit,
-            super::MOBILITY_FLY,
+        let handover = Handover {
             producer,
-            unit.x,
-            (delay, unload_rate),
-            Some(destination),
-            None,
-        )
+            end_x: unit.x,
+            delay,
+            unload_rate,
+            rest: None,
+        };
+        self.spawn_factory_product(unit, super::MOBILITY_FLY, handover, Some(destination))
     }
 
     fn spawn_factory_product(
         &mut self,
         unit: Unit,
         mode: u8,
-        producer: u32,
-        end_x: i32,
-        (delay, unload_rate): (u32, u32),
+        handover: Handover,
         rally: Option<(i32, i32)>,
-        rest: Option<[i16; 3]>,
     ) -> bool {
+        let Handover {
+            producer,
+            end_x,
+            delay,
+            unload_rate,
+            rest,
+        } = handover;
         let roof = mode == super::MOBILITY_FLY;
         if unit.hp <= 0 || unit.kind == KIND_BASE {
             return false;

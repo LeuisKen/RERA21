@@ -28,6 +28,7 @@ mod smoke;
 use std::collections::{BTreeMap, HashMap};
 
 use rera21_sim::battle::{SIDE_ENEMY, SIDE_PLAYER};
+use rera21_sim::map::terrain::CellLevel;
 
 use crate::rules::MinerProfile;
 
@@ -2489,7 +2490,15 @@ impl Harvest {
                 && self.field.ore.get(&(ox, oy)).copied().unwrap_or(0) > 0
                 && ore_cell_standable(b, x, y, ox, oy)
                 && (b.terrain_grid().is_none()
-                    || b.same_island(x, y, b.unit_on_bridge(id), ox, oy, false, id))
+                    || b.same_island(
+                        CellLevel {
+                            x,
+                            y,
+                            bridge: b.unit_on_bridge(id),
+                        },
+                        CellLevel::ground(ox, oy),
+                        id,
+                    ))
             {
                 return Some((ox, oy));
             }
