@@ -393,13 +393,9 @@ impl Battle {
     }
 
     fn enter_objective(&mut self, i: usize, ti: usize) -> bool {
-        let target = self.units[ti].id;
-        if (self.same_owner(i, ti) || self.passive_owner(ti))
-            && self.script_garrison(self.units[i].id, target)
-        {
-            return true;
-        }
-        self.begin_spy_visit(i, ti) || self.begin_script_errand(i, ti)
+        self.script_enter_shelter(self.units[i].id, self.units[ti].id)
+            || self.begin_spy_visit(i, ti)
+            || self.begin_script_errand(i, ti)
     }
 
     fn attack_objective(&mut self, i: usize, ti: usize) -> bool {

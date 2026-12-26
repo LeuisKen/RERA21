@@ -353,10 +353,12 @@ impl Battle {
         true
     }
 
-    fn step_off_building(&mut self, ui: usize, ti: usize) {
+    /// Leave a building that offers nothing to this infantryman.
+    pub(super) fn step_off_building(&mut self, ui: usize, ti: usize) {
         use super::infantry_scatter::Scatter;
         let Some(step) = self.undirected_scatter(ui, Some(ti)) else { return };
         self.agents[ui].engineer_target = None;
+        self.agents[ui].garrison_target = None;
         self.agents[ui].ingress_visit = 0;
         self.agents[ui].scan.errand = Errand::Ordered;
         match step {

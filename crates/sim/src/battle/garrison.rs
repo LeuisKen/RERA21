@@ -458,7 +458,8 @@ impl Battle {
         }
     }
 
-    /// Script-issued approaches can belong to a non-player house.
+    /// Script-issued approaches can belong to a non-player house. Infantry of
+    /// the computer walks up to a full building and turns away at the door.
     /// TODO(compat): exact house identity is checked only at script issue.
     pub(super) fn pending_shelter(&self, ui: usize, target: u32) -> Option<usize> {
         let ti = self.index_of(target)?;
@@ -466,7 +467,7 @@ impl Battle {
         let capacity = u32::from(self.agents[ti].quarters.as_ref()?.capacity);
         (self.script_occupant_ok(ui) && self.shelter_structure_ok(ti)
             && self.shelter_side_permits(ti, side) && self.shelter_accepts_side(target, side)
-            && self.shelter_cargo_count(target) < capacity)
+            && (self.computer_controlled(ui) || self.shelter_cargo_count(target) < capacity))
             .then_some(ti)
     }
 
@@ -483,6 +484,13 @@ impl Battle {
             return true;
         }
         !self.shelter_seat_free(ui, ti)
+    }
+
+    fn shelter_full(&self, ti: usize) -> bool {
+        self.agents[ti]
+            .quarters
+            .as_ref()
+            .is_none_or(|q| self.shelter_cargo_count(self.units[ti].id) >= u32::from(q.capacity))
     }
 
     fn shelter_seat_free(&self, ui: usize, ti: usize) -> bool {
@@ -548,6 +556,11 @@ impl Battle {
                 } else {
                     self.clear_garrison_at(ui);
                 }
+                ui += 1;
+                continue;
+            }
+            if self.shelter_full(ti) {
+                self.step_off_building(ui, ti);
                 ui += 1;
                 continue;
             }
@@ -985,6 +998,31 @@ impl Battle {
 
     /// Single-unit script admission (any combatant side). No House map here.
     pub(super) fn script_garrison_admission(&self, id: u32, target: u32) -> Option<u32> {
+        let free = self.script_seats_free(id, target)?;
+        (self.shelter_reserved_excluding(target, &[id]) < free).then_some(id)
+    }
+
+    /// Whether a team may send this infantryman inside: into a civilian building
+    /// or one of its own house, while a seat is free. Who comes too late finds
+    /// out at the door.
+    pub fn script_shelter_open(&self, id: u32, target: u32) -> bool {
+        let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
+            return false;
+        };
+        (self.same_owner(ui, ti) || self.passive_owner(ti))
+            && self.script_seats_free(id, target).is_some()
+    }
+
+    /// Send a member of a team inside. One that is already on its way walks on.
+    pub fn script_enter_shelter(&mut self, id: u32, target: u32) -> bool {
+        self.garrison_target_of(id) == Some(target)
+            || (self.script_shelter_open(id, target)
+                && self.commit_garrison_batch(&[id], target, true))
+    }
+
+    /// Seats without an occupant, for an infantryman that may take one. Those
+    /// on their way do not count.
+    fn script_seats_free(&self, id: u32, target: u32) -> Option<u32> {
         if self.winner.is_some() {
             return None;
         }
@@ -1007,13 +1045,9 @@ impl Battle {
         if !self.shelter_accepts_side(target, occ_side) {
             return None;
         }
-        let batch = [id];
-        let cargo = self.shelter_cargo_count(target);
-        let reserved = self.shelter_reserved_excluding(target, &batch);
-        if cargo.saturating_add(reserved).saturating_add(1) > capacity {
-            return None;
-        }
-        Some(id)
+        capacity
+            .checked_sub(self.shelter_cargo_count(target))
+            .filter(|&free| free > 0)
     }
 
     /// Commit approach / adjacent idle for a pre-validated batch (stable id order).
