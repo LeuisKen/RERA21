@@ -300,12 +300,12 @@ impl<'a> Decks<'a> {
         !self.pending.is_empty()
     }
 
-    pub(crate) fn ground_cell(&self, (x, y): (i32, i32), height: i32) -> Option<(i32, i32)> {
+    pub(crate) fn ground_cell(&self, (x, y): (i32, i32), lift: i32) -> Option<(i32, i32)> {
         if self.pending.is_empty() {
             return None;
         }
         let dx = x + self.left;
-        let dy = 2 * (y + self.origin + (height * 15 + 52).div_euclid(104));
+        let dy = 2 * (y + self.origin + lift);
         Some(((dy + dx + 30).div_euclid(60), (dy - dx + 30).div_euclid(60)))
     }
 
@@ -317,7 +317,7 @@ impl<'a> Decks<'a> {
         img: &'i Image,
         (x, y): (i32, i32),
         pivot: i32,
-        height: i32,
+        lift: i32,
         split: impl FnOnce() -> bool,
     ) -> Cow<'i, Image> {
         let mut result = Cow::Borrowed(img);
@@ -325,7 +325,6 @@ impl<'a> Decks<'a> {
             return result;
         };
         let depth = std::cell::LazyCell::new(|| {
-            let lift = (height * 15 + 52).div_euclid(104);
             let mut model = ModelDepth::new(pivot + bottom, lift, self.scroll_y);
             if bottom - img.model_top > 16 && split() {
                 model.upper = Some(lift);
@@ -508,7 +507,7 @@ mod tests {
             if paint_first {
                 decks.paint_before(&mut canvas, i32::MAX, None);
             }
-            let visible = decks.vehicle(&vehicle, (0, 68), 88, 166, || false);
+            let visible = decks.vehicle(&vehicle, (0, 68), 88, 24, || false);
             canvas.blit(&visible, 0, 68);
             if paint_first {
                 assert_eq!(visible.pixels[3 * 4 + 3], 255);

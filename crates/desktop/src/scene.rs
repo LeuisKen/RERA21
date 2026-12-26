@@ -195,7 +195,14 @@ pub fn draw(
     if let Some(session) = session {
         decor.paint_crates(c, land, cam, session, light);
     }
-    art.paint_wakes(c, land, cam, snap.tick, light);
+    art.paint_wakes(
+        c,
+        land,
+        cam,
+        snap.tick,
+        light,
+        (&decks.scenery, decks.scroll_y),
+    );
     art.paint_surface_trails(c, land, cam, snap.tick);
     art.paint_voxel_rounds(c, lib, land, cam, snap.tick, true);
     art.paint_ground_effects(c, land, cam, snap.tick, light);
@@ -474,34 +481,35 @@ fn draw_units<'a>(
     paint_wrecks(c, lib, art, session, cam, snap.tick, light, None);
     // Submerged hulls participate in pointer feedback only, below the bridge deck.
     art.paint_sinking(c, lib, session, cam, light, &mut decks.scenery);
-    let hover_shadows = session.into_iter().flat_map(|s| s.visible_hover_clearances())
-        .filter_map(|(id, _)| {
-            let unit = unit_by_id(snap.units, id)?;
-            let pose = &poses[poses.binary_search_by_key(&id, |p| p.id).ok()?];
-            (pose.shadow_drop > 0).then_some((pose, unit))
-        });
-    for (pose, unit) in hover_shadows {
-        if !unit_in_view(unit, pose.x, pose.y, art) { continue; }
-        let sprite = flight_pose(art, session, unit, pose);
-        if let Some((img, ox, oy)) = art.flight_sprite(
-            lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, None, true,
-        ) {
-            c.blit(img, pose.x + ox, pose.y + pose.shadow_drop + oy);
-        }
-    }
-    for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
+    // The floor under a unit. A hovercraft and an aircraft are drawn above it.
+    let floor = |unit: &UnitDto| {
+        session
+            .and_then(|s| s.surface_position(unit.id))
+            .map_or_else(
+                || i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
+                |(p, _)| (p[2] * HALF_H + 52).div_euclid(104),
+            )
+    };
+    let casts = order.iter().enumerate().filter(|&(index, &(pose, unit))| {
+        // The deck under a hovercraft is still to be painted. That shadow
+        // waits for its owner.
+        unit.air_height != 0 || (pose.shadow_drop > 0 && index < first_above)
+    });
+    for (_, &(pose, unit)) in casts {
         if (unit.kind == KIND_INFANTRY || unit.side == SIDE_PLAYER)
             && session.is_some_and(|s| s.parachuting(unit.id))
         {
             continue;
         }
-        let sprite = flight_pose(art, session, unit, pose);
-        let windup = infantry_windup(lib, art, session, unit, pose.facing, None);
-        if let Some((img, ox, oy)) = art.flight_sprite(
-            lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, windup, true,
-        ) {
-            c.blit(img, pose.x + ox, pose.y + pose.shadow_drop + oy);
-        }
+        paint_cast_shadow(
+            c,
+            lib,
+            art,
+            session,
+            snap.tick,
+            (unit, pose, floor(unit)),
+            (&decks.scenery, decks.scroll_y),
+        );
     }
 
     // Rear selection edges belong behind the building. The same predicate
@@ -616,6 +624,18 @@ fn draw_units<'a>(
             }
         }
 
+        if index >= first_above && unit.air_height == 0 && pose.shadow_drop > 0 {
+            paint_cast_shadow(
+                c,
+                lib,
+                art,
+                session,
+                snap.tick,
+                (unit, pose, floor(unit)),
+                (&walls, decks.scroll_y),
+            );
+        }
+
         let type_id = unit_type_id_ref(unit);
         let mut drew = false;
         if unit.kind == KIND_BASE {
@@ -670,21 +690,25 @@ fn draw_units<'a>(
             {
                 let mut shade = false;
                 let on_ground = index < first_above && unit.kind != KIND_BASE;
-                let surface = if on_ground {
-                    session.and_then(|s| s.surface_position(unit.id))
+                // The pose of a hovercraft or an aircraft includes its height.
+                // The place below it on the ground decides what covers it.
+                let lift = if unit.kind == KIND_BASE {
+                    0
                 } else {
-                    None
+                    floor(unit) + pose.shadow_drop
                 };
                 let mut visible = if on_ground && decks.has_spans() {
                     // The lighting transition follows the world position.
                     // Reversing a rounded screen point can lose a cell at the
                     // edge of a bridge. Art clipping still uses the drawn pose.
-                    let z = surface.map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * 104, |(p, _)| p[2]);
-                    let cell = decks.ground_cell((pose.x, pose.y), z);
-                    if let (Some(s), Some((x, y))) = (session, surface.and_then(under_bridge_cell)) {
+                    let cell = decks.ground_cell((pose.x, pose.y), lift);
+                    if let Some(s) = session
+                        && let Some((x, y)) =
+                            s.surface_position(unit.id).and_then(under_bridge_cell)
+                    {
                         shade = s.bridge_shadow_at(x, y);
                     }
-                    decks.vehicle(img, (pose.x + ox, pose.y + oy), pose.y, z, || {
+                    decks.vehicle(img, (pose.x + ox, pose.y + oy), pose.y, lift, || {
                         cell.is_some_and(|(x,y)| session.is_some_and(|s| s.split_bridge_model(unit.id,x,y))
                             && !land.faces_bridge_column(x,y))
                     })
@@ -692,17 +716,15 @@ fn draw_units<'a>(
                     Cow::Borrowed(img)
                 };
                 let at = (pose.x + ox, pose.y + oy);
-                if on_ground {
+                if unit.kind != KIND_BASE {
                     walls.clip(&mut visible, at, pose.y, decks.scroll_y, || {
-                        let surface = surface.map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
-                                |(p, _)| (p[2] * HALF_H + 52).div_euclid(104));
-                        ground_depth_lift(unit.kind, surface)
+                        ground_depth_lift(unit.kind, lift)
                     });
                 }
-                let img = visible.as_ref();
                 if land.in_playable(unit.x, unit.y) {
                     // A ground sprite may extend far outside its selectable cells.
-                    // Flying objects also have a visible body above the surface.
+                    // Flying objects also have a body above the surface, which
+                    // the pointer finds behind a structure as well.
                     if unit.air_height != 0 {
                         hover.body(index, pose, unit, (img, ox, oy));
                     }
@@ -715,6 +737,7 @@ fn draw_units<'a>(
                         hover.ground_from(index, order, size, anchor);
                     }
                 }
+                let img = visible.as_ref();
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
                 let mut opacity = mask.map_or(255, |m| m.opacity);
@@ -856,7 +879,7 @@ fn paint_wrecks(
                     (body.floor / 104).clamp(0, 255) as u8);
                 let mut visible = Cow::Borrowed(image);
                 if body.aircraft && let Some((walls, scroll)) = structures {
-                    walls.clip_from(&mut visible, (at.0 + ox, at.1 + oy), at.1, scroll, || {
+                    walls.clip(&mut visible, (at.0 + ox, at.1 + oy), at.1, scroll, || {
                         crate::motion::height_pixels(z.into())
                     });
                 }
@@ -1240,6 +1263,36 @@ fn flight_pose(art: &Art, session: Option<&BattleSession>, unit: &UnitDto, pose:
         stance: None,
         idle: None,
     }
+}
+
+/// Paint the detached shadow of a unit above the surface at the spot below it.
+fn paint_cast_shadow(
+    c: &mut Canvas,
+    lib: &Library,
+    art: &mut Art,
+    session: Option<&BattleSession>,
+    tick: u32,
+    (unit, pose, floor): (&UnitDto, &Pose, i32),
+    (walls, scroll): (&crate::canvas::depth::Walls, i32),
+) {
+    let sprite = flight_pose(art, session, unit, pose);
+    let windup = infantry_windup(lib, art, session, unit, pose.facing, None);
+    let Some((img, ox, oy)) = art.flight_sprite(
+        lib,
+        unit_type_id_ref(unit),
+        unit.id,
+        tick,
+        sprite,
+        windup,
+        true,
+    ) else {
+        return;
+    };
+    let foot = pose.y + pose.shadow_drop;
+    let at = (pose.x + ox, foot + oy);
+    let mut visible = Cow::Borrowed(img);
+    walls.clip_cast(&mut visible, at, foot, scroll, floor + pose.shadow_drop);
+    c.blit(&visible, at.0, at.1);
 }
 
 /// Infantry/vehicle via `Art::sprite`; buildings via multilayer `building_sprite`.
