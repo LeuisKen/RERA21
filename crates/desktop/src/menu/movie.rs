@@ -1,7 +1,8 @@
 //! Optional local Bink menu backdrop via an external ffmpeg process.
 //!
 //! Decodes `ra2ts_l.bik` (632×570 @ 15fps) through stdin/stdout pipes. The main
-//! thread never blocks on I/O and never unpacks frames to disk. When ffmpeg is
+//! thread stays nonblocking in live play. Only fixed offscreen capture waits
+//! for a due backdrop frame. No frames are written to disk. When ffmpeg is
 //! missing or decode fails once, the real SHP backdrop is kept.
 //!
 //! [`Clip`] adds a one-shot player-local BIK feature presentation: actual frame
@@ -81,6 +82,15 @@ struct FrameCadence {
 
 impl FrameCadence {
     fn poll(&mut self, rx: &Receiver<Image>, now_ms: u128, fps: f64) -> Result<Image, TryRecvError> {
+        self.take_due(now_ms, fps, || rx.try_recv())
+    }
+
+    fn take_due(
+        &mut self,
+        now_ms: u128,
+        fps: f64,
+        receive: impl FnOnce() -> Result<Image, TryRecvError>,
+    ) -> Result<Image, TryRecvError> {
         let now = now_ms as f64;
         let due = self.next_ms.unwrap_or(now);
         // The menu clock is truncated to whole milliseconds. Compare at
@@ -88,7 +98,7 @@ impl FrameCadence {
         if now < due.floor() {
             return Err(TryRecvError::Empty);
         }
-        let frame = match rx.try_recv() {
+        let frame = match receive() {
             Ok(frame) => frame,
             Err(err) => {
                 self.next_ms = None;
@@ -136,10 +146,10 @@ impl Movie {
     }
 
     /// Present the current frame (or SHP fallback) at `(0, 0)`.
-    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) {
+    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128, capture: bool) {
         self.ensure_decoder();
         self.pump_errors();
-        self.pump_frames(now_ms);
+        self.pump_frames(now_ms, capture);
 
         if let Some(img) = &self.current {
             c.blit(img, 0, 0);
@@ -189,12 +199,31 @@ impl Movie {
         }
     }
 
-    fn pump_frames(&mut self, now_ms: u128) {
+    fn pump_frames(&mut self, now_ms: u128, capture: bool) {
         let Some(session) = &self.session else {
             return;
         };
-        if let Ok(img) = self.cadence.poll(&session.rx, now_ms, MOVIE_FPS as f64) {
-            self.current = Some(img);
+        let fps = MOVIE_FPS as f64;
+        let result = if capture {
+            // PNG encoding and decoder scheduling must not change the frame index.
+            // A stalled external process must not block a capture indefinitely.
+            self.cadence.take_due(now_ms, fps, || {
+                session.rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|err| match err {
+                    mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
+                    mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                })
+            })
+        } else {
+            self.cadence.poll(&session.rx, now_ms, fps)
+        };
+        match result {
+            Ok(img) => self.current = Some(img),
+            Err(TryRecvError::Empty) if capture && self.cadence.next_ms.is_none() => {
+                self.log_fault("menu movie: capture decoder timed out");
+                self.stop();
+                self.started = true;
+            }
+            Err(_) => {}
         }
     }
 
@@ -958,6 +987,20 @@ mod tests {
 
     fn frame(id: u8) -> Image {
         Image::new(1, 1, vec![id, 0, 0, 255])
+    }
+
+    #[test]
+    fn capture_requests_exactly_one_image_per_due_backdrop_frame() {
+        let mut clock = FrameCadence::default();
+        let mut reads = 0;
+        for time in [0, 16, 33, 50, 66, 83, 100, 116, 133] {
+            let result = clock.take_due(time, 15.0, || {
+                reads += 1;
+                Ok(frame(reads))
+            });
+            assert_eq!(result.is_ok(), matches!(time, 0 | 66 | 133));
+        }
+        assert_eq!(reads, 3);
     }
 
     #[test]

@@ -318,8 +318,8 @@ impl Menu {
         match self.page {
             // Gallery reuses the main-menu backdrop movie; clip/credits stop it first.
             "main" | "single" | "gallery" => {
-                let now_ms = self.ui_now_ms();
-                self.movie.draw(&mut self.logic, now_ms);
+                let capture = cfg.offscreen && self.capture_time.is_some();
+                self.movie.draw(&mut self.logic, now, capture);
             }
             "setup" => {
                 let players = self.maps.players(false).max(2);
