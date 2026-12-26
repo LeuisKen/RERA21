@@ -303,8 +303,9 @@ impl Battle {
 
     fn valid_control_target(&self, side: u8, ti: usize) -> bool {
         let target = self.units[ti];
-        // A passive map owner has no seat to be hostile to, but only its
-        // alliances protect its units.
+        // A passive map owner has no seat to be hostile to. In a skirmish only
+        // the alliance shared by all seats protects its units. A mission tests
+        // the treaties of both houses before a target gets here.
         let blocked = if target.side == SIDE_NEUTRAL && side != SIDE_NEUTRAL {
             self.agents[ti].common_ally
         } else {

@@ -1863,6 +1863,10 @@ impl Battle {
                 }
                 aim = self.nearest_hostile_from_cell(ui, radius, |vi| {
                     let payload = self.opentop_weapon(ci, ui, vi)?;
+                    let armor = usize::from(self.agents[vi].spec.map_or(0, |s| s.armor).min(10));
+                    if !Self::verses_worthwhile(&payload.1.verses, armor) {
+                        return None;
+                    }
                     let rider = &self.transport.cargo[ci].agent;
                     // The transport bonus extends an assigned firing solution.
                     // New psychic contacts use the occupant's own guard radius.
@@ -1928,9 +1932,10 @@ impl Battle {
         &self, ci: usize, ui: usize, vi: usize,
     ) -> Option<(u8, WeaponSpec, Ballistics)> {
         let target = self.units[vi];
-        // Riders share an explicit shot of their carrier at a civilian object.
+        // Riders fire at every enemy of their carrier, and at whatever it was
+        // ordered to fire at, whoever owns that.
         if target.hp <= 0
-            || !(self.hostile(self.units[ui].side, target.side) || self.directed_fire(ui, vi))
+            || !(self.hostile_contact(ui, vi) || self.directed_fire(ui, vi))
             || !self.auto_target_visible(ui, vi)
         {
             return None;
@@ -4016,6 +4021,53 @@ mod tests {
             hp_after < hp_before,
             "passive open-topped fire must wound: {hp_before} → {hp_after}"
         );
+    }
+
+    #[test]
+    fn riders_join_when_a_mission_makes_the_map_owner_an_enemy() {
+        for (allied, assigned) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut b = Battle::new(
+                8,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, super::super::SIDE_NEUTRAL, KIND_INFANTRY, 3, 2),
+                ],
+                open_map(8, 4),
+            );
+            b.set_campaign(true);
+            b.configure_mission_houses(Some(1), allied.then_some((1, 2)));
+            b.assign_mission_house(9, 2);
+            assert!(b.configure(
+                1,
+                super::super::UnitSpec {
+                    max_hp: 100,
+                    targets: super::super::TARGETS_ALL,
+                    range_256: 4 * 256,
+                    damage: 20,
+                    rof: 5,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            assert!(b.configure_open_topped(3, true));
+            assert!(b.configure_rider(1, 0, 0, true, false));
+            assert!(b.board(&[(1, 1)], 3, 4, 1));
+            if assigned {
+                let i = b.index_of(3).unwrap();
+                b.agents[i].order = Order::Guard { target: 9 };
+            }
+            let hp = b.units[b.index_of(9).unwrap()].hp;
+            fire_riders(&mut b);
+            assert_eq!(
+                b.units[b.index_of(9).unwrap()].hp < hp,
+                !allied,
+                "{allied} {assigned}"
+            );
+        }
     }
 
     #[test]

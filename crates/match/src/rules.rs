@@ -943,11 +943,9 @@ pub struct Techno {
     pub marquee: Option<bool>,
     /// Explicit group-selection policy; a weapon alone does not enroll a unit.
     pub selectable_combatant: bool,
-    /// Skip for automatic acquisition (LegalTarget=no / Insignificant / low ThreatPosed).
-    pub ignore_auto: bool,
+    /// What automatic target searches read from the type.
+    pub search: rera21_sim::battle::SearchTraits,
     pub threat_posed: Option<i32>,
-    /// A legal structure filtered by its threat score alone.
-    pub low_threat_structure: bool,
     /// Player sell refused when true (Unsellable=yes).
     pub unsellable: bool,
     /// C4=yes infantry: floor(CombatDamage.C4Delay minutes × 900) ticks; else None.
@@ -1396,13 +1394,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let selectable_combatant = is_explicit_yes(lookup.value(section, "IsSelectableCombatant"));
     let marquee = (!is_explicit_yes(lookup.value(section, "InvisibleInGame")))
         .then(|| parse_bool(lookup.value(section, "Selectable").unwrap_or(""), true));
-    let forbidden = is_explicit_no(lookup.value(section, "LegalTarget"))
-        || is_explicit_yes(lookup.value(section, "Insignificant"));
     let threat_posed = lookup.value(section, "ThreatPosed").and_then(parse_i32_floor);
-    let ignore_auto = forbidden || low_auto_threat(lookup, section, kind, from_aircraft, harvester);
-    let low_threat_structure = kind == 2 && ignore_auto && !forbidden && marquee.is_some()
-        && !is_explicit_yes(lookup.value(section, "Immune"))
-        && !is_explicit_yes(lookup.value(section, "Wall"));
     let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
     let c4_delay = parse_c4_delay(lookup, section, kind);
     let close_range = kind == 0 && is_explicit_yes(lookup.value(section, "CloseRange"));
@@ -1424,6 +1416,18 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let tick_tank = parse_bool(lookup.value(section, "TickTank").unwrap_or(""), false);
     let returnable = parse_returnable(lookup, section);
     let wall = parse_bool(lookup.value(section, "Wall").unwrap_or(""), false);
+    // A folded vehicle on a single cell counts as one, not as a building.
+    let folded_vehicle = !undeploys_into.is_empty() && foundation == Some((1, 1));
+    let search = rera21_sim::battle::SearchTraits {
+        barred: is_explicit_no(lookup.value(section, "LegalTarget"))
+            || (kind == 2
+                && (wall || marquee.is_none() || is_explicit_yes(lookup.value(section, "Immune")))),
+        insignificant,
+        harmless: kind == 2
+            && !folded_vehicle
+            && (threat_posed.unwrap_or(0) == 0 || (primary.is_none() && secondary.is_none())),
+        sight: Some(sight),
+    };
     let can_be_occupied = parse_bool(lookup.value(section, "CanBeOccupied").unwrap_or(""), false);
     let construction_yard = parse_bool(
         lookup.value(section, "ConstructionYard").unwrap_or(""),
@@ -1506,9 +1510,8 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         drive_acceleration,
         marquee,
         selectable_combatant,
-        ignore_auto,
+        search,
         threat_posed,
-        low_threat_structure,
         unsellable,
         c4_delay,
         close_range,
@@ -2973,36 +2976,6 @@ pub(super) fn parse_nonneg_minutes_ticks_900(raw: &str) -> Option<u32> {
     } else {
         Some(total as u32)
     }
-}
-
-/// Auto-acquire threat filter: explicit ThreatPosed<=1
-/// (except harvester / aircraft / positive SpecialThreatValue non-building).
-/// Missing ThreatPosed without an explicit forbid keeps ignore_auto=false.
-fn low_auto_threat(
-    lookup: &SectionIndex<'_>,
-    section: &str,
-    kind: u8,
-    from_aircraft: bool,
-    harvester: bool,
-) -> bool {
-    let Some(threat_raw) = lookup.value(section, "ThreatPosed") else {
-        return false;
-    };
-    let Some(threat) = parse_i32_floor(threat_raw) else {
-        return false;
-    };
-    if threat > 1 {
-        return false;
-    }
-    if harvester || from_aircraft {
-        return false;
-    }
-    let special = lookup
-        .value(section, "SpecialThreatValue")
-        .and_then(parse_i32_floor)
-        .unwrap_or(0);
-    // Positive SpecialThreatValue on non-buildings stays auto-targetable.
-    special <= 0 || kind == 2
 }
 
 pub(super) fn parse_number(raw: &str) -> Option<f64> {
@@ -6477,65 +6450,77 @@ mod tests {
     }
 
     #[test]
-    fn ignore_auto_and_unsellable_from_ini_flags() {
+    fn search_traits_and_unsellable_from_ini_flags() {
         let ini = sections(&[
             (
                 "InfantryTypes",
                 &[("0", "BARE"), ("1", "LEGNO"), ("2", "INSIG")],
             ),
+            ("VehicleTypes", &[("0", "LOWTH"), ("1", "UNSELL")]),
             (
-                "VehicleTypes",
+                "BuildingTypes",
                 &[
-                    ("0", "LOWTH"),
-                    ("1", "HIGHTH"),
-                    ("2", "HARV"),
-                    ("3", "SPECV"),
-                    ("4", "UNSELL"),
+                    ("0", "STATUE"),
+                    ("1", "PLANT"),
+                    ("2", "BUNKER"),
+                    ("3", "TOWER"),
+                    ("4", "FOLDED"),
+                    ("5", "FENCE"),
+                    ("6", "LAMP"),
                 ],
             ),
-            ("AircraftTypes", &[("0", "ORCA")]),
-            ("BuildingTypes", &[("0", "SPECB"), ("1", "LOWB")]),
+            (
+                "GUN",
+                &[
+                    ("Damage", "10"),
+                    ("ROF", "20"),
+                    ("Range", "5"),
+                    ("Warhead", "AP"),
+                ],
+            ),
+            (
+                "AP",
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
+            ),
             ("BARE", &[("Strength", "100")]),
             ("LEGNO", &[("legaltarget", "No")]),
             ("INSIG", &[("INSIGNIFICANT", "YES")]),
-            ("LOWTH", &[("ThreatPosed", "1")]),
-            ("HIGHTH", &[("ThreatPosed", "2")]),
-            ("HARV", &[("Harvester", "yes"), ("ThreatPosed", "0")]),
+            ("LOWTH", &[("ThreatPosed", "0")]),
+            ("STATUE", &[("Primary", "GUN")]),
+            ("PLANT", &[("ThreatPosed", "1")]),
+            ("BUNKER", &[("ThreatPosed", "0"), ("Primary", "GUN")]),
+            ("TOWER", &[("ThreatPosed", "1"), ("Primary", "GUN")]),
             (
-                "SPECV",
-                &[("ThreatPosed", "1"), ("SpecialThreatValue", "5")],
+                "FOLDED",
+                &[("UndeploysInto", "LOWTH"), ("Foundation", "1x1")],
             ),
-            ("ORCA", &[("ThreatPosed", "0")]),
-            (
-                "SPECB",
-                &[("ThreatPosed", "1"), ("SpecialThreatValue", "5")],
-            ),
-            ("LOWB", &[("ThreatPosed", "0")]),
-            ("UNSELL", &[("Unsellable", "yes"), ("ThreatPosed", "10")]),
+            ("FENCE", &[("Wall", "yes")]),
+            ("LAMP", &[("InvisibleInGame", "yes")]),
+            ("UNSELL", &[("Unsellable", "yes")]),
         ]);
         let rules = Rules::new(&ini);
+        let read = |id: &str| {
+            let t = rules.get(id).unwrap().search;
+            (t.barred, t.insignificant, t.harmless)
+        };
+        assert_eq!(read("BARE"), (false, false, false));
+        assert_eq!(read("LEGNO"), (true, false, false));
+        assert_eq!(read("INSIG"), (false, true, false));
+        // The threat rule covers buildings only, and a missing threat is zero.
+        assert_eq!(read("LOWTH"), (false, false, false));
+        for harmless in ["STATUE", "PLANT", "BUNKER"] {
+            assert_eq!(read(harmless), (false, false, true), "{harmless}");
+        }
+        assert_eq!(read("TOWER"), (false, false, false));
+        assert_eq!(read("FOLDED"), (false, false, false));
+        assert_eq!(read("FENCE"), (true, false, true));
+        assert_eq!(read("LAMP"), (true, false, true));
 
-        // Missing forbid keys → original auto-target behaviour.
-        let bare = rules.get("BARE").unwrap();
-        assert!(!bare.ignore_auto);
-        assert!(!bare.unsellable);
-
-        assert!(rules.get("LEGNO").unwrap().ignore_auto);
-        assert!(rules.get("INSIG").unwrap().ignore_auto);
-        assert!(rules.get("LOWTH").unwrap().ignore_auto);
-        assert!(!rules.get("HIGHTH").unwrap().ignore_auto);
-
-        // Explicit low ThreatPosed exemptions.
-        assert!(!rules.get("HARV").unwrap().ignore_auto);
-        assert!(!rules.get("ORCA").unwrap().ignore_auto);
-        assert!(!rules.get("SPECV").unwrap().ignore_auto);
-        // Buildings keep the low-threat ignore even with SpecialThreatValue.
-        assert!(rules.get("SPECB").unwrap().ignore_auto);
-        assert!(rules.get("LOWB").unwrap().ignore_auto);
-
-        let unsell = rules.get("UNSELL").unwrap();
-        assert!(unsell.unsellable);
-        assert!(!unsell.ignore_auto);
+        assert!(!rules.get("BARE").unwrap().unsellable);
+        assert!(rules.get("UNSELL").unwrap().unsellable);
     }
 
     #[test]
@@ -7440,7 +7425,7 @@ mod tests {
 
         let insig = rules.get("INSIG").unwrap();
         assert!(insig.insignificant);
-        assert!(insig.ignore_auto);
+        assert!(insig.search.insignificant);
         assert!(!insig.tick_tank);
     }
 

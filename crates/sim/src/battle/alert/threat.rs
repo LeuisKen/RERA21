@@ -69,6 +69,7 @@ impl Battle {
                 || !self.combat_may_target(ui, ti)
                 || !self.auto_target_visible(ui, ti)
                 || !self.can_engage_target(ui, ti)
+                || !self.worth_firing_at(ui, ti)
             {
                 continue;
             }

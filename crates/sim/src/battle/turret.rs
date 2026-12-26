@@ -853,7 +853,7 @@ impl Battle {
                     Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => match self.index_of(target) {
                         Some(ti)
                             if self.units[ti].hp > 0
-                                && if matches!(self.agents[ui].order, Order::Repair { .. }) {
+                                && if self.mending(ui) {
                                     self.repair_weapon(ui, ti).is_some()
                                 } else {
                                     self.combat_may_target(ui, ti)
@@ -982,7 +982,7 @@ impl Battle {
                 let contact = matches!(self.agents[ui].order, Order::Attack { .. })
                     && self.charge_weapon_vs(ui, ti);
                 if self.units[ti].hp <= 0
-                    || (!contact && !matches!(self.agents[ui].order, Order::Repair { .. })
+                    || (!contact && !self.mending(ui)
                         && !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti))
                 {
                     continue;
@@ -996,9 +996,8 @@ impl Battle {
                 // A sapper at the footprint edge can be several cells from the anchor.
                 let in_reach = if contact {
                     self.ivan_in_range(ui, ti)
-                } else if matches!(self.agents[ui].order, Order::Repair { .. }) {
-                    self.repair_weapon(ui, ti)
-                        .is_some_and(|(slot, gun)| self.repair_in_reach(ui, ti, slot, gun))
+                } else if self.mending(ui) {
+                    self.mends_from_here(ui, ti)
                 } else {
                     self.in_attack_range(ui, ti, dist)
                 };

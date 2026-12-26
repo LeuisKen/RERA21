@@ -2,7 +2,8 @@
 //! Neutral capture sites require `special.capturable` and no garrison capacity (not shelters).
 //! Repair uses friendly (or neutral shelter) `Quarters::repairable` buildings below max HP.
 //! Engineers of a computer house repair those buildings without the `repairable` test.
-//! Infiltrate uses hostile `Quarters::spyable` buildings and spy `Quarters::infiltrate`.
+//! Infiltrate uses `Quarters::spyable` buildings of anyone who is not an ally of the
+//! spy's house, map owners included, and spy `Quarters::infiltrate`.
 //! Approach picks one footprint-edge cell; ticks keep a valid edge Move (no map-wide search).
 //! Parent owns `Agent::engineer_target` / `special` / `quarters`, tick wiring, and defaults.
 
@@ -132,7 +133,7 @@ impl Battle {
             && self.commit_engineer_approach(self.units[ui].id, self.units[ti].id, ui, ti)
     }
 
-    /// Order a living player spy to infiltrate a hostile spyable building.
+    /// Order a living player spy to infiltrate a spyable building.
     /// Consumes the spy on a later [`Self::tick_engineers`] once adjacent.
     pub fn infiltrate(&mut self, id: u32, target: u32) -> bool {
         let Some((ui, ti)) = self.infiltration_pair(id, target) else {
@@ -512,10 +513,14 @@ impl Battle {
             return false;
         }
         let side = self.units[ui].side;
-        if self.campaign && side != SIDE_PLAYER {
+        // The buildings of a map owner are open to every spy but those of its allies.
+        if b.side == SIDE_NEUTRAL {
+            return self.civilian_contact(ui, ti);
+        }
+        if self.campaign {
             return self.hostile_contact(ui, ti);
         }
-        if b.side == side || b.side == SIDE_NEUTRAL {
+        if b.side == side {
             return false;
         }
         if self.skirmish_configured() {
@@ -2142,6 +2147,54 @@ mod tests {
                 side: SIDE_PLAYER
             }
         )));
+    }
+
+    #[test]
+    fn a_spy_enters_a_map_building_unless_its_owner_is_an_ally() {
+        let quarters = |infiltrate, spyable| crate::battle::Quarters {
+            infiltrate,
+            spyable,
+            ..Default::default()
+        };
+        for (campaign, ally) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut b = Battle::new(
+                6,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(2, SIDE_NEUTRAL, KIND_BASE, 2, 1),
+                    u(3, SIDE_ENEMY, KIND_BASE, 5, 3),
+                ],
+                open_map(6, 4),
+            );
+            assert!(b.configure_quarters(1, quarters(true, false)));
+            assert!(b.configure_quarters(2, quarters(false, true)));
+            if campaign {
+                b.set_campaign(true);
+                b.configure_mission_houses(Some(1), ally.then_some((1, 2)));
+                b.assign_mission_house(2, 2);
+            } else {
+                assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+                if ally {
+                    b.set_common_ally(2);
+                }
+            }
+            assert_eq!(b.infiltrate(1, 2), !ally, "{campaign}");
+            b.tick_engineers();
+            assert_eq!(
+                b.building_pulses().iter().any(|p| matches!(
+                    p,
+                    BuildingPulse::Infiltrated {
+                        building: 2,
+                        actor: 1,
+                        side: SIDE_PLAYER
+                    }
+                )),
+                !ally
+            );
+            assert_eq!(b.units()[0].hp > 0, ally);
+            assert_eq!(b.units()[1].side, SIDE_NEUTRAL);
+        }
     }
 
     #[test]

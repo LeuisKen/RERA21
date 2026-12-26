@@ -778,7 +778,6 @@ impl Battle {
         }
         self.interrupt_move(parasite);
         clear_orders_at(self, ai);
-        self.agents[ai].ignore_auto = true;
         self.agents[ai].reentered = None;
         (self.units[ai].x, self.units[ai].y) = PARASITE_LIMBO;
         self.occ_dirty = true;
@@ -1464,7 +1463,6 @@ impl Battle {
         (self.units[pi].x, self.units[pi].y) = cell;
         self.occ_dirty = true;
         self.set_rolling_heading(pi, DriveTurn::yaw_from_raw(side));
-        self.agents[pi].ignore_auto = false;
         self.agents[pi].reentered = core::num::NonZeroU32::new(self.tick);
         self.emerge(link.parasite);
         if sonic && link.paralyzes {
@@ -2420,6 +2418,26 @@ mod tests {
             b.units[ti].hp, hp_before_interrupt,
             "interrupt must keep real pre-interrupt HP"
         );
+    }
+
+    #[test]
+    fn a_target_of_a_chrono_weapon_cannot_be_repaired() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            ],
+            open(8, 4),
+        );
+        b.units[1].hp = 20;
+        b.restore_health(2, 5);
+        assert_eq!(b.units[1].hp, 25);
+        assert!(b.status_temporal_acquire(0, 1));
+        assert!(b.is_warped(2));
+        b.restore_health(2, 5);
+        assert_eq!(b.units[1].hp, 25);
     }
 
     #[test]

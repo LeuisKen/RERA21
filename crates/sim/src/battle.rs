@@ -86,6 +86,7 @@ mod structures;
 mod buildable;
 pub use structures::{BaseRefresh, SiteAnswer};
 mod targeting;
+pub use targeting::SearchTraits;
 mod tasks;
 mod transport;
 mod turret;
@@ -148,7 +149,8 @@ pub const SIDE_PLAYER: u8 = 0;
 pub const SIDE_ENEMY: u8 = 1;
 /// Passive ally (campaign). Not player-controlled and not a valid player attack target.
 pub const SIDE_ALLY: u8 = 2;
-/// Neutral map shelter / civilian. No vision, orders, auto-attack, or win weight.
+/// Owner of the map's civilians and shelters. It has no vision, player orders or
+/// win weight. Its armed units fight on their own.
 pub const SIDE_NEUTRAL: u8 = 3;
 
 /// Infantry.
@@ -603,7 +605,8 @@ enum ExplicitFire {
     Forced(u8),
     /// Ordinary orders from an additional controller use live house relations.
     Shared,
-    /// Return fire at a map unit, which no automatic search may pick.
+    /// Return fire at an attacker that no automatic search may pick, such as
+    /// a map unit in a skirmish.
     Answer,
     /// A team's script named this building. Its owner need not be a combatant.
     Objective,
@@ -661,10 +664,8 @@ struct Agent {
     worker: bool,
     /// This vehicle changed its ground reservation in the current movement pass.
     ground_handoff: bool,
-    /// Normally excluded from auto-acquire unless already a garrisoned building.
-    ignore_auto: bool,
-    /// Legal utility building with low threat, separate from explicit targeting bans.
-    low_threat_structure: bool,
+    /// What an automatic target search reads from the type of this object.
+    search: SearchTraits,
     /// Attack-move / guard / scatter route state (see [`maneuvers`]).
     pub(super) maneuver: maneuvers::Maneuver,
     /// Mind-control / engineer flags (see [`control`] / [`engineers`]).
@@ -787,8 +788,7 @@ fn idle_agent() -> Agent {
         speed_class: None,
         worker: false,
         ground_handoff: false,
-        ignore_auto: false,
-        low_threat_structure: false,
+        search: SearchTraits::default(),
         maneuver: maneuvers::Maneuver::None,
         special: Special::default(),
         engineer_target: None,
@@ -902,6 +902,8 @@ pub struct Battle {
     chrono: ChronoRules,
     tick: u32,
     winner: Option<u8>,
+    /// Units that a script team leads, in id order.
+    script_members: Vec<u32>,
     /// Campaign / story mission: no auto-win, side-2 allies, periodic enemy push.
     campaign: bool,
     /// Campaign lifecycle events for the current observe window. Empty when not campaign.
@@ -1082,6 +1084,7 @@ impl Battle {
             tick: 0,
             winner: None,
             campaign: false,
+            script_members: Vec::new(),
             campaign_events: Vec::new(),
             skirmish_end_managed: false,
             miner_lane_assist: false,
@@ -2131,24 +2134,17 @@ impl Battle {
         self.agents[i].worker = enabled;
     }
 
-    /// Mark whether a living unit is ignored by auto-acquire targeting.
+    /// Set what automatic searches read from the type of a living unit.
     /// Manual attack, script attack, engineer capture, and script sell are unaffected.
     /// Returns `false` for missing or dead ids.
-    pub fn set_ignore_auto(&mut self, id: u32, ignore: bool) -> bool {
-        self.configure_auto_filter(id, ignore, false)
-    }
-
-    /// Keep low threat distinct from explicit target restrictions.
-    pub fn configure_auto_filter(&mut self, id: u32, ignore: bool, low_threat_structure: bool) -> bool {
+    pub fn configure_search(&mut self, id: u32, traits: SearchTraits) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
         if self.units[i].hp <= 0 {
             return false;
         }
-        self.agents[i].ignore_auto = ignore;
-        self.agents[i].low_threat_structure = ignore && low_threat_structure
-            && self.units[i].kind == KIND_BASE;
+        self.agents[i].search = traits;
         true
     }
 
@@ -2510,7 +2506,7 @@ impl Battle {
                     continue;
                 }
             }
-            if !self.has_weapon(ui) {
+            if !self.has_weapon(ui) && !self.mends(ui) {
                 continue;
             }
             // Finite mind-control slots: skip auto retarget when already full.
@@ -2656,25 +2652,10 @@ impl Battle {
                 self.agents[pi].retaliate = false;
                 continue;
             }
-            let px = self.units[pi].x;
-            let py = self.units[pi].y;
-            let target = if self.base_ai && !self.campaign {
-                // Hold ground: only answer threats already in weapon range.
-                self.nearest_hostile_in_weapon_range(pi)
-            } else if self.agents[pi].no_passive {
-                // No map-wide fallback when passive acquire is off.
-                self.nearest_hostile_in_weapon_range(pi)
-            } else {
-                self.nearest_hostile_in_weapon_range(pi)
-                    .or_else(|| self.nearest_hostile_living(SIDE_PLAYER, px, py, Some(pi)))
-            };
-            if let Some(target) = target {
-                // Base AI hold-ground retaliate stays local (no chase).
-                self.agents[pi].order = if self.base_ai && !self.campaign {
-                    Order::Guard { target }
-                } else {
-                    Order::Attack { target }
-                };
+            // The hit itself may name an attacker that is out of the unit's
+            // power. Then only a contact in reach takes it from its post.
+            if let Some(target) = self.nearest_hostile_in_weapon_range(pi) {
+                self.agents[pi].order = Order::Guard { target };
             }
             self.agents[pi].retaliate = false;
         }
@@ -2762,8 +2743,16 @@ impl Battle {
                         self.agents[ui].order = Order::Idle;
                         continue;
                     }
-                    // Explicit sabotage uses its own entry route, independent of weapon range.
+                    if guard && self.mends(ui) {
+                        // A guard repairs from where it stands.
+                        self.agents[ui].firing_goal = None;
+                        if !self.mends_from_here(ui, ti) {
+                            self.agents[ui].order = Order::Idle;
+                        }
+                        continue;
+                    }
                     if !guard && self.c4_pair(ui, ti) {
+                        // Explicit sabotage uses its own entry route, independent of weapon range.
                         let Some(goal) = self.c4_goal(ui, ti) else { continue };
                         // Only the successful nearby scatter processes its
                         // new destination immediately. Later strides and
@@ -3231,7 +3220,7 @@ impl Battle {
             return;
         }
         // Restorative fire has an independent relation and ammunition gate.
-        if matches!(self.agents[ui].order, Order::Repair { .. }) {
+        if self.mending(ui) {
             if self.repair_fire_ready(ui, ti) {
                 let (tx, ty) = (self.units[ti].x, self.units[ti].y);
                 self.collect_shot(ui, target, tx, ty);
@@ -3239,7 +3228,7 @@ impl Battle {
             return;
         }
         // Explicit Attack C4: plant before the neutral / hostile fire gate; Guard never plants.
-        // Legal empty-neutral shelters plant here; other neutrals still idle below.
+        // This includes the empty buildings of a map owner that is no ally.
         if matches!(self.agents[ui].order, Order::Attack { .. }) && self.c4_pair(ui, ti) {
             self.plant_c4(ui, ti);
             return;
@@ -3402,9 +3391,9 @@ impl Battle {
             if self.agents[ai].cooldown != 0 {
                 continue;
             }
-            // A repair order was admitted under its own relation. It never
+            // A repair was admitted under its own relation. It never
             // falls back to a weapon that harms the ally it names.
-            let repair = matches!(self.agents[ai].order, Order::Repair { .. });
+            let repair = self.mending(ai);
             if !repair && !self.combat_may_target(ai, ti) && !self.directed_fire(ai, ti) {
                 continue;
             }
@@ -3891,7 +3880,7 @@ impl Battle {
                 continue;
             }
             if !self.acquisition_candidate(attacker, ui) || !self.can_engage_target(attacker, ui)
-                || !self.auto_target_visible(attacker, ui) {
+                || !self.worth_firing_at(attacker, ui) || !self.auto_target_visible(attacker, ui) {
                 continue;
             }
             let d = chebyshev(x, y, u.x, u.y);

@@ -123,7 +123,7 @@ impl Battle {
         let (floor, _) = self.floor_at_offset(i, offset);
         let height = pz.saturating_sub(floor).max(0) as u32;
         self.agents[i].motion.air_height = height;
-        self.agents[i].ignore_auto =
+        self.agents[i].search.barred =
             rocket.kind.ignore_auto || (rocket.kind.height_gated && height < AIR_TARGET_HEIGHT);
     }
 

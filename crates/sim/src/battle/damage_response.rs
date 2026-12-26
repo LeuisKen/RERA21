@@ -34,8 +34,21 @@ impl Battle {
         // callback. A projectile outliving its owner has no such contact.
         ((self.units[si].hp > 0 || self.resolving_death_weapon())
             && self.hostile_damage_source(i, si, owner)
-            && self.auto_target_visible(i, si))
+            && self.auto_target_visible(i, si)
+            && self.answers_from_afar(i, si))
         .then_some(si)
+    }
+
+    /// Fire from a distance does not draw a person's unit out of its position.
+    /// It answers what it can reach or see. Other houses answer everything.
+    fn answers_from_afar(&self, i: usize, si: usize) -> bool {
+        let Some(sight) = self.agents[i].search.sight else {
+            return true;
+        };
+        let (u, t) = (self.units[i], self.units[si]);
+        !self.person_controlled(i)
+            || self.threat_distance(self.object_center_256(i), si) <= i128::from(sight) * 256 + 128
+            || self.in_attack_range(i, si, super::chebyshev(u.x, u.y, t.x, t.y))
     }
 
     pub(super) fn scatter_on_wound(&mut self, i: usize, source: u32, source_side: u8) {
@@ -307,6 +320,50 @@ mod tests {
         b.scatter_on_wound(0, 2, SIDE_PLAYER);
         assert_eq!(b.agents[0].order, Order::Move { x: 5, y: 5 });
         assert_eq!(b.scenario_rng, before);
+    }
+
+    #[test]
+    fn a_unit_of_a_person_answers_only_what_it_reaches_or_sees() {
+        use crate::battle::{SearchTraits, UnitSpec};
+        // The attacker stands three cells away on both axes, 4.24 cells in all.
+        for (side, sight, range, answers) in [
+            (SIDE_PLAYER, Some(4), 1, true),
+            (SIDE_PLAYER, Some(3), 1, false),
+            (SIDE_PLAYER, Some(3), 5, true),
+            (SIDE_PLAYER, None, 1, true),
+            (SIDE_ENEMY, Some(3), 1, true),
+        ] {
+            for campaign in [false, true] {
+                let mut b = sentry(side);
+                b.set_campaign(campaign);
+                assert!(b.configure(
+                    1,
+                    UnitSpec {
+                        max_hp: 100,
+                        targets: crate::battle::TARGETS_ALL,
+                        range_256: range * 256,
+                        damage: 10,
+                        rof: 30,
+                        speed: 6,
+                        armor: 0,
+                        verses: [1000; 11],
+                        secondary: None,
+                    }
+                ));
+                assert!(b.configure_search(
+                    1,
+                    SearchTraits {
+                        sight,
+                        ..Default::default()
+                    }
+                ));
+                assert_eq!(
+                    b.retaliation_source(0, 2, 1 - side).is_some(),
+                    answers,
+                    "{side} {sight:?} {range} {campaign}"
+                );
+            }
+        }
     }
 
     fn drive_sentry() -> Battle {

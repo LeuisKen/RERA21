@@ -2529,7 +2529,7 @@ impl Battle {
         // A round may arrive after its firer moved. A unit holding its
         // position never turns a delayed hit into a chase order.
         let holding = self.agents[ti].maneuver == super::maneuvers::Maneuver::Hold;
-        if holding && !self.maneuver_target_valid(ti, attacker_id) {
+        if holding && !self.fires_from_here(ti, ai) {
             return;
         }
         if holding || (self.base_ai && !self.campaign) {
@@ -2537,7 +2537,8 @@ impl Battle {
         } else {
             self.begin_counterattack(ti, attacker_id);
         }
-        if self.units[ai].side == super::SIDE_NEUTRAL {
+        // No search would keep these contacts for the unit under fire.
+        if self.units[ai].side == super::SIDE_NEUTRAL || !self.acquisition_candidate(ti, ai) {
             self.agents[ti].explicit_fire = Some(super::ExplicitFire::Answer);
         }
     }

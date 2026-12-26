@@ -9,6 +9,9 @@ pub(super) struct Search<'a> {
     pub explored: Option<&'a dyn Fn(u8, i32, i32) -> bool>,
     pub post: (i32, i32),
     pub radius: i32,
+    /// The connected ground that the sentry stands on. It leaves its post for
+    /// a contact, so it ignores contacts on other ground, except aircraft.
+    pub island: Option<u16>,
 }
 
 impl Search<'_> {
@@ -18,12 +21,14 @@ impl Search<'_> {
 }
 
 impl Battle {
+    /// An idle unit stands guard. `DefaultToGuardArea=yes` makes that an area
+    /// guard. In a mission this also covers units that the map did not place
+    /// on guard, such as reinforcements after their script has ended.
     pub(in crate::battle) fn resume_default_watch(&mut self, i: usize) {
         let a = &self.agents[i];
         if a.ground_guard.is_some()
             || a.order != Order::Idle
             || a.maneuver != Maneuver::None
-            || !self.abilities.rows[i].guard_area
             || a.worker
             || a.sleeping
             || a.hunting
@@ -36,7 +41,15 @@ impl Battle {
         {
             return;
         }
-        self.begin_area_watch(i, self.tick);
+        if self.abilities.rows[i].guard_area {
+            self.begin_area_watch(i, self.tick);
+        } else if self.campaign
+            && self.commanded_by_person(i)
+            && let Some(rate) = self.infantry_guard_ticks
+        {
+            let id = self.units[i].id;
+            self.scenario_ground_guard(id, rate);
+        }
     }
 
     pub(in crate::battle) fn interrupt_watch(&mut self, i: usize) {
@@ -49,11 +62,17 @@ impl Battle {
     }
 
     fn area_search<'a>(
-        &self,
+        &mut self,
         i: usize,
         post: (i32, i32),
         explored: &'a dyn Fn(u8, i32, i32) -> bool,
     ) -> Search<'a> {
+        let u = self.units[i];
+        let island = if self.agents[i].mobility == MOBILITY_FLY {
+            None
+        } else {
+            self.island_id(u.x, u.y, self.unit_on_bridge(u.id), u.id)
+        };
         let a = &self.agents[i];
         let range = if a.guard_range_256 > 0 {
             a.guard_range_256
@@ -67,6 +86,7 @@ impl Battle {
             explored: (!self.computer_controlled(i)).then_some(explored),
             post,
             radius: range.saturating_mul(2).clamp(0, 16 * 256),
+            island,
         }
     }
 
@@ -113,7 +133,7 @@ impl Battle {
             }
         }
         let a = &self.agents[i];
-        if a.order == Order::Idle
+        if (a.order == Order::Idle || self.walking_to_post(i))
             && self.tick >= a.scan.next
             && self.has_weapon(i)
             && !self.refuses_passive_acquire(i)
@@ -137,6 +157,7 @@ impl Battle {
                 // can start firing now but cannot reserve a stride until the next step.
                 self.agents[i].walk_visited = self.is_walking_infantry(i);
                 self.agents[i].order = Order::Guard { target };
+                self.agents[i].maneuver = Maneuver::None;
                 self.agents[i].firing_goal = None;
             }
         }
@@ -176,7 +197,23 @@ impl Battle {
             self.release_weapon_contact(i);
             return None;
         }
+        let held = self.agents[i].firing_goal;
         let goal = self.ordered_firing_destination(i, ti)?;
+        let sought = self.agents[i].firing_goal;
+        if sought.is_some() && sought != held && !self.fires_from_cell(i, ti, goal) {
+            // No open cell lets it fire. It gives the contact up and closes in
+            // as far as it can, and its search goes on meanwhile.
+            self.release_weapon_contact(i);
+            let a = &mut self.agents[i];
+            a.firing_goal = None;
+            a.order = Order::Move {
+                x: goal.0,
+                y: goal.1,
+            };
+            a.maneuver = Maneuver::GuardMove;
+            a.path_outside = false;
+            return None;
+        }
         if fixed {
             self.agents[i].firing_goal = Some((goal.0.try_into().ok()?, goal.1.try_into().ok()?));
         }
@@ -234,6 +271,113 @@ mod tests {
         b.tick = 48;
         b.resume_default_watch(0);
         b
+    }
+
+    fn health(b: &Battle, id: u32) -> i32 {
+        b.index_of(id).map_or(0, |i| b.units[i].hp)
+    }
+
+    #[test]
+    fn an_area_guard_leaves_enemies_on_other_ground_alone() {
+        use crate::map::terrain::{Grid, LandKind};
+        for river in [true, false] {
+            let mut b = patrol(2);
+            // The whole river is within the reach of the weapon.
+            let spec = b.agents[0].spec.as_mut().unwrap();
+            spec.range_256 = 3 * 256;
+            spec.secondary = None;
+            let mut grid = Grid::default();
+            grid.resize(20, 5);
+            if river {
+                for y in 0..5 {
+                    grid.cells_mut()[y * 20 + 3].land = LandKind::Water;
+                }
+            }
+            assert!(b.bind_terrain(grid));
+            for _ in 0..90 {
+                b.tick();
+            }
+            assert_eq!(health(&b, 2) == 100, river);
+            if river {
+                assert_eq!(b.agents[0].order, Order::Idle);
+                // The first one to land is a target.
+                (b.units[1].x, b.units[1].y) = (1, 3);
+                b.rebuild_occupancy();
+                for _ in 0..60 {
+                    b.tick();
+                }
+                assert!(health(&b, 2) < 100);
+            }
+        }
+    }
+
+    #[test]
+    fn an_area_guard_gives_up_a_target_that_offers_no_firing_position() {
+        let mut b = patrol(2);
+        b.agents[0].spec.as_mut().unwrap().secondary = None;
+        let mut units = b.units.clone();
+        // Scenery takes every cell from which the weapon reaches the target.
+        for n in (0..9).filter(|&n| n != 4) {
+            units.push(Unit {
+                id: 10 + n as u32,
+                side: crate::battle::SIDE_NEUTRAL,
+                kind: KIND_BASE,
+                x: 3 + n % 3,
+                y: 1 + n / 3,
+                hp: 100,
+            });
+        }
+        let mut other = Battle::new(20, 5, units, vec![false; 100]);
+        other.seed_scenario(3);
+        other.set_passive_search(27, None);
+        assert!(other.configure(1, b.agents[0].spec.unwrap()));
+        assert!(other.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(other.configure_motion(1, 100));
+        other.abilities.rows[0].guard_area = true;
+        other.agents[0].ballistics[0].cell_rangefinding = true;
+        let mut b = other;
+        let mut released = false;
+        for _ in 0..200 {
+            b.tick();
+            assert!((b.units[0].x - 2).abs() <= 4, "it stays near its post");
+            released |= matches!(b.agents[0].order, Order::Move { x, y } if (x, y) != (2, 2))
+                && b.walking_to_post(0);
+        }
+        assert_eq!(health(&b, 2), 100);
+        assert!(released);
+    }
+
+    #[test]
+    fn a_mission_unit_without_a_placed_guard_watches_its_surroundings() {
+        for (guards, scripted, found) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let mut b = patrol(1);
+            b.set_campaign(true);
+            assert!(b.configure(
+                2,
+                UnitSpec {
+                    damage: 0,
+                    targets: 0,
+                    secondary: None,
+                    ..b.agents[0].spec.unwrap()
+                }
+            ));
+            b.abilities.rows[0].guard_area = false;
+            b.agents[0].ground_guard = None;
+            if guards {
+                b.set_infantry_guard_ticks(26, 40, 5, 36);
+            }
+            if scripted {
+                b.set_script_members(&[1]);
+            }
+            for _ in 0..60 {
+                b.tick();
+            }
+            assert_eq!(b.units[1].hp < 100, found, "{guards} {scripted}");
+        }
     }
 
     #[test]

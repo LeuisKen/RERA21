@@ -951,6 +951,22 @@ impl Teams {
         self.scratch_ids.clear();
         self.unit_group
             .retain(|_, gid| self.groups.contains_key(gid));
+        self.publish_player_members(battle);
+    }
+
+    /// Automatic searches of a unit that the player commands leave harmless
+    /// buildings alone. A script that leads the unit lifts that restriction.
+    fn publish_player_members(&mut self, battle: &mut Battle) {
+        self.scratch_ids.clear();
+        self.scratch_ids.extend(
+            self.unit_group
+                .keys()
+                .copied()
+                .filter(|&id| battle.player_controls(id)),
+        );
+        self.scratch_ids.sort_unstable();
+        battle.set_script_members(&self.scratch_ids);
+        self.scratch_ids.clear();
     }
 
     fn prune_members(&mut self, battle: &Battle) {
@@ -5160,7 +5176,13 @@ mod tests {
         battle.assign_mission_house(10, 7);
         assert!(battle.configure_quarters(10, quarters_building(2)));
         // Civilian buildings are authored with Insignificant=yes.
-        assert!(battle.set_ignore_auto(10, true));
+        assert!(battle.configure_search(
+            10,
+            rera21_sim::battle::SearchTraits {
+                insignificant: true,
+                ..Default::default()
+            }
+        ));
         for id in 1..=members {
             teams.attach(group, id);
         }

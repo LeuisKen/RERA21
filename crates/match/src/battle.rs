@@ -8221,14 +8221,14 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     if !battle.configure_close_range(id, techno.close_range) {
         return false;
     }
-    // GuardRange / CanPassiveAquire bind before ignore_auto; 0 keeps weapon-range detect.
+    // GuardRange / CanPassiveAquire bind before the search traits; 0 keeps weapon-range detect.
     if !battle.configure_guard_256(id, techno.guard_range_256, techno.no_passive)
         || !battle.configure_air_range_bonus(id, techno.air_range_bonus_256)
     {
         return false;
     }
     // Auto-acquire only; manual attack / script attack / capture / script sell stay open.
-    if !battle.configure_auto_filter(id, techno.ignore_auto, techno.low_threat_structure) {
+    if !battle.configure_search(id, techno.search) {
         return false;
     }
     // Hull turn before turret so an existing body yaw can seed a new barrel bind.
@@ -8688,7 +8688,8 @@ mod tests {
         for (extra, engages) in [
             (["LegalTarget", "yes"], true),
             (["LegalTarget", "no"], false),
-            (["Insignificant", "yes"], false),
+            // Only the owner of the map objects protects an insignificant building.
+            (["Insignificant", "yes"], true),
         ] {
             let mut start = start_body();
             start["campaign"] = json!(true);
@@ -9951,9 +9952,8 @@ mod tests {
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,
-            ignore_auto: false,
+            search: Default::default(),
             threat_posed: None,
-            low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
             close_range: false,
@@ -10052,9 +10052,8 @@ mod tests {
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,
-            ignore_auto: false,
+            search: Default::default(),
             threat_posed: None,
-            low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
             close_range: false,
@@ -10224,8 +10223,8 @@ mod tests {
     }
 
     #[test]
-    fn ignore_auto_skips_acquire_allows_attack_and_capture() {
-        // Armed player base must not auto-hit an ignore_auto neighbor.
+    fn barred_type_skips_acquire_allows_attack_and_capture() {
+        // Armed player base must not auto-hit a barred neighbor.
         let mut battle = Battle::new(
             4,
             1,
@@ -10253,7 +10252,7 @@ mod tests {
         gun.kind = KIND_BASE;
         let mut mark = sample_techno(None, None);
         mark.kind = KIND_BASE;
-        mark.ignore_auto = true;
+        mark.search.barred = true;
         assert!(configure_techno(&mut battle, 1, &gun));
         assert!(configure_techno(&mut battle, 2, &mark));
         for _ in 0..40 {
@@ -10266,7 +10265,7 @@ mod tests {
         }
         assert!(battle.units().iter().find(|u| u.id == 2).unwrap().hp < 400);
 
-        // Engineer capture still consumes an ignore_auto capturable building.
+        // Engineer capture still consumes a barred capturable building.
         let mut battle = Battle::new(
             4,
             1,
@@ -10294,7 +10293,7 @@ mod tests {
         eng.special.engineer = true;
         let mut cap = sample_techno(None, None);
         cap.kind = KIND_BASE;
-        cap.ignore_auto = true;
+        cap.search.barred = true;
         cap.special.capturable = true;
         assert!(configure_techno(&mut battle, 1, &eng));
         assert!(configure_techno(&mut battle, 2, &cap));
