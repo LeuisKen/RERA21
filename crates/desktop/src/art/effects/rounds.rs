@@ -5,7 +5,7 @@ use super::{
 use crate::canvas::{as_pixels, as_pixels_mut};
 use crate::motion::{height_pixels, project_leptons};
 use rera21_assets::{ini::Ini, pal::Palette};
-use rera21_match::battle::{MissileSample, RoundHold, ShotDto, UnitDto};
+use rera21_match::battle::{MissileSample, RoundBatch, RoundHold, ShotDto, UnitDto};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 mod discharge;
@@ -518,14 +518,15 @@ impl Art {
         units: &[UnitDto],
         shot: &ShotDto,
         delta: (i32, i32, i32),
-        port: Option<(&str, Option<bool>)>,
-        house: impl FnOnce() -> Option<u32>,
+        batch: &RoundBatch<'_>,
     ) {
         if shot.beam.is_some() || shot.from == 0 {
             return;
         }
         let firer = unit(units, shot.from);
         let side = firer.map_or(0, |u| u.side);
+        // The rider that fired from a port of its carrier.
+        let port = batch.port_shooter(shot);
         let (tid, rider, weapon) = match port {
             Some((tid, Some(elite))) => (
                 tid,
@@ -556,6 +557,7 @@ impl Art {
                 )
             }
         };
+        let house = || batch.source_house(shot.from);
         let plan = self.round_plan(lib, tid.trim(), rider, weapon, side, house);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
@@ -650,7 +652,7 @@ impl Art {
         land: &Terrain,
         units: &[UnitDto],
         now: u32,
-        batch: rera21_match::battle::RoundBatch<'_>,
+        batch: RoundBatch<'_>,
         impacts: &[ShotDto],
     ) {
         let rounds = &mut self.effects.rounds;
@@ -773,8 +775,9 @@ impl Art {
                 } else {
                     0
                 };
+                let clock = crate::art::Playback::of(now, round.id);
                 if let Some((img, ox, oy)) =
-                    self.flight_sprite(lib, &model.model, round.id, now, pose, None, shadow)
+                    self.flight_sprite(lib, &model.model, clock, pose, None, shadow)
                 {
                     c.blit(img, x + 556 - cam.0 + ox, y + 480 - cam.1 + oy + lift);
                 }

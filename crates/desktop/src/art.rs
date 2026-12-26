@@ -5,7 +5,7 @@ pub(crate) use building::depth::{Profile as StructureDepth, load_relief};
 pub(crate) use building::{Playback, SavedAttachments};
 mod effects;
 pub(crate) use effects::hidden::Cover;
-pub(crate) use effects::{Attachment, LossArt, death_name};
+pub(crate) use effects::{Attachment, Fuse, LossArt, death_name};
 mod flight;
 mod house_ramp;
 mod infantry_fire;
@@ -263,6 +263,20 @@ pub struct SpritePose {
     pub idle: Option<(u32, u32)>,
 }
 
+/// What one unit on the ground does besides standing and moving.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UnitAction {
+    pub id: u32,
+    pub tick: u32,
+    /// Sheet frame that outranks every other action of a soldier.
+    pub frame: Option<usize>,
+    /// Sentry action and time at rest of a soldier in water.
+    pub swimming: Option<(Option<(u8, u32)>, u32)>,
+    /// Whether a soldier is prone, and the time since that changed.
+    pub posture: Option<(bool, u32)>,
+    pub vehicle: rera21_match::battle::VehicleAnimation,
+}
+
 /// VXL chassis yaw and turret pose for [`Art::raster_vehicle`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct VehicleYaw {
@@ -272,6 +286,16 @@ struct VehicleYaw {
     facing8: u8,
     chassis_yaw32: Option<u16>,
     mount: turret::Pose,
+}
+
+/// Pose of the voxel model of a vehicle: the heading of its hull in radians,
+/// the parts mounted on it, the animation frame and the slope it stands on.
+#[derive(Clone, Copy)]
+struct ModelPose {
+    hull: f32,
+    mount: turret::Pose,
+    frame: usize,
+    incline: Incline,
 }
 
 /// One retained pulsed beam (slots grow with active events on [`BeamBag`]).
@@ -1415,32 +1439,26 @@ fn raster_vehicle_kit(
     // Driving and scripted turns use the same absolute angles as the turret.
     // TODO(compat): no between-tick spinVelocity interpolation clock; discrete sim
     // yaw32 only until a shared render interp source exists.
-    let body_rad = match yaw.chassis_yaw32 {
-        Some(chassis) => yaw32_to_rad(chassis),
-        None => facing8_to_rad(yaw.facing8),
+    let pose = ModelPose {
+        hull: match yaw.chassis_yaw32 {
+            Some(chassis) => yaw32_to_rad(chassis),
+            None => facing8_to_rad(yaw.facing8),
+        },
+        mount: yaw.mount,
+        frame: kit.animation_frame(hva_frame),
+        incline: yaw.incline,
     };
-    let frame = kit.animation_frame(hva_frame);
     // The hull and the rotating assembly can reuse projections independently.
     // Single-part and clipped models are drawn in one pass. A rocking mount
     // depends on hull yaw and dimensions. Only the complete sprite cache has
     // both angles, so draw these parts together as well.
     if kit.parts.len() > 1
         && !yaw.incline.rocking()
-        && let Some(sprite) = layers.composite(
-            stem,
-            &kit.parts,
-            pal,
-            team,
-            body_rad,
-            yaw.mount,
-            frame,
-            yaw.incline,
-        )
+        && let Some(sprite) = layers.composite(stem, &kit.parts, pal, team, pose)
     {
         return Some(sprite);
     }
-    rasterize_vxl(&kit.parts, pal, body_rad, yaw.mount, frame, yaw.incline)
-        .map(voxel_layers::Plane::sprite)
+    rasterize_vxl(&kit.parts, pal, pose).map(voxel_layers::Plane::sprite)
 }
 
 fn load_vxl_vehicle_kit(lib: &Library, stem: &str, rig: &turret::Rig) -> Option<VxlVehicleKit> {
@@ -1563,19 +1581,10 @@ struct Frag {
 fn rasterize_vxl(
     parts: &[VxlPart],
     pal: VoxelPalette<'_>,
-    body_rad: f32,
-    mount: turret::Pose,
-    frame: usize,
-    incline: Incline,
+    pose: ModelPose,
 ) -> Option<voxel_layers::Plane> {
-    rasterize_voxel_parts(
-        parts,
-        pal,
-        body_rad,
-        mount,
-        frame,
-        VoxelPass::Vehicle(incline),
-    )
+    let pass = VoxelPass::Vehicle(pose.incline);
+    rasterize_voxel_parts(parts, pal, pose.hull, pose.mount, pose.frame, pass)
 }
 
 #[derive(Clone, Copy)]
@@ -1829,19 +1838,8 @@ fn rasterize_voxel_parts(
     let origin_y = min_sy.floor() as i32 - PAD;
     let width = ((max_sx.ceil() as i32 - origin_x + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
     let height = ((max_sy.ceil() as i32 - origin_y + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
-    let mut out = vec![0u8; width * height * 4];
-    let mut zbuf = vec![f32::NEG_INFINITY; width * height];
-    let mut material = vec![0; width * height];
-    paint_points(
-        &shadow,
-        origin_x,
-        origin_y,
-        width,
-        height,
-        &mut out,
-        &mut zbuf,
-        &mut material,
-    );
+    let mut raster = VoxelRaster::new((origin_x, origin_y), (width, height));
+    raster.paint(&shadow);
     // Depth sorts the voxels of one model. The models cover each other whole:
     // the turret assembly covers the hull, and the barrel covers the turret
     // only while it points towards the viewer.
@@ -1856,76 +1854,87 @@ fn rasterize_voxel_parts(
             continue;
         }
         if role != Role::Hull {
-            zbuf.fill(f32::NEG_INFINITY);
+            raster.depth.fill(f32::NEG_INFINITY);
         }
-        paint_points(
-            points,
-            origin_x,
-            origin_y,
-            width,
-            height,
-            &mut out,
-            &mut zbuf,
-            &mut material,
-        );
+        raster.paint(points);
     }
     Some(voxel_layers::Plane {
         x: origin_x,
         y: origin_y,
         w: width,
         h: height,
-        rgba: out,
-        material,
+        rgba: raster.rgba,
+        material: raster.material,
         model_bottom,
         model_top,
     })
 }
 
-fn paint_points(
-    pts: &[Frag],
-    origin_x: i32,
-    origin_y: i32,
-    width: usize,
-    height: usize,
-    out: &mut [u8],
-    zbuf: &mut [f32],
-    material: &mut [u8],
-) {
-    for p in pts {
-        let hx = p.hx;
-        let hy = p.hy;
-        let x0 = ((p.sx - hx).floor() as i32 - origin_x).max(0) as usize;
-        let x1 = ((p.sx + hx).ceil() as i32 - origin_x)
-            .min(width as i32 - 1)
-            .max(0) as usize;
-        let y0 = ((p.sy - hy).floor() as i32 - origin_y).max(0) as usize;
-        let y1 = ((p.sy + hy).ceil() as i32 - origin_y)
-            .min(height as i32 - 1)
-            .max(0) as usize;
-        if x1 < x0 || y1 < y0 {
-            continue;
+/// Pixels of one voxel model while its parts are painted. `depth` keeps the
+/// nearest point of each pixel. `origin` is the top left pixel relative to the
+/// pivot of the model.
+struct VoxelRaster {
+    origin: (i32, i32),
+    size: (usize, usize),
+    rgba: Vec<u8>,
+    depth: Vec<f32>,
+    material: Vec<u8>,
+}
+
+impl VoxelRaster {
+    fn new(origin: (i32, i32), (width, height): (usize, usize)) -> Self {
+        let pixels = width * height;
+        Self {
+            origin,
+            size: (width, height),
+            rgba: vec![0; pixels * 4],
+            depth: vec![f32::NEG_INFINITY; pixels],
+            material: vec![0; pixels],
         }
-        let inv_hx2 = 1.0 / (hx * hx);
-        let inv_hy2 = 1.0 / (hy * hy);
-        for y in y0..=y1 {
-            let dy = y as f32 + origin_y as f32 + 0.5 - p.sy;
-            let dy_term = dy * dy * inv_hy2;
-            for x in x0..=x1 {
-                let dx = x as f32 + origin_x as f32 + 0.5 - p.sx;
-                if dx * dx * inv_hx2 + dy_term > 1.0 {
-                    continue;
+    }
+
+    fn paint(&mut self, points: &[Frag]) {
+        let (left, top) = self.origin;
+        let (width, height) = self.size;
+        let out = self.rgba.as_mut_slice();
+        let zbuf = self.depth.as_mut_slice();
+        let material = self.material.as_mut_slice();
+        for p in points {
+            let hx = p.hx;
+            let hy = p.hy;
+            let x0 = ((p.sx - hx).floor() as i32 - left).max(0) as usize;
+            let x1 = ((p.sx + hx).ceil() as i32 - left)
+                .min(width as i32 - 1)
+                .max(0) as usize;
+            let y0 = ((p.sy - hy).floor() as i32 - top).max(0) as usize;
+            let y1 = ((p.sy + hy).ceil() as i32 - top)
+                .min(height as i32 - 1)
+                .max(0) as usize;
+            if x1 < x0 || y1 < y0 {
+                continue;
+            }
+            let inv_hx2 = 1.0 / (hx * hx);
+            let inv_hy2 = 1.0 / (hy * hy);
+            for y in y0..=y1 {
+                let dy = y as f32 + top as f32 + 0.5 - p.sy;
+                let dy_term = dy * dy * inv_hy2;
+                for x in x0..=x1 {
+                    let dx = x as f32 + left as f32 + 0.5 - p.sx;
+                    if dx * dx * inv_hx2 + dy_term > 1.0 {
+                        continue;
+                    }
+                    let idx = y * width + x;
+                    if p.z < zbuf[idx] {
+                        continue;
+                    }
+                    zbuf[idx] = p.z;
+                    material[idx] = p.normal;
+                    let di = idx * 4;
+                    out[di] = p.r;
+                    out[di + 1] = p.g;
+                    out[di + 2] = p.b;
+                    out[di + 3] = p.a;
                 }
-                let idx = y * width + x;
-                if p.z < zbuf[idx] {
-                    continue;
-                }
-                zbuf[idx] = p.z;
-                material[idx] = p.normal;
-                let di = idx * 4;
-                out[di] = p.r;
-                out[di + 1] = p.g;
-                out[di + 2] = p.b;
-                out[di + 3] = p.a;
             }
         }
     }
@@ -5282,11 +5291,15 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                             forward,
                             steps,
                         };
-                        let expected = rasterize_vxl(&kit.parts, colors, a, mount, 0, incline)
-                            .unwrap()
-                            .sprite();
+                        let pose = ModelPose {
+                            hull: a,
+                            mount,
+                            frame: 0,
+                            incline,
+                        };
+                        let expected = rasterize_vxl(&kit.parts, colors, pose).unwrap().sprite();
                         let got = cache
-                            .composite("vehicle", &kit.parts, colors, team, a, mount, 0, incline)
+                            .composite("vehicle", &kit.parts, colors, team, pose)
                             .unwrap();
                         assert_eq!((got.ox, got.oy), (expected.ox, expected.oy));
                         assert_eq!(got.image, expected.image);
@@ -5297,6 +5310,15 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             // when they are offset. Five distinct inclines: the last pass
             // reuses the flat layers.
             assert_eq!(cache.entry_count(), (5 + 7 + 5 * 7) * (pass + 1).min(5));
+        }
+    }
+
+    fn on_level_ground(hull: f32, mount: turret::Pose) -> ModelPose {
+        ModelPose {
+            hull,
+            mount,
+            frame: 0,
+            incline: Incline::default(),
         }
     }
 
@@ -5349,15 +5371,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                     steps: 0,
                 };
                 let draw = |forward| {
-                    rasterize_vxl(
-                        &kit.parts,
-                        colors,
-                        body,
-                        mount(forward),
-                        0,
-                        Incline::default(),
-                    )
-                    .unwrap()
+                    rasterize_vxl(&kit.parts, colors, on_level_ground(body, mount(forward)))
+                        .unwrap()
                 };
                 // Over the same spot the turret hides the hull completely.
                 let near = place(&draw(0.), green);
@@ -5372,15 +5387,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                     (moved.1 - near.1 - HALF_H * (x + y)).abs() < 1.5,
                     "{hull} {gun}"
                 );
-                let alone = rasterize_vxl(
-                    &kit.parts[..1],
-                    colors,
-                    body,
-                    turret::Pose::default(),
-                    0,
-                    Incline::default(),
-                )
-                .unwrap();
+                let still = on_level_ground(body, turret::Pose::default());
+                let alone = rasterize_vxl(&kit.parts[..1], colors, still).unwrap();
                 assert_eq!(place(&far, red), place(&alone, red));
                 assert_eq!(place(&far, ground), place(&alone, ground));
             }
@@ -5419,14 +5427,14 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                 yaw,
                 ..Default::default()
             };
-            let plane = rasterize_vxl(&parts, colors, 0., mount, 0, Incline::default()).unwrap();
+            let pose = on_level_ground(0., mount);
+            let plane = rasterize_vxl(&parts, colors, pose).unwrap();
             let pixels = plane.rgba.as_chunks::<4>().0;
             let count = |channel: usize| pixels.iter().filter(|p| p[channel] > 0).count();
             assert_eq!(count(hidden), 0, "{heading}");
             assert!(count(shown) > 4, "{heading}");
             // The upper rows of the hull rise above the sunken pair.
-            let alone =
-                rasterize_vxl(&parts[..1], colors, 0., mount, 0, Incline::default()).unwrap();
+            let alone = rasterize_vxl(&parts[..1], colors, pose).unwrap();
             let hull = alone.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 0);
             assert!(count(0) < hull.count(), "{heading}");
         }

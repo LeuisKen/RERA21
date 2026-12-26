@@ -1,7 +1,7 @@
 //! Waterlines belong to the renderer. A first visible draw records the
 //! composite hull extent; subsequent draws can pitch and move below it.
 use super::{Art, Canvas, HashMap, Library, View};
-use crate::art::{Incline, KIND_VEHICLE, SpritePose};
+use crate::art::{Incline, KIND_VEHICLE, SpritePose, UnitAction};
 use crate::motion::{map_facing_from_yaw32, project_leptons};
 use crate::scene::{unit_near_view, world_to_screen};
 
@@ -88,21 +88,18 @@ impl Art {
                 .empty_launcher
                 .then(|| self.empty_hull(lib, tid))
                 .flatten();
-            let animation = rera21_match::battle::VehicleAnimation {
-                frame: body.frame,
+            let action = UnitAction {
+                id: body.id,
+                tick: body.started,
+                vehicle: rera21_match::battle::VehicleAnimation {
+                    frame: body.frame,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            let Some((image, ox, oy)) = self.sprite_for_unit(
-                lib,
-                empty.as_deref().unwrap_or(tid),
-                body.id,
-                body.started,
-                pose,
-                None,
-                None,
-                None,
-                animation,
-            ) else {
+            let Some((image, ox, oy)) =
+                self.sprite_for_unit(lib, empty.as_deref().unwrap_or(tid), pose, action)
+            else {
                 continue;
             };
             lines

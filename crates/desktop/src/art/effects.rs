@@ -528,10 +528,20 @@ fn source_frame(step: usize, release: Option<usize>, start: usize, end: usize) -
     current + (step - held)
 }
 
-fn charge_frame(tick: u32, duration: u32, left: u32, rate: u32) -> usize {
-    let stage = duration.saturating_sub(left) / (duration / 6).max(1);
-    let phase = (tick / rate.max(1)) & 1;
-    (stage.min(5) * 2 + phase) as usize
+/// Time until a planted charge goes off, and the time it had at first.
+#[derive(Clone, Copy)]
+pub(crate) struct Fuse {
+    pub left: u32,
+    pub duration: u32,
+}
+
+impl Fuse {
+    /// Six pictures count down, and each has a second one to flicker with.
+    fn frame(self, tick: u32, rate: u32) -> usize {
+        let stage = self.duration.saturating_sub(self.left) / (self.duration / 6).max(1);
+        let phase = (tick / rate.max(1)) & 1;
+        (stage.min(5) * 2 + phase) as usize
+    }
 }
 
 pub(crate) fn death_name(rules: &Ini, code: u8) -> Option<&str> {
@@ -1322,10 +1332,8 @@ impl Art {
         lib: &Library,
         id: u32,
         tick: u32,
-        duration: u32,
-        left: u32,
+        fuse: Fuse,
         pos: (i32, i32),
-        building: bool,
     ) {
         if self.effects.bomb.is_none() {
             self.effects.flicker = self
@@ -1337,11 +1345,8 @@ impl Art {
         }
         let fx = &mut self.effects;
         if let Some(Some(clip)) = &fx.bomb {
-            let frame = charge_frame(tick, duration, left, fx.flicker).min(clip.frames.len() - 1);
-            // A structure carries its status at the north corner of the
-            // anchor cell. Foundation size only affects its targeting point.
-            let y = if building { pos.1 - 15 } else { pos.1 };
-            paint(c, &mut fx.drawn, clip, id, frame, pos.0, y);
+            let frame = fuse.frame(tick, fx.flicker).min(clip.frames.len() - 1);
+            paint(c, &mut fx.drawn, clip, id, frame, pos.0, pos.1);
         }
     }
 
@@ -1529,11 +1534,12 @@ mod tests {
 
     #[test]
     fn clock_uses_six_pairs_and_global_flicker() {
-        assert_eq!(charge_frame(0, 450, 450, 8), 0);
-        assert_eq!(charge_frame(8, 450, 376, 8), 1);
-        assert_eq!(charge_frame(16, 450, 375, 8), 2);
-        assert_eq!(charge_frame(440, 450, 1, 8), 11);
-        assert_eq!(charge_frame(0, 1, 1, 0), 0);
+        let frame = |tick, duration, left, rate| Fuse { left, duration }.frame(tick, rate);
+        assert_eq!(frame(0, 450, 450, 8), 0);
+        assert_eq!(frame(8, 450, 376, 8), 1);
+        assert_eq!(frame(16, 450, 375, 8), 2);
+        assert_eq!(frame(440, 450, 1, 8), 11);
+        assert_eq!(frame(0, 1, 1, 0), 0);
     }
 
     #[test]

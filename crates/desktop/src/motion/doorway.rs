@@ -5,6 +5,8 @@
 //! door→cell stride without changing sim logic. Only pass true barracks exits —
 //! never opening / reinforce / other spawns.
 
+use rera21_match::battle::UnitDto;
+
 /// Infantry `UnitDto.kind` (same as the rest of the desktop client).
 pub(super) const KIND_INFANTRY: u8 = 0;
 
@@ -25,17 +27,15 @@ pub struct DoorwaySeed {
 /// Returns `None` when not infantry, still on the door, or door→cell is
 /// non-adjacent (do not slide through fog cells). Live `stride` / `stride_age`
 /// anchor progress; a finished exit uses a one-tick visual catch-up.
-pub fn try_seed(
-    door_x: i32,
-    door_y: i32,
-    unit_x: i32,
-    unit_y: i32,
-    kind: u8,
-    stride: u16,
-    stride_age: u16,
-    tick: u32,
-) -> Option<DoorwaySeed> {
-    if kind != KIND_INFANTRY {
+pub fn try_seed((door_x, door_y): (i32, i32), unit: &UnitDto, tick: u32) -> Option<DoorwaySeed> {
+    let &UnitDto {
+        x: unit_x,
+        y: unit_y,
+        stride,
+        stride_age,
+        ..
+    } = unit;
+    if unit.kind != KIND_INFANTRY {
         return None;
     }
     if door_x == unit_x && door_y == unit_y {
@@ -76,9 +76,29 @@ pub fn try_seed(
 mod tests {
     use super::*;
 
+    fn unit((x, y): (i32, i32), kind: u8, stride: u16, stride_age: u16) -> UnitDto {
+        UnitDto {
+            id: 1,
+            side: 0,
+            kind,
+            x,
+            y,
+            hp: 100,
+            type_id: None,
+            max_hp: None,
+            sight: None,
+            sortie: false,
+            stride,
+            stride_age,
+            air_height: 0,
+            shared_control: false,
+            flash_until: 0,
+        }
+    }
+
     #[test]
     fn live_stride_anchors_from_door_with_age() {
-        let seed = try_seed(7, 5, 7, 6, KIND_INFANTRY, 8, 2, 20).expect("adjacent exit");
+        let seed = try_seed((7, 5), &unit((7, 6), KIND_INFANTRY, 8, 2), 20).expect("adjacent exit");
         assert_eq!(seed.from_x, 7);
         assert_eq!(seed.from_y, 5);
         assert_eq!(seed.cell_x, 7);
@@ -90,7 +110,7 @@ mod tests {
 
     #[test]
     fn finished_exit_uses_one_tick_catch_up() {
-        let seed = try_seed(7, 5, 7, 6, KIND_INFANTRY, 0, 0, 40).expect("catch-up");
+        let seed = try_seed((7, 5), &unit((7, 6), KIND_INFANTRY, 0, 0), 40).expect("catch-up");
         assert_eq!((seed.from_x, seed.from_y), (7, 5));
         assert_eq!((seed.cell_x, seed.cell_y), (7, 6));
         assert_eq!(seed.start_tick, 40);
@@ -100,22 +120,28 @@ mod tests {
 
     #[test]
     fn still_on_door_and_non_infantry_and_teleport_refuse() {
-        assert!(try_seed(7, 5, 7, 5, KIND_INFANTRY, 4, 0, 1).is_none());
-        assert!(try_seed(7, 5, 7, 6, 1, 4, 0, 1).is_none(), "vehicle");
-        assert!(try_seed(7, 5, 7, 6, 2, 4, 0, 1).is_none(), "building");
+        assert!(try_seed((7, 5), &unit((7, 5), KIND_INFANTRY, 4, 0), 1).is_none());
         assert!(
-            try_seed(7, 5, 9, 6, KIND_INFANTRY, 4, 0, 1).is_none(),
+            try_seed((7, 5), &unit((7, 6), 1, 4, 0), 1).is_none(),
+            "vehicle"
+        );
+        assert!(
+            try_seed((7, 5), &unit((7, 6), 2, 4, 0), 1).is_none(),
+            "building"
+        );
+        assert!(
+            try_seed((7, 5), &unit((9, 6), KIND_INFANTRY, 4, 0), 1).is_none(),
             "dx=2"
         );
         assert!(
-            try_seed(7, 5, 7, 8, KIND_INFANTRY, 4, 0, 1).is_none(),
+            try_seed((7, 5), &unit((7, 8), KIND_INFANTRY, 4, 0), 1).is_none(),
             "dy=2"
         );
     }
 
     #[test]
     fn diagonal_adjacent_door_step_accepted() {
-        let seed = try_seed(4, 4, 5, 5, KIND_INFANTRY, 6, 1, 10).expect("diag");
+        let seed = try_seed((4, 4), &unit((5, 5), KIND_INFANTRY, 6, 1), 10).expect("diag");
         assert_eq!((seed.from_x, seed.from_y), (4, 4));
         assert_eq!((seed.cell_x, seed.cell_y), (5, 5));
         assert_eq!(seed.start_tick, 9);

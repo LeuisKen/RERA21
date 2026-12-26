@@ -639,16 +639,7 @@ impl Motion {
             // First Track: optional barracks door seed when birth cell was skipped.
             let type_id = normalize_type_id(incoming);
             let mut track = if let Some((door_x, door_y)) = self.doorway_births.remove(&unit.id) {
-                if let Some(seed) = doorway::try_seed(
-                    door_x,
-                    door_y,
-                    unit.x,
-                    unit.y,
-                    kind,
-                    unit.stride,
-                    unit.stride_age,
-                    tick,
-                ) {
+                if let Some(seed) = doorway::try_seed((door_x, door_y), unit, tick) {
                     // Exit walk owns facing; drop any pending scene facing.
                     let _ = self.initial_facings.remove(&unit.id);
                     let facing = facing_from_delta(

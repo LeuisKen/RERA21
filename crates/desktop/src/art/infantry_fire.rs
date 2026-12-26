@@ -2,7 +2,7 @@
 //! start playback. Rendering and picking sample the same frame without advancing it.
 use super::{
     Art, Image, InfantrySeqs, InfantryStance, Ini, KIND_INFANTRY, Library, Seq, SpritePose,
-    TypeKind, clamp_seq, flag_yes, parse_seq_facing, sequence_frame, shp_facing_to_map,
+    TypeKind, UnitAction, clamp_seq, flag_yes, parse_seq_facing, sequence_frame, shp_facing_to_map,
 };
 use rera21_match::battle::{ShotDto, UnitDto};
 use std::{collections::HashMap, fmt::Write as _, rc::Rc};
@@ -472,46 +472,11 @@ impl Art {
         &mut self,
         lib: &Library,
         tid: &str,
-        id: u32,
-        now: u32,
         pose: SpritePose,
-        windup: Option<usize>,
-        water: Option<(Option<(u8, u32)>, u32)>,
-        posture: Option<(bool, u32)>,
-        animation: rera21_match::battle::VehicleAnimation,
+        action: UnitAction,
     ) -> Option<(&Image, i32, i32)> {
         if pose.kind == KIND_INFANTRY
-            && let Some(body) = windup
-                .or_else(|| {
-                    if pose.frame != 0 {
-                        return None;
-                    }
-                    self.infantry_fire
-                        .0
-                        .get(&id)
-                        .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
-                        .filter(|play| {
-                            posture.is_none_or(|(_, age)| now.saturating_sub(play.tick) <= age)
-                        })
-                        .and_then(|play| play.body(now, pose.stance))
-                })
-                .or_else(|| {
-                    let action = posture?;
-                    self.infantry_fire_sheet(lib, tid)?.posture_frame(
-                        pose.facing,
-                        pose.frame,
-                        action,
-                    )
-                })
-                .or_else(|| {
-                    let (sentry, still) = water?;
-                    self.infantry_fire_sheet(lib, tid)?.water_frame(
-                        pose.facing,
-                        pose.frame,
-                        sentry,
-                        still,
-                    )
-                })
+            && let Some(body) = self.infantry_action_frame(lib, tid, pose, action)
         {
             // Different actors and repeated draws share the same SHP frame.
             self.key_buf.clear();
@@ -520,7 +485,48 @@ impl Art {
             let _ = write!(self.key_buf, "|fire|{}|{body}", pose.owner.sprite_key());
             return self.cached_pose(lib, tid, pose, Some(body));
         }
-        self.sprite_pose_at(lib, tid, pose, Some((id, now, animation)))
+        self.sprite_pose_at(
+            lib,
+            tid,
+            pose,
+            Some((action.id, action.tick, action.vehicle)),
+        )
+    }
+
+    /// Sheet frame of a soldier that does more than stand or walk. Firing
+    /// outranks a change of posture, and both outrank swimming.
+    fn infantry_action_frame(
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        pose: SpritePose,
+        action: UnitAction,
+    ) -> Option<usize> {
+        let UnitAction { tick, posture, .. } = action;
+        let firing = || {
+            if pose.frame != 0 {
+                return None;
+            }
+            self.infantry_fire
+                .0
+                .get(&action.id)
+                .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
+                .filter(|play| posture.is_none_or(|(_, age)| tick.saturating_sub(play.tick) <= age))
+                .and_then(|play| play.body(tick, pose.stance))
+        };
+        if let Some(frame) = action.frame.or_else(firing) {
+            return Some(frame);
+        }
+        if posture.is_none() && action.swimming.is_none() {
+            return None;
+        }
+        let sheet = self.infantry_fire_sheet(lib, tid)?;
+        posture
+            .and_then(|posture| sheet.posture_frame(pose.facing, pose.frame, posture))
+            .or_else(|| {
+                let (sentry, still) = action.swimming?;
+                sheet.water_frame(pose.facing, pose.frame, sentry, still)
+            })
     }
 }
 

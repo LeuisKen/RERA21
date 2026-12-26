@@ -70,11 +70,11 @@ pub(super) fn standby_of(layer: &OverlayLayer) -> Option<usize> {
     STANDBY.iter().position(|key| *key == layer.key)
 }
 
-/// Battle time of one structure. Previews have no clock of their own.
+/// Battle time of one structure or unit. Previews have no clock of their own.
 #[derive(Clone, Copy)]
 pub(crate) struct Playback {
-    pub(super) tick: u32,
-    pub(super) id: Option<u32>,
+    pub(in crate::art) tick: u32,
+    pub(in crate::art) id: Option<u32>,
 }
 
 impl Playback {

@@ -1,7 +1,7 @@
 //! Attached status markers follow the visible carrier, including movement.
 
 use super::{KIND_BASE, Snapshot, unit_by_id, unit_in_view};
-use crate::art::{Art, Attachment};
+use crate::art::{Art, Attachment, Fuse};
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::motion::Pose;
@@ -75,16 +75,15 @@ pub(super) fn draw_charges(
         if unit.hp <= 0 || !unit_in_view(unit, pose.x, pose.y, art) {
             continue;
         }
-        art.paint_charge(
-            c,
-            lib,
-            unit.id,
-            snap.tick,
-            session.charge_duration(),
+        let fuse = Fuse {
             left,
-            (pose.x, pose.y),
-            unit.kind == KIND_BASE,
-        );
+            duration: session.charge_duration(),
+        };
+        // A structure carries its status at the north corner of the
+        // anchor cell. Foundation size only affects its targeting point.
+        let lift = if unit.kind == KIND_BASE { 15 } else { 0 };
+        let at = (pose.x, pose.y - lift);
+        art.paint_charge(c, lib, unit.id, snap.tick, fuse, at);
     }
 }
 

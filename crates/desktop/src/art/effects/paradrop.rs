@@ -2,7 +2,7 @@
 //! The transport is a separate aircraft and can already have left the battle.
 use super::debris::Cycle;
 use super::*;
-use crate::art::{KIND_INFANTRY, SpritePose};
+use crate::art::{KIND_INFANTRY, Playback, SpritePose};
 use rera21_match::battle::support::DescentView;
 
 const CANOPY_HEIGHT: u32 = 75;
@@ -202,7 +202,7 @@ impl Art {
             idle: None,
         };
         if let Some((image, ox, oy)) =
-            self.flight_sprite(lib, &d.type_id, d.id, now, pose, None, shadow)
+            self.flight_sprite(lib, &d.type_id, Playback::of(now, d.id), pose, None, shadow)
         {
             c.blit(image, x + ox, y + oy);
         }

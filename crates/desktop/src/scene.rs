@@ -22,7 +22,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto,
 };
 
-use crate::art::{Art, Playback, SpritePose};
+use crate::art::{Art, Playback, SpritePose, UnitAction};
 use crate::canvas::{Canvas, Image};
 use crate::decor::{Decks, Decor};
 use crate::fog::Fog;
@@ -125,15 +125,7 @@ pub fn accept_effects(
         } else {
             beams::muzzle_delta_for(art, units, shot)
         };
-        art.note_round(
-            lib,
-            land,
-            units,
-            shot,
-            delta,
-            samples.port_shooter(shot),
-            || samples.source_house(shot.from),
-        );
+        art.note_round(lib, land, units, shot, delta, &samples);
     }
     art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
@@ -1035,7 +1027,7 @@ fn paint_wrecks(
             idle: None,
         };
         if let Some((image, ox, oy)) =
-            art.flight_sprite(lib, tid, body.id, tick, pose, None, shadow)
+            art.flight_sprite(lib, tid, Playback::of(tick, body.id), pose, None, shadow)
         {
             if shadow {
                 c.blit(image, at.0 + ox, at.1 + oy);
@@ -1492,8 +1484,7 @@ fn paint_cast_shadow(
     let Some((img, ox, oy)) = art.flight_sprite(
         lib,
         unit_type_id_ref(unit),
-        unit.id,
-        view.tick,
+        Playback::of(view.tick, unit.id),
         sprite,
         windup,
         true,
@@ -1598,8 +1589,7 @@ fn unit_sprite<'a>(
         return art.flight_sprite(
             lib,
             type_id,
-            unit.id,
-            body_tick,
+            Playback::of(body_tick, unit.id),
             flight_pose(art, session, unit, pose),
             windup,
             false,
@@ -1702,18 +1692,27 @@ fn unit_sprite<'a>(
             .then_some((unit.id, pose.idle_ticks)),
     };
     if hovering {
-        return art.flight_sprite(lib, type_id, unit.id, tick, body, body_frame, false);
+        return art.flight_sprite(
+            lib,
+            type_id,
+            Playback::of(tick, unit.id),
+            body,
+            body_frame,
+            false,
+        );
     }
     art.sprite_for_unit(
         lib,
         alternate.as_deref().or(empty.as_deref()).unwrap_or(type_id),
-        unit.id,
-        tick,
         body,
-        body_frame,
-        swimming.then_some((sentry, pose.idle_ticks)),
-        posture,
-        animation,
+        UnitAction {
+            id: unit.id,
+            tick,
+            frame: body_frame,
+            swimming: swimming.then_some((sentry, pose.idle_ticks)),
+            posture,
+            vehicle: animation,
+        },
     )
 }
 

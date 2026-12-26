@@ -1,8 +1,8 @@
 //! Airborne artwork and ground projections.
 
 use super::{
-    Art, CachedSprite, Image, Ini, Library, Shp, ShpAnchor, SpritePose, TypeKind, VoxelPass,
-    blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
+    Art, CachedSprite, Image, Ini, Library, Playback, Shp, ShpAnchor, SpritePose, TypeKind,
+    VoxelPass, blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
     rasterize_voxel_parts, sequence_frame, shp_sprite_offset, voxel_display_yaw, yaw32_to_rad,
 };
 use std::fmt::Write as _;
@@ -198,12 +198,12 @@ impl Art {
         &mut self,
         lib: &Library,
         tid: &str,
-        id: u32,
-        tick: u32,
+        clock: impl Into<Playback>,
         pose: SpritePose,
         windup: Option<usize>,
         shadow: bool,
     ) -> Option<(&Image, i32, i32)> {
+        let Playback { tick, id } = clock.into();
         self.key_buf.clear();
         self.key_buf.push_str(tid.trim());
         self.key_buf.make_ascii_uppercase();
@@ -286,7 +286,7 @@ impl Art {
                 ..
             } => {
                 let frame = windup
-                    .or_else(|| self.flying_fire_frame(id, tick, tid))
+                    .or_else(|| self.flying_fire_frame(id?, tick, tid))
                     .or_else(|| fire.flight_frame(pose.facing, pose.frame != 0, pose.frame))
                     .unwrap_or_else(|| {
                         sequence_frame(
@@ -471,7 +471,7 @@ mod tests {
             };
             let mut draw = |tick, shadow| {
                 let (img, x, y) = art
-                    .flight_sprite(&lib, id, 1, tick, pose, None, shadow)
+                    .flight_sprite(&lib, id, tick, pose, None, shadow)
                     .unwrap_or_else(|| panic!("{id} tick {tick} shadow {shadow}"));
                 let alpha = match (shadow, infantry) {
                     (true, true) => 128,
@@ -504,7 +504,7 @@ mod tests {
                         .infantry_flight_frame(&lib, id, pose.facing, false, phase)
                         .expect("hover sequence");
                     let (img, x, y) = art
-                        .flight_sprite(&lib, id, 1, 3, pose, Some(frame), false)
+                        .flight_sprite(&lib, id, 3, pose, Some(frame), false)
                         .expect("hover image");
                     (img.clone(), x, y)
                 };
