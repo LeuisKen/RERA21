@@ -351,14 +351,16 @@ impl Library {
             let _ = lib.mount_top(name)?;
         }
 
-        // Remaining top-level MIX (not side chrome), sorted by filename for stable order.
+        // Remaining top-level MIX (not side chrome) in a stable order. Both games
+        // use the same names for different films, so an expansion's own packs
+        // come before the ones it shares with the base game.
         let mut pending: Vec<String> = lib
             .by_name
             .keys()
             .filter(|k| k.ends_with(".mix"))
             .cloned()
             .collect();
-        pending.sort();
+        pending.sort_by_cached_key(|key| (!is_md_pack(key), key.clone()));
         for key in pending {
             if lib.mounted.contains(&key) {
                 continue;
@@ -1443,6 +1445,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&first);
         let _ = fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn an_expansion_reads_its_own_film_before_the_one_of_the_same_name() {
+        let root = temp_root("films");
+        let film = "a01_f00e.bik";
+        write_bytes(&root.join("language.mix"), &td_mix(&[("l.ini", b"1")]));
+        write_bytes(&root.join("ra2.mix"), &td_mix(&[("r.ini", b"1")]));
+        write_bytes(&root.join("langmd.mix"), &td_mix(&[("lang.ini", b"L")]));
+        write_bytes(&root.join("ra2md.mix"), &td_mix(&[("m.ini", b"1")]));
+        write_bytes(&root.join("multi.mix"), &td_mix(&[("u.ini", b"1")]));
+        write_bytes(&root.join("multimd.mix"), &td_mix(&[("n.ini", b"1")]));
+        write_bytes(
+            &root.join("movies01.mix"),
+            &td_mix(&[(film, b"base"), ("b.bik", b"only")]),
+        );
+        write_bytes(&root.join("movmd03.mix"), &td_mix(&[(film, b"expansion")]));
+        let read = |profile, name| {
+            Library::open(std::slice::from_ref(&root), profile)
+                .unwrap()
+                .read(name)
+                .unwrap()
+        };
+        assert_eq!(read("yuri", film), b"expansion");
+        assert_eq!(read("yuri", "b.bik"), b"only");
+        assert_eq!(read("ra2", film), b"base");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
