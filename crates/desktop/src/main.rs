@@ -9,6 +9,8 @@ mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 mod bottom;
 #[cfg(not(target_arch = "wasm32"))]
+mod branding;
+#[cfg(not(target_arch = "wasm32"))]
 mod campaign;
 #[cfg(not(target_arch = "wasm32"))]
 mod canvas;

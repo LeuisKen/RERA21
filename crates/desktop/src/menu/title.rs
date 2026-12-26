@@ -4,12 +4,15 @@ use super::{
     font::{bold_line_width as line_width, label},
     loading::{blit_dest, load_shp_frame},
 };
+use crate::branding::{LICENSE, REPOSITORY, RIGHTS};
 use crate::library::ProfileId;
+use std::sync::LazyLock;
 
-const LEFT: [&str; 2] = [
-    "RERA21项目全体开发者和贡献者享有对RERA21的相关权利",
-    "任何人都可以基于MIT协议二次开发 https://github.com/ra2web/RERA21",
-];
+fn left_notices() -> [&'static str; 2] {
+    static LICENSE_LINE: LazyLock<String> = LazyLock::new(|| format!("{LICENSE} {REPOSITORY}"));
+    [RIGHTS, LICENSE_LINE.as_str()]
+}
+
 const RIGHT: [&str; 2] = [
     "引擎使用的红警和尤里的复仇素材由玩家自行导入",
     "本项目隶属RA2WEB®，与EA和苹果无关联",
@@ -56,7 +59,7 @@ fn draw(lib: &Library, c: &mut Canvas, width: u32, status: &str) {
     let span = c.w as i32 - 2 * margin;
     text(c, status, margin, 14, span, 27);
     let size = footer_size(span);
-    for (row, (left, right)) in LEFT.into_iter().zip(RIGHT).enumerate() {
+    for (row, (left, right)) in left_notices().into_iter().zip(RIGHT).enumerate() {
         let y = footer + 32 * row as i32;
         let right_w = line_width(right, size);
         text(c, left, margin, y, span - right_w - 24, size);
@@ -68,7 +71,8 @@ fn footer_size(span: i32) -> u32 {
     (10..=22)
         .rev()
         .find(|&size| {
-            LEFT.into_iter()
+            left_notices()
+                .into_iter()
                 .zip(RIGHT)
                 .all(|(left, right)| line_width(left, size) + line_width(right, size) + 24 <= span)
         })
@@ -100,7 +104,7 @@ mod tests {
     fn each_pair_of_notices_fits_without_truncating_the_address() {
         let span = 1280 - 2 * 18;
         let size = footer_size(span);
-        for (left, right) in LEFT.into_iter().zip(RIGHT) {
+        for (left, right) in left_notices().into_iter().zip(RIGHT) {
             assert!(line_width(left, size) + line_width(right, size) + 24 <= span);
         }
     }

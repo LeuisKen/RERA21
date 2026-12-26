@@ -1,4 +1,5 @@
 //! Install the native window decorations once, independently of the game canvas.
+use crate::branding::LOGO;
 use crate::game::Game;
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -10,7 +11,6 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 const ICON: &[u8] = include_bytes!("../../branding/Icon.png");
-const LOGO: &[u8] = include_bytes!("../../branding/RERA21.png");
 
 fn classic_preference(bytes: &[u8]) -> bool {
     Ini::parse(bytes).ok().is_some_and(|ini| {

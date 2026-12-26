@@ -1,5 +1,7 @@
-//! Procedural setup screen. Only the fixed logical canvas is required.
+//! Setup screen with a built-in wordmark and a procedural chassis.
 use super::{Canvas, Rect};
+use crate::canvas::Image;
+use std::sync::LazyLock;
 
 pub(super) type Color = [u8; 4];
 pub(super) const GOLD: Color = [255, 223, 55, 255];
@@ -11,7 +13,9 @@ pub(super) const RULE: Color = [115, 48, 36, 255];
 const BLACK: Color = [4, 3, 3, 255];
 const STEEL: Color = [120, 117, 112, 255];
 const SHADE: Color = [29, 27, 26, 255];
-pub(super) const NOTICE: Rect = (326, 41, 574, 48);
+pub(super) const NOTICE: Rect = (106, 34, 270, 60);
+const HEADER_Y: i32 = 25;
+const HEADER_HEIGHT: i32 = 78;
 
 fn gray(l: u8) -> Color {
     [l, l, l, 255]
@@ -93,39 +97,50 @@ fn lamp(c: &mut Canvas, x: i32, y: i32, w: i32) {
     c.rect(x + 2, y + 1, w - 4, 2, [255, 184, 120, 255]);
 }
 
-// Star cut from two contrasting facets, with a narrow gold keyline.
-fn insignia(c: &mut Canvas, x: i32, y: i32) {
-    for r in [26, 22] {
-        let points: [_; 10] = std::array::from_fn(|i| {
-            let angle = i as f32 * std::f32::consts::PI / 5.;
-            let radius = r as f32 * if i % 2 == 0 { 1. } else { 0.45 };
-            (radius * angle.sin(), -radius * angle.cos())
-        });
-        for row in -r..=r {
-            let fy = row as f32 + 0.5;
-            let mut xs = [0; 4];
-            let mut count = 0;
-            for (i, &(ax, ay)) in points.iter().enumerate() {
-                let (bx, by) = points[(i + 1) % 10];
-                if (ay > fy) != (by > fy) {
-                    xs[count] = (ax + (bx - ax) * (fy - ay) / (by - ay)).round() as i32;
-                    count += 1;
+// Filter the embedded logo once, weighting colours by coverage to keep the
+// metallic edges clean where they meet the transparent background.
+static WORDMARK: LazyLock<Image> = LazyLock::new(|| {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(crate::branding::LOGO))
+        .read_info()
+        .expect("embedded logo header");
+    let mut pixels = vec![0; decoder.output_buffer_size().expect("embedded logo size")];
+    let info = decoder
+        .next_frame(&mut pixels)
+        .expect("embedded logo pixels");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    let (w, h) = (info.width as usize, info.height as usize);
+    let scale = w.div_ceil(544);
+    // Discard the vertical padding outside the header before compositing.
+    let height = h.div_ceil(scale).min(HEADER_HEIGHT as usize);
+    let top = (h.div_ceil(scale) - height) / 2;
+    let mut image = Image::new(w.div_ceil(scale), height, Vec::new());
+    let source = pixels[..info.buffer_size()].chunks(w * 4 * scale).skip(top);
+    for (rows, output) in source.zip(image.pixels.chunks_exact_mut(image.w * 4)) {
+        for (x, dst) in (0..w).step_by(scale).zip(output.chunks_exact_mut(4)) {
+            let end = (x + scale).min(w);
+            let mut rgb = [0u32; 3];
+            let mut alpha = 0;
+            for row in rows.chunks_exact(w * 4) {
+                for src in row[x * 4..end * 4].chunks_exact(4) {
+                    let a = u32::from(src[3]);
+                    alpha += a;
+                    for i in 0..3 {
+                        rgb[i] += u32::from(src[i]) * a;
+                    }
                 }
             }
-            xs[..count].sort_unstable();
-            for span in xs[..count].chunks_exact(2) {
-                let color = if r == 26 {
-                    GOLD
-                } else if row < 0 {
-                    [241, 41, 19, 255]
-                } else {
-                    [167, 10, 4, 255]
-                };
-                c.rect(x + span[0], y + row, span[1] - span[0], 1, color);
+            if alpha != 0 {
+                let area = ((end - x) * (rows.len() / (w * 4))) as u32;
+                for i in 0..3 {
+                    dst[i] = ((rgb[i] + alpha / 2) / alpha) as u8;
+                }
+                dst[3] = ((alpha + area / 2) / area) as u8;
             }
         }
     }
-}
+    image
+});
 
 #[derive(Default)]
 pub(super) struct Backdrop {
@@ -192,14 +207,18 @@ fn chassis(c: &mut Canvas) {
         c.rect(x + 2, 25, 1, 910, [239, 57, 34, 255]);
     }
     // Header rail and the bottom row of controls.
-    for (y, h) in [(25, 78), (810, 125)] {
+    for (y, h) in [(HEADER_Y, HEADER_HEIGHT), (810, 125)] {
         gradient(c, (72, y, 1136, h), gray(69), gray(20));
         bevel(c, (72, y, 1136, h), STEEL, BLACK);
         for x in [88, 1192] {
             screw(c, x, y + h / 2);
         }
     }
-    insignia(c, 133, 65);
+    c.blit(
+        &WORDMARK,
+        (c.w - WORDMARK.w) as i32 / 2,
+        HEADER_Y + (HEADER_HEIGHT - WORDMARK.h as i32) / 2,
+    );
     gradient(c, NOTICE, BLACK, [40, 10, 6, 255]);
     bevel(c, NOTICE, BLACK, STEEL);
     bevel(c, inset(NOTICE, 2), RULE, SHADE);
@@ -221,15 +240,9 @@ fn chassis(c: &mut Canvas) {
             c.rect(x, y, 4, 51, [194, 42, 18, 255]);
         }
     }
-    for side in [108, 1042] {
-        for i in 0..8 {
-            for j in 0..10 {
-                c.rect(side + i * 16 + j, 918 - j, 8, 1, [161, 120, 37, 255]);
-            }
-        }
-    }
-    c.rect(260, 914, 760, 2, BLACK);
-    c.rect(260, 916, 760, 1, STEEL);
+    gradient(c, (73, 904, 1134, 30), gray(24), gray(9));
+    c.rect(73, 904, 1134, 1, BLACK);
+    c.rect(73, 905, 1134, 1, SHADE);
 }
 
 fn radar(c: &mut Canvas, cx: i32, cy: i32) {

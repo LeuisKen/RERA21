@@ -2,7 +2,9 @@
 //! and hit testing consume the same controls, including the confirmation page.
 use super::skin::{self, ALERT, DIM, GOLD, Key, LIGHT, RULE, TEXT};
 use super::{Action, Canvas, Discovery, Page, ProfileId, Rect, Relaxed, Tab, contains};
+use crate::branding::{LICENSE, REPOSITORY, RIGHTS};
 use crate::menu::font::{label, label_wrap, line_width};
+use std::sync::LazyLock;
 
 pub(super) const FIELD: Rect = (148, 510, 816, 68);
 
@@ -11,6 +13,58 @@ fn fitted_size(text: &str, width: i32, max: u32) -> u32 {
         .rev()
         .find(|&s| line_width(text, s) <= width)
         .unwrap_or(16)
+}
+
+fn draw_notices(c: &mut Canvas, zh: bool) {
+    let lines = if zh {
+        ["“RERA21”只是游戏引擎，", "需要依赖游戏美术资源导入"]
+    } else {
+        ["RERA21 is an engine.", "Import game artwork to play."]
+    };
+    let (x, y, w, h) = skin::NOTICE;
+    let size = lines
+        .iter()
+        .map(|line| fitted_size(line, w - 16, 20))
+        .min()
+        .unwrap();
+    for (line, offset) in lines.into_iter().zip([-12, 12]) {
+        label(
+            c,
+            line,
+            x + 8,
+            y + (h - size as i32) / 2 - 1 + offset,
+            w - 16,
+            size,
+            true,
+            GOLD,
+        );
+    }
+
+    static ZH_NOTICE: LazyLock<String> = LazyLock::new(|| format!("{RIGHTS}。{LICENSE}。"));
+    let rights = if zh {
+        ZH_NOTICE.as_str()
+    } else {
+        "RERA21 developers and contributors hold the engine rights. You may modify it under the MIT License."
+    };
+    let margin = 108;
+    let span = c.w as i32 - margin * 2;
+    let size = (10..=18)
+        .rev()
+        .find(|&s| line_width(rights, s) + line_width(REPOSITORY, s) + 24 <= span)
+        .unwrap_or(10);
+    let url_w = line_width(REPOSITORY, size);
+    let y = 919 - size as i32 / 2;
+    label(c, rights, margin, y, span - url_w - 24, size, false, TEXT);
+    label(
+        c,
+        REPOSITORY,
+        margin + span - url_w,
+        y,
+        url_w + 2,
+        size,
+        false,
+        GOLD,
+    );
 }
 
 pub(super) struct Button {
@@ -70,7 +124,7 @@ impl Page {
                 add(
                     AllowScan,
                     primary,
-                    self.t("允许本次扫描", "Scan this time"),
+                    self.t("允许自动查找", "Allow automatic search"),
                     false,
                 );
                 return controls;
@@ -278,23 +332,7 @@ impl Page {
         let text = |c: &mut Canvas, s: &str, x, y, w, size, color| {
             label(c, s, x, y, w, size, false, color)
         };
-        text(c, "RERA21", 173, 46, 173, 34, LIGHT);
-        let message = self.t(
-            "“RERA21”只是游戏引擎，需要依赖游戏美术资源导入",
-            "RERA21 is an engine. Import game artwork to play.",
-        );
-        let (x, y, w, h) = skin::NOTICE;
-        let size = fitted_size(message, w - 20, 22);
-        label(
-            c,
-            message,
-            x + 10,
-            y + (h - size as i32) / 2 - 1,
-            w - 20,
-            size,
-            true,
-            GOLD,
-        );
+        draw_notices(c, self.zh);
         let storage = self.tab == Tab::Storage;
         let (title, subtitle) = match self.discovery {
             Discovery::Prompt(_) => (
