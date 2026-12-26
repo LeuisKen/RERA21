@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rera21_sim::battle::{
     Battle, CampaignEvent, Holder, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_NEUTRAL, SIDE_PLAYER, TICKS_PER_SECOND,
+    SIDE_PLAYER, TICKS_PER_SECOND,
 };
 
 const MAX_SCRIPT_SLOTS: usize = 50;
@@ -334,11 +334,6 @@ pub(super) struct Teams {
     scratch_houses: Vec<u32>,
     /// One mission-wide MT19937 stream for scripted scatter picks (not per group).
     rng: super::script_rng::ScriptRng,
-    /// Units eligible for TruckLoad / TruckUnload imagery (TRUCKA/TRUCKB ids).
-    /// Outer layer fills via [`Teams::mark_truck_eligible`] / Mission::mark_script_trucks.
-    truck_eligible: HashSet<u32>,
-    /// Campaign supply-truck loaded imagery flag (opcodes 44/45).
-    truck_loaded: HashSet<u32>,
     /// Building AbilityProfile marks for facility enter (60–63).
     facility_marks: HashMap<u32, orders::FacilityMark>,
     /// Detached grind / absorb seeks completed across ticks.
@@ -349,8 +344,6 @@ pub(super) struct Teams {
     iron_gates: HashMap<u32, powers::SuperGate>,
     /// ChronoSphere charge gates by house pop index.
     chrono_gates: HashMap<u32, powers::SuperGate>,
-    /// Unit id → exclusive end tick for script iron protection.
-    iron_until: HashMap<u32, u32>,
     /// IronCurtainDuration ticks (CombatDamage); 0 → default 750.
     iron_frames: u32,
     /// FireSale (30) house names queued for Mission → WorldEffect.
@@ -438,14 +431,11 @@ impl Teams {
             scratch_members: Vec::new(),
             scratch_houses: Vec::new(),
             rng: super::script_rng::ScriptRng::new(0),
-            truck_eligible: HashSet::new(),
-            truck_loaded: HashSet::new(),
             facility_marks: HashMap::new(),
             facility_seeks: Vec::new(),
             production_houses: BTreeSet::new(),
             iron_gates: HashMap::new(),
             chrono_gates: HashMap::new(),
-            iron_until: HashMap::new(),
             iron_frames: 750,
             pending_fire_sales: Vec::new(),
             pending_outcomes: Vec::new(),
@@ -456,11 +446,6 @@ impl Teams {
     /// Appends into `out` (capacity reused by the caller) then clears the pending buffer.
     pub(in crate::mission) fn drain_team_outcomes(&mut self, out: &mut Vec<(String, bool)>) {
         out.append(&mut self.pending_outcomes);
-    }
-
-    /// Drain TeamType success/failure rows for AITrigger weight feedback.
-    pub(in crate::mission) fn take_team_outcomes(&mut self) -> Vec<(String, bool)> {
-        std::mem::take(&mut self.pending_outcomes)
     }
 
     /// Dense TeamTypes list order (parallel to [`Self::active_counts`]).
@@ -478,19 +463,6 @@ impl Teams {
             return;
         }
         self.pending_outcomes.push((team, succeeded));
-    }
-
-    /// Mark campaign trucks eligible for opcodes 44/45.
-    /// Outer mission layer supplies TRUCKA/TRUCKB ids until a type catalog lands.
-    pub(super) fn mark_truck_eligible(&mut self, ids: &[u32]) {
-        for &id in ids {
-            self.truck_eligible.insert(id);
-        }
-    }
-
-    /// Whether campaign truck `id` currently uses the loaded imagery flag.
-    pub(super) fn truck_is_loaded(&self, id: u32) -> bool {
-        self.truck_loaded.contains(&id)
     }
 
     /// Reset the campaign script RNG once per mission load / replay.
@@ -964,7 +936,6 @@ impl Teams {
         fx: &mut ScriptFx<'_>,
     ) {
         self.prune_members(battle);
-        self.tick_iron_pulse(battle);
         self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
         self.scratch_ids
@@ -1040,8 +1011,6 @@ impl Teams {
         }
         let drop_units = std::mem::take(&mut self.scratch_ids);
         for &id in &drop_units {
-            self.truck_eligible.remove(&id);
-            self.truck_loaded.remove(&id);
             if let Some(gid) = self.unit_group.remove(&id) {
                 if let Some(g) = self.groups.get_mut(&gid) {
                     g.members.retain(|&m| m != id);
@@ -1910,16 +1879,8 @@ impl Teams {
                 }
                 true
             }
-            ACT_TRUCK_LOAD => {
-                self.apply_truck_flag(group_id, battle, true);
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.index = index.saturating_add(1);
-                    g.phase = Phase::Ready;
-                }
-                true
-            }
-            ACT_TRUCK_UNLOAD => {
-                self.apply_truck_flag(group_id, battle, false);
+            // The loaded and empty pictures of the supply truck are not drawn.
+            ACT_TRUCK_LOAD | ACT_TRUCK_UNLOAD => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
@@ -1932,8 +1893,6 @@ impl Teams {
                     battle.script_delete(side, &members);
                     for &uid in &members {
                         self.unit_group.remove(&uid);
-                        self.truck_eligible.remove(&uid);
-                        self.truck_loaded.remove(&uid);
                     }
                     self.scratch_members = members;
                 }
@@ -1944,7 +1903,7 @@ impl Teams {
                 false
             }
             // Success: latch aiSucceeded; weight feedback on release / cleanup.
-            // Mission drains via `take_team_outcomes` → `record_team_outcome`.
+            // Mission drains via `drain_team_outcomes` → `record_team_outcome`.
             ACT_SUCCESS => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.succeeded = true;
@@ -2140,7 +2099,7 @@ impl Teams {
                 }
             }
             ACT_ENTER_NEAREST => {
-                self.apply_enter_nearest(group_id, battle, side, fx);
+                self.apply_enter_nearest(group_id, battle, side);
                 false
             }
             ACT_ENTER_GRINDER
@@ -2660,13 +2619,7 @@ impl Teams {
     /// TODO(compat): YR Ready/warp/playfield gates, morph/deploy-before-enter, and exact
     /// native height in rescue coords are not modelled; the house is checked when the
     /// order is given and at the door only the side.
-    fn apply_enter_nearest(
-        &mut self,
-        group_id: u32,
-        battle: &mut Battle,
-        side: u8,
-        fx: &mut ScriptFx<'_>,
-    ) {
+    fn apply_enter_nearest(&mut self, group_id: u32, battle: &mut Battle, side: u8) {
         if !self.load_bound_members(group_id) {
             if let Some(g) = self.groups.get_mut(&group_id) {
                 g.done = true;
@@ -2917,35 +2870,6 @@ impl Teams {
             g.snap_passengers = passengers;
             g.snap_passengers.clear();
         }
-    }
-
-    /// TruckLoad (45) / TruckUnload (44): flip loaded imagery for eligible living tanks.
-    ///
-    /// Eligibility is the explicit TRUCKA/TRUCKB id set from [`Self::mark_truck_eligible`].
-    fn apply_truck_flag(&mut self, group_id: u32, battle: &Battle, loaded: bool) {
-        if !self.load_bound_members(group_id) {
-            return;
-        }
-        let members = std::mem::take(&mut self.scratch_members);
-        let units = battle.units();
-        for &id in &members {
-            if !self.truck_eligible.contains(&id) {
-                continue;
-            }
-            let Ok(i) = units.binary_search_by_key(&id, |u| u.id) else {
-                continue;
-            };
-            let u = units[i];
-            if u.hp <= 0 || u.kind != KIND_TANK {
-                continue;
-            }
-            if loaded {
-                self.truck_loaded.insert(id);
-            } else {
-                self.truck_loaded.remove(&id);
-            }
-        }
-        self.scratch_members = members;
     }
 
     /// Resolve leader house name for FireSale (30).
@@ -3340,6 +3264,7 @@ fn parse_i64(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rera21_sim::battle::SIDE_NEUTRAL;
     use rera21_sim::battle::{Unit, default_hp};
 
     /// Test-only stand-in for independent script start after ChangeScript Reset.
@@ -4238,7 +4163,9 @@ mod tests {
             assert_eq!(teams.start("tm", SIDE_PLAYER), id);
             teams.push_team_outcome("TM".into(), true);
         }
-        assert_eq!(teams.take_team_outcomes().len(), 1025);
+        let mut outcomes = Vec::new();
+        teams.drain_team_outcomes(&mut outcomes);
+        assert_eq!(outcomes.len(), 1025);
         teams.next_group = u32::MAX;
         assert_eq!(teams.start("tm", SIDE_PLAYER), u32::MAX);
         assert_eq!(teams.start("tm", SIDE_PLAYER), 0);
@@ -7274,7 +7201,7 @@ mod tests {
     }
 
     #[test]
-    fn truck_load_unload_eligible_only_and_advances() {
+    fn truck_load_and_unload_advance_in_the_same_step() {
         let secs = sections(&[
             ("ScriptTypes", &[("0", "sc")]),
             ("sc", &[("0", "45,0"), ("1", "44,0"), ("2", "39,9")]),
@@ -7283,41 +7210,11 @@ mod tests {
         ]);
         let mut teams = Teams::new(&secs);
         let group = teams.start("tm", SIDE_PLAYER);
-        let mut battle = campaign_battle(vec![
-            unit(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            unit(2, SIDE_PLAYER, KIND_TANK, 1, 0),
-            unit(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
-        ]);
-        teams.mark_truck_eligible(&[1]);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_TANK, 0, 0)]);
         teams.attach(group, 1);
-        teams.attach(group, 2);
-        teams.attach(group, 3);
         let mut locals = HashMap::new();
-        // First tick: TruckLoad then TruckUnload then SetLocal — all immediate.
         teams.tick(&mut battle, &mut locals);
-        assert!(
-            !teams.truck_is_loaded(1),
-            "load then unload on the same tick leaves imagery cleared"
-        );
-        assert!(!teams.truck_is_loaded(2), "non-eligible tank must not flip");
-        assert_eq!(locals.get(&9), Some(&true), "truck opcodes must advance");
-
-        // Isolated load without a following unload.
-        let secs2 = sections(&[
-            ("ScriptTypes", &[("0", "sc")]),
-            ("sc", &[("0", "45,0"), ("1", "39,4")]),
-            ("TeamTypes", &[("0", "tm")]),
-            ("tm", &[("Script", "sc")]),
-        ]);
-        let mut teams2 = Teams::new(&secs2);
-        let g2 = teams2.start("tm", SIDE_PLAYER);
-        let mut battle2 = campaign_battle(vec![unit(7, SIDE_PLAYER, KIND_TANK, 0, 0)]);
-        teams2.mark_truck_eligible(&[7]);
-        teams2.attach(g2, 7);
-        let mut locals2 = HashMap::new();
-        teams2.tick(&mut battle2, &mut locals2);
-        assert!(teams2.truck_is_loaded(7));
-        assert_eq!(locals2.get(&4), Some(&true));
+        assert_eq!(locals.get(&9), Some(&true));
     }
 
     #[test]
@@ -7395,7 +7292,7 @@ mod tests {
             support: None,
         };
         teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
-        assert!(teams.production_houses().contains(&3));
+        assert!(teams.production_houses.contains(&3));
         assert_eq!(locals.get(&1), Some(&true));
     }
 
@@ -7408,7 +7305,7 @@ mod tests {
             ("tm", &[("Script", "sc")]),
         ]);
         let mut teams = Teams::new(&secs);
-        teams.set_iron_frames(30);
+        teams.iron_frames = 30;
         teams.set_iron_gate(
             1,
             super::powers::SuperGate {
@@ -7444,7 +7341,7 @@ mod tests {
             support: None,
         };
         teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
-        assert!(teams.iron_protected(1, 0));
+        assert!(battle.status_invulnerable(1));
         assert_eq!(
             locals.get(&2),
             Some(&true),

@@ -11,9 +11,6 @@ const INFANTRY: usize = 2;
 /// Fallback category walk when the preferred gap has no candidates: armor, infantry, air.
 const STRONGEST_EMPTY_FALLBACK: [usize; 3] = [ARMOR, INFANTRY, AIR];
 
-/// Default `AI.ComputerBaseDefenseResponse` over-response factor.
-pub(super) const DEFAULT_RESPONSE_FACTOR: i32 = 3;
-
 /// Retained six-slot responder list, best first. Ties keep roster order.
 pub(super) struct DefenseSelection {
     budget: i32,
@@ -337,16 +334,6 @@ pub(super) fn posed_threat(
     (cost / 100).max(1) as i32
 }
 
-/// Legacy cost/strength floor — kept for call sites that lack weapon flags.
-pub(super) fn posed_threat_proxy(cost: u32, strength: i32) -> i32 {
-    let from_cost = (cost / 100).max(1) as i32;
-    if strength > 0 {
-        from_cost.max(strength / 100).max(1)
-    } else {
-        from_cost
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,7 +419,7 @@ mod tests {
 
     #[test]
     fn response_budget_scales_threat() {
-        assert_eq!(response_budget(4, DEFAULT_RESPONSE_FACTOR), 12);
+        assert_eq!(response_budget(4, 3), 12);
         assert_eq!(response_budget(4, 0), 0);
     }
 

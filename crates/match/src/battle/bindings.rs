@@ -16,8 +16,8 @@
 use std::collections::HashMap;
 
 use rera21_sim::battle::{
-    Battle, CrateGrant, GasParticleView, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY,
-    MOBILITY_WATER, PowerupKind, SensorBind, StatusBind, WarheadEffects,
+    Battle, CrateGrant, GasParticleView, KIND_BASE, PowerupKind, SensorBind, StatusBind,
+    WarheadEffects,
 };
 use rera21_sim::map::terrain::Grid as TerrainGrid;
 
@@ -73,23 +73,6 @@ pub struct SessionBindings {
 }
 
 impl SessionBindings {
-    /// Open abilities + field for a prepared battle (start / restart).
-    ///
-    /// Order: ability globals + roster binds → field rules → unit rad flags.
-    /// Overlays / smudges / bridges are optional and applied via [`Self::seed_field`].
-    pub fn open(
-        &mut self,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &HashMap<u32, UnitMeta>,
-        open: FieldOpen,
-    ) {
-        let ctx = BindContext::default();
-        let abilities =
-            SessionAbilities::from_rules(rules, battle, ctx.faction, None, ctx.grid_powered);
-        self.open_with_context(battle, rules, meta, open, ctx, abilities);
-    }
-
     /// Open with faction / country / vision-bank / power-grid context.
     pub fn open_with_context(
         &mut self,
@@ -261,14 +244,6 @@ impl SessionBindings {
         self.abilities.bind_unit(battle, meta, rules, id, side)
     }
 
-    /// Cached (wall, insignificant) for a building id; `(false, false)` when unknown.
-    pub fn building_mark(&self, id: u32) -> (bool, bool) {
-        self.building_marks
-            .get(&id)
-            .copied()
-            .unwrap_or((false, false))
-    }
-
     /// Return cached building marks, stamping once from rules when missing.
     /// Avoids per-tick string→rules lookups after the first observation.
     pub fn ensure_building_mark(
@@ -357,39 +332,9 @@ impl SessionBindings {
             .settle_after_sim(battle, meta, rules, grid_powered);
     }
 
-    /// Legacy alias for [`Self::settle_after_sim`] (no second field/ability tick).
-    pub fn tick(
-        &mut self,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &HashMap<u32, UnitMeta>,
-        sink: &mut FieldSink<'_>,
-    ) {
-        self.settle_after_sim(battle, rules, meta, sink, self.ctx.grid_powered);
-    }
-
-    /// Same as [`Self::settle_after_sim`].
-    pub fn tick_with_power(
-        &mut self,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &HashMap<u32, UnitMeta>,
-        sink: &mut FieldSink<'_>,
-        grid_powered: bool,
-    ) {
-        self.settle_after_sim(battle, rules, meta, sink, grid_powered);
-    }
-
-    /// Drain ICBM crate sides queued during the last settle (plus any leftover
-    /// FieldHost buffer from older paths).
+    /// Drain ICBM crate sides queued during the last settle.
     pub fn drain_icbm_gifts(&mut self) -> Vec<u8> {
-        let mut out = core::mem::take(&mut self.icbm_pending);
-        for side in self.field.drain_icbm_gifts() {
-            if !out.contains(&side) {
-                out.push(side);
-            }
-        }
-        out
+        core::mem::take(&mut self.icbm_pending)
     }
 
     fn drain_field_side_effects(&mut self, battle: &mut Battle, sink: &mut FieldSink<'_>) {
@@ -405,30 +350,12 @@ impl SessionBindings {
         self.gas_scratch.clear();
     }
 
-    /// Forward CreateCrate mission / trigger.
-    pub fn on_create_crate(&self, battle: &mut Battle, crate_type: u32, x: i32, y: i32) -> bool {
-        self.field.on_create_crate(battle, crate_type, x, y)
-    }
-
-    /// Forward ClearAllSmudges.
-    pub fn on_clear_smudges(&self, battle: &mut Battle) {
-        self.field.on_clear_smudges(battle);
-    }
-
     pub fn abilities(&self) -> &SessionAbilities {
         &self.abilities
     }
 
     pub fn abilities_mut(&mut self) -> &mut SessionAbilities {
         &mut self.abilities
-    }
-
-    pub fn field(&self) -> &FieldHost {
-        &self.field
-    }
-
-    pub fn field_mut(&mut self) -> &mut FieldHost {
-        &mut self.field
     }
 
     pub fn vision_bank(&self) -> Option<&VisionBank> {
@@ -462,18 +389,8 @@ impl SessionBindings {
             .is_some_and(|bank| bank.sync_shared(viewer, peers))
     }
 
-    pub fn player_faction(&self) -> u8 {
-        self.ctx.faction
-    }
-
     pub fn is_live(&self) -> bool {
         self.live
-    }
-
-    /// Drop hosts on session clear / failed restart keep-prior path is external.
-    pub fn clear(&mut self) {
-        self.abilities.clear();
-        *self = Self::default();
     }
 }
 
@@ -662,14 +579,6 @@ pub fn growth_flags(rules: Option<&Rules>, campaign: bool) -> (bool, bool) {
     (tib, false)
 }
 
-/// Mineral growth pulse interval for harvest / field (Riparius.Growth / GrowthRate / 300).
-pub fn mineral_growth_interval(rules: Option<&Rules>) -> u32 {
-    rules
-        .map(Rules::mineral_growth_interval)
-        .unwrap_or(300)
-        .max(1)
-}
-
 /// CratesAppear: campaign maps author crates via triggers; skirmish uses MpDialog
 /// when present, otherwise defaults on.
 pub fn crates_appear(rules: Option<&Rules>, campaign: bool) -> bool {
@@ -686,25 +595,6 @@ fn footprint_for(techno: &Techno, kind: u8) -> (i32, i32) {
         }
     }
     (1, 1)
-}
-
-/// Locomotor hint from mobility + scale.
-pub fn loco_kind_for(techno: &Techno, kind: u8, mobility: u8) -> u8 {
-    if mobility == MOBILITY_FLY {
-        return 5; // Winged
-    }
-    if let Some(class) = techno.locomotor {
-        return class as u8;
-    }
-    if mobility == MOBILITY_WATER {
-        return 1;
-    }
-    match kind {
-        KIND_INFANTRY => 0,
-        KIND_TANK => 1,
-        KIND_BASE => 0,
-        _ => 0,
-    }
 }
 
 #[cfg(test)]
@@ -751,10 +641,5 @@ mod tests {
     fn growth_flags_default_tiberium_only() {
         assert_eq!(growth_flags(None, false), (true, false));
         assert_eq!(growth_flags(None, true), (true, false));
-    }
-
-    #[test]
-    fn mineral_growth_interval_defaults_to_classic_pulse() {
-        assert_eq!(mineral_growth_interval(None), 300);
     }
 }

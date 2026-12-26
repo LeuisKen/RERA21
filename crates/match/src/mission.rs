@@ -52,7 +52,6 @@ mod world;
 
 pub(crate) use construction::{BaseNode, BasePlan, UnitProdJob};
 pub(crate) use effects::WorldEffect;
-pub(crate) use recruit::HouseObs;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -294,9 +293,6 @@ pub struct Mission {
     recruit_under_scratch: Vec<(u32, u16)>,
     /// Soft recruit budget by `plans` index (capacity reused; no per-tick String map).
     pub(crate) recruit_budget_scratch: Vec<u32>,
-    /// Reserved row buffer (capacity reused). Enqueue copies one Copy row by index
-    /// via [`Self::recruit_production_row`] — never whole-table `extend_from_slice`.
-    pub(crate) recruit_row_scratch: Vec<(u32, u32, u16)>,
     /// Producer ids already holding an in-flight recruit job (capacity reused).
     pub(crate) recruit_busy_scratch: Vec<u32>,
     /// Reused buffer for script TeamType outcome drains (no per-tick Vec alloc).
@@ -766,7 +762,6 @@ impl Mission {
             recruit_jobs: Vec::new(),
             recruit_under_scratch: Vec::new(),
             recruit_budget_scratch: Vec::new(),
-            recruit_row_scratch: Vec::new(),
             recruit_busy_scratch: Vec::new(),
             team_outcome_scratch: Vec::new(),
             initial_bases: Vec::new(),
@@ -878,7 +873,6 @@ impl Mission {
             &self.acts.ai_triggers,
             &self.acts.ai_ratio,
             &self.acts.preferred_target,
-            &self.acts.preferred_cell,
             &self.acts.production,
             &self.acts.autocreate,
             &self.acts.alliances,
@@ -905,22 +899,6 @@ impl Mission {
             .visit_team_clock(battle, frame, house);
     }
 
-    /// Refresh House AI economy / power observation for one house (battle loop).
-    pub(crate) fn observe_ai_house(&mut self, house: &str, obs: HouseObs) {
-        self.recruits.observe_ai_house(house, obs);
-    }
-
-    /// Record AITrigger weight outcome when a TeamType finishes or fails.
-    pub(crate) fn record_team_outcome(&mut self, team_id: &str, succeeded: bool) {
-        self.recruits.record_team_outcome(team_id, succeeded);
-    }
-
-    /// Missing TaskForce type slots for production-latched houses after the last recruit pass.
-    /// `(type_idx, count)` — resolve names with [`Self::recruit_type_name`].
-    pub(crate) fn recruit_production_needs(&self) -> &[(u32, u16)] {
-        self.recruits.production_needs()
-    }
-
     /// House-ordered fill rows `(pop_slot, type_idx, count)` after the last recruit pass.
     pub(crate) fn recruit_production_rows(&self) -> &[(u32, u32, u16)] {
         self.recruits.production_rows()
@@ -942,7 +920,7 @@ impl Mission {
         self.recruits.production_rows().get(index).copied()
     }
 
-    /// Interned type name for an index from [`Self::recruit_production_needs`].
+    /// Interned type name for an index from [`Self::recruit_production_rows`].
     pub(crate) fn recruit_type_name(&self, type_idx: u32) -> Option<&str> {
         self.recruits.type_name(type_idx)
     }
@@ -1057,7 +1035,6 @@ impl Mission {
 
     /// Mark TRUCKA/TRUCKB and AbilityProfile facilities from live type ids.
     fn auto_mark_script_assets(&mut self, battle: &rera21_sim::battle::Battle) {
-        let mut trucks: Vec<u32> = Vec::new();
         let mut facility: Vec<(u32, FacilityBits)> = Vec::new();
         for unit in battle.units() {
             if unit.hp <= 0 {
@@ -1066,9 +1043,6 @@ impl Mission {
             let Some(tid) = self.recruits.type_name_of(unit.id) else {
                 continue;
             };
-            if tid.eq_ignore_ascii_case("TRUCKA") || tid.eq_ignore_ascii_case("TRUCKB") {
-                trucks.push(unit.id);
-            }
             if unit.kind == KIND_BASE {
                 if let Some(bits) = self.type_facility.get(tid).copied() {
                     facility.push((unit.id, bits));
@@ -1086,11 +1060,6 @@ impl Mission {
                     bits.battle_bunker,
                 ),
             );
-        }
-        if !trucks.is_empty() {
-            trucks.sort_unstable();
-            trucks.dedup();
-            self.scripted.mark_truck_eligible(&trucks);
         }
     }
 
@@ -1263,7 +1232,7 @@ impl Mission {
         deploy: Option<crate::battle::ScriptDeploy<'_>>,
         mut support: Option<&mut crate::battle::support::Support>,
     ) {
-        // Facility / truck marks from rules caches + live type ids (no fog gate).
+        // Facility marks from rules caches + live type ids (no fog gate).
         self.auto_mark_script_assets(battle);
         // One house_order refresh for credits / combat / AI (no reentry inside run).
         self.recruits.refresh_house_order(&self.house_pop_index);
@@ -1355,38 +1324,6 @@ impl Mission {
             recruits.record_team_outcome(team, ok);
         }
         team_outcome_scratch.clear();
-    }
-
-    /// Mark TRUCKA/TRUCKB unit ids for script TruckLoad / TruckUnload (44/45).
-    pub(crate) fn mark_script_trucks(&mut self, ids: &[u32]) {
-        self.scripted.mark_truck_eligible(ids);
-    }
-
-    /// Register AbilityProfile facility marks for script enters 60–63.
-    pub(crate) fn mark_script_facility(
-        &mut self,
-        id: u32,
-        grinding: bool,
-        bunker: bool,
-        infantry_absorb: bool,
-        unit_absorb: bool,
-        battle_bunker: bool,
-    ) {
-        self.scripted.mark_facility(
-            id,
-            scripts::orders_facility_mark(
-                grinding,
-                bunker,
-                infantry_absorb,
-                unit_absorb,
-                battle_bunker,
-            ),
-        );
-    }
-
-    /// Whether campaign truck `id` currently uses the loaded imagery flag.
-    pub(crate) fn truck_is_loaded(&self, id: u32) -> bool {
-        self.scripted.truck_is_loaded(id)
     }
 
     /// Bind a battle unit id to a map House name for DestroyedAll* conditions.
@@ -1617,7 +1554,7 @@ impl Mission {
             self.countdown.stop(tick);
         }
         self.world.clear();
-        self.clear_condition_pulses();
+        self.settle_ambient();
         arrivals
     }
 
@@ -6327,7 +6264,7 @@ mod tests {
         battle.field_set_lighting(rera21_sim::battle::LightingState::default());
 
         mission.sync_ambient_from_field(&battle);
-        mission.clear_condition_pulses();
+        mission.settle_ambient();
 
         let _ = mission.advance(0);
         mission.apply_pending_lighting(&mut battle);
@@ -6374,7 +6311,7 @@ mod tests {
         battle.field_set_lighting(rera21_sim::battle::LightingState::default());
 
         mission.sync_ambient_from_field(&battle);
-        mission.clear_condition_pulses();
+        mission.settle_ambient();
 
         let _ = mission.advance(0);
         mission.apply_pending_lighting(&mut battle);

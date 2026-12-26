@@ -1,102 +1,25 @@
-//! Campaign trigger condition dispatch for every factory-valid event kind
-//! (`TriggerEventType` 0..=61 except unhandled factory gaps 3/18/23/24/35).
-//! Discrete pulses (spy / crate / bridge) live in reusable buffers cleared each
-//! advance; ambient and house-discovery are latched state observations.
+//! Campaign trigger condition dispatch.
+//!
+//! Nothing reports these events yet, so their conditions never hold: building
+//! infiltration (2, 53, 54), discovery of a house (5) and crate pickup (49, 50).
 
 use super::{Mission, PopCheck, TICKS_PER_SECOND, TriggerEvent};
 
-/// One infiltration / spy pulse against a tagged world target.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct InfilPulse {
-    pub target: u32,
-    /// Attacking house population slot (`None` = unresolved / wildcard fail).
-    pub source_house: Option<usize>,
-    /// Disguise-owner house slot for spy-as-house (53); unused for 2 / 54.
-    pub disguise_house: Option<usize>,
-    /// True when the spy entered as infantry disguise (event 54).
-    pub as_infantry: bool,
-}
-
-/// Reusable observation buffers for discrete pulses (spy / crate / ambient /
-/// discovery). Event 31 uses world `bridge_event_matches`, not `bridge_tags`.
+/// Field ambient light in centi-units (0..=10000 for 0.00..=100.00).
 #[derive(Default)]
 pub(super) struct State {
-    /// BuildingInfiltration pulses for events 2 / 53 / 54.
-    infil: Vec<InfilPulse>,
-    /// Tagged unit ids that picked up a crate this advance (event 49).
-    crate_tagged: Vec<u32>,
-    /// True when any unit picked a crate (event 50).
-    crate_any: bool,
-    /// Legacy bridge pulse buffer (filled by `observe_bridges`); event 31 ignores it.
-    bridge_tags: Vec<u32>,
-    /// Population slots discovered by the local player (event 5 latch).
-    house_discovered: Vec<bool>,
-    /// Live field ambient in centi-units (0..=10000 for 0.00..=100.00); `None` until synced.
+    /// `None` until the first observation.
     ambient: Option<i32>,
-    /// Previous ambient sample for edge detection (45 / 46).
+    /// Previous sample for edge detection (45 / 46).
     ambient_prev: Option<i32>,
 }
 
-impl State {
-    pub(super) fn clear_pulses(&mut self) {
-        self.infil.clear();
-        self.crate_tagged.clear();
-        self.crate_any = false;
-        self.bridge_tags.clear();
-        // Ambient edge consumes previous→current once per check cycle; advance
-        // promotes current into previous so a stable ambient does not re-fire.
-        if let Some(cur) = self.ambient {
-            self.ambient_prev = Some(cur);
-        }
-    }
-
-    fn ensure_discovered(&mut self, n: usize) {
-        if self.house_discovered.len() < n {
-            self.house_discovered.resize(n, false);
-        }
-    }
-}
-
 impl Mission {
-    /// Drain one-advance condition pulses after trigger evaluation.
-    pub(super) fn clear_condition_pulses(&mut self) {
-        self.conds.clear_pulses();
-    }
-
-    /// Building infiltration pulse (events 2 / 53 / 54). `target` is the tag unit id.
-    pub(crate) fn observe_infiltration(
-        &mut self,
-        target: u32,
-        source_house: Option<usize>,
-        disguise_house: Option<usize>,
-        as_infantry: bool,
-    ) {
-        self.conds.infil.push(InfilPulse {
-            target,
-            source_house,
-            disguise_house,
-            as_infantry,
-        });
-    }
-
-    /// Crate pickup by a tagged unit (event 49) or any unit (event 50).
-    pub(crate) fn observe_crate_pickup(&mut self, tagged_id: Option<u32>) {
-        self.conds.crate_any = true;
-        if let Some(id) = tagged_id {
-            self.conds.crate_tagged.push(id);
-        }
-    }
-
-    /// Bridge overlay destroyed; `tag_key` 0 matches any DestroyedBridge trigger.
-    pub(crate) fn observe_bridge_destroy(&mut self, tag_key: u32) {
-        self.conds.bridge_tags.push(tag_key);
-    }
-
-    /// Latch that the named house population slot was discovered by the player.
-    pub(crate) fn observe_house_discovered(&mut self, house_slot: usize) {
-        self.conds.ensure_discovered(house_slot.saturating_add(1));
-        if let Some(slot) = self.conds.house_discovered.get_mut(house_slot) {
-            *slot = true;
+    /// The ambient edge holds for one check cycle, so a stable light does not
+    /// fire again.
+    pub(super) fn settle_ambient(&mut self) {
+        if let Some(cur) = self.conds.ambient {
+            self.conds.ambient_prev = Some(cur);
         }
     }
 
@@ -107,11 +30,6 @@ impl Mission {
             self.conds.ambient_prev = Some(centi);
         }
         self.conds.ambient = Some(centi);
-    }
-
-    /// Current ambient centi-units for action/condition coupling.
-    pub(super) fn ambient_centi(&self) -> Option<i32> {
-        self.conds.ambient
     }
 
     pub(super) fn conditions_met(&self, idx: usize, tick: u32) -> bool {
@@ -220,44 +138,13 @@ impl Mission {
             | 59 => self.world_event_matches(idx, ev),
             60 => self.tech_type_exists(ev),
             61 => self.tech_type_absent(ev),
-            2 => self.infil_matches(idx, ev, InfilMode::SpiedBy),
-            5 => self.house_discovered_matches(ev.param),
             // Tag-aware bridge collapse (world BridgeState + CellTags); never any-pulse.
             31 => self.bridge_event_matches(idx),
             45 => self.ambient_edge(ev.param, AmbientEdge::Below),
             46 => self.ambient_edge(ev.param, AmbientEdge::Above),
-            49 => self.crate_tagged_matches(idx),
-            50 => self.conds.crate_any,
-            53 => self.infil_matches(idx, ev, InfilMode::SpyAsHouse),
-            54 => self.infil_matches(idx, ev, InfilMode::SpyAsInfantry),
             // Factory-unhandled / unsupported: block (never skip into a false win).
             _ => false,
         }
-    }
-
-    fn house_discovered_matches(&self, house_id: i64) -> bool {
-        let Some(key) = self.house_by_id.get(&house_id) else {
-            return false;
-        };
-        let Some(&slot) = self.house_pop_index.get(key) else {
-            return false;
-        };
-        self.conds
-            .house_discovered
-            .get(slot)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    fn crate_tagged_matches(&self, idx: usize) -> bool {
-        let ids = self.world.tagged_ids(idx);
-        if ids.is_empty() {
-            return false;
-        }
-        self.conds
-            .crate_tagged
-            .iter()
-            .any(|id| ids.binary_search(id).is_ok() || ids.contains(id))
     }
 
     fn ambient_edge(&self, param: i64, edge: AmbientEdge) -> bool {
@@ -278,47 +165,6 @@ impl Mission {
             AmbientEdge::Below => cur <= threshold && prev > threshold,
             AmbientEdge::Above => cur >= threshold && prev < threshold,
         }
-    }
-
-    fn infil_matches(&self, idx: usize, ev: &TriggerEvent, mode: InfilMode) -> bool {
-        if self.conds.infil.is_empty() {
-            return false;
-        }
-        let tagged = self.world.tagged_ids(idx);
-        let want_house = if ev.param < 0 {
-            None
-        } else {
-            let Some(key) = self.house_by_id.get(&ev.param) else {
-                return false;
-            };
-            let Some(&slot) = self.house_pop_index.get(key) else {
-                return false;
-            };
-            Some(slot)
-        };
-        for pulse in &self.conds.infil {
-            if !tagged.is_empty() && !tagged.contains(&pulse.target) {
-                continue;
-            }
-            match mode {
-                InfilMode::SpiedBy => {
-                    if house_slot_ok(want_house, pulse.source_house) {
-                        return true;
-                    }
-                }
-                InfilMode::SpyAsHouse => {
-                    if house_slot_ok(want_house, pulse.disguise_house) {
-                        return true;
-                    }
-                }
-                InfilMode::SpyAsInfantry => {
-                    if pulse.as_infantry && house_slot_ok(want_house, pulse.source_house) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
     }
 
     /// Resolve the `house` argument for `world.matches` without inventing slots.
@@ -403,18 +249,4 @@ impl Mission {
 enum AmbientEdge {
     Below,
     Above,
-}
-
-#[derive(Clone, Copy)]
-enum InfilMode {
-    SpiedBy,
-    SpyAsHouse,
-    SpyAsInfantry,
-}
-
-fn house_slot_ok(want: Option<usize>, got: Option<usize>) -> bool {
-    match want {
-        None => true,
-        Some(w) => got == Some(w),
-    }
 }

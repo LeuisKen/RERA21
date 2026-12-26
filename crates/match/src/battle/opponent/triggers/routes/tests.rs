@@ -117,17 +117,8 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     let share = StrategyShare::default();
     let mut engine = TriggerEngine::default();
     engine.bind_teams(&rules, Some("Americans"), 1);
-    let pick = engine.tick(100, 1, Default::default(), true, 1).unwrap();
-    engine.request_support(
-        pick.trigger_slot,
-        100,
-        &rules,
-        Some("Americans"),
-        0,
-        1,
-        10,
-        |_, _| true,
-    );
+    let pick = engine.tick(100, 1, Default::default(), true).unwrap();
+    engine.request_support(pick, 100, &rules, Some("Americans"), 0, 1, 10, |_, _| true);
     assert_eq!(engine.total_team_count(), 2);
     engine.accept_delivery("Guard", false, 7);
     engine.accept_delivery("Scout", false, 6);
@@ -204,17 +195,8 @@ fn a_recruit_walks_clear_before_its_team_takes_command() {
         let (mut b, _) = arena();
         let mut teams = TriggerEngine::default();
         teams.bind_teams(&rules, Some("Americans"), 1);
-        let pick = teams.tick(100, 1, Default::default(), true, 1).unwrap();
-        teams.request_support(
-            pick.trigger_slot,
-            100,
-            &rules,
-            Some("Americans"),
-            0,
-            1,
-            10,
-            |_, _| true,
-        );
+        let pick = teams.tick(100, 1, Default::default(), true).unwrap();
+        teams.request_support(pick, 100, &rules, Some("Americans"), 0, 1, 10, |_, _| true);
 
         let base = Unit {
             id: 9,

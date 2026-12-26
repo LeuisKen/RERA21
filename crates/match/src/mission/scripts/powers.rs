@@ -20,9 +20,6 @@ pub(super) const ACT_CHRONO_ATTACK_BUILDING: u32 = 56;
 /// ChronoAttack (quarry)
 pub(super) const ACT_CHRONO_ATTACK: u32 = 57;
 
-/// Default IronCurtainDuration when Rules / Support are not wired into this interpreter.
-const DEFAULT_IRON_FRAMES: u32 = 750;
-
 /// Superweapon gate for one House pop index (synchronized by Support).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SuperGate {
@@ -90,22 +87,6 @@ impl Teams {
         }
     }
 
-    /// Pull live Support gates for a combatant side into house pop slots.
-    pub(in crate::mission) fn sync_support_gates(
-        &mut self,
-        support: &Support,
-        side: u8,
-        houses: &[u32],
-    ) {
-        let iron = SuperGate::from(support.team_super_gate(side, true));
-        let chrono = SuperGate::from(support.team_super_gate(side, false));
-        for &h in houses {
-            self.set_iron_gate(h, iron);
-            self.set_chrono_gate(h, chrono);
-        }
-        self.iron_frames = support.iron_frames();
-    }
-
     /// One-pass superweapon sync: walk units once, bucket house slots by side, apply gates.
     /// Reuses `scratch_houses` capacity for side 0; preserves side order 0→1→2 for determinism.
     pub(in crate::mission) fn sync_support_gates_from_owners(
@@ -149,20 +130,6 @@ impl Teams {
         self.scratch_houses.clear();
     }
 
-    /// Override iron curtain duration ticks (CombatDamage.IronCurtainDuration).
-    pub(super) fn set_iron_frames(&mut self, frames: u32) {
-        self.iron_frames = if frames == 0 {
-            DEFAULT_IRON_FRAMES
-        } else {
-            frames
-        };
-    }
-
-    /// Houses that executed BeginProduction (29); the factory AI reads this signal.
-    pub(super) fn production_houses(&self) -> &BTreeSet<u32> {
-        &self.production_houses
-    }
-
     /// Drain and clear houses that ran BeginProduction since last drain.
     pub(in crate::mission) fn take_production_houses(&mut self) -> BTreeSet<u32> {
         std::mem::take(&mut self.production_houses)
@@ -171,11 +138,6 @@ impl Teams {
     /// Drain queued FireSale house names (script 30).
     pub(in crate::mission) fn take_fire_sales(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_fire_sales)
-    }
-
-    /// Whether unit `id` is still under script iron protection at `tick`.
-    pub(super) fn iron_protected(&self, id: u32, tick: u32) -> bool {
-        self.iron_until.get(&id).is_some_and(|&until| tick < until)
     }
 
     /// BeginProduction (29): leader-once registers the group house for factory AI.
@@ -220,9 +182,6 @@ impl Teams {
                 if self.load_bound_members(group_id) {
                     let members = std::mem::take(&mut self.scratch_members);
                     let until = battle.tick_count().saturating_add(self.iron_frames);
-                    for &id in &members {
-                        self.iron_until.insert(id, until);
-                    }
                     // Invulnerability clock only — never restore HP.
                     if fx.support.is_none() {
                         battle.script_iron_pulse(&members, until);
@@ -348,15 +307,6 @@ impl Teams {
                 }
             }
         }
-    }
-
-    /// Drop expired iron clock entries (protection lives on Support / status clocks).
-    pub(super) fn tick_iron_pulse(&mut self, battle: &mut Battle) {
-        if self.iron_until.is_empty() {
-            return;
-        }
-        let tick = battle.tick_count();
-        self.iron_until.retain(|_, until| tick < *until);
     }
 
     fn super_step(&self, gate: Option<SuperGate>) -> SuperStep {

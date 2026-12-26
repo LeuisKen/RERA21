@@ -97,8 +97,6 @@ impl Opponent {
             .copied()
             .unwrap_or_default();
         let obs = TriggerObs {
-            credits: self.credits.min(i32::MAX as u32) as i32,
-            power_surplus: self.power_out.saturating_sub(self.power_drain),
             iron_nearly: own.iron,
             chrono_nearly: own.chrono,
             country_side: self.faction.min(2),
@@ -114,7 +112,6 @@ impl Opponent {
         if !self.triggers.due(tick) {
             return;
         }
-        let ratio_roll = self.triggers.ratio_roll(b);
         let infantry = self.factory_count(rules, P_INFANTRY) != 0;
         let land = self.factory_count(rules, P_WAR) != 0;
         let water = self.factory_count(rules, P_SHIP) != 0;
@@ -154,7 +151,6 @@ impl Opponent {
             self.level,
             obs,
             enemy.is_some(),
-            ratio_roll,
             |idx, live, o, b| {
                 let team = &rules.skirmish_teams[idx];
                 if team.max > 0 && live >= team.max as usize
@@ -236,7 +232,7 @@ impl Opponent {
                 true
             },
         );
-        if let Some(pick) = choose {
+        if let Some(slot) = choose {
             let mut reserved = 0;
             self.triggers.emit_needs(&mut |need| {
                 if let Some(t) = need.type_id().and_then(|name| rules.get(name)) {
@@ -244,7 +240,7 @@ impl Opponent {
                 }
             });
             self.triggers.request_support(
-                pick.trigger_slot,
+                slot,
                 tick,
                 rules,
                 self.country.as_deref(),

@@ -69,11 +69,8 @@ const MIN_FOUNDATION: i32 = 1;
 pub const DEFAULT_ADJACENT: i32 = 3;
 const DEFAULT_ORE_VALUE: u32 = 25;
 const DEFAULT_GEM_VALUE: u32 = 50;
-const DEFAULT_CHRONO_HARV_TOO_FAR: u32 = 50;
-const MAX_CHRONO_HARV_TOO_FAR: u32 = 2_048;
 /// General.HarvesterTooFarDistance default (rules.ini); beyond this, return waits in queue.
 const DEFAULT_HARVESTER_TOO_FAR: u32 = 5;
-const MAX_HARVESTER_TOO_FAR: u32 = 2_048;
 const MAX_MINER_STORAGE: u32 = 65_535;
 /// Hard / medium / easy.
 const DEFAULT_HARVESTERS_PER_REFINERY: [u32; 3] = [2, 2, 1];
@@ -3507,12 +3504,6 @@ pub(crate) fn faction_side(faction: u8) -> Option<CountrySide> {
     }
 }
 
-/// True when `techno.owner` is empty or intersects [`faction_houses`] (case-insensitive).
-/// Prefer [`Rules::faction_owns`] when a parsed country catalog is available.
-pub(crate) fn faction_owns(faction: u8, techno: &Techno) -> bool {
-    faction_owns_with_countries(faction, techno, None)
-}
-
 fn available_to_country_gate(gate: &ProdGate, country_id: Option<&str>) -> bool {
     if let Some(name) = country_id {
         if !gate.required_houses.is_empty() && !gate.required_houses.iter().any(|h| eq_key(h, name))
@@ -3685,6 +3676,9 @@ pub(crate) fn faction_owns_with_countries(
 
 #[cfg(test)]
 mod tests {
+    use super::general::{
+        DEFAULT_CHRONO_HARV_TOO_FAR, MAX_CHRONO_HARV_TOO_FAR, MAX_HARVESTER_TOO_FAR,
+    };
     use super::*;
 
     fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {

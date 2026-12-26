@@ -9,9 +9,7 @@
 mod players;
 
 pub use players::{ExitKind, LifeEvent};
-pub(super) use players::{
-    Players, RedistributePlan, STALEMATE_GRACE_TICKS, SeatLife, StalemateClock,
-};
+pub(super) use players::{Players, RedistributePlan};
 
 use std::collections::HashMap;
 
@@ -1161,7 +1159,7 @@ mod tests {
         assert!(!s.players().stalemate().is_stale());
         assert_eq!(
             s.players().stalemate().countdown_ticks(),
-            STALEMATE_GRACE_TICKS
+            players::STALEMATE_GRACE_TICKS
         );
         assert!(b.winner().is_none());
     }

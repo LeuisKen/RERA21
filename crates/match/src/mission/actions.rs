@@ -9,7 +9,7 @@ use rera21_sim::battle::{Battle, LightingState};
 use super::{
     Arrival, Mission, SightEffect, TriggerAction, WorldEffect, flashes, is_none, normalize,
     parse_alpha_waypoint, parse_i64, parse_positive_ticks, parse_timer_seconds,
-    parse_variable_index, parse_waypoint_number, sanitize_cue_value,
+    parse_variable_index, sanitize_cue_value,
 };
 
 const DROP_ZONE_RADIUS: i32 = 4;
@@ -259,11 +259,7 @@ impl Mission {
         decode_target_cell(cell)
     }
 
-    /// Pack map coords into the CellTags cell index (`y * 1000 + x`).
-    pub(crate) fn encode_target_cell(x: i32, y: i32) -> Option<u32> {
-        encode_target_cell(x, y)
-    }
-
+    #[cfg(test)]
     pub(crate) fn houses_allied(&self, a: &str, b: &str) -> bool {
         let pair = ally_pair(a, b);
         self.acts.alliances.contains(&pair)
@@ -678,15 +674,13 @@ impl Mission {
             135 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        self.acts.preferred_cell.insert(house.clone(), cell);
-                        self.recruits.set_preferred_cell(&house, Some(cell));
+                        self.acts.preferred_cell.insert(house, cell);
                     }
                 }
             }
             136 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     self.acts.preferred_cell.remove(&house);
-                    self.recruits.set_preferred_cell(&house, None);
                 }
             }
             137 => {

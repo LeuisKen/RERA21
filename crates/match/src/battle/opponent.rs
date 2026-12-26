@@ -1,12 +1,11 @@
 //! Deterministic skirmish opponent (per combat side).
 //! Wired as `battle::opponent` by the integrator; owns a separate credit ledger.
 //!
-//! Prefer [`Opponent::prepare_strategy_share`] once per
-//! frame, then [`Opponent::tick_with_share`] per seat so base indices, living
-//! unit rosters, and faction hit buckets are not rebuilt per AI — including
-//! production plan frames. [`Opponent::tick`] still ensures a local share for
-//! single-seat / test paths. Strategy evaluation and gap rolls run only when
-//! the house strategy clock expires; combat wounds still apply the same tick.
+//! Call [`Opponent::prepare_strategy_share`] once per frame, then
+//! [`Opponent::tick_with_share`] per seat, so base indices, living unit rosters,
+//! and faction hit buckets are not rebuilt per AI — including production plan
+//! frames. Strategy evaluation and gap rolls run only when the house strategy
+//! clock expires; combat wounds still apply the same tick.
 //! Dense side slots cover computer seat 160 (side 162); hit buckets no longer
 //! truncate past 16 factions / 64 packets.
 
@@ -15,7 +14,6 @@ mod plan;
 mod production;
 mod recruitment;
 mod sites;
-mod spatial;
 mod strategy;
 mod tactics;
 mod threat;
@@ -37,7 +35,6 @@ use self::defense::{
     choose_defense, combat_range_lepton, combat_speed_lepton, defense_score, force_category,
     posed_threat, response_budget,
 };
-use self::spatial::refresh_field;
 use self::strategy::seat_in_range;
 use self::strategy::{
     AiRuleKit, EconomyResources, HouseStrategy, SellCandidate, ai_sell_refund, can_make_money,
@@ -259,11 +256,6 @@ impl Opponent {
         }
     }
 
-    /// Stolen-tech mask for prerequisite gates (Allied / Soviet / Third bits).
-    pub(super) fn stolen_mask(&self) -> u8 {
-        self.stolen_mask
-    }
-
     /// Rebuild shared base index + living roster + faction hit buckets once per
     /// battle tick. Integrator should call this before the per-seat loop; seats
     /// also ensure on the single-seat path.
@@ -275,7 +267,8 @@ impl Opponent {
         );
     }
 
-    /// One AI economy / production / attack step. `income` is this side's ore unload this frame.
+    /// One step of a single seat with its own share and no support powers.
+    #[cfg(test)]
     pub(super) fn tick(
         &mut self,
         b: &mut Battle,
@@ -297,7 +290,8 @@ impl Opponent {
         );
     }
 
-    /// Same as [`Self::tick`] but reuses a frame [`StrategyShare`] (multi-seat path).
+    /// One AI economy / production / attack step. `income` is this side's ore
+    /// unload this frame. All seats of a frame read the same `share`.
     pub(super) fn tick_with_share(
         &mut self,
         b: &mut Battle,
@@ -355,7 +349,6 @@ impl Opponent {
         self.triggers.settle_responses(b, self.side);
         self.apply_combat_wounds_from(b, rules, meta, share);
         if self.advance_threat_with(b, share) {
-            self.refresh_spatial(b, rules, meta, share);
             self.refresh(b, rules, meta);
             // Ownership refresh may move the yard — prefer shared index, else one side.
             self.threat.sync_base_from(&share.bases, self.side);
@@ -1572,64 +1565,6 @@ impl Opponent {
         self.plan_ids.push(id);
     }
 
-    fn refresh_spatial(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        share: &StrategyShare,
-    ) {
-        let posed_of = |id: u32| -> i32 {
-            meta.get(&id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.get(tid))
-                .map(techno_posed_threat)
-                .unwrap_or(0)
-        };
-        // Limbo passengers whose carrier is this building count as garrison occupants.
-        let occupants_of = |id: u32| -> u32 {
-            b.passengers()
-                .filter(|(carrier, u)| *carrier == id && u.hp > 0)
-                .count() as u32
-        };
-        let is_air = |id: u32, _kind: u8, _x: i32, _y: i32| -> bool {
-            meta.get(&id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.get(tid))
-                .is_some_and(|t| techno_is_airborne(t, rules))
-        };
-        let allied = |a: u8, c: u8| b.allied(a, c);
-        // Shared roster path: first seat registers the field once; later seats
-        // only rebuild their viewer grid (no per-seat full-army republish).
-        if share.roster.len() > 0 {
-            share.fill_spatial_for(
-                b.tick_count(),
-                self.side,
-                b.map_width(),
-                b.map_height(),
-                self.kit.threat_per_occupant,
-                &posed_of,
-                &occupants_of,
-                &is_air,
-                &allied,
-                &mut self.threat.spatial,
-                &mut self.threat.air,
-            );
-        } else {
-            let viewers = [self.side];
-            refresh_field(
-                &mut self.threat.spatial,
-                &mut self.threat.air,
-                b,
-                &viewers,
-                &posed_of,
-                &occupants_of,
-                &is_air,
-                &allied,
-            );
-        }
-    }
-
     /// Collect sellable Ready buildings for this seat.
     /// `fire_sale`: Sell_Back(1) bypasses Unsellable; recovery keeps the gate.
     fn sell_candidates(
@@ -1697,10 +1632,6 @@ impl Opponent {
                 self.credits = self.credits.saturating_add(*refund);
             }
             meta.remove(&id);
-            // Spatial withdraw for sold footprint (occupy / threat grid).
-            let viewers = [self.side];
-            let allied = |a: u8, c: u8| b.allied(a, c);
-            self.threat.spatial.withdraw(id, &viewers, &allied);
             self.threat.clear_lost_building(id);
             self.plan_ids.retain(|&planned| planned != id);
             count += 1;
@@ -1752,8 +1683,6 @@ impl Opponent {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
     ) -> bool {
-        // IQ.RepairSell governs repairs, not emergency recovery.
-        let _ = self.kit.allows_repair_sell(self.level);
         if self.plan_ids.is_empty() {
             return false;
         }
@@ -2018,34 +1947,6 @@ impl Opponent {
         };
         b.ai_move_for(self.side, &[id], x, y);
         true
-    }
-
-    fn collect_idle_combat(
-        &self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) -> Vec<u32> {
-        let mut ids = Vec::new();
-        for unit in b.units() {
-            if unit.side != self.side || unit.hp <= 0 || unit.kind == KIND_BUILDING {
-                continue;
-            }
-            if !b.order_idle(unit.id) {
-                continue;
-            }
-            let harvester = meta
-                .get(&unit.id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.get(tid))
-                .is_some_and(|t| t.harvester);
-            if harvester {
-                continue;
-            }
-            ids.push(unit.id);
-        }
-        ids.sort_unstable();
-        ids
     }
 }
 
@@ -2712,7 +2613,7 @@ mod tests {
     // known rival so that an assault can actually be dispatched.
     fn select_rival(ai: &mut Opponent, b: &Battle) {
         ai.threat.add_anger(SIDE_PLAYER, 5);
-        ai.threat.rescan(b, ai.side);
+        ai.threat.rescan_indexed(b, ai.side, None);
         assert_eq!(ai.threat.enemy(), Some(SIDE_PLAYER));
     }
 
@@ -4937,7 +4838,7 @@ mod tests {
 
         // Anger toward the nearer AI seat → wave targets that house only.
         ai.threat.add_anger(4, 5);
-        ai.threat.rescan(&b, 1);
+        ai.threat.rescan_indexed(&b, 1, None);
         assert_eq!(ai.threat.enemy(), Some(4));
         assert!(ai.release_assault(&mut b, &rules, &meta, &share));
         assert_eq!(ai.produced_veh, 0);
@@ -5170,7 +5071,7 @@ mod tests {
         let mut ai = Opponent::for_side(5_000, 1, 2);
         ai.note_damage(4, 200, 1000, 3000);
         ai.strategy.note_building_attack(b.tick_count(), 4);
-        ai.threat.rescan(&b, 1);
+        ai.threat.rescan_indexed(&b, 1, None);
         assert_eq!(ai.threat.enemy(), Some(4));
         assert_eq!(ai.strategy.last_attacker_side, 4);
         assert!(ai.threat.anger_of(4) > 0);
@@ -5270,7 +5171,7 @@ mod tests {
         let mut ai = Opponent::for_side(8_000, 1, 2);
         // Damage packet must raise anger the same way as a direct add.
         ai.note_damage(4, 100, 100, 400);
-        ai.threat.rescan(&b, 1);
+        ai.threat.rescan_indexed(&b, 1, None);
         assert_eq!(ai.threat.enemy(), Some(4));
         assert!(ai.threat.anger_of(4) > 0);
 

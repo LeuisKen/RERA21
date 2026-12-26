@@ -40,7 +40,8 @@ pub(crate) use self::powers::SkyOverlay;
 /// In-flight paradrop descent markers for the battle snapshot ABI.
 pub use flights::DescentView;
 /// Running non-paradrop effect snapshot rows.
-pub use powers::EffectView;
+#[cfg(test)]
+use powers::EffectView;
 
 /// `RechargeTime` minutes → ticks (`60 * 15`).
 const TICKS_PER_MINUTE: u32 = 900;
@@ -76,11 +77,6 @@ struct WeaponDef {
     /// Authored tactical display parameters only, never part of simulation damage.
     range: f32,
     line_multiplier: u32,
-    /// ChronoSphere pre-click / ChronoWarp post-click (UI gates; activation uses kind).
-    #[allow(dead_code)]
-    pre_click: bool,
-    #[allow(dead_code)]
-    post_click: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -760,15 +756,10 @@ impl Support {
             .map(|s| (s.range, s.line_multiplier))
     }
 
-    /// Optional running-effect snapshot for HUD / debug.
+    /// Running effects.
+    #[cfg(test)]
     pub(super) fn effect_views(&self) -> Option<Box<[EffectView]>> {
         self.powers.views()
-    }
-
-    /// Whether combat / script damage may hit `id` this tick.
-    /// Unified gate: match iron/force/chrono holds plus sim `status_invulnerable`.
-    pub(super) fn allows_hit(&self, battle: &Battle, id: u32) -> bool {
-        self.powers.allows_damage(battle, id)
     }
 
     /// Campaign actions 129 / 132 / 133 for the trigger house `side`.
@@ -1054,25 +1045,6 @@ impl Support {
             return false;
         }
         self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id, true)
-    }
-
-    /// Resolve catalog index by SuperWeaponType discriminant (campaign force).
-    pub(super) fn force_activate_kind(
-        &mut self,
-        side: u8,
-        kind: PowerKind,
-        x: i32,
-        y: i32,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
-    ) -> bool {
-        let Some(idx) = self.catalog.iter().position(|d| d.kind == kind) else {
-            return false;
-        };
-        let key = self.catalog[idx].key.clone();
-        self.force_activate(side, &key, x, y, battle, rules, meta, next_id)
     }
 
     pub(super) fn sabotage(&mut self, side: u8, rule: u32) {
@@ -1372,12 +1344,6 @@ impl Support {
             let missile = (kind == PowerKind::MultiMissile)
                 .then(|| nuclear::MissileRules::read(index, entries))
                 .flatten();
-            let pre_click = entry_value(entries, "PreClick")
-                .map(|v| parse_bool(v, false))
-                .unwrap_or(false);
-            let post_click = entry_value(entries, "PostClick")
-                .map(|v| parse_bool(v, false))
-                .unwrap_or(false);
             let catalog_idx = self.catalog.len();
             if kind == PowerKind::ChronoWarp {
                 self.chrono_warp_idx = Some(catalog_idx);
@@ -1408,8 +1374,6 @@ impl Support {
                 line_multiplier: entry_value(entries, "LineMultiplier")
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(0),
-                pre_click,
-                post_click,
             });
             self.by_id.insert(lower, catalog_idx);
             self.by_rule.insert(idx, catalog_idx);
@@ -1753,18 +1717,6 @@ fn entry_value<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str
         .rev()
         .find(|(k, _)| eq_key(k, key))
         .map(|(_, v)| v.as_str())
-}
-
-fn split_csv(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim().trim_end_matches(',');
-    let mut out = Vec::new();
-    for part in trimmed.split(',') {
-        let p = part.trim();
-        if !p.is_empty() {
-            out.push(p.to_string());
-        }
-    }
-    out
 }
 
 fn power_kind_aliases(kind: PowerKind) -> &'static [&'static str] {
@@ -2541,7 +2493,7 @@ mod tests {
     fn override_applies_on_fresh_grant() {
         let sections = staggered_para_sections("2");
         let units = vec![player_pad(1), foe(9)];
-        let mut b = open_battle(units);
+        let b = open_battle(units);
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "GAPAD");
         let mut support = Support::new(Some(&sections), 0);
@@ -2700,7 +2652,7 @@ mod tests {
             },
             foe(9),
         ];
-        let mut b = open_battle(units);
+        let b = open_battle(units);
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "GAPAD");
         insert_meta(&mut meta, 3, "NAPAD");

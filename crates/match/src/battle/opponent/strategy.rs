@@ -24,19 +24,6 @@ impl Default for ProductionMode {
 }
 
 impl ProductionMode {
-    pub(super) fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Mixed,
-            2 => Self::UnitsFirst,
-            3 => Self::Starved,
-            _ => Self::BuildFirst,
-        }
-    }
-
-    pub(super) fn as_u8(self) -> u8 {
-        self as u8
-    }
-
     /// Prefer mobile choosers over base nodes.
     pub(super) fn prioritize_units(self) -> bool {
         matches!(self, Self::UnitsFirst)
@@ -60,19 +47,6 @@ impl Default for EmergencyMode {
 }
 
 impl EmergencyMode {
-    pub(super) fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Broke,
-            3 => Self::UnderAttack,
-            4 => Self::Liquidating,
-            _ => Self::Calm,
-        }
-    }
-
-    pub(super) fn as_u8(self) -> u8 {
-        self as u8
-    }
-
     pub(super) fn liquidating(self) -> bool {
         matches!(self, Self::Liquidating)
     }
@@ -112,8 +86,6 @@ pub(super) struct HouseStrategy {
     pub last_building_attack: u32,
     /// Side index of that attacker (`u8::MAX` = unknown).
     pub last_attacker_side: u8,
-    /// Next auto-repair attempt tick.
-    pub next_repair_tick: u32,
     /// Opening credit boost already applied.
     pub opening_applied: bool,
 }
@@ -308,37 +280,8 @@ pub(super) fn opening_grant(coefficient_percent: u32, starting_credits: u32) -> 
     (scaled / 100) as u32
 }
 
-/// `nativeDifficultyValue`: hard=0, medium=1, easy=2; missing slot → `fallback`.
-pub(super) fn native_difficulty_value(table: &[u32], level: u8, fallback: u32) -> u32 {
-    table
-        .get(AiRuleKit::row(level))
-        .copied()
-        .unwrap_or(fallback)
-}
-
-/// Auto-repair latch window from a delay factor (×225 / ×1800).
-pub(super) fn repair_latch_range(delay_factor: u32) -> (u32, u32) {
-    let lo = delay_factor.saturating_mul(225);
-    let hi = delay_factor.saturating_mul(1800);
-    (lo, hi.max(lo))
-}
-
-/// Repair step cost stand-in: max(1, trunc((cost / steps) × percent/100)).
-pub(super) fn repair_cost(strength: i32, repair_step: i32, cost: u32, repair_percent: u32) -> u32 {
-    let steps = if repair_step > 0 {
-        strength / repair_step
-    } else {
-        0
-    };
-    let share = if steps > 0 { cost / steps as u32 } else { cost };
-    let paid = (u64::from(share) * u64::from(repair_percent) / 100) as u32;
-    paid.max(1)
-}
-
-/// Default IQ thresholds ([IQ] Harvester / RepairSell / Production).
+/// Default `[IQ] Harvester` threshold.
 pub(super) const DEFAULT_IQ_HARVESTER: u8 = 2;
-pub(super) const DEFAULT_IQ_REPAIR_SELL: u8 = 3;
-pub(super) const DEFAULT_IQ_PRODUCTION: u8 = 5;
 
 /// Default General.AIHateDelays hard / medium / easy.
 pub(super) const DEFAULT_HATE_DELAYS: [u32; 3] = [30, 50, 70];
@@ -360,10 +303,7 @@ pub(super) struct AiRuleKit {
     pub defense_delay: u32,
     pub credit_cutoff: u32,
     pub credit_reserve: u32,
-    pub threat_per_occupant: i32,
     pub iq_harvester: u8,
-    pub iq_repair_sell: u8,
-    pub iq_production: u8,
     pub opening_percent: [u32; 3],
     pub max_tech: i32,
     pub refund_percent_1000: u16,
@@ -379,10 +319,7 @@ impl Default for AiRuleKit {
             defense_delay: 225,
             credit_cutoff: DEFAULT_CREDIT_CUTOFF,
             credit_reserve: 1000,
-            threat_per_occupant: 10,
             iq_harvester: DEFAULT_IQ_HARVESTER,
-            iq_repair_sell: DEFAULT_IQ_REPAIR_SELL,
-            iq_production: DEFAULT_IQ_PRODUCTION,
             opening_percent: DEFAULT_OPENING_PERCENT,
             max_tech: 10,
             refund_percent_1000: 500,
@@ -398,10 +335,6 @@ impl AiRuleKit {
             1 => 2,
             _ => 1,
         }
-    }
-
-    pub(super) fn hate_delay(&self, level: u8) -> u32 {
-        self.hate_delays[Self::row(level)]
     }
 
     pub(super) fn fill_earliest_percent(&self, level: u8) -> i32 {
@@ -435,14 +368,6 @@ impl AiRuleKit {
         Self::house_iq(level) >= self.iq_harvester
     }
 
-    pub(super) fn allows_repair_sell(&self, level: u8) -> bool {
-        Self::house_iq(level) >= self.iq_repair_sell
-    }
-
-    pub(super) fn allows_production(&self, level: u8) -> bool {
-        Self::house_iq(level) >= self.iq_production
-    }
-
     pub(super) fn bind_loaded(&mut self, general: &crate::rules::General) {
         let ai = &general.skirmish_ai;
         let fallback = Self::default();
@@ -459,12 +384,7 @@ impl AiRuleKit {
         self.credit_reserve = ai.credit_reserve.unwrap_or(fallback.credit_reserve);
         self.defense_response = ai.defense_response.unwrap_or(fallback.defense_response);
         self.defense_delay = ai.defense_delay.unwrap_or(fallback.defense_delay);
-        self.threat_per_occupant = ai
-            .threat_per_occupant
-            .unwrap_or(fallback.threat_per_occupant);
         self.iq_harvester = ai.iq_harvester.unwrap_or(fallback.iq_harvester);
-        self.iq_repair_sell = ai.iq_repair_sell.unwrap_or(fallback.iq_repair_sell);
-        self.iq_production = ai.iq_production.unwrap_or(fallback.iq_production);
     }
 
     /// `multiplayer_aicm` is the hard/medium/easy opening percent triple
@@ -679,8 +599,6 @@ mod tests {
         let kit = AiRuleKit::default();
         assert!(kit.allows_harvester(2));
         assert!(!kit.allows_harvester(1));
-        assert!(kit.allows_production(3));
-        assert!(!kit.allows_production(2));
         assert!(kit.admits_tech(10));
         assert!(!kit.admits_tech(11));
         assert_eq!(kit.fill_earliest_percent(3), 10);
@@ -697,10 +615,6 @@ mod tests {
         assert_eq!(kit.opening_coefficient(3), 0);
         assert_eq!(kit.opening_coefficient(2), 0);
         assert_eq!(kit.opening_coefficient(1), 0);
-        assert_eq!(native_difficulty_value(&[], 3, 0), 0);
-        assert_eq!(native_difficulty_value(&[400, 0, 0], 3, 0), 400);
-        assert_eq!(native_difficulty_value(&[400, 0, 0], 2, 0), 0);
-        assert_eq!(native_difficulty_value(&[400], 2, 7), 7);
 
         let mut kit = AiRuleKit::default();
         kit.bind_general(500, None, [400, 0, 0]);

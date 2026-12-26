@@ -194,6 +194,7 @@ impl SlaveYard {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn is_master(&self, id: u32) -> bool {
         self.masters.contains_key(&id)
     }
@@ -213,6 +214,7 @@ impl SlaveYard {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn is_slave_unit(&self, id: u32) -> bool {
         self.slave_of.contains_key(&id)
     }
@@ -261,24 +263,6 @@ impl SlaveYard {
             master.pending_hunt = packing && accepted;
             master.parking = None;
             master.kick_left = 0;
-        }
-    }
-
-    /// One economy pass over every master (stable id order). No new spawns.
-    pub(super) fn tick(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        field: &mut OreField,
-        income: &mut [u32; 256],
-        vision: Option<&VisionState>,
-    ) {
-        self.scratch_ids.clear();
-        self.scratch_ids.extend(self.masters.keys().copied());
-        for i in 0..self.scratch_ids.len() {
-            let master_id = self.scratch_ids[i];
-            self.tick_master(b, rules, meta, field, income, vision, master_id);
         }
     }
 

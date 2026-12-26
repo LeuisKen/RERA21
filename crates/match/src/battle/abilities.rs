@@ -107,6 +107,7 @@ pub(super) struct SessionAbilities {
 
 impl SessionAbilities {
     /// Build globals + type indexes from rules; push globals into the battle.
+    #[cfg(test)]
     pub(super) fn new(
         rules: Option<&Rules>,
         battle: &mut Battle,
@@ -314,16 +315,6 @@ impl SessionAbilities {
         })
     }
 
-    /// Drop drains / centers on session clear (keeps capacity via Default).
-    pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Refresh house power-grid flag used by PowersUnit centers.
-    pub(super) fn set_grid_powered(&mut self, powered: bool) {
-        self.grid_powered = powered;
-    }
-
     /// Bound mutation infantry (rules index + 1) and duration after open.
     pub(super) fn mutation_bind(&self) -> (u16, u32) {
         (self.mutation_type, self.mutation_duration)
@@ -503,28 +494,6 @@ impl SessionAbilities {
         battle.clear_ability_pulses();
     }
 
-    /// Legacy name: prepare centers only. Prefer [`Self::prepare_tick`] before
-    /// the sim tick and [`Self::settle_after_sim`] after it.
-    pub(super) fn tick(
-        &mut self,
-        battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
-    ) {
-        self.prepare_tick(battle, meta, rules, self.grid_powered);
-    }
-
-    /// Same as [`Self::tick`] (centers only — no second `tick_abilities`).
-    pub(super) fn tick_with_power(
-        &mut self,
-        battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
-        grid_powered: bool,
-    ) {
-        self.prepare_tick(battle, meta, rules, grid_powered);
-    }
-
     /// Pulses from the last [`Self::tick`].
     pub(super) fn pulses(&self) -> &[AbilityPulse] {
         &self.pulses
@@ -586,42 +555,6 @@ impl SessionAbilities {
             .get(&key)
             .and_then(|idx| self.type_keys.get(idx).copied())
             .unwrap_or(0)
-    }
-
-    /// Forward kill XP into sim abilities (once-per-victim via sim credit table).
-    pub(super) fn award_kill(&self, battle: &mut Battle, killer: u32, victim: u32) -> bool {
-        let _ = self;
-        battle.abilities_award_kill(killer, victim)
-    }
-
-    /// Live sight cells after veteran SIGHT (match shroud / vision refresh).
-    pub(super) fn effective_sight(&self, battle: &Battle, id: u32, base: u16) -> u16 {
-        let _ = self;
-        battle.effective_sight_cells(id, base)
-    }
-
-    /// Q16 combat multipliers for UI / threat estimates.
-    pub(super) fn veteran_combat_q16(&self, battle: &Battle, id: u32) -> (i64, i64, i64, i64, i64) {
-        let _ = self;
-        (
-            battle.veteran_damage_q16(id),
-            battle.veteran_armor_q16(id),
-            battle.veteran_speed_q16(id),
-            battle.veteran_rof_q16(id),
-            battle.veteran_sight_q16(id),
-        )
-    }
-
-    /// Toggle wrench auto-repair.
-    pub(super) fn set_auto_repair(&self, battle: &mut Battle, id: u32, enabled: bool) -> bool {
-        let _ = self;
-        battle.set_auto_repair(id, enabled)
-    }
-
-    /// Notify damage for cloak / disguise reveal.
-    pub(super) fn on_damage(&self, battle: &mut Battle, id: u32) {
-        let _ = self;
-        battle.abilities_on_damage_id(id);
     }
 
     fn ingest_rules(&mut self, rules: &Rules) {
@@ -930,48 +863,6 @@ fn country_side_for_battle_side(
     }
     // Remaining combatants use Third (Yuri) crew tables when present.
     CountrySide::Third as u8
-}
-
-/// Public re-exports for session / HUD consumers.
-pub use rera21_sim::battle::HealthBand;
-
-/// Query helpers used by HUD / orders without holding SessionAbilities.
-pub fn unit_health_band(battle: &Battle, id: u32) -> Option<HealthBand> {
-    battle.ability_health_band(id)
-}
-
-pub fn unit_veteran_level(battle: &Battle, id: u32) -> Option<VeteranLevel> {
-    battle.veteran_level(id)
-}
-
-pub fn unit_cloaked(battle: &Battle, id: u32) -> bool {
-    battle.is_cloaked(id)
-}
-
-pub fn unit_disguised(battle: &Battle, id: u32) -> bool {
-    battle.is_disguised(id)
-}
-
-pub fn unit_power_offline(battle: &Battle, id: u32) -> bool {
-    battle.is_power_offline(id)
-}
-
-/// Kind→ability expectation matrix for reviewers (documentation as data).
-pub fn role_ability_matrix() -> &'static [(u8, &'static str)] {
-    &[
-        (
-            KIND_INFANTRY,
-            "veteran,self_heal,cloak,disguise,mutation,crew_no,health_band",
-        ),
-        (
-            KIND_TANK,
-            "veteran,self_heal,cloak,disguise,powered_unit,crew_yes,health_band",
-        ),
-        (
-            KIND_BASE,
-            "auto_repair,dock_repair,power_center,overpower,crew_yes,health_band",
-        ),
-    ]
 }
 
 #[cfg(test)]

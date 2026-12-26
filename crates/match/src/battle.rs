@@ -77,8 +77,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vision::{
-    RadarHud, SightSource, VisionDto, VisionState, ally_reveal_applies, ingest_sim_radar,
-    shares_live_sight, sync_detection_after_tick,
+    SightSource, VisionDto, VisionState, ally_reveal_applies, collect_bridge_repairs,
+    drain_and_apply_gaps, shares_live_sight,
 };
 
 use crate::clock::MatchClock;
@@ -1014,7 +1014,8 @@ pub struct BattleSession {
     /// Sorted `(lo, hi)` ally pairs already shared-vision / AllyReveal synced.
     ally_vision_pairs: Vec<(u8, u8)>,
     /// Local radar HUD (lamp + recent pulses); fed after each sim tick.
-    radar_hud: RadarHud,
+    /// Bridge repairs that the client has not presented yet.
+    bridge_repairs: Vec<BridgeRepairCue>,
     /// True when the map grants radar or indexed buildings declare radar policy.
     radar_configured: bool,
 }
@@ -1083,7 +1084,7 @@ impl Default for BattleSession {
             crew_filtered: Vec::new(),
             sight_scratch: Vec::new(),
             ally_vision_pairs: Vec::new(),
-            radar_hud: RadarHud::new(16),
+            bridge_repairs: Vec::new(),
             radar_configured: false,
         }
     }
@@ -1750,7 +1751,7 @@ impl BattleSession {
 
     /// Consume the current presentation batch once, in simulation tick order.
     pub fn drain_bridge_repairs(&mut self) -> impl Iterator<Item = BridgeRepairCue> + '_ {
-        self.radar_hud.drain_bridge_repairs()
+        self.bridge_repairs.drain(..)
     }
 
     /// Current infantry spot used by the rendered feet and the pick target.
@@ -3764,7 +3765,7 @@ impl BattleSession {
         self.actions = actions::SessionActions::new(0);
         self.clock = MatchClock::new();
         self.opening_sync = opening::OpeningSync::default();
-        self.feedback.clear();
+        self.feedback.finish_frame();
         self.allow_pause = allow_pause;
         self.strategy_share = opponent::StrategyShare::default();
         self.alive_roster.clear();
@@ -3772,7 +3773,7 @@ impl BattleSession {
         self.crew_filtered.clear();
         self.sight_scratch.clear();
         self.ally_vision_pairs.clear();
-        self.radar_hud = RadarHud::new(16);
+        self.bridge_repairs.clear();
         self.radar_configured = radar_configured;
         // Bind AI rule kits once at open; tick_with_share refreshes when Rules mutate.
         if let Some(rules) = self.rules.as_ref() {
@@ -6602,7 +6603,11 @@ impl BattleSession {
     fn tick_session_bindings(&mut self) {
         if !self.bindings.is_live() {
             if let Some(battle) = self.battle.as_mut() {
-                ingest_sim_radar(&mut self.radar_hud, battle, SIDE_PLAYER);
+                collect_bridge_repairs(
+                    &mut self.bridge_repairs,
+                    battle.drain_radar_pulses(),
+                    SIDE_PLAYER,
+                );
             }
             return;
         }
@@ -6643,11 +6648,13 @@ impl BattleSession {
                     grid_powered,
                 );
             }
-            // Radar HUD + gap refresh on the multi-faction bank (dedicated detection channel).
+            collect_bridge_repairs(
+                &mut self.bridge_repairs,
+                battle.drain_radar_pulses(),
+                SIDE_PLAYER,
+            );
             if let Some(bank) = self.bindings.vision_bank_mut() {
-                let _ = sync_detection_after_tick(bank, &mut self.radar_hud, battle, 0);
-            } else {
-                ingest_sim_radar(&mut self.radar_hud, battle, 0);
+                drain_and_apply_gaps(bank, battle);
             }
         }
         for (side, amount) in credit_grants {

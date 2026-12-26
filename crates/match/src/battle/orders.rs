@@ -4,7 +4,7 @@
 use rera21_sim::battle::Battle;
 use rera21_sim::orders::{OrderFocus, OrderKind, OrderSpec};
 
-use super::{player_owned, unit_by_sorted_id};
+use super::player_owned;
 
 /// Outcome of one session order dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,13 +16,6 @@ pub enum OrderResult {
 impl OrderResult {
     pub fn is_ok(self) -> bool {
         matches!(self, Self::Ok { .. })
-    }
-
-    pub fn accepted(self) -> u32 {
-        match self {
-            Self::Ok { accepted } => accepted,
-            Self::Err(_) => 0,
-        }
     }
 
     pub fn err(self) -> Option<&'static str> {
@@ -53,18 +46,6 @@ pub fn validate_ids(
 /// Cell inside the session map.
 pub fn in_map(x: i32, y: i32, width: i32, height: i32) -> bool {
     x >= 0 && y >= 0 && x < width && y < height
-}
-
-/// Vision gate for an object target when shroud is active.
-pub fn target_explored(
-    battle: &Battle,
-    target: u32,
-    explored: Option<&dyn Fn(i32, i32) -> bool>,
-) -> bool {
-    let Some(probe) = explored else {
-        return true;
-    };
-    unit_by_sorted_id(battle.units(), target).is_some_and(|u| u.hp > 0 && probe(u.x, u.y))
 }
 
 /// Dispatch a typed order through the sim order bank / helpers.
@@ -118,42 +99,6 @@ pub fn dispatch_move(
         ids,
         kind,
         OrderFocus::Cell { x, y },
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Attack / force-attack.
-pub fn dispatch_attack(
-    battle: &mut Battle,
-    ids: &[u32],
-    target: u32,
-    force: bool,
-    queued: bool,
-    width: i32,
-    height: i32,
-    explored: Option<&dyn Fn(i32, i32) -> bool>,
-) -> OrderResult {
-    let Some(tgt) = unit_by_sorted_id(battle.units(), target) else {
-        return OrderResult::Err("invalid_request");
-    };
-    if tgt.hp <= 0
-        || (!force && !battle.orders_hostile(0, tgt.side))
-        || !target_explored(battle, target, explored)
-    {
-        return OrderResult::Err("invalid_request");
-    }
-    let kind = if force {
-        OrderKind::ForceAttack
-    } else {
-        OrderKind::Attack
-    };
-    dispatch_order(
-        battle,
-        ids,
-        kind,
-        OrderFocus::Unit { id: target },
         queued,
         width,
         height,
@@ -251,59 +196,6 @@ pub fn dispatch_gather(
     )
 }
 
-/// Engineer capture / repeat-capture.
-pub fn dispatch_capture(
-    battle: &mut Battle,
-    id: u32,
-    target: u32,
-    repeat: bool,
-    queued: bool,
-    width: i32,
-    height: i32,
-    explored: Option<&dyn Fn(i32, i32) -> bool>,
-) -> OrderResult {
-    if let Err(code) = validate_ids(battle, &[id], width, height) {
-        return OrderResult::Err(code);
-    }
-    if !target_explored(battle, target, explored) {
-        return OrderResult::Err("invalid_capture");
-    }
-    let kind = if repeat {
-        OrderKind::RepeatCapture
-    } else {
-        OrderKind::Capture
-    };
-    dispatch_order(
-        battle,
-        &[id],
-        kind,
-        OrderFocus::Unit { id: target },
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Engineer repair or spy infiltrate (sim tries repair then infiltrate).
-pub fn dispatch_engineer_repair(
-    battle: &mut Battle,
-    id: u32,
-    target: u32,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_order(
-        battle,
-        &[id],
-        OrderKind::Repair,
-        OrderFocus::Unit { id: target },
-        queued,
-        width,
-        height,
-    )
-}
-
 /// Dock / rearm (wing ammo, ground depot, or harvester return-ore pad).
 pub fn dispatch_dock_rearm(
     battle: &mut Battle,
@@ -322,156 +214,6 @@ pub fn dispatch_dock_rearm(
         width,
         height,
     )
-}
-
-/// Aircraft / pad reload — same Dock order path (baseline DockOrder + hangar reload).
-pub fn dispatch_reload(
-    battle: &mut Battle,
-    ids: &[u32],
-    dock: u32,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_dock_rearm(battle, ids, dock, queued, width, height)
-}
-
-/// Enter transport / load passengers.
-///
-/// Rejects Air-zone carriers / passengers up front (baseline EnterTransportOrder);
-/// sim [`Battle::board`] also refuses flying hosts for the player API.
-pub fn dispatch_load(
-    battle: &mut Battle,
-    ids: &[u32],
-    carrier: u32,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    if let Err(code) = validate_ids(battle, ids, width, height) {
-        return OrderResult::Err(code);
-    }
-    if !player_owned(battle, &[carrier]) {
-        return OrderResult::Err("invalid_request");
-    }
-    for &id in ids {
-        if battle.enter_transport_air_blocked(id, carrier) {
-            return OrderResult::Err("invalid_request");
-        }
-    }
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::EnterTransport,
-        OrderFocus::Unit { id: carrier },
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Deploy one unit (morph / brace / unload) or crown a factory as primary.
-pub fn dispatch_deploy(battle: &mut Battle, id: u32, width: i32, height: i32) -> OrderResult {
-    dispatch_order(
-        battle,
-        &[id],
-        OrderKind::Deploy,
-        OrderFocus::None,
-        false,
-        width,
-        height,
-    )
-}
-
-/// Deploy-selected across a multi-select set.
-pub fn dispatch_deploy_selected(
-    battle: &mut Battle,
-    ids: &[u32],
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::DeploySelected,
-        OrderFocus::None,
-        false,
-        width,
-        height,
-    )
-}
-
-/// Explicit factory rally (Move on a KIND_BASE producer).
-pub fn dispatch_rally(
-    battle: &mut Battle,
-    building: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_move(battle, &[building], x, y, false, false, width, height)
-}
-
-/// Crown a factory building as primary for its production class (Deploy on KIND_BASE).
-pub fn dispatch_set_primary(
-    battle: &mut Battle,
-    building: u32,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_deploy(battle, building, width, height)
-}
-
-/// Scatter.
-pub fn dispatch_scatter(
-    battle: &mut Battle,
-    ids: &[u32],
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::Scatter,
-        OrderFocus::None,
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Occupy / garrison a building.
-pub fn dispatch_occupy(
-    battle: &mut Battle,
-    ids: &[u32],
-    target: u32,
-    queued: bool,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    dispatch_order(
-        battle,
-        ids,
-        OrderKind::Occupy,
-        OrderFocus::Unit { id: target },
-        queued,
-        width,
-        height,
-    )
-}
-
-/// Infantry cheer (shared cooldown latch in sim; one pass for the selection).
-pub fn dispatch_cheer(battle: &mut Battle, ids: &[u32], width: i32, height: i32) -> OrderResult {
-    if let Err(code) = validate_ids(battle, ids, width, height) {
-        return OrderResult::Err(code);
-    }
-    let accepted = battle.order_cheer(ids);
-    if accepted == 0 {
-        return OrderResult::Err("invalid_request");
-    }
-    OrderResult::Ok { accepted }
 }
 
 /// Diplomacy toggle via sim overlay + intent drain.
@@ -522,9 +264,4 @@ pub fn apply_order_effects_full(battle: &mut Battle, tick: u32, hooks: &mut Orde
         }
     }
     battle.clear_order_effects();
-}
-
-/// Proxy for UI target lines.
-pub fn player_order_target(battle: &Battle, id: u32) -> Option<rera21_sim::battle::OrderTarget> {
-    battle.player_order_target(id)
 }

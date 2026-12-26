@@ -8,8 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::Battle;
 
-/// Classic growth pulse (TiberiumGrowthTrait / 15 tps × 20 s).
-pub(super) const GROWTH_INTERVAL: u32 = 300;
 /// Overlay bail cap (TiberiumTrait.maxBails); actions = data + 1 ≤ this.
 pub(super) const MAX_ACTIONS: i32 = 12;
 

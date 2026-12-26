@@ -124,10 +124,6 @@ impl PrimaryState {
         }
     }
 
-    pub(super) fn count(&self, slot: usize) -> u32 {
-        self.counts.get(slot).copied().unwrap_or(0)
-    }
-
     /// Drop crowns whose producer is no longer live.
     pub(super) fn retain_live(&mut self, live: &[u32]) {
         for slot in 0..PRIMARY_SLOTS {
@@ -148,14 +144,6 @@ pub(super) struct PadBook {
 }
 
 impl PadBook {
-    pub(super) fn clear(&mut self) {
-        self.slots.clear();
-    }
-
-    pub(super) fn release_craft(&mut self, craft: u32) {
-        self.slots.retain(|(_, _, id)| *id != craft);
-    }
-
     pub(super) fn release_dock(&mut self, pad: u32, dock: u8) {
         self.slots.retain(|(p, d, _)| !(*p == pad && *d == dock));
     }
@@ -181,11 +169,6 @@ impl PadBook {
     /// Reserved + occupied dock count across every pad (FIFO air capacity source).
     pub(super) fn used_total(&self) -> u32 {
         self.slots.len() as u32
-    }
-
-    /// Count reserved+occupied docks on `pad`.
-    pub(super) fn used_on(&self, pad: u32) -> u8 {
-        self.slots.iter().filter(|(p, _, _)| *p == pad).count() as u8
     }
 
     /// True when `craft` already holds a dock (any pad).

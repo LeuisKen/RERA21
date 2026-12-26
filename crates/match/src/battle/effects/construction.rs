@@ -263,8 +263,7 @@ fn enqueue_recruit_needs(
     mission: &mut Mission,
     tick: u32,
 ) {
-    // Index walk: copy one Copy row per step (short borrow). Never whole-table
-    // extend_from_slice into recruit_row_scratch (E0502 vs production_rows).
+    // Copy one row per step, so its borrow ends before the mission changes.
     let n_rows = mission.recruit_production_row_count();
     if n_rows == 0 {
         return;
@@ -479,19 +478,8 @@ fn find_producer(
     None
 }
 
-/// Same-house factory whose `Factory=` class matches the product's required class.
-fn find_product_producer(
-    battle: &Battle,
-    meta: &HashMap<u32, UnitMeta>,
-    mission: &Mission,
-    owner: &str,
-    rules: &Rules,
-    product: &crate::rules::Techno,
-) -> Option<u32> {
-    find_product_producer_free(battle, meta, mission, owner, rules, product, &[])
-}
-
-/// Like [`find_product_producer`], skipping producers already holding an exit job.
+/// Same-house factory whose `Factory=` class matches the product's required class,
+/// except producers that already hold an exit job.
 fn find_product_producer_free(
     battle: &Battle,
     meta: &HashMap<u32, UnitMeta>,
@@ -570,7 +558,7 @@ mod tests {
     use rera21_sim::battle::{KIND_BASE, Unit, default_hp};
 
     use super::super::{Battle, Rules, UnitMeta};
-    use super::{find_product_producer, find_product_producer_free};
+    use super::find_product_producer_free;
     use crate::mission::{Mission, Sections};
 
     fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
@@ -700,9 +688,10 @@ mod tests {
         );
         let e1 = rules.get("E1").expect("E1");
         // Soviets must use NAHAND (id 2), never Greece GAPILE (id 1).
-        let got = find_product_producer(&battle, &meta, &mission, "Soviets", &rules, e1);
+        let got = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[]);
         assert_eq!(got, Some(2));
-        let allied = find_product_producer(&battle, &meta, &mission, "Greece", &rules, e1);
+        let allied =
+            find_product_producer_free(&battle, &meta, &mission, "Greece", &rules, e1, &[]);
         assert_eq!(allied, Some(1));
         assert_ne!(got, allied);
     }
@@ -775,7 +764,8 @@ mod tests {
             },
         );
         let e1 = rules.get("E1").expect("E1");
-        let first = find_product_producer(&battle, &meta, &mission, "Soviets", &rules, e1);
+        let first =
+            find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[]);
         assert_eq!(first, Some(2));
         let second =
             find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2]);

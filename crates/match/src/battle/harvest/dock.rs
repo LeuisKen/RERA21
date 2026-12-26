@@ -249,7 +249,7 @@ impl DockBook {
         })
     }
 
-    /// Cached nearest ready pad (same semantics as [`find_refinery`]).
+    /// Cached nearest ready pad.
     pub(super) fn find_pad(
         &self,
         rules: &Rules,
@@ -451,42 +451,6 @@ fn queue_cell_ok(
     b.can_place(tx, ty, 1, 1)
 }
 
-/// Prefer reserved footprint; else rules Foundation; else classic table.
-pub(super) fn refinery_size(b: &Battle, rules: &Rules, id: u32, type_id: &str) -> (i32, i32) {
-    if let Some(size) = b.structure_size(id) {
-        return size;
-    }
-    rules
-        .get(type_id)
-        .map(super::super::factory::techno_foundation)
-        .unwrap_or_else(|| super::super::factory::foundation_of(type_id, 2))
-}
-
-pub(super) fn refinery_footprint_at(
-    b: &Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    ax: i32,
-    ay: i32,
-    side: u8,
-    miner_id: u32,
-) -> (i32, i32) {
-    let allowed = miner_dock_allow(rules, meta, miner_id);
-    for unit in b.units() {
-        if unit.x != ax || unit.y != ay {
-            continue;
-        }
-        if !is_ready_mining_dock(b, rules, meta, unit, side, allowed) {
-            continue;
-        }
-        let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        return refinery_size(b, rules, unit.id, type_id);
-    }
-    (4, 3)
-}
-
 /// Miner `Dock=` as building techno indices; `None` = unrestricted.
 pub(super) fn miner_dock_allow<'a>(
     rules: &'a Rules,
@@ -548,42 +512,6 @@ pub(super) fn request_dock_facing(b: &mut Battle, side: u8, miner_id: u32) {
     b.face_worker(side, miner_id, DOCK_FACING_OCTANT);
 }
 
-pub(super) fn find_refinery(
-    b: &Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    x: i32,
-    y: i32,
-    side: u8,
-    miner_id: u32,
-    forced: Option<(i32, i32)>,
-) -> Option<(i32, i32)> {
-    if let Some((fx, fy)) = forced {
-        if refinery_still_valid(b, rules, meta, fx, fy, side, miner_id) {
-            return Some((fx, fy));
-        }
-    }
-    let allowed = miner_dock_allow(rules, meta, miner_id);
-    let mut best: Option<(i32, i32, i32)> = None;
-    for unit in b.units() {
-        if !is_ready_mining_dock(b, rules, meta, unit, side, allowed) {
-            continue;
-        }
-        let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        let (fw, fh) = refinery_size(b, rules, unit.id, type_id);
-        let dist = dist_to_rect(x, y, unit.x, unit.y, fw, fh);
-        let key = (dist, unit.x, unit.y);
-        match best {
-            None => best = Some(key),
-            Some(cur) if key < cur => best = Some(key),
-            _ => {}
-        }
-    }
-    best.map(|(_, rx, ry)| (rx, ry))
-}
-
 pub(super) fn refinery_still_valid(
     b: &Battle,
     rules: &Rules,
@@ -632,49 +560,6 @@ pub(super) fn dist_to_rect(px: i32, py: i32, ax: i32, ay: i32, w: i32, h: i32) -
         0
     };
     dx.max(dy)
-}
-
-/// Purifier bonus on settled credit value (General.PurifierBonus × live OrePurifier count).
-/// Full roster scan — prefer [`DockBook::settle_purifiers`] on the economy hot path.
-pub(super) fn settle_with_purifiers(
-    b: &Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    side: u8,
-    base_credits: u32,
-) -> u32 {
-    if base_credits == 0 {
-        return 0;
-    }
-    let mut purifiers: u32 = 0;
-    for unit in b.units() {
-        if unit.hp <= 0 || unit.side != side || unit.kind != KIND_BASE {
-            continue;
-        }
-        let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        let Some(techno) = rules.get(type_id) else {
-            continue;
-        };
-        let Some(ability) = rules.abilities(techno.index) else {
-            continue;
-        };
-        if !ability.ore_purifier {
-            continue;
-        }
-        if b.buildup(unit.id).is_some() {
-            continue;
-        }
-        purifiers = purifiers.saturating_add(1);
-    }
-    if purifiers == 0 {
-        return base_credits;
-    }
-    // purifier_bonus_1000 is millipercent (250 → 0.25).
-    let bonus_num = u64::from(rules.general.purifier_bonus_1000);
-    let bonus = (u64::from(base_credits) * u64::from(purifiers) * bonus_num) / 1000;
-    base_credits.saturating_add(bonus.min(u64::from(u32::MAX)) as u32)
 }
 
 #[cfg(test)]

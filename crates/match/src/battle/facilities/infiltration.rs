@@ -101,15 +101,6 @@ impl Default for InfiltrateEffects {
 }
 
 impl InfiltrateEffects {
-    pub(super) fn clear(&mut self) {
-        self.shroud_reset.clear();
-        self.cues.clear();
-        self.power_blackout.clear();
-        self.stolen_tech.clear();
-        self.veteran_factory.clear();
-        self.side_credits = [0; 256];
-    }
-
     pub(super) fn take(&mut self) -> Self {
         let out = Self {
             shroud_reset: core::mem::take(&mut self.shroud_reset),

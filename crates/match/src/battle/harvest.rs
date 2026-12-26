@@ -1,7 +1,6 @@
 //! Ore harvest / return-to-refinery state machine (GatherOre + ReturnOre).
 //!
-//! Player miners use `Battle::move_to` + `Battle::grant`. Computer miners (via
-//! `tick_opponents`, with `tick_enemy` as legacy adapter) use
+//! Player miners use `Battle::move_to` + `Battle::grant`. Computer miners use
 //! `Battle::ai_move_for` + `set_worker`, share one ore map / depleted set, dock
 //! at same-side refineries, and accumulate unload income by raw side.
 //!
@@ -37,7 +36,7 @@ use self::dock::{
     needs_dock_facing, request_dock_facing,
 };
 #[cfg(test)]
-use self::dock::{find_refinery, is_refinery, refinery_still_valid};
+use self::dock::{is_refinery, refinery_still_valid};
 use self::ore::{OreField, ResourceKind};
 use self::roster::Roster;
 use self::slaves::SlaveYard;
@@ -384,13 +383,6 @@ pub(super) struct Harvest {
     scratch_sync: Vec<(u32, i32, i32, u8)>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Pass {
-    Player,
-    Opponents,
-    Both,
-}
-
 impl Default for Harvest {
     fn default() -> Self {
         Self::new(&[])
@@ -459,30 +451,6 @@ impl Harvest {
         self.field.set_growth_flags(tiberium, vein);
     }
 
-    /// One player harvest AI step. Does not drive computer miners.
-    /// Caller advances `Battle::tick` separately.
-    pub(super) fn tick(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
-        let tick = self.prepare(b, rules, meta, Pass::Player);
-
-        self.scratch_ids.clear();
-        self.scratch_ids.extend(
-            self.miners
-                .iter()
-                .filter(|(_, m)| m.side == SIDE_PLAYER)
-                .map(|(&id, _)| id),
-        );
-        for i in 0..self.scratch_ids.len() {
-            let id = self.scratch_ids[i];
-            let _ = self.tick_miner(b, rules, meta, id, tick);
-        }
-        // Free pads after every player miner has observed holders this pass.
-        self.docks.flush_pass_releases();
-        let mut income = [0u32; 256];
-        self.slaves
-            .tick(b, rules, meta, &mut self.field, &mut income, None);
-        let _ = income[usize::from(SIDE_PLAYER)];
-    }
-
     pub(super) fn worker_animation(&self, id: u32) -> Option<(bool, u32)> {
         self.slaves.animation(id)
     }
@@ -497,8 +465,9 @@ impl Harvest {
         self.slaves.flush_morphs(b, rules, factory, meta);
     }
 
-    /// Full economy tick with slave spawn bridge (UnitMeta + next_id).
-    /// Integrator should prefer this over separate `tick` + `tick_opponents` once wired.
+    /// One economy pass over every miner and slave crew. New slaves enter `meta`
+    /// and take ids from `next_id`. Player miners pay the player ledger. Computer
+    /// miners add their unload credits to `income` by raw side.
     pub(super) fn tick_with_slaves(
         &mut self,
         b: &mut Battle,
@@ -508,7 +477,7 @@ impl Harvest {
         income: &mut [u32; 256],
         vision: Option<&super::VisionState>,
     ) {
-        let tick = self.prepare(b, rules, meta, Pass::Both);
+        let tick = self.prepare(b, rules, meta);
 
         self.scratch_ids.clear();
         self.scratch_ids.extend(
@@ -544,55 +513,6 @@ impl Harvest {
         self.docks.flush_pass_releases();
         self.slaves
             .tick_spawn(b, rules, &mut self.field, income, meta, next_id, vision);
-    }
-
-    /// One pass over every computer combatant miner (stable id order).
-    /// Shares ore / depleted with the player path; each miner advances once.
-    /// Unload credits accumulate into `income[raw_side]`; player ledger untouched.
-    pub(super) fn tick_opponents(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        income: &mut [u32; 256],
-    ) {
-        let tick = self.prepare(b, rules, meta, Pass::Opponents);
-
-        self.scratch_ids.clear();
-        self.scratch_ids.extend(
-            self.miners
-                .iter()
-                .filter(|(_, m)| m.side != SIDE_PLAYER && b.is_combatant(m.side))
-                .map(|(&id, _)| id),
-        );
-        for i in 0..self.scratch_ids.len() {
-            let id = self.scratch_ids[i];
-            let gained = self.tick_miner(b, rules, meta, id, tick);
-            if gained == 0 {
-                continue;
-            }
-            let side = self.miners.get(&id).map(|m| m.side).unwrap_or(SIDE_ENEMY);
-            let slot = usize::from(side);
-            if slot < income.len() {
-                income[slot] = income[slot].saturating_add(gained);
-            }
-        }
-        self.docks.flush_pass_releases();
-        self.slaves
-            .tick(b, rules, meta, &mut self.field, income, None);
-    }
-
-    /// Legacy / test adapter: drive computer harvest and return side-1 unload only.
-    #[cfg(test)]
-    pub(super) fn tick_enemy(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) -> u32 {
-        let mut income = [0u32; 256];
-        self.tick_opponents(b, rules, meta, &mut income);
-        income[usize::from(SIDE_ENEMY)]
     }
 
     /// A player order temporarily owns these workers.
@@ -1079,13 +999,7 @@ impl Harvest {
 
     /// Keep registration and income order independent of roster layout. Master
     /// loss can release units, so take the type snapshot only after that pass.
-    fn prepare(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        pass: Pass,
-    ) -> u32 {
+    fn prepare(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) -> u32 {
         let tick = b.tick_count();
         self.reap_dead(b);
         self.reconcile_sides(b);
@@ -1096,12 +1010,8 @@ impl Harvest {
         self.slaves.reap(b, tick);
         self.roster.refresh(b, rules, meta);
         self.slaves.sync(b, rules, &self.roster);
-        if pass != Pass::Opponents {
-            self.register_miners(b, rules, meta, tick, |_, side| side == SIDE_PLAYER);
-        }
-        if pass != Pass::Player {
-            self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
-        }
+        self.register_miners(b, rules, meta, tick, |_, side| side == SIDE_PLAYER);
+        self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
         self.docks.rebuild_index(b, &self.roster);
         self.docks
             .reap_forced(b, rules, meta, |id| self.miners.get(&id).map(|m| m.side));
@@ -2311,7 +2221,7 @@ impl Harvest {
         true
     }
 
-    /// Player: grant ledger. Computer: return amount for `tick_opponents` income.
+    /// Player: grant ledger. Computer: return the amount for the side's income.
     /// Settles one resource class per call (ore before gem) while the pad is ready.
     /// Destroyed / buildup / foreign pad keeps cargo and does not credit anyone.
     fn unload(
@@ -2615,6 +2525,18 @@ fn apply_owner_change(miner: &mut Miner, new_side: u8) {
 }
 
 #[cfg(test)]
+impl Harvest {
+    /// One economy pass without fog. New slaves stay out of the caller's `meta`.
+    /// Returns the unload credits of each computer side.
+    fn tick(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) -> [u32; 256] {
+        let mut next_id = b.units().iter().map(|u| u.id).max().unwrap_or(0) + 1;
+        let mut income = [0; 256];
+        self.tick_with_slaves(b, rules, &mut meta.clone(), &mut next_id, &mut income, None);
+        income
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rules::Sections;
@@ -2775,7 +2697,7 @@ mod tests {
             meta_entry(3, "COMPLEX"),
         ]);
         let mut h = Harvest::default();
-        h.prepare(&mut b, &rules, &meta, Pass::Both);
+        h.prepare(&mut b, &rules, &meta);
         assert!(h.slaves.is_master(3));
         assert!(h.miners.is_empty(), "a crew master must not also auto-mine");
         assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 125);
@@ -2791,7 +2713,7 @@ mod tests {
         insert_meta(&mut meta, 1, "dig");
         insert_meta(&mut meta, 3, "PLANT");
         assert!(b.begin_buildup(3, 3));
-        h.prepare(&mut b, &rules, &meta, Pass::Both);
+        h.prepare(&mut b, &rules, &meta);
         assert!(!h.slaves.is_master(3));
         assert_eq!(h.miners[&1].side, SIDE_PLAYER);
         assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 100);
@@ -2803,7 +2725,7 @@ mod tests {
         assert!(b.power_capture(1, SIDE_ENEMY));
         assert!(b.reinforce(unit(4, SIDE_PLAYER, KIND_INFANTRY, 10)));
         insert_meta(&mut meta, 4, "DIG");
-        h.prepare(&mut b, &rules, &meta, Pass::Both);
+        h.prepare(&mut b, &rules, &meta);
         assert_eq!(h.miners[&1].side, SIDE_ENEMY);
         assert_eq!(h.miners[&4].side, SIDE_PLAYER);
         assert_eq!(h.miners.len(), 2);
@@ -3191,7 +3113,7 @@ mod tests {
             h.dispatch_harvest_routes(&mut b, &rules, &meta);
             b.tick();
             h.visit_missions(&mut b, &rules, &meta);
-            h.tick_opponents(&mut b, &rules, &meta, &mut [0; 256]);
+            h.tick(&mut b, &rules, &meta);
             assert_eq!(h.miners[&1].target_ore, None);
             assert_eq!(
                 h.miners[&1].clock,
@@ -3428,7 +3350,7 @@ mod tests {
             "player must pick standable (28,3), not pad ore (28,2)"
         );
 
-        let _ = harvest.tick_enemy(&mut b, &rules, &meta);
+        harvest.tick(&mut b, &rules, &meta);
         assert_eq!(
             harvest.miners.get(&10).and_then(|m| m.target_ore),
             Some((28, 3)),
@@ -3538,60 +3460,6 @@ mod tests {
     }
 
     #[test]
-    fn tick_alone_does_not_control_enemy_miners() {
-        let rules = test_rules();
-        let mut meta = HashMap::new();
-        insert_meta(&mut meta, 1, "HARV");
-        insert_meta(&mut meta, 10, "HARV");
-        insert_meta(&mut meta, 11, "NAREFN");
-
-        let units = vec![
-            Unit {
-                id: 1,
-                side: SIDE_PLAYER,
-                x: 0,
-                y: 0,
-                hp: 100,
-                kind: KIND_TANK,
-            },
-            Unit {
-                id: 10,
-                side: SIDE_ENEMY,
-                x: 5,
-                y: 5,
-                hp: 100,
-                kind: KIND_TANK,
-            },
-            Unit {
-                id: 11,
-                side: SIDE_ENEMY,
-                x: 7,
-                y: 5,
-                hp: 800,
-                kind: KIND_BASE,
-            },
-        ];
-        let mut b = open_battle(units);
-        let mut harvest = Harvest::new(&[[5, 5, 4]]);
-        let before = harvest.field.ore.get(&(5, 5)).copied();
-
-        harvest.tick(&mut b, &rules, &meta);
-        harvest.tick(&mut b, &rules, &meta);
-
-        assert!(harvest.miners.contains_key(&1));
-        assert!(
-            !harvest.miners.contains_key(&10),
-            "player tick must not register enemy miners"
-        );
-        assert_eq!(
-            harvest.field.ore.get(&(5, 5)).copied(),
-            before,
-            "enemy standing on ore must not drain without tick_enemy"
-        );
-        assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(0));
-    }
-
-    #[test]
     fn both_sides_gather_share_stock_and_depleted() {
         let rules = test_rules();
         let mut meta = HashMap::new();
@@ -3638,31 +3506,24 @@ mod tests {
         let mut b = open_battle(units);
         let credits_before = b.credits();
         let mut harvest = Harvest::new(&[[2, 2, 2], [8, 8, 3]]);
-        let mut enemy_income_total = 0u32;
 
-        harvest.tick(&mut b, &rules, &meta);
-        enemy_income_total =
-            enemy_income_total.saturating_add(harvest.tick_enemy(&mut b, &rules, &meta));
-        assert_eq!(enemy_income_total, 0);
+        let mut enemy_income = harvest.tick(&mut b, &rules, &meta)[usize::from(SIDE_ENEMY)];
+        assert_eq!(enemy_income, 0);
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(1));
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(1));
         assert_eq!(harvest.field.ore.get(&(2, 2)).copied(), Some(1));
         assert_eq!(harvest.field.ore.get(&(8, 8)).copied(), Some(2));
 
-        // One player/enemy pair per battle frame — no same-tick double drive.
-        harvest.tick(&mut b, &rules, &meta);
-        enemy_income_total =
-            enemy_income_total.saturating_add(harvest.tick_enemy(&mut b, &rules, &meta));
-        harvest.tick(&mut b, &rules, &meta);
-        enemy_income_total =
-            enemy_income_total.saturating_add(harvest.tick_enemy(&mut b, &rules, &meta));
+        for _ in 0..2 {
+            enemy_income += harvest.tick(&mut b, &rules, &meta)[usize::from(SIDE_ENEMY)];
+        }
 
         assert_eq!(harvest.depleted(), vec![[2, 2], [8, 8]]);
         assert!(!harvest.field.ore.contains_key(&(2, 2)));
         assert!(!harvest.field.ore.contains_key(&(8, 8)));
 
         // Miner near a same-side real refinery may auto-unload; conserve totals
-        // on each side's own channel (player ledger vs tick_enemy income).
+        // on each side's own channel (player ledger or returned income).
         let player_cargo = harvest.miners.get(&1).map(|m| m.cargo).unwrap_or(0);
         let player_gain = b.credits().saturating_sub(credits_before);
         assert_eq!(
@@ -3672,9 +3533,9 @@ mod tests {
         );
         let enemy_cargo = harvest.miners.get(&10).map(|m| m.cargo).unwrap_or(0);
         assert_eq!(
-            enemy_income_total.saturating_add(enemy_cargo),
+            enemy_income + enemy_cargo,
             3,
-            "enemy tick_enemy income + cargo must equal the 3-ore patch"
+            "enemy income + cargo must equal the 3-ore patch"
         );
     }
 
@@ -3734,14 +3595,10 @@ mod tests {
             m
         });
 
-        let income = harvest.tick_enemy(&mut b, &rules, &meta);
+        let income = harvest.tick(&mut b, &rules, &meta)[usize::from(SIDE_ENEMY)];
         assert_eq!(income, 9);
         assert_eq!(b.credits(), before, "enemy unload must not grant player");
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(0));
-        assert!(
-            !harvest.miners.contains_key(&1),
-            "tick_enemy must not register player miners"
-        );
     }
 
     #[test]
@@ -3797,7 +3654,7 @@ mod tests {
             m
         });
 
-        let income = harvest.tick_enemy(&mut b, &rules, &meta);
+        let income = harvest.tick(&mut b, &rules, &meta)[usize::from(SIDE_ENEMY)];
         assert_eq!(income, 4, "enemy must unload at own-side NAREFN");
         assert_eq!(
             harvest.miners.get(&10).and_then(|m| m.target_ref),
@@ -3854,9 +3711,8 @@ mod tests {
         let mut b = open_battle(units);
         let mut harvest = Harvest::new(&[[4, 4, 3]]);
 
-        harvest.tick(&mut b, &rules, &meta); // player takes 1 → 2 left
-        let _ = harvest.tick_enemy(&mut b, &rules, &meta); // enemy takes 1 → 1 left
-        harvest.tick(&mut b, &rules, &meta); // player takes last → depleted
+        harvest.tick(&mut b, &rules, &meta); // each side takes 1 → 1 left
+        harvest.tick(&mut b, &rules, &meta); // the player moves first and takes the last
 
         assert_eq!(harvest.depleted(), vec![[4, 4]]);
         assert!(!harvest.field.ore.contains_key(&(4, 4)));
@@ -3864,7 +3720,7 @@ mod tests {
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(1));
 
         // Further enemy gather on empty cell must not invent stock.
-        let _ = harvest.tick_enemy(&mut b, &rules, &meta);
+        harvest.tick(&mut b, &rules, &meta);
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(1));
         assert_eq!(harvest.depleted(), vec![[4, 4]]);
     }
@@ -4424,7 +4280,7 @@ mod tests {
 
     /// Side 1 and side 4 each unload once into their own income slots (not side-1 only).
     #[test]
-    fn tick_opponents_unloads_multi_side_income() {
+    fn computer_miners_unload_into_their_own_side_income() {
         let rules = test_rules();
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "HARV");
@@ -4505,8 +4361,7 @@ mod tests {
             m
         });
 
-        let mut income = [0u32; 256];
-        harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
+        let income = harvest.tick(&mut b, &rules, &meta);
         assert_eq!(income[usize::from(SIDE_ENEMY)], 5);
         assert_eq!(income[usize::from(SIDE_CPU_B)], 8);
         assert_eq!(income[usize::from(SIDE_PLAYER)], 0);
@@ -4517,15 +4372,11 @@ mod tests {
         );
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(0));
         assert_eq!(harvest.miners.get(&20).map(|m| m.cargo), Some(0));
-        assert!(
-            !harvest.miners.contains_key(&1),
-            "tick_opponents must not register player miners"
-        );
     }
 
     /// Each computer docks only its own-side refinery; foreign pads are ignored.
     #[test]
-    fn tick_opponents_returns_to_own_side_refinery() {
+    fn computer_miners_return_to_own_side_refinery() {
         let rules = test_rules();
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "HARV");
@@ -4603,9 +4454,8 @@ mod tests {
             m
         });
 
-        let mut income = [0u32; 256];
         // Far from own pad: idle+cargo should lock onto own-side refinery, not the nearer foreign one.
-        harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
+        let income = harvest.tick(&mut b, &rules, &meta);
         assert_eq!(
             harvest.miners.get(&10).and_then(|m| m.target_ref),
             Some((2, 8)),
@@ -4703,22 +4553,20 @@ mod tests {
             miner.phase = Phase::MovingToRefinery;
             miner.target_ref = Some((2, 8));
         }
-        let mut income = [0u32; 256];
-        harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
+        let income = harvest.tick(&mut b, &rules, &meta);
         assert_eq!(income[usize::from(SIDE_ENEMY)], 7);
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(0));
         assert_eq!(b.credits(), credits_before);
 
         // Second pass must not invent another unload.
-        let mut income2 = [0u32; 256];
-        harvest.tick_opponents(&mut b, &rules, &meta, &mut income2);
+        let income2 = harvest.tick(&mut b, &rules, &meta);
         assert_eq!(income2[usize::from(SIDE_ENEMY)], 0);
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(0));
     }
 
-    /// One tick_opponents pass advances every computer miner once (shared ore, stable ids).
+    /// One pass advances every computer miner once (shared ore, stable ids).
     #[test]
-    fn tick_opponents_advances_each_computer_miner_once() {
+    fn one_pass_advances_each_computer_miner_once() {
         let rules = test_rules();
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "HARV");
@@ -4782,23 +4630,11 @@ mod tests {
         let mut b = open_battle(units);
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0), (SIDE_CPU_B, 0),]));
         let mut harvest = Harvest::new(&[[4, 4, 3], [6, 6, 3]]);
-        let mut income = [0u32; 256];
-        harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
+        harvest.tick(&mut b, &rules, &meta);
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(1));
         assert_eq!(harvest.miners.get(&20).map(|m| m.cargo), Some(1));
         assert_eq!(harvest.field.ore.get(&(4, 4)).copied(), Some(2));
         assert_eq!(harvest.field.ore.get(&(6, 6)).copied(), Some(2));
-        // Player path still independent.
-        harvest.tick(&mut b, &rules, &meta);
-        assert!(
-            !harvest.miners.contains_key(&1) || harvest.miners.get(&1).map(|m| m.cargo) == Some(0),
-            "no player harvester on ore in this fixture"
-        );
-        assert_eq!(
-            harvest.miners.get(&10).map(|m| m.cargo),
-            Some(1),
-            "player tick must not re-drive computer miners"
-        );
     }
 
     /// Binary-search reconcile: transfer keeps cargo, clears dock/ore; peer miner untouched.
@@ -4860,7 +4696,7 @@ mod tests {
         units.iter_mut().find(|u| u.id == 10).unwrap().side = SIDE_PLAYER;
         let mut b = open_battle(units);
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
-        harvest.tick(&mut b, &rules, &meta);
+        harvest.prepare(&mut b, &rules, &meta);
         assert_eq!(harvest.miners.get(&10).map(|m| m.side), Some(SIDE_PLAYER));
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(11));
         assert_eq!(harvest.miners.get(&10).and_then(|m| m.target_ref), None);
@@ -5083,7 +4919,7 @@ mod tests {
             assert!(b.reserve_structure(2, 4, 3));
             assert!(b.set_refinery_dock(2));
             let mut h = Harvest::new(&[]);
-            h.prepare(&mut b, &rules, &meta, Pass::Player);
+            h.prepare(&mut b, &rules, &meta);
             let m = h.miners.get_mut(&1).unwrap();
             m.add_portion(ResourceKind::Ore, 25);
             m.clock = WorkClock::Cutting(0);
@@ -5134,7 +4970,7 @@ mod tests {
         assert!(b.reserve_structure(2, 4, 3));
         assert!(b.set_refinery_dock(2));
         let mut h = Harvest::new(&[]);
-        h.prepare(&mut b, &rules, &meta, Pass::Player);
+        h.prepare(&mut b, &rules, &meta);
         let m = h.miners.get_mut(&1).unwrap();
         m.add_portion(ResourceKind::Ore, 25);
         m.finish_cut(0);
@@ -5194,7 +5030,7 @@ mod tests {
         assert!(b.reserve_structure(2, 4, 3));
         assert!(b.set_refinery_dock(2));
         let mut h = Harvest::new(&[]);
-        h.prepare(&mut b, &rules, &meta, Pass::Player);
+        h.prepare(&mut b, &rules, &meta);
         let m = h.miners.get_mut(&1).unwrap();
         m.add_portion(ResourceKind::Ore, 25);
         m.finish_cut(0);
@@ -5840,20 +5676,14 @@ mod tests {
         let mut harvest = Harvest::new(&[]);
         harvest.set_map_ore(&[[5, 5, 3, 20]]);
 
-        let mut income = [0u32; 256];
         for _ in 0..19 {
             harvest.tick(&mut b, &rules, &meta);
-            harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
             assert_eq!(harvest.miners[&10].cargo, 0);
             assert_eq!(harvest.miners[&1].cargo, 0, "cut still in progress");
             assert!(harvest.field.dirty.is_empty());
             b.tick();
         }
         harvest.tick(&mut b, &rules, &meta);
-        assert_eq!(harvest.field.ore.get(&(5, 5)).copied(), Some(3));
-        assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(20));
-
-        harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
         assert_eq!(harvest.field.ore.get(&(5, 5)).copied(), Some(2));
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(20));
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(20));
@@ -6388,7 +6218,11 @@ mod tests {
         ];
         let mut b = open_battle(units);
         b.set_campaign(true);
-        let chosen = find_refinery(&b, &rules, &meta, 6, 3, SIDE_PLAYER, 1, None);
+        let mut harvest = Harvest::new(&[]);
+        harvest.prepare(&mut b, &rules, &meta);
+        let chosen = harvest
+            .docks
+            .find_pad(&rules, &meta, 6, 3, SIDE_PLAYER, 1, None);
         assert_eq!(chosen, Some((2, 8)), "must skip nearer disallowed pad");
         assert!(
             !refinery_still_valid(&b, &rules, &meta, 2, 2, SIDE_PLAYER, 1),
@@ -6459,7 +6293,10 @@ mod tests {
         assert_eq!(b.credits(), before, "all-unknown Dock must not credit");
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(40));
         assert!(
-            find_refinery(&b, &rules, &meta, 6, 3, SIDE_PLAYER, 1, None).is_none(),
+            harvest
+                .docks
+                .find_pad(&rules, &meta, 6, 3, SIDE_PLAYER, 1, None)
+                .is_none(),
             "no allowed pad → keep cargo and wait"
         );
     }
@@ -7104,7 +6941,7 @@ mod tests {
         harvest.field.depleted.insert((5, 1));
 
         harvest.tick(&mut b, &rules, &meta);
-        let _ = harvest.tick_enemy(&mut b, &rules, &meta);
+        harvest.tick(&mut b, &rules, &meta);
         assert_ne!(
             harvest.miners.get(&1).and_then(|m| m.target_ore),
             Some((4, 1)),
@@ -7208,7 +7045,6 @@ mod tests {
     /// Interrupt releases dock hold so a peer can claim the pad.
     #[test]
     fn interrupt_releases_dock_for_peer() {
-        let rules = profile_rules("50");
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "HARV");
         insert_meta(&mut meta, 2, "HARV");
@@ -7306,7 +7142,7 @@ mod tests {
             kind: KIND_TANK,
         }]);
         let mut harvest = Harvest::new(&[[5, 5, 40]]);
-        harvest.prepare(&mut b, &rules, &meta, Pass::Player);
+        harvest.prepare(&mut b, &rules, &meta);
         harvest.interrupt(&[1], 0);
         assert_eq!(
             harvest.miners.get(&1).map(|m| m.phase),
@@ -7344,7 +7180,7 @@ mod tests {
             },
         ]);
         let mut harvest = Harvest::new(&[]);
-        harvest.prepare(&mut b, &rules, &meta, Pass::Player);
+        harvest.prepare(&mut b, &rules, &meta);
         if let Some(m) = harvest.miners.get_mut(&1) {
             m.cargo = 25;
             m.loads = 1;
@@ -7375,9 +7211,7 @@ mod tests {
         let mut harvest = Harvest::new(&[[2, 2, 5]]);
         harvest.set_growth_flags(true, false);
         assert!(b.can_place(3, 2, 1, 1));
-        harvest
-            .field
-            .tick_growth(&mut b, 300, super::ore::GROWTH_INTERVAL);
+        harvest.field.tick_growth(&mut b, 300, 300);
         let grew = harvest.field.ore.contains_key(&(3, 2))
             || harvest.field.ore.contains_key(&(2, 3))
             || harvest.field.ore.contains_key(&(1, 2))
@@ -7565,7 +7399,7 @@ mod tests {
         }]);
         let mut next_id = 2u32;
         let mut harvest = Harvest::new(&[[5, 5, 40]]);
-        harvest.prepare(&mut b, &rules, &meta, Pass::Both);
+        harvest.prepare(&mut b, &rules, &meta);
         assert!(harvest.slaves.is_master(1));
         harvest.slaves.tick_spawn(
             &mut b,

@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use rera21_sim::battle::Battle;
-use serde::Serialize;
 
 use super::super::UnitMeta;
 use super::chrono::{ChronoEffect, ChronoGlobals};
@@ -81,10 +80,6 @@ impl PowerKind {
         }
     }
 
-    pub(super) fn needs_pair(self) -> bool {
-        matches!(self, Self::ChronoSphere)
-    }
-
     pub(super) fn is_paradrop(self) -> bool {
         matches!(self, Self::ParaDrop | Self::AmerParaDrop)
     }
@@ -111,8 +106,8 @@ pub(super) struct PowerGlobals {
 }
 
 /// Snapshot of one running effect (optional HUD / debug).
-#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
-#[serde(rename_all = "camelCase")]
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub struct EffectView {
     pub kind: &'static str,
     pub x: i32,
@@ -274,10 +269,6 @@ impl Powers {
         self.storm_owner
     }
 
-    pub(super) fn set_storm_owner(&mut self, side: Option<u8>) {
-        self.storm_owner = side;
-    }
-
     pub(super) fn set_dominator_busy(&mut self, busy: bool) {
         self.dominator_busy = busy;
     }
@@ -390,6 +381,7 @@ impl Powers {
         &mut self.scratch
     }
 
+    #[cfg(test)]
     pub(super) fn views(&self) -> Option<Box<[EffectView]>> {
         if self.active.is_empty() {
             return None;

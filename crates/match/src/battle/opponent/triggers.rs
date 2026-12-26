@@ -176,9 +176,6 @@ struct WeightRecord {
 /// Live observation snapshot for condition evaluation (no heap).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TriggerObs {
-    pub credits: i32,
-    /// power - drain (yellow < 100, red < 0).
-    pub power_surplus: i32,
     pub iron_nearly: bool,
     pub chrono_nearly: bool,
     /// Country side 0..=2 for authored sideIndex 1..=3.
@@ -193,14 +190,6 @@ pub(super) struct TriggerObs {
     pub enemy_type_count: i32,
     /// Neutral / civilian living count for a named type.
     pub neutral_type_count: i32,
-}
-
-/// One weighted CreateTeam pick ready for squad production.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TeamPick {
-    pub trigger_slot: usize,
-    pub base_defense: bool,
-    pub desired: u32,
 }
 
 /// Active recruit request remaining counts (per class / type).
@@ -251,10 +240,6 @@ pub(super) struct TriggerEngine {
     success_delta: i32,
     failure_delta: i32,
     track_coeff: i32,
-    /// RatioOfAITriggerTeams percent (default 100).
-    ratio: i32,
-    /// Skirmish seats stay armed; campaign uses house switches.
-    armed: bool,
     active: Option<ActiveRecruit>,
     /// Scratch eligible indices.
     eligible: Vec<usize>,
@@ -285,8 +270,6 @@ impl Default for TriggerEngine {
             success_delta: DEFAULT_SUCCESS_DELTA,
             failure_delta: DEFAULT_FAILURE_DELTA,
             track_coeff: DEFAULT_TRACK_COEFF,
-            ratio: 100,
-            armed: true,
             active: None,
             eligible: Vec::new(),
             defaults_ready: false,
@@ -335,14 +318,6 @@ impl TriggerEngine {
         // can contain holes for closed seats and campaign-only owners.
         let ordinal = (0..side).filter(|&owner| b.is_combatant(owner)).count() as u32;
         self.next_tick = self.team_delays[row].saturating_add(ordinal * OPENING_SEAT_SPACING);
-    }
-
-    pub(super) fn set_armed(&mut self, on: bool) {
-        self.armed = on;
-    }
-
-    pub(super) fn set_ratio(&mut self, ratio: i32) {
-        self.ratio = ratio.clamp(0, 100);
     }
 
     pub(super) fn set_team_delays(&mut self, delays: [u32; 3]) {
@@ -725,11 +700,11 @@ impl TriggerEngine {
     }
 
     pub(super) fn due(&self, tick: u32) -> bool {
-        self.armed && !self.triggers.is_empty() && self.active.is_none() && tick >= self.next_tick
+        !self.triggers.is_empty() && self.active.is_none() && tick >= self.next_tick
     }
 
     /// Evaluate due triggers; start a recruit when selected and no active request.
-    /// Returns the pick when a new team starts (caller feeds SquadProduction).
+    /// Returns the trigger slot when a new team starts.
     #[cfg(test)]
     pub(super) fn tick(
         &mut self,
@@ -737,8 +712,7 @@ impl TriggerEngine {
         level: u8,
         obs: TriggerObs,
         enemy_present: bool,
-        draw_ratio: u32,
-    ) -> Option<TeamPick> {
+    ) -> Option<usize> {
         let mut battle = super::Battle::new(1, 1, vec![], vec![false]);
         self.tick_observed(
             &mut battle,
@@ -746,7 +720,6 @@ impl TriggerEngine {
             level,
             obs,
             enemy_present,
-            draw_ratio,
             |_, _, _, _| true,
         )
     }
@@ -758,10 +731,9 @@ impl TriggerEngine {
         level: u8,
         obs: TriggerObs,
         enemy_present: bool,
-        draw_ratio: u32,
         mut observe: impl FnMut(usize, usize, &mut TriggerObs, &super::Battle) -> bool,
-    ) -> Option<TeamPick> {
-        if !self.armed || self.triggers.is_empty() {
+    ) -> Option<usize> {
+        if self.triggers.is_empty() {
             return None;
         }
         if self.active.is_some() {
@@ -774,9 +746,6 @@ impl TriggerEngine {
         let delay = self.team_delays[row].max(1);
         self.next_tick = tick.saturating_add(delay);
 
-        if draw_ratio > self.ratio.max(0) as u32 {
-            return None;
-        }
         let team_total = self.total_teams.max(obs.team_total);
         let team_defense = self.defense_teams.max(obs.team_defense);
         if team_total >= self.total_cap[row] {
@@ -863,11 +832,7 @@ impl TriggerEngine {
         if trigger.base_defense {
             self.defense_teams = self.defense_teams.saturating_add(1);
         }
-        Some(TeamPick {
-            trigger_slot: trigger.slot,
-            base_defense: trigger.base_defense,
-            desired: trigger.desired.max(1),
-        })
+        Some(trigger.slot)
     }
 
     /// Emit remaining demand using stable row indices, even when an earlier
@@ -1037,14 +1002,6 @@ impl TriggerEngine {
         }
         self.eligible.last().copied()
     }
-
-    pub(super) fn ratio_roll(&self, b: &mut super::Battle) -> u32 {
-        if self.ratio >= 100 {
-            1
-        } else {
-            b.next_ai_choice(1..=100)
-        }
-    }
 }
 
 fn difficulty_row(level: u8) -> usize {
@@ -1170,7 +1127,7 @@ mod tests {
         op.triggers.ensure_default_assault("A", "B", 50, 100, 0);
         assert!(
             op.triggers
-                .tick(0, 2, TriggerObs::default(), true, 1)
+                .tick(0, 2, TriggerObs::default(), true)
                 .is_none()
         );
         assert_eq!(op.triggers.next_tick, 60, "a zero cap excludes recruitment");
@@ -1201,7 +1158,7 @@ mod tests {
             country_side: 1,
             ..TriggerObs::default()
         };
-        let pick = eng.tick(0, 2, obs, true, 1);
+        let pick = eng.tick(0, 2, obs, true);
         assert!(pick.is_some());
         let mut needs = 0u32;
         eng.emit_needs(&mut |_| needs += 1);
@@ -1213,7 +1170,7 @@ mod tests {
         eng.emit_needs(&mut |_| panic!("completed request still has unfilled slots"));
         eng.record_outcome(true);
         assert!(eng.active.is_none());
-        assert!(eng.tick(eng.next_tick, 2, obs, true, 1).is_some());
+        assert!(eng.tick(eng.next_tick, 2, obs, true).is_some());
         let mut fresh = 0;
         eng.emit_needs(&mut |need| fresh += need.count);
         assert_eq!(fresh, 5, "the next request still has the original roster");
@@ -1240,8 +1197,8 @@ mod tests {
             (true, true, true),
             &[member],
         ));
-        let pick = engine.tick(0, 2, TriggerObs::default(), true, 1).unwrap();
-        assert_eq!(pick.desired, 70_000);
+        assert!(engine.tick(0, 2, TriggerObs::default(), true).is_some());
+        assert_eq!(engine.active_desired(), Some(70_000));
         engine.note_mobile_exit("E1", false);
         let mut remaining = Vec::new();
         engine.emit_needs(&mut |need| remaining.push(need.count));
@@ -1272,7 +1229,7 @@ mod tests {
                 infantry.with_type("E1")
             ],
         ));
-        assert!(eng.tick(0, 2, TriggerObs::default(), true, 1).is_some());
+        assert!(eng.tick(0, 2, TriggerObs::default(), true).is_some());
         eng.note_mobile_exit("B", true);
         eng.note_mobile_exit("unrelated", false);
         assert_eq!(eng.active_produced(), 0);
@@ -1315,14 +1272,14 @@ mod tests {
             country_side: 0,
             ..TriggerObs::default()
         };
-        assert!(eng.tick(0, 2, poor, true, 1).is_none());
+        assert!(eng.tick(0, 2, poor, true).is_none());
         eng.next_tick = 0;
         let rich = TriggerObs {
             enemy_credits: 900,
             country_side: 0,
             ..TriggerObs::default()
         };
-        assert!(eng.tick(0, 2, rich, true, 1).is_some());
+        assert!(eng.tick(0, 2, rich, true).is_some());
     }
 
     #[test]
@@ -1355,7 +1312,7 @@ mod tests {
             ..TriggerObs::default()
         };
         // Defense-full blocks further IsBaseDefense picks.
-        assert!(eng.tick(0, 2, obs, false, 1).is_none());
+        assert!(eng.tick(0, 2, obs, false).is_none());
     }
 }
 

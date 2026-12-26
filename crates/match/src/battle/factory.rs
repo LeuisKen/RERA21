@@ -312,11 +312,6 @@ impl Factory {
         }
     }
 
-    /// True when spy veteran unlock covers this product class.
-    pub(super) fn has_veteran_type(&self, factory_kind: u8) -> bool {
-        veteran_bit_for_factory_kind(factory_kind).is_some_and(|bit| self.veteran_types & bit != 0)
-    }
-
     /// Bind the player country id for RequiredHouses / ForbiddenHouses.
     pub(super) fn set_country(&mut self, country: Option<&str>) {
         self.country = country
@@ -354,11 +349,6 @@ impl Factory {
 
     pub(super) fn blackout_frames(&self) -> u32 {
         self.blackout_left
-    }
-
-    /// Stolen-tech bitset snapshot (tests / HUD).
-    pub(super) fn stolen_tech(&self) -> u8 {
-        self.stolen
     }
 
     /// Veteran factory bitset snapshot (tests / HUD).
@@ -2481,18 +2471,6 @@ pub(super) fn promote_if_veteran(
     }
     // Production grants a starting rank. Keep the full loadout and skip combat announcements.
     b.seed_veterancy(id, 100);
-}
-
-fn spawn_named_near(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    type_id: &str,
-    x: i32,
-    y: i32,
-) -> Result<(), &'static str> {
-    spawn_named_near_side(b, rules, meta, next_id, type_id, (x, y), SIDE_PLAYER).map(|_| ())
 }
 
 fn spawn_named_near_side(
