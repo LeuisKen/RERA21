@@ -185,8 +185,16 @@ impl Art {
     }
 
     pub(crate) fn campaign_dot(&self, session: &BattleSession, unit: &UnitDto) -> Option<[u8; 4]> {
-        let paint = self.unit_owner(Some(session), unit).campaign?;
-        let [r, g, b] = self.house_palettes.get(paint.0)?.colors[16];
+        self.owner_dot(self.unit_owner(Some(session), unit))
+    }
+
+    /// Dot of a unit that passes for a member of another campaign house.
+    pub(crate) fn house_dot(&self, side: u8, slot: Option<u32>) -> Option<[u8; 4]> {
+        self.owner_dot(self.owner_for_slot(side, slot))
+    }
+
+    fn owner_dot(&self, owner: Owner) -> Option<[u8; 4]> {
+        let [r, g, b] = self.house_palettes.get(owner.campaign?.0)?.colors[16];
         Some([r, g, b, 255])
     }
 
@@ -226,6 +234,23 @@ fn campaign_color<'a>(map: &Ini, rules: &'a Ini, house: &str) -> Option<(&'a str
             || rules.get(id, "Name").is_some_and(|alias| alias.trim().eq_ignore_ascii_case(name)))?,
     };
     rules.get(country, "Color").and_then(lookup)
+}
+
+/// Small-map colour of objects that belong to a country that never plays.
+pub(crate) fn civilian_dot(rules: &Ini) -> Option<[u8; 4]> {
+    let country = rules
+        .section("Countries")?
+        .iter()
+        .map(|(_, id)| id.trim())
+        .find(|id| {
+            rules.get(id, "MultiplayPassive").is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "yes" | "true")
+            })
+        })?;
+    let [r, g, b] = rules
+        .get("Colors", rules.get(country, "Color")?.trim())
+        .and_then(ramp)?[0];
+    Some([r, g, b, 255])
 }
 
 /// Index the result of a VPL lookup just like a native SHP texel. Neither

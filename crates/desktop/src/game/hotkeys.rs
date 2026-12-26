@@ -244,6 +244,13 @@ impl Game {
                         last == n && now.saturating_duration_since(at) < Duration::from_millis(800)
                     });
                 self.nav.group = (op == Op::Select).then_some((n, now));
+                if op == Op::Select && !double {
+                    let tick = self.tick();
+                    self.input
+                        .selected
+                        .iter()
+                        .for_each(|&id| self.hud.flash_dot(id, tick));
+                }
                 if (op == Op::Center || double) && !self.input.groups[n as usize].is_empty() {
                     self.nav.follow = None;
                     self.center_selection();

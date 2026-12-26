@@ -9,6 +9,7 @@
 
 mod alpha;
 mod bridges;
+mod ground_ink;
 mod walls;
 pub(crate) use bridges::Decks;
 mod lighting;
@@ -248,6 +249,7 @@ pub struct Decor {
     /// Shared ore/gem body frame ids; cells store an index into this table.
     ore_sheets: Vec<Vec<usize>>,
     minerals: Minerals,
+    ink: ground_ink::GroundInk,
     /// Looping Idle/Active layers referenced by `DrawItem::anims`.
     anim_layers: Vec<AnimLayer>,
     pub(crate) animation_speed: u32,
@@ -396,6 +398,32 @@ impl Decor {
                 light: light_mode_for(&art, &fields, Kind::Overlay),
             })
         });
+        let tints = |fields: &HashMap<String, String>, name: &str| {
+            let art = resolve_object_art(&art_ini, name, Kind::Overlay, fields);
+            let bytes = lib.read(&resolve_shp(lib, &art, theater)?).ok()?;
+            let shp = Shp::parse(&bytes).ok()?;
+            Some(
+                (0..shp.frame_count())
+                    .filter_map(|i| shp.frame_tint(i))
+                    .collect::<Box<[_]>>(),
+            )
+        };
+        let crate_inks = ["CrateImg", "WaterCrateImg"].map(|key| {
+            let name = lighting::rules_get(&crate_rules, key)?.trim();
+            tints(&rules_for_placed_type(&rules, ini, name), name)?
+                .first()
+                .copied()
+        });
+        let ink = ground_ink::GroundInk::new(
+            profile == "yuri",
+            land,
+            &gaps,
+            ini,
+            &overlay_names,
+            &wall_ids,
+            crate_inks,
+            |name| tints(&rules_for_placed_type(&rules, ini, name), name),
+        );
         let authored = land.map.overlays.iter().map(|overlay| (overlay, true));
         for (overlay, authored) in authored.chain(gaps.iter().map(|overlay| (overlay, false))) {
             let rx = overlay.rx;
@@ -765,6 +793,7 @@ impl Decor {
             walls,
             ore_sheets,
             minerals,
+            ink,
             anim_layers,
             animation_speed: DEFAULT_ANIM_SPEED,
             max_z,
@@ -842,6 +871,7 @@ impl Decor {
 
     /// A depleted slot stays in its bucket and is reused when ore returns.
     pub fn apply_mineral_update(&mut self, x: i32, y: i32, id: Option<u8>, frame: Option<u8>) {
+        self.ink.ore_changed(x, y, frame.is_some());
         let key = bucket_key(x, y);
         let existing = self.buckets.get(&key).and_then(|indices| {
             indices.iter().copied().find(|&i| {
@@ -870,6 +900,15 @@ impl Decor {
             self.buckets.entry(key).or_default().push(self.items.len());
             self.items.push(mineral_item(x, y, id, data, art, &self.ore_sheets));
         }
+    }
+
+    /// Repaint small-map cells where the overlays, trees or bridges changed.
+    pub(crate) fn sync_radar(
+        &mut self,
+        session: &BattleSession,
+        radar: &mut crate::terrain::radar::Radar,
+    ) {
+        self.ink.sync(session, radar);
     }
 
     /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.

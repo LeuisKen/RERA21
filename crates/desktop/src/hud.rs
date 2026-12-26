@@ -26,8 +26,9 @@ use cameo::{
     CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
 };
 use indicators::{power_title, PowerMeter, RadarCover};
-use radar::{draw_radar_contents, RadarShroudCache, RadarSources, VisionSnap};
-use radar_events::{marker_flash_color, RadarEventState, CUE_RADAR_EVENT};
+pub(crate) use radar::camera_over;
+use radar::{RadarScreen, RadarSources, VisionSnap};
+use radar_events::{CUE_RADAR_EVENT, RadarEventState};
 
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::{parse_csf, Palette};
@@ -71,8 +72,11 @@ const SIDEBAR_CARD_X: i32 = 22;
 const SIDEBAR_CARD_Y: i32 = 1;
 const PAGE_BUTTON_X: i32 = 38;
 const PAGE_BUTTON_Y: i32 = 7;
-const RADAR_INSET_LEFT: i32 = 13;
-const RADAR_INSET_RIGHT: i32 = 15;
+/// Top left of the small map window inside the radar art.
+const RADAR_WINDOW: (i32, i32) = (16, 1);
+/// Margins of a transmission inside the radar art.
+const FILM_INSET_LEFT: i32 = 13;
+const FILM_INSET_RIGHT: i32 = 15;
 const CAMEO_FALLBACK_W: i32 = 60;
 const CAMEO_FALLBACK_H: i32 = 48;
 const CREDITS_TEXT_LEFT: i32 = 15;
@@ -80,8 +84,6 @@ const CLOCK_TEXT_RIGHT: i32 = 10;
 use crate::config::MAX_SPEED as SLIDER_MAX_SPEED;
 const CUE_TAB: u32 = 114;
 const CUE_ICON_FLASH: u32 = 115;
-/// Canvas ping half-size in radar pixels (rule colors only; not a substitute art asset).
-const RADAR_EVENT_MARK_HALF: i32 = 3;
 
 const COLOR_GOLD: [u8; 4] = [231, 216, 120, 255];
 const COLOR_HOVER: [u8; 4] = [255, 240, 160, 255];
@@ -192,9 +194,10 @@ pub struct Hud {
     /// Absent / all-`None` keeps campaign radar greens and reds.
     seat_colors: [Option<u8>; 10],
     seat_palette: crate::art::SeatPalette,
+    /// Small-map colour of civilian objects without a campaign house.
+    civilian_dot: [u8; 4],
     campaign_ink: Option<[u8; 4]>,
-    /// Shrouded radar plate cache (keyed by vision revision).
-    radar_shroud: RadarShroudCache,
+    radar_screen: RadarScreen,
     radar_signal: Option<bool>,
     radar_sources: RadarSources,
     radar_cover: RadarCover,
@@ -465,6 +468,7 @@ impl Hud {
         };
 
         // Side is fixed at startup via `set_side`; never re-guess from live units.
+        self.radar_events.animate(land.radar(), *tick);
         self.apply_mission_cues(mission, *tick);
 
         let sx = SIDEBAR_X;
@@ -517,51 +521,58 @@ impl Hud {
         let shown = owners.map_or(*credits, |(session, _)| session.displayed_credits());
         self.draw_credits_clock(c, credits_h, shown, readout);
 
-        let radar_w = self.art_w(radar_name, SIDEBAR_W);
-        let mini = layout_minimap(sx, radar_y, radar_w, radar_h);
-        let vision_snap = vision.as_ref().map(|v| VisionSnap {
-            width: v.width,
-            height: v.height,
-            revision: v.revision,
-            bits: v.bits.packed(),
-        });
-        draw_radar_contents(
-            c,
-            mini,
-            land,
-            units,
-            &self.seat_colors,
-            &self.seat_palette,
-            self.campaign_ink,
-            owners,
-            vision_snap,
-            cam,
-            rules,
-            &mut self.radar_shroud,
-            radar_live,
-        );
-        // Offline / unpowered radar hides the plate; markers follow the same gate.
-        self.draw_radar_event_markers(c, mini, land, *tick, radar_live);
-        let transmitting = self.draw_transmission(c, lib, mini, now);
+        let film = film_window(sx, radar_y, self.art_w(radar_name, SIDEBAR_W), radar_h);
+        let transmitting = self.draw_transmission(c, lib, film, now);
+        let window = (sx + RADAR_WINDOW.0, radar_y + RADAR_WINDOW.1);
+        self.radar_events.animate(land.radar(), *tick);
+        if radar_live && !transmitting {
+            let assets = self.assets.as_ref();
+            let rules = assets.map_or(&empty_rules, |a| &a.rules_ini);
+            let vision = vision.as_ref().map(|v| VisionSnap {
+                width: v.width,
+                height: v.height,
+                revision: v.revision,
+                bits: v.bits.packed(),
+            });
+            let scene = radar::Scene {
+                window,
+                land,
+                units,
+                owners,
+                vision,
+                tick: *tick,
+                cam,
+                rules,
+                trim: sidebar_ink(self.side),
+            };
+            let (seats, palette, local) =
+                (&self.seat_colors, &self.seat_palette, self.campaign_ink);
+            let civilian = self.civilian_dot;
+            self.radar_screen
+                .draw(c, &scene, &self.radar_events, |side| match side {
+                    3 => civilian,
+                    _ => radar::seat_rgba(side, seats, palette, local),
+                });
+        }
         let (ppx, ppy) = side_power_pos(self.side);
         let column = (sx + ppx, first_repeater_y, power_column_h + ppy);
         self.draw_power_column(c, column, power, input.hover, now);
         if radar_live && !transmitting {
             self.push_hit(region(
-                mini.0,
-                mini.1,
-                mini.2,
-                mini.3,
+                window.0,
+                window.1,
+                crate::terrain::radar::WINDOW.0,
+                crate::terrain::radar::WINDOW.1,
                 HitKind::Radar,
                 "",
-                "雷达定位",
+                "",
             ));
         } else {
             self.push_hit(region(
-                mini.0,
-                mini.1,
-                mini.2,
-                mini.3,
+                film.0,
+                film.1,
+                film.2,
+                film.3,
                 HitKind::Consume,
                 "",
                 if available {
@@ -1052,13 +1063,11 @@ impl Hud {
                 None
             }
             HitKind::Radar => {
-                if !self.radar_cover.live() || self.radar_signal == Some(false) {
-                    return None;
-                }
-                let lx = x - hit.x;
-                let ly = y - hit.y;
-                if let Some((cx, cy)) = land.pick_radar_cell(lx, ly, hit.w, hit.h) {
-                    *cam = land.world(cx, cy);
+                if self.radar_cover.live()
+                    && self.radar_signal != Some(false)
+                    && let Some(spot) = self.radar_spot(land, x, y)
+                {
+                    *cam = radar::camera_over(land, spot.cell);
                 }
                 None
             }
@@ -1398,7 +1407,7 @@ impl Hud {
         self.radar_sources = RadarSources::default();
         self.power_meter = PowerMeter::default();
         self.grid_caption = None;
-        self.radar_shroud.clear();
+        self.radar_screen = RadarScreen::new(lib.uses_yuri_radar_events());
         let sidebar_pal = load_pal(lib, "sidebar.pal");
         let cameo_pal = load_pal(lib, "cameo.pal");
         let radar_pal = load_pal(lib, "radaryuri.pal");
@@ -1431,6 +1440,7 @@ impl Hud {
             sheets.insert("grfxtxt.shp".into(), art);
         }
         self.seat_palette = crate::art::SeatPalette::resolve(&rules_ini);
+        self.civilian_dot = crate::art::civilian_dot(&rules_ini).unwrap_or(radar::COLOR_NEUTRAL);
         self.assets = Some(HudAssets {
             game_font: lib.read("game.fnt").ok()
                 .and_then(|font| counter::GameFont::decode(font, sidebar_ink(self.side))),
@@ -1964,6 +1974,19 @@ impl Hud {
         draw_cameo_placeholder(c, type_id, x, y, cw, ch);
     }
 
+    /// What the small map shows at a canvas position.
+    pub(crate) fn radar_spot(&self, land: &Terrain, x: i32, y: i32) -> Option<radar::Spot> {
+        let hit = self
+            .hit_at(x, y)
+            .filter(|hit| matches!(hit.kind, HitKind::Radar))?;
+        self.radar_screen.spot(land, (x - hit.x, y - hit.y))
+    }
+
+    /// Blink one of the player's units on the small map.
+    pub(crate) fn flash_dot(&mut self, id: u32, tick: u32) {
+        self.radar_screen.flash(id, tick);
+    }
+
     pub(crate) fn battle_alert(&mut self, kind: BattleAlert, x: i32, y: i32, tick: u32) -> bool {
         self.radar_events.notify(kind as u8, x, y, tick)
     }
@@ -1981,7 +2004,7 @@ impl Hud {
             self.last_cue_seq = 0;
             self.radar_cover = RadarCover::default();
             self.power_meter = PowerMeter::default();
-            self.radar_shroud.clear();
+            self.radar_screen.clear();
         }
         // Live alerts also exist outside scripted missions.
         self.radar_events.expire(tick);
@@ -2018,38 +2041,6 @@ impl Hud {
                 self.radar_events.ingest_cue(&cue.value, x, y, cue.tick);
             }
         }
-    }
-
-    fn draw_radar_event_markers(
-        &mut self,
-        c: &mut Canvas,
-        mini: (i32, i32, i32, i32),
-        land: &Terrain,
-        tick: u32,
-        radar_live: bool,
-    ) {
-        if !radar_live || !self.radar_events.has_visible_marker(tick) {
-            return;
-        }
-        let (mx, my, mw, mh) = mini;
-        let (ox, oy, mw, mh) = land.radar_fit_rect(mw, mh);
-        let (mx, my) = (mx + ox, my + oy);
-        let (rw, rh) = land.radar_size();
-        if rw <= 0 || rh <= 0 {
-            return;
-        }
-        let scale = land.radar_scale();
-        // Production path: no Vec collect; tests still use visible_markers().
-        self.radar_events.for_each_visible_marker(tick, |marker| {
-            let Some((dx, dy)) = land.cell_dx_dy(marker.x, marker.y) else {
-                return;
-            };
-            let ux = mx + ((dx as f64 * scale) as i32).saturating_mul(mw) / rw;
-            let uy = my + ((dy as f64 * scale) as i32).saturating_mul(mh) / rh;
-            let color = marker_flash_color(&marker, tick);
-            let half = RADAR_EVENT_MARK_HALF;
-            c.outline(ux - half, uy - half, half * 2 + 1, half * 2 + 1, color);
-        });
     }
 }
 
@@ -2382,12 +2373,10 @@ fn hit_priority(hit: &HitRegion) -> u8 {
     }
 }
 
-fn layout_minimap(sx: i32, radar_top: i32, radar_w: i32, radar_h: i32) -> (i32, i32, i32, i32) {
-    let x = sx + RADAR_INSET_LEFT;
-    let y = radar_top;
-    let w = (radar_w - RADAR_INSET_LEFT - RADAR_INSET_RIGHT).max(1);
-    let h = radar_h.max(1);
-    (x, y, w, h)
+/// Transmissions fill the height of the radar art.
+fn film_window(sx: i32, top: i32, radar_w: i32, radar_h: i32) -> (i32, i32, i32, i32) {
+    let w = (radar_w - FILM_INSET_LEFT - FILM_INSET_RIGHT).max(1);
+    (sx + FILM_INSET_LEFT, top, w, radar_h.max(1))
 }
 
 fn side_diplo_pos(side: u8) -> (i32, i32) {
@@ -3205,13 +3194,12 @@ mod tests {
     }
 
     fn radar_building_unit() -> UnitDto {
-        // (6,6) on W=8 → dx=7,dy=3 (positive); (1,1) packs to negative dy.
         UnitDto {
             id: 1,
             side: 0,
             kind: 2,
-            x: 6,
-            y: 6,
+            x: 30,
+            y: 30,
             hp: 800,
             type_id: Some("GAAIRC".into()),
             max_hp: None,
@@ -3340,46 +3328,27 @@ mod tests {
         }
     }
 
-    /// Synthetic land for radar-cue tests: packed dx/dy, no theater TMP load.
-    ///
-    /// `dx = rx - ry + W - 1`, `dy = rx + ry - W - 1`. Prefer cells with
-    /// non-negative dy (e.g. (6,6)→dx=7,dy=3); (0,0)/(1,1)/(2,2) pack negative.
-    fn land_with_radar_cell(rx: i32, ry: i32) -> Terrain {
-        let width = 8_i32;
-        let height = 8_i32;
-        assert!(rx >= 0 && ry >= 0 && rx < width && ry < height);
-        let dx = rx - ry + width - 1;
-        let dy = rx + ry - width - 1;
-        assert!(
-            dx >= 0 && dy >= 0,
-            "radar fixture ({rx},{ry}) packs dx={dx} dy={dy}; use in-map positive cells"
-        );
-        let mut cells = Vec::with_capacity((width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                cells.push((x, y, 0u8, 0u8));
-            }
-        }
-        crate::terrain::test_terrain_with_map(width, height, [0, 0, width, height], cells)
+    /// Level land with the cells around (30, 30) in the middle of the open area.
+    fn radar_land() -> Terrain {
+        let cells = (0..80)
+            .flat_map(|y| (0..80).map(move |x| (x, y, 0u8, 0u8)))
+            .filter(|&(x, y, ..)| {
+                (0..79).contains(&(x - y + 39)) && (0..80).contains(&(x + y - 41))
+            });
+        crate::terrain::test_terrain_with_map(40, 40, [2, 2, 36, 32], cells.collect())
     }
 
-    /// Pixel under a radar event outline edge for `(rx,ry)` on the live plate.
-    fn radar_event_outline_pixel(
-        land: &Terrain,
-        mini: (i32, i32, i32, i32),
-        rx: i32,
-        ry: i32,
-    ) -> (i32, i32) {
-        let (mx, my, mw, mh) = mini;
-        let (ox, oy, mw, mh) = land.radar_fit_rect(mw, mh);
-        let (mx, my) = (mx + ox, my + oy);
-        let (rw, rh) = land.radar_size();
-        let scale = land.radar_scale();
-        let (dx, dy) = land.cell_dx_dy(rx, ry).expect("fixture cell in dx index");
-        let ux = mx + ((dx as f64 * scale) as i32).saturating_mul(mw) / rw.max(1);
-        let uy = my + ((dy as f64 * scale) as i32).saturating_mul(mh) / rh.max(1);
-        // Hollow outline: sample the top edge, not the plate center.
-        (ux, uy - RADAR_EVENT_MARK_HALF)
+    /// Pixels of the cyan alert frame inside the small map.
+    fn alert_pixels(canvas: &Canvas) -> usize {
+        let (w, h) = crate::terrain::radar::WINDOW;
+        let hit = |x: i32, y: i32| {
+            let [r, g, b, _] = sample_rgba(canvas, x, y);
+            r == 0 && g == b && g >= 128
+        };
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| hit(SIDEBAR_X + RADAR_WINDOW.0 + x, CREDITS_FALLBACK_H + 32 + RADAR_WINDOW.1 + y))
+            .count()
     }
 
     #[test]
@@ -3530,7 +3499,7 @@ mod tests {
         pal[6..12].copy_from_slice(&[8, 16, 24, 32, 40, 48]);
         write_bytes(&root.join("sidebar.pal"), &pal);
         let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("reopen");
-        let land = empty_land(&lib);
+        let land = radar_land();
         let mut state = state_with(0, 10, Vec::new());
         let mut hud = Hud::default();
         let input = Input::default();
@@ -3556,7 +3525,7 @@ mod tests {
         hud.set_radar_signal(Some(true));
         assert_eq!(paint(&mut hud, &state, 1, 6), ([32, 64, 96, 255], HitKind::Consume));
         assert_eq!(paint(&mut hud, &state, 63, 9), ([32, 64, 96, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 64, 6), ([0, 0, 0, 255], HitKind::Radar));
+        assert_eq!(paint(&mut hud, &state, 64, 6), ([48, 140, 48, 255], HitKind::Radar));
         if let BattleResponse::State { mission, .. } = &mut state {
             *mission = Some(Box::new(mission_radar_offline(true)));
         }
@@ -3570,7 +3539,7 @@ mod tests {
     #[test]
     fn powered_radar_building_enables_locate_and_mission_can_block() {
         let (root, lib) = test_lib();
-        let land = empty_land(&lib);
+        let land = radar_land();
         let mut state = state_with(0, 0, Vec::new());
         if let BattleResponse::State { units, power, .. } = &mut state {
             **units = vec![radar_building_unit()];
@@ -3593,10 +3562,9 @@ mod tests {
             .find(|h| matches!(h.kind, HitKind::Radar))
             .cloned()
             .expect("radar hit");
-        // empty_land has no tiles → black radar plate (not the old solid filler).
         let cx = radar.x + radar.w / 2;
         let cy = radar.y + radar.h / 2;
-        assert_eq!(sample_rgba(&canvas, cx, cy), [0, 0, 0, 255]);
+        assert_eq!(sample_rgba(&canvas, cx, cy), [48, 140, 48, 255]);
 
         // Mission blackout: chrome only, not clickable, no live plate.
         if let BattleResponse::State { mission, .. } = &mut state {
@@ -3639,8 +3607,7 @@ mod tests {
     #[test]
     fn cue_55_consumes_beacon_and_paints_on_live_radar() {
         let (root, lib) = test_lib();
-        // (6,6) → dx=7 dy=3 on W=8; old (2,2) packed negative dy.
-        let land = land_with_radar_cell(6, 6);
+        let land = radar_land();
         let mut state = state_with(0, 10, Vec::new());
         if let BattleResponse::State {
             units,
@@ -3658,7 +3625,7 @@ mod tests {
             };
             // Classic RA2 test lib: Action 55 is one-based, so "2" → GenericNonCombat.
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 10, "2", 6, 6)],
+                vec![radar_cue(1, 10, "2", 30, 30)],
                 false,
             )));
         }
@@ -3677,23 +3644,7 @@ mod tests {
             hud.hits.iter().any(|h| matches!(h.kind, HitKind::Radar)),
             "live radar must accept locate while cue markers are active"
         );
-        let radar = hud
-            .hits
-            .iter()
-            .find(|h| matches!(h.kind, HitKind::Radar))
-            .cloned()
-            .expect("live radar hit");
-        let mini = (radar.x, radar.y, radar.w, radar.h);
-        let (px, py) = radar_event_outline_pixel(&land, mini, 6, 6);
-        assert_eq!(
-            sample_rgba(&canvas, px, py),
-            [0, 255, 255, 255],
-            "live path must paint marker pixels at legal (6,6)"
-        );
-        assert!(
-            land.radar_size().0 > 0 && land.radar_extent().0 >= 0,
-            "terrain radar plate cached at load"
-        );
+        assert!(alert_pixels(&canvas) > 0, "a live radar shows the frame");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3701,8 +3652,7 @@ mod tests {
     #[test]
     fn cue_55_hidden_when_radar_offline_but_state_retained() {
         let (root, lib) = test_lib();
-        // Nearby diagonal legal cell (5,5)→dx=7 dy=1.
-        let land = land_with_radar_cell(5, 5);
+        let land = radar_land();
         let mut state = state_with(0, 5, Vec::new());
         if let BattleResponse::State {
             units,
@@ -3719,7 +3669,7 @@ mod tests {
                 drain: 50,
             };
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 5, "2", 5, 5)],
+                vec![radar_cue(1, 5, "2", 29, 29)],
                 true,
             )));
         }
@@ -3742,13 +3692,7 @@ mod tests {
         // No live plate → no marker paint path (terrain colour must not appear).
         let mid = sample_rgba(&canvas, absorb.x + absorb.w / 2, absorb.y + absorb.h / 2);
         assert_ne!(mid, [48, 140, 48, 255]);
-        let mini = (absorb.x, absorb.y, absorb.w, absorb.h);
-        let (px, py) = radar_event_outline_pixel(&land, mini, 5, 5);
-        assert_ne!(
-            sample_rgba(&canvas, px, py),
-            [0, 255, 255, 255],
-            "offline path must not paint event marker pixels"
-        );
+        assert_eq!(alert_pixels(&canvas), 0, "an offline radar shows no frame");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3756,7 +3700,7 @@ mod tests {
     #[test]
     fn cue_55_dedupe_and_battle_restart_clear() {
         let (root, lib) = test_lib();
-        let land = land_with_radar_cell(6, 6);
+        let land = radar_land();
         let mut state = state_with(0, 20, Vec::new());
         if let BattleResponse::State {
             units,
@@ -3773,9 +3717,9 @@ mod tests {
                 drain: 50,
             };
             // Classic unique types 0..=5: two near GenericCombat cues → one kept.
-            // (6,6) and (6,7) are legal; dist 1 within default suppression.
+            // One cell apart, within the default suppression distance.
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 20, "1", 6, 6), radar_cue(2, 20, "1", 6, 7)],
+                vec![radar_cue(1, 20, "1", 30, 30), radar_cue(2, 20, "1", 30, 31)],
                 false,
             )));
         }
@@ -3791,14 +3735,14 @@ mod tests {
         if let BattleResponse::State { mission, tick, .. } = &mut state {
             *tick = 0;
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 0, "1", 5, 5)],
+                vec![radar_cue(1, 0, "1", 29, 29)],
                 false,
             )));
         }
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert_eq!(hud.radar_events.active().len(), 1);
-        assert_eq!(hud.radar_events.active()[0].x, 5);
+        assert_eq!(hud.radar_events.active()[0].x, 29);
         assert_eq!(hud.last_cue_seq, 1);
 
         let _ = fs::remove_dir_all(&root);
@@ -3809,7 +3753,7 @@ mod tests {
     #[test]
     fn cue_55_late_and_expired_follow_battle_tick_not_receive_time() {
         let (root, lib) = test_lib();
-        let land = land_with_radar_cell(6, 6);
+        let land = radar_land();
         let mut state = state_with(0, 100, Vec::new());
         if let BattleResponse::State {
             units,
@@ -3828,7 +3772,7 @@ mod tests {
             // Classic "2" → GenericNonCombat: visibility 200, duration 400 (Yuri table).
             // cue.tick=50 with battle=100 → age 50, remaining visible window.
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 50, "2", 6, 6)],
+                vec![radar_cue(1, 50, "2", 30, 30)],
                 false,
             )));
         }
@@ -3839,16 +3783,7 @@ mod tests {
         assert_eq!(hud.radar_events.active().len(), 1);
         assert_eq!(hud.radar_events.active()[0].start_tick, 50);
         assert_eq!(hud.radar_events.visible_markers(100).len(), 1);
-        assert_eq!(hud.radar_events.visible_markers(249).len(), 1);
-        assert!(hud.radar_events.visible_markers(250).is_empty());
-        let radar = hud
-            .hits
-            .iter()
-            .find(|h| matches!(h.kind, HitKind::Radar))
-            .cloned()
-            .expect("live radar");
-        let (px, py) = radar_event_outline_pixel(&land, (radar.x, radar.y, radar.w, radar.h), 6, 6);
-        assert_eq!(sample_rgba(&canvas, px, py), [0, 255, 255, 255]);
+        assert!(alert_pixels(&canvas) > 0);
 
         // Cross-step: same cue already consumed; age still from start_tick 50.
         if let BattleResponse::State { tick, .. } = &mut state {
@@ -3860,11 +3795,12 @@ mod tests {
         assert_eq!(hud.radar_events.active()[0].start_tick, 50);
         assert_eq!(hud.radar_events.visible_markers(150).len(), 1);
 
-        // New expired late cue (age 450 >= duration 400) must not revive.
+        // Both the old alert and a new expired late cue are over. The lifetime
+        // counts from the moment the frame comes to rest.
         if let BattleResponse::State { mission, tick, .. } = &mut state {
-            *tick = 500;
+            *tick = 700;
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 50, "2", 6, 6), radar_cue(2, 50, "2", 5, 5)],
+                vec![radar_cue(1, 50, "2", 30, 30), radar_cue(2, 50, "2", 29, 29)],
                 false,
             )));
         }
@@ -3914,7 +3850,7 @@ mod tests {
         assert!(!ra2.uses_yuri_radar_events());
         assert_eq!(ra2.rules_ini_names()[0], "rules.ini");
         assert_eq!(ra2.art_ini_names()[0], "art.ini");
-        let land = land_with_radar_cell(6, 6);
+        let land = radar_land();
         let mut state = state_with(0, 10, Vec::new());
         if let BattleResponse::State {
             units,
@@ -3930,9 +3866,9 @@ mod tests {
                 output: 200,
                 drain: 50,
             };
-            // Classic one-based: "1"→0, "2"→1. Legal cells (6,6)/(5,6).
+            // Classic one-based: "1"→0, "2"→1.
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 10, "1", 6, 6), radar_cue(2, 10, "2", 5, 6)],
+                vec![radar_cue(1, 10, "1", 30, 30), radar_cue(2, 10, "2", 29, 30)],
                 false,
             )));
         }
@@ -3954,12 +3890,12 @@ mod tests {
         assert!(yuri.uses_yuri_radar_events());
         assert_eq!(yuri.rules_ini_names()[0], "rulesmd.ini");
         assert_eq!(yuri.art_ini_names()[0], "artmd.ini");
-        let land = land_with_radar_cell(6, 6);
+        let land = radar_land();
         if let BattleResponse::State { mission, tick, .. } = &mut state {
             *tick = 10;
             // Yuri zero-based: "0"→0, "1"→1.
             *mission = Some(Box::new(mission_with_cues(
-                vec![radar_cue(1, 10, "0", 6, 6), radar_cue(2, 10, "1", 5, 6)],
+                vec![radar_cue(1, 10, "0", 30, 30), radar_cue(2, 10, "1", 29, 30)],
                 false,
             )));
         }
@@ -4509,7 +4445,7 @@ mod tests {
     }
 
     #[test]
-    fn set_seat_colors_normalizes_and_terrain_radar_caches_at_load() {
+    fn set_seat_colors_normalizes_palette_indices() {
         let mut hud = Hud::default();
         let mut colors = [None; 10];
         colors[0] = Some(9); // wraps to index 1
@@ -4518,28 +4454,12 @@ mod tests {
         assert_eq!(hud.seat_colors[0], Some(1));
         assert_eq!(hud.seat_colors[4], Some(2));
         assert_eq!(hud.seat_colors[1], None);
-
-        // Terrain owns the dx/extent cache; built once at load, not per frame.
-        let land = crate::terrain::test_terrain_with_map(
-            8,
-            8,
-            [0, 0, 8, 8],
-            vec![(6, 6, 0, 0), (5, 5, 0, 0)],
-        );
-        let (dx, dy) = land.cell_dx_dy(6, 6).expect("cell");
-        assert_eq!((dx, dy), (7, 3));
-        let (max_dx, max_dy) = land.radar_extent();
-        assert!(max_dx >= dx && max_dy >= dy);
-        assert_eq!(land.radar_image().w as i32, land.radar_size().0);
-        // Second lookup must hit the same load-time index (no rebuild path).
-        assert_eq!(land.cell_dx_dy(6, 6), Some((7, 3)));
-        assert_eq!(land.radar_extent(), (max_dx, max_dy));
     }
 
     #[test]
-    fn live_radar_paints_terrain_color_and_building_footprint() {
+    fn live_radar_paints_ground_buildings_and_frames() {
         let (root, lib) = test_lib();
-        let land = land_with_radar_cell(6, 6);
+        let land = radar_land();
         let mut state = state_with(0, 0, Vec::new());
         if let BattleResponse::State { units, power, .. } = &mut state {
             **units = vec![radar_building_unit()];
@@ -4551,32 +4471,30 @@ mod tests {
         let mut hud = Hud::default();
         let input = Input::default();
         let mut canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
-        let radar = hud
-            .hits
-            .iter()
-            .find(|h| matches!(h.kind, HitKind::Radar))
-            .cloned()
-            .expect("live radar");
-        // Terrain colour for terrain=0 fixtures.
-        let (mx, my, mw, mh) = (radar.x, radar.y, radar.w, radar.h);
-        let (ox, oy, mw, mh) = land.radar_fit_rect(mw, mh);
-        let (mx, my) = (mx + ox, my + oy);
-        let (rw, rh) = land.radar_size();
-        let scale = land.radar_scale();
-        let (dx, dy) = land.cell_dx_dy(6, 6).expect("cell");
-        let px = mx + ((dx as f64 * scale) as i32).saturating_mul(mw) / rw.max(1);
-        let py = my + ((dy as f64 * scale) as i32).saturating_mul(mh) / rh.max(1);
-        // Building footprint overpaints with own green at the anchor.
-        assert_eq!(sample_rgba(&canvas, px, py), [57, 252, 57, 255]);
-        // Far cell outside the GAAIRC 3×2 pad still shows terrain colour.
-        if let Some((dx2, dy2)) = land.cell_dx_dy(4, 7) {
-            let px2 = mx + (((dx2 as f64 * scale) as i32) * mw + rw - 1) / rw;
-            let py2 = my + (((dy2 as f64 * scale) as i32) * mh + rh - 1) / rh;
-            if (px2 - px).abs() > 2 || (py2 - py).abs() > 2 {
-                assert_eq!(sample_rgba(&canvas, px2, py2), [48, 140, 48, 255]);
-            }
+        hud.draw(
+            &mut canvas,
+            &lib,
+            &state,
+            &input,
+            4,
+            &land,
+            land.world(24, 24),
+        );
+        let radar = land.radar();
+        let (left, top) = (
+            SIDEBAR_X + RADAR_WINDOW.0 + radar.origin().0,
+            CREDITS_FALLBACK_H + 32 + RADAR_WINDOW.1 + radar.origin().1,
+        );
+        let (px, py) = radar.point(30 * 256 + 128, 30 * 256 + 128);
+        let at = |x: i32, y: i32| sample_rgba(&canvas, left + x, top + y);
+        assert_eq!(at(px, py), [57, 252, 57, 255]);
+        assert_eq!(at(px + 12, py), [48, 140, 48, 255]);
+        let (w, h) = (radar.plate().w as i32, radar.plate().h as i32);
+        let trim = sidebar_ink(0);
+        for (x, y) in [(-1, -1), (w, h), (-1, h / 2), (w / 2, h)] {
+            assert_eq!(at(x, y), trim, "border {x},{y}");
         }
+        assert_ne!(at(-3, h / 2), trim);
         let _ = fs::remove_dir_all(&root);
     }
 

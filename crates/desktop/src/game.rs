@@ -486,6 +486,10 @@ impl Game {
                             Some(Capture::Field)
                         }
                     }
+                    PressOrigin::Hud if self.radar_order(x, y, shift, ctrl).is_some() => {
+                        Some(Capture::Radar)
+                    }
+                    PressOrigin::Hud if self.center_on_radar(x, y) => None,
                     PressOrigin::Hud => {
                         let press = self.hud.begin_control(x, y);
                         if press.as_ref().is_some_and(|control| control.on_press()) {
@@ -504,6 +508,21 @@ impl Game {
                     if revision!=self.plan.revision() { self.audio.general("addplanningmodecommandsound"); }
                 }
                 Some(Capture::Field) if !block_field => self.field_up(x, y, shift, ctrl),
+                Some(Capture::Radar) if !block_field => {
+                    if let Some((input, mut request)) = self.radar_order(x, y, shift, ctrl) {
+                        self.nav.interrupt();
+                        self.input = input;
+                        self.plan.deselect();
+                        let other = self
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.split_resource_click(&mut request));
+                        self.dispatch(request);
+                        if let Some(order) = other {
+                            self.dispatch(order);
+                        }
+                    }
+                }
                 Some(Capture::Hud(press)) if !press.on_press() && zone == PressOrigin::Hud
                     && self.hud.still_over_control(&press, x, y) => self.hud_pointer(x, y),
                 Some(Capture::Bar((sx, sy))) if zone == PressOrigin::Bar && !block_field
@@ -518,7 +537,7 @@ impl Game {
                         self.input.groups[n as usize].clear();
                         self.nav.group=None;
                     }
-                } else if zone == PressOrigin::Hud {
+                } else if zone == PressOrigin::Hud && !self.center_on_radar(x, y) {
                     let request = self.state.as_ref().and_then(|state| {
                         self.hud.right_click(x, y, state, shift, &mut self.input)
                     });
@@ -1149,7 +1168,7 @@ impl Game {
         self.saves = saves::Saves::new(&self.lib, &self.cfg);
         let Parts {
             home,
-            land,
+            mut land,
             mut session,
             state,
             mut decor,
@@ -1162,11 +1181,11 @@ impl Game {
         } = parts;
         art.start_ore_twinkles(&self.lib, &mut session);
         session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
-        let lim = if self.cfg.campaign {
-            camera::limits(&land)
-        } else {
-            land.camera_limits(BATTLE_W, BATTLE_H)
-        };
+        if let Some(view) = session.map_view().filter(|&view| view != land.view()) {
+            land.reopen(view);
+        }
+        decor.sync_radar(&session, land.radar_mut());
+        let lim = camera::limits(&land);
         let focus = home.and_then(|id| land.map.waypoints.get(&id))
             .and_then(|&at| camera::focus(&land, at, (0, 0), 0))
             .or_else(|| player_home_world(&session))
@@ -1537,6 +1556,86 @@ impl Game {
         self.field_icon(target, view.camera)
     }
 
+    /// Order that a click on the small map gives, with the input state after it.
+    fn radar_order(&self, x: i32, y: i32, shift: bool, ctrl: bool) -> Option<(Input, Request)> {
+        if self.hud.paused {
+            return None;
+        }
+        let (land, state) = (self.land.as_ref()?, self.state.as_ref()?);
+        let spot = self.hud.radar_spot(land, x, y)?;
+        let cell = Some(spot.cell).filter(|&(x, y)| land.in_playable(x, y));
+        let mut input = self.input.clone();
+        let request = input.order_on_map(
+            spot.unit,
+            cell,
+            shift,
+            ctrl,
+            state,
+            self.session.as_ref()?,
+            land,
+        )?;
+        Some((input, request))
+    }
+
+    fn center_on_radar(&mut self, x: i32, y: i32) -> bool {
+        let Some(land) = self.land.as_ref() else {
+            return false;
+        };
+        let Some(spot) = self.hud.radar_spot(land, x, y) else {
+            return false;
+        };
+        if !self.camera_locked() {
+            self.nav.follow = None;
+            self.cam = clamp_cam(self.cam_lim, crate::hud::camera_over(land, spot.cell));
+        }
+        true
+    }
+
+    fn radar_icon(&self, x: i32, y: i32) -> crate::cursor::Icon {
+        use crate::cursor::Icon;
+        if self
+            .land
+            .as_ref()
+            .and_then(|land| self.hud.radar_spot(land, x, y))
+            .is_none()
+        {
+            return Icon::Arrow;
+        }
+        let Some((_, request)) = self.radar_order(x, y, false, false) else {
+            return Icon::SmallArrow;
+        };
+        let icon = match request {
+            Request::Move { .. } => Icon::Move,
+            Request::Gather { .. } => Icon::Gather,
+            Request::Support { .. } => match &self.state {
+                Some(BattleResponse::State {
+                    support: Some(list),
+                    ..
+                }) => {
+                    let Mode::Support(key) = &self.input.mode else {
+                        return Icon::SmallArrow;
+                    };
+                    let kind = list
+                        .iter()
+                        .find(|power| power.key == *key)
+                        .map(|power| power.kind);
+                    power_icon(kind)
+                }
+                _ => Icon::Support,
+            },
+            Request::Garrison { .. }
+            | Request::Capture { .. }
+            | Request::Infiltrate { .. }
+            | Request::EnterFacility { .. }
+            | Request::Board { .. }
+            | Request::Dock { .. }
+            | Request::EngineerRepair { .. }
+            | Request::RepairTarget { .. } => Icon::Enter,
+            _ => Icon::Attack,
+        };
+        icon.small()
+    }
+
     fn hud_pointer(&mut self, x: i32, y: i32) {
         let before_tab = self.hud.active_tab;
         let was_menu = self.hud.menu;
@@ -1579,7 +1678,10 @@ impl Game {
         if self.camera_locked() {
             self.cam = cam_before;
         }
-        self.cam = clamp_cam(self.cam_lim, self.cam);
+        // A mission can leave the view outside the open area until it moves.
+        if self.cam != cam_before {
+            self.cam = clamp_cam(self.cam_lim, self.cam);
+        }
         if speed != self.clock.speed() {
             self.clock.set_local_speed(speed);
             self.cfg.speed = speed;
@@ -1812,6 +1914,9 @@ impl Game {
                         self.audio.deployment(cue, source, land, self.cam);
                     }
                     for hit in session.drain_damage_cues() {
+                        if hit.side == 0 {
+                            self.hud.flash_dot(hit.target, hit.tick);
+                        }
                         self.audio.damage(hit, &mut self.hud, observer, land, self.cam);
                     }
                     self.audio.updates(&mut self.hud, &resp, self.state.as_ref(), session, land, self.cam);
@@ -1918,6 +2023,15 @@ impl Game {
                     session.drain_mineral_updates(|x, y, id, data| {
                         decor.apply_mineral_update(x, y, id, data);
                     });
+                    if let Some(land) = self.land.as_mut() {
+                        // A mission can move the open part of the map.
+                        if let Some(view) = session.map_view().filter(|&view| view != land.view()) {
+                            land.reopen(view);
+                            // The view stays where it is until it is moved.
+                            self.cam_lim = camera::limits(land);
+                        }
+                        decor.sync_radar(session, land.radar_mut());
+                    }
                 }
                 if let Some(result) = news {
                     self.begin_announcement(result);
@@ -1963,7 +2077,9 @@ impl Game {
             let stopped=clamp_cam(self.cam_lim,(self.cam.0+dx,self.cam.1+dy))==self.cam;
             return Icon::Scroll(dir,stopped);
         }
-        if field_endpoint((x, y)) != (x, y) { return Icon::Arrow; }
+        if field_endpoint((x, y)) != (x, y) {
+            return self.radar_icon(x, y);
+        }
         // Keep only the button-down artwork. Painting still picks the current
         // body for hover feedback and publishes it for release.
         if let Some(icon) = self.input.held_icon() {
@@ -1993,20 +2109,12 @@ impl Game {
             Mode::Support(key) => {
                 let Some(BattleResponse::State { support: Some(list), .. }) = self.state.as_ref() else { return Icon::Arrow };
                 return match list.iter().find(|power| power.key == *key).map(|power| power.kind) {
-                    Some("chrono") => Icon::Chrono,
-                    Some("nuke") => Icon::Nuke,
-                    Some("storm") => Icon::Storm,
                     Some("shield") => {
                         let (wx, wy) = screen_to_world(cam, x, y);
                         Icon::Shield(self.session.as_ref().is_some_and(|s|
                             land.pick_surface(wx, wy, s).is_some_and(|(cx, cy)| s.can_target_shield(cx, cy))))
                     }
-                    Some("iron") => Icon::Curtain,
-                    Some("dominator") => Icon::Dominator,
-                    Some("mutate") => Icon::Mutate,
-                    Some("reveal") => Icon::Reveal,
-                    Some("spyplane") => Icon::SpyPlane,
-                    _ => Icon::Support,
+                    kind => power_icon(kind),
                 };
             }
             crate::input::Mode::Normal=>{}
@@ -2609,6 +2717,21 @@ fn cam_limits_wh(w: i32, h: i32, max_z: i32) -> ((i32, i32), (i32, i32)) {
 /// scenario starts use the playable area above the bottom command strip.
 fn field_centered_camera((x, y): (i32, i32)) -> (i32, i32) {
     (x + (CAM_ORIGIN_X - BATTLE_W / 2), y + (CAM_ORIGIN_Y - BAR_Y0 / 2))
+}
+
+fn power_icon(kind: Option<&str>) -> crate::cursor::Icon {
+    use crate::cursor::Icon;
+    match kind {
+        Some("chrono") => Icon::Chrono,
+        Some("nuke") => Icon::Nuke,
+        Some("storm") => Icon::Storm,
+        Some("iron") => Icon::Curtain,
+        Some("dominator") => Icon::Dominator,
+        Some("mutate") => Icon::Mutate,
+        Some("reveal") => Icon::Reveal,
+        Some("spyplane") => Icon::SpyPlane,
+        _ => Icon::Support,
+    }
 }
 
 fn player_home_world(session: &BattleSession) -> Option<(i32, i32)> {
