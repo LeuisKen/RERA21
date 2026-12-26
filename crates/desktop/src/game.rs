@@ -64,6 +64,14 @@ enum PressOrigin {
     Bar,
 }
 
+/// The latest order given on the battlefield, for the report of a scripted run.
+#[derive(Clone, Copy)]
+struct FieldAction {
+    tick: u32,
+    kind: &'static str,
+    target: Option<(i32, i32)>,
+}
+
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
     pub quit: bool,
@@ -80,7 +88,7 @@ pub struct Game {
     pub(crate) timing_ms: (f64, f64),
     /// Only allocated for scripted measurement runs.
     move_inputs: Option<Box<MoveInputs>>,
-    last_field_action: Option<(u32, &'static str, Option<(i32, i32)>)>,
+    last_field_action: Option<FieldAction>,
     pointer_icon: crate::cursor::Icon,
     // Reuse the topmost opaque sprite hit from the frame the player just saw.
     body_hit: Option<(i32, i32, PaintedPick)>,
@@ -1036,7 +1044,7 @@ impl Game {
             "carriers":occupied,
             "deployed":deployed_ids,
             "orders":orders,
-            "fieldAction":self.last_field_action,
+            "fieldAction":self.last_field_action.map(|a| (a.tick, a.kind, a.target)),
             "charges":charges,
             "drawnEffects": self.art.as_ref().map(Art::effect_report),
             "impactLights": self.art.as_ref().map(Art::painted_impact_lights),
@@ -1948,7 +1956,11 @@ impl Game {
                     Some(Request::Place { x, y, .. }) => Some((*x, *y)),
                     _ => cell,
                 };
-                self.last_field_action = Some((self.tick(), kind, target));
+                self.last_field_action = Some(FieldAction {
+                    tick: self.tick(),
+                    kind,
+                    target,
+                });
             }
             intent
         };

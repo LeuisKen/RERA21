@@ -16,7 +16,6 @@ use crate::scenario::{self, ClientRules, LoadedScenario};
 use crate::terrain::Terrain;
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{BattleResponse, BattleSession};
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Skirmish first paint; campaign starts at 3 (verified loading API).
@@ -51,23 +50,14 @@ pub(super) enum Step {
     Deliver,
 }
 
-/// Partial battle assets accumulated across async stages.
+/// Everything a battle starts with.
 pub(super) struct Parts {
+    /// Waypoint that the first view of a mission is centered on.
     pub home: Option<u32>,
     pub land: Terrain,
     pub session: BattleSession,
     pub state: BattleResponse,
     pub decor: Decor,
-    pub art: Art,
-    pub fog: Fog,
-    pub motion: Motion,
-    pub input: Input,
-    pub hud: Hud,
-    pub bar: crate::bottom::Bar,
-}
-
-/// Art / HUD / fog / bar bundle from the ArtHud stage.
-pub(super) struct ArtHudBundle {
     pub art: Art,
     pub fog: Fog,
     pub motion: Motion,
@@ -82,21 +72,10 @@ pub(super) struct Startup {
     pub percent: u8,
     pub step: Step,
     last_ui: Option<Instant>,
-    home: Option<u32>,
-    map_ini: Option<Ini>,
-    hud_rules: Option<ClientRules>,
-    land: Option<Terrain>,
-    session: Option<BattleSession>,
-    state: Option<BattleResponse>,
-    /// Scenario unit id → raw map facing `0..255`; handed to Motion at ArtHud.
-    initial_facings: HashMap<u32, u8>,
+    // Results of the finished stages. Each waits for the stage that uses it.
+    scenario: Option<LoadedScenario>,
     decor: Option<Decor>,
-    art: Option<Art>,
-    fog: Option<Fog>,
-    motion: Option<Motion>,
-    input: Option<Input>,
-    hud: Option<Hud>,
-    bar: Option<crate::bottom::Bar>,
+    parts: Option<Parts>,
 }
 
 impl Startup {
@@ -106,20 +85,9 @@ impl Startup {
             percent: initial_percent(campaign),
             step: Step::ShowStart,
             last_ui: None,
-            home: None,
-            map_ini: None,
-            hud_rules: None,
-            land: None,
-            session: None,
-            state: None,
-            initial_facings: HashMap::new(),
+            scenario: None,
             decor: None,
-            art: None,
-            fog: None,
-            motion: None,
-            input: None,
-            hud: None,
-            bar: None,
+            parts: None,
         }
     }
 
@@ -134,29 +102,8 @@ impl Startup {
 
     /// Finish async assembly into owned battle parts.
     pub(super) fn into_parts(self) -> Result<Parts, String> {
-        Ok(Parts {
-            home: self.home,
-            land: self
-                .land
-                .ok_or_else(|| "startup missing land".to_string())?,
-            session: self
-                .session
-                .ok_or_else(|| "startup missing session".to_string())?,
-            state: self
-                .state
-                .ok_or_else(|| "startup missing state".to_string())?,
-            decor: self
-                .decor
-                .ok_or_else(|| "startup missing decor".to_string())?,
-            art: self.art.ok_or_else(|| "startup missing art".to_string())?,
-            fog: self.fog.ok_or_else(|| "startup missing fog".to_string())?,
-            motion: self
-                .motion
-                .ok_or_else(|| "startup missing motion".to_string())?,
-            input: self.input.unwrap_or_default(),
-            hud: self.hud.unwrap_or_default(),
-            bar: self.bar.ok_or_else(|| "startup missing bar".to_string())?,
-        })
+        self.parts
+            .ok_or_else(|| "startup missing battle".to_string())
     }
 }
 
@@ -190,35 +137,36 @@ pub(super) fn load_scenario(lib: &mut Library, cfg: &mut Config) -> Result<Loade
 }
 
 /// Map decor overlays.
-pub(super) fn load_decor(
-    lib: &Library,
-    cfg: &Config,
-    land: &Terrain,
-    map_ini: &Ini,
-    session: &BattleSession,
-) -> Decor {
-    Decor::load_with_session(lib, &cfg.profile, land, map_ini, Some(session))
+pub(super) fn load_decor(lib: &Library, cfg: &Config, scenario: &LoadedScenario) -> Decor {
+    let LoadedScenario {
+        land, session, map, ..
+    } = scenario;
+    Decor::load_with_session(lib, &cfg.profile, land, map, Some(session))
 }
 
-/// Art, map lighting, fog, motion, HUD, and bottom bar.
-pub(super) fn load_art_hud(
+/// Art, map lighting, fog, motion, HUD, and bottom bar for a loaded scenario.
+pub(super) fn assemble(
     lib: &Library,
     cfg: &Config,
-    land: &Terrain,
-    state: &BattleResponse,
-    session: &BattleSession,
-    map: &Ini,
-    client: ClientRules,
-    initial_facings: HashMap<u32, u8>,
-) -> ArtHudBundle {
+    scenario: LoadedScenario,
+    decor: Decor,
+) -> Parts {
+    let LoadedScenario {
+        land,
+        session,
+        state,
+        map,
+        client,
+        facings,
+    } = scenario;
     let ClientRules {
         hud: hud_rules,
         front_types,
     } = client;
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
-    art.pips.apply_passenger_map(map);
-    art.configure_particle_detail(map);
-    if let BattleResponse::State { units, tick, .. } = state {
+    art.pips.apply_passenger_map(&map);
+    art.configure_particle_detail(&map);
+    if let BattleResponse::State { units, tick, .. } = &state {
         art.update_damage_sparks(units, *tick);
     }
     if cfg.frames.is_some() {
@@ -226,8 +174,8 @@ pub(super) fn load_art_hud(
     }
     art.set_player_color(cfg.setup.rows[0].color);
     // Cached voxel rasters use neutral light. The live scene applies the map once.
-    let mut motion = Motion::with_initial_facings(initial_facings);
-    motion.update_with_session(state, session);
+    let mut motion = Motion::with_initial_facings(facings);
+    motion.update_with_session(&state, &session);
     let mut input = Input::default();
     input.front_types = front_types;
     let mut hud = Hud::default();
@@ -236,7 +184,7 @@ pub(super) fn load_art_hud(
     hud.load_assets(lib, hud_rules);
     hud.configure_panel(lib, cfg, land.scenario_title.as_deref());
     if cfg.campaign {
-        if let Some(ink) = art.bind_campaign_colors(map, session) {
+        if let Some(ink) = art.bind_campaign_colors(&map, &session) {
             hud.set_campaign_ink(ink);
         }
     } else {
@@ -245,7 +193,12 @@ pub(super) fn load_art_hud(
         hud.set_seat_colors(colors);
         input.set_skirmish(&cfg.setup);
     }
-    ArtHudBundle {
+    Parts {
+        home: home_waypoint(cfg.campaign, &map),
+        land,
+        session,
+        state,
+        decor,
         art,
         fog: Fog::new(lib),
         motion,
@@ -270,38 +223,9 @@ fn home_waypoint(campaign: bool, map: &Ini) -> Option<u32> {
 /// Run every stage synchronously (`--direct`).
 pub(super) fn prepare_sync(lib: &mut Library, cfg: &mut Config) -> Result<Parts, String> {
     mount_side(lib, cfg.faction)?;
-    let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
-    let decor = load_decor(lib, cfg, &land, &map_ini, &session);
-    let ArtHudBundle {
-        art,
-        fog,
-        motion,
-        input,
-        hud,
-        bar,
-    } = load_art_hud(
-        lib,
-        cfg,
-        &land,
-        &state,
-        &session,
-        &map_ini,
-        hud_rules,
-        initial_facings,
-    );
-    Ok(Parts {
-        home: home_waypoint(cfg.campaign, &map_ini),
-        land,
-        session,
-        state,
-        decor,
-        art,
-        fog,
-        motion,
-        input,
-        hud,
-        bar,
-    })
+    let scenario = load_scenario(lib, cfg)?;
+    let decor = load_decor(lib, cfg, &scenario);
+    Ok(assemble(lib, cfg, scenario, decor))
 }
 
 /// Advance one staged step when the 15Hz gate allows (or on first paint).
@@ -339,67 +263,28 @@ pub(super) fn advance(
             Ok(false)
         }
         Step::Scenario => {
-            let (land, session, state, map_ini, hud_rules, initial_facings) =
-                load_scenario(lib, cfg)?;
-            startup.home = home_waypoint(cfg.campaign, &map_ini);
-            startup.land = Some(land);
-            startup.session = Some(session);
-            startup.state = Some(state);
-            startup.map_ini = Some(map_ini);
-            startup.hud_rules = Some(hud_rules);
-            startup.initial_facings = initial_facings;
+            startup.scenario = Some(load_scenario(lib, cfg)?);
             startup.bump(PCT_SCENARIO);
             startup.step = Step::Decor;
             Ok(false)
         }
         Step::Decor => {
-            let land = startup
-                .land
+            let scenario = startup
+                .scenario
                 .as_ref()
-                .ok_or_else(|| "startup decor without land".to_string())?;
-            let map_ini = startup
-                .map_ini
-                .as_ref()
-                .ok_or_else(|| "startup decor without map_ini".to_string())?;
-            let session = startup.session.as_ref().ok_or("startup missing session")?;
-            startup.decor = Some(load_decor(lib, cfg, land, map_ini, session));
+                .ok_or("startup decor without scenario")?;
+            startup.decor = Some(load_decor(lib, cfg, scenario));
             startup.bump(PCT_DECOR);
             startup.step = Step::ArtHud;
             Ok(false)
         }
         Step::ArtHud => {
-            let land = startup
-                .land
-                .as_ref()
-                .ok_or_else(|| "startup art without land".to_string())?;
-            let state = startup
-                .state
-                .as_ref()
-                .ok_or_else(|| "startup art without state".to_string())?;
-            let initial_facings = std::mem::take(&mut startup.initial_facings);
-            let session = startup.session.as_ref().ok_or("startup missing session")?;
-            let hud_rules = startup
-                .hud_rules
+            let scenario = startup
+                .scenario
                 .take()
-                .ok_or("startup missing sidebar rules")?;
-            let map = startup.map_ini.as_ref().ok_or("startup missing map")?;
-            let bundle = load_art_hud(
-                lib,
-                cfg,
-                land,
-                state,
-                session,
-                map,
-                hud_rules,
-                initial_facings,
-            );
-            startup.art = Some(bundle.art);
-            startup.fog = Some(bundle.fog);
-            startup.motion = Some(bundle.motion);
-            startup.input = Some(bundle.input);
-            startup.hud = Some(bundle.hud);
-            startup.bar = Some(bundle.bar);
-            startup.map_ini = None;
+                .ok_or("startup art without scenario")?;
+            let decor = startup.decor.take().ok_or("startup art without decor")?;
+            startup.parts = Some(assemble(lib, cfg, scenario, decor));
             startup.bump(PCT_ART);
             startup.step = Step::ShowDone;
             Ok(false)
@@ -483,17 +368,6 @@ mod tests {
     fn show_start_differs_from_deliver() {
         assert_ne!(Step::ShowStart, Step::Deliver);
         assert_ne!(Step::ShowDone, Step::Deliver);
-    }
-
-    #[test]
-    fn art_hud_stage_hands_facings_to_motion_constructor() {
-        // Staged ArtHud takes scenario facings once, then Motion::with_initial_facings.
-        let mut startup_facings = HashMap::new();
-        startup_facings.insert(11u32, 192u8);
-        let taken = std::mem::take(&mut startup_facings);
-        assert!(startup_facings.is_empty());
-        assert_eq!(taken.get(&11), Some(&192));
-        let _motion = Motion::with_initial_facings(taken);
     }
 
     #[test]

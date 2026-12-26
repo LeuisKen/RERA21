@@ -23,7 +23,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, NativeOpening, OpeningPlan, SkirmishSeat, StartRequest, UnitDto,
 };
 use rera21_match::mission::Sections;
-use rera21_match::rules::InfantryDeployTiming;
+use rera21_match::rules::{InfantryDeployTiming, Rules};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_match::battle::MAX_MAP_AXIS as MAX_DIM;
@@ -48,16 +48,17 @@ pub struct ClientRules {
     pub front_types: Vec<String>,
 }
 
-/// Loaded session tuple: terrain, match session, start response, map INI, client rules, and
-/// map-authored initial facings (final unit id → map facing `0..255`).
-pub type LoadedScenario = (
-    Terrain,
-    BattleSession,
-    BattleResponse,
-    Ini,
-    ClientRules,
-    HashMap<u32, u8>,
-);
+/// A started battle, and the map and rules that the client draws it with.
+pub struct LoadedScenario {
+    pub land: Terrain,
+    pub session: BattleSession,
+    /// The first response of the session.
+    pub state: BattleResponse,
+    pub map: Ini,
+    pub client: ClientRules,
+    /// Final unit id → facing `0..255` from the map. Empty in a skirmish.
+    pub facings: HashMap<u32, u8>,
+}
 
 /// Load map + rules, build a typed start request, and dispatch into a new session.
 ///
@@ -414,7 +415,14 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         hud: hud_rules,
         front_types,
     };
-    Ok((land, session, response, map_ini, client, initial_facings))
+    Ok(LoadedScenario {
+        land,
+        session,
+        state: response,
+        map: map_ini,
+        client,
+        facings: initial_facings,
+    })
 }
 
 /// Resolve the ground slots once, using the rules and art for this scenario.
@@ -2114,11 +2122,11 @@ fn skirmish_units_with_sites(
         .saturating_sub(1)
         .max(1);
     let land_ref = &*land;
-    let (plan, escorts) = opening::plan_seat_placements(
-        rules.unwrap_or(&empty_rules),
-        setup,
-        profile,
-        map_id,
+    let rules = Rules::new(rules.unwrap_or(&empty_rules));
+    let mut plan = opening::plan_opening(&rules, setup, profile, map_id, &seats)?;
+    let escorts = opening::place_escorts(
+        &mut plan,
+        &rules,
         &seats,
         &origins,
         map_last,
@@ -3323,18 +3331,13 @@ mod tests {
         let mut occupied = HashSet::new();
         occupied.insert(cell_key(10, 10));
         occupied.insert(cell_key(30, 30));
-        let (plan, placed) = opening::plan_seat_placements(
-            &sections,
-            &setup,
-            "yuri",
-            "map",
-            &active,
-            &origins,
-            80,
-            11,
-            |x, y| occupied.insert(cell_key(x, y)),
-        )
-        .expect("budget escorts");
+        let rules = Rules::new(&sections);
+        let mut plan = opening::plan_opening(&rules, &setup, "yuri", "map", &active).unwrap();
+        let placed =
+            opening::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
+                occupied.insert(cell_key(x, y))
+            })
+            .expect("budget escorts");
         assert!(plan.stock_economy);
         assert!(setup.unit_count > 0);
         for seat in &placed {
@@ -3351,18 +3354,14 @@ mod tests {
         let mut occupied0 = HashSet::new();
         occupied0.insert(cell_key(10, 10));
         occupied0.insert(cell_key(30, 30));
-        let (_plan0, placed0) = opening::plan_seat_placements(
-            &sections,
-            &setup,
-            "yuri",
-            "map",
-            &active,
-            &origins,
-            80,
-            11,
-            |x, y| occupied0.insert(cell_key(x, y)),
-        )
-        .expect("zero escorts");
+        let rules = Rules::new(&sections);
+        let mut plan =
+            opening::plan_opening(&rules, &setup, "yuri", "map", &active).expect("zero escorts");
+        let placed0 =
+            opening::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
+                occupied0.insert(cell_key(x, y))
+            })
+            .expect("zero escorts");
         assert!(placed0.iter().all(|s| s.is_empty()));
     }
 
