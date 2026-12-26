@@ -2423,6 +2423,26 @@ mod tests {
     }
 
     #[test]
+    fn a_target_of_a_chrono_weapon_cannot_be_repaired() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            ],
+            open(8, 4),
+        );
+        b.units[1].hp = 20;
+        b.restore_health(2, 5);
+        assert_eq!(b.units[1].hp, 25);
+        assert!(b.status_temporal_acquire(0, 1));
+        assert!(b.is_warped(2));
+        b.restore_health(2, 5);
+        assert_eq!(b.units[1].hp, 25);
+    }
+
+    #[test]
     fn temporal_erases_after_budget() {
         let mut b = Battle::new(
             8,

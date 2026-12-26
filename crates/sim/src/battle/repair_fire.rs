@@ -1,4 +1,4 @@
-//! Player-directed restorative fire. The active armament (including an
+//! Restorative fire on an order or on watch. The active armament (including an
 //! embarked gunner) determines the eligible armor, dose, reach and reload.
 use super::{
     Battle, CombatVisualKind, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
@@ -11,10 +11,31 @@ impl Battle {
     pub fn player_repair_weapon(&self, id: u32) -> bool {
         let Some(ui) = self.index_of(id) else { return false };
         let unit = self.units[ui];
-        unit.side == SIDE_PLAYER && unit.hp > 0 && self.agents[ui].spec.as_ref().is_some_and(|s| {
+        unit.side == SIDE_PLAYER && unit.hp > 0 && self.mends(ui)
+    }
+
+    /// The armament restores and never harms. On watch such a unit looks for
+    /// damaged allies instead of enemies.
+    pub(super) fn mends(&self, ui: usize) -> bool {
+        self.agents[ui].spec.as_ref().is_some_and(|s| {
             let secondary = s.secondary.as_ref().map_or(0, |gun| gun.damage);
             (s.damage < 0 || secondary < 0) && s.damage <= 0 && secondary <= 0
         })
+    }
+
+    /// The current target, ordered or found on watch, is to be repaired.
+    pub(super) fn mending(&self, ui: usize) -> bool {
+        match self.agents[ui].order {
+            Order::Repair { .. } => true,
+            Order::Guard { .. } => self.mends(ui),
+            _ => false,
+        }
+    }
+
+    /// `ui` can repair `ti` without moving.
+    pub(super) fn mends_from_here(&self, ui: usize, ti: usize) -> bool {
+        self.repair_weapon(ui, ti)
+            .is_some_and(|(slot, gun)| self.repair_in_reach(ui, ti, slot, gun))
     }
 
     /// Read-only counterpart of the immediate order. A rider in limbo is
@@ -23,7 +44,9 @@ impl Battle {
         let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.winner.is_none() && self.repair_weapon(ui, ti).is_some()
+        self.winner.is_none()
+            && self.units[ui].side == SIDE_PLAYER
+            && self.repair_weapon(ui, ti).is_some()
     }
 
     /// Only actual recipients relinquish pending movement and reservations.
@@ -37,6 +60,7 @@ impl Battle {
         }
         for &id in ids {
             if let Some(ui) = self.index_of(id)
+                && self.units[ui].side == SIDE_PLAYER
                 && self.repair_weapon(ui, ti).is_some()
             {
                 self.order_ids.push(id);
@@ -74,7 +98,6 @@ impl Battle {
         let u = self.units[ui];
         let t = self.units[ti];
         if ui == ti
-            || u.side != SIDE_PLAYER
             || t.side == SIDE_NEUTRAL
             || u.kind == KIND_BASE
             || t.kind == KIND_BASE
@@ -109,7 +132,7 @@ impl Battle {
 
     /// Mount aiming and terrain clearance must use the same slot as the order.
     pub(super) fn tracked_weapon(&self, ui: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
-        if matches!(self.agents[ui].order, Order::Repair { .. }) {
+        if self.mending(ui) {
             self.repair_weapon(ui, ti)
         } else {
             self.select_engage_weapon(ui, ti)
@@ -149,7 +172,7 @@ impl Battle {
         self.ordered_firing_destination(ui, ti)
     }
 
-    /// Whether an ordered repair releases on this visit. The release itself
+    /// Whether a repair releases on this visit. The release itself
     /// shares the queue, reload and projectile pass of every other weapon.
     pub(super) fn repair_fire_ready(&mut self, ui: usize, ti: usize) -> bool {
         let Some((slot, weapon)) = self.repair_weapon(ui, ti) else {
@@ -157,6 +180,7 @@ impl Battle {
             return false;
         };
         self.agents[ui].cooldown == 0
+            && self.agents[ti].warp_until <= self.tick
             && self.repair_in_reach(ui, ti, slot, weapon)
             && !self.entering_firing_position(ui, ti)
             && self.turret_may_fire(ui, ti)
@@ -165,8 +189,9 @@ impl Battle {
 
     /// A restorative round lands on its target with the full authored dose.
     /// Armor only decides whether the weapon may be used, never the amount.
+    /// A target that a chrono weapon is erasing gains nothing.
     pub(super) fn restore_health(&mut self, target: u32, dose: i32) {
-        if !self.heal_hitpoints(target, dose) {
+        if self.is_warped(target) || !self.heal_hitpoints(target, dose) {
             return;
         }
         if let Some(ti) = self.index_of(target) {
@@ -261,6 +286,60 @@ mod tests {
         b.tick();
         assert_eq!(b.player_order_target(1), None);
         assert_eq!(b.units[b.index_of(4).unwrap()].hp, 125);
+    }
+
+    #[test]
+    fn a_repair_unit_on_guard_serves_damaged_allies_without_an_order() {
+        // The reach of the weapon limits an ordinary guard and a guard order.
+        for (campaign, ordered, x, served) in [
+            (true, false, 3, true),
+            (true, false, 4, false),
+            (true, true, 3, true),
+            (true, true, 4, false),
+            (false, false, 3, true),
+            (false, true, 3, true),
+        ] {
+            let mut b = fixture(x, 3);
+            b.seed_scenario(7);
+            if !campaign {
+                b.set_campaign(false);
+                assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+                b.set_base_ai(true);
+            }
+            b.set_infantry_guard_ticks(26, 40, 5, 36);
+            b.set_passive_search(9, None);
+            assert!(b.configure_motion(1, 65));
+            assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+            // Infantry has no entry in the repair table, and the enemy is no patient.
+            b.units[2].hp = 5;
+            if ordered {
+                b.guard(&[1]);
+            }
+            for _ in 0..200 {
+                b.tick();
+            }
+            let label = (campaign, ordered, x);
+            assert_eq!(b.units[1].hp == 300, served, "{label:?}");
+            assert_eq!((b.units[2].hp, b.units[3].hp), (5, 125));
+            assert_eq!(b.units[0].x, 2, "{label:?}");
+            assert_eq!(b.agents[0].order, Order::Idle, "{label:?}");
+            assert_eq!(b.player_order_target(1), None);
+        }
+    }
+
+    #[test]
+    fn a_vehicle_that_was_just_teleported_is_not_repaired() {
+        let mut b = fixture(3, 3);
+        b.hold_chrono(2, 12);
+        b.order_repair_target(&[1], 2);
+        for _ in 0..11 {
+            b.tick();
+        }
+        assert_eq!(b.units[1].hp, 75);
+        for _ in 0..20 {
+            b.tick();
+        }
+        assert!(b.units[1].hp > 75);
     }
 
     #[test]

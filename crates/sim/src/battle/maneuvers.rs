@@ -832,16 +832,18 @@ impl Battle {
     }
 
     fn pick_maneuver_target(&mut self, ui: usize) -> Option<u32> {
-        if !self.has_weapon(ui) {
+        let holding = self.agents[ui].maneuver == Maneuver::Hold;
+        let mends = holding && self.mends(ui);
+        if !self.has_weapon(ui) && !mends {
             return None;
         }
-        let target = if self.agents[ui].maneuver == Maneuver::Hold {
+        let target = if holding {
             self.passive_target(ui)?
         } else {
             self.nearest_hostile_in_weapon_range(ui)?
         };
         let ti = self.index_of(target)?;
-        if !self.can_engage_target(ui, ti) {
+        if !mends && !self.can_engage_target(ui, ti) {
             return None;
         }
         Some(target)
@@ -851,6 +853,9 @@ impl Battle {
     /// a search could pick, or the attacker that the unit is answering.
     pub(super) fn maneuver_target_valid(&self, ui: usize, target: u32) -> bool {
         self.index_of(target).is_some_and(|ti| {
+            if self.mends(ui) {
+                return self.mends_from_here(ui, ti);
+            }
             (self.answers_fire(ui, ti)
                 || (self.combat_may_target(ui, ti) && self.acquisition_candidate(ui, ti)))
                 && self.fires_from_here(ui, ti)

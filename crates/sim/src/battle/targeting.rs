@@ -204,6 +204,7 @@ impl Battle {
             return Some(None);
         }
         contacts.clear();
+        let mends = self.mends(attacker);
         let origin = self.units[attacker];
         let (ax, ay) = area.map_or_else(|| self.guard_cell(attacker), |s| s.post);
         let radius = match area {
@@ -220,7 +221,12 @@ impl Battle {
         };
         let mut collect = |i: usize| {
             let u = self.units[i];
-            if u.in_parasite_limbo() || !self.targeting_candidate_ok(attacker, i, side) {
+            let sought = if mends {
+                self.repair_weapon(attacker, i).is_some()
+            } else {
+                self.targeting_candidate_ok(attacker, i, side)
+            };
+            if u.in_parasite_limbo() || !sought {
                 return;
             }
             // Acquisition order follows cell or aircraft membership, whereas
@@ -332,9 +338,10 @@ impl Battle {
             let i = contact.index;
             let u = self.units[i];
             let d = chebyshev(origin.x, origin.y, u.x, u.y);
-            if !self.acquisition_candidate(attacker, i)
-                || !self.can_engage_target(attacker, i)
-                || !self.worth_firing_at(attacker, i)
+            if (!mends
+                && (!self.acquisition_candidate(attacker, i)
+                    || !self.can_engage_target(attacker, i)
+                    || !self.worth_firing_at(attacker, i)))
                 || !self.auto_target_visible(attacker, i)
             {
                 continue;
@@ -348,7 +355,12 @@ impl Battle {
                 }
                 distance
             } else {
-                if !self.in_attack_range(attacker, i, d) {
+                let reached = if mends {
+                    self.mends_from_here(attacker, i)
+                } else {
+                    self.in_attack_range(attacker, i, d)
+                };
+                if !reached {
                     continue;
                 }
                 let distance = self.threat_distance(center, i);

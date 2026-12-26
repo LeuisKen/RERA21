@@ -2490,7 +2490,7 @@ impl Battle {
                     continue;
                 }
             }
-            if !self.has_weapon(ui) {
+            if !self.has_weapon(ui) && !self.mends(ui) {
                 continue;
             }
             // Finite mind-control slots: skip auto retarget when already full.
@@ -2727,8 +2727,16 @@ impl Battle {
                         self.agents[ui].order = Order::Idle;
                         continue;
                     }
-                    // Explicit sabotage uses its own entry route, independent of weapon range.
+                    if guard && self.mends(ui) {
+                        // A guard repairs from where it stands.
+                        self.agents[ui].firing_goal = None;
+                        if !self.mends_from_here(ui, ti) {
+                            self.agents[ui].order = Order::Idle;
+                        }
+                        continue;
+                    }
                     if !guard && self.c4_pair(ui, ti) {
+                        // Explicit sabotage uses its own entry route, independent of weapon range.
                         let Some(goal) = self.c4_goal(ui, ti) else { continue };
                         // Only the successful nearby scatter processes its
                         // new destination immediately. Later strides and
@@ -3196,7 +3204,7 @@ impl Battle {
             return;
         }
         // Restorative fire has an independent relation and ammunition gate.
-        if matches!(self.agents[ui].order, Order::Repair { .. }) {
+        if self.mending(ui) {
             if self.repair_fire_ready(ui, ti) {
                 let (tx, ty) = (self.units[ti].x, self.units[ti].y);
                 self.collect_shot(ui, target, tx, ty);
@@ -3367,9 +3375,9 @@ impl Battle {
             if self.agents[ai].cooldown != 0 {
                 continue;
             }
-            // A repair order was admitted under its own relation. It never
+            // A repair was admitted under its own relation. It never
             // falls back to a weapon that harms the ally it names.
-            let repair = matches!(self.agents[ai].order, Order::Repair { .. });
+            let repair = self.mending(ai);
             if !repair && !self.combat_may_target(ai, ti) && !self.directed_fire(ai, ti) {
                 continue;
             }

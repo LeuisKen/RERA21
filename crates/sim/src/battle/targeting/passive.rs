@@ -696,6 +696,9 @@ impl Battle {
     fn passive_contact_valid(&self, ui: usize, id: u32) -> bool {
         let Some(ti) = self.index_of(id) else { return false };
         let (a, t) = (self.units[ui], self.units[ti]);
+        if self.mends(ui) {
+            return self.mends_from_here(ui, ti);
+        }
         t.hp > 0
             && (self.answers_fire(ui, ti)
                 || (self.combat_may_target(ui, ti) && self.acquisition_candidate(ui, ti)))
@@ -815,7 +818,8 @@ impl Battle {
         {
             return;
         }
-        if !self.has_weapon(ui) || (a.no_passive && self.refuses_passive_acquire(ui))
+        if (!self.has_weapon(ui) && !self.mends(ui))
+            || (a.no_passive && self.refuses_passive_acquire(ui))
             || (a.special.capacity > 0 && !self.control_can_auto_acquire(ui))
         {
             return;
