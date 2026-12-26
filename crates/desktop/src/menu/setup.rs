@@ -6,8 +6,8 @@
 use super::dialogs::{Name, Rect, contains};
 use crate::canvas::{Canvas, Image};
 use crate::config::{
-    Config, RANDOM_COUNTRY, Seat, Setup, country_display_index, country_dropdown_len,
-    country_from_dropdown, faction_for_country, seat_country_valid,
+    Config, Seat, Setup, country_display_index, country_dropdown_len, country_from_dropdown,
+    faction_for_country,
 };
 use crate::library::Library;
 use rera21_assets::ini::Ini;
@@ -1152,6 +1152,7 @@ fn put_px(pixels: &mut [u8], w: usize, x: usize, y: usize, c: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{RANDOM_COUNTRY, seat_country_valid};
     use rera21_assets::mix;
     use std::fs::{self, File};
     use std::io::Write;

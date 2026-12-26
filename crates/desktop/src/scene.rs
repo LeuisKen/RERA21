@@ -48,7 +48,6 @@ const KIND_INFANTRY: u8 = 0;
 const KIND_VEHICLE: u8 = 1;
 const KIND_BASE: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
-const SIDE_ENEMY: u8 = 1;
 /// Real Allied/Soviet/Yuri yards when catalog omits Foundation=.
 const CNST_MISSING_FOUNDATION: i32 = 4;
 /// Matches art ground-shadow alpha; body pixels are opaque (255).
@@ -2284,6 +2283,8 @@ mod tests {
     use crate::canvas::as_pixels;
     use crate::motion::Pose;
     use rera21_match::battle::Power;
+
+    const SIDE_ENEMY: u8 = 1;
 
     #[test]
     fn bridge_shadow_follows_hull_position_on_both_edges() {

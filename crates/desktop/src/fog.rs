@@ -117,11 +117,12 @@ impl Fog {
         self.apply(c);
     }
 
-    /// Prepare before drawing lights; the mask itself still goes on after effects.
+    #[cfg(test)]
     pub(crate) fn prepare(&mut self, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
         self.prepare_projected(land, cam, state, None);
     }
 
+    /// Prepare before drawing lights; the mask itself still goes on after effects.
     pub(crate) fn prepare_projected(
         &mut self,
         land: &Terrain,

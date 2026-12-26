@@ -181,13 +181,6 @@ impl Hud {
         notices.drain(..notices.len().saturating_sub(ROWS));
     }
 
-    pub(super) fn notice_height(&self) -> i32 {
-        self.notices
-            .iter()
-            .map(|n| if n.height == 0 { 19 } else { n.height })
-            .sum()
-    }
-
     /// Number of active typing rows requesting a cue on this paint.
     pub(crate) fn advance_notices(&mut self) -> usize {
         if self.notices.is_empty() || self.menu {

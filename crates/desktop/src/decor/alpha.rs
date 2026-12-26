@@ -45,7 +45,7 @@ impl AlphaRecipe {
     }
 
     #[inline]
-    pub fn to_sprite(&self, rx: f64, ry: f64) -> AlphaSprite {
+    pub fn to_sprite(self, rx: f64, ry: f64) -> AlphaSprite {
         AlphaSprite {
             rx,
             ry,

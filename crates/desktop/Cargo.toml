@@ -11,7 +11,6 @@ workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rera21-match = { path = "../match" }
-rera21-client = { path = "../client" }
 rera21-assets = { path = "../assets", features = ["install"] }
 rera21-profiles = { path = "../profiles" }
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "rwh_06"] }
