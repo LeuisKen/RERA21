@@ -95,7 +95,7 @@ pub use opening::{
 pub use settlement::{ExitKind, LifeEvent};
 pub use rera21_sim::map::terrain::{TerrainObject, ramp_rise};
 pub use rera21_sim::battle::{Ballistics, SonicSpan};
-pub use rera21_sim::battle::{PowerupKind, PowerPhase, BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
+pub use rera21_sim::battle::{PowerupKind, PowerPhase, BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, slope_change, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
 pub use rera21_sim::time::random::Random;
 
@@ -1388,6 +1388,18 @@ impl BattleSession {
     /// Fetch the mount and recent ground contacts under one visibility check.
     pub fn vehicle_pose(&self, id: u32) -> Option<(Option<(u16, u16)>, [u8; 4])> {
         self.vehicle_attitude(id).map(|pose| (pose.mount, pose.contacts))
+    }
+
+    /// Socket of a visible unit relative to its body, in map axes. The body
+    /// tilts with the ground below it, also between two shots of a held beam.
+    pub fn mount_offset(&self, id: u32, mount: GunMount, yaw: u16, hull: u16) -> Option<[i32; 3]> {
+        let battle = self.battle.as_ref()?;
+        let i = battle
+            .units()
+            .binary_search_by_key(&id, |unit| unit.id)
+            .ok()?;
+        unit_visible(&battle.units()[i], self.vision.as_ref(), battle)
+            .then(|| battle.mount_offset(i, mount, yaw, hull))
     }
 
     pub fn vehicle_attitude(&self, id: u32) -> Option<VehicleAttitude> {

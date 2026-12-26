@@ -13,27 +13,14 @@ pub(crate) struct Incline {
 
 impl Incline {
     pub(crate) fn sample(history: [u8; 4]) -> Self {
-        // The two halves of a corner have different height profiles but
-        // the same vehicle attitude. Half-height plateaus are level.
-        let [to, a, b, c] = history.map(|ramp| match ramp {
-            1..=8 | 13..=16 => ramp,
-            9..=12 => ramp - 4,
-            _ => 0,
-        });
-        for (elapsed, from) in [a, b, c].into_iter().enumerate() {
-            if from != to {
-                return Self {
-                    from,
-                    to,
-                    elapsed: elapsed as u8,
-                    ..Self::default()
-                };
-            }
-        }
+        // The simulation fires from the same attitude that is drawn.
+        let (to, change) = rera21_match::battle::slope_change(history);
+        // Two halves of a corner share one plane, and so one picture.
+        let (from, elapsed) = change.filter(|&(from, _)| from != to).unwrap_or((to, 0));
         Self {
-            from: to,
+            from,
             to,
-            elapsed: 0,
+            elapsed,
             ..Self::default()
         }
     }
