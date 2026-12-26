@@ -858,6 +858,7 @@ fn draw_units<'a>(
     if fields_pending {
         paint_fields(c, &walls, decks);
     }
+    decor.keep_shade(walls.shade);
     markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()

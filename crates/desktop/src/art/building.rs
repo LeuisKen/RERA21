@@ -1209,7 +1209,12 @@ fn composite_structure(mut parts: Vec<LayerBlit>, art: &Art, plan: &BuildingPlan
             layer.ground_order().is_some(),
         );
     }
-    sprite.image.restrict_wall(&parts[0].image, offset(&parts[0]));
+    sprite
+        .image
+        .restrict_wall(&parts[0].image, offset(&parts[0]));
+    sprite
+        .image
+        .cache_casts(Some((&parts[0].image, offset(&parts[0]))));
     sprite.bytes = sprite.image.storage_bytes();
     sprite
 }
