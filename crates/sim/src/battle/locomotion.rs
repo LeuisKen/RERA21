@@ -1015,7 +1015,7 @@ impl Battle {
             let victim = self.units[ti];
             self.units[ti].hp = 0;
             self.observe_hit(ti, victim.hp, 0, attacker.id);
-            self.combat_fell(ti, 0);
+            self.record_fall(ti, 0, victim.side, crate::battle::LossCause::Crush);
             if victim.kind == KIND_INFANTRY {
                 self.emit_visual(ti, CombatVisualKind::Crushed);
             }
@@ -1478,6 +1478,70 @@ mod tests {
         assert!(b.crush_at_contact(0, 1, false));
         assert_eq!(b.units()[1].hp, 0);
         assert_eq!(b.combat_visuals()[0].kind, CombatVisualKind::Crushed);
+    }
+
+    /// Every victim type carries a weapon that destroys all around it.
+    fn arm_death_weapons(b: &mut Battle) {
+        use crate::battle::{CrashPayload, UnitAbilityBind};
+        use crate::combat::debris::Blast;
+        let payload = CrashPayload {
+            blast: Blast {
+                damage: 10_000,
+                verses: [1000; 11],
+                spread_256: 1024,
+                edge_1000: 1000,
+                affects_allies: true,
+                ..Blast::default()
+            },
+            ..CrashPayload::default()
+        };
+        b.bind_death_payloads(1, 0, [Some(payload); 2]);
+        for id in [2, 3] {
+            let bind = UnitAbilityBind {
+                type_key: 1,
+                explodes: true,
+                ..Default::default()
+            };
+            assert!(b.configure_abilities(id, bind));
+        }
+    }
+
+    #[test]
+    fn crushed_infantry_and_vehicles_do_not_fire_their_death_weapons() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_ENEMY, KIND_TANK, 2, 0),
+            ],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        arm_death_weapons(&mut b);
+        let profile = CrushProfile {
+            crusher: true,
+            omni_crusher: true,
+            crush_walls: true,
+        };
+        assert!(b.configure_crushing(1, profile, false, true, false));
+        b.ensure_occupancy();
+        b.reseed_infantry_subs();
+        for cell in [1, 2] {
+            assert!(b.crush_at_contact(0, cell, false));
+        }
+        assert_eq!(
+            b.units().iter().map(|u| u.hp > 0).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert!(b.impacts().is_empty());
+        // The vehicle still breaks up.
+        assert!(
+            b.combat_visuals()
+                .iter()
+                .any(|v| v.target == 3 && v.kind == CombatVisualKind::VehicleDeath)
+        );
     }
 
     #[test]

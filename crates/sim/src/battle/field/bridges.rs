@@ -9,7 +9,7 @@ mod map;
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use super::super::{
-    Battle, FLAG_ON_BRIDGE, KIND_BASE, KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY,
+    Battle, FLAG_ON_BRIDGE, KIND_BASE, KIND_INFANTRY, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY,
     MOBILITY_WATER, Order,
 };
 use crate::map::terrain::{BridgeDeck, Grid, LandKind, SpeedClass};
@@ -718,12 +718,12 @@ impl Battle {
                 if self.can_stand_after_bridge_change(ui, false) {
                     self.set_loco_bridge(unit.id, false);
                 } else {
-                    self.bridge_loss(ui);
+                    self.bridge_loss(ui, LossCause::Damage);
                 }
             } else if high && a.mobility != MOBILITY_WATER {
                 // Falling road material strikes the lanes below at collapse,
                 // independently of the later touchdown of a deck occupant.
-                self.bridge_loss(ui);
+                self.bridge_loss(ui, LossCause::Damage);
             }
         }
         self.invalidate_path_caches();
@@ -770,7 +770,13 @@ impl Battle {
             let height = u64::from(fall.height).saturating_sub(distance) as u16;
             self.agents[ui].motion.bridge_fall = height;
             if height == 0 {
-                self.bridge_loss(ui);
+                let unit = self.units[ui];
+                let cause = if self.cell_is_water(unit.x, unit.y) {
+                    LossCause::Drowned
+                } else {
+                    LossCause::Damage
+                };
+                self.bridge_loss(ui, cause);
                 return false;
             }
             true
@@ -922,7 +928,7 @@ impl Battle {
             } else if self.can_stand_after_bridge_change(ui,true) {
                 self.set_loco_bridge(u.id,true);
             } else {
-                self.bridge_loss(ui);
+                self.bridge_loss(ui, LossCause::Damage);
             }
         }
         restored.len() as u32
@@ -1005,12 +1011,12 @@ impl Battle {
         }
     }
 
-    fn bridge_loss(&mut self, ui: usize) {
+    fn bridge_loss(&mut self, ui: usize, cause: LossCause) {
         let u = self.units[ui];
         self.occ_clear_unit_cells(ui);
         self.units[ui].hp = 0;
         self.set_loco_bridge(u.id, false);
-        self.combat_fell(ui, 0);
+        self.record_fall(ui, 0, u.side, cause);
         self.push_campaign_health_change(u.id, ui, u.hp, 0, true);
         self.record_campaign_event(super::super::CampaignEvent::Destroyed {
             id: u.id,

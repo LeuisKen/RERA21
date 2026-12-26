@@ -473,6 +473,7 @@ impl Battle {
                     // Lethal overload: release victims this tick before continuing.
                     self.release_owner_links(owner);
                     self.control.overload.remove(i);
+                    self.combat_fell(ai, 0);
                     continue;
                 }
             }

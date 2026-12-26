@@ -1398,21 +1398,21 @@ impl Battle {
                 // Pre-clear: tick_status runs before advance_projectiles wipe.
                 self.observe_hit_pre_clear(hi, before, after, row.parasite);
                 if before > 0 && after == 0 {
-                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
-                        id: row.host,
-                        attacker: row.parasite,
+                    // The parasite lets go before the wreck explodes.
+                    self.defer_death_chain(|b| {
+                        b.combat_fell(hi, 0);
+                        b.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                            id: row.host,
+                            attacker: row.parasite,
+                        });
+                        let organic = b.abilities.rows.get(hi).is_some_and(|r| r.organic);
+                        let _ = b.abilities_note_kill(row.parasite, row.host, organic);
+                        b.uninfest_at(i, false);
                     });
-                    let organic = hi < self.abilities.rows.len()
-                        && self.abilities.rows[hi].organic;
-                    let _ = self.abilities_note_kill(row.parasite, row.host, organic);
-                    // Evict handled on next pass / forget.
+                    continue;
                 }
             }
             self.control.status.parasites[i].cooldown = row.period.max(1);
-            if self.units[hi].hp <= 0 {
-                self.uninfest_at(i, false);
-                continue;
-            }
             i += 1;
         }
     }
@@ -1568,6 +1568,9 @@ impl Battle {
                 .saturating_sub(total);
             if self.control.status.temporal_victims[i].erase_ticks <= 0 {
                 self.emit_visual(vi, super::super::CombatVisualKind::WarpAway);
+                // Erasure removes the victim whole. Its death weapon stays
+                // silent, and an attached charge vanishes with it.
+                self.take_charge(victim_id);
                 let before = self.units[vi].hp;
                 self.units[vi].hp = 0;
                 if before > 0 {
@@ -1794,6 +1797,7 @@ impl Battle {
                 self.push_combat_wound(row.id, row.attacker, seat, before);
                 self.abilities_on_damage(ti);
                 self.observe_hit_pre_clear(ti, before, 0, row.attacker);
+                self.combat_fell(ti, 0);
                 self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                     id: row.id,
                     attacker: row.attacker,
@@ -1978,7 +1982,8 @@ impl Battle {
 
     fn magnet_land(&mut self, vi: usize, row: MagnetLink) {
         clear_orders_at(self, vi);
-        // Crush infantry on the landing cell.
+        // Crush infantry on the landing cell. As under a set of tracks, their
+        // death weapons and attached charges do not go off.
         let (x, y) = (self.units[vi].x, self.units[vi].y);
         self.control.status.crush_scratch.clear();
         if self.cell_index(x, y).is_some_and(|c| {
@@ -2003,6 +2008,7 @@ impl Battle {
                     self.push_combat_wound(id, attacker, seat, before);
                     self.abilities_on_damage(ti);
                     self.observe_hit_pre_clear(ti, before, 0, attacker);
+                    self.take_charge(id);
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id,
                         attacker,
@@ -2056,6 +2062,7 @@ impl Battle {
                 }
                 self.observe_hit_pre_clear(ui, before, after, row.attacker);
                 if before > 0 && after == 0 {
+                    self.combat_fell(ui, 0);
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id: row.id,
                         attacker: row.attacker,
@@ -2471,6 +2478,103 @@ mod tests {
             b.index_of(2).is_none() || b.units[b.index_of(2).unwrap()].hp == 0,
             "temporal erase should kill"
         );
+    }
+
+    #[test]
+    fn erasure_takes_an_attached_charge_with_it() {
+        let units = [(1, SIDE_PLAYER), (2, SIDE_ENEMY), (3, SIDE_ENEMY)].map(|(id, side)| Unit {
+            id,
+            side,
+            kind: KIND_INFANTRY,
+            hp: 100,
+            x: id as i32,
+            y: 0,
+        });
+        let mut b = Battle::new(5, 1, units.to_vec(), vec![false; 5]);
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 1,
+                range_256: 5 * 256,
+                damage: 500,
+                rof: 1,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        let arm = WarheadEffects {
+            ivan_bomb: true,
+            ..WarheadEffects::default()
+        };
+        assert!(b.warhead_hit(0, 1, 0, 0, Some(arm)).applied_special);
+        b.agents[0].order = Order::Attack { target: 2 };
+        assert!(b.status_temporal_acquire(0, 1));
+        // Ten times the strength goes in two steps, long before the fuse.
+        b.tick_status();
+        assert!(b.units[1].hp > 0 && b.has_ivan_charge(2));
+        b.tick_status();
+        assert_eq!(b.units[1].hp, 0);
+        assert!(!b.has_ivan_charge(2));
+        b.cull_dead();
+        assert_eq!(
+            b.units.iter().map(|u| (u.id, u.hp)).collect::<Vec<_>>(),
+            [(1, 100), (3, 100)]
+        );
+        assert!(b.impacts().is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_eaten_from_inside_fires_its_death_weapon_at_the_parasite() {
+        use crate::battle::{CrashPayload, UnitAbilityBind};
+        use crate::combat::debris::Blast;
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+                u(3, SIDE_ENEMY, KIND_TANK, 2, 1),
+                u(4, SIDE_ENEMY, KIND_TANK, 7, 1),
+            ],
+            open(8, 4),
+        );
+        let blast = Blast {
+            damage: 10_000,
+            verses: [1000; 11],
+            spread_256: 512,
+            edge_1000: 1000,
+            affects_allies: true,
+            ..Blast::default()
+        };
+        b.bind_death_payloads(
+            1,
+            0,
+            [Some(CrashPayload {
+                blast,
+                ..Default::default()
+            }); 2],
+        );
+        let bind = UnitAbilityBind {
+            type_key: 1,
+            explodes: true,
+            ..Default::default()
+        };
+        assert!(b.configure_abilities(2, bind));
+        assert!(b.status_infest(0, 1, 10_000, 1, false, false, false));
+        for _ in 0..4 {
+            b.tick_status();
+        }
+        assert_eq!(
+            b.units.iter().map(|u| u.hp > 0).collect::<Vec<_>>(),
+            [false, false, false, true]
+        );
+        assert_eq!(b.impacts().len(), 1);
+        assert!(b.combat_visuals().iter().any(
+            |v| v.target == 2 && v.kind == super::super::super::CombatVisualKind::VehicleDeath
+        ));
     }
 
     #[test]

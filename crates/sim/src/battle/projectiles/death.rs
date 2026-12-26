@@ -50,9 +50,9 @@ impl Battle {
     /// Everything a casualty sets off, in order: its own death weapon, then the
     /// charge attached to it. Both finish before the next receiver of the
     /// enclosing blast is hurt.
-    pub(in crate::battle) fn release_death_payloads(&mut self, ui: usize) {
+    pub(in crate::battle) fn release_death_payloads(&mut self, ui: usize, armed: bool) {
         let unit = self.units[ui];
-        let mut weapon = self.death_weapon(ui);
+        let mut weapon = self.death_weapon(ui).filter(|_| armed);
         let mut charge = self.take_charge(unit.id);
         // A warhead that arms charges has no blast of its own. The casualty
         // attaches a charge to itself, unless it already carries one, and
@@ -579,6 +579,40 @@ mod tests {
         assert!(
             b.projectiles.deaths.pending.is_empty() && b.projectiles.deaths.suspended.is_empty()
         );
+    }
+
+    #[test]
+    fn a_crushed_bomber_and_the_charge_on_it_stay_silent() {
+        use crate::battle::LossCause;
+        for charged in [false, true] {
+            let mut b = bombers(
+                &[(1, SIDE_ENEMY), (2, SIDE_PLAYER), (3, SIDE_PLAYER)],
+                |id| id == 2,
+            );
+            if charged {
+                plant(&mut b, 1, 2);
+            }
+            b.units[1].hp = 0;
+            b.record_fall(1, 0, SIDE_PLAYER, LossCause::Crush);
+            b.cull_dead();
+            assert_eq!(health(&b), [100, 100]);
+            assert!(b.impacts().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_body_that_drops_into_water_only_sets_off_an_attached_charge() {
+        use crate::battle::LossCause;
+        let row = [(1, SIDE_ENEMY), (2, SIDE_PLAYER), (3, SIDE_PLAYER)];
+        for (charged, spared) in [(false, 100), (true, 55)] {
+            let mut b = bombers(&row, |id| id == 2);
+            if charged {
+                plant(&mut b, 1, 2);
+            }
+            b.units[1].hp = 0;
+            b.record_fall(1, 0, SIDE_PLAYER, LossCause::Drowned);
+            assert_eq!(health(&b), [100, 0, spared]);
+        }
     }
 
     #[test]

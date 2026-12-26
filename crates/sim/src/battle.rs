@@ -221,6 +221,18 @@ pub enum CombatVisualKind {
     Power(PowerPhase),
 }
 
+/// How a combatant was lost, which decides what the body sets off.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LossCause {
+    /// The death weapon fires, then an attached charge explodes.
+    Damage,
+    Demolition,
+    /// A fall from a bridge into water. Only an attached charge explodes.
+    Drowned,
+    /// Taken off the map without damage. Nothing explodes.
+    Crush,
+}
+
 /// Presentation edge on the simulation clock. A delayed sound has its own
 /// edge so a batched step cannot skip it or play the start animation again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1596,12 +1608,16 @@ impl Battle {
     }
 
     fn combat_fell_by(&mut self, ui: usize, infantry_code: u8, source: u8) {
-        self.record_fall(ui, infantry_code, source, false);
+        self.record_fall(ui, infantry_code, source, LossCause::Damage);
     }
 
-    fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, demolition: bool) {
+    fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, cause: LossCause) {
         self.expire_combat_target(self.units[ui].id);
-        self.release_death_payloads(ui);
+        if cause == LossCause::Crush {
+            self.take_charge(self.units[ui].id);
+        } else {
+            self.release_death_payloads(ui, cause != LossCause::Drowned);
+        }
         if let Some(fall) = self.begin_infantry_fall(ui) {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
             return;
@@ -1690,7 +1706,7 @@ impl Battle {
                 // The foundation and type row still exist here. Selling,
                 // capturing and packing up never enter the lethal-hit path.
                 self.admit_combat_loss(ui);
-                self.record_crew_site(ui, demolition);
+                self.record_crew_site(ui, cause == LossCause::Demolition);
                 self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }
             _ => {}

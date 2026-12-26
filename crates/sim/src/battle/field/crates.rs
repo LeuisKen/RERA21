@@ -995,6 +995,7 @@ impl Battle {
             self.units[ui].hp = after;
             self.push_campaign_health_change(id, ui, before, after, true);
             if before > 0 && after == 0 {
+                self.combat_fell(ui, 0);
                 self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                     id,
                     attacker: 0,
