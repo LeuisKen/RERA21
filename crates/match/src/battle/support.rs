@@ -85,6 +85,8 @@ struct WeaponDef {
 
 #[derive(Clone, Debug)]
 struct Charge {
+    /// The mission house that owns the granting building.
+    house: Option<u32>,
     order: u64,
     remaining: u32,
     ready: bool,
@@ -107,6 +109,15 @@ pub(crate) struct TeamSuperGate {
     pub present: bool,
     pub ready: bool,
     pub nearly: bool,
+}
+
+/// A power that a side holds in this step.
+#[derive(Clone, Copy)]
+struct Grant {
+    key: (u8, usize),
+    house: Option<u32>,
+    /// Power state of that house, where it is known apart from its side.
+    online: Option<bool>,
 }
 
 struct Housing {
@@ -171,7 +182,7 @@ pub(crate) struct Support {
     /// Catalog index of ChronoWarp (post-click), if any.
     chrono_warp_idx: Option<usize>,
     /// Sorted distinct grants, reused across ticks in side and catalog order.
-    sync_granted: Vec<(u8, usize)>,
+    sync_granted: Vec<Grant>,
     /// General.AIMinorSuperReadyPercent (0..=1 millipercent as 0..=1000). Default 120.
     minor_super_ready_1000: u32,
     /// CombatDamage.IronCurtainDuration ticks for script fallback clocks.
@@ -181,6 +192,8 @@ pub(crate) struct Support {
 /// Public tactical clocks. A hidden ability never exposes its cooldown.
 pub struct TacticalClock<'a> {
     pub side: u8,
+    /// The mission house whose color the line takes.
+    pub house: Option<u32>,
     pub order: u64,
     pub weapon: Option<&'a str>,
     pub remaining: u32,
@@ -195,14 +208,18 @@ impl super::BattleSession {
                 && charge.remaining == support.full_total(side, idx)) {
                 return None;
             }
-            Some(TacticalClock { side, order: charge.order, weapon: Some(&def.key),
+            Some(TacticalClock { side, house: charge.house, order: charge.order, weapon: Some(&def.key),
                 remaining: charge.remaining })
         });
         let outages = std::iter::once((SIDE_PLAYER, self.factory.blackout_frames()))
             .chain(self.opponents.iter().map(|o| (o.side(), o.blackout_frames())))
             .filter(|&(_, remaining)| remaining > 0)
             .map(|(side, remaining)| TacticalClock {
-                side, order: u64::MAX, weapon: None, remaining,
+                side,
+                house: None,
+                order: u64::MAX,
+                weapon: None,
+                remaining,
             });
         powers.chain(outages)
     }
@@ -510,7 +527,13 @@ impl Support {
             if battle.is_controlled(unit.id) {
                 continue;
             }
-            self.sync_granted.extend(indices.iter().map(|&idx| (unit.side, idx)));
+            let house = battle.mission_house(unit.id);
+            let online = battle.mission_grid_online(unit.id);
+            self.sync_granted.extend(indices.iter().map(|&idx| Grant {
+                key: (unit.side, idx),
+                house,
+                online,
+            }));
             if let Some((idx, Some(limit))) = primary {
                 let key = (unit.side, idx);
                 let shell = self.housings.entry(unit.id).or_insert_with(|| Housing {
@@ -528,14 +551,30 @@ impl Support {
         std::mem::swap(&mut self.live_hosts, &mut self.completed_hosts);
         self.initialized = true;
         self.housings.retain(|_, shell| shell.present);
-        self.sync_granted.extend(self.gifts.keys().copied());
-        self.sync_granted.sort_unstable();
-        self.sync_granted.dedup();
+        self.sync_granted
+            .extend(self.gifts.keys().map(|&key| Grant {
+                key,
+                house: None,
+                online: None,
+            }));
+        // Houses of one side share the charge. It follows the first one with a
+        // building, or the first with power if some of them have none.
+        self.sync_granted.sort_unstable_by_key(|grant| {
+            let dark = grant.online == Some(false);
+            (grant.key, grant.house.is_none(), dark, grant.house)
+        });
+        self.sync_granted.dedup_by_key(|grant| grant.key);
         let granted = &self.sync_granted;
-        self.owned.retain(|key, _| granted.binary_search(key).is_ok());
+        self.owned
+            .retain(|key, _| granted.binary_search_by_key(key, |grant| grant.key).is_ok());
 
-        for &(side, idx) in granted {
-            let side_powered = powered(side);
+        for &Grant {
+            key: (side, idx),
+            house,
+            online,
+        } in granted
+        {
+            let side_powered = online.unwrap_or_else(|| powered(side));
             if idx >= self.catalog.len() {
                 continue;
             }
@@ -544,10 +583,14 @@ impl Support {
             let key = (side, idx);
             let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
             match self.owned.get_mut(&key) {
-                Some(charge) => apply_power(charge, is_powered, side_powered),
+                Some(charge) => {
+                    charge.house = house;
+                    apply_power(charge, is_powered, side_powered);
+                }
                 None => {
                     self.grant_order += 1;
                     let mut charge = Charge {
+                        house,
                         order: self.grant_order,
                         remaining: if gift_ready { 0 } else { total },
                         ready: gift_ready,
@@ -748,6 +791,7 @@ impl Support {
                 self.owned.insert(
                     key,
                     Charge {
+                        house: None,
                         order: self.grant_order,
                         remaining: if one_time { 0 } else { total },
                         ready: one_time,
@@ -2153,6 +2197,46 @@ mod tests {
         support.apply_charge_action(129, 1, 90, SIDE_PLAYER);
         assert_eq!(support.view().unwrap()[0].remaining, 901);
         assert!(support.view().unwrap()[0].ready);
+    }
+
+    #[test]
+    fn a_mission_house_without_power_holds_its_own_charge_only() {
+        let sections = para_sections("1", "yes");
+        let mut pads = vec![player_pad(1), foe(2)];
+        pads[0].side = SIDE_ENEMY;
+        let mut b = open_battle(pads);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(0), []);
+        b.assign_mission_house(1, 5);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        insert_meta(&mut meta, 3, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        let rules = Rules::new(&sections);
+        let mut next_id = 10;
+        let mut state = |b: &mut Battle, balance: i32| {
+            b.begin_house_grid();
+            b.add_house_power(5, balance);
+            // Another house of the same side has power to spare.
+            b.add_house_power(6, 500);
+            support.sync_grid(b, &meta, |_| true);
+            support.tick(b, &rules, &mut meta, &mut next_id);
+            let charge = &support.owned[&(SIDE_ENEMY, 0)];
+            (charge.house, charge.paused, charge.remaining)
+        };
+        assert_eq!(state(&mut b, 0), (Some(5), false, 899));
+        assert_eq!(state(&mut b, -1), (Some(5), true, 899));
+        assert_eq!(state(&mut b, -1), (Some(5), true, 899));
+        assert_eq!(state(&mut b, 100), (Some(5), false, 898));
+        // The charge goes on if the other house has such a building too.
+        assert!(b.reinforce(Unit {
+            side: SIDE_ENEMY,
+            x: 9,
+            ..player_pad(3)
+        }));
+        b.assign_mission_house(3, 6);
+        assert_eq!(state(&mut b, 100), (Some(5), false, 897));
+        assert_eq!(state(&mut b, -1), (Some(6), false, 896));
     }
 
     #[test]

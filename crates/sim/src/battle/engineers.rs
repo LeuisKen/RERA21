@@ -1,6 +1,7 @@
 //! Engineer capture / repair and spy infiltrate of buildings.
 //! Neutral capture sites require `special.capturable` and no garrison capacity (not shelters).
 //! Repair uses friendly (or neutral shelter) `Quarters::repairable` buildings below max HP.
+//! Engineers of a computer house repair those buildings without the `repairable` test.
 //! Infiltrate uses hostile `Quarters::spyable` buildings and spy `Quarters::infiltrate`.
 //! Approach picks one footprint-edge cell; ticks keep a valid edge Move (no map-wide search).
 //! Parent owns `Agent::engineer_target` / `special` / `quarters`, tick wiring, and defaults.
@@ -15,9 +16,22 @@ use super::{
 /// Matches the monotone cutoff in `next_step` so far legs stay cheap on large maps.
 const ATTACK_EDGE_BFS_RANGE: i32 = 8;
 
+/// Why an engineer walks to a building.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Errand {
+    /// An order from the player, a script or a hunt.
+    Ordered,
+    /// Guard walks up to a building without an order to claim it.
+    Guard,
+    /// The building changed hands on the way. The engineer walks on until its
+    /// next mission visit.
+    Lapsed,
+}
+
 #[derive(Clone, Copy)]
 enum EngineerMode {
-    Guard,
+    /// Nothing to do here. The engineer steps off the building and survives.
+    Decline,
     Capture,
     Repair,
     Infiltrate,
@@ -133,15 +147,9 @@ impl Battle {
             return Some((ti, EngineerMode::Infiltrate));
         }
         if self.computer_controlled(ui) {
-            let mode = if self.agents[ui].scan.guard_approach {
-                EngineerMode::Guard
-            } else {
-                EngineerMode::Capture
-            };
-            return (self.engineer_side_ok(ui, self.units[ui].side)
-                && self.engineer_can_claim(ui, ti)).then_some((ti, mode));
+            return self.computer_errand(ui, ti).map(|mode| (ti, mode));
         }
-        if self.agents[ui].scan.guard_approach || !self.capture_engineer_ok(ui) {
+        if self.agents[ui].scan.errand == Errand::Guard || !self.capture_engineer_ok(ui) {
             return None;
         }
         if self.repair_building_ok(ui, ti) {
@@ -151,6 +159,50 @@ impl Battle {
         } else {
             None
         }
+    }
+
+    /// A computer engineer looks at its business again at every mission visit
+    /// and when it arrives.
+    fn computer_errand(&self, ui: usize, ti: usize) -> Option<EngineerMode> {
+        if !self.engineer_side_ok(ui, self.units[ui].side) {
+            return None;
+        }
+        let a = &self.agents[ui];
+        let claim = |mode| self.engineer_can_claim(ui, ti).then_some(mode);
+        match a.scan.errand {
+            Errand::Guard => claim(EngineerMode::Decline),
+            Errand::Lapsed if self.tick >= a.ingress_visit => None,
+            _ if self.engineer_serves(ui, ti) => {
+                let damaged = self.units[ti].hp < self.unit_max_hp(ti);
+                Some(if damaged || self.is_bridge_hut(ti) {
+                    EngineerMode::Repair
+                } else {
+                    EngineerMode::Decline
+                })
+            }
+            _ => claim(EngineerMode::Capture),
+        }
+    }
+
+    /// Buildings that a computer engineer repairs instead of claiming: bridge
+    /// huts, those of its own house and of declared allies, and civilian
+    /// buildings that infantry can occupy.
+    fn engineer_serves(&self, ui: usize, ti: usize) -> bool {
+        let b = self.units[ti];
+        b.hp > 0
+            && b.kind == KIND_BASE
+            && !self.is_controlled(b.id)
+            && !self.building_up(ti)
+            && (self.is_bridge_hut(ti)
+                || self.declared_ally(ui, ti)
+                || self.passive_owner(ti) && self.is_shelter_unit(ti))
+    }
+
+    /// A script sends its engineers to any building where they have business,
+    /// even if nothing there needs repair yet.
+    pub(super) fn begin_script_errand(&mut self, ui: usize, ti: usize) -> bool {
+        (self.engineer_serves(ui, ti) || self.engineer_can_claim(ui, ti))
+            && self.begin_engineer_contact(ui, ti, true)
     }
 
     pub(super) fn engineer_visit_valid(&self, ui: usize, target: u32) -> bool {
@@ -201,7 +253,7 @@ impl Battle {
                 }
             }
             match mode {
-                EngineerMode::Guard => self.leave_guard_contact(ui, ti),
+                EngineerMode::Decline => self.step_off_building(ui, ti),
                 EngineerMode::Capture => self.apply_capture(ui, ti),
                 EngineerMode::Repair => self.apply_repair(ui, ti),
                 EngineerMode::Infiltrate => self.apply_infiltrate(ui, ti),
@@ -263,7 +315,7 @@ impl Battle {
         };
         self.clear_maneuver(ui);
         self.agents[ui].engineer_target = Some(target);
-        self.agents[ui].scan.guard_approach = false;
+        self.agents[ui].scan.errand = Errand::Ordered;
         self.begin_ingress(ui);
         self.agents[ui].retaliate = false;
         match approach {
@@ -294,18 +346,21 @@ impl Battle {
             a.ingress_visit = self.tick;
             self.visit_ingress(ui);
         } else {
-            a.scan.guard_approach = true;
+            a.scan.errand = Errand::Guard;
             a.ingress_visit = 0;
             a.maneuver = Maneuver::GuardMove;
         }
         true
     }
 
-    fn leave_guard_contact(&mut self, ui: usize, ti: usize) {
+    /// Leave a building that offers nothing to this infantryman.
+    pub(super) fn step_off_building(&mut self, ui: usize, ti: usize) {
         use super::infantry_scatter::Scatter;
         let Some(step) = self.undirected_scatter(ui, Some(ti)) else { return };
         self.agents[ui].engineer_target = None;
-        self.agents[ui].scan.guard_approach = false;
+        self.agents[ui].garrison_target = None;
+        self.agents[ui].ingress_visit = 0;
+        self.agents[ui].scan.errand = Errand::Ordered;
         match step {
             Scatter::Nearby(x, y) => {
                 let a = &mut self.agents[ui];
@@ -479,19 +534,23 @@ impl Battle {
         let eng_id = self.units[eng_ui].id;
         if self.is_bridge_hut(building_ui) {
             let hut = self.units[building_ui];
-            if !self.engineer_restore_span(hut.x, hut.y) {
+            let restored = self.engineer_restore_span(hut.x, hut.y);
+            // A computer engineer goes inside even if the span is intact.
+            if !restored && !self.computer_controlled(eng_ui) {
                 self.clear_capture_at(eng_ui);
                 return;
             }
             // Capture both cells before consuming the engineer. The alert
             // belongs to the engineer's house, the effect to the repair hut.
-            let engineer = self.units[eng_ui];
-            self.push_radar_event(
-                super::RadarEventKind::BridgeRepaired,
-                engineer.side,
-                (engineer.x, engineer.y),
-                (hut.x, hut.y),
-            );
+            if restored {
+                let engineer = self.units[eng_ui];
+                self.push_radar_event(
+                    super::RadarEventKind::BridgeRepaired,
+                    engineer.side,
+                    (engineer.x, engineer.y),
+                    (hut.x, hut.y),
+                );
+            }
         } else {
             self.units[building_ui].hp = self.unit_max_hp(building_ui);
             self.set_auto_repair(building_id, false);
@@ -801,7 +860,7 @@ impl Battle {
             return;
         }
         self.agents[ui].ingress_visit = 0;
-        self.agents[ui].scan.guard_approach = false;
+        self.agents[ui].scan.errand = Errand::Ordered;
         if let Some(ti) = self.agents[ui].engineer_target.take().and_then(|id| self.index_of(id)) {
             if self.on_shelter_footprint(ui, ti) {
                 self.eject_ingress_to_door(ui, ti);
@@ -851,15 +910,35 @@ impl Battle {
         }
 
         // Other engineers targeting this building lose the order (now friendly).
+        self.lapse_errands(building_id);
         let n = self.agents.len();
         let mut i = 0;
         while i < n {
             if self.agents[i].engineer_target == Some(building_id)
+                && self.agents[i].scan.errand != Errand::Lapsed
                 && self.declared_ally(i, building_ui)
             {
                 self.clear_capture_at(i);
             }
             i = i.saturating_add(1);
+        }
+    }
+
+    /// The building passed to a friend of these engineers. Those of the
+    /// computer notice at their next mission visit.
+    pub(super) fn lapse_errands(&mut self, building: u32) {
+        let Some(ti) = self.index_of(building) else {
+            return;
+        };
+        for i in 0..self.agents.len() {
+            if self.agents[i].engineer_target == Some(building)
+                && self.agents[i].special.engineer
+                && self.agents[i].scan.errand == Errand::Ordered
+                && self.computer_controlled(i)
+                && self.declared_ally(i, ti)
+            {
+                self.agents[i].scan.errand = Errand::Lapsed;
+            }
         }
     }
 }
@@ -967,7 +1046,7 @@ mod tests {
         let start = b.surface_position(1).unwrap().0;
         b.tick();
         assert_eq!(b.agents[0].engineer_target, Some(2));
-        assert!(b.agents[0].scan.guard_approach);
+        assert_eq!(b.agents[0].scan.errand, Errand::Guard);
         assert_eq!(b.agents[0].ingress_visit, 0);
         assert_eq!(b.surface_position(1).unwrap().0, start);
         let arrival = b.agents[0].motion.walk_arrival;
@@ -975,7 +1054,7 @@ mod tests {
         assert_ne!(b.surface_position(1).unwrap().0, start);
         for _ in b.tick..arrival { b.tick(); }
         assert_eq!(b.agents[0].engineer_target, None);
-        assert!(!b.agents[0].scan.guard_approach);
+        assert_eq!(b.agents[0].scan.errand, Errand::Ordered);
         assert!(!b.on_shelter_footprint(0, 1));
         assert_eq!(b.mission_house(2), Some(10));
         assert_eq!(b.units[1].hp, hp);
@@ -1010,7 +1089,7 @@ mod tests {
         b.tick();
         assert_eq!(b.agents[0].motion.walk_arrival, arrival);
         assert!((14..=16).contains(&(b.agents[0].ingress_visit - b.tick)));
-        assert!(!b.agents[0].scan.guard_approach);
+        assert_eq!(b.agents[0].scan.errand, Errand::Ordered);
         assert_eq!(b.agents[0].engineer_target, Some(2));
         assert_eq!(b.mission_house(2), Some(10));
         for _ in b.tick..arrival { b.tick(); }
@@ -1030,8 +1109,123 @@ mod tests {
         b.tick();
         assert_eq!(b.agents[0].ingress_visit, due);
         assert_eq!(b.agents[0].engineer_target, Some(2));
-        assert!(!b.agents[0].scan.guard_approach);
+        assert_eq!(b.agents[0].scan.errand, Errand::Ordered);
         assert!(!b.agents[0].hunting);
+    }
+
+    /// What is left of a scripted engineer and of the building it was sent to.
+    fn scripted_visit(prepare: impl Fn(&mut Battle)) -> (bool, i32, Option<u32>) {
+        let mut b = guarded_engineer(9);
+        b.units[1].hp = 300;
+        prepare(&mut b);
+        for _ in 0..400 {
+            b.script_engage_structure(SIDE_ENEMY, &[1], 2);
+            b.tick();
+        }
+        let building = b.units[b.index_of(2).unwrap()];
+        (b.index_of(1).is_some(), building.hp, b.mission_house(2))
+    }
+
+    #[test]
+    fn scripted_engineers_repair_friendly_and_civilian_buildings() {
+        let full = 750;
+        let own = |b: &mut Battle| {
+            b.units[1].side = SIDE_ENEMY;
+            b.assign_mission_house(2, 20);
+        };
+        let civilian = |b: &mut Battle| {
+            b.units[1].side = SIDE_NEUTRAL;
+            b.assign_mission_house(2, 30);
+            assert!(b.configure_quarters(
+                2,
+                crate::battle::Quarters {
+                    capacity: 5,
+                    ..Default::default()
+                }
+            ));
+        };
+        // No building here is marked as repairable.
+        assert_eq!(scripted_visit(own), (false, full, Some(20)));
+        assert_eq!(
+            scripted_visit(|b| b.set_house_alliance(20, 10, true)),
+            (false, full, Some(10))
+        );
+        assert_eq!(scripted_visit(civilian), (false, full, Some(30)));
+        // A civilian building without room for infantry is claimed.
+        assert_eq!(
+            scripted_visit(|b| {
+                civilian(b);
+                b.configure_quarters(2, Default::default());
+            }),
+            (false, 300, Some(20))
+        );
+        // The engineer leaves again if nothing is damaged.
+        assert_eq!(
+            scripted_visit(|b| {
+                own(b);
+                b.units[1].hp = full;
+            }),
+            (true, full, Some(20))
+        );
+        // It stays away from a hostile building that nobody can claim.
+        assert_eq!(
+            scripted_visit(|b| b.agents[1].special.capturable = false),
+            (true, 300, Some(10))
+        );
+    }
+
+    #[test]
+    fn an_engineer_waits_beside_an_intact_building_until_it_is_damaged() {
+        let mut b = guarded_engineer(9);
+        b.units[1].side = SIDE_ENEMY;
+        b.assign_mission_house(2, 20);
+        let mut visits = 0;
+        let mut inside = false;
+        assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
+        assert!(b.recruit_mission(1, false) == Some(crate::battle::RecruitMission::Capture));
+        for _ in 0..600 {
+            assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
+            b.tick();
+            let now = b.on_shelter_footprint(0, 1);
+            visits += u32::from(now && !inside);
+            inside = now;
+        }
+        assert!(visits > 1 && b.index_of(1).is_some());
+        b.units[1].hp = 749;
+        for _ in 0..200 {
+            b.script_engage_structure(SIDE_ENEMY, &[1], 2);
+            b.tick();
+        }
+        assert_eq!((b.index_of(1), b.units[0].hp), (None, 750));
+    }
+
+    #[test]
+    fn a_second_engineer_walks_on_until_its_next_visit_after_a_capture() {
+        for (due, repaired) in [(100, true), (2, false)] {
+            let mut b = guarded_engineer(8);
+            b.units[1].hp = 300;
+            assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
+            b.agents[0].ingress_visit = b.tick + due;
+            // Another engineer of the same house claims the building.
+            let mut rival = b.units[0];
+            rival.id = 9;
+            assert!(b.reinforce(rival));
+            mark_engineer(&mut b, 9);
+            b.assign_mission_house(9, 20);
+            let (first, second) = (b.index_of(1).unwrap(), b.index_of(9).unwrap());
+            let site = b.index_of(2).unwrap();
+            b.apply_capture(second, site);
+            assert_eq!(b.mission_house(2), Some(20));
+            assert_eq!(b.agents[first].scan.errand, Errand::Lapsed);
+            for _ in 0..99 {
+                b.tick();
+            }
+            let hp = b.units[b.index_of(2).unwrap()].hp;
+            assert_eq!((b.index_of(1).is_none(), hp == 750), (repaired, repaired));
+            if let Some(i) = b.index_of(1) {
+                assert_eq!(b.agents[i].engineer_target, None);
+            }
+        }
     }
 
     #[test]
@@ -1122,6 +1316,48 @@ mod tests {
         assert!(b.field_bridge_pieces().iter().all(|p| p.hp == 1573));
         for y in 2..=4 {
             assert!(b.terrain_grid().unwrap().get(5, y).unwrap().bridge_land.is_some());
+        }
+    }
+
+    #[test]
+    fn a_scripted_engineer_is_used_up_at_the_hut_of_an_intact_bridge() {
+        use crate::map::terrain::Grid;
+        for broken in [true, false] {
+            let mut b = Battle::new(
+                9,
+                7,
+                vec![
+                    u(1, SIDE_ENEMY, KIND_INFANTRY, 0, 3),
+                    u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3),
+                    u(3, SIDE_ENEMY, KIND_BASE, 8, 6),
+                ],
+                open_map(9, 7),
+            );
+            b.set_campaign(true);
+            b.configure_mission_houses(Some(10), []);
+            b.assign_mission_house(1, 20);
+            mark_engineer(&mut b, 1);
+            b.configure_quarters(
+                2,
+                crate::battle::Quarters {
+                    bridge_repair_hut: true,
+                    ..Default::default()
+                },
+            );
+            let mut grid = Grid::default();
+            grid.resize(9, 7);
+            assert!(b.bind_terrain(grid));
+            b.field_seed_bridges(&[(4, 3, 94, 1), (5, 3, 74, 1), (6, 3, 92, 1)], 1337);
+            if broken {
+                assert!(b.field_destroy_bridge_at(5, 3));
+            }
+            assert!(b.script_engage_structure(SIDE_ENEMY, &[1], 2));
+            for _ in 0..60 {
+                b.tick();
+            }
+            assert_eq!(b.index_of(1), None);
+            assert!(!b.field_bridge_repairable(2, 3));
+            assert_eq!(b.drain_radar_pulses().len(), usize::from(broken));
         }
     }
 

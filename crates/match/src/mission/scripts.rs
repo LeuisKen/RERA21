@@ -986,6 +986,42 @@ impl Teams {
         self.scratch_ids.clear();
     }
 
+    /// Begin a line that sends the team at a building. Returns whether one was
+    /// found, or `None` when the team is over because nobody is left.
+    fn start_building_line(
+        &mut self,
+        group_id: u32,
+        action: Action,
+        battle: &Battle,
+        side: u8,
+        ordinals: &HashMap<u32, usize>,
+    ) -> Option<bool> {
+        let manned = self.load_members(group_id);
+        let g = self.groups.get_mut(&group_id)?;
+        if !manned {
+            g.done = true;
+            return None;
+        }
+        let target = objectives::choose(
+            battle,
+            side,
+            &self.scratch_members,
+            action.kind,
+            action.param,
+            &self.waypoints,
+            ordinals,
+        )
+        .and_then(|(id, _, _)| Some((id, battle.structure_holder(id)?)));
+        if let Some((target, holder)) = target {
+            g.phase = Phase::Engaging {
+                target,
+                holder,
+                rest: 0,
+            };
+        }
+        Some(target.is_some())
+    }
+
     /// Fill `scratch_members` from the group; returns false when missing / done / empty.
     fn load_members(&mut self, group_id: u32) -> bool {
         self.scratch_members.clear();
@@ -1672,19 +1708,22 @@ impl Teams {
                 true
             }
             ACT_ATTACK_WAYPOINT => {
-                let members = &self.groups[&group_id].members;
-                let target = u32::try_from(action.param)
-                    .ok()
-                    .and_then(|wp| self.waypoints.get(&wp))
-                    .and_then(|&(x, y)| battle.script_waypoint_target(side, members, x, y));
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Attacking {
-                        target,
-                        waited: 0,
-                        issued: false,
-                    };
+                let named = self.start_building_line(group_id, action, battle, side, ordinals);
+                if named == Some(false) {
+                    let members = &self.groups[&group_id].members;
+                    let target = u32::try_from(action.param)
+                        .ok()
+                        .and_then(|wp| self.waypoints.get(&wp))
+                        .and_then(|&(x, y)| battle.script_waypoint_target(side, members, x, y));
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.phase = Phase::Attacking {
+                            target,
+                            waited: 0,
+                            issued: false,
+                        };
+                    }
                 }
-                true
+                named.is_some()
             }
             ACT_ASSIGN_MISSION => {
                 // Terminal mission line: enter Assigning and never skip ahead.
@@ -1857,38 +1896,19 @@ impl Teams {
                 true
             }
             ACT_ATTACK_ENEMY_BUILDING | ACT_ATTACK_BUILDING_WP => {
-                if !self.load_members(group_id) {
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.done = true;
-                    }
-                    return false;
-                }
-                let members = std::mem::take(&mut self.scratch_members);
-                let target = objectives::choose(
-                    battle,
-                    side,
-                    &members,
-                    action.kind,
-                    action.param,
-                    &self.waypoints,
-                    ordinals,
-                )
-                .and_then(|(id, _, _)| Some((id, battle.structure_holder(id)?)));
-                self.scratch_members = members;
-                if let Some(g) = self.groups.get_mut(&group_id) {
+                match self.start_building_line(group_id, action, battle, side, ordinals) {
+                    Some(true) => true,
                     // A line without a target still takes its visit.
-                    g.phase = match target {
-                        Some((target, holder)) => Phase::Engaging {
-                            target,
-                            holder,
-                            rest: 0,
-                        },
-                        None => Phase::JumpPending {
-                            index: index.saturating_add(1),
-                        },
-                    };
+                    Some(false) => {
+                        if let Some(g) = self.groups.get_mut(&group_id) {
+                            g.phase = Phase::JumpPending {
+                                index: index.saturating_add(1),
+                            };
+                        }
+                        false
+                    }
+                    None => false,
                 }
-                target.is_some()
             }
             ACT_FOLLOW_FRIENDLIES | ACT_SCOUT => {
                 // Per-member destinations (native Follow/Scout MoveTask per unit).
@@ -2509,8 +2529,8 @@ impl Teams {
     /// emptied instance releases TeamType.Max.
     ///
     /// TODO(compat): YR Ready/warp/playfield gates, morph/deploy-before-enter, and exact
-    /// native height in rescue coords are not modelled; House re-check at embark stays
-    /// side-based inside the sim (owner_by_unit equality is enforced here at issue time).
+    /// native height in rescue coords are not modelled; the house is checked when the
+    /// order is given and at the door only the side.
     fn apply_enter_nearest(
         &mut self,
         group_id: u32,
@@ -2538,8 +2558,8 @@ impl Teams {
             if !alive || battle.is_carried(uid) {
                 continue;
             }
-            match find_nearest_occupiable(battle, fx, uid) {
-                Some(target) if battle.script_garrison(uid, target) => {
+            match find_nearest_occupiable(battle, uid) {
+                Some(target) if battle.script_enter_shelter(uid, target) => {
                     self.scratch_ids.push(uid);
                 }
                 _ => {
@@ -2823,7 +2843,7 @@ impl Teams {
 }
 
 /// Pick the nearest admissible shelter for script 64. One roster pass; scalar best only.
-fn find_nearest_occupiable(battle: &Battle, fx: &ScriptFx<'_>, unit_id: u32) -> Option<u32> {
+fn find_nearest_occupiable(battle: &Battle, unit_id: u32) -> Option<u32> {
     let units = battle.units();
     let ui = units.binary_search_by_key(&unit_id, |u| u.id).ok()?;
     if units[ui].hp <= 0 {
@@ -2836,10 +2856,7 @@ fn find_nearest_occupiable(battle: &Battle, fx: &ScriptFx<'_>, unit_id: u32) -> 
         if b.hp <= 0 || b.kind != KIND_BASE || b.id == unit_id {
             continue;
         }
-        if !script_building_owner_ok(battle, fx, unit_id, b.id, b.side) {
-            continue;
-        }
-        if !battle.script_garrison_ok(unit_id, b.id) {
+        if !battle.script_shelter_open(unit_id, b.id) {
             continue;
         }
         let dist = native_team_distance(origin, rescue_center(battle, b));
@@ -2853,51 +2870,6 @@ fn find_nearest_occupiable(battle: &Battle, fx: &ScriptFx<'_>, unit_id: u32) -> 
         }
     }
     best_id
-}
-
-/// Same owner via `owner_by_unit`, or neutral/passive building. Never guess unknown owners.
-fn script_building_owner_ok(
-    battle: &Battle,
-    fx: &ScriptFx<'_>,
-    unit_id: u32,
-    building_id: u32,
-    building_side: u8,
-) -> bool {
-    if building_side == SIDE_NEUTRAL {
-        return first_cargo_owner_ok(battle, fx, unit_id, building_id);
-    }
-    let (Some(u_own), Some(b_own)) = (
-        fx.owner_by_unit.get(&unit_id).copied(),
-        fx.owner_by_unit.get(&building_id).copied(),
-    ) else {
-        return false;
-    };
-    if u_own != b_own {
-        return false;
-    }
-    first_cargo_owner_ok(battle, fx, unit_id, building_id)
-}
-
-fn first_cargo_owner_ok(
-    battle: &Battle,
-    fx: &ScriptFx<'_>,
-    unit_id: u32,
-    building_id: u32,
-) -> bool {
-    let Some((_, pass)) = battle
-        .passengers()
-        .find(|(c, u)| *c == building_id && u.hp > 0)
-    else {
-        return true;
-    };
-    match (
-        fx.owner_by_unit.get(&unit_id).copied(),
-        fx.owner_by_unit.get(&pass.id).copied(),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        // Occupied shelter without known House identities: do not guess.
-        _ => false,
-    }
 }
 
 /// Foundation / cell center in leptons: `x*256 + w*128` (Building center offset +
@@ -5246,6 +5218,69 @@ mod tests {
     }
 
     #[test]
+    fn an_attack_waypoint_on_a_building_names_that_building() {
+        use rera21_sim::battle::Special;
+        for engineers in [false, true] {
+            let mut teams = Teams::new(&sections(&[
+                ("Waypoints", &[("0", "4004")]),
+                ("ScriptTypes", &[("0", "sc")]),
+                ("sc", &[("0", "1,0"), ("1", "39,2")]),
+                ("TeamTypes", &[("0", "tm")]),
+                ("tm", &[("Script", "sc")]),
+            ]));
+            let group = teams.start("tm", SIDE_ENEMY);
+            let (_, _, mut battle) = named_building(SIDE_ENEMY, KIND_INFANTRY, 2);
+            for id in 1..=2 {
+                teams.attach(group, id);
+                battle.assign_mission_house(id, 5);
+                if engineers {
+                    let engineer = Special {
+                        engineer: true,
+                        ..Special::default()
+                    };
+                    assert!(battle.configure_special(id, engineer));
+                } else {
+                    assert!(battle.configure_quarters(id, quarters_occupier()));
+                }
+            }
+            battle.scenario_damage(4, 4, 100);
+            let hp = |b: &Battle| b.units().iter().find(|u| u.id == 10).map_or(0, |u| u.hp);
+            let hurt = hp(&battle);
+            let mut locals = HashMap::new();
+            for _ in 0..200 {
+                step_named(&mut teams, &mut battle, &mut locals);
+            }
+            let seated = battle.passengers().filter(|p| p.0 == 10).count();
+            assert_eq!(seated, if engineers { 0 } else { 2 });
+            assert_eq!(hp(&battle) > hurt, engineers);
+            // Repairing it changes no owner, so the line stays with the second engineer.
+            assert_eq!(locals.get(&2), (!engineers).then_some(&true));
+        }
+    }
+
+    #[test]
+    fn members_without_a_seat_walk_up_to_the_building_and_do_not_attack_it() {
+        // Two seats for four members.
+        let (mut teams, _, mut battle) = named_building(SIDE_ENEMY, KIND_INFANTRY, 4);
+        for id in 1..=4 {
+            battle.assign_mission_house(id, 5);
+            assert!(battle.configure_quarters(id, quarters_occupier()));
+        }
+        let hp = |b: &Battle| b.units().iter().find(|u| u.id == 10).map(|u| u.hp);
+        let full = hp(&battle);
+        let mut locals = HashMap::new();
+        step_named(&mut teams, &mut battle, &mut locals);
+        assert!((1..=4).all(|id| battle.garrison_target_of(id) == Some(10)));
+        for _ in 0..200 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert_eq!(battle.passengers().filter(|p| p.0 == 10).count(), 2);
+        assert_eq!(battle.units().iter().filter(|u| u.id <= 4).count(), 2);
+        assert!((1..=4).all(|id| battle.garrison_target_of(id).is_none()));
+        assert_eq!(hp(&battle), full);
+    }
+
+    #[test]
     fn an_interrupted_member_goes_back_to_the_named_building() {
         let (mut teams, _, mut battle) = named_building(SIDE_ALLY, KIND_INFANTRY, 1);
         battle.assign_mission_house(1, 7);
@@ -5338,6 +5373,8 @@ mod tests {
             }
         }
         assert_eq!((line_ended_at, seated(&battle)), (Some(1), 2));
+        // The building now belongs to the house of its guests.
+        assert_eq!(battle.mission_house(10), Some(5));
     }
 
     #[test]
@@ -5446,8 +5483,8 @@ mod tests {
         teams.attach(group, 1);
 
         let mut owner_by_unit = HashMap::new();
-        owner_by_unit.insert(1, 0); // House A
-        owner_by_unit.insert(20, 1); // House B — same side, different House
+        battle.assign_mission_house(1, 0); // House A
+        battle.assign_mission_house(20, 1); // House B — same side, different House
         let empty_by_id = HashMap::new();
         let empty_pop = HashMap::new();
         let empty_keys = HashSet::new();
@@ -5722,17 +5759,12 @@ mod tests {
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
-        // Capacity 1: first successful member detaches; others remain for wait.
-        let entered =
-            battle.garrison_target_of(1).is_some() || battle.garrison_target_of(2).is_some();
-        assert!(entered);
-        assert!(
-            battle.garrison_target_of(1).is_some() ^ battle.garrison_target_of(2).is_some(),
-            "only one seat"
-        );
+        // Both occupiers go for the only seat and leave the team. The tank stays.
+        assert_eq!(battle.garrison_target_of(1), Some(10));
+        assert_eq!(battle.garrison_target_of(2), Some(10));
         assert!(battle.garrison_target_of(3).is_none());
         assert!(teams.busy(3));
-        assert!(!teams.busy(1) || !teams.busy(2));
+        assert!(!teams.busy(1) && !teams.busy(2));
 
         battle.tick();
         {

@@ -10,7 +10,7 @@ mod flight;
 mod house_ramp;
 mod infantry_fire;
 mod vehicle_sheet;
-use house_ramp::Paint;
+use house_ramp::{HousePaint, Paint};
 pub(crate) use house_ramp::{Owner, SeatPalette, message_rgb};
 mod mining;
 mod incline;
@@ -352,7 +352,7 @@ pub struct Art {
     deployments: HashMap<String, Rc<flight::Deployment>>,
     voxel_pages: Option<VoxelPages>,
     house_palettes: Vec<Palette>,
-    campaign_paints: Vec<Option<Paint>>,
+    campaign_paints: Vec<Option<HousePaint>>,
     /// Mission paint and emitted light for previews without a unit id.
     local_house: Option<house_ramp::LocalHouse>,
     /// Pulsed combat beams for the active battle (isolated per `Art`).

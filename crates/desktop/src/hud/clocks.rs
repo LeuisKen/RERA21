@@ -24,6 +24,7 @@ pub(super) struct Panel {
 
 struct Row {
     id: (u64, u8),
+    house: Option<u32>,
     label: String,
     ink: [u8; 4],
     digits: String,
@@ -38,6 +39,7 @@ impl Row {
         label.push_str("  ");
         Self {
             id,
+            house: None,
             label,
             ink,
             digits: String::with_capacity(8),
@@ -76,7 +78,7 @@ impl Panel {
         &mut self,
         times: impl Iterator<Item = TacticalClock<'a>>,
         now: Instant,
-        ink: impl Fn(u8) -> [u8; 4],
+        ink: impl Fn(u8, Option<u32>) -> [u8; 4],
         label: impl Fn(Option<&str>) -> String,
     ) {
         for row in &mut self.rows {
@@ -88,11 +90,19 @@ impl Panel {
                 .rows
                 .binary_search_by_key(&id, |r| r.id)
                 .unwrap_or_else(|index| {
-                    self.rows
-                        .insert(index, Row::new(id, label(clock.weapon), ink(id.1), now));
+                    let title = label(clock.weapon);
+                    let ink = ink(clock.side, clock.house);
+                    let mut row = Row::new(id, title, ink, now);
+                    row.house = clock.house;
+                    self.rows.insert(index, row);
                     index
                 });
-            self.rows[index].update(clock.remaining / 15, now);
+            let row = &mut self.rows[index];
+            if row.house != clock.house {
+                row.house = clock.house;
+                row.ink = ink(clock.side, clock.house);
+            }
+            row.update(clock.remaining / 15, now);
         }
         self.rows.retain(|r| r.present);
     }
@@ -137,9 +147,12 @@ impl Hud {
         mission: Option<&MissionStatus>,
     ) {
         let now = self.ui_now();
-        let ink = |side| {
+        let ink = |side, house: Option<u32>| {
             owners
-                .and_then(|(_, art)| art.seat_text(side))
+                .and_then(|(_, art)| {
+                    let house = house.and_then(|slot| art.house_text(slot));
+                    house.or_else(|| art.seat_text(side))
+                })
                 .map(|[r, g, b]| [r, g, b, 255])
                 .unwrap_or_else(|| {
                     radar::seat_rgba(
@@ -151,9 +164,12 @@ impl Hud {
                 })
         };
         let mut timers = std::mem::take(&mut self.tactical_timers);
-        timers.sync_mission(mission, now, ink, |key| {
-            self.panel_text(&key.to_ascii_lowercase(), key).to_owned()
-        });
+        timers.sync_mission(
+            mission,
+            now,
+            |side| ink(side, None),
+            |key| self.panel_text(&key.to_ascii_lowercase(), key).to_owned(),
+        );
         let assets = self.assets.as_ref();
         if let (Some((session, _)), Some(assets)) = (owners, assets) {
             timers.sync(session.tactical_clocks(), now, ink, |weapon| match weapon {
@@ -208,6 +224,7 @@ mod tests {
         let mut panel = Panel::default();
         let clock = |order, remaining| TacticalClock {
             side: 1,
+            house: None,
             order,
             remaining,
             weapon: Some("test"),
@@ -215,7 +232,7 @@ mod tests {
         panel.sync(
             [clock(7, 14), clock(4, 15 * 3601)].into_iter(),
             now,
-            |_| [0; 4],
+            |_, _| [0; 4],
             |_| "title".into(),
         );
         assert_eq!(panel.rows[0].digits, "1:00:01");
@@ -224,7 +241,7 @@ mod tests {
         panel.sync(
             [clock(7, 0)].into_iter(),
             now + Duration::from_secs(1),
-            |_| [0; 4],
+            |_, _| [0; 4],
             |_| panic!(),
         );
         assert_eq!(panel.rows.len(), 1);
@@ -233,10 +250,37 @@ mod tests {
         panel.sync(
             [clock(7, 30)].into_iter(),
             now + Duration::from_secs(2),
-            |_| [0; 4],
+            |_, _| [0; 4],
             |_| panic!(),
         );
         assert_eq!(panel.rows[0].digits, "00:02");
+    }
+    #[test]
+    fn a_line_takes_the_color_of_the_house_that_owns_the_power() {
+        let now = Instant::now();
+        let mut panel = Panel::default();
+        let clock = |side, house, order| TacticalClock {
+            side,
+            house,
+            order,
+            remaining: 900,
+            weapon: Some("test"),
+        };
+        let ink = |side: u8, house: Option<u32>| [side, house.map_or(0, |h| h as u8), 0, 255];
+        let lines = [
+            clock(1, Some(7), 1),
+            clock(1, Some(9), 2),
+            clock(4, None, 3),
+        ];
+        panel.sync(lines.into_iter(), now, ink, |_| "title".into());
+        let inks = |p: &Panel| p.rows.iter().map(|r| r.ink).collect::<Vec<_>>();
+        assert_eq!(
+            inks(&panel),
+            [[1, 7, 0, 255], [1, 9, 0, 255], [4, 0, 0, 255]]
+        );
+        // A building that changes hands within its side hands over the line.
+        panel.sync([clock(1, Some(9), 1)].into_iter(), now, ink, |_| panic!());
+        assert_eq!(inks(&panel), [[1, 9, 0, 255]]);
     }
     #[test]
     fn the_mission_line_is_steady_at_zero_and_leaves_when_the_countdown_stops() {

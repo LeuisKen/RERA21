@@ -1,6 +1,7 @@
 //! Passive target searches, guard mission visits, and weapon readiness use
 //! separate simulation clocks. None of these timers rate-limit player orders.
 use super::super::{Battle, KIND_BASE, Order, chebyshev};
+use super::super::engineers::Errand;
 use super::super::jumpjet::FlightContact;
 use crate::time::scenario::ScenarioRng;
 
@@ -63,8 +64,8 @@ pub(in crate::battle) struct PassiveScan {
     pub(in crate::battle) firing_at_id: u32,
     /// Bound only for an ordinary ground infantry firing action.
     pub(in crate::battle) discharge_slot: Option<u8>,
-    /// An engineer may approach a building on Guard without a Capture order.
-    pub(in crate::battle) guard_approach: bool,
+    /// Why an engineer with a building to visit is walking there.
+    pub(in crate::battle) errand: Errand,
     /// The current action stage already had its eligibility check this tick.
     pub(in crate::battle) visited_release: bool,
 }
@@ -83,7 +84,7 @@ impl PassiveScan {
             fire_at: 0,
             firing_at_id: 0,
             discharge_slot: None,
-            guard_approach: false,
+            errand: Errand::Ordered,
             visited_release: false,
         }
     }
@@ -168,7 +169,7 @@ impl Battle {
             state.word(scan.fire_at);
             state.word(scan.firing_at_id);
             state.optional(scan.discharge_slot.map(u32::from));
-            state.word(u32::from(scan.guard_approach));
+            state.word(scan.errand as u32);
             if let Some(g) = a.ground_guard {
                 state.word(1);
                 state.word(g.rate);
@@ -855,7 +856,7 @@ impl Battle {
         use super::super::maneuvers::Maneuver;
         let a = &self.agents[ui];
         let hunt = a.hunting;
-        let promoting = hunt && a.engineer_target.is_some() && a.scan.guard_approach;
+        let promoting = hunt && a.engineer_target.is_some() && a.scan.errand == Errand::Guard;
         if a.sleeping || a.garrison_target.is_some() || (a.engineer_target.is_some() && !promoting)
             || !(promoting || matches!(a.order, Order::Idle | Order::Guard { .. })
                 || a.maneuver == Maneuver::GuardMove) {

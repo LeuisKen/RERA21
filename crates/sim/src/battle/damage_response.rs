@@ -4,7 +4,7 @@
 
 use super::{
     Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::AbilityBits,
-    infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
+    engineers::Errand, infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
 impl Battle {
@@ -50,7 +50,7 @@ impl Battle {
             && !a.sleeping
             && !a.hunting
             && (if a.engineer_target.is_some() {
-                a.scan.guard_approach
+                a.scan.errand == Errand::Guard
             } else {
                 matches!(a.order, Order::Idle | Order::Guard { .. })
                     && matches!(a.maneuver, Maneuver::None | Maneuver::Hold)

@@ -3759,7 +3759,7 @@ mod tests {
     }
 
     #[test]
-    fn countdown_changes_restart_it_and_a_new_one_is_unnamed() {
+    fn changing_a_stopped_countdown_sets_it_going_again() {
         let mut c = Countdown::default();
         assert!(!c.expired(9));
         c.run(10, 0, 5);

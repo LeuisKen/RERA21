@@ -184,6 +184,12 @@ impl Battle {
         }
     }
 
+    /// Whether the mission house that owns `id` covers its power drain. `None`
+    /// outside missions and for the player, whose production keeps the balance.
+    pub fn mission_grid_online(&self, id: u32) -> Option<bool> {
+        self.house_powered(self.index_of(id)?)
+    }
+
     pub(super) fn house_powered(&self, ui: usize) -> Option<bool> {
         let rows = &self.control.house_balance;
         if rows.is_empty() {

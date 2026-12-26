@@ -108,6 +108,8 @@ pub struct Quarters {
     pub map_garrison: bool,
     /// Side recorded when an empty shelter was first claimed (`CLAIM_UNSET` if none).
     pub claim_side: u8,
+    /// Mission house bound to the building at that moment, with its side.
+    pub claim_house: Option<(u32, u8)>,
     /// Earliest tick for a pending evacuation, including blocked-door retries.
     pub evac_at: Option<u32>,
     /// A pending sale closes the door independently of construction policy.
@@ -168,6 +170,7 @@ impl Default for Quarters {
             ballistics: Ballistics::default(),
             map_garrison: false,
             claim_side: CLAIM_UNSET,
+            claim_house: None,
             evac_at: None,
             sale_pending: false,
             repairable: false,
@@ -220,6 +223,7 @@ impl Battle {
             }
             if old.claim_side != CLAIM_UNSET {
                 quarters.claim_side = old.claim_side;
+                quarters.claim_house = old.claim_house;
             }
             quarters.sale_pending = old.sale_pending;
             if old.evac_at.is_some() {
@@ -458,7 +462,8 @@ impl Battle {
         }
     }
 
-    /// Script-issued approaches can belong to a non-player house.
+    /// Script-issued approaches can belong to a non-player house. Infantry of
+    /// the computer walks up to a full building and turns away at the door.
     /// TODO(compat): exact house identity is checked only at script issue.
     pub(super) fn pending_shelter(&self, ui: usize, target: u32) -> Option<usize> {
         let ti = self.index_of(target)?;
@@ -466,7 +471,7 @@ impl Battle {
         let capacity = u32::from(self.agents[ti].quarters.as_ref()?.capacity);
         (self.script_occupant_ok(ui) && self.shelter_structure_ok(ti)
             && self.shelter_side_permits(ti, side) && self.shelter_accepts_side(target, side)
-            && self.shelter_cargo_count(target) < capacity)
+            && (self.computer_controlled(ui) || self.shelter_cargo_count(target) < capacity))
             .then_some(ti)
     }
 
@@ -483,6 +488,13 @@ impl Battle {
             return true;
         }
         !self.shelter_seat_free(ui, ti)
+    }
+
+    fn shelter_full(&self, ti: usize) -> bool {
+        self.agents[ti]
+            .quarters
+            .as_ref()
+            .is_none_or(|q| self.shelter_cargo_count(self.units[ti].id) >= u32::from(q.capacity))
     }
 
     fn shelter_seat_free(&self, ui: usize, ti: usize) -> bool {
@@ -551,6 +563,11 @@ impl Battle {
                 ui += 1;
                 continue;
             }
+            if self.shelter_full(ti) {
+                self.step_off_building(ui, ti);
+                ui += 1;
+                continue;
+            }
             if !inside && self.building_uses_ingress(ui) {
                 // Adjacent with bound motion: finish edge stride, then walk inside.
                 let (cx, cy) = self.entry_goal(ti);
@@ -584,17 +601,22 @@ impl Battle {
             let transfers = prior_side != occ_side && !self.same_owner(ui, ti);
             // Real garrison embark (not Full preload) — Enter once per occupant.
             let arriving = self.units[ui];
+            let guest_house = self.controlling_house(ui);
             self.embark_at(ui, 1, target, true);
             // Roster shrank at `ui`; re-resolve building by id.
             if let Some(bi) = self.index_of(target) {
                 if was_empty {
+                    let prior_house = self.agents[bi].house;
                     if let Some(q) = self.agents[bi].quarters.as_mut() {
                         if q.claim_side == CLAIM_UNSET {
                             q.claim_side = prior_side;
+                            q.claim_house = prior_house;
                         }
                     }
                     if transfers {
                         self.assign_side(bi, occ_side);
+                        self.agents[bi].house = guest_house.map(|slot| (slot, occ_side));
+                        self.lapse_errands(target);
                     }
                     self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
                         tick: self.tick, building: target, side: occ_side, entering: true,
@@ -985,6 +1007,31 @@ impl Battle {
 
     /// Single-unit script admission (any combatant side). No House map here.
     pub(super) fn script_garrison_admission(&self, id: u32, target: u32) -> Option<u32> {
+        let free = self.script_seats_free(id, target)?;
+        (self.shelter_reserved_excluding(target, &[id]) < free).then_some(id)
+    }
+
+    /// Whether a team may send this infantryman inside: into a civilian building
+    /// or one of its own house, while a seat is free. Who comes too late finds
+    /// out at the door.
+    pub fn script_shelter_open(&self, id: u32, target: u32) -> bool {
+        let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
+            return false;
+        };
+        (self.same_owner(ui, ti) || self.passive_owner(ti))
+            && self.script_seats_free(id, target).is_some()
+    }
+
+    /// Send a member of a team inside. One that is already on its way walks on.
+    pub fn script_enter_shelter(&mut self, id: u32, target: u32) -> bool {
+        self.garrison_target_of(id) == Some(target)
+            || (self.script_shelter_open(id, target)
+                && self.commit_garrison_batch(&[id], target, true))
+    }
+
+    /// Seats without an occupant, for an infantryman that may take one. Those
+    /// on their way do not count.
+    fn script_seats_free(&self, id: u32, target: u32) -> Option<u32> {
         if self.winner.is_some() {
             return None;
         }
@@ -1007,13 +1054,9 @@ impl Battle {
         if !self.shelter_accepts_side(target, occ_side) {
             return None;
         }
-        let batch = [id];
-        let cargo = self.shelter_cargo_count(target);
-        let reserved = self.shelter_reserved_excluding(target, &batch);
-        if cargo.saturating_add(reserved).saturating_add(1) > capacity {
-            return None;
-        }
-        Some(id)
+        capacity
+            .checked_sub(self.shelter_cargo_count(target))
+            .filter(|&free| free > 0)
     }
 
     /// Commit approach / adjacent idle for a pre-validated batch (stable id order).
@@ -1429,9 +1472,9 @@ impl Battle {
     }
 
     fn finish_empty_shelter(&mut self, ti: usize) {
-        let (map_garrison, claim) = match self.agents[ti].quarters.as_ref() {
-            Some(q) => (q.map_garrison, q.claim_side),
-            None => (false, CLAIM_UNSET),
+        let (map_garrison, claim, house) = match self.agents[ti].quarters.as_ref() {
+            Some(q) => (q.map_garrison, q.claim_side, q.claim_house),
+            None => (false, CLAIM_UNSET, None),
         };
         // TechLevel=-1 / civilian claim / unset (legacy missing-info) → neutral.
         // Faction bunkers restore the recorded owner and keep it.
@@ -1446,6 +1489,9 @@ impl Battle {
             }));
         }
         self.assign_side(ti, new_side);
+        if claim != CLAIM_UNSET {
+            self.agents[ti].house = house;
+        }
         // Last occupant left and house restored — permanent OwnerChanged only.
         if prior_side != new_side {
             self.set_auto_repair(id, false);
@@ -1453,6 +1499,7 @@ impl Battle {
         }
         if let Some(q) = self.agents[ti].quarters.as_mut() {
             q.claim_side = CLAIM_UNSET;
+            q.claim_house = None;
             q.evac_at = None;
         }
         self.agents[ti].order = Order::Idle;
@@ -1825,8 +1872,16 @@ mod tests {
         ]);
         assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
         assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(4), []);
+        b.assign_mission_house(1, 7);
         assert!(b.garrison(&[2], 1));
         b.tick_garrisons();
+        assert_eq!(
+            b.mission_house(1),
+            Some(4),
+            "the building belongs to its guests"
+        );
         let first = b.drain_garrison_cues().collect::<Vec<_>>();
         assert_eq!(first, [GarrisonCue { tick: 0, building: 1, side: SIDE_PLAYER, entering: true, x: 3, y: 4 }]);
         assert!(b.evacuate(1));
@@ -1835,6 +1890,7 @@ mod tests {
         drain_door_evac(&mut b, 1, 8);
         let bi = b.index_of(1).unwrap();
         assert_eq!(b.units[bi].side, SIDE_NEUTRAL);
+        assert_eq!(b.mission_house(1), Some(7));
         assert!(!b.is_carried(2));
         let exit = b.drain_garrison_cues().collect::<Vec<_>>();
         assert_eq!(exit, [GarrisonCue { tick: b.tick_count(), building: 1, side: SIDE_PLAYER, entering: false, x: 4, y: 4 }]);

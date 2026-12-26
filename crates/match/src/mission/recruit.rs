@@ -36,7 +36,7 @@ fn blocked_missions(map: &Sections, rules: Option<&Sections>) -> u32 {
             let Some((_, mission)) = [
                 ("Sleep", Sleep), ("Hunt", Hunt), ("Sticky", Sticky), ("Area Guard", AreaGuard),
                 ("Guard", Guard), ("Enter", Enter), ("Move", Move), ("Attack", Attack),
-                ("Unload", Unload), ("Harvest", Harvest),
+                ("Unload", Unload), ("Harvest", Harvest), ("Capture", Capture),
             ].into_iter().find(|(key, _)| key.eq_ignore_ascii_case(name)) else { continue };
             let bit = 1 << (mission as u32);
             if parse_bool_flag(raw) { blocked &= !bit; } else { blocked |= bit; }
@@ -1972,6 +1972,46 @@ mod tests {
         battle.scenario_wake(&[1]);
         rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
         assert_eq!(teams.members_for_flash("allyTeam"), [1, 2]);
+    }
+
+    #[test]
+    fn a_member_on_its_way_into_a_building_stays_out_of_other_teams() {
+        use rera21_sim::battle::Quarters;
+        let rules = sections(&[("Capture", &[("Recruitable", "no")])]);
+        let secs = catalog_two_houses(true, 1);
+        for (blocked, expected) in [(true, vec![2]), (false, vec![1, 2])] {
+            let mut rec = Recruiter::with_rules(&secs, blocked.then_some(&rules));
+            let mut teams = Teams::new(&secs);
+            let (owners, houses) = owners_two_houses();
+            let mut battle = campaign_battle(vec![
+                unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 2),
+                unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                unit(3, rera21_sim::battle::SIDE_NEUTRAL, KIND_BASE, 8, 2),
+            ]);
+            let occupier = Quarters {
+                occupier: true,
+                ..Quarters::default()
+            };
+            let shelter = Quarters {
+                capacity: 5,
+                ..Quarters::default()
+            };
+            assert!(battle.configure_quarters(1, occupier));
+            assert!(battle.configure_quarters(3, shelter));
+            assert!(battle.script_enter_shelter(1, 3));
+            rec.observe(&battle, |_| Some(("E1", false)));
+            rec.queue(ACT_CREATE_TEAM, "allyTeam");
+            // Each visit adds one member.
+            for _ in 0..2 {
+                rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            }
+            let taken = if blocked {
+                rec.requests[0].pending.clone()
+            } else {
+                teams.members_for_flash("allyTeam").to_vec()
+            };
+            assert_eq!(taken, expected);
+        }
     }
 
     #[test]

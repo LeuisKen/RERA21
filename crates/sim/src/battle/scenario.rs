@@ -5,13 +5,15 @@
 
 use super::{
     Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_NEUTRAL, SIDE_PLAYER, kind_stats, maneuvers::Maneuver,
+    SIDE_NEUTRAL, SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
 };
 
 /// Current mobile missions that affect team admission.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecruitMission {
     Sleep, Hunt, Sticky, AreaGuard, Guard, Enter, Move, Attack, Unload, Harvest,
+    /// On the way into a building: occupiers, spies and engineers.
+    Capture,
 }
 
 /// Who holds a building. A house can place units on more than one side, and
@@ -104,6 +106,8 @@ impl Battle {
             RecruitMission::Sleep
         } else if entering || self.scenario_pending(id) {
             RecruitMission::Enter
+        } else if self.entering_structure(i) {
+            RecruitMission::Capture
         } else if self.landed_unload_active(i) {
             RecruitMission::Unload
         } else if a.hunting {
@@ -350,13 +354,22 @@ impl Battle {
     /// Walking into a building, whichever line sent the member there.
     pub(super) fn entering_structure(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.garrison_target.is_some() || (a.engineer_target.is_some() && !a.scan.guard_approach)
+        a.garrison_target.is_some()
+            || (a.engineer_target.is_some() && a.scan.errand != Errand::Guard)
+    }
+
+    /// An engineer that found nothing to do in the building is walking out again.
+    fn stepping_off(&self, i: usize, ti: usize) -> bool {
+        self.agents[i].special.engineer
+            && matches!(self.agents[i].order, Order::Move { .. })
+            && self.on_shelter_footprint(i, ti)
     }
 
     /// Send a team at one building. Occupiers take a free seat, spies slip in,
-    /// engineers claim it, and the others attack it unless their house is
-    /// allied to the owner. Members already under way keep their orders, so
-    /// this can run every step.
+    /// engineers claim or repair it, and the others attack it unless their
+    /// house is allied to the owner. Members of a house under human control do
+    /// not go inside, they only attack. Members already under way keep their
+    /// orders, so this can run every step.
     /// Returns whether everyone on the field has something to do.
     pub fn script_engage_structure(&mut self, side: u8, ids: &[u32], target: u32) -> bool {
         if !self.campaign || self.winner.is_some() {
@@ -372,7 +385,10 @@ impl Battle {
             if u.side != side || u.hp <= 0 {
                 continue;
             }
-            if matches!(self.agents[i].order, Order::Attack { .. }) || self.entering_structure(i) {
+            if matches!(self.agents[i].order, Order::Attack { .. })
+                || self.entering_structure(i)
+                || self.stepping_off(i, ti)
+            {
                 continue;
             }
             all &= (!self.player_controls_at(i) && self.enter_objective(i, ti))
@@ -382,14 +398,9 @@ impl Battle {
     }
 
     fn enter_objective(&mut self, i: usize, ti: usize) -> bool {
-        let target = self.units[ti].id;
-        if (self.same_owner(i, ti) || self.passive_owner(ti))
-            && self.script_garrison(self.units[i].id, target)
-        {
-            return true;
-        }
-        self.begin_spy_visit(i, ti)
-            || (self.engineer_can_claim(i, ti) && self.begin_engineer_contact(i, ti, true))
+        self.script_enter_shelter(self.units[i].id, self.units[ti].id)
+            || self.begin_spy_visit(i, ti)
+            || self.begin_script_errand(i, ti)
     }
 
     fn attack_objective(&mut self, i: usize, ti: usize) -> bool {
