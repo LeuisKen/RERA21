@@ -70,7 +70,7 @@ mod repair_fire;
 mod rings;
 mod routes;
 mod scenario;
-pub use scenario::RecruitMission;
+pub use scenario::{Holder, RecruitMission};
 mod sailing;
 mod score;
 mod sinking;
@@ -2157,7 +2157,13 @@ impl Battle {
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 let u = self.units[i];
-                if u.side == side && u.hp > 0 && self.hostile_contact(i, ti) {
+                // A script's attack line leaves members that are walking into a
+                // building to finish their visit.
+                if u.side == side
+                    && u.hp > 0
+                    && self.hostile_contact(i, ti)
+                    && !(self.campaign && self.entering_structure(i))
+                {
                     self.order_ids.push(id);
                 }
             }
