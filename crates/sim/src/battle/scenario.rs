@@ -363,7 +363,8 @@ impl Battle {
 
     /// Send a team at one building. Occupiers take a free seat, spies slip in,
     /// engineers claim or repair it, and the others attack it unless their
-    /// house is allied to the owner. Members already under way keep their
+    /// house is allied to the owner. Members of a house under human control do
+    /// not go inside, they only attack. Members already under way keep their
     /// orders, so this can run every step.
     /// Returns whether everyone on the field has something to do.
     pub fn script_engage_structure(&mut self, side: u8, ids: &[u32], target: u32) -> bool {

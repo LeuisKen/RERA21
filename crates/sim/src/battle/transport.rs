@@ -614,8 +614,9 @@ impl Battle {
     }
 
     /// Side-validated unload for a living kind-1 carrier (sides 0/1/2).
-    /// Force-clears the hold (script / Full unload). Soft player path uses
-    /// [`Self::unload`] so Gunner IFVs keep the last rider.
+    /// Scripts and full unloads empty the hold: a ground carrier one rider at a
+    /// time, any other carrier at once or after it has landed. The player path
+    /// uses [`Self::unload`], so Gunner IFVs keep the last rider.
     pub(super) fn scenario_unload_one(&mut self, side: u8, target: u32) -> bool {
         // A team's driving carrier lets its riders out one per mission visit.
         if let Some(i) = self.index_of(target)

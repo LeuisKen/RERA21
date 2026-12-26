@@ -34,7 +34,9 @@ impl Battle {
     }
 
     /// The cabin can already be empty while the carrier still owns Unload.
-    /// A new order interrupts that mission even before the next transport visit.
+    /// An order that moves the carrier interrupts that mission even before the
+    /// next transport visit. An attack order does not, as long as a ground
+    /// carrier stays parked.
     pub(in crate::battle) fn landed_unload_active(&self, i: usize) -> bool {
         !self.transport.unloading.is_empty()
             && self.landed_for_unload(i)
