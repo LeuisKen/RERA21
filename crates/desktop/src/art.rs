@@ -5093,7 +5093,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
 
 
     #[test]
-    fn split_vehicle_projection_matches_shared_depth_buffer() {
+    fn cached_hull_and_gun_layers_match_one_raster_of_the_whole_vehicle() {
         let mut kit = tiny_vxl_kit(1);
         let mut turret = tiny_vxl_kit(1).parts.pop().unwrap();
         turret.role = Role::Barrel;
