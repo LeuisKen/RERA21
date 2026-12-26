@@ -212,9 +212,9 @@ pub struct FieldGlobals {
 /// Continuous field tables. Empty vecs allocate nothing on ordinary maps.
 #[derive(Default)]
 pub(super) struct Field {
-    pub(super) radiation: radiation::Radiation,
-    pub(super) crates: crates::Crates,
-    pub(super) bridges: bridges::Bridges,
+    radiation: radiation::Radiation,
+    crates: crates::Crates,
+    bridges: bridges::Bridges,
     // Keep insertion order for presentation, with sparse indices for map loading.
     overlays: Vec<FieldOverlay>,
     overlay_at: BTreeMap<(i16, i16), usize>,
