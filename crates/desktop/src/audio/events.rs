@@ -1195,7 +1195,21 @@ impl Audio {
                     event.x, event.y, land, cam);
                 return;
             }
-            CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast => {
+            CombatVisualKind::ChargeAttached => {
+                // Only the bomber's own player hears the charge being set.
+                if event.side == 0 && !self.cues.observer {
+                    self.at(
+                        self.cues.general.get("bombattachsound").copied(),
+                        Origin::Charge(event.target),
+                        event.x,
+                        event.y,
+                        land,
+                        cam,
+                    );
+                }
+                return;
+            }
+            CombatVisualKind::BridgeBlast => {
                 let cue = ty.and_then(|key| get(&self.cues.art, key)).copied();
                 self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
                 return;

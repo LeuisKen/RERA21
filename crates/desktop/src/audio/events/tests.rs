@@ -450,6 +450,12 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
         audio.loss(&mut hud, event, None, None, &land, cam);
         audio.advance(2000.);
     }
+    event.kind = CombatVisualKind::ChargeAttached;
+    for side in [0, 1] {
+        event.side = side;
+        audio.loss(&mut hud, event, None, None, &land, cam);
+        audio.advance(2000.);
+    }
     drop(audio);
 
     let log = fs::read_to_string(dir.join("events.tsv")).unwrap();
@@ -498,11 +504,22 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
             assert_eq!(blocks, [first], "{name}");
         }
     }
-    assert_eq!(pcm.len(), (23 + 2 * pickups.len()) * span * 4);
+    let armed = 23 + 2 * pickups.len();
+    assert_eq!(
+        times("CrazyIvanAttack")
+            .into_iter()
+            .map(|t| t / span)
+            .collect::<Vec<_>>(),
+        [armed]
+    );
+    assert_eq!(pcm.len(), (armed + 2) * span * 4);
     for (i, block) in pcm.chunks_exact(span * 4).enumerate() {
         assert_eq!(
             block.iter().any(|&b| b != 0),
-            !matches!(i, 2 | 9) && (i < 23 || i % 2 == 1 || pickups[(i - 23) / 2].0 == Reveal),
+            !matches!(i, 2 | 9)
+                && (i < 23
+                    || i % 2 == 1
+                    || pickups.get((i - 23) / 2).is_some_and(|p| p.0 == Reveal)),
             "capture interval {i}"
         );
     }

@@ -1172,10 +1172,10 @@ impl Battle {
         self.temporal_forget(id);
         // Death / cull of a charged unit: explode before the row is dropped.
         if let Ok(i) = self.control.status.ivan.binary_search_by_key(&id, |e| e.target) {
-            let row = self.control.status.ivan.remove(i);
             if let Some(ti) = self.index_of(id) {
-                let damage = self.control.status.combat.ivan_damage;
-                self.ivan_detonate(ti, row.attacker, row.owner, damage);
+                self.detonate_attached_charge(i, ti);
+            } else {
+                self.control.status.ivan.remove(i);
             }
         }
         // Planter death: keep the fuse, drop only the living attacker handle.
@@ -1696,13 +1696,22 @@ impl Battle {
     }
 
     fn detonate_attached_charge(&mut self, i: usize, ti: usize) {
+        // The host lets go of its charge first. A bomber that dies in this
+        // blast can still arm one of its own.
         let row = self.control.status.ivan.remove(i);
-        self.ivan_detonate(
-            ti,
-            row.attacker,
-            row.owner,
-            self.control.status.combat.ivan_damage,
-        );
+        if self.status_blocks_demolition(row.target) {
+            return;
+        }
+        self.queue_charge(ti, row.attacker, row.owner);
+        self.resolve_death_chain();
+    }
+
+    /// Take the charge off its host. Returns the planter and its side.
+    pub(in crate::battle) fn take_charge(&mut self, host: u32) -> Option<(u32, u8)> {
+        let rows = &mut self.control.status.ivan;
+        let i = rows.binary_search_by_key(&host, |e| e.target).ok()?;
+        let row = rows.remove(i);
+        Some((row.attacker, row.owner))
     }
 
     fn tick_ivan(&mut self) {
@@ -1725,6 +1734,7 @@ impl Battle {
             if self.units[ti].hp <= 0 {
                 // Death (non-plant) detonates splash via the bound charge warhead.
                 self.detonate_attached_charge(i, ti);
+                i = self.next_charge(row.target);
                 continue;
             }
             if refresh {
@@ -1739,7 +1749,16 @@ impl Battle {
                 continue;
             }
             self.detonate_attached_charge(i, ti);
+            i = self.next_charge(row.target);
         }
+    }
+
+    /// A blast can use up charges on either side of the one that caused it.
+    fn next_charge(&self, host: u32) -> usize {
+        self.control
+            .status
+            .ivan
+            .partition_point(|row| row.target <= host)
     }
 
     fn tick_delay_kills(&mut self) {
@@ -2489,7 +2508,7 @@ mod tests {
         b.tick_status();
         assert!(!b.has_ivan_charge(2));
         assert!(
-            b.index_of(2).is_none() || b.units[b.index_of(2).unwrap()].hp == 0,
+            b.index_of(2).is_none_or(|i| b.units[i].hp <= 0),
             "ivan fuse destroys"
         );
     }

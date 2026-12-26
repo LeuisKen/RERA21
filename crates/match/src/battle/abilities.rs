@@ -762,13 +762,8 @@ impl SessionAbilities {
             condition_red_1000: 250,
             condition_yellow_1000: 500,
         });
-        if let Some(profile) = rules.warhead(&c.ivan_warhead) {
-            let mut verses = [1000; 11];
-            for (out, value) in verses.iter_mut().zip(&profile.verses) {
-                *out = *value;
-            }
-            battle.set_ivan_detonation(verses, profile.spread_256, profile.edge_1000);
-            battle.set_charge_death(profile.infantry_death);
+        if let Some(payload) = rules.charge_payload {
+            battle.set_charge_payload(payload);
         }
         // C4 overload verses when the named warhead exists.
         if !c.c4_warhead.is_empty() {

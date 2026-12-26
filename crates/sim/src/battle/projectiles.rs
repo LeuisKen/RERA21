@@ -1682,7 +1682,8 @@ impl Battle {
     pub(super) fn detonate_wreck(
         &mut self, unit: super::Unit, position: [i32; 3], deck: bool, payload: CrashPayload,
     ) {
-        self.resolve_death_chain(unit, position, deck, payload);
+        self.queue_blast(unit, position, deck, payload);
+        self.resolve_death_chain();
     }
 
     fn death_round(unit: super::Unit, position: [i32; 3], deck: bool, payload: CrashPayload) -> Flight {

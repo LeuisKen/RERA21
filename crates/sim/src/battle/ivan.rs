@@ -2,10 +2,11 @@
 //! retention after the planter dies, and splash detonation via bound warhead knobs.
 //!
 //! Hit-time plant lives in [`super::control::warheads`]; fuse clocks live in
-//! [`super::control::status`]. This module owns engage distance, chase goals,
-//! and explosion splash. FireOnce stop is applied in `warhead_hit` after plant.
+//! [`super::control::status`]. This module owns engage distance and chase
+//! goals. A charge explodes in the shared chain of [`super::projectiles`].
+//! FireOnce stop is applied in `warhead_hit` after plant.
 
-use super::{Battle, KIND_BASE, KIND_INFANTRY, chebyshev, maneuvers::Maneuver, mul_millipercent};
+use super::{Battle, KIND_BASE, KIND_INFANTRY, maneuvers::Maneuver};
 
 impl Battle {
     /// The selected object that owns the pointer is chosen before filtering
@@ -209,115 +210,16 @@ impl Battle {
         }
         goal
     }
-
-    /// Splash detonation at a charged unit (fuse expiry or death).
-    /// Planter seat (`owner`) survives planter death; `attacker == 0` is source-free.
-    pub(super) fn ivan_detonate(&mut self, ti: usize, attacker: u32, owner: u8, damage: i32) {
-        if ti >= self.units.len() || damage <= 0 {
-            return;
-        }
-        let primary_id = self.units[ti].id;
-        if self.status_blocks_demolition(primary_id) {
-            return;
-        }
-        let cx = self.units[ti].x;
-        let cy = self.units[ti].y;
-        self.emit_visual(ti, super::CombatVisualKind::ChargeBlast);
-        let profile = self.charge_profile();
-        let spread = profile.spread_256;
-        let edge = profile.edge_1000;
-        let radius = super::projectiles::spread_scan_radius(spread);
-
-        let mut ids = alloc::vec::Vec::new();
-        ids.push(primary_id);
-        if radius > 0 && spread > 0 {
-            for i in 0..self.units.len() {
-                if self.units[i].hp <= 0 {
-                    continue;
-                }
-                let id = self.units[i].id;
-                if id == primary_id {
-                    continue;
-                }
-                let d = chebyshev(cx, cy, self.units[i].x, self.units[i].y);
-                if d <= radius {
-                    ids.push(id);
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-        }
-
-        let seat = if attacker == 0 { 0 } else { owner };
-        for id in ids {
-            let Some(vi) = self.index_of(id) else {
-                continue;
-            };
-            if self.units[vi].hp <= 0 {
-                continue;
-            }
-            if self.status_blocks_demolition(id) {
-                continue;
-            }
-            let dist_cells = chebyshev(cx, cy, self.units[vi].x, self.units[vi].y);
-            let dist_256 = (dist_cells as u32).saturating_mul(256);
-            let armor = self.agents[vi].spec.map(|s| s.armor.min(10)).unwrap_or(0);
-            let verse = profile.verses[usize::from(armor)].max(0);
-            let scaled = mul_millipercent(damage, verse);
-            let applied = if id == primary_id || spread == 0 {
-                scaled
-            } else {
-                falloff_damage(scaled, dist_256, spread, edge)
-            };
-            if applied <= 0 {
-                continue;
-            }
-            let before = self.units[vi].hp;
-            let after = (before - applied).max(0);
-            self.units[vi].hp = after;
-            let dealt = before.saturating_sub(after);
-            if dealt > 0 {
-                self.push_combat_wound(id, attacker, seat, dealt);
-                self.abilities_on_wound(vi, dealt);
-            }
-            self.observe_hit_pre_clear(vi, before, after, attacker);
-            if before > 0 && after == 0 {
-                self.combat_fell(vi, self.charge_death);
-                self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker });
-                let _ = self.abilities_note_kill(attacker, id, false);
-            }
-        }
-    }
-
-}
-
-fn falloff_damage(center: i32, dist_256: u32, spread_256: u16, edge_1000: u16) -> i32 {
-    if spread_256 == 0 || dist_256 == 0 {
-        return center;
-    }
-    if dist_256 > u32::from(spread_256) {
-        return 0;
-    }
-    let edge = mul_millipercent(center, i32::from(edge_1000));
-    let delta = i64::from(edge).saturating_sub(i64::from(center));
-    let scaled = delta.saturating_mul(i64::from(dist_256)) / i64::from(spread_256);
-    let applied = i64::from(center).saturating_add(scaled);
-    if applied > i64::from(i32::MAX) {
-        i32::MAX
-    } else if applied < i64::from(i32::MIN) {
-        i32::MIN
-    } else {
-        applied as i32
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::battle::{
-        CombatDamage, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY, SIDE_PLAYER, Unit, UnitSpec,
-        WarheadEffects, default_hp,
+        CombatDamage, CrashPayload, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY,
+        SIDE_PLAYER, Unit, UnitSpec, WarheadEffects, default_hp,
     };
+    use crate::combat::debris::Blast;
     use alloc::vec;
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -328,6 +230,19 @@ mod tests {
             y,
             hp: default_hp(kind),
             kind,
+        }
+    }
+
+    fn charge(spread_256: u16, edge_1000: u16) -> CrashPayload {
+        CrashPayload {
+            blast: Blast {
+                verses: [1000; 11],
+                spread_256,
+                edge_1000,
+                affects_allies: true,
+                ..Blast::default()
+            },
+            ..CrashPayload::default()
         }
     }
 
@@ -642,9 +557,14 @@ mod tests {
             ],
             open(13, 1),
         );
-        b.set_ivan_detonation([1000; 11], 10 * 256, 1000);
+        b.set_charge_payload(charge(10 * 256, 1000));
+        b.set_combat_damage(CombatDamage {
+            ivan_damage: 10,
+            ..CombatDamage::default()
+        });
         let center = b.index_of(1).unwrap();
-        b.ivan_detonate(center, 0, SIDE_PLAYER, 10);
+        b.queue_charge(center, 0, SIDE_PLAYER);
+        b.resolve_death_chain();
         assert_eq!(b.units[b.index_of(2).unwrap()].hp, default_hp(KIND_INFANTRY) - 10);
         assert_eq!(b.units[b.index_of(3).unwrap()].hp, default_hp(KIND_INFANTRY));
     }
@@ -834,7 +754,7 @@ mod tests {
             ivan_damage: 80,
             ..CombatDamage::default()
         });
-        b.set_ivan_detonation([1000; 11], 384, 250);
+        b.set_charge_payload(charge(384, 250));
         let ai = b.index_of(1).unwrap();
         let ti = b.index_of(2).unwrap();
         let r = b.warhead_hit(
@@ -853,12 +773,10 @@ mod tests {
         let neighbor_before = b.units[b.index_of(3).unwrap()].hp;
         b.tick_status();
         assert!(!b.has_ivan_charge(2));
-        let mut blasts = b.combat_visuals().iter().filter(|e| {
-            e.kind == crate::battle::CombatVisualKind::ChargeBlast
-        });
-        let blast = blasts.next().unwrap();
-        assert_eq!((blast.target, blast.x, blast.y), (2, 2, 1));
-        assert!(blasts.next().is_none());
+        let [blast] = b.impacts() else {
+            panic!("one explosion")
+        };
+        assert_eq!((blast.from, blast.tx, blast.ty), (1, 2, 1));
         let neighbor_after = b.index_of(3).map(|i| b.units[i].hp).unwrap_or(0);
         assert!(
             neighbor_after < neighbor_before,
@@ -933,7 +851,7 @@ mod tests {
             ivan_damage: 5000,
             ..CombatDamage::default()
         });
-        b.set_ivan_detonation([1000; 11], 256, 1000);
+        b.set_charge_payload(charge(256, 1000));
         for target in [3, 4, 5] {
             let bomb = WarheadEffects {
                 ivan_bomb: true,
@@ -983,7 +901,7 @@ mod tests {
             ivan_damage: 60,
             ..CombatDamage::default()
         });
-        b.set_ivan_detonation([1000; 11], 384, 250);
+        b.set_charge_payload(charge(384, 250));
         let ai = b.index_of(1).unwrap();
         let ti = b.index_of(2).unwrap();
         assert!(b

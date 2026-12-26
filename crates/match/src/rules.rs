@@ -185,6 +185,8 @@ pub struct Rules {
     /// Pre-indexed warhead / weapon-flag tables.
     pub weapons: WeaponIndex,
     pub(crate) death_payloads: BTreeMap<(u16, u8), [Option<rera21_sim::battle::CrashPayload>; 2]>,
+    /// Explosion of an attached charge. `None` without an `IvanWarhead` section.
+    pub(crate) charge_payload: Option<rera21_sim::battle::CrashPayload>,
     /// Per-techno ability overlays keyed by `Techno.index`.
     abilities: BTreeMap<u16, AbilityProfile>,
     /// Lowercased country id → binding.
@@ -253,6 +255,7 @@ impl Default for Rules {
             land_speeds: Default::default(),
             weapons: WeaponIndex::default(),
             death_payloads: BTreeMap::new(),
+            charge_payload: None,
             abilities: BTreeMap::new(),
             countries: BTreeMap::new(),
             country_order: Vec::new(),
@@ -408,6 +411,7 @@ impl Rules {
                 death_payloads.insert((unit.index, mode as u8), payload);
             }
         }
+        let charge_payload = weapons::charge_payload(&lookup, &weapons, &general.combat);
         let dock_allows = parse_dock_allows(&lookup, &by_id);
         let aircraft_ids = collect_aircraft_ids(&lookup, &by_id);
         let (free_units, soylents) = parse_free_units_and_soylents(&lookup, &by_id, &aircraft_ids);
@@ -484,6 +488,7 @@ impl Rules {
             aircraft_ids,
             general,
             land_speeds: land::read(&lookup),
+            charge_payload,
             weapons,
             death_payloads,
             abilities: ability_tables.by_index,
@@ -3576,6 +3581,64 @@ mod tests {
         assert_eq!(payload("Carrier", 1).blast.damage, 600);
         assert!(!rules.death_payloads.contains_key(&key("Carrier", 0)));
         assert!(!rules.death_payloads.contains_key(&key("Passive", 0)));
+    }
+
+    #[test]
+    fn attached_charges_use_the_global_warhead_instead_of_the_bombers_weapon() {
+        let base = [
+            ("InfantryTypes", &[("0", "Bomber")][..]),
+            (
+                "Bomber",
+                &[
+                    ("Explodes", "yes"),
+                    ("Primary", "Plant"),
+                    ("ElitePrimary", "PlantE"),
+                ],
+            ),
+            ("Plant", &[("Damage", "400"), ("Warhead", "Arm")]),
+            ("PlantE", &[("Damage", "600"), ("Warhead", "Arm")]),
+            ("Arm", &[("IvanBomb", "yes")]),
+            (
+                "Boom",
+                &[
+                    ("Verses", "100%,50%"),
+                    ("CellSpread", "1.5"),
+                    ("PercentAtMax", ".25"),
+                    ("InfDeath", "6"),
+                    ("AffectsAllies", "no"),
+                    ("AnimList", "FLASH"),
+                ],
+            ),
+        ];
+        let with = |combat: &'static [(&str, &str)]| {
+            let mut list = base.to_vec();
+            list.push(("CombatDamage", combat));
+            Rules::new(&sections(&list))
+        };
+        let rules = with(&[("IvanWarhead", "boom"), ("IvanDamage", "450")]);
+        // The death weapon of either rank only says that a charge is armed.
+        let index = rules.get("Bomber").unwrap().index;
+        for payload in rules.death_payloads[&(index, 0)] {
+            let payload = payload.unwrap();
+            assert!(payload.effects.ivan_bomb && payload.blast.spread_256 == 0);
+        }
+        let charge = rules.charge_payload.unwrap();
+        assert_eq!(charge.blast.damage, 450);
+        assert_eq!(
+            (charge.blast.spread_256, charge.blast.edge_1000),
+            (384, 250)
+        );
+        assert_eq!(charge.blast.verses[..3], [1000, 500, 1000]);
+        assert_eq!(charge.blast.infantry_death, 6);
+        assert!(!charge.blast.affects_allies);
+        assert_eq!(&charge.anim[..5], b"FLASH");
+        assert_ne!(charge.impact_id, 0);
+        assert!(charge.radiation.is_none());
+
+        let rules = with(&[("IvanWarhead", "Boom")]);
+        assert_eq!(rules.charge_payload.unwrap().blast.damage, 100);
+        assert_eq!(rules.general.combat.ivan_timed_delay, 450);
+        assert!(with(&[]).charge_payload.is_none());
     }
 
     #[test]

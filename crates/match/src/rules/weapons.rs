@@ -717,6 +717,39 @@ pub(super) fn death_payloads(
     })
 }
 
+/// Attached charges share one explosion, whoever planted them. The bomber's
+/// weapon only arms the charge, so its own damage and warhead play no part.
+pub(super) fn charge_payload(
+    lookup: &SectionIndex<'_>,
+    index: &WeaponIndex,
+    combat: &super::general::CombatGlobals,
+) -> Option<rera21_sim::battle::CrashPayload> {
+    let wh = index.warhead(&combat.ivan_warhead)?;
+    let mut verses = [1000; 11];
+    for (out, &value) in verses.iter_mut().zip(&wh.verses) {
+        *out = value;
+    }
+    Some(rera21_sim::battle::CrashPayload {
+        effects: crate::battle::warhead_effects(wh),
+        radiation: None,
+        impact_id: super::map_get_normalized(&lookup.impact_ids, &combat.ivan_warhead)
+            .copied()
+            .unwrap_or_default(),
+        anim: wh.impact_anim,
+        blast: rera21_sim::combat::debris::Blast {
+            damage: combat.ivan_damage,
+            verses,
+            spread_256: wh.spread_256,
+            edge_1000: wh.edge_1000,
+            infantry_death: wh.infantry_death,
+            affects_allies: wh.affects_allies,
+            wall: wh.wall,
+            wall_absolute: wh.wall_absolute_destroyer,
+            wood: wh.wood,
+        },
+    })
+}
+
 pub(crate) fn resolve_weapon(
     lookup: &SectionIndex<'_>,
     raw: &str,

@@ -907,6 +907,7 @@ impl Art {
             | CombatVisualKind::ControlOverload
             | CombatVisualKind::RotaryReport { .. }
             | CombatVisualKind::Crushed
+            | CombatVisualKind::ChargeAttached
             // The retained hull is drawn in the water pass.
             | CombatVisualKind::ShipSinking
             | CombatVisualKind::CrashStarted
@@ -926,8 +927,7 @@ impl Art {
                 }
                 return;
             }
-            CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast
-            | CombatVisualKind::CratePickup(_) => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::BridgeBlast | CombatVisualKind::CratePickup(_) => tid.and_then(|name| self.clip(lib, name)),
             CombatVisualKind::ImpactDebris if tid.is_none() => {
                 if let Some(loss) = loss { self.note_metallic(lib, event, loss); }
                 return;

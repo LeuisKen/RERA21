@@ -101,7 +101,7 @@ pub use abilities::{
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{
-    CombatDamage, ControlChange, ControlLoad, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
+    CombatDamage, ControlChange, ControlLoad, Overload, Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{RadarEventKind, RadarPulse};
 pub use entry::{BuildingPulse, BuildingUse};
@@ -204,7 +204,8 @@ pub enum CombatVisualKind {
     /// A projectile can eject fragments without destroying its target.
     ImpactDebris,
     BuildingDeath,
-    ChargeBlast,
+    /// A dying bomber armed a charge on its own body.
+    ChargeAttached,
     BridgeBlast,
     /// Loop changes belong to simulation steps, including steps between draws.
     RotaryReport { stage: Option<u8>, elite: bool },
@@ -965,7 +966,6 @@ pub struct Battle {
     loss_profiles: BTreeMap<u16, crate::combat::debris::Profile>,
     losses: BTreeMap<u32, crate::combat::debris::Loss>,
     site_death: u8,
-    charge_death: u8,
     /// Wing launch requests from the latest combat apply phase (see [`sorties`]).
     launches: Vec<AirLaunch>,
     /// Accepted flight orders outlive changes to the host's navigation.
@@ -1122,7 +1122,6 @@ impl Battle {
             loss_profiles: BTreeMap::new(),
             losses: BTreeMap::new(),
             site_death: 0,
-            charge_death: 0,
             launches: Vec::new(),
             wing_missions: BTreeMap::new(),
             projectiles: projectiles::Projectiles::default(),
@@ -1590,10 +1589,6 @@ impl Battle {
         self.site_death = code;
     }
 
-    pub fn set_charge_death(&mut self, code: u8) {
-        self.charge_death = code;
-    }
-
     /// Only a lethal damage transition calls this. Removing a unit for
     /// transport, deployment or a script must not create a wreck.
     fn combat_fell(&mut self, ui: usize, infantry_code: u8) {
@@ -1606,7 +1601,7 @@ impl Battle {
 
     fn record_fall(&mut self, ui: usize, infantry_code: u8, source: u8, demolition: bool) {
         self.expire_combat_target(self.units[ui].id);
-        self.fire_death_weapon(ui);
+        self.release_death_payloads(ui);
         if let Some(fall) = self.begin_infantry_fall(ui) {
             self.emit_visual(ui, CombatVisualKind::AirborneInfantryDeath(fall));
             return;

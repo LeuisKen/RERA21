@@ -9,7 +9,7 @@ pub(super) mod warheads;
 #[path = "status.rs"]
 pub(super) mod status;
 
-pub use warheads::{CombatDamage, IvanDetonation, WarheadEffects, WarheadHitResult};
+pub use warheads::{CombatDamage, WarheadEffects, WarheadHitResult};
 
 use alloc::vec::Vec;
 

@@ -64,7 +64,13 @@ impl Battle {
         self.projectiles.landings.clear();
     }
 
+    /// The attacker is back on the ground, in the place of its victim, before
+    /// anything the victim sets off goes off.
     fn land_boarder(&mut self, landing: Landing) {
+        self.defer_death_chain(|b| b.place_boarder(landing));
+    }
+
+    fn place_boarder(&mut self, landing: Landing) {
         self.finish_boarding(landing.host, landing.launched);
         self.set_boarding_infantry(landing.from, false);
         let Some(ai) = self.index_of(landing.from) else {
@@ -264,6 +270,42 @@ mod tests {
         battle.note_turret_body_step(0, 1, 0);
         assert_eq!(battle.infantry_body_yaw32(1), None);
         assert_ne!(battle.body_yaw32(1), Some(inherited));
+    }
+
+    #[test]
+    fn the_attacker_stands_in_the_blast_its_victim_sets_off() {
+        use crate::battle::{CombatDamage, CrashPayload, UnitAbilityBind};
+        let mut battle = pair();
+        battle.set_combat_damage(CombatDamage {
+            ivan_damage: 450,
+            ..Default::default()
+        });
+        let effects = WarheadEffects {
+            ivan_bomb: true,
+            ..Default::default()
+        };
+        battle.bind_death_payloads(
+            1,
+            0,
+            [Some(CrashPayload {
+                effects,
+                ..Default::default()
+            }); 2],
+        );
+        let bind = UnitAbilityBind {
+            type_key: 1,
+            explodes: true,
+            ..Default::default()
+        };
+        assert!(battle.configure_abilities(2, bind));
+        launch(&mut battle);
+        for _ in 0..11 {
+            assert!(battle.units[0].hp > 0);
+            step(&mut battle);
+        }
+        assert!(battle.units.iter().all(|u| u.hp <= 0));
+        assert_eq!((battle.units[0].x, battle.units[0].y), (3, 2));
+        assert_eq!(battle.impacts().len(), 1);
     }
 
     #[test]
