@@ -15,7 +15,6 @@
 
 mod doorway;
 
-
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleResponse, BattleSession, UnitDto};
 use std::collections::HashMap;
@@ -297,7 +296,10 @@ impl Motion {
         mut deck: impl FnMut(u32, i32, i32) -> u8,
         mut step: impl FnMut(u32) -> Option<(u8, Option<(u32, u8)>)>,
     ) {
-        let BattleResponse::State { tick, units, shots, .. } = state else {
+        let BattleResponse::State {
+            tick, units, shots, ..
+        } = state
+        else {
             return;
         };
         let tick = *tick;
@@ -313,8 +315,8 @@ impl Motion {
             self.sync_unit(tick, visit_id, unit, step, &mut deck);
         }
         for shot in shots.iter() {
-            if let Some(track)=self.tracks.get_mut(&shot.from) {
-                track.idle_since=tick;
+            if let Some(track) = self.tracks.get_mut(&shot.from) {
+                track.idle_since = tick;
             }
         }
         self.tracks.retain(|_, track| track.seen_gen == visit_id);
@@ -330,7 +332,10 @@ impl Motion {
         mut deck: impl FnMut(u32, i32, i32) -> u8,
         mut drive: impl FnMut(u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)>,
     ) -> Vec<Pose> {
-        let BattleResponse::State { tick, units, cargo, .. } = state else {
+        let BattleResponse::State {
+            tick, units, cargo, ..
+        } = state
+        else {
             return Vec::new();
         };
         let tick = *tick;
@@ -340,14 +345,13 @@ impl Motion {
             if unit.hp <= 0 {
                 continue;
             }
-            let mut idle_ticks=0;
+            let mut idle_ticks = 0;
             let track = self.tracks.get(&unit.id);
             // A foot reservation outlives the stride cooldown. Sample the
             // same contact height on arrival, at a waypoint and at rest.
-            let foot_contact = unit.kind == KIND_INFANTRY && (unit.stride != 0
-                || track.is_some_and(|t| t.walk_tick != 0 || t.to_spot != 0));
-            let offsets = if foot_contact || unit.kind == KIND_VEHICLE || unit.air_height != 0
-            {
+            let foot_contact = unit.kind == KIND_INFANTRY
+                && (unit.stride != 0 || track.is_some_and(|t| t.walk_tick != 0 || t.to_spot != 0));
+            let offsets = if foot_contact || unit.kind == KIND_VEHICLE || unit.air_height != 0 {
                 drive(unit.id)
             } else {
                 None
@@ -359,8 +363,8 @@ impl Motion {
                     if offsets.is_none() && unit.kind == KIND_INFANTRY && unit.air_height == 0 {
                         spot_offset = track.spot_offset(tick, frac);
                     }
-                    if frame==0 {
-                        idle_ticks=tick.saturating_sub(track.idle_since);
+                    if frame == 0 {
+                        idle_ticks = tick.saturating_sub(track.idle_since);
                     }
                     let flash_q8 = track
                         .flash_start
@@ -382,16 +386,17 @@ impl Motion {
                 let ([a, b], _) = offsets.unwrap_or(([(0, 0); 2], None));
                 let dx = lerp(f64::from(a.0), f64::from(b.0), frac);
                 let dy = lerp(f64::from(a.1), f64::from(b.1), frac);
-                let ((wx, wy), lift) = infantry_projection(
-                    land, (unit.x, unit.y), elev, (dx, dy), unit.air_height,
-                );
+                let ((wx, wy), lift) =
+                    infantry_projection(land, (unit.x, unit.y), elev, (dx, dy), unit.air_height);
                 (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y, lift)
             } else {
                 let (x, y) = match offsets {
                     Some(([from, to], floor)) => {
                         map_foot = (
-                            f64::from(unit.x) + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0,
-                            f64::from(unit.y) + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0,
+                            f64::from(unit.x)
+                                + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0,
+                            f64::from(unit.y)
+                                + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0,
                         );
                         drive_to_screen(land, map_foot, floor, frac, cam, elev)
                     }
@@ -406,7 +411,8 @@ impl Motion {
                 xy: (unit.x, unit.y),
                 lift: elev as u8,
             });
-            let cell_offset = if unit.air_height == 0 && (unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE)
+            let cell_offset = if unit.air_height == 0
+                && (unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE)
                 && (offsets.is_some() || unit.stride != 0)
             {
                 // Both drives and walkers reserve cells ahead of the displayed
@@ -417,7 +423,10 @@ impl Motion {
                     && (map_foot.0 - f64::from(unit.x)).abs() == 0.5
                     && (map_foot.1 - f64::from(unit.y)).abs() == 0.5;
                 let (cx, cy) = if corner {
-                    ((2.0 * map_foot.0) as i32 - unit.x, (2.0 * map_foot.1) as i32 - unit.y)
+                    (
+                        (2.0 * map_foot.0) as i32 - unit.x,
+                        (2.0 * map_foot.1) as i32 - unit.y,
+                    )
                 } else {
                     (
                         (map_foot.0 + 0.5).floor() as i32,
@@ -427,9 +436,13 @@ impl Motion {
                 // The host can already be off the bridge in the simulation
                 // while its displayed position still lies on the last span.
                 let lift = match track {
-                    Some(t) if t.moving
-                        && (cx, cy) != (unit.x, unit.y)
-                        && (t.from_x, t.from_y) == (f64::from(cx), f64::from(cy)) => t.from_elev,
+                    Some(t)
+                        if t.moving
+                            && (cx, cy) != (unit.x, unit.y)
+                            && (t.from_x, t.from_y) == (f64::from(cx), f64::from(cy)) =>
+                    {
+                        t.from_elev
+                    }
                     _ => deck(unit.id, cx, cy),
                 };
                 surface = Some(crate::terrain::SurfaceCell { xy: (cx, cy), lift });
@@ -449,8 +462,10 @@ impl Motion {
                 flash_q8,
                 shadow_drop,
                 idle_ticks,
-                occupied: unit.kind==2 && cargo.as_deref().is_some_and(|rows|
-                    rows.binary_search_by_key(&unit.id, |r|r.carrier).is_ok()),
+                occupied: unit.kind == 2
+                    && cargo.as_deref().is_some_and(|rows| {
+                        rows.binary_search_by_key(&unit.id, |r| r.carrier).is_ok()
+                    }),
             });
         }
         out
@@ -522,7 +537,7 @@ impl Motion {
                 *track = Track::snap(unit, normalize_type_id(incoming), 0, elev);
                 track.from_spot = spot;
                 track.to_spot = spot;
-                track.idle_since=tick;
+                track.idle_since = tick;
                 track.seen_gen = visit_id;
                 Self::sync_actions(track, tick, unit, walk);
                 return;
@@ -537,7 +552,9 @@ impl Motion {
                 }
                 if unit.stride == 0 {
                     track.from_spot = spot;
-                    if track.moving { track.idle_since=tick; }
+                    if track.moving {
+                        track.idle_since = tick;
+                    }
                     track.moving = false;
                     track.stride_dur = 0;
                     track.from_elev = elev;
@@ -545,7 +562,7 @@ impl Motion {
                 Self::sync_actions(track, tick, unit, walk);
                 return;
             }
-            track.idle_since=tick;
+            track.idle_since = tick;
             let dx = unit.x - track.cell_x;
             let dy = unit.y - track.cell_y;
             track.from_spot = track.to_spot;
@@ -621,8 +638,7 @@ impl Motion {
         } else {
             // First Track: optional barracks door seed when birth cell was skipped.
             let type_id = normalize_type_id(incoming);
-            let mut track = if let Some((door_x, door_y)) = self.doorway_births.remove(&unit.id)
-            {
+            let mut track = if let Some((door_x, door_y)) = self.doorway_births.remove(&unit.id) {
                 if let Some(seed) = doorway::try_seed(
                     door_x,
                     door_y,
@@ -779,11 +795,7 @@ fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f6
         f64::from(track.cell_y),
         t,
     );
-    let elev = lerp(
-        f64::from(track.from_elev),
-        f64::from(track.to_elev),
-        t,
-    );
+    let elev = lerp(f64::from(track.from_elev), f64::from(track.to_elev), t);
     // Interpolation moves the feet, but never advances or ends an action.
     let frame = if track.walk_tick != 0 {
         track.walk_tick
@@ -833,7 +845,11 @@ fn drive_to_screen(
 ) -> (i32, i32) {
     let (wx, wy, lift) = if let Some([a, b]) = floor {
         let z = lerp(f64::from(a), f64::from(b), frac) / 104.0;
-        ((rx - ry) * 30.0, (rx + ry - z) * f64::from(TILE_HALF_H), 0.0)
+        (
+            (rx - ry) * 30.0,
+            (rx + ry - z) * f64::from(TILE_HALF_H),
+            0.0,
+        )
     } else {
         let (x, y) = project_map_frac(|x, y| land.world(x, y), rx, ry);
         (x, y, elev * f64::from(TILE_HALF_H))
@@ -1345,8 +1361,11 @@ mod tests {
         }
         u.stride = 0;
         u.stride_age = 0;
-        motion.sync_snapshot(&state_with(91, vec![u.clone()]), |_, _, _| 0,
-            |_| Some((2, Some((78, 6)))));
+        motion.sync_snapshot(
+            &state_with(91, vec![u.clone()]),
+            |_, _, _| 0,
+            |_| Some((2, Some((78, 6)))),
+        );
         assert_eq!(sample_track(&motion.tracks[&3], 91, 0.0, &u).4, 79);
         motion.update(&state_with(92, vec![u.clone()]));
         assert_eq!(sample_track(&motion.tracks[&3], 92, 0.0, &u).4, 0);
@@ -1861,9 +1880,8 @@ mod tests {
     #[test]
     fn hover_rounds_the_combined_height_without_sliding_the_shadow_or_pointer_cell() {
         let motion = Motion::default();
-        let land = crate::terrain::test_terrain_with_map(
-            16, 16, [0, 0, 14, 14], vec![(4, 5, 2, 0)],
-        );
+        let land =
+            crate::terrain::test_terrain_with_map(16, 16, [0, 0, 14, 14], vec![(4, 5, 2, 0)]);
         let state = state_with(1, vec![vehicle(1, 4, 5)]);
         let grounded = motion.poses(&state, &land, (0, 0), 1.0)[0];
         for (clearance, lift) in [(0, 0), (53, 7), (81, 11), (82, 12), (103, 15)] {
@@ -1871,7 +1889,10 @@ mod tests {
             pose.apply_hover(208, clearance);
             assert_eq!(pose.y, grounded.y - lift);
             assert_eq!(pose.y + pose.shadow_drop, grounded.y);
-            assert_eq!(pose.y + pose.cell_offset.1, grounded.y + grounded.cell_offset.1);
+            assert_eq!(
+                pose.y + pose.cell_offset.1,
+                grounded.y + grounded.cell_offset.1
+            );
             assert_eq!(pose.surface, grounded.surface);
         }
     }
@@ -1886,8 +1907,14 @@ mod tests {
             u.stride = stride;
             let state = state_with(tick, vec![u.clone()]);
             motion.sync_snapshot(&state, |_, _, _| 0, |_| Some((2, age.map(|n| (n, 2)))));
-            let pose = motion.sample_poses(&state, &land, (0, 0), 1.0, |_, _, _| 0,
-                |_| Some(([(64, -64); 2], Some([52, 52]))))[0];
+            let pose = motion.sample_poses(
+                &state,
+                &land,
+                (0, 0),
+                1.0,
+                |_, _, _| 0,
+                |_| Some(([(64, -64); 2], Some([52, 52]))),
+            )[0];
             assert_eq!(pose.frame != 0, age.is_some());
             points.push((pose.x, pose.y));
         }
@@ -1898,16 +1925,25 @@ mod tests {
     fn opening_infantry_have_distinct_pick_points_and_keep_them_until_departure() {
         let mut motion = Motion::default();
         let land = flat_land();
-        let state = state_with(0, vec![infantry(1, 4, 4), infantry(2, 4, 4), infantry(3, 4, 4)]);
+        let state = state_with(
+            0,
+            vec![infantry(1, 4, 4), infantry(2, 4, 4), infantry(3, 4, 4)],
+        );
         motion.sync_snapshot(&state, |_, _, _| 0, |id| Some((id as u8 + 1, None)));
         let (cx, cy) = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
         let poses = motion.poses(&state, &land, (0, 0), 0.0);
         assert_eq!(
-            poses.iter().map(|p| (p.x - cx, p.y - cy)).collect::<Vec<_>>(),
+            poses
+                .iter()
+                .map(|p| (p.x - cx, p.y - cy))
+                .collect::<Vec<_>>(),
             [(15, 0), (-15, 0), (0, 7)]
         );
         for pose in &poses {
-            assert_eq!((pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1), (cx, cy));
+            assert_eq!(
+                (pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1),
+                (cx, cy)
+            );
         }
         let mut walker = infantry(1, 5, 4);
         walker.stride = 4;
@@ -1923,14 +1959,17 @@ mod tests {
     #[test]
     fn airborne_infantry_use_absolute_height_and_truncate_before_camera_translation() {
         let motion = Motion::default();
-        let land = crate::terrain::test_terrain_with_map(
-            16, 16, [0, 0, 14, 14], vec![(4, 5, 2, 0)],
-        );
+        let land =
+            crate::terrain::test_terrain_with_map(16, 16, [0, 0, 14, 14], vec![(4, 5, 2, 0)]);
         let mut foot = infantry(1, 4, 5);
         foot.air_height = 60;
         let state = state_with(1, vec![foot]);
         let pose = motion.sample_poses(
-            &state, &land, (0, 0), 0., |_, _, _| 0,
+            &state,
+            &land,
+            (0, 0),
+            0.,
+            |_, _, _| 0,
             |_| Some(([(0, 1); 2], None)),
         )[0];
         assert_eq!((pose.x, pose.y), (ORIGIN_X - 30, ORIGIN_Y + 135 - 38));
@@ -2019,9 +2058,16 @@ mod tests {
         let state = state_with(5, vec![vehicle(1, 4, 4)]);
         for dir in [-1i16, 1] {
             let offsets = [(176 * dir, -176 * dir), (112 * dir, -112 * dir)];
-            let sample = |alpha| motion.sample_poses(
-                &state, &land, cam, alpha, |_, _, _| 0, |_| Some((offsets, None)),
-            )[0];
+            let sample = |alpha| {
+                motion.sample_poses(
+                    &state,
+                    &land,
+                    cam,
+                    alpha,
+                    |_, _, _| 0,
+                    |_| Some((offsets, None)),
+                )[0]
+            };
             let before = sample(0.25);
             let after = sample(1.0);
             let hit = |p: &Pose| {
@@ -2029,7 +2075,10 @@ mod tests {
             };
             assert!(!hit(&before), "the reserved cell is still empty");
             assert!(hit(&after), "the hull crossed into the cursor cell");
-            assert_eq!(before.x + before.cell_offset.0, center.0 + i32::from(dir) * 60);
+            assert_eq!(
+                before.x + before.cell_offset.0,
+                center.0 + i32::from(dir) * 60
+            );
             assert_eq!(after.x + after.cell_offset.0, center.0);
         }
     }
@@ -2054,7 +2103,11 @@ mod tests {
             ] {
                 let sample = |k| ((-dx * k) as i16, (-dy * k) as i16);
                 let pose = motion.sample_poses(
-                    &state, &land, (0, 0), frac, |_, _, _| 0,
+                    &state,
+                    &land,
+                    (0, 0),
+                    frac,
+                    |_, _, _| 0,
                     |_| Some(([sample(from), sample(to)], None)),
                 )[0];
                 let surface = pose.surface.unwrap();
@@ -2077,12 +2130,19 @@ mod tests {
             motion.update_with_deck_fn(&state, |_, _, _| 0);
             let center = |alpha| {
                 let pose = motion.sample_poses(
-                    &state, &land, (0, 0), alpha, |_, _, _| 0,
+                    &state,
+                    &land,
+                    (0, 0),
+                    alpha,
+                    |_, _, _| 0,
                     |_| Some(([(-129, 0), (-127, 0)], Some([104 * i32::from(lift), 0]))),
                 )[0];
                 (pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1)
             };
-            assert_eq!(center(0.0), map_to_screen(&land, 3.0, 4.0, (0, 0), f64::from(lift)));
+            assert_eq!(
+                center(0.0),
+                map_to_screen(&land, 3.0, 4.0, (0, 0), f64::from(lift))
+            );
             assert_eq!(center(0.5), map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0));
         }
     }
@@ -2095,12 +2155,18 @@ mod tests {
         let state = state_with(1, vec![rider]);
         for (fraction, cx) in [(0.0, 3), (0.25, 3), (0.5, 4), (1.0, 4)] {
             let pose = Motion::default().sample_poses(
-                &state, &land, (0, 0), fraction, |_, _, _| 0,
+                &state,
+                &land,
+                (0, 0),
+                fraction,
+                |_, _, _| 0,
                 |_| Some(([(-200, 64), (-56, 64)], None)),
             )[0];
             assert_eq!(pose.surface.unwrap().xy, (cx, 4));
-            assert_eq!((pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1),
-                       map_to_screen(&land, f64::from(cx), 4.0, (0, 0), 0.0));
+            assert_eq!(
+                (pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1),
+                map_to_screen(&land, f64::from(cx), 4.0, (0, 0), 0.0)
+            );
         }
     }
 
@@ -2136,9 +2202,15 @@ mod tests {
         assert_eq!((driven[1].x, driven[1].y), snapped);
         let (x, y) = map_to_screen(&land, 4.0, 4.0, (0, 0), 2.0);
         let (cx, cy) = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
-        assert_eq!(driven[0], Pose {
-            x: x + 3, y: y - 2, cell_offset: (cx - x - 3, cy - y + 2), ..fallback[0]
-        });
+        assert_eq!(
+            driven[0],
+            Pose {
+                x: x + 3,
+                y: y - 2,
+                cell_offset: (cx - x - 3, cy - y + 2),
+                ..fallback[0]
+            }
+        );
     }
 
     fn state_with(tick: u32, units: Vec<UnitDto>) -> BattleResponse {
@@ -2239,7 +2311,10 @@ mod tests {
         // age 0 at start_tick 1 → progress 0; advance age via tick.
         let (_, _, half_elev, ..) = sample_track(track, 5, 0.0, &u);
         assert!((mid_elev - 0.0).abs() < 1e-9);
-        assert!((half_elev - 2.0).abs() < 1e-9, "mid-stride elev {half_elev}");
+        assert!(
+            (half_elev - 2.0).abs() < 1e-9,
+            "mid-stride elev {half_elev}"
+        );
         let enter_pose = {
             let (mx, my, elev, ..) = sample_track(track, 5, 0.0, &u);
             map_to_screen(&land, mx, my, (0, 0), elev)
@@ -2270,11 +2345,7 @@ mod tests {
         // Unit on deck.
         let on_deck = infantry(3, 4, 4);
         motion.update_with_deck_fn(&state_with(0, vec![on_deck.clone()]), |id, _, _| {
-            if id == 3 {
-                4
-            } else {
-                0
-            }
+            if id == 3 { 4 } else { 0 }
         });
         assert_eq!(motion.tracks.get(&3).expect("deck").to_elev, 4);
 
@@ -2295,12 +2366,7 @@ mod tests {
         );
         assert_eq!(motion.tracks.get(&3).expect("deck again").to_elev, 4);
         assert_eq!(motion.tracks.get(&4).expect("under").to_elev, 0);
-        let poses = motion.poses(
-            &state_with(2, vec![on_deck, under]),
-            &land,
-            (0, 0),
-            0.0,
-        );
+        let poses = motion.poses(&state_with(2, vec![on_deck, under]), &land, (0, 0), 0.0);
         let deck_y = poses.iter().find(|p| p.id == 3).expect("deck pose").y;
         let under_y = poses.iter().find(|p| p.id == 4).expect("under pose").y;
         assert_eq!(under_y - deck_y, TILE_HALF_H * 4);

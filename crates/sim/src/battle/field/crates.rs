@@ -6,8 +6,8 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use super::super::{
-    Battle, CombatVisual, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS,
-    MOBILITY_LAND,
+    Battle, CombatVisual, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK,
+    MOBILITY_AMPHIBIOUS, MOBILITY_LAND,
 };
 use crate::map::terrain::{LandKind, SpeedClass};
 
@@ -73,10 +73,7 @@ impl PowerupKind {
 
     /// Prizes excluded from the random draw.
     pub fn unsupported(self) -> bool {
-        matches!(
-            self,
-            Self::IonStorm | Self::Gas | Self::Pod | Self::Squad
-        )
+        matches!(self, Self::IonStorm | Self::Gas | Self::Pod | Self::Squad)
     }
 }
 
@@ -254,11 +251,7 @@ impl Crates {
         x ^= x >> 17;
         x ^= x << 5;
         self.rng = x;
-        if max == 0 {
-            0
-        } else {
-            x % max
-        }
+        if max == 0 { 0 } else { x % max }
     }
 
     fn choose_powerup(&mut self, water: bool) -> Option<PowerupWeight> {
@@ -290,7 +283,8 @@ impl Crates {
     }
 
     fn cash(&mut self, base: i32) -> i32 {
-        base.max(0).saturating_add(self.next_rand(MONEY_EXTRA + 1) as i32)
+        base.max(0)
+            .saturating_add(self.next_rand(MONEY_EXTRA + 1) as i32)
     }
 
     pub(super) fn spawn_at(
@@ -319,7 +313,8 @@ impl Crates {
         } else {
             u32::MAX
         };
-        self.by_cell.insert((x, y), CrateCell::Live(self.crates.len()));
+        self.by_cell
+            .insert((x, y), CrateCell::Live(self.crates.len()));
         self.crates.push(FieldCrate {
             fixed_credits: None,
             x,
@@ -348,7 +343,9 @@ impl Crates {
     }
 
     pub(super) fn peek(&self, x: i32, y: i32) -> Option<PowerupKind> {
-        let CrateCell::Live(index) = self.cell(x, y)? else { return None };
+        let CrateCell::Live(index) = self.cell(x, y)? else {
+            return None;
+        };
         self.crates[index].kind
     }
 
@@ -356,7 +353,8 @@ impl Crates {
         let row = self.crates.swap_remove(index);
         self.by_cell.remove(&(row.x, row.y));
         if let Some(last) = self.crates.get(index) {
-            self.by_cell.insert((last.x, last.y), CrateCell::Live(index));
+            self.by_cell
+                .insert((last.x, last.y), CrateCell::Live(index));
         }
         row
     }
@@ -369,7 +367,6 @@ impl Crates {
         }
         out.append(&mut self.grants);
     }
-
 }
 
 impl Battle {
@@ -424,14 +421,21 @@ impl Battle {
     /// Scripted and map-authored prizes share their rule payload. The default
     /// campaign money slot can override the usual credit draw.
     pub fn field_spawn_scripted_crate(
-        &mut self, x: i32, y: i32, kind: PowerupKind, default_slot: bool, regen: bool,
+        &mut self,
+        x: i32,
+        y: i32,
+        kind: PowerupKind,
+        default_slot: bool,
+        regen: bool,
     ) -> bool {
         let data = self.field.crates.payloads[kind as usize].unwrap_or_default();
         if !self.field_spawn_crate(x, y, kind, data, self.terrain_cell_is_water(x, y), regen) {
             return false;
         }
         let credits = self.field.crates.rules.solo_credits;
-        if default_slot && kind == PowerupKind::Money && credits > 0
+        if default_slot
+            && kind == PowerupKind::Money
+            && credits > 0
             && let Some(row) = self.field.crates.crates.last_mut()
         {
             row.fixed_credits = Some(credits);
@@ -495,7 +499,8 @@ impl Battle {
 
     /// Crate armor/firepower/speed multipliers for a unit (×1000).
     pub fn field_crate_bonuses(&self, id: u32) -> CrateBonuses {
-        let bonus = self.index_of(id)
+        let bonus = self
+            .index_of(id)
             .and_then(|ui| self.abilities.rows.get(ui))
             .map(|row| row.crate_bonus)
             .unwrap_or_default();
@@ -515,8 +520,12 @@ impl Battle {
     /// Warps and air-to-ground transitions commit their position before pickup.
     pub(in crate::battle) fn pickup_on_landing(&mut self, ui: usize) -> Option<PowerupKind> {
         let u = self.units[ui];
-        let CrateCell::Live(index) = self.field.crates.cell(u.x, u.y)? else { return None };
-        if u.hp <= 0 || u.kind == KIND_BASE || self.agents[ui].mobility == super::super::MOBILITY_FLY
+        let CrateCell::Live(index) = self.field.crates.cell(u.x, u.y)? else {
+            return None;
+        };
+        if u.hp <= 0
+            || u.kind == KIND_BASE
+            || self.agents[ui].mobility == super::super::MOBILITY_FLY
             || self.unit_on_bridge(u.id)
         {
             return None;
@@ -550,7 +559,10 @@ impl Battle {
         let grant = self.grant_powerup(collector.id, collector.side, kind, &crate_row)?;
         self.field.crates.grants.push(grant);
         if grant.kind == PowerupKind::Unit {
-            self.field.crates.by_cell.insert((grant.x, grant.y), CrateCell::Vehicle);
+            self.field
+                .crates
+                .by_cell
+                .insert((grant.x, grant.y), CrateCell::Vehicle);
         } else {
             self.emit_crate_grant(grant);
         }
@@ -751,10 +763,7 @@ impl Battle {
                 if id == 0 {
                     continue;
                 }
-                if self
-                    .index_of(id)
-                    .is_some_and(|ui| self.units[ui].hp > 0)
-                {
+                if self.index_of(id).is_some_and(|ui| self.units[ui].hp > 0) {
                     return true;
                 }
             }
@@ -770,7 +779,11 @@ impl Battle {
     }
 
     fn grant_powerup(
-        &mut self, picker: u32, side: u8, kind: PowerupKind, row: &FieldCrate,
+        &mut self,
+        picker: u32,
+        side: u8,
+        kind: PowerupKind,
+        row: &FieldCrate,
     ) -> Option<CrateGrant> {
         let data = row.data;
         let cx = i32::from(row.x);
@@ -781,7 +794,9 @@ impl Battle {
         self.abilities.ensure_len(self.units.len());
         match kind {
             PowerupKind::Money => {
-                grant_data = row.fixed_credits.unwrap_or_else(|| self.field.crates.cash(data));
+                grant_data = row
+                    .fixed_credits
+                    .unwrap_or_else(|| self.field.crates.cash(data));
                 ok = true;
             }
             PowerupKind::HealBase => {
@@ -803,7 +818,9 @@ impl Battle {
                 self.collect_crate_radius(cx, cy, side);
                 let ids = core::mem::take(&mut self.field.crates.scratch);
                 for &id in &ids {
-                    let Some(ui) = self.index_of(id) else { continue };
+                    let Some(ui) = self.index_of(id) else {
+                        continue;
+                    };
                     let b = &mut self.abilities.rows[ui].crate_bonus;
                     match kind {
                         PowerupKind::Armor if b.armor_1000 == 1000 => {
@@ -888,7 +905,10 @@ impl Battle {
             PowerupKind::Gas => {
                 ok = self.field_spawn_gas(cx, cy, 1, 4, 0, 50, 15, 90);
             }
-            PowerupKind::Reveal | PowerupKind::Darkness | PowerupKind::Tiberium | PowerupKind::Icbm => {
+            PowerupKind::Reveal
+            | PowerupKind::Darkness
+            | PowerupKind::Tiberium
+            | PowerupKind::Icbm => {
                 // Match binder: shroud / ore / MultiMissile gift.
                 ok = true;
             }
@@ -950,8 +970,13 @@ impl Battle {
 
     /// Emit the resolved reward only once the match has bound the vehicle.
     pub fn field_finish_unit_reward(&mut self, grant: CrateGrant, placed: bool) -> i32 {
-        let kind = if placed { PowerupKind::Unit } else { PowerupKind::Money };
-        if placed && let Some(i) = self.index_of(grant.picker)
+        let kind = if placed {
+            PowerupKind::Unit
+        } else {
+            PowerupKind::Money
+        };
+        if placed
+            && let Some(i) = self.index_of(grant.picker)
             && matches!(self.agents[i].order, super::super::Order::Move { x, y }
                 if (x, y) == (i32::from(grant.x), i32::from(grant.y)))
         {
@@ -1021,10 +1046,15 @@ mod tests {
 
     #[test]
     fn random_crate_draws_once_on_entry_before_expiry() {
-        let mut b = Battle::new(8, 1, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_ENEMY, KIND_BASE, 7, 0),
-        ], vec![false; 8]);
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 7, 0),
+            ],
+            vec![false; 8],
+        );
         b.field_set_powerups(&[money_weight()]);
         let initial = b.field.crates.rng;
         assert!(b.field_spawn_random_crate(1, 0, false, false));
@@ -1050,15 +1080,22 @@ mod tests {
     #[test]
     fn crate_teleport_claims_only_the_arrival_tile_without_a_field_tick() {
         use crate::battle::{ChronoRules, LocoStep, LocomotorKind};
-        let mut b = Battle::new(8, 1, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_ENEMY, KIND_BASE, 7, 0),
-        ], vec![false; 8]);
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 7, 0),
+            ],
+            vec![false; 8],
+        );
         assert!(b.configure_locomotor(1, LocomotorKind::Chrono));
         assert!(b.field_seed_crate(1, 0, Some(PowerupKind::Money), false, Some(123)));
         assert!(b.field_seed_crate(5, 0, Some(PowerupKind::Money), false, Some(456)));
-        assert_eq!(b.chrono_move_to(1, 5, 0, ChronoRules::default(), false),
-            LocoStep::Teleported { x: 5, y: 0 });
+        assert_eq!(
+            b.chrono_move_to(1, 5, 0, ChronoRules::default(), false),
+            LocoStep::Teleported { x: 5, y: 0 }
+        );
         let mut grants = Vec::new();
         b.field_drain_crate_grants(&mut grants);
         assert_eq!(grants.len(), 1);
@@ -1069,10 +1106,15 @@ mod tests {
 
     #[test]
     fn lethal_crate_does_not_commit_the_collectors_stride() {
-        let mut b = Battle::new(8, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_ENEMY, KIND_BASE, 7, 0),
-        ], vec![false; 8]);
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 7, 0),
+            ],
+            vec![false; 8],
+        );
         assert!(b.field_spawn_crate(1, 0, PowerupKind::Explosion, i32::MAX, false, false));
         b.move_to(&[1], 2, 0);
         // Inspect the rejected step before the end-of-tick casualty sweep.
@@ -1159,7 +1201,10 @@ mod tests {
         }
         assert!(!crates.spawn_random_at(180, 0, false, false));
         crates.clear();
-        crates.set_rules(CrateRules { maximum: 0, ..CrateRules::default() });
+        crates.set_rules(CrateRules {
+            maximum: 0,
+            ..CrateRules::default()
+        });
         assert_eq!(crates.min_crates(), 0);
         assert!(!crates.spawn_random_at(0, 0, false, false));
     }
@@ -1207,7 +1252,11 @@ mod tests {
         b.ensure_occupancy();
         let mut occupants = Vec::new();
         b.collect_ground_square(0, 0, u8::MAX, &mut occupants);
-        assert_eq!(occupants, [1], "a multi-cell building contributes only once");
+        assert_eq!(
+            occupants,
+            [1],
+            "a multi-cell building contributes only once"
+        );
         assert!(
             !b.crate_cell_ok(2, 2) && !b.crate_cell_ok(3, 2) && !b.crate_cell_ok(2, 3),
             "footprint cells must reject crates"

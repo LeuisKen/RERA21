@@ -622,15 +622,7 @@ mod tests {
         ]);
         let waypoints = HashMap::new();
         let ordinals = HashMap::new();
-        let scout = choose(
-            &b,
-            SIDE_PLAYER,
-            &[1],
-            ACT_SCOUT,
-            0,
-            &waypoints,
-            &ordinals,
-        );
+        let scout = choose(&b, SIDE_PLAYER, &[1], ACT_SCOUT, 0, &waypoints, &ordinals);
         let gather = choose(
             &b,
             SIDE_PLAYER,
@@ -644,15 +636,7 @@ mod tests {
         assert_eq!(scout, gather);
         // Ally team has no enemy building pool.
         assert_eq!(
-            choose(
-                &b,
-                SIDE_ALLY,
-                &[1],
-                ACT_SCOUT,
-                0,
-                &waypoints,
-                &ordinals
-            ),
+            choose(&b, SIDE_ALLY, &[1], ACT_SCOUT, 0, &waypoints, &ordinals),
             None
         );
     }

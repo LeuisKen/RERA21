@@ -14,8 +14,12 @@ fn yes(value: &str) -> bool {
 /// the simulation. Only the SHP frame directory is needed at scenario load.
 pub(super) fn power_art(lib: &Library, art: &Ini, name: &str) -> (u32, u32, u16) {
     let stem = art.get(name, "Image").unwrap_or(name).trim();
-    let Ok(bytes) = lib.read(&format!("{}.shp", stem.to_ascii_lowercase())) else { return (0, 0, 0) };
-    let Ok(shp) = Shp::parse(&bytes) else { return (0, 0, 0) };
+    let Ok(bytes) = lib.read(&format!("{}.shp", stem.to_ascii_lowercase())) else {
+        return (0, 0, 0);
+    };
+    let Ok(shp) = Shp::parse(&bytes) else {
+        return (0, 0, 0);
+    };
     let (duration, step) = sequence_clock(art, name, shp.frame_count());
     (duration / step, step, shp.height as u16)
 }
@@ -26,11 +30,17 @@ pub(super) fn death_sequence(
     frames: u32,
     step: u32,
 ) -> rera21_match::battle::DeathSequence {
-    let value = |key| art.get(name, key).and_then(|v| v.trim().parse::<u32>().ok());
+    let value = |key| {
+        art.get(name, key)
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    };
     let first = value("Start").unwrap_or(0);
     let relative = |key, default| value(key).map_or(default, |i| i.saturating_sub(first));
     rera21_match::battle::DeathSequence::new(
-        frames, step, relative("LoopStart", 0), relative("LoopEnd", frames),
+        frames,
+        step,
+        relative("LoopStart", 0),
+        relative("LoopEnd", frames),
         value("LoopCount").unwrap_or(1),
     )
 }
@@ -43,15 +53,25 @@ pub(super) fn animation_ticks(lib: &Library, art: &Ini, name: &str) -> u32 {
 pub(super) fn animation_clock(lib: &Library, art: &Ini, name: &str) -> (u32, u32) {
     let image = art.get(name, "Image").unwrap_or(name).trim();
     let file = format!("{}.shp", image.to_ascii_lowercase());
-    let Ok(bytes) = lib.read(&file) else { return (0, 0) };
-    let Ok(shp) = Shp::parse(&bytes) else { return (0, 0) };
+    let Ok(bytes) = lib.read(&file) else {
+        return (0, 0);
+    };
+    let Ok(shp) = Shp::parse(&bytes) else {
+        return (0, 0);
+    };
     sequence_clock(art, name, shp.frame_count())
 }
 
 fn sequence_clock(art: &Ini, name: &str, frame_count: usize) -> (u32, u32) {
-    let field = |key: &str| art.get(name, key).and_then(|v| v.trim().parse::<usize>().ok());
+    let field = |key: &str| {
+        art.get(name, key)
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    };
     let first = field("Start").unwrap_or(0);
-    let end = field("End").filter(|&end| end > first).unwrap_or(frame_count).min(frame_count);
+    let end = field("End")
+        .filter(|&end| end > first)
+        .unwrap_or(frame_count)
+        .min(frame_count);
     // Each cel reloads a whole-step timer, matching the desktop impact clip.
     let rate = field("Rate").filter(|&rate| rate > 0).unwrap_or(900);
     let visits = (900 / rate).max(1);
@@ -197,7 +217,10 @@ pub(super) fn configure(
                 continue;
             }
             if let Some(names) = rules.get(id, "Explosion") {
-                let choices = names.split(',').map(str::trim).filter(|s| valid(s))
+                let choices = names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| valid(s))
                     .map(|s| if bindings.bound(s) { s } else { "" });
                 marks.vehicle(id, choices);
             }
@@ -256,6 +279,10 @@ mod death_clock_tests {
         assert_eq!(charge.image_age(27), 15);
         let slow = death_sequence(&ini, "Slow", 4, 2);
         assert_eq!(slow.duration(), 12);
-        assert!((0..12).map(|t| slow.image_age(t) / 2).eq([0,0,1,1,2,2,1,1,2,2,3,3]));
+        assert!(
+            (0..12)
+                .map(|t| slow.image_age(t) / 2)
+                .eq([0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 3, 3])
+        );
     }
 }

@@ -66,8 +66,11 @@ impl BattleSession {
             let phase = owner_form(borrowed, battle.tick_count().wrapping_sub(mask.acquired_at));
             (phase.terrain.is_some(), phase.opacity)
         } else {
-            (mask.flash_until <= battle.tick_count()
-                && !battle.disguise_detected_by(SIDE_PLAYER, id), 255)
+            (
+                mask.flash_until <= battle.tick_count()
+                    && !battle.disguise_detected_by(SIDE_PLAYER, id),
+                255,
+            )
         };
         Some(if wear {
             InfantryUniform {
@@ -143,7 +146,8 @@ impl BattleSession {
     /// A move or detection between press and release invalidates the old cell.
     fn terrain_target(&self, ids: &[u32], x: i32, y: i32, force: bool) -> Option<(u32, bool)> {
         let battle = self.battle.as_ref()?;
-        let require_terrain_fire = !force && !self.rules.as_ref()?.general.attack_cursor_on_disguise;
+        let require_terrain_fire =
+            !force && !self.rules.as_ref()?.general.attack_cursor_on_disguise;
         if ids.is_empty() {
             return None;
         }

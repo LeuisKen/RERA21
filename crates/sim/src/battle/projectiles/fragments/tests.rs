@@ -42,9 +42,18 @@ fn lightning_throws_metal_only_for_disturbed_ground_or_exposed_material() {
         (KIND_TANK, 300, true),
         (KIND_INFANTRY, 300, false),
     ] {
-        let mut b = flat(8, 8, vec![Unit {
-            id: 2, side: SIDE_ENEMY, kind, x: 3, y: 4, hp: 300,
-        }]);
+        let mut b = flat(
+            8,
+            8,
+            vec![Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                kind,
+                x: 3,
+                y: 4,
+                hp: 300,
+            }],
+        );
         b.set_campaign(true);
         let site = b.strike_site(3, 4);
         assert_eq!(site.occupant, Some(2));
@@ -56,7 +65,9 @@ fn lightning_throws_metal_only_for_disturbed_ground_or_exposed_material() {
             assert_eq!(source, Source::Metallic);
             assert!((2..=4).contains(&burst.pieces.len()));
             for (slot, (_, motion)) in burst.pieces.iter().enumerate() {
-                let sample = b.fragment_sample(burst.first_piece_id + slot as u64).unwrap();
+                let sample = b
+                    .fragment_sample(burst.first_piece_id + slot as u64)
+                    .unwrap();
                 assert_eq!(motion.z, 10 * SCALE);
                 assert_eq!(sample.position[2], burst.origin[2] + 10);
             }
@@ -75,24 +86,51 @@ fn lightning_throws_metal_only_for_disturbed_ground_or_exposed_material() {
 
 #[test]
 fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
-    let mut b = flat(8, 8, vec![Unit {
-        id: 2, side: SIDE_ENEMY, kind: KIND_TANK, x: 3, y: 4, hp: 300,
-    }]);
-    b.set_impact_debris(BTreeMap::from([(1, Profile {
-        min: 1, max: 3, pieces: vec![Launch::shp(15_000, 3_500, 900, None)],
-        ..Default::default()
-    })]));
+    let mut b = flat(
+        8,
+        8,
+        vec![Unit {
+            id: 2,
+            side: SIDE_ENEMY,
+            kind: KIND_TANK,
+            x: 3,
+            y: 4,
+            hp: 300,
+        }],
+    );
+    b.set_impact_debris(BTreeMap::from([(
+        1,
+        Profile {
+            min: 1,
+            max: 3,
+            pieces: vec![Launch::shp(15_000, 3_500, 900, None)],
+            ..Default::default()
+        },
+    )]));
     for _ in 0..2 {
         b.detonate_flight(super::super::Flight {
-            from_id: 1, firer_side: SIDE_PLAYER, to_id: 2, aim_x: 3, aim_y: 4,
-            targets: crate::battle::TARGETS_ALL, impact_id: 1,
-            damage: 100, verses: [1000; 11], ..Default::default()
+            from_id: 1,
+            firer_side: SIDE_PLAYER,
+            to_id: 2,
+            aim_x: 3,
+            aim_y: 4,
+            targets: crate::battle::TARGETS_ALL,
+            impact_id: 1,
+            damage: 100,
+            verses: [1000; 11],
+            ..Default::default()
         });
     }
     let bursts: Vec<_> = b.drain_impact_debris().collect();
     assert_eq!(bursts.len(), 2);
     for (event, id, burst) in bursts {
-        assert_eq!((event.kind, id), (CombatVisualKind::ImpactDebris, crate::combat::debris::Source::Weapon(1)));
+        assert_eq!(
+            (event.kind, id),
+            (
+                CombatVisualKind::ImpactDebris,
+                crate::combat::debris::Source::Weapon(1)
+            )
+        );
         assert!((1..3).contains(&burst.pieces.len()));
         let first = b.fragment_sample(burst.first_piece_id).unwrap();
         assert_eq!(first.position[2], burst.origin[2] + 30);

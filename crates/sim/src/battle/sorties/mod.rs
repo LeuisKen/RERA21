@@ -59,7 +59,9 @@ impl Battle {
             Order::AttackGround { x, y, .. } if target == 0 => WingMission::Cell(x, y),
             Order::Attack { target: id } if id == target => {
                 let Some(ti) = self.index_of(id) else { return };
-                let forced_side = self.forced_designation(i, ti).then_some(self.units[ti].side);
+                let forced_side = self
+                    .forced_designation(i, ti)
+                    .then_some(self.units[ti].side);
                 WingMission::Object { id, forced_side }
             }
             // Automatic guard contacts still expire with the sensor contact.
@@ -74,7 +76,8 @@ impl Battle {
     /// A newly admitted directive belongs to the host. An existing
     /// patrol keeps its own orders until the next weapon visit.
     pub fn admitting_wing_order(&self, host: u32) -> bool {
-        self.index_of(host).is_some_and(|i| self.agents[i].wing_command == WingCommand::Admitted)
+        self.index_of(host)
+            .is_some_and(|i| self.agents[i].wing_command == WingCommand::Admitted)
     }
 
     /// Redirect an existing wing without waiting for the host's weapon
@@ -84,7 +87,10 @@ impl Battle {
         let next = match self.agents[i].order {
             Order::Attack { target } if target != previous => target,
             Order::AttackGround { x, y, .. }
-                if self.wing_missions.get(&host) != Some(&WingMission::Cell(x, y)) => 0,
+                if self.wing_missions.get(&host) != Some(&WingMission::Cell(x, y)) =>
+            {
+                0
+            }
             _ => return None,
         };
         self.wing_can_launch(host, next).then_some(next)
@@ -149,7 +155,9 @@ impl Battle {
 
     /// Navigation preserves a committed attack. Stop explicitly recalls it.
     pub fn wing_order_active(&self, host: u32, target: u32) -> bool {
-        let Some(i) = self.index_of(host) else { return false };
+        let Some(i) = self.index_of(host) else {
+            return false;
+        };
         match self.weapon_order(i) {
             Order::Attack { target: id } | Order::Guard { target: id } => id == target,
             Order::AttackGround { .. } => target == 0,
@@ -172,7 +180,8 @@ impl Battle {
 
     pub(super) fn wing_designation(&self, hi: usize, ti: usize) -> bool {
         self.forced_designation(hi, ti)
-            || (self.player_controls_at(hi) && self.units[ti].hp > 0
+            || (self.player_controls_at(hi)
+                && self.units[ti].hp > 0
                 && matches!(self.sailing_mission(hi),
                     Some(WingMission::Object { id, forced_side: Some(side) })
                         if id == self.units[ti].id && side == self.units[ti].side))
@@ -181,9 +190,13 @@ impl Battle {
     /// Recheck the selected weapon and range when a serviced berth opens.
     /// A submerged target may have surfaced while the aircraft was away.
     pub fn wing_can_launch(&self, host: u32, target: u32) -> bool {
-        let Some(i) = self.index_of(host) else { return false };
-        if !self.wing_order_active(host, target) || self.offline_at(i)
-            || self.chrono_frozen(i) || self.grip_blocks_action(i)
+        let Some(i) = self.index_of(host) else {
+            return false;
+        };
+        if !self.wing_order_active(host, target)
+            || self.offline_at(i)
+            || self.chrono_frozen(i)
+            || self.grip_blocks_action(i)
         {
             return false;
         }
@@ -193,7 +206,9 @@ impl Battle {
             }
             self.ground_weapon(i, x, y)
         } else {
-            let Some(ti) = self.index_of(target) else { return false };
+            let Some(ti) = self.index_of(target) else {
+                return false;
+            };
             let (a, b) = (&self.units[i], &self.units[ti]);
             if !self.in_attack_range(i, ti, super::chebyshev(a.x, a.y, b.x, b.y)) {
                 return false;
@@ -299,11 +314,17 @@ impl Battle {
             return false;
         }
         let order = if target == 0 && self.deck_aircraft(id) {
-            let Some((x, y)) = self.wing_ground_target(home) else { return false };
+            let Some((x, y)) = self.wing_ground_target(home) else {
+                return false;
+            };
             if self.ground_weapon(ui, x, y).is_none() {
                 return false;
             }
-            Order::AttackGround { x, y, scenery: false }
+            Order::AttackGround {
+                x,
+                y,
+                scenery: false,
+            }
         } else {
             let Some(ti) = self.index_of(target) else {
                 return false;
@@ -412,7 +433,8 @@ impl Battle {
         // Dynamic dive: surface first; block while surfacing.
         let attacker_id = self.units[ai].id;
         if self.agents[ai].naval.dive_enabled()
-            && self.select_engage_weapon(ai, ti)
+            && self
+                .select_engage_weapon(ai, ti)
                 .is_some_and(|(slot, _)| !self.agents[ai].ballistics[usize::from(slot)].silent_fire)
             && self.prepare_dive_fire(attacker_id)
         {
@@ -429,8 +451,18 @@ impl Battle {
         self.dispatch_air_launch(ai, Some(ti), slot, weapon.rof)
     }
 
-    pub(super) fn dispatch_air_launch(&mut self, ai: usize, ti: Option<usize>, slot: u8, rof: u16) -> bool {
-        let bit = if slot == 0 { WING_PRIMARY } else { WING_SECONDARY };
+    pub(super) fn dispatch_air_launch(
+        &mut self,
+        ai: usize,
+        ti: Option<usize>,
+        slot: u8,
+        rof: u16,
+    ) -> bool {
+        let bit = if slot == 0 {
+            WING_PRIMARY
+        } else {
+            WING_SECONDARY
+        };
         if self.agents[ai].wing_slots & bit == 0 {
             return false;
         }
@@ -439,7 +471,11 @@ impl Battle {
         }
         let host = self.units[ai].id;
         let target = if let Some(ti) = ti {
-            self.disclose_fire(ai, ti, self.agents[ai].ballistics[usize::from(slot)].concealed_fire);
+            self.disclose_fire(
+                ai,
+                ti,
+                self.agents[ai].ballistics[usize::from(slot)].concealed_fire,
+            );
             self.units[ti].id
         } else {
             0
@@ -615,8 +651,12 @@ mod tests {
     fn force_fire_designates_a_cell_without_firing_the_parent_weapon() {
         use crate::orders::{OrderFocus, OrderKind, OrderSpec};
         let mut b = Battle::new(
-            12, 8,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 3, 4), u(2, SIDE_ENEMY, KIND_TANK, 11, 7)],
+            12,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 3, 4),
+                u(2, SIDE_ENEMY, KIND_TANK, 11, 7),
+            ],
             open_map(12, 8),
         );
         assert!(b.configure(1, dual_wing_primary()));
@@ -638,16 +678,28 @@ mod tests {
     #[test]
     fn navigation_keeps_only_a_committed_deck_assignment() {
         let mut b = embarked_flight();
-        assert!(b.configure(1, UnitSpec { speed: 4, ..dual_wing_primary() }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                speed: 4,
+                ..dual_wing_primary()
+            }
+        ));
         assert!(b.configure_wing(1, WING_PRIMARY));
         b.attack(&[1], 2);
         b.move_to(&[1], 12, 12);
-        assert!(matches!(b.agents[b.index_of(1).unwrap()].order, Order::Move { .. }));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Move { .. }
+        ));
         assert!(!b.wing_order_active(1, 2));
         b.attack(&[1], 2);
         b.accept_wing_mission(1, 2);
         b.move_to(&[1], 12, 12);
-        assert!(matches!(b.agents[b.index_of(1).unwrap()].order, Order::Move { .. }));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Move { .. }
+        ));
         assert!(b.wing_order_active(1, 2));
         assert!(!b.wing_order_active(1, 3));
         let before = b.sync_stamp();
@@ -662,13 +714,22 @@ mod tests {
     fn committed_cell_follows_neither_host_nor_occupant() {
         use crate::orders::{OrderFocus, OrderKind, OrderSpec};
         let mut b = embarked_flight();
-        assert!(b.configure(1, UnitSpec { speed: 4, ..dual_wing_primary() }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                speed: 4,
+                ..dual_wing_primary()
+            }
+        ));
         assert!(b.configure_wing(1, WING_PRIMARY));
         let force = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 23, y: 21 });
         assert_eq!(b.issue_player_orders(&[1], force), 1);
         b.accept_wing_mission(1, 0);
         b.move_to(&[1], 12, 12);
-        assert!(matches!(b.agents[b.index_of(1).unwrap()].order, Order::Move { .. }));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Move { .. }
+        ));
         assert_eq!(b.wing_ground_target(1), Some((23, 21)));
         b.attack(&[1], 2);
         assert!(b.wing_ground_target(1).is_none());
@@ -683,10 +744,22 @@ mod tests {
     #[test]
     fn redirect_uses_the_ready_flight_without_resetting_reload() {
         let mut b = embarked_flight();
-        assert!(b.configure(1, UnitSpec { speed: 4, ..dual_wing_primary() }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                speed: 4,
+                ..dual_wing_primary()
+            }
+        ));
         assert!(b.configure_wing(1, WING_PRIMARY));
-        assert!(b.reinforce_as(u(4, SIDE_ENEMY, KIND_TANK, 23, 21), crate::battle::MOBILITY_LAND));
-        assert!(b.reinforce_as(u(5, SIDE_ENEMY, KIND_TANK, 41, 21), crate::battle::MOBILITY_LAND));
+        assert!(b.reinforce_as(
+            u(4, SIDE_ENEMY, KIND_TANK, 23, 21),
+            crate::battle::MOBILITY_LAND
+        ));
+        assert!(b.reinforce_as(
+            u(5, SIDE_ENEMY, KIND_TANK, 41, 21),
+            crate::battle::MOBILITY_LAND
+        ));
         b.attack(&[1], 2);
         b.accept_wing_mission(1, 2);
         let i = b.index_of(1).unwrap();
@@ -709,12 +782,23 @@ mod tests {
 
     fn embarked_flight_with_facing(facing: Option<u8>) -> Battle {
         let mut b = Battle::new(
-            52, 46,
-            vec![u(1, SIDE_PLAYER, KIND_TANK, 26, 22), u(2, SIDE_ENEMY, KIND_TANK, 22, 24)],
+            52,
+            46,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 26, 22),
+                u(2, SIDE_ENEMY, KIND_TANK, 22, 24),
+            ],
             open_map(52, 46),
         );
         for id in [1, 2] {
-            assert!(b.configure(id, UnitSpec { damage: 0, targets: 0, ..gun() }));
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    damage: 0,
+                    targets: 0,
+                    ..gun()
+                }
+            ));
         }
         if let Some(raw) = facing {
             assert!(b.configure_body_turn(1, 45));
@@ -724,12 +808,20 @@ mod tests {
         assert!(b.configure(3, gun()));
         assert!(b.bind_sortie(3, 1));
         assert!(b.configure_craft(3, 1, 1, true));
-        assert!(b.start_deck_flight(3, crate::battle::FixedWingProfile {
-            attitude: Default::default(),
-            speed: 12, turn_step32: 135, flight_level: 1500,
-            initial_ammo: 0, ammo: 0, reload_ticks: 0,
-            slowdown_distance: 500, attack_rate_ticks: 14,
-        }));
+        assert!(b.start_deck_flight(
+            3,
+            crate::battle::FixedWingProfile {
+                attitude: Default::default(),
+                speed: 12,
+                turn_step32: 135,
+                flight_level: 1500,
+                initial_ammo: 0,
+                ammo: 0,
+                reload_ticks: 0,
+                slowdown_distance: 500,
+                attack_rate_ticks: 14,
+            }
+        ));
         assert!(b.sortie_attack(3, 1, 2));
         b
     }
@@ -767,7 +859,10 @@ mod tests {
         b.dock_sorties(&[4]);
         b.ensure_occupancy();
         assert!(!b.air_transit.contains_key(&at));
-        assert_eq!(b.layer_mark(at, MOBILITY_FLY), b.index_of(3).unwrap() as u32 + 1);
+        assert_eq!(
+            b.layer_mark(at, MOBILITY_FLY),
+            b.index_of(3).unwrap() as u32 + 1
+        );
     }
 
     #[test]
@@ -853,7 +948,14 @@ mod tests {
         b.agents[i].order = Order::Idle;
         b.assemble_deck_flight(3);
         assert!(b.reinforce_as(u(4, SIDE_PLAYER, KIND_TANK, 26, 21), MOBILITY_FLY));
-        assert!(b.configure(4, UnitSpec { damage: 0, targets: 0, ..gun() }));
+        assert!(b.configure(
+            4,
+            UnitSpec {
+                damage: 0,
+                targets: 0,
+                ..gun()
+            }
+        ));
         let cell = b.cell_index(26, 21).unwrap();
         let parked = b.index_of(4).unwrap() as u32 + 1;
         let mut shared = false;
@@ -872,7 +974,10 @@ mod tests {
         let mut b = embarked_flight();
         assert!(b.configure(1, dual_wing_primary()));
         assert!(b.configure_wing(1, WING_PRIMARY));
-        assert!(b.reinforce_as(u(4, SIDE_ENEMY, KIND_TANK, 23, 21), crate::battle::MOBILITY_LAND));
+        assert!(b.reinforce_as(
+            u(4, SIDE_ENEMY, KIND_TANK, 23, 21),
+            crate::battle::MOBILITY_LAND
+        ));
         b.attack(&[1], 2);
         b.accept_wing_mission(1, 2);
         for _ in 0..12 {
@@ -880,7 +985,10 @@ mod tests {
         }
         b.stop(&[1]);
         assert!(!b.recover_deck_flight(3));
-        assert!(!b.sortie_attack(3, 1, 2), "a cancelled mission cannot revive itself");
+        assert!(
+            !b.sortie_attack(3, 1, 2),
+            "a cancelled mission cannot revive itself"
+        );
         b.tick();
         let before = (b.object_center(3), b.body_yaw32(3), b.airframe_yaw32(3));
         let i = b.index_of(3).unwrap();
@@ -888,7 +996,10 @@ mod tests {
         b.attack(&[1], 4);
         b.accept_wing_mission(1, 4);
         assert!(b.sortie_attack(3, 1, 4));
-        assert_eq!((b.object_center(3), b.body_yaw32(3), b.airframe_yaw32(3)), before);
+        assert_eq!(
+            (b.object_center(3), b.body_yaw32(3), b.airframe_yaw32(3)),
+            before
+        );
         assert_eq!(b.agents[i].cooldown, 7);
         assert_eq!(b.craft_ammo(3), Some(1));
         for _ in 0..360 {
@@ -936,9 +1047,18 @@ mod tests {
     fn only_the_current_forced_order_can_authorize_a_non_hostile_sortie() {
         use crate::orders::{OrderFocus, OrderKind, OrderSpec};
         let mut b = embarked_flight();
-        assert!(b.configure(1, UnitSpec { speed: 4, ..dual_wing_primary() }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                speed: 4,
+                ..dual_wing_primary()
+            }
+        ));
         assert!(b.configure_wing(1, WING_PRIMARY));
-        assert!(b.reinforce_as(u(4, SIDE_PLAYER, KIND_TANK, 23, 21), crate::battle::MOBILITY_LAND));
+        assert!(b.reinforce_as(
+            u(4, SIDE_PLAYER, KIND_TANK, 23, 21),
+            crate::battle::MOBILITY_LAND
+        ));
         assert!(!b.sortie_attack(3, 1, 4));
         let force = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Unit { id: 4 });
         assert_eq!(b.issue_player_orders(&[1], force), 1);
@@ -949,7 +1069,10 @@ mod tests {
         assert!(b.directed_fire(craft, victim));
         b.accept_wing_mission(1, 4);
         b.move_to(&[1], 12, 12);
-        assert!(matches!(b.agents[b.index_of(1).unwrap()].order, Order::Move { .. }));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Move { .. }
+        ));
         assert!(b.directed_fire(craft, victim));
         assert!(!b.wing_forced_target(1, 3));
         b.units[victim].side = SIDE_NEUTRAL;

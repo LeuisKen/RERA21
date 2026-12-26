@@ -388,7 +388,9 @@ mod tests {
         let mut b = fighter(1500, true);
         // The ground rises by two levels a few cells ahead of the aircraft.
         let ledge = b.units[0].x + 3;
-        let heights: Vec<u8> = (0..4000).map(|i| if i % 100 >= ledge { 2 } else { 0 }).collect();
+        let heights: Vec<u8> = (0..4000)
+            .map(|i| if i % 100 >= ledge { 2 } else { 0 })
+            .collect();
         let grid = crate::map::Grid::from_surface(100, 40, &[1; 4000], &heights).unwrap();
         assert!(b.bind_terrain(grid));
         let altitude = |b: &Battle| {
@@ -443,14 +445,23 @@ mod tests {
         for pose in &poses[1..] {
             let step = i32::from(pose.roll_mrad) - last;
             last = i32::from(pose.roll_mrad);
-            let step = if step.abs() > 3000 { step - step.signum() * 6283 } else { step };
+            let step = if step.abs() > 3000 {
+                step - step.signum() * 6283
+            } else {
+                step
+            };
             assert!((99..=251).contains(&step.abs()), "roll step {step}");
             turned += step;
         }
         assert!(turned.abs() > 3142);
-        let puffs = b.combat_visuals().iter()
+        let puffs = b
+            .combat_visuals()
+            .iter()
             .filter(|v| matches!(v.kind, CombatVisualKind::WreckSmoke(_)))
             .count();
-        assert!((poses.len() / 2..poses.len()).contains(&puffs), "{puffs} puffs");
+        assert!(
+            (poses.len() / 2..poses.len()).contains(&puffs),
+            "{puffs} puffs"
+        );
     }
 }

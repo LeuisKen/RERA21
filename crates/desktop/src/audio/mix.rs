@@ -1,8 +1,8 @@
 mod speech;
 use super::catalog::{Bank, Bus, Catalog, Spec};
-use speech::Speech;
 use super::source::{Music, Pcm};
 use super::{Command, Origin, Play, Settings, TrackMode};
+use speech::Speech;
 use std::{
     collections::VecDeque,
     io::Write,
@@ -265,7 +265,8 @@ impl Mixer {
     fn dispatch_speech(&mut self, frames: usize) -> bool {
         while let Some((play, offset)) = self.speech.take(self.clock, frames) {
             let group = Self::order(&mut self.random, &self.catalog.specs[play.id]);
-            if let Some(voice) = self.voice(play, group, 0, 0, false, BlockOffset::Pending(offset)) {
+            if let Some(voice) = self.voice(play, group, 0, 0, false, BlockOffset::Pending(offset))
+            {
                 self.speech.started(play.id);
                 self.active.push(voice);
                 return true;
@@ -277,8 +278,12 @@ impl Mixer {
     fn start(&mut self, play: Play) {
         let spec = &self.catalog.specs[play.id];
         if spec.bus == Bus::Speech {
-            if self.speech.submit(play, spec.utterance, spec.priority, self.clock) {
-                self.active.retain(|v| self.catalog.specs[v.play.id].bus != Bus::Speech);
+            if self
+                .speech
+                .submit(play, spec.utterance, spec.priority, self.clock)
+            {
+                self.active
+                    .retain(|v| self.catalog.specs[v.play.id].bus != Bus::Speech);
             }
             self.dispatch_speech(1);
             return;
@@ -339,7 +344,14 @@ impl Mixer {
                 return None;
             }
         }
-        self.voice(v.play, group, i, cycles, ending, BlockOffset::Rendered(rendered))
+        self.voice(
+            v.play,
+            group,
+            i,
+            cycles,
+            ending,
+            BlockOffset::Rendered(rendered),
+        )
     }
     fn stop_origin(&mut self, origin: Origin) {
         let mut i = self.active.len();
@@ -356,7 +368,8 @@ impl Mixer {
             if !v.ending
                 && self.catalog.specs[v.play.id].decay
                 && last > v.current
-                && let Some(mut end) = self.voice(v.play, v.group, last, 0, true, BlockOffset::Pending(0))
+                && let Some(mut end) =
+                    self.voice(v.play, v.group, last, 0, true, BlockOffset::Pending(0))
             {
                 end.wait = 0;
                 self.active.push(end);

@@ -4,13 +4,9 @@ use rera21_sim::battle::Battle;
 use rera21_sim::orders::admission::{Limits, QueueUpdate, admit_queue_update};
 use rera21_sim::orders::batch::ActorQueue;
 use rera21_sim::orders::undo::UndoLog;
-use rera21_sim::orders::{
-    ActionKind, OrderFocus, OrderKind, OrderSpec,
-};
+use rera21_sim::orders::{ActionKind, OrderFocus, OrderKind, OrderSpec};
 
-use super::orders::{
-    OrderResult, dispatch_alliance, dispatch_order, dispatch_stop,
-};
+use super::orders::{OrderResult, dispatch_alliance, dispatch_order, dispatch_stop};
 
 /// Decoded player action (strong types — no script objects).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -296,12 +292,7 @@ impl SessionActions {
     }
 
     pub fn push_dock_rearm(&mut self, dock: u32, queued: bool, ids: &[u32]) -> bool {
-        self.push_order_units(
-            OrderKind::Dock,
-            OrderFocus::Unit { id: dock },
-            queued,
-            ids,
-        )
+        self.push_order_units(OrderKind::Dock, OrderFocus::Unit { id: dock }, queued, ids)
     }
 
     pub fn push_reload(&mut self, dock: u32, queued: bool, ids: &[u32]) -> bool {
@@ -482,13 +473,7 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
                 dispatch_stop(ctx.battle, ids, ctx.width, ctx.height)
             } else {
                 dispatch_order(
-                    ctx.battle,
-                    ids,
-                    *kind,
-                    *focus,
-                    *queued,
-                    ctx.width,
-                    ctx.height,
+                    ctx.battle, ids, *kind, *focus, *queued, ctx.width, ctx.height,
                 )
             };
             match result {
@@ -629,7 +614,6 @@ pub fn apply_order_spec(
     )
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,6 +632,8 @@ mod tests {
         for _ in 0..300 {
             assert_eq!(actions.undo_last().as_ref(), Some(&decoded));
         }
-        assert!(matches!(decoded, PlayerAction::OrderUnits { ids: received, .. } if received == ids));
+        assert!(
+            matches!(decoded, PlayerAction::OrderUnits { ids: received, .. } if received == ids)
+        );
     }
 }

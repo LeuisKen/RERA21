@@ -2,18 +2,18 @@
 //! occupancy changes only when the corresponding layer can be claimed.
 mod descent;
 mod wreck;
-pub use wreck::WreckPose;
 pub(super) use wreck::Wreck;
+pub use wreck::WreckPose;
 mod animation;
 pub(super) use animation::FlightAction;
 mod rotor;
 mod station;
 mod travel;
 
-pub(super) use station::JetHeading;
 use super::{
     Battle, KIND_BASE, KIND_INFANTRY, LocomotorKind, MOBILITY_FLY, MOBILITY_LAND, MoveZone, Order,
 };
+pub(super) use station::JetHeading;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JumpjetProfile {
@@ -224,12 +224,17 @@ impl Battle {
             .saturating_sub(drop);
         // The target is lost at impact. Preserve the actual flight heading
         // even when the living sentry was aiming in a different direction.
-        let yaw32 = agent.motion.jet_leg.station_heading()
+        let yaw32 = agent
+            .motion
+            .jet_leg
+            .station_heading()
             .map(|heading| heading.yaw())
             .or_else(|| self.body_yaw32(self.units[ui].id))
             .unwrap_or_default();
         let drift = descent::Drift::new(agent.motion.jet_leg, jet, yaw32);
-        let (moving, flight_frame) = self.flight_infantry_pose(self.units[ui].id).unwrap_or_default();
+        let (moving, flight_frame) = self
+            .flight_infantry_pose(self.units[ui].id)
+            .unwrap_or_default();
         Some(InfantryFall {
             offset: self.jumpjet_samples(ui).map_or((0, 0), |pair| pair[0]),
             yaw32,
@@ -280,18 +285,24 @@ impl Battle {
         let agent = &self.agents[ui];
         let unit = self.units[ui];
         let motion = &agent.motion;
-        if unit.kind != super::KIND_TANK || motion.jet == 0
-            || motion.jet_leg.departure.is_none() || motion.air_height == 0
+        if unit.kind != super::KIND_TANK
+            || motion.jet == 0
+            || motion.jet_leg.departure.is_none()
+            || motion.air_height == 0
             || !matches!(agent.order, Order::Move { .. })
         {
             return None;
         }
         let profile = self.jet_profile(ui);
-        if profile.balloon_hover || profile.deploy_to_land || motion.air_height > profile.height / 2 {
+        if profile.balloon_hover || profile.deploy_to_land || motion.air_height > profile.height / 2
+        {
             return None;
         }
         let (dx, dy) = self.open_hover_cell(ui)?;
-        Some(Order::Move { x: unit.x + i32::from(dx), y: unit.y + i32::from(dy) })
+        Some(Order::Move {
+            x: unit.x + i32::from(dx),
+            y: unit.y + i32::from(dy),
+        })
     }
 
     fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
@@ -321,7 +332,9 @@ impl Battle {
             if self.player_dest_playable(x, y)
                 && self.spawn_cell_open_ready(x, y, MOBILITY_FLY)
                 && (!infantry
-                    || self.occ_subs.sub_slots(x, y)
+                    || self
+                        .occ_subs
+                        .sub_slots(x, y)
                         .is_none_or(|s| (2..=4).any(|spot| s.is_free(spot))))
             {
                 open[count] = (dx, dy);
@@ -338,7 +351,12 @@ impl Battle {
         let (dx, dy) = self.open_hover_cell(ui)?;
         let unit = self.units[ui];
         let spot = self.hover_spot(unit.x + i32::from(dx), unit.y + i32::from(dy))?;
-        Some(HoverStation { dx, dy, spot, pending: true })
+        Some(HoverStation {
+            dx,
+            dy,
+            spot,
+            pending: true,
+        })
     }
 
     pub(super) fn hover_spot(&mut self, x: i32, y: i32) -> Option<u8> {
@@ -365,9 +383,14 @@ impl Battle {
         let a = &self.agents[ui];
         // A human's current target has priority. A campaign defender may
         // renew its existing engagement when that same enemy hits it.
-        if !self.campaign || unit.side != super::SIDE_ENEMY
-            || unit.kind != KIND_INFANTRY || a.motion.jet == 0 || a.mobility != MOBILITY_FLY
-            || a.ground_guard.is_none() || a.sleeping || a.hunting
+        if !self.campaign
+            || unit.side != super::SIDE_ENEMY
+            || unit.kind != KIND_INFANTRY
+            || a.motion.jet == 0
+            || a.mobility != MOBILITY_FLY
+            || a.ground_guard.is_none()
+            || a.sleeping
+            || a.hunting
             || !matches!(a.order, Order::Guard { target } | Order::Attack { target } if target == attacker)
             || !self.jet_profile(ui).hover_attack
         {
@@ -376,21 +399,30 @@ impl Battle {
         let (ox, oy) = self.jumpjet_samples(ui).map_or((0, 0), |v| v[0]);
         let (x, y) = self.hover_cell_at(ui, (ox, oy));
         let (dx, dy) = (x - unit.x, y - unit.y);
-        let Some(cell) = self.cell_index(x, y) else { return };
+        let Some(cell) = self.cell_index(x, y) else {
+            return;
+        };
         let mark = ui as u32 + 1;
         let occupied = self.layer_mark(cell, MOBILITY_FLY);
         if occupied != 0 && occupied != mark {
             return;
         }
-        let Some(spot) = self.hover_spot(x, y) else { return };
-        if (x, y) != (unit.x, unit.y) && let Some(old) = self.cell_index(unit.x, unit.y) {
+        let Some(spot) = self.hover_spot(x, y) else {
+            return;
+        };
+        if (x, y) != (unit.x, unit.y)
+            && let Some(old) = self.cell_index(unit.x, unit.y)
+        {
             self.occ_vacate_ground(old, MOBILITY_FLY, mark);
             self.set_layer_mark(cell, MOBILITY_FLY, mark);
             self.units[ui].x = x;
             self.units[ui].y = y;
         }
         let profile = self.jet_profile(ui);
-        let offset = ((i32::from(ox) - dx * 256) as i16, (i32::from(oy) - dy * 256) as i16);
+        let offset = (
+            (i32::from(ox) - dx * 256) as i16,
+            (i32::from(oy) - dy * 256) as i16,
+        );
         let a = &mut self.agents[ui];
         a.order = Order::Attack { target: attacker };
         a.motion.guard_station = None;
@@ -485,7 +517,8 @@ impl Battle {
                 return true;
             }
             let profile = self.jet_profile(i);
-            profile.balloon_hover || profile.deploy_to_land
+            profile.balloon_hover
+                || profile.deploy_to_land
                 || (a.mobility != MOBILITY_FLY && a.motion.air_height == 0 && a.move_cooldown == 0)
         })
     }
@@ -505,12 +538,14 @@ impl Battle {
     pub(super) fn arrival_fire_target(&self, i: usize) -> Option<u32> {
         let a = &self.agents[i];
         let target = a.scan.flight.target()?;
-        let Order::Move { x, y } = a.order else { return None };
+        let Order::Move { x, y } = a.order else {
+            return None;
+        };
         let unit = self.units[i];
         ((unit.x, unit.y) == (x, y)
             && self.infantry_flight_leg(i)
             && !a.motion.jet_leg.infantry_in_motion())
-            .then_some(target)
+        .then_some(target)
     }
 
     pub(super) fn jumpjet_in_motion(&self, i: usize) -> bool {
@@ -522,7 +557,8 @@ impl Battle {
         if m.air_height == 0 {
             return leg.departure.is_some() || leg.turn.is_some();
         }
-        m.air_height != m.jet_target_height || a.move_cooldown != 0
+        m.air_height != m.jet_target_height
+            || a.move_cooldown != 0
             || (leg.turn.is_some() && leg.velocity != 0)
     }
 
@@ -531,7 +567,9 @@ impl Battle {
         let i = self.index_of(id)?;
         let unit = self.units[i];
         let motion = &self.agents[i].motion;
-        if unit.hp <= 0 || unit.kind != super::KIND_TANK || motion.jet == 0
+        if unit.hp <= 0
+            || unit.kind != super::KIND_TANK
+            || motion.jet == 0
             || self.jet_profile(i).balloon_hover
         {
             return None;
@@ -554,12 +592,17 @@ impl Battle {
         // movement visits, even with the grounded model at zero height.
         let moving = match m.jet_leg.landing {
             Some(visit) => visit == LandingVisit::Descend,
-            None => m.jet_leg.departure.is_some() || m.air_height != previous_height
-                || agent.move_cooldown != 0
-                || (m.air_height != 0 && matches!(agent.order, Order::Move { .. })),
+            None => {
+                m.jet_leg.departure.is_some()
+                    || m.air_height != previous_height
+                    || agent.move_cooldown != 0
+                    || (m.air_height != 0 && matches!(agent.order, Order::Move { .. }))
+            }
         };
-        let walking = moving || (profile.hover_attack && !self.is_braced(i)
-            && matches!(agent.order, Order::Attack { .. } | Order::Guard { .. }));
+        let walking = moving
+            || (profile.hover_attack
+                && !self.is_braced(i)
+                && matches!(agent.order, Order::Attack { .. } | Order::Guard { .. }));
         let step = self.tick.saturating_sub(1);
         if (walking && step % profile.walk_rate.max(1) == 0)
             || (!moving && profile.idle_rate != 0 && step % profile.idle_rate == 0)
@@ -598,7 +641,11 @@ impl Battle {
         self.agents[ui].motion.jet_leg.to_spot = spot;
         if let Some(body) = self.agents[ui].body {
             let raw = super::turret::DriveTurn::heading(body.yaw32);
-            self.agents[ui].motion.jet_leg.station.face_from_rest(raw, 0, 0);
+            self.agents[ui]
+                .motion
+                .jet_leg
+                .station
+                .face_from_rest(raw, 0, 0);
         }
         true
     }
@@ -630,7 +677,8 @@ impl Battle {
             // A map guard may be parked over water or another object.
             // Preserve its separate reservation without displacing that
             // occupant. Reinforcements do not go through scenario setup.
-            if !profile.balloon_hover && self.agents[ui].mobility == MOBILITY_FLY
+            if !profile.balloon_hover
+                && self.agents[ui].mobility == MOBILITY_FLY
                 && !self.loco_can_land(ui)
             {
                 let m = &mut self.agents[ui].motion;
@@ -648,7 +696,8 @@ impl Battle {
     /// Animation stage for a live infantry attack, including its release
     /// step. The renderer can sample repeatedly without advancing combat.
     pub fn infantry_fire_stage(&self, id: u32) -> Option<u16> {
-        self.infantry_windup_at(self.index_of(id)?).map(|(stage, _, _)| stage)
+        self.infantry_windup_at(self.index_of(id)?)
+            .map(|(stage, _, _)| stage)
     }
 
     fn infantry_windup_at(&self, ui: usize) -> Option<(u16, u8, bool)> {
@@ -660,17 +709,28 @@ impl Battle {
         {
             return None;
         }
-        let prone = a.motion.posture.prone && a.scan.discharge_slot.is_some() && !self.is_braced(ui);
+        let prone =
+            a.motion.posture.prone && a.scan.discharge_slot.is_some() && !self.is_braced(ui);
         let (slot, delay) = if a.motion.jet != 0 {
             (0, self.jet_profile(ui).ground_fire_up)
         } else if let Some(slot) = a.scan.discharge_slot {
-            (self.stance_weapon_source(ui, slot), u16::try_from(a.ballistics[usize::from(slot)].infantry_discharge[usize::from(prone)]).ok()?)
+            (
+                self.stance_weapon_source(ui, slot),
+                u16::try_from(
+                    a.ballistics[usize::from(slot)].infantry_discharge[usize::from(prone)],
+                )
+                .ok()?,
+            )
         } else {
             let ti = self.index_of(a.scan.firing_at_id)?;
             let (slot, _) = self.select_engage_weapon(ui, ti)?;
             (slot, a.ballistics[usize::from(slot)].contact_fire_up)
         };
-        Some((delay.saturating_sub((a.scan.fire_at - self.tick) as u16), slot, prone))
+        Some((
+            delay.saturating_sub((a.scan.fire_at - self.tick) as u16),
+            slot,
+            prone,
+        ))
     }
 
     /// Reached only after the usual range, aim and target tests. The caller
@@ -728,7 +788,8 @@ impl Battle {
             .or_else(|| {
                 let &owner = self.apron_cells.get(&cell)?;
                 let building = self.units.get(self.index_of(owner)?)?;
-                (building.hp > 0).then_some(u32::from(self.footprint(owner)?.roof_levels) * super::LEVEL_HEIGHT)
+                (building.hp > 0)
+                    .then_some(u32::from(self.footprint(owner)?.roof_levels) * super::LEVEL_HEIGHT)
             })
             .unwrap_or(0)
     }
@@ -736,7 +797,10 @@ impl Battle {
     fn flight_surface(&self, x: i32, y: i32) -> Option<(i32, i32)> {
         let cell = self.cell_index(x, y)?;
         let (ground, deck) = match self.terrain_grid().and_then(|grid| grid.cells().get(cell)) {
-            Some(tile) => (tile.surface_z(false, 0, 0), tile.surface_z(tile.has_bridge(), 0, 0)),
+            Some(tile) => (
+                tile.surface_z(false, 0, 0),
+                tile.surface_z(tile.has_bridge(), 0, 0),
+            ),
             None => {
                 let level = self.ground_levels.get(cell).copied().unwrap_or(0);
                 let floor = i32::from(level) * super::LEVEL_HEIGHT as i32;
@@ -757,14 +821,18 @@ impl Battle {
         } else {
             (u.x, u.y)
         };
-        let Some((floor, top)) = self.flight_surface(x, y) else { return 0 };
+        let Some((floor, top)) = self.flight_surface(x, y) else {
+            return 0;
+        };
         let Some(turn) = leg.turn.filter(|_| steering) else {
             return top - floor;
         };
         let heading = leg.station_heading().unwrap_or(turn.heading);
         let octant = usize::from(heading.raw().wrapping_add(4096) >> 13);
         let (dx, dy) = super::infantry_scatter::scatter_delta(octant, 0);
-        let Some((_, ahead)) = self.flight_surface(x + dx, y + dy) else { return top - floor };
+        let Some((_, ahead)) = self.flight_surface(x + dx, y + dy) else {
+            return top - floor;
+        };
         ahead.max((top + ahead) / 2) - floor
     }
 
@@ -802,7 +870,8 @@ impl Battle {
         if profile.deploy_to_land && self.changing_deployment(ui) {
             return true;
         }
-        if profile.deploy_to_land && self.just_packed(ui)
+        if profile.deploy_to_land
+            && self.just_packed(ui)
             && self.agents[ui].order == Order::Idle
             && let Some((dx, dy)) = self.open_hover_cell(ui)
         {
@@ -828,12 +897,15 @@ impl Battle {
         // order can already be idle, but touchdown must wait for arrival.
         let moving = agent.move_cooldown != 0 || matches!(agent.order, Order::Move { .. });
         let attacking = matches!(agent.order, Order::Attack { .. } | Order::Guard { .. });
-        let rotor = unit.kind == super::KIND_TANK && !profile.balloon_hover
+        let rotor = unit.kind == super::KIND_TANK
+            && !profile.balloon_hover
             && (!agent.hunting || self.rotor_hunt_ticks.is_some());
         if !moving && height == 0 {
-            if !attacking && (agent.sleeping || agent.motion.parked_guard
-                || (profile.balloon_hover && agent.ground_guard.is_some() && !agent.hunting)
-                || (rotor && profile.deploy_to_land))
+            if !attacking
+                && (agent.sleeping
+                    || agent.motion.parked_guard
+                    || (profile.balloon_hover && agent.ground_guard.is_some() && !agent.hunting)
+                    || (rotor && profile.deploy_to_land))
             {
                 self.agents[ui].motion.jet_leg.departure = None;
                 return true;
@@ -920,18 +992,26 @@ impl Battle {
         if !steering {
             let a = &mut self.agents[ui];
             if unit.kind == KIND_INFANTRY && profile.speed == 0 {
-                if height == 0 && let Some(station) = a.motion.guard_station {
+                if height == 0
+                    && let Some(station) = a.motion.guard_station
+                {
                     let (x, y, _) = FlightLeg {
                         from_spot: prior.to_spot,
                         to_spot: station.spot,
                         ..Default::default()
-                    }.vector(-i32::from(station.dx), -i32::from(station.dy));
-                    a.motion.jet_leg.station.face_from_rest(prior.station.raw_heading(), -x, -y);
+                    }
+                    .vector(-i32::from(station.dx), -i32::from(station.dy));
+                    a.motion
+                        .jet_leg
+                        .station
+                        .face_from_rest(prior.station.raw_heading(), -x, -y);
                 } else if height > profile.height / 4 {
                     a.motion.jet_leg.station.turn_at_rest(profile.turn_rate);
                 }
-            } else if unit.kind == KIND_INFANTRY && prior.to_spot != 0
-                && prior.remaining > 0 && height <= profile.height / 2
+            } else if unit.kind == KIND_INFANTRY
+                && prior.to_spot != 0
+                && prior.remaining > 0
+                && height <= profile.height / 2
             {
                 // A hit can request a new subcell during ascent. Keep the
                 // reservation until there is clearance to start translation.
@@ -1012,7 +1092,12 @@ impl Battle {
         };
         // A grounded hovering vehicle starts the ascent mission on its
         // first visit. Vertical thrust begins on the following visit.
-        if steering && starting && profile.balloon_hover && height == 0 && unit.kind == super::KIND_TANK {
+        if steering
+            && starting
+            && profile.balloon_hover
+            && height == 0
+            && unit.kind == super::KIND_TANK
+        {
             return true;
         }
         // Once the landing column is reached the surface below the craft
@@ -1047,7 +1132,11 @@ impl Battle {
         self.agents[ui].mobility == MOBILITY_FLY
             && !(profile.deploy_to_land && self.changing_deployment(ui))
             && profile.speed != 0
-            && self.agents[ui].motion.air_height.saturating_sub(self.flight_obstacle(ui, false).max(0) as u32) > profile.height / 2
+            && self.agents[ui]
+                .motion
+                .air_height
+                .saturating_sub(self.flight_obstacle(ui, false).max(0) as u32)
+                > profile.height / 2
     }
 
     pub(super) fn jumpjet_samples(&self, ui: usize) -> Option<[(i16, i16); 2]> {
@@ -1096,7 +1185,9 @@ impl Battle {
         let high = self.air_target(ui);
         let position = |i: usize| {
             let ([x, y, floor], _) = self.surface_position_at(i);
-            let z = if high { 0 } else {
+            let z = if high {
+                0
+            } else {
                 i64::from(floor) + i64::from(self.agents[i].motion.air_height)
             };
             (i64::from(x), i64::from(y), z)
@@ -1105,12 +1196,15 @@ impl Battle {
         let (mut tx, mut ty, tz) = position(ti);
         let mut allowance = 0;
         if self.units[ti].kind == KIND_BASE {
-            let (w, h) = self.footprint(self.units[ti].id).map_or((1, 1), |f| (f.w, f.h));
+            let (w, h) = self
+                .footprint(self.units[ti].id)
+                .map_or((1, 1), |f| (f.w, f.h));
             tx += (i64::from(w) - 1) * 128;
             ty += (i64::from(h) - 1) * 128;
             allowance = (w as u64 + h as u64) * 64;
         }
-        let squared = x.abs_diff(tx)
+        let squared = x
+            .abs_diff(tx)
             .saturating_pow(2)
             .saturating_add(y.abs_diff(ty).saturating_pow(2))
             .saturating_add(z.abs_diff(tz).saturating_pow(2));
@@ -1121,7 +1215,9 @@ impl Battle {
     /// advance stationary guards or push an attacker inside minimum range.
     pub(super) fn jumpjet_coasts(&self, ui: usize, ti: usize, distance: i32) -> bool {
         let a = &self.agents[ui];
-        if a.motion.jet == 0 || a.motion.pace == 0 || distance <= 1
+        if a.motion.jet == 0
+            || a.motion.pace == 0
+            || distance <= 1
             || (a.cooldown == 0 && a.motion.jet_leg.departure.is_none())
         {
             return false;
@@ -1161,7 +1257,10 @@ impl Battle {
             from_spot: motion.jet_leg.to_spot,
             to_spot: if motion.parked_guard {
                 motion.parked_guard = false;
-                motion.guard_station.take().map_or(0, |station| station.spot)
+                motion
+                    .guard_station
+                    .take()
+                    .map_or(0, |station| station.spot)
             } else {
                 0
             },
@@ -1267,16 +1366,26 @@ mod tests {
         let mut b = runway(KIND_TANK);
         assert!(b.set_mobility(1, MOBILITY_FLY));
         assert!(b.set_air_height(1, 498));
-        assert!(b.configure_jumpjet(1, JumpjetProfile {
-            height: 750, climb: 6, crash: Some(12), balloon_hover: true, ..craft()
-        }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                height: 750,
+                climb: 6,
+                crash: Some(12),
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         b.agents[0].naval.crashable = true;
         b.units[0].hp = 0;
         b.combat_fell(0, 1);
         b.cull_dead();
         b.advance_wrecks();
         assert!(b.units().is_empty());
-        assert_eq!(b.combat_visuals()[0].kind, CombatVisualKind::AirLoss { type_key: 0 });
+        assert_eq!(
+            b.combat_visuals()[0].kind,
+            CombatVisualKind::AirLoss { type_key: 0 }
+        );
         for (age, height) in [(0, 498), (1, 492), (2, 474), (27, 24), (28, 6)] {
             while b.tick < age {
                 b.tick += 1;
@@ -1291,21 +1400,43 @@ mod tests {
         assert_eq!(b.wreck_poses().count(), 0);
         assert_eq!(b.combat_visuals().len(), 2);
         assert_eq!(b.combat_visuals()[1].tick, 29);
-        assert!(matches!(b.combat_visuals()[1].kind, CombatVisualKind::WreckImpact { .. }));
+        assert!(matches!(
+            b.combat_visuals()[1].kind,
+            CombatVisualKind::WreckImpact { .. }
+        ));
     }
 
     #[test]
     fn falling_aircraft_releases_one_payload_only_at_the_surface() {
         use crate::battle::{CrashPayload, MOBILITY_FLY, UnitAbilityBind};
         use crate::combat::debris::Blast;
-        let mut b = Battle::new(6, 1, vec![unit(1, KIND_TANK, 1), unit(2, KIND_TANK, 2)], vec![false; 6]);
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![unit(1, KIND_TANK, 1), unit(2, KIND_TANK, 2)],
+            vec![false; 6],
+        );
         b.set_campaign(true);
-        b.configure_abilities(1, UnitAbilityBind { type_key: 9, ..Default::default() });
-        b.bind_crash_payloads(9, [Some(CrashPayload {
-            blast: Blast { damage: 80, spread_256: 512, edge_1000: 1000, verses: [1000; 11],
-                ..Default::default() },
-            ..Default::default()
-        }); 2]);
+        b.configure_abilities(
+            1,
+            UnitAbilityBind {
+                type_key: 9,
+                ..Default::default()
+            },
+        );
+        b.bind_crash_payloads(
+            9,
+            [Some(CrashPayload {
+                blast: Blast {
+                    damage: 80,
+                    spread_256: 512,
+                    edge_1000: 1000,
+                    verses: [1000; 11],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }); 2],
+        );
         assert!(b.set_mobility(1, MOBILITY_FLY));
         assert!(b.set_air_height(1, 10));
         b.agents[0].naval.crashable = true;
@@ -1331,9 +1462,16 @@ mod tests {
     fn placed_hover_vehicle_waits_for_orders_then_stays_airborne() {
         let mut b = runway(KIND_TANK);
         assert!(b.set_mobility(1, super::super::MOBILITY_FLY));
-        assert!(b.configure_jumpjet(1, JumpjetProfile {
-            height: 750, climb: 6, crash: Some(12), balloon_hover: true, ..craft()
-        }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                height: 750,
+                climb: 6,
+                crash: Some(12),
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         b.scenario_jumpjet_guard(1);
         for _ in 0..135 {
             b.tick();
@@ -1396,13 +1534,20 @@ mod tests {
     #[test]
     fn damage_scatter_reserves_a_jumpjet_spot_before_the_first_climb() {
         let mut b = runway(KIND_INFANTRY);
-        assert!(b.configure_jumpjet(1, JumpjetProfile {
-            speed: 30, climb: 20, balloon_hover: true, ..craft()
-        }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                speed: 30,
+                climb: 20,
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         assert!(b.configure_body_turn(1, 4));
         b.scenario_jumpjet_guard(1);
         b.set_combat_damage(crate::battle::CombatDamage {
-            player_scatter: true, ..Default::default()
+            player_scatter: true,
+            ..Default::default()
         });
         b.tick = 57;
         b.scatter_on_wound(0, 0, SIDE_ENEMY);
@@ -1443,13 +1588,31 @@ mod tests {
         let mut b = helicopter();
         b.set_rotor_hunt_ticks(14);
         b.set_passive_search(27, Some(14));
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 400, targets: crate::battle::TARGETS_GROUND, range_256: 384,
-            damage: 8, rof: 50, speed: 5, armor: 0, verses: [1000; 11], secondary: None,
-        }));
-        assert!(b.configure_jumpjet(1, JumpjetProfile {
-            height: 750, climb: 6, speed: 5, crash: Some(12), balloon_hover: true, ..craft()
-        }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 400,
+                targets: crate::battle::TARGETS_GROUND,
+                range_256: 384,
+                damage: 8,
+                rof: 50,
+                speed: 5,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                height: 750,
+                climb: 6,
+                speed: 5,
+                crash: Some(12),
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         let mut target = unit(2, KIND_TANK, 8);
         target.y = 9;
         assert!(b.reinforce_exact(target, MOBILITY_LAND));
@@ -1457,8 +1620,14 @@ mod tests {
         b.scenario_hunt(&[1]);
         assert!(!b.locomotion_active(1));
         for (tick, offset) in [
-            (1, (0, 0)), (64, (0, 0)), (65, (1, -1)), (66, (4, -2)),
-            (70, (20, -12)), (75, (33, -34)), (80, (34, -59)), (84, (26, -79)),
+            (1, (0, 0)),
+            (64, (0, 0)),
+            (65, (1, -1)),
+            (66, (4, -2)),
+            (70, (20, -12)),
+            (75, (33, -34)),
+            (80, (34, -59)),
+            (84, (26, -79)),
         ] {
             while b.tick < tick {
                 b.tick();
@@ -1491,8 +1660,17 @@ mod tests {
     fn flight_infantry_turns_while_climbing_and_holds_the_ordered_subcell() {
         let mut flyer = unit(1, KIND_INFANTRY, 12);
         flyer.y = 10;
-        let mut b = Battle::new(28, 24, vec![flyer, unit(2, KIND_TANK, 25)], vec![false; 28 * 24]);
-        let profile = JumpjetProfile { climb: 20, balloon_hover: true, ..craft() };
+        let mut b = Battle::new(
+            28,
+            24,
+            vec![flyer, unit(2, KIND_TANK, 25)],
+            vec![false; 28 * 24],
+        );
+        let profile = JumpjetProfile {
+            climb: 20,
+            balloon_hover: true,
+            ..craft()
+        };
         assert!(b.configure_motion(1, 100));
         assert!(b.configure_jumpjet(1, profile));
         assert!(b.configure_body_turn(1, profile.turn_rate * 45));
@@ -1525,8 +1703,15 @@ mod tests {
             }
             if let Some(&(_, x, y, raw)) = samples.iter().find(|s| s.0 == tick) {
                 assert_eq!(position(&b), (x, y), "step {tick}");
-                assert_eq!(b.agents[0].motion.jet_leg.station.raw_heading(), raw, "step {tick}");
-                assert_eq!(b.body_yaw32(1), Some(super::super::turret::DriveTurn::yaw_from_raw(raw)));
+                assert_eq!(
+                    b.agents[0].motion.jet_leg.station.raw_heading(),
+                    raw,
+                    "step {tick}"
+                );
+                assert_eq!(
+                    b.body_yaw32(1),
+                    Some(super::super::turret::DriveTurn::yaw_from_raw(raw))
+                );
             }
         }
         assert_eq!(b.agents[0].order, Order::Idle);
@@ -1564,7 +1749,13 @@ mod tests {
     fn grounded_flight_gunner_keeps_aim_after_releasing_the_shot() {
         let mut b = runway(KIND_INFANTRY);
         assert!(b.reinforce_exact(unit(2, KIND_TANK, 5), MOBILITY_LAND));
-        assert!(b.configure_jumpjet(1, JumpjetProfile { balloon_hover: true, ..craft() }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         assert!(b.configure_body_turn(1, 180));
         assert!(b.seed_body_yaw(1, 192));
         assert_eq!(b.infantry_body_yaw32(1), None);
@@ -1580,7 +1771,13 @@ mod tests {
     fn flight_infantry_faces_a_live_target_without_turning_its_course_or_firing() {
         let mut b = runway(KIND_INFANTRY);
         assert!(b.reinforce_exact(unit(2, KIND_TANK, 5), MOBILITY_LAND));
-        assert!(b.configure_jumpjet(1, JumpjetProfile { balloon_hover: true, ..craft() }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         assert!(b.configure_body_turn(1, 180));
         assert!(b.seed_body_yaw(1, 192));
         let a = &mut b.agents[0];
@@ -1618,7 +1815,13 @@ mod tests {
             craft_unit.y = 2;
             assert!(b.spawn_factory_aircraft(craft_unit, 1, 1, 2, (6, 3)));
             b.configure_motion(2, 100);
-            b.configure_jumpjet(2, JumpjetProfile { balloon_hover: true, ..craft() });
+            b.configure_jumpjet(
+                2,
+                JumpjetProfile {
+                    balloon_hover: true,
+                    ..craft()
+                },
+            );
             b.configure_body_turn(2, 180);
             b.face_factory_exit(2);
             for _ in 0..19 {
@@ -1644,7 +1847,14 @@ mod tests {
     #[test]
     fn balloon_reversal_uses_continuous_heading_and_holds_altitude_at_arrival() {
         let mut b = helicopter();
-        b.configure_jumpjet(1, JumpjetProfile { balloon_hover: true, turn_rate: 2, ..craft() });
+        b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                balloon_hover: true,
+                turn_rate: 2,
+                ..craft()
+            },
+        );
         b.configure_body_turn(1, 90);
         let mut last = b.body_yaw32(1).unwrap();
         let mut changes = 0;
@@ -1700,12 +1910,24 @@ mod tests {
 
     #[test]
     fn level_approach_holds_horizontal_position_until_the_roof_is_clear() {
-        let mut b = Battle::new(20, 2, vec![unit(1, KIND_INFANTRY, 1), unit(2, KIND_BASE, 6)], vec![false; 40]);
+        let mut b = Battle::new(
+            20,
+            2,
+            vec![unit(1, KIND_INFANTRY, 1), unit(2, KIND_BASE, 6)],
+            vec![false; 40],
+        );
         b.set_campaign(true);
         assert!(b.reserve_structure(2, 4, 2));
         b.set_structure_roof(2, 10);
         assert!(b.configure_motion(1, 100));
-        assert!(b.configure_jumpjet(1, JumpjetProfile { climb: 20, balloon_hover: true, ..craft() }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                climb: 20,
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
         assert!(b.configure_body_turn(1, 4));
         b.scenario_sleep(&[2]);
         b.move_to(&[1], 14, 0);
@@ -1743,7 +1965,12 @@ mod tests {
 
     #[test]
     fn air_column_survives_compaction_rebuild_and_crossing_departure() {
-        let mut b = Battle::new(12, 1, (1..=4).map(|id| unit(id, KIND_TANK, id as i32)).collect(), vec![false; 12]);
+        let mut b = Battle::new(
+            12,
+            1,
+            (1..=4).map(|id| unit(id, KIND_TANK, id as i32)).collect(),
+            vec![false; 12],
+        );
         for id in 2..=4 {
             assert!(b.configure_jumpjet(id, craft()));
             assert!(b.set_mobility(id, MOBILITY_FLY));
@@ -1862,10 +2089,13 @@ mod tests {
     #[test]
     fn departing_gunship_reaches_a_neighbor_while_still_climbing() {
         let mut b = helicopter();
-        assert!(b.configure_jumpjet(1, JumpjetProfile {
-            deploy_to_land: true,
-            ..craft()
-        }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                deploy_to_land: true,
+                ..craft()
+            }
+        ));
         b.tick = 236;
         assert_eq!(b.open_hover_cell(0), Some((0, 1)));
         b.tick = 245;
@@ -1893,7 +2123,10 @@ mod tests {
     fn parked_map_rotor_does_not_displace_an_existing_ground_unit() {
         let mut b = runway(KIND_TANK);
         assert!(b.set_mobility(1, MOBILITY_FLY));
-        let ground = Unit { side: SIDE_PLAYER, ..unit(2, KIND_TANK, 1) };
+        let ground = Unit {
+            side: SIDE_PLAYER,
+            ..unit(2, KIND_TANK, 1)
+        };
         assert!(b.reinforce_exact(ground, MOBILITY_LAND));
         assert!(b.configure_jumpjet(1, craft()));
         b.scenario_jumpjet_guard(1);
@@ -1955,7 +2188,7 @@ mod tests {
     #[test]
     fn player_stop_during_liftoff_finishes_the_climb_and_diverts_to_a_neighbor() {
         let cases = [
-            (59, 64, (13, 10),  97, (156, 0), 360, 8640, 138),
+            (59, 64, (13, 10), 97, (156, 0), 360, 8640, 138),
             (60, 74, (11, 11), 103, (-168, 212), 410, 3713, 144),
         ];
         for (start, stop, dest, level_tick, offset, height, yaw, touchdown) in cases {
@@ -2015,15 +2248,23 @@ mod tests {
         use crate::battle::RecruitMission;
         for (rate, interrupt) in [(4, false), (19, false), (4, true)] {
             let mut b = helicopter();
-            assert!(b.reinforce_exact(Unit { side: SIDE_PLAYER, y: 9,
-                ..unit(2, KIND_INFANTRY, 12) }, MOBILITY_LAND));
+            assert!(b.reinforce_exact(
+                Unit {
+                    side: SIDE_PLAYER,
+                    y: 9,
+                    ..unit(2, KIND_INFANTRY, 12)
+                },
+                MOBILITY_LAND
+            ));
             b.set_unload_ticks(rate);
             assert!(b.configure_lift(1, 1, 1, 1));
             assert!(b.configure_lift(2, 0, 1, 1));
             assert!(b.script_load(SIDE_PLAYER, &[1, 2], true));
             assert!(b.unload_all(1));
             for _ in 0..60 {
-                if !b.is_carried(2) { break; }
+                if !b.is_carried(2) {
+                    break;
+                }
                 b.tick();
             }
             assert!(!b.is_carried(2));
@@ -2048,10 +2289,22 @@ mod tests {
     #[test]
     fn landed_transport_rejects_airborne_exit_and_recovers_after_terrain_clears() {
         use crate::battle::CampaignEvent;
-        let mut b = Battle::new(14, 10, vec![
-            Unit { y: 5, ..unit(1, KIND_TANK, 3) },
-            Unit { side: SIDE_PLAYER, y: 4, ..unit(2, KIND_INFANTRY, 3) },
-        ], vec![false; 140]);
+        let mut b = Battle::new(
+            14,
+            10,
+            vec![
+                Unit {
+                    y: 5,
+                    ..unit(1, KIND_TANK, 3)
+                },
+                Unit {
+                    side: SIDE_PLAYER,
+                    y: 4,
+                    ..unit(2, KIND_INFANTRY, 3)
+                },
+            ],
+            vec![false; 140],
+        );
         b.set_campaign(true);
         assert!(b.set_mobility(1, MOBILITY_FLY));
         assert!(b.configure_jumpjet(1, craft()));
@@ -2081,7 +2334,10 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(b.campaign_events(), &[CampaignEvent::Touchdown { id: 1, x: 8, y: 5 }]);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Touchdown { id: 1, x: 8, y: 5 }]
+        );
         assert!(b.script_move_settled(1));
         assert!(b.unload_all(1));
         b.tick();
@@ -2105,9 +2361,14 @@ mod tests {
             let mut b = runway(KIND_TANK);
             assert!(b.set_mobility(1, MOBILITY_FLY));
             assert!(b.set_air_height(1, 500));
-            assert!(b.configure_jumpjet(1, JumpjetProfile {
-                balloon_hover, deploy_to_land, ..craft()
-            }));
+            assert!(b.configure_jumpjet(
+                1,
+                JumpjetProfile {
+                    balloon_hover,
+                    deploy_to_land,
+                    ..craft()
+                }
+            ));
             b.tick();
             assert!(b.script_move_settled(1));
             assert_eq!(b.air_height(1), 500);
@@ -2129,7 +2390,10 @@ mod tests {
             }
         }
         for (x, y, yaw) in [
-            (1002, -757, 9544), (1004, -759, 9473), (1024, -768, 9399), (1024, -768, 9284),
+            (1002, -757, 9544),
+            (1004, -759, 9473),
+            (1024, -768, 9399),
+            (1024, -768, 9284),
         ] {
             b.tick();
             assert_eq!(position(&b), (x, y));
@@ -2151,17 +2415,36 @@ mod tests {
     #[test]
     fn diagonal_hover_uses_quantized_bearings_through_the_braking_step() {
         let mut b = helicopter();
-        assert!(b.configure_jumpjet(1, JumpjetProfile {
-            deploy_to_land: true,
-            ..craft()
-        }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                deploy_to_land: true,
+                ..craft()
+            }
+        ));
         b.move_to(&[1], 13, 9);
         b.tick();
         let samples = [
-            (1, -2), (3, -5), (7, -10), (12, -16), (19, -23), (27, -32),
-            (37, -42), (48, -54), (61, -67), (75, -81), (90, -97), (107, -114),
-            (125, -132), (145, -152), (166, -173), (186, -192), (203, -209),
-            (218, -223), (231, -235), (256, -256),
+            (1, -2),
+            (3, -5),
+            (7, -10),
+            (12, -16),
+            (19, -23),
+            (27, -32),
+            (37, -42),
+            (48, -54),
+            (61, -67),
+            (75, -81),
+            (90, -97),
+            (107, -114),
+            (125, -132),
+            (145, -152),
+            (166, -173),
+            (186, -192),
+            (203, -209),
+            (218, -223),
+            (231, -235),
+            (256, -256),
         ];
         for age in 1..=51 {
             b.tick();
@@ -2194,12 +2477,27 @@ mod tests {
         assert!(b.reinforce_exact(ally, MOBILITY_LAND));
         assert!(b.reinforce_exact(unit(3, KIND_TANK, 12), MOBILITY_LAND));
         for id in [1, 2] {
-            assert!(b.configure(id, UnitSpec {
-                max_hp: 400, targets: TARGETS_GROUND, range_256: 256,
-                damage: 8, rof: 40, speed: 12, armor: 0,
-                verses: [1000; 11], secondary: None,
-            }));
-            assert!(b.configure_jumpjet(id, JumpjetProfile { balloon_hover: true, ..craft() }));
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: 400,
+                    targets: TARGETS_GROUND,
+                    range_256: 256,
+                    damage: 8,
+                    rof: 40,
+                    speed: 12,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            assert!(b.configure_jumpjet(
+                id,
+                JumpjetProfile {
+                    balloon_hover: true,
+                    ..craft()
+                }
+            ));
         }
         b.configure_ground_hunt(14, 1, &[(2, 0), (1, 0)]);
         b.scenario_sleep(&[3]);
@@ -2230,21 +2528,27 @@ mod tests {
             let mut b = runway(KIND_TANK);
             b.set_rotor_hunt_ticks(14);
             b.set_passive_search(27, Some(14));
-            assert!(b.configure(1, UnitSpec {
-                max_hp: 400,
-                targets: TARGETS_GROUND,
-                range_256: 6 * 256,
-                damage: 8,
-                rof: 40,
-                speed: 12,
-                armor: 0,
-                verses: [1000; 11],
-                secondary: None,
-            }));
-            assert!(b.configure_jumpjet(1, JumpjetProfile {
-                deploy_to_land: deploy,
-                ..craft()
-            }));
+            assert!(b.configure(
+                1,
+                UnitSpec {
+                    max_hp: 400,
+                    targets: TARGETS_GROUND,
+                    range_256: 6 * 256,
+                    damage: 8,
+                    rof: 40,
+                    speed: 12,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            assert!(b.configure_jumpjet(
+                1,
+                JumpjetProfile {
+                    deploy_to_land: deploy,
+                    ..craft()
+                }
+            ));
             assert!(b.reinforce_exact(unit(2, KIND_TANK, 9), MOBILITY_LAND));
             b.scenario_sleep(&[2]);
             b.scenario_hunt(&[1]);
@@ -2493,7 +2797,13 @@ mod tests {
     fn ground_sentry_decides_before_guard_jitter_and_drawing_is_passive() {
         let mut b = runway(KIND_INFANTRY);
         b.scenario_rng = crate::time::scenario::ScenarioRng::new(3);
-        assert!(b.configure_jumpjet(1, JumpjetProfile { guard_ticks: 26, ..craft() }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                guard_ticks: 26,
+                ..craft()
+            }
+        ));
         b.configure_sentry_idle(1, 135 << 16);
         assert_eq!(b.sentry_idle(1), None);
         b.scenario_jumpjet_guard(1);
@@ -2588,19 +2898,25 @@ mod tests {
         let mut target = unit(2, KIND_BASE, 1);
         target.y = 1;
         let mut b = Battle::new(
-            10, 4, vec![unit(1, KIND_INFANTRY, 6), target], vec![false; 40],
+            10,
+            4,
+            vec![unit(1, KIND_INFANTRY, 6), target],
+            vec![false; 40],
         );
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 400,
-            targets: crate::battle::TARGETS_GROUND,
-            range_256: 5 * 256,
-            damage: 8,
-            rof: 30,
-            speed: 9,
-            armor: 0,
-            verses: [1000; 11],
-            secondary: None,
-        }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 400,
+                targets: crate::battle::TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 8,
+                rof: 30,
+                speed: 9,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
         assert!(b.configure_jumpjet(1, craft()));
         assert!(b.set_mobility(1, MOBILITY_FLY));
         b.agents[0].motion.air_height = 500;
@@ -2626,7 +2942,10 @@ mod tests {
     #[test]
     fn only_the_defending_hover_guard_reselects_on_a_return_shot() {
         let mut b = Battle::new(
-            10, 1, vec![unit(1, KIND_INFANTRY, 1), unit(2, KIND_INFANTRY, 5)], vec![false; 10],
+            10,
+            1,
+            vec![unit(1, KIND_INFANTRY, 1), unit(2, KIND_INFANTRY, 5)],
+            vec![false; 10],
         );
         b.set_campaign(true);
         b.set_infantry_attack_ticks(14);
@@ -2665,7 +2984,13 @@ mod tests {
     fn guard_rechecks_on_rearm_without_delaying_liftoff() {
         let mut b = runway(KIND_INFANTRY);
         assert!(b.reinforce_exact(unit(2, KIND_TANK, 3), MOBILITY_LAND));
-        assert!(b.configure_jumpjet(1, JumpjetProfile { guard_ticks: 26, ..craft() }));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                guard_ticks: 26,
+                ..craft()
+            }
+        ));
         b.scenario_jumpjet_guard(1);
         b.agents[0].order = Order::Guard { target: 2 };
         b.agents[0].cooldown = 24;
@@ -2777,7 +3102,10 @@ mod tests {
                 let offset = b.drive_offsets_256(1).unwrap_or([(0, 0); 2]);
                 if first_lift == 0 || step < first_lift + 13 || speed == 0 {
                     assert_eq!(
-                        (u.x * 256 + i32::from(offset[0].0), u.y * 256 + i32::from(offset[0].1)),
+                        (
+                            u.x * 256 + i32::from(offset[0].0),
+                            u.y * 256 + i32::from(offset[0].1)
+                        ),
                         (4 * 256, 4 * 256),
                         "seed {seed} speed {speed} lift {first_lift} step {step}: {:?}",
                         b.agents[0].motion.jet_leg

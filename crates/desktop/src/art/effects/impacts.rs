@@ -1,6 +1,8 @@
 //! Keep impact animations and their transient light on the same simulation
 //! timeline. Projection is deferred so moving the camera also moves the light.
-use super::{Art, Canvas, Clip, CombatVisual, FrameLight, Image, Library, Rc, Terrain, falling, paint_at};
+use super::{
+    Art, Canvas, Clip, CombatVisual, FrameLight, Image, Library, Rc, Terrain, falling, paint_at,
+};
 use rera21_match::battle::{InfantryFall, ShotDto};
 use std::collections::HashMap;
 
@@ -28,7 +30,14 @@ impl Strike {
     fn order(&self) -> (u32, u64) {
         // Contacts without a simulation clock retain their old position
         // after casualties of the same tick.
-        (self.tick, if self.animation_id == 0 { u64::MAX } else { self.animation_id })
+        (
+            self.tick,
+            if self.animation_id == 0 {
+                u64::MAX
+            } else {
+                self.animation_id
+            },
+        )
     }
 }
 
@@ -107,10 +116,16 @@ impl Art {
         land: &Terrain,
         fall: InfantryFall,
     ) {
-        let Some(name) = self.rules.get("General", "InfantryExplode").map(str::to_owned) else {
+        let Some(name) = self
+            .rules
+            .get("General", "InfantryExplode")
+            .map(str::to_owned)
+        else {
             return;
         };
-        let Some(clip) = self.clip(lib, &name) else { return };
+        let Some(clip) = self.clip(lib, &name) else {
+            return;
+        };
         let (x, y, deck) = (event.x, event.y, event.deck);
         let base = land.z_at(x, y);
         let offset = (i32::from(fall.offset.0), i32::from(fall.offset.1));
@@ -149,12 +164,21 @@ impl Art {
         let origin = if let Some(point) = shot.projectile_position {
             contact_origin(point)
         } else if airborne {
-            falling::footpoint(land, (shot.tx, shot.ty, shot.target_lift), (0, 0), shot.target_air_height)
+            falling::footpoint(
+                land,
+                (shot.tx, shot.ty, shot.target_lift),
+                (0, 0),
+                shot.target_air_height,
+            )
         } else {
             land.world_lifted(shot.tx, shot.ty, shot.target_lift)
         };
         let bursts = &mut self.effects.bursts;
-        let events = if airborne { &mut bursts.airborne } else { &mut bursts.events };
+        let events = if airborne {
+            &mut bursts.airborne
+        } else {
+            &mut bursts.events
+        };
         events.push(Strike {
             animation_id: shot.animation_id,
             animation_age: 0,
@@ -175,7 +199,9 @@ impl Art {
             if blast.animation_id == 0 {
                 return true;
             }
-            let Some(current) = age(blast.animation_id) else { return false };
+            let Some(current) = age(blast.animation_id) else {
+                return false;
+            };
             blast.animation_age = current;
             true
         };
@@ -198,8 +224,15 @@ impl Art {
     pub(super) fn expire_strikes(&mut self, now: u32) {
         let keep = |event: &Strike| {
             let age = now.wrapping_sub(event.tick);
-            let cel_age = if event.animation_id == 0 { age } else { event.animation_age };
-            event.anim.as_ref().is_some_and(|clip| clip.index(cel_age, false).is_some())
+            let cel_age = if event.animation_id == 0 {
+                age
+            } else {
+                event.animation_age
+            };
+            event
+                .anim
+                .as_ref()
+                .is_some_and(|clip| clip.index(cel_age, false).is_some())
                 || event.brightness.and_then(|b| pulse(b, age)).is_some()
         };
         self.effects.bursts.events.retain(keep);
@@ -207,23 +240,45 @@ impl Art {
     }
 
     pub(super) fn paint_ground_contacts(
-        &mut self, canvas: &mut Canvas, land: &Terrain, cam: (i32, i32), now: u32, light: FrameLight<'_>,
+        &mut self,
+        canvas: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
     ) {
         self.paint_strikes(canvas, cam, now, light, false, Some(land));
     }
 
     #[cfg(test)]
-    pub(crate) fn paint_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>) {
+    pub(crate) fn paint_impacts(
+        &mut self,
+        canvas: &mut Canvas,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
+    ) {
         self.paint_strikes(canvas, cam, now, light, false, None);
     }
 
-    pub(crate) fn paint_air_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>) {
+    pub(crate) fn paint_air_impacts(
+        &mut self,
+        canvas: &mut Canvas,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
+    ) {
         self.paint_strikes(canvas, cam, now, light, true, None);
     }
 
     fn paint_strikes(
-        &mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>,
-        airborne: bool, ground: Option<&Terrain>,
+        &mut self,
+        canvas: &mut Canvas,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
+        airborne: bool,
+        ground: Option<&Terrain>,
     ) {
         let fx = &mut self.effects;
         let bursts = &mut fx.bursts;
@@ -253,13 +308,25 @@ impl Art {
                 }
             }
             let age = now.wrapping_sub(event.tick);
-            let cel_age = if event.animation_id == 0 { age } else { event.animation_age };
+            let cel_age = if event.animation_id == 0 {
+                age
+            } else {
+                event.animation_age
+            };
             let x = 556 + event.origin.0 - cam.0;
             let y = 480 + event.origin.1 - cam.1;
             let mut active = false;
             if let Some(clip) = &event.anim {
                 if let Some(index) = clip.index(cel_age, false) {
-                    paint_at(canvas, &mut fx.drawn, clip, event.target, index, (x, y), Some((light, event.cell)));
+                    paint_at(
+                        canvas,
+                        &mut fx.drawn,
+                        clip,
+                        event.target,
+                        index,
+                        (x, y),
+                        Some((light, event.cell)),
+                    );
                     active = true;
                 }
             }

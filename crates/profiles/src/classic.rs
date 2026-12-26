@@ -262,7 +262,10 @@ mod tests {
         assert!(ra2.module.opening.validate_credits(10_000));
         assert!(ra2.module.opening.validate_credits(100_001));
         assert_eq!(ra2.module.opening.clamp_unit_count(512), 512);
-        let custom = OpeningDefaults { max_unit_count: 10, ..ra2.module.opening };
+        let custom = OpeningDefaults {
+            max_unit_count: 10,
+            ..ra2.module.opening
+        };
         assert_eq!(custom.clamp_unit_count(99), 10);
 
         assert!(!ra2.module.uses_stock_opening_budget());

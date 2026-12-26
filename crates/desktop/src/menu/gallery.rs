@@ -298,9 +298,17 @@ impl Gallery {
     /// Rail rows: three media slots + back. Disabled when missing.
     pub fn rail_rows(&self) -> Vec<(usize, &'static str, bool)> {
         vec![
-            (Slot::Trailer.rail_row(), Slot::Trailer.label(), self.trailer),
+            (
+                Slot::Trailer.rail_row(),
+                Slot::Trailer.label(),
+                self.trailer,
+            ),
             (Slot::Intro.rail_row(), Slot::Intro.label(), self.intro),
-            (Slot::Credits.rail_row(), Slot::Credits.label(), self.credits),
+            (
+                Slot::Credits.rail_row(),
+                Slot::Credits.label(),
+                self.credits,
+            ),
             (8, "上一頁", true),
         ]
     }
@@ -386,11 +394,7 @@ impl Drop for Gallery {
     }
 }
 
-fn load_credits_rows(
-    lib: &Library,
-    profile: &str,
-    name: &str,
-) -> Result<Vec<CreditRow>, String> {
+fn load_credits_rows(lib: &Library, profile: &str, name: &str) -> Result<Vec<CreditRow>, String> {
     if !lib.has(name) {
         return Err(format!("gallery credits: missing {name}"));
     }
@@ -605,10 +609,7 @@ mod tests {
         let lib = open_lib(
             &root,
             "yuri",
-            &[
-                (INTRO, b"STUB"),
-                (CREDITS_YURI, b"Line A\nLine B"),
-            ],
+            &[(INTRO, b"STUB"), (CREDITS_YURI, b"Line A\nLine B")],
         );
         let g = Gallery::new(&lib, "yuri");
         assert!(!g.available(Slot::Trailer));

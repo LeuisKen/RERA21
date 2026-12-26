@@ -7,9 +7,7 @@ use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, PowerPh
 
 use super::super::{UnitMeta, sight_contributor};
 use super::flights::{Flights, abort_plane, pass_profile, spawn_plane};
-use super::powers::{
-    PowerGlobals, Powers, CAPTURE_BAND_COUNTS, CELL_3X3, capture_rank,
-};
+use super::powers::{CAPTURE_BAND_COUNTS, CELL_3X3, PowerGlobals, Powers, capture_rank};
 use crate::rules::Rules;
 
 const MUTATE_EXPLOSION_DAMAGE: i32 = 10_000;
@@ -158,19 +156,34 @@ impl IronCurtainEffect {
         missile_spawn: &HashMap<String, bool>,
         powers: &mut Powers,
     ) {
-        battle.power_visual(self.side, self.x, self.y, rera21_sim::battle::PowerPhase::Curtain);
+        battle.power_visual(
+            self.side,
+            self.x,
+            self.y,
+            rera21_sim::battle::PowerPhase::Curtain,
+        );
         let ids = powers.scratch();
         battle.curtain_targets(self.x, self.y, ids);
         let mut lower = [0; super::GRANT_KEY_CAP];
         for &id in ids.iter() {
-            let type_id = meta.get(&id).and_then(|m| m.type_id.as_deref()).unwrap_or("");
-            if super::lookup_type(missile_spawn, type_id, &mut lower).copied().unwrap_or(false) {
+            let type_id = meta
+                .get(&id)
+                .and_then(|m| m.type_id.as_deref())
+                .unwrap_or("");
+            if super::lookup_type(missile_spawn, type_id, &mut lower)
+                .copied()
+                .unwrap_or(false)
+            {
                 continue;
             }
-            let organic = battle.power_organic(id) || rules.get(type_id).is_some_and(|t|
-                t.kind == KIND_INFANTRY || rules.abilities(t.index).is_some_and(|a| a.organic));
+            let organic = battle.power_organic(id)
+                || rules.get(type_id).is_some_and(|t| {
+                    t.kind == KIND_INFANTRY || rules.abilities(t.index).is_some_and(|a| a.organic)
+                });
             if organic {
-                if !battle.status_invulnerable(id) { battle.power_destroy(id, 0); }
+                if !battle.status_invulnerable(id) {
+                    battle.power_destroy(id, 0);
+                }
             } else {
                 battle.apply_curtain(id, globals.strike.iron_frames, false);
             }
@@ -200,10 +213,17 @@ impl ForceShieldEffect {
         powers: &mut Powers,
     ) {
         let _ = (rules, meta);
-        if !battle.power_in_bounds(self.x, self.y) { return; }
+        if !battle.power_in_bounds(self.x, self.y) {
+            return;
+        }
         let g = &globals.strike;
         battle.force_shield(self.side, self.x, self.y, g.force_radius, g.force_frames);
-        battle.power_visual(self.side, self.x, self.y, rera21_sim::battle::PowerPhase::Shield);
+        battle.power_visual(
+            self.side,
+            self.x,
+            self.y,
+            rera21_sim::battle::PowerPhase::Shield,
+        );
         powers.shield_timers(battle.tick_count(), self.side, self.x, self.y, g);
     }
 }
@@ -231,10 +251,23 @@ impl GeneticEffect {
         _powers: &mut Powers,
     ) {
         let g = &globals.strike;
-        battle.power_visual(self.side, self.x, self.y, rera21_sim::battle::PowerPhase::Mutate);
+        battle.power_visual(
+            self.side,
+            self.x,
+            self.y,
+            rera21_sim::battle::PowerPhase::Mutate,
+        );
         if g.mutate_explosion {
             if let Some(wh) = rules.warhead(&g.mutate_explosion_warhead) {
-                power_blast(battle, self.side, 0, self.x, self.y, MUTATE_EXPLOSION_DAMAGE, wh);
+                power_blast(
+                    battle,
+                    self.side,
+                    0,
+                    self.x,
+                    self.y,
+                    MUTATE_EXPLOSION_DAMAGE,
+                    wh,
+                );
             }
         } else if let Some(wh) = rules.warhead(&g.mutate_warhead) {
             for &(dx, dy) in &CELL_3X3 {
@@ -278,13 +311,26 @@ pub(super) struct PsychicDominatorEffect {
 }
 
 pub(super) fn controllable(
-    battle: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, powers: &Powers, id: u32,
+    battle: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    powers: &Powers,
+    id: u32,
 ) -> bool {
-    if !powers.allows_damage(battle, id) { return false; }
-    let Some(techno) = meta.get(&id).and_then(|m| m.type_id.as_deref())
-        .and_then(|id| rules.get(id)) else { return false };
-    !techno.special.immune && !rules.abilities(techno.index)
-        .is_some_and(|a| a.immune || a.balloon_hover)
+    if !powers.allows_damage(battle, id) {
+        return false;
+    }
+    let Some(techno) = meta
+        .get(&id)
+        .and_then(|m| m.type_id.as_deref())
+        .and_then(|id| rules.get(id))
+    else {
+        return false;
+    };
+    !techno.special.immune
+        && !rules
+            .abilities(techno.index)
+            .is_some_and(|a| a.immune || a.balloon_hover)
 }
 
 impl PsychicDominatorEffect {
@@ -306,10 +352,7 @@ impl PsychicDominatorEffect {
 
     /// Live sky ambient and whether tint has returned to the base profile.
     pub(super) fn sky_light(&self) -> (i32, bool) {
-        (
-            self.light_ambient,
-            matches!(self.state, DomState::Fading),
-        )
+        (self.light_ambient, matches!(self.state, DomState::Fading))
     }
 
     pub(super) fn tick(
@@ -325,7 +368,12 @@ impl PsychicDominatorEffect {
         let step = g.ambient_step_1000;
         let profile = g.dominator_ambient_1000;
         if self.light_base.is_none() {
-            battle.power_visual(self.side, self.x, self.y, rera21_sim::battle::PowerPhase::DominatorRise);
+            battle.power_visual(
+                self.side,
+                self.x,
+                self.y,
+                rera21_sim::battle::PowerPhase::DominatorRise,
+            );
             let base = battle.field_lighting().ambient;
             self.light_base = Some(base);
             self.light_ambient = base;
@@ -336,12 +384,25 @@ impl PsychicDominatorEffect {
             DomState::Rising => {
                 self.age = self.age.saturating_add(1);
                 self.light_age = self.light_age.saturating_add(1);
-                self.light_ambient =
-                    super::super::environment::advance_ambient(base, profile, self.light_age, interval, step);
-                let fire_at = g.dominator_fire_tick.unwrap_or_else(||
-                    g.dominator_rise_ticks.saturating_mul(g.dominator_fire_pct).div_ceil(100));
+                self.light_ambient = super::super::environment::advance_ambient(
+                    base,
+                    profile,
+                    self.light_age,
+                    interval,
+                    step,
+                );
+                let fire_at = g.dominator_fire_tick.unwrap_or_else(|| {
+                    g.dominator_rise_ticks
+                        .saturating_mul(g.dominator_fire_pct)
+                        .div_ceil(100)
+                });
                 if self.age >= fire_at.max(1) {
-                    battle.power_visual(self.side, self.x, self.y, rera21_sim::battle::PowerPhase::DominatorStrike);
+                    battle.power_visual(
+                        self.side,
+                        self.x,
+                        self.y,
+                        rera21_sim::battle::PowerPhase::DominatorStrike,
+                    );
                     self.strike(battle, rules, meta, globals, powers);
                     self.state = DomState::Struck;
                     self.strike_age = 0;
@@ -350,8 +411,13 @@ impl PsychicDominatorEffect {
             DomState::Struck => {
                 self.strike_age = self.strike_age.saturating_add(1);
                 self.light_age = self.light_age.saturating_add(1);
-                self.light_ambient =
-                    super::super::environment::advance_ambient(base, profile, self.light_age, interval, step);
+                self.light_ambient = super::super::environment::advance_ambient(
+                    base,
+                    profile,
+                    self.light_age,
+                    interval,
+                    step,
+                );
                 if self.strike_age + 10 >= g.dominator_second_ticks {
                     self.state = DomState::Ending;
                 }
@@ -359,8 +425,13 @@ impl PsychicDominatorEffect {
             DomState::Ending => {
                 self.strike_age = self.strike_age.saturating_add(1);
                 self.light_age = self.light_age.saturating_add(1);
-                self.light_ambient =
-                    super::super::environment::advance_ambient(base, profile, self.light_age, interval, step);
+                self.light_ambient = super::super::environment::advance_ambient(
+                    base,
+                    profile,
+                    self.light_age,
+                    interval,
+                    step,
+                );
                 if self.strike_age + 1 >= g.dominator_second_ticks {
                     self.state = DomState::Fading;
                     self.fade_from = Some(self.light_ambient);
@@ -374,7 +445,11 @@ impl PsychicDominatorEffect {
                 self.fade_age = self.fade_age.saturating_add(1);
                 self.light_age = self.light_age.saturating_add(1);
                 self.light_ambient = super::super::environment::advance_ambient(
-                    from, base, self.fade_age, interval, step,
+                    from,
+                    base,
+                    self.fade_age,
+                    interval,
+                    step,
                 );
                 if self.light_ambient == base {
                     powers.set_dominator_busy(false);
@@ -395,16 +470,27 @@ impl PsychicDominatorEffect {
     ) {
         let g = &globals.strike;
         if let Some(wh) = rules.warhead(&g.dominator_warhead) {
-            super::strikes::power_blast(battle, powers.storm_owner().unwrap_or(0), 0,
-                self.x, self.y, g.dominator_damage, wh);
+            super::strikes::power_blast(
+                battle,
+                powers.storm_owner().unwrap_or(0),
+                0,
+                self.x,
+                self.y,
+                g.dominator_damage,
+                wh,
+            );
         }
         let band = g.dominator_range.clamp(0, 10) as usize;
         let count = CAPTURE_BAND_COUNTS[band];
         powers.capture_order.clear();
         for u in battle.units() {
-            if u.kind == KIND_BASE || u.hp <= 0 { continue; }
+            if u.kind == KIND_BASE || u.hp <= 0 {
+                continue;
+            }
             let rank = capture_rank(u.x - self.x, u.y - self.y);
-            if rank >= count || !controllable(battle, rules, meta, powers, u.id) { continue; }
+            if rank >= count || !controllable(battle, rules, meta, powers, u.id) {
+                continue;
+            }
             powers.capture_order.push((rank as u16, u.id));
         }
         powers.capture_order.sort_unstable();
@@ -464,9 +550,12 @@ impl SpyPlaneEffect {
         let techno = rules.get(SPY_PLANE_TYPE)?;
         let camera = techno.primary.as_ref()?;
         let profile = pass_profile(rules, techno);
-        if techno.mobility != MOBILITY_FLY || profile.speed == 0
-            || !battle.power_in_bounds(x, y) || !battle.cell_playable(x, y)
-            || camera.range_256 <= 0 || camera.damage < 0
+        if techno.mobility != MOBILITY_FLY
+            || profile.speed == 0
+            || !battle.power_in_bounds(x, y)
+            || !battle.cell_playable(x, y)
+            || camera.range_256 <= 0
+            || camera.damage < 0
         {
             return None;
         }
@@ -478,8 +567,14 @@ impl SpyPlaneEffect {
             return None;
         }
         Some(Self {
-            side, x, y, plane, next_visit: battle.tick_count().saturating_add(1),
-            range: camera.range_256, radius: camera.damage, leaving: false,
+            side,
+            x,
+            y,
+            plane,
+            next_visit: battle.tick_count().saturating_add(1),
+            range: camera.range_256,
+            radius: camera.damage,
+            leaving: false,
         })
     }
 
@@ -496,9 +591,9 @@ impl SpyPlaneEffect {
         if battle.is_crashing(self.plane) {
             return true;
         }
-        let Some([px, py, height]) = battle.airlift_position(self.plane, None)
-            .filter(|_| super::flights::unit_alive(battle, self.plane) && !battle.is_controlled(self.plane))
-        else {
+        let Some([px, py, height]) = battle.airlift_position(self.plane, None).filter(|_| {
+            super::flights::unit_alive(battle, self.plane) && !battle.is_controlled(self.plane)
+        }) else {
             battle.dock_sorties(&[self.plane]);
             meta.remove(&self.plane);
             return true;
@@ -541,8 +636,8 @@ impl SpyPlaneEffect {
 
 #[cfg(test)]
 mod sky_tests {
-    use super::*;
     use super::super::powers::{PowerGlobals, Powers};
+    use super::*;
     use rera21_sim::battle::LightingState;
     use std::collections::BTreeMap;
 
@@ -588,8 +683,15 @@ mod sky_tests {
         }
         let (amb, fading) = fx.sky_light();
         assert!(!fading);
-        assert!(amb > 1000 && amb <= 1500, "ambient steps toward profile, got {amb}");
-        assert_eq!(battle.field_lighting(), before, "must not mutate field lighting");
+        assert!(
+            amb > 1000 && amb <= 1500,
+            "ambient steps toward profile, got {amb}"
+        );
+        assert_eq!(
+            battle.field_lighting(),
+            before,
+            "must not mutate field lighting"
+        );
         // Drive through Struck/Ending into Fading and back to base.
         let mut guard = 0;
         while guard < 200 {
@@ -634,8 +736,14 @@ mod sky_tests {
             let g = globals(interval, 200, 1500);
             let mut fx = PsychicDominatorEffect::new(0, 1, 1);
             let from = enter_fading(&mut fx, &mut battle, &rules, &meta, &g, &mut powers);
-            assert!(from > 1000, "interval {interval}: expected raised ambient, got {from}");
-            assert_eq!(fx.fade_age, 0, "transition tick holds age 0 before first fade advance");
+            assert!(
+                from > 1000,
+                "interval {interval}: expected raised ambient, got {from}"
+            );
+            assert_eq!(
+                fx.fade_age, 0,
+                "transition tick holds age 0 before first fade advance"
+            );
             assert_eq!(fx.sky_light().0, from);
 
             let mut elapsed = 0u32;
@@ -646,7 +754,8 @@ mod sky_tests {
                 elapsed += 1;
                 let expected = (from - 200 * (elapsed / interval) as i32).max(1000);
                 assert_eq!(
-                    fx.sky_light().0, expected,
+                    fx.sky_light().0,
+                    expected,
                     "interval {interval}: after {elapsed} fade ticks"
                 );
                 if first_step_at.is_none() && fx.sky_light().0 != from {

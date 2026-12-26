@@ -125,7 +125,8 @@ impl LightningEffect {
             if self.start_left > 0 {
                 // Only countdown transitions issue warnings. The initial value
                 // has not yet been reached by a transition, even for exact multiples.
-                if g.print_text && self.start_left < g.deferment
+                if g.print_text
+                    && self.start_left < g.deferment
                     && self.start_left.is_multiple_of(WARNING_INTERVAL)
                 {
                     battle.power_visual(self.side, self.x, self.y, PowerPhase::StormApproaching);
@@ -142,7 +143,8 @@ impl LightningEffect {
             }
         }
 
-        self.clouds.retain(|cloud| battle.impact_logic_age(cloud.animation).is_some());
+        self.clouds
+            .retain(|cloud| battle.impact_logic_age(cloud.animation).is_some());
         self.end_left == 0 && self.clouds.is_empty()
     }
 
@@ -150,18 +152,35 @@ impl LightningEffect {
     /// crossed its middle during the last visit discharges exactly once.
     pub(super) fn discharge(&mut self, battle: &mut Battle, rules: &Rules, g: &WeatherGlobals) {
         for cloud in self.clouds.iter_mut().rev() {
-            let Some(strike) = cloud.strike_at else { continue };
-            if !battle.impact_logic_age(cloud.animation).is_some_and(|age| age >= strike) {
+            let Some(strike) = cloud.strike_at else {
+                continue;
+            };
+            if !battle
+                .impact_logic_age(cloud.animation)
+                .is_some_and(|age| age >= strike)
+            {
                 continue;
             }
             cloud.strike_at = None;
             let (x, y) = (cloud.x, cloud.y);
             let variant = (g.bolt_count > 0).then(|| battle.power_variant(g.bolt_count) as u16);
-            let ticks = variant.and_then(|i| g.bolt_ticks.get(usize::from(i))).copied().unwrap_or(0);
+            let ticks = variant
+                .and_then(|i| g.bolt_ticks.get(usize::from(i)))
+                .copied()
+                .unwrap_or(0);
             let animation = battle.admit_power_animation(ticks);
             // Selection is part of the world stream, even when audio is muted.
             let sound = (g.sound_count > 0).then(|| battle.power_variant(g.sound_count) as u16);
-            battle.power_visual(self.side, x, y, PowerPhase::StormBolt { variant, sound, animation });
+            battle.power_visual(
+                self.side,
+                x,
+                y,
+                PowerPhase::StormBolt {
+                    variant,
+                    sound,
+                    animation,
+                },
+            );
             let animation = battle.admit_power_animation(g.explosion_ticks);
             battle.power_visual(self.side, x, y, PowerPhase::StormImpact { animation });
             if let Some(wh) = rules.warhead(&g.warhead) {
@@ -181,8 +200,11 @@ impl LightningEffect {
         if frame.is_multiple_of(g.hit_delay.max(1)) {
             self.spawn_cloud(self.x, self.y, g, battle);
         }
-        if g.scatter_delay != 0 && g.cell_spread > 0 && frame.is_multiple_of(g.scatter_delay)
-            && let Some((x, y)) = self.pick_scatter(battle, g) {
+        if g.scatter_delay != 0
+            && g.cell_spread > 0
+            && frame.is_multiple_of(g.scatter_delay)
+            && let Some((x, y)) = self.pick_scatter(battle, g)
+        {
             self.spawn_cloud(x, y, g, battle);
         }
     }
@@ -194,13 +216,31 @@ impl LightningEffect {
             let i = battle.power_variant(g.cloud_ticks.len());
             (i, g.cloud_ticks[i])
         };
-        if duration == 0 { return; }
-        let strike_at = g.strike_ticks.get(index).copied().unwrap_or(duration / 2 + 1);
+        if duration == 0 {
+            return;
+        }
+        let strike_at = g
+            .strike_ticks
+            .get(index)
+            .copied()
+            .unwrap_or(duration / 2 + 1);
         let animation = battle.admit_power_animation(duration);
-        self.clouds.push(Cloud { x, y, animation, strike_at: Some(strike_at) });
-        battle.power_visual(self.side, x, y, PowerPhase::StormCloud {
-            variant: index as u16, lift: g.cloud_lift, animation,
+        self.clouds.push(Cloud {
+            x,
+            y,
+            animation,
+            strike_at: Some(strike_at),
         });
+        battle.power_visual(
+            self.side,
+            x,
+            y,
+            PowerPhase::StormCloud {
+                variant: index as u16,
+                lift: g.cloud_lift,
+                animation,
+            },
+        );
     }
 
     fn pick_scatter(&self, battle: &mut Battle, g: &WeatherGlobals) -> Option<(i32, i32)> {
@@ -208,8 +248,12 @@ impl LightningEffect {
         for _ in 0..3 {
             let x = self.x.saturating_add(battle.power_scatter(half));
             let y = self.y.saturating_add(battle.power_scatter(half));
-            if battle.power_in_bounds(x, y) && self.clouds.iter().all(|c|
-                (c.x - x).abs() + (c.y - y).abs() >= g.separation) {
+            if battle.power_in_bounds(x, y)
+                && self
+                    .clouds
+                    .iter()
+                    .all(|c| (c.x - x).abs() + (c.y - y).abs() >= g.separation)
+            {
                 return Some((x, y));
             }
         }
@@ -219,8 +263,8 @@ impl LightningEffect {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::powers::{PowerGlobals, Powers};
+    use super::*;
     use crate::rules::Rules;
     use rera21_sim::battle::Battle;
     use std::collections::BTreeMap;
@@ -244,12 +288,27 @@ mod tests {
         fx.spawn_cloud(2, 2, &g, &mut battle);
         for step in 1..=6 {
             battle.tick_with_environment(|b| fx.discharge(b, &rules, &g));
-            let phases: Vec<_> = battle.combat_visuals().iter().filter_map(|event| {
-                if let CombatVisualKind::Power(phase) = event.kind { Some(phase) } else { None }
-            }).collect();
+            let phases: Vec<_> = battle
+                .combat_visuals()
+                .iter()
+                .filter_map(|event| {
+                    if let CombatVisualKind::Power(phase) = event.kind {
+                        Some(phase)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             if step == 4 {
-                let [PowerPhase::StormBolt { variant: Some(0), sound: Some(0), animation: bolt },
-                     PowerPhase::StormImpact { animation: hit }] = phases[..] else {
+                let [
+                    PowerPhase::StormBolt {
+                        variant: Some(0),
+                        sound: Some(0),
+                        animation: bolt,
+                    },
+                    PowerPhase::StormImpact { animation: hit },
+                ] = phases[..]
+                else {
                     panic!("unexpected strike events {phases:?}");
                 };
                 assert!(bolt > 0 && hit > bolt);
@@ -274,7 +333,10 @@ mod tests {
                 ..Default::default()
             };
             let mut fx = LightningEffect::new(0, 2, 2, &weather);
-            let globals = PowerGlobals { weather, ..Default::default() };
+            let globals = PowerGlobals {
+                weather,
+                ..Default::default()
+            };
             let mut powers = Powers::default();
             let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
             let mut seen = Vec::new();
@@ -291,8 +353,18 @@ mod tests {
             seen
         }
         use PowerPhase::{StormApproaching, StormStart};
-        assert_eq!(phases(250, true), [(26, StormApproaching), (251, StormStart)]);
-        assert_eq!(phases(451, true), [(2, StormApproaching), (227, StormApproaching), (452, StormStart)]);
+        assert_eq!(
+            phases(250, true),
+            [(26, StormApproaching), (251, StormStart)]
+        );
+        assert_eq!(
+            phases(451, true),
+            [
+                (2, StormApproaching),
+                (227, StormApproaching),
+                (452, StormStart)
+            ]
+        );
         assert_eq!(phases(225, true), [(226, StormStart)]);
         assert_eq!(phases(0, true), [(1, StormStart)]);
         assert!(phases(250, false).is_empty());

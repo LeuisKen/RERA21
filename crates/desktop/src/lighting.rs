@@ -23,8 +23,14 @@ impl<'a> FrameLight<'a> {
     pub(crate) fn test_ambient(ambient: i32) -> Self {
         Self {
             state: Some(SceneLight {
-                ambient, ground: 0, level: 8, tint: [1000; 3], force_tint: false,
-                extra_vehicle: 0, extra_air: 0, extra_infantry: 0,
+                ambient,
+                ground: 0,
+                level: 8,
+                tint: [1000; 3],
+                force_tint: false,
+                extra_vehicle: 0,
+                extra_air: 0,
+                extra_infantry: 0,
             }),
             ..Self::default()
         }
@@ -47,7 +53,11 @@ impl<'a> FrameLight<'a> {
     }
 
     pub(crate) fn key(&self) -> (Option<SceneLight>, u64, u64) {
-        (self.state, self.field.map_or(0, |(_, revision)| revision), self.lamps.map_or(0, |g| g.revision()))
+        (
+            self.state,
+            self.field.map_or(0, |(_, revision)| revision),
+            self.lamps.map_or(0, |g| g.revision()),
+        )
     }
 
     fn local(&self, x: i32, y: i32) -> Option<LocalLight> {
@@ -81,7 +91,9 @@ impl<'a> FrameLight<'a> {
     pub(crate) fn animation_gain(&self, (x, y, z): (i32, i32, u8)) -> u32 {
         let Some(s) = self.state else { return 4096 };
         let field = self.local(x, y).map_or(0, |lamp| lamp.power);
-        let level = s.ambient.saturating_sub(s.ground)
+        let level = s
+            .ambient
+            .saturating_sub(s.ground)
             .saturating_add(s.level.saturating_mul(i32::from(z)))
             .saturating_add(field);
         palette_gain(level)
@@ -91,7 +103,13 @@ impl<'a> FrameLight<'a> {
         self.body_in_shade(land, unit, flash, false)
     }
 
-    pub(crate) fn body_in_shade(&self, land: &Terrain, unit: &UnitDto, flash: u8, shade: bool) -> BodyLight {
+    pub(crate) fn body_in_shade(
+        &self,
+        land: &Terrain,
+        unit: &UnitDto,
+        flash: u8,
+        shade: bool,
+    ) -> BodyLight {
         let Some(s) = self.state else {
             return [4096 + u32::from(flash) * 16; 3].into();
         };
@@ -105,22 +123,48 @@ impl<'a> FrameLight<'a> {
             .session
             .map_or(0, |s| s.deck_elevation(unit.id, unit.x, unit.y));
         let z = land.z_at(unit.x, unit.y).saturating_add(deck);
-        self.sample_body(s, (unit.x, unit.y, z), extra.saturating_sub(if shade { 500 } else { 0 }), flash)
+        self.sample_body(
+            s,
+            (unit.x, unit.y, z),
+            extra.saturating_sub(if shade { 500 } else { 0 }),
+            flash,
+        )
     }
 
     /// The actor can leave the live unit list before its last airborne frame.
     pub(crate) fn falling_vehicle(&self, cell: (i32, i32, u8), aircraft: bool) -> BodyLight {
-        let Some(s) = self.state else { return [4096; 3].into() };
-        self.sample_body(s, cell, if aircraft { s.extra_air } else { s.extra_vehicle }, 0)
+        let Some(s) = self.state else {
+            return [4096; 3].into();
+        };
+        self.sample_body(
+            s,
+            cell,
+            if aircraft {
+                s.extra_air
+            } else {
+                s.extra_vehicle
+            },
+            0,
+        )
     }
 
     pub(crate) fn falling_infantry(&self, cell: (i32, i32, u8)) -> BodyLight {
-        let Some(s) = self.state else { return [4096; 3].into() };
+        let Some(s) = self.state else {
+            return [4096; 3].into();
+        };
         self.sample_body(s, cell, s.extra_infantry, 0)
     }
 
-    fn sample_body(&self, s: SceneLight, (x, y, z): (i32, i32, u8), extra: i32, flash: u8) -> BodyLight {
-        let dose = self.local(x, y).map_or(0.0, |lamp| lamp.power as f32 * 0.001);
+    fn sample_body(
+        &self,
+        s: SceneLight,
+        (x, y, z): (i32, i32, u8),
+        extra: i32,
+        flash: u8,
+    ) -> BodyLight {
+        let dose = self
+            .local(x, y)
+            .map_or(0.0, |lamp| lamp.power as f32 * 0.001);
         BodyLight::sample(s, z, extra, dose, flash)
     }
 }
@@ -220,13 +264,7 @@ fn q12(v: f32) -> u32 {
     (v * 4096.0).round().clamp(0.0, 65535.0) as u32
 }
 
-fn diffuse(
-    base: SceneLight,
-    z: u8,
-    mode: Mode,
-    extra: i32,
-    field: Option<LocalLight>,
-) -> [u32; 3] {
+fn diffuse(base: SceneLight, z: u8, mode: Mode, extra: i32, field: Option<LocalLight>) -> [u32; 3] {
     if mode == Mode::None {
         return [4096; 3];
     }
@@ -267,7 +305,12 @@ mod tests {
     #[test]
     fn animation_uses_the_surface_row_without_terrain_hue() {
         let light = FrameLight {
-            state: Some(SceneLight { ambient: 800, level: 28, tint: [1000,1000,680], ..white() }),
+            state: Some(SceneLight {
+                ambient: 800,
+                level: 28,
+                tint: [1000, 1000, 680],
+                ..white()
+            }),
             ..FrameLight::default()
         };
         assert_eq!(light.animation_gain((0, 0, 2)), 22 * 4096 / 26);
@@ -295,9 +338,18 @@ mod tests {
         let mut canvas = Canvas::new();
         let image = Image::new(2, 1, [53, 191, 115, 255].repeat(2))
             .with_normals(vec![0, crate::canvas::EMISSIVE]);
-        for (level, gain) in [(200, 787), (556, 2205), (700, 2835), (1000, 4095),
-            (1056, 4253), (1200, 4883)] {
-            let s = SceneLight { ambient: level, ..white() };
+        for (level, gain) in [
+            (200, 787),
+            (556, 2205),
+            (700, 2835),
+            (1000, 4095),
+            (1056, 4253),
+            (1200, 4883),
+        ] {
+            let s = SceneLight {
+                ambient: level,
+                ..white()
+            };
             let light = BodyLight::sample(s, 0, 0, 0.0, 0);
             assert_eq!(light.sprite, [gain; 3]);
             canvas.blit_gain(&image, 0, 0, light);
@@ -338,9 +390,8 @@ mod tests {
 
     #[test]
     fn light_scales_the_palette_instead_of_painting_over_pixels() {
-        let sample = |tint, power| {
-            diffuse(white(), 0, Mode::Full, 0, Some(LocalLight { tint, power }))
-        };
+        let sample =
+            |tint, power| diffuse(white(), 0, Mode::Full, 0, Some(LocalLight { tint, power }));
         assert_eq!(sample([0; 3], 0), [4096; 3]);
         assert_eq!(sample([0, 1000, 0], 100), [4096, 8192, 4096]);
         assert_eq!(sample([0, 500, 0], 50), [4296, 6451, 4296]);
@@ -359,7 +410,10 @@ mod tests {
     #[test]
     fn only_full_materials_receive_local_tint_and_terrain_uses_height() {
         let base = white();
-        let source = Some(LocalLight { power: 100, tint: [0, 1000, 0] });
+        let source = Some(LocalLight {
+            power: 100,
+            tint: [0, 1000, 0],
+        });
         assert_eq!(diffuse(base, 4, Mode::Ambient, 0, source), [4637; 3]);
         let force = SceneLight {
             force_tint: true,

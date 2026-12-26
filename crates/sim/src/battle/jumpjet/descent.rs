@@ -66,7 +66,10 @@ impl Battle {
                 pending: false,
             })
         } else {
-            self.open_hover_station(ui).map(|s| HoverStation { pending: false, ..s })
+            self.open_hover_station(ui).map(|s| HoverStation {
+                pending: false,
+                ..s
+            })
         };
         self.agents[ui].motion.guard_station = station;
     }

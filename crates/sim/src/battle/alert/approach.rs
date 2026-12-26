@@ -7,7 +7,14 @@ type Cell = (i32, i32);
 // Try the ray toward the vehicle first, then fan out in 1/256 turns.
 const SPREAD: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 8, 16, 24, 32, 48, 64];
 const NEIGHBORS: [Cell; 8] = [
-    (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1),
+    (0, -1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
 ];
 
 fn cell_at(x: i32, y: i32) -> Cell {
@@ -23,7 +30,11 @@ fn perimeter((x, y): Cell, r: i32) -> impl Iterator<Item = Cell> {
 
 impl Battle {
     pub(super) fn hunt_approach(
-        &mut self, ai: usize, ti: usize, previous: Option<(u16, u16)>, reset: u32,
+        &mut self,
+        ai: usize,
+        ti: usize,
+        previous: Option<(u16, u16)>,
+        reset: u32,
     ) -> Option<(u16, u16)> {
         let (a, t) = (self.units[ai], self.units[ti]);
         let d = chebyshev(a.x, a.y, t.x, t.y);
@@ -37,36 +48,48 @@ impl Battle {
     /// minimum range, and live contact checks. A reserved cell alone does
     /// not end the approach. A paid stride follows the normal drive clock.
     pub(in crate::battle) fn ordered_firing_destination(
-        &mut self, ai: usize, ti: usize,
+        &mut self,
+        ai: usize,
+        ti: usize,
     ) -> Option<Cell> {
         let t = self.units[ti];
-        if self.agents[ai].mobility == crate::battle::MOBILITY_FLY && t.kind == KIND_BASE
+        if self.agents[ai].mobility == crate::battle::MOBILITY_FLY
+            && t.kind == KIND_BASE
             && let Some((slot, _)) = self.select_engage_weapon(ai, ti)
-            && let Some(station) = self.drain_station(ai, ti, slot) {
+            && let Some(station) = self.drain_station(ai, ti, slot)
+        {
             return Some(station);
         }
         // A walking cell-range weapon needs an open launch spot. Routing
         // to the occupied victim would bias the last stride to a corner.
-        let walking = self.is_walking_infantry(ai) && self.tracked_weapon(ai, ti)
-            .is_some_and(|(slot, _)| self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding);
-        if (!self.is_ground_drive(ai) && !walking) || self.agents[ai].worker
-            || self.agents[ai].spec.is_none() || self.air_target(ti)
+        let walking = self.is_walking_infantry(ai)
+            && self.tracked_weapon(ai, ti).is_some_and(|(slot, _)| {
+                self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding
+            });
+        if (!self.is_ground_drive(ai) && !walking)
+            || self.agents[ai].worker
+            || self.agents[ai].spec.is_none()
+            || self.air_target(ti)
             || self.agents[ti].mobility == crate::battle::MOBILITY_FLY
             || (!walking && self.is_water_target(ti))
         {
             self.agents[ai].firing_goal = None;
             return self.firing_step(ai, ti).or(Some((t.x, t.y)));
         }
-        let prior = self.agents[ai].firing_goal.filter(|&(x, y)| {
-            (i32::from(x), i32::from(y)) != (self.units[ai].x, self.units[ai].y)
-        });
+        let prior = self.agents[ai]
+            .firing_goal
+            .filter(|&(x, y)| (i32::from(x), i32::from(y)) != (self.units[ai].x, self.units[ai].y));
         let next = self.firing_approach(ai, ti, prior, self.approach_reset);
         self.agents[ai].firing_goal = next;
         next.map(|(x, y)| (i32::from(x), i32::from(y)))
     }
 
     fn firing_approach(
-        &mut self, ai: usize, ti: usize, previous: Option<(u16, u16)>, reset: u32,
+        &mut self,
+        ai: usize,
+        ti: usize,
+        previous: Option<(u16, u16)>,
+        reset: u32,
     ) -> Option<(u16, u16)> {
         let t = self.units[ti];
         let (slot, weapon) = self.tracked_weapon(ai, ti)?;
@@ -99,7 +122,14 @@ impl Battle {
             }
         }
         let origin = self.surface_position_at(ai).0;
-        let (x, y) = self.seek_hunt_cell(ai, Some(ti), (origin, centre), radius.saturating_add(allowance), range, gun)?;
+        let (x, y) = self.seek_hunt_cell(
+            ai,
+            Some(ti),
+            (origin, centre),
+            radius.saturating_add(allowance),
+            range,
+            gun,
+        )?;
         Some((x.try_into().ok()?, y.try_into().ok()?))
     }
 
@@ -111,8 +141,11 @@ impl Battle {
     }
 
     fn hunt_surface(&self, ai: usize, (x, y): Cell) -> Option<([i32; 3], bool)> {
-        let (cell, deck) = self.move_surface(x, y, self.agents[ai].mobility, Some(self.units[ai].id))?;
-        let z = self.terrain_grid().map_or(0, |grid| grid.cells()[cell].surface_z(deck, 0, 0));
+        let (cell, deck) =
+            self.move_surface(x, y, self.agents[ai].mobility, Some(self.units[ai].id))?;
+        let z = self
+            .terrain_grid()
+            .map_or(0, |grid| grid.cells()[cell].surface_z(deck, 0, 0));
         Some(([x * 256, y * 256, z], deck))
     }
 
@@ -122,7 +155,9 @@ impl Battle {
     fn hunt_cell_open(&mut self, ai: usize, (x, y): Cell) -> bool {
         let a = self.units[ai];
         let Some((cell, deck)) = self.move_surface(x, y, self.agents[ai].mobility, Some(a.id))
-        else { return false };
+        else {
+            return false;
+        };
         let mark = self.deck_mark(cell, deck && self.high_deck_at(cell));
         if !self.cell_playable(x, y) || (mark != 0 && mark != ai as u32 + 1) {
             return false;
@@ -132,12 +167,17 @@ impl Battle {
     }
 
     pub(in crate::battle) fn seek_ground_firing_cell(
-        &mut self, ai: usize, target: [i32; 3], range: i32, gun: crate::battle::Ballistics,
+        &mut self,
+        ai: usize,
+        target: [i32; 3],
+        range: i32,
+        gun: crate::battle::Ballistics,
     ) -> Option<Cell> {
         let a = self.units[ai];
         if let Some((x, y)) = self.agents[ai].firing_goal {
             let p = (i32::from(x), i32::from(y));
-            if p != (a.x, a.y) && self.hunt_cell_open(ai, p)
+            if p != (a.x, a.y)
+                && self.hunt_cell_open(ai, p)
                 && self.hunt_firing_cell(ai, None, target, p, range, gun)
             {
                 return Some(p);
@@ -146,12 +186,18 @@ impl Battle {
         let origin = self.surface_position_at(ai).0;
         let radius = if range >= 512 { range - 128 } else { range };
         let next = self.seek_hunt_cell(ai, None, (origin, target), radius, range, gun);
-        self.agents[ai].firing_goal = next.and_then(|(x,y)| Some((x.try_into().ok()?, y.try_into().ok()?)));
+        self.agents[ai].firing_goal =
+            next.and_then(|(x, y)| Some((x.try_into().ok()?, y.try_into().ok()?)));
         next
     }
 
     fn seek_hunt_cell(
-        &mut self, ai: usize, ti: Option<usize>, ray: ([i32; 3], [i32; 3]), radius: i32, range: i32,
+        &mut self,
+        ai: usize,
+        ti: Option<usize>,
+        ray: ([i32; 3], [i32; 3]),
+        radius: i32,
+        range: i32,
         gun: crate::battle::Ballistics,
     ) -> Option<Cell> {
         let ([ax, ay, _], [cx, cy, _]) = ray;
@@ -159,7 +205,11 @@ impl Battle {
         let mut fallback = cell_at(cx, cy);
         // Subtract 0.7 cells before truncating. A positive sub-cell approach
         // distance starts at one cell. Shrink in full-cell increments.
-        let mut radius = if radius > 179 { (radius - 180).max(256) } else { 0 };
+        let mut radius = if radius > 179 {
+            (radius - 180).max(256)
+        } else {
+            0
+        };
         let extent = self.width.saturating_add(self.height).saturating_mul(256);
         if radius > extent {
             radius -= ((radius - extent) / 256) * 256;
@@ -184,7 +234,9 @@ impl Battle {
                             }
                         }
                     }
-                    if spread == 0 { break; }
+                    if spread == 0 {
+                        break;
+                    }
                 }
             }
             radius -= 256;
@@ -193,15 +245,27 @@ impl Battle {
     }
 
     fn hunt_firing_cell(
-        &self, ai: usize, ti: Option<usize>, target: [i32; 3], point: Cell, range: i32, gun: crate::battle::Ballistics,
+        &self,
+        ai: usize,
+        ti: Option<usize>,
+        target: [i32; 3],
+        point: Cell,
+        range: i32,
+        gun: crate::battle::Ballistics,
     ) -> bool {
-        let Some((origin, deck)) = self.hunt_surface(ai, point) else { return false };
-        let Some(ti) = ti else {
-            return Self::cell_reach_from(origin, target).allows(range, gun.minimum_256, gun.style == 1)
-                && (!(gun.subject_to_cliffs || gun.subject_to_walls)
-                    || self.clear_to_cell(point.0, point.1, deck, cell_at(target[0], target[1]), gun));
+        let Some((origin, deck)) = self.hunt_surface(ai, point) else {
+            return false;
         };
-        self.vehicle_reach_from(ai, ti, origin).allows(range, gun.minimum_256, gun.style == 1)
+        let Some(ti) = ti else {
+            return Self::cell_reach_from(origin, target).allows(
+                range,
+                gun.minimum_256,
+                gun.style == 1,
+            ) && (!(gun.subject_to_cliffs || gun.subject_to_walls)
+                || self.clear_to_cell(point.0, point.1, deck, cell_at(target[0], target[1]), gun));
+        };
+        self.vehicle_reach_from(ai, ti, origin)
+            .allows(range, gun.minimum_256, gun.style == 1)
             && (!(gun.subject_to_cliffs || gun.subject_to_walls)
                 || self.clear_from(point.0, point.1, deck, ti, gun))
     }
@@ -229,7 +293,9 @@ impl Battle {
                 if self.hunt_cell_open(ai, point) {
                     candidates[n] = point;
                     n += 1;
-                    if n == candidates.len() { break; }
+                    if n == candidates.len() {
+                        break;
+                    }
                 }
             }
             if n > 0 {
@@ -243,20 +309,34 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{vec, vec::Vec};
     use crate::battle::{
-        Ballistics, KIND_TANK, LocomotorKind, Order, SIDE_ENEMY, SIDE_PLAYER, TARGETS_ALL,
-        Unit, UnitSpec, houses::CampaignHouse,
+        Ballistics, KIND_TANK, LocomotorKind, Order, SIDE_ENEMY, SIDE_PLAYER, TARGETS_ALL, Unit,
+        UnitSpec, houses::CampaignHouse,
     };
+    use alloc::{vec, vec::Vec};
 
     fn unit(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
-        Unit { id, side, kind, x, y, hp: 400 }
+        Unit {
+            id,
+            side,
+            kind,
+            x,
+            y,
+            hp: 400,
+        }
     }
 
     fn spec(range: i32) -> UnitSpec {
         UnitSpec {
-            max_hp: 400, targets: TARGETS_ALL, range_256: range, damage: 30,
-            rof: 60, speed: 6, armor: 0, verses: [1000; 11], secondary: None,
+            max_hp: 400,
+            targets: TARGETS_ALL,
+            range_256: range,
+            damage: 30,
+            rof: 60,
+            speed: 6,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
         }
     }
 
@@ -270,10 +350,15 @@ mod tests {
     #[test]
     fn swimming_infantry_approach_an_open_launch_cell_for_a_contact_weapon() {
         use crate::battle::{KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_WATER};
-        let mut b = Battle::new(16, 16, vec![
-            unit(1, SIDE_PLAYER, KIND_INFANTRY, 10, 4),
-            unit(2, SIDE_ENEMY, KIND_TANK, 6, 6),
-        ], vec![false; 256]);
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                unit(1, SIDE_PLAYER, KIND_INFANTRY, 10, 4),
+                unit(2, SIDE_ENEMY, KIND_TANK, 6, 6),
+            ],
+            vec![false; 256],
+        );
         b.set_surfaces(vec![true; 256], vec![false; 256]);
         assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
         assert!(b.set_mobility(2, MOBILITY_WATER));
@@ -284,27 +369,43 @@ mod tests {
         b.seed_infantry_spots(&[(1, 2)]);
         b.ensure_occupancy();
         assert_eq!(b.ordered_firing_destination(0, 1), Some((6, 6)));
-        let gun = Ballistics { cell_rangefinding: true, ..Default::default() };
+        let gun = Ballistics {
+            cell_rangefinding: true,
+            ..Default::default()
+        };
         assert!(b.configure_ballistics(1, gun, Ballistics::default()));
         assert_eq!(b.ordered_firing_destination(0, 1), Some((7, 6)));
     }
 
     fn scene(guard: u32, hunter: u32) -> Battle {
-        let mut b = Battle::new(96, 96, vec![
-            unit(guard, SIDE_PLAYER, KIND_TANK, 51, 68),
-            unit(hunter, SIDE_ENEMY, KIND_TANK, 55, 62),
-            unit(3, SIDE_PLAYER, KIND_BASE, 54, 76),
-            unit(4, SIDE_ENEMY, KIND_BASE, 65, 20),
-        ], vec![false; 96 * 96]);
+        let mut b = Battle::new(
+            96,
+            96,
+            vec![
+                unit(guard, SIDE_PLAYER, KIND_TANK, 51, 68),
+                unit(hunter, SIDE_ENEMY, KIND_TANK, 55, 62),
+                unit(3, SIDE_PLAYER, KIND_BASE, 54, 76),
+                unit(4, SIDE_ENEMY, KIND_BASE, 65, 20),
+            ],
+            vec![false; 96 * 96],
+        );
         b.set_campaign(true);
         b.set_passive_search(27, None);
         bind_drive(&mut b, guard, spec(5 * 256));
         let mut anti_structure = spec(256);
         anti_structure.verses[0] = 0;
         bind_drive(&mut b, hunter, anti_structure);
-        let shell = Ballistics { style: 1, ..Default::default() };
+        let shell = Ballistics {
+            style: 1,
+            ..Default::default()
+        };
         assert!(b.configure_ballistics(hunter, shell, Ballistics::default()));
-        let building = UnitSpec { armor: 7, speed: 0, damage: 0, ..spec(0) };
+        let building = UnitSpec {
+            armor: 7,
+            speed: 0,
+            damage: 0,
+            ..spec(0)
+        };
         assert!(b.configure(3, building));
         assert!(b.reserve_structure(3, 4, 4));
         b.ensure_occupancy();
@@ -315,16 +416,26 @@ mod tests {
         let side = if repair { SIDE_PLAYER } else { SIDE_ENEMY };
         let mut receiver = unit(2, side, KIND_TANK, target.0, target.1);
         receiver.hp = 200;
-        let mut b = Battle::new(24, 24, vec![
-            unit(1, SIDE_PLAYER, KIND_TANK, source.0, source.1),
-            receiver,
-            unit(3, SIDE_ENEMY, KIND_TANK, 22, 21),
-        ], vec![false; 24 * 24]);
+        let mut b = Battle::new(
+            24,
+            24,
+            vec![
+                unit(1, SIDE_PLAYER, KIND_TANK, source.0, source.1),
+                receiver,
+                unit(3, SIDE_ENEMY, KIND_TANK, 22, 21),
+            ],
+            vec![false; 24 * 24],
+        );
         b.set_campaign(true);
         let mut weapon = spec(460);
-        if repair { weapon.damage = -50; }
+        if repair {
+            weapon.damage = -50;
+        }
         bind_drive(&mut b, 1, weapon);
-        let unarmed = UnitSpec { damage: 0, ..spec(0) };
+        let unarmed = UnitSpec {
+            damage: 0,
+            ..spec(0)
+        };
         assert!(b.configure(2, unarmed));
         assert!(b.configure(3, unarmed));
         b.ensure_occupancy();
@@ -354,7 +465,10 @@ mod tests {
                 b.admit_drive_bend(0, first);
                 assert!(b.agents[0].motion.track.bending());
                 // The first legal shooting cell is not the target's cell.
-                assert_eq!(b.agents[0].firing_goal, Some((goal.0 as u16, goal.1 as u16)));
+                assert_eq!(
+                    b.agents[0].firing_goal,
+                    Some((goal.0 as u16, goal.1 as u16))
+                );
                 assert_eq!(b.units[1].hp, 200);
             }
         }
@@ -411,7 +525,11 @@ mod tests {
             b.tick = tick;
             let before = b.scenario_rng.clone();
             let ray = ([x - 128, y - 128, 0], centre);
-            assert_eq!(b.seek_hunt_cell(1, Some(2), ray, 768, 256, shell), Some(goal), "tick {tick}");
+            assert_eq!(
+                b.seek_hunt_cell(1, Some(2), ray, 768, 256, shell),
+                Some(goal),
+                "tick {tick}"
+            );
             assert_eq!(b.scenario_rng, before);
         }
     }
@@ -435,7 +553,11 @@ mod tests {
                 b.tick();
                 assert_eq!(b.agents[gi].scan.visit, 28);
                 assert_eq!(b.agents[hi].order, Order::Attack { target: 3 });
-                let (due, cell) = if frame < 16 { (17, (53, 75)) } else { (32, (53, 77)) };
+                let (due, cell) = if frame < 16 {
+                    (17, (53, 75))
+                } else {
+                    (32, (53, 77))
+                };
                 assert_eq!(b.agents[hi].scan.visit, due);
                 assert_eq!(b.agents[hi].firing_goal, Some(cell));
                 for house in &mut houses {

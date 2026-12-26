@@ -98,8 +98,9 @@ const SLOPE_STEP: i64 = 3_276_705; // Q27
 const RIGHT: i64 = 1 << 27;
 // At a saturated slope the angle table returns a single-precision
 // quarter turn. Retain its rounding before reflecting the quadrant.
-const VERTICAL: i64 = (core::f32::consts::FRAC_PI_2 as f64
-    / core::f64::consts::FRAC_PI_2 * RIGHT as f64 + 0.5) as i64;
+const VERTICAL: i64 = (core::f32::consts::FRAC_PI_2 as f64 / core::f64::consts::FRAC_PI_2
+    * RIGHT as f64
+    + 0.5) as i64;
 const fn slopes() -> [i32; 4097] {
     const fn residual(i: usize, slope: i64) -> i64 {
         (slope >> 7) * WAVE[2048 - i] as i64 - UNIT * WAVE[i] as i64
@@ -344,7 +345,8 @@ impl Missile {
         // returning a terrain-only impact. A deck or ridge on a different
         // layer must still intercept the round.
         if contact == Course::Expired
-            || (contact == Course::Impact && (self.age <= self.arm || self.position[2] != target[2]))
+            || (contact == Course::Impact
+                && (self.age <= self.arm || self.position[2] != target[2]))
         {
             return contact;
         }
@@ -440,7 +442,6 @@ impl Missile {
         };
         [x, y, speed * rise / SCALE]
     }
-
 }
 
 impl Battle {
@@ -490,7 +491,11 @@ impl Battle {
         let (base, yaw, mount) = match aircraft {
             Some(([x, y, h], bearing, pose)) => {
                 let z = self.missile_target(None, grid_cell(x), grid_cell(y))[2];
-                ([x, y, h.saturating_add(z)], bearing, rules.mount.airborne_offset(bearing, pose))
+                (
+                    [x, y, h.saturating_add(z)],
+                    bearing,
+                    rules.mount.airborne_offset(bearing, pose),
+                )
             }
             None => (
                 self.missile_target(Some(ai), 0, 0),
@@ -522,7 +527,9 @@ impl Battle {
                 flight.contact_point = Some(shell.position);
                 flight.aim_x = grid_cell(shell.position[0]);
                 flight.aim_y = grid_cell(shell.position[1]);
-                flight.flight = flight.flight.saturating_sub(flight.due_tick.saturating_sub(self.tick) as u16);
+                flight.flight = flight
+                    .flight
+                    .saturating_sub(flight.due_tick.saturating_sub(self.tick) as u16);
                 return Course::Impact;
             }
         }
@@ -533,15 +540,16 @@ impl Battle {
                 Course::Flying
             };
         };
-        let ti = self
-            .index_of(flight.to_id)
-            .filter(|&i| flight.collision != super::ImpactCollision::Wall
-                && self.units[i].hp > 0 && !self.units[i].in_parasite_limbo());
+        let ti = self.index_of(flight.to_id).filter(|&i| {
+            flight.collision != super::ImpactCollision::Wall
+                && self.units[i].hp > 0
+                && !self.units[i].in_parasite_limbo()
+        });
         let target = self.missile_target(ti, flight.aim_x, flight.aim_y);
         let kind = ti.map_or(Target::Ground, |i| {
-            let aircraft = self.rocket_aircraft_at(i) || self.airfield.previous_launch(self.units[i].id).is_some();
-            let airborne =
-                self.air_target(i) && super::targets_match(flight.targets, true);
+            let aircraft = self.rocket_aircraft_at(i)
+                || self.airfield.previous_launch(self.units[i].id).is_some();
+            let airborne = self.air_target(i) && super::targets_match(flight.targets, true);
             match (aircraft, airborne) {
                 (true, true) => Target::Aircraft,
                 (true, false) => Target::ParkedAircraft,
@@ -554,14 +562,12 @@ impl Battle {
             let Some(grid) = grid else {
                 return Some(Surface::default());
             };
-            let (cx,cy) = (grid_cell(x),grid_cell(y));
-            let cell = grid.get(cx,cy)?;
-            let (dx,dy) = (x - cx * CELL, y - cy * CELL);
+            let (cx, cy) = (grid_cell(x), grid_cell(y));
+            let cell = grid.get(cx, cy)?;
+            let (dx, dy) = (x - cx * CELL, y - cy * CELL);
             Some(Surface {
                 floor: cell.surface_z(false, dx, dy),
-                deck: cell
-                    .is_high_bridge()
-                    .then(|| cell.surface_z(true, dx, dy)),
+                deck: cell.is_high_bridge().then(|| cell.surface_z(true, dx, dy)),
             })
         });
         if reached == Course::Impact {
@@ -578,7 +584,9 @@ impl Battle {
             if flight.rocket != 0 {
                 return self.rocket_sample(flight);
             }
-            if let Some(shell) = flight.shell && let Some(travel) = shell.lead {
+            if let Some(shell) = flight.shell
+                && let Some(travel) = shell.lead
+            {
                 let [x, y, z, _] = shell.step;
                 return Some(MissileSample {
                     motor_age: None,
@@ -638,9 +646,16 @@ mod tests {
 
     #[test]
     fn banked_hardpoint_combines_mount_and_course_before_truncation() {
-        use crate::battle::{airfield::LaunchAttitude, GunMount};
-        let mount = GunMount { flh: [0, 32, 0], ..Default::default() };
-        let mut pose = LaunchAttitude { course: 15 * 360, pitch: 0, roll: -30_000 };
+        use crate::battle::{GunMount, airfield::LaunchAttitude};
+        let mount = GunMount {
+            flh: [0, 32, 0],
+            ..Default::default()
+        };
+        let mut pose = LaunchAttitude {
+            course: 15 * 360,
+            pitch: 0,
+            roll: -30_000,
+        };
         assert_eq!(mount.airborne_offset(20 * 360, pose), [-7, -29, -8]);
         assert_eq!(mount.airborne_offset(21 * 360, pose), [-18, -25, -6]);
         pose.roll = 0;
@@ -652,34 +667,56 @@ mod tests {
     #[test]
     fn strafing_round_leaves_the_mount_at_primary_speed_and_uses_airframe_aim() {
         let rules = Ballistics {
-            turn: 1, arm: 2, speed_256: 76, acceleration_q8: 3 * 256,
+            turn: 1,
+            arm: 2,
+            speed_256: 76,
+            acceleration_q8: 3 * 256,
             ..Ballistics::default()
         };
         let center = [1024, 1024, 520];
         let mount = [1046, 1046, 520];
         let target = [476, 1497, 0];
         let mut bomb = Missile::new(0, mount, 0, rules);
-        assert_eq!(bomb.aircraft_release(center, target, rules.speed_256), Some(12));
+        assert_eq!(
+            bomb.aircraft_release(center, target, rules.speed_256),
+            Some(12)
+        );
         assert_eq!(bomb.advance(target, Target::Ground, flat), Course::Flying);
         assert_eq!(bomb.position, [1000, 1086, 476]);
         let mut ground = Missile::new(0, mount, 0, rules);
         assert_eq!(ground.advance(target, Target::Ground, flat), Course::Flying);
         assert!(length(ground.delta(mount)) < 6);
         let mut guided = Missile::new(0, mount, 0, Ballistics { turn: 2, ..rules });
-        assert_eq!(guided.aircraft_release(center, target, rules.speed_256), None);
+        assert_eq!(
+            guided.aircraft_release(center, target, rules.speed_256),
+            None
+        );
         assert_eq!(guided.velocity, [0; 3]);
     }
 
     #[test]
     fn armed_fuse_and_surface_contact_resolve_together_on_the_target_layer() {
         let aim = [512, 512, 208];
-        let mut dive = Missile::new(0, [512, 512, 248], 0, Ballistics {
-            speed_256: 64, turn: 1, arm: 2, ..Ballistics::default()
-        });
+        let mut dive = Missile::new(
+            0,
+            [512, 512, 248],
+            0,
+            Ballistics {
+                speed_256: 64,
+                turn: 1,
+                arm: 2,
+                ..Ballistics::default()
+            },
+        );
         dive.age = 3;
         dive.initial_aim = aim;
         dive.velocity = [8 * UNIT, 0, -63 * UNIT];
-        let water = |_, _| Some(Surface { floor: aim[2], deck: None });
+        let water = |_, _| {
+            Some(Surface {
+                floor: aim[2],
+                deck: None,
+            })
+        };
         let mut safe = dive;
         safe.age = 1;
         assert_eq!(safe.advance(aim, Target::Ground, water), Course::Impact);
@@ -691,7 +728,12 @@ mod tests {
         far.position[0] += CELL;
         assert_eq!(far.advance(aim, Target::Ground, water), Course::Impact);
         assert!(far.position[0] > aim[0] + CELL);
-        let deck = |_, _| Some(Surface { floor: aim[2], deck: Some(232) });
+        let deck = |_, _| {
+            Some(Surface {
+                floor: aim[2],
+                deck: Some(232),
+            })
+        };
         assert_eq!(dive.advance(aim, Target::Ground, deck), Course::Impact);
         assert_eq!(dive.position[2], 232);
     }
@@ -752,7 +794,10 @@ mod tests {
                 3 => [1375, -114, 500],
                 _ => station,
             };
-            assert_eq!(missile.advance(target, Target::Airborne, flat), Course::Flying);
+            assert_eq!(
+                missile.advance(target, Target::Airborne, flat),
+                Course::Flying
+            );
             match age {
                 1 => assert_eq!(missile.position, [3, 0, 119]),
                 9 => assert_eq!(missile.position, [98, -3, 358]),
@@ -762,7 +807,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(missile.advance(station, Target::Airborne, flat), Course::Impact);
+        assert_eq!(
+            missile.advance(station, Target::Airborne, flat),
+            Course::Impact
+        );
         assert_eq!(missile.position, station);
     }
 
@@ -790,7 +838,14 @@ mod tests {
     #[test]
     fn suspension_changes_guidance_height_without_raising_the_floor() {
         use crate::battle::{KIND_TANK, LocomotorKind, Unit};
-        let unit = Unit { id: 1, side: 0, kind: KIND_TANK, hp: 100, x: 1, y: 1 };
+        let unit = Unit {
+            id: 1,
+            side: 0,
+            kind: KIND_TANK,
+            hp: 100,
+            x: 1,
+            y: 1,
+        };
         let mut b = Battle::new(3, 3, alloc::vec![unit], alloc::vec![false; 9]);
         b.set_campaign(true);
         b.set_hover_suspension(120 << 16, (2 << 16) / 5, 36 << 32, 6);
@@ -799,26 +854,51 @@ mod tests {
             b.tick();
             let (_, height) = b.hover_clearances().next().unwrap();
             let floor = b.ground_aim_point(1, 1);
-            assert_eq!(b.missile_target(Some(0), 1, 1), [256, 256, floor[2] + height as i32]);
+            assert_eq!(
+                b.missile_target(Some(0), 1, 1),
+                [256, 256, floor[2] + height as i32]
+            );
         }
         assert!(b.missile_target(Some(0), 1, 1)[2] > b.ground_aim_point(1, 1)[2]);
     }
 
     #[test]
     fn level_round_turns_without_lifting_and_still_hits_terrain() {
-        let mut low = Missile::new(0, [0, 0, 209], 270 * 32, Ballistics {
-            speed_256: 64, turn: 12, arm: 2, acceleration_q8: 3 * 256,
-            level: true, ..Ballistics::default()
-        });
-        let surface = |_, _| Some(Surface { floor: 208, deck: Some(624) });
+        let mut low = Missile::new(
+            0,
+            [0, 0, 209],
+            270 * 32,
+            Ballistics {
+                speed_256: 64,
+                turn: 12,
+                arm: 2,
+                acceleration_q8: 3 * 256,
+                level: true,
+                ..Ballistics::default()
+            },
+        );
+        let surface = |_, _| {
+            Some(Surface {
+                floor: 208,
+                deck: Some(624),
+            })
+        };
         for _ in 0..12 {
-            assert_eq!(low.advance([1536, 256, 208], Target::Ground, surface), Course::Flying);
+            assert_eq!(
+                low.advance([1536, 256, 208], Target::Ground, surface),
+                Course::Flying
+            );
             assert_eq!((low.position[2], low.velocity[2]), (209, 0));
         }
         assert!(low.position[0] > 0 && low.position[1] > 0);
         let mut shore = low;
-        assert_eq!(shore.advance([1536, 256, 208], Target::Ground, |_, _|
-            Some(Surface { floor: 312, deck: None })), Course::Impact);
+        assert_eq!(
+            shore.advance([1536, 256, 208], Target::Ground, |_, _| Some(Surface {
+                floor: 312,
+                deck: None
+            })),
+            Course::Impact
+        );
         assert_eq!(shore.position[2], 312);
         for _ in 0..40 {
             if low.advance([1536, 256, 208], Target::Ground, surface) == Course::Impact {

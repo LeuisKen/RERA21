@@ -15,7 +15,11 @@ pub(super) struct Unload {
 
 impl Battle {
     pub(super) fn dispatch_absorber(&mut self, ui: usize, ti: usize, entry: PendingEnter) {
-        let mut same = self.entries.pending.iter().enumerate()
+        let mut same = self
+            .entries
+            .pending
+            .iter()
+            .enumerate()
             .filter(|(_, p)| p.building == entry.building);
         if same.next().is_none() {
             if self.start_facility_ingress(ui, ti) {
@@ -25,7 +29,8 @@ impl Battle {
         }
         // The first contact cannot be preempted. Remaining walkers retry in
         // live roster order, even when their commands arrived separately.
-        let at = same.find(|(_, p)| p.unit > entry.unit)
+        let at = same
+            .find(|(_, p)| p.unit > entry.unit)
             .map_or(self.entries.pending.len(), |(i, _)| i);
         self.park_absorber_entrant(ui, ti);
         self.entries.pending.insert(at, entry);
@@ -39,7 +44,8 @@ impl Battle {
         let facts = self.ground_mover_at(self.units[ui].id, mode, Some(ui));
         let center = self.entry_goal(ti);
         let parking = self.nearby_ground_at(ui, Some(center), self.tick, |x, y| {
-            self.move_surface_at(x, y, mode, Some((ui, facts))).map(|(_, deck)| deck)
+            self.move_surface_at(x, y, mode, Some((ui, facts)))
+                .map(|(_, deck)| deck)
         });
         if let Some((x, y)) = parking {
             self.agents[ui].order = Order::Move { x, y };
@@ -58,8 +64,14 @@ impl Battle {
         carrier: u32,
         boarding: Option<(i32, i32)>,
     ) {
-        let Some(i) = self.index_of(carrier) else { return };
-        if !self.agents[i].quarters.as_ref().is_some_and(|q| q.infantry_absorb) {
+        let Some(i) = self.index_of(carrier) else {
+            return;
+        };
+        if !self.agents[i]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.infantry_absorb)
+        {
             return;
         }
         let entering = boarding.is_some();
@@ -83,7 +95,9 @@ impl Battle {
 
     pub(super) fn begin_absorber_exit(&mut self, ti: usize) -> bool {
         let unit = self.units[ti];
-        if !self.facility_structure_ok(ti, BuildingUse::BioReactor) || self.cargo_count(unit.id) == 0 {
+        if !self.facility_structure_ok(ti, BuildingUse::BioReactor)
+            || self.cargo_count(unit.id) == 0
+        {
             return false;
         }
         if !self.entries.unloading.iter().any(|j| j.building == unit.id) {
@@ -143,10 +157,13 @@ impl Battle {
     }
 
     fn absorber_step_open(&self, id: u32, side: u8, x: i32, y: i32) -> bool {
-        let Some(cell) = self.cell_index(x, y) else { return false };
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
         // Both the door and the outbound stride need a real walking spot.
         // The center reserved for map placement is not an extra exit slot.
-        self.cell_playable(x, y) && self.terrain_passable(x, y, MOBILITY_LAND)
+        self.cell_playable(x, y)
+            && self.terrain_passable(x, y, MOBILITY_LAND)
             && self.walk_cell_open(cell, false, id, side)
     }
 
@@ -166,7 +183,10 @@ impl Battle {
             let beyond = (x + dx, y + dy);
             if (strict && !self.absorber_step_open(passenger, host.side, beyond.0, beyond.1))
                 || !self.absorber_step_open(passenger, host.side, x, y)
-                || self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|cell| cell.has_bridge())
+                || self
+                    .terrain_grid()
+                    .and_then(|g| g.get(x, y))
+                    .is_some_and(|cell| cell.has_bridge())
             {
                 if strict && offset == 7 {
                     strict = false;
@@ -185,7 +205,10 @@ impl Battle {
             self.place_on_bridge(passenger, false);
             self.face_exiting_infantry(passenger, dx, dy);
             if strict && let Some(ui) = self.index_of(passenger) {
-                self.agents[ui].order = Order::Move { x: beyond.0, y: beyond.1 };
+                self.agents[ui].order = Order::Move {
+                    x: beyond.0,
+                    y: beyond.1,
+                };
             }
             self.note_absorber_transfer(host.id, None);
             return;
@@ -201,21 +224,39 @@ mod tests {
 
     #[test]
     fn occupied_walking_spots_reroute_the_exit_without_random_probes() {
-        let unit = |id, side, kind, x, y| Unit { id, side, kind, x, y, hp: default_hp(kind) };
+        let unit = |id, side, kind, x, y| Unit {
+            id,
+            side,
+            kind,
+            x,
+            y,
+            hp: default_hp(kind),
+        };
         // The first direction has a full door or a full destination. The
         // next direction is open, with the same random budget in both cases.
         for (x, y) in [(2, 4), (1, 5)] {
-            let mut b = Battle::new(7, 7, vec![
-                unit(1, SIDE_PLAYER, KIND_BASE, 3, 3),
-                unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
-                unit(3, SIDE_ENEMY, KIND_BASE, 6, 6),
-                unit(4, SIDE_PLAYER, KIND_INFANTRY, x, y),
-                unit(5, SIDE_PLAYER, KIND_INFANTRY, x, y),
-                unit(6, SIDE_PLAYER, KIND_INFANTRY, x, y),
-            ], vec![false; 49]);
+            let mut b = Battle::new(
+                7,
+                7,
+                vec![
+                    unit(1, SIDE_PLAYER, KIND_BASE, 3, 3),
+                    unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
+                    unit(3, SIDE_ENEMY, KIND_BASE, 6, 6),
+                    unit(4, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                    unit(5, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                    unit(6, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                ],
+                vec![false; 49],
+            );
             b.set_campaign(true);
             assert!(b.reserve_structure(1, 2, 2));
-            assert!(b.configure_quarters(1, Quarters { infantry_absorb: true, ..Default::default() }));
+            assert!(b.configure_quarters(
+                1,
+                Quarters {
+                    infantry_absorb: true,
+                    ..Default::default()
+                }
+            ));
             assert!(b.configure_lift(1, 5, 1, 1));
             b.seed_infantry_spots(&[(4, 2), (5, 3), (6, 4)]);
             assert!(b.enter(&[2], 1, BuildingUse::BioReactor));
@@ -234,13 +275,31 @@ mod tests {
 
     #[test]
     fn blocked_unload_keeps_its_seat_and_retries_the_single_cell_exit() {
-        let unit = |id, side, kind, x, y| Unit { id, side, kind, x, y, hp: default_hp(kind) };
-        let mut battle = Battle::new(7, 7, vec![
-            unit(1, SIDE_PLAYER, KIND_BASE, 3, 3),
-            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
-            unit(3, SIDE_ENEMY, KIND_BASE, 6, 6),
-        ], vec![false; 49]);
-        assert!(battle.configure_quarters(1, Quarters { infantry_absorb: true, ..Default::default() }));
+        let unit = |id, side, kind, x, y| Unit {
+            id,
+            side,
+            kind,
+            x,
+            y,
+            hp: default_hp(kind),
+        };
+        let mut battle = Battle::new(
+            7,
+            7,
+            vec![
+                unit(1, SIDE_PLAYER, KIND_BASE, 3, 3),
+                unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
+                unit(3, SIDE_ENEMY, KIND_BASE, 6, 6),
+            ],
+            vec![false; 49],
+        );
+        assert!(battle.configure_quarters(
+            1,
+            Quarters {
+                infantry_absorb: true,
+                ..Default::default()
+            }
+        ));
         assert!(battle.configure_lift(1, 5, 1, 1));
         assert!(battle.enter(&[2], 1, BuildingUse::BioReactor));
         assert!(battle.exit_building(1));

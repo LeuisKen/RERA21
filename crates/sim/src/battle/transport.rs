@@ -10,9 +10,9 @@ mod manifest;
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 
 use super::{
-    Agent, Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order,
-    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, WeaponSpec,
-    abilities::UnitAbility, chebyshev, default_hp, maneuvers::Maneuver,
+    Agent, Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_ALLY,
+    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, WeaponSpec, abilities::UnitAbility, chebyshev,
+    default_hp, maneuvers::Maneuver,
 };
 
 /// Compact limbo cargo + pending board queue for one battle.
@@ -48,16 +48,22 @@ pub(super) struct Transport {
 
 impl Transport {
     pub(super) fn open_rider(&self, id: u32) -> Option<(usize, u32, u8)> {
-        let (slot, entry) = self.cargo.iter().enumerate()
+        let (slot, entry) = self
+            .cargo
+            .iter()
+            .enumerate()
             .find(|(_, e)| e.unit.id == id && e.unit.hp > 0)?;
         self.open_topped.binary_search(&entry.carrier_id).ok()?;
         Some((slot, entry.carrier_id, entry.unit.side))
     }
 
     pub(super) fn firing_occupant(&self, carrier: u32, port: u8) -> Option<usize> {
-        self.cargo.iter().enumerate()
+        self.cargo
+            .iter()
+            .enumerate()
             .filter(|(_, e)| e.carrier_id == carrier && e.unit.hp > 0 && !e.depot)
-            .nth(usize::from(port)).map(|(slot, _)| slot)
+            .nth(usize::from(port))
+            .map(|(slot, _)| slot)
     }
 
     pub(super) fn rider_combat_mut(&mut self, slot: usize) -> (&mut UnitAbility, &mut Agent) {
@@ -115,7 +121,11 @@ pub(super) struct GunnerBind {
 
 impl GunnerBind {
     fn modes(&self, elite: bool) -> &[GunnerMode] {
-        if elite && !self.table.elite.is_empty() { &self.table.elite } else { &self.table.normal }
+        if elite && !self.table.elite.is_empty() {
+            &self.table.elite
+        } else {
+            &self.table.normal
+        }
     }
 }
 
@@ -132,7 +142,12 @@ pub(super) struct RiderBind {
 
 impl Default for RiderBind {
     fn default() -> Self {
-        Self { ifv_mode: 0, open_weapon: -1, fire_primary: true, fire_secondary: true }
+        Self {
+            ifv_mode: 0,
+            open_weapon: -1,
+            fire_primary: true,
+            fire_secondary: true,
+        }
     }
 }
 
@@ -203,13 +218,10 @@ impl Battle {
             .binary_search(&id)
             .unwrap_or_else(|p| p);
         if enabled {
-            if pos >= self.transport.open_topped.len()
-                || self.transport.open_topped[pos] != id
-            {
+            if pos >= self.transport.open_topped.len() || self.transport.open_topped[pos] != id {
                 self.transport.open_topped.insert(pos, id);
             }
-        } else if pos < self.transport.open_topped.len() && self.transport.open_topped[pos] == id
-        {
+        } else if pos < self.transport.open_topped.len() && self.transport.open_topped[pos] == id {
             self.transport.open_topped.remove(pos);
         }
         true
@@ -217,20 +229,38 @@ impl Battle {
 
     pub fn configure_passenger_ports(&mut self, id: u32, ports: &[[i16; 3]]) {
         let Some(ui) = self.index_of(id) else { return };
-        let Some(row) = self.abilities.rows.get(ui) else { return };
-        self.transport.ports.entry(row.type_key).or_insert_with(|| ports.into());
+        let Some(row) = self.abilities.rows.get(ui) else {
+            return;
+        };
+        self.transport
+            .ports
+            .entry(row.type_key)
+            .or_insert_with(|| ports.into());
         self.refresh_ports(id);
     }
 
     /// The head of the passenger list is the last rider to enter. A rider
     /// reloading in another slot still occupies its own port.
     fn refresh_ports(&mut self, carrier: u32) {
-        if !self.is_open_topped(carrier) { return; }
-        let Some(ui) = self.index_of(carrier) else { return };
-        let Some(row) = self.abilities.rows.get(ui) else { return };
-        let Some(ports) = self.transport.ports.get(&row.type_key) else { return };
-        for (index, rider) in self.transport.cargo.iter_mut().rev()
-            .filter(|r| r.carrier_id == carrier && r.unit.hp > 0).enumerate()
+        if !self.is_open_topped(carrier) {
+            return;
+        }
+        let Some(ui) = self.index_of(carrier) else {
+            return;
+        };
+        let Some(row) = self.abilities.rows.get(ui) else {
+            return;
+        };
+        let Some(ports) = self.transport.ports.get(&row.type_key) else {
+            return;
+        };
+        for (index, rider) in self
+            .transport
+            .cargo
+            .iter_mut()
+            .rev()
+            .filter(|r| r.carrier_id == carrier && r.unit.hp > 0)
+            .enumerate()
         {
             rider.port = ports.get(index).copied().unwrap_or_default();
         }
@@ -254,13 +284,17 @@ impl Battle {
     }
 
     pub(super) fn bunker_vehicle_link(&self, ui: usize) -> Option<u32> {
-        if !self.has_berth_tracks() { return None; }
+        if !self.has_berth_tracks() {
+            return None;
+        }
         let q = self.agents[ui].quarters.as_ref()?;
         if q.bunker { None } else { q.berth_partner }
     }
 
     pub fn bunker_host(&self, unit: u32) -> Option<u32> {
-        if !self.has_berth_tracks() { return None; }
+        if !self.has_berth_tracks() {
+            return None;
+        }
         self.bunker_vehicle_link(self.index_of(unit)?)
     }
 
@@ -273,9 +307,14 @@ impl Battle {
     }
 
     pub(super) fn bunker_weapon(&self, ui: usize, weapon: &mut super::WeaponRef<'_>) -> bool {
-        let Some(host) = self.bunker_vehicle_link(ui) else { return true; };
+        let Some(host) = self.bunker_vehicle_link(ui) else {
+            return true;
+        };
         if self.bunker_lowering(host).is_some()
-            || self.agents[ui].quarters.as_ref().and_then(|q| q.facility_start)
+            || self.agents[ui]
+                .quarters
+                .as_ref()
+                .and_then(|q| q.facility_start)
                 .is_some_and(|at| self.tick.saturating_sub(at) < super::TICKS_PER_SECOND)
         {
             return false;
@@ -283,7 +322,8 @@ impl Battle {
         weapon.range_256 = weapon.range_256.saturating_add(self.bunker_range(ui));
         weapon.rof = (u32::from(weapon.rof) * 1000 / u32::from(self.transport.bunker_rof_1000))
             .clamp(1, u32::from(u16::MAX)) as u16;
-        weapon.damage = super::mul_millipercent(weapon.damage, i32::from(self.transport.bunker_damage_1000));
+        weapon.damage =
+            super::mul_millipercent(weapon.damage, i32::from(self.transport.bunker_damage_1000));
         true
     }
 
@@ -309,11 +349,16 @@ impl Battle {
         if aim.len() != 0 && aim.len() != modes.len() {
             return false;
         }
-        self.bind_gunner(id, 0, modes.iter().map(|&(p, s, pb, sb)| GunnerMode {
-            primary_aim: aim.next(),
-            weapons: [p, s],
-            ballistics: [pb, sb],
-        }), core::iter::empty())
+        self.bind_gunner(
+            id,
+            0,
+            modes.iter().map(|&(p, s, pb, sb)| GunnerMode {
+                primary_aim: aim.next(),
+                weapons: [p, s],
+                ballistics: [pb, sb],
+            }),
+            core::iter::empty(),
+        )
     }
 
     /// Bind both ranks once. Promotion and passenger changes then need no
@@ -324,7 +369,9 @@ impl Battle {
         normal: impl ExactSizeIterator<Item = GunnerMode>,
         elite: impl ExactSizeIterator<Item = GunnerMode>,
     ) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         let key = self.abilities.rows.get(i).map_or(0, |row| row.type_key);
         self.bind_gunner(id, key, normal, elite)
     }
@@ -336,22 +383,39 @@ impl Battle {
         normal: impl ExactSizeIterator<Item = GunnerMode>,
         elite: impl ExactSizeIterator<Item = GunnerMode>,
     ) -> bool {
-        if normal.len() == 0 || normal.len() > usize::from(u8::MAX) + 1
+        if normal.len() == 0
+            || normal.len() > usize::from(u8::MAX) + 1
             || (elite.len() != 0 && elite.len() != normal.len())
         {
             return false;
         }
-        let Some(i) = self.index_of(id) else { return false };
-        if self.units[i].hp <= 0 || self.units[i].kind != KIND_TANK || self.agents[i].spec.is_none() {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 || self.units[i].kind != KIND_TANK || self.agents[i].spec.is_none()
+        {
             return false;
         }
-        let build = || Arc::new(GunnerTable { normal: normal.collect(), elite: elite.collect() });
+        let build = || {
+            Arc::new(GunnerTable {
+                normal: normal.collect(),
+                elite: elite.collect(),
+            })
+        };
         let table = if type_key == 0 {
             build()
         } else {
-            Arc::clone(self.transport.gunner_types.entry(type_key).or_insert_with(build))
+            Arc::clone(
+                self.transport
+                    .gunner_types
+                    .entry(type_key)
+                    .or_insert_with(build),
+            )
         };
-        self.agents[i].gunner = Some(GunnerBind { table, applied: None });
+        self.agents[i].gunner = Some(GunnerBind {
+            table,
+            applied: None,
+        });
         self.refresh_gunner(id);
         true
     }
@@ -373,12 +437,20 @@ impl Battle {
             fire_secondary,
         };
         if let Some(i) = self.index_of(id) {
-            if self.units[i].hp <= 0 { return false; }
+            if self.units[i].hp <= 0 {
+                return false;
+            }
             self.agents[i].rider = bind;
             return true;
         }
-        let Some(entry) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id && e.unit.hp > 0)
-        else { return false };
+        let Some(entry) = self
+            .transport
+            .cargo
+            .iter_mut()
+            .find(|e| e.unit.id == id && e.unit.hp > 0)
+        else {
+            return false;
+        };
         entry.agent.rider = bind;
         let carrier = entry.carrier_id;
         self.refresh_gunner(carrier);
@@ -387,15 +459,13 @@ impl Battle {
 
     /// Whether `id` is flagged OpenTopped.
     pub fn is_open_topped(&self, id: u32) -> bool {
-        self.transport
-            .open_topped
-            .binary_search(&id)
-            .is_ok()
+        self.transport.open_topped.binary_search(&id).is_ok()
     }
 
     /// Whether `id` has a Gunner IFV weapon table bound.
     pub fn is_gunner(&self, id: u32) -> bool {
-        self.index_of(id).is_some_and(|i| self.agents[i].gunner.is_some())
+        self.index_of(id)
+            .is_some_and(|i| self.agents[i].gunner.is_some())
     }
 
     /// Zero-based WeaponN / EliteWeaponN slot currently installed on the hull.
@@ -461,10 +531,15 @@ impl Battle {
     /// Only an eligible sender asking a real transport can get a refusal.
     /// Check the receiver's size limits separately from passenger eligibility.
     pub fn boarding_refused(
-        &self, target: u32, capacity: u8, size_limit: u8,
+        &self,
+        target: u32,
+        capacity: u8,
+        size_limit: u8,
         riders: impl Iterator<Item = (u32, u8)>,
     ) -> bool {
-        let Some(ti) = self.boarding_host(target, capacity) else { return false; };
+        let Some(ti) = self.boarding_host(target, capacity) else {
+            return false;
+        };
         let room = u32::from(capacity).saturating_sub(self.transport_occupied_size(target));
         let mut refused = false;
         for (id, size) in riders {
@@ -649,7 +724,12 @@ impl Battle {
         if carrier.side != side || carrier.hp <= 0 || carrier.kind != KIND_TANK {
             return false;
         }
-        if !self.transport.cargo.iter().any(|e| e.carrier_id == target && !e.depot) {
+        if !self
+            .transport
+            .cargo
+            .iter()
+            .any(|e| e.carrier_id == target && !e.depot)
+        {
             return false;
         }
 
@@ -716,12 +796,22 @@ impl Battle {
     }
 
     pub(super) fn note_depot_loss(&mut self, id: u32, attacker: u32) {
-        if self.transport.depots.is_empty() || attacker == 0 { return; }
-        let Some(&i) = self.transport.depots.get(&id) else { return };
-        if i != SIDE_NEUTRAL { return; }
-        let side = self.index_of(attacker).map(|i| self.units[i].side)
+        if self.transport.depots.is_empty() || attacker == 0 {
+            return;
+        }
+        let Some(&i) = self.transport.depots.get(&id) else {
+            return;
+        };
+        if i != SIDE_NEUTRAL {
+            return;
+        }
+        let side = self
+            .index_of(attacker)
+            .map(|i| self.units[i].side)
             .or_else(|| self.transport.open_rider(attacker).map(|(_, _, side)| side));
-        if let Some(side) = side { self.transport.depots.insert(id, side); }
+        if let Some(side) = side {
+            self.transport.depots.insert(id, side);
+        }
     }
 
     pub fn retire_worker_depot(&mut self, id: u32) -> u8 {
@@ -732,8 +822,9 @@ impl Battle {
     /// attacker was its owner. Sales and unsourced losses release to neutral.
     pub fn free_worker(&mut self, id: u32, side: u8) {
         let Some(i) = self.index_of(id) else { return };
-        if self.units[i].hp <= 0 || self.units[i].kind != KIND_INFANTRY
-            || !self.agents[i].worker { return; }
+        if self.units[i].hp <= 0 || self.units[i].kind != KIND_INFANTRY || !self.agents[i].worker {
+            return;
+        }
         self.clear_scenario_orders(i);
         self.set_worker(id, false);
         if self.units[i].side != side {
@@ -750,13 +841,19 @@ impl Battle {
         };
         let master = self.units[ci];
         let unit = self.units[ui];
-        if !self.agents[ui].worker || unit.kind != KIND_INFANTRY || unit.hp <= 0
-            || master.hp <= 0 || unit.side != master.side || master.id == unit.id {
+        if !self.agents[ui].worker
+            || unit.kind != KIND_INFANTRY
+            || unit.hp <= 0
+            || master.hp <= 0
+            || unit.side != master.side
+            || master.id == unit.id
+        {
             return false;
         }
-        let (w,h) = self.structure_size(carrier).unwrap_or((1,1));
-        if !(master.x-1..=master.x+w).contains(&unit.x)
-            || !(master.y-1..=master.y+h).contains(&unit.y) {
+        let (w, h) = self.structure_size(carrier).unwrap_or((1, 1));
+        if !(master.x - 1..=master.x + w).contains(&unit.x)
+            || !(master.y - 1..=master.y + h).contains(&unit.y)
+        {
             return false;
         }
         self.embark_at(ui, 0, carrier, false);
@@ -765,10 +862,17 @@ impl Battle {
     }
 
     pub fn release_worker(&mut self, carrier: u32, worker: u32, x: i32, y: i32) -> bool {
-        let Some(ci) = self.transport.cargo.iter().position(|e| {
-            e.depot && e.carrier_id == carrier && e.unit.id == worker
-        }) else { return false };
-        if !self.can_place(x, y, 1, 1) { return false; }
+        let Some(ci) = self
+            .transport
+            .cargo
+            .iter()
+            .position(|e| e.depot && e.carrier_id == carrier && e.unit.id == worker)
+        else {
+            return false;
+        };
+        if !self.can_place(x, y, 1, 1) {
+            return false;
+        }
         let entry = self.transport.cargo.remove(ci);
         self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
         true
@@ -776,14 +880,25 @@ impl Battle {
 
     /// Living limbo passengers as `(carrier_id, unit)`.
     pub fn passengers(&self) -> impl Iterator<Item = (u32, &Unit)> + '_ {
-        self.transport.cargo.iter().filter(|e| !e.depot).map(|e| (e.carrier_id, &e.unit))
+        self.transport
+            .cargo
+            .iter()
+            .filter(|e| !e.depot)
+            .map(|e| (e.carrier_id, &e.unit))
     }
 
     pub fn vehicle_between_walls(&self, unit: u32) -> bool {
-        if !self.has_berth_tracks() { return false; }
-        self.index_of(unit).and_then(|i| self.agents[i].quarters.as_ref())
-            .is_some_and(|q| !q.bunker && (q.raising_with.is_some() || q.berth_partner.is_some()
-                || self.leaving_berth(unit).is_some()))
+        if !self.has_berth_tracks() {
+            return false;
+        }
+        self.index_of(unit)
+            .and_then(|i| self.agents[i].quarters.as_ref())
+            .is_some_and(|q| {
+                !q.bunker
+                    && (q.raising_with.is_some()
+                        || q.berth_partner.is_some()
+                        || self.leaving_berth(unit).is_some())
+            })
     }
 
     pub fn bunker_vehicle(&self, carrier: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
@@ -800,7 +915,8 @@ impl Battle {
     fn bunker_pose(&self, carrier: u32, id: u32) -> Option<(u32, u16, Option<(u16, u16)>)> {
         let ui = self.index_of(id)?;
         let q = self.agents[ui].quarters.as_ref()?;
-        if q.bunker || self.units[ui].hp <= 0 || q.berth_partner.or(q.raising_with) != Some(carrier) {
+        if q.bunker || self.units[ui].hp <= 0 || q.berth_partner.or(q.raising_with) != Some(carrier)
+        {
             return None;
         }
         self.berth_hull(id)
@@ -830,9 +946,10 @@ impl Battle {
 
     /// Living limbo passenger still aboard `carrier` (hospital / prune gate).
     pub(super) fn carrier_holds(&self, carrier: u32, passenger: u32) -> bool {
-        self.transport.cargo.iter().any(|e| {
-            e.carrier_id == carrier && e.unit.id == passenger && e.unit.hp > 0
-        })
+        self.transport
+            .cargo
+            .iter()
+            .any(|e| e.carrier_id == carrier && e.unit.id == passenger && e.unit.hp > 0)
     }
 
     /// One cargo pass: append `(carrier_id, passenger_id)` for dock-repairable riders
@@ -972,13 +1089,17 @@ impl Battle {
         } else {
             host.side == rider.side
         };
-        if host.hp <= 0 || host.kind != KIND_TANK || !allowed
-            || self.transport_blocked_by_control(rider.id) || p.size == 0 || p.size > p.size_limit
+        if host.hp <= 0
+            || host.kind != KIND_TANK
+            || !allowed
+            || self.transport_blocked_by_control(rider.id)
+            || p.size == 0
+            || p.size > p.size_limit
         {
             return false;
         }
-        if p.player && ((host.x, host.y) != (p.origin_x, p.origin_y)
-            || !self.transport_carrier_idle(ti))
+        if p.player
+            && ((host.x, host.y) != (p.origin_x, p.origin_y) || !self.transport_carrier_idle(ti))
         {
             return false;
         }
@@ -989,8 +1110,10 @@ impl Battle {
         // A waiting rider may have reserved the host cell already. A script
         // can also follow a carrier that left the prior destination.
         match self.agents[ui].order {
-            Order::Idle => (host.x, host.y) != (p.follow_x, p.follow_y)
-                || chebyshev(rider.x, rider.y, host.x, host.y) <= 1,
+            Order::Idle => {
+                (host.x, host.y) != (p.follow_x, p.follow_y)
+                    || chebyshev(rider.x, rider.y, host.x, host.y) <= 1
+            }
             Order::Move { .. } => true,
             _ => false,
         }
@@ -998,9 +1121,16 @@ impl Battle {
 
     pub(super) fn pending_board_visit(&self, ui: usize) -> Option<bool> {
         let id = self.units[ui].id;
-        let i = self.transport.pending.iter().position(|p| p.player && p.passenger_id == id)?;
+        let i = self
+            .transport
+            .pending
+            .iter()
+            .position(|p| p.player && p.passenger_id == id)?;
         let carrier = self.transport.pending[i].carrier_id;
-        Some(self.index_of(carrier).is_some_and(|ti| self.board_reservation_valid(i, ui, ti)))
+        Some(
+            self.index_of(carrier)
+                .is_some_and(|ti| self.board_reservation_valid(i, ui, ti)),
+        )
     }
 
     /// Advance pending boarders, dropping invalid or ended approaches.
@@ -1047,7 +1177,10 @@ impl Battle {
                 .iter()
                 .any(|p| p.carrier_id == pending.carrier_id);
             let walking = pending.player && self.walk_onto_carrier(ui, ti);
-            if dist <= 1 && first_for_carrier && (!walking || (dist == 0 && self.agents[ui].move_cooldown == 0)) {
+            if dist <= 1
+                && first_for_carrier
+                && (!walking || (dist == 0 && self.agents[ui].move_cooldown == 0))
+            {
                 self.transport.pending.remove(i);
                 // Real arrival embark — campaign Enter once per rider.
                 self.embark_at(ui, pending.size, pending.carrier_id, true);
@@ -1094,7 +1227,13 @@ impl Battle {
             missing.push((e.carrier_id, e.last_x, e.last_y, e.last_mobility));
         }
         for (carrier, cx, cy, mobility) in missing {
-            self.release_dying_cargo(carrier, cx, cy, mobility, forced.binary_search(&carrier).is_ok());
+            self.release_dying_cargo(
+                carrier,
+                cx,
+                cy,
+                mobility,
+                forced.binary_search(&carrier).is_ok(),
+            );
         }
         // Any leftover (cap / still missing) dies with the vehicle.
         let mut c = 0;
@@ -1110,16 +1249,17 @@ impl Battle {
                 if entry.unit.hp > 0 {
                     self.record_passenger_carrier_loss(entry.unit.id, carrier);
                 }
-
             }
         }
         // A gunner binding travels with its carrier, including inside cargo.
         let mut oi = 0usize;
         while oi < self.transport.open_topped.len() {
             let id = self.transport.open_topped[oi];
-            let ok = self.index_of(id).is_some_and(|ti| self.units[ti].hp > 0
-                && (self.units[ti].kind == KIND_TANK
-                    || self.agents[ti].quarters.as_ref().is_some_and(|q| q.bunker)));
+            let ok = self.index_of(id).is_some_and(|ti| {
+                self.units[ti].hp > 0
+                    && (self.units[ti].kind == KIND_TANK
+                        || self.agents[ti].quarters.as_ref().is_some_and(|q| q.bunker))
+            });
             if ok {
                 oi = oi.saturating_add(1);
             } else {
@@ -1181,8 +1321,11 @@ impl Battle {
     }
 
     fn release_dying_cargo(&mut self, carrier: u32, cx: i32, cy: i32, mobility: u8, forced: bool) {
-        let kill_all = forced || mobility == MOBILITY_FLY
-            || self.index_of(carrier).is_some_and(|i| self.explodes_on_loss(i));
+        let kill_all = forced
+            || mobility == MOBILITY_FLY
+            || self
+                .index_of(carrier)
+                .is_some_and(|i| self.explodes_on_loss(i));
         self.ensure_occupancy();
         while let Some(ci) = self
             .transport
@@ -1193,7 +1336,6 @@ impl Battle {
             let entry = self.transport.cargo.remove(ci);
             let pid = entry.unit.id;
             if entry.unit.hp <= 0 {
-
                 continue;
             }
             if kill_all || entry.depot {
@@ -1211,7 +1353,6 @@ impl Battle {
                 continue;
             }
             self.record_passenger_carrier_loss(pid, carrier);
-
         }
         self.transport.open_topped.retain(|&id| id != carrier);
     }
@@ -1258,7 +1399,9 @@ impl Battle {
     }
 
     pub(super) fn boarding_destination(&self, id: u32) -> Option<u32> {
-        self.transport.pending.iter()
+        self.transport
+            .pending
+            .iter()
             .find(|p| p.player && p.passenger_id == id)
             .map(|p| p.carrier_id)
     }
@@ -1305,17 +1448,23 @@ impl Battle {
         // A non-partner is not a board target at all, even when full or
         // moving. Only eligible riders can receive the no-room cursor.
         if side == SIDE_PLAYER
-            && !self.index_of(target).is_some_and(|ti| self.mutual_order_partners(ui, ti))
+            && !self
+                .index_of(target)
+                .is_some_and(|ti| self.mutual_order_partners(ui, ti))
         {
             return false;
         }
         // Passengers stay restricted even for campaign air carriers.
-        if u.kind == KIND_BASE || self.agents[ui].mobility == MOBILITY_FLY
+        if u.kind == KIND_BASE
+            || self.agents[ui].mobility == MOBILITY_FLY
             || self.agents[ui].motion.bridge_fall != 0
         {
             return false;
         }
-        if self.bunker_vehicle_link(ui).is_some() || self.is_carried(id) || self.transport_pending_passenger(id) {
+        if self.bunker_vehicle_link(ui).is_some()
+            || self.is_carried(id)
+            || self.transport_pending_passenger(id)
+        {
             return false;
         }
         if self.transport_is_active_carrier(id) {
@@ -1332,7 +1481,13 @@ impl Battle {
     fn walk_onto_carrier(&self, ui: usize, ti: usize) -> bool {
         let carrier = self.units[ti];
         self.is_walking_infantry(ui)
-            && self.move_surface(carrier.x, carrier.y, self.agents[ui].mobility, Some(self.units[ui].id))
+            && self
+                .move_surface(
+                    carrier.x,
+                    carrier.y,
+                    self.agents[ui].mobility,
+                    Some(self.units[ui].id),
+                )
                 .is_some_and(|(_, deck)| deck == self.unit_on_bridge(carrier.id))
     }
 
@@ -1343,8 +1498,10 @@ impl Battle {
             return None;
         }
         let u = self.units[ui];
-        let index = self.transport.pending.iter()
-            .position(|p| p.player && p.passenger_id == u.id && (p.follow_x, p.follow_y) == goal)?;
+        let index =
+            self.transport.pending.iter().position(|p| {
+                p.player && p.passenger_id == u.id && (p.follow_x, p.follow_y) == goal
+            })?;
         let target = self.transport.pending[index].carrier_id;
         let ti = self.index_of(target)?;
         let host = self.units[ti];
@@ -1360,7 +1517,10 @@ impl Battle {
             let y = host.y + (u.y - host.y).signum() * i32::from((u.y - host.y).abs() == distance);
             return Some(BoardingStep::Approach(x, y));
         }
-        if self.transport.pending[..index].iter().any(|p| p.carrier_id == target) {
+        if self.transport.pending[..index]
+            .iter()
+            .any(|p| p.carrier_id == target)
+        {
             return Some(BoardingStep::Wait);
         }
         let deck = self.unit_on_bridge(target);
@@ -1386,7 +1546,10 @@ impl Battle {
         self.leave_stance(ui);
         let id = self.units[ui].id;
         let dist = chebyshev(self.units[ui].x, self.units[ui].y, cx, cy);
-        let walking = player && self.index_of(target).is_some_and(|ti| self.walk_onto_carrier(ui, ti));
+        let walking = player
+            && self
+                .index_of(target)
+                .is_some_and(|ti| self.walk_onto_carrier(ui, ti));
         if dist <= 1 && !walking {
             // Adjacent board is a real embark (not Full preload).
             self.embark_at(ui, size, target, true);
@@ -1477,7 +1640,9 @@ impl Battle {
             }
         }
         for entry in &mut self.transport.cargo {
-            if entry.carrier_id != id || entry.depot { continue; }
+            if entry.carrier_id != id || entry.depot {
+                continue;
+            }
             entry.agent.order = Order::Idle;
             entry.agent.retaliate = false;
             entry.agent.scan.visit = self.tick;
@@ -1490,7 +1655,8 @@ impl Battle {
         if let Some(ui) = self.index_of(pending.passenger_id) {
             self.agents[ui].ingress_visit = 0;
             self.clear_board_follow(ui, pending.follow_x, pending.follow_y);
-            if pending.player && self.is_walking_infantry(ui)
+            if pending.player
+                && self.is_walking_infantry(ui)
                 && let Some(ti) = self.index_of(pending.carrier_id)
                 && self.units[ti].hp > 0
                 && (self.units[ui].x, self.units[ui].y) == (self.units[ti].x, self.units[ti].y)
@@ -1507,11 +1673,14 @@ impl Battle {
         let motion = &self.agents[ui].motion;
         let mode = self.agents[ui].mobility;
         let (x, y) = (i32::from(motion.from_x), i32::from(motion.from_y));
-        let previous = self.move_surface(x, y, mode, Some(u.id)).and_then(|(cell, deck)| {
-            (self.deck_mark(cell, deck && self.high_deck_at(cell)) == 0).then_some((x, y, deck))
-        });
+        let previous = self
+            .move_surface(x, y, mode, Some(u.id))
+            .and_then(|(cell, deck)| {
+                (self.deck_mark(cell, deck && self.high_deck_at(cell)) == 0).then_some((x, y, deck))
+            });
         let Some((x, y, deck)) = previous.or_else(|| {
-            self.first_free_adjacent_open_for(u.x, u.y, mode).map(|(x, y)| (x, y, false))
+            self.first_free_adjacent_open_for(u.x, u.y, mode)
+                .map(|(x, y)| (x, y, false))
         }) else {
             return;
         };
@@ -1627,13 +1796,7 @@ impl Battle {
         unit.hp = unit.hp.max(1);
         let (lx, ly, lm) = self
             .index_of(carrier_id)
-            .map(|ti| {
-                (
-                    self.units[ti].x,
-                    self.units[ti].y,
-                    self.agents[ti].mobility,
-                )
-            })
+            .map(|ti| (self.units[ti].x, self.units[ti].y, self.agents[ti].mobility))
             .unwrap_or((unit.x, unit.y, MOBILITY_FLY));
         self.transport.cargo.push(CargoEntry {
             carrier_id,
@@ -1671,21 +1834,44 @@ impl Battle {
     /// Boarding prevents loaded transports from boarding another transport.
     pub(super) fn recycle_cargo(&mut self, carrier: u32) -> u32 {
         let mut sum = 0u32;
-        while let Some(i) = self.transport.cargo.iter().rposition(|e| e.carrier_id == carrier && !e.depot) {
+        while let Some(i) = self
+            .transport
+            .cargo
+            .iter()
+            .rposition(|e| e.carrier_id == carrier && !e.depot)
+        {
             let e = self.transport.cargo.remove(i);
-            if e.unit.hp <= 0 { continue; }
-            sum = sum.saturating_add(self.recycling_value(e.unit.side, &e.agent, e.ability.type_key));
+            if e.unit.hp <= 0 {
+                continue;
+            }
+            sum =
+                sum.saturating_add(self.recycling_value(e.unit.side, &e.agent, e.ability.type_key));
             self.record_campaign_event(super::CampaignEvent::Consumed { id: e.unit.id });
         }
         sum
     }
 
     pub(super) fn cargo_head(&self, carrier: u32) -> Option<Unit> {
-        self.transport.cargo.iter().rfind(|e| !e.depot && e.carrier_id == carrier).map(|e| e.unit)
+        self.transport
+            .cargo
+            .iter()
+            .rfind(|e| !e.depot && e.carrier_id == carrier)
+            .map(|e| e.unit)
     }
 
-    pub(super) fn exit_passenger_at(&mut self, carrier: u32, x: i32, y: i32, sub: Option<u8>) -> bool {
-        let Some(ci) = self.transport.cargo.iter().rposition(|e| e.carrier_id == carrier) else {
+    pub(super) fn exit_passenger_at(
+        &mut self,
+        carrier: u32,
+        x: i32,
+        y: i32,
+        sub: Option<u8>,
+    ) -> bool {
+        let Some(ci) = self
+            .transport
+            .cargo
+            .iter()
+            .rposition(|e| e.carrier_id == carrier)
+        else {
             return false;
         };
         let entry = self.transport.cargo.remove(ci);
@@ -1699,11 +1885,18 @@ impl Battle {
     }
 
     pub fn configure_elite_occupant(&mut self, type_key: u16, weapon: WeaponSpec, gun: Ballistics) {
-        self.transport.elite_occupants.entry(type_key).or_insert((weapon, gun));
+        self.transport
+            .elite_occupants
+            .entry(type_key)
+            .or_insert((weapon, gun));
     }
 
     /// Physical seats stay in boarding order, even as the firing index advances.
-    pub(super) fn occupant_weapon(&self, building: usize, port: u8) -> Option<(WeaponSpec, Ballistics)> {
+    pub(super) fn occupant_weapon(
+        &self,
+        building: usize,
+        port: u8,
+    ) -> Option<(WeaponSpec, Ballistics)> {
         let carrier = self.units[building].id;
         let slot = self.transport.firing_occupant(carrier, port)?;
         let entry = &self.transport.cargo[slot];
@@ -1718,16 +1911,30 @@ impl Battle {
         } else {
             (crew.weapon?, crew.ballistics)
         };
-        let [x, y, _] = self.abilities.rows.get(building)
+        let [x, y, _] = self
+            .abilities
+            .rows
+            .get(building)
             .and_then(|row| self.transport.ports.get(&row.type_key))
-            .and_then(|ports| ports.get(usize::from(port))).copied().unwrap_or_default();
+            .and_then(|ports| ports.get(usize::from(port)))
+            .copied()
+            .unwrap_or_default();
         loadout.1.mount = super::GunMount {
-            building: true, turret_xy: [x, y], ..Default::default()
+            building: true,
+            turret_xy: [x, y],
+            ..Default::default()
         };
         Some(loadout)
     }
 
-    fn restore_passenger(&mut self, unit: Unit, agent: Agent, ability: UnitAbility, x: i32, y: i32) {
+    fn restore_passenger(
+        &mut self,
+        unit: Unit,
+        agent: Agent,
+        ability: UnitAbility,
+        x: i32,
+        y: i32,
+    ) {
         self.restore_passenger_at(unit, agent, ability, x, y, None);
     }
 
@@ -1795,28 +2002,44 @@ impl Battle {
     /// Every admission, exit and rider rebind selects the first live passenger.
     fn refresh_gunner(&mut self, carrier: u32) {
         self.refresh_ports(carrier);
-        let Some(i) = self.index_of(carrier) else { return };
+        let Some(i) = self.index_of(carrier) else {
+            return;
+        };
         if self.units[i].hp <= 0 || self.agents[i].gunner.is_none() {
             return;
         }
-        let mode = self.transport.firing_occupant(carrier, 0)
+        let mode = self
+            .transport
+            .firing_occupant(carrier, 0)
             .map_or(0, |slot| self.transport.cargo[slot].agent.rider.ifv_mode);
-        let elite = self.abilities.rows.get(i).is_some_and(|row| row.veteran.is_elite());
+        let elite = self
+            .abilities
+            .rows
+            .get(i)
+            .is_some_and(|row| row.veteran.is_elite());
         self.agents[i].install_gunner(mode, elite);
     }
 
     /// Run after resetting the combat view and before resolving the other shots.
     /// Passenger and carrier cooldowns are independent, even during a turn.
     pub(super) fn tick_open_topped(&mut self) {
-        if self.transport.open_topped.is_empty() || self.transport.cargo.is_empty() || self.winner.is_some() {
+        if self.transport.open_topped.is_empty()
+            || self.transport.cargo.is_empty()
+            || self.winner.is_some()
+        {
             return;
         }
         let mut ready = core::mem::take(&mut self.transport.ready);
         ready.clear();
         let cargo = &self.transport.cargo;
         for (i, entry) in cargo.iter().enumerate() {
-            if entry.unit.hp > 0 && entry.agent.cooldown == 0
-                && self.transport.open_topped.binary_search(&entry.carrier_id).is_ok()
+            if entry.unit.hp > 0
+                && entry.agent.cooldown == 0
+                && self
+                    .transport
+                    .open_topped
+                    .binary_search(&entry.carrier_id)
+                    .is_ok()
             {
                 ready.push(i);
             }
@@ -1827,11 +2050,19 @@ impl Battle {
             // The cargo owns the weapon action, even though its carrier
             // supplies the position. A lost contact cancels the wind-up.
             let scan = &mut self.transport.cargo[ci].agent.scan;
-            let prior = (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at));
+            let prior = (
+                core::mem::take(&mut scan.firing_at_id),
+                core::mem::take(&mut scan.fire_at),
+            );
             let entry = &self.transport.cargo[ci];
-            let Some(ui) = self.index_of(entry.carrier_id) else { continue };
+            let Some(ui) = self.index_of(entry.carrier_id) else {
+                continue;
+            };
             let carrier = self.units[ui];
-            if carrier.hp <= 0 || self.is_warped(carrier.id) || self.agents[ui].motion.bridge_fall != 0 {
+            if carrier.hp <= 0
+                || self.is_warped(carrier.id)
+                || self.agents[ui].motion.bridge_fall != 0
+            {
                 continue;
             }
             let id = entry.unit.id;
@@ -1843,20 +2074,30 @@ impl Battle {
                 Order::Attack { target } => Some(target),
                 _ => None,
             };
-            let mut aim = [assigned, previous].into_iter().flatten().find_map(|target| {
-                let vi = self.index_of(target)?;
-                self.opentop_weapon(ci, ui, vi).map(|payload| (vi, payload))
-            });
+            let mut aim = [assigned, previous]
+                .into_iter()
+                .flatten()
+                .find_map(|target| {
+                    let vi = self.index_of(target)?;
+                    self.opentop_weapon(ci, ui, vi).map(|payload| (vi, payload))
+                });
             if aim.is_none() && !entry.agent.no_passive && self.tick >= entry.agent.scan.visit {
-                let Some(spec) = entry.agent.spec.as_ref() else { continue };
-                let base = entry.agent.rider_secondary()
+                let Some(spec) = entry.agent.spec.as_ref() else {
+                    continue;
+                };
+                let base = entry
+                    .agent
+                    .rider_secondary()
                     .map_or(spec.range_256, |(w, _)| spec.range_256.max(w.range_256));
                 let reach = base.max(entry.agent.target_range(base, true));
                 let radius = reach.max(0).saturating_add(255) / 256;
                 let radius = radius.saturating_add(if carrier.kind == KIND_BASE {
                     self.transport.bunker_range_bonus
-                } else { self.transport.open_range_bonus });
-                self.transport.cargo[ci].agent.scan.visit = self.tick.saturating_add(u32::from(self.targeting_delay));
+                } else {
+                    self.transport.open_range_bonus
+                });
+                self.transport.cargo[ci].agent.scan.visit =
+                    self.tick.saturating_add(u32::from(self.targeting_delay));
                 if !indexed {
                     self.prepare_targeting_index();
                     indexed = true;
@@ -1876,7 +2117,11 @@ impl Battle {
                             0 => base,
                             range => base.min(range),
                         };
-                        if !self.vehicle_reach(ui, vi).allows(guard, payload.2.minimum_256, payload.2.style == 1) {
+                        if !self.vehicle_reach(ui, vi).allows(
+                            guard,
+                            payload.2.minimum_256,
+                            payload.2.style == 1,
+                        ) {
                             return None;
                         }
                     }
@@ -1890,7 +2135,9 @@ impl Battle {
             let entry = &mut self.transport.cargo[ci];
             let target = self.units[vi].id;
             entry.agent.order = Order::Attack { target };
-            if carrier.kind == KIND_BASE && let Some(turret) = &mut entry.agent.turret {
+            if carrier.kind == KIND_BASE
+                && let Some(turret) = &mut entry.agent.turret
+            {
                 let foe = self.units[vi];
                 let angle = super::turret::yaw32_from_delta(foe.x - carrier.x, foe.y - carrier.y);
                 turret.desired_yaw32 = angle;
@@ -1899,9 +2146,14 @@ impl Battle {
                     continue;
                 }
             }
-            if entry.unit.kind == KIND_INFANTRY && !entry.agent.burst.continues_at(target)
+            if entry.unit.kind == KIND_INFANTRY
+                && !entry.agent.burst.continues_at(target)
                 && !Self::infantry_fireup_ready(
-                    &mut entry.agent.scan, self.tick, target, prior, gun.contact_fire_up,
+                    &mut entry.agent.scan,
+                    self.tick,
+                    target,
+                    prior,
+                    gun.contact_fire_up,
                 )
             {
                 continue;
@@ -1916,20 +2168,28 @@ impl Battle {
             }
             let mut weapon = weapon;
             let multiplier = if carrier.kind == KIND_BASE {
-                weapon.rof = (u32::from(weapon.rof) * 1000 / u32::from(self.transport.bunker_rof_1000))
-                    .clamp(1, u32::from(u16::MAX)) as u16;
+                weapon.rof = (u32::from(weapon.rof) * 1000
+                    / u32::from(self.transport.bunker_rof_1000))
+                .clamp(1, u32::from(u16::MAX)) as u16;
                 self.transport.bunker_damage_1000
-            } else { self.transport.open_damage_1000 };
+            } else {
+                self.transport.open_damage_1000
+            };
             self.enqueue_rider_shot(ui, vi, ci, id, slot, weapon, gun, multiplier);
         }
-        if indexed { self.invalidate_targeting_index(); }
+        if indexed {
+            self.invalidate_targeting_index();
+        }
         self.transport.ready = ready;
     }
 
     /// The selected slot owns its armour table, minimum, AA extension and
     /// trajectory. Test these before ranking passive contacts.
     fn opentop_weapon(
-        &self, ci: usize, ui: usize, vi: usize,
+        &self,
+        ci: usize,
+        ui: usize,
+        vi: usize,
     ) -> Option<(u8, WeaponSpec, Ballistics)> {
         let target = self.units[vi];
         // Riders fire at every enemy of their carrier, and at whatever it was
@@ -1946,39 +2206,66 @@ impl Battle {
         let armor = self.agents[vi].spec.map_or(0, |s| s.armor);
         let bonus = if self.units[ui].kind == KIND_BASE {
             self.transport.bunker_range_bonus
-        } else { self.transport.open_range_bonus }.saturating_mul(256);
+        } else {
+            self.transport.open_range_bonus
+        }
+        .saturating_mul(256);
         for slot in 0..=1u8 {
-            if entry.agent.rider.open_weapon >= 0 && entry.agent.rider.open_weapon != slot as i8 { continue; }
+            if entry.agent.rider.open_weapon >= 0 && entry.agent.rider.open_weapon != slot as i8 {
+                continue;
+            }
             let (w, ballistics) = match slot {
-                0 if entry.agent.rider.fire_primary => (super::primary_weapon(spec), &entry.agent.ballistics[0]),
+                0 if entry.agent.rider.fire_primary => {
+                    (super::primary_weapon(spec), &entry.agent.ballistics[0])
+                }
                 1 if entry.agent.rider.fire_secondary => {
                     let (weapon, gun) = entry.agent.rider_secondary()?;
                     (super::secondary_weapon(weapon), gun)
                 }
                 _ => continue,
             };
-            if !super::weapon_can_hit(w, air, armor) { continue; }
-            if slot == 0 && entry.agent.special.capacity != 0
-                && !self.rider_can_control(entry.unit.id, entry.unit.side, entry.agent.special.capacity, vi)
+            if !super::weapon_can_hit(w, air, armor) {
+                continue;
+            }
+            if slot == 0
+                && entry.agent.special.capacity != 0
+                && !self.rider_can_control(
+                    entry.unit.id,
+                    entry.unit.side,
+                    entry.agent.special.capacity,
+                    vi,
+                )
             {
                 return None;
             }
             let mut gun = *ballistics;
-            gun.mount = super::GunMount { flh: entry.port, hull_fixed: true, ..Default::default() };
-            let range = entry.agent.target_range(w.range_256, air).saturating_add(bonus);
-            if !self.vehicle_reach(ui, vi).allows(range, gun.minimum_256, gun.style == 1)
+            gun.mount = super::GunMount {
+                flh: entry.port,
+                hull_fixed: true,
+                ..Default::default()
+            };
+            let range = entry
+                .agent
+                .target_range(w.range_256, air)
+                .saturating_add(bonus);
+            if !self
+                .vehicle_reach(ui, vi)
+                .allows(range, gun.minimum_256, gun.style == 1)
                 || !self.has_clear_shot(ui, vi, gun)
             {
                 continue;
             }
             let weapon = WeaponSpec {
-                targets: w.targets, range_256: range, damage: w.damage, rof: w.rof, verses: *w.verses,
+                targets: w.targets,
+                range_256: range,
+                damage: w.damage,
+                rof: w.rof,
+                verses: *w.verses,
             };
             return Some((slot, weapon, gun));
         }
         None
     }
-
 }
 
 fn cargo_entry_max_hp(e: &CargoEntry) -> i32 {
@@ -1994,12 +2281,18 @@ impl Agent {
     }
 
     pub(super) fn install_gunner(&mut self, requested: u8, elite: bool) -> bool {
-        let Some(binding) = self.gunner.as_mut() else { return false };
-        let Some(spec) = self.spec.as_mut() else { return false };
+        let Some(binding) = self.gunner.as_mut() else {
+            return false;
+        };
+        let Some(spec) = self.spec.as_mut() else {
+            return false;
+        };
         let modes = binding.modes(elite);
         let index = usize::from(requested).min(modes.len() - 1);
         let key = (index as u8, elite);
-        if binding.applied == Some(key) { return false; }
+        if binding.applied == Some(key) {
+            return false;
+        }
         let mode = &modes[index];
         let primary = mode.weapons[0];
         spec.targets = primary.targets;
@@ -2017,9 +2310,14 @@ impl Agent {
 
     /// Change the mount model and constraints without resetting hull or turret yaw.
     pub(super) fn refresh_gunner_aim(&mut self) {
-        let Some(binding) = self.gunner.as_ref() else { return };
-        let Some((slot, elite)) = binding.applied else { return };
-        let Some((guided, omni, model)) = binding.modes(elite)[usize::from(slot)].primary_aim else {
+        let Some(binding) = self.gunner.as_ref() else {
+            return;
+        };
+        let Some((slot, elite)) = binding.applied else {
+            return;
+        };
+        let Some((guided, omni, model)) = binding.modes(elite)[usize::from(slot)].primary_aim
+        else {
             return;
         };
         if let Some(turret) = &mut self.turret {
@@ -2074,17 +2372,20 @@ mod tests {
         for _ in 0..466 {
             b.scenario_rng.next_u32();
         }
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 100,
-            targets: 0,
-            range_256: 0,
-            damage: 0,
-            rof: 0,
-            speed: 4,
-            armor: 0,
-            verses: [1000; 11],
-            secondary: None,
-        }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
         assert!(b.configure_locomotor(1, super::super::LocomotorKind::Foot));
         assert!(b.configure_motion(1, 100));
         b.seed_infantry_spots(&[(1, 1)]);
@@ -2109,17 +2410,25 @@ mod tests {
         }
         b.tick();
         assert!(b.is_carried(1));
-        assert_eq!(b.occ[b.cell_index(1, 1).unwrap()], b.index_of(3).unwrap() as u32 + 1);
+        assert_eq!(
+            b.occ[b.cell_index(1, 1).unwrap()],
+            b.index_of(3).unwrap() as u32 + 1
+        );
     }
 
     #[test]
     fn workers_inside_a_lost_depot_perish_and_field_workers_join_the_attacker() {
-        let mut b = Battle::new(8, 3, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
-            u(3, SIDE_ENEMY, KIND_TANK, 7, 1),
-            u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
-        ], open_map(8, 3));
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_ENEMY, KIND_TANK, 7, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+            ],
+            open_map(8, 3),
+        );
         b.watch_worker_depot(1);
         b.set_worker(2, true);
         b.set_worker(4, true);
@@ -2138,11 +2447,16 @@ mod tests {
 
     #[test]
     fn depot_slots_hide_workers_from_ordinary_unload_and_preserve_identity() {
-        let mut b = Battle::new(8, 3, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
-            u(3, SIDE_ENEMY, KIND_TANK, 7, 1),
-        ], open_map(8, 3));
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_ENEMY, KIND_TANK, 7, 1),
+            ],
+            open_map(8, 3),
+        );
         assert!(!b.store_worker(1, 2));
         b.set_worker(2, true);
         let health = b.units()[1].hp;
@@ -2885,7 +3199,8 @@ mod tests {
     #[test]
     fn allied_transport_keeps_the_riders_owner_and_unload_authority() {
         let mut b = Battle::new(
-            8, 5,
+            8,
+            5,
             vec![
                 u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
                 u(2, SIDE_ALLY, KIND_TANK, 2, 1),
@@ -2897,7 +3212,10 @@ mod tests {
         b.set_campaign(true);
         assert!(b.boarding_refused(2, 5, 2, [(1, 3)].into_iter()));
         assert!(!b.boarding_refused(2, 5, 2, [(1, 3), (4, 1)].into_iter()));
-        assert!(!b.board(&[(3, 1)], 2, 5, 2), "cannot command an allied rider");
+        assert!(
+            !b.board(&[(3, 1)], 2, 5, 2),
+            "cannot command an allied rider"
+        );
         assert!(!b.board(&[(1, 3)], 2, 5, 2));
         assert!(b.board(&[(1, 3)], 2, 3, 3));
         assert!(b.boarding_refused(2, 3, 3, [(4, 1)].into_iter()));
@@ -2911,7 +3229,8 @@ mod tests {
     #[test]
     fn house_break_revokes_only_that_carriers_pending_seat() {
         let mut b = Battle::new(
-            10, 3,
+            10,
+            3,
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                 u(2, SIDE_ALLY, KIND_TANK, 8, 0),
@@ -2937,7 +3256,8 @@ mod tests {
     #[test]
     fn breaking_the_alliance_revokes_the_walking_rider() {
         let mut b = Battle::new(
-            10, 2,
+            10,
+            2,
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                 u(3, SIDE_ENEMY, KIND_TANK, 8, 0),
@@ -3458,7 +3778,11 @@ mod tests {
         assert!(b.index_of(3).is_none());
     }
 
-    fn gun_mode(damage: i32, range_cells: i32, rof: u16) -> (WeaponSpec, WeaponSpec, Ballistics, Ballistics) {
+    fn gun_mode(
+        damage: i32,
+        range_cells: i32,
+        rof: u16,
+    ) -> (WeaponSpec, WeaponSpec, Ballistics, Ballistics) {
         let primary = WeaponSpec {
             targets: super::super::TARGETS_ALL,
             range_256: range_cells.saturating_mul(256),
@@ -3473,7 +3797,12 @@ mod tests {
             rof: rof.saturating_add(2),
             verses: [1000; 11],
         };
-        (primary, secondary, Ballistics::default(), Ballistics::default())
+        (
+            primary,
+            secondary,
+            Ballistics::default(),
+            Ballistics::default(),
+        )
     }
 
     #[test]
@@ -3482,28 +3811,41 @@ mod tests {
             let mut b = Battle::new(
                 5,
                 4,
-                vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1), u(3, SIDE_PLAYER, KIND_TANK, 1, 2)],
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                ],
                 open_map(5, 4),
             );
             b.set_campaign(true);
             let mut modes = vec![gun_mode(10, 5, 8); usize::from(mode) + 1];
             modes[usize::from(mode)] = gun_mode(42, 6, 10);
-            assert!(b.configure(3, super::super::UnitSpec {
-                max_hp: 300,
-                targets: super::super::TARGETS_ALL,
-                range_256: 5 * 256,
-                damage: 10,
-                rof: 8,
-                speed: 4,
-                armor: 0,
-                verses: [1000; 11],
-                secondary: Some(modes[0].1),
-            }));
+            assert!(b.configure(
+                3,
+                super::super::UnitSpec {
+                    max_hp: 300,
+                    targets: super::super::TARGETS_ALL,
+                    range_256: 5 * 256,
+                    damage: 10,
+                    rof: 8,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: Some(modes[0].1),
+                }
+            ));
             assert!(b.configure_gunner(3, &modes));
             assert!(b.configure_rider(1, mode, -1, true, true));
             assert!(b.board(&[(1, 1)], 3, 1, 1));
             assert_eq!(b.gunner_mode(3), Some(mode));
-            assert_eq!(b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage, 42);
+            assert_eq!(
+                b.agents[b.index_of(3).unwrap()]
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .damage,
+                42
+            );
             assert!(b.unload_all(3));
             assert_eq!(b.gunner_mode(3), Some(0));
         }
@@ -3523,23 +3865,47 @@ mod tests {
             }
         };
         for (air, slot, damage) in [(false, 0, 40), (true, 1, 20)] {
-            let mut b = Battle::new(7, 5, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-                u(9, SIDE_ENEMY, KIND_TANK, 5, 2),
-            ], open_map(7, 5));
+            let mut b = Battle::new(
+                7,
+                5,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, SIDE_ENEMY, KIND_TANK, 5, 2),
+                ],
+                open_map(7, 5),
+            );
             b.set_campaign(true);
             b.scenario_sleep(&[9]);
-            if air { assert!(b.set_mobility(9, MOBILITY_FLY)); }
-            assert!(b.configure(3, UnitSpec {
-                max_hp: 300, targets: TARGETS_GROUND, range_256: 6 * 256, damage: 10,
-                rof: 8, speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-            }));
-            assert!(b.configure_abilities(3, UnitAbilityBind {
-                trainable: true, type_key: 3, cost: 100, ..Default::default()
-            }));
+            if air {
+                assert!(b.set_mobility(9, MOBILITY_FLY));
+            }
+            assert!(b.configure(
+                3,
+                UnitSpec {
+                    max_hp: 300,
+                    targets: TARGETS_GROUND,
+                    range_256: 6 * 256,
+                    damage: 10,
+                    rof: 8,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            assert!(b.configure_abilities(
+                3,
+                UnitAbilityBind {
+                    trainable: true,
+                    type_key: 3,
+                    cost: 100,
+                    ..Default::default()
+                }
+            ));
             assert!(b.configure_gunner_loadout(
-                3, [mode(10, 0), mode(20, 2)].into_iter(),
+                3,
+                [mode(10, 0), mode(20, 2)].into_iter(),
                 [mode(18, 0), mode(40, 2)].into_iter(),
             ));
             assert!(b.configure_rider(1, 1, -1, true, true));
@@ -3551,7 +3917,10 @@ mod tests {
             assert!(b.abilities_promote(3, 2));
             assert_eq!(b.vehicle_mount(3), Some((yaw, 2)));
             let carrier = b.index_of(3).unwrap();
-            assert_eq!(b.slot_damage(carrier, b.index_of(9).unwrap()), (slot, damage));
+            assert_eq!(
+                b.slot_damage(carrier, b.index_of(9).unwrap()),
+                (slot, damage)
+            );
             b.attack(&[3], 9);
             let mut fired = false;
             let mut hit = None;
@@ -3613,26 +3982,45 @@ mod tests {
             },
         ));
         assert!(b.configure_gunner(3, &modes));
-        assert_eq!(b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage, 10);
+        assert_eq!(
+            b.agents[b.index_of(3).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .damage,
+            10
+        );
 
         assert!(b.configure_rider(1, 1, -1, true, true));
         assert!(b.configure_rider(2, 2, -1, true, true));
         assert!(b.board(&[(1, 1)], 3, 4, 1));
         assert_eq!(
-            b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage,
+            b.agents[b.index_of(3).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .damage,
             25,
             "first passenger IFVMode=1"
         );
         assert!(b.board(&[(2, 1)], 3, 4, 1));
         assert_eq!(
-            b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage,
+            b.agents[b.index_of(3).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .damage,
             25,
             "still first passenger mode"
         );
         // Soft unload would keep the last Gunner rider; empty-hold restore needs force.
         assert!(b.unload_all(3));
         assert_eq!(
-            b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage,
+            b.agents[b.index_of(3).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .damage,
             10,
             "empty hold restores mode 0"
         );
@@ -3647,19 +4035,40 @@ mod tests {
 
     #[test]
     fn psychic_guard_acquires_at_seven_but_not_at_eight_or_nine_with_transport_bonus() {
-        use crate::battle::{Special, UnitSpec, TARGETS_GROUND};
+        use crate::battle::{Special, TARGETS_GROUND, UnitSpec};
         for distance in [7, 8, 9] {
-            let mut b = Battle::new(12, 4, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-                u(9, SIDE_ENEMY, KIND_TANK, 1 + distance, 2),
-            ], open_map(12, 4));
+            let mut b = Battle::new(
+                12,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, SIDE_ENEMY, KIND_TANK, 1 + distance, 2),
+                ],
+                open_map(12, 4),
+            );
             b.set_campaign(true);
-            b.configure(1, UnitSpec {
-                max_hp: 100, targets: TARGETS_GROUND, range_256: 7 * 256, damage: 1,
-                rof: 5, speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-            });
-            assert!(b.configure_special(1, Special { capacity: 1, ..Default::default() }));
+            b.configure(
+                1,
+                UnitSpec {
+                    max_hp: 100,
+                    targets: TARGETS_GROUND,
+                    range_256: 7 * 256,
+                    damage: 1,
+                    rof: 5,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                },
+            );
+            assert!(b.configure_special(
+                1,
+                Special {
+                    capacity: 1,
+                    ..Default::default()
+                }
+            ));
             assert!(b.configure_open_topped(3, true));
             b.set_open_topped_combat(1200, 2);
             assert!(b.board(&[(1, 1)], 3, 4, 1));
@@ -3670,18 +4079,39 @@ mod tests {
 
     #[test]
     fn open_controller_keeps_ownership_in_cargo_and_releases_when_removed() {
-        use crate::battle::{Special, UnitSpec, TARGETS_GROUND};
-        let mut b = Battle::new(9, 4, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-            u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-            u(9, SIDE_ENEMY, KIND_TANK, 5, 2),
-        ], open_map(9, 4));
+        use crate::battle::{Special, TARGETS_GROUND, UnitSpec};
+        let mut b = Battle::new(
+            9,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_TANK, 5, 2),
+            ],
+            open_map(9, 4),
+        );
         b.set_campaign(true);
-        b.configure(1, UnitSpec {
-            max_hp: 100, targets: TARGETS_GROUND, range_256: 7 * 256, damage: 1,
-            rof: 5, speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-        });
-        assert!(b.configure_special(1, Special { capacity: 1, ..Default::default() }));
+        b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_GROUND,
+                range_256: 7 * 256,
+                damage: 1,
+                rof: 5,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        );
+        assert!(b.configure_special(
+            1,
+            Special {
+                capacity: 1,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_open_topped(3, true));
         let health = b.units[2].hp;
         assert!(b.board(&[(1, 1)], 3, 4, 1));
@@ -3701,22 +4131,42 @@ mod tests {
 
     #[test]
     fn open_topped_kill_promotes_one_recipient_and_survives_unload() {
-        use crate::battle::{UnitAbilityBind, UnitSpec, VeteranLevel, TARGETS_GROUND};
+        use crate::battle::{TARGETS_GROUND, UnitAbilityBind, UnitSpec, VeteranLevel};
         for trainable in [true, false] {
-            let mut b = Battle::new(9, 4, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-                u(9, SIDE_ENEMY, KIND_TANK, 7, 2),
-            ], open_map(9, 4));
+            let mut b = Battle::new(
+                9,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, SIDE_ENEMY, KIND_TANK, 7, 2),
+                ],
+                open_map(9, 4),
+            );
             b.set_campaign(true);
-            assert!(b.configure(1, UnitSpec {
-                max_hp: 100, targets: TARGETS_GROUND, range_256: 4 * 256, damage: 20,
-                rof: 5, speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-            }));
+            assert!(b.configure(
+                1,
+                UnitSpec {
+                    max_hp: 100,
+                    targets: TARGETS_GROUND,
+                    range_256: 4 * 256,
+                    damage: 20,
+                    rof: 5,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
             for (id, cost, enabled) in [(1, 100, true), (3, 100, trainable), (9, 320, true)] {
-                assert!(b.configure_abilities(id, UnitAbilityBind {
-                    cost, trainable: enabled, ..Default::default()
-                }));
+                assert!(b.configure_abilities(
+                    id,
+                    UnitAbilityBind {
+                        cost,
+                        trainable: enabled,
+                        ..Default::default()
+                    }
+                ));
             }
             b.units[2].hp = 24;
             assert!(b.configure_open_topped(3, true));
@@ -3739,26 +4189,53 @@ mod tests {
 
     #[test]
     fn open_topped_uses_eligible_contact_and_secondary_projectile() {
-        use crate::battle::{UnitSpec, TARGETS_AIR, TARGETS_GROUND};
-        let mut b = Battle::new(10, 8, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-            u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-            u(4, SIDE_ENEMY, KIND_TANK, 2, 2),
-            u(5, SIDE_ENEMY, KIND_TANK, 4, 5),
-            u(9, SIDE_ENEMY, KIND_TANK, 5, 2),
-        ], open_map(10, 8));
+        use crate::battle::{TARGETS_AIR, TARGETS_GROUND, UnitSpec};
+        let mut b = Battle::new(
+            10,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(4, SIDE_ENEMY, KIND_TANK, 2, 2),
+                u(5, SIDE_ENEMY, KIND_TANK, 4, 5),
+                u(9, SIDE_ENEMY, KIND_TANK, 5, 2),
+            ],
+            open_map(10, 8),
+        );
         b.set_campaign(true);
         let air = WeaponSpec {
-            targets: TARGETS_AIR, range_256: 4 * 256, damage: 23, rof: 6, verses: [1000; 11],
+            targets: TARGETS_AIR,
+            range_256: 4 * 256,
+            damage: 23,
+            rof: 6,
+            verses: [1000; 11],
         };
-        assert!(b.configure(1, UnitSpec {
-            max_hp: 100, targets: TARGETS_GROUND, range_256: 6 * 256, damage: 10,
-            rof: 8, speed: 4, armor: 0, verses: [1000; 11], secondary: Some(air),
-        }));
-        assert!(b.configure_ballistics(1, Ballistics::default(), Ballistics {
-            style: 2, speed_256: 128, ..Default::default()
-        }));
-        for id in [5, 9] { assert!(b.set_mobility(id, MOBILITY_FLY)); }
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_GROUND,
+                range_256: 6 * 256,
+                damage: 10,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(air),
+            }
+        ));
+        assert!(b.configure_ballistics(
+            1,
+            Ballistics::default(),
+            Ballistics {
+                style: 2,
+                speed_256: 128,
+                ..Default::default()
+            }
+        ));
+        for id in [5, 9] {
+            assert!(b.set_mobility(id, MOBILITY_FLY));
+        }
         assert!(b.configure_open_topped(3, true));
         assert!(b.configure_rider(1, 0, 1, true, true));
         assert!(b.board(&[(1, 1)], 3, 4, 1));
@@ -3773,27 +4250,56 @@ mod tests {
     #[test]
     fn rider_fire_up_runs_before_each_volley_and_resets_on_lost_contact() {
         for delay in [0u16, 2, 4] {
-            let mut b = Battle::new(10, 4, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-                u(9, SIDE_ENEMY, KIND_TANK, 7, 2),
-            ], open_map(10, 4));
+            let mut b = Battle::new(
+                10,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, SIDE_ENEMY, KIND_TANK, 7, 2),
+                ],
+                open_map(10, 4),
+            );
             b.set_campaign(true);
-            assert!(b.configure(1, UnitSpec {
-                max_hp: 100, targets: super::super::TARGETS_GROUND, range_256: 6 * 256,
-                damage: 10, rof: 5, speed: 4, armor: 0, verses: [1000; 11], secondary: None,
-            }));
-            assert!(b.configure_ballistics(1, Ballistics {
-                contact_fire_up: delay, ..Default::default()
-            }, Ballistics::default()));
+            assert!(b.configure(
+                1,
+                UnitSpec {
+                    max_hp: 100,
+                    targets: super::super::TARGETS_GROUND,
+                    range_256: 6 * 256,
+                    damage: 10,
+                    rof: 5,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            assert!(b.configure_ballistics(
+                1,
+                Ballistics {
+                    contact_fire_up: delay,
+                    ..Default::default()
+                },
+                Ballistics::default()
+            ));
             // Hold the target at the range boundary. A mobile guard can
             // scatter out of range after the first hit, cancelling the test's
             // second volley independently of the scripted contact loss.
-            assert!(b.configure(9, UnitSpec {
-                max_hp: default_hp(KIND_TANK), targets: 0, range_256: 0,
-                damage: 0, rof: 0, speed: 0, armor: 0,
-                verses: [1000; 11], secondary: None,
-            }));
+            assert!(b.configure(
+                9,
+                UnitSpec {
+                    max_hp: default_hp(KIND_TANK),
+                    targets: 0,
+                    range_256: 0,
+                    damage: 0,
+                    rof: 0,
+                    speed: 0,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
             assert!(b.configure_open_topped(3, true));
             assert!(b.board(&[(1, 1)], 3, 4, 1));
             if delay > 0 {
@@ -3958,17 +4464,31 @@ mod tests {
             (3, 0, false, false),
             (0, 3, true, false),
         ] {
-            let mut b = Battle::new(12, 4, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
-                u(9, SIDE_ENEMY, KIND_INFANTRY, 8, 2),
-            ], open_map(12, 4));
+            let mut b = Battle::new(
+                12,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, SIDE_ENEMY, KIND_INFANTRY, 8, 2),
+                ],
+                open_map(12, 4),
+            );
             b.set_campaign(true);
-            assert!(b.configure(1, super::super::UnitSpec {
-                max_hp: 100, targets: super::super::TARGETS_ALL,
-                range_256: 4 * 256, damage: 20, rof: 5, speed: 4,
-                armor: 0, verses: [1000; 11], secondary: None,
-            }));
+            assert!(b.configure(
+                1,
+                super::super::UnitSpec {
+                    max_hp: 100,
+                    targets: super::super::TARGETS_ALL,
+                    range_256: 4 * 256,
+                    damage: 20,
+                    rof: 5,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
             if airborne {
                 assert!(b.set_mobility(9, super::super::MOBILITY_FLY));
             }

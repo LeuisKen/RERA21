@@ -66,7 +66,9 @@ impl DescentView {
     pub(in crate::battle) fn bind_visuals(&mut self, battle: &Battle) {
         self.house = battle.mission_house(self.id);
         if self.local_passenger() {
-            self.local_rank = battle.insignia_for(self.side, self.id).map(|(level, _)| level as u8);
+            self.local_rank = battle
+                .insignia_for(self.side, self.id)
+                .map(|(level, _)| level as u8);
             if self.kind != KIND_INFANTRY {
                 self.chassis_yaw32 = battle.render_body_yaw32(self.id);
                 self.turret_yaw32 = battle.turret_yaw32(self.id);
@@ -219,7 +221,9 @@ impl Flights {
             let Some(value) = super::super::section_entry(map, owner, "Edge") else {
                 continue;
             };
-            let Some(edge) = Edge::parse(value) else { continue };
+            let Some(edge) = Edge::parse(value) else {
+                continue;
+            };
             self.edges.entry(u.side).or_insert(edge);
         }
     }
@@ -318,8 +322,19 @@ impl Flights {
         let first = self.active.len();
         for cargo in filter_cargo(rules, infantry) {
             let _ = self.start_run(
-                side, host, None, None, target, aircraft, profile, cargo.count, cargo,
-                battle, rules, meta, next_id,
+                side,
+                host,
+                None,
+                None,
+                target,
+                aircraft,
+                profile,
+                cargo.count,
+                cargo,
+                battle,
+                rules,
+                meta,
+                next_id,
             );
         }
         self.active.len() != first
@@ -327,13 +342,25 @@ impl Flights {
 
     #[allow(clippy::too_many_arguments)]
     fn start_run(
-        &mut self, side: u8, host: Option<u32>, origin: Option<(i32, i32)>,
-        house_edge: Option<Edge>, target: (i32, i32), aircraft: &str, profile: FixedWingProfile,
-        total: u32, cargo: CargoGroup, battle: &mut Battle, rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
+        &mut self,
+        side: u8,
+        host: Option<u32>,
+        origin: Option<(i32, i32)>,
+        house_edge: Option<Edge>,
+        target: (i32, i32),
+        aircraft: &str,
+        profile: FixedWingProfile,
+        total: u32,
+        cargo: CargoGroup,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
     ) -> Option<u32> {
         let report = battle.allocate_unit_report();
-        let edge = house_edge.or_else(|| self.edges.get(&side).copied()).unwrap_or_default();
+        let edge = house_edge
+            .or_else(|| self.edges.get(&side).copied())
+            .unwrap_or_default();
         let at = origin.unwrap_or_else(|| self.entry_cell(battle, edge));
         let plane = spawn_plane(battle, rules, meta, next_id, aircraft, side, at, report)?;
         if !battle.start_airlift(plane, host, target, profile) {
@@ -505,9 +532,20 @@ fn release(
     let height = height.max(0) as u32;
     let id = *next_id;
     let hp = techno.strength.max(1);
-    let unit = Unit { id, side: f.side, x, y, hp, kind: techno.kind };
+    let unit = Unit {
+        id,
+        side: f.side,
+        x,
+        y,
+        hp,
+        kind: techno.kind,
+    };
     let activation = battle.release_paratrooper(
-        unit, techno.mobility, spot, height, rules.considered_aircraft(techno.index),
+        unit,
+        techno.mobility,
+        spot,
+        height,
+        rules.considered_aircraft(techno.index),
         &mut f.reports,
     )?;
     *next_id += 1;
@@ -552,10 +590,7 @@ fn has_nearby_drop_cell(battle: &Battle, target: (i32, i32)) -> bool {
 
 /// Chebyshev rings, then row-major order within each ring. A flying plane
 /// has its own occupancy layer and need not reserve a ground escape path.
-fn find_drop_candidate(
-    battle: &Battle,
-    target: (i32, i32),
-) -> Option<(i32, i32)> {
+fn find_drop_candidate(battle: &Battle, target: (i32, i32)) -> Option<(i32, i32)> {
     let (tx, ty) = target;
     for r in 0..=battle.map_width().max(battle.map_height()) {
         for dy in -r..=r {
@@ -599,7 +634,9 @@ fn ensure_next_id(battle: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut 
 pub(super) fn pass_profile(rules: &Rules, techno: &crate::rules::Techno) -> FixedWingProfile {
     let level = rules.flight_level_of(techno);
     FixedWingProfile {
-        attitude: rules.abilities(techno.index).map_or(Default::default(), |p| p.flight_attitude),
+        attitude: rules
+            .abilities(techno.index)
+            .map_or(Default::default(), |p| p.flight_attitude),
         speed: techno.speed,
         turn_step32: rules
             .abilities(techno.index)
@@ -1025,7 +1062,10 @@ mod tests {
         });
         session.refresh_session_vision();
         session.collect_tick_fx(&mut Vec::new(), &mut Vec::new());
-        assert_eq!(session.round_batch().chute_cues(), &[(5, [6144, 6144, 1500])]);
+        assert_eq!(
+            session.round_batch().chute_cues(),
+            &[(5, [6144, 6144, 1500])]
+        );
         assert_eq!(session.sight_scratch.len(), 1);
         for plane in [
             session.vision.as_ref().unwrap(),
@@ -1072,8 +1112,19 @@ mod tests {
     #[test]
     fn descent_visuals_are_local_to_the_visible_copy() {
         for (side, kind) in [(0, KIND_INFANTRY), (0, 1), (1, 1), (1, KIND_INFANTRY)] {
-            let d = DescentView { side, kind, ..descent_fixture() };
-            let unit = Unit { id: d.id, side, x: d.x, y: d.y, hp: 60, kind };
+            let d = DescentView {
+                side,
+                kind,
+                ..descent_fixture()
+            };
+            let unit = Unit {
+                id: d.id,
+                side,
+                x: d.x,
+                y: d.y,
+                hp: 60,
+                kind,
+            };
             let mut battle = Battle::new(8, 8, vec![unit], vec![false; 64]);
             battle.set_campaign(true);
             battle.assign_mission_house(d.id, 17);

@@ -143,7 +143,9 @@ impl BattleSession {
     }
 
     pub(super) fn refresh_home_center(&mut self, opening: bool) {
-        let Some(battle) = self.battle.as_mut() else { return };
+        let Some(battle) = self.battle.as_mut() else {
+            return;
+        };
         let refresh = battle.take_base_refresh(SIDE_PLAYER);
         if opening || refresh.is_some() {
             self.home_center = self.settle_home_center(refresh);
@@ -153,9 +155,13 @@ impl BattleSession {
     fn settle_home_center(&self, refresh: Option<BaseRefresh>) -> Option<[i32; 3]> {
         let battle = self.battle.as_ref()?;
         let rules = self.rules.as_ref();
-        let buildings = battle.units().iter().enumerate()
+        let buildings = battle
+            .units()
+            .iter()
+            .enumerate()
             .filter(|&(_, u)| u.kind == KIND_BASE && owned_here(u));
-        let last = buildings.clone()
+        let last = buildings
+            .clone()
             .max_by_key(|&(i, _)| battle.sight_visit_order(i))
             .map(|(_, u)| u.id);
         let prices = self.factory.crew_prices();
@@ -331,7 +337,10 @@ mod tests {
             ("WAGON", 0, 1, 19, 19),
         ]);
         assert_eq!(s.player_home_position(), Some([2 * 256, 2 * 256, 0]));
-        s.battle.as_mut().unwrap().start_object_visits(&[(2, 0), (1, 0)]);
+        s.battle
+            .as_mut()
+            .unwrap()
+            .start_object_visits(&[(2, 0), (1, 0)]);
         s.refresh_home_center(true);
         assert_eq!(s.player_home_position(), Some([14 * 256, 2 * 256, 0]));
         s.battle

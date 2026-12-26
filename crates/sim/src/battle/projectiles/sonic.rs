@@ -53,7 +53,9 @@ impl Companion {
         if deck.is_some() || clearance <= -4 * LEVEL {
             return true;
         }
-        let foundation = self.foundation.and_then(|id| battle.index_of(id))
+        let foundation = self
+            .foundation
+            .and_then(|id| battle.index_of(id))
             .filter(|&i| battle.units[i].hp > 0);
         clearance < 2 * LEVEL && battle.shell_reached_aim((x, y), self.aim, foundation)
     }
@@ -201,7 +203,9 @@ impl Battle {
     // The cell endpoint follows the deck while damage in each crossed
     // cell selects its layer from the emitter's height.
     pub(in crate::battle) fn sonic_cell_point(&self, x: i32, y: i32) -> [i32; 3] {
-        let z = self.terrain_grid().and_then(|grid| grid.get(x, y))
+        let z = self
+            .terrain_grid()
+            .and_then(|grid| grid.get(x, y))
             .map_or(0, |tile| tile.surface_z(tile.is_high_bridge(), 0, 0));
         [x * 256, y * 256, z]
     }
@@ -231,7 +235,8 @@ impl Battle {
                     lead: None,
                 },
                 aim: surface_cell(target),
-                foundation: ti.filter(|&i| self.units[i].kind == super::super::KIND_BASE)
+                foundation: ti
+                    .filter(|&i| self.units[i].kind == super::super::KIND_BASE)
                     .map(|i| self.units[i].id),
             });
         }
@@ -264,14 +269,18 @@ impl Battle {
             released,
             ..
         } = wave;
-        let Some(ai) = self.index_of(round.from_id) else { return false };
+        let Some(ai) = self.index_of(round.from_id) else {
+            return false;
+        };
         if self.units[ai].hp <= 0 {
             return false;
         }
         let receiver = if round.to_id == 0 {
             None
         } else {
-            let Some(ti) = self.index_of(round.to_id) else { return false };
+            let Some(ti) = self.index_of(round.to_id) else {
+                return false;
+            };
             if self.units[ti].hp <= 0 {
                 return false;
             }
@@ -306,7 +315,11 @@ impl Battle {
         span.age += 1;
         span.tail = span.age.saturating_sub(BAND).min(span.front);
         let active = span.tail < span.front;
-        let (span, decaying) = if active { (*span, *released) } else { (prior, prior_released) };
+        let (span, decaying) = if active {
+            (*span, *released)
+        } else {
+            (prior, prior_released)
+        };
         let effects = self.flight_effects(round);
         let mut previous = surface_cell(span.origin);
         // A stopped emitter no longer energises cells behind its trailing edge.

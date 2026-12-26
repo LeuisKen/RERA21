@@ -151,10 +151,7 @@ impl Battle {
             self.flow.rebuilt = false;
         }
         // Terrain edits that bypass helpers still bump generation — drop stale fields.
-        let terrain_gen = self
-            .terrain_grid()
-            .map(|g| g.generation())
-            .unwrap_or(0);
+        let terrain_gen = self.terrain_grid().map(|g| g.generation()).unwrap_or(0);
         if self.flow.ready && self.flow.terrain_gen != terrain_gen {
             self.flow.invalidate();
         }
@@ -172,10 +169,7 @@ impl Battle {
         if !self.flow.ready || self.flow.mode != mode {
             return false;
         }
-        let terrain_gen = self
-            .terrain_grid()
-            .map(|g| g.generation())
-            .unwrap_or(0);
+        let terrain_gen = self.terrain_grid().map(|g| g.generation()).unwrap_or(0);
         if self.flow.terrain_gen != terrain_gen {
             return false;
         }
@@ -258,10 +252,7 @@ impl Battle {
         self.flow.rebuilt = true;
         self.flow.rebuild_tick = self.tick;
         self.flow.playable_gated = self.path_playable_gate;
-        self.flow.terrain_gen = self
-            .terrain_grid()
-            .map(|g| g.generation())
-            .unwrap_or(0);
+        self.flow.terrain_gen = self.terrain_grid().map(|g| g.generation()).unwrap_or(0);
         true
     }
 

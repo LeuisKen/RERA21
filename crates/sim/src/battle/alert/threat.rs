@@ -54,8 +54,7 @@ impl Battle {
             }
             rate += i128::from(weights.target_strength_q16) * i128::from(target.hp)
                 / i128::from(self.unit_max_hp(ti).max(1));
-            rate +=
-                i128::from(weights.target_distance_q16) * (distance - i128::from(range)).max(0);
+            rate += i128::from(weights.target_distance_q16) * (distance - i128::from(range)).max(0);
             ((100_000 * 65536_i128 + rate) / 65536).max(1)
         }
     }

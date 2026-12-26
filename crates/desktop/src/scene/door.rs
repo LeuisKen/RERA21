@@ -200,7 +200,9 @@ pub(super) fn blit_factory_door_sandwich(
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
     let time = (Playback::of(ctx.tick, ctx.factory.id), ctx.plan.elapsed);
     let owner = art.unit_owner(ctx.session, ctx.factory);
-    let roof = ctx.session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));
+    let roof = ctx
+        .session
+        .is_some_and(|s| s.factory_roof_open(ctx.factory.id));
 
     let Some((under, uox, uoy)) =
         art.factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
@@ -211,8 +213,14 @@ pub(super) fn blit_factory_door_sandwich(
     // These layers occlude neighbours. Our own product stays between them.
     let at = (ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy);
     walls.begin_structure();
-    walls.blit_structure(c, under, at, lift,
-        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8), 255);
+    walls.blit_structure(
+        c,
+        under,
+        at,
+        lift,
+        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8),
+        255,
+    );
     walls.register(under, at, lift);
 
     if ctx.plan.paint_vehicle {
@@ -222,15 +230,35 @@ pub(super) fn blit_factory_door_sandwich(
                 if !vtype.is_empty() && !is_synthetic(vtype) {
                     let sprite = if roof {
                         // Use the flight controller's live yaw and HVA phase during the lift.
-                        super::unit_sprite(lib, art, vehicle, vpose, ctx.poses, ctx.tick, ctx.session, vtype, None)
+                        super::unit_sprite(
+                            lib,
+                            art,
+                            vehicle,
+                            vpose,
+                            ctx.poses,
+                            ctx.tick,
+                            ctx.session,
+                            vtype,
+                            None,
+                        )
                     } else {
                         art.sprite(
-                            lib, vtype, vehicle.kind, art.unit_owner(ctx.session, vehicle),
-                            FACTORY_EXIT_FACING, vpose.frame, unit_turret_yaw(ctx.session, vehicle),
+                            lib,
+                            vtype,
+                            vehicle.kind,
+                            art.unit_owner(ctx.session, vehicle),
+                            FACTORY_EXIT_FACING,
+                            vpose.frame,
+                            unit_turret_yaw(ctx.session, vehicle),
                         )
                     };
                     if let Some((img, ox, oy)) = sprite {
-                        c.blit_gain(img, vpose.x + ox, vpose.y + oy, light.body(ctx.land,vehicle,vpose.flash_q8));
+                        c.blit_gain(
+                            img,
+                            vpose.x + ox,
+                            vpose.y + oy,
+                            light.body(ctx.land, vehicle, vpose.flash_q8),
+                        );
                     } else {
                         note_missing(vtype);
                     }
@@ -247,8 +275,14 @@ pub(super) fn blit_factory_door_sandwich(
         return true;
     };
     let at = (ctx.factory_pose.x + fox, ctx.factory_pose.y + foy);
-    walls.blit_structure(c, front, at, lift,
-        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8), 255);
+    walls.blit_structure(
+        c,
+        front,
+        at,
+        lift,
+        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8),
+        255,
+    );
     walls.register(front, at, lift);
     true
 }

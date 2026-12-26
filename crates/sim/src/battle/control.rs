@@ -4,10 +4,10 @@
 //! Special warhead hit / status clocks are nested here (`warheads` / `status`) so
 //! they share the existing [`Control`] field without editing `battle.rs`.
 
-#[path = "warheads.rs"]
-pub(super) mod warheads;
 #[path = "status.rs"]
 pub(super) mod status;
+#[path = "warheads.rs"]
+pub(super) mod warheads;
 
 pub use warheads::{CombatDamage, WarheadEffects, WarheadHitResult};
 
@@ -126,9 +126,13 @@ impl Battle {
     }
 
     fn control_changed(&mut self, link: Link, ti: usize) {
-        if !self.control.track_orders { return; }
+        if !self.control.track_orders {
+            return;
+        }
         let unit = self.units[ti];
-        let roll = self.computer_controlled(ti).then(|| self.scenario_rng.range(1..=100) as u8);
+        let roll = self
+            .computer_controlled(ti)
+            .then(|| self.scenario_rng.range(1..=100) as u8);
         self.control.changes.push_back(ControlChange {
             controller: link.owner,
             controller_house: link.controller_house,
@@ -227,11 +231,12 @@ impl Battle {
         if !self.agents[ui].special.powered {
             return true;
         }
-        !self.grid_drained(u.side) && if u.side == SIDE_PLAYER {
-            self.control.powered
-        } else {
-            self.detector_powered(ui, true)
-        }
+        !self.grid_drained(u.side)
+            && if u.side == SIDE_PLAYER {
+                self.control.powered
+            } else {
+                self.detector_powered(ui, true)
+            }
     }
 
     /// Active links as `(controller_id, target_id)` in sparse storage order.
@@ -248,17 +253,32 @@ impl Battle {
         let held = self.link_count(id);
         let capacity = usize::from(special.capacity);
         let overloaded = special.infinite && held > capacity;
-        let flashing = overloaded && self.control.overload.iter()
-            .any(|clock| clock.owner == id && clock.flash > 0);
-        Some(ControlLoad { held, capacity, overloaded, flashing })
+        let flashing = overloaded
+            && self
+                .control
+                .overload
+                .iter()
+                .any(|clock| clock.owner == id && clock.flash > 0);
+        Some(ControlLoad {
+            held,
+            capacity,
+            overloaded,
+            flashing,
+        })
     }
 
     pub fn permanent_control(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.control.permanent.iter().map(|(&id, &start)| (id, self.tick.saturating_sub(start)))
+        self.control
+            .permanent
+            .iter()
+            .map(|(&id, &start)| (id, self.tick.saturating_sub(start)))
     }
 
     pub fn timed_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
-        self.control.links.iter().map(|l| (l.owner, l.target, self.tick.saturating_sub(l.started)))
+        self.control
+            .links
+            .iter()
+            .map(|l| (l.owner, l.target, self.tick.saturating_sub(l.started)))
     }
 
     /// Whether `id` is currently under a temporary mind-control link.
@@ -298,7 +318,9 @@ impl Battle {
         } else if target.kind == KIND_BASE {
             return false;
         }
-        special.infinite || special.capacity == 1 || self.link_count(attacker.id) < usize::from(special.capacity)
+        special.infinite
+            || special.capacity == 1
+            || self.link_count(attacker.id) < usize::from(special.capacity)
     }
 
     fn valid_control_target(&self, side: u8, ti: usize) -> bool {
@@ -329,7 +351,8 @@ impl Battle {
         // A loaded vehicle remains a valid target. The occupants are
         // not independent targets, and do not change house with its hull.
         if self.status_invulnerable(target.id)
-            || (target.kind == KIND_BASE && self.carrier_has_cargo(target.id)) {
+            || (target.kind == KIND_BASE && self.carrier_has_cargo(target.id))
+        {
             return false;
         }
         // Unfinished kind-2 (buildup window) cannot be mind-controlled; ready clears the gate.
@@ -341,8 +364,15 @@ impl Battle {
 
     /// The passenger owns the link, not the vehicle supplying its position.
     /// Passive acquisition cannot displace an already controlled victim.
-    pub(in crate::battle) fn rider_can_control(&self, id: u32, side: u8, capacity: u8, ti: usize) -> bool {
-        !self.is_controlled(id) && self.link_count(id) < usize::from(capacity)
+    pub(in crate::battle) fn rider_can_control(
+        &self,
+        id: u32,
+        side: u8,
+        capacity: u8,
+        ti: usize,
+    ) -> bool {
+        !self.is_controlled(id)
+            && self.link_count(id) < usize::from(capacity)
             && self.valid_control_target(side, ti)
     }
 
@@ -420,9 +450,18 @@ impl Battle {
             }),
             controller_side: new_side,
         };
-        self.switch_control(ti, new_side, link.controller_house.map(|slot| (slot, new_side)));
+        self.switch_control(
+            ti,
+            new_side,
+            link.controller_house.map(|slot| (slot, new_side)),
+        );
 
-        self.emit_visual(ti, super::CombatVisualKind::ControlTaken { previous_side: original_side });
+        self.emit_visual(
+            ti,
+            super::CombatVisualKind::ControlTaken {
+                previous_side: original_side,
+            },
+        );
         self.control.links.push(link);
         self.control_changed(link, ti);
     }
@@ -528,8 +567,7 @@ impl Battle {
                 Some(ai) if self.units[ai].hp > 0 && !self.is_controlled(link.owner) => {
                     let side = self.units[ai].side;
                     // Power grid only gates player-side powered towers; enemies ignore it.
-                    if self.agents[ai].special.powered && !self.weapon_powered(ai)
-                    {
+                    if self.agents[ai].special.powered && !self.weapon_powered(ai) {
                         false
                     } else {
                         // Owner flipped sides (e.g. captured): victim side no longer matches.
@@ -539,10 +577,15 @@ impl Battle {
                         }
                     }
                 }
-                None => self.transport.open_rider(link.owner).is_some_and(|(_, carrier, side)| {
-                    self.index_of(carrier).is_some_and(|i| self.units[i].hp > 0)
-                        && self.index_of(link.target).is_some_and(|i| self.units[i].side == side)
-                }),
+                None => self
+                    .transport
+                    .open_rider(link.owner)
+                    .is_some_and(|(_, carrier, side)| {
+                        self.index_of(carrier).is_some_and(|i| self.units[i].hp > 0)
+                            && self
+                                .index_of(link.target)
+                                .is_some_and(|i| self.units[i].side == side)
+                    }),
                 _ => false,
             };
             let target_alive = self
@@ -752,10 +795,15 @@ mod tests {
     #[test]
     fn only_automated_receivers_roll_and_temporary_ownership_is_reversible() {
         for (controller, victim) in [(SIDE_ENEMY, SIDE_PLAYER), (SIDE_PLAYER, SIDE_ENEMY)] {
-            let mut b = Battle::new(9, 5, vec![
-                u(1, controller, KIND_INFANTRY, 5, 1),
-                u(2, victim, KIND_INFANTRY, 2, 1),
-            ], open_map(9, 5));
+            let mut b = Battle::new(
+                9,
+                5,
+                vec![
+                    u(1, controller, KIND_INFANTRY, 5, 1),
+                    u(2, victim, KIND_INFANTRY, 2, 1),
+                ],
+                open_map(9, 5),
+            );
             b.set_campaign(true);
             b.configure_mission_houses(Some(7), []);
             let house = if controller == SIDE_ENEMY { 12 } else { 7 };
@@ -769,7 +817,10 @@ mod tests {
             assert!(b.next_control_change().is_none());
             assert!(b.control_fire(0, 1));
             let acquired = b.next_control_change().unwrap();
-            assert_eq!(acquired.roll, (controller == SIDE_ENEMY).then_some(expected));
+            assert_eq!(
+                acquired.roll,
+                (controller == SIDE_ENEMY).then_some(expected)
+            );
             assert_eq!(b.mission_house(2), Some(house));
             b.release_owner_links(1);
             let released = b.next_control_change().unwrap();
@@ -785,11 +836,16 @@ mod tests {
     #[test]
     fn control_disclosure_is_for_the_victim_before_transfer_only_on_success() {
         for concealed in [false, true] {
-            let mut b = Battle::new(9, 5, vec![
-                u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
-                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
-                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
-            ], open_map(9, 5));
+            let mut b = Battle::new(
+                9,
+                5,
+                vec![
+                    u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+                    u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                    u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                ],
+                open_map(9, 5),
+            );
             mind_controller(&mut b, 1, 1, false);
             b.agents[0].ballistics[0].concealed_fire = concealed;
             assert!(!b.control_fire(0, 0));
@@ -1008,31 +1064,57 @@ mod tests {
 
     #[test]
     fn empty_controller_keeps_its_phase_through_release_and_rebind() {
-        let mut b = Battle::new(6, 3, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
-            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
-            u(3, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
-        ], open_map(6, 3));
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+            ],
+            open_map(6, 3),
+        );
         mind_controller(&mut b, 1, 1, true);
-        b.set_overload(Overload { count: [1, 2, 3, 4], damage: [0, 10, 20, 30], frames: [4; 4] });
-        for _ in 0..31 { b.tick_control(); }
-        for i in 1..=2 { assert!(b.control_fire(0, i)); }
+        b.set_overload(Overload {
+            count: [1, 2, 3, 4],
+            damage: [0, 10, 20, 30],
+            frames: [4; 4],
+        });
+        for _ in 0..31 {
+            b.tick_control();
+        }
+        for i in 1..=2 {
+            assert!(b.control_fire(0, i));
+        }
         let hp = b.units[0].hp;
-        for _ in 0..4 { b.tick_control(); }
+        for _ in 0..4 {
+            b.tick_control();
+        }
         assert_eq!(b.units[0].hp, hp);
         b.tick_control();
         assert_eq!(b.units[0].hp, hp - 10);
         b.release_owner_links(1);
         assert!(!b.control_load(1).unwrap().overloaded);
-        for _ in 0..7 { b.tick_control(); }
+        for _ in 0..7 {
+            b.tick_control();
+        }
         mind_controller(&mut b, 1, 1, true);
-        for i in 1..=2 { assert!(b.control_fire(0, i)); }
-        for _ in 0..2 { b.tick_control(); }
+        for i in 1..=2 {
+            assert!(b.control_fire(0, i));
+        }
+        for _ in 0..2 {
+            b.tick_control();
+        }
         assert_eq!(b.units[0].hp, hp - 10);
         b.tick_control();
         assert_eq!(b.units[0].hp, hp - 20);
-        assert_eq!(b.combat_visuals().iter().filter(|e|
-            e.kind == crate::battle::CombatVisualKind::ControlOverload).count(), 2);
+        assert_eq!(
+            b.combat_visuals()
+                .iter()
+                .filter(|e| e.kind == crate::battle::CombatVisualKind::ControlOverload)
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1070,7 +1152,10 @@ mod tests {
         b.tick_control();
         assert_eq!(b.units[ai].hp, 60, "row-1 overload damage");
         let load = b.control_load(1).unwrap();
-        assert_eq!((load.capacity, load.held, load.overloaded, load.flashing), (1, 4, true, true));
+        assert_eq!(
+            (load.capacity, load.held, load.overloaded, load.flashing),
+            (1, 4, true, true)
+        );
         for _ in 0..9 {
             b.tick_control();
             assert!(b.control_load(1).unwrap().flashing);
@@ -1098,15 +1183,26 @@ mod tests {
     #[test]
     fn industrial_entry_releases_the_controller_only_after_admission() {
         use crate::battle::{BuildingUse, Quarters};
-        let mut b = Battle::new(9, 5, vec![
-            u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
-            u(3, SIDE_ENEMY, KIND_BASE, 3, 1),
-            u(4, SIDE_PLAYER, KIND_BASE, 8, 4),
-        ], open_map(9, 5));
+        let mut b = Battle::new(
+            9,
+            5,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_ENEMY, KIND_BASE, 3, 1),
+                u(4, SIDE_PLAYER, KIND_BASE, 8, 4),
+            ],
+            open_map(9, 5),
+        );
         b.set_campaign(true);
         mind_controller(&mut b, 1, 1, false);
-        assert!(b.configure_quarters(3, Quarters { infantry_absorb: true, ..Default::default() }));
+        assert!(b.configure_quarters(
+            3,
+            Quarters {
+                infantry_absorb: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_lift(3, 2, 1, 1));
         assert!(b.control_fire(0, 1));
         assert!(!b.seek_control_facility(2, BuildingUse::Grinder));
@@ -1124,16 +1220,33 @@ mod tests {
     #[test]
     fn recycling_a_captured_vehicle_refunds_current_owner_and_frees_slot() {
         use crate::battle::{BuildingUse, Quarters};
-        let mut b = Battle::new(8, 3, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
-            u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
-            u(3, SIDE_PLAYER, KIND_BASE, 3, 1),
-            u(4, SIDE_ENEMY, KIND_TANK, 7, 1),
-        ], open_map(8, 3));
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+                u(3, SIDE_PLAYER, KIND_BASE, 3, 1),
+                u(4, SIDE_ENEMY, KIND_TANK, 7, 1),
+            ],
+            open_map(8, 3),
+        );
         b.set_economy(0);
         mind_controller(&mut b, 1, 1, false);
-        b.configure_quarters(2, Quarters { refund: 350, ..Quarters::default() });
-        b.configure_quarters(3, Quarters { grinding: true, ..Quarters::default() });
+        b.configure_quarters(
+            2,
+            Quarters {
+                refund: 350,
+                ..Quarters::default()
+            },
+        );
+        b.configure_quarters(
+            3,
+            Quarters {
+                grinding: true,
+                ..Quarters::default()
+            },
+        );
         assert!(!b.can_enter(&[2], 3, BuildingUse::Grinder));
         assert!(b.control_fire(0, 1));
         assert!(b.enter(&[2], 3, BuildingUse::Grinder));
@@ -1166,7 +1279,10 @@ mod tests {
         assert_eq!(b.units[ti].side, SIDE_ENEMY);
         assert!(b.is_controlled(10));
         assert!(!b.is_controlled(9));
-        assert!(b.passengers().any(|(hull, u)| hull == 10 && u.id == 9 && u.side == SIDE_PLAYER));
+        assert!(
+            b.passengers()
+                .any(|(hull, u)| hull == 10 && u.id == 9 && u.side == SIDE_PLAYER)
+        );
         b.release_owner_links(8);
         assert_eq!(b.units[ti].side, SIDE_PLAYER);
         assert!(b.unload_all(10));

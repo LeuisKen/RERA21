@@ -742,7 +742,9 @@ fn rules_f64(rules: &HashMap<String, String>, key: &str) -> Option<f64> {
     // The scalar reader consumes the first decimal token. A comma ends it.
     let token = s.split_once([',', '%', ' ', '\t']).map_or(s, |(v, _)| v);
     let value = f64::from(token.parse::<f32>().ok()?);
-    value.is_finite().then(|| if s.contains('%') { value * 0.01 } else { value })
+    value
+        .is_finite()
+        .then(|| if s.contains('%') { value * 0.01 } else { value })
 }
 
 fn flag_yes(value: Option<&String>) -> bool {
@@ -768,7 +770,10 @@ mod tests {
                     blend_lamp(&mut pixel, s, s, s, add);
                     let factor = f64::from(s) / 255.0;
                     let v = f64::from(d) * if add { 1.0 + factor } else { 1.0 - factor };
-                    assert_eq!(pixel, [v.round() as u8, v.round() as u8, v.round() as u8, 255]);
+                    assert_eq!(
+                        pixel,
+                        [v.round() as u8, v.round() as u8, v.round() as u8, 255]
+                    );
                 }
             }
         }
@@ -815,7 +820,11 @@ mod tests {
         let v_c = (16.0 + 0.5) / n;
         let (cr, cg, cb) = sample_lamp_bilinear(&img, u_c, v_c);
         let nearest = lamp_texel(&img, 16, 16);
-        assert_eq!((cr, cg, cb), nearest, "sample at texel center equals that texel");
+        assert_eq!(
+            (cr, cg, cb),
+            nearest,
+            "sample at texel center equals that texel"
+        );
 
         // Half-way between adjacent texels (8,16) and (9,16) — different radii.
         let u_mid = 9.0 / n;
@@ -972,7 +981,10 @@ mod tests {
         let bare = LightHints::default();
         assert_eq!(resolve_object_mode(ObjectKind::Overlay, &bare), Mode::Full);
         assert_eq!(resolve_object_mode(ObjectKind::Terrain, &bare), Mode::Full);
-        assert_eq!(resolve_object_mode(ObjectKind::Building, &bare), Mode::Ambient);
+        assert_eq!(
+            resolve_object_mode(ObjectKind::Building, &bare),
+            Mode::Ambient
+        );
 
         let mut ore = LightHints::default();
         ore.tiberium = true;
@@ -980,18 +992,30 @@ mod tests {
 
         let mut wall = LightHints::default();
         wall.wall = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &wall), Mode::Ambient);
-        assert_eq!(resolve_object_mode(ObjectKind::Building, &wall), Mode::Ambient);
+        assert_eq!(
+            resolve_object_mode(ObjectKind::Overlay, &wall),
+            Mode::Ambient
+        );
+        assert_eq!(
+            resolve_object_mode(ObjectKind::Building, &wall),
+            Mode::Ambient
+        );
 
         // Wall after AnimPalette: Ambient wins (engine apply order).
         let mut wall_anim = wall;
         wall_anim.anim_palette = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &wall_anim), Mode::Ambient);
+        assert_eq!(
+            resolve_object_mode(ObjectKind::Overlay, &wall_anim),
+            Mode::Ambient
+        );
 
         // Tiberium after wall: None wins.
         let mut wall_ore = wall;
         wall_ore.tiberium = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &wall_ore), Mode::None);
+        assert_eq!(
+            resolve_object_mode(ObjectKind::Overlay, &wall_ore),
+            Mode::None
+        );
 
         let mut tree = LightHints::default();
         tree.spawns_tiberium = true;
@@ -1005,7 +1029,10 @@ mod tests {
 
         let mut crate_land = LightHints::default();
         crate_land.crate_flag = true;
-        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &crate_land), Mode::Full);
+        assert_eq!(
+            resolve_object_mode(ObjectKind::Overlay, &crate_land),
+            Mode::Full
+        );
 
         let mut rail = LightHints::default();
         rail.railroad = true;
@@ -1080,7 +1107,10 @@ mod tests {
             tex.pixels.fill(219);
             blit_lamp_at(&mut live, x, y, &lamp, &tex, None);
             blit_lamp_at(&mut cached, x, y, &lamp, &tex, Some(&stamps));
-            assert!(cached.pixels == live.pixels, "center=({x},{y}) radius={radius}");
+            assert!(
+                cached.pixels == live.pixels,
+                "center=({x},{y}) radius={radius}"
+            );
         }
         assert_eq!(stamps.borrow().bakes, 6);
     }
@@ -1328,6 +1358,9 @@ mod tests {
         assert!(!cache.ensure(overflow, &tex, overflow_vis));
         assert_eq!(cache.map.len(), STAMP_CACHE_ENTRIES);
         assert_eq!(cache.bytes, bytes_before);
-        assert_eq!(cache.bakes, STAMP_CACHE_ENTRIES, "entry cap must not thrash");
+        assert_eq!(
+            cache.bakes, STAMP_CACHE_ENTRIES,
+            "entry cap must not thrash"
+        );
     }
 }

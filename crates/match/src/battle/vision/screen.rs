@@ -95,10 +95,16 @@ impl ScreenSight {
                             shared.set(index, true);
                         }
                     }
-                    changed |= if FIRE { plane.expose(index) } else { plane.explored.set(index, true) };
+                    changed |= if FIRE {
+                        plane.expose(index)
+                    } else {
+                        plane.explored.set(index, true)
+                    };
                 }
             } else if FIRE {
-                for x in lo..=hi { changed |= plane.expose(row + x as usize); }
+                for x in lo..=hi {
+                    changed |= plane.expose(row + x as usize);
+                }
             } else if let Some(shared) = overlap.as_deref_mut() {
                 changed |= plane.reveal_counted(row + lo as usize, row + hi as usize, shared);
             } else {
@@ -117,21 +123,38 @@ impl ScreenSight {
 
     /// A waypoint starts at the lifted map cell. The sight walk then
     /// projects its height just as it does for a live observer.
-    pub(in crate::battle) fn reveal_waypoint(&mut self, battle: &Battle, x: i32, y: i32, radius: i32) {
+    pub(in crate::battle) fn reveal_waypoint(
+        &mut self,
+        battle: &Battle,
+        x: i32,
+        y: i32,
+        radius: i32,
+    ) {
         if radius <= 0 {
             return;
         }
-        let level = battle.terrain_grid().and_then(|g| g.get(x, y))
+        let level = battle
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
             .map_or(0, |cell| i32::from(cell.height(cell.has_bridge())));
         let half = level / 2;
         let source = SightSource::observer(x - half, y - half, radius);
-        if Self::paint::<false>(&mut self.plane, self.by_height, battle, source, level * 104, None) {
+        if Self::paint::<false>(
+            &mut self.plane,
+            self.by_height,
+            battle,
+            source,
+            level * 104,
+            None,
+        ) {
             self.plane.bump();
         }
     }
 
     pub(in crate::battle) fn fire(
-        battle: &Battle, world: &mut VisionState, mut screen: Option<&mut Self>,
+        battle: &Battle,
+        world: &mut VisionState,
+        mut screen: Option<&mut Self>,
         mut bank: Option<&mut super::VisionBank>,
     ) {
         // The map sweeps pending cells every 120 logical frames. Opening
@@ -144,7 +167,9 @@ impl ScreenSight {
                 layer.revision = layer.plane.revision;
             }
             if let Some(layers) = bank.as_deref_mut() {
-                for layer in &mut layers.layers { layer.1.expire_fire(); }
+                for layer in &mut layers.layers {
+                    layer.1.expire_fire();
+                }
             }
         }
         for shot in battle.fire_sight() {
@@ -153,7 +178,9 @@ impl ScreenSight {
             let shift = Self::height_shift(z) - Self::height_shift(floor);
             let source = SightSource::observer(x, y, 3);
             let plane_fire = |plane: &mut VisionState| {
-                if plane.is_explored(x - shift, y - shift) { return false; }
+                if plane.is_explored(x - shift, y - shift) {
+                    return false;
+                }
                 let area = SightSource::observer(x - shift, y - shift, source.radius);
                 if Self::paint::<true>(plane, false, battle, area, 0, None) {
                     plane.invalidate_snapshot();
@@ -162,11 +189,19 @@ impl ScreenSight {
             };
             let local = super::super::sight_contributor(battle, shot.viewer);
             if let Some(layers) = bank.as_deref_mut() {
-                if let Some(plane) = layers.get_mut(shot.viewer) { plane_fire(plane); }
-                if local && shot.viewer != super::SIDE_PLAYER
-                    && let Some(plane) = layers.get_mut(super::SIDE_PLAYER) { plane_fire(plane); }
+                if let Some(plane) = layers.get_mut(shot.viewer) {
+                    plane_fire(plane);
+                }
+                if local
+                    && shot.viewer != super::SIDE_PLAYER
+                    && let Some(plane) = layers.get_mut(super::SIDE_PLAYER)
+                {
+                    plane_fire(plane);
+                }
             }
-            if local && plane_fire(world) && let Some(layer) = screen.as_deref_mut()
+            if local
+                && plane_fire(world)
+                && let Some(layer) = screen.as_deref_mut()
                 && Self::paint::<true>(&mut layer.plane, layer.by_height, battle, source, z, None)
             {
                 layer.plane.invalidate_snapshot();
@@ -286,7 +321,11 @@ mod tests {
         assert!(battle.bind_terrain(grid));
         let mut layer = ScreenSight::new(32, 32, true);
         let mut world = VisionState::new(32, 32);
-        let effects = vec![SightEffect::Waypoint { x: 16, y: 16, radius: 2 }];
+        let effects = vec![SightEffect::Waypoint {
+            x: 16,
+            y: 16,
+            radius: 2,
+        }];
         crate::battle::apply_sight_effects(&mut world, Some(&mut layer), &battle, effects);
         assert!(world.is_explored(16, 16));
         assert!(layer.plane.is_explored(12, 12));

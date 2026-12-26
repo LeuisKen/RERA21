@@ -145,7 +145,8 @@ impl Teams {
                         if matches!(
                             kind,
                             ACT_ENTER_GRINDER | ACT_ENTER_BIO_REACTOR | ACT_ENTER_TANK_BUNKER
-                        ) && !battle.is_carried(uid) && battle.entry_destination(uid) != Some(target)
+                        ) && !battle.is_carried(uid)
+                            && battle.entry_destination(uid) != Some(target)
                         {
                             self.facility_seeks.push(FacilitySeek {
                                 unit: uid,
@@ -202,7 +203,9 @@ impl Teams {
 
         battle.script_stop(side, &remain);
         if let Some(g) = self.groups.get_mut(&group_id) {
-            g.phase = super::Phase::JumpPending { index: g.index.saturating_add(1) };
+            g.phase = super::Phase::JumpPending {
+                index: g.index.saturating_add(1),
+            };
         }
         self.scratch_ids.append(&mut remain);
         self.scratch_ids.clear();

@@ -10,9 +10,9 @@
 
 use std::cell::RefCell;
 
+use super::Battle;
 use super::spatial::{AirTracker, FieldContribution, SpatialThreat};
 use super::strategy::{AiRuleKit, DEFAULT_HATE_DELAYS};
-use super::Battle;
 
 /// Highest skirmish owner side (computer seat 160 → side 162).
 pub(super) const SIDE_MAX: u8 = 162;
@@ -255,11 +255,7 @@ impl FactionHits {
     /// Bucket settled damage by victim side. Preserves relative order inside
     /// each faction. Empty input clears the table for this tick. Never drops a
     /// faction range or an effective (damage > 0) packet for a valid side.
-    pub(super) fn rebuild(
-        &mut self,
-        wounds: &[(u32, u8, u8, u32, u8, i32)],
-        tick: u32,
-    ) {
+    pub(super) fn rebuild(&mut self, wounds: &[(u32, u8, u8, u32, u8, i32)], tick: u32) {
         self.packets.clear();
         self.offsets = [0; SIDE_SLOTS + 1];
         self.tick = Some(tick);
@@ -286,8 +282,7 @@ impl FactionHits {
             self.offsets[i + 1] = end;
         }
         debug_assert_eq!(self.offsets[SIDE_SLOTS], total);
-        self.packets
-            .resize(total as usize, HitPacket::default());
+        self.packets.resize(total as usize, HitPacket::default());
         // Cursor table starts at each bucket start (= previous end).
         let mut cursor = [0u32; SIDE_SLOTS];
         for i in 0..SIDE_SLOTS {
@@ -400,8 +395,7 @@ impl SideRoster {
             end = end.saturating_add(counts[i]);
             self.offsets[i + 1] = end;
         }
-        self.entries
-            .resize(total as usize, RosterEntry::default());
+        self.entries.resize(total as usize, RosterEntry::default());
         let mut cursor = [0u32; SIDE_SLOTS];
         for i in 0..SIDE_SLOTS {
             cursor[i] = self.offsets[i];
@@ -771,12 +765,7 @@ impl ThreatState {
         self.rescan_indexed(b, owner, None);
     }
 
-    pub(super) fn rescan_indexed(
-        &mut self,
-        b: &Battle,
-        owner: u8,
-        bases: Option<&BaseIndex>,
-    ) {
+    pub(super) fn rescan_indexed(&mut self, b: &Battle, owner: u8, bases: Option<&BaseIndex>) {
         let mut score = 0i32;
         let mut distance = i32::MAX;
         let mut enemy = None;
@@ -911,13 +900,13 @@ fn side_still_present(b: &Battle, side: u8) -> bool {
 }
 
 /// Nearest living unit of `enemy` to `(ox, oy)` (Chebyshev, then smaller id).
-pub(super) fn pick_attack_cell(
-    b: &Battle,
-    enemy: u8,
-    ox: i32,
-    oy: i32,
-) -> Option<(i32, i32, u32)> {
-    pick_attack_cell_from(b.units().iter().map(|u| (u.id, u.side, u.hp, u.x, u.y)), enemy, ox, oy)
+pub(super) fn pick_attack_cell(b: &Battle, enemy: u8, ox: i32, oy: i32) -> Option<(i32, i32, u32)> {
+    pick_attack_cell_from(
+        b.units().iter().map(|u| (u.id, u.side, u.hp, u.x, u.y)),
+        enemy,
+        ox,
+        oy,
+    )
 }
 
 /// Same as [`pick_attack_cell`] over a roster slice (shared index path).
@@ -1065,7 +1054,11 @@ mod tests {
         let mut t = ThreatState::default().with_nearest_pref(true);
         t.set_next_strategy_tick(50);
         t.advance(&b, 1, 2, 50, 1, true);
-        assert_eq!(t.enemy(), Some(4), "side-4 base at 8,2 is nearer than player at 20,20");
+        assert_eq!(
+            t.enemy(),
+            Some(4),
+            "side-4 base at 8,2 is nearer than player at 20,20"
+        );
     }
 
     #[test]
@@ -1134,7 +1127,10 @@ mod tests {
         share.ensure(&b, b.tick_count());
         let hits = share.hits.for_side(1);
         assert_eq!(hits.len(), 1);
-        assert_eq!((hits[0].victim_id, hits[0].firer_side, hits[0].damage), (2, 4, 7));
+        assert_eq!(
+            (hits[0].victim_id, hits[0].firer_side, hits[0].damage),
+            (2, 4, 7)
+        );
         assert!(b.combat_wounds().is_empty());
         b.tick();
         share.ensure(&b, b.tick_count());
@@ -1258,7 +1254,11 @@ mod tests {
         hits.rebuild(&wounds, 1);
         for &s in &seats {
             let slice = hits.for_side(s);
-            assert_eq!(slice.len(), 1, "faction {s} hit range must not be truncated");
+            assert_eq!(
+                slice.len(),
+                1,
+                "faction {s} hit range must not be truncated"
+            );
             assert_eq!(slice[0].victim_id, u32::from(s) + 1);
         }
     }

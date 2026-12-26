@@ -127,10 +127,7 @@ impl AllianceTable {
                 [flags[1], flags[0]]
             }
         });
-        Alliance {
-            formed,
-            directions,
-        }
+        Alliance { formed, directions }
     }
 
     pub fn status_of(&self, a: u8, b: u8) -> Option<AllianceStatus> {
@@ -234,13 +231,7 @@ impl AllianceTable {
     ///
     /// Non-scenario re-form of an already mutual Formed edge is idempotent
     /// (returns true, ORs `shares_vision`) — bool API instead of throwing.
-    pub fn set_formed(
-        &mut self,
-        from: u8,
-        to: u8,
-        scenario: bool,
-        shares_vision: bool,
-    ) -> bool {
+    pub fn set_formed(&mut self, from: u8, to: u8, scenario: bool, shares_vision: bool) -> bool {
         if from == to {
             return false;
         }
@@ -283,11 +274,7 @@ impl AllianceTable {
             }
             return false;
         }
-        let directions = if scenario {
-            Some([true, false])
-        } else {
-            None
-        };
+        let directions = if scenario { Some([true, false]) } else { None };
         // Scenario rows store `from` as `a` so the initial one-way mask is a→b.
         self.push(from, to, AllianceStatus::Formed, shares_vision, directions)
     }

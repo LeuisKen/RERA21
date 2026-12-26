@@ -64,7 +64,14 @@ impl Battle {
                 || !self.terrain_grid().is_some_and(|g| {
                     let mover = self.ground_mover_at(id, mode, Some(ui));
                     g.cells()[cell].has_bridge()
-                        && g.passable_speed(u.x, u.y, mover.speed, mover.infantry, true, mover.crush_walls) != 0
+                        && g.passable_speed(
+                            u.x,
+                            u.y,
+                            mover.speed,
+                            mover.infantry,
+                            true,
+                            mover.crush_walls,
+                        ) != 0
                 }))
         {
             return false;
@@ -164,9 +171,15 @@ impl Battle {
     /// The detailed speed table can still close that beach to this class.
     #[inline]
     pub(super) fn ground_surface_allows(&self, cell: usize, mode: u8, speed: SpeedClass) -> bool {
-        if mode == MOBILITY_WATER && speed == SpeedClass::FloatBeach && self.surfaces && !self.water[cell] {
+        if mode == MOBILITY_WATER
+            && speed == SpeedClass::FloatBeach
+            && self.surfaces
+            && !self.water[cell]
+        {
             return self.terrain_passable_at(cell, MOBILITY_LAND)
-                && self.terrain_grid().is_some_and(|g| g.cells()[cell].land == LandKind::Beach);
+                && self
+                    .terrain_grid()
+                    .is_some_and(|g| g.cells()[cell].land == LandKind::Beach);
         }
         self.terrain_passable_at(cell, mode)
     }
@@ -198,11 +211,15 @@ impl Battle {
     ) -> Option<(usize, bool)> {
         let cell = self.cell_index(x, y)?;
         let Some(grid) = self.terrain_grid().filter(|_| mode != MOBILITY_FLY) else {
-            return self.terrain_passable_at(cell, mode).then_some((cell, false));
+            return self
+                .terrain_passable_at(cell, mode)
+                .then_some((cell, false));
         };
         let tile = &grid.cells()[cell];
         let open = |upper| match mover {
-            Some((_, m)) => grid.passable_speed(x, y, m.speed, m.infantry, upper, m.crush_walls) != 0,
+            Some((_, m)) => {
+                grid.passable_speed(x, y, m.speed, m.infantry, upper, m.crush_walls) != 0
+            }
             None => upper || !tile.object_blocks(false),
         };
         let ground = match mover {
@@ -281,18 +298,27 @@ mod tests {
             assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), None);
             assert_eq!(b.ground_step((0, 0), (3, 0), 1), None);
             assert!(b.configure_locomotor(1, super::super::LocomotorKind::Chrono));
-            let instant = ChronoRules { trigger: false, ..Default::default() };
+            let instant = ChronoRules {
+                trigger: false,
+                ..Default::default()
+            };
             assert_eq!(b.chrono_move_to(1, 1, 0, instant, false), LocoStep::Held);
             assert_eq!(b.units[0].x, 0);
             assert!(b.configure_speed_class(1, Some(SpeedClass::Track)));
-            assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), Some((1, true)));
+            assert_eq!(
+                b.move_surface(1, 0, MOBILITY_LAND, Some(1)),
+                Some((1, true))
+            );
             assert_eq!(b.ground_step((0, 0), (3, 0), 1), Some((1, 0)));
         }
     }
 
     #[test]
     fn mixed_formation_keeps_a_skipped_deck_for_a_compatible_vehicle() {
-        let mut b = crossing(vec![unit(1, 0, KIND_TANK), unit(2, 3, KIND_TANK)], BridgeDeck::Low);
+        let mut b = crossing(
+            vec![unit(1, 0, KIND_TANK), unit(2, 3, KIND_TANK)],
+            BridgeDeck::Low,
+        );
         let mut speeds = LandSpeeds::default();
         speeds.set(LandKind::Road, SpeedClass::Wheel, 0);
         b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
@@ -310,13 +336,19 @@ mod tests {
         let mut speeds = LandSpeeds::default();
         speeds.set(LandKind::Road, SpeedClass::Amphibious, 0);
         b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
-        assert_eq!(b.move_surface(2, 0, MOBILITY_AMPHIBIOUS, Some(1)), Some((2, false)));
+        assert_eq!(
+            b.move_surface(2, 0, MOBILITY_AMPHIBIOUS, Some(1)),
+            Some((2, false))
+        );
         assert!(!b.set_loco_bridge(1, true));
 
         speeds.set(LandKind::Road, SpeedClass::Amphibious, 1000);
         speeds.set(LandKind::Water, SpeedClass::Amphibious, 0);
         b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
-        assert_eq!(b.move_surface(2, 0, MOBILITY_AMPHIBIOUS, Some(1)), Some((2, true)));
+        assert_eq!(
+            b.move_surface(2, 0, MOBILITY_AMPHIBIOUS, Some(1)),
+            Some((2, true))
+        );
         assert!(b.set_loco_bridge(1, true));
     }
 
@@ -331,7 +363,10 @@ mod tests {
         assert_eq!(b.move_surface(1, 0, MOBILITY_WATER, Some(1)), None);
         assert_eq!(b.ground_step((0, 0), (1, 0), 1), None);
         assert!(b.configure_speed_class(1, Some(SpeedClass::FloatBeach)));
-        assert_eq!(b.move_surface(1, 0, MOBILITY_WATER, Some(1)), Some((1, false)));
+        assert_eq!(
+            b.move_surface(1, 0, MOBILITY_WATER, Some(1)),
+            Some((1, false))
+        );
         assert_eq!(b.ground_step((0, 0), (1, 0), 1), Some((1, 0)));
         assert_eq!(b.move_surface(2, 0, MOBILITY_WATER, Some(1)), None);
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), None);
@@ -351,9 +386,14 @@ mod tests {
     #[test]
     fn terrain_at_destination_affects_ground_slots_only() {
         let mut b = Battle::new(
-            5, 1,
-            vec![unit(1, 0, KIND_TANK), unit(2, 2, KIND_INFANTRY),
-                 unit(3, 3, KIND_INFANTRY), unit(4, 4, KIND_INFANTRY)],
+            5,
+            1,
+            vec![
+                unit(1, 0, KIND_TANK),
+                unit(2, 2, KIND_INFANTRY),
+                unit(3, 3, KIND_INFANTRY),
+                unit(4, 4, KIND_INFANTRY),
+            ],
             vec![false; 5],
         );
         let mut grid = Grid::default();
@@ -362,14 +402,23 @@ mod tests {
         assert!(b.bind_terrain(grid));
         assert!(!b.can_place(1, 0, 1, 1));
         assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), None);
-        assert_eq!(b.move_surface(1, 0, MOBILITY_FLY, Some(1)), Some((1, false)));
-        assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(2)), Some((1, false)));
+        assert_eq!(
+            b.move_surface(1, 0, MOBILITY_FLY, Some(1)),
+            Some((1, false))
+        );
+        assert_eq!(
+            b.move_surface(1, 0, MOBILITY_LAND, Some(2)),
+            Some((1, false))
+        );
         assert_eq!(b.infantry_claim_at(2, 1, 0, Some(4)), Some(2));
         assert_eq!(b.infantry_claim_at(3, 1, 0, Some(2)), Some(3));
         assert!(!b.infantry_sub_free_at(1, 0));
         assert_eq!(b.infantry_claim_at(4, 1, 0, Some(0)), None);
         assert!(b.set_terrain_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
-        assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), Some((1, true)));
+        assert_eq!(
+            b.move_surface(1, 0, MOBILITY_LAND, Some(1)),
+            Some((1, true))
+        );
     }
 
     #[test]
@@ -451,7 +500,11 @@ mod tests {
         use super::super::SIDE_ENEMY;
         for abort in [true, false] {
             let mut b = crossing(
-                vec![unit(1, 1, KIND_TANK), unit(2, 1, KIND_TANK), unit(3, 1, KIND_TANK)],
+                vec![
+                    unit(1, 1, KIND_TANK),
+                    unit(2, 1, KIND_TANK),
+                    unit(3, 1, KIND_TANK),
+                ],
                 BridgeDeck::High,
             );
             b.units[1].side = SIDE_ENEMY;

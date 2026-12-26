@@ -2,8 +2,8 @@
 //! The delivery owns the lane up to the door. Normal movement takes over outside.
 
 use super::{
-    Battle, KIND_BASE, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND, Order, Unit,
-    idle_agent, infantry_scatter::scatter_delta, maneuvers::Maneuver,
+    Battle, KIND_BASE, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND, Order, Unit, idle_agent,
+    infantry_scatter::scatter_delta, maneuvers::Maneuver,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -358,7 +358,9 @@ impl Battle {
         };
         self.ensure_occupancy();
         if roof {
-            let Some(cell) = self.cell_index(sx, sy) else { return false };
+            let Some(cell) = self.cell_index(sx, sy) else {
+                return false;
+            };
             if self.layer_mark(cell, MOBILITY_LAND) != (pi + 1) as u32
                 || self.occ_covered.contains_key(&cell)
                 || !self.spawn_cell_open_ready(sx, sy, super::MOBILITY_FLY)
@@ -408,7 +410,8 @@ impl Battle {
     }
 
     pub fn factory_roof_open(&self, id: u32) -> bool {
-        self.factory_exit_by_producer(id).is_some_and(|exit| exit.mode == super::MOBILITY_FLY)
+        self.factory_exit_by_producer(id)
+            .is_some_and(|exit| exit.mode == super::MOBILITY_FLY)
     }
 
     /// Whether unit index is mid factory-lane delivery (blocks ordinary move / fire).
@@ -546,12 +549,17 @@ impl Battle {
             if elapsed >= exit.delay {
                 if self.agents[vi].factory_producer.take().is_some() {
                     let mut goal = (exit.rally_x, exit.rally_y);
-                    if self.agents[vi].motion.jet != 0 && self.jet_profile(vi).balloon_hover
+                    if self.agents[vi].motion.jet != 0
+                        && self.jet_profile(vi).balloon_hover
                         && let Some(fp) = self.footprint(producer)
                     {
                         // Non-landing craft rise along the lane before
                         // steering. Derive it from the actual apron.
-                        let door = factory_door_x(self.units[pi].x, fp.w, self.has_factory_apron(producer));
+                        let door = factory_door_x(
+                            self.units[pi].x,
+                            fp.w,
+                            self.has_factory_apron(producer),
+                        );
                         if door > exit.start_x {
                             goal = (door, exit.lane_y);
                             self.factory_exits[slot].pending_goal = Some(goal);
@@ -561,7 +569,10 @@ impl Battle {
                 }
                 let m = &self.agents[vi].motion;
                 let left = (self.units[vi].x, self.units[vi].y) != (exit.start_x, exit.lane_y);
-                if left || (m.air_height > 0 && (m.jet == 0 || m.air_height >= self.jet_profile(vi).height)) {
+                if left
+                    || (m.air_height > 0
+                        && (m.jet == 0 || m.air_height >= self.jet_profile(vi).height))
+                {
                     self.clear_factory_exit(producer);
                     return;
                 }
@@ -691,9 +702,10 @@ impl Battle {
                         continue;
                     }
                     self.ensure_occupancy();
-                    let goal = exit.pending_goal.filter(|&(x, y)| {
-                        self.spawn_cell_open_ready(x, y, exit.mode)
-                    }).or_else(|| self.factory_scatter_destination(vi));
+                    let goal = exit
+                        .pending_goal
+                        .filter(|&(x, y)| self.spawn_cell_open_ready(x, y, exit.mode))
+                        .or_else(|| self.factory_scatter_destination(vi));
                     if let Some(cell) = goal
                         && self.factory_egress_open(vi, exit.producer, cell)
                     {
@@ -729,7 +741,9 @@ impl Battle {
     /// ally in the direction of travel for room. Other orders remain intact.
     fn factory_egress_open(&mut self, ui: usize, producer: u32, goal: (i32, i32)) -> bool {
         let unit = self.units[ui];
-        let Some(origin) = self.cell_index(unit.x, unit.y) else { return false };
+        let Some(origin) = self.cell_index(unit.x, unit.y) else {
+            return false;
+        };
         let mode = self.agents[ui].mobility;
         let diagonal = self.uses_ground_edges(ui, unit.x, unit.y);
         let mut candidate = None;
@@ -746,7 +760,9 @@ impl Battle {
                 }
                 let (dx, dy) = scatter_delta(heading, 0);
                 let (x, y) = (cx + dx, cy + dy);
-                let Some(cell) = self.cell_index(x, y) else { continue };
+                let Some(cell) = self.cell_index(x, y) else {
+                    continue;
+                };
                 if self.bfs_seen[cell] == self.bfs_stamp || !self.cell_playable(x, y) {
                     continue;
                 }
@@ -761,11 +777,13 @@ impl Battle {
                         traffic = true;
                         continue;
                     }
-                    let distance = u64::from(x.abs_diff(goal.0)).pow(2)
-                        + u64::from(y.abs_diff(goal.1)).pow(2);
+                    let distance =
+                        u64::from(x.abs_diff(goal.0)).pow(2) + u64::from(y.abs_diff(goal.1)).pow(2);
                     if candidate.is_none_or(|(best, _, _)| distance < best)
                         && self.can_yield_to_factory(i, unit.side)
-                        && self.factory_neighbor_destination(i, heading, &[goal]).is_some()
+                        && self
+                            .factory_neighbor_destination(i, heading, &[goal])
+                            .is_some()
                     {
                         candidate = Some((distance, i, heading));
                     }
@@ -793,7 +811,10 @@ impl Battle {
     }
 
     fn factory_neighbor_destination(
-        &self, i: usize, start: usize, excluded: &[(i32, i32)],
+        &self,
+        i: usize,
+        start: usize,
+        excluded: &[(i32, i32)],
     ) -> Option<(i32, i32)> {
         let u = self.units[i];
         let diagonal = self.uses_ground_edges(i, u.x, u.y);
@@ -804,12 +825,15 @@ impl Battle {
                 && !excluded.contains(&(x, y))
                 && self.open_scatter_step(i, x, y)
                 && !self.apron_cells.contains_key(&self.cell_index(x, y)?))
-                .then_some((x, y))
+            .then_some((x, y))
         })
     }
 
     fn nudge_factory_neighbor(
-        &mut self, i: usize, heading: usize, excluded: &[(i32, i32)],
+        &mut self,
+        i: usize,
+        heading: usize,
+        excluded: &[(i32, i32)],
     ) -> Option<(i32, i32)> {
         let start = (heading + 7 + self.scenario_rng.range(0..=2) as usize) % 8;
         let cell = self.factory_neighbor_destination(i, start, excluded)?;
@@ -888,8 +912,12 @@ impl Battle {
             } else if let Some(blocker) =
                 self.factory_lane_blocker(x, exit.lane_y, exit.mode, exit.producer, exit.vehicle)
             {
-                let pending_bib = !yield_blockers && x == exit.end_x && x > from_x
-                    && self.index_of(blocker).is_some_and(|bi| self.units[bi].kind != KIND_BASE);
+                let pending_bib = !yield_blockers
+                    && x == exit.end_x
+                    && x > from_x
+                    && self
+                        .index_of(blocker)
+                        .is_some_and(|bi| self.units[bi].kind != KIND_BASE);
                 if !pending_bib {
                     clear = false;
                     if yield_blockers {
@@ -994,20 +1022,35 @@ impl Battle {
     fn can_yield_to_factory(&self, ui: usize, side: u8) -> bool {
         let u = self.units[ui];
         let a = &self.agents[ui];
-        u.hp > 0 && self.allied(u.side, side) && self.unit_mobile(ui)
-            && a.order == Order::Idle && a.maneuver == Maneuver::None
-            && a.move_cooldown == 0 && !a.sleeping && !a.hunting && !a.worker
-            && !self.factory_delivering(ui) && !self.is_deployed(u.id)
-            && !self.changing_deployment(ui) && !self.facility_contact(u.id)
-            && self.boarding_destination(u.id).is_none() && self.unit_order_depth(u.id) == 0
+        u.hp > 0
+            && self.allied(u.side, side)
+            && self.unit_mobile(ui)
+            && a.order == Order::Idle
+            && a.maneuver == Maneuver::None
+            && a.move_cooldown == 0
+            && !a.sleeping
+            && !a.hunting
+            && !a.worker
+            && !self.factory_delivering(ui)
+            && !self.is_deployed(u.id)
+            && !self.changing_deployment(ui)
+            && !self.facility_contact(u.id)
+            && self.boarding_destination(u.id).is_none()
+            && self.unit_order_depth(u.id) == 0
     }
 
     fn try_yield_factory_door(&mut self, exit: &FactoryExit, from_x: i32, blocker_id: u32) {
-        let Some(bi) = self.index_of(blocker_id) else { return };
-        let Some(pi) = self.index_of(exit.producer) else { return };
+        let Some(bi) = self.index_of(blocker_id) else {
+            return;
+        };
+        let Some(pi) = self.index_of(exit.producer) else {
+            return;
+        };
         let side = self.units[pi].side;
         let (bx, by) = (self.units[bi].x, self.units[bi].y);
-        if by != exit.lane_y || bx < from_x || bx > exit.end_x
+        if by != exit.lane_y
+            || bx < from_x
+            || bx > exit.end_x
             || !self.can_yield_to_factory(bi, side)
         {
             return;
@@ -1024,8 +1067,12 @@ impl Battle {
         }
         for heading in 0..8 {
             let (dx, dy) = scatter_delta(heading, 0);
-            let Some(cell) = self.cell_index(bx + dx, by + dy) else { continue };
-            let Some(mark) = self.layer_mark(cell, exit.mode).checked_sub(1) else { continue };
+            let Some(cell) = self.cell_index(bx + dx, by + dy) else {
+                continue;
+            };
+            let Some(mark) = self.layer_mark(cell, exit.mode).checked_sub(1) else {
+                continue;
+            };
             let i = mark as usize;
             if !self.can_yield_to_factory(i, side) {
                 continue;
@@ -1045,13 +1092,18 @@ impl Battle {
     fn clear_production_lane(&mut self, ui: usize, excluded: impl Fn(i32, i32) -> bool) -> bool {
         let mode = self.agents[ui].mobility;
         let unit = self.units[ui];
-        let Some(from) = self.cell_index(unit.x, unit.y) else { return false };
+        let Some(from) = self.cell_index(unit.x, unit.y) else {
+            return false;
+        };
         let diagonal = self.uses_ground_edges(ui, unit.x, unit.y);
         let legal = |x: i32, y: i32| {
             (diagonal || x == unit.x || y == unit.y)
-                && !excluded(x, y) && self.cell_playable(x, y)
+                && !excluded(x, y)
+                && self.cell_playable(x, y)
                 && self.spawn_cell_open_ready(x, y, mode)
-                && self.cell_index(x, y).is_some_and(|to| self.ground_edge_ok(from, to, mode, unit.id))
+                && self
+                    .cell_index(x, y)
+                    .is_some_and(|to| self.ground_edge_ok(from, to, mode, unit.id))
         };
         // An empty square outside a solid ring is not a free first step.
         // Leave a boxed-in blocker alone and inspect the next parked ally.
@@ -1061,10 +1113,13 @@ impl Battle {
         }) {
             return false;
         }
-        let destination = self.nearby_ground_destination(ui, self.tick.saturating_sub(1), |x, y| {
-            unit.x.abs_diff(x) <= 1 && unit.y.abs_diff(y) <= 1 && legal(x, y)
-        });
-        let Some((x, y)) = destination else { return false };
+        let destination =
+            self.nearby_ground_destination(ui, self.tick.saturating_sub(1), |x, y| {
+                unit.x.abs_diff(x) <= 1 && unit.y.abs_diff(y) <= 1 && legal(x, y)
+            });
+        let Some((x, y)) = destination else {
+            return false;
+        };
         let agent = &mut self.agents[ui];
         agent.order = Order::Move { x, y };
         agent.retaliate = false;
@@ -1077,24 +1132,38 @@ impl Battle {
     /// The dock also needs the incoming edge to its preferred queue cell.
     /// Never reserve cells or issue movement orders from a placement probe.
     pub fn ai_site_blocks_exit(&self, side: u8, x: i32, y: i32, h: i32) -> bool {
-        if !self.ai_exit_assist() || self.apron_cells.is_empty() || !self.ai_team_active(side)
-            || x <= 0 || x >= self.width || y < 0 || h <= 0 || h > self.height - y
+        if !self.ai_exit_assist()
+            || self.apron_cells.is_empty()
+            || !self.ai_team_active(side)
+            || x <= 0
+            || x >= self.width
+            || y < 0
+            || h <= 0
+            || h > self.height - y
         {
             return false;
         }
         for row in y..y + h {
-            let Some(approach) = self.cell_index(x - 1, row) else { continue };
+            let Some(approach) = self.cell_index(x - 1, row) else {
+                continue;
+            };
             // Look up the door or the berth behind the queue, independent of
             // the number of factories and other houses on the map.
             for door in [x - 1, x - 2] {
-                let Some(cell) = self.cell_index(door, row) else { continue };
-                let Some(&id) = self.apron_cells.get(&cell) else { continue };
+                let Some(cell) = self.cell_index(door, row) else {
+                    continue;
+                };
+                let Some(&id) = self.apron_cells.get(&cell) else {
+                    continue;
+                };
                 let Some(i) = self.index_of(id) else { continue };
                 let owner = self.units[i];
                 if owner.side != side || owner.hp <= 0 {
                     continue;
                 }
-                let Some(fp) = self.footprint(id) else { continue };
+                let Some(fp) = self.footprint(id) else {
+                    continue;
+                };
                 if row != owner.y + fp.h / 2 {
                     continue;
                 }
@@ -1104,7 +1173,9 @@ impl Battle {
                     }
                     // Stationary structures can close the queue. A passing
                     // miner or an idle defender does not alter the layout.
-                    if self.layer_mark(approach, MOBILITY_LAND).checked_sub(1)
+                    if self
+                        .layer_mark(approach, MOBILITY_LAND)
+                        .checked_sub(1)
                         .and_then(|mark| self.units.get(mark as usize))
                         .is_some_and(|u| u.kind == KIND_BASE && u.hp > 0)
                     {
@@ -1131,7 +1202,9 @@ impl Battle {
                 return false;
             }
             if let Some(grid) = grid {
-                if x != door && grid.edge_ok((x - 1, row), false, (x, row), false) == EdgeLink::Blocked {
+                if x != door
+                    && grid.edge_ok((x - 1, row), false, (x, row), false) == EdgeLink::Blocked
+                {
                     return false;
                 }
                 let open = |speed| grid.passable_speed(x, row, speed, false, false, false) != 0;
@@ -1141,7 +1214,9 @@ impl Battle {
                     return false;
                 }
             } else if x != door {
-                let Some(to) = self.cell_index(x, row) else { return false };
+                let Some(to) = self.cell_index(x, row) else {
+                    return false;
+                };
                 if !self.factory_height_ok(to - 1, to) {
                     return false;
                 }
@@ -1153,12 +1228,18 @@ impl Battle {
     /// A congested exit first needs room in the outer rank. Do not
     /// redirect a group while a blocker is already walking away.
     fn request_exit_clearance(&mut self, producer: u32, door: (i32, i32)) {
-        let Some(pi) = self.index_of(producer) else { return };
+        let Some(pi) = self.index_of(producer) else {
+            return;
+        };
         let building = self.units[pi];
-        if building.kind != KIND_BASE || building.hp <= 0 { return; }
+        if building.kind != KIND_BASE || building.hp <= 0 {
+            return;
+        }
         self.ensure_occupancy();
         let (w, h) = self.structure_size(producer).unwrap_or((1, 1));
-        let Some(start) = self.cell_index(door.0, door.1) else { return };
+        let Some(start) = self.cell_index(door.0, door.1) else {
+            return;
+        };
         self.begin_cell_search();
         self.bfs_queue.clear();
         self.bfs_seen[start] = self.bfs_stamp;
@@ -1172,17 +1253,30 @@ impl Battle {
             let mut n = 0;
             for heading in 0..8 {
                 let (dx, dy) = scatter_delta(4, heading);
-                let Some(cell) = self.cell_index(cx + dx, cy + dy) else { continue };
-                if self.bfs_seen[cell] == self.bfs_stamp { continue; }
-                let Some(i) = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1) else { continue };
+                let Some(cell) = self.cell_index(cx + dx, cy + dy) else {
+                    continue;
+                };
+                if self.bfs_seen[cell] == self.bfs_stamp {
+                    continue;
+                }
+                let Some(i) = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1) else {
+                    continue;
+                };
                 let i = i as usize;
-                let Some(unit) = self.units.get(i) else { continue };
-                if unit.side != building.side || unit.hp <= 0 || !self.unit_mobile(i)
-                    || self.factory_delivering(i) || self.agents[i].worker
+                let Some(unit) = self.units.get(i) else {
+                    continue;
+                };
+                if unit.side != building.side
+                    || unit.hp <= 0
+                    || !self.unit_mobile(i)
+                    || self.factory_delivering(i)
+                    || self.agents[i].worker
                 {
                     continue;
                 }
-                if origin as usize != start && dx != 0 && dy != 0
+                if origin as usize != start
+                    && dx != 0
+                    && dy != 0
                     && !self.uses_ground_edges(i, unit.x, unit.y)
                 {
                     continue;
@@ -1190,7 +1284,9 @@ impl Battle {
                 self.bfs_seen[cell] = self.bfs_stamp;
                 let agent = &self.agents[i];
                 if matches!(agent.order, Order::Move { .. }) || agent.move_cooldown != 0 {
-                    if origin as usize == start { return; }
+                    if origin as usize == start {
+                        return;
+                    }
                     continue;
                 }
                 if !self.can_yield_to_factory(i, building.side) {
@@ -1417,12 +1513,23 @@ mod tests {
         // Keep all previously parked hulls in the occupancy map.
         for arrivals in [
             &[
-                (286, (6, 1)), (446, (6, 2)), (612, (6, 3)), (776, (7, 0)),
-                (936, (7, 3)), (1100, (7, 2)), (1261, (3, 0)), (1424, (4, 0)),
+                (286, (6, 1)),
+                (446, (6, 2)),
+                (612, (6, 3)),
+                (776, (7, 0)),
+                (936, (7, 3)),
+                (1100, (7, 2)),
+                (1261, (3, 0)),
+                (1424, (4, 0)),
             ][..],
             &[
-                (554, (6, 3)), (988, (6, 2)), (1419, (6, 1)), (1851, (5, 0)),
-                (2287, (6, 4)), (2719, (3, 4)), (3154, (5, 4)),
+                (554, (6, 3)),
+                (988, (6, 2)),
+                (1419, (6, 1)),
+                (1851, (5, 0)),
+                (2287, (6, 4)),
+                (2719, (3, 4)),
+                (3154, (5, 4)),
             ][..],
         ] {
             let mut b = factory_battle();
@@ -1432,7 +1539,11 @@ mod tests {
                 let i = b.index_of(id).unwrap();
                 b.tick = tick;
                 assert_eq!((b.units[i].x, b.units[i].y), (5, 2));
-                assert_eq!(b.factory_scatter_destination(i), Some(destination), "tick {tick}");
+                assert_eq!(
+                    b.factory_scatter_destination(i),
+                    Some(destination),
+                    "tick {tick}"
+                );
                 (b.units[i].x, b.units[i].y) = destination;
                 b.rebuild_occupancy();
             }
@@ -1444,7 +1555,12 @@ mod tests {
         let mut b = factory_battle();
         for id in 2..=9 {
             assert!(b.spawn_factory_vehicle(
-                u(id, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 2, None,
+                u(id, SIDE_PLAYER, KIND_TANK, 3, 2),
+                MOBILITY_LAND,
+                1,
+                5,
+                2,
+                None,
             ));
             assert!(b.configure_motion(id, 65));
             for _ in 0..320 {
@@ -1455,7 +1571,10 @@ mod tests {
             }
             let i = b.index_of(id).unwrap();
             let unit = b.units[i];
-            assert!(b.factory_delivery(1).is_none() && b.order_idle(id), "vehicle {id}");
+            assert!(
+                b.factory_delivery(1).is_none() && b.order_idle(id),
+                "vehicle {id}"
+            );
             assert!(!b.is_factory_apron_cell(1, unit.x, unit.y), "vehicle {id}");
             let cell = b.cell_index(unit.x, unit.y).unwrap();
             assert_eq!(b.layer_mark(cell, MOBILITY_LAND), i as u32 + 1);
@@ -1474,7 +1593,15 @@ mod tests {
         for (goal, blocker) in [((7, 3), 7), ((7, 4), 8)] {
             let mut b = factory_battle();
             let ring = [
-                (4, 0), (5, 0), (6, 0), (6, 1), (6, 2), (6, 3), (6, 4), (5, 4), (4, 4),
+                (4, 0),
+                (5, 0),
+                (6, 0),
+                (6, 1),
+                (6, 2),
+                (6, 3),
+                (6, 4),
+                (5, 4),
+                (4, 4),
             ];
             for (j, &(x, y)) in ring.iter().enumerate() {
                 let id = j as u32 + 2;
@@ -1487,9 +1614,15 @@ mod tests {
             // The open side tiles of the ramp are both inside the enclosure.
             assert!(!b.factory_egress_open(vi, 1, goal));
             for id in 2..=10 {
-                assert_eq!(b.order_idle(id), id != blocker, "only the closest eligible vehicle should move for {goal:?}");
+                assert_eq!(
+                    b.order_idle(id),
+                    id != blocker,
+                    "only the closest eligible vehicle should move for {goal:?}"
+                );
             }
-            let Order::Move { x, y } = b.agents[b.index_of(blocker).unwrap()].order else { panic!() };
+            let Order::Move { x, y } = b.agents[b.index_of(blocker).unwrap()].order else {
+                panic!()
+            };
             assert_ne!((x, y), goal, "do not take the product's destination");
             for _ in 0..40 {
                 b.tick();
@@ -1510,26 +1643,46 @@ mod tests {
         }
         b.move_to(&[4], 9, 4);
         assert!(!b.spawn_factory_vehicle(
-            u(5, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0, None,
+            u(5, SIDE_PLAYER, KIND_TANK, 3, 2),
+            MOBILITY_LAND,
+            1,
+            5,
+            0,
+            None,
         ));
         let mut goals = vec![];
         for id in [2, 3] {
             let i = b.index_of(id).unwrap();
-            let Order::Move { x, y } = b.agents[i].order else { panic!("parked vehicle {id}") };
+            let Order::Move { x, y } = b.agents[i].order else {
+                panic!("parked vehicle {id}")
+            };
             assert!(!b.is_factory_apron_cell(1, x, y));
             assert!(!goals.contains(&(x, y)));
             goals.push((x, y));
             assert_eq!(b.player_order_target(id), None);
         }
-        assert_eq!(b.agents[b.index_of(4).unwrap()].order, Order::Move { x: 9, y: 4 });
+        assert_eq!(
+            b.agents[b.index_of(4).unwrap()].order,
+            Order::Move { x: 9, y: 4 }
+        );
     }
 
     #[test]
     fn starting_bib_shares_traffic_without_relaxing_placement() {
-        for (kind, x, allowed) in [(KIND_TANK, 5, true), (KIND_TANK, 4, false), (KIND_BASE, 5, false)] {
-            let mut b = Battle::new(10, 6, vec![
-                u(1, SIDE_PLAYER, KIND_BASE, 1, 1), u(2, SIDE_PLAYER, kind, x, 2),
-            ], open(10, 6));
+        for (kind, x, allowed) in [
+            (KIND_TANK, 5, true),
+            (KIND_TANK, 4, false),
+            (KIND_BASE, 5, false),
+        ] {
+            let mut b = Battle::new(
+                10,
+                6,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                    u(2, SIDE_PLAYER, kind, x, 2),
+                ],
+                open(10, 6),
+            );
             assert!(!b.reserve_structure(1, 5, 3));
             assert_eq!(b.reserve_starting_factory(1, 5, 3), allowed);
             if allowed {
@@ -1549,7 +1702,12 @@ mod tests {
                 assert!(b.reinforce_exact(u(2, SIDE_PLAYER, KIND_TANK, 5, 2), MOBILITY_LAND));
             }
             assert!(b.spawn_factory_vehicle_timed(
-                u(3, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, (39, 14), None,
+                u(3, SIDE_PLAYER, KIND_TANK, 3, 2),
+                MOBILITY_LAND,
+                1,
+                5,
+                (39, 14),
+                None,
             ));
             let mut first_step = None;
             for tick in 1..=80 {
@@ -1599,17 +1757,26 @@ mod tests {
 
     #[test]
     fn computer_product_retains_its_side_on_release() {
-        let mut b = Battle::new(12, 7, vec![
-            u(1, SIDE_ENEMY, KIND_BASE, 1, 1),
-            u(2, SIDE_PLAYER, KIND_BASE, 11, 6),
-        ], open(12, 7));
+        let mut b = Battle::new(
+            12,
+            7,
+            vec![
+                u(1, SIDE_ENEMY, KIND_BASE, 1, 1),
+                u(2, SIDE_PLAYER, KIND_BASE, 11, 6),
+            ],
+            open(12, 7),
+        );
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
         b.set_base_ai(true);
         assert!(b.reserve_structure(1, 5, 3));
         assert!(b.set_factory_apron(1));
         assert!(b.spawn_factory_vehicle(
             u(3, SIDE_ENEMY, KIND_TANK, 3, 2),
-            MOBILITY_LAND, 1, 5, 0, Some((8, 4)),
+            MOBILITY_LAND,
+            1,
+            5,
+            0,
+            Some((8, 4)),
         ));
         for _ in 0..80 {
             b.tick();
@@ -1626,15 +1793,22 @@ mod tests {
     #[test]
     fn congested_exit_clears_the_outer_rank_without_teleporting() {
         let mut blocked = vec![true; 10 * 6];
-        for x in 1..=8 { blocked[3 * 10 + x] = false; }
+        for x in 1..=8 {
+            blocked[3 * 10 + x] = false;
+        }
         blocked[2 * 10 + 2] = false;
-        let mut b = Battle::new(10, 6, vec![
-            u(1, SIDE_PLAYER, KIND_BASE, 2, 2),
-            u(2, SIDE_PLAYER, KIND_TANK, 1, 3),
-            u(3, SIDE_PLAYER, KIND_TANK, 2, 3),
-            u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
-            u(5, SIDE_PLAYER, KIND_INFANTRY, 4, 3),
-        ], blocked);
+        let mut b = Battle::new(
+            10,
+            6,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 2, 2),
+                u(2, SIDE_PLAYER, KIND_TANK, 1, 3),
+                u(3, SIDE_PLAYER, KIND_TANK, 2, 3),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(5, SIDE_PLAYER, KIND_INFANTRY, 4, 3),
+            ],
+            blocked,
+        );
         b.request_exit_clearance(1, (2, 2));
         assert!(b.order_idle(2) && b.order_idle(3) && b.order_idle(4));
         let ui = b.index_of(5).unwrap();
@@ -1651,7 +1825,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            delay, None));
+            delay,
+            None
+        ));
         assert_eq!(b.factory_delivery(1), Some((2, 0)));
         assert_eq!(b.units[b.index_of(2).unwrap()].x, 3);
 
@@ -1683,7 +1859,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         // Force a multi-tick stride after the step onto the door.
         assert!(b.configure(
             2,
@@ -1726,7 +1904,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         let start = b.cell_index(3, 2).unwrap();
         let vi = b.index_of(2).unwrap();
         let vmark = (vi as u32).saturating_add(1);
@@ -1772,7 +1952,14 @@ mod tests {
         b.agents[bi].order = Order::Idle;
 
         assert!(
-            !b.spawn_factory_vehicle(u(4, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0, None),
+            !b.spawn_factory_vehicle(
+                u(4, SIDE_PLAYER, KIND_TANK, 3, 2),
+                MOBILITY_LAND,
+                1,
+                5,
+                0,
+                None
+            ),
             "blocked door must not spawn"
         );
         let bi = b.index_of(3).unwrap();
@@ -1792,7 +1979,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
     }
 
     #[test]
@@ -1816,7 +2005,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         while b.tick.wrapping_add(1) % 6 != 0 {
             b.tick = b.tick.wrapping_add(1);
         }
@@ -1825,7 +2016,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         assert_eq!(b.agents[b.index_of(9).unwrap()].order, before);
 
         // Clear the door manually; same valid product id then succeeds.
@@ -1838,7 +2031,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
     }
 
     #[test]
@@ -1849,27 +2044,42 @@ mod tests {
             MOBILITY_FLY,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         assert!(!b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 2),
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         assert!(!b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_TANK, 9, 2),
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         assert!(b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
             MOBILITY_LAND,
             1,
             5,
-            5, None));
+            5,
+            None
+        ));
         assert!(
-            !b.spawn_factory_vehicle(u(3, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0, None),
+            !b.spawn_factory_vehicle(
+                u(3, SIDE_PLAYER, KIND_TANK, 3, 2),
+                MOBILITY_LAND,
+                1,
+                5,
+                0,
+                None
+            ),
             "second delivery on same factory"
         );
     }
@@ -1883,14 +2093,18 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
         // Outside door x+w = 6, y still inside factory band.
         assert!(b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
             MOBILITY_LAND,
             1,
             6,
-            0, None));
+            0,
+            None
+        ));
         for _ in 0..80 {
             if b.factory_delivery(1).is_none() {
                 break;
@@ -1903,7 +2117,14 @@ mod tests {
 
         let mut bad = factory_battle();
         assert!(
-            !bad.spawn_factory_vehicle(u(2, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 6, 0, None),
+            !bad.spawn_factory_vehicle(
+                u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
+                MOBILITY_LAND,
+                1,
+                6,
+                0,
+                None
+            ),
             "apron factory rejects x+w door"
         );
     }
@@ -1916,7 +2137,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            10, None));
+            10,
+            None
+        ));
         assert!(b.reinforce_as(u(3, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_FLY));
         let cell = b.cell_index(3, 2).unwrap();
         assert_ne!(b.layer_mark(cell, MOBILITY_LAND), 0);
@@ -1957,7 +2180,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            10, None));
+            10,
+            None
+        ));
         assert!(b.factory_delivery(1).is_some());
         // Vehicle death.
         let vi = b.index_of(2).unwrap();
@@ -1971,7 +2196,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            10, None));
+            10,
+            None
+        ));
         let fi = b.index_of(1).unwrap();
         b.units[fi].hp = 0;
         b.tick();
@@ -2006,7 +2233,9 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, Some((9, 1))));
+            0,
+            Some((9, 1))
+        ));
         b.move_to(&[2], 8, 4);
         assert!(matches!(
             b.agents[b.index_of(2).unwrap()].order,
@@ -2037,6 +2266,8 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0, None));
+            0,
+            None
+        ));
     }
 }

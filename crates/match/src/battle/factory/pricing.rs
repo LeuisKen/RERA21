@@ -89,9 +89,15 @@ impl PriceBook {
         } else {
             let gift = if item.kind == KIND_BUILDING {
                 rules.free_unit_of(&item.id).map_or(0, |u| u.cost)
-            } else { 0 };
+            } else {
+                0
+            };
             let base = self.adjusted(item, i64::from(item.cost.saturating_sub(gift)));
-            if player { base * i64::from(rules.general.refund_percent_1000) / 1000 } else { base }
+            if player {
+                base * i64::from(rules.general.refund_percent_1000) / 1000
+            } else {
+                base
+            }
         };
         value.clamp(0, i64::from(u32::MAX)) as u32
     }
@@ -134,9 +140,21 @@ mod tests {
     #[test]
     fn mobile_return_distinguishes_explicit_value_plant_and_player_rates() {
         let mut sections = Sections::new();
-        sections.insert("VehicleTypes".into(), vec![("0".into(), "A".into()), ("1".into(), "B".into())]);
-        sections.insert("General".into(), vec![("RefundPercent".into(), "50%".into())]);
-        sections.insert("A".into(), vec![("Cost".into(), "700".into()), ("Soylent".into(), "700".into())]);
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![("0".into(), "A".into()), ("1".into(), "B".into())],
+        );
+        sections.insert(
+            "General".into(),
+            vec![("RefundPercent".into(), "50%".into())],
+        );
+        sections.insert(
+            "A".into(),
+            vec![
+                ("Cost".into(), "700".into()),
+                ("Soylent".into(), "700".into()),
+            ],
+        );
         sections.insert("B".into(), vec![("Cost".into(), "700".into())]);
         let rules = Rules::new(&sections);
         let mut book = PriceBook::default();
@@ -144,7 +162,10 @@ mod tests {
         book.plants.units_1000 = 800;
         for player in [true, false] {
             assert_eq!(book.refund(&rules, rules.get("A").unwrap(), player), 630);
-            assert_eq!(book.refund(&rules, rules.get("B").unwrap(), player), if player { 252 } else { 504 });
+            assert_eq!(
+                book.refund(&rules, rules.get("B").unwrap(), player),
+                if player { 252 } else { 504 }
+            );
         }
     }
 

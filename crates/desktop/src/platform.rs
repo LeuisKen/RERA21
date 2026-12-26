@@ -17,8 +17,8 @@ use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::canvas::Canvas;
-use crate::config::Config;
 use crate::commands::Chord;
+use crate::config::Config;
 use crate::game::Game;
 use crate::menu::font::Overlay;
 use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
@@ -250,8 +250,13 @@ enum ScriptKind {
 }
 
 fn fixed_capture(offscreen: bool, script: &[ScriptEvent]) -> Result<bool, String> {
-    let fixed = script.iter().any(|e| matches!(e.kind, ScriptKind::FixedStep));
-    if script.iter().any(|e| matches!(e.kind, ScriptKind::Realtime)) {
+    let fixed = script
+        .iter()
+        .any(|e| matches!(e.kind, ScriptKind::FixedStep));
+    if script
+        .iter()
+        .any(|e| matches!(e.kind, ScriptKind::Realtime))
+    {
         if fixed {
             return Err("realtime and fixed-step are mutually exclusive".into());
         }
@@ -282,9 +287,16 @@ impl App {
         }
         if self.offscreen.is_some() {
             for (frame, (elapsed, tick)) in self.submissions.iter().enumerate() {
-                println!("submission frame={frame} elapsed_ns={} tick={tick}", elapsed.as_nanos());
+                println!(
+                    "submission frame={frame} elapsed_ns={} tick={tick}",
+                    elapsed.as_nanos()
+                );
             }
-            println!("offscreen frames={} tick={}", self.presented, self.game.tick());
+            println!(
+                "offscreen frames={} tick={}",
+                self.presented,
+                self.game.tick()
+            );
             return;
         }
         if !self.move_submit_ms.is_empty() {
@@ -299,16 +311,20 @@ impl App {
         let tail = self.frame_ms.len() * 3 / 4;
         println!(
             "pacing p95_present_ms={:.3} p95_event_gap_ms={:.3} tail_p95_present_ms={:.3} tail_p95_event_gap_ms={:.3}",
-            percentile_ms(&self.present_ms, 0.95), percentile_ms(&self.event_gap_ms, 0.95),
+            percentile_ms(&self.present_ms, 0.95),
+            percentile_ms(&self.event_gap_ms, 0.95),
             percentile_ms(&self.present_ms[tail..], 0.95),
             percentile_ms(&self.event_gap_ms[tail..], 0.95),
         );
         println!(
             "profile p95_sim_ms={:.3} p95_draw_ms={:.3} tail_p95_ms={:.3} tail_p95_sim_ms={:.3} tail_p95_draw_ms={:.3} p99_ms={:.3} over50={}",
-            percentile_ms(&self.sim_ms, 0.95), percentile_ms(&self.draw_ms, 0.95),
+            percentile_ms(&self.sim_ms, 0.95),
+            percentile_ms(&self.draw_ms, 0.95),
             percentile_ms(&self.frame_ms[tail..], 0.95),
-            percentile_ms(&self.sim_ms[tail..], 0.95), percentile_ms(&self.draw_ms[tail..], 0.95),
-            percentile_ms(&self.frame_ms, 0.99), self.frame_ms.iter().filter(|&&v| v > 50.0).count()
+            percentile_ms(&self.sim_ms[tail..], 0.95),
+            percentile_ms(&self.draw_ms[tail..], 0.95),
+            percentile_ms(&self.frame_ms, 0.99),
+            self.frame_ms.iter().filter(|&&v| v > 50.0).count()
         );
         print_run_report(
             self.presented,
@@ -325,7 +341,9 @@ impl App {
     }
 
     fn live_input(&self) -> bool {
-        self.script.is_empty() && !self.showing_title() && self.visibility.accepts_input(self.focused)
+        self.script.is_empty()
+            && !self.showing_title()
+            && self.visibility.accepts_input(self.focused)
     }
 
     fn set_focus(&mut self, focused: bool) {
@@ -342,7 +360,9 @@ impl App {
         let now = Instant::now();
         let was_drawable = self.visibility.drawable();
         let measuring = self.measuring();
-        let resumed = self.visibility.update(self.surface_w, self.surface_h, measuring, now);
+        let resumed = self
+            .visibility
+            .update(self.surface_w, self.surface_h, measuring, now);
         let available = self.visibility.host_available();
         let changed = self.game.set_host_available(available);
         if !self.game.running() {
@@ -455,7 +475,9 @@ impl App {
                     self.game.key(&key);
                 }
                 ScriptKind::HeldKey(key, down) => {
-                    if let Some(chord)=Chord::script(&key){self.game.key_event(chord,down);}
+                    if let Some(chord) = Chord::script(&key) {
+                        self.game.key_event(chord, down);
+                    }
                 }
                 ScriptKind::Resize(size) => {
                     self.measure_size = size;
@@ -464,7 +486,11 @@ impl App {
                             *overlay = Overlay::new(w.max(1), h.max(1));
                             self.resize_surface(size);
                         }
-                    } else if let Some(actual) = self.window.as_ref().and_then(|w| w.request_inner_size(size)) {
+                    } else if let Some(actual) = self
+                        .window
+                        .as_ref()
+                        .and_then(|w| w.request_inner_size(size))
+                    {
                         self.resize_surface(actual);
                     }
                 }
@@ -515,7 +541,14 @@ impl App {
         // A wake can straddle the next step. When the surface already has
         // this tick, poll the clock again before presenting a timed frame.
         let paired = next_step.is_some() && self.game.presentation_period(PAINT_PERIOD).is_some();
-        let draw = presentation_due(end, self.next_paint, urgent, paired, self.shown_tick, self.game.tick());
+        let draw = presentation_due(
+            end,
+            self.next_paint,
+            urgent,
+            paired,
+            self.shown_tick,
+            self.game.tick(),
+        );
         (draw, flow)
     }
 
@@ -590,7 +623,8 @@ impl App {
         if self.fixed_step {
             // Fixed captures use the same elapsed time on either surface.
             // Do not count PNG encoding, scheduling delays or simulation ticks.
-            self.game.set_capture_time(self.started + PAINT_PERIOD * self.presented);
+            self.game
+                .set_capture_time(self.started + PAINT_PERIOD * self.presented);
         }
         let wall_ms = if self.offscreen.is_some() && self.fixed_step {
             PAINT_PERIOD.as_secs_f64() * 1000.0
@@ -605,13 +639,16 @@ impl App {
         if self.visibility.drawable() {
             self.apply_script_for_frame();
         }
-        if self.measuring() && self.presented < 8
-            && (self.surface_w, self.surface_h) != (self.measure_size.width, self.measure_size.height)
+        if self.measuring()
+            && self.presented < 8
+            && (self.surface_w, self.surface_h)
+                != (self.measure_size.width, self.measure_size.height)
         {
             // Initial screen migration can deliver a stale resize after a
             // scale change. Request physical pixels and verify the real result.
             if let Some(window) = self.window.as_ref() {
-                let actual = window.request_inner_size(self.measure_size)
+                let actual = window
+                    .request_inner_size(self.measure_size)
                     .unwrap_or_else(|| window.inner_size());
                 self.resize_surface(actual);
             }
@@ -631,9 +668,13 @@ impl App {
         }
         self.game.timing_ms.1 += between_views.as_secs_f64() * 1000.0;
         let pos = if self.script.is_empty() {
-            self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
-        } else { self.pointer_logical };
-        let painted=pos.is_some_and(|p|self.game.draw_pointer(&mut self.canvas,p,wall_ms));
+            self.cursor_physical
+                .filter(|_| self.focused)
+                .and_then(|(x, y)| logical(self.surface_w, self.surface_h, x, y))
+        } else {
+            self.pointer_logical
+        };
+        let painted = pos.is_some_and(|p| self.game.draw_pointer(&mut self.canvas, p, wall_ms));
         self.set_cursor_hidden(painted && self.live_input());
 
         let submitting = Instant::now();
@@ -652,7 +693,8 @@ impl App {
         }
         if let Some(overlay) = self.offscreen.as_mut() {
             if !self.fixed_step {
-                self.submissions.push((submitting.duration_since(self.started), self.game.tick()));
+                self.submissions
+                    .push((submitting.duration_since(self.started), self.game.tick()));
             }
             overlay.update(&self.canvas.labels);
         } else if let Some(presenter) = self.presenter.as_mut() {
@@ -664,7 +706,9 @@ impl App {
         let submitted = submit.map(|_| Instant::now());
         self.game.presented();
         if std::mem::take(&mut self.game.capture_requested) {
-            if let Err(e)=self.save_screenshot(){eprintln!("Screenshot: {e}");}
+            if let Err(e) = self.save_screenshot() {
+                eprintln!("Screenshot: {e}");
+            }
         }
         // Optional mid-run PNG: same canvas as this present, never the final path.
         self.write_capture_if_needed()?;
@@ -679,7 +723,8 @@ impl App {
                 } else if let Some(end) = submitted {
                     // A later input can already be queued when this order first appears.
                     self.game.drain_move_inputs(|release| {
-                        self.move_submit_ms.push(end.duration_since(release).as_secs_f64() * 1000.0);
+                        self.move_submit_ms
+                            .push(end.duration_since(release).as_secs_f64() * 1000.0);
                     });
                 }
             }
@@ -689,7 +734,8 @@ impl App {
                 self.sim_elapsed += start.elapsed();
             }
         }
-        let post_ms = (between_paints + std::mem::take(&mut self.sim_elapsed)).as_secs_f64() * 1000.0;
+        let post_ms =
+            (between_paints + std::mem::take(&mut self.sim_elapsed)).as_secs_f64() * 1000.0;
         self.game.timing_ms.0 = post_ms + during_paint.as_secs_f64() * 1000.0;
 
         // Include all simulation work in the CPU budget, excluding PNG
@@ -700,14 +746,20 @@ impl App {
             if total_ms >= 50.0 {
                 println!(
                     "slow_frame={} tick={} total_ms={total_ms:.3} input_ms={:.3} sim_ms={:.3} draw_ms={:.3} present_ms={:.3}",
-                    self.presented, self.game.tick(), ms(input_done.duration_since(now)),
-                    self.game.timing_ms.0, self.game.timing_ms.1, ms(end.duration_since(submit))
+                    self.presented,
+                    self.game.tick(),
+                    ms(input_done.duration_since(now)),
+                    self.game.timing_ms.0,
+                    self.game.timing_ms.1,
+                    ms(end.duration_since(submit))
                 );
             }
             // Measure only scripted runs. The gap includes event dispatch and
             // waiting for another redraw, excluding the previous frame's work.
             let gap = self.work_ended.map_or(0.0, |t| {
-                ms(now.duration_since(t).saturating_sub(between_paints + between_views))
+                ms(now
+                    .duration_since(t)
+                    .saturating_sub(between_paints + between_views))
             });
             self.present_ms.push(ms(end.duration_since(submit)));
             self.event_gap_ms.push(gap);
@@ -751,7 +803,14 @@ impl App {
         match logical(self.surface_w, self.surface_h, x, y) {
             Some((lx, ly)) => {
                 self.pointer_logical = Some((lx, ly));
-                self.game.pointer_with_alt("move", lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
+                self.game.pointer_with_alt(
+                    "move",
+                    lx,
+                    ly,
+                    self.shift(),
+                    self.ctrl(),
+                    self.modifiers.alt_key(),
+                );
             }
             None => self.leave_canvas(),
         }
@@ -770,7 +829,14 @@ impl App {
                 if let Some((lx, ly)) = logical_pos {
                     self.pointer_logical = Some((lx, ly));
                     self.dragging = true;
-                    self.game.pointer_with_alt("down", lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
+                    self.game.pointer_with_alt(
+                        "down",
+                        lx,
+                        ly,
+                        self.shift(),
+                        self.ctrl(),
+                        self.modifiers.alt_key(),
+                    );
                 }
             }
             (MouseButton::Left, ElementState::Released) => {
@@ -781,7 +847,14 @@ impl App {
                     Some((lx, ly)) => {
                         self.pointer_logical = Some((lx, ly));
                         self.dragging = false;
-                        self.game.pointer_with_alt("up", lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
+                        self.game.pointer_with_alt(
+                            "up",
+                            lx,
+                            ly,
+                            self.shift(),
+                            self.ctrl(),
+                            self.modifiers.alt_key(),
+                        );
                     }
                     None => {
                         // Release outside content: cancel instead of committing.
@@ -792,8 +865,19 @@ impl App {
             (MouseButton::Right, edge) => {
                 if let Some((lx, ly)) = logical_pos {
                     self.pointer_logical = Some((lx, ly));
-                    let action = if edge == ElementState::Pressed { "rightdown" } else { "rightup" };
-                    self.game.pointer_with_alt(action, lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
+                    let action = if edge == ElementState::Pressed {
+                        "rightdown"
+                    } else {
+                        "rightup"
+                    };
+                    self.game.pointer_with_alt(
+                        action,
+                        lx,
+                        ly,
+                        self.shift(),
+                        self.ctrl(),
+                        self.modifiers.alt_key(),
+                    );
                 } else if edge == ElementState::Released {
                     self.leave_canvas();
                 }
@@ -818,7 +902,10 @@ impl App {
         }
         if event.state == ElementState::Pressed && self.game.text_input_area().is_some() {
             if self.modifiers.super_key() || self.modifiers.control_key() {
-                if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::KeyA)) {
+                if matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(winit::keyboard::KeyCode::KeyA)
+                ) {
                     self.game.select_all_text();
                 } else if matches!(
                     event.physical_key,
@@ -837,13 +924,19 @@ impl App {
                 return;
             }
         }
-        if event.repeat {return;}
-        let PhysicalKey::Code(code)=event.physical_key else {return};
-        let down=event.state==ElementState::Pressed;
-        if self.game.in_shell(){
-            if down {self.game.key(&format!("{code:?}"));}
-        } else if let Some(chord)=Chord::physical(code,self.modifiers){
-            self.game.key_event(chord,down);
+        if event.repeat {
+            return;
+        }
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        let down = event.state == ElementState::Pressed;
+        if self.game.in_shell() {
+            if down {
+                self.game.key(&format!("{code:?}"));
+            }
+        } else if let Some(chord) = Chord::physical(code, self.modifiers) {
+            self.game.key_event(chord, down);
         }
     }
 
@@ -858,15 +951,17 @@ impl App {
         }
     }
 
-    fn save_screenshot(&self)->Result<(),String>{
+    fn save_screenshot(&self) -> Result<(), String> {
         let frame;
-        let canvas=if let Some(overlay)=&self.offscreen{
-            frame=overlay.capture(&self.canvas);
+        let canvas = if let Some(overlay) = &self.offscreen {
+            frame = overlay.capture(&self.canvas);
             &frame
-        }else if let Some(presenter)=&self.presenter{
-            frame=presenter.capture(&self.canvas);
+        } else if let Some(presenter) = &self.presenter {
+            frame = presenter.capture(&self.canvas);
             &frame
-        }else{&self.canvas};
+        } else {
+            &self.canvas
+        };
         crate::commands::save_screenshot(canvas)
     }
 
@@ -995,7 +1090,8 @@ impl ApplicationHandler for App {
             return;
         }
 
-        if self.showing_title() && self.visibility.accepts_input(self.focused)
+        if self.showing_title()
+            && self.visibility.accepts_input(self.focused)
             && self.title.dismiss(&event)
         {
             if let Some(window) = &self.window {
@@ -1012,13 +1108,19 @@ impl ApplicationHandler for App {
                 self.finished = true;
                 event_loop.exit();
             }
-            WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } if self.measuring() => {
+            WindowEvent::ScaleFactorChanged {
+                mut inner_size_writer,
+                ..
+            } if self.measuring() => {
                 let _ = inner_size_writer.request_inner_size(self.measure_size);
             }
             WindowEvent::Resized(size) => {
                 self.resize_surface(size);
                 if self.measuring() {
-                    println!("resized frame={} surface={}x{}", self.presented, size.width, size.height);
+                    println!(
+                        "resized frame={} surface={}x{}",
+                        self.presented, size.width, size.height
+                    );
                 }
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
@@ -1031,7 +1133,8 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => self.set_focus(focused),
             WindowEvent::ModifiersChanged(modifiers) if self.live_input() => {
                 self.modifiers = modifiers.state();
-                self.game.pointer_modifiers(self.shift(), self.ctrl(), self.modifiers.alt_key());
+                self.game
+                    .pointer_modifiers(self.shift(), self.ctrl(), self.modifiers.alt_key());
             }
             WindowEvent::CursorMoved { position, .. } => {
                 // When locked the OS reports the stationary anchor. Only relative
@@ -1100,7 +1203,9 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "macos")]
         self.sync_mouse();
         let edit_now = self.game.text_input_area();
-        if edit_now != editing && let Some(window) = &self.window {
+        if edit_now != editing
+            && let Some(window) = &self.window
+        {
             window.set_ime_allowed(edit_now.is_some());
             if let Some((left, top, width, height)) = edit_now
                 && let Some((x, y, w, h)) = crate::present::fit(self.surface_w, self.surface_h)
@@ -1159,7 +1264,12 @@ fn timer_wake(now: Instant, deadline: Instant, playing: bool) -> Instant {
 }
 
 fn presentation_due(
-    end: Instant, deadline: Instant, urgent: bool, paired: bool, shown: u32, tick: u32,
+    end: Instant,
+    deadline: Instant,
+    urgent: bool,
+    paired: bool,
+    shown: u32,
+    tick: u32,
 ) -> bool {
     urgent || (end >= deadline && (!paired || tick != shown))
 }
@@ -1288,7 +1398,8 @@ fn plan_capture_frames(
     if !has_frames || !has_snapshot {
         return HashSet::new();
     }
-    script.iter()
+    script
+        .iter()
         .filter_map(|event| matches!(event.kind, ScriptKind::Capture).then_some(event.frame))
         .collect()
 }
@@ -1363,13 +1474,19 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
             if frame != 0 || parts.next().is_some() {
                 return Err("realtime is a frame-zero directive without arguments".into());
             }
-            Ok(ScriptEvent { frame, kind: ScriptKind::Realtime })
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Realtime,
+            })
         }
         "fixed-step" => {
             if frame != 0 || parts.next().is_some() {
                 return Err("fixed-step is a frame-zero directive without arguments".into());
             }
-            Ok(ScriptEvent { frame, kind: ScriptKind::FixedStep })
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::FixedStep,
+            })
         }
         "report" => {
             if parts.next().is_some() {
@@ -1406,26 +1523,39 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
         }
         "resize" => {
             let dimension = |value: Option<&str>| {
-                value.and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0)
+                value
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|n| *n > 0)
                     .ok_or_else(|| "resize requires positive physical width and height".to_owned())
             };
             let size = PhysicalSize::new(dimension(parts.next())?, dimension(parts.next())?);
             if parts.next().is_some() {
                 return Err("resize takes only width and height".into());
             }
-            Ok(ScriptEvent { frame, kind: ScriptKind::Resize(size) })
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Resize(size),
+            })
         }
         "hold" | "release" => {
             let key = parts.next().ok_or_else(|| "expected key".to_string())?;
             if Chord::script(key).is_none() || parts.next().is_some() {
                 return Err("expected one key".into());
             }
-            Ok(ScriptEvent { frame, kind: ScriptKind::HeldKey(key.to_owned(), action == "hold") })
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::HeldKey(key.to_owned(), action == "hold"),
+            })
         }
         "text" => {
             let value = line[frame_tok.len()..].trim_start()[action.len()..].trim();
-            if value.is_empty() { return Err("text requires a value".into()); }
-            Ok(ScriptEvent { frame, kind: ScriptKind::Text(value.to_owned()) })
+            if value.is_empty() {
+                return Err("text requires a value".into());
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Text(value.to_owned()),
+            })
         }
         "key" => {
             let key = parts
@@ -1448,7 +1578,10 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                 (Some("down"), None) => false,
                 _ => return Err("expected wheel up or down".into()),
             };
-            Ok(ScriptEvent { frame, kind: ScriptKind::Wheel(up) })
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Wheel(up),
+            })
         }
         "move" | "down" | "up" | "right" | "rightdown" | "rightup" => {
             let x_tok = parts.next().ok_or_else(|| format!("{action} requires x"))?;
@@ -1509,7 +1642,10 @@ mod tests {
 
     #[test]
     fn measurements_allow_occlusion_but_require_a_surface() {
-        let mut visibility = Visibility { occluded: true, ..Visibility::default() };
+        let mut visibility = Visibility {
+            occluded: true,
+            ..Visibility::default()
+        };
         let now = Instant::now();
         visibility.update(800, 600, true, now);
         assert!(visibility.drawable());
@@ -1620,7 +1756,12 @@ mod tests {
     fn resize_script_uses_physical_pixels() {
         let step = parse_script_line("15 resize 1294 962").unwrap();
         assert_eq!(step.kind, ScriptKind::Resize(PhysicalSize::new(1294, 962)));
-        for bad in ["0 resize 0 962", "1 resize -1 2", "2 resize 4", "3 resize 4 5 6"] {
+        for bad in [
+            "0 resize 0 962",
+            "1 resize -1 2",
+            "2 resize 4",
+            "3 resize 4 5 6",
+        ] {
             assert!(parse_script_line(bad).is_err());
         }
     }
@@ -1682,8 +1823,10 @@ mod tests {
         assert!(parse_script("0 key KeyD extra").is_err());
         assert!(parse_script("0 report now").is_err());
         assert!(parse_script("0 move 1 2 invalid").is_err());
-        assert!(matches!(parse_script("0 move 1 2 alt").unwrap()[0].kind,
-            ScriptKind::Pointer { alt: true, .. }));
+        assert!(matches!(
+            parse_script("0 move 1 2 alt").unwrap()[0].kind,
+            ScriptKind::Pointer { alt: true, .. }
+        ));
     }
 
     #[test]
@@ -1706,7 +1849,10 @@ mod tests {
         assert!(parse_script("0 capture-effect BURST 0 file.png").is_err());
         assert!(plan_capture_frames(&script, true, true).is_empty());
         for frame in 0..32 {
-            script.push(ScriptEvent { frame, kind: ScriptKind::Capture });
+            script.push(ScriptEvent {
+                frame,
+                kind: ScriptKind::Capture,
+            });
         }
         assert_eq!(plan_capture_frames(&script, true, true).len(), 32);
         assert!(plan_capture_frames(&script, false, true).is_empty());
@@ -1783,7 +1929,10 @@ mod tests {
 
     #[test]
     fn hidden_battle_keeps_frames_except_while_suspended_or_zero_sized() {
-        let mut v = Visibility { occluded: true, ..Visibility::default() };
+        let mut v = Visibility {
+            occluded: true,
+            ..Visibility::default()
+        };
         let now = Instant::now();
         assert_eq!(v.update(800, 600, false, now), None);
         assert!(!v.drawable() && !v.accepts_input(true));
@@ -1807,10 +1956,16 @@ mod tests {
     #[test]
     fn physical_and_script_chords_preserve_modifiers() {
         use winit::keyboard::KeyCode;
-        let both=ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(Chord::physical(KeyCode::KeyT,both),Chord::script("Ctrl+Shift+KeyT"));
-        assert_ne!(Chord::physical(KeyCode::KeyT,both),Chord::script("KeyT"));
-        assert_eq!(Chord::physical(KeyCode::Digit3,ModifiersState::ALT),Chord::script("Alt+Digit3"));
+        let both = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            Chord::physical(KeyCode::KeyT, both),
+            Chord::script("Ctrl+Shift+KeyT")
+        );
+        assert_ne!(Chord::physical(KeyCode::KeyT, both), Chord::script("KeyT"));
+        assert_eq!(
+            Chord::physical(KeyCode::Digit3, ModifiersState::ALT),
+            Chord::script("Alt+Digit3")
+        );
         let script = parse_script("0 key Ctrl+Digit1\n1 key Shift+Digit9\n2 key Digit0\n").unwrap();
         assert!(matches!(&script[0].kind, ScriptKind::Key(k) if k == "Ctrl+Digit1"));
         assert!(matches!(&script[1].kind, ScriptKind::Key(k) if k == "Shift+Digit9"));
@@ -1819,12 +1974,20 @@ mod tests {
 
     #[test]
     fn wheel_moves_the_sidebar_and_allows_both_right_button_edges() {
-        let script = parse_script("0 rightdown 300 400\n1 move 350 400\n2 rightup 350 400\n3 wheel down").unwrap();
+        let script =
+            parse_script("0 rightdown 300 400\n1 move 350 400\n2 rightup 350 400\n3 wheel down")
+                .unwrap();
         assert!(matches!(script[3].kind, ScriptKind::Wheel(false)));
         assert!(parse_script("4 wheel down up").is_err());
         assert!(parse_script("4 wheel left").is_err());
-        assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(0.0, 1.0)), Some(true));
-        assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(0.0, -1.0)), Some(false));
+        assert_eq!(
+            wheel_direction(MouseScrollDelta::LineDelta(0.0, 1.0)),
+            Some(true)
+        );
+        assert_eq!(
+            wheel_direction(MouseScrollDelta::LineDelta(0.0, -1.0)),
+            Some(false)
+        );
         assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
         let pixels = |y| MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, y));
         assert_eq!(wheel_direction(pixels(12.0)), Some(true));

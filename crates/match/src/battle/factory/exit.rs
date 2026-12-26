@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use super::naval::{is_shipyard, needs_shipyard};
 use super::{
-    Battle, KIND_BUILDING, KIND_VEHICLE, Rules, Techno, Unit, UnitMeta,
-    advance_next_id, configure_techno, live_foundation,
+    Battle, KIND_BUILDING, KIND_VEHICLE, Rules, Techno, Unit, UnitMeta, advance_next_id,
+    configure_techno, live_foundation,
 };
 use crate::rules::FactoryLane;
 
@@ -19,7 +19,8 @@ pub(in crate::battle) fn register_starting_aprons(
     // Registration updates occupancy but never adds or removes units.
     for i in 0..b.units().len() {
         let u = b.units()[i];
-        if u.hp > 0 && u.kind == KIND_BUILDING
+        if u.hp > 0
+            && u.kind == KIND_BUILDING
             && let Some(building) = super::super::techno_for(meta, rules, u.id)
         {
             super::super::construction::register_access(b, u.id, rules, building);
@@ -125,8 +126,10 @@ pub(in crate::battle) fn spawn_via_war_factory(
             // A mobile depot's crew manager takes over at the door. The
             // factory waypoint is for ordinary products, not a harvest order.
             let rally = rallies.and_then(|book| book.assigned(id)).filter(|_| {
-                vertical || product.deploys_into.is_empty()
-                    || !rules.abilities(product.index)
+                vertical
+                    || product.deploys_into.is_empty()
+                    || !rules
+                        .abilities(product.index)
                         .is_some_and(|a| !a.enslaves.is_empty() && a.slaves_number > 0)
             });
             let admitted = if vertical {

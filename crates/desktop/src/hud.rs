@@ -2,41 +2,43 @@
 
 mod cameo;
 pub(crate) use cameo::new_construction_options;
-mod counter;
 mod clocks;
+mod counter;
 mod indicators;
 mod notices;
 mod panel;
 pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
-mod transmission;
 mod radar_events;
 mod saved;
+mod transmission;
 pub(crate) use saved::SavedSidebar;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use cameo::{
+    CameoRulesMeta, CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
     build_cameo_title, cameo_clock_frame, cameo_queue_overlay, cameo_status_word,
     clamp_cameo_page_offset, ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp,
-    normalize_type_id, quantity_label_offset,
-    reconcile_catalog_items, resolve_cameo_shp_name, status_label_offset,
-    same_type_id, show_cameo_quantity, sort_key_for_card, support_cameo_title, support_display_name, CameoRulesMeta,
-    CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
+    normalize_type_id, quantity_label_offset, reconcile_catalog_items, resolve_cameo_shp_name,
+    same_type_id, show_cameo_quantity, sort_key_for_card, status_label_offset, support_cameo_title,
+    support_display_name,
 };
-use indicators::{power_title, PowerMeter, RadarCover};
+use indicators::{PowerMeter, RadarCover, power_title};
 pub(crate) use radar::camera_over;
 use radar::{RadarScreen, RadarSources, VisionSnap};
 use radar_events::{CUE_RADAR_EVENT, RadarEventState};
 
 use rera21_assets::ini::Ini;
-use rera21_assets::pal::{parse_csf, Palette};
+use rera21_assets::pal::{Palette, parse_csf};
 use rera21_assets::shp::Shp;
-use rera21_match::battle::support::SupportView;
-use rera21_match::battle::{BattleResponse, BridgeRepairCue, Card, Current, Power, QueueView, Request};
 #[cfg(test)]
 use rera21_match::battle::UnitDto;
+use rera21_match::battle::support::SupportView;
+use rera21_match::battle::{
+    BattleResponse, BridgeRepairCue, Card, Current, Power, QueueView, Request,
+};
 use rera21_match::mission::MissionStatus;
 
 use crate::canvas::{Canvas, Image};
@@ -315,7 +317,11 @@ fn sheet_spans(img: &Image) -> Option<Box<[SheetSpan]>> {
                     if runs.len() >= img.pixels.len() / std::mem::size_of::<SheetSpan>() {
                         return None;
                     }
-                    runs.push(SheetSpan { row: y as u16, x: start as u16, len: (x - start) as u16 });
+                    runs.push(SheetSpan {
+                        row: y as u16,
+                        x: start as u16,
+                        len: (x - start) as u16,
+                    });
                 }
                 _ => return None,
             }
@@ -327,10 +333,14 @@ fn sheet_spans(img: &Image) -> Option<Box<[SheetSpan]>> {
 impl ShpArt {
     fn blit(&self, c: &mut Canvas, frame: usize, x: i32, y: i32) {
         let index = if frame < self.frames.len() { frame } else { 0 };
-        let Some(img) = self.frames.get(index) else { return };
+        let Some(img) = self.frames.get(index) else {
+            return;
+        };
         if let Some(Some(spans)) = self.copies.get(index)
-            && x >= 0 && y >= 0
-            && x as usize + img.w <= c.w && y as usize + img.h <= c.h
+            && x >= 0
+            && y >= 0
+            && x as usize + img.w <= c.w
+            && y as usize + img.h <= c.h
         {
             let dst = y as usize * c.w + x as usize;
             for span in spans {
@@ -422,7 +432,18 @@ impl Hud {
         land: &Terrain,
         cam: (i32, i32),
     ) {
-        let _ = self.draw_battle(c, lib, state, input, speed, land, cam, None, SidebarReadout::Funds, None);
+        let _ = self.draw_battle(
+            c,
+            lib,
+            state,
+            input,
+            speed,
+            land,
+            cam,
+            None,
+            SidebarReadout::Funds,
+            None,
+        );
     }
 
     /// Draw the sidebar and report a new radar opening (true) or closing (false).
@@ -445,7 +466,13 @@ impl Hud {
         self.hits.clear();
         self.catalog_grid = None;
         if self.menu {
-            self.draw_panel(c, lib, input.hover, speed, owners.map(|(session, _)| session));
+            self.draw_panel(
+                c,
+                lib,
+                input.hover,
+                speed,
+                owners.map(|(session, _)| session),
+            );
             return None;
         }
 
@@ -502,10 +529,15 @@ impl Hud {
             .as_ref()
             .map(|a| &a.rules_ini)
             .unwrap_or(&empty_rules);
-        let available = !mission_offline && self.radar_signal
-            .unwrap_or_else(|| self.radar_sources.online(units, power, rules));
+        let available = !mission_offline
+            && self
+                .radar_signal
+                .unwrap_or_else(|| self.radar_sources.online(units, power, rules));
         let frames = self.sheet(radar_name).map_or(0, |art| art.frames.len());
-        let radar_change = self.radar_cover.update(available, frames, now).then_some(available);
+        let radar_change = self
+            .radar_cover
+            .update(available, frames, now)
+            .then_some(available);
         let radar_live = self.radar_cover.live();
         self.blit_sheet(c, radar_name, self.radar_cover.frame, sx, radar_y);
 
@@ -611,14 +643,7 @@ impl Hud {
             top_band_h,
         );
         let pause_box = clip_hit_to_band(
-            visible_sheet_hit(
-                self.sheet("optbtn.shp"),
-                0,
-                opt_x,
-                diplo_y,
-                opt_w,
-                opt_h,
-            ),
+            visible_sheet_hit(self.sheet("optbtn.shp"), 0, opt_x, diplo_y, opt_w, opt_h),
             sx,
             top_band_y,
             SIDEBAR_W,
@@ -701,12 +726,22 @@ impl Hud {
         let card_oy = first_repeater_y + SIDEBAR_CARD_Y;
         let (cw, ch) = self.cameo_cell_size();
         let grid = CatalogGrid {
-            first: self.hits.len(), slots, origin: (card_ox, card_oy), size: (cw, ch),
-            tab: self.active_tab, page: self.page_offset,
+            first: self.hits.len(),
+            slots,
+            origin: (card_ox, card_oy),
+            size: (cw, ch),
+            tab: self.active_tab,
+            page: self.page_offset,
         };
         self.layout_catalog(
-            Some((c, lib)), grid, catalog, queues.as_deref(),
-            current.as_deref(), support_list, *tick, owners.map(|(session, _)| session),
+            Some((c, lib)),
+            grid,
+            catalog,
+            queues.as_deref(),
+            current.as_deref(),
+            support_list,
+            *tick,
+            owners.map(|(session, _)| session),
         );
 
         let can_page = has_catalog || (has_support && self.active_tab == TAB_DEFENSE);
@@ -783,19 +818,26 @@ impl Hud {
         // Hover outline always; tip text waits real-time delay / auto-hide.
         // Geometry only here — identity / title resolved inside update without
         // per-frame format, normalize, or title clone unless they actually change.
-        let tip_geom = self.hit_at(input.hover.0, input.hover.1)
-            .filter(|_| input.drag.is_none()).and_then(|h| {
-            if h.catch_all || h.title.is_empty() {
-                None
-            } else {
-                let edge = match h.kind {
-                    HitKind::Build { .. } | HitKind::Support { .. } => Some(sidebar_ink(self.side)),
-                    HitKind::Consume | HitKind::Radar | HitKind::Briefing | HitKind::Options => None,
-                    _ => Some(COLOR_HOVER),
-                };
-                Some((h.x, h.y, h.w, h.h, edge))
-            }
-        });
+        let tip_geom = self
+            .hit_at(input.hover.0, input.hover.1)
+            .filter(|_| input.drag.is_none())
+            .and_then(|h| {
+                if h.catch_all || h.title.is_empty() {
+                    None
+                } else {
+                    let edge = match h.kind {
+                        HitKind::Build { .. } | HitKind::Support { .. } => {
+                            Some(sidebar_ink(self.side))
+                        }
+                        HitKind::Consume
+                        | HitKind::Radar
+                        | HitKind::Briefing
+                        | HitKind::Options => None,
+                        _ => Some(COLOR_HOVER),
+                    };
+                    Some((h.x, h.y, h.w, h.h, edge))
+                }
+            });
         // The hover rim sits above the clock but below the status and count plates.
         if let Some((x, y, w, h, Some(ink))) = tip_geom {
             c.outline(x, y, w, h, ink);
@@ -805,7 +847,9 @@ impl Hud {
             if self.panel.tooltips {
                 self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
             }
-        } else if self.panel.tooltips && !self.menu && !self.paused
+        } else if self.panel.tooltips
+            && !self.menu
+            && !self.paused
             && let Some(id) = hovered
             && let Ok(i) = units.binary_search_by_key(&id, |u| u.id)
             && units[i].hp > 0
@@ -850,10 +894,12 @@ impl Hud {
     }
 
     pub(crate) fn still_over_control(&self, press: &PressedControl, x: i32, y: i32) -> bool {
-        self.menu == press.menu && self.hit_at(x, y).is_some_and(|hit| {
-            !hit.catch_all && std::mem::discriminant(&hit.kind) == press.kind
-                && tip_hover_matches(&press.identity, hit)
-        })
+        self.menu == press.menu
+            && self.hit_at(x, y).is_some_and(|hit| {
+                !hit.catch_all
+                    && std::mem::discriminant(&hit.kind) == press.kind
+                    && tip_hover_matches(&press.identity, hit)
+            })
     }
 
     pub(crate) fn take_target_prompt(&mut self) -> bool {
@@ -902,7 +948,13 @@ impl Hud {
         state: &'a BattleResponse,
         type_id: &str,
     ) -> Option<(&'a Card, cameo::CameoQueueOverlay<'a>)> {
-        let BattleResponse::State { catalog, queues, current, .. } = state else {
+        let BattleResponse::State {
+            catalog,
+            queues,
+            current,
+            ..
+        } = state
+        else {
             return None;
         };
         let card = catalog.iter().find(|c| same_type_id(&c.type_id, type_id))?;
@@ -963,28 +1015,44 @@ impl Hud {
         if shift {
             Some(Request::CancelAllBuild { type_id })
         } else {
-            Some(Request::CancelBuild { type_id: Some(type_id) })
+            Some(Request::CancelBuild {
+                type_id: Some(type_id),
+            })
         }
     }
 }
 
 impl Hud {
-    pub(crate) fn last_alert(&self)->Option<(i32,i32)> {
-        self.radar_events.active().last().map(|a|(a.x,a.y))
+    pub(crate) fn last_alert(&self) -> Option<(i32, i32)> {
+        self.radar_events.active().last().map(|a| (a.x, a.y))
     }
 
     /// Keyboard tab commands also pick up a completed structure, even on the
     /// current tab or when the ready button is scrolled out of view.
     /// Returns true only when starting a new placement gesture.
-    pub(crate) fn tab_hotkey(&mut self, tab: u8, state: &BattleResponse, input: &mut Input) -> bool {
-        let BattleResponse::State { catalog, queues, current, support, .. } = state else {
+    pub(crate) fn tab_hotkey(
+        &mut self,
+        tab: u8,
+        state: &BattleResponse,
+        input: &mut Input,
+    ) -> bool {
+        let BattleResponse::State {
+            catalog,
+            queues,
+            current,
+            support,
+            ..
+        } = state
+        else {
             return false;
         };
         let queues = queues.as_deref().unwrap_or_default();
         let current = current.as_deref();
         let has_support = support.as_deref().is_some_and(|items| !items.is_empty());
         if !(tab == TAB_DEFENSE && has_support)
-            && !catalog.iter().any(|c| cameo::card_visible(c, tab, queues, current))
+            && !catalog
+                .iter()
+                .any(|c| cameo::card_visible(c, tab, queues, current))
         {
             return false;
         }
@@ -997,10 +1065,15 @@ impl Hud {
         let ready = if queues.is_empty() {
             current.filter(|head| head.ready)
         } else {
-            queues.iter().find(|q| q.tab == tab && q.head.ready).map(|q| &q.head)
+            queues
+                .iter()
+                .find(|q| q.tab == tab && q.head.ready)
+                .map(|q| &q.head)
         };
         let Some(card) = ready.and_then(|head| {
-            catalog.iter().find(|c| c.tab == tab && same_type_id(&c.type_id, &head.type_id))
+            catalog
+                .iter()
+                .find(|c| c.tab == tab && same_type_id(&c.type_id, &head.type_id))
         }) else {
             return false;
         };
@@ -1014,17 +1087,30 @@ impl Hud {
         input.mode = Mode::Place(type_id);
     }
 
-    pub(crate) fn sidebar_command(&mut self,cmd:crate::commands::Command,input:&mut Input){
+    pub(crate) fn sidebar_command(&mut self, cmd: crate::commands::Command, input: &mut Input) {
         use crate::commands::Command;
         match cmd {
-            Command::ToggleSell | Command::ToggleRepair=>{
-                let mode=if cmd==Command::ToggleSell{Mode::Sell}else{Mode::Repair};
-                if input.mode==mode {input.mode=Mode::Normal;}
-                else {input.replace_selection([]);input.mode=mode;}
+            Command::ToggleSell | Command::ToggleRepair => {
+                let mode = if cmd == Command::ToggleSell {
+                    Mode::Sell
+                } else {
+                    Mode::Repair
+                };
+                if input.mode == mode {
+                    input.mode = Mode::Normal;
+                } else {
+                    input.replace_selection([]);
+                    input.mode = mode;
+                }
             }
-            Command::Tab(tab) if self.active_tab!=tab=>{self.active_tab=tab;self.page_offset=0;}
-            Command::SidebarUp | Command::SidebarDown=>self.scroll_sidebar(cmd==Command::SidebarUp),
-            _=>{}
+            Command::Tab(tab) if self.active_tab != tab => {
+                self.active_tab = tab;
+                self.page_offset = 0;
+            }
+            Command::SidebarUp | Command::SidebarDown => {
+                self.scroll_sidebar(cmd == Command::SidebarUp)
+            }
+            _ => {}
         }
     }
 
@@ -1051,11 +1137,14 @@ impl Hud {
             }
             HitKind::Repair | HitKind::Sell | HitKind::Tab(_) => {
                 use crate::commands::Command;
-                self.sidebar_command(match hit.kind{
-                    HitKind::Tab(n)=>Command::Tab(n),
-                    HitKind::Repair=>Command::ToggleRepair,
-                    _=>Command::ToggleSell,
-                },input);
+                self.sidebar_command(
+                    match hit.kind {
+                        HitKind::Tab(n) => Command::Tab(n),
+                        HitKind::Repair => Command::ToggleRepair,
+                        _ => Command::ToggleSell,
+                    },
+                    input,
+                );
                 None
             }
             HitKind::PageUp | HitKind::PageDown => {
@@ -1246,7 +1335,10 @@ impl Hud {
         self.tip_bounds = None;
         self.tip_shown_at = None;
         self.tip_last_pos = Some((x, y));
-        if let Some(h) = hit.as_ref().filter(|h| !tip_hover_matches(&self.tip_hover_id, h)) {
+        if let Some(h) = hit
+            .as_ref()
+            .filter(|h| !tip_hover_matches(&self.tip_hover_id, h))
+        {
             self.tip_hover_id = tip_hover_id_from(h);
         }
         self.tip_suppress = true;
@@ -1262,7 +1354,9 @@ impl Hud {
             return;
         }
         if self.tip.is_empty() {
-            let Some(a) = self.assets.as_ref() else { return };
+            let Some(a) = self.assets.as_ref() else {
+                return;
+            };
             self.tip = cameo::techno_display_name(Some(&a.rules_ini), Some(&a.csf), key);
             if self.tip.is_empty() {
                 self.tip_suppress = true;
@@ -1271,7 +1365,13 @@ impl Hud {
         }
         let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
         let panel = TextPanel::new(&self.tip, face);
-        self.tip_bounds = Some(panel.pointer(c, hover, BATTLE_W, crate::game::BAR_Y0, sidebar_ink(self.side)));
+        self.tip_bounds = Some(panel.pointer(
+            c,
+            hover,
+            BATTLE_W,
+            crate::game::BAR_Y0,
+            sidebar_ink(self.side),
+        ));
     }
 
     fn tip_ready(&mut self, hover: (i32, i32), new_id: Option<TipHoverId>) -> bool {
@@ -1442,7 +1542,9 @@ impl Hud {
         self.seat_palette = crate::art::SeatPalette::resolve(&rules_ini);
         self.civilian_dot = crate::art::civilian_dot(&rules_ini).unwrap_or(radar::COLOR_NEUTRAL);
         self.assets = Some(HudAssets {
-            game_font: lib.read("game.fnt").ok()
+            game_font: lib
+                .read("game.fnt")
+                .ok()
                 .and_then(|font| counter::GameFont::decode(font, sidebar_ink(self.side))),
             cameo_pal,
             unavailable: load_slot_mask(lib),
@@ -1487,17 +1589,27 @@ impl Hud {
             let color = if *side == 0 {
                 [255, 255, 0, 255]
             } else {
-                radar::seat_rgba(*side, &self.seat_colors, &self.seat_palette, self.campaign_ink)
+                radar::seat_rgba(
+                    *side,
+                    &self.seat_colors,
+                    &self.seat_palette,
+                    self.campaign_ink,
+                )
             };
             c.rect(0, y, w + 4, 18, [0, 0, 0, 255]);
             font::label(c, message, 2, y, w, 15, false, color);
         }
         // The first pair belongs to missions. Multiplayer uses frames 2 and 3.
         let first = if mission { 0 } else { 2 };
-        if let Some(image) = self.sheet("grfxtxt.shp")
+        if let Some(image) = self
+            .sheet("grfxtxt.shp")
             .and_then(|sheet| sheet.frames.get(first + usize::from(result)))
         {
-            c.blit(image, (width - image.w as i32) / 2, (height - image.h as i32) / 2);
+            c.blit(
+                image,
+                (width - image.w as i32) / 2,
+                (height - image.h as i32) / 2,
+            );
             return;
         }
         let caption = match (mission, result) {
@@ -1506,7 +1618,16 @@ impl Hud {
             (false, 0) => self.panel_text("txt_victorious", "Victory"),
             (false, _) => self.panel_text("txt_lost", "Game Over"),
         };
-        crate::menu::font::label(c, caption, 0, height / 2 - 16, width, 32, true, [255, 255, 255, 255]);
+        crate::menu::font::label(
+            c,
+            caption,
+            0,
+            height / 2 - 16,
+            width,
+            32,
+            true,
+            [255, 255, 255, 255],
+        );
     }
 
     fn sheet(&self, name: &str) -> Option<&ShpArt> {
@@ -1514,7 +1635,9 @@ impl Hud {
     }
 
     fn cameo_status_labels(&self) -> (&str, &str) {
-        self.assets.as_ref().map_or(("READY", "HOLD"), |a| (&a.ready_label, &a.hold_label))
+        self.assets
+            .as_ref()
+            .map_or(("READY", "HOLD"), |a| (&a.ready_label, &a.hold_label))
     }
 
     fn draw_build_badges(&self, c: &mut Canvas) {
@@ -1522,14 +1645,33 @@ impl Hud {
         let font = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
         for hit in &self.hits {
             let (ready, paused, count) = match hit.kind {
-                HitKind::Build { ready, paused, quantity, is_head, .. } =>
-                    (ready, paused, show_cameo_quantity(quantity, is_head).then_some(quantity)),
+                HitKind::Build {
+                    ready,
+                    paused,
+                    quantity,
+                    is_head,
+                    ..
+                } => (
+                    ready,
+                    paused,
+                    show_cameo_quantity(quantity, is_head).then_some(quantity),
+                ),
                 HitKind::Support { ready, paused, .. } => (ready, paused, None),
                 _ => continue,
             };
-            let status = if ready { Some(ready_word) } else { paused.then_some(hold_word) };
+            let status = if ready {
+                Some(ready_word)
+            } else {
+                paused.then_some(hold_word)
+            };
             if status.is_some() || count.is_some() {
-                let slot = CameoSlot { x: hit.x, y: hit.y, w: hit.w, h: hit.h, side: self.side };
+                let slot = CameoSlot {
+                    x: hit.x,
+                    y: hit.y,
+                    w: hit.w,
+                    h: hit.h,
+                    side: self.side,
+                };
                 slot.badges(c, status, count, font);
             }
         }
@@ -1555,7 +1697,9 @@ impl Hud {
     }
 
     fn cameo_cell_size(&self) -> (i32, i32) {
-        self.assets.as_ref().and_then(|assets| assets.cameo_size)
+        self.assets
+            .as_ref()
+            .and_then(|assets| assets.cameo_size)
             .unwrap_or((CAMEO_FALLBACK_W, CAMEO_FALLBACK_H))
     }
 
@@ -1602,10 +1746,14 @@ impl Hud {
         let assets = self.assets.as_ref();
         self.support_order.sort_by_cached_key(|&index| {
             let item = &support[index];
-            let name = assets.map(|a| {
-                support_display_name(Some(&a.rules_ini), Some(&a.csf), &item.key)
-            }).unwrap_or_else(|| item.key.clone());
-            (item.total, name.encode_utf16().collect::<Vec<_>>(), std::cmp::Reverse(index))
+            let name = assets
+                .map(|a| support_display_name(Some(&a.rules_ini), Some(&a.csf), &item.key))
+                .unwrap_or_else(|| item.key.clone());
+            (
+                item.total,
+                name.encode_utf16().collect::<Vec<_>>(),
+                std::cmp::Reverse(index),
+            )
         });
     }
 
@@ -1642,7 +1790,9 @@ impl Hud {
         let text = match readout {
             SidebarReadout::Funds => credits.to_string(),
             SidebarReadout::Elapsed(seconds) => {
-                let template = self.assets.as_ref()
+                let template = self
+                    .assets
+                    .as_ref()
                     .and_then(|a| a.csf.get("txt_time_format_hours"))
                     .map(String::as_str);
                 observer_time(seconds, template)
@@ -1653,7 +1803,13 @@ impl Hud {
                 if let Some(numbers) = numbers {
                     numbers.draw(c, credits, SIDEBAR_X + CREDITS_TEXT_LEFT, false);
                 } else {
-                    c.text(&credits.to_string(), SIDEBAR_X + CREDITS_TEXT_LEFT, y, 12, ink);
+                    c.text(
+                        &credits.to_string(),
+                        SIDEBAR_X + CREDITS_TEXT_LEFT,
+                        y,
+                        12,
+                        ink,
+                    );
                 }
                 label(c, &clock, Some(right));
                 return;
@@ -1674,22 +1830,36 @@ impl Hud {
         ink: [u8; 4],
     ) {
         use rera21_match::battle::StructureReadout;
-        let Some(kind) = session.structure_readout(id) else { return };
-        let Some((fw, _)) = session.structure_size(id) else { return };
-        let Some(pose) = crate::input::pose_by_id(poses, id) else { return };
-        let Some(assets) = self.assets.as_ref() else { return };
+        let Some(kind) = session.structure_readout(id) else {
+            return;
+        };
+        let Some((fw, _)) = session.structure_size(id) else {
+            return;
+        };
+        let Some(pose) = crate::input::pose_by_id(poses, id) else {
+            return;
+        };
+        let Some(assets) = self.assets.as_ref() else {
+            return;
+        };
         let title = match kind {
             StructureReadout::Primary => {
                 let key = if fw == 1 { "txt_pri" } else { "txt_primary" };
                 assets.csf.get(key).map_or("主要", String::as_str)
             }
             StructureReadout::Grid => {
-                if self.grid_caption.as_ref().is_none_or(|(previous, _)| previous != power) {
+                if self
+                    .grid_caption
+                    .as_ref()
+                    .is_none_or(|(previous, _)| previous != power)
+                {
                     let format = assets.csf.get("txt_power_drain2").map(String::as_str);
                     let title = power_title(format, power).replace(['\r', '\n'], " ");
                     self.grid_caption = Some((power.clone(), title));
                 }
-                let Some((_, title)) = &self.grid_caption else { return };
+                let Some((_, title)) = &self.grid_caption else {
+                    return;
+                };
                 title.as_str()
             }
         };
@@ -1711,7 +1881,9 @@ impl Hud {
         hover: (i32, i32),
         now: Instant,
     ) {
-        let Some(assets) = self.assets.as_ref() else { return };
+        let Some(assets) = self.assets.as_ref() else {
+            return;
+        };
         let Some(art) = assets.sheets.get("powerp.shp") else {
             let label = format!("PWR {}/{}", power.output, power.drain);
             c.text(&label, x, y + height.max(0) / 2, 10, COLOR_GOLD);
@@ -1733,17 +1905,34 @@ impl Hud {
     /// Tab and paging commands can precede the next presentation. Refresh only
     /// the existing slots, using the same ordering and geometry as painting.
     pub(crate) fn sync_catalog_input(&mut self, state: &BattleResponse) {
-        let Some(grid) = self.catalog_grid else { return };
+        let Some(grid) = self.catalog_grid else {
+            return;
+        };
         if self.menu || (grid.tab, grid.page) == (self.active_tab, self.page_offset) {
             return;
         }
-        let BattleResponse::State { catalog, queues, current, support, tick, .. } = state else {
+        let BattleResponse::State {
+            catalog,
+            queues,
+            current,
+            support,
+            tick,
+            ..
+        } = state
+        else {
             return;
         };
         let support = support.as_deref().unwrap_or_default();
         self.sync_support_cache(support);
         self.layout_catalog(
-            None, grid, catalog, queues.as_deref(), current.as_deref(), support, *tick, None,
+            None,
+            grid,
+            catalog,
+            queues.as_deref(),
+            current.as_deref(),
+            support,
+            *tick,
+            None,
         );
     }
 
@@ -1767,7 +1956,13 @@ impl Hud {
         tick: u32,
         session: Option<&rera21_match::battle::BattleSession>,
     ) {
-        let CatalogGrid { first, slots, origin: (origin_x, origin_y), size: (cw, ch), .. } = grid;
+        let CatalogGrid {
+            first,
+            slots,
+            origin: (origin_x, origin_y),
+            size: (cw, ch),
+            ..
+        } = grid;
         let support_items: &[SupportView] = if self.active_tab == TAB_DEFENSE {
             support
         } else {
@@ -1808,15 +2003,24 @@ impl Hud {
             )
         };
         let total = support_items.len() + items.len();
-        self.page_offset =
-            clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
-        self.catalog_grid = Some(CatalogGrid { tab, page: self.page_offset, ..grid });
+        self.page_offset = clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
+        self.catalog_grid = Some(CatalogGrid {
+            tab,
+            page: self.page_offset,
+            ..grid
+        });
         for slot in 0..slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
             let x = origin_x + (CAMEO_COLUMN_GAP + i32::from(self.side != 0) + cw) * col;
             let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
-            let cell = CameoSlot { x, y, w: cw, h: ch, side: self.side };
+            let cell = CameoSlot {
+                x,
+                y,
+                w: cw,
+                h: ch,
+                side: self.side,
+            };
             let index = self.page_offset + slot;
             if index < support_items.len() {
                 let key = self.support_order[index];
@@ -1871,30 +2075,41 @@ impl Hud {
                     .map(|m| m.name.as_str())
                     .filter(|n| !n.is_empty());
                 let label = localized.unwrap_or(type_id.as_str());
-                build_cameo_title(label, item.cost, item.unlocked, ready, self.cameo_status_labels().0)
-            };
-            self.set_slot(first + slot, HitRegion {
-                x,
-                y,
-                w: cw,
-                h: ch,
-                kind: HitKind::Build {
+                build_cameo_title(
+                    label,
+                    item.cost,
+                    item.unlocked,
                     ready,
-                    paused,
-                    is_head,
-                    queued: queued_count > 0,
-                    quantity: queued_count,
-                    enabled: item.enabled,
+                    self.cameo_status_labels().0,
+                )
+            };
+            self.set_slot(
+                first + slot,
+                HitRegion {
+                    x,
+                    y,
+                    w: cw,
+                    h: ch,
+                    kind: HitKind::Build {
+                        ready,
+                        paused,
+                        is_head,
+                        queued: queued_count > 0,
+                        quantity: queued_count,
+                        enabled: item.enabled,
+                    },
+                    type_id,
+                    title,
+                    catch_all: false,
                 },
-                type_id,
-                title,
-                catch_all: false,
-            });
+            );
         }
     }
 
     fn support_hit(&self, cell: CameoSlot, index: usize, item: &SupportView) -> HitRegion {
-        let CameoSlot { x, y, w: cw, h: ch, .. } = cell;
+        let CameoSlot {
+            x, y, w: cw, h: ch, ..
+        } = cell;
         let (ready_word, hold_word) = self.cameo_status_labels();
         let title = {
             let (rules, csf) = self
@@ -1944,8 +2159,15 @@ impl Hud {
 
     #[allow(clippy::too_many_arguments)]
     fn blit_cameo_or_label(
-        &mut self, c: &mut Canvas, lib: &Library, type_id: &str, alternate: bool,
-        x: i32, y: i32, cw: i32, ch: i32,
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        type_id: &str,
+        alternate: bool,
+        x: i32,
+        y: i32,
+        cw: i32,
+        ch: i32,
     ) {
         let key = type_id.trim();
         if let Some(assets) = self.assets.as_mut().filter(|_| !key.is_empty()) {
@@ -1955,17 +2177,25 @@ impl Hud {
                     slot
                 } else {
                     let name = if variant == 1 {
-                        cameo::resolve_cameo_field(&assets.art_ini, &assets.rules_ini, key, "AltCameo")
+                        cameo::resolve_cameo_field(
+                            &assets.art_ini,
+                            &assets.rules_ini,
+                            key,
+                            "AltCameo",
+                        )
                     } else {
                         resolve_cameo_shp_name(&assets.art_ini, &assets.rules_ini, key)
                             .or_else(|| guess_cameo_shp(key))
                     };
-                    let decoded = name.and_then(|file| load_shp_art(lib, &file, assets.cameo_pal.as_ref()))
+                    let decoded = name
+                        .and_then(|file| load_shp_art(lib, &file, assets.cameo_pal.as_ref()))
                         .and_then(|sheet| sheet.frames.into_iter().next());
                     cache.entry(key.to_owned()).or_insert(decoded)
                 };
                 if let Some(img) = image {
-                    assets.cameo_size.get_or_insert((img.w as i32, img.h as i32));
+                    assets
+                        .cameo_size
+                        .get_or_insert((img.w as i32, img.h as i32));
                     c.blit(img, x, y);
                     return;
                 }
@@ -1993,7 +2223,8 @@ impl Hud {
 
     pub(crate) fn bridge_repair_alert(&mut self, cue: BridgeRepairCue) -> bool {
         cue.local_alert.is_some_and(|(x, y)| {
-            self.radar_events.notify(BridgeRepairCue::EVENT_TYPE, x, y, cue.tick)
+            self.radar_events
+                .notify(BridgeRepairCue::EVENT_TYPE, x, y, cue.tick)
         })
     }
 
@@ -2098,12 +2329,18 @@ struct CameoSlot {
 
 impl CameoSlot {
     fn label_metrics<'a>(
-        &self, label: &str, preferred: u32, count_x: Option<i32>, font: Option<&'a counter::GameFont>,
+        &self,
+        label: &str,
+        preferred: u32,
+        count_x: Option<i32>,
+        font: Option<&'a counter::GameFont>,
     ) -> (i32, u32, Option<&'a counter::GameFont>) {
         let max_width = (self.w - 4).max(0);
         let limit = count_x.map_or(max_width, |x| x - 6);
-        if let Some(font) = font && let Some(width) = font.width(label)
-            && width <= max_width && font.height() <= self.h - 2
+        if let Some(font) = font
+            && let Some(width) = font.width(label)
+            && width <= max_width
+            && font.height() <= self.h - 2
         {
             return (width, font.height() as u32, Some(font));
         }
@@ -2117,7 +2354,13 @@ impl CameoSlot {
         }
     }
 
-    fn badges(&self, c: &mut Canvas, status: Option<&str>, count: Option<usize>, font: Option<&counter::GameFont>) {
+    fn badges(
+        &self,
+        c: &mut Canvas,
+        status: Option<&str>,
+        count: Option<usize>,
+        font: Option<&counter::GameFont>,
+    ) {
         let line = font.map_or(CAMEO_BADGE_LINE, |f| f.height() + 1);
         let count_x = count.map(|n| {
             let mut digits = [0; usize::MAX.ilog10() as usize + 1];
@@ -2140,15 +2383,25 @@ impl CameoSlot {
     }
 
     fn badge(
-        &self, c: &mut Canvas, label: &str, (tw, size, font): (i32, u32, Option<&counter::GameFont>),
-        (ox, oy): (i32, i32), line: i32,
+        &self,
+        c: &mut Canvas,
+        label: &str,
+        (tw, size, font): (i32, u32, Option<&counter::GameFont>),
+        (ox, oy): (i32, i32),
+        line: i32,
     ) {
         let tx = self.x + ox;
         let ty = self.y + oy + (line - size as i32) / 2;
         let left = (ox - 2).max(0);
         let right = (ox + tw + 2).min(self.w);
         let height = (line + 2).min(self.h + 1 - oy);
-        c.rect(self.x + left, self.y + oy - 1, right - left, height, [0, 0, 0, 175]);
+        c.rect(
+            self.x + left,
+            self.y + oy - 1,
+            right - left,
+            height,
+            [0, 0, 0, 175],
+        );
         let ink = sidebar_ink(self.side);
         if let Some(font) = font {
             font.line(c, label, tx, ty, ink);
@@ -2186,7 +2439,8 @@ impl<'a> TextPanel<'a> {
             && let Some((w, h)) = text.lines().try_fold((0i32, 0i32), |(w, h), line| {
                 Some((w.max(face.width(line.trim())?), h + face.height() + 1))
             })
-            && w <= MAX_WIDTH && h <= crate::game::BAR_Y0 - TIP_PAD_Y * 2
+            && w <= MAX_WIDTH
+            && h <= crate::game::BAR_Y0 - TIP_PAD_Y * 2
         {
             return Self {
                 text,
@@ -2380,35 +2634,19 @@ fn film_window(sx: i32, top: i32, radar_w: i32, radar_h: i32) -> (i32, i32, i32,
 }
 
 fn side_diplo_pos(side: u8) -> (i32, i32) {
-    if side == 0 {
-        (12, 4)
-    } else {
-        (14, 5)
-    }
+    if side == 0 { (12, 4) } else { (14, 5) }
 }
 
 fn side_repair_pos(side: u8) -> (i32, i32) {
-    if side == 0 {
-        (20, 8)
-    } else {
-        (34, 7)
-    }
+    if side == 0 { (20, 8) } else { (34, 7) }
 }
 
 fn side_tab_pos(side: u8) -> (i32, i32) {
-    if side == 0 {
-        (26, -3)
-    } else {
-        (20, -2)
-    }
+    if side == 0 { (26, -3) } else { (20, -2) }
 }
 
 fn side_power_pos(side: u8) -> (i32, i32) {
-    if side == 0 {
-        (5, 2)
-    } else {
-        (0, 0)
-    }
+    if side == 0 { (5, 2) } else { (0, 0) }
 }
 
 fn observer_time(seconds: u32, template: Option<&str>) -> String {
@@ -2649,9 +2887,7 @@ fn icon_flash_active(flashes: &mut HashMap<String, u32>, type_id: &str, tick: u3
 
 #[cfg(test)]
 mod tests {
-    use super::cameo::{
-        cameo_page_max_offset, sidebar_tab, type_in_tab_queues, TAB_AIRCRAFT,
-    };
+    use super::cameo::{TAB_AIRCRAFT, cameo_page_max_offset, sidebar_tab, type_in_tab_queues};
     use super::*;
     use crate::input::Input;
     use rera21_assets::map::Map;
@@ -2913,11 +3149,22 @@ mod tests {
         let mut faded = image.clone();
         faded.pixels[15] = 127;
         let frames = vec![image, faded];
-        let sheet = ShpArt { w: 12, h: 4, copies: frames.iter().map(sheet_spans).collect(), frames };
+        let sheet = ShpArt {
+            w: 12,
+            h: 4,
+            copies: frames.iter().map(sheet_spans).collect(),
+            frames,
+        };
         assert!(sheet.copies[0].is_some() && sheet.copies[1].is_none());
         let mut a = Canvas::new();
         let mut b = Canvas::new();
-        for (x, y, frame) in [(12, 17, 0), (130, 90, 1), (-3, 8, 0), (1277, 958, 0), (27, 14, 9)] {
+        for (x, y, frame) in [
+            (12, 17, 0),
+            (130, 90, 1),
+            (-3, 8, 0),
+            (1277, 958, 0),
+            (27, 14, 9),
+        ] {
             a.blit(&sheet.frames[if frame == 1 { 1 } else { 0 }], x, y);
             sheet.blit(&mut b, frame, x, y);
             assert!(a.pixels == b.pixels);
@@ -2926,10 +3173,19 @@ mod tests {
 
     #[test]
     fn sidebar_clock_uses_elapsed_seconds_for_the_current_seat() {
-        assert_eq!(SidebarReadout::for_seat(false, false, 95), SidebarReadout::Funds);
-        assert_eq!(SidebarReadout::for_seat(false, true, 95), SidebarReadout::Both(95));
+        assert_eq!(
+            SidebarReadout::for_seat(false, false, 95),
+            SidebarReadout::Funds
+        );
+        assert_eq!(
+            SidebarReadout::for_seat(false, true, 95),
+            SidebarReadout::Both(95)
+        );
         for show_clock in [false, true] {
-            assert_eq!(SidebarReadout::for_seat(true, show_clock, 95), SidebarReadout::Elapsed(95));
+            assert_eq!(
+                SidebarReadout::for_seat(true, show_clock, 95),
+                SidebarReadout::Elapsed(95)
+            );
         }
         assert_eq!(compact_time(0), "0:00");
         assert_eq!(compact_time(95), "1:35");
@@ -2942,7 +3198,10 @@ mod tests {
     #[test]
     fn funds_and_observer_time_each_occupy_the_center_unless_both_are_requested() {
         for side in [0, 1, 2] {
-            let hud = Hud { side, ..Hud::default() };
+            let hud = Hud {
+                side,
+                ..Hud::default()
+            };
             let mut canvas = Canvas::new();
             let mut ink = |readout, credits| {
                 canvas.rect(SIDEBAR_X, 0, SIDEBAR_W, CREDITS_FALLBACK_H, [0, 0, 0, 255]);
@@ -3013,8 +3272,8 @@ mod tests {
             contains(&menu, BRIEFING_CONTRACT_X, BRIEFING_CONTRACT_Y),
             "contract (1145,35) must stay inside the real menu hit"
         );
-        assert!(hud
-            .click(
+        assert!(
+            hud.click(
                 BRIEFING_CONTRACT_X,
                 BRIEFING_CONTRACT_Y,
                 &state,
@@ -3023,7 +3282,8 @@ mod tests {
                 &land,
                 &mut cam
             )
-            .is_none());
+            .is_none()
+        );
         assert!(hud.menu);
         assert!(hud.paused);
 
@@ -3032,9 +3292,12 @@ mod tests {
         assert_eq!(hud.panel.page, PanelPage::Diplomacy);
         let cont_x = 1195;
         let cont_y = 915;
-        assert!(hud
-            .click(cont_x, cont_y, &state, &mut input, &mut speed, &land, &mut cam)
-            .is_none());
+        assert!(
+            hud.click(
+                cont_x, cont_y, &state, &mut input, &mut speed, &land, &mut cam
+            )
+            .is_none()
+        );
         assert!(!hud.menu);
         assert!(!hud.paused);
 
@@ -3051,8 +3314,8 @@ mod tests {
             contains(&pause, OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y),
             "contract (1234,34) must stay inside the real options hit"
         );
-        assert!(hud
-            .click(
+        assert!(
+            hud.click(
                 OPTIONS_CONTRACT_X,
                 OPTIONS_CONTRACT_Y,
                 &state,
@@ -3061,7 +3324,8 @@ mod tests {
                 &land,
                 &mut cam
             )
-            .is_none());
+            .is_none()
+        );
         assert!(hud.menu && hud.paused);
         assert_eq!(hud.panel.page, PanelPage::Options);
 
@@ -3148,7 +3412,11 @@ mod tests {
         let mut click = |hud: &mut Hud, speed: &mut u32, x, y| {
             hud.click(x, y, &state, &mut input, speed, &land, &mut cam)
         };
-        for (x, y) in [(OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y), (1195, 237), (455, 350)] {
+        for (x, y) in [
+            (OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y),
+            (1195, 237),
+            (455, 350),
+        ] {
             let _ = click(&mut hud, &mut speed, x, y);
         }
         assert_eq!(hud.panel.page, PanelPage::Controls);
@@ -3233,7 +3501,11 @@ mod tests {
         let bar = crate::game::BAR_Y0 as usize;
         let (mut message, mut timer) = (0, 0);
         for (y, row) in frame.pixels.chunks_exact(frame.w * 4).enumerate() {
-            assert!(row[BATTLE_W as usize * 4..].chunks_exact(4).all(|p| p[..3] == [0; 3]));
+            assert!(
+                row[BATTLE_W as usize * 4..]
+                    .chunks_exact(4)
+                    .all(|p| p[..3] == [0; 3])
+            );
             // The countdown is written in the player's color on the bottom edge.
             let written = row.chunks_exact(4).rposition(|p| p[1] > 125);
             if (bar - 20..bar).contains(&y) {
@@ -3259,23 +3531,24 @@ mod tests {
 
     #[test]
     fn repeated_mission_labels_post_once_per_action_and_expire_on_ui_time() {
-        let mut m=mission_radar_offline(false);
-        m.texts=vec!["orders".into()];
+        let mut m = mission_radar_offline(false);
+        m.texts = vec!["orders".into()];
         m.revision = 1;
-        let mut hud=Hud::default();
-        let at=Instant::now();
+        let mut hud = Hud::default();
+        let at = Instant::now();
         hud.set_capture_time(at);
         hud.post_mission_texts(Some(&m));
         assert!(hud.notices.is_empty());
         m.draw_revision = 1;
         hud.post_mission_texts(Some(&m));
         hud.post_mission_texts(Some(&m));
-        assert_eq!(hud.notices.len(),1);
+        assert_eq!(hud.notices.len(), 1);
         m.revision = 4;
         m.draw_revision = 3;
-        m.texts.extend(["orders".into(), "orders".into(), "next".into()]);
+        m.texts
+            .extend(["orders".into(), "orders".into(), "next".into()]);
         hud.post_mission_texts(Some(&m));
-        assert_eq!(hud.notices.len(),3);
+        assert_eq!(hud.notices.len(), 3);
         hud.set_capture_time(at + Duration::from_millis(8640));
         hud.advance_notices();
         assert_eq!(hud.notices.len(), 3);
@@ -3347,7 +3620,12 @@ mod tests {
         };
         (0..h)
             .flat_map(|y| (0..w).map(move |x| (x, y)))
-            .filter(|&(x, y)| hit(SIDEBAR_X + RADAR_WINDOW.0 + x, CREDITS_FALLBACK_H + 32 + RADAR_WINDOW.1 + y))
+            .filter(|&(x, y)| {
+                hit(
+                    SIDEBAR_X + RADAR_WINDOW.0 + x,
+                    CREDITS_FALLBACK_H + 32 + RADAR_WINDOW.1 + y,
+                )
+            })
             .count()
     }
 
@@ -3494,7 +3772,10 @@ mod tests {
         let off = vec![1u8; 168 * 110];
         let middle = vec![2u8; 168 * 110];
         let on = vec![3u8; 168 * 110];
-        write_bytes(&root.join("radar.shp"), &raw_shp(168, 110, &[&off, &middle, &on]));
+        write_bytes(
+            &root.join("radar.shp"),
+            &raw_shp(168, 110, &[&off, &middle, &on]),
+        );
         let mut pal = solid_pal();
         pal[6..12].copy_from_slice(&[8, 16, 24, 32, 40, 48]);
         write_bytes(&root.join("sidebar.pal"), &pal);
@@ -3511,8 +3792,16 @@ mod tests {
         let mut paint = |hud: &mut Hud, state: &BattleResponse, ms, speed| {
             hud.ui_clock = Some(now + Duration::from_millis(ms));
             if let Some(online) = hud.draw_battle(
-                &mut canvas, &lib, state, &input, speed, &land, (0, 0), None,
-                SidebarReadout::Funds, None,
+                &mut canvas,
+                &lib,
+                state,
+                &input,
+                speed,
+                &land,
+                (0, 0),
+                None,
+                SidebarReadout::Funds,
+                None,
             ) {
                 sounds.push((ms, online));
             }
@@ -3520,18 +3809,39 @@ mod tests {
             (sample_rgba(&canvas, x, y), hit.kind)
         };
         hud.set_radar_signal(Some(false));
-        assert_eq!(paint(&mut hud, &state, 0, 6), ([252, 224, 80, 255], HitKind::Consume));
+        assert_eq!(
+            paint(&mut hud, &state, 0, 6),
+            ([252, 224, 80, 255], HitKind::Consume)
+        );
         // The session can grant free radar without a local radar structure.
         hud.set_radar_signal(Some(true));
-        assert_eq!(paint(&mut hud, &state, 1, 6), ([32, 64, 96, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 63, 9), ([32, 64, 96, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 64, 6), ([48, 140, 48, 255], HitKind::Radar));
+        assert_eq!(
+            paint(&mut hud, &state, 1, 6),
+            ([32, 64, 96, 255], HitKind::Consume)
+        );
+        assert_eq!(
+            paint(&mut hud, &state, 63, 9),
+            ([32, 64, 96, 255], HitKind::Consume)
+        );
+        assert_eq!(
+            paint(&mut hud, &state, 64, 6),
+            ([48, 140, 48, 255], HitKind::Radar)
+        );
         if let BattleResponse::State { mission, .. } = &mut state {
             *mission = Some(Box::new(mission_radar_offline(true)));
         }
-        assert_eq!(paint(&mut hud, &state, 65, 6), ([128, 160, 192, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 128, 6), ([32, 64, 96, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 192, 6), ([252, 224, 80, 255], HitKind::Consume));
+        assert_eq!(
+            paint(&mut hud, &state, 65, 6),
+            ([128, 160, 192, 255], HitKind::Consume)
+        );
+        assert_eq!(
+            paint(&mut hud, &state, 128, 6),
+            ([32, 64, 96, 255], HitKind::Consume)
+        );
+        assert_eq!(
+            paint(&mut hud, &state, 192, 6),
+            ([252, 224, 80, 255], HitKind::Consume)
+        );
         assert_eq!(sounds, [(1, true), (65, false)]);
         let _ = fs::remove_dir_all(&root);
     }
@@ -4024,10 +4334,17 @@ mod tests {
     fn changing_tabs_between_paints_rebinds_controls_before_mouse_capture() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
-        let state = state_with(1000, 1, vec![
-            structures_card("PLANT"),
-            Card { tab: TAB_DEFENSE, ..structures_card("FORT") },
-        ]);
+        let state = state_with(
+            1000,
+            1,
+            vec![
+                structures_card("PLANT"),
+                Card {
+                    tab: TAB_DEFENSE,
+                    ..structures_card("FORT")
+                },
+            ],
+        );
         let mut hud = Hud::default();
         let mut input = Input::default();
         let mut cam = (0, 0);
@@ -4154,7 +4471,10 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
         hud.ui_clock = Some(hud.ui_now() + TIP_SHOW_DELAY);
         hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
-        assert!(hud.tip.is_empty(), "pause stays quiet until the pointer moves");
+        assert!(
+            hud.tip.is_empty(),
+            "pause stays quiet until the pointer moves"
+        );
         let resume = hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
         assert!(matches!(
             resume,
@@ -4501,7 +4821,11 @@ mod tests {
     #[test]
     fn slot_mask_clips_offset_and_preserves_transparent_indices() {
         let mut frame = rera21_assets::shp::Frame {
-            x: -2, y: 1, width: 4, height: 2, pixels: vec![0, 1, 2, 0, 4, 5, 0, 7],
+            x: -2,
+            y: 1,
+            width: 4,
+            height: 2,
+            pixels: vec![0, 1, 2, 0, 4, 5, 0, 7],
         };
         let img = slot_mask(&frame);
         assert_eq!((img.w, img.h), (60, 48));
@@ -4510,7 +4834,10 @@ mod tests {
         frame.x = 59;
         frame.y = 47;
         frame.pixels[0] = 1;
-        assert_eq!(slot_mask(&frame).pixels.iter().filter(|&&v| v != 0).count(), 1);
+        assert_eq!(
+            slot_mask(&frame).pixels.iter().filter(|&&v| v != 0).count(),
+            1
+        );
     }
 
     #[test]
@@ -5197,7 +5524,12 @@ mod tests {
         let state = state_with_queues(
             vec![
                 structures_card("GAPOWR"),
-                Card { tab: TAB_DEFENSE, unlocked: false, enabled: false, ..structures_card("GAWALL") },
+                Card {
+                    tab: TAB_DEFENSE,
+                    unlocked: false,
+                    enabled: false,
+                    ..structures_card("GAWALL")
+                },
             ],
             Some(head_current("GAPOWR", 0, 10, true)),
             vec![
@@ -5235,7 +5567,13 @@ mod tests {
     #[test]
     fn tab_hotkey_ignores_stale_current_and_only_places_matching_legacy_head() {
         let mut state = state_with_queues(
-            vec![structures_card("GAPOWR"), Card { tab: TAB_DEFENSE, ..structures_card("GAWALL") }],
+            vec![
+                structures_card("GAPOWR"),
+                Card {
+                    tab: TAB_DEFENSE,
+                    ..structures_card("GAWALL")
+                },
+            ],
             Some(head_current("GAPOWR", 0, 10, true)),
             vec![QueueView {
                 tab: TAB_STRUCTURES,
@@ -5262,13 +5600,19 @@ mod tests {
         let mut state = state_with_queues(
             vec![
                 aircraft_card("ORCA", true),
-                Card { kind: 0, tab: TAB_INFANTRY, ..vehicle_card("E1", true) },
+                Card {
+                    kind: 0,
+                    tab: TAB_INFANTRY,
+                    ..vehicle_card("E1", true)
+                },
             ],
             None,
             vec![],
         );
         if let BattleResponse::State { support, .. } = &mut state {
-            *support = Some(Box::new([support_view("ParaDrop", "PDROP", 0, 10, true, false)]));
+            *support = Some(Box::new([support_view(
+                "ParaDrop", "PDROP", 0, 10, true, false,
+            )]));
         }
         let mut hud = Hud::default();
         let mut input = Input::default();
@@ -5289,11 +5633,27 @@ mod tests {
         let white = [255; 4];
         let shaded = [80, 80, 80, 255];
         canvas.rect(0, 0, 128, 100, white);
-        let cell = CameoSlot { x: 10, y: 10, w: 60, h: 48, side: 0 };
+        let cell = CameoSlot {
+            x: 10,
+            y: 10,
+            w: 60,
+            h: 48,
+            side: 0,
+        };
         let (ox, oy) = status_label_offset(60, 48, 32, CAMEO_BADGE_LINE, None);
-        cell.badge(&mut canvas, "就绪", (32, CAMEO_STATUS_SIZE, None), (ox, oy), CAMEO_BADGE_LINE);
+        cell.badge(
+            &mut canvas,
+            "就绪",
+            (32, CAMEO_STATUS_SIZE, None),
+            (ox, oy),
+            CAMEO_BADGE_LINE,
+        );
         for dx in 0..60 {
-            let color = if (12..48).contains(&dx) { shaded } else { white };
+            let color = if (12..48).contains(&dx) {
+                shaded
+            } else {
+                white
+            };
             assert_eq!(sample_rgba(&canvas, 10 + dx, 10), color);
         }
         let cell = CameoSlot { y: 60, ..cell };
@@ -5315,7 +5675,10 @@ mod tests {
         let (root, _) = test_lib();
         let pixels = [1u8; 60 * 48];
         write_bytes(&root.join("darken.shp"), &raw_shp(60, 48, &[&pixels]));
-        write_bytes(&root.join("gclock2.shp"), &raw_shp(60, 48, &[&pixels, &pixels]));
+        write_bytes(
+            &root.join("gclock2.shp"),
+            &raw_shp(60, 48, &[&pixels, &pixels]),
+        );
         let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("reopen");
         let land = empty_land(&lib);
         let mut items = vec!["MTNK".to_owned(); 12];
@@ -5340,13 +5703,30 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         let head = find_build_hit(&hud, "MTNK");
         let tail = find_build_hit(&hud, "HTNK");
-        assert!(matches!(head.kind, HitKind::Build { paused: true, quantity: 12, .. }));
-        assert!(matches!(tail.kind, HitKind::Build { paused: false, quantity: 1, .. }));
+        assert!(matches!(
+            head.kind,
+            HitKind::Build {
+                paused: true,
+                quantity: 12,
+                ..
+            }
+        ));
+        assert!(matches!(
+            tail.kind,
+            HitKind::Build {
+                paused: false,
+                quantity: 1,
+                ..
+            }
+        ));
         assert_eq!(
             sample_rgba(&canvas, head.x + 40, head.y + 36),
             expected_half_blend_on_opaque([26, 26, 24], [252, 224, 80])
         );
-        assert_eq!(sample_rgba(&canvas, tail.x + 40, tail.y + 36), [12, 12, 11, 255]);
+        assert_eq!(
+            sample_rgba(&canvas, tail.x + 40, tail.y + 36),
+            [12, 12, 11, 255]
+        );
         for card in [&head, &tail] {
             input.hover = (card.x + 30, card.y + 24);
             hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
@@ -5364,7 +5744,10 @@ mod tests {
                     (ink, ink)
                 };
                 assert_eq!(sample_rgba(&canvas, card.x, card.y + dy), left);
-                assert_eq!(sample_rgba(&canvas, card.x + card.w - 1, card.y + dy), right);
+                assert_eq!(
+                    sample_rgba(&canvas, card.x + card.w - 1, card.y + dy),
+                    right
+                );
             }
         }
         let _ = fs::remove_dir_all(&root);
@@ -5965,7 +6348,10 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         let mtnk = find_build_hit(&hud, "MTNK");
         assert!(mtnk.title.contains("灰熊坦克"));
-        assert!(mtnk.title.contains('\n'), "name and price stay on separate lines");
+        assert!(
+            mtnk.title.contains('\n'),
+            "name and price stay on separate lines"
+        );
         assert!(mtnk.title.contains("$700"));
         assert!(!mtnk.title.contains("未解锁"));
         assert!(!mtnk.title.contains("MTNK"));
@@ -6211,14 +6597,18 @@ mod tests {
         assert!(
             hud.hits
                 .iter()
-                .any(|h| matches!(h.kind, HitKind::Build { .. }) && same_type_id(&h.type_id, &last_id)),
+                .any(|h| matches!(h.kind, HitKind::Build { .. })
+                    && same_type_id(&h.type_id, &last_id)),
             "page-down must reveal the last odd production card"
         );
 
         hud.page_offset = max + CAMEO_COLUMNS;
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
-        assert_eq!(hud.page_offset, max, "overscroll clamps to reachable offset");
+        assert_eq!(
+            hud.page_offset, max,
+            "overscroll clamps to reachable offset"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -6275,7 +6665,8 @@ mod tests {
         assert!(
             hud.hits
                 .iter()
-                .any(|h| matches!(h.kind, HitKind::Build { .. }) && same_type_id(&h.type_id, &last_prod)),
+                .any(|h| matches!(h.kind, HitKind::Build { .. })
+                    && same_type_id(&h.type_id, &last_prod)),
             "mixed strip must page the last odd production card"
         );
 

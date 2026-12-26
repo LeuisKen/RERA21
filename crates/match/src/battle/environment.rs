@@ -90,7 +90,8 @@ impl Environment {
         let ambient_step_1000 =
             milli(rules, "AudioVisual", "AmbientChangeStep", 200).max(0) / 10 * 10;
         Self {
-            snow: map.and_then(|s| section_entry(s, "Map", "Theater"))
+            snow: map
+                .and_then(|s| section_entry(s, "Map", "Theater"))
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("SNOW")),
             map: profile("", 1000, [1000; 3], 50, 8),
             flash: profile("Nuke", 2000, [1750, 1500, 1250], 100, 100),
@@ -138,7 +139,9 @@ impl BattleSession {
             super::support::SkyOverlay::Storm => env.storm,
             super::support::SkyOverlay::None => base,
         };
-        let Some(age) = self.battle.as_ref().and_then(|b| b.flash_age()) else { return sky };
+        let Some(age) = self.battle.as_ref().and_then(|b| b.flash_age()) else {
+            return sky;
+        };
         let (mut out, from, duration) = if age < 30 {
             (env.flash, sky.ambient, age + 1)
         } else {

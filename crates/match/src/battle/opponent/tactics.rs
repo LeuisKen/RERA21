@@ -70,7 +70,11 @@ pub(super) fn choose_unit(
         return None;
     }
     let pick = draw(0, (choice_len as i32) - 1).clamp(0, (choice_len as i32) - 1) as usize;
-    candidates.iter().filter(|c| c.count == largest_need).nth(pick).map(|c| c.index)
+    candidates
+        .iter()
+        .filter(|c| c.count == largest_need)
+        .nth(pick)
+        .map(|c| c.index)
 }
 
 /// Team under-strength gate: desired>2 → total ≤ desired/3; else total < desired.
@@ -86,7 +90,11 @@ pub(super) fn under_strength(total: i32, desired: i32) -> bool {
 pub(super) fn team_distance(from: (i32, i32), to: (i32, i32)) -> i32 {
     let dx = to.0.wrapping_sub(from.0);
     let dy = to.1.wrapping_sub(from.1);
-    int_sqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)).max(0))
+    int_sqrt(
+        dx.saturating_mul(dx)
+            .saturating_add(dy.saturating_mul(dy))
+            .max(0),
+    )
 }
 
 fn int_sqrt(n: i32) -> i32 {
@@ -216,7 +224,9 @@ impl SquadProduction {
 
     /// Type id attached to the need that produced `choice` for `class`, if any.
     pub(super) fn type_for_choice(&self, class: u8, choice: usize) -> Option<std::sync::Arc<str>> {
-        self.needs.iter().find(|n| n.class == class && n.index == choice)
+        self.needs
+            .iter()
+            .find(|n| n.class == class && n.index == choice)
             .and_then(|n| n.type_name.clone())
     }
 
@@ -322,8 +332,12 @@ mod tests {
     fn distributed_fire_skips_history_until_wrap() {
         let mut out = Vec::new();
         let mut history = Vec::new();
-        assign_fire_targets(&[(1, 0, 0), (2, 0, 0), (3, 0, 0)],
-            &[(10, 2, 0, 5), (20, 2, 0, 8), (30, 1, 0, 0)], &mut out, &mut history);
+        assign_fire_targets(
+            &[(1, 0, 0), (2, 0, 0), (3, 0, 0)],
+            &[(10, 2, 0, 5), (20, 2, 0, 8), (30, 1, 0, 0)],
+            &mut out,
+            &mut history,
+        );
         assert_eq!(out.iter().map(|v| v.1).collect::<Vec<_>>(), [20, 10, 20]);
         let shooters: Vec<_> = (1..=75).map(|i| (i, 0, 0)).collect();
         let targets: Vec<_> = (1..=40).map(|i| (100 + i, 1, 0, 4)).collect();

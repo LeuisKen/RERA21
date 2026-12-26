@@ -67,7 +67,11 @@ impl FlightModel {
         } else {
             FlightKind::Air
         };
-        Some(Self { model: image.to_owned(), kind, shadow })
+        Some(Self {
+            model: image.to_owned(),
+            kind,
+            shadow,
+        })
     }
 
     fn rocket(rules: &Ini, tid: &str, weapon: &str) -> Option<Self> {
@@ -76,14 +80,23 @@ impl FlightModel {
             return None;
         }
         let family = ["V3Rocket", "DMisl", "CMisl"].into_iter().find(|family| {
-            rules.get("General", &format!("{family}Type")).is_some_and(|v| v.trim().eq_ignore_ascii_case(model))
+            rules
+                .get("General", &format!("{family}Type"))
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(model))
         })?;
-        let read = |key| rules.get("General", &format!("{family}{key}"))
-            .and_then(|v| v.trim().parse::<u16>().ok()).map(u32::from).unwrap_or(0);
+        let read = |key| {
+            rules
+                .get("General", &format!("{family}{key}"))
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .map(u32::from)
+                .unwrap_or(0)
+        };
         (read("Altitude") != 0).then(|| Self {
             model: model.to_owned(),
             shadow: !flag_yes(rules.get(model, "NoShadow")),
-            kind: FlightKind::Rocket { rising: family == "CMisl" },
+            kind: FlightKind::Rocket {
+                rising: family == "CMisl",
+            },
         })
     }
 }
@@ -103,12 +116,13 @@ impl Rounds {
             if flash.clock == 0 {
                 return true;
             }
-            let Some(current) = age(flash.clock) else { return false };
+            let Some(current) = age(flash.clock) else {
+                return false;
+            };
             flash.age = current;
             true
         });
     }
-
 }
 
 struct Round {
@@ -164,8 +178,7 @@ fn shadow_lift(land: &Terrain, (x, z, y): World) -> Option<i32> {
     let (x, y) = (x as i32, y as i32);
     let cx = (x + 128).div_euclid(256);
     let cy = (y + 128).div_euclid(256);
-    let floor = i32::from(land.z_at(cx, cy)) * 104
-        + land.rise(cx, cy, x - cx * 256, y - cy * 256);
+    let floor = i32::from(land.z_at(cx, cy)) * 104 + land.rise(cx, cy, x - cx * 256, y - cy * 256);
     let height = z - f64::from(floor);
     (height > 0.0).then(|| height_pixels(height))
 }
@@ -196,27 +209,40 @@ struct LaunchWeapon {
 
 impl LaunchWeapon {
     fn new(secondary: bool, rotary: Option<(u8, bool)>, gunner: Option<u8>, elite: bool) -> Self {
-        let numbered = rotary.map(|(stage, _)| 2 * u16::from(stage) + u16::from(secondary))
+        let numbered = rotary
+            .map(|(stage, _)| 2 * u16::from(stage) + u16::from(secondary))
             .or_else(|| gunner.map(u16::from));
-        Self { occupied: false, secondary, elite: rotary.map_or(elite, |(_, promoted)| promoted), numbered }
+        Self {
+            occupied: false,
+            secondary,
+            elite: rotary.map_or(elite, |(_, promoted)| promoted),
+            numbered,
+        }
     }
 
     fn slot(self, rider: bool) -> usize {
-        let index = self.numbered.map_or(usize::from(self.secondary), |i| 2 + usize::from(i));
-        6 * index + 3 * usize::from(self.elite)
-            + if self.occupied { 2 } else { usize::from(rider) }
+        let index = self
+            .numbered
+            .map_or(usize::from(self.secondary), |i| 2 + usize::from(i));
+        6 * index + 3 * usize::from(self.elite) + if self.occupied { 2 } else { usize::from(rider) }
     }
 
     fn name<'a>(self, rules: &'a Ini, tid: &str) -> Option<&'a str> {
         if self.occupied {
-            let key = if self.elite { "EliteOccupyWeapon" } else { "OccupyWeapon" };
+            let key = if self.elite {
+                "EliteOccupyWeapon"
+            } else {
+                "OccupyWeapon"
+            };
             if let Some(name) = rules.get(tid, key).and_then(stem) {
                 return Some(name);
             }
         }
         if let Some(index) = self.numbered {
             let n = index + 1;
-            if self.elite && let Some(name) = rules.get(tid, &format!("EliteWeapon{n}")).and_then(stem) {
+            if self.elite
+                && let Some(name) = rules.get(tid, &format!("EliteWeapon{n}")).and_then(stem)
+            {
                 return Some(name);
             }
             return rules.get(tid, &format!("Weapon{n}")).and_then(stem);
@@ -226,15 +252,25 @@ impl LaunchWeapon {
         } else {
             ("Primary", "Weapon1", "ElitePrimary", "EliteWeapon1")
         };
-        if self.elite && let Some(name) = rules.get(tid, elite).or_else(|| rules.get(tid, alternate)).and_then(stem) {
+        if self.elite
+            && let Some(name) = rules
+                .get(tid, elite)
+                .or_else(|| rules.get(tid, alternate))
+                .and_then(stem)
+        {
             return Some(name);
         }
-        rules.get(tid, base).or_else(|| rules.get(tid, indexed)).and_then(stem)
+        rules
+            .get(tid, base)
+            .or_else(|| rules.get(tid, indexed))
+            .and_then(stem)
     }
 }
 
 fn weapon_parts<'a>(
-    rules: &'a Ini, selected: Option<&str>, rider: bool,
+    rules: &'a Ini,
+    selected: Option<&str>,
+    rider: bool,
 ) -> (&'a str, Option<&'a str>, bool) {
     let Some(weapon) = selected else {
         return ("", None, false);
@@ -243,7 +279,10 @@ fn weapon_parts<'a>(
         ""
     } else {
         if rider {
-            rules.get(weapon, "OpenToppedAnim").or_else(|| rules.get(weapon, "Anim")).unwrap_or("")
+            rules
+                .get(weapon, "OpenToppedAnim")
+                .or_else(|| rules.get(weapon, "Anim"))
+                .unwrap_or("")
         } else {
             rules.get(weapon, "Anim").unwrap_or("")
         }
@@ -265,7 +304,10 @@ fn uses_firer_palette(rules: &Ini, art: &Ini, projectile: &str) -> bool {
     if !flag_yes(rules.get(projectile, "FirersPalette")) {
         return false;
     }
-    let image = rules.get(projectile, "Image").and_then(stem).unwrap_or(projectile);
+    let image = rules
+        .get(projectile, "Image")
+        .and_then(stem)
+        .unwrap_or(projectile);
     !flag_yes(art.get(image, "AnimPalette"))
 }
 
@@ -351,10 +393,13 @@ impl Art {
         if let Some(clip) = self.effects.clips.get(&key) {
             return clip.clone();
         }
-        let palette = self.effects.rounds.palette.get_or_init(|| {
-            Palette::parse(&lib.read("palette.pal").ok()?).ok()
-        });
-        let clip = palette.as_ref()
+        let palette = self
+            .effects
+            .rounds
+            .palette
+            .get_or_init(|| Palette::parse(&lib.read("palette.pal").ok()?).ok());
+        let clip = palette
+            .as_ref()
             .and_then(|pal| Clip::load(lib, &self.art_ini, name, pal.clone(), None))
             .map(Rc::new);
         self.effects.clips.insert(key, clip.clone());
@@ -362,8 +407,13 @@ impl Art {
     }
 
     fn round_plan(
-        &mut self, lib: &Library, tid: &str, rider: bool, weapon: LaunchWeapon,
-        side: u8, house: impl FnOnce() -> Option<u32>,
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        rider: bool,
+        weapon: LaunchWeapon,
+        side: u8,
+        house: impl FnOnce() -> Option<u32>,
     ) -> Rc<Plan> {
         let mut paint = None;
         let slot = weapon.slot(rider);
@@ -385,8 +435,10 @@ impl Art {
                     paint = Some(team);
                 }
             }
-        } else if let Some(projectile) = weapon.name(&self.rules, tid)
-            .and_then(|gun| self.rules.get(gun, "Projectile")).and_then(stem)
+        } else if let Some(projectile) = weapon
+            .name(&self.rules, tid)
+            .and_then(|gun| self.rules.get(gun, "Projectile"))
+            .and_then(stem)
             && uses_firer_palette(&self.rules, &self.art_ini, projectile)
         {
             paint = Some(self.owner_for_slot(side, house()).paint(self).0);
@@ -396,11 +448,16 @@ impl Art {
         let image = image.map(str::to_owned);
         let names = if weapon.occupied {
             name.and_then(|w| self.rules.get(w, "OccupantAnim"))
-                .and_then(rera21_match::rules::occupant_anim).unwrap_or("")
-        } else { anim }.to_owned();
+                .and_then(rera21_match::rules::occupant_anim)
+                .unwrap_or("")
+        } else {
+            anim
+        }
+        .to_owned();
         let mut plan = Plan {
             voxel: name.and_then(|w| FlightModel::rocket(&self.rules, tid, w)),
-            bolt: name.filter(|w| flag_yes(self.rules.get(w, "IsElectricBolt")))
+            bolt: name
+                .filter(|w| flag_yes(self.rules.get(w, "IsElectricBolt")))
                 .map(|w| flag_yes(self.rules.get(w, "IsAlternateColor"))),
             sparks: name.and_then(|w| super::particles::SparkStyle::attached(&self.rules, w)),
             ..Plan::default()
@@ -411,7 +468,8 @@ impl Art {
                 .map(|name| stem(name).and_then(|n| self.clip(lib, n)))
                 .collect();
             if !weapon.occupied {
-                let art = resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
+                let art =
+                    resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
                 plan.offset = pixel_offset(&self.art_ini, &art, secondary).unwrap_or_default();
             }
         }
@@ -429,7 +487,8 @@ impl Art {
             plan.smoke = smoke_spec(&self.art_ini, &name);
             plan.line = line_spec(&self.art_ini, &name);
             if casts_shadow && let Some(clip) = &plan.body {
-                plan.shadows.resize_with(clip.frames.len(), Default::default);
+                plan.shadows
+                    .resize_with(clip.frames.len(), Default::default);
             }
         }
         let plan = Rc::new(plan);
@@ -467,25 +526,51 @@ impl Art {
         let firer = unit(units, shot.from);
         let side = firer.map_or(0, |u| u.side);
         let (tid, rider, weapon) = match port {
-            Some((tid, Some(elite))) => (tid, false, LaunchWeapon {
-                secondary: false, occupied: true, numbered: None, elite,
-            }),
+            Some((tid, Some(elite))) => (
+                tid,
+                false,
+                LaunchWeapon {
+                    secondary: false,
+                    occupied: true,
+                    numbered: None,
+                    elite,
+                },
+            ),
             _ => {
-                let Some(tid) = port.map(|p| p.0)
-                    .or_else(|| firer.and_then(|u| u.type_id.as_deref())) else {
+                let Some(tid) = port
+                    .map(|p| p.0)
+                    .or_else(|| firer.and_then(|u| u.type_id.as_deref()))
+                else {
                     return;
                 };
-                (tid, port.is_some(), LaunchWeapon::new(
-                    shot.slot != 0, shot.rotary_pair, shot.gunner_mode, shot.elite,
-                ))
+                (
+                    tid,
+                    port.is_some(),
+                    LaunchWeapon::new(
+                        shot.slot != 0,
+                        shot.rotary_pair,
+                        shot.gunner_mode,
+                        shot.elite,
+                    ),
+                )
             }
         };
         let plan = self.round_plan(lib, tid.trim(), rider, weapon, side, house);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
         } else {
-            let (x, z, y) = flight_origin(land, shot.x, shot.y, shot.source_lift, shot.source_air_height);
-            (x + f64::from(delta.0), z + f64::from(delta.1), y + f64::from(delta.2))
+            let (x, z, y) = flight_origin(
+                land,
+                shot.x,
+                shot.y,
+                shot.source_lift,
+                shot.source_air_height,
+            );
+            (
+                x + f64::from(delta.0),
+                z + f64::from(delta.1),
+                y + f64::from(delta.2),
+            )
         };
         let index = flash_index(shot.yaw32, plan.flashes.len());
         if let Some(Some(clip)) = plan.flashes.get(index) {
@@ -505,15 +590,37 @@ impl Art {
             self.throw_sparks(style, shot.from, shot.tick, origin, floor as i32);
         }
         if let Some(alternate) = plan.bolt {
-            let target = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
-            self.effects.rounds.bolts.push(Discharge::new(shot.tick, shot.from, at, target, alternate));
+            let target = flight_origin(
+                land,
+                shot.tx,
+                shot.ty,
+                shot.target_lift,
+                shot.target_air_height,
+            );
+            self.effects
+                .rounds
+                .bolts
+                .push(Discharge::new(shot.tick, shot.from, at, target, alternate));
         }
-        if shot.flight == 0 || (plan.voxel.is_none() && plan.body.is_none() && plan.smoke.is_none() && plan.line.is_none())
+        if shot.flight == 0
+            || (plan.voxel.is_none()
+                && plan.body.is_none()
+                && plan.smoke.is_none()
+                && plan.line.is_none())
         {
             return;
         }
-        let aim = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
-        let launched = plan.voxel.as_ref().is_some_and(|v| matches!(v.kind, FlightKind::Rocket { .. }));
+        let aim = flight_origin(
+            land,
+            shot.tx,
+            shot.ty,
+            shot.target_lift,
+            shot.target_air_height,
+        );
+        let launched = plan
+            .voxel
+            .as_ref()
+            .is_some_and(|v| matches!(v.kind, FlightKind::Rocket { .. }));
         let guided = (shot.style == 2 || launched) && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
             side,
@@ -547,9 +654,11 @@ impl Art {
     ) {
         let rounds = &mut self.effects.rounds;
         rounds.flashes.retain(|f| {
-            f.clock != 0 || now.checked_sub(f.tick)
-                .and_then(|age| f.clip.index(age, false))
-                .is_some()
+            f.clock != 0
+                || now
+                    .checked_sub(f.tick)
+                    .and_then(|age| f.clip.index(age, false))
+                    .is_some()
         });
         rounds.lines.retain(|s| s.alpha(now) >= 8);
         rounds.bolts.retain(|s| s.live(now));
@@ -559,7 +668,11 @@ impl Art {
         contacts.clear();
         contacts.extend(impacts.iter().filter_map(|hit| {
             (hit.style == 1 && hit.projectile_position.is_some()).then(|| {
-                (hit.tick.saturating_sub(u32::from(hit.flight)), hit.from, hit.slot)
+                (
+                    hit.tick.saturating_sub(u32::from(hit.flight)),
+                    hit.from,
+                    hit.slot,
+                )
             })
         }));
         contacts.sort_unstable();
@@ -568,10 +681,14 @@ impl Art {
         flying.retain_mut(|round| {
             let key = (round.tick, round.id, round.slot);
             let hidden = batch.obscured(key);
-            if let Some(alive) = round.progress_samples(now, batch.visible, hidden, |sample| match sample {
-                Trail::Line(segment) => self.effects.rounds.lines.push(segment),
-                Trail::Smoke(kind, at, tick, id) => self.trail_particle(lib, kind, at, tick, id),
-            }) {
+            if let Some(alive) =
+                round.progress_samples(now, batch.visible, hidden, |sample| match sample {
+                    Trail::Line(segment) => self.effects.rounds.lines.push(segment),
+                    Trail::Smoke(kind, at, tick, id) => {
+                        self.trail_particle(lib, kind, at, tick, id)
+                    }
+                })
+            {
                 return alive && contacts.binary_search(&key).is_err();
             }
             if contacts.binary_search(&key).is_ok() {
@@ -598,18 +715,29 @@ impl Art {
         }
         let base = resolve_rules_image(&self.rules, tid);
         let name = format!("{base}WO");
-        let model = lib.has(&format!("{}.vxl", name.to_ascii_lowercase())).then(|| Rc::<str>::from(name));
+        let model = lib
+            .has(&format!("{}.vxl", name.to_ascii_lowercase()))
+            .then(|| Rc::<str>::from(name));
         hulls.insert(tid.to_owned(), model.clone());
         model
     }
 
     pub(crate) fn paint_voxel_rounds(
-        &mut self, c: &mut Canvas, lib: &Library, land: &Terrain, cam: Point, now: u32, surface: bool,
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        land: &Terrain,
+        cam: Point,
+        now: u32,
+        surface: bool,
     ) {
         let flying = std::mem::take(&mut self.effects.rounds.flying);
         for round in &flying {
-            let Some(model) = round.plan.voxel.as_ref() else { continue };
-            if surface != (model.kind == FlightKind::Surface) || now < round.tick
+            let Some(model) = round.plan.voxel.as_ref() else {
+                continue;
+            };
+            if surface != (model.kind == FlightKind::Surface)
+                || now < round.tick
                 || (round.sampled && !round.has_position_at(now))
             {
                 continue;
@@ -624,18 +752,31 @@ impl Art {
             let pose = super::super::SpritePose {
                 kind: super::super::KIND_VEHICLE,
                 owner: round.side.into(),
-                facing: 0, frame: 0, turret_yaw32: None, turret_model: 0,
-                chassis_yaw32: Some(yaw.rem_euclid(360*32) as u16),
+                facing: 0,
+                frame: 0,
+                turret_yaw32: None,
+                turret_model: 0,
+                chassis_yaw32: Some(yaw.rem_euclid(360 * 32) as u16),
                 incline: super::super::Incline::default().with_pitch(pitch),
-                panicked: false, stance: None, idle: None,
+                panicked: false,
+                stance: None,
+                idle: None,
             };
             for shadow in [true, false] {
-                if shadow && !model.shadow { continue; }
+                if shadow && !model.shadow {
+                    continue;
+                }
                 let lift = if shadow {
-                    let Some(lift) = shadow_lift(land, round.at) else { continue };
+                    let Some(lift) = shadow_lift(land, round.at) else {
+                        continue;
+                    };
                     lift
-                } else { 0 };
-                if let Some((img, ox, oy)) = self.flight_sprite(lib, &model.model, round.id, now, pose, None, shadow) {
+                } else {
+                    0
+                };
+                if let Some((img, ox, oy)) =
+                    self.flight_sprite(lib, &model.model, round.id, now, pose, None, shadow)
+                {
                     c.blit(img, x + 556 - cam.0 + ox, y + 480 - cam.1 + oy + lift);
                 }
             }
@@ -657,7 +798,11 @@ impl Art {
         let fx = &mut self.effects;
         let offset = (556 - cam.0, 480 - cam.1);
         for flash in &fx.rounds.flashes {
-            let age = if flash.clock != 0 { flash.age } else { now.saturating_sub(flash.tick) };
+            let age = if flash.clock != 0 {
+                flash.age
+            } else {
+                now.saturating_sub(flash.tick)
+            };
             let Some(frame) = flash.clip.index(age, false) else {
                 continue;
             };
@@ -690,7 +835,10 @@ impl Art {
             {
                 let mask = shadow.get_or_init(|| {
                     let mut pixels = vec![0; cel.image.pixels.len()];
-                    for (dest, src) in pixels.chunks_exact_mut(4).zip(cel.image.pixels.chunks_exact(4)) {
+                    for (dest, src) in pixels
+                        .chunks_exact_mut(4)
+                        .zip(cel.image.pixels.chunks_exact(4))
+                    {
                         dest[3] = src[3] / 2;
                     }
                     crate::canvas::Image::new(cel.image.w, cel.image.h, pixels)
@@ -739,7 +887,10 @@ impl Round {
         }
         let key = (self.tick, self.id, self.slot);
         let i = samples.partition_point(|s| s.key() < key);
-        for s in samples[i..].iter().take_while(|s| s.key() == key && s.tick <= now) {
+        for s in samples[i..]
+            .iter()
+            .take_while(|s| s.key() == key && s.tick <= now)
+        {
             let age = s.tick.saturating_sub(self.tick);
             if self.sampled && self.direction.is_some() && age <= self.elapsed {
                 continue;
@@ -777,7 +928,12 @@ impl Round {
         self.sampled.then_some(hidden || self.has_position_at(now))
     }
 
-    fn progress_with_holds(&mut self, now: u32, holds: &[RoundHold], mut emit: impl FnMut(Trail<'_>)) -> bool {
+    fn progress_with_holds(
+        &mut self,
+        now: u32,
+        holds: &[RoundHold],
+        mut emit: impl FnMut(Trail<'_>),
+    ) -> bool {
         if !holds.is_empty() {
             let key = (self.tick, self.id, self.slot);
             let i = holds.partition_point(|h| h.key() < key);
@@ -811,7 +967,12 @@ impl Round {
                 self.at.1 += f64::from(vz - g);
             }
             if let Some((kind, _)) = &self.plan.smoke {
-                emit(Trail::Smoke(kind, project(self.at), self.tick + self.held, self.id));
+                emit(Trail::Smoke(
+                    kind,
+                    project(self.at),
+                    self.tick + self.held,
+                    self.id,
+                ));
             }
         }
         let end = age.min(self.duration);
@@ -862,7 +1023,11 @@ impl Round {
 
 impl Line {
     fn connect<'a>(
-        self, previous: World, current: World, tick: u32, now: u32,
+        self,
+        previous: World,
+        current: World,
+        tick: u32,
+        now: u32,
         emit: &mut impl FnMut(Trail<'a>),
     ) {
         if previous == current {
@@ -875,7 +1040,13 @@ impl Line {
             std::mem::swap(&mut a, &mut b);
         }
         let depth_steps = (height_pixels(current.1) - height_pixels(previous.1)).abs();
-        let segment = Segment { a, b, depth_steps, tick, line: self };
+        let segment = Segment {
+            a,
+            b,
+            depth_steps,
+            tick,
+            line: self,
+        };
         if segment.alpha(now) >= 8 {
             emit(Trail::Line(segment));
         }
@@ -909,7 +1080,11 @@ impl Segment {
         for _ in 0..count {
             if (0..1112).contains(&px) && (0..960).contains(&py) {
                 let pos = (py as usize * c.w + px as usize) * 4;
-                for ((v, src), mask) in c.pixels[pos..pos + 3].iter_mut().zip(add).zip([248, 252, 248]) {
+                for ((v, src), mask) in c.pixels[pos..pos + 3]
+                    .iter_mut()
+                    .zip(add)
+                    .zip([248, 252, 248])
+                {
                     let base = u32::from(*v & mask) * (256 - strength) >> 8;
                     *v = ((base + src) * 127 >> 7) as u8 & mask;
                 }
@@ -970,10 +1145,19 @@ mod tests {
 
     #[test]
     fn vertical_trail_blends_each_depth_sample_from_the_new_end() {
-        let line = Line { color: [216, 216, 255], decrement: 16 };
+        let line = Line {
+            color: [216, 216, 255],
+            decrement: 16,
+        };
         let mut c = Canvas::new();
         c.clear([64, 64, 64, 255]);
-        let segment = Segment { a: (5, 10), b: (5, 13), depth_steps: 4, tick: 30, line };
+        let segment = Segment {
+            a: (5, 10),
+            b: (5, 13),
+            depth_steps: 4,
+            tick: 30,
+            line,
+        };
         segment.paint(&mut c, (0, 0), 30);
         let pixel = |y: usize| &c.pixels[(y * c.w + 5) * 4..][..4];
         assert_eq!(pixel(10), [200, 200, 240, 255]);
@@ -987,22 +1171,36 @@ mod tests {
         let mut missile = flight(0.);
         missile.sampled = true;
         Rc::get_mut(&mut missile.plan).unwrap().line = Some(Line {
-            color: [255; 3], decrement: 16,
+            color: [255; 3],
+            decrement: 16,
         });
         let first = MissileSample {
             motor_age: None,
-            from: missile.id, slot: 0, launched: missile.tick, tick: missile.tick,
-            position: [13028, 17249, 327], velocity: [0, 0, 0],
+            from: missile.id,
+            slot: 0,
+            launched: missile.tick,
+            tick: missile.tick,
+            position: [13028, 17249, 327],
+            velocity: [0, 0, 0],
         };
         let samples = [
             first,
-            MissileSample { tick: first.tick + 1, ..first },
-            MissileSample { tick: first.tick + 2, position: [13032, 17250, 349], ..first },
+            MissileSample {
+                tick: first.tick + 1,
+                ..first
+            },
+            MissileSample {
+                tick: first.tick + 2,
+                position: [13032, 17250, 349],
+                ..first
+            },
         ];
         let mut segments = Vec::new();
         for _ in 0..2 {
             missile.progress_samples(first.tick + 2, &samples, false, |e| {
-                if let Trail::Line(seg) = e { segments.push(seg) }
+                if let Trail::Line(seg) = e {
+                    segments.push(seg)
+                }
             });
         }
         assert_eq!(segments.len(), 1);
@@ -1015,30 +1213,63 @@ mod tests {
             let mut missile = flight(0.);
             missile.sampled = true;
             Rc::get_mut(&mut missile.plan).unwrap().line = Some(Line {
-                color: [255; 3], decrement: 16,
+                color: [255; 3],
+                decrement: 16,
             });
             let start = MissileSample {
                 motor_age: None,
-                from: missile.id, slot: missile.slot, launched: missile.tick, tick: missile.tick,
-                position: [13028, 17249, 327], velocity: [0; 3],
+                from: missile.id,
+                slot: missile.slot,
+                launched: missile.tick,
+                tick: missile.tick,
+                position: [13028, 17249, 327],
+                velocity: [0; 3],
             };
-            let next = MissileSample { tick: start.tick + 2, position: [13100, 17250, 349], ..start };
-            let end = MissileSample { tick: start.tick + 3, position: [13140, 17250, 355], ..start };
+            let next = MissileSample {
+                tick: start.tick + 2,
+                position: [13100, 17250, 349],
+                ..start
+            };
+            let end = MissileSample {
+                tick: start.tick + 3,
+                position: [13140, 17250, 355],
+                ..start
+            };
             let mut lines = Vec::new();
             let mut emit = |e: Trail<'_>| {
-                if let Trail::Line(seg) = e { lines.push((seg.a, seg.b)); }
+                if let Trail::Line(seg) = e {
+                    lines.push((seg.a, seg.b));
+                }
             };
             if batched {
-                assert_eq!(missile.progress_samples(end.tick, &[start, next, end], false, &mut emit), Some(true));
+                assert_eq!(
+                    missile.progress_samples(end.tick, &[start, next, end], false, &mut emit),
+                    Some(true)
+                );
             } else {
-                assert_eq!(missile.progress_samples(start.tick, &[start], false, &mut emit), Some(true));
-                assert_eq!(missile.progress_samples(start.tick + 1, &[], true, &mut emit), Some(true));
+                assert_eq!(
+                    missile.progress_samples(start.tick, &[start], false, &mut emit),
+                    Some(true)
+                );
+                assert_eq!(
+                    missile.progress_samples(start.tick + 1, &[], true, &mut emit),
+                    Some(true)
+                );
                 assert!(!missile.has_position_at(start.tick + 1));
-                assert_eq!(missile.progress_samples(next.tick, &[next], false, &mut emit), Some(true));
-                assert_eq!(missile.progress_samples(end.tick, &[end], false, &mut emit), Some(true));
+                assert_eq!(
+                    missile.progress_samples(next.tick, &[next], false, &mut emit),
+                    Some(true)
+                );
+                assert_eq!(
+                    missile.progress_samples(end.tick, &[end], false, &mut emit),
+                    Some(true)
+                );
             }
             assert!(missile.has_position_at(end.tick));
-            assert_eq!(missile.progress_samples(end.tick + 1, &[], false, &mut emit), Some(false));
+            assert_eq!(
+                missile.progress_samples(end.tick + 1, &[], false, &mut emit),
+                Some(false)
+            );
             assert_eq!(lines.len(), 1);
             lines
         };
@@ -1058,8 +1289,10 @@ mod tests {
 
     #[test]
     fn direct_voxels_use_the_image_layer_and_the_projectile_shadow_flag() {
-        let rules = Ini::parse(b"[Launcher]\nProjectile=Round\n[Round]\nImage=Hull\nShadow=no").unwrap();
-        let art = Ini::parse(b"[Hull]\nVoxel=yes\nFlat=yes\n[Pod]\nVoxel=yes\n[Sheet]\nFlat=yes").unwrap();
+        let rules =
+            Ini::parse(b"[Launcher]\nProjectile=Round\n[Round]\nImage=Hull\nShadow=no").unwrap();
+        let art = Ini::parse(b"[Hull]\nVoxel=yes\nFlat=yes\n[Pod]\nVoxel=yes\n[Sheet]\nFlat=yes")
+            .unwrap();
         let (_, image, shadow) = weapon_parts(&rules, Some("Launcher"), false);
         let hull = FlightModel::projectile(&art, image.unwrap(), shadow).unwrap();
         assert_eq!(hull.kind, FlightKind::Surface);
@@ -1080,14 +1313,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"), false),
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"),
+                false
+            ),
             ("Flash", Some("Body"), true)
         );
         assert_eq!(
-            weapon_parts(&rules, LaunchWeapon::new(true, None, None, false).name(&rules, "Unit"), false),
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(true, None, None, false).name(&rules, "Unit"),
+                false
+            ),
             ("N,NE,E,SE,S,SW,W,NW", None, false)
         );
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Missing"), false), ("", None, false));
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(false, None, None, false).name(&rules, "Missing"),
+                false
+            ),
+            ("", None, false)
+        );
     }
 
     #[test]
@@ -1095,9 +1343,33 @@ mod tests {
         let rules = Ini::parse(
             b"[Unit]\nPrimary=A\nSecondary=B\nElitePrimary=C\n[A]\nAnim=One\n[B]\nAnim=Two\n[C]\nAnim=Three",
         ).unwrap();
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"), false).0, "One");
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, true).name(&rules, "Unit"), false).0, "Three");
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, None, None, true).name(&rules, "Unit"), false).0, "Two");
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"),
+                false
+            )
+            .0,
+            "One"
+        );
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(false, None, None, true).name(&rules, "Unit"),
+                false
+            )
+            .0,
+            "Three"
+        );
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(true, None, None, true).name(&rules, "Unit"),
+                false
+            )
+            .0,
+            "Two"
+        );
     }
 
     #[test]
@@ -1107,12 +1379,16 @@ mod tests {
 Primary=Open
 ElitePrimary=Rapid
 OccupyWeapon=Guard
-EliteOccupyWeapon=Sharp"
-        ).unwrap();
+EliteOccupyWeapon=Sharp",
+        )
+        .unwrap();
         let mut keys = std::collections::HashSet::new();
         for (elite, direct, sheltered) in [(false, "Open", "Guard"), (true, "Rapid", "Sharp")] {
             let gun = LaunchWeapon::new(false, None, None, elite);
-            let post = LaunchWeapon { occupied: true, ..gun };
+            let post = LaunchWeapon {
+                occupied: true,
+                ..gun
+            };
             assert_eq!(gun.name(&rules, "Crew"), Some(direct));
             assert_eq!(post.name(&rules, "Crew"), Some(sheltered));
             assert!(keys.insert(gun.slot(false)));
@@ -1125,8 +1401,10 @@ EliteOccupyWeapon=Sharp"
     fn numbered_loadouts_do_not_reuse_the_default_muzzle() {
         let rules = Ini::parse(b"[Car]\nPrimary=A\nWeapon1=B\nWeapon7=C\nEliteWeapon7=D").unwrap();
         let names = [
-            (None, false, "A"), (Some(0), true, "B"),
-            (Some(6), false, "C"), (Some(6), true, "D"),
+            (None, false, "A"),
+            (Some(0), true, "B"),
+            (Some(6), false, "C"),
+            (Some(6), true, "D"),
         ];
         let mut keys = std::collections::HashSet::new();
         for (mode, elite, expected) in names {
@@ -1142,9 +1420,33 @@ EliteOccupyWeapon=Sharp"
         let rules = Ini::parse(
             b"[Unit]\nPrimary=A\nWeapon3=B\nWeapon4=C\nEliteWeapon4=D\n[A]\nAnim=Spin1\n[B]\nAnim=Spin2\n[C]\nAnim=Air2\n[D]\nAnim=EliteAir2",
         ).unwrap();
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, Some((1,false)), None, false).name(&rules, "Unit"), false).0, "Spin2");
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, Some((1,false)), None, false).name(&rules, "Unit"), false).0, "Air2");
-        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, Some((1,true)), None, false).name(&rules, "Unit"), false).0, "EliteAir2");
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(false, Some((1, false)), None, false).name(&rules, "Unit"),
+                false
+            )
+            .0,
+            "Spin2"
+        );
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(true, Some((1, false)), None, false).name(&rules, "Unit"),
+                false
+            )
+            .0,
+            "Air2"
+        );
+        assert_eq!(
+            weapon_parts(
+                &rules,
+                LaunchWeapon::new(true, Some((1, true)), None, false).name(&rules, "Unit"),
+                false
+            )
+            .0,
+            "EliteAir2"
+        );
     }
 
     #[test]
@@ -1176,9 +1478,7 @@ EliteOccupyWeapon=Sharp"
             last_hold: 0,
             at: beam_muzzle_world3(2, 2, 4, 0, 100, -150),
             aim: beam_cell_world3(6, 2, 2),
-            plan: Rc::new(Plan {
-                ..Plan::default()
-            }),
+            plan: Rc::new(Plan { ..Plan::default() }),
         }
     }
 
@@ -1193,27 +1493,44 @@ EliteOccupyWeapon=Sharp"
         });
         let launch = MissileSample {
             motor_age: None,
-            from: shell.id, slot: shell.slot, launched: shell.tick, tick: shell.tick,
-            position: [1000, 2000, 300], velocity: [61, -41, 36].map(|v| v * 4096),
+            from: shell.id,
+            slot: shell.slot,
+            launched: shell.tick,
+            tick: shell.tick,
+            position: [1000, 2000, 300],
+            velocity: [61, -41, 36].map(|v| v * 4096),
         };
         let samples = [
             launch,
-            MissileSample { tick: 90_001, ..launch },
-            MissileSample { tick: 90_002, position: [1061, 1959, 330], ..launch },
+            MissileSample {
+                tick: 90_001,
+                ..launch
+            },
+            MissileSample {
+                tick: 90_002,
+                position: [1061, 1959, 330],
+                ..launch
+            },
         ];
         let mut particles = Vec::new();
         for _ in 0..2 {
-            assert_eq!(shell.progress_samples(90_002, &samples, false, |event| {
-                if let Trail::Smoke(_, _, tick, _) = event {
-                    particles.push(tick);
-                }
-            }), Some(true));
+            assert_eq!(
+                shell.progress_samples(90_002, &samples, false, |event| {
+                    if let Trail::Smoke(_, _, tick, _) = event {
+                        particles.push(tick);
+                    }
+                }),
+                Some(true)
+            );
             assert_eq!(shell.at, (1061., 330., 1959.));
             assert_eq!(shell.direction, Some((1122., 366., 1918.)));
             assert!(!shell.pending_launch);
         }
         assert_eq!(particles, [90_000, 90_001, 90_002]);
-        assert_eq!(shell.progress_samples(90_003, &[], false, |_| {}), Some(false));
+        assert_eq!(
+            shell.progress_samples(90_003, &[], false, |_| {}),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1221,20 +1538,33 @@ EliteOccupyWeapon=Sharp"
         let mut shell = flight(6.0);
         let other = MissileSample {
             motor_age: None,
-            from: shell.id, slot: 1, launched: shell.tick, tick: shell.tick,
-            position: [1, 2, 3], velocity: [4096, 0, 0],
+            from: shell.id,
+            slot: 1,
+            launched: shell.tick,
+            tick: shell.tick,
+            position: [1, 2, 3],
+            velocity: [4096, 0, 0],
         };
         let at = shell.at;
-        assert_eq!(shell.progress_samples(90_000, &[other], false, |_| {}), None);
+        assert_eq!(
+            shell.progress_samples(90_000, &[other], false, |_| {}),
+            None
+        );
         assert_eq!(shell.at, at);
         assert!(shell.progress_with_holds(90_001, &[], |_| {}));
         assert_eq!(shell.at.0, at.0 + 74.);
         let mut missile = flight(0.);
         missile.sampled = true;
         missile.slot = 1;
-        assert_eq!(missile.progress_samples(90_000, &[other], false, |_| {}), Some(true));
+        assert_eq!(
+            missile.progress_samples(90_000, &[other], false, |_| {}),
+            Some(true)
+        );
         assert_eq!(missile.at, (1., 3., 2.));
-        assert_eq!(missile.progress_samples(90_001, &[], false, |_| {}), Some(false));
+        assert_eq!(
+            missile.progress_samples(90_001, &[], false, |_| {}),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1242,8 +1572,19 @@ EliteOccupyWeapon=Sharp"
         let mut shell = flight(6.0);
         shell.pending_launch = true;
         let at = shell.at;
-        let first = RoundHold { launched: shell.tick, from: shell.id, slot: 0, tick: shell.tick };
-        let holds = [first, RoundHold { tick: first.tick + 1, ..first }];
+        let first = RoundHold {
+            launched: shell.tick,
+            from: shell.id,
+            slot: 0,
+            tick: shell.tick,
+        };
+        let holds = [
+            first,
+            RoundHold {
+                tick: first.tick + 1,
+                ..first
+            },
+        ];
         for now in [90_000, 90_001, 90_001] {
             assert!(shell.progress_with_holds(now, &holds, |_| {}));
             assert_eq!(shell.elapsed, 0);
@@ -1262,8 +1603,17 @@ EliteOccupyWeapon=Sharp"
     fn repeated_batch_holds_only_the_matching_round_and_never_advances_on_repaint() {
         let mut shell = flight(6.0);
         let mut expected = flight(6.0);
-        let hold = RoundHold { launched: 90_000, from: 7, slot: 0, tick: 90_003 };
-        let holds = [RoundHold { from: 6, ..hold }, hold, RoundHold { slot: 1, ..hold }];
+        let hold = RoundHold {
+            launched: 90_000,
+            from: 7,
+            slot: 0,
+            tick: 90_003,
+        };
+        let holds = [
+            RoundHold { from: 6, ..hold },
+            hold,
+            RoundHold { slot: 1, ..hold },
+        ];
         expected.advance_to(2);
         for _ in 0..2 {
             assert!(shell.progress_with_holds(90_003, &holds, |_| {}));

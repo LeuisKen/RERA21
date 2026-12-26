@@ -82,7 +82,11 @@ pub(super) struct Approach {
 
 impl Approach {
     pub(super) fn cruise(heading: JetHeading, speed: u16) -> Self {
-        Self { heading, demand: speed, ..Self::default() }
+        Self {
+            heading,
+            demand: speed,
+            ..Self::default()
+        }
     }
 
     pub(super) fn new(x: i32, y: i32, height: u32, profile: JumpjetProfile) -> Self {
@@ -255,7 +259,10 @@ impl FlightLeg {
             return ((0, 0), false);
         }
         self.velocity = advance_speed(
-            self.velocity, self.station.demand, self.cruise, profile.acceleration.max(1),
+            self.velocity,
+            self.station.demand,
+            self.cruise,
+            profile.acceleration.max(1),
         );
         let step = displacement(heading, i32::from(self.velocity));
         let (x, y) = (dx - step.0, dy - step.1);
@@ -305,9 +312,21 @@ mod tests {
     fn moving_casualty_spins_until_touchdown_then_slides_to_rest() {
         use crate::battle::{Battle, KIND_INFANTRY, SIDE_PLAYER, Unit};
         use alloc::vec;
-        let unit = Unit { id: 1, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 2, hp: 125 };
+        let unit = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_INFANTRY,
+            x: 2,
+            y: 2,
+            hp: 125,
+        };
         let mut battle = Battle::new(5, 5, vec![unit], vec![false; 25]);
-        let profile = JumpjetProfile { climb: 20, crash: Some(25), balloon_hover: true, ..craft() };
+        let profile = JumpjetProfile {
+            climb: 20,
+            crash: Some(25),
+            balloon_hover: true,
+            ..craft()
+        };
         assert!(battle.configure_jumpjet(1, profile));
         let a = &mut battle.agents[0];
         a.motion.air_height = 500;
@@ -330,11 +349,24 @@ mod tests {
         assert_eq!(fall.yaw32, JetHeading::new(44_412).yaw());
         assert_eq!(fall.touchdown(), 12);
         let expected = [
-            (9, 27, 500), (-5, 33, 475), (-20, 38, 430), (-35, 41, 385),
-            (-50, 43, 340), (-65, 43, 295), (-80, 42, 250), (-95, 39, 205),
-            (-110, 35, 160), (-125, 29, 115), (-139, 22, 70), (-152, 14, 25),
-            (-164, 4, 0), (-173, -5, 0), (-179, -12, 0), (-183, -17, 0),
-            (-185, -20, 0), (-185, -20, 0),
+            (9, 27, 500),
+            (-5, 33, 475),
+            (-20, 38, 430),
+            (-35, 41, 385),
+            (-50, 43, 340),
+            (-65, 43, 295),
+            (-80, 42, 250),
+            (-95, 39, 205),
+            (-110, 35, 160),
+            (-125, 29, 115),
+            (-139, 22, 70),
+            (-152, 14, 25),
+            (-164, 4, 0),
+            (-173, -5, 0),
+            (-179, -12, 0),
+            (-183, -17, 0),
+            (-185, -20, 0),
+            (-185, -20, 0),
         ];
         for (age, xyz) in expected.into_iter().enumerate() {
             let (x, y, _) = fall.advance_to(age as u32);

@@ -36,7 +36,13 @@ impl DefenseSelection {
 
     /// Score ≤ 0: already-engaged attackers refund budget; others ignored.
     /// `self_anchor` multiplies infantry ×100 / others ×10 (yard self-defense).
-    pub(super) fn consider(&mut self, member: u32, mut score: i32, infantry: bool, self_anchor: bool) {
+    pub(super) fn consider(
+        &mut self,
+        member: u32,
+        mut score: i32,
+        infantry: bool,
+        self_anchor: bool,
+    ) {
         if score == 0 {
             return;
         }
@@ -117,11 +123,14 @@ fn threat_weights(
     };
     let values = force.map(|amount| {
         let base = amount.saturating_add(3000);
-        let range = (i64::from(fudge) * i64::from(base) / 100)
-            .clamp(0, i64::from(i32::MAX)) as i32;
+        let range = (i64::from(fudge) * i64::from(base) / 100).clamp(0, i64::from(i32::MAX)) as i32;
         i64::from(base) + i64::from(draw(-range, range))
     });
-    if values.iter().sum::<i64>() <= 0 { [1; 3] } else { values }
+    if values.iter().sum::<i64>() <= 0 {
+        [1; 3]
+    } else {
+        values
+    }
 }
 
 /// Defense building already on the map (cell + anti-air/armor/infantry values).
@@ -166,7 +175,9 @@ pub(super) fn choose_defense(
         if b.cell == center {
             continue;
         }
-        let sum = b.values[0].saturating_add(b.values[1]).saturating_add(b.values[2]);
+        let sum = b.values[0]
+            .saturating_add(b.values[1])
+            .saturating_add(b.values[2]);
         if sum <= 0 {
             continue;
         }
@@ -219,7 +230,9 @@ pub(super) fn choose_defense(
         let Some(mut picked) = picks.next() else {
             continue;
         };
-        let total = picks.fold(picked.values[category], |n, p| n.saturating_add(p.values[category]));
+        let total = picks.fold(picked.values[category], |n, p| {
+            n.saturating_add(p.values[category])
+        });
         if total > picked.values[category] {
             let mut remaining = draw(1, total);
             for p in candidates.iter().rev().filter(|p| p.values[category] > 0) {

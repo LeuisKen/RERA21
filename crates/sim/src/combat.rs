@@ -66,8 +66,14 @@ mod rad_site_radius_tests {
     use super::rad_site_radius_256;
     #[test]
     fn radius_reaches_the_outer_edge_of_the_last_whole_cell() {
-        for (spread, radius) in [(0, 128), (77,128), (384,384), (256,384),
-            (8*256, 8*256+128), (u16::MAX, 255*256+128)] {
+        for (spread, radius) in [
+            (0, 128),
+            (77, 128),
+            (384, 384),
+            (256, 384),
+            (8 * 256, 8 * 256 + 128),
+            (u16::MAX, 255 * 256 + 128),
+        ] {
             assert_eq!(rad_site_radius_256(spread), radius);
         }
     }

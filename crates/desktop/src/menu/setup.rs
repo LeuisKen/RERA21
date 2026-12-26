@@ -350,7 +350,8 @@ impl Panel {
             if active {
                 fill_if_hot(c, COL_COLOR, y, hover, self.open_is(row, Field::Color));
                 draw_color_swatch(
-                    c, &self.palette,
+                    c,
+                    &self.palette,
                     seat.color,
                     COL_COLOR.0 + 4,
                     y + 5,
@@ -470,7 +471,11 @@ impl Panel {
                 c.rect(gx - 5, cy - 6, 10, 12, YELLOW);
                 c.outline(gx - 5, cy - 6, 10, 12, BORDER);
             }
-            let label = if i == 0 { crate::config::speed_label(value) } else { value.to_string() };
+            let label = if i == 0 {
+                crate::config::speed_label(value)
+            } else {
+                value.to_string()
+            };
             let vw = (SLIDER_VALUE_X1 - SLIDER_VALUE_X0)
                 .max(super::font::line_width(&label, VALUE_SIZE) + 2);
             c.rect(SLIDER_VALUE_X0, track_y, vw, SLIDER_H, VALUE_BG);
@@ -668,11 +673,7 @@ impl Panel {
                 }
                 Field::Country => {
                     // Last row is always random chrome; earlier rows stay in-pool.
-                    let show = if i + 1 >= country_n {
-                        10
-                    } else {
-                        i
-                    };
+                    let show = if i + 1 >= country_n { 10 } else { i };
                     if let Some(img) = self.flags.get(show).and_then(|f| f.as_ref()) {
                         blit_fit(c, img, x0 + 2, iy + 1, 20, DROP_ITEM_H - 2);
                     }
@@ -700,7 +701,15 @@ impl Panel {
                             YELLOW,
                         );
                     } else {
-                        draw_color_swatch(c, &self.palette, i as u8, x0 + 6, iy + 3, 28, DROP_ITEM_H - 6);
+                        draw_color_swatch(
+                            c,
+                            &self.palette,
+                            i as u8,
+                            x0 + 6,
+                            iy + 3,
+                            28,
+                            DROP_ITEM_H - 6,
+                        );
                     }
                 }
                 Field::Start => {
@@ -818,7 +827,15 @@ fn fill_if_hot(c: &mut Canvas, col: (i32, i32), y: i32, hover: (i32, i32), open:
     }
 }
 
-fn draw_color_swatch(c: &mut Canvas, palette: &crate::art::SeatPalette, color: u8, x: i32, y: i32, w: i32, h: i32) {
+fn draw_color_swatch(
+    c: &mut Canvas,
+    palette: &crate::art::SeatPalette,
+    color: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
     if color >= 8 {
         // Random: striped hint.
         for i in 0..4 {
@@ -1291,7 +1308,10 @@ mod tests {
     #[test]
     fn setup_and_battle_share_the_local_name_without_importing_asset_identity() {
         let root = temp_root("local-name");
-        write_bytes(&root.join("ra2md.ini"), b"[MultiPlayer]\nHandle=Imported Asset Player\n");
+        write_bytes(
+            &root.join("ra2md.ini"),
+            b"[MultiPlayer]\nHandle=Imported Asset Player\n",
+        );
         let lib = open_lib(&root);
         let cfg = base_cfg(&root);
         let panel = Panel::new(&lib);
@@ -1440,7 +1460,10 @@ mod tests {
         restored.setup.seed = Some(17);
         restored.speed = 7;
         reopened.prepare(&mut restored, &[]);
-        assert_eq!((restored.setup.unit_count, restored.setup.credits), (299, 8_000));
+        assert_eq!(
+            (restored.setup.unit_count, restored.setup.credits),
+            (299, 8_000)
+        );
         assert_eq!((restored.setup.seed, restored.speed), (Some(17), 7));
         let _ = fs::remove_dir_all(&root);
     }
@@ -1663,10 +1686,7 @@ mod tests {
         assert_eq!(cfg.setup.rows[0].country, RANDOM_COUNTRY);
         assert_eq!(cfg.faction, 0);
         assert!(seat_country_valid("ra2", cfg.setup.rows[0].country));
-        assert_eq!(
-            country_display_index("ra2", cfg.setup.rows[0].country),
-            10
-        );
+        assert_eq!(country_display_index("ra2", cfg.setup.rows[0].country), 10);
         assert_eq!(
             COUNTRY_NAMES[country_display_index("ra2", cfg.setup.rows[0].country)],
             "???"

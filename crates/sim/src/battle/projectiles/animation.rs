@@ -226,7 +226,8 @@ impl Battle {
         if ticks != 0 {
             self.insert_animation(ticks, 1, 1);
             if self.order_bank.next_activation != 0 {
-                self.projectiles.animations.last_mut().unwrap().successor = Successor::AwaitingArrival;
+                self.projectiles.animations.last_mut().unwrap().successor =
+                    Successor::AwaitingArrival;
             }
         }
     }
@@ -264,8 +265,11 @@ impl Battle {
     /// their predecessors can still affect the order of visits.
     pub(in crate::battle) fn finish_leading_contact(&mut self) -> Option<u32> {
         let mut head = *self.projectiles.animations.first()?;
-        let Successor::Active(id) = head.successor else { return None };
-        if head.before != 0 || !head.finished(false)
+        let Successor::Active(id) = head.successor else {
+            return None;
+        };
+        if head.before != 0
+            || !head.finished(false)
             || !self.index_of(id).is_some_and(|i| self.units[i].hp > 0)
         {
             return None;
@@ -372,8 +376,15 @@ mod tests {
     use alloc::vec;
 
     fn arrivals(enabled: bool, intervening: bool) -> Battle {
-        use crate::battle::{Unit, SIDE_PLAYER, KIND_TANK};
-        let original = Unit { id: 1, x: 1, y: 1, hp: 100, side: SIDE_PLAYER, kind: KIND_TANK };
+        use crate::battle::{KIND_TANK, SIDE_PLAYER, Unit};
+        let original = Unit {
+            id: 1,
+            x: 1,
+            y: 1,
+            hp: 100,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+        };
         let mut b = Battle::new(12, 8, vec![original], vec![false; 96]);
         b.set_campaign(true);
         b.start_object_visits(&[]);
@@ -385,7 +396,11 @@ mod tests {
             b.admit_animation(5);
         }
         for id in [2, 3] {
-            assert!(b.reinforce(Unit { id, x: 3 * id as i32, ..original }));
+            assert!(b.reinforce(Unit {
+                id,
+                x: 3 * id as i32,
+                ..original
+            }));
         }
         for a in &mut b.agents {
             a.cooldown = 6;
@@ -401,7 +416,14 @@ mod tests {
             assert_eq!(b.sync_stamp(), peer.sync_stamp());
             b.tick();
             peer.tick();
-            assert_eq!([b.agents[0].cooldown, b.agents[1].cooldown, b.agents[2].cooldown], expected);
+            assert_eq!(
+                [
+                    b.agents[0].cooldown,
+                    b.agents[1].cooldown,
+                    b.agents[2].cooldown
+                ],
+                expected
+            );
             assert_eq!(b.sync_stamp(), peer.sync_stamp());
         }
         assert!(b.projectiles.animations.is_empty());

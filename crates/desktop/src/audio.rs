@@ -330,12 +330,24 @@ mod tests {
         let log = fs::read_to_string(dir.join("events.tsv")).unwrap();
         let pcm = fs::read(dir.join("mix.s16le")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
-        let clips: Vec<_> = log.lines().map(|s| s.split_whitespace().nth(2).unwrap()).collect();
-        assert_eq!(clips, [
-            "uradaron.wav", "uradarof.wav",
-            "ceva046.wav", "urepair.wav", "csof046.wav", "urepair.wav",
-            "cyur046.wav", "urepair.wav", "urepair.wav",
-        ]);
+        let clips: Vec<_> = log
+            .lines()
+            .map(|s| s.split_whitespace().nth(2).unwrap())
+            .collect();
+        assert_eq!(
+            clips,
+            [
+                "uradaron.wav",
+                "uradarof.wav",
+                "ceva046.wav",
+                "urepair.wav",
+                "csof046.wav",
+                "urepair.wav",
+                "cyur046.wav",
+                "urepair.wav",
+                "urepair.wav",
+            ]
+        );
         assert_eq!(pcm.len(), 6 * 44100 * 2 * 4);
         for block in pcm.chunks_exact(44100 * 2 * 4) {
             assert!(block.iter().any(|&byte| byte != 0));
@@ -384,13 +396,16 @@ mod tests {
 
         let log = fs::read_to_string(dir.join("events.tsv")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
-        let clips = |source: &str| log.lines()
-            .filter(|s| s.ends_with(source))
-            .filter_map(|s| s.split_whitespace().nth(2))
-            .collect::<Vec<_>>();
-        assert_eq!(clips("Animation(Placement(1))"), [
-            "schrlo1.wav", "schrlo3.wav", "schrlo1.wav", "schrlo3.wav",
-        ]);
+        let clips = |source: &str| {
+            log.lines()
+                .filter(|s| s.ends_with(source))
+                .filter_map(|s| s.split_whitespace().nth(2))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            clips("Animation(Placement(1))"),
+            ["schrlo1.wav", "schrlo3.wav", "schrlo1.wav", "schrlo3.wav",]
+        );
         let holding = clips("Animation(Placement(2))");
         assert_eq!(holding[0], "schrlo1.wav");
         assert!(holding[1].starts_with("schrlo2"));

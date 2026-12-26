@@ -168,9 +168,11 @@ impl Default for Cell {
 /// Height of a TMP slope above its base level in leptons. Positions are
 /// relative to the centre of the cell, with each axis in -128..128.
 pub fn ramp_rise(ramp: u8, dx: i32, dy: i32) -> i32 {
-    if ramp == 0 { return 0; }
-    let x = dx.clamp(-128,127) + 128;
-    let y = dy.clamp(-128,127) + 128;
+    if ramp == 0 {
+        return 0;
+    }
+    let x = dx.clamp(-128, 127) + 128;
+    let y = dy.clamp(-128, 127) + 128;
     let rise = match ramp {
         1 => x,
         2 => y,
@@ -204,7 +206,6 @@ impl Cell {
     pub fn surface_z(&self, deck: bool, dx: i32, dy: i32) -> i32 {
         104 * i32::from(self.height(deck)) + ramp_rise(self.ramp, dx, dy)
     }
-
 
     #[inline]
     pub fn height(&self, on_bridge: bool) -> u16 {
@@ -246,9 +247,15 @@ impl Default for LandSpeeds {
     fn default() -> Self {
         use LandKind::*;
         use SpeedClass::*;
-        let classes = [Foot, Track, Wheel, Hover, Float, FloatBeach, Amphibious, Winged];
-        Self([Clear, Road, Rock, Beach, Rough, Railroad, Weeds, Water, Wall, Tiberium, Cliff]
-            .map(|land| classes.map(|class| land_speed(land, class))))
+        let classes = [
+            Foot, Track, Wheel, Hover, Float, FloatBeach, Amphibious, Winged,
+        ];
+        Self(
+            [
+                Clear, Road, Rock, Beach, Rough, Railroad, Weeds, Water, Wall, Tiberium, Cliff,
+            ]
+            .map(|land| classes.map(|class| land_speed(land, class))),
+        )
     }
 }
 
@@ -341,11 +348,14 @@ impl IslandBank {
     ///
     /// Cache key = mover class ([`IslandKey`]) + map version ([`Grid::generation`]).
     pub fn islands(&mut self, grid: &Grid, key: IslandKey) -> &[u16] {
-        self.islands_for(grid, IslandKey {
-            speed: key.speed,
-            infantry: key.infantry,
-            crush_walls: key.crush_walls.into(),
-        })
+        self.islands_for(
+            grid,
+            IslandKey {
+                speed: key.speed,
+                infantry: key.infantry,
+                crush_walls: key.crush_walls.into(),
+            },
+        )
     }
 
     pub(crate) fn islands_for(&mut self, grid: &Grid, key: IslandKey<WallPass>) -> &[u16] {
@@ -371,7 +381,13 @@ impl IslandBank {
         };
         let mut ids = core::mem::take(&mut self.slots[slot_i].ids);
         let mut stack = core::mem::take(&mut self.stack);
-        grid.rebuild_islands(key.speed, key.infantry, key.crush_walls, &mut ids, &mut stack);
+        grid.rebuild_islands(
+            key.speed,
+            key.infantry,
+            key.crush_walls,
+            &mut ids,
+            &mut stack,
+        );
         self.stack = stack;
         self.slots[slot_i].ids = ids;
         self.slots[slot_i].generation = generation;
@@ -692,7 +708,8 @@ impl Grid {
         to_bridge: bool,
     ) -> EdgeLink {
         // Honour the requested deck: asking for a bridge that is not there is blocked.
-        if (from_bridge && a.bridge_land.is_none()) || (to_bridge && b.bridge_land.is_none())
+        if (from_bridge && a.bridge_land.is_none())
+            || (to_bridge && b.bridge_land.is_none())
             || (!from_bridge && a.bridge == BridgeDeck::Low)
             || (!to_bridge && b.bridge == BridgeDeck::Low)
         {
@@ -702,9 +719,15 @@ impl Grid {
             let deck = if from_bridge { a } else { b };
             // High spans meet the ground at their abutments. Lateral
             // movement between lanes stays on the same upper layer.
-            if deck.is_high_bridge() && deck.bridge_along_x.is_some_and(|x_axis| {
-                if x_axis { from.0 == to.0 } else { from.1 == to.1 }
-            }) {
+            if deck.is_high_bridge()
+                && deck.bridge_along_x.is_some_and(|x_axis| {
+                    if x_axis {
+                        from.0 == to.0
+                    } else {
+                        from.1 == to.1
+                    }
+                })
+            {
                 return EdgeLink::Blocked;
             }
         }
@@ -726,7 +749,7 @@ impl Grid {
         }
     }
 
-        /// Octile edge base for a neighbour delta (baseline Terrain `distance`).
+    /// Octile edge base for a neighbour delta (baseline Terrain `distance`).
     ///
     /// Cardinal → 1000, diagonal → 1414 (`≈1000·√2`). Non-neighbour deltas still
     /// classify as diagonal when both axes are non-zero (caller must gate adjacency).
@@ -881,11 +904,7 @@ impl Grid {
         let cell = (y as usize).checked_mul(w)?.checked_add(x as usize)?;
         let node = pack_deck(cell, on_bridge);
         let id = *ids.get(node)?;
-        if id == 0 {
-            None
-        } else {
-            Some(id)
-        }
+        if id == 0 { None } else { Some(id) }
     }
 }
 
@@ -928,9 +947,10 @@ fn land_speed(land: LandKind, speed: SpeedClass) -> u16 {
     match land {
         LandKind::Clear | LandKind::Road | LandKind::Railroad | LandKind::Tiberium => 1000,
         LandKind::Beach => match speed {
-            SpeedClass::Float | SpeedClass::FloatBeach | SpeedClass::Amphibious | SpeedClass::Hover => {
-                1000
-            }
+            SpeedClass::Float
+            | SpeedClass::FloatBeach
+            | SpeedClass::Amphibious
+            | SpeedClass::Hover => 1000,
             SpeedClass::Foot | SpeedClass::Wheel | SpeedClass::Track => 800,
             SpeedClass::Winged => 1000,
         },
@@ -941,9 +961,10 @@ fn land_speed(land: LandKind, speed: SpeedClass) -> u16 {
             _ => 1000,
         },
         LandKind::Water => match speed {
-            SpeedClass::Float | SpeedClass::FloatBeach | SpeedClass::Amphibious | SpeedClass::Hover => {
-                1000
-            }
+            SpeedClass::Float
+            | SpeedClass::FloatBeach
+            | SpeedClass::Amphibious
+            | SpeedClass::Hover => 1000,
             SpeedClass::Winged => 1000,
             _ => 0,
         },
@@ -985,15 +1006,24 @@ mod tests {
         g.resize(1, 1);
         assert!(g.sub_cell_free_of_terrain(0, 0, 0));
         assert!(g.set_occupy_bits(0, 0, 0));
-        assert_eq!(g.passable_speed(0, 0, SpeedClass::Track, false, false, false), 0);
+        assert_eq!(
+            g.passable_speed(0, 0, SpeedClass::Track, false, false, false),
+            0
+        );
         assert!(g.sub_cell_free_of_terrain(0, 0, 4));
         assert!(g.set_occupy_bits(0, 0, 4));
-        assert_eq!(g.passable_speed(0, 0, SpeedClass::Track, false, false, true), 0);
+        assert_eq!(
+            g.passable_speed(0, 0, SpeedClass::Track, false, false, true),
+            0
+        );
         assert!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, false) > 0);
         assert!(!g.sub_cell_free_of_terrain(0, 0, 4));
         assert!(g.sub_cell_free_of_terrain(0, 0, 2));
         assert!(g.set_occupy_bits(0, 0, 7));
-        assert_eq!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, false), 0);
+        assert_eq!(
+            g.passable_speed(0, 0, SpeedClass::Foot, true, false, false),
+            0
+        );
         assert!(g.set_bridge(0, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
         assert!(g.passable_speed(0, 0, SpeedClass::Track, false, true, false) > 0);
     }
@@ -1096,8 +1126,14 @@ mod tests {
         let mut g = Grid::default();
         g.resize(1, 1);
         assert!(g.set_wall(0, 0, 100));
-        assert_eq!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, false), 0);
-        assert_eq!(g.passable_speed(0, 0, SpeedClass::Track, false, false, false), 0);
+        assert_eq!(
+            g.passable_speed(0, 0, SpeedClass::Foot, true, false, false),
+            0
+        );
+        assert_eq!(
+            g.passable_speed(0, 0, SpeedClass::Track, false, false, false),
+            0
+        );
         assert!(g.passable_speed(0, 0, SpeedClass::Track, false, false, true) > 0);
         assert!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, true) > 0);
         assert!(g.damage_wall(0, 0, 100));
@@ -1108,9 +1144,15 @@ mod tests {
     #[test]
     fn tmp_ramp_planes_share_edges_and_resolve_inside_the_cell() {
         assert_eq!(ramp_rise(0, 120, 0), 0);
-        for r in 1..=4 { assert_eq!(ramp_rise(r, 0, 0), 52); }
-        for r in 5..=8 { assert_eq!(ramp_rise(r, 0, 0), 0); }
-        for r in 9..=16 { assert_eq!(ramp_rise(r, 0, 0), 104); }
+        for r in 1..=4 {
+            assert_eq!(ramp_rise(r, 0, 0), 52);
+        }
+        for r in 5..=8 {
+            assert_eq!(ramp_rise(r, 0, 0), 0);
+        }
+        for r in 9..=16 {
+            assert_eq!(ramp_rise(r, 0, 0), 104);
+        }
         assert_eq!(ramp_rise(3, -128, 0), 104);
         assert_eq!(ramp_rise(3, 127, 0), 0);
         assert_eq!(ramp_rise(15, -128, -128), 208);

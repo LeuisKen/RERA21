@@ -33,9 +33,12 @@ impl Battle {
                 self.capture_ticks,
             )
         } else if let Some(target) = agent.facility_ingress {
-            (self.index_of(target).is_some_and(|ti| {
-                self.units[ti].hp > 0 && self.units[ti].side == self.units[ui].side
-            }), self.enter_ticks)
+            (
+                self.index_of(target).is_some_and(|ti| {
+                    self.units[ti].hp > 0 && self.units[ti].side == self.units[ui].side
+                }),
+                self.enter_ticks,
+            )
         } else if let Some(valid) = self.pending_board_visit(ui) {
             (valid, self.enter_ticks)
         } else {
@@ -190,7 +193,12 @@ mod tests {
         for order in [[1, 3], [3, 1]] {
             let mut b = pending(Action::Capture, 2, 0);
             assert!(b.reinforce(Unit {
-                id: 3, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 6, y: 3, hp: 100,
+                id: 3,
+                side: SIDE_PLAYER,
+                kind: KIND_INFANTRY,
+                x: 6,
+                y: 3,
+                hp: 100,
             }));
             assert!(b.configure(3, b.agents[0].spec.unwrap()));
             assert!(b.configure_locomotor(3, LocomotorKind::Foot));
@@ -210,7 +218,11 @@ mod tests {
             b.tick_hunters(&|_, _, _| true);
             b.update_maneuvers(&|_, _, _| true);
             b.resolve_movement();
-            let (capture, guard) = if order[0] == 1 { (first, second) } else { (second, first) };
+            let (capture, guard) = if order[0] == 1 {
+                (first, second)
+            } else {
+                (second, first)
+            };
             assert_eq!(b.agents[0].ingress_visit, 1 + 14 + capture);
             assert_eq!(b.agents[2].scan.visit, 1 + 26 + guard);
             assert_eq!(b.scenario_rng, expected);

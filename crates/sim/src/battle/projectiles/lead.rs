@@ -31,7 +31,10 @@ impl Battle {
             return None;
         }
         let heading = pivot.or_else(|| {
-            let yaw = a.body.map(|b| b.yaw32).or_else(|| a.turret.map(|t| t.body_yaw32))?;
+            let yaw = a
+                .body
+                .map(|b| b.yaw32)
+                .or_else(|| a.turret.map(|t| t.body_yaw32))?;
             Some(DriveTurn::heading(yaw))
         })?;
         let m = &a.motion;
@@ -39,11 +42,16 @@ impl Battle {
         // reserved long before arrival, when next-leg momentum is already zero.
         let pace = if m.sail.underway() {
             let base = (a.spec?.speed.min(100) * 256 / 100).min(255);
-            m.sail.ground_speed(self.veteran_speed_at(i).apply_u16(base))
+            m.sail
+                .ground_speed(self.veteran_speed_at(i).apply_u16(base))
         } else if m.track_clock && a.move_cooldown != 0 {
             Some(m.track.speed())
         } else if m.pace != 0 {
-            Some(if m.track_clock { m.pace } else { (m.pace.min(100) * 256 / 100).min(255) })
+            Some(if m.track_clock {
+                m.pace
+            } else {
+                (m.pace.min(100) * 256 / 100).min(255)
+            })
         } else {
             None
         };
@@ -72,7 +80,9 @@ impl Battle {
             return self.drive_target(ti);
         }
         let prior = &self.projectiles.drive_targets;
-        let index = prior.binary_search_by_key(&self.units[ti].id, |p| p.id).ok()?;
+        let index = prior
+            .binary_search_by_key(&self.units[ti].id, |p| p.id)
+            .ok()?;
         Some(prior[index])
     }
 
@@ -91,14 +101,16 @@ impl Battle {
     ) -> Option<(arc::Shell, u16, [i32; 2])> {
         let origin = self.shell_origin(ai, gun.mount, yaw, hull);
         let delta = |i: usize| i64::from(target[i]) - i64::from(origin[i]);
-        let (ticks, step, fractional_z) = arc::solve_sampled(
-            delta(0), delta(1), delta(2), i64::from(gun.gravity),
-        );
+        let (ticks, step, fractional_z) =
+            arc::solve_sampled(delta(0), delta(1), delta(2), i64::from(gun.gravity));
         (step[3] > 0).then_some((
             arc::Shell {
                 position: origin,
                 step,
-                lead: Some(Travel { launched: self.tick, fractional_z }),
+                lead: Some(Travel {
+                    launched: self.tick,
+                    fractional_z,
+                }),
             },
             ticks.max(1),
             cell(target),
@@ -128,13 +140,21 @@ impl Battle {
         let centre = self.surface_position_at(ai).0;
         let origin = self.shell_origin(ai, gun.mount, yaw, hull);
         let (ticks, step, fractional_z) = launch(
-            centre, origin, target.position, target.heading, speed, gun.gravity,
+            centre,
+            origin,
+            target.position,
+            target.heading,
+            speed,
+            gun.gravity,
         );
         (step[3] > 0).then_some((
             arc::Shell {
                 position: origin,
                 step,
-                lead: Some(Travel { launched: self.tick, fractional_z }),
+                lead: Some(Travel {
+                    launched: self.tick,
+                    fractional_z,
+                }),
             },
             ticks.max(1),
             cell(target.position),
@@ -149,9 +169,10 @@ impl Battle {
         aim: (i32, i32),
         foundation: Option<usize>,
     ) -> bool {
-        cell == aim || foundation.is_some_and(|i| {
-            self.unit_covers_cell(i, cell.0, cell.1) && self.unit_covers_cell(i, aim.0, aim.1)
-        })
+        cell == aim
+            || foundation.is_some_and(|i| {
+                self.unit_covers_cell(i, cell.0, cell.1) && self.unit_covers_cell(i, aim.0, aim.1)
+            })
     }
 
     /// The stored aim, the tracked object and the local surface are three
@@ -174,12 +195,16 @@ impl Battle {
             }
             let ground = |p: [i32; 3]| {
                 let [cx, cy] = cell(p);
-                self.terrain_grid().and_then(|grid| grid.get(cx, cy)).map_or(0, |tile| {
-                    tile.surface_z(false, p[0] - cx * 256, p[1] - cy * 256)
-                })
+                self.terrain_grid()
+                    .and_then(|grid| grid.get(cx, cy))
+                    .map_or(0, |tile| {
+                        tile.surface_z(false, p[0] - cx * 256, p[1] - cy * 256)
+                    })
             };
             let floor = ground(point);
-            let live = self.index_of(flight.to_id).filter(|&i| self.units[i].hp > 0);
+            let live = self
+                .index_of(flight.to_id)
+                .filter(|&i| self.units[i].hp > 0);
             let foundation = live.filter(|&i| self.units[i].kind == super::super::KIND_BASE);
             let target = live.map(|i| {
                 if foundation.is_some() {
@@ -197,9 +222,9 @@ impl Battle {
                 if let Some(target) = target.filter(|&p| close_to_aim(point, p, before.step)) {
                     point = target;
                 }
-            } else if let Some(target) = target.filter(|&p| {
-                cell(p) == [x, y] && scatter::distance(point, p) < 128
-            }) {
+            } else if let Some(target) =
+                target.filter(|&p| cell(p) == [x, y] && scatter::distance(point, p) < 128)
+            {
                 point = target;
             } else if point[2] <= floor - 4 * 104 {
                 // Passing through the target plane alone does not detonate
@@ -212,7 +237,10 @@ impl Battle {
         }
         flight.contact_point = Some(point);
         [flight.aim_x, flight.aim_y] = cell(point);
-        flight.flight = self.tick.saturating_sub(travel.launched).min(u32::from(u16::MAX)) as u16;
+        flight.flight = self
+            .tick
+            .saturating_sub(travel.launched)
+            .min(u32::from(u16::MAX)) as u16;
         guidance::Course::Impact
     }
 }
@@ -222,7 +250,10 @@ fn close_to_aim(mut point: [i32; 3], target: [i32; 3], step: [i32; 4]) -> bool {
     // the integer distance by three before checking two velocity steps.
     point[2] = ((i64::from(point[2]) + i64::from(target[2])) / 2) as i32;
     let distance = u64::from(scatter::distance(point, target)) / 3;
-    let speed_squared: u64 = step[..3].iter().map(|v| u64::from(v.unsigned_abs()).pow(2)).sum();
+    let speed_squared: u64 = step[..3]
+        .iter()
+        .map(|v| u64::from(v.unsigned_abs()).pow(2))
+        .sum();
     distance <= 128 || distance * distance <= speed_squared.saturating_mul(4)
 }
 
@@ -272,11 +303,29 @@ mod tests {
             ([138, -57, 100], [1024, -512, 0], 38_230, 15, [77, -27, 14]),
             ([138, 57, 100], [1000, 532, 0], 32_000, 15, [59, 45, 31]),
             ([-57, -138, 100], [-150, -768, 0], 16_384, 15, [8, -64, 13]),
-            ([-106, -105, 100], [-561, -768, 0], 16_384, 11, [-32, -67, 14]),
-            ([-106, -105, 100], [-556, -768, 0], 16_384, 15, [-27, -68, 13]),
+            (
+                [-106, -105, 100],
+                [-561, -768, 0],
+                16_384,
+                11,
+                [-32, -67, 14],
+            ),
+            (
+                [-106, -105, 100],
+                [-556, -768, 0],
+                16_384,
+                15,
+                [-27, -68, 13],
+            ),
             ([106, -106, 100], [881, -768, 0], 16_384, 15, [61, -41, 36]),
             ([106, -106, 100], [834, -768, 0], 16_384, 15, [60, -42, 34]),
-            ([-106, -105, 100], [-674, -768, 0], 16_384, 10, [-42, -64, 15]),
+            (
+                [-106, -105, 100],
+                [-674, -768, 0],
+                16_384,
+                10,
+                [-42, -64, 15],
+            ),
             ([57, -138, 100], [284, -768, 0], 16_384, 10, [31, -57, 18]),
         ] {
             let (_, [vx, vy, vz, gravity], _) = launch([0; 3], origin, target, heading, pace, 6);

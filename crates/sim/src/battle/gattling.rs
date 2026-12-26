@@ -53,7 +53,10 @@ impl Battle {
     }
 
     pub fn configure_spin_with_elite(
-        &mut self, id: u32, profile: SpinProfile, elite: Vec<SpinStage>,
+        &mut self,
+        id: u32,
+        profile: SpinProfile,
+        elite: Vec<SpinStage>,
     ) -> bool {
         if !profile_ok(&profile) || (!elite.is_empty() && elite.len() != profile.stages.len()) {
             return false;
@@ -95,7 +98,11 @@ impl Battle {
                 continue;
             }
             let tracking = self.spin_tracking(ui);
-            let elite = self.abilities.rows.get(ui).is_some_and(|r| r.veteran.is_elite());
+            let elite = self
+                .abilities
+                .rows
+                .get(ui)
+                .is_some_and(|r| r.veteran.is_elite());
             let agent = &mut self.agents[ui];
             let spin = agent.spin.as_mut().unwrap();
             let ladder = if elite && !spin.elite.is_empty() {
@@ -137,10 +144,13 @@ impl Battle {
                 apply_stage(agent, &next);
             }
             if notify {
-                self.emit_visual(ui, super::CombatVisualKind::RotaryReport {
-                    stage: tracking.then_some(stage),
-                    elite,
-                });
+                self.emit_visual(
+                    ui,
+                    super::CombatVisualKind::RotaryReport {
+                        stage: tracking.then_some(stage),
+                        elite,
+                    },
+                );
             }
         }
     }
@@ -165,7 +175,10 @@ impl Battle {
             return false;
         }
         // Warped-out / temporal victims do not keep spinning up.
-        if self.is_warped(self.units[ui].id) || self.grip_blocks_action(ui) || !self.weapon_powered(ui) {
+        if self.is_warped(self.units[ui].id)
+            || self.grip_blocks_action(ui)
+            || !self.weapon_powered(ui)
+        {
             return false;
         }
         let target = match self.agents[ui].order {
@@ -663,10 +676,15 @@ mod tests {
 
     #[test]
     fn a_held_trigger_starts_one_report_per_stage_and_releases_once() {
-        let mut b = Battle::new(8, 4, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
-            u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
-        ], open_map(8, 4));
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+            ],
+            open_map(8, 4),
+        );
         assert!(b.configure(1, tank_spec()));
         assert!(b.configure_spin(1, ladder3(40, 50)));
         b.attack(&[1], 9);
@@ -680,10 +698,14 @@ mod tests {
         b.tick_spin();
         assert_eq!(b.spin_stage(1), Some(0));
         assert_eq!(b.rotary_frame_at(0), Some(4));
-        let reports: Vec<_> = b.combat_visuals().iter().filter_map(|event| match event.kind {
-            super::super::CombatVisualKind::RotaryReport { stage, .. } => Some(stage),
-            _ => None,
-        }).collect();
+        let reports: Vec<_> = b
+            .combat_visuals()
+            .iter()
+            .filter_map(|event| match event.kind {
+                super::super::CombatVisualKind::RotaryReport { stage, .. } => Some(stage),
+                _ => None,
+            })
+            .collect();
         assert_eq!(reports, [Some(0), Some(1), Some(2), None]);
     }
 

@@ -1,10 +1,12 @@
 //! The impact, airborne sequence and landing share a single simulation clock.
-use super::{Art, Canvas, Clip, CombatVisual, Drawn, FrameLight, Library, Rc, Terrain, paint_frame};
-use crate::art::{
-    KIND_INFANTRY, Seq, TypeKind, clamp_seq, parse_seq, resolve_art_section,
-    resolve_rules_image, sequence_frame,
+use super::{
+    Art, Canvas, Clip, CombatVisual, Drawn, FrameLight, Library, Rc, Terrain, paint_frame,
 };
 use crate::art::flight::{infantry_contact_shadow, shadow_index};
+use crate::art::{
+    KIND_INFANTRY, Seq, TypeKind, clamp_seq, parse_seq, resolve_art_section, resolve_rules_image,
+    sequence_frame,
+};
 use crate::motion::infantry_projection;
 use crate::scene::flying_infantry_facing;
 use rera21_match::battle::InfantryFall;
@@ -59,12 +61,23 @@ pub(super) fn footpoint(
     height: u32,
 ) -> (i32, i32) {
     infantry_projection(
-        land, (x, y), f64::from(deck), (f64::from(dx), f64::from(dy)), height,
-    ).0
+        land,
+        (x, y),
+        f64::from(deck),
+        (f64::from(dx), f64::from(dy)),
+        height,
+    )
+    .0
 }
 
 impl Loss {
-    fn sample(&mut self, land: &Terrain, cam: (i32, i32), age: u32, height: u32) -> (i32, i32, u16) {
+    fn sample(
+        &mut self,
+        land: &Terrain,
+        cam: (i32, i32),
+        age: u32,
+        height: u32,
+    ) -> (i32, i32, u16) {
         let (dx, dy, yaw) = self.flight.advance_to(age);
         let (x, y) = footpoint(land, self.cell, (dx, dy), height);
         (556 + x - cam.0, 480 + y - cam.1, yaw)
@@ -95,11 +108,18 @@ impl Loss {
         let Some(frame) = frame else {
             return age < landing;
         };
-        paint_frame(drawn, &self.clip, self.target, frame, (x, y), |image, left, top| {
-            let (cx, cy, deck) = self.cell;
-            let cell = (cx, cy, land.z_at(cx, cy).saturating_add(deck));
-            canvas.blit_gain(image, left, top, light.falling_infantry(cell));
-        });
+        paint_frame(
+            drawn,
+            &self.clip,
+            self.target,
+            frame,
+            (x, y),
+            |image, left, top| {
+                let (cx, cy, deck) = self.cell;
+                let cell = (cx, cy, land.z_at(cx, cy).saturating_add(deck));
+                canvas.blit_gain(image, left, top, light.falling_infantry(cell));
+            },
+        );
         true
     }
 }
@@ -116,7 +136,9 @@ impl Art {
     ) {
         let fx = &mut self.effects;
         for loss in &mut fx.falling {
-            let Some(age) = now.checked_sub(loss.tick) else { continue };
+            let Some(age) = now.checked_sub(loss.tick) else {
+                continue;
+            };
             if !loss.shadow || age >= loss.flight.touchdown() {
                 continue;
             }
@@ -194,7 +216,8 @@ mod tests {
 
     #[test]
     fn subcell_drift_and_absolute_height_share_the_same_ground_point() {
-        let land = crate::terrain::test_terrain_with_map(80, 80, [0, 0, 80, 80], vec![(56, 69, 2, 0)]);
+        let land =
+            crate::terrain::test_terrain_with_map(80, 80, [0, 0, 80, 80], vec![(56, 69, 2, 0)]);
         let cell = (56, 69, 0);
         assert_eq!(footpoint(&land, cell, (9, 27), 500), (-392, 1775));
         assert_eq!(footpoint(&land, cell, (-5, 33), 475), (-394, 1778));

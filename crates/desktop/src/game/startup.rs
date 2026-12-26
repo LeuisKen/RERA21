@@ -191,7 +191,11 @@ pub(super) fn load_scenario(lib: &mut Library, cfg: &mut Config) -> Result<Loade
 
 /// Map decor overlays.
 pub(super) fn load_decor(
-    lib: &Library, cfg: &Config, land: &Terrain, map_ini: &Ini, session: &BattleSession,
+    lib: &Library,
+    cfg: &Config,
+    land: &Terrain,
+    map_ini: &Ini,
+    session: &BattleSession,
 ) -> Decor {
     Decor::load_with_session(lib, &cfg.profile, land, map_ini, Some(session))
 }
@@ -207,7 +211,10 @@ pub(super) fn load_art_hud(
     client: ClientRules,
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
-    let ClientRules { hud: hud_rules, front_types } = client;
+    let ClientRules {
+        hud: hud_rules,
+        front_types,
+    } = client;
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
     art.pips.apply_passenger_map(map);
     art.configure_particle_detail(map);
@@ -272,7 +279,16 @@ pub(super) fn prepare_sync(lib: &mut Library, cfg: &mut Config) -> Result<Parts,
         input,
         hud,
         bar,
-    } = load_art_hud(lib, cfg, &land, &state, &session, &map_ini, hud_rules, initial_facings);
+    } = load_art_hud(
+        lib,
+        cfg,
+        &land,
+        &state,
+        &session,
+        &map_ini,
+        hud_rules,
+        initial_facings,
+    );
     Ok(Parts {
         home: home_waypoint(cfg.campaign, &map_ini),
         land,
@@ -323,7 +339,8 @@ pub(super) fn advance(
             Ok(false)
         }
         Step::Scenario => {
-            let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
+            let (land, session, state, map_ini, hud_rules, initial_facings) =
+                load_scenario(lib, cfg)?;
             startup.home = home_waypoint(cfg.campaign, &map_ini);
             startup.land = Some(land);
             startup.session = Some(session);
@@ -361,9 +378,21 @@ pub(super) fn advance(
                 .ok_or_else(|| "startup art without state".to_string())?;
             let initial_facings = std::mem::take(&mut startup.initial_facings);
             let session = startup.session.as_ref().ok_or("startup missing session")?;
-            let hud_rules = startup.hud_rules.take().ok_or("startup missing sidebar rules")?;
+            let hud_rules = startup
+                .hud_rules
+                .take()
+                .ok_or("startup missing sidebar rules")?;
             let map = startup.map_ini.as_ref().ok_or("startup missing map")?;
-            let bundle = load_art_hud(lib, cfg, land, state, session, map, hud_rules, initial_facings);
+            let bundle = load_art_hud(
+                lib,
+                cfg,
+                land,
+                state,
+                session,
+                map,
+                hud_rules,
+                initial_facings,
+            );
             startup.art = Some(bundle.art);
             startup.fog = Some(bundle.fog);
             startup.motion = Some(bundle.motion);

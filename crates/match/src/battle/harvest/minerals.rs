@@ -71,7 +71,8 @@ impl Harvest {
         rules: Option<&MissionSections>,
     ) {
         for (section, land) in crate::rules::LAND_SECTIONS {
-            let configured = map.and_then(|r| section_entry(r, section, "Buildable"))
+            let configured = map
+                .and_then(|r| section_entry(r, section, "Buildable"))
                 .or_else(|| rules.and_then(|r| section_entry(r, section, "Buildable")));
             if let Some(value) = configured {
                 b.set_buildable_land(land, crate::rules::parse_bool(value, false));
@@ -342,8 +343,12 @@ impl Field {
         self.settings.kind(*self.ids.get(&p)?)
     }
     fn surface(&self, b: &Battle, (x, y): Cell) -> MineralSurface {
-        if x < 0 || x >= self.width || y < 0
-            || b.terrain_grid().and_then(|g| g.get(x,y)).is_some_and(|tile| tile.terrain_object)
+        if x < 0
+            || x >= self.width
+            || y < 0
+            || b.terrain_grid()
+                .and_then(|g| g.get(x, y))
+                .is_some_and(|tile| tile.terrain_object)
         {
             return MineralSurface::Blocked;
         }

@@ -22,7 +22,6 @@ use conditions::{
 
 pub(crate) use conditions::EventSubject as EnterLossSubject;
 
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TargetId {
     Cell(i32),
@@ -217,7 +216,6 @@ impl WorldEvents {
         let mut line_cells_v: HashMap<String, Vec<i32>> = HashMap::new();
         if let Some(entries) = index.get("CellTags") {
             for (key, value) in entries {
-
                 if is_none(value) {
                     continue;
                 }
@@ -345,7 +343,6 @@ impl WorldEvents {
         }
         self.object_tags.clear();
         for (id_raw, tag_raw) in object_tags {
-
             let Ok(id) = id_raw.trim().parse::<u32>() else {
                 continue;
             };
@@ -586,7 +583,10 @@ impl WorldEvents {
             self.attacks
                 .entry(tag.clone())
                 .or_default()
-                .push(AttackPulse { unit, attacker_house });
+                .push(AttackPulse {
+                    unit,
+                    attacker_house,
+                });
         }
 
         // Object enter / loss pulses from the campaign event chain (real order).
@@ -635,8 +635,7 @@ impl WorldEvents {
                         push_unique(sourced, id);
                     }
                     if let Some(actor) = pending_enter.remove(&id) {
-                        self.pre_loss_enters
-                            .push(EventSubject::enter(id, actor));
+                        self.pre_loss_enters.push(EventSubject::enter(id, actor));
                     }
                 }
                 CampaignEvent::OwnerChanged { id } | CampaignEvent::Sold { id } => {
@@ -646,8 +645,7 @@ impl WorldEvents {
                     let bucket = self.removed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
                     if let Some(actor) = pending_enter.remove(&id) {
-                        self.pre_loss_enters
-                            .push(EventSubject::enter(id, actor));
+                        self.pre_loss_enters.push(EventSubject::enter(id, actor));
                     }
                 }
                 CampaignEvent::Consumed { id } => {
@@ -678,10 +676,13 @@ impl WorldEvents {
         house: Option<usize>,
     ) {
         let Some(cell) = cell_key(x, y) else { return };
-        let Some(tag) = self.cell_to_tag.get(&cell) else { return };
+        let Some(tag) = self.cell_to_tag.get(&cell) else {
+            return;
+        };
         if !airborne
             && battle.terrain_grid().is_some_and(|grid| {
-                grid.index(x, y).is_some_and(|i| grid.cells()[i].is_high_bridge())
+                grid.index(x, y)
+                    .is_some_and(|i| grid.cells()[i].is_high_bridge())
             })
             && !battle.unit_on_bridge(id)
         {
@@ -692,8 +693,15 @@ impl WorldEvents {
             None => self.enters.entry(tag.clone()).or_default(),
         };
         let target = TargetId::Cell(cell);
-        if !pulses.iter().any(|p| p.target == target && p.house == house && p.airborne == airborne) {
-            pulses.push(EnterPulse { target, airborne, house });
+        if !pulses
+            .iter()
+            .any(|p| p.target == target && p.house == house && p.airborne == airborne)
+        {
+            pulses.push(EnterPulse {
+                target,
+                airborne,
+                house,
+            });
         }
     }
 
@@ -1331,7 +1339,8 @@ impl WorldEvents {
 
 impl Mission {
     pub(crate) fn bind_campaign_profile(&mut self, module: &rera21_profiles::classic::ClassicRts) {
-        self.recruits.set_require_both_defense_teams(module.require_both_defense_teams);
+        self.recruits
+            .set_require_both_defense_teams(module.require_both_defense_teams);
         self.world.extended_cell_entry = module.extended_cell_entry;
         self.recruits.exclude_engaged = module.exclude_engaged_recruits;
     }
@@ -1540,11 +1549,7 @@ fn read_tags(index: &SectionIndex<'_>) -> Vec<(String, TagInfo)> {
 }
 
 /// First-occurrence type table index (numeric keys only; duplicates keep the first).
-fn load_type_index(
-    index: &SectionIndex<'_>,
-    section: &str,
-    out: &mut HashMap<String, usize>,
-) {
+fn load_type_index(index: &SectionIndex<'_>, section: &str, out: &mut HashMap<String, usize>) {
     let Some(entries) = index.get(section) else {
         return;
     };
@@ -1903,14 +1908,20 @@ mod tests {
         world.observe(&b, |_| None, &owners);
         let mut reports = b.board_airlift(1);
         let foot = unit(1, SIDE_PLAYER, KIND_INFANTRY, 5, 5);
-        assert!(b.release_paratrooper(foot, MOBILITY_LAND, 0, 256, false, &mut reports).is_some());
+        assert!(
+            b.release_paratrooper(foot, MOBILITY_LAND, 0, 256, false, &mut reports)
+                .is_some()
+        );
         assert!(b.advance_paratrooper(1, 1));
         world.observe(&b, |_| Some(("E1", true)), &owners);
         assert!(!world.matches(0, 1, -1, None));
         world.clear();
         assert!(!b.advance_paratrooper(1, 0));
         assert!(!b.advance_paratrooper(1, 0));
-        assert_eq!(b.campaign_events(), &[CampaignEvent::Touchdown { id: 1, x: 5, y: 5 }]);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Touchdown { id: 1, x: 5, y: 5 }]
+        );
         world.observe(&b, |_| Some(("E1", false)), &owners);
         assert!(world.matches(0, 1, -1, Some(0)));
         assert!(!world.matches(0, 1, -1, Some(1)));
@@ -1976,9 +1987,15 @@ mod tests {
     fn campaign_profile_selects_extended_entry_for_the_same_overflight() {
         use rera21_profiles::classic;
         let (mut sections, _) = map_enter();
-        sections.insert("Triggers".into(), vec![("trigA".into(), "House,<none>,n,0,1,1,1,0".into())]);
+        sections.insert(
+            "Triggers".into(),
+            vec![("trigA".into(), "House,<none>,n,0,1,1,1,0".into())],
+        );
         sections.insert("Events".into(), vec![("trigA".into(), "1,59,0,-1".into())]);
-        sections.insert("Actions".into(), vec![("trigA".into(), "1,46,0,0,0,0,0,0,A".into())]);
+        sections.insert(
+            "Actions".into(),
+            vec![("trigA".into(), "1,46,0,0,0,0,0,0,A".into())],
+        );
         for (profile, allowed) in [(classic::RA2, false), (classic::YURI, true)] {
             let mut m = Mission::new(&sections);
             m.bind_campaign_profile(&profile.module);
@@ -2171,13 +2188,33 @@ mod tests {
         world.configure(None, &BTreeMap::from([("2".into(), "obj".into())]));
         let owners = HashMap::from([(1, 4), (2, 7)]);
         let mut b = battle(vec![
-            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_TANK, x: 0, y: 0, hp: 100 },
-            Unit { id: 2, side: SIDE_ENEMY, kind: KIND_TANK, x: 1, y: 0, hp: 100 },
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK,
+                x: 0,
+                y: 0,
+                hp: 100,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                kind: KIND_TANK,
+                x: 1,
+                y: 0,
+                hp: 100,
+            },
         ]);
-        b.warhead_hit(0, 1, 10, 0, Some(rera21_sim::battle::WarheadEffects {
-            parasite: true,
-            ..Default::default()
-        }));
+        b.warhead_hit(
+            0,
+            1,
+            10,
+            0,
+            Some(rera21_sim::battle::WarheadEffects {
+                parasite: true,
+                ..Default::default()
+            }),
+        );
         assert!(b.is_infested(2));
         for _ in 0..100 {
             b.tick();
@@ -3553,7 +3590,10 @@ mod tests {
         // Real move onto a CellTag must not build enter pulses without event 1/59.
         let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 5, 5)]);
         world.observe(&b, |_| Some(("E1", false)), &owners);
-        assert!(world.enters.is_empty(), "no enter_watch → no cell enter pulses");
+        assert!(
+            world.enters.is_empty(),
+            "no enter_watch → no cell enter pulses"
+        );
         assert!(!world.matches(0, 1, -1, None));
     }
 
@@ -3856,10 +3896,7 @@ mod tests {
         let secs = sections(&[
             (
                 "Tags",
-                &[
-                    ("pad", "0,Immed,trigA"),
-                    ("pad", "1,Compound,trigB"),
-                ],
+                &[("pad", "0,Immed,trigA"), ("pad", "1,Compound,trigB")],
             ),
             (
                 "Triggers",

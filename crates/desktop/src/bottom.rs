@@ -4,8 +4,8 @@ use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
 
 use crate::canvas::{Canvas, Image};
-use crate::library::Library;
 use crate::commands::{Command, Team};
+use crate::library::Library;
 
 const BATTLE_W: i32 = 1112;
 const BAR_X0: i32 = 0;
@@ -137,12 +137,18 @@ impl Bar {
     }
 
     #[cfg(test)]
-    fn draw(&self,c:&mut Canvas,hover:(i32,i32)){self.draw_commands(c,hover,false);}
+    fn draw(&self, c: &mut Canvas, hover: (i32, i32)) {
+        self.draw_commands(c, hover, false);
+    }
 
-    pub(crate) fn draw_commands(&self, c: &mut Canvas, held: (i32, i32), planning:bool) {
+    pub(crate) fn draw_commands(&self, c: &mut Canvas, held: (i32, i32), planning: bool) {
         self.draw_chrome(c);
         for (rect, art) in self.button_layout() {
-            let pressed=if art.command==Command::PlanningMode {planning}else{point_in(held,rect)};
+            let pressed = if art.command == Command::PlanningMode {
+                planning
+            } else {
+                point_in(held, rect)
+            };
             let frame = if pressed && art.frames.len() > 1 {
                 1
             } else {
@@ -169,7 +175,7 @@ impl Bar {
         None
     }
 
-    fn button_layout(&self) -> impl Iterator<Item=ButtonLayoutItem<'_>> {
+    fn button_layout(&self) -> impl Iterator<Item = ButtonLayoutItem<'_>> {
         let left_w = self
             .lendcap
             .as_ref()
@@ -181,8 +187,8 @@ impl Bar {
             let w = img.map(|i| i.w as i32).unwrap_or(BTN_W);
             let h = img.map(|i| i.h as i32).unwrap_or(BTN_H);
             let y = BAR_Y0 + ((BAR_H - h).max(0) / 2);
-            let item=((x,y,w,h),art);
-            x+=w;
+            let item = ((x, y, w, h), art);
+            x += w;
             item
         })
     }
@@ -471,7 +477,10 @@ mod tests {
         write_bytes(&root.join("sidebar.pal"), &solid_pal());
         let open = [1; 4];
         let closed = [2; 4];
-        write_bytes(&root.join("lendcap.shp"), &raw_shp(2, 2, &[&open, &open, &closed]));
+        write_bytes(
+            &root.join("lendcap.shp"),
+            &raw_shp(2, 2, &[&open, &open, &closed]),
+        );
         write_bytes(&root.join("rendcap.shp"), &raw_shp(2, 2, &[&open]));
         write_bytes(&root.join("lspacer.shp"), &raw_shp(2, 2, &[&open]));
         write_bytes(&root.join("bttnbkgd.shp"), &raw_shp(2, 2, &[&closed]));
@@ -529,7 +538,14 @@ mod tests {
         assert_ne!(sample(&c, CAP_W + 1, BAR_Y0 + 1), [0, 0, 0, 255]);
         assert_ne!(sample(&c, BATTLE_W - 2, BAR_Y0 + 1), [0, 0, 0, 255]);
 
-        let expected = [Command::Team(Team::Select, 1), Command::Team(Team::Select, 2), Command::TypeSelect, Command::DeployObject, Command::GuardObject, Command::PlanningMode];
+        let expected = [
+            Command::Team(Team::Select, 1),
+            Command::Team(Team::Select, 2),
+            Command::TypeSelect,
+            Command::DeployObject,
+            Command::GuardObject,
+            Command::PlanningMode,
+        ];
         for (i, key) in expected.iter().enumerate() {
             let x = CAP_W + (i as i32) * BTN_W + BTN_W / 2;
             let y = BAR_Y0 + BTN_H / 2;
@@ -580,8 +596,14 @@ mod tests {
         let lib = open_ra2(&root);
         let bar = Bar::new(&lib);
         // Packed layout: Digit1 then KeyT (missing slots do not invent placeholders).
-        assert_eq!(bar.hit(CAP_W + BTN_W / 2, BAR_Y0 + 1), Some(Command::Team(Team::Select, 1)));
-        assert_eq!(bar.hit(CAP_W + BTN_W + BTN_W / 2, BAR_Y0 + 1), Some(Command::TypeSelect));
+        assert_eq!(
+            bar.hit(CAP_W + BTN_W / 2, BAR_Y0 + 1),
+            Some(Command::Team(Team::Select, 1))
+        );
+        assert_eq!(
+            bar.hit(CAP_W + BTN_W + BTN_W / 2, BAR_Y0 + 1),
+            Some(Command::TypeSelect)
+        );
         assert!(bar.hit(CAP_W + 2 * BTN_W + BTN_W / 2, BAR_Y0 + 1).is_none());
 
         let mut c = Canvas::new();

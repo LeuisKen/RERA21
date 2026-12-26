@@ -205,10 +205,13 @@ impl Battle {
         // On the final leg the forward probe continues along the entry
         // direction. It may tilt the chassis but must never remove that wall.
         let u = self.units[i];
-        let (x, y) = self.ground_path.next_floor.unwrap_or((2 * at.0 - u.x, 2 * at.1 - u.y));
+        let (x, y) = self
+            .ground_path
+            .next_floor
+            .unwrap_or((2 * at.0 - u.x, 2 * at.1 - u.y));
         let armed = wall || self.can_crush_wall_at(i, x, y);
-        self.agents[i].motion.wall_crossing = armed && (wall || profile.crush_walls)
-            && !self.agents[i].motion.suppress_crush_tilt;
+        self.agents[i].motion.wall_crossing =
+            armed && (wall || profile.crush_walls) && !self.agents[i].motion.suppress_crush_tilt;
         armed
     }
 
@@ -224,7 +227,9 @@ impl Battle {
     /// True while the unit's locomotor is active. A path reservation alone
     /// does not start the engine and a continuous flight has no cell stride.
     pub fn locomotion_active(&self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         let a = &self.agents[i];
         if self.units[i].hp <= 0 {
             return false;
@@ -252,11 +257,19 @@ impl Battle {
     /// Visit a ground worker once after locomotion. The visible pose belongs
     /// to the step just processed, before this visit advances the body clock.
     /// Turning counts as movement even when the hull stays on one spot.
-    pub fn advance_worker_animation(&mut self, id: u32, walk_rate: u32, idle_rate: u32) -> Option<u32> {
+    pub fn advance_worker_animation(
+        &mut self,
+        id: u32,
+        walk_rate: u32,
+        idle_rate: u32,
+    ) -> Option<u32> {
         let i = self.index_of(id)?;
         let agent = &self.agents[i];
-        if !agent.worker || self.units[i].kind != KIND_TANK || self.units[i].hp <= 0
-            || agent.motion.jet != 0 || self.is_warped(id)
+        if !agent.worker
+            || self.units[i].kind != KIND_TANK
+            || self.units[i].hp <= 0
+            || agent.motion.jet != 0
+            || self.is_warped(id)
         {
             return None;
         }
@@ -272,7 +285,8 @@ impl Battle {
 
     /// Live altitude above terrain or deck, in leptons. Ground units return zero.
     pub fn air_height(&self, id: u32) -> u32 {
-        self.index_of(id).map_or(0, |ui| self.agents[ui].motion.air_height)
+        self.index_of(id)
+            .map_or(0, |ui| self.agents[ui].motion.air_height)
     }
 
     /// Height above the underlying terrain, in leptons, during bridge collapse.
@@ -301,8 +315,12 @@ impl Battle {
     /// External flight controllers own their altitude, but cannot raise a
     /// grounded craft without claiming its air cell first.
     pub fn set_air_height(&mut self, id: u32, height: u32) -> bool {
-        let Some(ui) = self.index_of(id) else { return false };
-        if self.units[ui].hp <= 0 || (height != 0 && self.agents[ui].mobility != super::MOBILITY_FLY) {
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[ui].hp <= 0
+            || (height != 0 && self.agents[ui].mobility != super::MOBILITY_FLY)
+        {
             return false;
         }
         self.agents[ui].motion.air_height = height;
@@ -320,7 +338,8 @@ impl Battle {
     }
 
     pub(super) fn fixed_ground_drive(&self, ui: usize) -> bool {
-        self.is_ground_drive(ui) && self.agents[ui].motion.flags & loco::FLAG_ACCELERATES == 0
+        self.is_ground_drive(ui)
+            && self.agents[ui].motion.flags & loco::FLAG_ACCELERATES == 0
             && self.agents[ui].naval.ship.is_none()
     }
 
@@ -519,13 +538,30 @@ impl Battle {
         self.commit_travel_stride(ui, diagonal, false)
     }
 
-    pub(super) fn commit_travel_stride(&mut self, ui: usize, diagonal: bool, coasting: bool) -> u16 {
-        let ticks = if self.has_hover_travel(ui) && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+    pub(super) fn commit_travel_stride(
+        &mut self,
+        ui: usize,
+        diagonal: bool,
+        coasting: bool,
+    ) -> u16 {
+        let ticks = if self.has_hover_travel(ui)
+            && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0
+        {
             self.start_hover(ui)
-        } else if self.is_ship_drive(ui) && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+        } else if self.is_ship_drive(ui)
+            && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0
+        {
             self.start_ship(ui)
         } else if self.agents[ui].motion.jet != 0 {
-            self.jumpjet_stride(ui, if diagonal { DIAG_LEPTONS } else { ORTHO_LEPTONS }, coasting)
+            self.jumpjet_stride(
+                ui,
+                if diagonal {
+                    DIAG_LEPTONS
+                } else {
+                    ORTHO_LEPTONS
+                },
+                coasting,
+            )
         } else {
             self.start_stride_clock(ui, diagonal)
         };
@@ -730,8 +766,11 @@ impl Battle {
         let a = &mut self.agents[ui];
         match a.order {
             super::Order::Move { x, y } if at != (x, y) => return,
-            super::Order::Attack { .. } | super::Order::AttackGround { .. }
-            | super::Order::Repair { .. } if a.motion.track_clock => {
+            super::Order::Attack { .. }
+            | super::Order::AttackGround { .. }
+            | super::Order::Repair { .. }
+                if a.motion.track_clock =>
+            {
                 // A chase can continue straight through the next centre.
             }
             _ => a.motion.end_run(),
@@ -881,7 +920,11 @@ mod tests {
         assert!(b.configure_loco_flags(1, true, true, true, false, false));
         assert!(b.set_tilts_when_crushing(1, tilt));
         assert!(b.field_add_overlay(crate::battle::FieldOverlay {
-            x: 3, y: 1, overlay_id: 2, value: 0, wall_hp: 300,
+            x: 3,
+            y: 1,
+            overlay_id: 2,
+            value: 0,
+            wall_hp: 300,
         }));
         assert_eq!(b.order_move(&[1], end, 1, false), 1);
         b
@@ -897,13 +940,19 @@ mod tests {
                 b.tick();
                 let wall = b.terrain_grid().unwrap().get(3, 1).unwrap().wall;
                 assert_eq!(wall, !b.field_overlays().is_empty());
-                if !wall { destroyed.get_or_insert(step); }
+                if !wall {
+                    destroyed.get_or_insert(step);
+                }
                 pitches.push(b.vehicle_pitch_mrad_at(0));
             }
             let hit = destroyed.unwrap();
             if tilt {
-                assert_eq!(&pitches[hit - 8..=hit + 4],
-                    &[-250, -295, -314, -309, -299, -284, -264, -239, -209, -154, -94, -29, 0]);
+                assert_eq!(
+                    &pitches[hit - 8..=hit + 4],
+                    &[
+                        -250, -295, -314, -309, -299, -284, -264, -239, -209, -154, -94, -29, 0
+                    ]
+                );
             } else {
                 assert!(pitches[..=hit].iter().all(|&p| p == 0));
                 assert_eq!(&pitches[hit + 1..=hit + 7], &[20, 45, 65, 80, 90, 95, 95]);
@@ -980,17 +1029,36 @@ mod tests {
 
     fn crush_leg(speed: u16) -> Battle {
         use crate::battle::{LocomotorKind, UnitAbilityBind};
-        let mut b = Battle::new(4, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
-        ], open_map(4, 1));
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            ],
+            open_map(4, 1),
+        );
         b.set_campaign(true);
-        assert!(b.configure(1, UnitSpec { targets: 0, damage: 0, ..mobile_spec(speed) }));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                targets: 0,
+                damage: 0,
+                ..mobile_spec(speed)
+            }
+        ));
         assert!(b.configure_motion(1, 65));
         assert!(b.configure_locomotor(1, LocomotorKind::Drive));
         assert!(b.configure_drive_accel(1, false, 30));
         for (id, cost) in [(1, 100), (2, 320)] {
-            assert!(b.configure_abilities(id, UnitAbilityBind { trainable: true, cost, ..Default::default() }));
+            assert!(b.configure_abilities(
+                id,
+                UnitAbilityBind {
+                    trainable: true,
+                    cost,
+                    ..Default::default()
+                }
+            ));
         }
         assert!(b.configure_loco_flags(1, true, true, true, false, false));
         assert_eq!(b.order_force_move(&[1], 1, 0, false), 1);
@@ -1033,7 +1101,9 @@ mod tests {
     fn escaping_before_contact_releases_the_covered_mark() {
         let mut b = crush_leg(6);
         b.agents[1].order = super::super::Order::Move { x: 2, y: 0 };
-        for _ in 0..24 { b.tick(); }
+        for _ in 0..24 {
+            b.tick();
+        }
         assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
         assert_eq!(b.abilities.rows[0].veteran.xp, 0);
         assert_eq!((b.deck_mark(1, false), b.deck_mark(2, false)), (1, 2));
@@ -1083,7 +1153,10 @@ mod tests {
             }
             assert_eq!(b.stride_ticks(1), 0);
             // Six cells paid at speed 17, including the terminal adjustment.
-            assert_eq!(b.agents[0].motion.carry as i16, if dy == 0 { 8 } else { -2 });
+            assert_eq!(
+                b.agents[0].motion.carry as i16,
+                if dy == 0 { 8 } else { -2 }
+            );
             assert_eq!(b.agents[0].motion.pace, 0);
         }
     }
@@ -1125,9 +1198,7 @@ mod tests {
                 b.tick();
                 assert_eq!(b.surface_position(1).unwrap().0[0], 256);
             }
-            for (tick, x) in [
-                (1, 23), (2, 47), (3, 70), (11, 253), (12, 282), (13, 306),
-            ] {
+            for (tick, x) in [(1, 23), (2, 47), (3, 70), (11, 253), (12, 282), (13, 306)] {
                 while b.tick_count() < turn + tick {
                     b.tick();
                 }
@@ -1147,10 +1218,14 @@ mod tests {
             b.move_to(&[1], cell + 1, cell + 1);
             b.tick();
             assert_eq!(b.surface_position(1).unwrap().0[0], cell * 256 + offset);
-            for _ in 1..19 { b.tick(); }
+            for _ in 1..19 {
+                b.tick();
+            }
             assert_eq!(b.surface_position(1).unwrap().0[0], (cell + 1) * 256);
             b.stop(&[1]);
-            for _ in 0..wait { b.tick(); }
+            for _ in 0..wait {
+                b.tick();
+            }
             assert_eq!(b.agents[0].motion.carry, cell as u16);
             assert_eq!(b.agents[0].motion.pace, 0);
         }
@@ -1160,12 +1235,16 @@ mod tests {
     fn diagonal_restarts_settle_debt_and_failed_admissions_discard_it() {
         let mut b = ground_vehicle(6, 100);
         b.move_to(&[1], 2, 2);
-        for _ in 0..20 { b.tick(); }
+        for _ in 0..20 {
+            b.tick();
+        }
         assert_eq!(b.agents[0].motion.carry as i16, -2);
         b.move_to(&[1], 3, 3);
         b.tick();
         assert_eq!(b.stride_ticks(1), 16);
-        for _ in 0..20 { b.tick(); }
+        for _ in 0..20 {
+            b.tick();
+        }
         assert_eq!(b.agents[0].motion.carry, 11);
         assert!(b.apply_path_wrap(1, super::super::routes::PathWrapResult::Blocked));
         assert_eq!(b.agents[0].motion.carry, 0);
@@ -1219,7 +1298,10 @@ mod tests {
         for source in 0..3 {
             let mut b = ground_vehicle(7, 100);
             b.field_set_powerups(&[PowerupWeight {
-                kind: PowerupKind::Money, data: 2000, shares: 1, water_ok: false,
+                kind: PowerupKind::Money,
+                data: 2000,
+                shares: 1,
+                water_ok: false,
             }]);
             assert!(match source {
                 0 => b.field_seed_crate(5, 1, Some(PowerupKind::Money), false, Some(5000)),
@@ -1270,7 +1352,9 @@ mod tests {
             assert_eq!(b.field_peek_crate(2, 1), None);
             assert_eq!(b.agents[0].motion.track.speed(), 34);
             assert_eq!(b.stride_ticks(1), 5);
-            let mut visuals = b.combat_visuals().iter()
+            let mut visuals = b
+                .combat_visuals()
+                .iter()
                 .filter(|e| e.kind == CombatVisualKind::CratePickup(PowerupKind::Speed));
             let event = visuals.next().unwrap();
             assert_eq!((event.x, event.y), (2, 1));
@@ -1545,12 +1629,16 @@ mod tests {
         water[5] = true;
         b.set_surfaces(water, vec![false; 8]);
         assert!(!b.swimming(1));
-        for _ in 0..19 { b.tick(); }
+        for _ in 0..19 {
+            b.tick();
+        }
         assert!(b.swimming(1));
         b.tick();
         assert_eq!(b.units[0].x, 4);
         assert!(b.swimming(1));
-        for _ in 0..25 { b.tick(); }
+        for _ in 0..25 {
+            b.tick();
+        }
         assert!(!b.swimming(1));
     }
 
@@ -1609,9 +1697,13 @@ mod tests {
     fn walk_redirect_does_not_restart_the_cycle_and_stop_at_waypoint_ends_it() {
         let mut b = foot_at_center();
         b.move_to(&[1], 5, 0);
-        for _ in 0..8 { b.tick(); }
+        for _ in 0..8 {
+            b.tick();
+        }
         b.move_to(&[1], 2, 0);
-        for _ in 0..12 { b.tick(); }
+        for _ in 0..12 {
+            b.tick();
+        }
         assert_eq!(b.stride_ticks(1), 0);
         assert_eq!(b.walk_action(1).map(|s| s.0), Some(19));
         b.stop(&[1]);

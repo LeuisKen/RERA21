@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::TriggerEvent;
 
-
 /// Kinds whose runtime pulse is specifically EnterObject (building / transport).
 #[inline]
 pub(super) fn needs_object_enter(kind: u32) -> bool {
@@ -22,29 +21,8 @@ pub(super) fn needs_object_enter(kind: u32) -> bool {
 pub(super) fn is_event_driven(kind: u32) -> bool {
     matches!(
         kind,
-        1 | 2 | 6 | 7
-            | 14
-            | 15
-            | 16
-            | 19
-            | 20
-            | 21
-            | 22
-            | 25
-            | 26
-            | 29
-            | 31
-            | 33
-            | 34
-            | 38..=44
-            | 48
-            | 49
-            | 50
-            | 53
-            | 54
-            | 55
-            | 56
-            | 59
+        1 | 2 | 6 | 7 | 14 | 15 | 16 | 19 | 20 | 21 | 22 | 25 | 26 | 29 | 31 | 33 | 34 | 38
+            ..=44 | 48 | 49 | 50 | 53 | 54 | 55 | 56 | 59
     )
 }
 
@@ -254,8 +232,8 @@ fn cell_key(x: i32, y: i32) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::super::TriggerEvent;
+    use super::*;
 
     fn ev(kind: u32) -> TriggerEvent {
         TriggerEvent {
@@ -345,5 +323,4 @@ mod tests {
         assert!(!delivered.note(1, 4100));
         assert!(delivered.contains(1, 4100));
     }
-
 }

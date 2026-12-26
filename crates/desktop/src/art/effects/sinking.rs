@@ -105,7 +105,9 @@ impl Art {
             ) else {
                 continue;
             };
-            lines.drawing.push(project_leptons(x.into(), y.into(), body.previous_z.into()));
+            lines
+                .drawing
+                .push(project_leptons(x.into(), y.into(), body.previous_z.into()));
             let bottom = image
                 .model_bottom
                 .unwrap_or_else(|| oy + image.shp_bottom.unwrap_or(image.h as i32));

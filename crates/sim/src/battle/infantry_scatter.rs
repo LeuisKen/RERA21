@@ -10,8 +10,14 @@ pub(super) fn scatter_octant(yaw: u16) -> usize {
 
 pub(super) fn scatter_delta(start: usize, offset: usize) -> (i32, i32) {
     const STEPS: [(i32, i32); 8] = [
-        (0, -1), (1, -1), (1, 0), (1, 1),
-        (0, 1), (-1, 1), (-1, 0), (-1, -1),
+        (0, -1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
     ];
     STEPS[(start + offset) % STEPS.len()]
 }
@@ -45,7 +51,10 @@ impl Battle {
     }
 
     fn scatter_neighbor_outside(
-        &self, ui: usize, start: usize, excluded: impl Fn(i32, i32) -> bool,
+        &self,
+        ui: usize,
+        start: usize,
+        excluded: impl Fn(i32, i32) -> bool,
     ) -> Option<(i32, i32)> {
         let u = self.units[ui];
         for offset in 0..8 {
@@ -80,7 +89,10 @@ impl Battle {
     }
 
     pub(super) fn scatter_with_roll(
-        &mut self, ui: usize, draw: u8, excluded: impl Fn(&Self, i32, i32) -> bool,
+        &mut self,
+        ui: usize,
+        draw: u8,
+        excluded: impl Fn(&Self, i32, i32) -> bool,
     ) -> Option<Scatter> {
         self.ensure_occupancy();
         let yaw = match self.walk_spot_offset(ui) {
@@ -91,9 +103,9 @@ impl Battle {
         let frame = self.tick.saturating_sub(1);
         let nearby = self.nearby_ground_destination(ui, frame, |x, y| {
             !excluded(self, x, y)
-                && self.cell_index(x, y).is_some_and(|cell| {
-                    self.layer_mark(cell, self.agents[ui].mobility) == 0
-                })
+                && self
+                    .cell_index(x, y)
+                    .is_some_and(|cell| self.layer_mark(cell, self.agents[ui].mobility) == 0)
         });
         if let Some((x, y)) = nearby {
             Some(Scatter::Nearby(x, y))

@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 
 use rera21_sim::battle::{Ballistics, WeaponSpec};
 
+use super::weapons::{gunner_mode_tuple, numbered_mount};
 use super::{
     MAX_NAME, SectionIndex, Techno, Weapon, clamp_name, eq_key, normalize_key, parse_bool,
     parse_i32_floor, parse_list, parse_number, parse_u16_clamped, resolve_weapon,
 };
-use super::weapons::{gunner_mode_tuple, numbered_mount};
 
 const MAX_COUNTRIES: usize = 256;
 const MAX_AMMO: u16 = 65_535;
@@ -501,13 +501,18 @@ pub(super) fn build_tables(
 fn flight_attitude(lookup: &SectionIndex<'_>, section: &str) -> rera21_sim::battle::FlightAttitude {
     let mut attitude = rera21_sim::battle::FlightAttitude::default();
     let angle = |key: &str, fallback| {
-        lookup.value(section, key).and_then(parse_number)
+        lookup
+            .value(section, key)
+            .and_then(parse_number)
             .filter(|&v| v != -1.0)
             .map_or(fallback, |v| ((v % 360.0) * 1000.0).round() as i32)
     };
     attitude.pitch_mdeg = angle("PitchAngle", attitude.pitch_mdeg);
     attitude.roll_mdeg = angle("RollAngle", attitude.roll_mdeg);
-    if let Some(ratio) = lookup.value(section, "PitchSpeed").and_then(super::parse_millipercent) {
+    if let Some(ratio) = lookup
+        .value(section, "PitchSpeed")
+        .and_then(super::parse_millipercent)
+    {
         attitude.speed_milli = ratio;
     }
     attitude
@@ -599,14 +604,22 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         area_deploy: if parse_bool(lookup.value(section, "Deployer").unwrap_or(""), false)
             && parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false)
         {
-            let requested = lookup.value(section, "DeployFireWeapon").and_then(parse_i32_floor);
-            ["Primary", "Secondary"].iter().enumerate().find_map(|(slot, key)| {
-                let weapon = lookup.value(section, key)?.trim();
-                (requested.is_none_or(|n| n == slot as i32)
-                    && super::weapon_has_area_fire(lookup, weapon)
-                    && super::parse_rad_hit(lookup, weapon).is_none()).then_some(slot as u8)
-            })
-        } else { None },
+            let requested = lookup
+                .value(section, "DeployFireWeapon")
+                .and_then(parse_i32_floor);
+            ["Primary", "Secondary"]
+                .iter()
+                .enumerate()
+                .find_map(|(slot, key)| {
+                    let weapon = lookup.value(section, key)?.trim();
+                    (requested.is_none_or(|n| n == slot as i32)
+                        && super::weapon_has_area_fire(lookup, weapon)
+                        && super::parse_rad_hit(lookup, weapon).is_none())
+                    .then_some(slot as u8)
+                })
+        } else {
+            None
+        },
         secondary_weapon: clamp_name(lookup.value(section, "Secondary").unwrap_or("").trim()),
         radar_invisible: parse_bool(lookup.value(section, "RadarInvisible").unwrap_or(""), false),
         organic: kind == 0 || parse_bool(lookup.value(section, "Organic").unwrap_or(""), false),
@@ -615,28 +628,49 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         omni_crusher: parse_bool(lookup.value(section, "OmniCrusher").unwrap_or(""), false),
         elite_occupant: if techno.quarters.occupier {
             super::parse_occupy_weapon(lookup, section, &burst_delays, true).map(Box::new)
-        } else { None },
+        } else {
+            None
+        },
         passenger_ports: if techno.quarters.capacity != 0 {
-            (0..techno.quarters.capacity).map(|i| {
-                lookup.value(section, &format!("MuzzleFlash{i}")).and_then(|value| {
-                    let (x, y) = value.split_once(',')?;
-                    Some([x.trim().parse().ok()?, y.trim().parse().ok()?, 0])
-                }).unwrap_or_default()
-            }).collect()
+            (0..techno.quarters.capacity)
+                .map(|i| {
+                    lookup
+                        .value(section, &format!("MuzzleFlash{i}"))
+                        .and_then(|value| {
+                            let (x, y) = value.split_once(',')?;
+                            Some([x.trim().parse().ok()?, y.trim().parse().ok()?, 0])
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
         } else if techno.open_topped {
-            (0..techno.passengers).map(|i| {
-                lookup.value(section, &format!("AlternateFLH{i}"))
-                    .and_then(super::weapons::parse_mount_flh).unwrap_or_default()
-            }).collect()
+            (0..techno.passengers)
+                .map(|i| {
+                    lookup
+                        .value(section, &format!("AlternateFLH{i}"))
+                        .and_then(super::weapons::parse_mount_flh)
+                        .unwrap_or_default()
+                })
+                .collect()
         } else {
             Box::default()
         },
-        tilts_when_crushing: parse_bool(lookup.value(section, "TiltsWhenCrushes").unwrap_or(""), true),
-        crush_walls: lookup.value(section, "MovementZone")
+        tilts_when_crushing: parse_bool(
+            lookup.value(section, "TiltsWhenCrushes").unwrap_or(""),
+            true,
+        ),
+        crush_walls: lookup
+            .value(section, "MovementZone")
             .is_some_and(|name| name.trim().eq_ignore_ascii_case("CrusherAll")),
         crushable: parse_bool(lookup.value(section, "Crushable").unwrap_or(""), kind == 0),
-        deployed_crushable: parse_bool(lookup.value(section, "DeployedCrushable").unwrap_or(""), true),
-        omni_crush_resistant: parse_bool(lookup.value(section, "OmniCrushResistant").unwrap_or(""), false),
+        deployed_crushable: parse_bool(
+            lookup.value(section, "DeployedCrushable").unwrap_or(""),
+            true,
+        ),
+        omni_crush_resistant: parse_bool(
+            lookup.value(section, "OmniCrushResistant").unwrap_or(""),
+            false,
+        ),
         bombable: parse_bool(
             lookup.value(section, "Bombable").unwrap_or(""),
             bombable_default,
@@ -645,7 +679,10 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "Parasiteable").unwrap_or(""),
             parasiteable_default,
         ),
-        reselect_if_limboed: parse_bool(lookup.value(section, "ReselectIfLimboed").unwrap_or(""), false),
+        reselect_if_limboed: parse_bool(
+            lookup.value(section, "ReselectIfLimboed").unwrap_or(""),
+            false,
+        ),
         ivan: parse_bool(lookup.value(section, "Ivan").unwrap_or(""), false),
         agent: parse_bool(lookup.value(section, "Agent").unwrap_or(""), false),
         infiltrate: parse_bool(lookup.value(section, "Infiltrate").unwrap_or(""), false),
@@ -660,31 +697,38 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "ImmuneToRadiation").unwrap_or(""),
             false,
         ),
-        immune_to_poison: parse_bool(
-            lookup.value(section, "ImmuneToPoison").unwrap_or(""),
-            false,
-        ),
+        immune_to_poison: parse_bool(lookup.value(section, "ImmuneToPoison").unwrap_or(""), false),
         type_immune: parse_bool(lookup.value(section, "TypeImmune").unwrap_or(""), false),
         warpable: parse_bool(lookup.value(section, "Warpable").unwrap_or("yes"), true),
-        default_to_guard_area: parse_bool(lookup.value(section, "DefaultToGuardArea").unwrap_or(""), false),
-        can_approach_target: parse_bool(lookup.value(section, "CanApproachTarget").unwrap_or(""), true),
-        can_recalc_approach_target: parse_bool(lookup.value(section, "CanRecalcApproachTarget").unwrap_or(""), true),
+        default_to_guard_area: parse_bool(
+            lookup.value(section, "DefaultToGuardArea").unwrap_or(""),
+            false,
+        ),
+        can_approach_target: parse_bool(
+            lookup.value(section, "CanApproachTarget").unwrap_or(""),
+            true,
+        ),
+        can_recalc_approach_target: parse_bool(
+            lookup
+                .value(section, "CanRecalcApproachTarget")
+                .unwrap_or(""),
+            true,
+        ),
         attack_friendlies: parse_bool(
             lookup.value(section, "AttackFriendlies").unwrap_or(""),
             false,
         ),
-        special_threat_q16: lookup.value(section, "SpecialThreatValue")
-            .and_then(parse_number).filter(|v| v.is_finite())
+        special_threat_q16: lookup
+            .value(section, "SpecialThreatValue")
+            .and_then(parse_number)
+            .filter(|v| v.is_finite())
             .map_or(0, |v| (v * 65536.0) as i32),
         berserk_friendly: parse_bool(
             lookup.value(section, "BerserkFriendly").unwrap_or(""),
             false,
         ),
         dont_score: parse_bool(lookup.value(section, "DontScore").unwrap_or(""), false),
-        can_retaliate: parse_bool(
-            lookup.value(section, "CanRetaliate").unwrap_or("yes"),
-            true,
-        ),
+        can_retaliate: parse_bool(lookup.value(section, "CanRetaliate").unwrap_or("yes"), true),
         prevent_attack_move: parse_bool(
             lookup.value(section, "PreventAttackMove").unwrap_or(""),
             false,
@@ -723,17 +767,29 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "GapRadiusInCells").unwrap_or(""),
         )
         .unwrap_or(0),
-        cloak_field_radius: (parse_bool(lookup.value(section, "CloakGenerator").unwrap_or(""), false)
-            || parse_bool(lookup.value(section, "SensorArray").unwrap_or(""), false))
-            .then(|| parse_u16_clamped(lookup.value(section, "CloakRadiusInCells").unwrap_or("")).unwrap_or(0)),
+        cloak_field_radius: (parse_bool(
+            lookup.value(section, "CloakGenerator").unwrap_or(""),
+            false,
+        ) || parse_bool(
+            lookup.value(section, "SensorArray").unwrap_or(""),
+            false,
+        ))
+        .then(|| {
+            parse_u16_clamped(lookup.value(section, "CloakRadiusInCells").unwrap_or(""))
+                .unwrap_or(0)
+        }),
         radial_indicator: parse_bool(
             lookup.value(section, "HasRadialIndicator").unwrap_or(""),
-            kind == 2 && (techno.primary.is_some() || techno.secondary.is_some())
+            kind == 2
+                && (techno.primary.is_some() || techno.secondary.is_some())
                 && (techno.build_cat.eq_ignore_ascii_case("Combat")
                     || parse_bool(lookup.value(section, "IsBaseDefense").unwrap_or(""), false)),
         ),
         concentric_indicator: parse_bool(
-            lookup.value(section, "ConcentricRadialIndicator").unwrap_or(""), false,
+            lookup
+                .value(section, "ConcentricRadialIndicator")
+                .unwrap_or(""),
+            false,
         ),
         psychic_detection_radius: parse_u16_clamped(
             lookup
@@ -749,10 +805,15 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "Bunkerable").unwrap_or(""),
             bunkerable_default,
         ),
-        simple_guard: parse_bool(lookup.value(section, "HasStupidGuardMode").unwrap_or(""), true),
+        simple_guard: parse_bool(
+            lookup.value(section, "HasStupidGuardMode").unwrap_or(""),
+            true,
+        ),
         unit_repair: parse_bool(lookup.value(section, "UnitRepair").unwrap_or(""), false),
-        impassable_rows: lookup.value(section, "NumberImpassableRows")
-            .and_then(parse_i32_floor).and_then(|v| u16::try_from(v).ok()),
+        impassable_rows: lookup
+            .value(section, "NumberImpassableRows")
+            .and_then(parse_i32_floor)
+            .and_then(|v| u16::try_from(v).ok()),
         unit_reload: parse_bool(lookup.value(section, "UnitReload").unwrap_or(""), false),
         unit_sell: parse_bool(lookup.value(section, "UnitSell").unwrap_or(""), false),
         factory_plant: parse_bool(lookup.value(section, "FactoryPlant").unwrap_or(""), false),
@@ -777,10 +838,17 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         open_transport_weapon: parse_open_transport_weapon(
             lookup.value(section, "OpenTransportWeapon").unwrap_or(""),
         ),
-        weapon_count: if gunner && !is_gattling { weapon_count } else { 0 },
+        weapon_count: if gunner && !is_gattling {
+            weapon_count
+        } else {
+            0
+        },
         gunner_modes,
         gunner_elite_modes,
-        storage: trunc_u32(lookup.value(section, "Storage").unwrap_or(""), MAX_AMMO as u32),
+        storage: trunc_u32(
+            lookup.value(section, "Storage").unwrap_or(""),
+            MAX_AMMO as u32,
+        ),
         teleporter: parse_bool(lookup.value(section, "Teleporter").unwrap_or(""), false),
         cloaking_stages_override: parse_u16_clamped(
             lookup.value(section, "CloakingStages").unwrap_or(""),
@@ -799,28 +867,38 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         docking_offsets: Vec::new(),
         // ROT is measured in 256ths of a revolution per simulation step.
         aircraft_turn_step32: parse_u16_clamped(lookup.value(section, "ROT").unwrap_or(""))
-            .unwrap_or(0).min(127) * 45,
+            .unwrap_or(0)
+            .min(127)
+            * 45,
         flight_attitude: flight_attitude(lookup, section),
-        aircraft_attack_rate_ticks: lookup.value("Attack", "Rate")
+        aircraft_attack_rate_ticks: lookup
+            .value("Attack", "Rate")
             .and_then(super::mission_rate_ticks)
             .unwrap_or(14),
         aircraft_slowdown_distance: super::parse_u32_clamped(
             lookup.value(section, "SlowdownDistance").unwrap_or(""),
-        ).unwrap_or(500),
+        )
+        .unwrap_or(500),
         aircraft_reload_ticks: super::parse_nonneg_minutes_ticks_900(
-            lookup.value(section, "ReloadRate").or_else(|| lookup.value("General", "ReloadRate"))
+            lookup
+                .value(section, "ReloadRate")
+                .or_else(|| lookup.value("General", "ReloadRate"))
                 .unwrap_or(""),
-        ).unwrap_or(0),
+        )
+        .unwrap_or(0),
         weapons_factory: parse_bool(lookup.value(section, "WeaponsFactory").unwrap_or(""), false),
         infantry_absorb: parse_bool(lookup.value(section, "InfantryAbsorb").unwrap_or(""), false),
         unit_absorb: parse_bool(lookup.value(section, "UnitAbsorb").unwrap_or(""), false),
-        extra_power: parse_i32_floor(lookup.value(section, "ExtraPower").unwrap_or("")).unwrap_or(0),
+        extra_power: parse_i32_floor(lookup.value(section, "ExtraPower").unwrap_or(""))
+            .unwrap_or(0),
         enslaves: clamp_name(lookup.value(section, "Enslaves").unwrap_or("").trim()),
         slaves_number: parse_u16_clamped(lookup.value(section, "SlavesNumber").unwrap_or(""))
             .unwrap_or(0)
             .min(u16::from(u8::MAX)) as u8,
-        slave_reload_rate: parse_u16_clamped(lookup.value(section, "SlaveReloadRate").unwrap_or(""))
-            .unwrap_or(0),
+        slave_reload_rate: parse_u16_clamped(
+            lookup.value(section, "SlaveReloadRate").unwrap_or(""),
+        )
+        .unwrap_or(0),
         slave_regen_rate: parse_u16_clamped(lookup.value(section, "SlaveRegenRate").unwrap_or(""))
             .unwrap_or(0),
         harvest_rate: parse_u16_clamped(lookup.value(section, "HarvestRate").unwrap_or(""))
@@ -830,15 +908,17 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
     let ammo = parse_ammo(lookup.value(section, "Ammo").unwrap_or(""));
     profile.ammo = ammo;
     if profile.helipad || profile.unit_repair {
-        profile.docking_offsets = (0..profile.number_of_docks.max(1)).map(|slot| {
-            let raw = lookup.value(section, &format!("DockingOffset{slot}"))?;
-            let mut parts = raw.split(',').map(str::trim);
-            Some(rera21_sim::battle::AirfieldSlot {
-                x: parts.next()?.parse().ok()?,
-                y: parts.next()?.parse().ok()?,
-                z: parts.next().unwrap_or("0").parse().ok()?,
+        profile.docking_offsets = (0..profile.number_of_docks.max(1))
+            .map(|slot| {
+                let raw = lookup.value(section, &format!("DockingOffset{slot}"))?;
+                let mut parts = raw.split(',').map(str::trim);
+                Some(rera21_sim::battle::AirfieldSlot {
+                    x: parts.next()?.parse().ok()?,
+                    y: parts.next()?.parse().ok()?,
+                    z: parts.next().unwrap_or("0").parse().ok()?,
+                })
             })
-        }).collect();
+            .collect();
     }
     // Missing InitialAmmo inherits Ammo (reference ObjectRules behaviour).
     profile.initial_ammo = if lookup.value(section, "InitialAmmo").is_none() {
@@ -892,21 +972,24 @@ fn parse_gunner_modes(
     }
     // The named pairs use zero-based weapon slots, independent of
     // WeaponN numbering. Alternate and promoted armaments share mounts.
-    let count = parse_u16_clamped(lookup.value(section, "TurretCount").unwrap_or(""))
-        .unwrap_or(0);
+    let count = parse_u16_clamped(lookup.value(section, "TurretCount").unwrap_or("")).unwrap_or(0);
     if count > 0 {
         for (key, value) in lookup.get(section).unwrap_or_default() {
             let key = key.trim();
             let suffix = "TurretWeapon";
-            let Some((prefix, field)) = key.split_at_checked(key.len().saturating_sub(suffix.len()))
-                else { continue };
+            let Some((prefix, field)) =
+                key.split_at_checked(key.len().saturating_sub(suffix.len()))
+            else {
+                continue;
+            };
             if !field.eq_ignore_ascii_case(suffix) {
                 continue;
             }
             let Some(slot) = value.trim().parse::<usize>().ok().filter(|&slot| slot < n) else {
                 continue;
             };
-            let index = lookup.value(section, &format!("{prefix}TurretIndex"))
+            let index = lookup
+                .value(section, &format!("{prefix}TurretIndex"))
                 .and_then(|v| v.trim().parse::<u16>().ok())
                 .filter(|&index| index < count)
                 .unwrap_or(0);
@@ -1057,7 +1140,8 @@ fn parse_cost_bonus(lookup: &SectionIndex<'_>, section: &str) -> CostBonus {
         aircraft_1000: mult_1000(lookup.value(section, "AircraftCostBonus").unwrap_or("")),
         buildings_1000: mult_1000(lookup.value(section, "BuildingsCostBonus").unwrap_or("")),
         defences_1000: mult_1000(
-            lookup.value(section, "DefensesCostBonus")
+            lookup
+                .value(section, "DefensesCostBonus")
                 .or_else(|| lookup.value(section, "DefencesCostBonus"))
                 .unwrap_or(""),
         ),
@@ -1178,8 +1262,10 @@ fn parse_country(lookup: &SectionIndex<'_>, id: String, index: u16) -> Option<Co
     };
     // Resolve borrowed section fields before moving `id`.
     let multiplay = parse_bool(lookup.value(section, "Multiplay").unwrap_or(""), false);
-    let multiplay_passive =
-        parse_bool(lookup.value(section, "MultiplayPassive").unwrap_or(""), false);
+    let multiplay_passive = parse_bool(
+        lookup.value(section, "MultiplayPassive").unwrap_or(""),
+        false,
+    );
     let veteran_infantry = parse_list(lookup.value(section, "VeteranInfantry").unwrap_or(""));
     let veteran_units = parse_list(lookup.value(section, "VeteranUnits").unwrap_or(""));
     let veteran_aircraft = parse_list(lookup.value(section, "VeteranAircraft").unwrap_or(""));
@@ -1248,7 +1334,12 @@ mod tests {
             ("B", &[("Strength", "100"), ("HasStupidGuardMode", "false")]),
         ]);
         let rules = Rules::new(&ini);
-        let simple = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().simple_guard;
+        let simple = |name| {
+            rules
+                .abilities(rules.get(name).unwrap().index)
+                .unwrap()
+                .simple_guard
+        };
         assert!(simple("A"));
         assert!(!simple("B"));
     }
@@ -1261,7 +1352,12 @@ mod tests {
             ("B", &[("Strength", "100")]),
         ]);
         let rules = Rules::new(&ini);
-        let reselect = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().reselect_if_limboed;
+        let reselect = |name| {
+            rules
+                .abilities(rules.get(name).unwrap().index)
+                .unwrap()
+                .reselect_if_limboed
+        };
         assert!(reselect("A"));
         assert!(!reselect("B"));
     }
@@ -1274,7 +1370,12 @@ mod tests {
             ("B", &[("Strength", "100"), ("TiltsWhenCrushes", "no")]),
         ]);
         let rules = Rules::new(&ini);
-        let tilt = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().tilts_when_crushing;
+        let tilt = |name| {
+            rules
+                .abilities(rules.get(name).unwrap().index)
+                .unwrap()
+                .tilts_when_crushing
+        };
         assert!(tilt("A"));
         assert!(!tilt("B"));
     }
@@ -1285,8 +1386,17 @@ mod tests {
             ("AircraftTypes", &[("0", "JET"), ("1", "STATIC")]),
             ("Attack", &[("Rate", "0.02")]),
             ("JET", &[("Strength", "100"), ("ROT", "3")]),
-            ("STATIC", &[("Strength", "100"), ("ROT", "0"), ("SlowdownDistance", "0"),
-                          ("PitchSpeed", ".9"), ("RollAngle", "-1"), ("PitchAngle", "0")]),
+            (
+                "STATIC",
+                &[
+                    ("Strength", "100"),
+                    ("ROT", "0"),
+                    ("SlowdownDistance", "0"),
+                    ("PitchSpeed", ".9"),
+                    ("RollAngle", "-1"),
+                    ("PitchAngle", "0"),
+                ],
+            ),
         ]);
         let rules = Rules::new(&ini);
         let jet = rules.abilities(rules.get("JET").unwrap().index).unwrap();
@@ -1307,7 +1417,10 @@ mod tests {
         let ini = sections(&[
             ("InfantryTypes", &[("0", "SNIPE")]),
             ("BuildingTypes", &[("0", "OIL"), ("1", "GAGAP")]),
-            ("Countries", &[("0", "Americans"), ("1", "Russians"), ("2", "Bad")]),
+            (
+                "Countries",
+                &[("0", "Americans"), ("1", "Russians"), ("2", "Bad")],
+            ),
             (
                 "SNIPE",
                 &[
@@ -1349,24 +1462,20 @@ mod tests {
             ),
             (
                 "Russians",
-                &[
-                    ("Side", "NOD"),
-                    ("Multiplay", "yes"),
-                    ("IncomeMult", "1.1"),
-                ],
+                &[("Side", "NOD"), ("Multiplay", "yes"), ("IncomeMult", "1.1")],
             ),
             ("Bad", &[("Multiplay", "yes")]), // missing Side → skipped
         ]);
         let rules = Rules::new(&ini);
         let snipe = rules.get("SNIPE").unwrap();
         let ab = rules.abilities(snipe.index).expect("snipe abilities");
-        assert_eq!(
-            ab.veteran,
-            veteran_bit::FASTER | veteran_bit::FIREPOWER
-        );
+        assert_eq!(ab.veteran, veteran_bit::FASTER | veteran_bit::FIREPOWER);
         assert_eq!(
             ab.elite,
-            veteran_bit::FASTER | veteran_bit::FIREPOWER | veteran_bit::SELF_HEAL | veteran_bit::CLOAK
+            veteran_bit::FASTER
+                | veteran_bit::FIREPOWER
+                | veteran_bit::SELF_HEAL
+                | veteran_bit::CLOAK
         );
         assert!(ab.cloakable);
         assert!(ab.self_healing);
@@ -1498,27 +1607,57 @@ mod tests {
             ),
             (
                 "Rocket",
-                &[("Damage", "40"), ("Range", "5"), ("ROF", "20"), ("Warhead", "HE")],
+                &[
+                    ("Damage", "40"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "HE"),
+                ],
             ),
             (
                 "EliteRocket",
-                &[("Damage", "60"), ("Range", "6"), ("ROF", "15"), ("Warhead", "HE")],
+                &[
+                    ("Damage", "60"),
+                    ("Range", "6"),
+                    ("ROF", "15"),
+                    ("Warhead", "HE"),
+                ],
             ),
             (
                 "MachineGun",
-                &[("Damage", "15"), ("Range", "4"), ("ROF", "10"), ("Warhead", "SA")],
+                &[
+                    ("Damage", "15"),
+                    ("Range", "4"),
+                    ("ROF", "10"),
+                    ("Warhead", "SA"),
+                ],
             ),
             (
                 "EliteMG",
-                &[("Damage", "25"), ("Range", "5"), ("ROF", "8"), ("Warhead", "SA")],
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "8"),
+                    ("Warhead", "SA"),
+                ],
             ),
             (
                 "SnipeGun",
-                &[("Damage", "125"), ("Range", "8"), ("ROF", "40"), ("Warhead", "SA")],
+                &[
+                    ("Damage", "125"),
+                    ("Range", "8"),
+                    ("ROF", "40"),
+                    ("Warhead", "SA"),
+                ],
             ),
             (
                 "EliteSnipe",
-                &[("Damage", "150"), ("Range", "9"), ("ROF", "30"), ("Warhead", "SA")],
+                &[
+                    ("Damage", "150"),
+                    ("Range", "9"),
+                    ("ROF", "30"),
+                    ("Warhead", "SA"),
+                ],
             ),
             (
                 "M1Carbine",
@@ -1532,11 +1671,17 @@ mod tests {
             ),
             (
                 "HE",
-                &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")],
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
             ),
             (
                 "SA",
-                &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")],
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
             ),
         ]);
         let rules = Rules::new(&ini);
@@ -1550,7 +1695,10 @@ mod tests {
         assert_eq!(ab.gunner_modes[0].primary.damage, 40);
         assert_eq!(ab.gunner_modes[1].primary.damage, 15);
         assert_eq!(ab.gunner_elite_modes[1].primary.damage, 25, "EliteWeapon2");
-        assert_eq!(ab.gunner_elite_modes[0].primary.damage, 40, "fallback to Weapon1");
+        assert_eq!(
+            ab.gunner_elite_modes[0].primary.damage, 40,
+            "fallback to Weapon1"
+        );
         let socket = |modes: &[super::GunnerWeaponMode]| {
             modes
                 .iter()

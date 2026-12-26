@@ -31,7 +31,11 @@ pub struct Recruitment {
 
 impl Default for Recruitment {
     fn default() -> Self {
-        Self { group: -1, scripted: true, automatic: true }
+        Self {
+            group: -1,
+            scripted: true,
+            automatic: true,
+        }
     }
 }
 
@@ -421,8 +425,8 @@ struct TriggerInst {
 fn is_discrete_event(kind: u32) -> bool {
     matches!(
         kind,
-        1 | 2 | 6 | 7 | 19 | 20 | 21 | 22 | 25 | 26 | 29 | 31 | 34 | 38..=44 | 48 | 49
-            | 50 | 53 | 54 | 59
+        1 | 2 | 6 | 7 | 19 | 20 | 21 | 22 | 25 | 26 | 29 | 31 | 34 | 38
+            ..=44 | 48 | 49 | 50 | 53 | 54 | 59
     )
 }
 
@@ -444,9 +448,13 @@ impl Mission {
         let read_radius = |fields: &[(String, String)]| {
             entry(fields, "RevealTriggerRadius").and_then(crate::rules::General::trigger_radius)
         };
-        let trigger_radius = index.get("General").and_then(read_radius)
+        let trigger_radius = index
+            .get("General")
+            .and_then(read_radius)
             .or_else(|| {
-                let (_, fields) = rules?.iter().find(|(name, _)| name.eq_ignore_ascii_case("General"))?;
+                let (_, fields) = rules?
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("General"))?;
                 read_radius(fields)
             })
             .unwrap_or(crate::rules::General::DEFAULT_TRIGGER_RADIUS);
@@ -526,9 +534,11 @@ impl Mission {
         for key in house_keys {
             let idx = house_pop_index[key];
             if let Some(meta) = house_meta.get(key) {
-                house_pops[idx].edge = index.get(key)
+                house_pops[idx].edge = index
+                    .get(key)
                     .and_then(|entries| entry(entries, "Edge"))
-                    .and_then(Edge::parse).unwrap_or_default();
+                    .and_then(Edge::parse)
+                    .unwrap_or_default();
                 if meta.player_control {
                     controlled_house_slots.push(idx as u32);
                 }
@@ -674,7 +684,10 @@ impl Mission {
         let mut recruits = recruit::Recruiter::new(sections);
         recruits.set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
         let mut acts = actions::State::default();
-        if let Some(raw) = index.get("Basic").and_then(|e| entry(e, "TiberiumGrowthEnabled")) {
+        if let Some(raw) = index
+            .get("Basic")
+            .and_then(|e| entry(e, "TiberiumGrowthEnabled"))
+        {
             acts.tiberium_growth = crate::rules::parse_bool(raw, true);
         }
         // Map Allies= edges seed both diplomacy lookups and House AI anger resolution.
@@ -887,7 +900,9 @@ impl Mission {
         frame: u32,
         house: &str,
     ) {
-        self.recruits.ai_mut().visit_team_clock(battle, frame, house);
+        self.recruits
+            .ai_mut()
+            .visit_team_clock(battle, frame, house);
     }
 
     /// Refresh House AI economy / power observation for one house (battle loop).
@@ -1008,10 +1023,8 @@ impl Mission {
             for side in 0u8..3 {
                 let iron = support.team_super_gate(side, true);
                 let chrono = support.team_super_gate(side, false);
-                side_gates[side as usize] = (
-                    iron.nearly || iron.ready,
-                    chrono.nearly || chrono.ready,
-                );
+                side_gates[side as usize] =
+                    (iron.nearly || iron.ready, chrono.nearly || chrono.ready);
             }
         }
         let houses: Vec<(String, usize)> = self
@@ -1398,7 +1411,10 @@ impl Mission {
     }
 
     pub(crate) fn bind_battle_owner(
-        &mut self, battle: &mut rera21_sim::battle::Battle, id: u32, name: &str,
+        &mut self,
+        battle: &mut rera21_sim::battle::Battle,
+        id: u32,
+        name: &str,
     ) {
         self.register_owner(id, name);
         if let Some(&slot) = self.owner_by_unit.get(&id) {
@@ -1407,7 +1423,9 @@ impl Mission {
     }
 
     pub(crate) fn house_slot(&self, name: &str) -> Option<u32> {
-        self.house_pop_index.get(&normalize(name)).map(|&slot| slot as u32)
+        self.house_pop_index
+            .get(&normalize(name))
+            .map(|&slot| slot as u32)
     }
 
     /// A surviving crew inherits the controller at the instant of destruction.
@@ -1603,7 +1621,6 @@ impl Mission {
         arrivals
     }
 
-
     fn fire_trigger(&mut self, idx: usize, tick: u32, arrivals: &mut Vec<Arrival>) {
         if idx >= self.triggers.len() {
             return;
@@ -1635,15 +1652,8 @@ impl Mission {
                 let rearm = self.triggers[idx].events.iter().any(|event| {
                     matches!(
                         event.kind,
-                        13 | 51
-                            | 1 | 2
-                            | 6 | 7
-                            | 19 | 25
-                            | 26 | 29
-                            | 31 | 38..=44
-                            | 48 | 49
-                            | 50 | 53
-                            | 54 | 59
+                        13 | 51 | 1 | 2 | 6 | 7 | 19 | 25 | 26 | 29 | 31 | 38
+                            ..=44 | 48 | 49 | 50 | 53 | 54 | 59
                     )
                 });
                 self.triggers[idx].fired_edge = !rearm;
@@ -1736,7 +1746,9 @@ impl Mission {
         };
         let tf_key = normalize(&team.task_force);
         let by_air = team.drop_pod && !chrono;
-        let fallback = (!team.use_transport_origin && !by_air).then_some(team.transport_waypoint).flatten();
+        let fallback = (!team.use_transport_origin && !by_air)
+            .then_some(team.transport_waypoint)
+            .flatten();
         let Some(wp) = action_wp.or(team.waypoint).or(fallback) else {
             return false;
         };
@@ -1746,7 +1758,9 @@ impl Mission {
         let owner = team.house.clone();
         let side = self.side_of(&owner);
         if by_air {
-            let Some(entries) = self.task_forces.get(&tf_key) else { return false };
+            let Some(entries) = self.task_forces.get(&tf_key) else {
+                return false;
+            };
             let Some(arrival) = self.air_insertion(team_id, team, entries, (x, y), side) else {
                 return false;
             };
@@ -1767,7 +1781,8 @@ impl Mission {
         let heading = if chrono {
             0
         } else {
-            self.house_pop_index.get(&normalize(&owner))
+            self.house_pop_index
+                .get(&normalize(&owner))
                 .and_then(|&i| self.house_pops.get(i))
                 .map_or(0, |house| house.edge.heading())
         };
@@ -2021,7 +2036,11 @@ fn read_house(index: &SectionIndex<'_>, name: &str) -> HouseMeta {
             }
         }
     }
-    HouseMeta { aliases, allies, player_control }
+    HouseMeta {
+        aliases,
+        allies,
+        player_control,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2163,7 +2182,8 @@ fn read_team(index: &SectionIndex<'_>, id: &str) -> Option<TeamDef> {
             .and_then(parse_i64)
             .unwrap_or(1)
             .clamp(1, 3)
-            .saturating_sub(1) as u32 * 100,
+            .saturating_sub(1) as u32
+            * 100,
         generation: 0,
     })
 }
@@ -2475,18 +2495,46 @@ mod tests {
         use rera21_sim::battle::{Battle, KIND_INFANTRY, SIDE_ALLY, SIDE_ENEMY};
         let mut mission = Mission::new(&sections(&[
             ("Basic", &[("Player", "Local")]),
-            ("Houses", &[("0", "Local"), ("1", "West"), ("2", "East"), ("3", "North"), ("4", "South")]),
-            ("Local", &[("PlayerControl", "no"), ("Allies", "West,East,North")]),
+            (
+                "Houses",
+                &[
+                    ("0", "Local"),
+                    ("1", "West"),
+                    ("2", "East"),
+                    ("3", "North"),
+                    ("4", "South"),
+                ],
+            ),
+            (
+                "Local",
+                &[("PlayerControl", "no"), ("Allies", "West,East,North")],
+            ),
             ("West", &[("Country", "Shared"), ("PlayerControl", "yes")]),
             ("East", &[("Country", "Shared")]),
-            ("North", &[("Country", "Reserve"), ("playercontrol", "TRUE")]),
+            (
+                "North",
+                &[("Country", "Reserve"), ("playercontrol", "TRUE")],
+            ),
             ("South", &[("PlayerControl", "yes"), ("Allies", "South")]),
         ]));
         let mut units = Vec::new();
-        for (id, name) in [(1, "Local"), (2, "West"), (3, "East"), (4, "Reserve"), (5, "South")] {
+        for (id, name) in [
+            (1, "Local"),
+            (2, "West"),
+            (3, "East"),
+            (4, "Reserve"),
+            (5, "South"),
+        ] {
             let side = mission.side_of(name);
             mission.register_owner(id, name);
-            units.push(Unit { id, side, kind: KIND_INFANTRY, x: id as i32, y: 1, hp: 100 });
+            units.push(Unit {
+                id,
+                side,
+                kind: KIND_INFANTRY,
+                x: id as i32,
+                y: 1,
+                hp: 100,
+            });
         }
         let mut b = Battle::new(6, 3, units, vec![false; 18]);
         b.set_campaign(true);
@@ -2512,10 +2560,22 @@ mod tests {
         let map = sections(&[
             ("Basic", &[("Player", "Local")]),
             ("Countries", &[("0", "Partner"), ("1", "Transport")]),
-            ("Houses", &[("0", "Local"), ("1", "Escort"), ("2", "Detachment")]),
-            ("Local", &[("Country", "Home"), ("Allies", "Escort,Detachment")]),
-            ("Escort", &[("Country", "Transport"), ("PlayerControl", "no")]),
-            ("Detachment", &[("Country", "Partner"), ("PlayerControl", "yes")]),
+            (
+                "Houses",
+                &[("0", "Local"), ("1", "Escort"), ("2", "Detachment")],
+            ),
+            (
+                "Local",
+                &[("Country", "Home"), ("Allies", "Escort,Detachment")],
+            ),
+            (
+                "Escort",
+                &[("Country", "Transport"), ("PlayerControl", "no")],
+            ),
+            (
+                "Detachment",
+                &[("Country", "Partner"), ("PlayerControl", "yes")],
+            ),
             ("ScriptTypes", &[("0", "Transfer")]),
             ("Transfer", &[("0", "20,1"), ("1", "5,2")]),
             ("TeamTypes", &[("0", "Team")]),
@@ -2523,7 +2583,14 @@ mod tests {
         ]);
         let mut mission = Mission::with_rules(&map, Some(&rules), "normal");
         let units = (1..=2)
-            .map(|id| Unit { id, side: SIDE_ALLY, kind: KIND_INFANTRY, x: id as i32, y: 1, hp: 100 })
+            .map(|id| Unit {
+                id,
+                side: SIDE_ALLY,
+                kind: KIND_INFANTRY,
+                x: id as i32,
+                y: 1,
+                hp: 100,
+            })
             .collect();
         let mut b = Battle::new(4, 3, units, vec![false; 12]);
         b.set_campaign(true);
@@ -2556,11 +2623,37 @@ mod tests {
             ("West", &[("Country", "West"), ("Allies", "West")]),
             ("North", &[("Country", "North"), ("Allies", "Local")]),
         ]));
-        let mut b = Battle::new(10, 4, vec![
-            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 1, y: 1, hp: 100 },
-            Unit { id: 2, side: SIDE_ALLY, kind: KIND_TANK, x: 8, y: 1, hp: 100 },
-            Unit { id: 3, side: SIDE_ALLY, kind: KIND_TANK, x: 7, y: 1, hp: 100 },
-        ], vec![false; 40]);
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    kind: KIND_INFANTRY,
+                    x: 1,
+                    y: 1,
+                    hp: 100,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_ALLY,
+                    kind: KIND_TANK,
+                    x: 8,
+                    y: 1,
+                    hp: 100,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_ALLY,
+                    kind: KIND_TANK,
+                    x: 7,
+                    y: 1,
+                    hp: 100,
+                },
+            ],
+            vec![false; 40],
+        );
         b.set_campaign(true);
         mission.register_owner(1, "home");
         mission.register_owner(2, "East");
@@ -2589,18 +2682,29 @@ mod tests {
             ("TaskForces", &[("0", "tf")]),
             ("tf", &[("0", "1,E1")]),
             ("TeamTypes", &[("0", "tm")]),
-            ("tm", &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
         ]);
         let many_events = format!("65{}", ",8,0,0".repeat(65));
         let many_actions = format!("260{}", ",7,0,tm,0,0,0,0,A".repeat(260));
         for i in 0..130 {
             let key = format!("trig{i}");
-            secs.entry("Triggers".into()).or_default()
+            secs.entry("Triggers".into())
+                .or_default()
                 .push((key.clone(), "Greece,<none>,n,0,1,1,1,0".into()));
-            secs.entry("Events".into()).or_default()
+            secs.entry("Events".into())
+                .or_default()
                 .push((key.clone(), many_events.clone()));
-            let actions = if i == 0 { many_actions.clone() } else { action_line(7, "tm", "A") };
-            secs.entry("Actions".into()).or_default().push((key, actions));
+            let actions = if i == 0 {
+                many_actions.clone()
+            } else {
+                action_line(7, "tm", "A")
+            };
+            secs.entry("Actions".into())
+                .or_default()
+                .push((key, actions));
         }
         let mut mission = Mission::new(&secs);
         assert_eq!(mission.advance(0).len(), 389);
@@ -2614,18 +2718,27 @@ mod tests {
         for i in 0..130 {
             let key = format!("t{i}");
             let disabled = u8::from(i != 0);
-            secs.entry("Triggers".into()).or_default()
+            secs.entry("Triggers".into())
+                .or_default()
                 .push((key.clone(), format!("Greece,<none>,n,{disabled},1,1,1,0")));
-            secs.entry("Events".into()).or_default()
+            secs.entry("Events".into())
+                .or_default()
                 .push((key.clone(), "1,8,0,0".into()));
             let child = (i + 1) % 130;
             // A post-force action must resume at the caller, even through a cycle.
             let actions = format!("2,22,0,t{child},0,0,0,0,A,11,0,n{i},0,0,0,0,A");
-            secs.entry("Actions".into()).or_default().push((key, actions));
+            secs.entry("Actions".into())
+                .or_default()
+                .push((key, actions));
         }
         let mut mission = Mission::new(&secs);
         let _ = mission.advance(1);
-        assert!(mission.triggers.iter().all(|t| t.execution_count == 1 && t.actions.len() == 2));
+        assert!(
+            mission
+                .triggers
+                .iter()
+                .all(|t| t.execution_count == 1 && t.actions.len() == 2)
+        );
         assert_eq!(mission.texts.last().map(String::as_str), Some("n0"));
     }
 
@@ -2785,7 +2898,8 @@ mod tests {
         ]);
         let mut mission = Mission::new(&secs);
         mission.advance(0);
-        let last = |m: &Mission, id: &str| m.triggers[m.find_trigger(id).unwrap()].last_executed_tick;
+        let last =
+            |m: &Mission, id: &str| m.triggers[m.find_trigger(id).unwrap()].last_executed_tick;
         assert_eq!(last(&mission, "early"), None);
         assert_eq!(last(&mission, "relay"), Some(0));
         assert_eq!(last(&mission, "late"), Some(0));
@@ -2916,7 +3030,14 @@ mod tests {
                 ("TaskForces", &[("0", "manifest")]),
                 ("manifest", &[("0", "1,CAR")]),
                 ("TeamTypes", &[("0", "team")]),
-                ("team", &[("House", "Delta"), ("TaskForce", "manifest"), ("Waypoint", "A")]),
+                (
+                    "team",
+                    &[
+                        ("House", "Delta"),
+                        ("TaskForce", "manifest"),
+                        ("Waypoint", "A"),
+                    ],
+                ),
             ]);
             let mut m = Mission::new(&data);
             let mut out = Vec::new();
@@ -6185,13 +6306,7 @@ mod tests {
                     ("edge", "Greece,<none>,Edge,0,1,1,1,0"),
                 ],
             ),
-            (
-                "Events",
-                &[
-                    ("brighten", "1,8,0,0"),
-                    ("edge", "1,46,0,125"),
-                ],
-            ),
+            ("Events", &[("brighten", "1,8,0,0"), ("edge", "1,46,0,125")]),
             (
                 "Actions",
                 &[
@@ -6238,13 +6353,7 @@ mod tests {
                     ("edge", "Greece,<none>,Edge,0,1,1,1,0"),
                 ],
             ),
-            (
-                "Events",
-                &[
-                    ("dim", "1,8,0,0"),
-                    ("edge", "1,45,0,80"),
-                ],
-            ),
+            ("Events", &[("dim", "1,8,0,0"), ("edge", "1,45,0,80")]),
             (
                 "Actions",
                 &[

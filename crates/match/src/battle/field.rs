@@ -58,8 +58,25 @@ pub use crate::rules::MpDialog;
 const CRATE_SLOTS: [PowerupKind; 19] = {
     use PowerupKind::*;
     [
-        Money, Unit, HealBase, Cloak, Explosion, Napalm, Money, Darkness, Reveal,
-        Armor, Speed, Firepower, Icbm, Invulnerability, Veteran, IonStorm, Gas, Tiberium, Pod,
+        Money,
+        Unit,
+        HealBase,
+        Cloak,
+        Explosion,
+        Napalm,
+        Money,
+        Darkness,
+        Reveal,
+        Armor,
+        Speed,
+        Firepower,
+        Icbm,
+        Invulnerability,
+        Veteran,
+        IonStorm,
+        Gas,
+        Tiberium,
+        Pod,
     ]
 };
 
@@ -75,10 +92,15 @@ pub(super) fn seed_crate_overlays(
         return;
     }
     overlays.retain(|&(x, y, id, data)| {
-        let Some(&(water, solo)) = rules.crate_overlays.get(&id) else { return true };
+        let Some(&(water, solo)) = rules.crate_overlays.get(&id) else {
+            return true;
+        };
         let default_slot = campaign && data == 0;
-        let kind = if default_slot { Some(solo.unwrap_or(Money)) }
-            else { CRATE_SLOTS.get(usize::from(data)).copied() };
+        let kind = if default_slot {
+            Some(solo.unwrap_or(Money))
+        } else {
+            CRATE_SLOTS.get(usize::from(data)).copied()
+        };
         let credits = (default_slot && kind == Some(Money) && rules.crates.solo_credits > 0)
             .then_some(rules.crates.solo_credits);
         !battle.field_seed_crate(x, y, kind, water, credits)
@@ -92,7 +114,9 @@ impl super::BattleSession {
         }
         let players = self.settlement.players_mut();
         let balance = if side == 0 {
-            let Some(battle) = &mut self.battle else { return };
+            let Some(battle) = &mut self.battle else {
+                return;
+            };
             let value = battle.credits().saturating_add(amount as u32);
             battle.set_economy(value);
             value
@@ -111,22 +135,44 @@ impl super::BattleSession {
             return Some(index);
         }
         let battle = self.battle.as_mut()?;
-        let country = self.bindings.abilities().unit_country(battle, grant.picker, grant.side);
-        let owned = |list: &[String]| battle.units().iter().any(|u| {
-            u.side == grant.side && u.hp > 0 && self.unit_meta.get(&u.id)
-                .and_then(|m| m.type_id.as_deref())
-                .is_some_and(|name| list.iter().take(2).any(|id| id.eq_ignore_ascii_case(name)))
-        });
+        let country = self
+            .bindings
+            .abilities()
+            .unit_country(battle, grant.picker, grant.side);
+        let owned = |list: &[String]| {
+            battle.units().iter().any(|u| {
+                u.side == grant.side
+                    && u.hp > 0
+                    && self
+                        .unit_meta
+                        .get(&u.id)
+                        .and_then(|m| m.type_id.as_deref())
+                        .is_some_and(|name| {
+                            list.iter().take(2).any(|id| id.eq_ignore_ascii_case(name))
+                        })
+            })
+        };
         if owned(&rules.build_refinery) && !owned(&rules.harvester_units) {
-            if let Some(t) = rules.harvester_units.iter().filter_map(|id| rules.get(id))
-                .find(|t| t.kind == 1 && (t.owner.is_empty()
-                    || country.is_some_and(|c| t.owner.iter().any(|id| id.eq_ignore_ascii_case(c)))))
+            if let Some(t) = rules
+                .harvester_units
+                .iter()
+                .filter_map(|id| rules.get(id))
+                .find(|t| {
+                    t.kind == 1
+                        && (t.owner.is_empty()
+                            || country.is_some_and(|c| {
+                                t.owner.iter().any(|id| id.eq_ignore_ascii_case(c))
+                            }))
+                })
             {
                 return Some(t.index);
             }
         }
         let human = self.settlement.players().seat(grant.side).cpu == 0;
-        let pool = rules.crate_candidates.iter().filter(|(_, base)| !*base || human);
+        let pool = rules
+            .crate_candidates
+            .iter()
+            .filter(|(_, base)| !*base || human);
         let last = pool.clone().count().checked_sub(1)?;
         let slot = battle.next_ai_choice(0..=last as u32);
         pool.into_iter().nth(slot as usize).map(|&(index, _)| index)
@@ -134,12 +180,22 @@ impl super::BattleSession {
 
     pub(super) fn award_crate_vehicle(&mut self, grant: CrateGrant) {
         let placed = self.reward_type(grant).is_some_and(|index| {
-            let Some(t) = self.rules.as_ref().and_then(|rules| rules.get_by_index(index)) else {
+            let Some(t) = self
+                .rules
+                .as_ref()
+                .and_then(|rules| rules.get_by_index(index))
+            else {
                 return false;
             };
             self.place_mobile(
-                grant.side, i32::from(grant.x), i32::from(grant.y), t.id.clone(),
-                t.strength.max(1), t.sight, t.kind, t.mobility,
+                grant.side,
+                i32::from(grant.x),
+                i32::from(grant.y),
+                t.id.clone(),
+                t.strength.max(1),
+                t.sight,
+                t.kind,
+                t.mobility,
             )
         });
         if let Some(battle) = &mut self.battle {
@@ -286,7 +342,12 @@ impl FieldHost {
         let Some(rules) = rules else {
             return;
         };
-        let ids: Vec<u32> = battle.units().iter().filter(|u| u.hp > 0).map(|u| u.id).collect();
+        let ids: Vec<u32> = battle
+            .units()
+            .iter()
+            .filter(|u| u.hp > 0)
+            .map(|u| u.id)
+            .collect();
         for id in ids {
             let Some(m) = meta.get(&id) else {
                 continue;
@@ -341,13 +402,7 @@ impl FieldHost {
     }
 
     /// Mission / trigger CreateCrate (action 108).
-    pub fn on_create_crate(
-        &self,
-        battle: &mut Battle,
-        crate_type: u32,
-        x: i32,
-        y: i32,
-    ) -> bool {
+    pub fn on_create_crate(&self, battle: &mut Battle, crate_type: u32, x: i32, y: i32) -> bool {
         if !self.bound {
             return false;
         }
@@ -431,7 +486,13 @@ pub enum SceneryAction {
 impl super::BattleSession {
     /// Pick the live footprint, never the sprite bounds or occupation mask.
     /// An absent or unexplored object leaves the ordinary cell action intact.
-    pub fn scenery_action(&self, ids: &[u32], x: i32, y: i32, force: bool) -> Option<SceneryAction> {
+    pub fn scenery_action(
+        &self,
+        ids: &[u32],
+        x: i32,
+        y: i32,
+        force: bool,
+    ) -> Option<SceneryAction> {
         let battle = self.battle.as_ref()?;
         let object = battle.terrain_grid()?.object_at(x, y)?;
         if !self.explored_cell(x, y) {
@@ -455,11 +516,13 @@ impl super::BattleSession {
             }
         }
         let actor = super::unit_by_sorted_id(battle.units(), owner)?;
-        Some(if actor.kind == super::KIND_BASE || self.in_tank_berth(owner) {
-            SceneryAction::NoAction
-        } else {
-            SceneryAction::Approach
-        })
+        Some(
+            if actor.kind == super::KIND_BASE || self.in_tank_berth(owner) {
+                SceneryAction::NoAction
+            } else {
+                SceneryAction::Approach
+            },
+        )
     }
 
     /// Changes whenever a wall, a bridge or a terrain object does.
@@ -503,7 +566,9 @@ impl super::BattleSession {
 
     /// The authored sprite stays under unexplored shroud until the cell is revealed.
     pub fn scenery_visible(&self, x: i32, y: i32) -> bool {
-        self.battle.as_ref().and_then(|b| b.terrain_grid())
+        self.battle
+            .as_ref()
+            .and_then(|b| b.terrain_grid())
             .is_none_or(|grid| !grid.object_destroyed(x, y) || !self.explored_cell(x, y))
     }
 
@@ -516,40 +581,55 @@ impl super::BattleSession {
             return None;
         }
         let cell = battle.terrain_grid()?.get(x, y)?;
-        Some(cell.wall && cell.wall_hp > 0 && battle.wall_owner(x, y).is_none()
-            && battle.field_wall(x, y).is_some_and(|wall| wall.overlay_id == u16::from(id)))
+        Some(
+            cell.wall
+                && cell.wall_hp > 0
+                && battle.wall_owner(x, y).is_none()
+                && battle
+                    .field_wall(x, y)
+                    .is_some_and(|wall| wall.overlay_id == u16::from(id)),
+        )
     }
 
     pub fn wall_frame(&self, x: i32, y: i32, id: u8) -> Option<u8> {
         let battle = self.battle.as_ref()?;
         let wall = battle.field_wall(x, y)?;
-        (wall.overlay_id == u16::from(id) && battle.wall_owner(x, y).is_none()
-            && self.explored_cell(x, y)).then_some(wall.value)
+        (wall.overlay_id == u16::from(id)
+            && battle.wall_owner(x, y).is_none()
+            && self.explored_cell(x, y))
+        .then_some(wall.value)
     }
 
     pub fn wall_at(&self, x: i32, y: i32) -> bool {
-        self.battle.as_ref().is_some_and(|b| b.field_wall(x, y).is_some())
+        self.battle
+            .as_ref()
+            .is_some_and(|b| b.field_wall(x, y).is_some())
             && self.explored_cell(x, y)
     }
 
     /// Visible placed walls only, inclusive bounds. Coordinates, overlay, frame, owner.
     pub fn wall_segments(
-        &self, min: (i32, i32), max: (i32, i32),
+        &self,
+        min: (i32, i32),
+        max: (i32, i32),
     ) -> impl Iterator<Item = (i32, i32, u8, u8, u8)> + '_ {
-        self.battle.iter().flat_map(move |b| b.placed_walls(min, max))
+        self.battle
+            .iter()
+            .flat_map(move |b| b.placed_walls(min, max))
             .filter_map(move |(wall, owner)| {
                 let (x, y) = (i32::from(wall.x), i32::from(wall.y));
                 let id = u8::try_from(wall.overlay_id).ok()?;
-                self.explored_cell(x, y).then_some((x, y, id, wall.value, owner))
+                self.explored_cell(x, y)
+                    .then_some((x, y, id, wall.value, owner))
             })
     }
 
     /// Sheets that may enter play via construction, including other houses.
     pub fn construction_wall_ids(&self) -> impl Iterator<Item = u8> + '_ {
         self.rules.iter().flat_map(|rules| {
-            rules.iter().filter_map(move |techno| {
-                u8::try_from(rules.wall_material(techno)?.overlay).ok()
-            })
+            rules
+                .iter()
+                .filter_map(move |techno| u8::try_from(rules.wall_material(techno)?.overlay).ok())
         })
     }
 
@@ -560,7 +640,9 @@ impl super::BattleSession {
     }
 
     pub fn is_wall_type(&self, type_id: &str) -> bool {
-        self.rules.as_ref().is_some_and(|r| r.get(type_id).and_then(|t| r.wall_material(t)).is_some())
+        self.rules
+            .as_ref()
+            .is_some_and(|r| r.get(type_id).and_then(|t| r.wall_material(t)).is_some())
     }
 
     pub fn can_place_wall(&self, x: i32, y: i32) -> bool {
@@ -569,8 +651,12 @@ impl super::BattleSession {
 
     /// Additional cells only. The caller handles ordinary origin adjacency and tint.
     pub fn wall_preview(&self, type_id: &str, x: i32, y: i32, mut emit: impl FnMut(i32, i32)) {
-        let (Some(b), Some(rules)) = (&self.battle, &self.rules) else { return };
-        let Some(wall) = rules.get(type_id).and_then(|t| rules.wall_material(t)) else { return };
+        let (Some(b), Some(rules)) = (&self.battle, &self.rules) else {
+            return;
+        };
+        let Some(wall) = rules.get(type_id).and_then(|t| rules.wall_material(t)) else {
+            return;
+        };
         b.preview_wall(wall, super::SIDE_PLAYER, x, y, |cx, cy| {
             if self.explored_cell(cx, cy) {
                 emit(cx, cy);
@@ -581,7 +667,9 @@ impl super::BattleSession {
     pub fn can_sell_wall(&self, x: i32, y: i32) -> bool {
         self.battle.as_ref().is_some_and(|b| {
             b.wall_owner(x, y) == Some(super::SIDE_PLAYER)
-                && b.field_wall(x, y).and_then(|o| b.wall_type(o.overlay_id)).is_some_and(|w| w.sellable)
+                && b.field_wall(x, y)
+                    .and_then(|o| b.wall_type(o.overlay_id))
+                    .is_some_and(|w| w.sellable)
         }) && self.explored_cell(x, y)
     }
 }
@@ -790,9 +878,7 @@ fn bind_rad_site_warhead(battle: &mut Battle, rules: Option<&Rules>) {
 }
 
 fn ambient_from_rules(rules: Option<&Rules>) -> (u16, u16) {
-    rules
-        .map(|r| r.ambient_change())
-        .unwrap_or((100, 10))
+    rules.map(|r| r.ambient_change()).unwrap_or((100, 10))
 }
 
 fn is_bridge_overlay(id: u16) -> bool {
@@ -832,18 +918,36 @@ mod tests {
             ("CrateRules", &[("UnitCrateType", "Heavy")]),
         ]));
         let mut session = super::super::BattleSession::new();
-        let picker = Unit { id: 1, x: 3, y: 3, hp: 80, side: SIDE_ENEMY, kind: KIND_INFANTRY };
+        let picker = Unit {
+            id: 1,
+            x: 3,
+            y: 3,
+            hp: 80,
+            side: SIDE_ENEMY,
+            kind: KIND_INFANTRY,
+        };
         session.battle = Some(Battle::new(7, 7, vec![picker], vec![false; 49]));
         session.rules = Some(rules);
         session.next_id = 2;
-        session.opponents.push(super::super::opponent::Opponent::for_side(100, SIDE_ENEMY, 2));
+        session
+            .opponents
+            .push(super::super::opponent::Opponent::for_side(
+                100, SIDE_ENEMY, 2,
+            ));
         session.settlement.players_mut().add_seat(SIDE_ENEMY, 0, 2);
         let credits = session.battle.as_ref().unwrap().credits();
         session.credit_pickup(SIDE_ENEMY, 400);
         assert_eq!(session.opponents[0].credits(), 500);
         assert_eq!(session.settlement.players().seat(SIDE_ENEMY).credits, 500);
         assert_eq!(session.battle.as_ref().unwrap().credits(), credits);
-        let grant = CrateGrant { picker: 1, x: 3, y: 3, side: SIDE_ENEMY, kind: PowerupKind::Unit, data: 0 };
+        let grant = CrateGrant {
+            picker: 1,
+            x: 3,
+            y: 3,
+            side: SIDE_ENEMY,
+            kind: PowerupKind::Unit,
+            data: 0,
+        };
         session.award_crate_vehicle(grant);
         let b = session.battle.as_ref().unwrap();
         assert_eq!(b.units().len(), 2);
@@ -853,7 +957,16 @@ mod tests {
         assert_eq!(b.combat_visuals().len(), 1);
         session.rules.as_mut().unwrap().crate_unit = None;
         let index = session.reward_type(grant).unwrap();
-        assert_eq!(session.rules.as_ref().unwrap().get_by_index(index).unwrap().id, "Scout");
+        assert_eq!(
+            session
+                .rules
+                .as_ref()
+                .unwrap()
+                .get_by_index(index)
+                .unwrap()
+                .id,
+            "Scout"
+        );
     }
 
     #[test]
@@ -861,10 +974,23 @@ mod tests {
         let rules = Rules::new(&sections(&[
             ("OverlayTypes", &[("1", "Chest")]),
             ("Chest", &[("Crate", "yes")]),
-            ("CrateRules", &[("CrateImg", "Chest"), ("SoloCrateMoney", "654")]),
-            ("Powerups", &[("Speed", "0,Faster,yes,2"), ("Money", "1,Coin,yes,1250.0")]),
+            (
+                "CrateRules",
+                &[("CrateImg", "Chest"), ("SoloCrateMoney", "654")],
+            ),
+            (
+                "Powerups",
+                &[("Speed", "0,Faster,yes,2"), ("Money", "1,Coin,yes,1250.0")],
+            ),
         ]));
-        let unit = Unit { id: 1, x: 0, y: 0, hp: 80, side: SIDE_PLAYER, kind: KIND_INFANTRY };
+        let unit = Unit {
+            id: 1,
+            x: 0,
+            y: 0,
+            hp: 80,
+            side: SIDE_PLAYER,
+            kind: KIND_INFANTRY,
+        };
         let mut b = Battle::new(5, 1, vec![unit], vec![false; 5]);
         let host = FieldHost::bind(&mut b, Some(&rules), 1, false, 3);
         let mut overlays = vec![(1, 0, 0, 10)];
@@ -885,11 +1011,29 @@ mod tests {
         let rules = Rules::new(&sections(&[
             ("OverlayTypes", &[("1", "Stone"), ("3", "Chest")]),
             ("Chest", &[("Crate", "yes")]),
-            ("CrateRules", &[("CrateImg", "Chest"), ("WoodCrateImg", "Chest"),
-                ("SilverCrate", "HealBase"), ("WoodCrate", "Money"), ("SoloCrateMoney", "357")]),
-            ("Powerups", &[("Veteran", "1,Star,yes,1"), ("Money", "1,Coin,yes,1200")]),
+            (
+                "CrateRules",
+                &[
+                    ("CrateImg", "Chest"),
+                    ("WoodCrateImg", "Chest"),
+                    ("SilverCrate", "HealBase"),
+                    ("WoodCrate", "Money"),
+                    ("SoloCrateMoney", "357"),
+                ],
+            ),
+            (
+                "Powerups",
+                &[("Veteran", "1,Star,yes,1"), ("Money", "1,Coin,yes,1200")],
+            ),
         ]));
-        let unit = Unit { id: 1, x: 0, y: 0, hp: 80, side: SIDE_PLAYER, kind: KIND_INFANTRY };
+        let unit = Unit {
+            id: 1,
+            x: 0,
+            y: 0,
+            hp: 80,
+            side: SIDE_PLAYER,
+            kind: KIND_INFANTRY,
+        };
         let mut b = Battle::new(4, 1, vec![unit], vec![false; 4]);
         let _host = FieldHost::bind(&mut b, Some(&rules), 1, false, 3);
         let mut overlays = vec![(0, 0, 1, 0), (1, 0, 1, 14), (2, 0, 0, 3)];
@@ -904,13 +1048,24 @@ mod tests {
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].data, 357);
         assert_eq!(b.combat_visuals().len(), 1);
-        assert_eq!(b.combat_visuals()[0].kind, crate::battle::CombatVisualKind::CratePickup(PowerupKind::Money));
+        assert_eq!(
+            b.combat_visuals()[0].kind,
+            crate::battle::CombatVisualKind::CratePickup(PowerupKind::Money)
+        );
     }
 
     #[test]
     fn seeded_walls_use_overlay_crushability_and_clear_it_on_replacement() {
         let rules = Rules::new(&sections(&[
-            ("OverlayTypes", &[("1", "GASAND"), ("2", "CAFNCP"), ("3", "HEAVY"), ("4", "ORE")]),
+            (
+                "OverlayTypes",
+                &[
+                    ("1", "GASAND"),
+                    ("2", "CAFNCP"),
+                    ("3", "HEAVY"),
+                    ("4", "ORE"),
+                ],
+            ),
             ("GASAND", &[("Wall", "yes"), ("Crushable", "yes")]),
             ("CAFNCP", &[("Wall", "yes"), ("Crushable", "true")]),
             ("HEAVY", &[("Wall", "yes")]),
@@ -921,7 +1076,12 @@ mod tests {
         grid.resize(4, 1);
         assert!(battle.bind_terrain(grid));
         let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
-        host.seed_map(&mut battle, &[(0, 0, 0, 0), (1, 0, 1, 0), (2, 0, 2, 0), (3, 0, 3, 0)], &[], &[]);
+        host.seed_map(
+            &mut battle,
+            &[(0, 0, 0, 0), (1, 0, 1, 0), (2, 0, 2, 0), (3, 0, 3, 0)],
+            &[],
+            &[],
+        );
         let cells = battle.terrain_grid().unwrap().cells();
         assert!(cells[0].wall_crushable && cells[1].wall_crushable);
         assert!(cells[2].wall && !cells[2].wall_crushable);
@@ -935,7 +1095,9 @@ mod tests {
     #[test]
     fn overlay_walls_follow_list_order_and_leave_minerals_walkable() {
         let mut ini = sections(&[("BARRIER", &[("Wall", "yes"), ("Strength", "900")])]);
-        let mut names: Vec<_> = (1..=26).map(|i| (i.to_string(), format!("SCENERY{i}"))).collect();
+        let mut names: Vec<_> = (1..=26)
+            .map(|i| (i.to_string(), format!("SCENERY{i}")))
+            .collect();
         names.push(("27".into(), "barrier".into()));
         names.push(("28".into(), "BARRIER".into()));
         names.push(("29".into(), "GEMS".into()));
@@ -955,19 +1117,45 @@ mod tests {
         use SceneryAction::*;
         use rera21_sim::battle::{KIND_BASE, KIND_TANK};
         use rera21_sim::map::terrain::Grid;
-        let actor = |id, kind| Unit { id, x: 1, y: id as i32, hp: 100, side: SIDE_PLAYER, kind };
-        let enemy = Unit { side: SIDE_ENEMY, x: 7, ..actor(3, KIND_TANK) };
+        let actor = |id, kind| Unit {
+            id,
+            x: 1,
+            y: id as i32,
+            hp: 100,
+            side: SIDE_PLAYER,
+            kind,
+        };
+        let enemy = Unit {
+            side: SIDE_ENEMY,
+            x: 7,
+            ..actor(3, KIND_TANK)
+        };
         let army = vec![actor(1, KIND_TANK), actor(2, KIND_BASE), enemy];
         let mut battle = Battle::new(8, 8, army, vec![false; 64]);
         let mut grid = Grid::default();
         grid.resize(8, 8);
         let piece = TerrainObject {
-            x: 3, y: 1, width: 2, height: 1, mask: 0, hp: 50, armor: 6,
-            immune: false, legal_target: false,
+            x: 3,
+            y: 1,
+            width: 2,
+            height: 1,
+            mask: 0,
+            hp: 50,
+            armor: 6,
+            immune: false,
+            legal_target: false,
         };
         assert!(grid.place_object(piece));
-        assert!(grid.place_object(TerrainObject { y: 2, immune: true, ..piece }));
-        assert!(grid.place_object(TerrainObject { y: 3, legal_target: true, ..piece }));
+        assert!(grid.place_object(TerrainObject {
+            y: 2,
+            immune: true,
+            ..piece
+        }));
+        assert!(grid.place_object(TerrainObject {
+            y: 3,
+            legal_target: true,
+            ..piece
+        }));
         assert!(battle.bind_terrain(grid));
         let mut session = BattleSession::new();
         session.width = 8;
@@ -977,9 +1165,15 @@ mod tests {
         assert_eq!(session.scenery_action(&[1], 2, 1, false), None);
         assert_eq!(session.scenery_action(&[1], 4, 1, false), Some(Approach));
         assert_eq!(session.scenery_action(&[2], 3, 1, false), Some(NoAction));
-        assert_eq!(session.scenery_action(&[1], 3, 1, true), Some(Attack { in_range: true }));
+        assert_eq!(
+            session.scenery_action(&[1], 3, 1, true),
+            Some(Attack { in_range: true })
+        );
         assert_eq!(session.scenery_action(&[1], 3, 2, true), Some(Approach));
-        assert_eq!(session.scenery_action(&[1], 3, 3, false), Some(Attack { in_range: true }));
+        assert_eq!(
+            session.scenery_action(&[1], 3, 3, false),
+            Some(Attack { in_range: true })
+        );
         session.vision = Some(VisionState::new(8, 8));
         assert_eq!(session.scenery_action(&[1], 3, 1, false), None);
         assert_eq!(session.scenery_action(&[1], 3, 3, true), None);
@@ -1006,9 +1200,21 @@ mod tests {
         assert_eq!(session.wall_overlay(2, 1, 1), None);
         assert_eq!(session.wall_overlay(1, 1, 2), None);
         assert_eq!(session.wall_overlay(-1, 1, 0), None);
-        assert!(!session.battle.as_mut().unwrap().damage_terrain_wall(1, 1, 99));
+        assert!(
+            !session
+                .battle
+                .as_mut()
+                .unwrap()
+                .damage_terrain_wall(1, 1, 99)
+        );
         assert_eq!(session.wall_overlay(1, 1, 0), Some(true));
-        assert!(session.battle.as_mut().unwrap().damage_terrain_wall(1, 1, 1));
+        assert!(
+            session
+                .battle
+                .as_mut()
+                .unwrap()
+                .damage_terrain_wall(1, 1, 1)
+        );
         assert_eq!(session.wall_overlay(1, 1, 0), Some(false));
     }
 
@@ -1139,10 +1345,7 @@ mod tests {
             (
                 "RadSite",
                 &[
-                    (
-                        "Verses",
-                        "100%,100%,100%,50%,10%,10%,0%,0%,0%,100%,100%",
-                    ),
+                    ("Verses", "100%,100%,100%,50%,10%,10%,0%,0%,0%,100%,100%"),
                     ("Radiation", "yes"),
                 ],
             ),
@@ -1229,7 +1432,11 @@ mod tests {
             "RadSite light armor verse halves the cell dose"
         );
         host.tick(&mut battle, &mut sink);
-        let after = battle.units().iter().find(|u| u.id == 1).map_or(0, |u| u.hp);
+        let after = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map_or(0, |u| u.hp);
         assert_eq!(hp - after, 50, "one complete packet on every field step");
     }
 

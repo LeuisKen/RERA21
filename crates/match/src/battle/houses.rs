@@ -133,12 +133,20 @@ pub(super) fn advance(battle: &mut Battle, mission: &mut Mission, rules: Option<
 }
 
 impl Houses {
-    pub(super) fn passive_slots<'a>(&'a self, mission: &'a Mission) -> impl Iterator<Item = u32> + 'a {
-        self.rows.iter().filter(|h| h.passive).filter_map(|h| mission.house_slot(&h.name))
+    pub(super) fn passive_slots<'a>(
+        &'a self,
+        mission: &'a Mission,
+    ) -> impl Iterator<Item = u32> + 'a {
+        self.rows
+            .iter()
+            .filter(|h| h.passive)
+            .filter_map(|h| mission.house_slot(&h.name))
     }
 
     pub(super) fn countries(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.rows.iter().map(|h| (h.name.as_str(), h.country.as_str()))
+        self.rows
+            .iter()
+            .map(|h| (h.name.as_str(), h.country.as_str()))
     }
 
     fn update(

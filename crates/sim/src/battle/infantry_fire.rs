@@ -32,7 +32,9 @@ impl Battle {
 
     pub fn configure_infantry_posture(&mut self, id: u32, crawls: bool, fraidycat: bool) {
         let Some(i) = self.index_of(id) else { return };
-        if self.units[i].kind != KIND_INFANTRY { return; }
+        if self.units[i].kind != KIND_INFANTRY {
+            return;
+        }
         let p = &mut self.agents[i].motion.posture;
         p.crawls = crawls;
         p.fraidycat = fraidycat;
@@ -42,7 +44,9 @@ impl Battle {
     /// allegiance rather than HP. Source-free hits use the health bands.
     pub(super) fn fear_on_hit(&mut self, i: usize, sourced: bool) {
         let unit = self.units[i];
-        if unit.kind != KIND_INFANTRY || unit.hp <= 0 { return; }
+        if unit.kind != KIND_INFANTRY || unit.hp <= 0 {
+            return;
+        }
         let p = self.agents[i].motion.posture;
         let latch = sourced && p.fear < HIT_FEAR;
         if !(latch && p.fraidycat) && self.abilities.rows.get(i).is_some_and(|r| r.fearless) {
@@ -54,12 +58,20 @@ impl Battle {
             let hp = i64::from(unit.hp) * 1000;
             let max = i64::from(self.unit_max_hp(i));
             let g = &self.abilities.globals;
-            let mut add = if hp > max * i64::from(g.condition_red_1000) { 25 } else { 50 };
-            if hp > max * i64::from(g.condition_yellow_1000) { add /= 2; }
+            let mut add = if hp > max * i64::from(g.condition_red_1000) {
+                25
+            } else {
+                50
+            };
+            if hp > max * i64::from(g.condition_yellow_1000) {
+                add /= 2;
+            }
             (p.fear + add).min(FEAR_LIMIT)
         };
         let m = &mut self.agents[i].motion;
-        if !m.panic && p.fear < PANIC_THRESHOLD && fear >= PANIC_THRESHOLD
+        if !m.panic
+            && p.fear < PANIC_THRESHOLD
+            && fear >= PANIC_THRESHOLD
             && let Some(walk) = &mut m.walk
         {
             walk.restart_action(self.tick);
@@ -70,14 +82,22 @@ impl Battle {
     pub(super) fn visit_infantry_posture(&mut self, i: usize) {
         let a = &self.agents[i];
         let mut p = a.motion.posture;
-        if p.fear == 0 && !p.prone { return; }
+        if p.fear == 0 && !p.prone {
+            return;
+        }
         p.fear = p.fear.saturating_sub(1);
-        let deployed = self.is_braced(i) || self.changing_deployment(i)
+        let deployed = self.is_braced(i)
+            || self.changing_deployment(i)
             || self.is_rad_deployed_unit(self.units[i].id);
-        let moving = a.move_cooldown != 0 || matches!(a.order, Order::Move { .. })
+        let moving = a.move_cooldown != 0
+            || matches!(a.order, Order::Move { .. })
             || a.firing_goal.is_some();
-        let prone = p.crawls && !p.fraidycat && p.fear >= PRONE_THRESHOLD
-            && !deployed && a.motion.jet == 0 && a.motion.air_height == 0
+        let prone = p.crawls
+            && !p.fraidycat
+            && p.fear >= PRONE_THRESHOLD
+            && !deployed
+            && a.motion.jet == 0
+            && a.motion.air_height == 0
             && (p.prone || !moving || self.computer_controlled(i));
         if p.prone != prone {
             p.prone = prone;
@@ -108,9 +128,12 @@ impl Battle {
 
     /// ProneDamage acts on positive raw damage before armour and distance.
     pub(super) fn infantry_raw_damage(&self, i: usize, raw: i32, factor: Option<u16>) -> i32 {
-        if raw > 0 && self.agents[i].motion.posture.prone && let Some(factor) = factor {
-            return (i64::from(raw) * i64::from(factor) / 1000)
-                .clamp(1, i64::from(i32::MAX)) as i32;
+        if raw > 0
+            && self.agents[i].motion.posture.prone
+            && let Some(factor) = factor
+        {
+            return (i64::from(raw) * i64::from(factor) / 1000).clamp(1, i64::from(i32::MAX))
+                as i32;
         }
         raw
     }
@@ -374,7 +397,14 @@ mod tests {
         assert_eq!(b.infantry_raw_damage(0, 5, Some(3000)), 5);
         b.fear_on_hit(0, true);
         assert_eq!(b.agents[0].motion.posture.fear, 100);
-        for (hp, expected) in [(100, 112), (50, 137), (25, 187), (25, 237), (25, 287), (25, 300)] {
+        for (hp, expected) in [
+            (100, 112),
+            (50, 137),
+            (25, 187),
+            (25, 237),
+            (25, 287),
+            (25, 300),
+        ] {
             b.units[0].hp = hp;
             b.fear_on_hit(0, false);
             assert_eq!(b.agents[0].motion.posture.fear, expected);

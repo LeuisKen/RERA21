@@ -35,13 +35,22 @@ pub(super) enum Maneuver {
     GuardMove,
     /// Contact weapon walking to a building. A fresh attack may fire from
     /// rest without first receiving a destination.
-    ChargeApproach { target: u32 },
+    ChargeApproach {
+        target: u32,
+    },
     /// Stay on the chosen firing ring while the current attack is held.
-    ChargeStation { target: u32, cell: (i32, i32) },
+    ChargeStation {
+        target: u32,
+        cell: (i32, i32),
+    },
     /// Charge armed, awaiting the next sabotage mission visit.
     C4Planted,
     /// A temporary scatter move. A suspended mission can resume after landing.
-    C4Retreat { target: u32, origin: (i32, i32), leg: C4Leg },
+    C4Retreat {
+        target: u32,
+        origin: (i32, i32),
+        leg: C4Leg,
+    },
 }
 
 impl Battle {
@@ -388,9 +397,7 @@ impl Battle {
             return;
         }
         for &id in ids {
-            self.scatter_team_member(side, id, &mut |b, count| {
-                b.next_ai_choice(0..=count - 1)
-            });
+            self.scatter_team_member(side, id, &mut |b, count| b.next_ai_choice(0..=count - 1));
         }
     }
 
@@ -579,7 +586,9 @@ impl Battle {
     pub(super) fn clear_maneuver(&mut self, ui: usize) {
         if ui < self.agents.len() {
             self.ground_path.discard_route(self.units[ui].id);
-            if self.agents[ui].maneuver == Maneuver::WalkMove && self.agents[ui].order == Order::Idle {
+            if self.agents[ui].maneuver == Maneuver::WalkMove
+                && self.agents[ui].order == Order::Idle
+            {
                 self.agents[ui].scan.visit = self.tick.saturating_add(1);
             }
             self.agents[ui].maneuver = Maneuver::None;
@@ -592,8 +601,14 @@ impl Battle {
 
     /// Dispatch the mission before the next object starts its turn. A walker
     /// can reserve a sub-cell during that visit, immediately after its timer.
-    pub(super) fn visit_mobile_mission(&mut self, ui: usize, explored: &dyn Fn(u8, i32, i32) -> bool) {
-        if self.units[ui].in_parasite_limbo() { return; }
+    pub(super) fn visit_mobile_mission(
+        &mut self,
+        ui: usize,
+        explored: &dyn Fn(u8, i32, i32) -> bool,
+    ) {
+        if self.units[ui].in_parasite_limbo() {
+            return;
+        }
         if self.agents[ui].order == Order::AreaUnload {
             self.visit_area_unload(ui);
             return;
@@ -640,7 +655,8 @@ impl Battle {
         // A hunter with a firing position checks its weapon after its mission,
         // before the next object's search. Units still closing distance need
         // the post-movement pass to evaluate their new position.
-        if hunting && self.agents[ui].firing_goal.is_none()
+        if hunting
+            && self.agents[ui].firing_goal.is_none()
             && matches!(self.agents[ui].order, Order::Attack { .. })
         {
             self.visit_weapon_release(ui);
@@ -666,7 +682,10 @@ impl Battle {
                 self.visit_opportunity(ui);
             }
             let pending = !self.campaign
-                || !self.ground_hunt.as_ref().is_some_and(|h| h.dispatched.get(ui) == Some(&true));
+                || !self
+                    .ground_hunt
+                    .as_ref()
+                    .is_some_and(|h| h.dispatched.get(ui) == Some(&true));
             if self.agents[ui].worker {
                 if pending {
                     self.visit_placed_miner_guard(ui);
@@ -681,8 +700,7 @@ impl Battle {
             }
             match self.agents[ui].maneuver {
                 Maneuver::None => {}
-                Maneuver::ChargeApproach { target }
-                | Maneuver::ChargeStation { target, .. } => {
+                Maneuver::ChargeApproach { target } | Maneuver::ChargeStation { target, .. } => {
                     if self.agents[ui].order != (Order::Attack { target }) {
                         self.agents[ui].maneuver = Maneuver::None;
                     }
@@ -692,7 +710,11 @@ impl Battle {
                         self.clear_maneuver(ui);
                     }
                 }
-                Maneuver::C4Retreat { target, origin, leg } => {
+                Maneuver::C4Retreat {
+                    target,
+                    origin,
+                    leg,
+                } => {
                     self.finish_c4_retreat(ui, target, origin, leg);
                 }
                 Maneuver::GuardMove | Maneuver::WalkMove => {
@@ -746,13 +768,19 @@ impl Battle {
         }
         let unit = self.units[ui];
         let arriving = matches!(a.order, Order::Move { x, y } if (x, y) == (unit.x, unit.y));
-        if !(advance || arriving) || a.sleeping || a.hunting || a.worker
-            || self.guard_unavailable(ui) || (!advance && a.no_passive && !self.is_berserk(unit.id))
+        if !(advance || arriving)
+            || a.sleeping
+            || a.hunting
+            || a.worker
+            || self.guard_unavailable(ui)
+            || (!advance && a.no_passive && !self.is_berserk(unit.id))
         {
             self.agents[ui].scan.flight = FlightContact::None;
             return true;
         }
-        let target = previous.target().filter(|&id| self.maneuver_target_valid(ui, id))
+        let target = previous
+            .target()
+            .filter(|&id| self.maneuver_target_valid(ui, id))
             .or_else(|| self.pick_maneuver_target(ui));
         self.agents[ui].scan.flight = match target {
             Some(id) if advance => FlightContact::Queued(id),
@@ -796,8 +824,11 @@ impl Battle {
                     self.agents[ui].retaliate = false;
                 }
             }
-            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. }
-            | Order::AreaUnload | Order::Unfold { .. } => {
+            Order::Attack { .. }
+            | Order::AttackGround { .. }
+            | Order::Repair { .. }
+            | Order::AreaUnload
+            | Order::Unfold { .. } => {
                 // Explicit orders supersede advance. Their issuers clear the maneuver.
             }
         }
@@ -826,8 +857,11 @@ impl Battle {
                     self.agents[ui].order = Order::Guard { target };
                 }
             }
-            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. }
-            | Order::AreaUnload | Order::Unfold { .. } => {}
+            Order::Attack { .. }
+            | Order::AttackGround { .. }
+            | Order::Repair { .. }
+            | Order::AreaUnload
+            | Order::Unfold { .. } => {}
         }
     }
 

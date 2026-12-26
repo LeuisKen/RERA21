@@ -29,9 +29,7 @@ impl Walk {
         self.since = tick;
     }
 
-    fn movement_continues(
-        &self, order: crate::battle::Order, cell: (i32, i32),
-    ) -> bool {
+    fn movement_continues(&self, order: crate::battle::Order, cell: (i32, i32)) -> bool {
         use crate::battle::Order;
         // A move may have been redirected after this spot was reserved.
         match order {
@@ -104,7 +102,8 @@ impl Battle {
         }
         if a.move_cooldown == 0 {
             let u = &self.units[i];
-            if a.motion.walk_arrival != self.tick || !walk.continues
+            if a.motion.walk_arrival != self.tick
+                || !walk.continues
                 || !walk.movement_continues(a.order, (u.x, u.y))
             {
                 return None;
@@ -150,14 +149,24 @@ impl Battle {
     /// Called only after accepting a real destination. Walkers request their
     /// current spot, whereas a teleport to a cell requests its center.
     pub(in crate::battle) fn choose_infantry_spot(
-        &mut self, ui: usize, (x, y): (i32, i32), on_bridge: bool, previous: u8, boarding: bool,
+        &mut self,
+        ui: usize,
+        (x, y): (i32, i32),
+        on_bridge: bool,
+        previous: u8,
+        boarding: bool,
     ) -> Option<u8> {
         self.choose_infantry_slot(self.units[ui].id, (x, y), on_bridge, previous, boarding)
     }
 
     /// A passenger is still in cargo during the final placement check.
     pub(in crate::battle) fn choose_infantry_slot(
-        &mut self, id: u32, (x, y): (i32, i32), on_bridge: bool, previous: u8, boarding: bool,
+        &mut self,
+        id: u32,
+        (x, y): (i32, i32),
+        on_bridge: bool,
+        previous: u8,
+        boarding: bool,
     ) -> Option<u8> {
         let cell = self.cell_index(x, y)?;
         let upper = on_bridge && self.high_deck_at(cell);
@@ -230,10 +239,16 @@ impl Battle {
         // when the unit uses amphibious terrain costs for path selection.
         let pace = (distance / scale).clamp(1, i32::from(u16::MAX));
         // Reduce the integer lepton step, after converting the type speed.
-        let pace = if agent.motion.posture.prone { pace - pace / 3 } else { pace };
+        let pace = if agent.motion.posture.prone {
+            pace - pace / 3
+        } else {
+            pace
+        };
         let ticks = walk_ticks(leg.dx, leg.dy, pace);
         let start = self.tick.saturating_sub(u32::from(immediate));
-        let since = agent.motion.walk
+        let since = agent
+            .motion
+            .walk
             .filter(|w| w.continues && agent.motion.walk_arrival.saturating_add(1) == self.tick)
             .map_or(start, |w| w.since);
         let heading = super::bearing(leg.dx, leg.dy).wrapping_add(1024) >> 11;

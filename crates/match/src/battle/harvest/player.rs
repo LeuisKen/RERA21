@@ -40,8 +40,10 @@ impl BattleSession {
         let miner = self.harvest.miners.get(&id)?;
         let anchor = miner.target_ref?;
         let docks = &self.harvest.docks;
-        if !matches!(miner.phase, super::Phase::MovingToRefinery | super::Phase::Docking)
-            || docks.held_by_other(anchor, id)
+        if !matches!(
+            miner.phase,
+            super::Phase::MovingToRefinery | super::Phase::Docking
+        ) || docks.held_by_other(anchor, id)
             || (docks.forced_pad(id) != Some(anchor) && docks.holders.get(&anchor) != Some(&id))
             || self.player_order_target(id)? != (OrderTarget::Approach { target })
         {
@@ -71,9 +73,13 @@ impl BattleSession {
 
     /// Re-selecting the active cutter on its own deposit cannot start a drive.
     pub fn cutting_at(&self, id: u32, x: i32, y: i32) -> bool {
-        let Some(battle) = self.battle.as_ref() else { return false };
-        self.harvest.miners.get(&id).is_some_and(|m| m.phase == super::Phase::Harvesting
-            && m.target_ore == Some((x, y)))
+        let Some(battle) = self.battle.as_ref() else {
+            return false;
+        };
+        self.harvest
+            .miners
+            .get(&id)
+            .is_some_and(|m| m.phase == super::Phase::Harvesting && m.target_ore == Some((x, y)))
             && !battle.worker_in_transit(id)
             && unit_by_sorted_id(battle.units(), id)
                 .is_some_and(|u| u.hp > 0 && (u.x, u.y) == (x, y))
@@ -97,7 +103,8 @@ impl BattleSession {
             return false;
         }
         self.battle.as_ref().is_some_and(|battle| {
-            battle.cell_pointer_member(ids, x, y)
+            battle
+                .cell_pointer_member(ids, x, y)
                 .is_some_and(|id| self.selectable_miner(battle, id))
         })
     }
@@ -284,9 +291,15 @@ mod tests {
             send(&mut s, order);
             send(&mut s, escort);
             assert!(s.player_order_target(3).is_some());
-            assert_eq!(s.harvest.order_target(1), Some(OrderTarget::Move { x: 10, y: 11 }));
+            assert_eq!(
+                s.harvest.order_target(1),
+                Some(OrderTarget::Move { x: 10, y: 11 })
+            );
             send(&mut s, Request::Stop { ids: vec![3] });
-            assert_eq!(s.harvest.order_target(1), Some(OrderTarget::Move { x: 10, y: 11 }));
+            assert_eq!(
+                s.harvest.order_target(1),
+                Some(OrderTarget::Move { x: 10, y: 11 })
+            );
         }
     }
 
@@ -294,9 +307,22 @@ mod tests {
     fn shovel_cadence_survives_a_load_and_stops_with_the_order() {
         let mut s = session();
         assert_eq!(s.harvest_animation(1), None);
-        send(&mut s, Request::Gather { ids: vec![1], x: 10, y: 10 });
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 10,
+                y: 10,
+            },
+        );
         for (ticks, frame) in [(1, 0), (8, 8), (8, 16), (2, 18), (1, 19), (1, 20)] {
-            send(&mut s, Request::Step { ticks, selected: vec![1] });
+            send(
+                &mut s,
+                Request::Step {
+                    ticks,
+                    selected: vec![1],
+                },
+            );
             assert_eq!(s.harvest_animation(1), Some(frame));
             assert_eq!(s.harvest_animation(1), Some(frame));
         }
@@ -308,10 +334,20 @@ mod tests {
     #[test]
     fn repeating_gather_on_the_active_cell_preserves_the_cut_deadline() {
         let mut s = session();
-        let gather = || Request::Gather { ids: vec![1], x: 10, y: 10 };
+        let gather = || Request::Gather {
+            ids: vec![1],
+            x: 10,
+            y: 10,
+        };
         send(&mut s, gather());
         for ticks in [1, 8, 8, 2] {
-            send(&mut s, Request::Step { ticks, selected: vec![1] });
+            send(
+                &mut s,
+                Request::Step {
+                    ticks,
+                    selected: vec![1],
+                },
+            );
             let clock = s.harvest.miners[&1].clock;
             let pose = s.harvest_animation(1);
             assert!(s.cutting_at(1, 10, 10));
@@ -323,39 +359,91 @@ mod tests {
             assert_eq!(s.harvest_animation(1), pose);
             assert_eq!(s.harvest.miners[&1].cargo, 0);
         }
-        send(&mut s, Request::Step { ticks: 1, selected: vec![1] });
+        send(
+            &mut s,
+            Request::Step {
+                ticks: 1,
+                selected: vec![1],
+            },
+        );
         assert_eq!(s.harvest.miners[&1].cargo, 17);
-        send(&mut s, Request::Gather { ids: vec![1], x: 10, y: 11 });
-        assert_eq!(s.player_order_target(1), Some(OrderTarget::Move { x: 10, y: 11 }));
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 10,
+                y: 11,
+            },
+        );
+        assert_eq!(
+            s.player_order_target(1),
+            Some(OrderTarget::Move { x: 10, y: 11 })
+        );
     }
 
     #[test]
     fn prior_vehicle_claim_ends_in_guard_without_starting_a_new_search() {
         let mut s = session();
         assert!(s.set_map_resources(&[[12, 10, 11, 17], [10, 10, 11, 17]], &[]));
-        send(&mut s, Request::Gather { ids: vec![1], x: 12, y: 10 });
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 12,
+                y: 10,
+            },
+        );
         assert_eq!(s.harvest.miners[&1].phase, Phase::MoveToClaim);
-        assert_eq!(s.player_order_target(1), Some(OrderTarget::Move { x: 12, y: 10 }));
+        assert_eq!(
+            s.player_order_target(1),
+            Some(OrderTarget::Move { x: 12, y: 10 })
+        );
         for _ in 0..40 {
-            send(&mut s, Request::Step { ticks: 8, selected: vec![1] });
+            send(
+                &mut s,
+                Request::Step {
+                    ticks: 8,
+                    selected: vec![1],
+                },
+            );
         }
         let unit = &s.battle.as_ref().unwrap().units()[0];
         assert_eq!((unit.x, unit.y), (11, 10));
         assert_eq!(s.harvest.miners[&1].phase, Phase::Stationed);
         assert_eq!(s.harvest.miners[&1].cargo, 0);
         assert!(s.player_order_target(1).is_none());
-        send(&mut s, Request::Gather { ids: vec![1], x: 10, y: 10 });
-        assert_eq!(s.player_order_target(1), Some(OrderTarget::Move { x: 10, y: 10 }));
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 10,
+                y: 10,
+            },
+        );
+        assert_eq!(
+            s.player_order_target(1),
+            Some(OrderTarget::Move { x: 10, y: 10 })
+        );
     }
 
     #[test]
     fn stop_at_rest_holds_placed_and_cutting_workers_until_reordered() {
         let mut s = session();
         let stop = || Request::Stop { ids: vec![1] };
-        let gather = || Request::Gather { ids: vec![1], x: 10, y: 10 };
+        let gather = || Request::Gather {
+            ids: vec![1],
+            x: 10,
+            y: 10,
+        };
         let hold = |s: &mut BattleSession, cargo| {
             for _ in 0..8 {
-                send(s, Request::Step { ticks: 8, selected: vec![1] });
+                send(
+                    s,
+                    Request::Step {
+                        ticks: 8,
+                        selected: vec![1],
+                    },
+                );
                 let m = &s.harvest.miners[&1];
                 assert_eq!(m.phase, Phase::Stationed);
                 assert_eq!(m.cargo, cargo);
@@ -367,14 +455,26 @@ mod tests {
         hold(&mut s, 0);
         send(&mut s, gather());
         for ticks in [8, 8, 4] {
-            send(&mut s, Request::Step { ticks, selected: vec![1] });
+            send(
+                &mut s,
+                Request::Step {
+                    ticks,
+                    selected: vec![1],
+                },
+            );
         }
         assert_eq!(s.harvest.miners[&1].cargo, 17);
         send(&mut s, stop());
         hold(&mut s, 17);
         send(&mut s, stop());
         send(&mut s, gather());
-        send(&mut s, Request::Step { ticks: 1, selected: vec![1] });
+        send(
+            &mut s,
+            Request::Step {
+                ticks: 1,
+                selected: vec![1],
+            },
+        );
         assert!(s.miner_view(1).unwrap().gathering.is_some());
     }
 
@@ -383,8 +483,18 @@ mod tests {
         let mut s = session();
         assert!(s.set_map_resources(&[[10, 11, 11, 17]], &[]));
         assert!(s.battle.as_mut().unwrap().configure_motion(1, 8));
-        let step = || Request::Step { ticks: 1, selected: vec![1] };
-        send(&mut s, Request::Gather { ids: vec![1], x: 10, y: 11 });
+        let step = || Request::Step {
+            ticks: 1,
+            selected: vec![1],
+        };
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 10,
+                y: 11,
+            },
+        );
         for _ in 0..180 {
             send(&mut s, step());
             if s.battle.as_ref().unwrap().worker_in_transit(1) {
@@ -406,7 +516,10 @@ mod tests {
         let b = s.battle.as_ref().unwrap();
         let unit = unit_by_sorted_id(b.units(), 1).unwrap();
         assert_eq!((unit.x, unit.y), (10, 11));
-        assert_eq!(s.harvest.miners[&1].clock, WorkClock::Restart(b.tick_count() + 1));
+        assert_eq!(
+            s.harvest.miners[&1].clock,
+            WorkClock::Restart(b.tick_count() + 1)
+        );
         send(&mut s, step());
         assert!(s.miner_view(1).unwrap().gathering.is_some());
     }
@@ -417,11 +530,22 @@ mod tests {
             let mut s = session();
             assert!(s.set_map_resources(&[[10, 12, 11, 17]], &[]));
             assert!(s.battle.as_mut().unwrap().configure_motion(1, 8));
-            let step = || Request::Step { ticks: 1, selected: vec![1] };
+            let step = || Request::Step {
+                ticks: 1,
+                selected: vec![1],
+            };
             let order = if manual {
-                Request::Move { ids: vec![1], x: 10, y: 16 }
+                Request::Move {
+                    ids: vec![1],
+                    x: 10,
+                    y: 16,
+                }
             } else {
-                Request::Gather { ids: vec![1], x: 10, y: 12 }
+                Request::Gather {
+                    ids: vec![1],
+                    x: 10,
+                    y: 12,
+                }
             };
             send(&mut s, order);
             for _ in 0..180 {
@@ -451,7 +575,13 @@ mod tests {
                 assert_eq!(s.harvest.miners[&1].clock, WorkClock::Ready);
                 assert!(s.player_order_target(1).is_none());
                 assert!(s.miner_view(1).unwrap().gathering.is_none());
-                send(&mut s, Request::Step { ticks: 8, selected: vec![1] });
+                send(
+                    &mut s,
+                    Request::Step {
+                        ticks: 8,
+                        selected: vec![1],
+                    },
+                );
             }
             let unit = unit_by_sorted_id(s.battle.as_ref().unwrap().units(), 1).unwrap();
             assert_eq!((unit.x, unit.y), (10, 11));
@@ -462,14 +592,37 @@ mod tests {
     #[test]
     fn stop_only_claims_its_own_orders_in_a_mixed_batch() {
         let mut s = session();
-        send(&mut s, Request::Move { ids: vec![1, 3], x: 10, y: 20 });
+        send(
+            &mut s,
+            Request::Move {
+                ids: vec![1, 3],
+                x: 10,
+                y: 20,
+            },
+        );
         send(&mut s, Request::Stop { ids: vec![3] });
         assert_eq!(s.harvest.miners[&1].phase, Phase::Interrupted);
         send(&mut s, Request::Stop { ids: vec![1] });
         assert_eq!(s.harvest.miners[&1].phase, Phase::Stationed);
-        send(&mut s, Request::Move { ids: vec![1], x: 10, y: 20 });
-        send(&mut s, Request::Step { ticks: 1, selected: vec![1] });
-        assert!(matches!(s.harvest.miners[&1].clock, WorkClock::PlayerMove(_)));
+        send(
+            &mut s,
+            Request::Move {
+                ids: vec![1],
+                x: 10,
+                y: 20,
+            },
+        );
+        send(
+            &mut s,
+            Request::Step {
+                ticks: 1,
+                selected: vec![1],
+            },
+        );
+        assert!(matches!(
+            s.harvest.miners[&1].clock,
+            WorkClock::PlayerMove(_)
+        ));
     }
 
     #[test]
@@ -512,10 +665,22 @@ mod tests {
         );
         assert!(s.miner_view(1).unwrap().gathering.is_some());
         for ticks in [8, 8, 2] {
-            send(&mut s, Request::Step { ticks, selected: vec![] });
+            send(
+                &mut s,
+                Request::Step {
+                    ticks,
+                    selected: vec![],
+                },
+            );
             assert_eq!(s.harvest.miners[&1].cargo, 0);
         }
-        send(&mut s, Request::Step { ticks: 1, selected: vec![] });
+        send(
+            &mut s,
+            Request::Step {
+                ticks: 1,
+                selected: vec![],
+            },
+        );
         let m = &s.harvest.miners[&1];
         assert_eq!((m.ore_loads, m.gem_loads, m.cargo), (0, 1, 17));
         assert_eq!(m.next_bail(), Some((ResourceKind::Gem, 17)));
@@ -534,10 +699,23 @@ mod tests {
         s.rules.as_mut().unwrap().general.harvest_ticks = 90;
         assert!(s.battle.as_mut().unwrap().configure_motion(1, 8));
         let advance = |session: &mut BattleSession| {
-            send(session, Request::Step { ticks: 1, selected: vec![1] });
+            send(
+                session,
+                Request::Step {
+                    ticks: 1,
+                    selected: vec![1],
+                },
+            );
             session.harvest.miners[&1].clock
         };
-        send(&mut s, Request::Move { ids: vec![1], x: 10, y: 20 });
+        send(
+            &mut s,
+            Request::Move {
+                ids: vec![1],
+                x: 10,
+                y: 20,
+            },
+        );
         let WorkClock::PlayerMove(first) = advance(&mut s) else {
             panic!("missing first Move visit");
         };
@@ -553,9 +731,23 @@ mod tests {
         // A stride that is under way keeps the Move clock until it ends.
         let ready = (0..40).any(|_| advance(&mut s) == WorkClock::Ready);
         assert!(ready, "Stop releases the Move clock");
-        send(&mut s, Request::Move { ids: vec![1], x: 10, y: 20 });
+        send(
+            &mut s,
+            Request::Move {
+                ids: vec![1],
+                x: 10,
+                y: 20,
+            },
+        );
         assert!(matches!(advance(&mut s), WorkClock::PlayerMove(_)));
-        send(&mut s, Request::Gather { ids: vec![1], x: 9, y: 10 });
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 9,
+                y: 10,
+            },
+        );
         let WorkClock::Search(due) = advance(&mut s) else {
             panic!("Move must release the clock to Harvest");
         };
@@ -569,10 +761,23 @@ mod tests {
         // Leave enough time between visits for the whole adjacent stride.
         s.rules.as_mut().unwrap().general.harvest_ticks = 180;
         assert!(s.battle.as_mut().unwrap().configure_motion(1, 8));
-        send(&mut s, Request::Gather { ids: vec![1], x: 10, y: 11 });
+        send(
+            &mut s,
+            Request::Gather {
+                ids: vec![1],
+                x: 10,
+                y: 11,
+            },
+        );
         let mut saw_last_stride = false;
         for _ in 0..180 {
-            send(&mut s, Request::Step { ticks: 1, selected: vec![1] });
+            send(
+                &mut s,
+                Request::Step {
+                    ticks: 1,
+                    selected: vec![1],
+                },
+            );
             let battle = s.battle.as_ref().unwrap();
             let u = unit_by_sorted_id(battle.units(), 1).unwrap();
             if (u.x, u.y) != (10, 11) {
@@ -583,7 +788,10 @@ mod tests {
                 break;
             }
             saw_last_stride = true;
-            assert_eq!(s.player_order_target(1), Some(OrderTarget::Move { x: 10, y: 11 }));
+            assert_eq!(
+                s.player_order_target(1),
+                Some(OrderTarget::Move { x: 10, y: 11 })
+            );
         }
         assert!(saw_last_stride);
         let miner = &s.harvest.miners[&1];
@@ -591,9 +799,25 @@ mod tests {
         assert!(matches!(miner.clock, WorkClock::Search(_)));
         assert!(s.player_order_target(1).is_none());
         assert!(s.miner_view(1).unwrap().gathering.is_none());
-        send(&mut s, Request::Move { ids: vec![1], x: 16, y: 13 });
-        send(&mut s, Request::Step { ticks: 1, selected: vec![1] });
-        assert_eq!(s.player_order_target(1), Some(OrderTarget::Move { x: 16, y: 13 }));
+        send(
+            &mut s,
+            Request::Move {
+                ids: vec![1],
+                x: 16,
+                y: 13,
+            },
+        );
+        send(
+            &mut s,
+            Request::Step {
+                ticks: 1,
+                selected: vec![1],
+            },
+        );
+        assert_eq!(
+            s.player_order_target(1),
+            Some(OrderTarget::Move { x: 16, y: 13 })
+        );
         assert_eq!(s.harvest.miners[&1].phase, Phase::Interrupted);
         assert!(s.harvest.miners[&1].target_ore.is_none());
         assert_eq!(s.harvest.miners[&1].cargo, 0);
@@ -604,7 +828,10 @@ mod tests {
         let mut s = session();
         let dock = s.contextual_order(&[1], 2).unwrap();
         send(&mut s, dock);
-        assert_eq!(s.player_order_target(1), Some(OrderTarget::Approach { target: 2 }));
+        assert_eq!(
+            s.player_order_target(1),
+            Some(OrderTarget::Approach { target: 2 })
+        );
         assert_eq!(s.approach_destination(1, 2), Some((5, 3)));
         assert_eq!(s.approach_destination(1, 4), None);
         assert_eq!(s.approach_destination(3, 2), None);

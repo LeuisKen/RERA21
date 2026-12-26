@@ -103,7 +103,9 @@ impl GroundMarks {
     /// A death code names the same clip used for the sprite and particles.
     /// Only clips with a declared ground effect need a simulation slot.
     pub fn infantry(&mut self, code: u8, animation: &str) {
-        let Some(&effect) = self.animations.get(&key(animation)) else { return };
+        let Some(&effect) = self.animations.get(&key(animation)) else {
+            return;
+        };
         let i = usize::from(code);
         if i >= self.infantry.len() {
             self.infantry.resize(i + 1, None);
@@ -140,7 +142,11 @@ impl GroundMarks {
                     // The clip is known now. Resolve its later middle in the
                     // same ordered pass as debris and smoke, even offscreen.
                     battle.schedule_ground_contact(
-                        mark.animation_id, mark.due, mark.x, mark.y, mark.effect,
+                        mark.animation_id,
+                        mark.due,
+                        mark.x,
+                        mark.y,
+                        mark.effect,
                     );
                     return false;
                 }
@@ -197,37 +203,58 @@ impl BattleSession {
                 shot.effect.animation_id,
             )
         });
-        let losses = battle.combat_visuals().iter().filter_map(|e| {
-            if e.deck != 0 || !matches!(e.kind, CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath) {
-                return None;
-            }
-            let loss = battle.combat_loss(e.target)?;
-            let choices = self.unit_meta.get(&e.target)
-                .and_then(|meta| meta.type_id.as_deref())
-                .and_then(|id| marks.losses.get(id))
-                .map_or(&[][..], Vec::as_slice);
-            Some((e, loss, choices))
-        }).flat_map(|(e, loss, choices)| {
-            // Structures place their foundation mark at destruction. Their
-            // individual blast clips still resolve on their animation clocks.
-            let primary = if matches!(e.kind, CombatVisualKind::VehicleDeath) {
-                loss.explosion.and_then(|i| {
-                    let [x, y, _] = loss.origin;
-                    Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256),
-                        *choices.get(i)?, loss.explosion_id)
-                })
-            } else {
-                None
-            };
-            let cells = loss.bursts.iter().filter_map(move |burst| {
-                let [x, y, _] = burst.position;
-                let mut effect = *choices.get(burst.index)?;
-                effect.delay = effect.delay.saturating_add(burst.delay);
-                Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256),
-                    effect, burst.animation_id)
+        let losses = battle
+            .combat_visuals()
+            .iter()
+            .filter_map(|e| {
+                if e.deck != 0
+                    || !matches!(
+                        e.kind,
+                        CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath
+                    )
+                {
+                    return None;
+                }
+                let loss = battle.combat_loss(e.target)?;
+                let choices = self
+                    .unit_meta
+                    .get(&e.target)
+                    .and_then(|meta| meta.type_id.as_deref())
+                    .and_then(|id| marks.losses.get(id))
+                    .map_or(&[][..], Vec::as_slice);
+                Some((e, loss, choices))
+            })
+            .flat_map(|(e, loss, choices)| {
+                // Structures place their foundation mark at destruction. Their
+                // individual blast clips still resolve on their animation clocks.
+                let primary = if matches!(e.kind, CombatVisualKind::VehicleDeath) {
+                    loss.explosion.and_then(|i| {
+                        let [x, y, _] = loss.origin;
+                        Pending::new(
+                            e.tick,
+                            (x + 128).div_euclid(256),
+                            (y + 128).div_euclid(256),
+                            *choices.get(i)?,
+                            loss.explosion_id,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let cells = loss.bursts.iter().filter_map(move |burst| {
+                    let [x, y, _] = burst.position;
+                    let mut effect = *choices.get(burst.index)?;
+                    effect.delay = effect.delay.saturating_add(burst.delay);
+                    Pending::new(
+                        e.tick,
+                        (x + 128).div_euclid(256),
+                        (y + 128).div_euclid(256),
+                        effect,
+                        burst.animation_id,
+                    )
+                });
+                primary.into_iter().chain(cells)
             });
-            primary.into_iter().chain(cells)
-        });
         let fragments = battle.fragment_effects().iter().filter_map(|emission| {
             if !emission.on_ground {
                 return None;
@@ -247,14 +274,18 @@ impl BattleSession {
         if let Some(effect) = marks.lightning {
             for event in battle.combat_visuals() {
                 if event.deck == 0
-                    && let CombatVisualKind::Power(super::PowerPhase::StormImpact { animation }) = event.kind
-                    && let Some(mark) = Pending::new(event.tick, event.x, event.y, effect, animation)
+                    && let CombatVisualKind::Power(super::PowerPhase::StormImpact { animation }) =
+                        event.kind
+                    && let Some(mark) =
+                        Pending::new(event.tick, event.x, event.y, effect, animation)
                 {
                     marks.pending.push(mark);
                 }
             }
         }
-        marks.pending.extend(visit_order(impacts, losses, fragments));
+        marks
+            .pending
+            .extend(visit_order(impacts, losses, fragments));
         let now = battle.tick_count();
         marks.settle(battle, now);
     }
@@ -285,7 +316,11 @@ mod tests {
     #[test]
     fn death_codes_bind_by_animation_name_without_consuming_other_loss_slots() {
         let mut marks = GroundMarks::default();
-        let effect = GroundEffect { scorch: true, delay: 17, ..Default::default() };
+        let effect = GroundEffect {
+            scorch: true,
+            delay: 17,
+            ..Default::default()
+        };
         marks.animation("Burst", effect);
         marks.infantry(3, "Missing");
         marks.infantry(7, "BURST");

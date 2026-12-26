@@ -446,10 +446,12 @@ impl Hud {
         }
         if let Some(assets) = self.assets.as_ref() {
             if cfg.campaign {
-                let meta = menu::loading::MissionInfo::load(lib,&cfg.profile,&cfg.map);
+                let meta = menu::loading::MissionInfo::load(lib, &cfg.profile, &cfg.map);
                 let get = |s: &str| assets.csf.get(&s.to_ascii_lowercase()).cloned();
                 panel.map_label = get(&meta.title).unwrap_or_default();
-                panel.briefing = get(&meta.brief).or_else(||get(&meta.load_brief)).unwrap_or_default();
+                panel.briefing = get(&meta.brief)
+                    .or_else(|| get(&meta.load_brief))
+                    .unwrap_or_default();
                 // A space between two line breaks in localized mission text
                 // represents a blank paragraph, not a word to soft-wrap.
                 panel.briefing = panel
@@ -716,7 +718,12 @@ impl Hud {
                     if let Some(Some(icon)) = gfx.flags.get(usize::from(seat.country)) {
                         c.blit(icon, 344, y);
                     }
-                    let color = radar::seat_rgba(seat.side, &self.seat_colors, &self.seat_palette, self.campaign_ink);
+                    let color = radar::seat_rgba(
+                        seat.side,
+                        &self.seat_colors,
+                        &self.seat_palette,
+                        self.campaign_ink,
+                    );
                     let name = self.skirmish_player_name(seat.side);
                     font::label(c, name, 405, y + 2, 165, 16, false, color);
                     if let Some(session) = session {
@@ -786,7 +793,14 @@ impl Hud {
                         self.panel.tooltips,
                         true,
                     ),
-                    (373, 546, "gui:showhidden", "Show Hidden", self.panel.show_hidden, true),
+                    (
+                        373,
+                        546,
+                        "gui:showhidden",
+                        "Show Hidden",
+                        self.panel.show_hidden,
+                        true,
+                    ),
                 ] {
                     gfx.checkbox(c, x, y, checked);
                     font::label(

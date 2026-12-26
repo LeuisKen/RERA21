@@ -205,17 +205,50 @@ fn a_recruit_walks_clear_before_its_team_takes_command() {
         let mut teams = TriggerEngine::default();
         teams.bind_teams(&rules, Some("Americans"), 1);
         let pick = teams.tick(100, 1, Default::default(), true, 1).unwrap();
-        teams.request_support(pick.trigger_slot, 100, &rules, Some("Americans"), 0, 1, 10, |_, _| true);
+        teams.request_support(
+            pick.trigger_slot,
+            100,
+            &rules,
+            Some("Americans"),
+            0,
+            1,
+            10,
+            |_, _| true,
+        );
 
-        let base = Unit { id: 9, side: 4, kind: KIND_BASE, x: 11, y: 3, hp: 500 };
+        let base = Unit {
+            id: 9,
+            side: 4,
+            kind: KIND_BASE,
+            x: 11,
+            y: 3,
+            hp: 500,
+        };
         assert!(b.reinforce_exact(base, MOBILITY_LAND));
         assert!(b.reserve_structure(9, 3, 2));
-        let foot = Unit { id: 10, kind: KIND_INFANTRY, x: 12, y: 4, hp: 100, ..base };
+        let foot = Unit {
+            id: 10,
+            kind: KIND_INFANTRY,
+            x: 12,
+            y: 4,
+            hp: 100,
+            ..base
+        };
         assert!(b.spawn_barracks_infantry(foot, MOBILITY_LAND, 9, 0));
-        assert!(b.configure(10, UnitSpec {
-            max_hp: 100, speed: 4, targets: 1, damage: 1, range_256: 256, rof: 10,
-            armor: 0, verses: [1000; 11], secondary: None,
-        }));
+        assert!(b.configure(
+            10,
+            UnitSpec {
+                max_hp: 100,
+                speed: 4,
+                targets: 1,
+                damage: 1,
+                range_256: 256,
+                rof: 10,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
         assert!(b.configure_locomotor(10, LocomotorKind::Foot));
         assert!(b.configure_motion(10, 100));
         b.ai_move_for(4, &[10], 13, 5);

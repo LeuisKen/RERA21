@@ -76,14 +76,20 @@ impl Battle {
             // soldier's pose on the ground.
             JetHeading::new(16_384)
         };
-        let Some(spot) = self.hover_spot(x, y) else { return false };
+        let Some(spot) = self.hover_spot(x, y) else {
+            return false;
+        };
         let cruise = self.veteran_speed_at(ui).apply_u16(profile.speed).max(1);
         let a = &mut self.agents[ui];
         a.move_cooldown = 0;
         a.motion.stride = 0;
         a.motion.carry = 0;
         a.motion.jet_leg = FlightLeg {
-            turn: Some(RotorTurn { offset, destination: (x, y), ..Default::default() }),
+            turn: Some(RotorTurn {
+                offset,
+                destination: (x, y),
+                ..Default::default()
+            }),
             station: super::station::Approach::cruise(heading, cruise),
             cruise,
             velocity: leg.velocity,
@@ -120,7 +126,8 @@ impl Battle {
 
     fn script_rotor_move(&self, ui: usize) -> bool {
         let a = &self.agents[ui];
-        self.campaign && a.path_outside
+        self.campaign
+            && a.path_outside
             && a.outside_source == crate::battle::MoveSource::Script
             && matches!(a.order, Order::Move { .. })
     }
@@ -143,8 +150,8 @@ impl Battle {
             || profile.speed == 0
             || body.step32 == 0
             || body.scripted
-            || (a.path_outside && (profile.balloon_hover || profile.deploy_to_land
-                || !self.script_rotor_move(ui)))
+            || (a.path_outside
+                && (profile.balloon_hover || profile.deploy_to_land || !self.script_rotor_move(ui)))
         {
             self.agents[ui].motion.jet_leg.turn = None;
             return false;
@@ -158,7 +165,9 @@ impl Battle {
             self.agents[ui].motion.jet_leg.turn = None;
             return false;
         }
-        let Some((x, y)) = self.rotor_goal(ui, profile) else { return false };
+        let Some((x, y)) = self.rotor_goal(ui, profile) else {
+            return false;
+        };
         if (body.turning && !profile.balloon_hover) || (x, y) == (unit.x, unit.y) {
             return false;
         }
@@ -217,7 +226,8 @@ impl Battle {
         let (Order::Move { x, y }, Some(turn)) = (a.order, a.motion.jet_leg.turn) else {
             return profile.height;
         };
-        if profile.balloon_hover || profile.deploy_to_land
+        if profile.balloon_hover
+            || profile.deploy_to_land
             || a.motion.air_height < profile.height / 2
             || !self.spawn_cell_open_ready(x, y, MOBILITY_LAND)
             || self.cell_is_water(x, y)
@@ -226,7 +236,9 @@ impl Battle {
         }
         let unit = self.units[ui];
         let (_, _, distance) = turn.remaining((x - unit.x, y - unit.y));
-        self.rotor_approach(ui, profile, distance).rotor_demand(profile).1
+        self.rotor_approach(ui, profile, distance)
+            .rotor_demand(profile)
+            .1
     }
 
     pub(in crate::battle) fn advance_rotor_move(&mut self, ui: usize) -> bool {
@@ -234,7 +246,9 @@ impl Battle {
         if a.motion.jet_leg.landing.is_some() {
             return true;
         }
-        let Some(mut turn) = a.motion.jet_leg.turn else { return false };
+        let Some(mut turn) = a.motion.jet_leg.turn else {
+            return false;
+        };
         let profile = self.jet_profile(ui);
         let Some((x, y)) = self.rotor_goal(ui, profile) else {
             // Hold the physical offset. Snapping back to cell centre would
@@ -282,7 +296,11 @@ impl Battle {
         } else {
             core::mem::replace(&mut turn.destination, (x, y))
         };
-        let gate = if profile.balloon_hover { profile.height / 2 } else { profile.height / 4 };
+        let gate = if profile.balloon_hover {
+            profile.height / 2
+        } else {
+            profile.height / 4
+        };
         if height != profile.height && height.saturating_sub(profile.climb) <= gate {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
             if profile.balloon_hover {
@@ -306,7 +324,9 @@ impl Battle {
         let speed = leg.velocity;
         // Slow down on tight reversals so the flight radius can shrink
         // inside the remaining distance instead of orbiting the target.
-        let limit = if turn.heading.aligned() || leg.departure.is_some_and(super::rotor::Departure::climbing) {
+        let limit = if turn.heading.aligned()
+            || leg.departure.is_some_and(super::rotor::Departure::climbing)
+        {
             i32::from(speed)
         } else {
             let change = before.abs_diff(yaw);
@@ -338,7 +358,12 @@ impl Battle {
     }
 
     fn apply_air_step(
-        &mut self, ui: usize, mut turn: RotorTurn, (vx, vy): (i32, i32), speed: u16, arrived: bool,
+        &mut self,
+        ui: usize,
+        mut turn: RotorTurn,
+        (vx, vy): (i32, i32),
+        speed: u16,
+        arrived: bool,
     ) -> bool {
         let unit = self.units[ui];
         let px = unit.x * CELL + i32::from(turn.offset.0) + vx;
@@ -361,7 +386,8 @@ impl Battle {
             let mark = ui as u32 + 1;
             // Preserve absolute altitude while the underlying terrain changes.
             let ground = |cell| self.ground_levels.get(cell).copied().unwrap_or(0u8);
-            let rise = (i32::from(ground(to)) - i32::from(ground(from))) * super::super::LEVEL_HEIGHT as i32;
+            let rise = (i32::from(ground(to)) - i32::from(ground(from)))
+                * super::super::LEVEL_HEIGHT as i32;
             let m = &mut self.agents[ui].motion;
             m.air_height = m.air_height.saturating_add_signed(-rise);
             m.jet_target_height = m.jet_target_height.saturating_add_signed(-rise);
@@ -381,9 +407,13 @@ impl Battle {
             if moving {
                 // Revalidate from the settled subcell. A lost attack has no
                 // chase destination and the saved Move has already arrived.
-                let target = self.agents[ui].scan.flight.target()
+                let target = self.agents[ui]
+                    .scan
+                    .flight
+                    .target()
                     .filter(|&id| self.maneuver_target_valid(ui, id));
-                self.agents[ui].order = target.map_or(Order::Idle, |target| Order::Guard { target });
+                self.agents[ui].order =
+                    target.map_or(Order::Idle, |target| Order::Guard { target });
                 self.agents[ui].path_outside = false;
                 self.clear_maneuver(ui);
             }
@@ -402,15 +432,25 @@ impl Battle {
 
 #[cfg(test)]
 mod script_flights {
-    use super::*;
     use super::super::tests::craft;
+    use super::*;
     use crate::battle::{CampaignEvent, KIND_TANK, SIDE_PLAYER, Unit};
     use alloc::vec;
 
     fn airframe() -> Battle {
-        let mut b = Battle::new(28, 24, vec![Unit {
-            id: 1, side: SIDE_PLAYER, kind: KIND_TANK, hp: 100, x: 12, y: 10,
-        }], vec![false; 28 * 24]);
+        let mut b = Battle::new(
+            28,
+            24,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK,
+                hp: 100,
+                x: 12,
+                y: 10,
+            }],
+            vec![false; 28 * 24],
+        );
         b.set_campaign(true);
         assert!(b.configure_motion(1, 100));
         assert!(b.configure_jumpjet(1, craft()));
@@ -428,13 +468,21 @@ mod script_flights {
         for _ in 0..300 {
             direct.tick();
             scripted.tick();
-            assert_eq!((direct.units[0].x, direct.units[0].y), (scripted.units[0].x, scripted.units[0].y));
+            assert_eq!(
+                (direct.units[0].x, direct.units[0].y),
+                (scripted.units[0].x, scripted.units[0].y)
+            );
             assert_eq!(direct.air_height(1), scripted.air_height(1));
             assert_eq!(direct.body_yaw32(1), scripted.body_yaw32(1));
             assert_eq!(direct.drive_offsets_256(1), scripted.drive_offsets_256(1));
-            if scripted.script_move_settled(1) { break; }
+            if scripted.script_move_settled(1) {
+                break;
+            }
         }
-        assert_eq!(scripted.campaign_events(), &[CampaignEvent::Touchdown { id: 1, x: 20, y: 7 }]);
+        assert_eq!(
+            scripted.campaign_events(),
+            &[CampaignEvent::Touchdown { id: 1, x: 20, y: 7 }]
+        );
         assert!(!scripted.agents[0].path_outside);
     }
 
@@ -443,7 +491,9 @@ mod script_flights {
         let mut b = airframe();
         let mut playable = vec![true; 28 * 24];
         for y in 0..24 {
-            for x in 14..28 { playable[y * 28 + x] = false; }
+            for x in 14..28 {
+                playable[y * 28 + x] = false;
+            }
         }
         assert!(b.set_playable(playable));
         let mut voids = vec![false; 28 * 24];
@@ -456,9 +506,18 @@ mod script_flights {
         assert!(!b.rotor_cell_open(0, 28, 10));
         for _ in 0..300 {
             b.tick();
-            if b.script_move_settled(1) { break; }
+            if b.script_move_settled(1) {
+                break;
+            }
         }
-        assert_eq!(b.campaign_events(), &[CampaignEvent::Touchdown { id: 1, x: 18, y: 10 }]);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Touchdown {
+                id: 1,
+                x: 18,
+                y: 10
+            }]
+        );
         assert!(!b.agents[0].path_outside);
         assert!(!b.rotor_cell_open(0, 18, 10));
         b.script_move(SIDE_PLAYER, &[1], 12, 10);
@@ -473,9 +532,17 @@ mod script_flights {
 
         for campaign in [false, true] {
             let mut b = airframe();
-            assert!(b.reinforce_exact(Unit {
-                id: 2, side: SIDE_ENEMY, kind: KIND_BASE, hp: 100, x: 1, y: 1,
-            }, MOBILITY_LAND));
+            assert!(b.reinforce_exact(
+                Unit {
+                    id: 2,
+                    side: SIDE_ENEMY,
+                    kind: KIND_BASE,
+                    hp: 100,
+                    x: 1,
+                    y: 1,
+                },
+                MOBILITY_LAND
+            ));
             b.set_campaign(campaign);
             assert!(b.winner().is_none());
             let mut playable = vec![true; 28 * 24];
@@ -512,7 +579,17 @@ mod script_flights {
             } else {
                 (KIND_INFANTRY, MOBILITY_LAND)
             };
-            (Unit { id, side: SIDE_PLAYER, kind, hp: 100, x: 12, y: 10 }, mode)
+            (
+                Unit {
+                    id,
+                    side: SIDE_PLAYER,
+                    kind,
+                    hp: 100,
+                    x: 12,
+                    y: 10,
+                },
+                mode,
+            )
         })
     }
 
@@ -561,9 +638,18 @@ mod script_flights {
             assert!(b.campaign_events().is_empty());
             for _ in 0..300 {
                 b.tick();
-                if b.script_move_settled(carrier) { break; }
+                if b.script_move_settled(carrier) {
+                    break;
+                }
             }
-            assert_eq!(b.campaign_events(), &[CampaignEvent::Touchdown { id: carrier, x: 20, y: 7 }]);
+            assert_eq!(
+                b.campaign_events(),
+                &[CampaignEvent::Touchdown {
+                    id: carrier,
+                    x: 20,
+                    y: 7
+                }]
+            );
             assert_eq!(b.cargo_count(carrier), 2);
         }
     }
@@ -629,7 +715,12 @@ mod hover_tests {
             y: ROW,
             hp: 125,
         };
-        let target = Unit { id: 2, side: SIDE_ENEMY, x: 11, ..flyer };
+        let target = Unit {
+            id: 2,
+            side: SIDE_ENEMY,
+            x: 11,
+            ..flyer
+        };
         let mut b = Battle::new(23, 7, vec![flyer, target], vec![false; 23 * 7]);
         b.set_campaign(true);
         b.seed_scenario(3);
@@ -645,7 +736,15 @@ mod hover_tests {
             secondary: None,
         };
         assert!(b.configure(1, gun));
-        assert!(b.configure(2, UnitSpec { speed: 0, targets: 0, damage: 0, ..gun }));
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                speed: 0,
+                targets: 0,
+                damage: 0,
+                ..gun
+            }
+        ));
         b.scenario_sleep(&[2]);
         let profile = JumpjetProfile {
             balloon_hover: true,
@@ -693,7 +792,10 @@ mod hover_tests {
             assert_eq!((u.x, u.y), (plain.units[0].x, plain.units[0].y));
             assert_eq!(advance.jumpjet_samples(0), plain.jumpjet_samples(0));
             assert_eq!(advance.air_height(1), plain.air_height(1));
-            assert_eq!(a.motion.jet_leg.velocity, plain.agents[0].motion.jet_leg.velocity);
+            assert_eq!(
+                a.motion.jet_leg.velocity,
+                plain.agents[0].motion.jet_leg.velocity
+            );
             assert_eq!(plain.agents[0].scan.flight, FlightContact::None);
             assert_eq!(advance.units[1].hp, 125);
             assert_eq!(plain.units[1].hp, 125);

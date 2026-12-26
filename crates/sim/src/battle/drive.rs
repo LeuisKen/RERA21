@@ -17,7 +17,10 @@ struct TravelSample {
 
 impl TravelSample {
     fn at(offset: (i16, i16)) -> Self {
-        Self { offset, contact: offset }
+        Self {
+            offset,
+            contact: offset,
+        }
     }
 
     fn between(contact: Offset, next: Offset, remainder: i16) -> Self {
@@ -190,14 +193,25 @@ impl Track {
         if diagonal(step) {
             let contact = project(curves::diagonal_run(points.min(32)));
             return if points < 31 {
-                TravelSample::between(contact, project(curves::diagonal_run(points + 1)), remainder)
+                TravelSample::between(
+                    contact,
+                    project(curves::diagonal_run(points + 1)),
+                    remainder,
+                )
             } else {
                 TravelSample::at(contact)
             };
         }
         let paid = (points * 11).min(256);
-        let distance = if paid + 11 < 256 { paid + i32::from(remainder) * 11 / 7 } else { paid };
-        TravelSample { offset: project(distance), contact: project(paid) }
+        let distance = if paid + 11 < 256 {
+            paid + i32::from(remainder) * 11 / 7
+        } else {
+            paid
+        };
+        TravelSample {
+            offset: project(distance),
+            contact: project(paid),
+        }
     }
 
     /// The simulation spends leftover distance on the next reservation. A
@@ -248,8 +262,10 @@ impl Battle {
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
         if !(self.fixed_ground_drive(ui) || self.is_ship_drive(ui))
             || !(matches!(self.agents[ui].order, Order::Move { .. })
-                || (matches!(self.agents[ui].order, Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. })
-                    && self.agents[ui].firing_goal.is_some()))
+                || (matches!(
+                    self.agents[ui].order,
+                    Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. }
+                ) && self.agents[ui].firing_goal.is_some()))
         {
             return;
         }
@@ -308,7 +324,8 @@ impl Battle {
     /// Subcell offsets relative to the reserved cell, now and one tick ahead.
     /// Ground drive strides and airborne crossings provide sub-cell samples.
     pub fn drive_offsets_256(&self, id: u32) -> Option<[(i16, i16); 2]> {
-        self.travel_samples(self.index_of(id)?).map(|pair| pair.map(|p| p.offset))
+        self.travel_samples(self.index_of(id)?)
+            .map(|pair| pair.map(|p| p.offset))
     }
 
     /// Return the physical floor, not the centre of the reserved destination.
@@ -326,7 +343,9 @@ impl Battle {
     /// Reservations move at the start of a stride. The water pose and
     /// transition sounds follow the feet across the tile boundary instead.
     pub fn swimming(&self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         let u = &self.units[i];
         let a = &self.agents[i];
         if !self.surfaces || u.kind != super::KIND_INFANTRY || a.motion.air_height != 0 {
@@ -363,14 +382,20 @@ impl Battle {
         };
         let deck = upper && cell.has_bridge();
         let ramp = if deck { 0 } else { cell.ramp };
-        (cell.surface_z(deck, dx - cx * 256, dy - cy * 256), deck, ramp)
+        (
+            cell.surface_z(deck, dx - cx * 256, dy - cy * 256),
+            deck,
+            ramp,
+        )
     }
 
     #[inline]
     fn rolling_contact(&self, i: usize) -> Option<u8> {
         let a = &self.agents[i];
         let m = &a.motion;
-        if self.units[i].kind != super::KIND_TANK || m.jet != 0 || m.air_height != 0
+        if self.units[i].kind != super::KIND_TANK
+            || m.jet != 0
+            || m.air_height != 0
             || m.bridge_fall != 0
             || (m.kind != super::LocomotorKind::Drive as u8 && a.naval.ship.is_none())
         {
@@ -393,8 +418,12 @@ impl Battle {
     /// Current supporting tile followed by its three preceding samples.
     /// New and stationary objects have a settled surface immediately.
     pub fn vehicle_surfaces_at(&self, i: usize) -> [u8; 4] {
-        if i >= self.agents.len() { return [0; 4]; }
-        let Some(ramp) = self.rolling_contact(i) else { return [0; 4] };
+        if i >= self.agents.len() {
+            return [0; 4];
+        }
+        let Some(ramp) = self.rolling_contact(i) else {
+            return [0; 4];
+        };
         let [a, b, c] = self.agents[i].motion.ramp_history.unwrap_or([ramp; 3]);
         [ramp, a, b, c]
     }
@@ -406,8 +435,11 @@ impl Battle {
         let u = self.units.get(ui)?;
         let a = &self.agents[ui];
         let m = &a.motion;
-        if a.mobility != super::MOBILITY_FLY && m.jet == 0 && m.bridge_fall == 0
-            && m.stride > 0 && a.move_cooldown > 0
+        if a.mobility != super::MOBILITY_FLY
+            && m.jet == 0
+            && m.bridge_fall == 0
+            && m.stride > 0
+            && a.move_cooldown > 0
         {
             let (mut x, mut y) = (i32::from(m.from_x), i32::from(m.from_y));
             if (u.x - x).abs().max((u.y - y).abs()) == 1 {
@@ -417,13 +449,20 @@ impl Battle {
                     y -= i32::from(bend.entry.1);
                     deck = bend.entry_on_bridge;
                 }
-                let height = self.terrain_grid().and_then(|g| g.get(x, y))
+                let height = self
+                    .terrain_grid()
+                    .and_then(|g| g.get(x, y))
                     .map_or(0, |cell| cell.surface_z(deck && cell.has_bridge(), 0, 0));
                 return Some([x, y, height]);
             }
         }
-        let offset = self.travel_samples(ui).map(|p| p[0].contact).unwrap_or_default();
-        let z = self.floor_at_offset(ui, offset).0
+        let offset = self
+            .travel_samples(ui)
+            .map(|p| p[0].contact)
+            .unwrap_or_default();
+        let z = self
+            .floor_at_offset(ui, offset)
+            .0
             .saturating_add(i32::from(m.bridge_fall))
             .saturating_add(i32::try_from(m.air_height).unwrap_or(i32::MAX));
         Some([u.x, u.y, z])
@@ -437,8 +476,11 @@ impl Battle {
         }
         let a = &self.agents[i];
         let m = &a.motion;
-        if !matches!(a.mobility, super::MOBILITY_WATER | super::MOBILITY_AMPHIBIOUS)
-            || m.stride == 0 || a.move_cooldown == 0
+        if !matches!(
+            a.mobility,
+            super::MOBILITY_WATER | super::MOBILITY_AMPHIBIOUS
+        ) || m.stride == 0
+            || a.move_cooldown == 0
         {
             return TravelSample::default();
         }
@@ -458,15 +500,23 @@ impl Battle {
     pub fn visit_wakes(&self, mut emit: impl FnMut(WakeSample)) {
         self.grapple_water().iter().copied().for_each(&mut emit);
         self.visit_sinking_wakes(&mut emit);
-        let Some(frame) = self.tick.checked_sub(1) else { return };
+        let Some(frame) = self.tick.checked_sub(1) else {
+            return;
+        };
         if !frame.is_multiple_of(8) && !frame.is_multiple_of(10) {
             return;
         }
-        let Some(grid) = self.terrain_grid() else { return };
+        let Some(grid) = self.terrain_grid() else {
+            return;
+        };
         for (i, (unit, a)) in self.units.iter().zip(&self.agents).enumerate() {
             let period = u32::from(a.naval.wake_period);
-            if period == 0 || !frame.is_multiple_of(period) || unit.hp <= 0
-                || a.move_cooldown == 0 || a.motion.stride == 0 || a.motion.bridge_fall != 0
+            if period == 0
+                || !frame.is_multiple_of(period)
+                || unit.hp <= 0
+                || a.move_cooldown == 0
+                || a.motion.stride == 0
+                || a.motion.bridge_fall != 0
                 || a.naval.underwater
             {
                 continue;
@@ -475,11 +525,20 @@ impl Battle {
             let (z, deck) = self.floor_at_offset(i, contact);
             let x = unit.x * 256 + i32::from(offset.0);
             let y = unit.y * 256 + i32::from(offset.1);
-            let (cx,cy) = ((x+128).div_euclid(256), (y+128).div_euclid(256));
-            if deck || grid.get(cx, cy).is_none_or(|c| c.land != crate::map::terrain::LandKind::Water) {
+            let (cx, cy) = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+            if deck
+                || grid
+                    .get(cx, cy)
+                    .is_none_or(|c| c.land != crate::map::terrain::LandKind::Water)
+            {
                 continue;
             }
-            emit(WakeSample { splash: None, tick: self.tick, from: unit.id, position: [x, y, z] });
+            emit(WakeSample {
+                splash: None,
+                tick: self.tick,
+                from: unit.id,
+                position: [x, y, z],
+            });
         }
     }
 
@@ -493,7 +552,14 @@ impl Battle {
         let TravelSample { offset, contact } = self.surface_sample(i);
         let (z, deck) = self.floor_at_offset(i, contact);
         let height = z + i32::from(self.agents[i].motion.bridge_fall) + self.ramp_height(i);
-        ([u.x * 256 + i32::from(offset.0), u.y * 256 + i32::from(offset.1), height], deck)
+        (
+            [
+                u.x * 256 + i32::from(offset.0),
+                u.y * 256 + i32::from(offset.1),
+                height,
+            ],
+            deck,
+        )
     }
 
     /// Drive interpolation samples use the same floor as projectile targeting.
@@ -502,7 +568,8 @@ impl Battle {
         let samples = self.travel_samples_with(i, Track::display_sample)?;
         // An aircraft is drawn above the exact point below it, which is also
         // where its wreck starts to fall.
-        let heights = ((self.agents[i].mobility != super::MOBILITY_FLY || self.aircraft_airborne(id))
+        let heights = ((self.agents[i].mobility != super::MOBILITY_FLY
+            || self.aircraft_airborne(id))
             && self.terrain_grid().is_some())
         .then(|| {
             // The height above the floor belongs to the current step. An aircraft
@@ -536,13 +603,20 @@ impl Battle {
         // A placed flight infantryman keeps the same quarter-cell aim
         // point across the ground-to-air layer switch.
         if a.motion.jet != 0 {
-            return self.jumpjet_samples(i).map(|pair| pair.map(TravelSample::at));
+            return self
+                .jumpjet_samples(i)
+                .map(|pair| pair.map(TravelSample::at));
         }
         if a.mobility == super::MOBILITY_FLY {
             if a.naval.rocket_key != 0 {
-                return self.rocket_offset(i).map(|offset| [TravelSample::at(offset); 2]);
+                return self
+                    .rocket_offset(i)
+                    .map(|offset| [TravelSample::at(offset); 2]);
             }
-            return self.magnet_samples(id).or_else(|| self.airfield.samples(id)).map(|pair| pair.map(TravelSample::at));
+            return self
+                .magnet_samples(id)
+                .or_else(|| self.airfield.samples(id))
+                .map(|pair| pair.map(TravelSample::at));
         }
         if self.uses_infantry_spots(i) {
             return Some(self.walk_samples(i).map(TravelSample::at));
@@ -554,7 +628,9 @@ impl Battle {
         if m.sail.underway() {
             return self.ship_samples(i).map(|pair| pair.map(TravelSample::at));
         }
-        if u.kind == super::KIND_TANK && let Some(pair) = self.berth_samples(id) {
+        if u.kind == super::KIND_TANK
+            && let Some(pair) = self.berth_samples(id)
+        {
             return Some(pair.map(TravelSample::at));
         }
         if !m.track_clock
@@ -587,7 +663,14 @@ mod tests {
         use crate::map::terrain::{BridgeDeck, Grid, LandKind};
         use alloc::vec;
 
-        let ship = Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 0, kind: KIND_TANK, hp: 100 };
+        let ship = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 1,
+            y: 0,
+            kind: KIND_TANK,
+            hp: 100,
+        };
         let mut b = Battle::new(3, 1, vec![ship], vec![false; 3]);
         let mut grid = Grid::default();
         grid.resize(3, 1);
@@ -710,14 +793,24 @@ mod tests {
                     entry_on_bridge: false,
                     second: false,
                 };
-                let track = Track { speed: 17, bend: Some(bend), ..Default::default() };
+                let track = Track {
+                    speed: 17,
+                    bend: Some(bend),
+                    ..Default::default()
+                };
                 let sample = track.sample(bend.entry, elapsed);
                 let project = |(x, y): Offset| {
-                    (i16::from(sign) * (x - 256 * i16::from(entry.0)), y - 256 * i16::from(entry.1))
+                    (
+                        i16::from(sign) * (x - 256 * i16::from(entry.0)),
+                        y - 256 * i16::from(entry.1),
+                    )
                 };
                 assert_eq!(sample.offset, project(visible));
                 assert_eq!(sample.contact, project(contact));
-                assert_eq!(bend.yaw(track.budget(elapsed)), (-i32::from(sign) * yaw * 45).rem_euclid(11520) as u16);
+                assert_eq!(
+                    bend.yaw(track.budget(elapsed)),
+                    (-i32::from(sign) * yaw * 45).rem_euclid(11520) as u16
+                );
             }
         }
     }

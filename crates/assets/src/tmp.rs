@@ -165,16 +165,8 @@ fn parse_tile(
     let ramp = data[offset + 42];
     // Radar left/right RGB are stored as three octets each (signed on disk;
     // read as raw bytes so −1 → 255). Three pad bytes follow for alignment.
-    let radar_left = [
-        data[offset + 43],
-        data[offset + 44],
-        data[offset + 45],
-    ];
-    let radar_right = [
-        data[offset + 46],
-        data[offset + 47],
-        data[offset + 48],
-    ];
+    let radar_left = [data[offset + 43], data[offset + 44], data[offset + 45]];
+    let radar_right = [data[offset + 46], data[offset + 47], data[offset + 48]];
     let mut cursor = offset
         .checked_add(TILE_HEADER)
         .ok_or_else(|| "tmp tile header overflow".to_string())?;

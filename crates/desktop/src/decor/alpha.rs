@@ -104,7 +104,13 @@ impl Alphas {
     /// Place a warmed frame at cell center `(rx, ry)` (terrain / 1×1).
     pub fn push_frame(&mut self, frame: usize, rx: f64, ry: f64, at_ground: bool) {
         let lift = if at_ground { 0 } else { ALPHA_LIFT };
-        self.items.push(AlphaSprite { rx, ry, frame, lift, terrain: true });
+        self.items.push(AlphaSprite {
+            rx,
+            ry,
+            frame,
+            lift,
+            terrain: true,
+        });
     }
 }
 
@@ -184,7 +190,9 @@ pub fn draw_alpha_items(
         return;
     }
     for sprite in items {
-        if sprite.terrain && session.is_some_and(|s| !s.scenery_visible(sprite.rx as i32, sprite.ry as i32)) {
+        if sprite.terrain
+            && session.is_some_and(|s| !s.scenery_visible(sprite.rx as i32, sprite.ry as i32))
+        {
             continue;
         }
         let Some(frame) = alphas.frames.get(sprite.frame) else {
@@ -194,7 +202,13 @@ pub fn draw_alpha_items(
     }
 }
 
-fn blit_alpha(c: &mut Canvas, land: &Terrain, cam: (i32, i32), sprite: &AlphaSprite, frame: &Image) {
+fn blit_alpha(
+    c: &mut Canvas,
+    land: &Terrain,
+    cam: (i32, i32),
+    sprite: &AlphaSprite,
+    frame: &Image,
+) {
     if frame.w == 0 || frame.h == 0 {
         return;
     }
@@ -337,7 +351,7 @@ mod tests {
     #[test]
     fn blit_clips_to_battle_view_not_hud_strip() {
         let land = super::super::tests::bare_land("TEMPERATE", vec![]);
-        let frame = Image::new(4, 4, vec![255; 4*4*4]);
+        let frame = Image::new(4, 4, vec![255; 4 * 4 * 4]);
         let sprite = Alphas::recipe(0, (1, 1)).to_sprite(1.0, 1.0);
         let mut c = Canvas::new();
         c.clear([50, 50, 50, 255]);
@@ -345,8 +359,8 @@ mod tests {
         let cam = (wx + ORIGIN_X - VIEW_W, wy + ORIGIN_Y - ALPHA_LIFT - 100);
         blit_alpha(&mut c, &land, cam, &sprite, &frame);
         let boundary = (100 * c.w + VIEW_W as usize) * 4;
-        assert_eq!(&c.pixels[boundary-4..boundary], &[100,100,100,255]);
-        assert_eq!(&c.pixels[boundary..boundary+4], &[50,50,50,255]);
+        assert_eq!(&c.pixels[boundary - 4..boundary], &[100, 100, 100, 255]);
+        assert_eq!(&c.pixels[boundary..boundary + 4], &[50, 50, 50, 255]);
     }
 
     fn raw_shp(w: i16, h: i16, frames: &[&[u8]]) -> Vec<u8> {

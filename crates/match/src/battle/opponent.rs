@@ -33,29 +33,23 @@ use super::factory::{
 use super::{Battle, Rules, Techno, Unit, UnitMeta, advance_next_id, configure_techno};
 
 use self::defense::{
-    DefenseSelection, DefenseBuilding, DefenseType, accumulate_force,
-    choose_defense, combat_range_lepton, combat_speed_lepton, defense_score,
-    DefenseChoice, force_category, posed_threat, response_budget,
+    DefenseBuilding, DefenseChoice, DefenseSelection, DefenseType, accumulate_force,
+    choose_defense, combat_range_lepton, combat_speed_lepton, defense_score, force_category,
+    posed_threat, response_budget,
 };
 use self::spatial::refresh_field;
+use self::strategy::seat_in_range;
 use self::strategy::{
     AiRuleKit, EconomyResources, HouseStrategy, SellCandidate, ai_sell_refund, can_make_money,
     opening_grant, pick_liquidation_sales, pick_recovery_sales, recovery_rebuild_target,
 };
-use self::tactics::{
-    SquadProduction, UnitNeed, assign_fire_targets, choose_unit,
-};
-use self::strategy::seat_in_range;
-use self::threat::{
-    ThreatState,
-};
+use self::tactics::{SquadProduction, UnitNeed, assign_fire_targets, choose_unit};
+use self::threat::ThreatState;
 
 /// Session-reused multi-seat strategy scratch (bases + roster + faction hits).
 /// Re-exported so `battle::BattleSession` can own one instance per match.
 pub(in crate::battle) use self::threat::StrategyShare;
-use self::triggers::{
-    DEFAULT_ASSAULT_INF, DEFAULT_ASSAULT_VEH, TriggerEngine, TriggerObs,
-};
+use self::triggers::{DEFAULT_ASSAULT_INF, DEFAULT_ASSAULT_VEH, TriggerEngine, TriggerObs};
 
 const SIDE_ENEMY: u8 = 1;
 const SIDE_NEUTRAL: u8 = 3;
@@ -224,7 +218,8 @@ impl Opponent {
     }
 
     pub(super) fn capture_decision(&self, id: u32, rules: &Rules) -> u8 {
-        self.triggers.controller_team(id)
+        self.triggers
+            .controller_team(id)
             .and_then(|i| rules.ai_plan.as_ref()?.programs.teams.get(i))
             .map_or(0, |team| team.capture_decision)
     }
@@ -291,7 +286,15 @@ impl Opponent {
     ) {
         let mut share = StrategyShare::default();
         Self::prepare_strategy_share(&mut share, b);
-        self.tick_with_share(b, rules, meta, next_id, income, &share, &mut super::support::Support::default());
+        self.tick_with_share(
+            b,
+            rules,
+            meta,
+            next_id,
+            income,
+            &share,
+            &mut super::support::Support::default(),
+        );
     }
 
     /// Same as [`Self::tick`] but reuses a frame [`StrategyShare`] (multi-seat path).
@@ -361,8 +364,17 @@ impl Opponent {
             }
             let enemy = self.threat.enemy();
             let rally = share.bases.cell(enemy.unwrap_or(self.side));
-            powers.fire_strategy(b, rules, meta, next_id, self.side,
-                difficulty_row(self.level), enemy, rally, self.grid_online());
+            powers.fire_strategy(
+                b,
+                rules,
+                meta,
+                next_id,
+                self.side,
+                difficulty_row(self.level),
+                enemy,
+                rally,
+                self.grid_online(),
+            );
             let has_factory = self.has_factory(rules, FACTORY_BUILDING)
                 || self.has_factory(rules, FACTORY_INFANTRY)
                 || self.has_factory(rules, FACTORY_UNIT);
@@ -397,7 +409,16 @@ impl Opponent {
             }
         }
         if let Some(plan) = rules.ai_plan.as_ref() {
-            self.triggers.run_scripts(b, rules, &plan.programs, meta, self.side, self.threat.enemy(), share, powers);
+            self.triggers.run_scripts(
+                b,
+                rules,
+                &plan.programs,
+                meta,
+                self.side,
+                self.threat.enemy(),
+                share,
+                powers,
+            );
         }
     }
 
@@ -564,8 +585,12 @@ impl Opponent {
             if unit.side != self.side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
                 continue;
             }
-            let Some(info) = meta.get(&unit.id) else { continue };
-            let Some(tid) = info.type_id.as_ref() else { continue };
+            let Some(info) = meta.get(&unit.id) else {
+                continue;
+            };
+            let Some(tid) = info.type_id.as_ref() else {
+                continue;
+            };
             if let Some(f) = faction_from_yard(tid) {
                 yard_faction = Some(f);
             }
@@ -580,7 +605,8 @@ impl Opponent {
                 }
                 if techno.power >= 0 {
                     let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
-                    let output = super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
+                    let output =
+                        super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
                     self.power_out = self.power_out.saturating_add(output);
                 } else {
                     self.power_drain = self
@@ -623,9 +649,11 @@ impl Opponent {
     }
 
     fn has_factory(&self, rules: &Rules, need: &str) -> bool {
-        self.owned
-            .iter()
-            .any(|id| rules.get(id).is_some_and(|t| eq_id(&t.factory, need) && !t.water_bound))
+        self.owned.iter().any(|id| {
+            rules
+                .get(id)
+                .is_some_and(|t| eq_id(&t.factory, need) && !t.water_bound)
+        })
     }
 
     /// Own living structure with Techno.construction_yard (not Factory=BuildingType alone).
@@ -763,7 +791,8 @@ impl Opponent {
                 if let Some(product) = product {
                     super::factory::promote_if_veteran(b, rules, product, id, self.veteran_mask);
                 }
-                self.triggers.accept_delivery(&finished.type_id, harvester, id);
+                self.triggers
+                    .accept_delivery(&finished.type_id, harvester, id);
                 self.note_production_exit(b, rules, false);
             }
             Err("cannot_place" | super::factory::EXIT_BUSY) => {
@@ -778,7 +807,9 @@ impl Opponent {
             }
             Err(_) => {
                 // The producer is walled in, or it is no longer available.
-                self.credits = self.credits.saturating_add(finished.paid.min(finished.cost));
+                self.credits = self
+                    .credits
+                    .saturating_add(finished.paid.min(finished.cost));
             }
         }
         self.low_power_skip = false;
@@ -814,15 +845,9 @@ impl Opponent {
             };
             site
         } else {
-            let Some(site) = sites::find_site(
-                b,
-                meta,
-                w,
-                h,
-                self.side,
-                self.ai_clock,
-                &mut self.site_miss,
-            ) else {
+            let Some(site) =
+                sites::find_site(b, meta, w, h, self.side, self.ai_clock, &mut self.site_miss)
+            else {
                 return;
             };
             site
@@ -1026,23 +1051,24 @@ impl Opponent {
         if !self.threat.has_base() {
             self.threat.rebuild_base(b, self.side);
         }
-        self.threat.begin_strategy(b, self.side, self.level, tick,
-            self.threat.has_base(), Some(&share.bases))
+        self.threat.begin_strategy(
+            b,
+            self.side,
+            self.level,
+            tick,
+            self.threat.has_base(),
+            Some(&share.bases),
+        )
     }
 
     /// Draw once after targeting and emergency orders have consumed their choices.
     fn finish_strategy(&mut self, b: &mut Battle) {
-        self.threat.schedule(b.tick_count(), b.next_ai_choice(1..=7));
+        self.threat
+            .schedule(b.tick_count(), b.next_ai_choice(1..=7));
     }
 
     /// Note incoming damage for anger (combat hook). Safe when peer is unknown.
-    pub(super) fn note_damage(
-        &mut self,
-        attacker_side: u8,
-        damage: i32,
-        strength: i32,
-        cost: u32,
-    ) {
+    pub(super) fn note_damage(&mut self, attacker_side: u8, damage: i32, strength: i32, cost: u32) {
         if attacker_side == self.side {
             return;
         }
@@ -1085,8 +1111,10 @@ impl Opponent {
             if hit.victim_kind == KIND_BUILDING {
                 self.strategy.note_building_attack(tick, hit.firer_side);
                 if !b.ai_team_target(self.side, hit.firer_id)
-                    || !live_unit(b, hit.firer_id).is_some_and(|a| a.side == hit.firer_side && a.kind != KIND_BUILDING)
-                    || !live_unit(b, hit.victim_id).is_some_and(|v| v.side == self.side && v.kind == KIND_BUILDING)
+                    || !live_unit(b, hit.firer_id)
+                        .is_some_and(|a| a.side == hit.firer_side && a.kind != KIND_BUILDING)
+                    || !live_unit(b, hit.victim_id)
+                        .is_some_and(|v| v.side == self.side && v.kind == KIND_BUILDING)
                     || super::techno_for(meta, rules, hit.victim_id).is_none_or(|v| v.insignificant)
                 {
                     continue;
@@ -1096,7 +1124,11 @@ impl Opponent {
                     self.triggers.response_roles(&mut self.response_roles);
                     roles_ready = true;
                 }
-                if !self.defense_cd.iter().any(|&(id, until)| id == hit.firer_id && tick < until) {
+                if !self
+                    .defense_cd
+                    .iter()
+                    .any(|&(id, until)| id == hit.firer_id && tick < until)
+                {
                     self.respond_to_hit(b, rules, meta, share, hit.victim_id, hit.firer_id);
                 }
             }
@@ -1131,16 +1163,10 @@ impl Opponent {
         self.squad.clear_choices();
     }
 
-    fn economy_viable(
-        &self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) -> bool {
+    fn economy_viable(&self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) -> bool {
         let (destinations, gatherers) = count_resource_marks(b, rules, meta, self.side);
         let (refinery, miner, war) = self.economy_products(rules);
-        let has_base =
-            self.has_construction_yard(rules) || self.own_base_cell(b).is_some();
+        let has_base = self.has_construction_yard(rules) || self.own_base_cell(b).is_some();
         can_make_money(EconomyResources {
             credits: self.credits,
             has_base,
@@ -1397,26 +1423,36 @@ impl Opponent {
     ) -> usize {
         self.shooters.clear();
         self.candidates.clear();
-        let Some(enemy) = self.threat.enemy() else { return 0 };
+        let Some(enemy) = self.threat.enemy() else {
+            return 0;
+        };
         if enemy == self.side || b.allied(self.side, enemy) {
             return 0;
         }
-        let Some((ox, oy)) = self.own_base_cell(b) else { return 0 };
+        let Some((ox, oy)) = self.own_base_cell(b) else {
+            return 0;
+        };
         // Read the current roster, including transfers since the last strategy
         // sample. Each id occurs once. Score ties retain distance and id order.
         for (index, u) in b.units().iter().enumerate() {
             if u.hp <= 0 || (u.side != self.side && u.side != enemy) {
                 continue;
             }
-            let definition = || meta.get(&u.id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.get(tid));
+            let definition = || {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .and_then(|tid| rules.get(tid))
+            };
             if u.side == self.side {
-                if self.triggers.eligible_for_assault(u.id) && b.can_ai_attack_move(self.side, u.id) && !definition().is_some_and(|t| t.harvester) {
+                if self.triggers.eligible_for_assault(u.id)
+                    && b.can_ai_attack_move(self.side, u.id)
+                    && !definition().is_some_and(|t| t.harvester)
+                {
                     self.shooters.push((u.id, u.x, u.y));
                 }
             } else if (!b.is_cloaked(u.id) || b.cloak_detected_by(self.side, index))
-                && (!b.is_disguised(u.id) || b.disguise_detected_by(self.side, u.id)) {
+                && (!b.is_disguised(u.id) || b.disguise_detected_by(self.side, u.id))
+            {
                 let threat = definition().map(techno_posed_threat).unwrap_or(1);
                 self.candidates.push((u.id, u.x, u.y, threat));
             }
@@ -1424,20 +1460,25 @@ impl Opponent {
         if self.candidates.is_empty() {
             return 0;
         }
-        self.candidates.sort_unstable_by_key(|&(id, x, y, _)| {
-            (x.abs_diff(ox).max(y.abs_diff(oy)), id)
-        });
+        self.candidates
+            .sort_unstable_by_key(|&(id, x, y, _)| (x.abs_diff(ox).max(y.abs_diff(oy)), id));
         if self.shooters.is_empty() {
             return 0;
         }
-        assign_fire_targets(&self.shooters, &self.candidates, &mut self.fire_out, &mut self.assigned_round);
+        assign_fire_targets(
+            &self.shooters,
+            &self.candidates,
+            &mut self.fire_out,
+            &mut self.assigned_round,
+        );
         if self.fire_out.is_empty() {
             let (_, x, y, _) = self.candidates[0];
             self.dispatch_ids.clear();
             self.dispatch_ids.extend(self.shooters.iter().map(|s| s.0));
             return b.ai_attack_move_for(self.side, &self.dispatch_ids, x, y);
         }
-        self.fire_out.sort_unstable_by_key(|&(sid, _, x, y)| (x, y, sid));
+        self.fire_out
+            .sort_unstable_by_key(|&(sid, _, x, y)| (x, y, sid));
         let mut accepted = 0;
         for group in self.fire_out.chunk_by(|a, b| a.2 == b.2 && a.3 == b.3) {
             self.dispatch_ids.clear();
@@ -1456,14 +1497,20 @@ impl Opponent {
         victim: u32,
         attacker: u32,
     ) {
-        let Some(source) = super::techno_for(meta, rules, attacker) else { return };
+        let Some(source) = super::techno_for(meta, rules, attacker) else {
+            return;
+        };
         let budget = response_budget(techno_posed_threat(source), self.kit.defense_response);
         if budget <= 0 {
             return;
         }
         let mut selection = DefenseSelection::new(budget);
-        let role = |id: u32| self.response_roles.binary_search_by_key(&id, |r| r.0)
-            .ok().map(|n| self.response_roles[n].1);
+        let role = |id: u32| {
+            self.response_roles
+                .binary_search_by_key(&id, |r| r.0)
+                .ok()
+                .map(|n| self.response_roles[n].1)
+        };
         let own = share.roster.for_side(self.side);
         for kind in [KIND_INFANTRY, KIND_VEHICLE] {
             for member in own.iter().filter(|u| u.kind == kind) {
@@ -1471,7 +1518,9 @@ impl Opponent {
                 if role(id) == Some(false) {
                     continue;
                 }
-                let Some(t) = super::techno_for(meta, rules, id) else { continue };
+                let Some(t) = super::techno_for(meta, rules, id) else {
+                    continue;
+                };
                 if t.harvester {
                     continue;
                 }
@@ -1479,7 +1528,9 @@ impl Opponent {
                 let score = if b.ai_team_attacking(self.side, id, attacker) {
                     -threat
                 } else {
-                    let Some(distance) = b.response_distance(self.side, id, attacker) else { continue };
+                    let Some(distance) = b.response_distance(self.side, id, attacker) else {
+                        continue;
+                    };
                     let range = combat_range_lepton(b.current_weapon_range_256(id).unwrap_or(0));
                     defense_score(distance, range, combat_speed_lepton(t.speed), threat)
                 };
@@ -1491,8 +1542,13 @@ impl Opponent {
         }
         let mut committed = 0i32;
         for &(id, _) in &selection.ranked()[..usize::from(selection.len())] {
-            let Some(t) = super::techno_for(meta, rules, id) else { continue };
-            if !self.triggers.respond(b, self.side, id, attacker, victim, role(id) == Some(true)) {
+            let Some(t) = super::techno_for(meta, rules, id) else {
+                continue;
+            };
+            if !self
+                .triggers
+                .respond(b, self.side, id, attacker, victim, role(id) == Some(true))
+            {
                 continue;
             }
             committed = committed.saturating_add(techno_posed_threat(t));
@@ -1841,7 +1897,11 @@ impl Opponent {
         }
         let fill = self.kit.fill_earliest_percent(self.level);
         let mut draw = |lo: i32, hi: i32| {
-            if hi <= lo { lo } else { lo + b.next_ai_choice(0..=hi.abs_diff(lo)) as i32 }
+            if hi <= lo {
+                lo
+            } else {
+                lo + b.next_ai_choice(0..=hi.abs_diff(lo)) as i32
+            }
         };
         let mut started = false;
         for slot in [P_WAR, P_INFANTRY, P_AIR] {
@@ -1849,10 +1909,13 @@ impl Opponent {
                 continue;
             }
             let class = production::mobile_class(slot);
-            if let Some(pick) =
-                self.squad.choose_for_class(class, self.credits, fill, &mut draw)
+            if let Some(pick) = self
+                .squad
+                .choose_for_class(class, self.credits, fill, &mut draw)
             {
-                if self.squad.type_for_choice(class, pick)
+                if self
+                    .squad
+                    .type_for_choice(class, pick)
                     .is_some_and(|id| self.try_start(rules, &id))
                 {
                     started = true;
@@ -1894,9 +1957,17 @@ impl Opponent {
             }
         }
         self.owned_building_ids.clear();
-        self.owned_building_ids.extend(b.units().iter().filter(|u| {
-            u.side == self.side && u.hp > 0 && u.kind == KIND_BUILDING && b.buildup(u.id).is_none()
-        }).map(|u| u.id));
+        self.owned_building_ids.extend(
+            b.units()
+                .iter()
+                .filter(|u| {
+                    u.side == self.side
+                        && u.hp > 0
+                        && u.kind == KIND_BUILDING
+                        && b.buildup(u.id).is_none()
+                })
+                .map(|u| u.id),
+        );
     }
 
     /// Move an idle engineer toward a lost capturable building (real order).
@@ -1984,21 +2055,14 @@ fn legal_produce_with(kit: &AiRuleKit, techno: &Techno) -> bool {
 }
 
 fn techno_armed(techno: &Techno) -> bool {
-    techno
-        .primary
-        .as_ref()
-        .is_some_and(|w| w.damage > 0)
-        || techno
-            .secondary
-            .as_ref()
-            .is_some_and(|w| w.damage > 0)
+    techno.primary.as_ref().is_some_and(|w| w.damage > 0)
+        || techno.secondary.as_ref().is_some_and(|w| w.damage > 0)
 }
 
 fn techno_posed_threat(techno: &Techno) -> i32 {
     // Stripped test / partial catalogs often omit Primary; treat living combat
     // mobiles (non-building, non-harvester) as armed for response / fire scores.
-    let armed = techno_armed(techno)
-        || (!techno.harvester && techno.kind != KIND_BUILDING);
+    let armed = techno_armed(techno) || (!techno.harvester && techno.kind != KIND_BUILDING);
     posed_threat(
         techno.threat_posed,
         techno.cost,
@@ -2076,12 +2140,7 @@ fn has_harvester(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side:
 }
 
 /// True when any ResourceGatherer / harvester on `side` is not order-idle.
-fn any_busy_gatherer(
-    b: &Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    side: u8,
-) -> bool {
+fn any_busy_gatherer(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> bool {
     for unit in b.units() {
         if unit.side != side || unit.hp <= 0 {
             continue;
@@ -2386,7 +2445,13 @@ mod tests {
                     ("Warhead", "TestImpact"),
                 ],
             ),
-            ("TestImpact", &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")]),
+            (
+                "TestImpact",
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
+            ),
             (
                 "E1",
                 &[
@@ -2693,9 +2758,14 @@ mod tests {
             enemy_has(&meta, &b, "CMIN"),
             "refinery must grant the faction free miner"
         );
-        let refinery = b.units().iter().find(|u| {
-            u.side == ai.side && meta.get(&u.id).and_then(|m| m.type_id.as_deref()) == Some("GAREFN")
-        }).unwrap();
+        let refinery = b
+            .units()
+            .iter()
+            .find(|u| {
+                u.side == ai.side
+                    && meta.get(&u.id).and_then(|m| m.type_id.as_deref()) == Some("GAREFN")
+            })
+            .unwrap();
         assert!(b.has_refinery_dock(refinery.id));
         assert_eq!(b.structure_size(refinery.id), Some((4, 3)));
         // Player ledger untouched; AI spent at least power+refinery+barracks+weap.
@@ -2826,18 +2896,18 @@ mod tests {
         // Leave one pad on the east side of the yard, with ore on its far corner.
         for y in 0..32 {
             for x in 0..32 {
-                if !(6..6+w).contains(&x) || !(2..2+h).contains(&y) {
+                if !(6..6 + w).contains(&x) || !(2..2 + h).contains(&y) {
                     b.set_mineral_present(x, y, true);
                 }
             }
         }
-        b.set_mineral_present(5+w, 1+h, true);
+        b.set_mineral_present(5 + w, 1 + h, true);
         let id = next_id;
         ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
         assert!(ai.job.as_ref().is_some_and(|j| j.ready));
         assert_eq!(next_id, id);
         assert!(!enemy_has(&meta, &b, "GAPOWR"));
-        b.set_mineral_present(5+w, 1+h, false);
+        b.set_mineral_present(5 + w, 1 + h, false);
         ai.try_place(&mut b, &rules, &mut meta, &mut next_id);
         assert!(ai.job.is_none());
         assert!(enemy_has(&meta, &b, "GAPOWR"));
@@ -2976,7 +3046,13 @@ mod tests {
                 assert!(ai.pending_free.contains(&refn));
             }
             b.tick();
-            ai.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
+            ai.sweep_pending_into(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                FreeCredit::sides(&mut income, &abilities),
+            );
             if !granted
                 && b.units().iter().any(|u| {
                     meta.get(&u.id)
@@ -3120,17 +3196,39 @@ mod tests {
 
             // Session order: sweep every pending queue into side income, then claim+tick.
             let mut abilities = crate::battle::abilities::SessionAbilities::default();
-            abilities.set_seat_countries(&[
-                (SIDE_A, "Sender".into()),
-                (SIDE_B, "Recipient".into()),
-            ]);
+            abilities
+                .set_seat_countries(&[(SIDE_A, "Sender".into()), (SIDE_B, "Recipient".into())]);
             let mut income = [0u32; 256];
             if b_before_a {
-                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
-                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
+                c.sweep_pending_into(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                    FreeCredit::sides(&mut income, &abilities),
+                );
+                a.sweep_pending_into(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                    FreeCredit::sides(&mut income, &abilities),
+                );
             } else {
-                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
-                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
+                a.sweep_pending_into(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                    FreeCredit::sides(&mut income, &abilities),
+                );
+                c.sweep_pending_into(
+                    &mut b,
+                    &rules,
+                    &mut meta,
+                    &mut next_id,
+                    FreeCredit::sides(&mut income, &abilities),
+                );
             }
             assert_eq!(income[usize::from(SIDE_B)], 485, "refund follows B owner");
             assert_eq!(income[usize::from(SIDE_A)], 0, "A must not receive");
@@ -3154,8 +3252,20 @@ mod tests {
 
             // Repeat sweep+tick: no second refund.
             let mut income2 = [0u32; 256];
-            a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income2, &abilities));
-            c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income2, &abilities));
+            a.sweep_pending_into(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                FreeCredit::sides(&mut income2, &abilities),
+            );
+            c.sweep_pending_into(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                FreeCredit::sides(&mut income2, &abilities),
+            );
             assert_eq!(income2[usize::from(SIDE_B)], 0);
             assert_eq!(income2[usize::from(SIDE_A)], 0);
             let a_mid = a.credits;
@@ -3244,7 +3354,13 @@ mod tests {
         let abilities = crate::battle::abilities::SessionAbilities::default();
         let mut income = [0u32; 256];
         // Defeated A is not ticked; only its pending queue is swept.
-        a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, FreeCredit::sides(&mut income, &abilities));
+        a.sweep_pending_into(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            FreeCredit::sides(&mut income, &abilities),
+        );
         assert_eq!(income[usize::from(SIDE_B)], 321);
         assert_eq!(income[usize::from(SIDE_A)], 0);
         c.tick(
@@ -3385,12 +3501,20 @@ mod tests {
             let condition = format!("0100000003000000{}", "00".repeat(24));
             triggers.push((
                 format!("trigger{i}"),
-                format!("Patrol,Alpha,{country},1,1,GAPILE,{condition},70,1,100,1,0,1,0,<none>,0,1,0"),
+                format!(
+                    "Patrol,Alpha,{country},1,1,GAPILE,{condition},70,1,100,1,0,1,0,<none>,0,1,0"
+                ),
             ));
         }
         triggers.push(("extra".into(), triggers.last().unwrap().1.clone()));
         input.insert("AITriggerTypes".into(), triggers);
-        input.insert("Alpha".into(), vec![("TaskForce".into(), "Crew".into()), ("Max".into(), "1".into())]);
+        input.insert(
+            "Alpha".into(),
+            vec![
+                ("TaskForce".into(), "Crew".into()),
+                ("Max".into(), "1".into()),
+            ],
+        );
         input.insert("Crew".into(), vec![("0".into(), "2,E1".into())]);
         let rules = Rules::new(&input);
         assert_eq!(rules.skirmish_teams.len(), 61);
@@ -3414,9 +3538,36 @@ mod tests {
         other.advance_triggers(&mut b, &rules, &meta);
         assert_eq!(other.triggers.active_desired(), None);
 
-        let guard = spawn_named_near(&mut b, &rules, &mut meta, &mut next, "E1", (9, 10), SIDE_ENEMY).unwrap();
-        let first = spawn_named_near(&mut b, &rules, &mut meta, &mut next, "E1", (10, 12), SIDE_ENEMY).unwrap();
-        let second = spawn_named_near(&mut b, &rules, &mut meta, &mut next, "E1", (11, 12), SIDE_ENEMY).unwrap();
+        let guard = spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "E1",
+            (9, 10),
+            SIDE_ENEMY,
+        )
+        .unwrap();
+        let first = spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "E1",
+            (10, 12),
+            SIDE_ENEMY,
+        )
+        .unwrap();
+        let second = spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "E1",
+            (11, 12),
+            SIDE_ENEMY,
+        )
+        .unwrap();
         ai.triggers.accept_delivery("E1", false, first);
         ai.triggers.accept_delivery("E1", false, first);
         assert_eq!(ai.triggers.active_produced(), 1);
@@ -3426,7 +3577,16 @@ mod tests {
         ai.advance_triggers(&mut b, &rules, &meta);
         assert_eq!(ai.triggers.active_produced(), 1);
         assert!(!ai.triggers.team_ready_to_attack(2));
-        let replacement = spawn_named_near(&mut b, &rules, &mut meta, &mut next, "E1", (12, 13), SIDE_ENEMY).unwrap();
+        let replacement = spawn_named_near(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next,
+            "E1",
+            (12, 13),
+            SIDE_ENEMY,
+        )
+        .unwrap();
         ai.triggers.accept_delivery("E1", false, replacement);
         let mut share = StrategyShare::default();
         Opponent::prepare_strategy_share(&mut share, &b);
@@ -3436,7 +3596,11 @@ mod tests {
         assert!(!b.order_idle(replacement));
         ai.ai_clock += 5000;
         ai.advance_triggers(&mut b, &rules, &meta);
-        assert_eq!(ai.triggers.active_desired(), None, "live team counts toward its Max");
+        assert_eq!(
+            ai.triggers.active_desired(),
+            None,
+            "live team counts toward its Max"
+        );
         for lost in [first, replacement] {
             assert!(b.power_damage(lost, 1000, 1, SIDE_PLAYER, true) > 0);
         }
@@ -3449,23 +3613,37 @@ mod tests {
     fn radar_progression_obeys_country_restrictions_and_does_not_duplicate_buildup() {
         let mut input = training_sections();
         input.insert("AITriggerTypes".into(), Vec::new());
-        input.get_mut("General").unwrap().push(("PrerequisiteRadar".into(), "GAAIRC,AMRADR".into()));
-        for (id, slot, gate) in [("GAAIRC", "5", "ForbiddenHouses"), ("AMRADR", "6", "RequiredHouses")] {
-            input.get_mut("BuildingTypes").unwrap().push((slot.into(), id.into()));
-            input.insert(id.into(), vec![
-                ("Cost".into(), "1000".into()), ("TechLevel".into(), "3".into()),
-                ("Prerequisite".into(),"GAREFN,GACNST".into()),
-                ("Owner".into(), "British,French,Americans".into()),
-                ("Strength".into(), "500".into()), (gate.into(), "Americans".into()),
-            ]);
+        input
+            .get_mut("General")
+            .unwrap()
+            .push(("PrerequisiteRadar".into(), "GAAIRC,AMRADR".into()));
+        for (id, slot, gate) in [
+            ("GAAIRC", "5", "ForbiddenHouses"),
+            ("AMRADR", "6", "RequiredHouses"),
+        ] {
+            input
+                .get_mut("BuildingTypes")
+                .unwrap()
+                .push((slot.into(), id.into()));
+            input.insert(
+                id.into(),
+                vec![
+                    ("Cost".into(), "1000".into()),
+                    ("TechLevel".into(), "3".into()),
+                    ("Prerequisite".into(), "GAREFN,GACNST".into()),
+                    ("Owner".into(), "British,French,Americans".into()),
+                    ("Strength".into(), "500".into()),
+                    (gate.into(), "Americans".into()),
+                ],
+            );
         }
         let rules = Rules::new(&input);
-        let (mut b,mut meta,mut next) = skirmish_with_yards("GACNST",1000);
+        let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
         seed_allied_army_base(&mut b, &rules, &mut meta, &mut next);
-        for (country,expected) in [("Americans", "AMRADR"), ("British", "GAAIRC")] {
+        for (country, expected) in [("Americans", "AMRADR"), ("British", "GAAIRC")] {
             let mut ai = Opponent::new(3_000);
             ai.set_country(country);
-            ai.refresh(&b,&rules,&meta);
+            ai.refresh(&b, &rules, &meta);
             ai.expanding.push(expected.into());
             assert!(ai.expand_technology(&rules));
             assert!(ai.job.is_none());
@@ -3618,7 +3796,9 @@ mod tests {
             combat > WAVE_INF + WAVE_VEH,
             "after one 3+2 wave, counters must reset so later batches keep growing (got {combat}); \
              pending={:?}, wallet={}, units={:?}",
-            ai.job.as_ref().map(|j| (&j.type_id, j.ready)), ai.credits, b.units()
+            ai.job.as_ref().map(|j| (&j.type_id, j.ready)),
+            ai.credits,
+            b.units()
         );
         assert!(
             enemy_has(&meta, &b, "CMIN"),
@@ -3697,7 +3877,15 @@ mod tests {
         wet_b.set_worker(wet_hid, true);
         let mut wet_ai = Opponent::new(wave_cost);
         select_rival(&mut wet_ai, &wet_b);
-        train_wave(&mut wet_ai, &mut wet_b, &rules, &mut wet_meta, &mut wet_id, frames, 1);
+        train_wave(
+            &mut wet_ai,
+            &mut wet_b,
+            &rules,
+            &mut wet_meta,
+            &mut wet_id,
+            frames,
+            1,
+        );
         let wet_combat = count_army(&wet_b, &rules, &wet_meta, SIDE_ENEMY);
         assert!(
             wet_combat > WAVE_INF + WAVE_VEH,
@@ -4742,7 +4930,10 @@ mod tests {
         ai.produced_veh = 1;
         assert!(!ai.release_assault(&mut b, &rules, &meta, &share));
         assert_eq!(ai.produced_veh, 1);
-        assert!(b.order_idle(4), "idle army must hold without a selected enemy");
+        assert!(
+            b.order_idle(4),
+            "idle army must hold without a selected enemy"
+        );
 
         // Anger toward the nearer AI seat → wave targets that house only.
         ai.threat.add_anger(4, 5);
@@ -4910,17 +5101,29 @@ mod tests {
         let mut next_id = 5;
         for _ in 0..90 {
             b.tick();
-            let hit = b.settled_wounds().iter().any(|&(victim, side, kind, firer, _, damage)| {
-                (victim, side, kind, firer) == (2, 1, KIND_BUILDING, 3) && damage > 0
-            });
-            assert!(b.order_idle(4), "a distant guard should not anticipate the hit");
+            let hit = b
+                .settled_wounds()
+                .iter()
+                .any(|&(victim, side, kind, firer, _, damage)| {
+                    (victim, side, kind, firer) == (2, 1, KIND_BUILDING, 3) && damage > 0
+                });
+            assert!(
+                b.order_idle(4),
+                "a distant guard should not anticipate the hit"
+            );
             ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
             if hit {
                 break;
             }
         }
-        assert!(live_unit(&b, 2).unwrap().hp < 1000, "the building must actually take damage");
-        assert!(b.ai_team_attacking(1, 4, 3), "damage must dispatch a defender even without an assault");
+        assert!(
+            live_unit(&b, 2).unwrap().hp < 1000,
+            "the building must actually take damage"
+        );
+        assert!(
+            b.ai_team_attacking(1, 4, 3),
+            "damage must dispatch a defender even without an assault"
+        );
     }
 
     #[test]
@@ -4990,10 +5193,29 @@ mod tests {
     fn strategy_draws_once_per_due_visit_from_the_scenario_stream() {
         for seed in [3, 21, 741] {
             let make = || {
-                let mut b = Battle::new(8, 8, vec![
-                    Unit { id: 1, kind: KIND_BUILDING, side: 0, x: 1, y: 1, hp: 100 },
-                    Unit { id: 2, kind: KIND_BUILDING, side: 1, x: 5, y: 5, hp: 100 },
-                ], vec![false; 64]);
+                let mut b = Battle::new(
+                    8,
+                    8,
+                    vec![
+                        Unit {
+                            id: 1,
+                            kind: KIND_BUILDING,
+                            side: 0,
+                            x: 1,
+                            y: 1,
+                            hp: 100,
+                        },
+                        Unit {
+                            id: 2,
+                            kind: KIND_BUILDING,
+                            side: 1,
+                            x: 5,
+                            y: 5,
+                            hp: 100,
+                        },
+                    ],
+                    vec![false; 64],
+                );
                 assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
                 b.seed_scenario(seed);
                 b
@@ -5005,7 +5227,10 @@ mod tests {
             let due = 105 + expected.next_ai_choice(1..=7);
             assert_eq!(ai.threat.next_strategy_tick(), due);
             ai.advance_threat(&mut b);
-            assert_eq!(b.next_ai_choice(0..=65535), expected.next_ai_choice(0..=65535));
+            assert_eq!(
+                b.next_ai_choice(0..=65535),
+                expected.next_ai_choice(0..=65535)
+            );
         }
     }
 

@@ -1,8 +1,8 @@
 //! Carrier aircraft share fixed-wing motion and ballistic launch samples.
 //! A carrier's berth follows the ship. It never reserves an airport pad.
 use super::{
-    Battle, CELL, CLIMB, FINAL_APPROACH, FixedWingProfile, Heading, Leg,
-    Order, bearing, displacement, separation, turret,
+    Battle, CELL, CLIMB, FINAL_APPROACH, FixedWingProfile, Heading, Leg, Order, bearing,
+    displacement, separation, turret,
 };
 use crate::battle::{MOBILITY_FLY, MOBILITY_LAND};
 
@@ -38,14 +38,25 @@ impl DeckPhase {
 impl super::Flight {
     fn deck_move_goal(&self) -> Option<(i32, i32)> {
         match self.leg {
-            Leg::Deck(DeckPhase::Forming | DeckPhase::Assembling | DeckPhase::Settling | DeckPhase::Egress(_)) => self.approach,
+            Leg::Deck(
+                DeckPhase::Forming
+                | DeckPhase::Assembling
+                | DeckPhase::Settling
+                | DeckPhase::Egress(_),
+            ) => self.approach,
             _ => None,
         }
     }
 
     /// The last accepted destination wins. A hangar order replaces the
     /// flight's proposed turn from the same pose, without rotating twice.
-    fn assign_deck_goal(&mut self, u: super::super::Unit, goal: (i32, i32), step: u16, landing: Option<u16>) {
+    fn assign_deck_goal(
+        &mut self,
+        u: super::super::Unit,
+        goal: (i32, i32),
+        step: u16,
+        landing: Option<u16>,
+    ) {
         if let Some((course, mount)) = self.deck_pose {
             self.course = course;
             self.mount = mount;
@@ -74,7 +85,8 @@ impl super::Flight {
         if can_bank(self.course.raw(), desired, distance) {
             self.course.set(desired, step);
         }
-        self.mount.set(landing.filter(|_| distance < CELL).unwrap_or(desired), step);
+        self.mount
+            .set(landing.filter(|_| distance < CELL).unwrap_or(desired), step);
     }
 }
 
@@ -106,7 +118,10 @@ impl Battle {
     /// Flight orders use the cell under the deck, while launch and recovery
     /// keep the exact position within that cell.
     pub(in crate::battle) fn deck_cell([x, y, _]: [i32; 3]) -> (i32, i32) {
-        ((x + CELL / 2).div_euclid(CELL), (y + CELL / 2).div_euclid(CELL))
+        (
+            (x + CELL / 2).div_euclid(CELL),
+            (y + CELL / 2).div_euclid(CELL),
+        )
     }
 
     /// The catapult starts at the host, with no horizontal thrust yet.
@@ -128,7 +143,9 @@ impl Battle {
         };
         let clearance = (hz - self.floor_at_offset(i, offset).0).max(0) as u32;
         let host = self.units[home];
-        let heading = self.body_yaw32(host.id).map_or_else(Heading::default, Heading::from_yaw);
+        let heading = self
+            .body_yaw32(host.id)
+            .map_or_else(Heading::default, Heading::from_yaw);
         let f = &mut self.airfield.aircraft.get_mut(&id).unwrap().state;
         let prior = f.deck_move_goal();
         f.deck_pose = None;
@@ -141,7 +158,9 @@ impl Battle {
         f.mount = f.course;
         f.previous_yaw = f.mount.yaw();
         f.offset = offset;
-        f.height = clearance.saturating_add(CLIMB).min(u32::from(rule.flight_level));
+        f.height = clearance
+            .saturating_add(CLIMB)
+            .min(u32::from(rule.flight_level));
         f.previous_position = [
             u.x * CELL + i32::from(offset.0),
             u.y * CELL + i32::from(offset.1),
@@ -158,7 +177,9 @@ impl Battle {
     /// The carrier can direct a descending formation member back into the
     /// air before that member takes its next motion sample.
     pub fn resume_deck_formation(&mut self, id: u32) {
-        let Some(a) = self.airfield.aircraft.get_mut(&id) else { return };
+        let Some(a) = self.airfield.aircraft.get_mut(&id) else {
+            return;
+        };
         if a.state.leg != Leg::Deck(DeckPhase::Settling) {
             return;
         }
@@ -173,14 +194,22 @@ impl Battle {
     pub fn assemble_deck_flight(&mut self, id: u32) {
         let Some(i) = self.index_of(id) else { return };
         let host = self.agents[i].sortie_home;
-        let Some(home) = self.index_of(host) else { return };
+        let Some(home) = self.index_of(host) else {
+            return;
+        };
         let column = Self::deck_cell(self.object_center_256(home));
-        let Some(a) = self.airfield.aircraft.get_mut(&id) else { return };
+        let Some(a) = self.airfield.aircraft.get_mut(&id) else {
+            return;
+        };
         let prior = a.state.deck_move_goal();
         if a.state.leg == Leg::Deck(DeckPhase::Forming) {
             a.state.leg = Leg::Deck(DeckPhase::Assembling);
             a.state.lift = 1;
-            a.state.height = a.state.height.saturating_add(CLIMB).min(u32::from(a.rule.flight_level));
+            a.state.height = a
+                .state
+                .height
+                .saturating_add(CLIMB)
+                .min(u32::from(a.rule.flight_level));
             self.agents[i].motion.air_height = a.state.height;
         }
         if a.state.leg == Leg::Deck(DeckPhase::Assembling) {
@@ -195,15 +224,27 @@ impl Battle {
     }
 
     pub(in crate::battle) fn deck_aircraft(&self, id: u32) -> bool {
-        self.airfield.aircraft.get(&id).is_some_and(|a| matches!(a.state.leg, Leg::Deck(_)))
+        self.airfield
+            .aircraft
+            .get(&id)
+            .is_some_and(|a| matches!(a.state.leg, Leg::Deck(_)))
     }
 
     /// A recalled aircraft remains available until the hangar takes it.
     /// Keep its flight path, weapon cooldown and magazine through reassignment.
-    pub(in crate::battle) fn resume_deck_attack(&mut self, i: usize, host: u32, target: u32) -> bool {
+    pub(in crate::battle) fn resume_deck_attack(
+        &mut self,
+        i: usize,
+        host: u32,
+        target: u32,
+    ) -> bool {
         let id = self.units[i].id;
-        let Some(craft) = self.airfield.aircraft.get(&id) else { return true };
-        let Leg::Deck(phase) = craft.state.leg else { return true };
+        let Some(craft) = self.airfield.aircraft.get(&id) else {
+            return true;
+        };
+        let Leg::Deck(phase) = craft.state.leg else {
+            return true;
+        };
         if !matches!(phase, DeckPhase::Returning | DeckPhase::Docked) {
             return !matches!(phase, DeckPhase::Clear(_) | DeckPhase::Egress(_));
         }
@@ -233,13 +274,16 @@ impl Battle {
 
     /// A completed pass receives at most one map-edge order.
     pub fn deck_needs_egress(&self, id: u32) -> bool {
-        self.airfield.aircraft.get(&id).is_some_and(|a| {
-            matches!(a.state.leg, Leg::Deck(DeckPhase::Clear(0)))
-        })
+        self.airfield
+            .aircraft
+            .get(&id)
+            .is_some_and(|a| matches!(a.state.leg, Leg::Deck(DeckPhase::Clear(0))))
     }
 
     pub fn route_deck_egress(&mut self, id: u32, edge: (i32, i32), recall: u32) {
-        let Some(a) = self.airfield.aircraft.get_mut(&id) else { return };
+        let Some(a) = self.airfield.aircraft.get_mut(&id) else {
+            return;
+        };
         if a.state.leg == Leg::Deck(DeckPhase::Clear(0)) {
             a.state.leg = Leg::Deck(DeckPhase::Egress(recall));
             let goal = (edge.0.saturating_mul(CELL), edge.1.saturating_mul(CELL));
@@ -263,7 +307,9 @@ impl Battle {
     /// supplies the landing surface even when the underlying cell is water.
     /// An ordinary destination requires free ground and an unclaimed column.
     fn deck_waypoint_open(&self, id: u32, x: i32, y: i32, home: Option<(i32, i32)>) -> bool {
-        let Some(cell) = self.cell_index(x, y) else { return false };
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
         if !self.cell_playable(x, y) || !self.terrain_passable_at(cell, MOBILITY_FLY) {
             return false;
         }
@@ -280,7 +326,8 @@ impl Battle {
         if let Some(mark) = self.layer_mark(cell, MOBILITY_FLY).checked_sub(1) {
             let i = mark as usize;
             if self.units[i].id != id {
-                return self.units[i].hp > 0 && self.agents[i].sortie_home != 0
+                return self.units[i].hp > 0
+                    && self.agents[i].sortie_home != 0
                     && self.agents[i].motion.air_height == 0;
             }
             if self.air_transit.contains_key(&cell) {
@@ -291,7 +338,9 @@ impl Battle {
             return false;
         }
         let waypoint = (x * CELL, y * CELL);
-        self.airfield.deck_claims.range((waypoint, 0)..=(waypoint, u32::MAX))
+        self.airfield
+            .deck_claims
+            .range((waypoint, 0)..=(waypoint, u32::MAX))
             .all(|&(_, owner)| owner == id)
     }
 
@@ -299,7 +348,8 @@ impl Battle {
         let (x, y) = (requested.0 / CELL, requested.1 / CELL);
         // A ship reserves its next path cell before the hull crosses the
         // boundary. Sample the flight's own deck once for the entire search.
-        let home = self.sortie_home(id)
+        let home = self
+            .sortie_home(id)
             .and_then(|host| self.index_of(host))
             .filter(|&i| self.units[i].hp > 0 && self.agents[i].wing_slots != 0)
             .map(|i| Self::deck_cell(self.object_center_256(i)));
@@ -330,7 +380,9 @@ impl Battle {
     /// Validate the destination before sampling the next Move interval.
     /// Each ring consumes one direction even if its first candidate succeeds.
     fn visit_deck_move(&mut self, id: u32, f: &mut super::Flight) {
-        if self.tick >= f.enter_check && let Some(goal) = f.approach {
+        if self.tick >= f.enter_check
+            && let Some(goal) = f.approach
+        {
             f.approach = Some(self.deck_waypoint(id, goal));
             // Subsequent formation searches also traverse the two dispatch visits.
             f.enter_check = self.next_deck_move().saturating_add(2);
@@ -341,11 +393,19 @@ impl Battle {
     /// reach plus four cells of run-out at full speed. A revoked attack
     /// before release can turn for the ship immediately.
     pub fn recover_deck_flight(&mut self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
-        let Some(home) = self.index_of(self.agents[i].sortie_home) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let Some(home) = self.index_of(self.agents[i].sortie_home) else {
+            return false;
+        };
         let [hx, hy, _] = self.object_center_256(home);
-        let Some(a) = self.airfield.aircraft.get_mut(&id) else { return false };
-        let Leg::Deck(phase) = a.state.leg else { return false };
+        let Some(a) = self.airfield.aircraft.get_mut(&id) else {
+            return false;
+        };
+        let Leg::Deck(phase) = a.state.leg else {
+            return false;
+        };
         let prior = a.state.deck_move_goal();
         match phase {
             DeckPhase::Docked => return true,
@@ -360,7 +420,12 @@ impl Battle {
                 a.state.leg = Leg::Deck(DeckPhase::Returning);
                 a.state.enter_check = 0;
                 let landing = u16::from(self.airfield.pose_dir & 7) << 13;
-                a.state.assign_deck_goal(self.units[i], (hx, hy), a.rule.turn_step32, Some(landing));
+                a.state.assign_deck_goal(
+                    self.units[i],
+                    (hx, hy),
+                    a.rule.turn_step32,
+                    Some(landing),
+                );
             }
         }
         self.airfield.update_deck_claim(id, prior, None);
@@ -370,7 +435,9 @@ impl Battle {
 
     pub(super) fn advance_deck_flight(&mut self, i: usize, mut phase: DeckPhase) {
         let unit = self.units[i];
-        let Some(home) = self.index_of(self.agents[i].sortie_home) else { return };
+        let Some(home) = self.index_of(self.agents[i].sortie_home) else {
+            return;
+        };
         let a = &self.airfield.aircraft[&unit.id];
         let (rule, mut f) = (a.rule, a.state);
         let prior = f.deck_move_goal();
@@ -389,7 +456,9 @@ impl Battle {
                 if left == 1 {
                     // The hangar replaces a lost objective with the host.
                     // Its position can change during the run-out.
-                    waypoint = if self.index_of(f.target).is_some_and(|j| self.units[j].hp > 0)
+                    waypoint = if self
+                        .index_of(f.target)
+                        .is_some_and(|j| self.units[j].hp > 0)
                         || f.target == 0
                     {
                         f.approach
@@ -419,17 +488,20 @@ impl Battle {
                 let aim = match self.agents[i].order {
                     Order::Attack { target } => self.index_of(target).and_then(|ti| {
                         let [x, y, _] = self.object_center_256(ti);
-                        self.select_engage_weapon(i, ti).map(|(slot, w)| (target, x, y, slot, w.range_256))
+                        self.select_engage_weapon(i, ti)
+                            .map(|(slot, w)| (target, x, y, slot, w.range_256))
                     }),
-                    Order::AttackGround { x, y, .. } => {
-                        self.ground_weapon(i, x, y)
-                            .map(|(slot, w)| (0, x * CELL, y * CELL, slot, w.range_256))
-                    }
+                    Order::AttackGround { x, y, .. } => self
+                        .ground_weapon(i, x, y)
+                        .map(|(slot, w)| (0, x * CELL, y * CELL, slot, w.range_256)),
                     _ => None,
                 };
                 // The current step still uses the previous waypoint for
                 // thrust. The Move visit changes the next step's destination.
-                if matches!(phase, DeckPhase::Forming | DeckPhase::Assembling | DeckPhase::Settling) {
+                if matches!(
+                    phase,
+                    DeckPhase::Forming | DeckPhase::Assembling | DeckPhase::Settling
+                ) {
                     if let Some((x, y)) = f.approach {
                         distance = separation(x - px, y - py) as u32;
                         braking = rule.slowdown_distance;
@@ -451,10 +523,15 @@ impl Battle {
                 if let Some((target, x, y, slot, range)) = aim {
                     // A new sight does not turn a committed approach. Follow
                     // the navigation object until the flight accepts a new run.
-                    if matches!(phase, DeckPhase::Designate | DeckPhase::Depart | DeckPhase::Retry(0 | 1)) {
+                    if matches!(
+                        phase,
+                        DeckPhase::Designate | DeckPhase::Depart | DeckPhase::Retry(0 | 1)
+                    ) {
                         f.target = target;
                         f.approach = Some((x, y));
-                    } else if f.target != 0 && let Some(ti) = self.index_of(f.target) {
+                    } else if f.target != 0
+                        && let Some(ti) = self.index_of(f.target)
+                    {
                         let [nx, ny, _] = self.object_center_256(ti);
                         f.approach = Some((nx, ny));
                     }
@@ -467,7 +544,9 @@ impl Battle {
                     // testing the firing arc. Missing that arc costs another
                     // run, even when the weapon remains in range throughout.
                     phase = match phase {
-                        DeckPhase::Forming | DeckPhase::Assembling | DeckPhase::Settling => DeckPhase::Designate,
+                        DeckPhase::Forming | DeckPhase::Assembling | DeckPhase::Settling => {
+                            DeckPhase::Designate
+                        }
                         DeckPhase::Rejoin => DeckPhase::Depart,
                         DeckPhase::Designate | DeckPhase::Depart | DeckPhase::Retry(0 | 1) => {
                             DeckPhase::Approach(self.attack_delay(rule))
@@ -475,7 +554,9 @@ impl Battle {
                         DeckPhase::Retry(left) => DeckPhase::Retry(left - 1),
                         DeckPhase::Approach(left) if left > 1 => DeckPhase::Approach(left - 1),
                         DeckPhase::Approach(_) if in_range => DeckPhase::Check,
-                        DeckPhase::Check | DeckPhase::Release if !in_range => DeckPhase::Approach(0),
+                        DeckPhase::Check | DeckPhase::Release if !in_range => {
+                            DeckPhase::Approach(0)
+                        }
                         DeckPhase::Check if !aligned => {
                             DeckPhase::Retry(3 * crate::time::BASE_TICKS_PER_SECOND)
                         }
@@ -550,14 +631,25 @@ impl Battle {
         }
         f.mount.advance();
         let floor = self.floor_at_offset(i, f.offset).0;
-        let goal = if settling { floor } else if descending { hz } else { floor + i32::from(rule.flight_level) };
+        let goal = if settling {
+            floor
+        } else if descending {
+            hz
+        } else {
+            floor + i32::from(rule.flight_level)
+        };
         let altitude = super::approach_level(world, goal);
         f.height = (altitude - floor).max(0) as u32;
-        if descending && phase == DeckPhase::Returning && altitude == hz && (px + i32::from(f.delta.0), py + i32::from(f.delta.1)) == (hx, hy) {
+        if descending
+            && phase == DeckPhase::Returning
+            && altitude == hz
+            && (px + i32::from(f.delta.0), py + i32::from(f.delta.1)) == (hx, hy)
+        {
             phase = DeckPhase::Docked;
         }
         f.leg = Leg::Deck(phase);
-        self.airfield.update_deck_claim(unit.id, prior, f.deck_move_goal());
+        self.airfield
+            .update_deck_claim(unit.id, prior, f.deck_move_goal());
         self.agents[i].motion.air_height = f.height;
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
     }
@@ -565,7 +657,11 @@ impl Battle {
 
 fn center_step(dx: i32, dy: i32) -> (i32, i32) {
     const STEP: i32 = 5;
-    if separation(dx, dy) <= STEP { (dx, dy) } else { displacement(bearing(dx, dy), STEP) }
+    if separation(dx, dy) <= STEP {
+        (dx, dy)
+    } else {
+        displacement(bearing(dx, dy), STEP)
+    }
 }
 
 fn can_bank(course: u16, desired: u16, distance: i32) -> bool {
@@ -580,8 +676,21 @@ mod tests {
     use alloc::vec;
 
     fn launch(coast: bool) -> Battle {
-        let ship = Unit { id: 1, side: SIDE_PLAYER, kind: KIND_TANK, x: 9, y: 9, hp: 100 };
-        let opponent = Unit { id: 2, side: crate::battle::SIDE_ENEMY, x: 20, y: 20, ..ship };
+        let ship = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x: 9,
+            y: 9,
+            hp: 100,
+        };
+        let opponent = Unit {
+            id: 2,
+            side: crate::battle::SIDE_ENEMY,
+            x: 20,
+            y: 20,
+            ..ship
+        };
         let mut b = Battle::new(24, 24, vec![ship, opponent], vec![false; 24 * 24]);
         let mut water = vec![true; 24 * 24];
         if coast {
@@ -592,11 +701,20 @@ mod tests {
         assert!(b.configure_wing(1, 1));
         assert!(b.place_deck_flight(Unit { id: 3, ..ship }, 1));
         assert!(b.bind_sortie(3, 1));
-        assert!(b.start_deck_flight(3, FixedWingProfile {
-            attitude: Default::default(),
-            speed: 12, turn_step32: 135, flight_level: 1500, initial_ammo: 0,
-            ammo: 0, reload_ticks: 0, attack_rate_ticks: 2, slowdown_distance: 500,
-        }));
+        assert!(b.start_deck_flight(
+            3,
+            FixedWingProfile {
+                attitude: Default::default(),
+                speed: 12,
+                turn_step32: 135,
+                flight_level: 1500,
+                initial_ammo: 0,
+                ammo: 0,
+                reload_ticks: 0,
+                attack_rate_ticks: 2,
+                slowdown_distance: 500,
+            }
+        ));
         b.ensure_occupancy();
         b
     }
@@ -693,7 +811,10 @@ mod tests {
         let mut expected = b.scenario_rng.clone();
         expected.range(0..=2);
         assert!(b.advance_fixed_wing(i));
-        assert_eq!(b.airfield.aircraft[&3].state.deck_move_goal(), Some((9 * CELL, 8 * CELL)));
+        assert_eq!(
+            b.airfield.aircraft[&3].state.deck_move_goal(),
+            Some((9 * CELL, 8 * CELL))
+        );
         assert_eq!(b.scenario_rng, expected);
         assert!(!b.deck_waypoint_open(4, 9, 8, None));
         b.assemble_deck_flight(3);
@@ -723,7 +844,9 @@ mod tests {
             assert_eq!(now.offset, (0, -pre - 15));
             assert_eq!(now.height, 140);
             assert_eq!(now.leg == Leg::Deck(DeckPhase::Settling), settles);
-            if !settles { continue }
+            if !settles {
+                continue;
+            }
             b.tick += 1;
             assert!(b.advance_fixed_wing(i));
             let next = b.airfield.aircraft[&3].state;
@@ -767,13 +890,23 @@ mod tests {
     #[test]
     fn only_eligible_platforms_replace_water_as_a_landing_surface() {
         let mut b = launch(false);
-        let ship = Unit { id: 4, side: SIDE_PLAYER, kind: KIND_TANK, x: 13, y: 12, hp: 100 };
+        let ship = Unit {
+            id: 4,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x: 13,
+            y: 12,
+            hp: 100,
+        };
         assert!(b.reinforce_as(ship, MOBILITY_WATER));
         b.ensure_occupancy();
         assert!(!b.deck_waypoint_open(3, 13, 12, None));
         assert!(b.configure_wing(4, 2));
         assert!(b.deck_waypoint_open(3, 13, 12, None));
-        assert_eq!(b.deck_waypoint(3, (13 * CELL, 11 * CELL)), (13 * CELL, 12 * CELL));
+        assert_eq!(
+            b.deck_waypoint(3, (13 * CELL, 11 * CELL)),
+            (13 * CELL, 12 * CELL)
+        );
         assert!(b.configure_wing(4, 0));
         assert!(!b.deck_waypoint_open(3, 13, 12, None));
     }
@@ -782,13 +915,30 @@ mod tests {
     fn reservations_survive_another_owners_removal_and_clear_on_crash() {
         let mut b = Battle::new(24, 24, vec![], vec![false; 24 * 24]);
         for id in [1, 2] {
-            let craft = Unit { id, side: SIDE_PLAYER, kind: KIND_TANK, x: 9, y: 9, hp: 100 };
+            let craft = Unit {
+                id,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK,
+                x: 9,
+                y: 9,
+                hp: 100,
+            };
             assert!(b.reinforce_as(craft, MOBILITY_FLY));
-            assert!(b.configure_fixed_wing(id, FixedWingProfile {
-                attitude: Default::default(),
-                speed: 12, turn_step32: 135, flight_level: 1500, initial_ammo: 0,
-                ammo: 0, reload_ticks: 0, attack_rate_ticks: 2, slowdown_distance: 500,
-            }, None));
+            assert!(b.configure_fixed_wing(
+                id,
+                FixedWingProfile {
+                    attitude: Default::default(),
+                    speed: 12,
+                    turn_step32: 135,
+                    flight_level: 1500,
+                    initial_ammo: 0,
+                    ammo: 0,
+                    reload_ticks: 0,
+                    attack_rate_ticks: 2,
+                    slowdown_distance: 500,
+                },
+                None
+            ));
             b.airfield.aircraft.get_mut(&id).unwrap().state.leg = Leg::Deck(DeckPhase::Clear(0));
             b.route_deck_egress(id, (8, 16), 20);
         }

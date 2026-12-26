@@ -20,8 +20,8 @@
 
 mod bridges;
 mod crates;
-mod radiation;
 mod gas;
+mod radiation;
 pub use gas::{GasEmitter, GasProfile, GasSample};
 mod walls;
 
@@ -32,9 +32,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use super::{Battle, MOBILITY_FLY, MOBILITY_LAND, TICKS_PER_SECOND};
 
 pub use bridges::{BridgeHead, BridgeKind, BridgePiece, BridgeSpec, overlay_ids};
-pub use crates::{
-    CrateBonuses, CrateGrant, CrateRules, FieldCrate, PowerupKind, PowerupWeight,
-};
+pub use crates::{CrateBonuses, CrateGrant, CrateRules, FieldCrate, PowerupKind, PowerupWeight};
 pub use radiation::{RadDeployBind, RadSite, RadiationRules};
 
 /// Leptons per tile (baseline `Coords.LEPTONS_PER_TILE`).
@@ -108,7 +106,10 @@ struct MarkCatalog {
 impl MarkCatalog {
     fn accepts(&self, x: usize, y: usize) -> bool {
         x < self.width
-            && self.allowed.get(y.saturating_mul(self.width).saturating_add(x)) == Some(&true)
+            && self
+                .allowed
+                .get(y.saturating_mul(self.width).saturating_add(x))
+                == Some(&true)
     }
 }
 
@@ -175,11 +176,19 @@ impl DeathSequence {
         let start = start.min(frames);
         let span = end.min(frames).saturating_sub(start).saturating_mul(step);
         let extra = span.saturating_mul(passes.saturating_sub(1));
-        Self { frames, step, start: start.saturating_mul(step), span, extra }
+        Self {
+            frames,
+            step,
+            start: start.saturating_mul(step),
+            span,
+            extra,
+        }
     }
 
     pub fn duration(self) -> u32 {
-        self.frames.saturating_mul(self.step).saturating_add(self.extra)
+        self.frames
+            .saturating_mul(self.step)
+            .saturating_add(self.extra)
     }
 
     pub fn image_age(self, elapsed: u32) -> u32 {
@@ -453,7 +462,11 @@ impl Battle {
     }
 
     /// Apply the authored wall material in the same edit as its health.
-    pub fn field_add_overlay_with_crushability(&mut self, overlay: FieldOverlay, crushable: bool) -> bool {
+    pub fn field_add_overlay_with_crushability(
+        &mut self,
+        overlay: FieldOverlay,
+        crushable: bool,
+    ) -> bool {
         if !self.in_bounds(i32::from(overlay.x), i32::from(overlay.y)) {
             return false;
         }
@@ -491,7 +504,9 @@ impl Battle {
         let (Ok(sx), Ok(sy)) = (i16::try_from(x), i16::try_from(y)) else {
             return false;
         };
-        let Some(wall) = self.remove_overlay_record(sx, sy, false) else { return false };
+        let Some(wall) = self.remove_overlay_record(sx, sy, false) else {
+            return false;
+        };
         if wall {
             let _ = self.set_terrain_wall(x, y, 0);
         }
@@ -508,7 +523,9 @@ impl Battle {
 
     fn remove_overlay_record(&mut self, x: i16, y: i16, wall_only: bool) -> Option<bool> {
         let entry = self.field.overlay_at.entry((x, y));
-        let alloc::collections::btree_map::Entry::Occupied(entry) = entry else { return None };
+        let alloc::collections::btree_map::Entry::Occupied(entry) = entry else {
+            return None;
+        };
         let wall = self.field.overlays[*entry.get()].wall_hp > 0;
         if wall_only && !wall {
             return None;
@@ -627,23 +644,35 @@ impl Battle {
     pub fn field_add_smudge(&mut self, smudge: FieldSmudge) -> bool {
         let cells = |m: FieldSmudge| {
             (0..i16::from(m.height)).flat_map(move |dy| {
-                (0..i16::from(m.width)).map(move |dx| (m.x.saturating_add(dx), m.y.saturating_add(dy)))
+                (0..i16::from(m.width))
+                    .map(move |dx| (m.x.saturating_add(dx), m.y.saturating_add(dy)))
             })
         };
-        if smudge.width == 0 || smudge.height == 0 ||
-            !self.in_bounds(i32::from(smudge.x), i32::from(smudge.y)) ||
-            !self.in_bounds(i32::from(smudge.x) + i32::from(smudge.width) - 1,
-                i32::from(smudge.y) + i32::from(smudge.height) - 1) {
+        if smudge.width == 0
+            || smudge.height == 0
+            || !self.in_bounds(i32::from(smudge.x), i32::from(smudge.y))
+            || !self.in_bounds(
+                i32::from(smudge.x) + i32::from(smudge.width) - 1,
+                i32::from(smudge.y) + i32::from(smudge.height) - 1,
+            )
+        {
             return false;
         }
         let key = (smudge.x, smudge.y);
         let existing = self.field.smudge_at.get(&key).copied();
-        if cells(smudge).any(|cell| self.field.smudge_at.get(&cell).is_some_and(|&i| Some(i) != existing)) {
+        if cells(smudge).any(|cell| {
+            self.field
+                .smudge_at
+                .get(&cell)
+                .is_some_and(|&i| Some(i) != existing)
+        }) {
             return false;
         }
         let i = if let Some(i) = existing {
             let old = self.field.smudges[i];
-            if (old.x, old.y) != key { return false; }
+            if (old.x, old.y) != key {
+                return false;
+            }
             for cell in cells(old) {
                 self.field.smudge_at.remove(&cell);
             }
@@ -689,10 +718,15 @@ impl Battle {
                 }
                 let mut ids = core::mem::take(&mut self.field.cell_scratch);
                 self.collect_ground_at_cell(x, y, &mut ids);
-                let blocked = ids.iter().any(|&id| self.index_of(id).is_some_and(|i|
-                    self.units[i].kind == super::KIND_BASE && self.units[i].hp > 0));
+                let blocked = ids.iter().any(|&id| {
+                    self.index_of(id).is_some_and(|i| {
+                        self.units[i].kind == super::KIND_BASE && self.units[i].hp > 0
+                    })
+                });
                 self.field.cell_scratch = ids;
-                if blocked { return false; }
+                if blocked {
+                    return false;
+                }
             }
         }
         true
@@ -763,7 +797,8 @@ impl Battle {
         let mut rng = seed | 1;
         let xy = (i32::from(max_xy_vel) * (xorshift(&mut rng) as i32 % 1000) / 1000) as i16;
         let z_span = i32::from(max_z_vel.saturating_sub(min_z_vel)).max(0);
-        let vz = min_z_vel.saturating_add((z_span * (xorshift(&mut rng) as i32 % 1000) / 1000) as i16);
+        let vz =
+            min_z_vel.saturating_add((z_span * (xorshift(&mut rng) as i32 % 1000) / 1000) as i16);
         let dir = (xorshift(&mut rng) % 4) as i16;
         let (vx, vy) = match dir {
             0 => (xy, 0),
@@ -803,13 +838,14 @@ impl Battle {
                 .saturating_add(i32::from(self.field.debris[i].vz));
             let expired = self.field.debris[i].age >= self.field.debris[i].duration;
             let grounded = self.field.debris[i].z_lep <= 0;
-            if !expired && grounded && self.field.debris[i].elasticity_1000 > 0
+            if !expired
+                && grounded
+                && self.field.debris[i].elasticity_1000 > 0
                 && self.field.debris[i].vz.unsigned_abs() >= 1
             {
                 // Bounce once.
                 let e = i32::from(self.field.debris[i].elasticity_1000);
-                self.field.debris[i].vz =
-                    (-i32::from(self.field.debris[i].vz) * e / 1000) as i16;
+                self.field.debris[i].vz = (-i32::from(self.field.debris[i].vz) * e / 1000) as i16;
                 self.field.debris[i].z_lep = 1;
                 i += 1;
                 continue;
@@ -844,10 +880,7 @@ impl Battle {
             self.units[ui].hp = after;
             self.push_campaign_health_change(id, ui, before, after, true);
             if before > 0 && after == 0 {
-                self.record_campaign_event(super::CampaignEvent::Destroyed {
-                    id,
-                    attacker: 0,
-                });
+                self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
             }
         }
         self.field.radius_scratch = ids;
@@ -960,26 +993,54 @@ mod tests {
     fn foundation_chooses_its_footprint_before_the_first_blast() {
         use crate::battle::{KIND_BASE, UnitAbilityBind};
         use crate::combat::debris::Profile;
-        let base = Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 100, kind: KIND_BASE };
+        let base = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 1,
+            y: 1,
+            hp: 100,
+            kind: KIND_BASE,
+        };
         let mut battle = Battle::new(5, 5, vec![base], vec![false; 25]);
         assert!(battle.reserve_structure(1, 2, 2));
-        assert!(battle.configure_abilities(1, UnitAbilityBind {
-            type_key: 3, ..Default::default()
-        }));
+        assert!(battle.configure_abilities(
+            1,
+            UnitAbilityBind {
+                type_key: 3,
+                ..Default::default()
+            }
+        ));
         battle.set_loss_profiles(BTreeMap::from([(
             3,
-            Profile { explosions: 4, ..Default::default() },
+            Profile {
+                explosions: 4,
+                ..Default::default()
+            },
         )]));
         let mark = |kind, burn: bool| FieldSmudge {
-            x: 0, y: 0, kind, width: 2, height: 2, crater: !burn, burn,
+            x: 0,
+            y: 0,
+            kind,
+            width: 2,
+            height: 2,
+            crater: !burn,
+            burn,
         };
-        battle.field_configure_marks(5, vec![true; 25], vec![
-            mark(1, true),
-            mark(2, false),
-            FieldSmudge { width: 1, height: 1, ..mark(5, false) },
-            mark(3, true),
-            mark(4, false),
-        ]);
+        battle.field_configure_marks(
+            5,
+            vec![true; 25],
+            vec![
+                mark(1, true),
+                mark(2, false),
+                FieldSmudge {
+                    width: 1,
+                    height: 1,
+                    ..mark(5, false)
+                },
+                mark(3, true),
+                mark(4, false),
+            ],
+        );
         // Normal impacts cannot put a mark beneath a standing building.
         assert!(!battle.field_resolve_mark(1, 1, false, false, true));
         battle.seed_scenario(3);
@@ -988,7 +1049,14 @@ mod tests {
         let first = if burn { 1 } else { 2 };
         let kind = first + 2 * expected.range(0..=1) as u16;
         battle.admit_combat_loss(0);
-        assert_eq!(battle.field_smudges(), &[FieldSmudge { x: 1, y: 1, ..mark(kind, burn) }]);
+        assert_eq!(
+            battle.field_smudges(),
+            &[FieldSmudge {
+                x: 1,
+                y: 1,
+                ..mark(kind, burn)
+            }]
+        );
         let bursts = &battle.combat_loss(1).unwrap().bursts;
         assert_eq!(bursts.len(), 4);
         for burst in bursts {
@@ -1005,14 +1073,33 @@ mod tests {
     fn catalog_install_respects_authored_cells_and_rejects_blocked_extensions() {
         let mut b = Battle::new(4, 4, vec![], vec![false; 16]);
         let small = FieldSmudge {
-            x: 0, y: 0, kind: 1, width: 1, height: 1, crater: false, burn: true,
+            x: 0,
+            y: 0,
+            kind: 1,
+            width: 1,
+            height: 1,
+            crater: false,
+            burn: true,
         };
-        let existing = FieldSmudge { x: 2, y: 2, ..small };
+        let existing = FieldSmudge {
+            x: 2,
+            y: 2,
+            ..small
+        };
         assert!(b.field_add_smudge(existing));
-        let pair = FieldSmudge { width: 2, height: 2, kind: 2, ..small };
+        let pair = FieldSmudge {
+            width: 2,
+            height: 2,
+            kind: 2,
+            ..small
+        };
         let mut allowed = vec![true; 16];
         allowed[5] = false;
-        b.field_configure_marks(4, allowed, vec![pair, small, FieldSmudge { kind: 3, ..pair }]);
+        b.field_configure_marks(
+            4,
+            allowed,
+            vec![pair, small, FieldSmudge { kind: 3, ..pair }],
+        );
         let expected = b.scenario_rng.clone();
         assert!(!b.field_resolve_mark(2, 2, true, true, true));
         assert!(!b.field_resolve_mark(1, 1, true, true, true));
@@ -1027,19 +1114,32 @@ mod tests {
         let mut battle = Battle::new(4, 1, vec![], vec![false; 4]);
         let mut expected = battle.scenario_rng.clone();
         let mark = FieldSmudge {
-            x: 0, y: 0, kind: 1, width: 1, height: 1, crater: true, burn: false,
+            x: 0,
+            y: 0,
+            kind: 1,
+            width: 1,
+            height: 1,
+            crater: true,
+            burn: false,
         };
         assert!(!battle.field_mark_is_burn(false, true));
         assert!(battle.field_mark_is_burn(true, false));
         assert_eq!(battle.field_choose_mark(&[]), None);
         assert_eq!(battle.field_choose_mark(&[mark]), Some(mark));
         assert_eq!(battle.scenario_rng, expected);
-        let candidates = [mark, FieldSmudge { kind: 2, ..mark }, FieldSmudge { kind: 3, ..mark }];
+        let candidates = [
+            mark,
+            FieldSmudge { kind: 2, ..mark },
+            FieldSmudge { kind: 3, ..mark },
+        ];
         for _ in 0..12 {
             let roll = expected.range(0..=2_147_483_646);
             assert_eq!(battle.field_mark_is_burn(true, true), roll < 1_073_741_824);
             let index = expected.range(0..=2);
-            assert_eq!(battle.field_choose_mark(&candidates), Some(candidates[index as usize]));
+            assert_eq!(
+                battle.field_choose_mark(&candidates),
+                Some(candidates[index as usize])
+            );
             assert_eq!(battle.scenario_rng, expected);
         }
     }
@@ -1051,10 +1151,20 @@ mod tests {
             let x = (n % 128) as i16;
             let y = (n / 128) as i16;
             assert!(b.field_add_overlay(FieldOverlay {
-                x, y, overlay_id: 1, value: 0, wall_hp: 0,
+                x,
+                y,
+                overlay_id: 1,
+                value: 0,
+                wall_hp: 0,
             }));
             assert!(b.field_add_smudge(FieldSmudge {
-                x, y, kind: 1, width: 1, height: 1, crater: true, burn: false,
+                x,
+                y,
+                kind: 1,
+                width: 1,
+                height: 1,
+                crater: true,
+                burn: false,
             }));
         }
         assert_eq!(b.field_overlays().len(), 5000);
@@ -1071,9 +1181,19 @@ mod tests {
         b.field_clear_smudges();
         assert!(b.field_add_smudge(smudge));
         assert_eq!(b.field_smudges(), &[smudge]);
-        let wide = FieldSmudge { x: 15, y: 50, width: 2, height: 2, ..smudge };
+        let wide = FieldSmudge {
+            x: 15,
+            y: 50,
+            width: 2,
+            height: 2,
+            ..smudge
+        };
         assert!(b.field_place_mark(wide));
-        let inside = FieldSmudge { x: 16, y: 51, ..smudge };
+        let inside = FieldSmudge {
+            x: 16,
+            y: 51,
+            ..smudge
+        };
         assert!(!b.field_place_mark(inside));
         b.field_clear_smudges();
         assert!(b.field_place_mark(inside));
@@ -1146,9 +1266,7 @@ mod tests {
             (SIDE_ENEMY, false, false),
             (SIDE_PLAYER, true, false),
         ] {
-            let mut b = Battle::new(9, 9, vec![
-                u(1, side, KIND_INFANTRY, 4, 4),
-            ], vec![false; 81]);
+            let mut b = Battle::new(9, 9, vec![u(1, side, KIND_INFANTRY, 4, 4)], vec![false; 81]);
             b.set_campaign(true);
             b.set_combat_damage(CombatDamage {
                 guard_scatter: scatter,
@@ -1165,19 +1283,50 @@ mod tests {
 
     #[test]
     fn each_death_releases_its_particles_before_choosing_its_ground_mark() {
-        let mut b = Battle::new(4, 2, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
-        ], vec![false; 8]);
+        let mut b = Battle::new(
+            4,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+            ],
+            vec![false; 8],
+        );
         b.seed_scenario(3);
-        b.field_configure_marks(4, vec![true; 8], (1..=6).map(|kind| FieldSmudge {
-            x: 0, y: 0, kind, width: 1, height: 1, crater: false, burn: true,
-        }).collect());
-        b.set_death_gas(vec![GasProfile { lifetime: 1000, ..Default::default() }],
-            vec![GasEmitter { infantry_death: 8, profile: 0, count: 3, delay: 2 }]);
+        b.field_configure_marks(
+            4,
+            vec![true; 8],
+            (1..=6)
+                .map(|kind| FieldSmudge {
+                    x: 0,
+                    y: 0,
+                    kind,
+                    width: 1,
+                    height: 1,
+                    crater: false,
+                    burn: true,
+                })
+                .collect(),
+        );
+        b.set_death_gas(
+            vec![GasProfile {
+                lifetime: 1000,
+                ..Default::default()
+            }],
+            vec![GasEmitter {
+                infantry_death: 8,
+                profile: 0,
+                count: 3,
+                delay: 2,
+            }],
+        );
         let mut marks = vec![None; 9];
-        let effect = GroundEffect { delay: 2, scorch: true, ..Default::default() };
+        let effect = GroundEffect {
+            delay: 2,
+            scorch: true,
+            ..Default::default()
+        };
         marks[7] = Some(effect);
         marks[8] = Some(effect);
         b.set_death_marks(marks);
@@ -1211,13 +1360,38 @@ mod tests {
     #[test]
     fn elevated_death_retains_particles_without_a_ground_mark_draw() {
         let mut b = Battle::new(2, 2, vec![], vec![false; 4]);
-        b.field_configure_marks(2, vec![true; 4], (1..=2).map(|kind| FieldSmudge {
-            x: 0, y: 0, kind, width: 1, height: 1, crater: true, burn: false,
-        }).collect());
-        b.set_death_gas(vec![GasProfile { lifetime: 3, ..Default::default() }],
-            vec![GasEmitter { infantry_death: 3, profile: 0, count: 1, delay: 0 }]);
+        b.field_configure_marks(
+            2,
+            vec![true; 4],
+            (1..=2)
+                .map(|kind| FieldSmudge {
+                    x: 0,
+                    y: 0,
+                    kind,
+                    width: 1,
+                    height: 1,
+                    crater: true,
+                    burn: false,
+                })
+                .collect(),
+        );
+        b.set_death_gas(
+            vec![GasProfile {
+                lifetime: 3,
+                ..Default::default()
+            }],
+            vec![GasEmitter {
+                infantry_death: 3,
+                profile: 0,
+                count: 1,
+                delay: 0,
+            }],
+        );
         let mut marks = vec![None; 4];
-        marks[3] = Some(GroundEffect { crater: true, ..Default::default() });
+        marks[3] = Some(GroundEffect {
+            crater: true,
+            ..Default::default()
+        });
         b.set_death_marks(marks);
         let mut expected = b.scenario_rng.clone();
         expected.next_u32();
@@ -1232,23 +1406,43 @@ mod tests {
 
     #[test]
     fn death_gas_waits_for_animation_then_doses_every_occupant_and_chains_once() {
-        let mut b = Battle::new(6, 2, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
-            u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
-        ], vec![false; 12]);
+        let mut b = Battle::new(
+            6,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+            ],
+            vec![false; 12],
+        );
         for unit in &mut b.units {
             unit.x = if unit.id == 4 { 2 } else { 1 };
             unit.hp = 75;
         }
         b.reseed_infantry_subs();
         b.set_campaign(true);
-        b.set_death_gas(vec![GasProfile {
-            advance: 4, end_state: 20, lifetime: 1000, damage: 5, period: 30,
-            verses: [1000; 11], poison: true, infantry_death: 8, next: None,
-            ..Default::default()
-        }], vec![GasEmitter { infantry_death: 8, profile: 0, count: 3, delay: 17 }]);
+        b.set_death_gas(
+            vec![GasProfile {
+                advance: 4,
+                end_state: 20,
+                lifetime: 1000,
+                damage: 5,
+                period: 30,
+                verses: [1000; 11],
+                poison: true,
+                infantry_death: 8,
+                next: None,
+                ..Default::default()
+            }],
+            vec![GasEmitter {
+                infantry_death: 8,
+                profile: 0,
+                count: 3,
+                delay: 17,
+            }],
+        );
         b.tick = 34;
         b.units[0].hp = 0;
         b.combat_fell(0, 8);
@@ -1280,28 +1474,57 @@ mod tests {
             assert_eq!(b.active_gas().count(), if tick < 100 { 3 } else { 6 });
         }
         assert!(b.field.gas_pending.is_empty());
-        assert_eq!(b.field.gas.iter().filter(|p| p.damage_left == 30).count(), 3);
+        assert_eq!(
+            b.field.gas.iter().filter(|p| p.damage_left == 30).count(),
+            3
+        );
         assert!(b.field.gas_events.is_empty());
     }
 
     #[test]
     fn gas_moves_after_dosing_and_successor_starts_on_the_following_step() {
-        let mut b = Battle::new(2, 1, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
-        ], vec![false; 2]);
+        let mut b = Battle::new(
+            2,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+            ],
+            vec![false; 2],
+        );
         b.set_campaign(true);
-        b.set_death_gas(vec![GasProfile {
-            lifetime: 1, damage: 5, period: 1, verses: [1000; 11], next: Some(1),
-            ..Default::default()
-        }, GasProfile {
-            lifetime: 1, period: 60, start_frame: 23, ..Default::default()
-        }], vec![]);
+        b.set_death_gas(
+            vec![
+                GasProfile {
+                    lifetime: 1,
+                    damage: 5,
+                    period: 1,
+                    verses: [1000; 11],
+                    next: Some(1),
+                    ..Default::default()
+                },
+                GasProfile {
+                    lifetime: 1,
+                    period: 60,
+                    start_frame: 23,
+                    ..Default::default()
+                },
+            ],
+            vec![],
+        );
         b.field.gas_pending.push(GasPending {
             animation: 0,
             contact_age: 0,
-            tick: 1, count: 1, profile: Some(0), mark: None, x_lep: LEPTONS - 1,
-            y_lep: LEPTONS / 2, z_lep: 5, damage: 5, period: 1, lifetime: 1,
+            tick: 1,
+            count: 1,
+            profile: Some(0),
+            mark: None,
+            x_lep: LEPTONS - 1,
+            y_lep: LEPTONS / 2,
+            z_lep: 5,
+            damage: 5,
+            period: 1,
+            lifetime: 1,
         });
         let hp = b.units[0].hp;
         b.tick = 1;
@@ -1344,11 +1567,19 @@ mod tests {
         b.reseed_infantry_subs();
         let mut ids = Vec::new();
         b.collect_ground_at_cell(1, 0, &mut ids);
-        assert_eq!(ids, [1, 2, 3], "spatial query must list every sub-cell holder");
+        assert_eq!(
+            ids,
+            [1, 2, 3],
+            "spatial query must list every sub-cell holder"
+        );
         // Gas damage path uses the same collector — all three must be reachable.
         assert!(b.field_spawn_gas(1, 0, 0, 1, 0, 1, 1, 1));
         b.tick_gas();
-        assert!(b.units.iter().all(|u| u.hp == default_hp(KIND_INFANTRY) - 1));
+        assert!(
+            b.units
+                .iter()
+                .all(|u| u.hp == default_hp(KIND_INFANTRY) - 1)
+        );
     }
 
     #[test]
@@ -1422,7 +1653,10 @@ mod tests {
             green: 400,
             blue: 750,
         });
-        assert!(b.field_lighting_pending(), "ion snap must not drop retint targets");
+        assert!(
+            b.field_lighting_pending(),
+            "ion snap must not drop retint targets"
+        );
         assert_eq!(b.field_lighting().red, 300);
         // rate 0 → wait 0 → step immediately toward target (already there → clear).
         b.tick_field();

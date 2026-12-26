@@ -69,7 +69,9 @@ impl VisionBits {
     }
 
     pub fn as_str(&self) -> &str {
-        self.0.encoded.get_or_init(|| encode_explored_bytes(self.packed()))
+        self.0
+            .encoded
+            .get_or_init(|| encode_explored_bytes(self.packed()))
     }
 }
 
@@ -107,7 +109,13 @@ pub struct SightSource {
 impl SightSource {
     /// A building's foundation affects occupancy, not the number of observers.
     pub(super) fn observer(x: i32, y: i32, radius: i32) -> Self {
-        Self { x, y, radius, footprint_w: 1, footprint_h: 1 }
+        Self {
+            x,
+            y,
+            radius,
+            footprint_w: 1,
+            footprint_h: 1,
+        }
     }
 }
 
@@ -623,7 +631,11 @@ impl VisionState {
     }
 
     pub(super) fn explored_bytes(&self) -> &[u8] {
-        if self.exposed.is_empty() { &self.explored.bytes } else { self.published().packed() }
+        if self.exposed.is_empty() {
+            &self.explored.bytes
+        } else {
+            self.published().packed()
+        }
     }
 
     fn published(&self) -> &VisionBits {
@@ -632,7 +644,10 @@ impl VisionState {
             for &cell in &self.exposed {
                 bytes[cell / 8] |= 1 << (cell % 8);
             }
-            VisionBits(Arc::new(PlaneSnapshot { bytes, encoded: OnceLock::new() }))
+            VisionBits(Arc::new(PlaneSnapshot {
+                bytes,
+                encoded: OnceLock::new(),
+            }))
         })
     }
 
@@ -644,7 +659,9 @@ impl VisionState {
         if !self.exposed.is_empty() {
             let changed = self.exposed.iter().any(|&i| !self.explored.get(i));
             self.exposed.clear();
-            if changed { self.invalidate_snapshot(); }
+            if changed {
+                self.invalidate_snapshot();
+            }
         }
     }
 
@@ -773,7 +790,14 @@ impl VisionState {
 
     /// AllyReveal / spawn / capture: uncover one building footprint + sight disk.
     /// Bumps revision only when new cells light up.
-    pub fn reveal_building(&mut self, x: i32, y: i32, footprint_w: i32, footprint_h: i32, radius: i32) {
+    pub fn reveal_building(
+        &mut self,
+        x: i32,
+        y: i32,
+        footprint_w: i32,
+        footprint_h: i32,
+        radius: i32,
+    ) {
         let source = SightSource {
             x,
             y,
@@ -795,7 +819,11 @@ impl VisionState {
 
     /// A live observer projects a single sight pattern from its location.
     /// Explicit area effects and foundation reveals keep their own geometry.
-    fn paint_observer(&mut self, source: SightSource, mut overlap: Option<&mut ExploredPlane>) -> bool {
+    fn paint_observer(
+        &mut self,
+        source: SightSource,
+        mut overlap: Option<&mut ExploredPlane>,
+    ) -> bool {
         if self.explored.known_full && overlap.is_none() {
             return false;
         }
@@ -836,7 +864,13 @@ impl VisionState {
 
     fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, value: bool) -> bool {
         self.paint_footprint(
-            SightSource { x: cx, y: cy, radius, footprint_w: 1, footprint_h: 1 },
+            SightSource {
+                x: cx,
+                y: cy,
+                radius,
+                footprint_w: 1,
+                footprint_h: 1,
+            },
             value,
         )
     }
@@ -847,14 +881,24 @@ impl VisionState {
         if value && self.explored.known_full {
             return false;
         }
-        let SightSource { x: cx, y: cy, radius, footprint_w, footprint_h } = source;
+        let SightSource {
+            x: cx,
+            y: cy,
+            radius,
+            footprint_w,
+            footprint_h,
+        } = source;
         let right = cx.saturating_add(footprint_w.max(1) - 1);
         let bottom = cy.saturating_add(footprint_h.max(1) - 1);
         let radius = radius.max(0);
         let min_x = cx.saturating_sub(radius).max(0);
-        let max_x = right.saturating_add(radius).min(self.width.saturating_sub(1));
+        let max_x = right
+            .saturating_add(radius)
+            .min(self.width.saturating_sub(1));
         let min_y = cy.saturating_sub(radius).max(0);
-        let max_y = bottom.saturating_add(radius).min(self.height.saturating_sub(1));
+        let max_y = bottom
+            .saturating_add(radius)
+            .min(self.height.saturating_sub(1));
         if min_x > max_x || min_y > max_y {
             return false;
         }
@@ -982,7 +1026,8 @@ impl ObserverRings {
     }
 
     pub(super) fn radius(self, battle: &super::Battle, id: u32, sight: Option<u16>, z: i32) -> i32 {
-        let cells = battle.effective_sight_cells(id, self.elevated(sight.unwrap_or(DEFAULT_SIGHT), z));
+        let cells =
+            battle.effective_sight_cells(id, self.elevated(sight.unwrap_or(DEFAULT_SIGHT), z));
         self.ring(cells)
     }
 
@@ -1153,7 +1198,10 @@ mod tests {
                 {"id":3, "side":0,"kind":0,"x":1,"y":4,"hp":100,"sight":2}
             ));
             let mut session = BattleSession::new();
-            assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+            assert!(matches!(
+                handle(&mut session, &body),
+                BattleResponse::State { .. }
+            ));
             assert!(session.visible_body(2).is_none());
             let battle = session.battle.as_mut().unwrap();
             battle.set_campaign(true);
@@ -1161,19 +1209,41 @@ mod tests {
             battle.script_attack(1, &[2], 1);
             for _ in 0..100 {
                 battle.tick();
-                if battle.is_controlled(1) { break; }
+                if battle.is_controlled(1) {
+                    break;
+                }
             }
             assert!(battle.is_controlled(1));
             session.refresh_session_vision();
-            assert_eq!(session.visible_control_markers().next(), Some((reveal.then_some(2), 1, 0)));
+            assert_eq!(
+                session.visible_control_markers().next(),
+                Some((reveal.then_some(2), 1, 0))
+            );
             assert_eq!(session.visible_control_links().count(), usize::from(reveal));
-            assert_eq!(session.screen_sight.as_ref().unwrap().plane.is_explored(8, 4), reveal);
+            assert_eq!(
+                session
+                    .screen_sight
+                    .as_ref()
+                    .unwrap()
+                    .plane
+                    .is_explored(8, 4),
+                reveal
+            );
             let battle = session.battle.as_mut().unwrap();
-            while battle.tick_count() < 122 { battle.tick(); }
+            while battle.tick_count() < 122 {
+                battle.tick();
+            }
             session.refresh_session_vision();
             assert!(session.visible_body(2).is_none());
             assert_eq!(session.visible_control_markers().next().unwrap().0, None);
-            assert!(!session.screen_sight.as_ref().unwrap().plane.is_explored(8, 4));
+            assert!(
+                !session
+                    .screen_sight
+                    .as_ref()
+                    .unwrap()
+                    .plane
+                    .is_explored(8, 4)
+            );
         }
     }
 
@@ -1681,7 +1751,13 @@ mod tests {
     #[test]
     fn published_sight_is_shared_until_a_change_and_text_is_lazy() {
         let mut state = VisionState::new(128, 91);
-        let sources = [SightSource { x: 44, y: 18, radius: 5, footprint_w: 2, footprint_h: 3 }];
+        let sources = [SightSource {
+            x: 44,
+            y: 18,
+            radius: 5,
+            footprint_w: 2,
+            footprint_h: 3,
+        }];
         state.refresh_from(&sources);
         let first = state.dto();
         state.refresh_from(&sources);
@@ -1694,16 +1770,28 @@ mod tests {
         assert_eq!(state.dto().bits.packed(), held);
         assert!(!Arc::ptr_eq(&first.bits.0, &state.dto().bits.0));
         assert_eq!(first.bits.packed(), held);
-        assert_eq!(serde_json::to_value(&first).unwrap()["bits"], encode_explored_bytes(&held));
+        assert_eq!(
+            serde_json::to_value(&first).unwrap()["bits"],
+            encode_explored_bytes(&held)
+        );
     }
 
     #[test]
     fn changed_source_shape_reordered_and_recovered_after_replacement() {
         let mut state = VisionState::new(40, 40);
-        let a = SightSource { x: 6, y: 4, radius: 1, footprint_w: 1, footprint_h: 1 };
+        let a = SightSource {
+            x: 6,
+            y: 4,
+            radius: 1,
+            footprint_w: 1,
+            footprint_h: 1,
+        };
         let b = SightSource { x: 22, ..a };
         state.refresh_from(&[a, b]);
-        let wider = SightSource { footprint_w: 6, ..a };
+        let wider = SightSource {
+            footprint_w: 6,
+            ..a
+        };
         state.refresh_from(&[b, wider]);
         assert!(state.is_explored(12, 4));
         assert!(state.copy_explored_from(&VisionState::new(40, 40)));
@@ -1795,7 +1883,13 @@ mod tests {
 
     #[test]
     fn large_and_clipped_footprints_match_the_union_of_their_cells() {
-        for (x, y, radius) in [(-4, -3, 1), (7, 9, 0), (-3, 3, 12), (24, 21, 20), (6, 4, 75)] {
+        for (x, y, radius) in [
+            (-4, -3, 1),
+            (7, 9, 0),
+            (-3, 3, 12),
+            (24, 21, 20),
+            (6, 4, 75),
+        ] {
             let mut fast = VisionState::new(23, 19);
             let mut slow = VisionState::new(23, 19);
             fast.reveal_building(x, y, 7, 4, radius);
@@ -1819,25 +1913,22 @@ mod tests {
             footprint_w: 3,
             footprint_h: 2,
         };
-        assert_eq!(
-            fast.paint_source(&source),
-            {
-                let mut changed = false;
-                let radius = source.radius.max(0);
-                let fw = source.footprint_w.max(1);
-                let fh = source.footprint_h.max(1);
-                for oy in 0..fh {
-                    for ox in 0..fw {
-                        let cx = source.x.saturating_add(ox);
-                        let cy = source.y.saturating_add(oy);
-                        if slow.paint_disk_cellwise(cx, cy, radius, true) {
-                            changed = true;
-                        }
+        assert_eq!(fast.paint_source(&source), {
+            let mut changed = false;
+            let radius = source.radius.max(0);
+            let fw = source.footprint_w.max(1);
+            let fh = source.footprint_h.max(1);
+            for oy in 0..fh {
+                for ox in 0..fw {
+                    let cx = source.x.saturating_add(ox);
+                    let cy = source.y.saturating_add(oy);
+                    if slow.paint_disk_cellwise(cx, cy, radius, true) {
+                        changed = true;
                     }
                 }
-                changed
             }
-        );
+            changed
+        });
         assert_eq!(fast.explored.bytes, slow.explored.bytes);
     }
 

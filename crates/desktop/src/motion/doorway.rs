@@ -103,8 +103,14 @@ mod tests {
         assert!(try_seed(7, 5, 7, 5, KIND_INFANTRY, 4, 0, 1).is_none());
         assert!(try_seed(7, 5, 7, 6, 1, 4, 0, 1).is_none(), "vehicle");
         assert!(try_seed(7, 5, 7, 6, 2, 4, 0, 1).is_none(), "building");
-        assert!(try_seed(7, 5, 9, 6, KIND_INFANTRY, 4, 0, 1).is_none(), "dx=2");
-        assert!(try_seed(7, 5, 7, 8, KIND_INFANTRY, 4, 0, 1).is_none(), "dy=2");
+        assert!(
+            try_seed(7, 5, 9, 6, KIND_INFANTRY, 4, 0, 1).is_none(),
+            "dx=2"
+        );
+        assert!(
+            try_seed(7, 5, 7, 8, KIND_INFANTRY, 4, 0, 1).is_none(),
+            "dy=2"
+        );
     }
 
     #[test]

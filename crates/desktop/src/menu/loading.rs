@@ -634,7 +634,12 @@ fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
     Palette::parse(&bytes).ok()
 }
 
-pub(super) fn load_shp_frame(lib: &Library, shp_name: &str, pal_name: &str, index: usize) -> Option<Image> {
+pub(super) fn load_shp_frame(
+    lib: &Library,
+    shp_name: &str,
+    pal_name: &str,
+    index: usize,
+) -> Option<Image> {
     let pal = load_pal(lib, pal_name)?;
     if !lib.has(shp_name) {
         return None;
@@ -693,7 +698,14 @@ fn blit_cover(c: &mut Canvas, img: &Image) {
     blit_dest(c, img, 0, 0, LOGIC_W, LOGIC_H);
 }
 
-pub(super) fn blit_dest(c: &mut Canvas, img: &Image, dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32) {
+pub(super) fn blit_dest(
+    c: &mut Canvas,
+    img: &Image,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+) {
     if img.w == 0 || img.h == 0 || dst_w <= 0 || dst_h <= 0 {
         return;
     }

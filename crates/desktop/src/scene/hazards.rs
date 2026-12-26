@@ -16,24 +16,34 @@ pub(super) fn draw_charges(
     session: &BattleSession,
     selected: &[u32],
 ) {
-    let temporary = session.visible_control_markers().map(|(source, id, age)|
-        (id, age, source, Attachment::Controlled));
-    let permanent = session.visible_permanent_control().map(|(id, age)|
-        (id, age, None, Attachment::Permanent));
+    let temporary = session
+        .visible_control_markers()
+        .map(|(source, id, age)| (id, age, source, Attachment::Controlled));
+    let permanent = session
+        .visible_permanent_control()
+        .map(|(id, age)| (id, age, None, Attachment::Permanent));
     for (id, age, source, attachment) in temporary.chain(permanent) {
-        let Some(pose) = crate::input::pose_by_id(poses, id) else { continue };
-        let Some(unit) = unit_by_id(snap.units, id) else { continue };
+        let Some(pose) = crate::input::pose_by_id(poses, id) else {
+            continue;
+        };
+        let Some(unit) = unit_by_id(snap.units, id) else {
+            continue;
+        };
         let tid = super::unit_type_id_ref(unit);
         let position = if unit.kind == KIND_BASE {
             let (w, h, height) = art.building_shape(tid);
-            (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2 - 15 * height)
+            (
+                pose.x + (w - h) * 15,
+                pose.y + (w + h - 2) * 15 / 2 - 15 * height,
+            )
         } else {
             let floor = session.surface_position(id).map_or(0, |(p, _)| p[2]);
             let z = floor.saturating_add_unsigned(unit.air_height);
             (pose.x, pose.y - art.ring_lift(tid, z))
         };
         if let Some(source) = source
-            && (age < art.control_flash() || selected.binary_search(&source).is_ok()
+            && (age < art.control_flash()
+                || selected.binary_search(&source).is_ok()
                 || selected.binary_search(&id).is_ok())
             && let Some(origin) = crate::input::pose_by_id(poses, source)
             && let Some(owner) = unit_by_id(snap.units, source)
@@ -45,7 +55,14 @@ pub(super) fn draw_charges(
     }
     for (source, _) in session.visible_drains() {
         if let Some(pose) = crate::input::pose_by_id(poses, source) {
-            art.paint_attached(c, lib, source, snap.tick, (pose.x, pose.y), Attachment::Drain);
+            art.paint_attached(
+                c,
+                lib,
+                source,
+                snap.tick,
+                (pose.x, pose.y),
+                Attachment::Drain,
+            );
         }
     }
     for pose in poses {

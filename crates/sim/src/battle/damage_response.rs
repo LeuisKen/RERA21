@@ -120,8 +120,11 @@ impl Battle {
             && self.can_engage_target(i, si)
         {
             let target = self.units[si];
-            if target.hp <= 0 && self.is_ground_drive(i) && a.ground_guard.is_some()
-                && !a.worker && a.maneuver == Maneuver::None
+            if target.hp <= 0
+                && self.is_ground_drive(i)
+                && a.ground_guard.is_some()
+                && !a.worker
+                && a.maneuver == Maneuver::None
                 && self.in_attack_range(i, si, super::chebyshev(u.x, u.y, target.x, target.y))
             {
                 self.finish_counterattack_at_visit(i);

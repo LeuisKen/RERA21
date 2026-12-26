@@ -192,28 +192,49 @@ impl Battle {
         if self.winner.is_some() || ids.is_empty() {
             return 0;
         }
-        if matches!(spec.kind, OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove | OrderKind::ForceAttack | OrderKind::Gather)
-            && spec.focus.cell().is_some_and(|(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
+        if matches!(
+            spec.kind,
+            OrderKind::Move
+                | OrderKind::ForceMove
+                | OrderKind::AttackMove
+                | OrderKind::ForceAttack
+                | OrderKind::Gather
+        ) && spec
+            .focus
+            .cell()
+            .is_some_and(|(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
         {
             return 0;
         }
-        let during_descent = matches!(spec.kind,
-            OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove
-                | OrderKind::Deploy | OrderKind::DeploySelected | OrderKind::Stop);
+        let during_descent = matches!(
+            spec.kind,
+            OrderKind::Move
+                | OrderKind::ForceMove
+                | OrderKind::AttackMove
+                | OrderKind::Deploy
+                | OrderKind::DeploySelected
+                | OrderKind::Stop
+        );
         let mut selected = core::mem::take(&mut self.order_bank.scratch);
         selected.extend(
             ids.iter()
                 .copied()
                 .filter(|&id| self.player_recipient(id, during_descent) && !self.is_berserk(id)),
         );
-        if spec.kind == OrderKind::ForceAttack && let OrderFocus::Cell { x, y } = spec.focus {
+        if spec.kind == OrderKind::ForceAttack
+            && let OrderFocus::Cell { x, y } = spec.focus
+        {
             selected.retain(|&id| self.ground_attack_reach(&[id], x, y).is_some());
         } else if self.has_berth_tracks()
-            && (spec.kind == OrderKind::ForceAttack || (spec.kind == OrderKind::Attack && spec.queued))
+            && (spec.kind == OrderKind::ForceAttack
+                || (spec.kind == OrderKind::Attack && spec.queued))
             && let Some(ti) = spec.focus.unit().and_then(|target| self.index_of(target))
         {
             // Filter before queue cancellation. Other members may still drive into range.
-            selected.retain(|&id| self.index_of(id).is_some_and(|ui| self.berth_allows_attack(ui, ti)));
+            selected.retain(|&id| {
+                self.index_of(id)
+                    .is_some_and(|ui| self.berth_allows_attack(ui, ti))
+            });
         }
         if !(spec.queued && spec.kind == OrderKind::Move) {
             selected.sort_unstable();
@@ -604,15 +625,21 @@ impl Battle {
             }
         }
         if accepted > 0 && all_player {
-            self.order_bank.cheer_ready_at = self.tick.saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
+            self.order_bank.cheer_ready_at = self
+                .tick
+                .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
         }
         accepted
     }
 
     /// Idle-only infantry cheer pulse (no cooldown mutate).
-    pub fn cheer_age(&self,id:u32)->Option<u32>{
-        let age=self.tick.checked_sub(self.order_bank.cheer_start?)?;
-        self.order_bank.cheering.binary_search(&id).ok().map(|_|age)
+    pub fn cheer_age(&self, id: u32) -> Option<u32> {
+        let age = self.tick.checked_sub(self.order_bank.cheer_start?)?;
+        self.order_bank
+            .cheering
+            .binary_search(&id)
+            .ok()
+            .map(|_| age)
     }
 
     fn cheer_one(&mut self, id: u32) -> bool {
@@ -625,13 +652,17 @@ impl Battle {
         if self.units[i].kind != super::KIND_INFANTRY || self.units[i].hp <= 0 {
             return false;
         }
-        if self.order_bank.cheer_start!=Some(self.tick) {
-            self.order_bank.cheer_start=Some(self.tick);
+        if self.order_bank.cheer_start != Some(self.tick) {
+            self.order_bank.cheer_start = Some(self.tick);
             self.order_bank.cheering.clear();
         }
-        let ids=&mut self.order_bank.cheering;
-        if let Err(i)=ids.binary_search(&id){ids.insert(i,id);}
-        self.order_bank.effects.push(OrderEffect::Cheer { unit: id });
+        let ids = &mut self.order_bank.cheering;
+        if let Err(i) = ids.binary_search(&id) {
+            ids.insert(i, id);
+        }
+        self.order_bank
+            .effects
+            .push(OrderEffect::Cheer { unit: id });
         true
     }
 
@@ -712,7 +743,9 @@ impl Battle {
             return false;
         }
         self.order_bank.set_ally_pair(from, to, form);
-        self.order_bank.alliance.push(AllianceIntent { from, to, form });
+        self.order_bank
+            .alliance
+            .push(AllianceIntent { from, to, form });
         true
     }
 
@@ -756,35 +789,47 @@ impl Battle {
         let mut added = false;
         for &id in ids {
             if let Some(action) = self.group_pointer(&[id], target) {
-                added |= self.order_bank.enqueue(id, Pending {
-                    kind: QueuedKind::Object(action),
-                    rank: 0,
-                    focus: OrderFocus::Unit { id: target },
-                    sequence,
-                });
+                added |= self.order_bank.enqueue(
+                    id,
+                    Pending {
+                        kind: QueuedKind::Object(action),
+                        rank: 0,
+                        focus: OrderFocus::Unit { id: target },
+                        sequence,
+                    },
+                );
             }
         }
         added
     }
 
     pub fn queue_facility_entry(&mut self, ids: &[u32], target: u32) -> bool {
-        let Some(kind) = self.facility_kind(target) else { return false };
-        let Some(batch) = self.facility_entrants(ids, target) else { return false };
+        let Some(kind) = self.facility_kind(target) else {
+            return false;
+        };
+        let Some(batch) = self.facility_entrants(ids, target) else {
+            return false;
+        };
         let sequence = self.order_bank.new_sequence();
         let mut added = false;
         for id in batch {
-            added |= self.order_bank.enqueue(id, Pending {
-                kind: QueuedKind::Entry(kind),
-                rank: 0,
-                focus: OrderFocus::Unit { id: target },
-                sequence,
-            });
+            added |= self.order_bank.enqueue(
+                id,
+                Pending {
+                    kind: QueuedKind::Entry(kind),
+                    rank: 0,
+                    focus: OrderFocus::Unit { id: target },
+                    sequence,
+                },
+            );
         }
         added
     }
 
     fn advance_object_group(&mut self, group: &[(u32, Pending)], ids: &mut Vec<u32>) {
-        let Some(target) = group[0].1.focus.unit() else { return };
+        let Some(target) = group[0].1.focus.unit() else {
+            return;
+        };
         ids.clear();
         match group[0].1.kind {
             QueuedKind::Object(_) => {
@@ -792,19 +837,27 @@ impl Battle {
                     (QueuedKind::Object(self.group_pointer(&[id], target)?) == pending.kind)
                         .then_some(id)
                 }));
-                if ids.is_empty() { return; }
+                if ids.is_empty() {
+                    return;
+                }
                 *ids = self.order_group_target(core::mem::take(ids), target);
             }
             QueuedKind::Entry(kind) if self.facility_kind(target) == Some(kind) => {
                 ids.extend(group.iter().map(|&(id, _)| id));
-                let Some(batch) = self.facility_entrants(ids, target) else { return };
-                if !self.enter(&batch, target, kind) { return; }
+                let Some(batch) = self.facility_entrants(ids, target) else {
+                    return;
+                };
+                if !self.enter(&batch, target, kind) {
+                    return;
+                }
                 *ids = batch;
             }
             _ => return,
         }
         for &unit in ids.iter() {
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit });
         }
     }
 
@@ -812,15 +865,29 @@ impl Battle {
     /// independently, but those reaching the same leg together share its
     /// formation. The sequence and storage remain stable across laps.
     pub fn order_patrol(&mut self, ids: &[u32], cells: &[(i32, i32)], queued: bool) -> bool {
-        if self.winner.is_some() || ids.is_empty() || cells.len() < 3
-            || cells.iter().any(|&(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
-            || ids.iter().any(|&id| !self.living_player(id) || self.is_berserk(id)
-                || self.index_of(id).is_none_or(|i| self.units[i].kind == KIND_BASE))
+        if self.winner.is_some()
+            || ids.is_empty()
+            || cells.len() < 3
+            || cells
+                .iter()
+                .any(|&(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
+            || ids.iter().any(|&id| {
+                !self.living_player(id)
+                    || self.is_berserk(id)
+                    || self
+                        .index_of(id)
+                        .is_none_or(|i| self.units[i].kind == KIND_BASE)
+            })
         {
             return false;
         }
-        let Some(count) = cells.len().checked_mul(ids.len())
-            .and_then(|n| u32::try_from(n).ok()) else { return false };
+        let Some(count) = cells
+            .len()
+            .checked_mul(ids.len())
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return false;
+        };
         if self.order_bank.pending_total.checked_add(count).is_none() {
             return false;
         }
@@ -832,12 +899,15 @@ impl Battle {
         for &(x, y) in cells[start..].iter().chain(&cells[..start]) {
             let sequence = self.order_bank.new_sequence();
             for (rank, &id) in ids.iter().enumerate() {
-                self.order_bank.enqueue(id, Pending {
-                    kind: QueuedKind::Patrol,
-                    focus: OrderFocus::Cell { x, y },
-                    sequence,
-                    rank,
-                });
+                self.order_bank.enqueue(
+                    id,
+                    Pending {
+                        kind: QueuedKind::Patrol,
+                        focus: OrderFocus::Cell { x, y },
+                        sequence,
+                        rank,
+                    },
+                );
             }
         }
         true
@@ -886,7 +956,10 @@ impl Battle {
                     }
                 };
                 let spec = OrderSpec::immediate(kind, head.focus);
-                if matches!(spec.kind, OrderKind::Move | OrderKind::AttackMove | OrderKind::Scatter) {
+                if matches!(
+                    spec.kind,
+                    OrderKind::Move | OrderKind::AttackMove | OrderKind::Scatter
+                ) {
                     ids.clear();
                     ids.extend(group.iter().map(|&(id, _)| id));
                     self.execute_group_orders(&ids, spec, &ids);
@@ -966,7 +1039,9 @@ impl Battle {
             OrderKind::Repair => self.exec_repair(id, spec.focus),
             OrderKind::Scatter => {
                 self.scatter(&[id]);
-                self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+                self.order_bank
+                    .effects
+                    .push(OrderEffect::HarvestStop { unit: id });
                 true
             }
             OrderKind::EnterTransport => self.exec_enter_transport(id, spec.focus),
@@ -989,11 +1064,9 @@ impl Battle {
         // Factory / pad Move: change rally point instead of pathing (baseline MoveOrder).
         if let Some(i) = self.index_of(id) {
             if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank.effects.push(OrderEffect::RallyAt {
-                    building: id,
-                    x,
-                    y,
-                });
+                self.order_bank
+                    .effects
+                    .push(OrderEffect::RallyAt { building: id, x, y });
                 return true;
             }
         }
@@ -1005,7 +1078,9 @@ impl Battle {
         } else {
             self.move_to(&[id], x, y);
         }
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         true
     }
 
@@ -1019,7 +1094,9 @@ impl Battle {
                 return true;
             }
         }
-        self.order_bank.effects.push(OrderEffect::Deploy { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::Deploy { unit: id });
         self.order_bank
             .effects
             .push(OrderEffect::HarvestStop { unit: id });
@@ -1055,7 +1132,9 @@ impl Battle {
             if !self.order_ground_one(id, x, y) {
                 return false;
             }
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
             return true;
         }
         let Some(target) = focus.unit() else {
@@ -1069,13 +1148,17 @@ impl Battle {
         }
         // A queued target may have left the installed gun's reach.
         if self.has_berth_tracks()
-            && !self.index_of(id).is_some_and(|ui| self.berth_allows_attack(ui, ti))
+            && !self
+                .index_of(id)
+                .is_some_and(|ui| self.berth_allows_attack(ui, ti))
         {
             return false;
         }
         if !force {
             // Ordinary attack: must be hostile under overlay-aware check.
-            let Some(ui) = self.index_of(id) else { return false };
+            let Some(ui) = self.index_of(id) else {
+                return false;
+            };
             if !self.hostile_contact(ui, ti) {
                 return false;
             }
@@ -1083,7 +1166,9 @@ impl Battle {
         } else {
             self.force_attack_one(id, target);
         }
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         true
     }
 
@@ -1122,13 +1207,17 @@ impl Battle {
             return self.exec_attack(id, OrderFocus::Unit { id: target }, false);
         }
         self.attack_move(&[id], x, y);
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         true
     }
 
     fn exec_guard(&mut self, id: u32) -> bool {
         self.guard(&[id]);
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         true
     }
 
@@ -1168,13 +1257,13 @@ impl Battle {
                 );
             }
         }
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         // Harvester area-guard: resume gather after hold (match binds effect).
-        self.order_bank.effects.push(OrderEffect::GatherAt {
-            unit: id,
-            x,
-            y,
-        });
+        self.order_bank
+            .effects
+            .push(OrderEffect::GatherAt { unit: id, x, y });
         true
     }
 
@@ -1184,7 +1273,9 @@ impl Battle {
         };
         let ok = self.capture(id, target);
         if ok {
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
         }
         ok
     }
@@ -1195,11 +1286,15 @@ impl Battle {
         };
         // Engineer repair first; spy infiltrate when repair is rejected.
         if self.repair_building(id, target) {
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
             return true;
         }
         if self.infiltrate(id, target) {
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
             return true;
         }
         false
@@ -1211,7 +1306,9 @@ impl Battle {
         };
         let ok = self.garrison(&[id], target);
         if ok {
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
         }
         ok
     }
@@ -1243,7 +1340,9 @@ impl Battle {
             unit: id,
             carrier: target,
         });
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         true
     }
 
@@ -1267,14 +1366,18 @@ impl Battle {
             if !self.enter(&[id], dock, super::BuildingUse::Service) {
                 return false;
             }
-            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
             return true;
         }
         // The economy reserves a refinery berth, not the building origin.
         // Finish the current drive segment before recalling or rerouting.
         if self.index_of(id).is_some_and(|i| self.agents[i].worker) {
             self.stop(&[id]);
-            self.order_bank.effects.push(OrderEffect::RearmDock { unit: id, dock });
+            self.order_bank
+                .effects
+                .push(OrderEffect::RearmDock { unit: id, dock });
             return true;
         }
         // Sortie craft: dock_sorties; ground units: move to dock cell.
@@ -1286,11 +1389,12 @@ impl Battle {
                 }
             }
         }
-        self.order_bank.effects.push(OrderEffect::RearmDock {
-            unit: id,
-            dock,
-        });
-        self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+        self.order_bank
+            .effects
+            .push(OrderEffect::RearmDock { unit: id, dock });
+        self.order_bank
+            .effects
+            .push(OrderEffect::HarvestStop { unit: id });
         true
     }
 
@@ -1302,19 +1406,21 @@ impl Battle {
             return false;
         }
         self.pin_resource_target(id, x, y);
-        self.order_bank.effects.push(OrderEffect::GatherAt {
-            unit: id,
-            x,
-            y,
-        });
+        self.order_bank
+            .effects
+            .push(OrderEffect::GatherAt { unit: id, x, y });
         true
     }
 
     fn exec_stop(&mut self, id: u32) -> bool {
-        let divert = self.index_of(id).and_then(|i| self.takeoff_stop_destination(i));
+        let divert = self
+            .index_of(id)
+            .and_then(|i| self.takeoff_stop_destination(i));
         self.cancel_unit_orders(&[id]);
         self.stop(&[id]);
-        if let Some(order) = divert && let Some(i) = self.index_of(id) {
+        if let Some(order) = divert
+            && let Some(i) = self.index_of(id)
+        {
             self.agents[i].order = order;
         }
         self.order_bank
@@ -1340,7 +1446,9 @@ impl Battle {
             return false;
         }
         if self.living_player(id) {
-            self.order_bank.cheer_ready_at = self.tick.saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
+            self.order_bank.cheer_ready_at = self
+                .tick
+                .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
         }
         true
     }
@@ -1357,9 +1465,12 @@ impl Battle {
     fn player_recipient(&self, id: u32, during_descent: bool) -> bool {
         match self.index_of(id) {
             Some(i) => {
-                self.player_controls_at(i) && self.agents[i].motion.bridge_fall == 0
+                self.player_controls_at(i)
+                    && self.agents[i].motion.bridge_fall == 0
                     && (during_descent || !self.parachuting_at(i))
-                    && !self.offline_at(i) && !self.grip_blocks_action(i) && !self.carried_by_magnet(id)
+                    && !self.offline_at(i)
+                    && !self.grip_blocks_action(i)
+                    && !self.carried_by_magnet(id)
             }
             None => false,
         }
@@ -1369,9 +1480,13 @@ impl Battle {
     /// The caller returns the cleared buffer to the order bank.
     pub(super) fn take_active_visits(&mut self) -> Vec<(u64, u32)> {
         let mut active = core::mem::take(&mut self.order_bank.visit_order);
-        active.extend(self.units.iter().zip(&self.agents)
-            .filter(|(u, _)| u.hp > 0)
-            .map(|(u, a)| (a.activation, u.id)));
+        active.extend(
+            self.units
+                .iter()
+                .zip(&self.agents)
+                .filter(|(u, _)| u.hp > 0)
+                .map(|(u, a)| (a.activation, u.id)),
+        );
         active.sort_unstable();
         active
     }
@@ -1402,11 +1517,16 @@ impl Battle {
     pub fn worker_move_active(&self, id: u32, finishing: bool) -> bool {
         self.index_of(id).is_some_and(|i| {
             let a = &self.agents[i];
-            a.worker && self.units[i].hp > 0 && !a.sleeping && !a.hunting
+            a.worker
+                && self.units[i].hp > 0
+                && !a.sleeping
+                && !a.hunting
                 && matches!(a.maneuver, Maneuver::None)
                 && (matches!(a.order, Order::Move { .. })
-                    || (finishing && matches!(a.order, Order::Idle)
-                        && a.move_cooldown > 0 && a.motion.stride != 0))
+                    || (finishing
+                        && matches!(a.order, Order::Idle)
+                        && a.move_cooldown > 0
+                        && a.motion.stride != 0))
         })
     }
 
@@ -1445,14 +1565,18 @@ pub fn resolve_order_kind(
     can_occupy: bool,
     can_dock: bool,
 ) -> OrderKind {
-    if kind_fits(primary, unit, focus, engineer, harvester, armed, can_occupy, can_dock) {
+    if kind_fits(
+        primary, unit, focus, engineer, harvester, armed, can_occupy, can_dock,
+    ) {
         return primary;
     }
     for &kind in OrderKind::fallback_priority() {
         if kind == OrderKind::RepeatCapture {
             continue;
         }
-        if kind_fits(kind, unit, focus, engineer, harvester, armed, can_occupy, can_dock) {
+        if kind_fits(
+            kind, unit, focus, engineer, harvester, armed, can_occupy, can_dock,
+        ) {
             return kind;
         }
     }
@@ -1483,9 +1607,7 @@ fn kind_fits(
             focus.cell().is_some() && unit.kind != KIND_BASE
         }
         OrderKind::ForceAttack => armed && (focus.unit().is_some() || focus.cell().is_some()),
-        OrderKind::Attack | OrderKind::PlaceBomb => {
-            armed && focus.unit().is_some()
-        }
+        OrderKind::Attack | OrderKind::PlaceBomb => armed && focus.unit().is_some(),
         OrderKind::Guard | OrderKind::Scatter => unit.kind != KIND_BASE,
         // Stop is valid for techno (units and buildings — buildings reset rally).
         OrderKind::Stop => true,
@@ -1563,13 +1685,24 @@ mod tests {
     fn occupancy_and_orders_cross_the_sixteen_bit_boundary() {
         let count = 65_537u32;
         let ids: Vec<u32> = (1..=count).collect();
-        let mut units: Vec<_> = ids.iter().map(|&id| Unit {
-            id, side: SIDE_PLAYER, kind: KIND_TANK, hp: default_hp(KIND_TANK),
-            x: ((id - 1) % 512) as i32, y: ((id - 1) / 512) as i32,
-        }).collect();
+        let mut units: Vec<_> = ids
+            .iter()
+            .map(|&id| Unit {
+                id,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK,
+                hp: default_hp(KIND_TANK),
+                x: ((id - 1) % 512) as i32,
+                y: ((id - 1) / 512) as i32,
+            })
+            .collect();
         units.push(Unit {
-            id: count + 1, side: SIDE_ENEMY, kind: KIND_TANK,
-            x: 511, y: 319, hp: default_hp(KIND_TANK),
+            id: count + 1,
+            side: SIDE_ENEMY,
+            kind: KIND_TANK,
+            x: 511,
+            y: 319,
+            hp: default_hp(KIND_TANK),
         });
         let mut b = Battle::new(512, 320, units, vec![false; 512 * 320]);
         assert_eq!(b.order_move(&ids, 255, 229, false), count);
@@ -1601,7 +1734,10 @@ mod tests {
             assert_eq!(cells.len(), count as usize);
             assert_eq!(b.order_attack(&ids, count + 1, false), count);
             for id in 1..=count {
-                assert_eq!(b.agents[b.index_of(id).unwrap()].order, Order::Attack { target: count + 1 });
+                assert_eq!(
+                    b.agents[b.index_of(id).unwrap()].order,
+                    Order::Attack { target: count + 1 }
+                );
             }
             assert_eq!(b.order_stop(&ids), count);
             assert!((1..=count).all(|id| b.order_is_idle(id)));
@@ -1746,7 +1882,10 @@ mod tests {
         b.set_cheer_cooldown(42);
         assert_eq!(b.order_cheer(&ids), 182);
         assert_eq!(b.order_bank.cheer_ready_at, b.tick + 42);
-        assert_eq!(b.order_effects().last(), Some(&OrderEffect::Cheer { unit: 182 }));
+        assert_eq!(
+            b.order_effects().last(),
+            Some(&OrderEffect::Cheer { unit: 182 })
+        );
         assert_eq!(b.order_cheer(&ids), 0);
         ids.push(183);
         assert_eq!(b.order_cheer(&ids), 183);

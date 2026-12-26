@@ -64,9 +64,15 @@ fn offset(spot: u8) -> (f64, f64) {
 impl Art {
     pub(in crate::art) fn bind_parachute(&mut self, section: &str) {
         let fx = &mut self.effects.airborne;
-        fx.canopy_name = self.rules.get(section, "Parachute")
+        fx.canopy_name = self
+            .rules
+            .get(section, "Parachute")
             .map(str::trim)
-            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("<none>") && !name.eq_ignore_ascii_case("none"))
+            .filter(|name| {
+                !name.is_empty()
+                    && !name.eq_ignore_ascii_case("<none>")
+                    && !name.eq_ignore_ascii_case("none")
+            })
             .map(str::to_owned);
         fx.canopies.clear();
     }
@@ -182,7 +188,10 @@ impl Art {
         let pose = SpritePose {
             kind: d.kind,
             owner: self.owner_for_slot(d.side, d.house),
-            facing: d.chassis_yaw32.map(crate::motion::map_facing_from_yaw32).unwrap_or_default(),
+            facing: d
+                .chassis_yaw32
+                .map(crate::motion::map_facing_from_yaw32)
+                .unwrap_or_default(),
             frame: 0,
             chassis_yaw32: d.chassis_yaw32,
             turret_yaw32: d.turret_yaw32,
@@ -192,7 +201,9 @@ impl Art {
             stance: None,
             idle: None,
         };
-        if let Some((image, ox, oy)) = self.flight_sprite(lib, &d.type_id, d.id, now, pose, None, shadow) {
+        if let Some((image, ox, oy)) =
+            self.flight_sprite(lib, &d.type_id, d.id, now, pose, None, shadow)
+        {
             c.blit(image, x + ox, y + oy);
         }
     }
@@ -212,8 +223,16 @@ impl Art {
                 continue;
             }
             if d.kind != KIND_INFANTRY {
-                let ((x, y), _) = crate::motion::infantry_projection(land, (d.x, d.y), 0., offset(d.spot), 0);
-                self.paint_dropped_vehicle(c, lib, d, now, (556 + x - cam.0, 480 + y - cam.1), true);
+                let ((x, y), _) =
+                    crate::motion::infantry_projection(land, (d.x, d.y), 0., offset(d.spot), 0);
+                self.paint_dropped_vehicle(
+                    c,
+                    lib,
+                    d,
+                    now,
+                    (556 + x - cam.0, 480 + y - cam.1),
+                    true,
+                );
                 continue;
             }
             let tid = d.type_id.as_str();
@@ -265,12 +284,13 @@ impl Art {
             let team = self.owner_for_slot(d.side, d.house).paint(self).0;
             self.warm_canopy(lib, team);
             let infantry = d.kind == KIND_INFANTRY;
-            if infantry && !self
-                .effects
-                .airborne
-                .passengers
-                .get(&team)
-                .is_some_and(|p| p.contains_key(d.type_id.as_str()))
+            if infantry
+                && !self
+                    .effects
+                    .airborne
+                    .passengers
+                    .get(&team)
+                    .is_some_and(|p| p.contains_key(d.type_id.as_str()))
             {
                 let body = self.passenger(lib, team, &d.type_id);
                 self.effects
@@ -330,7 +350,9 @@ mod tests {
         assert_eq!(art.effects.airborne.canopy_name.as_deref(), Some("A"));
         art.bind_parachute(YURI.module.parachute_section);
         assert_eq!(art.effects.airborne.canopy_name.as_deref(), Some("B"));
-        art.rules.merge(&Ini::parse(b"[AudioVisual]\nparachute=Map\n[General]\nParachute=<none>\n").unwrap());
+        art.rules.merge(
+            &Ini::parse(b"[AudioVisual]\nparachute=Map\n[General]\nParachute=<none>\n").unwrap(),
+        );
         art.bind_parachute(RA2.module.parachute_section);
         assert_eq!(art.effects.airborne.canopy_name.as_deref(), Some("Map"));
         art.bind_parachute(YURI.module.parachute_section);

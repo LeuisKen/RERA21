@@ -50,7 +50,11 @@ pub enum Mode {
     Place(String),
     /// Independent support targeting; holds `SupportView.key` as-is (set once on arm).
     Support(String),
-    ChronoTarget { key: String, source: [i32; 2], tick: u32 },
+    ChronoTarget {
+        key: String,
+        source: [i32; 2],
+        tick: u32,
+    },
     AttackMove,
 }
 
@@ -72,7 +76,9 @@ impl FieldPress {
     fn is_drag(&self, x: i32, y: i32) -> bool {
         let dx = x.abs_diff(self.origin.0);
         let dy = y.abs_diff(self.origin.1);
-        self.dragging || dx >= DRAG_PX as u32 || dy >= DRAG_PX as u32
+        self.dragging
+            || dx >= DRAG_PX as u32
+            || dy >= DRAG_PX as u32
             || dx * dx + dy * dy >= (DRAG_PX * DRAG_PX) as u32
     }
 }
@@ -103,8 +109,12 @@ impl TargetAction {
             Self::Command(Request::PlantCharge { .. }) => Icon::Dynamite,
             Self::Command(Request::DisarmCharge { .. }) => Icon::Disarm,
             Self::Sabotage | Self::Command(Request::Demolish { .. }) => Icon::Demolish,
-            Self::Command(Request::EngineerRepair { .. } | Request::RepairTarget { .. }) => Icon::EngineerRepair,
-            Self::Command(Request::Unload { .. } | Request::Deploy { .. } | Request::SetPrimary { .. }) => Icon::Deploy,
+            Self::Command(Request::EngineerRepair { .. } | Request::RepairTarget { .. }) => {
+                Icon::EngineerRepair
+            }
+            Self::Command(
+                Request::Unload { .. } | Request::Deploy { .. } | Request::SetPrimary { .. },
+            ) => Icon::Deploy,
             Self::Boarding | Self::Garrison | Self::Command(_) => Icon::Enter,
             Self::Group(icon) | Self::Blocked(icon) => *icon,
             Self::Select | Self::Inspect => Icon::Select,
@@ -153,12 +163,19 @@ impl PointerOverride {
     }
 
     fn request(self, selected: &[u32]) -> Option<Request> {
-        if matches!(self, Self::Blocked | Self::NoEnter | Self::NoAction) { return None; }
+        if matches!(self, Self::Blocked | Self::NoEnter | Self::NoAction) {
+            return None;
+        }
         let ids = selected.to_vec();
         Some(match self {
             Self::Fire(target, _) => Request::ForceAttack { ids, target },
             Self::Ground(x, y, _) => Request::AttackGround { ids, x, y },
-            Self::Terrain(x, y, _) => Request::AttackTerrain { ids, x, y, force: true },
+            Self::Terrain(x, y, _) => Request::AttackTerrain {
+                ids,
+                x,
+                y,
+                force: true,
+            },
             Self::Advance(x, y) => Request::AttackMove { ids, x, y },
             Self::Move(x, y) | Self::Approach(x, y) => Request::Move { ids, x, y },
             Self::Gather(x, y) => Request::Gather { ids, x, y },
@@ -265,7 +282,9 @@ impl Input {
         }
         press.dragging = press.is_drag(x, y);
         let (end_x, end_y) = crate::game::field_endpoint((x, y));
-        self.drag = press.dragging.then_some((press.origin.0, press.origin.1, end_x, end_y));
+        self.drag = press
+            .dragging
+            .then_some((press.origin.0, press.origin.1, end_x, end_y));
     }
 
     /// Right-button: exit place/repair/sell/support/attack-move, else clear selection.
@@ -331,7 +350,19 @@ impl Input {
         poses: &[Pose],
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
-        self.finish(x, y, shift, ctrl, state, poses, cell.map(|xy| SurfaceCell { xy, lift: 0 }), None, None, None, None)
+        self.finish(
+            x,
+            y,
+            shift,
+            ctrl,
+            state,
+            poses,
+            cell.map(|xy| SurfaceCell { xy, lift: 0 }),
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Test helper: optional session size + explicit feet predicate (no Terrain load).
@@ -439,7 +470,9 @@ impl Input {
             Mode::ChronoTarget { key, source, .. } => {
                 let (x, y) = cell?;
                 return Some(Request::ChronoShift {
-                    key: key.clone(), source: *source, target: [x, y],
+                    key: key.clone(),
+                    source: *source,
+                    target: [x, y],
                 });
             }
             Mode::Support(key) => {
@@ -452,7 +485,8 @@ impl Input {
             }
             Mode::Repair => {
                 if let Some(u) = pick().filter(|u| {
-                    u.side == SIDE_PLAYER && u.kind == KIND_BASE
+                    u.side == SIDE_PLAYER
+                        && u.kind == KIND_BASE
                         && session.is_none_or(|s| s.can_repair_structure(u.id))
                 }) {
                     return Some(Request::Repair { id: u.id });
@@ -482,9 +516,11 @@ impl Input {
         // The band can end on a visible hull without crossing its center.
         // A click-only vehicle consumes that release just like its anchor.
         // Building decks and empty terrain keep their normal release action.
-        if drag.is_some() && target.is_some_and(|u| {
-            u.kind == KIND_VEHICLE && world.marquee_candidate(u) == Some(false)
-        }) {
+        if drag.is_some()
+            && target.is_some_and(|u| {
+                u.kind == KIND_VEHICLE && world.marquee_candidate(u) == Some(false)
+            })
+        {
             self.selected.clear();
             self.returning.clear();
             self.last_select = None;
@@ -593,27 +629,45 @@ impl Input {
     }
 
     pub(crate) fn command(&mut self, cmd: Command, state: &BattleResponse) -> Option<Request> {
-        let BattleResponse::State {units, cargo, deployed, ..} = state else {return None};
+        let BattleResponse::State {
+            units,
+            cargo,
+            deployed,
+            ..
+        } = state
+        else {
+            return None;
+        };
         self.prune_selection(units, cargo.as_deref());
         match cmd {
             Command::Team(op, slot) => {
-                let i=usize::from(slot);
+                let i = usize::from(slot);
                 match op {
                     Team::Create => self.assign_group(i),
                     Team::Select | Team::Center | Team::Add => {
-                        self.mode=Mode::Normal;
-                        self.inspected=None;
+                        self.mode = Mode::Normal;
+                        self.inspected = None;
                         self.recall_group(i, op == Team::Add, units);
                     }
                 }
                 None
             }
-            Command::StopObject if !self.selected.is_empty() => Some(Request::Stop { ids:self.selected.clone() }),
-            Command::GuardObject if !self.selected.is_empty() => Some(Request::Guard { ids:self.selected.clone() }),
-            Command::ScatterObject if !self.selected.is_empty() => Some(Request::Scatter { ids:self.selected.clone() }),
-            Command::DeployObject => self.issue_deploy_or_unload(units, cargo.as_deref(), deployed.as_deref()),
+            Command::StopObject if !self.selected.is_empty() => Some(Request::Stop {
+                ids: self.selected.clone(),
+            }),
+            Command::GuardObject if !self.selected.is_empty() => Some(Request::Guard {
+                ids: self.selected.clone(),
+            }),
+            Command::ScatterObject if !self.selected.is_empty() => Some(Request::Scatter {
+                ids: self.selected.clone(),
+            }),
+            Command::DeployObject => {
+                self.issue_deploy_or_unload(units, cargo.as_deref(), deployed.as_deref())
+            }
             Command::AttackMove => {
-                if self.selection_has_mobile(units) {self.mode=Mode::AttackMove;}
+                if self.selection_has_mobile(units) {
+                    self.mode = Mode::AttackMove;
+                }
                 None
             }
             _ => None,
@@ -621,7 +675,10 @@ impl Input {
     }
 
     pub(crate) fn target_action(
-        &self, t: &UnitDto, session: &BattleSession, cargo: Option<&[CargoDto]>,
+        &self,
+        t: &UnitDto,
+        session: &BattleSession,
+        cargo: Option<&[CargoDto]>,
     ) -> TargetAction {
         let ids = self.selected.as_slice();
         let civilian = t.side == SIDE_NEUTRAL;
@@ -659,7 +716,8 @@ impl Input {
             }
             // An engineer can see the bomb attached to himself but cannot
             // issue a shot at his own body.
-            if ids == [t.id] && session.is_player_engineer(t.id)
+            if ids == [t.id]
+                && session.is_player_engineer(t.id)
                 && session.charge_ticks(t.id).is_some()
             {
                 return TargetAction::Blocked(crate::cursor::Icon::Disarm);
@@ -682,8 +740,12 @@ impl Input {
             if civilian {
                 use rera21_match::battle::MemberAction;
                 match session.group_pointer(ids, t.id) {
-                    Some(MemberAction::Sabotage) => return TargetAction::Group(crate::cursor::Icon::Demolish),
-                    Some(MemberAction::Fire) => return TargetAction::Group(crate::cursor::Icon::Attack),
+                    Some(MemberAction::Sabotage) => {
+                        return TargetAction::Group(crate::cursor::Icon::Demolish);
+                    }
+                    Some(MemberAction::Fire) => {
+                        return TargetAction::Group(crate::cursor::Icon::Attack);
+                    }
                     Some(MemberAction::Approach | MemberAction::NoFire) => {
                         return TargetAction::Group(crate::cursor::Icon::Blocked);
                     }
@@ -691,7 +753,9 @@ impl Input {
                 }
             }
             if ids == [t.id] {
-                if t.kind == KIND_BASE && let Some(promote) = session.primary_action(t.id) {
+                if t.kind == KIND_BASE
+                    && let Some(promote) = session.primary_action(t.id)
+                {
                     return if promote {
                         TargetAction::Command(Request::SetPrimary { id: t.id })
                     } else {
@@ -729,15 +793,20 @@ impl Input {
                 }
                 return TargetAction::Attack;
             }
-            if let [id] = ids && self.is_hostile(t.side) && session.in_tank_berth(*id) {
+            if let [id] = ids
+                && self.is_hostile(t.side)
+                && session.in_tank_berth(*id)
+            {
                 return TargetAction::Blocked(crate::cursor::Icon::Arrow);
             }
             if self.is_hostile(t.side) && session.repair_only_selection(ids) {
                 return TargetAction::Blocked(crate::cursor::Icon::Blocked);
             }
             if let [id] = ids {
-                if t.kind != KIND_BASE && self.is_hostile(t.side)
-                    && session.group_pointer(ids, t.id) == Some(rera21_match::battle::MemberAction::NoFire)
+                if t.kind != KIND_BASE
+                    && self.is_hostile(t.side)
+                    && session.group_pointer(ids, t.id)
+                        == Some(rera21_match::battle::MemberAction::NoFire)
                 {
                     return TargetAction::Group(crate::cursor::Icon::Blocked);
                 }
@@ -779,7 +848,11 @@ impl Input {
     }
 
     pub(crate) fn scenery_action(
-        &self, session: &BattleSession, x: i32, y: i32, force: bool,
+        &self,
+        session: &BattleSession,
+        x: i32,
+        y: i32,
+        force: bool,
     ) -> Option<PointerOverride> {
         use rera21_match::battle::SceneryAction;
         Some(match session.scenery_action(&self.selected, x, y, force)? {
@@ -790,12 +863,17 @@ impl Input {
     }
 
     pub(crate) fn pointer_override(
-        &self, target: Option<&UnitDto>, session: &BattleSession, units: &[UnitDto],
+        &self,
+        target: Option<&UnitDto>,
+        session: &BattleSession,
+        units: &[UnitDto],
         cell: Option<(i32, i32)>,
     ) -> Option<PointerOverride> {
         use PointerOverride::*;
         let ids = &self.selected;
-        if ids.is_empty() { return None; }
+        if ids.is_empty() {
+            return None;
+        }
         let PointerModifiers { shift, ctrl, alt } = self.modifiers;
         if ctrl && !shift {
             if let Some(t) = target {
@@ -809,14 +887,22 @@ impl Input {
                 }
                 // A parked gun cannot drive to close the gap. An own object
                 // outside its reach still takes the ordinary selection path.
-                if let [id] = ids.as_slice() && session.in_tank_berth(*id) {
+                if let [id] = ids.as_slice()
+                    && session.in_tank_berth(*id)
+                {
                     return (!t.player_commands()).then_some(NoAction);
                 }
                 return Some(Blocked);
             }
-            let Some((x, y)) = cell else { return Some(Blocked) };
+            let Some((x, y)) = cell else {
+                return Some(Blocked);
+            };
             if session.can_attack_terrain(ids, x, y, true) {
-                return Some(Terrain(x, y, session.ground_attack_reach(ids, x, y).unwrap_or(false)));
+                return Some(Terrain(
+                    x,
+                    y,
+                    session.ground_attack_reach(ids, x, y).unwrap_or(false),
+                ));
             }
             if let Some(action) = self.scenery_action(session, x, y, true) {
                 return Some(action);
@@ -828,11 +914,15 @@ impl Input {
                 None => Blocked,
             });
         }
-        if let [id] = ids.as_slice() && session.in_tank_berth(*id) {
+        if let [id] = ids.as_slice()
+            && session.in_tank_berth(*id)
+        {
             return Some(Blocked);
         }
         if alt && !ctrl {
-            if !self.selection_has_mobile(units) { return Some(Blocked); }
+            if !self.selection_has_mobile(units) {
+                return Some(Blocked);
+            }
             if let Some(t) = target {
                 return Some(if session.can_move_over(ids, t.id) {
                     Move(t.x, t.y)
@@ -847,7 +937,9 @@ impl Input {
         if ctrl && shift && target.is_none() {
             return Some(if self.selection_has_mobile(units) {
                 cell.map_or(Blocked, |(x, y)| Advance(x, y))
-            } else { Blocked });
+            } else {
+                Blocked
+            });
         }
         None
     }
@@ -861,7 +953,8 @@ impl Input {
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
         self.set_modifiers(shift, ctrl, self.modifiers.alt);
-        if self.has_pointer_override() && let Some(session) = world.session
+        if self.has_pointer_override()
+            && let Some(session) = world.session
             && let Some(action) = self.pointer_override(target, session, world.units, cell)
         {
             return action.request(&self.selected);
@@ -871,28 +964,44 @@ impl Input {
             && let (Some(session), Some((x, y))) = (world.session, cell)
             && session.can_attack_terrain(&self.selected, x, y, ctrl)
         {
-            return Some(Request::AttackTerrain { ids: self.selected.clone(), x, y, force: ctrl });
+            return Some(Request::AttackTerrain {
+                ids: self.selected.clone(),
+                x,
+                y,
+                force: ctrl,
+            });
         }
         if let Some(t) = target {
             if let Some(session) = world.session {
                 // A direct hostile hit still names the object. Only an area
                 // command should discard that identity in favor of a cell.
-                let directed = attack_move && !self.selected.is_empty()
-                    && (self.is_hostile(t.side) || t.side == SIDE_NEUTRAL
+                let directed = attack_move
+                    && !self.selected.is_empty()
+                    && (self.is_hostile(t.side)
+                        || t.side == SIDE_NEUTRAL
                         || (t.side == SIDE_PLAYER && t.kind == KIND_BASE));
                 if (!shift && !ctrl) || directed {
                     match self.target_action(t, session, world.cargo) {
                         TargetAction::Command(req) => return Some(req),
                         TargetAction::Rescue => return session.sonic_rescue(&self.selected, t.id),
-                        TargetAction::Group(_) => return Some(Request::GroupTarget {
-                            ids: self.selected.clone(), target: t.id,
-                        }),
-                        TargetAction::Attack | TargetAction::Sabotage => return Some(Request::Attack {
-                            ids: self.selected.clone(), target: t.id,
-                        }),
-                        TargetAction::Garrison => return Some(Request::Garrison {
-                            ids: self.selected.clone(), target: t.id,
-                        }),
+                        TargetAction::Group(_) => {
+                            return Some(Request::GroupTarget {
+                                ids: self.selected.clone(),
+                                target: t.id,
+                            });
+                        }
+                        TargetAction::Attack | TargetAction::Sabotage => {
+                            return Some(Request::Attack {
+                                ids: self.selected.clone(),
+                                target: t.id,
+                            });
+                        }
+                        TargetAction::Garrison => {
+                            return Some(Request::Garrison {
+                                ids: self.selected.clone(),
+                                target: t.id,
+                            });
+                        }
                         TargetAction::Boarding | TargetAction::Blocked(_) => return None,
                         TargetAction::Inspect => {
                             self.selected.clear();
@@ -901,7 +1010,9 @@ impl Input {
                             self.inspected = Some(t.id);
                             return None;
                         }
-                        TargetAction::Select => return self.click_select(t, false, world.cargo, world.deployed),
+                        TargetAction::Select => {
+                            return self.click_select(t, false, world.cargo, world.deployed);
+                        }
                         TargetAction::Ground | TargetAction::Beside => {
                             return self.ground_order(cell, false, world);
                         }
@@ -913,7 +1024,9 @@ impl Input {
                     return None;
                 }
                 if !shift && self.selected.contains(&t.id) {
-                    if let Some(req) = self.try_double_select_special(t, world.cargo, world.deployed) {
+                    if let Some(req) =
+                        self.try_double_select_special(t, world.cargo, world.deployed)
+                    {
                         return Some(req);
                     }
                     return self.ground_order(cell, attack_move, world);
@@ -924,7 +1037,8 @@ impl Input {
                 return None;
             }
             if !self.selected.is_empty() {
-                if world.session.is_none() && t.kind == KIND_BASE
+                if world.session.is_none()
+                    && t.kind == KIND_BASE
                     && (t.side == SIDE_NEUTRAL || self.is_hostile(t.side))
                 {
                     if let Some(id) = first_selected_engineer(&self.selected, world.units) {
@@ -932,7 +1046,10 @@ impl Input {
                     }
                 }
                 if self.is_hostile(t.side) {
-                    return Some(Request::Attack { ids: self.selected.clone(), target: t.id });
+                    return Some(Request::Attack {
+                        ids: self.selected.clone(),
+                        target: t.id,
+                    });
                 }
             }
         }
@@ -940,17 +1057,22 @@ impl Input {
             self.click_select_empty(shift);
             return None;
         }
-        if target.is_none() && !attack_move
+        if target.is_none()
+            && !attack_move
             && let (Some(session), Some((x, y))) = (world.session, cell)
             && let Some(action) = self.scenery_action(session, x, y, false)
         {
             let mut order = action.request(&self.selected)?;
             // One terrain weapon must not turn a mixed selection into forced fire.
-            if let Request::AttackGround { ids, .. } = &mut order && ids.len() > 1 {
-                ids.retain(|id| matches!(
-                    session.scenery_action(std::slice::from_ref(id), x, y, false),
-                    Some(rera21_match::battle::SceneryAction::Attack { .. })
-                ));
+            if let Request::AttackGround { ids, .. } = &mut order
+                && ids.len() > 1
+            {
+                ids.retain(|id| {
+                    matches!(
+                        session.scenery_action(std::slice::from_ref(id), x, y, false),
+                        Some(rera21_match::battle::SceneryAction::Attack { .. })
+                    )
+                });
             }
             return Some(order);
         }
@@ -1044,14 +1166,19 @@ impl Input {
         // The two snapshots are in id order. Walk them once even for a full-screen band.
         let mut poses = world.poses.iter().peekable();
         for unit in world.units {
-            if unit.hp <= 0 || unit.sortie || !feet_playable(unit, world)
-                || passengers.as_ref().is_some_and(|p| p.contains(&unit.id)) {
+            if unit.hp <= 0
+                || unit.sortie
+                || !feet_playable(unit, world)
+                || passengers.as_ref().is_some_and(|p| p.contains(&unit.id))
+            {
                 continue;
             }
             while poses.peek().is_some_and(|p| p.id < unit.id) {
                 poses.next();
             }
-            let Some(pose) = poses.peek().filter(|p| p.id == unit.id) else { continue };
+            let Some(pose) = poses.peek().filter(|p| p.id == unit.id) else {
+                continue;
+            };
             let building = unit.kind == KIND_BASE;
             let (x, y) = if building {
                 let (w, h) = foundation_size(unit, world.catalog, world.session);
@@ -1062,7 +1189,9 @@ impl Input {
             if !xs.contains(&x) || !ys.contains(&y) {
                 continue;
             }
-            let Some(selectable) = world.marquee_candidate(unit) else { continue };
+            let Some(selectable) = world.marquee_candidate(unit) else {
+                continue;
+            };
             if !caught {
                 caught = true;
                 self.last_select = None;
@@ -1073,8 +1202,10 @@ impl Input {
                     self.returning.clear();
                 }
             }
-            if selectable && unit.player_commands()
-                && !prior.as_ref().is_some_and(|s| s.contains(&unit.id)) {
+            if selectable
+                && unit.player_commands()
+                && !prior.as_ref().is_some_and(|s| s.contains(&unit.id))
+            {
                 self.selected.push(unit.id);
             }
         }
@@ -1090,15 +1221,20 @@ impl Input {
 
     /// Establish the leader and the next/previous-object traversal anchor
     /// without repeated front insertion or reordering the simulation roster.
-    pub(crate) fn order_selection(&mut self,units:&[UnitDto]) {
+    pub(crate) fn order_selection(&mut self, units: &[UnitDto]) {
         self.order_additions(units, 0);
     }
 
     fn prepends(&self, unit: &UnitDto) -> bool {
-        let Some(name) = unit.type_id.as_deref() else { return false };
-        self.front_types.binary_search_by(|key| {
-            key.bytes().cmp(name.bytes().map(|b| b.to_ascii_uppercase()))
-        }).is_ok()
+        let Some(name) = unit.type_id.as_deref() else {
+            return false;
+        };
+        self.front_types
+            .binary_search_by(|key| {
+                key.bytes()
+                    .cmp(name.bytes().map(|b| b.to_ascii_uppercase()))
+            })
+            .is_ok()
     }
 
     // Replay head and tail insertions in one pass. Shift keeps all previous
@@ -1127,19 +1263,33 @@ impl Input {
     }
 
     fn ground_order(
-        &self, cell: Option<(i32, i32)>, attack_move: bool, world: &WorldView<'_>,
+        &self,
+        cell: Option<(i32, i32)>,
+        attack_move: bool,
+        world: &WorldView<'_>,
     ) -> Option<Request> {
         let (x, y) = cell?;
-        if let Some(session) = world.session && let [id] = self.selected.as_slice()
+        if let Some(session) = world.session
+            && let [id] = self.selected.as_slice()
             && session.in_tank_berth(*id)
         {
             return None;
         }
-        if let Some(session) = world.session && !self.selection_has_mobile(world.units) {
-            let [id] = self.selected.as_slice() else { return None };
-            if attack_move { return None; }
+        if let Some(session) = world.session
+            && !self.selection_has_mobile(world.units)
+        {
+            let [id] = self.selected.as_slice() else {
+                return None;
+            };
+            if attack_move {
+                return None;
+            }
             session.building_ground(*id)?;
-            return Some(Request::Move { ids: vec![*id], x, y });
+            return Some(Request::Move {
+                ids: vec![*id],
+                x,
+                y,
+            });
         }
         let ids = self.selected.clone();
         Some(if attack_move {
@@ -1226,7 +1376,10 @@ impl Input {
     }
 
     pub(crate) fn sync_launch_selection(
-        &mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>, launched: impl Fn(u32) -> bool,
+        &mut self,
+        units: &[UnitDto],
+        cargo: Option<&[CargoDto]>,
+        launched: impl Fn(u32) -> bool,
     ) {
         if !self.returning.is_empty() {
             let start = self.selected.len();
@@ -1243,11 +1396,16 @@ impl Input {
     }
 
     fn filter_selection(
-        &mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>, launched: impl Fn(u32) -> bool,
+        &mut self,
+        units: &[UnitDto],
+        cargo: Option<&[CargoDto]>,
+        launched: impl Fn(u32) -> bool,
     ) {
         self.inspected = self.inspected.filter(|&id| {
-            self.selected.is_empty() && unit_by_sorted_id(units, id)
-                .is_some_and(|u| !u.player_commands() && u.hp > 0 && !unit_is_passenger(cargo, id))
+            self.selected.is_empty()
+                && unit_by_sorted_id(units, id).is_some_and(|u| {
+                    !u.player_commands() && u.hp > 0 && !unit_is_passenger(cargo, id)
+                })
         });
         if self.selected.is_empty() {
             return;
@@ -1282,41 +1440,57 @@ impl Input {
         }
     }
 
-    pub(crate) fn extend_by_type(&mut self,units:&[UnitDto],eligible:&[u32]){
-        let mut names=HashSet::new();
-        for &id in &self.selected{
-            if let Some(name)=unit_by_sorted_id(units,id).and_then(|u|u.type_id.as_deref()){
+    pub(crate) fn extend_by_type(&mut self, units: &[UnitDto], eligible: &[u32]) {
+        let mut names = HashSet::new();
+        for &id in &self.selected {
+            if let Some(name) = unit_by_sorted_id(units, id).and_then(|u| u.type_id.as_deref()) {
                 names.insert(name.trim());
             }
         }
-        if names.is_empty(){return;}
-        let mut seen:HashSet<_>=self.selected.iter().copied().collect();
-        for &id in eligible{
-            if seen.contains(&id){continue;}
-            if let Some(name)=unit_by_sorted_id(units,id).and_then(|u|u.type_id.as_deref())
-                && (names.contains(name)||names.iter().any(|s|s.eq_ignore_ascii_case(name))){
+        if names.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<_> = self.selected.iter().copied().collect();
+        for &id in eligible {
+            if seen.contains(&id) {
+                continue;
+            }
+            if let Some(name) = unit_by_sorted_id(units, id).and_then(|u| u.type_id.as_deref())
+                && (names.contains(name) || names.iter().any(|s| s.eq_ignore_ascii_case(name)))
+            {
                 seen.insert(id);
                 self.selected.push(id);
             }
         }
     }
 
-    pub(crate) fn group_button(&mut self,slot:u8,state:&BattleResponse)->Team{
-        if let BattleResponse::State{units,cargo,..}=state{
-            self.prune_selection(units,cargo.as_deref());
+    pub(crate) fn group_button(&mut self, slot: u8, state: &BattleResponse) -> Team {
+        if let BattleResponse::State { units, cargo, .. } = state {
+            self.prune_selection(units, cargo.as_deref());
         }
-        let group=&self.groups[slot as usize];
-        if group.is_empty(){return Team::Create;}
-        let selected:HashSet<_>=self.selected.iter().copied().collect();
-        if group.iter().all(|id|selected.contains(id)){Team::Center}else{Team::Select}
+        let group = &self.groups[slot as usize];
+        if group.is_empty() {
+            return Team::Create;
+        }
+        let selected: HashSet<_> = self.selected.iter().copied().collect();
+        if group.iter().all(|id| selected.contains(id)) {
+            Team::Center
+        } else {
+            Team::Select
+        }
     }
 
     fn assign_group(&mut self, slot: usize) {
-        if slot >= self.groups.len() {return;}
+        if slot >= self.groups.len() {
+            return;
+        }
         let taking: HashSet<_> = self.selected.iter().copied().collect();
-        for (index, group) in self.groups.iter_mut().enumerate(){
-            if index==slot { group.clone_from(&self.selected); }
-            else {group.retain(|id|!taking.contains(id));}
+        for (index, group) in self.groups.iter_mut().enumerate() {
+            if index == slot {
+                group.clone_from(&self.selected);
+            } else {
+                group.retain(|id| !taking.contains(id));
+            }
         }
     }
 
@@ -1333,26 +1507,27 @@ impl Input {
             self.selected.extend_from_slice(group);
         } else {
             let seen: HashSet<_> = self.selected.iter().copied().collect();
-            self.selected.extend(group.iter().filter(|id| !seen.contains(id)).copied());
+            self.selected
+                .extend(group.iter().filter(|id| !seen.contains(id)).copied());
         }
         self.selected[start..].sort_unstable();
         self.order_additions(units, start);
         self.last_select = self.selected.last().copied();
     }
 
-    pub(crate) fn replace_selection(&mut self, ids:impl IntoIterator<Item=u32>){
-        self.mode=Mode::Normal;
-        self.inspected=None;
+    pub(crate) fn replace_selection(&mut self, ids: impl IntoIterator<Item = u32>) {
+        self.mode = Mode::Normal;
+        self.inspected = None;
         self.selected.clear();
         self.returning.clear();
         self.selected.extend(ids);
-        self.last_select=self.selected.last().copied();
+        self.last_select = self.selected.last().copied();
     }
 
     /// True when selection includes at least one living own infantry / vehicle.
     fn selection_has_mobile(&self, units: &[UnitDto]) -> bool {
         self.selected.iter().any(|&id| {
-            unit_by_sorted_id(units,id).is_some_and(|u| {
+            unit_by_sorted_id(units, id).is_some_and(|u| {
                 u.player_commands()
                     && u.hp > 0
                     && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
@@ -1409,14 +1584,23 @@ impl<'a> WorldView<'a> {
         }
     }
 
-    fn pick(&self, x: i32, y: i32, rendered: Option<PaintedPick>, surface: Option<SurfaceCell>) -> Option<&'a UnitDto> {
+    fn pick(
+        &self,
+        x: i32,
+        y: i32,
+        rendered: Option<PaintedPick>,
+        surface: Option<SurfaceCell>,
+    ) -> Option<&'a UnitDto> {
         match rendered {
-            Some(PaintedPick(id)) => id
-                .and_then(|id| unit_by_sorted_id(self.units, id))
-                .filter(|u| {
-                    u.hp > 0 && !u.sortie && feet_playable(u, self)
-                        && !unit_is_passenger(self.cargo, u.id)
-                }),
+            Some(PaintedPick(id)) => {
+                id.and_then(|id| unit_by_sorted_id(self.units, id))
+                    .filter(|u| {
+                        u.hp > 0
+                            && !u.sortie
+                            && feet_playable(u, self)
+                            && !unit_is_passenger(self.cargo, u.id)
+                    })
+            }
             None => hit_unit(x, y, self, surface),
         }
     }
@@ -1433,7 +1617,14 @@ pub(crate) fn press_target(
     rendered: Option<PaintedPick>,
     camera: (i32, i32),
 ) -> Option<u32> {
-    let BattleResponse::State { units, cargo, deployed, catalog, .. } = state else {
+    let BattleResponse::State {
+        units,
+        cargo,
+        deployed,
+        catalog,
+        ..
+    } = state
+    else {
         return None;
     };
     let world = WorldView {
@@ -1453,7 +1644,9 @@ pub(crate) fn press_target(
     } else {
         None
     };
-    world.pick(point.0, point.1, rendered, surface).map(|u| u.id)
+    world
+        .pick(point.0, point.1, rendered, surface)
+        .map(|u| u.id)
 }
 
 /// Select / box / hostile pick: require map feet inside playable when land is bound.
@@ -1513,12 +1706,7 @@ pub(crate) fn body_hit(anchor: (i32, i32), px: i32, py: i32) -> Option<u32> {
 /// All body hits outrank all ground hits. The foot can be a long way
 /// from the opposite edge of its occupied cell, especially during a walk.
 #[cfg(test)]
-pub(crate) fn ground_hit(
-    pose: &Pose,
-    px: i32,
-    py: i32,
-    (w, h): (i32, i32),
-) -> Option<u32> {
+pub(crate) fn ground_hit(pose: &Pose, px: i32, py: i32, (w, h): (i32, i32)) -> Option<u32> {
     ground_hit_from(pose, (pose.x, pose.y), px, py, (w, h), None)
 }
 
@@ -1539,19 +1727,26 @@ pub(crate) fn ground_hit_from(
         return (point.lift == origin.lift
             && (0..w.max(1)).contains(&(point.xy.0 - origin.xy.0))
             && (0..h.max(1)).contains(&(point.xy.1 - origin.xy.1)))
-            .then_some(PICK_SCORE);
+        .then_some(PICK_SCORE);
     }
     footprint_hit(pose, px, py, w, h).then_some(PICK_SCORE)
 }
 
 /// Click between presentations. Rank the same displayed geometry as hover.
-fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>, surface: Option<SurfaceCell>) -> Option<&'a UnitDto> {
+fn hit_unit<'a>(
+    px: i32,
+    py: i32,
+    world: &WorldView<'a>,
+    surface: Option<SurfaceCell>,
+) -> Option<&'a UnitDto> {
     let mut best = None;
     for (idx, unit) in world.units.iter().enumerate() {
         if unit.hp <= 0 || unit.sortie || !feet_playable(unit, world) {
             continue;
         }
-        let Some(pose) = pose_by_id(world.poses, unit.id) else { continue };
+        let Some(pose) = pose_by_id(world.poses, unit.id) else {
+            continue;
+        };
         let size = match unit.kind {
             KIND_INFANTRY | KIND_VEHICLE => (1, 1),
             KIND_BASE => foundation_size(unit, world.catalog, world.session),
@@ -1560,8 +1755,11 @@ fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>, surface: Option<Surface
         let Some(score) = ground_hit_from(pose, (pose.x, pose.y), px, py, size, surface) else {
             continue;
         };
-        if score == PICK_SCORE && unit.kind == KIND_VEHICLE
-            && world.session.is_some_and(|s| s.vehicle_between_walls(unit.id))
+        if score == PICK_SCORE
+            && unit.kind == KIND_VEHICLE
+            && world
+                .session
+                .is_some_and(|s| s.vehicle_between_walls(unit.id))
         {
             continue;
         }
@@ -1832,25 +2030,51 @@ mod tests {
         let mut p = pose(1, 585, 434);
         p.cell_offset = (-20, 0);
         assert_eq!(ground_hit(&p, 605, 430, (1, 1)), None);
-        assert_eq!(ground_hit_from(&p, (592, 434), 605, 430, (1, 1), None), Some(177));
-        assert_eq!(ground_hit_from(&p, (592, 434), 565, 434, (1, 1), None), Some(PICK_SCORE));
-        assert_eq!(ground_hit_from(&p, (565, 434), 605, 430, (1, 1), None), None);
+        assert_eq!(
+            ground_hit_from(&p, (592, 434), 605, 430, (1, 1), None),
+            Some(177)
+        );
+        assert_eq!(
+            ground_hit_from(&p, (592, 434), 565, 434, (1, 1), None),
+            Some(PICK_SCORE)
+        );
+        assert_eq!(
+            ground_hit_from(&p, (565, 434), 605, 430, (1, 1), None),
+            None
+        );
     }
 
     #[test]
     fn captured_band_clips_to_the_field_and_cannot_fire_at_a_control() {
         let mut input = Input::default();
-        let st = state((1..=4).map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 2, 2)).collect());
-        let poses = [pose(1, 530, 440), pose(2, 1111, 927), pose(3, 1112, 600), pose(4, 510, 928)];
+        let st = state(
+            (1..=4)
+                .map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 2, 2))
+                .collect(),
+        );
+        let poses = [
+            pose(1, 530, 440),
+            pose(2, 1111, 927),
+            pose(3, 1112, 600),
+            pose(4, 510, 928),
+        ];
         input.down(400, 350);
         input.motion(1221, 950);
         assert_eq!(input.drag, Some((400, 350, 1111, 927)));
         assert_eq!(input.hover, (1221, 950));
-        assert!(input.up(1221, 950, false, false, &st, &poses, Some((4, 4))).is_none());
+        assert!(
+            input
+                .up(1221, 950, false, false, &st, &poses, Some((4, 4)))
+                .is_none()
+        );
         assert_eq!(input.selected, [1, 2]);
         input.down(404, 490);
         input.motion(1200, 512);
-        assert!(input.up(1200, 512, false, false, &st, &poses, Some((5, 5))).is_none());
+        assert!(
+            input
+                .up(1200, 512, false, false, &st, &poses, Some((5, 5)))
+                .is_none()
+        );
         assert_eq!(input.selected, [1, 2]);
         assert!(input.drag.is_none() && input.press.is_none());
     }
@@ -1864,13 +2088,21 @@ mod tests {
         input.motion(1220, 685);
         input.motion(638, 492);
         assert_eq!(input.drag, Some((400, 350, 638, 492)));
-        assert!(input.up(638, 492, false, false, &st, &poses, None).is_none());
+        assert!(
+            input
+                .up(638, 492, false, false, &st, &poses, None)
+                .is_none()
+        );
         assert_eq!(input.selected, [1]);
         input.mode = Mode::Place("B".to_string());
         input.down(400, 350);
         input.motion(1220, 685);
         assert!(input.drag.is_none());
-        assert!(input.up(1220, 685, false, false, &st, &poses, Some((1, 1))).is_none());
+        assert!(
+            input
+                .up(1220, 685, false, false, &st, &poses, Some((1, 1)))
+                .is_none()
+        );
         assert_eq!(input.mode, Mode::Place("B".to_string()));
     }
 
@@ -1889,7 +2121,11 @@ mod tests {
         for end in [310, 450] {
             input.down(300, 280);
             input.motion(end, 290);
-            assert!(input.up(end, 290, false, false, &st, &poses, None).is_none());
+            assert!(
+                input
+                    .up(end, 290, false, false, &st, &poses, None)
+                    .is_none()
+            );
             assert_eq!(input.selected, [1]);
         }
         input.down(186, 80);
@@ -1900,11 +2136,25 @@ mod tests {
 
     #[test]
     fn empty_bands_dispatch_at_release_even_after_long_flicks() {
-        let mut input = Input { selected: vec![1, 2], ..Default::default() };
-        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0)]);
+        let mut input = Input {
+            selected: vec![1, 2],
+            ..Default::default()
+        };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+        ]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        for (dx, dy) in [(-101,-4),(-57,8),(-133,4),(-120,-6),(0,16),(31,0),(25,10),(0,0)] {
+        for (dx, dy) in [
+            (-101, -4),
+            (-57, 8),
+            (-133, 4),
+            (-120, -6),
+            (0, 16),
+            (31, 0),
+            (25, 10),
+            (0, 0),
+        ] {
             input.down(800, 500);
             input.motion(620, 500);
             input.motion(800 + dx, 500 + dy);
@@ -1914,26 +2164,43 @@ mod tests {
             assert!(input.drag.is_none());
         }
         input.down(800, 500);
-        assert!(input.up(640, 500, true, false, &st, &poses, Some((5, 6))).is_none());
+        assert!(
+            input
+                .up(640, 500, true, false, &st, &poses, Some((5, 6)))
+                .is_none()
+        );
         assert_eq!(input.selected, [1, 2]);
     }
 
     #[test]
     fn band_latches_at_five_and_only_empty_bands_fall_through() {
-        let mut input = Input { selected: vec![1, 2], ..Default::default() };
-        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
-                            unit(3, SIDE_ENEMY, KIND_VEHICLE, 2, 0)]);
+        let mut input = Input {
+            selected: vec![1, 2],
+            ..Default::default()
+        };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+            unit(3, SIDE_ENEMY, KIND_VEHICLE, 2, 0),
+        ]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100), pose(3, 300, 100)];
         input.down(96, 100);
         input.motion(99, 104);
         assert!(input.drag.is_some());
         input.motion(100, 100);
         assert!(input.drag.is_some());
-        assert!(input.up(100, 100, false, false, &st, &poses, Some((7, 5))).is_none());
+        assert!(
+            input
+                .up(100, 100, false, false, &st, &poses, Some((7, 5)))
+                .is_none()
+        );
         assert_eq!(input.selected, [1]);
         input.down(320, 120);
-        assert!(input.up(300, 100, false, false, &st, &poses, Some((7, 5))).is_none());
+        assert!(
+            input
+                .up(300, 100, false, false, &st, &poses, Some((7, 5)))
+                .is_none()
+        );
         assert!(input.selected.is_empty());
     }
 
@@ -1942,11 +2209,26 @@ mod tests {
         let st = state(vec![unit(1, SIDE_PLAYER, KIND_BASE, 0, 0)]);
         let poses = [pose(1, 100, 100)];
         for mode in [Mode::Normal, Mode::Repair, Mode::Sell] {
-            let mut input = Input { mode, ..Default::default() };
+            let mut input = Input {
+                mode,
+                ..Default::default()
+            };
             input.down(100, 100);
             let req = input.finish(
-                100, 100, false, false, &st, &poses, Some(SurfaceCell { xy: (0, 0), lift: 0 }), None, None,
-                Some(PaintedPick(None)), None,
+                100,
+                100,
+                false,
+                false,
+                &st,
+                &poses,
+                Some(SurfaceCell {
+                    xy: (0, 0),
+                    lift: 0,
+                }),
+                None,
+                None,
+                Some(PaintedPick(None)),
+                None,
             );
             assert!(req.is_none() && input.selected.is_empty());
         }
@@ -1954,13 +2236,19 @@ mod tests {
 
     #[test]
     fn disarm_and_repair_have_distinct_cursors() {
-        let action = TargetAction::Command(Request::DisarmCharge { ids: vec![3], target: 5 });
+        let action = TargetAction::Command(Request::DisarmCharge {
+            ids: vec![3],
+            target: 5,
+        });
         assert_eq!(action.icon(), crate::cursor::Icon::Disarm);
     }
 
     #[test]
     fn restorative_order_uses_the_field_repair_cursor() {
-        let action = TargetAction::Command(Request::RepairTarget { ids: vec![3], target: 5 });
+        let action = TargetAction::Command(Request::RepairTarget {
+            ids: vec![3],
+            target: 5,
+        });
         assert_eq!(action.icon(), crate::cursor::Icon::EngineerRepair);
     }
 
@@ -1968,7 +2256,9 @@ mod tests {
     fn mobile_selection_uses_the_anchor_then_the_visible_cell_even_between_frames() {
         let session = BattleSession::new();
         let land = crate::terrain::test_terrain_with_map(
-            50, 50, [0, 0, 50, 50],
+            50,
+            50,
+            [0, 0, 50, 50],
             (35..=45)
                 .flat_map(|x| (35..=45).map(move |y| (x, y, 2, 0)))
                 .collect(),
@@ -1977,13 +2267,22 @@ mod tests {
         let state = state(vec![candidate]);
         let camera = land.world(40, 40);
         let mut p = pose(1, 556, 480);
-        p.surface = Some(SurfaceCell { xy: (40, 40), lift: 0 });
+        p.surface = Some(SurfaceCell {
+            xy: (40, 40),
+            lift: 0,
+        });
         for facing in [0, 3, 5, 7] {
             p.facing = facing;
             for (dx, dy, hit) in [
-                (20, -11, false), (23, -9, false), (26, -6, false),
-                (27, 1, true), (28, 1, false), (0, -19, true), (0, -20, false),
-                (29, 0, true), (30, 0, false),
+                (20, -11, false),
+                (23, -9, false),
+                (26, -6, false),
+                (27, 1, true),
+                (28, 1, false),
+                (0, -19, true),
+                (0, -20, false),
+                (29, 0, true),
+                (30, 0, false),
             ] {
                 let point = (p.x + dx, p.y + dy);
                 let (wx, wy) = crate::game::screen_to_world(camera, point.0, point.1);
@@ -1991,15 +2290,28 @@ mod tests {
                 let hover = ground_hit_from(&p, (p.x, p.y), point.0, point.1, (1, 1), surface);
                 assert_eq!(hover.is_some(), hit, "hover at {point:?}");
                 for sampled in [None, Some(PaintedPick(hover.map(|_| p.id)))] {
-                    let target = press_target(point, &state, &[p], &session, &land, sampled, camera);
+                    let target =
+                        press_target(point, &state, &[p], &session, &land, sampled, camera);
                     assert_eq!(target, hit.then_some(1), "press at {point:?}");
                     let mut input = Input::default();
                     input.down(point.0, point.1);
                     input.release(
-                        point.0, point.1, false, false, &state, &[p], surface,
-                        &session, &land, sampled,
+                        point.0,
+                        point.1,
+                        false,
+                        false,
+                        &state,
+                        &[p],
+                        surface,
+                        &session,
+                        &land,
+                        sampled,
                     );
-                    assert_eq!(input.selected.as_slice() == [1], hit, "release at {point:?}");
+                    assert_eq!(
+                        input.selected.as_slice() == [1],
+                        hit,
+                        "release at {point:?}"
+                    );
                 }
             }
         }
@@ -2009,18 +2321,41 @@ mod tests {
     fn pointer_region_combines_cell_and_origin_without_a_sprite_rectangle() {
         let p = pose(1, 100, 99);
         for (dx, dy, inside) in [
-            (27, 0, true), (28, 0, false), (0, -20, true), (0, -21, false),
-            (0, 18, true), (0, 19, false), (11, 11, true), (12, 10, false),
-            (12, -10, true), (20, 4, false), (20, -5, true),
+            (27, 0, true),
+            (28, 0, false),
+            (0, -20, true),
+            (0, -21, false),
+            (0, 18, true),
+            (0, 19, false),
+            (11, 11, true),
+            (12, 10, false),
+            (12, -10, true),
+            (20, 4, false),
+            (20, -5, true),
         ] {
-            assert_eq!(ground_hit(&p, 100 + dx, 100 + dy, (1, 1)).is_some(), inside, "{dx},{dy}");
+            assert_eq!(
+                ground_hit(&p, 100 + dx, 100 + dy, (1, 1)).is_some(),
+                inside,
+                "{dx},{dy}"
+            );
         }
         for (dx, dy, inside) in [
-            (57, 0, true), (58, 0, false), (0, -35, true), (0, -36, false),
-            (0, 28, true), (0, 29, false), (30, -16, true), (30, -17, false),
-            (10, -30, true), (10, -31, false),
+            (57, 0, true),
+            (58, 0, false),
+            (0, -35, true),
+            (0, -36, false),
+            (0, 28, true),
+            (0, 29, false),
+            (30, -16, true),
+            (30, -17, false),
+            (10, -30, true),
+            (10, -31, false),
         ] {
-            assert_eq!(ground_hit(&p, 100 + dx, 115 + dy, (2, 2)).is_some(), inside, "{dx},{dy}");
+            assert_eq!(
+                ground_hit(&p, 100 + dx, 115 + dy, (2, 2)).is_some(),
+                inside,
+                "{dx},{dy}"
+            );
         }
         assert!(ground_hit(&p, 190, 145, (4, 1)).is_some());
         assert!(ground_hit(&p, 10, 145, (4, 1)).is_none());
@@ -2044,21 +2379,37 @@ mod tests {
 
     #[test]
     fn click_score_and_special_action_are_decided_at_release() {
-        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                            unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0)]);
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0),
+        ]);
         let poses = [pose(1, 100, 100), pose(2, 200, 99)];
-        for (x, y, attack) in [(173,100,true),(172,100,false),(200,118,true),(200,119,false)] {
-            let mut input = Input { selected: vec![1], ..Default::default() };
+        for (x, y, attack) in [
+            (173, 100, true),
+            (172, 100, false),
+            (200, 118, true),
+            (200, 119, false),
+        ] {
+            let mut input = Input {
+                selected: vec![1],
+                ..Default::default()
+            };
             input.down(if x < 200 { 345 - x } else { x }, y);
             let req = input.up(x, y, false, false, &st, &poses, Some((5, 6)));
-            assert_eq!(matches!(req, Some(Request::Attack{target: 2, ..})), attack);
+            assert_eq!(
+                matches!(req, Some(Request::Attack { target: 2, .. })),
+                attack
+            );
         }
     }
 
     #[test]
     fn held_action_is_visual_only_and_release_picks_the_current_body() {
         use crate::cursor::Icon;
-        let mut input = Input { selected: vec![1], ..Default::default() };
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
         let st = state(vec![
             unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
             unit(2, SIDE_ENEMY, KIND_VEHICLE, 3, 2),
@@ -2081,7 +2432,10 @@ mod tests {
     #[test]
     fn marquee_and_interruption_release_the_icon_without_losing_inspection() {
         use crate::cursor::Icon;
-        let mut input = Input { inspected: Some(7), ..Default::default() };
+        let mut input = Input {
+            inspected: Some(7),
+            ..Default::default()
+        };
         input.begin_press(40, 40, Icon::Enter);
         input.motion(43, 44);
         input.motion(40, 40);
@@ -2161,7 +2515,11 @@ mod tests {
                 y: 8
             }) if ids == vec![1, 3]
         ));
-        assert_eq!(input.selected, vec![1, 3], "near-body must not collapse multi-select");
+        assert_eq!(
+            input.selected,
+            vec![1, 3],
+            "near-body must not collapse multi-select"
+        );
 
         // Off-map / no cell on selected body: keep selection, no request.
         input.down(210, 205);
@@ -2323,15 +2681,33 @@ mod tests {
         let enter = session.contextual_order(&[1], 2).unwrap();
         session.dispatch(enter);
         for _ in 0..160 {
-            st = session.dispatch(Request::Step { ticks: 1, selected: vec![] });
-            if session.in_tank_berth(1) { break; }
+            st = session.dispatch(Request::Step {
+                ticks: 1,
+                selected: vec![],
+            });
+            if session.in_tank_berth(1) {
+                break;
+            }
         }
         assert!(session.in_tank_berth(1));
-        let mut input = Input { selected: vec![1], ..Default::default() };
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
         let poses = [pose(1, 400, 400), pose(2, 400, 385)];
-        let release = |i: &mut Input, y| i.release_gated(
-            400, y, false, false, &st, &poses, Some((3, 3)), Some(&session), &|_, _| true,
-        );
+        let release = |i: &mut Input, y| {
+            i.release_gated(
+                400,
+                y,
+                false,
+                false,
+                &st,
+                &poses,
+                Some((3, 3)),
+                Some(&session),
+                &|_, _| true,
+            )
+        };
         input.down(354, 358);
         input.motion(400, 396);
         assert!(release(&mut input, 396).is_none());
@@ -2343,7 +2719,10 @@ mod tests {
         assert!(release(&mut input, 396).is_none());
         assert_eq!(input.selected, [1]);
         input.down(400, 396);
-        assert!(matches!(release(&mut input, 396), Some(Request::Deploy { id: 1 })));
+        assert!(matches!(
+            release(&mut input, 396),
+            Some(Request::Deploy { id: 1 })
+        ));
     }
 
     #[test]
@@ -2536,7 +2915,8 @@ mod tests {
             input.target_action(&units[0], &session, None),
             TargetAction::Command(Request::Deploy { id: 1 })
         ));
-        let order = input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session, &land);
+        let order =
+            input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session, &land);
         assert!(order.is_none(), "{order:?}");
     }
 
@@ -2889,7 +3269,10 @@ mod tests {
 
     #[test]
     fn launch_selection_restores_only_owned_returnees_unless_replaced() {
-        let mut input = Input { selected: vec![1, 2, 3], ..Default::default() };
+        let mut input = Input {
+            selected: vec![1, 2, 3],
+            ..Default::default()
+        };
         let mut units = [
             unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 2),
             unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
@@ -3066,7 +3449,10 @@ mod tests {
         assert!(input.command(Command::Team(Team::Select, 1), &st).is_none());
         assert_eq!(input.selected, vec![3]);
         assert_eq!(input.groups[1], vec![3]);
-        assert!(input.command(Command::StopObject, &st).is_some(), "prior hotkeys still work");
+        assert!(
+            input.command(Command::StopObject, &st).is_some(),
+            "prior hotkeys still work"
+        );
     }
 
     #[test]
@@ -3093,26 +3479,32 @@ mod tests {
                 used: 1,
             }]),
         );
-        let BattleResponse::State{units,cargo,..}=&st else{unreachable!()};
-        let eligible=crate::game::selection::eligible(units,cargo.as_deref()).map(|u|u.id).collect::<Vec<_>>();
-        assert_eq!(eligible,[1,2,3]);
-        input.extend_by_type(units,&eligible);
-        assert_eq!(input.selected,[1,2]);
+        let BattleResponse::State { units, cargo, .. } = &st else {
+            unreachable!()
+        };
+        let eligible = crate::game::selection::eligible(units, cargo.as_deref())
+            .map(|u| u.id)
+            .collect::<Vec<_>>();
+        assert_eq!(eligible, [1, 2, 3]);
+        input.extend_by_type(units, &eligible);
+        assert_eq!(input.selected, [1, 2]);
         input.selected.clear();
-        input.extend_by_type(units,&eligible);
+        input.extend_by_type(units, &eligible);
         assert!(input.selected.is_empty());
     }
 
     #[test]
     fn marquee_uses_inclusive_anchors_in_both_directions() {
         let mut input = Input::default();
-        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0)]);
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+        ]);
         let poses = [pose(1, 390, 345), pose(2, 390, 355)];
-        for (a,b) in [(345,355), (355,345)] {
+        for (a, b) in [(345, 355), (355, 345)] {
             input.down(390, a);
             input.up(390, b, false, false, &st, &poses, None);
-            assert_eq!(input.selected, [1,2]);
+            assert_eq!(input.selected, [1, 2]);
         }
         input.down(380, 320);
         input.up(390, 345, false, false, &st, &poses, None);
@@ -3377,13 +3769,24 @@ mod tests {
             Some(&session),
             &|_, _| true,
         );
-        assert!(input.selected.is_empty(), "roof overlap alone is not a band hit");
+        assert!(
+            input.selected.is_empty(),
+            "roof overlap alone is not a band hit"
+        );
 
         // An empty band ending on the deck falls through to the release click.
         input.down(430, 490);
         input.motion(450, 520);
         let _ = input.release_gated(
-            450, 520, false, false, &st, &poses, None, Some(&session), &|_, _| true,
+            450,
+            520,
+            false,
+            false,
+            &st,
+            &poses,
+            None,
+            Some(&session),
+            &|_, _| true,
         );
         assert_eq!(input.selected, [1]);
     }
@@ -3549,21 +3952,42 @@ mod tests {
 
     #[test]
     fn group_click_does_not_require_every_member_to_occupy() {
-        let (mut session, state) = neutral_shelter_with_health(rera21_match::battle::default_map_hp(KIND_BASE, 256));
-        let BattleResponse::State { units, .. } = &state else { unreachable!() };
+        let (mut session, state) =
+            neutral_shelter_with_health(rera21_match::battle::default_map_hp(KIND_BASE, 256));
+        let BattleResponse::State { units, .. } = &state else {
+            unreachable!()
+        };
         let shelter = units.iter().find(|u| u.id == 3).unwrap();
-        let mut input = Input { selected: vec![4], ..Input::default() };
+        let mut input = Input {
+            selected: vec![4],
+            ..Input::default()
+        };
         assert_eq!(shelter.max_hp, Some(shelter.hp));
-        assert_eq!(input.target_action(shelter, &session, None).icon(), crate::cursor::Icon::Repair(false));
+        assert_eq!(
+            input.target_action(shelter, &session, None).icon(),
+            crate::cursor::Icon::Repair(false)
+        );
         input.selected.push(1);
-        assert_eq!(input.target_action(shelter, &session, None).icon(), crate::cursor::Icon::Enter);
+        assert_eq!(
+            input.target_action(shelter, &session, None).icon(),
+            crate::cursor::Icon::Enter
+        );
         assert!(matches!(
-            session.dispatch(Request::GroupTarget { ids: vec![4, 1], target: 3 }),
+            session.dispatch(Request::GroupTarget {
+                ids: vec![4, 1],
+                target: 3
+            }),
             BattleResponse::State { .. }
         ));
-        assert!(matches!(session.player_order_target(1), Some(rera21_match::battle::OrderTarget::Approach { target: 3 })));
+        assert!(matches!(
+            session.player_order_target(1),
+            Some(rera21_match::battle::OrderTarget::Approach { target: 3 })
+        ));
         assert_eq!(session.player_order_target(4), None);
-        assert!(session.group_pointer(&[1, 2], 3).is_none(), "reject foreign members");
+        assert!(
+            session.group_pointer(&[1, 2], 3).is_none(),
+            "reject foreign members"
+        );
         assert!(session.group_pointer(&[1, 2], 0).is_none());
     }
 
@@ -3574,11 +3998,17 @@ mod tests {
         assert_eq!(session.group_pointer(&[4], 3), Some(MemberAction::Repair));
         assert_eq!(session.group_pointer(&[1], 3), Some(MemberAction::Occupy));
         assert!(matches!(
-            session.dispatch(Request::GroupTarget { ids: vec![1, 4], target: 3 }),
+            session.dispatch(Request::GroupTarget {
+                ids: vec![1, 4],
+                target: 3
+            }),
             BattleResponse::State { .. }
         ));
         for id in [1, 4] {
-            assert_eq!(session.player_order_target(id), Some(OrderTarget::Approach { target: 3 }));
+            assert_eq!(
+                session.player_order_target(id),
+                Some(OrderTarget::Approach { target: 3 })
+            );
         }
     }
 
@@ -3591,17 +4021,38 @@ mod tests {
                 let t = unit(3, side, kind, 4, 2);
                 let st = state(vec![t.clone()]);
                 let pos = [pose(3, 100, 100)];
-                assert_eq!(input.target_action(&t, &session, None).icon(), crate::cursor::Icon::Select);
+                assert_eq!(
+                    input.target_action(&t, &session, None).icon(),
+                    crate::cursor::Icon::Select
+                );
                 input.down(100, 100);
-                assert!(input.release_gated(100, 100, false, false, &st, &pos, None,
-                    Some(&session), &|_, _| true).is_none());
+                assert!(
+                    input
+                        .release_gated(
+                            100,
+                            100,
+                            false,
+                            false,
+                            &st,
+                            &pos,
+                            None,
+                            Some(&session),
+                            &|_, _| true
+                        )
+                        .is_none()
+                );
                 if side == SIDE_PLAYER {
                     assert_eq!(input.selected, [3]);
                     assert_eq!(input.inspected, None);
                 } else {
                     assert!(input.selected.is_empty());
                     assert_eq!(input.inspected, Some(3));
-                    for key in [Command::StopObject, Command::GuardObject, Command::DeployObject, Command::Team(Team::Create,1)] {
+                    for key in [
+                        Command::StopObject,
+                        Command::GuardObject,
+                        Command::DeployObject,
+                        Command::Team(Team::Create, 1),
+                    ] {
                         assert!(input.command(key, &st).is_none());
                     }
                     assert!(input.groups.iter().all(Vec::is_empty));
@@ -3617,7 +4068,10 @@ mod tests {
     #[test]
     fn mirage_or_empty_ground_preserves_inspection_until_a_new_selection() {
         let (session, _) = session_with_neutral_shelter();
-        let mut input = Input { inspected: Some(3), ..Default::default() };
+        let mut input = Input {
+            inspected: Some(3),
+            ..Default::default()
+        };
         let st = state(vec![
             unit(1, SIDE_PLAYER, KIND_VEHICLE, 1, 2),
             unit(3, SIDE_ENEMY, KIND_VEHICLE, 4, 2),
@@ -3625,10 +4079,21 @@ mod tests {
         let pos = [pose(1, 100, 100), pose(3, 300, 100)];
         for (x, y, expected) in [(200, 100, Some(3)), (100, 100, None)] {
             input.down(x, y);
-            assert!(input.release_gated(
-                x, y, false, false, &st, &pos, Some((2, 2)),
-                Some(&session), &|_, _| true,
-            ).is_none());
+            assert!(
+                input
+                    .release_gated(
+                        x,
+                        y,
+                        false,
+                        false,
+                        &st,
+                        &pos,
+                        Some((2, 2)),
+                        Some(&session),
+                        &|_, _| true,
+                    )
+                    .is_none()
+            );
             assert_eq!(input.inspected, expected);
         }
         assert_eq!(input.selected, [1]);
@@ -3681,40 +4146,95 @@ mod tests {
             selected: vec![1, 4],
             ..Default::default()
         };
-        let poses = [pose(1, 200, 200), pose(2, 450, 200), pose(3, 350, 100),
-                     pose(4, 100, 100), pose(5, 750, 500)];
+        let poses = [
+            pose(1, 200, 200),
+            pose(2, 450, 200),
+            pose(3, 350, 100),
+            pose(4, 100, 100),
+            pose(5, 750, 500),
+        ];
         input.down(450, 200);
-        let order = input.release_gated(
-            450, 200, false, false, &st, &poses, Some((6, 2)), Some(&session), &|_, _| true,
-        ).unwrap();
+        let order = input
+            .release_gated(
+                450,
+                200,
+                false,
+                false,
+                &st,
+                &poses,
+                Some((6, 2)),
+                Some(&session),
+                &|_, _| true,
+            )
+            .unwrap();
         assert!(matches!(&order, Request::Board { ids, target: 2 } if ids == &[1]));
-        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
         assert!(session.contextual_order(&[4], 2).is_none());
-        let BattleResponse::State { units, .. } = &st else { panic!("state") };
+        let BattleResponse::State { units, .. } = &st else {
+            panic!("state")
+        };
         let host = units.iter().find(|u| u.id == 2).unwrap();
         assert!(session.contextual_order(&[1, 4], 2).is_none());
         assert!(session.boarding_approach(&[1], 2));
         assert!(!session.boarding_approach(&[4], 2));
         assert!(!session.boarding_approach(&[1], 3));
-        assert_eq!(input.target_action(host, &session, None).icon(), crate::cursor::Icon::Enter);
+        assert_eq!(
+            input.target_action(host, &session, None).icon(),
+            crate::cursor::Icon::Enter
+        );
         input.down(450, 200);
-        assert!(input.release_gated(
-            450, 200, false, false, &st, &poses, Some((6, 2)), Some(&session), &|_, _| true,
-        ).is_none());
+        assert!(
+            input
+                .release_gated(
+                    450,
+                    200,
+                    false,
+                    false,
+                    &st,
+                    &poses,
+                    Some((6, 2)),
+                    Some(&session),
+                    &|_, _| true,
+                )
+                .is_none()
+        );
         assert_eq!(input.selected, [1, 4]);
-        assert_eq!(session.player_order_target(1),
-            Some(rera21_match::battle::OrderTarget::Approach { target: 2 }));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(rera21_match::battle::OrderTarget::Approach { target: 2 })
+        );
         input.selected = vec![4];
-        assert_eq!(input.target_action(host, &session, None).icon(), crate::cursor::Icon::NoEnter);
+        assert_eq!(
+            input.target_action(host, &session, None).icon(),
+            crate::cursor::Icon::NoEnter
+        );
         input.down(450, 200);
-        assert!(input.release_gated(
-            450, 200, false, false, &st, &poses, Some((6, 2)), Some(&session), &|_, _| true,
-        ).is_none());
+        assert!(
+            input
+                .release_gated(
+                    450,
+                    200,
+                    false,
+                    false,
+                    &st,
+                    &poses,
+                    Some((6, 2)),
+                    Some(&session),
+                    &|_, _| true,
+                )
+                .is_none()
+        );
         assert_eq!(input.selected, [4]);
         session.dispatch(Request::Stop { ids: vec![1] });
         assert!(!session.boarding_approach(&[1], 2));
         assert_eq!(session.player_order_target(1), None);
-        assert_eq!(input.target_action(host, &session, None).icon(), crate::cursor::Icon::Enter);
+        assert_eq!(
+            input.target_action(host, &session, None).icon(),
+            crate::cursor::Icon::Enter
+        );
 
         let mut allied = start;
         allied["campaign"] = serde_json::json!(true);
@@ -3722,11 +4242,24 @@ mod tests {
         let mut session = BattleSession::new();
         let state = session.handle(&serde_json::to_vec(&allied).unwrap());
         input.down(450, 200);
-        let command = input.release_gated(
-            450, 200, false, false, &state, &poses, Some((6, 2)), Some(&session), &|_, _| true,
-        ).unwrap();
+        let command = input
+            .release_gated(
+                450,
+                200,
+                false,
+                false,
+                &state,
+                &poses,
+                Some((6, 2)),
+                Some(&session),
+                &|_, _| true,
+            )
+            .unwrap();
         assert!(matches!(&command, Request::Board { ids, target: 2 } if ids == &[4]));
-        assert!(matches!(session.dispatch(command), BattleResponse::State { .. }));
+        assert!(matches!(
+            session.dispatch(command),
+            BattleResponse::State { .. }
+        ));
         assert!(session.boarding_approach(&[4], 2));
     }
 
@@ -3735,72 +4268,161 @@ mod tests {
         use crate::cursor::Icon;
         let approach = PointerOverride::Approach(2, 3);
         assert_eq!(approach.icon(), Icon::Blocked);
-        assert!(matches!(approach.request(&[9]), Some(Request::Move { ids, x: 2, y: 3 }) if ids == [9]));
+        assert!(
+            matches!(approach.request(&[9]), Some(Request::Move { ids, x: 2, y: 3 }) if ids == [9])
+        );
         assert!(PointerOverride::Blocked.request(&[9]).is_none());
         let gather = PointerOverride::Gather(4, 5);
         assert_eq!(gather.icon(), Icon::Gather);
-        assert!(matches!(gather.request(&[7]), Some(Request::Gather { ids, x: 4, y: 5 }) if ids == [7]));
+        assert!(
+            matches!(gather.request(&[7]), Some(Request::Gather { ids, x: 4, y: 5 }) if ids == [7])
+        );
     }
 
     #[test]
     fn demolition_feedback_keeps_the_forced_object_command() {
         let click = PointerOverride::Fire(7, crate::cursor::Icon::Demolish);
         assert_eq!(click.icon(), crate::cursor::Icon::Demolish);
-        assert!(matches!(click.request(&[2]), Some(Request::ForceAttack { ids, target: 7 }) if ids == [2]));
+        assert!(
+            matches!(click.request(&[2]), Some(Request::ForceAttack { ids, target: 7 }) if ids == [2])
+        );
     }
 
     #[test]
     fn modifier_feedback_and_release_share_the_live_target() {
         let (mut session, state) = session_with_neutral_shelter();
-        let BattleResponse::State { units, .. } = &state else { panic!("state") };
-        let mut input = Input { selected: vec![1], ..Default::default() };
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("state")
+        };
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
         let poses = [pose(1, 100, 100), pose(4, 200, 200)];
         let friend = units.iter().find(|u| u.id == 4).unwrap();
         input.set_modifiers(false, true, false);
-        let fire = input.pointer_override(Some(friend), &session, units, Some((1,1))).unwrap();
+        let fire = input
+            .pointer_override(Some(friend), &session, units, Some((1, 1)))
+            .unwrap();
         assert_eq!(fire.icon(), crate::cursor::Icon::AttackInRange);
         input.down(200, 200);
-        let order = input.release_gated(
-            200, 200, false, true, &state, &poses, Some((1,1)), Some(&session), &|_, _| true,
-        ).unwrap();
+        let order = input
+            .release_gated(
+                200,
+                200,
+                false,
+                true,
+                &state,
+                &poses,
+                Some((1, 1)),
+                Some(&session),
+                &|_, _| true,
+            )
+            .unwrap();
         assert!(matches!(&order, Request::ForceAttack { ids, target:4 } if ids == &[1]));
-        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
-        assert_eq!(session.player_order_target(1), Some(rera21_match::battle::OrderTarget::Attack { target: 4 }));
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(rera21_match::battle::OrderTarget::Attack { target: 4 })
+        );
         input.down(30, 30);
-        let order = input.release_gated(
-            30, 30, false, true, &state, &poses, Some((3,2)), Some(&session), &|_, _| true,
-        ).unwrap();
+        let order = input
+            .release_gated(
+                30,
+                30,
+                false,
+                true,
+                &state,
+                &poses,
+                Some((3, 2)),
+                Some(&session),
+                &|_, _| true,
+            )
+            .unwrap();
         assert!(matches!(&order, Request::AttackGround { ids, x:3, y:2 } if ids == &[1]));
-        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
-        assert_eq!(session.player_order_target(1), Some(rera21_match::battle::OrderTarget::AttackGround { x:3, y:2 }));
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(rera21_match::battle::OrderTarget::AttackGround { x: 3, y: 2 })
+        );
         input.set_modifiers(false, false, true);
-        assert_eq!(input.pointer_override(Some(friend), &session, units, Some((1,1))), Some(PointerOverride::Blocked));
-        assert_eq!(input.pointer_override(None, &session, units, Some((3,2))), Some(PointerOverride::Move(3,2)));
+        assert_eq!(
+            input.pointer_override(Some(friend), &session, units, Some((1, 1))),
+            Some(PointerOverride::Blocked)
+        );
+        assert_eq!(
+            input.pointer_override(None, &session, units, Some((3, 2))),
+            Some(PointerOverride::Move(3, 2))
+        );
         input.down(200, 200);
-        assert!(input.release_gated(
-            200, 200, false, false, &state, &poses, Some((1,1)), Some(&session), &|_, _| true,
-        ).is_none());
+        assert!(
+            input
+                .release_gated(
+                    200,
+                    200,
+                    false,
+                    false,
+                    &state,
+                    &poses,
+                    Some((1, 1)),
+                    Some(&session),
+                    &|_, _| true,
+                )
+                .is_none()
+        );
         assert_eq!(input.selected, [1]);
     }
 
     #[test]
     fn ctrl_shift_tracks_hostiles_and_keeps_area_orders_for_terrain() {
         let (session, state) = session_with_neutral_shelter();
-        let BattleResponse::State { units, .. } = &state else { panic!("state") };
-        let mut input = Input { selected: vec![1], ..Default::default() };
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("state")
+        };
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
         let poses = [pose(1, 100, 100), pose(2, 400, 400), pose(9, 700, 500)];
         for (id, x, y) in [(2, 400, 400), (9, 700, 500)] {
             let target = units.iter().find(|u| u.id == id).unwrap();
-            assert_eq!(input.target_action(target, &session, None).icon(), crate::cursor::Icon::Attack);
+            assert_eq!(
+                input.target_action(target, &session, None).icon(),
+                crate::cursor::Icon::Attack
+            );
             input.down(x, y);
             let order = input.release_gated(
-                x, y, true, true, &state, &poses, Some((5, 6)), Some(&session), &|_, _| true,
+                x,
+                y,
+                true,
+                true,
+                &state,
+                &poses,
+                Some((5, 6)),
+                Some(&session),
+                &|_, _| true,
             );
-            assert!(matches!(order, Some(Request::Attack { ids, target }) if ids == [1] && target == id));
+            assert!(
+                matches!(order, Some(Request::Attack { ids, target }) if ids == [1] && target == id)
+            );
         }
         input.down(10, 10);
         let order = input.release_gated(
-            10, 10, true, true, &state, &poses, Some((5, 6)), Some(&session), &|_, _| true,
+            10,
+            10,
+            true,
+            true,
+            &state,
+            &poses,
+            Some((5, 6)),
+            Some(&session),
+            &|_, _| true,
         );
         assert!(matches!(order, Some(Request::AttackMove { ids, x: 5, y: 6 }) if ids == [1]));
         assert_eq!(input.selected, [1]);

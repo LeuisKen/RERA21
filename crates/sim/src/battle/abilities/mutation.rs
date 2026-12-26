@@ -128,7 +128,10 @@ impl MutationQueue {
 
     /// Drain mutation jobs due at `now` into `out` (stable pending order).
     pub fn drain_mutations(
-        &mut self, now: u32, out: &mut Vec<MutationJob>, live: impl Fn(u64) -> bool,
+        &mut self,
+        now: u32,
+        out: &mut Vec<MutationJob>,
+        live: impl Fn(u64) -> bool,
     ) {
         out.clear();
         self.pending.retain(|job| {
@@ -199,11 +202,7 @@ pub fn survivor_count(refund: u32, divisor: u16, is_vehicle: bool) -> u8 {
     let raw = refund / u32::from(divisor);
     let count = if raw == 0 {
         // 0 < refund/divisor < 1 → 1
-        if refund < u32::from(divisor) {
-            1u32
-        } else {
-            0
-        }
+        if refund < u32::from(divisor) { 1u32 } else { 0 }
     } else {
         raw
     };

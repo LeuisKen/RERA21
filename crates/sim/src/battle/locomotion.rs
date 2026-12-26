@@ -6,7 +6,8 @@
 //! untouched. Terrain speed, occupancy, and hull facing use wired battle helpers.
 
 use super::super::{
-    Battle, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order,
+    Battle, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND,
+    MOBILITY_WATER, Order,
 };
 use crate::map::terrain::SpeedClass;
 use crate::movement::Facing;
@@ -218,8 +219,10 @@ fn warp_distance(from: [i32; 3], to: [i32; 3]) -> u32 {
 
 #[inline]
 pub fn cell_lepton_dist(ax: i32, ay: i32, bx: i32, by: i32) -> u32 {
-    warp_distance([ax.saturating_mul(256), ay.saturating_mul(256), 0],
-                  [bx.saturating_mul(256), by.saturating_mul(256), 0])
+    warp_distance(
+        [ax.saturating_mul(256), ay.saturating_mul(256), 0],
+        [bx.saturating_mul(256), by.saturating_mul(256), 0],
+    )
 }
 
 /// Drive acceleration step (integer). Adds `accel_num/accel_den` of `base` — never a
@@ -313,7 +316,8 @@ impl Battle {
         self.bind_hover(id, kind);
         self.agents[i].motion.kind = kind as u8;
         self.agents[i].motion.walk = (kind == LocomotorKind::Foot
-            && self.units[i].kind == KIND_INFANTRY).then(Default::default);
+            && self.units[i].kind == KIND_INFANTRY)
+            .then(Default::default);
         self.agents[i].motion.walk_arrival = 0;
         self.agents[i].motion.sail = Default::default();
         if kind != LocomotorKind::Jumpjet {
@@ -430,7 +434,9 @@ impl Battle {
 
     /// The approach switch does not suppress recoil at actual contact.
     pub fn set_tilts_when_crushing(&mut self, id: u32, enabled: bool) -> bool {
-        let Some(ui) = self.index_of(id) else { return false };
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
         self.agents[ui].motion.suppress_crush_tilt = !enabled;
         true
     }
@@ -525,11 +531,16 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return LocoStep::Held;
         };
-        if self.winner.is_some() || self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE
+        if self.winner.is_some()
+            || self.units[i].hp <= 0
+            || self.units[i].kind == KIND_BASE
             || self.agents[i].motion.kind != LocomotorKind::Chrono as u8
-            || self.agents[i].mobility == MOBILITY_FLY || self.agents[i].motion.bridge_fall != 0
+            || self.agents[i].mobility == MOBILITY_FLY
+            || self.agents[i].motion.bridge_fall != 0
             || self.chrono_frozen(i)
-            || self.move_surface(x, y, self.agents[i].mobility, Some(id)).is_none()
+            || self
+                .move_surface(x, y, self.agents[i].mobility, Some(id))
+                .is_none()
         {
             return LocoStep::Held;
         }
@@ -609,7 +620,10 @@ impl Battle {
 
     /// After a successful ground cell step: crush victims and rebind infantry sub-cell.
     pub fn on_cell_entered(&mut self, ui: usize, from: (i32, i32), to: (i32, i32)) {
-        if ui >= self.units.len() || self.units[ui].hp <= 0 || self.agents[ui].mobility == MOBILITY_FLY {
+        if ui >= self.units.len()
+            || self.units[ui].hp <= 0
+            || self.agents[ui].mobility == MOBILITY_FLY
+        {
             return;
         }
         let id = self.units[ui].id;
@@ -626,7 +640,11 @@ impl Battle {
         }
         // A hover checks its departure cell before taking the reserved head.
         // Wheeled and tracked locomotors check the newly occupied cell.
-        let cell = if self.agents[ui].motion.kind == LocomotorKind::Hover as u8 { from } else { to };
+        let cell = if self.agents[ui].motion.kind == LocomotorKind::Hover as u8 {
+            from
+        } else {
+            to
+        };
         self.check_cell_power(ui, cell);
         // Drive/Hover carry-over leptons are owned by inertia commit — do not clear here.
     }
@@ -766,14 +784,21 @@ impl Battle {
             None
         };
         let distance = self.commit_warp(ui, (x, y), ci, deck, true, spot);
-        self.agents[ui].warp_until = self.tick.saturating_add(u32::from(chrono_delay(distance, rules)));
+        self.agents[ui].warp_until = self
+            .tick
+            .saturating_add(u32::from(chrono_delay(distance, rules)));
         LocoStep::Teleported { x, y }
     }
 
     /// All three teleport owners share the same spatial commit. Capture the
     /// departing pose before retiring its track, then sample the new floor.
     pub(in crate::battle) fn commit_warp(
-        &mut self, ui: usize, (x, y): (i32, i32), cell: usize, deck: bool, preserve_mission: bool,
+        &mut self,
+        ui: usize,
+        (x, y): (i32, i32),
+        cell: usize,
+        deck: bool,
+        preserve_mission: bool,
         spot: Option<u8>,
     ) -> u32 {
         let origin = self.begin_warp(ui);
@@ -783,7 +808,13 @@ impl Battle {
             self.set_unit_sub_cell(self.units[ui].id, spot);
         }
         let position = self.finish_warp(ui, (x, y), cell, deck, preserve_mission);
-        self.emit_visual(ui, CombatVisualKind::WarpArrival { position, defer_ring: false });
+        self.emit_visual(
+            ui,
+            CombatVisualKind::WarpArrival {
+                position,
+                defer_ring: false,
+            },
+        );
         warp_distance(origin, position)
     }
 
@@ -794,7 +825,12 @@ impl Battle {
     }
 
     pub(in crate::battle) fn finish_warp(
-        &mut self, ui: usize, (x, y): (i32, i32), cell: usize, deck: bool, preserve_mission: bool,
+        &mut self,
+        ui: usize,
+        (x, y): (i32, i32),
+        cell: usize,
+        deck: bool,
+        preserve_mission: bool,
     ) -> [i32; 3] {
         let u = self.units[ui];
         let mode = self.agents[ui].mobility;
@@ -868,11 +904,19 @@ impl Battle {
 
     /// Bind only the bits owned by the type. Preserve drive, air and deck state.
     pub fn configure_crushing(
-        &mut self, id: u32, source: CrushProfile, crushable: bool,
-        deployed_crushable: bool, omni_crush_resistant: bool,
+        &mut self,
+        id: u32,
+        source: CrushProfile,
+        crushable: bool,
+        deployed_crushable: bool,
+        omni_crush_resistant: bool,
     ) -> bool {
-        let Some(ui) = self.index_of(id) else { return false };
-        if self.units[ui].hp <= 0 { return false; }
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[ui].hp <= 0 {
+            return false;
+        }
         self.abilities.ensure_len(self.units.len());
         let row = &mut self.abilities.rows[ui];
         row.crushable = Some(crushable);
@@ -880,9 +924,15 @@ impl Battle {
         row.omni_crush_resistant = omni_crush_resistant;
         let flags = &mut self.agents[ui].motion.flags;
         *flags &= !(FLAG_CRUSHER | FLAG_OMNI_CRUSHER | FLAG_CRUSH_WALLS);
-        if source.crusher { *flags |= FLAG_CRUSHER; }
-        if source.omni_crusher { *flags |= FLAG_OMNI_CRUSHER; }
-        if source.crush_walls { *flags |= FLAG_CRUSH_WALLS; }
+        if source.crusher {
+            *flags |= FLAG_CRUSHER;
+        }
+        if source.omni_crusher {
+            *flags |= FLAG_OMNI_CRUSHER;
+        }
+        if source.crush_walls {
+            *flags |= FLAG_CRUSH_WALLS;
+        }
         true
     }
 
@@ -911,12 +961,21 @@ impl Battle {
         if mark.is_some_and(|i| self.agents[i].motion.crush_layer.is_some()) {
             return None;
         }
-        for index in core::iter::once(mark).chain((0..5).map(|slot| {
-            slots.and_then(|s| s.get(slot)).and_then(|id| self.index_of(id))
-        })).flatten() {
-            if index == ui || occupants[..count].contains(&index) { continue; }
+        for index in core::iter::once(mark)
+            .chain((0..5).map(|slot| {
+                slots
+                    .and_then(|s| s.get(slot))
+                    .and_then(|id| self.index_of(id))
+            }))
+            .flatten()
+        {
+            if index == ui || occupants[..count].contains(&index) {
+                continue;
+            }
             let victim = self.units.get(index)?;
-            if victim.hp <= 0 { continue; }
+            if victim.hp <= 0 {
+                continue;
+            }
             if (victim.x, victim.y) != (x, y)
                 || !(self.hostile(self.units[ui].side, victim.side)
                     || self.civilian_contact(ui, index))
@@ -929,7 +988,9 @@ impl Battle {
             occupants[count] = index;
             count += 1;
         }
-        if count == 0 { return None; }
+        if count == 0 {
+            return None;
+        }
         occupants[..count].sort_unstable();
         Some(occupants)
     }
@@ -938,11 +999,18 @@ impl Battle {
         self.crush_occupants(ui, cell, upper).is_some()
     }
 
-    pub(in crate::battle) fn covered_crush_target(&self, cell: usize, upper: bool) -> Option<usize> {
+    pub(in crate::battle) fn covered_crush_target(
+        &self,
+        cell: usize,
+        upper: bool,
+    ) -> Option<usize> {
         if upper {
             self.index_of(self.deck_traffic.get(&cell)?.covered)
         } else {
-            self.occ_covered.get(&cell)?.checked_sub(1).map(|i| i as usize)
+            self.occ_covered
+                .get(&cell)?
+                .checked_sub(1)
+                .map(|i| i as usize)
         }
     }
 
@@ -950,7 +1018,9 @@ impl Battle {
     /// the source if it is still open, never overwrite a following vehicle.
     pub(in crate::battle) fn cancel_crush_stride(&mut self, ui: usize) {
         self.agents[ui].motion.wall_crossing = false;
-        let Some(upper) = self.agents[ui].motion.crush_layer else { return };
+        let Some(upper) = self.agents[ui].motion.crush_layer else {
+            return;
+        };
         self.ensure_occupancy();
         self.agents[ui].motion.crush_layer = None;
         let u = self.units[ui];
@@ -958,11 +1028,18 @@ impl Battle {
         let (x, y) = (i32::from(a.motion.from_x), i32::from(a.motion.from_y));
         let bridge = a.motion.from_bridge;
         let mode = a.mobility;
-        let (Some(cell), Some(from)) = (self.cell_index(u.x, u.y), self.cell_index(x, y)) else { return };
+        let (Some(cell), Some(from)) = (self.cell_index(u.x, u.y), self.cell_index(x, y)) else {
+            return;
+        };
         let mark = ui as u32 + 1;
         let high = bridge && self.high_deck_at(from);
-        if self.deck_mark(cell, upper) != mark || self.deck_mark(from, high) != 0
-            || (bridge && !self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|c| c.has_bridge()))
+        if self.deck_mark(cell, upper) != mark
+            || self.deck_mark(from, high) != 0
+            || (bridge
+                && !self
+                    .terrain_grid()
+                    .and_then(|g| g.get(x, y))
+                    .is_some_and(|c| c.has_bridge()))
         {
             return;
         }
@@ -984,15 +1061,22 @@ impl Battle {
     /// handing the vehicle off to another cell. Escape and death during
     /// travel release the covered mark through ordinary occupancy updates.
     pub(in crate::battle) fn arrive_crush_stride(&mut self, ui: usize) {
-        let Some(upper) = self.agents[ui].motion.crush_layer else { return };
+        let Some(upper) = self.agents[ui].motion.crush_layer else {
+            return;
+        };
         let u = self.units[ui];
-        let Some(cell) = self.cell_index(u.x, u.y) else { return };
+        let Some(cell) = self.cell_index(u.x, u.y) else {
+            return;
+        };
         if self.deck_mark(cell, upper) == ui as u32 + 1
             && upper == (self.unit_on_bridge(u.id) && self.high_deck_at(cell))
-            && u.hp > 0 && self.agents[ui].motion.bridge_fall == 0
+            && u.hp > 0
+            && self.agents[ui].motion.bridge_fall == 0
         {
             if !self.crush_at_contact(ui, cell, upper)
-                && self.covered_crush_target(cell, upper).is_some_and(|i| self.units[i].hp > 0)
+                && self
+                    .covered_crush_target(cell, upper)
+                    .is_some_and(|i| self.units[i].hp > 0)
             {
                 self.cancel_crush_stride(ui);
                 return;
@@ -1005,13 +1089,19 @@ impl Battle {
     }
 
     fn crush_at_contact(&mut self, ui: usize, cell: usize, upper: bool) -> bool {
-        let Some(occupants) = self.crush_occupants(ui, cell, upper) else { return false };
+        let Some(occupants) = self.crush_occupants(ui, cell, upper) else {
+            return false;
+        };
         let attacker = self.units[ui];
         for ti in occupants {
-            if ti == usize::MAX { break; }
+            if ti == usize::MAX {
+                break;
+            }
             // Crossing the reserved cell is legal. Contact only applies
             // after touchdown, even below the anti-air height threshold.
-            if self.parachuting_at(ti) { continue; }
+            if self.parachuting_at(ti) {
+                continue;
+            }
             let victim = self.units[ti];
             self.units[ti].hp = 0;
             self.observe_hit(ti, victim.hp, 0, attacker.id);
@@ -1032,7 +1122,9 @@ impl Battle {
     }
 
     fn loco_crush_at(&mut self, ui: usize, x: i32, y: i32, on_bridge: bool) {
-        let Some(cell) = self.cell_index(x, y) else { return };
+        let Some(cell) = self.cell_index(x, y) else {
+            return;
+        };
         let upper = on_bridge && self.high_deck_at(cell);
         self.ensure_occupancy();
         let mark = self.deck_mark(cell, upper);
@@ -1053,22 +1145,31 @@ impl Battle {
     }
 
     pub fn can_move_over(&self, ids: &[u32], target: u32) -> bool {
-        let Some(ti) = self.index_of(target) else { return false };
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
         let t = self.units[ti];
         t.hp > 0
-            && self.agents[ti].mobility != MOBILITY_FLY && self.agents[ti].motion.bridge_fall == 0
-            && ids.iter().any(|&id| self.index_of(id).is_some_and(|ui| {
-                (self.hostile(super::super::SIDE_PLAYER, t.side) || self.civilian_contact(ui, ti))
-                    && self.units[ui].side == super::super::SIDE_PLAYER && self.units[ui].hp > 0
-                    && self.can_roll_over(self.unit_crush_profile(ui), ti)
-            }))
+            && self.agents[ti].mobility != MOBILITY_FLY
+            && self.agents[ti].motion.bridge_fall == 0
+            && ids.iter().any(|&id| {
+                self.index_of(id).is_some_and(|ui| {
+                    (self.hostile(super::super::SIDE_PLAYER, t.side)
+                        || self.civilian_contact(ui, ti))
+                        && self.units[ui].side == super::super::SIDE_PLAYER
+                        && self.units[ui].hp > 0
+                        && self.can_roll_over(self.unit_crush_profile(ui), ti)
+                })
+            })
     }
 
     fn can_roll_over(&self, profile: CrushProfile, ti: usize) -> bool {
         let t = self.units[ti];
         let row = self.abilities.rows.get(ti);
         let target = CrushTarget {
-            crushable: row.and_then(|r| r.crushable).unwrap_or(t.kind == KIND_INFANTRY),
+            crushable: row
+                .and_then(|r| r.crushable)
+                .unwrap_or(t.kind == KIND_INFANTRY),
             wall: false,
             deployed: self.is_deployed(t.id),
             deployed_crushable: row.is_none_or(|r| r.deployed_crushable),
@@ -1084,7 +1185,8 @@ impl Battle {
     pub(in crate::battle) fn unit_crush_profile(&self, ui: usize) -> CrushProfile {
         let f = self.agents.get(ui).map(|a| a.motion.flags).unwrap_or(0);
         CrushProfile {
-            crusher: f & FLAG_CRUSHER != 0 || self.abilities.rows.get(ui).is_some_and(|r| r.crusher),
+            crusher: f & FLAG_CRUSHER != 0
+                || self.abilities.rows.get(ui).is_some_and(|r| r.crusher),
             omni_crusher: f & FLAG_OMNI_CRUSHER != 0,
             crush_walls: f & FLAG_CRUSH_WALLS != 0,
         }
@@ -1092,7 +1194,9 @@ impl Battle {
 
     /// Bind the optional movement type independently of obstacle crushing.
     pub fn configure_speed_class(&mut self, id: u32, class: Option<SpeedClass>) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         if self.units[i].hp <= 0 {
             return false;
         }
@@ -1272,7 +1376,10 @@ mod tests {
     #[test]
     fn teleport_cell_draws_once_and_reuses_the_selected_spot_for_all_samples() {
         for (cursor, occupied, expected) in [
-            (178, None, 3), (244, None, 2), (178, Some(3), 4), (244, Some(2), 3),
+            (178, None, 3),
+            (244, None, 2),
+            (178, Some(3), 4),
+            (244, Some(2), 3),
         ] {
             let mut units = vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)];
             if occupied.is_some() {
@@ -1286,18 +1393,31 @@ mod tests {
                 b.seed_infantry_spots(&[(2, spot)]);
             }
             b.scenario_rng = crate::time::scenario::ScenarioRng::new(3);
-            for _ in 0..cursor { b.scenario_rng.next_u32(); }
+            for _ in 0..cursor {
+                b.scenario_rng.next_u32();
+            }
             let mut after = b.scenario_rng.clone();
             after.next_u32();
-            assert_eq!(b.chrono_move_to(1, 5, 1, ChronoRules::default(), false),
-                LocoStep::Teleported { x: 5, y: 1 });
+            assert_eq!(
+                b.chrono_move_to(1, 5, 1, ChronoRules::default(), false),
+                LocoStep::Teleported { x: 5, y: 1 }
+            );
             assert_eq!(b.unit_sub_cell(1), Some(expected));
             assert_eq!(b.unit_sub_cell(2), occupied);
-            let (dx, dy) = match expected { 2 => (64, -64), 3 => (-64, 64), _ => (64, 64) };
+            let (dx, dy) = match expected {
+                2 => (64, -64),
+                3 => (-64, 64),
+                _ => (64, 64),
+            };
             let (position, _) = b.surface_position_at(0);
             assert_eq!((position[0], position[1]), (5 * 256 + dx, 256 + dy));
-            assert_eq!(b.combat_visuals()[1].kind,
-                CombatVisualKind::WarpArrival { position, defer_ring: false });
+            assert_eq!(
+                b.combat_visuals()[1].kind,
+                CombatVisualKind::WarpArrival {
+                    position,
+                    defer_ring: false
+                }
+            );
             for _ in 0..4 {
                 let (samples, _) = b.drive_samples(1).unwrap();
                 assert_eq!(samples, [(dx as i16, dy as i16); 2]);
@@ -1309,18 +1429,28 @@ mod tests {
     #[test]
     fn skirmish_chrono_arrives_before_recovery_and_cannot_warp_twice() {
         let mut b = Battle::new(
-            10, 1, vec![
+            10,
+            1,
+            vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                 u(9, SIDE_ENEMY, KIND_BASE, 9, 0),
-            ], open_map(10, 1),
+            ],
+            open_map(10, 1),
         );
         assert!(b.configure_locomotor(1, LocomotorKind::Chrono));
-        b.set_chrono_rules(ChronoRules { trigger: false, min_delay: 2, ..Default::default() });
+        b.set_chrono_rules(ChronoRules {
+            trigger: false,
+            min_delay: 2,
+            ..Default::default()
+        });
         b.move_to(&[1], 4, 0);
         b.tick();
         assert_eq!(b.units()[0].x, 4);
         assert!(b.in_chrono_transition(1));
-        assert_eq!(b.combat_visuals().iter().map(|v| v.x).collect::<Vec<_>>(), [0, 4]);
+        assert_eq!(
+            b.combat_visuals().iter().map(|v| v.x).collect::<Vec<_>>(),
+            [0, 4]
+        );
         b.move_to(&[1], 1, 0);
         b.tick();
         assert!(b.in_chrono_transition(1));
@@ -1362,16 +1492,26 @@ mod tests {
     fn omni_crush_follows_the_order_path_and_scores_once() {
         use crate::battle::{UnitAbilityBind, VeteranLevel};
         for forced in [false, true] {
-            let mut b = Battle::new(4, 1, vec![
-                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
-            ], open_map(4, 1));
+            let mut b = Battle::new(
+                4,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+                ],
+                open_map(4, 1),
+            );
             b.set_campaign(true);
             assert!(b.configure_locomotor(1, LocomotorKind::Drive));
             for (id, cost) in [(1, 100), (2, 320)] {
-                assert!(b.configure_abilities(id, UnitAbilityBind {
-                    trainable: true, cost, ..Default::default()
-                }));
+                assert!(b.configure_abilities(
+                    id,
+                    UnitAbilityBind {
+                        trainable: true,
+                        cost,
+                        ..Default::default()
+                    }
+                ));
             }
             assert!(b.configure_loco_flags(1, true, false, false, false, false));
             assert!(!b.can_move_over(&[1], 2));
@@ -1385,7 +1525,9 @@ mod tests {
             assert_eq!(b.agents[0].order, Order::Move { x: 1, y: 0 });
             for _ in 0..8 {
                 b.tick();
-                if b.index_of(2).is_none() { break; }
+                if b.index_of(2).is_none() {
+                    break;
+                }
             }
             assert!(b.index_of(2).is_none());
             assert_eq!(b.units()[0].x, 1);
@@ -1395,8 +1537,8 @@ mod tests {
             // The vehicle has arrived. The remaining motion is independent
             // of its move order and of how often it is drawn.
             for expected in [
-                -50, -95, -135, -170, -200, -225, -245, -260, -270, -275, -275,
-                -270, -260, -245, -225, -200, -170, -135, -95, -50, 0, 0,
+                -50, -95, -135, -170, -200, -225, -245, -260, -270, -275, -275, -270, -260, -245,
+                -225, -200, -170, -135, -95, -50, 0, 0,
             ] {
                 b.tick();
                 assert_eq!(b.vehicle_pitch_mrad_at(0), expected);
@@ -1435,21 +1577,32 @@ mod tests {
 
     #[test]
     fn omni_crush_does_not_admit_protected_vehicles_or_mixed_infantry() {
-        let mut b = Battle::new(5, 1, vec![
-            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
-            u(3, SIDE_ENEMY, KIND_TANK, 2, 0),
-            u(4, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
-            u(5, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
-            u(6, SIDE_ENEMY, KIND_BASE, 4, 0),
-        ], open_map(5, 1));
-        let profile = CrushProfile { crusher: true, omni_crusher: true, crush_walls: true };
+        let mut b = Battle::new(
+            5,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+                u(3, SIDE_ENEMY, KIND_TANK, 2, 0),
+                u(4, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+                u(5, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+                u(6, SIDE_ENEMY, KIND_BASE, 4, 0),
+            ],
+            open_map(5, 1),
+        );
+        let profile = CrushProfile {
+            crusher: true,
+            omni_crusher: true,
+            crush_walls: true,
+        };
         assert!(b.configure_crushing(1, profile, false, true, true));
         assert!(b.configure_crushing(2, profile, false, true, true));
         assert!(b.status_set_invulnerable(3, 60));
         b.ensure_occupancy();
         b.reseed_infantry_subs();
-        for id in [2, 3, 5, 6] { assert!(!b.can_move_over(&[1], id)); }
+        for id in [2, 3, 5, 6] {
+            assert!(!b.can_move_over(&[1], id));
+        }
         for cell in 1..=4 {
             assert!(!b.can_crush_cell(0, cell, false));
             assert!(!b.crush_at_contact(0, cell, false));
@@ -1461,16 +1614,27 @@ mod tests {
     #[test]
     fn paratrooper_at_low_altitude_is_crushable_only_after_landing() {
         let mut b = Battle::new(
-            4, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open_map(4, 1),
+            4,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
+            open_map(4, 1),
         );
         b.set_campaign(true);
         assert!(b.configure_locomotor(1, LocomotorKind::Drive));
         assert!(b.configure_loco_flags(1, true, false, true, false, false));
         let mut reports = b.board_airlift(1);
         let soldier = u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0);
-        assert!(b.release_paratrooper(
-            soldier, crate::battle::MOBILITY_LAND, 2, 1, false, &mut reports,
-        ).is_some());
+        assert!(
+            b.release_paratrooper(
+                soldier,
+                crate::battle::MOBILITY_LAND,
+                2,
+                1,
+                false,
+                &mut reports,
+            )
+            .is_some()
+        );
         assert!(b.crush_at_contact(0, 1, false));
         assert_eq!(b.units()[1].hp, soldier.hp);
         assert!(b.combat_visuals().is_empty());
@@ -1565,7 +1729,10 @@ mod tests {
         assert_eq!(events.len(), 1);
         let event = events[0];
         assert_eq!(event.kind, CombatVisualKind::Crushed);
-        assert_eq!((event.target, event.side, event.x, event.y), (2, SIDE_ENEMY, 1, 0));
+        assert_eq!(
+            (event.target, event.side, event.x, event.y),
+            (2, SIDE_ENEMY, 1, 0)
+        );
         b.on_cell_entered(i, (0, 0), (1, 0));
         assert_eq!(b.combat_visuals().len(), 1);
         assert_eq!(b.agents[i].motion.rock, Default::default());

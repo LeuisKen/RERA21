@@ -20,7 +20,9 @@ impl Battle {
         if u.hp <= 0 || u.in_parasite_limbo() || self.air_target(ui) {
             return None;
         }
-        let cell = if u.kind == super::KIND_BASE && let Some(rect) = self.footprint(u.id) {
+        let cell = if u.kind == super::KIND_BASE
+            && let Some(rect) = self.footprint(u.id)
+        {
             (u.x + rect.w / 2, u.y + rect.h / 2)
         } else {
             (u.x, u.y)
@@ -29,8 +31,12 @@ impl Battle {
     }
 
     pub fn support_ground_distance_sq(&self, a: (i32, i32), b: (i32, i32)) -> i64 {
-        let level = |(x, y)| self.cell_index(x, y)
-            .and_then(|cell| self.ground_levels.get(cell)).copied().unwrap_or_default();
+        let level = |(x, y)| {
+            self.cell_index(x, y)
+                .and_then(|cell| self.ground_levels.get(cell))
+                .copied()
+                .unwrap_or_default()
+        };
         let dx = i64::from(a.0 - b.0) * 256;
         let dy = i64::from(a.1 - b.1) * 256;
         let dz = i64::from(level(a).abs_diff(level(b))) * i64::from(super::LEVEL_HEIGHT);
@@ -50,20 +56,32 @@ impl Battle {
         {
             return false;
         }
-        let Some(cell) = self.cell_index(u.x, u.y) else { return false };
+        let Some(cell) = self.cell_index(u.x, u.y) else {
+            return false;
+        };
         if !self.unit_on_bridge(u.id) && !self.terrain_passable_at(cell, MOBILITY_LAND) {
             return false;
         }
-        let building = |mark: u32| mark != 0 && self.units.get((mark - 1) as usize)
-            .is_some_and(|occupant| occupant.kind == KIND_BASE && occupant.hp > 0);
+        let building = |mark: u32| {
+            mark != 0
+                && self
+                    .units
+                    .get((mark - 1) as usize)
+                    .is_some_and(|occupant| occupant.kind == KIND_BASE && occupant.hp > 0)
+        };
         !building(self.layer_mark(cell, MOBILITY_LAND))
-            && !self.occ_covered.get(&cell).is_some_and(|&mark| building(mark))
+            && !self
+                .occ_covered
+                .get(&cell)
+                .is_some_and(|&mark| building(mark))
     }
 
     /// The non-explosive converter walks the deck (or the ground when
     /// there is no deck). Snapshot its infantry slots before lethal hits.
     pub fn mutate_infantry_cell(&mut self, side: u8, x: i32, y: i32, death: u8) {
-        let Some(cell) = self.cell_index(x, y) else { return };
+        let Some(cell) = self.cell_index(x, y) else {
+            return;
+        };
         self.ensure_occupancy();
         let mut ids = core::mem::take(&mut self.field.cell_scratch);
         if self.high_deck_at(cell) {
@@ -78,7 +96,10 @@ impl Battle {
         for &id in &ids {
             let Some(i) = self.index_of(id) else { continue };
             let u = self.units[i];
-            if u.hp > 0 && u.kind == KIND_INFANTRY && u.x == x && u.y == y
+            if u.hp > 0
+                && u.kind == KIND_INFANTRY
+                && u.x == x
+                && u.y == y
                 && self.power_damage(id, self.unit_max_hp(i), 0, side, true) > 0
                 && self.units[i].hp <= 0
             {
@@ -145,7 +166,9 @@ impl Battle {
     /// Infantry and explicitly organic vehicles are killed by the curtain.
     pub fn power_organic(&self, id: u32) -> bool {
         match self.index_of(id) {
-            Some(i) if self.units[i].hp > 0 => self.units[i].kind == KIND_INFANTRY || self.agents[i].naval.organic,
+            Some(i) if self.units[i].hp > 0 => {
+                self.units[i].kind == KIND_INFANTRY || self.agents[i].naval.organic
+            }
             _ => false,
         }
     }
@@ -367,9 +390,14 @@ impl Battle {
         if self.units[ui].hp <= 0 || self.units[ui].kind == KIND_BASE {
             return false;
         }
-        if self.agents[ui].motion.air_height > 0 || self.unit_on_bridge(id)
-            || self.status_invulnerable(id) || self.status_immune_psionics(id)
-            || self.is_carried(id) || self.units[ui].in_parasite_limbo() || self.is_warped(id) {
+        if self.agents[ui].motion.air_height > 0
+            || self.unit_on_bridge(id)
+            || self.status_invulnerable(id)
+            || self.status_immune_psionics(id)
+            || self.is_carried(id)
+            || self.units[ui].in_parasite_limbo()
+            || self.is_warped(id)
+        {
             return false;
         }
         // Drop any temporary mind-control link on this victim (keeps current side).
@@ -404,7 +432,9 @@ impl Battle {
     }
 
     pub fn flash_age(&self) -> Option<u32> {
-        self.tick.checked_sub(self.flash_start?).filter(|age| *age < 45)
+        self.tick
+            .checked_sub(self.flash_start?)
+            .filter(|age| *age < 45)
     }
 
     pub fn set_ion_ticks(&mut self, ticks: u32) {
@@ -420,14 +450,28 @@ impl Battle {
         if phase == super::PowerPhase::WarheadIntro {
             self.flash_start = Some(self.tick);
         }
-        if !self.in_bounds(x, y) { return; }
-        let deck = self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|c| c.has_bridge());
+        if !self.in_bounds(x, y) {
+            return;
+        }
+        let deck = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|c| c.has_bridge());
         let event = super::CombatVisual {
-            tick: self.tick, target: 0, x, y, side, deck: u8::from(deck) * 4,
-            footprint: (1, 1), kind: super::CombatVisualKind::Power(phase),
+            tick: self.tick,
+            target: 0,
+            x,
+            y,
+            side,
+            deck: u8::from(deck) * 4,
+            footprint: (1, 1),
+            kind: super::CombatVisualKind::Power(phase),
         };
         self.combat_visuals.push(event);
-        if matches!(phase, super::PowerPhase::Mutate | super::PowerPhase::DominatorStrike) {
+        if matches!(
+            phase,
+            super::PowerPhase::Mutate | super::PowerPhase::DominatorStrike
+        ) {
             let id = self.admit_animation(self.abilities.mutation.ion_ticks.saturating_sub(1));
             if id != 0 {
                 self.combat_visuals.push(super::CombatVisual {
@@ -441,8 +485,12 @@ impl Battle {
     /// All positions use cell centres as their zero offset. A shield targets
     /// the upper surface, even when no object stands at the aim point.
     pub fn force_shield(&mut self, side: u8, x: i32, y: i32, radius: i32, duration: u32) {
-        if !self.in_bounds(x, y) || radius <= 0 { return; }
-        let z = self.terrain_grid().and_then(|g| g.get(x, y))
+        if !self.in_bounds(x, y) || radius <= 0 {
+            return;
+        }
+        let z = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
             .map_or(0, |cell| cell.surface_z(cell.has_bridge(), 0, 0));
         let limit = (i64::from(radius) * 256).saturating_pow(2);
         for i in (0..self.units.len()).rev() {
@@ -451,7 +499,8 @@ impl Battle {
                 continue;
             }
             let [cx, cy, cz] = self.object_center_256(i);
-            let distance = i64::from(cx - x * 256).pow(2) + i64::from(cy - y * 256).pow(2)
+            let distance = i64::from(cx - x * 256).pow(2)
+                + i64::from(cy - y * 256).pow(2)
                 + i64::from(cz - z).pow(2);
             if distance < limit {
                 self.apply_curtain(u.id, duration, true);
@@ -463,12 +512,20 @@ impl Battle {
     pub fn curtain_targets(&self, x: i32, y: i32, ids: &mut Vec<u32>) {
         ids.clear();
         for (i, u) in self.units.iter().enumerate() {
-            if u.hp <= 0 || u.x > x + 1 || u.y > y + 1 || self.is_warped(u.id) { continue; }
+            if u.hp <= 0 || u.x > x + 1 || u.y > y + 1 || self.is_warped(u.id) {
+                continue;
+            }
             if u.kind == KIND_BASE {
                 let (w, h) = self.structure_size(u.id).unwrap_or((1, 1));
-                if u.x + w <= x - 1 || u.y + h <= y - 1 { continue; }
-            } else if u.x < x - 1 || u.y < y - 1 || self.agents[i].motion.air_height > 0
-                || self.is_carried(u.id) || u.in_parasite_limbo() {
+                if u.x + w <= x - 1 || u.y + h <= y - 1 {
+                    continue;
+                }
+            } else if u.x < x - 1
+                || u.y < y - 1
+                || self.agents[i].motion.air_height > 0
+                || self.is_carried(u.id)
+                || u.in_parasite_limbo()
+            {
                 continue;
             }
             ids.push(u.id);
@@ -493,10 +550,14 @@ impl Battle {
 
     pub fn chrono_eligible(&self, id: u32) -> bool {
         self.index_of(id).is_some_and(|i| {
-            self.units[i].hp > 0 && self.units[i].kind != KIND_BASE
-                && self.agents[i].mobility != MOBILITY_FLY && !self.is_carried(id)
-                && self.agents[i].motion.bridge_fall == 0 && !self.factory_delivering(i)
-                && !self.chrono_frozen(i) && !self.status_invulnerable(id)
+            self.units[i].hp > 0
+                && self.units[i].kind != KIND_BASE
+                && self.agents[i].mobility != MOBILITY_FLY
+                && !self.is_carried(id)
+                && self.agents[i].motion.bridge_fall == 0
+                && !self.factory_delivering(i)
+                && !self.chrono_frozen(i)
+                && !self.status_invulnerable(id)
         })
     }
 
@@ -515,27 +576,38 @@ impl Battle {
 
     /// Exact-cell relocation, including sub-cell and bridge occupancy.
     pub fn power_relocate(&mut self, id: u32, x: i32, y: i32) -> bool {
-        let Some(ui) = self.index_of(id) else { return false };
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
         if !self.can_relocate(ui) {
             return false;
         }
         self.ensure_occupancy();
-        let Some((ci, deck)) = self.warp_site(ui, x, y) else { return false };
+        let Some((ci, deck)) = self.warp_site(ui, x, y) else {
+            return false;
+        };
         self.commit_warp(ui, (x, y), ci, deck, false, None);
         true
     }
 
     fn can_relocate(&self, ui: usize) -> bool {
         let u = self.units[ui];
-        self.winner.is_none() && u.hp > 0 && u.kind != KIND_BASE
-            && self.unit_mobile(ui) && !self.is_carried(u.id)
+        self.winner.is_none()
+            && u.hp > 0
+            && u.kind != KIND_BASE
+            && self.unit_mobile(ui)
+            && !self.is_carried(u.id)
             && self.agents[ui].mobility != MOBILITY_FLY
     }
 
     /// Return a new destination for the next visit only when placement
     /// failed. Choose it during this visit, before the frame advances.
     pub fn settle_chrono(
-        &mut self, id: u32, x: i32, y: i32, retry_delay: Option<u32>,
+        &mut self,
+        id: u32,
+        x: i32,
+        y: i32,
+        retry_delay: Option<u32>,
     ) -> Option<(i32, i32)> {
         let ui = self.index_of(id)?;
         if !self.can_relocate(ui) {
@@ -548,9 +620,13 @@ impl Battle {
         // A redirect only suppresses the departure effect. A vehicle could
         // enter the new cell before this visit, including a protected one.
         let mode = self.agents[ui].mobility;
-        let on_bridge = self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|c| c.has_bridge());
-        let incompatible = !on_bridge && (self.cell_is_water(x, y) && mode == MOBILITY_LAND
-            || !self.cell_is_water(x, y) && mode == super::MOBILITY_WATER && self.surfaces);
+        let on_bridge = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|c| c.has_bridge());
+        let incompatible = !on_bridge
+            && (self.cell_is_water(x, y) && mode == MOBILITY_LAND
+                || !self.cell_is_water(x, y) && mode == super::MOBILITY_WATER && self.surfaces);
         if !self.in_bounds(x, y) || incompatible {
             self.power_destroy(id, 0);
             return None;
@@ -572,11 +648,16 @@ impl Battle {
         let position = self.finish_warp(ui, (x, y), ci, deck, false);
         // Both paths release the ring one tick after departure. A blocked
         // placement already used that tick to retry, so it plays immediately.
-        self.emit_visual(ui, super::CombatVisualKind::WarpArrival {
-            position,
-            defer_ring: retry_delay.is_none(),
-        });
-        self.agents[ui].warp_until = self.tick.saturating_add(self.agents[ui].sphere_recovery.max(1));
+        self.emit_visual(
+            ui,
+            super::CombatVisualKind::WarpArrival {
+                position,
+                defer_ring: retry_delay.is_none(),
+            },
+        );
+        self.agents[ui].warp_until = self
+            .tick
+            .saturating_add(self.agents[ui].sphere_recovery.max(1));
         None
     }
 
@@ -586,12 +667,18 @@ impl Battle {
         if self.winner.is_some() {
             return;
         }
-        let Some(cell) = self.cell_index(x, y) else { return };
+        let Some(cell) = self.cell_index(x, y) else {
+            return;
+        };
         self.ensure_occupancy();
         let upper = self.high_deck_at(cell)
-            && self.move_surface(x, y, self.mobility_of(except), Some(except))
+            && self
+                .move_surface(x, y, self.mobility_of(except), Some(except))
                 .is_some_and(|(_, deck)| deck);
-        let mark = self.deck_mark(cell, upper).checked_sub(1).map(|i| i as usize);
+        let mark = self
+            .deck_mark(cell, upper)
+            .checked_sub(1)
+            .map(|i| i as usize);
         let covered = self.covered_crush_target(cell, upper);
         let slots = if upper {
             self.deck_traffic.get(&cell).map(|d| &d.slots)
@@ -602,8 +689,12 @@ impl Battle {
         let mut targets = [0; 7];
         let mut count = 0;
         for index in [mark, covered].into_iter().chain(infantry).flatten() {
-            let Some(u) = self.units.get(index) else { continue };
-            if u.hp <= 0 || u.id == except || self.agents[index].mobility == MOBILITY_FLY
+            let Some(u) = self.units.get(index) else {
+                continue;
+            };
+            if u.hp <= 0
+                || u.id == except
+                || self.agents[index].mobility == MOBILITY_FLY
                 || (u.kind != KIND_BASE && (u.x, u.y) != (x, y))
                 || targets[..count].contains(&index)
             {
@@ -707,7 +798,7 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{Special, Unit, UnitSpec, KIND_TANK};
+    use crate::battle::{KIND_TANK, Special, Unit, UnitSpec};
     use alloc::vec;
 
     fn open(units: Vec<Unit>) -> Battle {
@@ -723,18 +814,40 @@ mod tests {
         use crate::combat::debris::Blast;
 
         let infantry = |id, x| Unit {
-            id, side: SIDE_ENEMY, x, y: 3, hp: 100, kind: KIND_INFANTRY,
+            id,
+            side: SIDE_ENEMY,
+            x,
+            y: 3,
+            hp: 100,
+            kind: KIND_INFANTRY,
         };
         let tank = Unit {
-            id: 7, side: SIDE_PLAYER, x: 4, y: 4, hp: 300, kind: KIND_TANK,
+            id: 7,
+            side: SIDE_PLAYER,
+            x: 4,
+            y: 4,
+            hp: 300,
+            kind: KIND_TANK,
         };
         let mut b = open(vec![
-            infantry(1, 3), infantry(2, 3), infantry(3, 3), infantry(4, 4),
-            infantry(5, 5), infantry(6, 10), tank,
+            infantry(1, 3),
+            infantry(2, 3),
+            infantry(3, 3),
+            infantry(4, 4),
+            infantry(5, 5),
+            infantry(6, 10),
+            tank,
         ]);
         let spec = UnitSpec {
-            max_hp: 300, targets: 0, range_256: 0, damage: 0, rof: 1, speed: 4,
-            armor: 4, verses: [1000; 11], secondary: None,
+            max_hp: 300,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 1,
+            speed: 4,
+            armor: 4,
+            verses: [1000; 11],
+            secondary: None,
         };
         assert!(b.configure(7, spec));
         let mut animal = UnitAbilityBind::default();
@@ -746,15 +859,26 @@ mod tests {
         let mut verses = [0; 11];
         verses[0] = 1000;
         let blast = Blast {
-            damage: 10_000, spread_256: 5 * 256, edge_1000: 1000, verses,
-            infantry_death: 9, affects_allies: true, ..Default::default()
+            damage: 10_000,
+            spread_256: 5 * 256,
+            edge_1000: 1000,
+            verses,
+            infantry_death: 9,
+            affects_allies: true,
+            ..Default::default()
         };
         b.detonate_power(SIDE_PLAYER, 0, (3, 3), blast, WarheadEffects::default());
-        let deaths: Vec<_> = b.combat_visuals().iter().filter_map(|event| match event.kind {
-            CombatVisualKind::InfantryDeath { code, .. } => Some((event.target, code)),
-            CombatVisualKind::InfantryMutation { owner: SIDE_PLAYER, .. } => Some((event.target, 9)),
-            _ => None,
-        }).collect();
+        let deaths: Vec<_> = b
+            .combat_visuals()
+            .iter()
+            .filter_map(|event| match event.kind {
+                CombatVisualKind::InfantryDeath { code, .. } => Some((event.target, code)),
+                CombatVisualKind::InfantryMutation {
+                    owner: SIDE_PLAYER, ..
+                } => Some((event.target, 9)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(deaths, [(1, 9), (2, 9), (3, 9), (4, 1), (5, 9)]);
         assert_eq!(b.units()[5].hp, 100);
         assert_eq!(b.units()[6].hp, 300);
@@ -771,24 +895,55 @@ mod tests {
             births.append(&mut due);
             b.tick();
         }
-        assert_eq!(births.iter().map(|j| j.victim).collect::<Vec<_>>(), [1, 3, 2, 5]);
+        assert_eq!(
+            births.iter().map(|j| j.victim).collect::<Vec<_>>(),
+            [1, 3, 2, 5]
+        );
         for (index, job) in births.into_iter().enumerate() {
             assert_eq!((job.side, job.infantry_type), (SIDE_PLAYER, 13));
             let u = Unit {
-                id: 8 + index as u32, side: job.side, x: job.x, y: job.y,
-                hp: 200, kind: KIND_INFANTRY,
+                id: 8 + index as u32,
+                side: job.side,
+                x: job.x,
+                y: job.y,
+                hp: 200,
+                kind: KIND_INFANTRY,
             };
             assert!(b.spawn_mutant(u, MOBILITY_LAND, job.sub_cell, job.on_bridge));
             assert_eq!(b.unit_sub_cell(u.id), Some(job.sub_cell));
         }
-        assert!(!b.spawn_mutant(Unit { id: 20, x: 4, y: 4, ..infantry(20, 4) }, MOBILITY_LAND, 0, false));
+        assert!(!b.spawn_mutant(
+            Unit {
+                id: 20,
+                x: 4,
+                y: 4,
+                ..infantry(20, 4)
+            },
+            MOBILITY_LAND,
+            0,
+            false
+        ));
     }
 
     #[test]
     fn direct_mutation_is_confined_to_the_selected_ground_cell() {
         let mut b = open(vec![
-            Unit { id: 1, side: SIDE_PLAYER, x: 3, y: 4, hp: 80, kind: KIND_INFANTRY },
-            Unit { id: 2, side: SIDE_ENEMY, x: 2, y: 4, hp: 90, kind: KIND_INFANTRY },
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 80,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 2,
+                y: 4,
+                hp: 90,
+                kind: KIND_INFANTRY,
+            },
         ]);
         b.set_mutation_animation(2, 1);
         b.mutate_infantry_cell(SIDE_ENEMY, 3, 4, 9);
@@ -828,9 +983,23 @@ mod tests {
 
     #[test]
     fn force_shield_uses_the_foundation_centre_and_one_expiry_clock() {
-        let base = |id, x, y, side| Unit { id, side, x, y, hp: 500, kind: KIND_BASE };
-        let mut b = open(vec![base(1, 2, 2, SIDE_PLAYER), base(2, 7, 3, SIDE_PLAYER),
-            base(3, 5, 3, SIDE_ENEMY), Unit { kind: KIND_TANK, ..base(4, 4, 3, SIDE_PLAYER) }]);
+        let base = |id, x, y, side| Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: 500,
+            kind: KIND_BASE,
+        };
+        let mut b = open(vec![
+            base(1, 2, 2, SIDE_PLAYER),
+            base(2, 7, 3, SIDE_PLAYER),
+            base(3, 5, 3, SIDE_ENEMY),
+            Unit {
+                kind: KIND_TANK,
+                ..base(4, 4, 3, SIDE_PLAYER)
+            },
+        ]);
         assert!(b.reserve_structure(1, 2, 2));
         b.force_shield(SIDE_PLAYER, 5, 3, 3, 6);
         assert!(b.curtain_tint(1).is_some_and(|(force, _)| force));
@@ -846,10 +1015,21 @@ mod tests {
 
     #[test]
     fn every_protected_unit_keeps_its_clock_and_can_be_recast() {
-        let mut b = open((1..=513).map(|id| Unit {
-            id, side: SIDE_PLAYER, x: 2, y: 3, hp: 100, kind: KIND_TANK,
-        }).collect());
-        for id in 1..=513 { b.apply_curtain(id, 30, false); }
+        let mut b = open(
+            (1..=513)
+                .map(|id| Unit {
+                    id,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 3,
+                    hp: 100,
+                    kind: KIND_TANK,
+                })
+                .collect(),
+        );
+        for id in 1..=513 {
+            b.apply_curtain(id, 30, false);
+        }
         b.tick = 20;
         b.apply_curtain(1, 20, false);
         b.tick = 30;
@@ -900,19 +1080,37 @@ mod tests {
     #[test]
     fn lost_building_interleaves_quarters_and_marks_before_releasing_the_survivor() {
         use crate::battle::field::FieldSmudge;
-        let mut b = open(vec![Unit { id: 1, side: SIDE_PLAYER, x: 4, y: 4, hp: 500, kind: KIND_BASE }]);
+        let mut b = open(vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 4,
+            y: 4,
+            hp: 500,
+            kind: KIND_BASE,
+        }]);
         assert!(b.reserve_structure(1, 2, 2));
         let mut globals = crate::battle::AbilityGlobals::default();
         globals.crew.allied_divisor = 100;
         globals.crew.allied_crew = 7;
         b.set_ability_globals(globals);
-        b.configure_abilities(1, crate::battle::UnitAbilityBind {
-            crewed: true, type_key: 8, ..Default::default()
-        });
+        b.configure_abilities(
+            1,
+            crate::battle::UnitAbilityBind {
+                crewed: true,
+                type_key: 8,
+                ..Default::default()
+            },
+        );
         b.set_crew_types([(7, 125, MOBILITY_LAND)]);
         b.set_crew_quotes(SIDE_PLAYER, 0, [(8, 125, false)]);
         let mark = |kind, burn: bool| FieldSmudge {
-            x: 0, y: 0, kind, width: 1, height: 1, crater: !burn, burn,
+            x: 0,
+            y: 0,
+            kind,
+            width: 1,
+            height: 1,
+            crater: !burn,
+            burn,
         };
         b.field_configure_marks(12, vec![true; 144], vec![mark(1, true), mark(2, false)]);
         let mut rng = b.scenario_rng.clone();
@@ -932,7 +1130,10 @@ mod tests {
         }
         assert!(b.power_destroy(1, 0));
         assert_eq!(b.scenario_rng, rng);
-        assert_eq!(b.field_smudges().iter().map(|m| m.burn).collect::<Vec<_>>(), marks);
+        assert_eq!(
+            b.field_smudges().iter().map(|m| m.burn).collect::<Vec<_>>(),
+            marks
+        );
         // On this frame the fourth open spot around (5,4) is (6,5).
         // The three cells on the fallen building are still excluded.
         b.tick = 4;
@@ -941,18 +1142,41 @@ mod tests {
         assert!(!b.has_crew_arrivals());
         assert_eq!(b.scenario_rng, rng);
         assert_eq!(b.unit_sub_cell(2), Some(2));
-        assert_eq!(b.units()[1], Unit { id: 2, side: SIDE_PLAYER, x: 5, y: 4, hp, kind: KIND_INFANTRY });
+        assert_eq!(
+            b.units()[1],
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 5,
+                y: 4,
+                hp,
+                kind: KIND_INFANTRY
+            }
+        );
         assert_eq!(b.agents[1].report_variant, report);
         assert!(hp < 125);
         b.set_ground_move_ticks(14);
-        assert!(b.configure(2, UnitSpec {
-            max_hp: 125, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 4, armor: 0,
-            verses: [1000; 11], secondary: None,
-        }));
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                max_hp: 125,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
         assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Foot));
         assert!(b.configure_motion(2, 100));
         b.activate_survivor(2, 26);
-        assert_eq!(b.agents[1].maneuver, crate::battle::maneuvers::Maneuver::WalkMove);
+        assert_eq!(
+            b.agents[1].maneuver,
+            crate::battle::maneuvers::Maneuver::WalkMove
+        );
         assert_eq!(b.scenario_rng, rng);
         b.visit_walk_move(1);
         let due = b.tick + 14 + rng.range(0..=2);
@@ -963,16 +1187,28 @@ mod tests {
 
     #[test]
     fn survivor_inherits_the_specific_mission_house_on_a_shared_side() {
-        let mut b = open(vec![Unit { id: 1, side: SIDE_ENEMY, x: 1, y: 2, hp: 500, kind: KIND_BASE }]);
+        let mut b = open(vec![Unit {
+            id: 1,
+            side: SIDE_ENEMY,
+            x: 1,
+            y: 2,
+            hp: 500,
+            kind: KIND_BASE,
+        }]);
         assert!(b.reserve_structure(1, 6, 5));
         b.assign_mission_house(1, 17);
         let mut globals = crate::battle::AbilityGlobals::default();
         globals.crew.soviet_divisor = 100;
         globals.crew.soviet_crew = 13;
         b.set_ability_globals(globals);
-        assert!(b.configure_abilities(1, crate::battle::UnitAbilityBind {
-            crewed: true, type_key: 8, ..Default::default()
-        }));
+        assert!(b.configure_abilities(
+            1,
+            crate::battle::UnitAbilityBind {
+                crewed: true,
+                type_key: 8,
+                ..Default::default()
+            }
+        ));
         b.set_crew_types([(13, 125, MOBILITY_LAND)]);
         b.set_crew_quotes(SIDE_ENEMY, 0, [(8, 250, false)]);
         b.set_mission_crew_quotes(17, 1, [(8, 100, false)]);
@@ -987,24 +1223,61 @@ mod tests {
         use crate::battle::field::FieldSmudge;
         // Seat registration checks for a winner. Both sides must still be
         // present when the losing house begins to remove its buildings.
-        let mut b = Battle::new(12, 12, vec![
-            Unit { id: 1, side: SIDE_ENEMY, x: 4, y: 4, hp: 500, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 9, y: 9, hp: 500, kind: KIND_BASE },
-        ], vec![false; 144]);
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_ENEMY,
+                    x: 4,
+                    y: 4,
+                    hp: 500,
+                    kind: KIND_BASE,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 9,
+                    y: 9,
+                    hp: 500,
+                    kind: KIND_BASE,
+                },
+            ],
+            vec![false; 144],
+        );
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
         assert!(b.reserve_structure(1, 2, 2));
         let mut globals = crate::battle::AbilityGlobals::default();
         globals.crew.allied_divisor = 100;
         globals.crew.allied_crew = 7;
         b.set_ability_globals(globals);
-        assert!(b.configure_abilities(1, crate::battle::UnitAbilityBind {
-            crewed: true, type_key: 8, ..Default::default()
-        }));
+        assert!(b.configure_abilities(
+            1,
+            crate::battle::UnitAbilityBind {
+                crewed: true,
+                type_key: 8,
+                ..Default::default()
+            }
+        ));
         b.set_crew_types([(7, 125, MOBILITY_LAND)]);
         b.set_crew_quotes(SIDE_ENEMY, 0, [(8, 125, false)]);
-        b.field_configure_marks(12, vec![true; 144], [false, true].into_iter().map(|burn| FieldSmudge {
-            x: 0, y: 0, kind: 1 + u16::from(burn), width: 1, height: 1, crater: !burn, burn,
-        }).collect());
+        b.field_configure_marks(
+            12,
+            vec![true; 144],
+            [false, true]
+                .into_iter()
+                .map(|burn| FieldSmudge {
+                    x: 0,
+                    y: 0,
+                    kind: 1 + u16::from(burn),
+                    width: 1,
+                    height: 1,
+                    crater: !burn,
+                    burn,
+                })
+                .collect(),
+        );
         b.mark_skirmish_eliminated(SIDE_ENEMY);
         assert_eq!(b.winner, None);
         assert!(b.skirmish_eliminated(SIDE_ENEMY));
@@ -1022,7 +1295,14 @@ mod tests {
     #[test]
     fn combat_crew_rolls_use_the_lost_foundation_once_without_presentation() {
         let roll = |crewed| {
-            let mut b = open(vec![Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 2, hp: 500, kind: KIND_BASE }]);
+            let mut b = open(vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 2,
+                hp: 500,
+                kind: KIND_BASE,
+            }]);
             assert!(b.reserve_structure(1, 6, 5));
             let mut globals = crate::battle::AbilityGlobals::default();
             globals.crew.allied_divisor = 100;
@@ -1049,15 +1329,22 @@ mod tests {
         let plans = roll(true);
         assert_eq!(plans.len(), 2);
         assert_eq!(plans, roll(true));
-        assert!(plans.iter().all(|p| (1..7).contains(&p.x) && (2..7).contains(&p.y)
-            && p.kind == KIND_INFANTRY && p.side == SIDE_PLAYER));
+        assert!(plans.iter().all(|p| (1..7).contains(&p.x)
+            && (2..7).contains(&p.y)
+            && p.kind == KIND_INFANTRY
+            && p.side == SIDE_PLAYER));
         assert!(roll(false).is_empty());
     }
 
     #[test]
     fn permanent_capture_keeps_the_ring_until_the_victim_is_removed() {
         let mut b = open(vec![Unit {
-            id: 2, side: SIDE_ENEMY, x: 1, y: 2, hp: 100, kind: KIND_TANK,
+            id: 2,
+            side: SIDE_ENEMY,
+            x: 1,
+            y: 2,
+            hp: 100,
+            kind: KIND_TANK,
         }]);
         b.apply_curtain(2, 5, false);
         assert!(!b.power_capture(2, SIDE_PLAYER));
@@ -1073,17 +1360,27 @@ mod tests {
 
     #[test]
     fn capture_uses_the_registered_owner_table_in_skirmish() {
-        let units = [SIDE_PLAYER, 4, 9].into_iter().enumerate().map(|(i, side)| Unit {
-            id: i as u32 + 1,
-            side,
-            x: i as i32 + 1,
-            y: 1,
-            hp: 100,
-            kind: KIND_TANK,
-        }).collect();
+        let units = [SIDE_PLAYER, 4, 9]
+            .into_iter()
+            .enumerate()
+            .map(|(i, side)| Unit {
+                id: i as u32 + 1,
+                side,
+                x: i as i32 + 1,
+                y: 1,
+                hp: 100,
+                kind: KIND_TANK,
+            })
+            .collect();
         let mut b = Battle::new(8, 8, units, vec![false; 64]);
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (4, 0), (9, 0)]));
-        for side in [SIDE_ENEMY, SIDE_ALLY, crate::battle::SIDE_NEUTRAL, 8, u8::MAX] {
+        for side in [
+            SIDE_ENEMY,
+            SIDE_ALLY,
+            crate::battle::SIDE_NEUTRAL,
+            8,
+            u8::MAX,
+        ] {
             assert!(!b.power_capture(1, side));
             assert_eq!(b.units()[0].side, SIDE_PLAYER);
         }
@@ -1111,8 +1408,22 @@ mod tests {
     #[test]
     fn sphere_retries_on_factory_apron_and_recovers_at_the_alternate_cell() {
         let mut b = open(vec![
-            Unit { id: 1, side: SIDE_PLAYER, x: 3, y: 8, hp: 100, kind: KIND_TANK },
-            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_BASE },
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 8,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_BASE,
+            },
         ]);
         assert!(b.reserve_structure(2, 5, 3));
         assert!(b.set_factory_apron(2));
@@ -1124,7 +1435,11 @@ mod tests {
         assert_eq!(b.settle_chrono(1, x, y, Some(60)), None);
         assert_eq!((b.units()[0].x, b.units()[0].y), (6, 3));
         assert!(b.combat_visuals().iter().any(|e| matches!(
-            e.kind, crate::battle::CombatVisualKind::WarpArrival { defer_ring: false, .. }
+            e.kind,
+            crate::battle::CombatVisualKind::WarpArrival {
+                defer_ring: false,
+                ..
+            }
         )));
         for _ in 0..60 {
             assert!(b.in_chrono_transition(1));
@@ -1137,9 +1452,30 @@ mod tests {
     fn sphere_redirect_uses_the_blocked_frame_and_rechecks_a_contested_landing() {
         for frame in 0..6 {
             let mut b = open(vec![
-                Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 100, kind: KIND_TANK },
-                Unit { id: 2, side: SIDE_PLAYER, x: 5, y: 3, hp: 100, kind: KIND_BASE },
-                Unit { id: 3, side: SIDE_PLAYER, x: 2, y: 1, hp: 100, kind: KIND_TANK },
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 1,
+                    hp: 100,
+                    kind: KIND_TANK,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 5,
+                    y: 3,
+                    hp: 100,
+                    kind: KIND_BASE,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 1,
+                    hp: 100,
+                    kind: KIND_TANK,
+                },
             ]);
             assert!(b.reserve_structure(2, 3, 3));
             for _ in 0..=frame {
@@ -1195,14 +1531,16 @@ mod tests {
 
     #[test]
     fn splash_reaches_every_live_origin_in_a_large_radius() {
-        let units = (0..=99).map(|i| Unit {
-            id: (i + 1) as u32,
-            side: SIDE_ENEMY,
-            x: i % 25,
-            y: i / 25,
-            hp: 100,
-            kind: KIND_TANK,
-        }).collect();
+        let units = (0..=99)
+            .map(|i| Unit {
+                id: (i + 1) as u32,
+                side: SIDE_ENEMY,
+                x: i % 25,
+                y: i / 25,
+                hp: 100,
+                kind: KIND_TANK,
+            })
+            .collect();
         let mut b = Battle::new(32, 8, units, vec![false; 32 * 8]);
         b.set_campaign(true);
         let mut scratch = Vec::new();

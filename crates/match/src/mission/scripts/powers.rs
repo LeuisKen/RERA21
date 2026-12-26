@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rera21_sim::battle::Battle;
 
-use super::{objectives, ScriptFx, Teams, Phase};
+use super::{Phase, ScriptFx, Teams, objectives};
 use crate::battle::support::{Support, TeamSuperGate, TeamSuperStep};
 
 /// BeginProduction
@@ -175,17 +175,11 @@ impl Teams {
 
     /// Whether unit `id` is still under script iron protection at `tick`.
     pub(super) fn iron_protected(&self, id: u32, tick: u32) -> bool {
-        self.iron_until
-            .get(&id)
-            .is_some_and(|&until| tick < until)
+        self.iron_until.get(&id).is_some_and(|&until| tick < until)
     }
 
     /// BeginProduction (29): leader-once registers the group house for factory AI.
-    pub(super) fn apply_begin_production(
-        &mut self,
-        group_id: u32,
-        fx: &ScriptFx<'_>,
-    ) -> bool {
+    pub(super) fn apply_begin_production(&mut self, group_id: u32, fx: &ScriptFx<'_>) -> bool {
         let house = self.leader_house(group_id, fx);
         if let Some(h) = house {
             self.production_houses.insert(h);

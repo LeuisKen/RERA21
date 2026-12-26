@@ -447,7 +447,8 @@ impl Mission {
                 let Some(&(x, y)) = self.waypoints.get(&wp) else {
                     return;
                 };
-                self.effects.push(WorldEffect::CreateCrate { crate_type, x, y });
+                self.effects
+                    .push(WorldEffect::CreateCrate { crate_type, x, y });
             }
             113 => {
                 let Some(owner) = self.resolve_cheer_owner(idx, &action.params[1]) else {

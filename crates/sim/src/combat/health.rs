@@ -101,7 +101,11 @@ impl Health {
     pub fn building_from_map_health(authored: u16, maximum: u32) -> Self {
         let scaled = (u64::from(authored.min(256)) * u64::from(maximum) / 256) as u32;
         Self {
-            current: if maximum - scaled < 3 { maximum } else { scaled },
+            current: if maximum - scaled < 3 {
+                maximum
+            } else {
+                scaled
+            },
             maximum,
         }
     }

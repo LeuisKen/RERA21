@@ -202,7 +202,12 @@ enum Phase {
     /// A completed line commits its next cursor at the next team visit.
     JumpPending { index: usize },
     /// Preserve the patrol leg while a shared contact interrupts travel.
-    Patrolling { x: i32, y: i32, issued: bool, contact: Option<u32> },
+    Patrolling {
+        x: i32,
+        y: i32,
+        issued: bool,
+        contact: Option<u32>,
+    },
     /// Move orders are issued once and advance when idle or timed out.
     Moving {
         x: i32,
@@ -360,7 +365,10 @@ impl super::Mission {
     }
 
     pub(crate) fn pending_full_transport(&self, group: u32) -> bool {
-        self.scripted.groups.get(&group).is_some_and(|g| !g.done && g.preload)
+        self.scripted
+            .groups
+            .get(&group)
+            .is_some_and(|g| !g.done && g.preload)
     }
 
     pub(crate) fn finish_full_transport(&mut self, group: u32) {
@@ -371,8 +379,10 @@ impl super::Mission {
 }
 
 fn patrol_interval(raw: Option<&str>) -> u32 {
-    let minutes = raw.and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.016);
+    let minutes = raw
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.016);
     ((minutes * f64::from(TICKS_PER_SECOND * 60)) as u32).max(1)
 }
 
@@ -386,8 +396,13 @@ impl Teams {
         self.leadership.clear();
         self.leadership.resize(rules.iter().count(), 5);
         for (section, entries) in sections {
-            let last = |key: &str| entries.iter().rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, raw)| raw.as_str());
+            let last = |key: &str| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, raw)| raw.as_str())
+            };
             if section.eq_ignore_ascii_case("AI") {
                 self.patrol_scan = patrol_interval(last("PatrolScan"));
             } else if let Some(raw) = last("LeadershipRating")
@@ -579,7 +594,9 @@ impl Teams {
     /// A late passenger joins the current line, without resetting its clock
     /// or issuing a new order to members already on the ground.
     pub(super) fn land_airlift_member(&mut self, group: u32, id: u32, battle: &mut Battle) {
-        let Some(g) = self.groups.get(&group) else { return };
+        let Some(g) = self.groups.get(&group) else {
+            return;
+        };
         if g.done || !g.in_transit || self.busy(id) {
             return;
         }
@@ -591,12 +608,24 @@ impl Teams {
                     g.phase = Phase::Ready;
                 }
             }
-            Phase::Moving { x, y, issued: true, .. }
-            | Phase::Patrolling { x, y, issued: true, contact: None } => battle.script_move(side, &[id], x, y),
-            Phase::Patrolling { contact: Some(target), .. }
-                if target_alive(battle, target) => battle.script_attack(side, &[id], target),
-            Phase::Attacking { target: Some(target), issued: true, .. }
-                if target_alive(battle, target) => battle.script_attack(side, &[id], target),
+            Phase::Moving {
+                x, y, issued: true, ..
+            }
+            | Phase::Patrolling {
+                x,
+                y,
+                issued: true,
+                contact: None,
+            } => battle.script_move(side, &[id], x, y),
+            Phase::Patrolling {
+                contact: Some(target),
+                ..
+            } if target_alive(battle, target) => battle.script_attack(side, &[id], target),
+            Phase::Attacking {
+                target: Some(target),
+                issued: true,
+                ..
+            } if target_alive(battle, target) => battle.script_attack(side, &[id], target),
             Phase::Assigning { mission, .. } => battle.script_assign(side, &[id], mission),
             _ => {}
         }
@@ -605,7 +634,9 @@ impl Teams {
     /// Commit exactly once, even when the entire manifest has been lost.
     /// A removed or completed script cannot be recreated by a late landing.
     pub(super) fn finish_airlift(&mut self, id: u32) -> bool {
-        let Some(group) = self.groups.get_mut(&id) else { return false };
+        let Some(group) = self.groups.get_mut(&id) else {
+            return false;
+        };
         if group.done || !std::mem::take(&mut group.in_transit) {
             return false;
         }
@@ -620,18 +651,28 @@ impl Teams {
     }
 
     pub(super) fn recruit_policy(&self, key: &str, active: Option<u32>) -> (i32, i32, bool) {
-        let Some(spec) = self.teams.get(key) else { return (-1, 7, false) };
+        let Some(spec) = self.teams.get(key) else {
+            return (-1, 7, false);
+        };
         // A team that has yet to form has no current action, even if
         // its script starts with Unload.
-        let action = active.and_then(|id| self.groups.get(&id))
+        let action = active
+            .and_then(|id| self.groups.get(&id))
             .filter(|g| g.assembly == Assembly::Ready)
             .and_then(|g| self.scripts[g.script].actions.get(g.index));
-        (spec.group, spec.priority, action.is_some_and(|line| line.kind == ACT_UNLOAD))
+        (
+            spec.group,
+            spec.priority,
+            action.is_some_and(|line| line.kind == ACT_UNLOAD),
+        )
     }
 
     pub(super) fn recruit_state(&self, id: u32, priority: i32) -> Option<super::Recruitment> {
         if let Some(current) = self.unit_group.get(&id).and_then(|g| self.groups.get(g))
-            && self.teams.get(&current.team).is_none_or(|old| old.priority >= priority)
+            && self
+                .teams
+                .get(&current.team)
+                .is_none_or(|old| old.priority >= priority)
         {
             return None;
         }
@@ -639,12 +680,18 @@ impl Teams {
     }
 
     pub(super) fn forming_members(&self, group: u32) -> &[u32] {
-        self.groups.get(&group).map_or(&[], |g| g.members.as_slice())
+        self.groups
+            .get(&group)
+            .map_or(&[], |g| g.members.as_slice())
     }
 
     pub(super) fn set_assembly(&mut self, group: u32, complete: bool) {
         if let Some(g) = self.groups.get_mut(&group) {
-            g.assembly = if complete { Assembly::Joined } else { Assembly::Filling };
+            g.assembly = if complete {
+                Assembly::Joined
+            } else {
+                Assembly::Filling
+            };
         }
     }
 
@@ -861,8 +908,11 @@ impl Teams {
     }
 
     pub(super) fn capture_decision(&self, id: u32) -> u8 {
-        self.unit_group.get(&id).and_then(|i| self.groups.get(i))
-            .filter(|g| !g.done).and_then(|g| self.teams.get(&g.team))
+        self.unit_group
+            .get(&id)
+            .and_then(|i| self.groups.get(i))
+            .filter(|g| !g.done)
+            .and_then(|g| self.teams.get(&g.team))
             .map_or(0, |team| team.capture_decision)
     }
 
@@ -917,9 +967,10 @@ impl Teams {
         self.tick_iron_pulse(battle);
         self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
-        self.scratch_ids.extend(self.groups.iter().filter_map(|(&id, group)| {
-            (!matches!(group.phase, Phase::AwaitingLanding)).then_some(id)
-        }));
+        self.scratch_ids
+            .extend(self.groups.iter().filter_map(|(&id, group)| {
+                (!matches!(group.phase, Phase::AwaitingLanding)).then_some(id)
+            }));
         let ids = std::mem::take(&mut self.scratch_ids);
         for &group_id in &ids {
             let mut steps = 0u32;
@@ -1136,9 +1187,12 @@ impl Teams {
         }
         // A casualty or reassignment can leave no field members between
         // consecutive drops. Keep the pending order for the next survivor.
-        if !has_members && !matches!(phase,
-            Phase::Ready | Phase::JumpPending { .. } | Phase::Guarding { .. }
-        ) {
+        if !has_members
+            && !matches!(
+                phase,
+                Phase::Ready | Phase::JumpPending { .. } | Phase::Guarding { .. }
+            )
+        {
             return false;
         }
         let script_len = self
@@ -1167,11 +1221,23 @@ impl Teams {
                 }
                 return true;
             }
-            Phase::Patrolling { x, y, issued, contact } => {
-                let Some(group) = self.groups.get_mut(&group_id) else { return false };
+            Phase::Patrolling {
+                x,
+                y,
+                issued,
+                contact,
+            } => {
+                let Some(group) = self.groups.get_mut(&group_id) else {
+                    return false;
+                };
                 let members = &group.members;
                 let current = if battle.tick_count().is_multiple_of(self.patrol_scan) {
-                    battle.script_patrol_target(side, members, &self.leadership, &mut self.patrol_cell)
+                    battle.script_patrol_target(
+                        side,
+                        members,
+                        &self.leadership,
+                        &mut self.patrol_cell,
+                    )
                 } else {
                     contact.filter(|&id| target_alive(battle, id))
                 };
@@ -1186,7 +1252,12 @@ impl Teams {
                     group.phase = Phase::Ready;
                     return true;
                 }
-                group.phase = Phase::Patrolling { x, y, issued: true, contact: current };
+                group.phase = Phase::Patrolling {
+                    x,
+                    y,
+                    issued: true,
+                    contact: current,
+                };
                 return false;
             }
             Phase::Moving {
@@ -1204,7 +1275,12 @@ impl Teams {
                 if self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT
                     && !battle.cell_playable(x, y)
                 {
-                    battle.script_departures(side, &self.scratch_members, (x, y), &mut self.scratch_ids);
+                    battle.script_departures(
+                        side,
+                        &self.scratch_members,
+                        (x, y),
+                        &mut self.scratch_ids,
+                    );
                     if !self.scratch_ids.is_empty() {
                         let departed = std::mem::take(&mut self.scratch_ids);
                         self.detach(&departed);
@@ -1216,30 +1292,43 @@ impl Teams {
                 }
                 // A held member may lose an order in flight or reject it at
                 // dispatch. Resume only that member, leaving other paths intact.
-                let Some(g) = self.groups.get_mut(&group_id) else { return false };
+                let Some(g) = self.groups.get_mut(&group_id) else {
+                    return false;
+                };
                 if issued {
                     for &id in &g.suspended_movers {
-                        if g.members.binary_search(&id).is_ok() && !battle.script_move_suspended(id) {
+                        if g.members.binary_search(&id).is_ok() && !battle.script_move_suspended(id)
+                        {
                             battle.script_move(side, &[id], x, y);
                         }
                     }
                 }
                 g.suspended_movers.clear();
                 g.suspended_movers.extend(
-                    g.members.iter().copied().filter(|&id| battle.script_move_suspended(id)),
+                    g.members
+                        .iter()
+                        .copied()
+                        .filter(|&id| battle.script_move_suspended(id)),
                 );
                 if issued && !g.suspended_movers.is_empty() {
                     return false;
                 }
                 let members = std::mem::take(&mut self.scratch_members);
                 let waypoint = self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT;
-                if !issued && waypoint && !in_transit && members.iter().all(|&id| {
-                    battle.is_carried(id) || (battle.script_move_settled(id)
-                        && !battle.script_move_suspended(id)
-                        && first_living_cell(battle, &[id]) == Some((x, y)))
-                }) {
+                if !issued
+                    && waypoint
+                    && !in_transit
+                    && members.iter().all(|&id| {
+                        battle.is_carried(id)
+                            || (battle.script_move_settled(id)
+                                && !battle.script_move_suspended(id)
+                                && first_living_cell(battle, &[id]) == Some((x, y)))
+                    })
+                {
                     self.scratch_members = members;
-                    g.phase = Phase::JumpPending { index: index.saturating_add(1) };
+                    g.phase = Phase::JumpPending {
+                        index: index.saturating_add(1),
+                    };
                     return false;
                 }
                 if !issued {
@@ -1255,7 +1344,8 @@ impl Teams {
                     }
                     return false;
                 }
-                if (!in_transit && team_all_idle(battle, &members)) || waited >= MOVE_TIMEOUT_TICKS {
+                if (!in_transit && team_all_idle(battle, &members)) || waited >= MOVE_TIMEOUT_TICKS
+                {
                     self.scratch_members = members;
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.index = index.saturating_add(1);
@@ -1282,7 +1372,9 @@ impl Teams {
                 if battle.tick_count() >= end_tick
                     && let Some(g) = self.groups.get_mut(&group_id)
                 {
-                    g.phase = Phase::JumpPending { index: index.saturating_add(1) };
+                    g.phase = Phase::JumpPending {
+                        index: index.saturating_add(1),
+                    };
                 }
                 return false;
             }
@@ -1320,7 +1412,8 @@ impl Teams {
                     }
                     // A waypoint attack holds its object until it is lost. Long
                     // salvos do not inherit the movement timeout.
-                    let waypoint = self.scripts[script_idx].actions[index].kind == ACT_ATTACK_WAYPOINT;
+                    let waypoint =
+                        self.scripts[script_idx].actions[index].kind == ACT_ATTACK_WAYPOINT;
                     let idle = team_all_idle(battle, &members);
                     let lost = waypoint && idle && !battle.script_can_attack(side, &members, tid);
                     if idle && !lost {
@@ -1588,10 +1681,18 @@ impl Teams {
 
         // Team clocks and script control flow do not require an on-map
         // member. Never issue ground orders to passengers still in transit.
-        if in_transit && !has_members && !matches!(
-            action.kind,
-            ACT_GUARD | ACT_JUMP | ACT_SET_LOCAL | ACT_CLEAR_LOCAL | ACT_SUCCESS | ACT_PLAY_SPEECH
-        ) {
+        if in_transit
+            && !has_members
+            && !matches!(
+                action.kind,
+                ACT_GUARD
+                    | ACT_JUMP
+                    | ACT_SET_LOCAL
+                    | ACT_CLEAR_LOCAL
+                    | ACT_SUCCESS
+                    | ACT_PLAY_SPEECH
+            )
+        {
             if let Some(g) = self.groups.get_mut(&group_id) {
                 g.phase = Phase::AwaitingLanding;
             }
@@ -1608,9 +1709,19 @@ impl Teams {
                 };
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.phase = if action.kind == ACT_PATROL {
-                        Phase::Patrolling { x, y, issued: false, contact: None }
+                        Phase::Patrolling {
+                            x,
+                            y,
+                            issued: false,
+                            contact: None,
+                        }
                     } else {
-                        Phase::Moving { x, y, waited: 0, issued: false }
+                        Phase::Moving {
+                            x,
+                            y,
+                            waited: 0,
+                            issued: false,
+                        }
                     };
                 }
                 true
@@ -1626,7 +1737,9 @@ impl Teams {
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.phase = if duration == 0 {
-                        Phase::JumpPending { index: index.saturating_add(1) }
+                        Phase::JumpPending {
+                            index: index.saturating_add(1),
+                        }
                     } else {
                         Phase::Guarding { end_tick }
                     };
@@ -2612,7 +2725,9 @@ impl Teams {
         // No target: cancel old commands (clears garrison_target via script_stop).
         battle.script_stop(side, &remain);
         if let Some(g) = self.groups.get_mut(&group_id) {
-            g.phase = Phase::JumpPending { index: g.index.saturating_add(1) };
+            g.phase = Phase::JumpPending {
+                index: g.index.saturating_add(1),
+            };
         }
         // Reclaim remain alloc into scratch_ids after stop consumes the ids.
         self.scratch_ids.append(&mut remain);
@@ -3000,7 +3115,9 @@ fn scatter_movers_settled(
 
 fn target_alive(battle: &Battle, id: u32) -> bool {
     let units = battle.units();
-    units.binary_search_by_key(&id, |u| u.id).is_ok_and(|i| units[i].hp > 0)
+    units
+        .binary_search_by_key(&id, |u| u.id)
+        .is_ok_and(|i| units[i].hp > 0)
 }
 
 fn quarry_matches(kind: u8, quarry: i32) -> bool {
@@ -3154,20 +3271,37 @@ fn read_team_scripts(
             .is_some_and(parse_bool_flag);
         let idx = team_order.len() as u32;
         team_order.push(key.clone());
-        let capture_decision = entries.and_then(|fields| entry(fields, "MindControlDecision"))
-            .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let capture_decision = entries
+            .and_then(|fields| entry(fields, "MindControlDecision"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
         let field = |name: &str| entries.and_then(|rows| entry(rows, name));
-        let mut group = field("Group").and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
+        let mut group = field("Group")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(-1);
         if group == -1 {
-            group = field("TaskForce").and_then(|tf| index.get(tf))
+            group = field("TaskForce")
+                .and_then(|tf| index.get(tf))
                 .and_then(|rows| entry(rows, "Group"))
-                .and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(-1);
         }
-        let priority = field("Priority").and_then(|v| v.trim().parse().ok()).unwrap_or(7);
+        let priority = field("Priority")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(7);
         let members_recruitable = field("AreTeamMembersRecruitable").is_none_or(parse_bool_flag);
-        teams.insert(key, TeamScriptRef {
-            idx, script, full, capture_decision, group, priority, members_recruitable,
-        });
+        teams.insert(
+            key,
+            TeamScriptRef {
+                idx,
+                script,
+                full,
+                capture_decision,
+                group,
+                priority,
+                members_recruitable,
+            },
+        );
     }
     (teams, team_order)
 }
@@ -3308,7 +3442,10 @@ mod tests {
         let mut teams = Teams::new(&sections(&[
             ("Waypoints", &[("0", "10015"), ("1", "10012")]),
             ("ScriptTypes", &[("0", "route")]),
-            ("route", &[("0", "3,0"), ("1", "8,1"), ("2", "3,1"), ("3", "39,7")]),
+            (
+                "route",
+                &[("0", "3,0"), ("1", "8,1"), ("2", "3,1"), ("3", "39,7")],
+            ),
             ("TeamTypes", &[("0", "lift")]),
             ("lift", &[("Script", "route")]),
         ]));
@@ -3324,13 +3461,28 @@ mod tests {
         }
         assert!(b.configure_motion(3, 100));
         assert!(b.configure_body_turn(3, 180));
-        assert!(b.configure_jumpjet(3, JumpjetProfile {
-            height: 500, climb: 10, crash: None, speed: 30, acceleration: 2,
-            turn_rate: 4, guard_ticks: 27, ground_fire_up: 2, fire_frames: 6,
-            hover_frames: 6, balloon_hover: false, deploy_to_land: false,
-            deploy_frames: 0, deploy_frame_ticks: 0, walk_rate: 1, idle_rate: 0,
-            hover_attack: true,
-        }));
+        assert!(b.configure_jumpjet(
+            3,
+            JumpjetProfile {
+                height: 500,
+                climb: 10,
+                crash: None,
+                speed: 30,
+                acceleration: 2,
+                turn_rate: 4,
+                guard_ticks: 27,
+                ground_fire_up: 2,
+                fire_frames: 6,
+                hover_frames: 6,
+                balloon_hover: false,
+                deploy_to_land: false,
+                deploy_frames: 0,
+                deploy_frame_ticks: 0,
+                walk_rate: 1,
+                idle_rate: 0,
+                hover_attack: true,
+            }
+        ));
         b.set_unload_ticks(7);
         assert!(b.script_load(SIDE_PLAYER, &[1, 2, 3], true));
         assert_eq!(b.cargo_count(3), 2);
@@ -3354,7 +3506,10 @@ mod tests {
                     assert_eq!(teams.groups[&group].phase, Phase::Ready);
                     assert_eq!(b.cargo_count(3), 2);
                 } else {
-                    assert!(matches!(teams.groups[&group].phase, Phase::Unloading { .. }));
+                    assert!(matches!(
+                        teams.groups[&group].phase,
+                        Phase::Unloading { .. }
+                    ));
                 }
                 if b.cargo_count(3) == 1 {
                     first_exit.get_or_insert(b.tick_count());
@@ -3375,10 +3530,21 @@ mod tests {
         }
         assert!(descending && returning);
         assert_eq!(locals.get(&7), Some(&true));
-        assert_eq!(b.campaign_events(), &[
-            CampaignEvent::Touchdown { id: 3, x: 15, y: 10 },
-            CampaignEvent::Touchdown { id: 3, x: 12, y: 10 },
-        ]);
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Touchdown {
+                    id: 3,
+                    x: 15,
+                    y: 10
+                },
+                CampaignEvent::Touchdown {
+                    id: 3,
+                    x: 12,
+                    y: 10
+                },
+            ]
+        );
     }
 
     #[test]
@@ -3404,16 +3570,33 @@ mod tests {
                 teams.tick(&mut b, &mut locals);
                 assert!(!b.order_idle(1));
             }
-            b.warhead_hit(1, 0, 1, 0, Some(WarheadEffects {
-                parasite: true, paralyzes: 1, ..Default::default()
-            }));
+            b.warhead_hit(
+                1,
+                0,
+                1,
+                0,
+                Some(WarheadEffects {
+                    parasite: true,
+                    paralyzes: 1,
+                    ..Default::default()
+                }),
+            );
             assert!(b.script_move_suspended(1));
             for _ in 0..5 {
                 teams.tick(&mut b, &mut locals);
                 b.tick();
             }
             assert!(locals.is_empty());
-            b.warhead_hit(2, 0, 0, 0, Some(WarheadEffects { sonic: true, ..Default::default() }));
+            b.warhead_hit(
+                2,
+                0,
+                0,
+                0,
+                Some(WarheadEffects {
+                    sonic: true,
+                    ..Default::default()
+                }),
+            );
             assert!(!b.script_move_suspended(1));
             teams.tick(&mut b, &mut locals);
             assert!(!b.order_idle(1));
@@ -3577,7 +3760,12 @@ mod tests {
                 teams.tick(&mut battle, &mut locals);
                 assert!(teams.group_alive(group));
                 if tick < TICKS_PER_SECOND {
-                    assert_eq!(teams.groups[&group].phase, Phase::Guarding { end_tick: TICKS_PER_SECOND });
+                    assert_eq!(
+                        teams.groups[&group].phase,
+                        Phase::Guarding {
+                            end_tick: TICKS_PER_SECOND
+                        }
+                    );
                 }
                 if tick > TICKS_PER_SECOND && tick < landing {
                     assert_eq!(teams.groups[&group].phase, Phase::AwaitingLanding);
@@ -3587,7 +3775,15 @@ mod tests {
                     battle.tick();
                 }
             }
-            assert!(matches!(teams.groups[&group].phase, Phase::Moving { x: 4, y: 4, issued: true, .. }));
+            assert!(matches!(
+                teams.groups[&group].phase,
+                Phase::Moving {
+                    x: 4,
+                    y: 4,
+                    issued: true,
+                    ..
+                }
+            ));
             assert!(!battle.order_idle(1));
         }
     }
@@ -3733,7 +3929,10 @@ mod tests {
             unit(12, SIDE_PLAYER, KIND_INFANTRY, 5, 5),
         ]);
         teams.attach(g_wp, 10);
-        assert_eq!(battle.script_waypoint_target(SIDE_ENEMY, &[10], 4, 4), Some(11));
+        assert_eq!(
+            battle.script_waypoint_target(SIDE_ENEMY, &[10], 4, 4),
+            Some(11)
+        );
         teams.tick(&mut battle, &mut locals);
         teams.tick(&mut battle, &mut locals);
         assert!(!battle.order_idle(10));
@@ -3767,8 +3966,15 @@ mod tests {
         battle.configure_mission_houses(Some(0), []);
         battle.assign_mission_house(3, 2);
         let gun = UnitSpec {
-            max_hp: 100, targets: 1, range_256: 4 * 256, damage: 25, rof: 10,
-            speed: 5, armor: 0, verses: [1000; 11], secondary: None,
+            max_hp: 100,
+            targets: 1,
+            range_256: 4 * 256,
+            damage: 25,
+            rof: 10,
+            speed: 5,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
         };
         for (id, name) in [(1, "Scout"), (2, "Leader")] {
             teams.attach(group, id);
@@ -3778,7 +3984,13 @@ mod tests {
         }
         let mut locals = HashMap::new();
         teams.tick(&mut battle, &mut locals);
-        assert!(matches!(teams.groups[&group].phase, Phase::Patrolling { contact: Some(3), .. }));
+        assert!(matches!(
+            teams.groups[&group].phase,
+            Phase::Patrolling {
+                contact: Some(3),
+                ..
+            }
+        ));
         battle.set_house_alliance(1, 2, true);
         for _ in 1..teams.patrol_scan {
             battle.tick();
@@ -3787,7 +3999,10 @@ mod tests {
         assert!(!locals.contains_key(&3));
         battle.tick();
         teams.tick(&mut battle, &mut locals);
-        assert!(matches!(teams.groups[&group].phase, Phase::Patrolling { contact: None, .. }));
+        assert!(matches!(
+            teams.groups[&group].phase,
+            Phase::Patrolling { contact: None, .. }
+        ));
     }
 
     #[test]
@@ -3803,7 +4018,10 @@ mod tests {
         teams.attach(group, 1);
         let mut battle = campaign_battle(vec![
             unit(1, SIDE_ENEMY, KIND_TANK, 2, 8),
-            Unit { hp: 1, ..unit(2, SIDE_ALLY, KIND_BASE, 12, 9) },
+            Unit {
+                hp: 1,
+                ..unit(2, SIDE_ALLY, KIND_BASE, 12, 9)
+            },
         ]);
         battle.configure_mission_houses(Some(0), []);
         battle.assign_mission_house(1, 1);
@@ -3818,7 +4036,13 @@ mod tests {
                 assert_eq!((battle.units()[0].x, battle.units()[0].y), (20, 8));
                 return;
             }
-            interrupted |= matches!(teams.groups[&group].phase, Phase::Patrolling { contact: Some(2), .. });
+            interrupted |= matches!(
+                teams.groups[&group].phase,
+                Phase::Patrolling {
+                    contact: Some(2),
+                    ..
+                }
+            );
             battle.tick();
             fired |= battle.shots().iter().any(|s| s.from == 1 && s.to == 2);
         }
@@ -3849,25 +4073,56 @@ mod tests {
         assert_eq!(battle.script_waypoint_target(SIDE_ENEMY, &[1], 12, 2), None);
         battle.set_house_alliance(1, 2, false);
         assert_eq!(battle.script_waypoint_target(SIDE_ENEMY, &[1], 13, 2), None);
-        assert_eq!(battle.script_waypoint_target(SIDE_ENEMY, &[1], 12, 2), Some(2));
+        assert_eq!(
+            battle.script_waypoint_target(SIDE_ENEMY, &[1], 12, 2),
+            Some(2)
+        );
 
         let structure = UnitSpec {
-            max_hp: default_hp(KIND_BASE), targets: 0, range_256: 0, damage: 0, rof: 0,
-            speed: 0, armor: 0, verses: [1000; 11], secondary: None,
+            max_hp: default_hp(KIND_BASE),
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 0,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
         };
         assert!(battle.configure(2, structure));
-        assert!(battle.configure(1, UnitSpec {
-            max_hp: default_hp(KIND_TANK), targets: 1, range_256: 14 * 256, damage: 20,
-            rof: 10, speed: 4, ..structure
-        }));
+        assert!(battle.configure(
+            1,
+            UnitSpec {
+                max_hp: default_hp(KIND_TANK),
+                targets: 1,
+                range_256: 14 * 256,
+                damage: 20,
+                rof: 10,
+                speed: 4,
+                ..structure
+            }
+        ));
         assert!(battle.configure_guard(1, 0, true));
         let shot = Ballistics {
-            style: 1, speed_256: 38, acceleration_q8: 102, launch_ticks: 60,
-            spread_256: 256, edge_1000: 250,
+            style: 1,
+            speed_256: 38,
+            acceleration_q8: 102,
+            launch_ticks: 60,
+            spread_256: 256,
+            edge_1000: 250,
             rocket: Some(RocketRules {
-                count: 1, tilt: 60, initial: 430, final_pitch: 1024, turn: 65,
-                altitude: 768, body: 256, lazy: true, regen: 40, release: 60,
-                strength: 50, ..Default::default()
+                count: 1,
+                tilt: 60,
+                initial: 430,
+                final_pitch: 1024,
+                turn: 65,
+                altitude: 768,
+                body: 256,
+                lazy: true,
+                regen: 40,
+                release: 60,
+                strength: 50,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3881,7 +4136,10 @@ mod tests {
             teams.tick(&mut battle, &mut locals);
             battle.tick();
             airborne |= battle.missile_samples().next().is_some();
-            hit |= battle.combat_wounds().iter().any(|w| w.0 == 2 && w.3 == 1 && w.5 > 0);
+            hit |= battle
+                .combat_wounds()
+                .iter()
+                .any(|w| w.0 == 2 && w.3 == 1 && w.5 > 0);
             if hit {
                 break;
             }
@@ -4554,7 +4812,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4581,12 +4839,15 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1));
         }
-        assert!(matches!(teams.groups[&group].phase, Phase::JumpPending { .. }));
+        assert!(matches!(
+            teams.groups[&group].phase,
+            Phase::JumpPending { .. }
+        ));
         battle.tick();
         {
             let mut fx = ScriptFx {
@@ -4600,7 +4861,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4654,7 +4915,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4677,12 +4938,15 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1), "script must stay bound");
         }
-        assert!(matches!(teams.groups[&group].phase, Phase::JumpPending { .. }));
+        assert!(matches!(
+            teams.groups[&group].phase,
+            Phase::JumpPending { .. }
+        ));
         battle.tick();
         {
             let mut fx = ScriptFx {
@@ -4696,7 +4960,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4754,7 +5018,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4793,7 +5057,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams2, &mut battle, &mut locals2, &mut fx);
         };
@@ -4848,7 +5112,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4897,7 +5161,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4924,7 +5188,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4991,7 +5255,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -5053,7 +5317,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -5115,7 +5379,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -5469,7 +5733,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5526,7 +5790,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5546,7 +5810,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5594,7 +5858,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5657,7 +5921,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5716,7 +5980,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -5777,7 +6041,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5801,7 +6065,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5840,7 +6104,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams2, &mut b2, &mut locals2, &mut fx);
         }
@@ -5863,7 +6127,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams2, &mut b2, &mut locals2, &mut fx);
         }
@@ -5909,7 +6173,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5928,7 +6192,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
-            support: None,
+                support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -6920,11 +7184,7 @@ mod tests {
         assert!(
             matches!(
                 teams.groups.get(&group).map(|g| &g.phase),
-                Some(Phase::Moving {
-                    x: 5,
-                    y: 0,
-                    ..
-                })
+                Some(Phase::Moving { x: 5, y: 0, .. })
             ),
             "FollowFriendlies must target the living same-side peer cell"
         );
@@ -6978,7 +7238,10 @@ mod tests {
             ),
             "vacancies must hold WaitUntilFullyLoaded"
         );
-        assert!(locals.get(&3).is_none(), "must not advance while seats remain");
+        assert!(
+            locals.get(&3).is_none(),
+            "must not advance while seats remain"
+        );
         // Fill the carrier; next tick must continue.
         assert!(battle.script_load(SIDE_PLAYER, &[1, 2, 10], true));
         teams.tick(&mut battle, &mut locals);
@@ -7014,10 +7277,7 @@ mod tests {
     fn truck_load_unload_eligible_only_and_advances() {
         let secs = sections(&[
             ("ScriptTypes", &[("0", "sc")]),
-            (
-                "sc",
-                &[("0", "45,0"), ("1", "44,0"), ("2", "39,9")],
-            ),
+            ("sc", &[("0", "45,0"), ("1", "44,0"), ("2", "39,9")]),
             ("TeamTypes", &[("0", "tm")]),
             ("tm", &[("Script", "sc")]),
         ]);
@@ -7039,10 +7299,7 @@ mod tests {
             !teams.truck_is_loaded(1),
             "load then unload on the same tick leaves imagery cleared"
         );
-        assert!(
-            !teams.truck_is_loaded(2),
-            "non-eligible tank must not flip"
-        );
+        assert!(!teams.truck_is_loaded(2), "non-eligible tank must not flip");
         assert_eq!(locals.get(&9), Some(&true), "truck opcodes must advance");
 
         // Isolated load without a following unload.
@@ -7084,11 +7341,7 @@ mod tests {
         assert!(
             matches!(
                 teams.groups.get(&group).map(|g| &g.phase),
-                Some(Phase::Moving {
-                    x: 6,
-                    y: 2,
-                    ..
-                })
+                Some(Phase::Moving { x: 6, y: 2, .. })
             ),
             "Scout must move toward the nearest enemy building"
         );
@@ -7192,7 +7445,11 @@ mod tests {
         };
         teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
         assert!(teams.iron_protected(1, 0));
-        assert_eq!(locals.get(&2), Some(&true), "iron curtain advances after fire");
+        assert_eq!(
+            locals.get(&2),
+            Some(&true),
+            "iron curtain advances after fire"
+        );
         // Missing gate skips.
         let mut teams2 = Teams::new(&secs);
         let g2 = teams2.start("tm", SIDE_PLAYER);
@@ -7332,7 +7589,11 @@ mod tests {
             "PlayAnimation must emit indexed anim cue"
         );
         assert_eq!(teams.take_fire_sales(), vec!["Soviets".to_string()]);
-        assert_eq!(locals.get(&9), Some(&true), "script 13/22/24/25/30/51 must complete");
+        assert_eq!(
+            locals.get(&9),
+            Some(&true),
+            "script 13/22/24/25/30/51 must complete"
+        );
     }
 
     #[test]

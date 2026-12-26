@@ -502,9 +502,9 @@ fn has_hostile_opponent(seats: &[OpeningSeat]) -> bool {
     let Some(player) = seats.iter().find(|s| s.cpu == 0) else {
         return seats.len() >= 2;
     };
-    seats.iter().any(|s| {
-        s.cpu > 0 && (player.team == 0 || s.team == 0 || s.team != player.team)
-    })
+    seats
+        .iter()
+        .any(|s| s.cpu > 0 && (player.team == 0 || s.team == 0 || s.team != player.team))
 }
 
 /// Native stock-economy budget: average owned cost × unit_count.
@@ -593,7 +593,9 @@ pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidat
             name_index: techno.index,
             kind,
             cost: techno.cost,
-            tech_level: techno.tech_level.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+            tech_level: techno
+                .tech_level
+                .clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
             allowed_multiplayer: true,
             owners,
         });
@@ -673,14 +675,23 @@ fn escort_masks(
     country: Option<&str>,
     pool: &[&str],
 ) -> (u16, u16) {
-    if rules.countries().all(|c| country_index_bit(c.index).is_some()) {
+    if rules
+        .countries()
+        .all(|c| country_index_bit(c.index).is_some())
+    {
         let seat = country.map_or(0, |id| countries_mask(rules, &[id]));
         return (seat, countries_mask(rules, pool));
     }
-    let seat = country.and_then(|id| rules.country(id)).filter(|c| !c.multiplay_passive);
+    let seat = country
+        .and_then(|id| rules.country(id))
+        .filter(|c| !c.multiplay_passive);
     let mut seat_in_pool = false;
     let mut others = Vec::new();
-    for c in pool.iter().filter_map(|id| rules.country(id)).filter(|c| !c.multiplay_passive) {
+    for c in pool
+        .iter()
+        .filter_map(|id| rules.country(id))
+        .filter(|c| !c.multiplay_passive)
+    {
         if seat.is_some_and(|s| c.index == s.index) {
             seat_in_pool = true;
         } else {
@@ -691,7 +702,9 @@ fn escort_masks(
     const OTHERS: u16 = 2;
     for candidate in candidates {
         candidate.owners = 0;
-        let Some(techno) = rules.get_by_index(candidate.name_index) else { continue };
+        let Some(techno) = rules.get_by_index(candidate.name_index) else {
+            continue;
+        };
         if seat.is_some_and(|c| owner_token_matches(techno, &c.id)) {
             candidate.owners |= CURRENT;
         }
@@ -819,7 +832,9 @@ pub fn generate_classic_lines(
         return Vec::new();
     }
     // Exact budget ratio Σcost×UnitCount / n — denominator kept until div_ceil.
-    let total_cost = pool.iter().fold(0i128, |acc, r| acc.saturating_add(i128::from(r.cost)));
+    let total_cost = pool
+        .iter()
+        .fold(0i128, |acc, r| acc.saturating_add(i128::from(r.cost)));
     let pool_n = pool.len() as i128;
     let units = i128::from(unit_count);
     // rem = (total_cost × units) / pool_n after vehicle spend.
@@ -857,7 +872,9 @@ pub fn generate_classic_lines(
             }
             // rem_num/rem_den -= count × cost  →  rem_num -= count × cost × rem_den
             rem_num = rem_num.saturating_sub(
-                i128::from(count).saturating_mul(cost).saturating_mul(rem_den),
+                i128::from(count)
+                    .saturating_mul(cost)
+                    .saturating_mul(rem_den),
             );
             lines.push(StartingLine {
                 name_index: b.name_index,
@@ -887,7 +904,9 @@ pub fn generate_classic_lines(
                 continue;
             }
             rem_num = rem_num.saturating_sub(
-                i128::from(count).saturating_mul(cost).saturating_mul(rem_den),
+                i128::from(count)
+                    .saturating_mul(cost)
+                    .saturating_mul(rem_den),
             );
             lines.push(StartingLine {
                 name_index: other.name_index,
@@ -964,8 +983,10 @@ where
         for jitter in [false, true] {
             for offset in 0..8usize {
                 let (dx, dy) = START_DIRS[(first + offset) & 7];
-                let mut rx = clamp_spawn_coord(origin_x.saturating_add(radius.saturating_mul(dx)), map_last);
-                let mut ry = clamp_spawn_coord(origin_y.saturating_add(radius.saturating_mul(dy)), map_last);
+                let mut rx =
+                    clamp_spawn_coord(origin_x.saturating_add(radius.saturating_mul(dx)), map_last);
+                let mut ry =
+                    clamp_spawn_coord(origin_y.saturating_add(radius.saturating_mul(dy)), map_last);
                 if jitter {
                     let x = rng.range_inclusive(0, 1) as i32;
                     let sx = if rng.range_inclusive(0, 99) < 50 {
@@ -1014,13 +1035,7 @@ impl OpeningBudget {
     pub const INFANTRY_PER_CELL: usize = INFANTRY_SUB_CELLS.len();
 
     /// Tiny-map-safe spiral placement for one escort (MCV cell is the origin).
-    pub fn place_ring<F>(
-        origin_x: i32,
-        origin_y: i32,
-        map_last: i32,
-        seed: u32,
-        place: F,
-    ) -> bool
+    pub fn place_ring<F>(origin_x: i32, origin_y: i32, map_last: i32, seed: u32, place: F) -> bool
     where
         F: FnMut(i32, i32) -> bool,
     {
@@ -1139,7 +1154,8 @@ impl OpeningPlan {
         }
         let tech = plan_tech_level(self, rules);
         let mut cands = escort_candidates(rules, tech);
-        let (country, pool) = escort_masks(rules, &mut cands, Some(country_id), combatant_countries);
+        let (country, pool) =
+            escort_masks(rules, &mut cands, Some(country_id), combatant_countries);
         cands.retain(|c| c.tech_level >= 0);
         // Classic generate applies house gates on top of Owner; do not bake them
         // into stock Owner masks used by [`Self::stock_budget`].
@@ -1157,13 +1173,8 @@ impl OpeningPlan {
             .filter(|c| c.kind == StartKind::Vehicle && c.owners & country != 0)
             .map(|c| c.name_index)
             .collect();
-        let lines = generate_classic_lines(
-            self.budget.unit_count,
-            &vehicles,
-            &cands,
-            country,
-            pool,
-        );
+        let lines =
+            generate_classic_lines(self.budget.unit_count, &vehicles, &cands, country, pool);
         let mut out = Vec::with_capacity(lines.len());
         for line in lines {
             let Some(techno) = rules.get_by_index(line.name_index) else {
@@ -1196,8 +1207,16 @@ mod tests {
         };
         let choices = [
             foot,
-            StartCandidate { name_index: 2, tech_level: 3, ..foot },
-            StartCandidate { name_index: 3, allowed_multiplayer: false, ..foot },
+            StartCandidate {
+                name_index: 2,
+                tech_level: 3,
+                ..foot
+            },
+            StartCandidate {
+                name_index: 3,
+                allowed_multiplayer: false,
+                ..foot
+            },
         ];
         let available = native_starting_types(&choices, &[], 2);
         assert_eq!(available, [foot]);
@@ -1273,15 +1292,20 @@ mod tests {
 
     #[test]
     fn large_opening_keeps_all_colors_starts_and_credits() {
-        let drafts = (0..96).map(|side| SeatDraft {
-            side,
-            team: 0,
-            cpu: u8::from(side != 0),
-            country: 0,
-            color: if side < 40 { side } else { 96 },
-            start: if side < 40 { side + 1 } else { RANDOM_START },
-        }).collect();
-        let mp = MpDialog { money: 750_000, ..MpDialog::default() };
+        let drafts = (0..96)
+            .map(|side| SeatDraft {
+                side,
+                team: 0,
+                cpu: u8::from(side != 0),
+                country: 0,
+                color: if side < 40 { side } else { 96 },
+                start: if side < 40 { side + 1 } else { RANDOM_START },
+            })
+            .collect();
+        let mp = MpDialog {
+            money: 750_000,
+            ..MpDialog::default()
+        };
         let request = OpeningRequest {
             map: MapOverride::new("map", true),
             budget: OpeningBudget::from_mp(&mp),
@@ -1446,11 +1470,17 @@ mod tests {
         );
         sections.insert(
             "Americans".into(),
-            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "GDI".into())],
+            vec![
+                ("Multiplay".into(), "yes".into()),
+                ("Side".into(), "GDI".into()),
+            ],
         );
         sections.insert(
             "Russians".into(),
-            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "Nod".into())],
+            vec![
+                ("Multiplay".into(), "yes".into()),
+                ("Side".into(), "Nod".into()),
+            ],
         );
         sections.insert(
             "InfantryTypes".into(),
@@ -1531,10 +1561,7 @@ mod tests {
         };
         // owned land escorts: E1/E2/MTNK/HTNK (AMCV excluded). total=2000, n=4
         // average = (2 + 2000) / 4 = 500; ×3 = 1500
-        assert_eq!(
-            plan.stock_budget(&rules, &["Americans", "Russians"]),
-            1_500
-        );
+        assert_eq!(plan.stock_budget(&rules, &["Americans", "Russians"]), 1_500);
         plan.stock_economy = false;
         assert_eq!(plan.stock_budget(&rules, &["Americans"]), 0);
 
@@ -1544,9 +1571,11 @@ mod tests {
         };
         assert!(!lines.is_empty());
         assert!(lines.iter().all(|(id, _, _)| id != "AMCV"));
-        assert!(lines.iter().any(|(id, kind, n)| {
-            id == "MTNK" && *kind == StartKind::Vehicle as u8 && *n > 0
-        }));
+        assert!(
+            lines.iter().any(|(id, kind, n)| {
+                id == "MTNK" && *kind == StartKind::Vehicle as u8 && *n > 0
+            })
+        );
     }
 
     #[test]
@@ -1709,20 +1738,32 @@ mod tests {
         for i in 0..20 {
             let id = format!("Country{i}");
             countries.push((i.to_string(), id.clone()));
-            sections.insert(id, vec![("Side".into(), "GDI".into()), ("Multiplay".into(), "yes".into())]);
+            sections.insert(
+                id,
+                vec![
+                    ("Side".into(), "GDI".into()),
+                    ("Multiplay".into(), "yes".into()),
+                ],
+            );
         }
         sections.insert("Countries".into(), countries);
         sections.insert("InfantryTypes".into(), vec![("0".into(), "Scout".into())]);
-        sections.insert("Scout".into(), vec![
-            ("Owner".into(), "Country19".into()),
-            ("TechLevel".into(), "1".into()),
-            ("Cost".into(), "100".into()),
-            ("AllowedToStartInMultiplayer".into(), "yes".into()),
-        ]);
+        sections.insert(
+            "Scout".into(),
+            vec![
+                ("Owner".into(), "Country19".into()),
+                ("TechLevel".into(), "1".into()),
+                ("Cost".into(), "100".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
         let rules = Rules::new(&sections);
         let plan = OpeningPlan {
             map: MapOverride::new("map", true),
-            budget: OpeningBudget { credits: 10_000, unit_count: 4 },
+            budget: OpeningBudget {
+                credits: 10_000,
+                unit_count: 4,
+            },
             seats: Vec::new(),
             remainders: Vec::new(),
             allow_pause: true,
@@ -1744,7 +1785,10 @@ mod tests {
         let lines = plan.classic_lines_for(&rules, "Country19", &["Country19"]);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].0, "Scout");
-        assert!(plan.classic_lines_for(&rules, "Country15", &["Country19"]).is_empty());
+        assert!(
+            plan.classic_lines_for(&rules, "Country15", &["Country19"])
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1955,10 +1999,16 @@ mod tests {
             cost: 100,
             ..vehicle
         };
-        let second = StartCandidate { name_index: 12, ..first };
+        let second = StartCandidate {
+            name_index: 12,
+            ..first
+        };
         let lines = generate_classic_lines(9, &[10], &[vehicle, first, second], 1, 1);
         assert_eq!(
-            lines.iter().map(|l| (l.name_index, l.count)).collect::<Vec<_>>(),
+            lines
+                .iter()
+                .map(|l| (l.name_index, l.count))
+                .collect::<Vec<_>>(),
             [(10, 3), (11, 3), (12, 3)]
         );
     }
@@ -2060,35 +2110,35 @@ mod tests {
         assert_eq!(lines[0].count, 4);
         assert_eq!(lines[1].name_index, 2);
         assert_eq!(lines[1].count, 2);
-        assert!(lines.iter().all(|l| l.name_index != 3 && l.name_index != 4 && l.name_index != 5));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.name_index != 3 && l.name_index != 4 && l.name_index != 5)
+        );
 
         // Infantry-only: full budget goes to the remainder pool.
-        let infantry_only = [
-            StartCandidate {
-                name_index: 20,
-                kind: StartKind::Infantry,
-                cost: 201,
-                tech_level: 1,
-                allowed_multiplayer: true,
-                owners: 0b1,
-            },
-        ];
+        let infantry_only = [StartCandidate {
+            name_index: 20,
+            kind: StartKind::Infantry,
+            cost: 201,
+            tech_level: 1,
+            allowed_multiplayer: true,
+            owners: 0b1,
+        }];
         let only = generate_classic_lines(7, &[], &infantry_only, 0b1, 0b1);
         assert_eq!(only.len(), 1);
         // budget = (201×7)/1 = 1407; ceil(1407/201)=7
         assert_eq!(only[0].count, 7);
 
         // All zero-cost → empty (no budget pool).
-        let zeros = [
-            StartCandidate {
-                name_index: 9,
-                kind: StartKind::Vehicle,
-                cost: 0,
-                tech_level: 1,
-                allowed_multiplayer: true,
-                owners: 0b1,
-            },
-        ];
+        let zeros = [StartCandidate {
+            name_index: 9,
+            kind: StartKind::Vehicle,
+            cost: 0,
+            tech_level: 1,
+            allowed_multiplayer: true,
+            owners: 0b1,
+        }];
         assert!(generate_classic_lines(5, &[9], &zeros, 0b1, 0b1).is_empty());
     }
 }

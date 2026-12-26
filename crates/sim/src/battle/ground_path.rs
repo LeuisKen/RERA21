@@ -45,8 +45,8 @@ use super::{
 };
 use crate::map::occupancy::TileMap;
 use crate::map::terrain::{
-    BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass, WallPass,
-    pack_deck, unpack_deck,
+    BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass,
+    WallPass, pack_deck, unpack_deck,
 };
 use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec::Vec;
@@ -187,11 +187,7 @@ impl Scratch {
     }
 
     fn begin_facts(&mut self, cells: usize, dual: bool) {
-        let nodes = if dual {
-            cells.saturating_mul(2)
-        } else {
-            cells
-        };
+        let nodes = if dual { cells.saturating_mul(2) } else { cells };
         self.ensure_facts(nodes);
         self.fact_gen = self.fact_gen.wrapping_add(1);
         if self.fact_gen == 0 {
@@ -227,9 +223,7 @@ impl Battle {
             return false;
         }
         if self.ground_path.tiles.width() == 0 {
-            self.ground_path
-                .tiles
-                .resize(grid.width(), grid.height());
+            self.ground_path.tiles.resize(grid.width(), grid.height());
         }
         // Keep `ground_levels` aligned for callers that only read z.
         let mut levels = Vec::new();
@@ -339,7 +333,8 @@ impl Battle {
         let (x, y) = (128 * dx, 128 * dy);
         let joins = |u, v| {
             a.surface_z(false, x + u, y + v)
-                .abs_diff(b.surface_z(false, -x + u, -y + v)) <= 1
+                .abs_diff(b.surface_z(false, -x + u, -y + v))
+                <= 1
         };
         joins(0, 0) && ((dx != 0 && dy != 0) || (joins(-y, x) && joins(y, -x)))
     }
@@ -392,7 +387,11 @@ impl Battle {
     }
 
     pub(in crate::battle) fn set_terrain_wall_with_crushability(
-        &mut self, x: i32, y: i32, hp: u16, crushable: bool,
+        &mut self,
+        x: i32,
+        y: i32,
+        hp: u16,
+        crushable: bool,
     ) -> bool {
         let Some(grid) = self.ground_path.terrain.as_mut() else {
             return false;
@@ -477,9 +476,13 @@ impl Battle {
         if self.crush_walls() {
             return WallPass::All;
         }
-        let Some(i) = ui else { return WallPass::Blocked };
+        let Some(i) = ui else {
+            return WallPass::Blocked;
+        };
         if self.agents[i].motion.flags & super::FLAG_CRUSH_WALLS == 0
-            && !self.terrain_grid().is_some_and(TerrainGrid::has_crushable_walls)
+            && !self
+                .terrain_grid()
+                .is_some_and(TerrainGrid::has_crushable_walls)
         {
             return WallPass::Blocked;
         }
@@ -490,15 +493,17 @@ impl Battle {
     /// never grants a destructive action. The caller resolves the deck.
     #[inline]
     pub(in crate::battle) fn can_crush_wall_at(&self, ui: usize, x: i32, y: i32) -> bool {
-        self.terrain_grid().and_then(|grid| grid.get(x, y)).is_some_and(|cell| {
-            cell.wall && cell.wall_hp != 0 && self.wall_power(ui).permits(cell)
-        })
+        self.terrain_grid()
+            .and_then(|grid| grid.get(x, y))
+            .is_some_and(|cell| cell.wall && cell.wall_hp != 0 && self.wall_power(ui).permits(cell))
     }
 
     /// Prepare connectivity for this unit's speed and wall-breaking capability.
     /// Other units retain their own traversal rules regardless of query order.
     pub fn sync_crush_path(&mut self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else { return false };
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         let facts = self.ground_mover_at(id, self.agents[i].mobility, Some(i));
         let _ = self.ensure_islands(&facts);
         true
@@ -526,7 +531,10 @@ impl Battle {
 
     /// Occupy an infantry sub-cell on the dynamic tile map.
     pub fn occupy_sub_cell(&mut self, x: i32, y: i32, sub: u8, id: u32) -> bool {
-        if self.terrain_grid().is_some_and(|g| !g.sub_cell_free_of_terrain(x, y, sub)) {
+        if self
+            .terrain_grid()
+            .is_some_and(|g| !g.sub_cell_free_of_terrain(x, y, sub))
+        {
             return false;
         }
         if self.ground_path.tiles.width() == 0 {
@@ -568,7 +576,9 @@ impl Battle {
     }
 
     pub(super) fn facility_step(&mut self, ui: usize, target: u32) -> (Option<(i32, i32)>, bool) {
-        let Some(ti) = self.index_of(target) else { return (None, false) };
+        let Some(ti) = self.index_of(target) else {
+            return (None, false);
+        };
         let u = self.units[ui];
         let t = self.units[ti];
         if t.hp <= 0 || t.side != u.side || self.on_shelter_footprint(ui, ti) {
@@ -634,7 +644,8 @@ impl Battle {
         let mut island_sealed = false;
         if dual {
             let from_bridge = self.unit_on_bridge(id);
-            let goal_bridge = self.move_surface(goal.0, goal.1, mode, Some(id))
+            let goal_bridge = self
+                .move_surface(goal.0, goal.1, mode, Some(id))
                 .is_some_and(|(_, deck)| deck);
             let _ = self.ensure_islands(&mover);
             let width = self
@@ -648,7 +659,9 @@ impl Battle {
             let b = TerrainGrid::island_at(ids, width, goal.0, goal.1, goal_bridge);
             if let (Some(a), Some(b)) = (a, b) {
                 // A destination cell with a high span can belong to two islands.
-                if a != b && TerrainGrid::island_at(ids, width, goal.0, goal.1, !goal_bridge) != Some(a) {
+                if a != b
+                    && TerrainGrid::island_at(ids, width, goal.0, goal.1, !goal_bridge) != Some(a)
+                {
                     if !best_effort {
                         return None;
                     }
@@ -704,7 +717,8 @@ impl Battle {
             crush_walls: self.path_wall_pass(ui),
             sub,
             facility: 0,
-            walker_side: ui.filter(|&i| infantry && self.is_walking_infantry(i))
+            walker_side: ui
+                .filter(|&i| infantry && self.is_walking_infantry(i))
                 .map(|i| self.units[i].side),
         }
     }
@@ -941,7 +955,8 @@ impl Battle {
                         if !matches!(
                             grid.edge_ok((nx, ny), from_bridge, (cx, cy), cur_bridge),
                             EdgeLink::Open { .. }
-                        ) || !self.ground_fact_get_at(ni, (nx, ny), from_bridge, mover).0 {
+                        ) || !self.ground_fact_get_at(ni, (nx, ny), from_bridge, mover).0
+                        {
                             continue;
                         }
                         if visited >= SEALED_PROBE_BUDGET {
@@ -1062,11 +1077,7 @@ impl Battle {
             if g != self.ground_path.g[cur] {
                 continue;
             }
-            let (cur_cell, cur_bridge) = if dual {
-                unpack_deck(cur)
-            } else {
-                (cur, false)
-            };
+            let (cur_cell, cur_bridge) = if dual { unpack_deck(cur) } else { (cur, false) };
             if dual {
                 if cur_cell == goal_i {
                     // Prefer matching goal deck when the goal cell is reached.
@@ -1250,7 +1261,9 @@ impl Battle {
         };
         self.ground_path.last_arrive_bridge = step_bridge;
         let first = self.cell_xy(step_cell);
-        if !start_bridge && !step_bridge && !mover.infantry
+        if !start_bridge
+            && !step_bridge
+            && !mover.infantry
             && matches!(mover.mode, MOBILITY_LAND | MOBILITY_WATER)
         {
             if let Some(node) = second {
@@ -1289,8 +1302,11 @@ impl Battle {
     /// Admission for the selected cell uses the actual vehicle's speed class.
     /// No move out of that cell, or route to a resource, is required to appear.
     pub fn free_vehicle_cell_open(&mut self, (x, y): (i32, i32), speed: SpeedClass) -> bool {
-        let Some(cell) = self.cell_index(x, y) else { return false };
-        if !self.cell_playable(x, y) || !self.spawn_cell_open(x, y, MOBILITY_LAND)
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
+        if !self.cell_playable(x, y)
+            || !self.spawn_cell_open(x, y, MOBILITY_LAND)
             || self.apron_cells.contains_key(&cell)
         {
             return false;
@@ -1313,13 +1329,21 @@ impl Battle {
         let mut zone = wheel;
         if walls == WallPass::All
             || (walls == WallPass::Crushable
-                && self.terrain_grid().is_some_and(TerrainGrid::has_crushable_walls))
+                && self
+                    .terrain_grid()
+                    .is_some_and(TerrainGrid::has_crushable_walls))
         {
             zone.crush_walls = walls;
         }
         let origin = self.ensure_islands(&zone).and_then(|()| {
             let width = self.terrain_grid()?.width();
-            TerrainGrid::island_at(self.ground_path.islands.active(), width, anchor.0, anchor.1, false)
+            TerrainGrid::island_at(
+                self.ground_path.islands.active(),
+                width,
+                anchor.0,
+                anchor.1,
+                false,
+            )
         });
         let frame = self.tick.saturating_sub(1);
         self.nearby_ground_for(anchor, &wheel, true, 1, frame, |cell, x, y| {
@@ -1338,9 +1362,10 @@ impl Battle {
                     }
                 }
             }
-            if reject_overlays && (self.mineral_present_at(cell)
-                || self.field.overlay_blocks_crate(x, y)
-                || self.field_has_live_crate(x, y))
+            if reject_overlays
+                && (self.mineral_present_at(cell)
+                    || self.field.overlay_blocks_crate(x, y)
+                    || self.field_has_live_crate(x, y))
             {
                 return None;
             }
@@ -1518,22 +1543,12 @@ impl Battle {
 
     /// Stamp-gated standability; fills land speed for later edge costs.
     #[inline]
-    fn ground_fact_standable(
-        &mut self,
-        cell: usize,
-        on_bridge: bool,
-        mover: &MoverFacts,
-    ) -> bool {
+    fn ground_fact_standable(&mut self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> bool {
         self.ground_fact_get(cell, on_bridge, mover).0
     }
 
     #[inline]
-    fn ground_fact_get(
-        &mut self,
-        cell: usize,
-        on_bridge: bool,
-        mover: &MoverFacts,
-    ) -> (bool, u16) {
+    fn ground_fact_get(&mut self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> (bool, u16) {
         self.ground_fact_get_at(cell, self.cell_xy(cell), on_bridge, mover)
     }
 
@@ -1565,8 +1580,14 @@ impl Battle {
     }
 
     #[inline]
-    pub(super) fn ground_cell_ok_at(&self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> bool {
-        self.ground_cell_probe(cell, self.cell_xy(cell), on_bridge, mover).0
+    pub(super) fn ground_cell_ok_at(
+        &self,
+        cell: usize,
+        on_bridge: bool,
+        mover: &MoverFacts,
+    ) -> bool {
+        self.ground_cell_probe(cell, self.cell_xy(cell), on_bridge, mover)
+            .0
     }
 
     /// Standability + destination land speed (once per probe; facts cache the pair).
@@ -1582,7 +1603,9 @@ impl Battle {
         // its own surface speed, independent of water and cliffs underneath.
         if on_bridge {
             if !self.deck_allowed(cell, mover.mode)
-                || !self.terrain_grid().is_some_and(|g| g.cells()[cell].has_bridge())
+                || !self
+                    .terrain_grid()
+                    .is_some_and(|g| g.cells()[cell].has_bridge())
             {
                 return (false, 0);
             }
@@ -1591,7 +1614,14 @@ impl Battle {
         }
         let mut speed: u16 = 1000;
         if let Some(grid) = self.ground_path.terrain.as_ref() {
-            speed = grid.passable_speed(x, y, mover.speed, mover.infantry, on_bridge, mover.crush_walls);
+            speed = grid.passable_speed(
+                x,
+                y,
+                mover.speed,
+                mover.infantry,
+                on_bridge,
+                mover.crush_walls,
+            );
             if speed == 0 {
                 return (false, 0);
             }
@@ -1607,7 +1637,8 @@ impl Battle {
         }
         // Keep normal surface, deck and obstruction checks. No global
         // occupancy changes are needed to plan up to the first contact.
-        if mover.facility != 0 && !on_bridge && self.layer_mark(cell, mover.mode) == mover.facility {
+        if mover.facility != 0 && !on_bridge && self.layer_mark(cell, mover.mode) == mover.facility
+        {
             return (true, speed);
         }
         if let Some(side) = mover.walker_side {
@@ -1621,13 +1652,16 @@ impl Battle {
             if deck.id == mover.id {
                 return (true, speed);
             }
-            let soft = mover.infantry && mover.sub.is_some_and(|sub| {
-                self.mark_is_living_infantry(self.deck_mark(cell, true))
-                    && !deck.slots.blocks(sub, mover.id)
-                    && deck.slots.pick_free(sub).is_some()
-            });
-            let crush = !mover.infantry && self.index_of(mover.id)
-                .is_some_and(|ui| self.can_crush_cell(ui, cell, true));
+            let soft = mover.infantry
+                && mover.sub.is_some_and(|sub| {
+                    self.mark_is_living_infantry(self.deck_mark(cell, true))
+                        && !deck.slots.blocks(sub, mover.id)
+                        && deck.slots.pick_free(sub).is_some()
+                });
+            let crush = !mover.infantry
+                && self
+                    .index_of(mover.id)
+                    .is_some_and(|ui| self.can_crush_cell(ui, cell, true));
             return (soft || crush, speed);
         }
         // Infantry: same-cell peers only block matching sub-cells.
@@ -1664,9 +1698,13 @@ impl Battle {
     pub(super) fn walk_cell_open(&self, cell: usize, upper: bool, id: u32, side: u8) -> bool {
         let mark = self.deck_mark(cell, upper);
         if mark != 0 {
-            let Some(other) = self.units.get(mark as usize - 1) else { return false };
-            if other.id != id && (other.kind != KIND_INFANTRY || other.hp <= 0
-                || !self.orders_allied(side, other.side))
+            let Some(other) = self.units.get(mark as usize - 1) else {
+                return false;
+            };
+            if other.id != id
+                && (other.kind != KIND_INFANTRY
+                    || other.hp <= 0
+                    || !self.orders_allied(side, other.side))
             {
                 return false;
             }
@@ -1675,7 +1713,10 @@ impl Battle {
         let (slots, mask) = if upper {
             (self.deck_traffic.get(&cell).map(|d| &d.slots), None)
         } else {
-            (self.occ_subs.sub_slots(x, y), self.terrain_object_mask(x, y))
+            (
+                self.occ_subs.sub_slots(x, y),
+                self.terrain_object_mask(x, y),
+            )
         };
         crate::map::INFANTRY_SUB_CELLS.into_iter().any(|sub| {
             mask.is_none_or(|m| !crate::map::OccupationBits::test(sub, m))
@@ -1854,10 +1895,15 @@ mod tests {
 
     #[test]
     fn a_walkable_apron_still_admits_the_neighbouring_turn() {
-        let mut b = Battle::new(20, 20, vec![
-            u(1, SIDE_PLAYER, KIND_BASE, 9, 7),
-            u(2, SIDE_PLAYER, KIND_TANK, 11, 12),
-        ], open_map(20, 20));
+        let mut b = Battle::new(
+            20,
+            20,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 9, 7),
+                u(2, SIDE_PLAYER, KIND_TANK, 11, 12),
+            ],
+            open_map(20, 20),
+        );
         assert!(b.reserve_structure(1, 4, 3));
         assert!(b.set_refinery_access(1, true));
         let mover = b.ground_mover_facts(2, super::MOBILITY_LAND);
@@ -2760,8 +2806,8 @@ mod tests {
 
     #[test]
     fn water_islands_split_foot_and_bridge_reconnects() {
-        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
         use super::super::MOBILITY_AMPHIBIOUS;
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
         let mut b = Battle::new(
             3,
             1,
@@ -2791,7 +2837,10 @@ mod tests {
     fn wall_material_gates_intermediate_steps_contact_and_connectivity_per_mover() {
         use crate::map::terrain::{Grid, SpeedClass, WallPass};
         let mut b = Battle::new(
-            5, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open_map(5, 1),
+            5,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
+            open_map(5, 1),
         );
         let mut grid = Grid::default();
         grid.resize(5, 1);
@@ -2821,7 +2870,10 @@ mod tests {
             assert_eq!(b.same_island(0, 0, false, 4, 0, false, 1), hard);
             assert_eq!(b.ground_step((0, 0), (2, 0), 1), soft.then_some((1, 0)));
             assert_eq!(b.ground_step((0, 0), (4, 0), 1), hard.then_some((1, 0)));
-            assert_eq!(b.route_terrain_edge_cost(0, 1, 1), if soft { 1250 } else { u32::MAX / 4 });
+            assert_eq!(
+                b.route_terrain_edge_cost(0, 1, 1),
+                if soft { 1250 } else { u32::MAX / 4 }
+            );
         }
         b.set_crush_walls(true);
         assert!(b.same_island(0, 0, false, 4, 0, false, 1));
@@ -2840,7 +2892,12 @@ mod tests {
     #[test]
     fn formation_does_not_skip_a_wall_open_to_the_next_mover() {
         let mut b = Battle::new(
-            5, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_PLAYER, KIND_TANK, 1, 0)],
+            5,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_PLAYER, KIND_TANK, 1, 0),
+            ],
             open_map(5, 1),
         );
         let mut grid = crate::map::Grid::default();
@@ -2861,8 +2918,12 @@ mod tests {
         use crate::map::terrain::Grid;
         for breaker in [1, 2] {
             let mut b = Battle::new(
-                3, 2,
-                vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_PLAYER, KIND_TANK, 0, 1)],
+                3,
+                2,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, SIDE_PLAYER, KIND_TANK, 0, 1),
+                ],
                 open_map(3, 2),
             );
             let mut grid = Grid::default();
@@ -2894,7 +2955,10 @@ mod tests {
     fn drive_route_and_pace_use_the_same_surface_class() {
         use crate::map::terrain::{Grid, LandKind, LandSpeeds, SpeedClass};
         let mut b = Battle::new(
-            3, 2, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open_map(3, 2),
+            3,
+            2,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
+            open_map(3, 2),
         );
         let mut grid = Grid::default();
         grid.resize(3, 2);
@@ -2947,7 +3011,10 @@ mod tests {
         assert_ne!(step, (1, 0), "must not step onto double-cost rough first");
         let dx = step.0.abs();
         let dy = step.1.abs();
-        assert!(dx.max(dy) == 1 && dx + dy >= 1, "first step must be an 8-neighbour");
+        assert!(
+            dx.max(dy) == 1 && dx + dy >= 1,
+            "first step must be an 8-neighbour"
+        );
         assert_eq!(
             step,
             (1, 1),
@@ -3086,12 +3153,7 @@ mod tests {
         for y in 0..3 {
             blocked[cell(w, 60, y)] = true;
         }
-        let mut b = Battle::new(
-            w,
-            h,
-            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 32)],
-            blocked,
-        );
+        let mut b = Battle::new(w, h, vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 32)], blocked);
         let i = b.index_of(1).unwrap();
         b.agents[i].order = Order::Move { x: 62, y: 1 };
         let step = b.ground_step((1, 32), (62, 1), 1).expect("improve");
@@ -3210,10 +3272,7 @@ mod tests {
         );
         assert_eq!(b.ground_step((0, 1), (4, 1), 1), Some((1, 1)));
         // Seal the first step cell; next search must not reuse the open fact.
-        assert!(b.reinforce_exact(
-            u(3, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
-            super::MOBILITY_LAND,
-        ));
+        assert!(b.reinforce_exact(u(3, SIDE_ENEMY, KIND_INFANTRY, 1, 1), super::MOBILITY_LAND,));
         let step = b.ground_step((0, 1), (4, 1), 1).expect("detour");
         assert_ne!(step, (1, 1));
         let dx = step.0.abs();

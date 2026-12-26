@@ -2,8 +2,8 @@
 //! Keep the large flight state out of the much more numerous animation clocks.
 use super::Battle;
 use crate::battle::{CombatVisual, CombatVisualKind};
-use crate::combat::debris::{Loss, Profile, Source};
 use crate::combat::debris::{Effect, Flight, Material};
+use crate::combat::debris::{Loss, Profile, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragmentSample {
@@ -83,7 +83,9 @@ impl Fragment {
         }
         // A part thrown below a span can travel underneath it. Test the
         // live deck on each crossing, including after a bridge collapses.
-        let Some((floor, deck)) = battle.fall_surface(wx, wy, previous) else { return true };
+        let Some((floor, deck)) = battle.fall_surface(wx, wy, previous) else {
+            return true;
+        };
         self.floor = floor;
         let wet = !deck && battle.cell_is_water(x, y);
         if expired || self.flight.below(self.floor) {
@@ -141,10 +143,19 @@ impl Fragment {
 }
 
 impl Battle {
-    pub(in crate::battle) fn fall_surface(&self, wx: i32, wy: i32, previous: i32) -> Option<(i32, bool)> {
+    pub(in crate::battle) fn fall_surface(
+        &self,
+        wx: i32,
+        wy: i32,
+        previous: i32,
+    ) -> Option<(i32, bool)> {
         let (x, y) = ((wx + 128).div_euclid(256), (wy + 128).div_euclid(256));
-        if !self.in_bounds(x, y) { return None; }
-        let Some(grid) = self.terrain_grid() else { return Some((0, false)) };
+        if !self.in_bounds(x, y) {
+            return None;
+        }
+        let Some(grid) = self.terrain_grid() else {
+            return Some((0, false));
+        };
         let cell = grid.get(x, y)?;
         let (dx, dy) = (wx - x * 256, wy - y * 256);
         let deck = cell.has_bridge() && previous >= cell.surface_z(true, dx, dy);
@@ -165,14 +176,20 @@ impl Battle {
         self.projectiles.debris_profiles = profiles;
     }
 
-    pub fn drain_impact_debris(&mut self) -> impl Iterator<Item = (CombatVisual, Source, Loss)> + '_ {
+    pub fn drain_impact_debris(
+        &mut self,
+    ) -> impl Iterator<Item = (CombatVisual, Source, Loss)> + '_ {
         self.projectiles.debris_bursts.drain(..)
     }
 
     /// One independent burst per detonation. A target may take several hits
     /// and a lethal wreck in one step, so a unit-keyed loss would overwrite it.
     pub(super) fn admit_impact_debris(
-        &mut self, shell: &super::Flight, point: Option<[i32; 3]>, x: i32, y: i32,
+        &mut self,
+        shell: &super::Flight,
+        point: Option<[i32; 3]>,
+        x: i32,
+        y: i32,
     ) {
         let Some(profile) = self.projectiles.debris_profiles.get(&shell.impact_id) else {
             return;
@@ -184,25 +201,40 @@ impl Battle {
         let origin = point.unwrap_or_else(|| self.missile_target(self.index_of(shell.to_id), x, y));
         burst.origin = origin;
         let event = CombatVisual {
-            tick: self.tick, target: shell.to_id, x, y, deck: 0, side: shell.firer_side,
-            footprint: (1, 1), kind: CombatVisualKind::ImpactDebris,
+            tick: self.tick,
+            target: shell.to_id,
+            x,
+            y,
+            deck: 0,
+            side: shell.firer_side,
+            footprint: (1, 1),
+            kind: CombatVisualKind::ImpactDebris,
         };
         for &(index, motion) in &burst.pieces {
             let material = self.projectiles.debris_profiles[&shell.impact_id]
-                .materials.get(index).copied().unwrap_or_default();
+                .materials
+                .get(index)
+                .copied()
+                .unwrap_or_default();
             let id = self.launch_fragment(event.target, event.side, origin, motion, material);
             if burst.first_piece_id == 0 {
                 burst.first_piece_id = id;
             }
         }
-        self.projectiles.debris_bursts.push((event, Source::Weapon(shell.impact_id), burst));
+        self.projectiles
+            .debris_bursts
+            .push((event, Source::Weapon(shell.impact_id), burst));
     }
 
     pub fn strike_site(&mut self, x: i32, y: i32) -> crate::combat::debris::StrikeSite {
         use crate::map::terrain::LandKind;
         self.ensure_occupancy();
-        let unit = self.cell_index(x, y)
-            .and_then(|cell| self.layer_mark(cell, crate::battle::MOBILITY_LAND).checked_sub(1))
+        let unit = self
+            .cell_index(x, y)
+            .and_then(|cell| {
+                self.layer_mark(cell, crate::battle::MOBILITY_LAND)
+                    .checked_sub(1)
+            })
             .and_then(|index| self.units.get(index as usize))
             .filter(|unit| unit.hp > 0);
         let cell = self.terrain_grid().and_then(|grid| grid.get(x, y));
@@ -210,13 +242,21 @@ impl Battle {
             occupant: unit.map(|u| u.id),
             height: cell.map_or(0, |c| c.z),
             infantry: unit.is_some_and(|u| u.kind == crate::battle::KIND_INFANTRY),
-            loose_material: cell.is_some_and(|c| matches!(c.land,
-                LandKind::Road | LandKind::Rock | LandKind::Wall | LandKind::Weeds)),
+            loose_material: cell.is_some_and(|c| {
+                matches!(
+                    c.land,
+                    LandKind::Road | LandKind::Rock | LandKind::Wall | LandKind::Weeds
+                )
+            }),
         }
     }
 
     pub fn finish_lightning(
-        &mut self, side: u8, x: i32, y: i32, before: crate::combat::debris::StrikeSite,
+        &mut self,
+        side: u8,
+        x: i32,
+        y: i32,
+        before: crate::combat::debris::StrikeSite,
         metallic: &Profile,
     ) {
         if before.infantry || metallic.pieces.is_empty() {
@@ -232,8 +272,14 @@ impl Battle {
         let origin = self.missile_target(None, x, y);
         burst.origin = origin;
         let event = CombatVisual {
-            tick: self.tick, target: 0, x, y, deck: 0, side,
-            footprint: (1, 1), kind: CombatVisualKind::ImpactDebris,
+            tick: self.tick,
+            target: 0,
+            x,
+            y,
+            deck: 0,
+            side,
+            footprint: (1, 1),
+            kind: CombatVisualKind::ImpactDebris,
         };
         for &(index, motion) in &burst.pieces {
             let material = metallic.materials.get(index).copied().unwrap_or_default();
@@ -242,18 +288,28 @@ impl Battle {
                 burst.first_piece_id = id;
             }
         }
-        self.projectiles.debris_bursts.push((event, Source::Metallic, burst));
+        self.projectiles
+            .debris_bursts
+            .push((event, Source::Metallic, burst));
     }
 
     fn launch_fragment(
-        &mut self, target: u32, side: u8, [x, y, z]: [i32; 3],
-        motion: crate::combat::debris::Motion, material: Material,
+        &mut self,
+        target: u32,
+        side: u8,
+        [x, y, z]: [i32; 3],
+        motion: crate::combat::debris::Motion,
+        material: Material,
     ) -> u64 {
         let id = self.queue_animation(u32::MAX);
         self.projectiles.fragments.push(Fragment {
-            id, target, side, age: 0,
+            id,
+            target,
+            side,
+            age: 0,
             flight: Flight::new(motion, x, y, z),
-            floor: z, material,
+            floor: z,
+            material,
         });
         id
     }
@@ -263,13 +319,17 @@ impl Battle {
     pub(super) fn launch_vehicle_pieces(&mut self, ui: usize) -> Option<Loss> {
         let unit = self.units[ui];
         let agent = &self.agents[ui];
-        if unit.kind != crate::battle::KIND_TANK || agent.mobility == crate::battle::MOBILITY_FLY
+        if unit.kind != crate::battle::KIND_TANK
+            || agent.mobility == crate::battle::MOBILITY_FLY
             || agent.naval.sinks_on_water
         {
             return None;
         }
         let key = self.abilities.rows.get(ui)?.type_key;
-        let profile = self.loss_profiles.get(&key).filter(|p| p.max != 0 || p.min != 0)?;
+        let profile = self
+            .loss_profiles
+            .get(&key)
+            .filter(|p| p.max != 0 || p.min != 0)?;
         let mut loss = profile.roll_pieces(&mut || self.scenario_rng.next_u32());
         loss.origin = self.surface_position_at(ui).0;
         self.launch_loss_pieces(key, unit, &mut loss);
@@ -281,25 +341,52 @@ impl Battle {
     }
 
     pub(in crate::battle) fn admit_loss_with_pieces(&mut self, ui: usize, pieces: Option<Loss>) {
-        let Some(row) = self.abilities.rows.get(ui) else { return };
-        self.complete_loss(row.type_key, self.units[ui], self.surface_position_at(ui).0, pieces);
+        let Some(row) = self.abilities.rows.get(ui) else {
+            return;
+        };
+        self.complete_loss(
+            row.type_key,
+            self.units[ui],
+            self.surface_position_at(ui).0,
+            pieces,
+        );
     }
 
-    pub(in crate::battle) fn admit_loss_at(&mut self, key: u16, unit: crate::battle::Unit, origin: [i32; 3]) {
+    pub(in crate::battle) fn admit_loss_at(
+        &mut self,
+        key: u16,
+        unit: crate::battle::Unit,
+        origin: [i32; 3],
+    ) {
         self.complete_loss(key, unit, origin, None);
     }
 
-    fn complete_loss(&mut self, key: u16, unit: crate::battle::Unit, mut origin: [i32; 3], pieces: Option<Loss>) {
-        let Some(profile) = self.loss_profiles.get(&key) else { return };
+    fn complete_loss(
+        &mut self,
+        key: u16,
+        unit: crate::battle::Unit,
+        mut origin: [i32; 3],
+        pieces: Option<Loss>,
+    ) {
+        let Some(profile) = self.loss_profiles.get(&key) else {
+            return;
+        };
         let target = unit.id;
         let structure = unit.kind == crate::battle::KIND_BASE;
         let mut next = || self.scenario_rng.next_u32();
         let launched = pieces.is_some();
         let mut loss = pieces.unwrap_or_else(|| profile.roll_pieces(&mut next));
         if !structure {
-            loss.explosion = crate::combat::debris::pick_explosion(profile.explosions, profile.force_last, &mut next);
+            loss.explosion = crate::combat::debris::pick_explosion(
+                profile.explosions,
+                profile.force_last,
+                &mut next,
+            );
         }
-        let explosion = loss.explosion.and_then(|i| profile.explosions_ticks.get(i)).copied();
+        let explosion = loss
+            .explosion
+            .and_then(|i| profile.explosions_ticks.get(i))
+            .copied();
         if structure {
             let variants = profile.explosions;
             let (w, h) = self.footprint(target).map_or((1, 1), |fp| (fp.w, fp.h));
@@ -331,7 +418,10 @@ impl Battle {
                         let delay = self.scenario_rng.range(0..=3);
                         let index = self.scenario_rng.next_u32() as usize % variants;
                         loss.bursts.push(crate::combat::debris::BuildingBurst {
-                            position, index, delay, animation_id: 0,
+                            position,
+                            index,
+                            delay,
+                            animation_id: 0,
                         });
                     }
                 }
@@ -362,7 +452,11 @@ impl Battle {
 
     fn launch_loss_pieces(&mut self, key: u16, unit: crate::battle::Unit, loss: &mut Loss) {
         for &(index, motion) in &loss.pieces {
-            let material = self.loss_profiles[&key].materials.get(index).copied().unwrap_or_default();
+            let material = self.loss_profiles[&key]
+                .materials
+                .get(index)
+                .copied()
+                .unwrap_or_default();
             let id = self.launch_fragment(unit.id, unit.side, loss.origin, motion, material);
             if loss.first_piece_id == 0 {
                 loss.first_piece_id = id;

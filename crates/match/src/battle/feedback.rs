@@ -260,7 +260,10 @@ mod tests {
 
     #[test]
     fn order_kind_maps_to_baseline_classes() {
-        assert_eq!(OrderFeedback::from_order(OrderKind::Move), OrderFeedback::Move);
+        assert_eq!(
+            OrderFeedback::from_order(OrderKind::Move),
+            OrderFeedback::Move
+        );
         assert_eq!(
             OrderFeedback::from_order(OrderKind::Attack),
             OrderFeedback::Attack
@@ -273,7 +276,10 @@ mod tests {
             OrderFeedback::from_order(OrderKind::Capture),
             OrderFeedback::Capture
         );
-        assert_eq!(OrderFeedback::from_order(OrderKind::Stop), OrderFeedback::None);
+        assert_eq!(
+            OrderFeedback::from_order(OrderKind::Stop),
+            OrderFeedback::None
+        );
         assert_eq!(
             OrderFeedback::from_order(OrderKind::Attack).special_attack(),
             OrderFeedback::SpecialAttack
@@ -293,7 +299,7 @@ mod tests {
         assert_eq!(fb.pending_orders().len(), 4);
         let drained = fb.drain_orders();
         assert_eq!(drained.len(), 4);
-        assert_eq!((drained[1].x, drained[1].y), (4,5));
+        assert_eq!((drained[1].x, drained[1].y), (4, 5));
         assert!(fb.pending_orders().is_empty());
     }
 
@@ -301,7 +307,11 @@ mod tests {
     fn burst_preserves_every_accepted_pulse_until_presentation() {
         let mut fb = SessionFeedback::default();
         for i in 0..96 {
-            let order = if i % 2 == 0 { OrderKind::Attack } else { OrderKind::Move };
+            let order = if i % 2 == 0 {
+                OrderKind::Attack
+            } else {
+                OrderKind::Move
+            };
             fb.record_order(order, 7, i + 1, 0, 0, 0, false);
             fb.record_ping(7, i as i32, 0);
         }

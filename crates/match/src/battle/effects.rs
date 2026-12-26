@@ -64,8 +64,10 @@ pub(super) fn apply(
         match effect {
             WorldEffect::Destroy(mut ids) => {
                 // A tag stays on a passenger, but action 32 visits only objects on the map.
-                ids.retain(|&id| super::unit_by_sorted_id(battle.units(), id)
-                    .is_some_and(|unit| !unit.in_parasite_limbo()));
+                ids.retain(|&id| {
+                    super::unit_by_sorted_id(battle.units(), id)
+                        .is_some_and(|unit| !unit.in_parasite_limbo())
+                });
                 let death = c4_warhead(rules.as_deref()).map_or(1, |wh| wh.infantry_death);
                 battle.scenario_destroy_with(&ids, death);
             }
@@ -175,7 +177,17 @@ pub(super) fn apply(
                 detonate_warhead_action(battle, rules.as_deref(), weapon_id, x, y);
             }
             WorldEffect::Strike { kind, side, x, y } => {
-                apply_strike(support, battle, rules.as_deref(), meta, next_id, kind, side, x, y);
+                apply_strike(
+                    support,
+                    battle,
+                    rules.as_deref(),
+                    meta,
+                    next_id,
+                    kind,
+                    side,
+                    x,
+                    y,
+                );
             }
             WorldEffect::CreateCrate { crate_type, x, y } => {
                 // Action 108: spawn powerup crate at waypoint cell (no regen in campaign).
@@ -191,12 +203,9 @@ pub(super) fn apply(
                 let ids = cheer_targets(battle, mission, &owner);
                 let _ = battle.order_cheer(&ids);
             }
-            WorldEffect::Alliance {
-                owner,
-                other,
-                form,
-            } => {
-                if let (Some(a), Some(b)) = (mission.house_slot(&owner), mission.house_slot(&other)) {
+            WorldEffect::Alliance { owner, other, form } => {
+                if let (Some(a), Some(b)) = (mission.house_slot(&owner), mission.house_slot(&other))
+                {
                     battle.set_house_alliance(a, b, form);
                 } else {
                     let from = mission.house_effect_side(&owner);
@@ -461,7 +470,10 @@ fn purge_targets(
 ) -> Vec<u32> {
     let mut ids = Vec::new();
     for unit in battle.units() {
-        if unit.hp <= 0 || (kind != 119 && unit.in_parasite_limbo()) || !mission.owns(unit.id, owner) {
+        if unit.hp <= 0
+            || (kind != 119 && unit.in_parasite_limbo())
+            || !mission.owns(unit.id, owner)
+        {
             continue;
         }
         if purge_match(unit, rules, meta, kind) {
@@ -691,9 +703,10 @@ impl super::BattleSession {
         let battle = self.battle.as_ref()?;
         let stage = battle.infantry_fire_pose(id)?;
         let unit = super::unit_by_sorted_id(battle.units(), id)?;
-        (unit.kind == KIND_INFANTRY && unit.hp > 0
+        (unit.kind == KIND_INFANTRY
+            && unit.hp > 0
             && super::unit_visible(unit, self.vision.as_ref(), battle))
-            .then_some(stage)
+        .then_some(stage)
     }
 
     pub fn infantry_posture(&self, id: u32) -> Option<(bool, u32)> {
@@ -786,8 +799,17 @@ mod scripted_loss_tests {
                 explosions_ticks: vec![12],
                 ..Default::default()
             });
-            assert!(matches!(session.step(8, &[]), BattleResponse::State { tick: 8, .. }));
-            let BattleResponse::State { units, impacts, shots, .. } = session.step(7, &[]) else {
+            assert!(matches!(
+                session.step(8, &[]),
+                BattleResponse::State { tick: 8, .. }
+            ));
+            let BattleResponse::State {
+                units,
+                impacts,
+                shots,
+                ..
+            } = session.step(7, &[])
+            else {
                 panic!("missing state for action {action}");
             };
             let hp: Vec<_> = units.iter().map(|u| (u.id, u.hp)).collect();
@@ -801,8 +823,12 @@ mod scripted_loss_tests {
             assert!((30 * 30..=34 * 34).contains(&distance));
             let battle = session.battle.as_ref().unwrap();
             assert_eq!(battle.rad_site_level_at(3, 3), 100);
-            assert_eq!(battle.campaign_events(), &[CampaignEvent::Destroyed { id: 1, attacker: 0 }]);
-            let wrecks: Vec<_> = session.drain_combat_effects()
+            assert_eq!(
+                battle.campaign_events(),
+                &[CampaignEvent::Destroyed { id: 1, attacker: 0 }]
+            );
+            let wrecks: Vec<_> = session
+                .drain_combat_effects()
                 .filter(|(event, _, _)| event.kind == CombatVisualKind::VehicleDeath)
                 .collect();
             assert_eq!(wrecks.len(), 1);
@@ -1263,11 +1289,26 @@ mod set_object_tech_level_tests {
         let rules = Rules::new(&sections(&[
             ("General", &[("DropPodWeapon", "Detonator")]),
             ("Detonator", &[("Warhead", "Wide"), ("Damage", "20")]),
-            ("Wide", &[("CellSpread", "19"), ("PercentAtMax", "100%"), ("Verses", "100%")]),
+            (
+                "Wide",
+                &[
+                    ("CellSpread", "19"),
+                    ("PercentAtMax", "100%"),
+                    ("Verses", "100%"),
+                ],
+            ),
         ]));
-        let units = [19, 20].into_iter().map(|x| Unit {
-            id: x as u32, side: SIDE_ENEMY, kind: KIND_TANK, x, y: 3, hp: 100,
-        }).collect();
+        let units = [19, 20]
+            .into_iter()
+            .map(|x| Unit {
+                id: x as u32,
+                side: SIDE_ENEMY,
+                kind: KIND_TANK,
+                x,
+                y: 3,
+                hp: 100,
+            })
+            .collect();
         let mut battle = Battle::new(32, 8, units, vec![false; 32 * 8]);
         battle.set_campaign(true);
         super::detonate_warhead_action(&mut battle, Some(&rules), 0, 0, 3);
@@ -1463,7 +1504,10 @@ mod superweapon_charge_apply_tests {
                 ],
             ),
             ("BuildingTypes", &[("0", "GAPAD")]),
-            ("GAPAD", &[("Strength", "1000"), ("SuperWeapon", "ParaDrop")]),
+            (
+                "GAPAD",
+                &[("Strength", "1000"), ("SuperWeapon", "ParaDrop")],
+            ),
             ("InfantryTypes", &[("0", "E1")]),
             ("E1", &[("Strength", "125")]),
             (
@@ -1649,7 +1693,8 @@ mod campaign_owner_sale_tests {
     fn tags_skip_passengers_and_house_destruction_obeys_the_selected_class() {
         use rera21_sim::battle::{CombatVisualKind, KIND_TANK};
         let mut battle = Battle::new(
-            10, 5,
+            10,
+            5,
             vec![
                 unit(1, 0, KIND_INFANTRY, 1, 1),
                 unit(2, 0, KIND_TANK, 2, 1),
@@ -1669,34 +1714,67 @@ mod campaign_owner_sale_tests {
             ("VehicleTypes", &[("0", "LandingCraft")]),
             ("LandingCraft", &[("Naval", "yes"), ("SpeedType", "Hover")]),
         ]));
-        let mut meta = HashMap::from([(4, super::UnitMeta {
-            type_id: Some("LandingCraft".into()), ..Default::default()
-        })]);
-        let targets = |kind| super::purge_targets(&battle, Some(&rules), &meta, &mission, "Greece", kind);
+        let mut meta = HashMap::from([(
+            4,
+            super::UnitMeta {
+                type_id: Some("LandingCraft".into()),
+                ..Default::default()
+            },
+        )]);
+        let targets =
+            |kind| super::purge_targets(&battle, Some(&rules), &meta, &mission, "Greece", kind);
         assert_eq!(targets(119), [1, 2, 3, 4]);
         assert_eq!(targets(120), [3]);
         assert_eq!(targets(121), [2]);
         assert_eq!(targets(122), [4]);
         mission.push_effect_for_test(WorldEffect::Destroy(vec![1]));
         for kind in [120, 122] {
-            mission.push_effect_for_test(WorldEffect::Purge { kind, owner: "Greece".into() });
+            mission.push_effect_for_test(WorldEffect::Purge {
+                kind,
+                owner: "Greece".into(),
+            });
         }
         let mut next_id = 5;
-        apply(&mut battle, Some(&mut rules), &mut meta, &mut next_id,
-            &mut mission, &mut HashSet::new(), &mut Support::default());
+        apply(
+            &mut battle,
+            Some(&mut rules),
+            &mut meta,
+            &mut next_id,
+            &mut mission,
+            &mut HashSet::new(),
+            &mut Support::default(),
+        );
         assert!(battle.is_carried(1));
-        assert_eq!(battle.campaign_events(), &[
-            CampaignEvent::Destroyed { id: 3, attacker: 0 },
-            CampaignEvent::Destroyed { id: 4, attacker: 0 },
-        ]);
-        assert!(battle.combat_visuals().iter().any(|v| v.kind == CombatVisualKind::BuildingDeath));
-        assert!(battle.combat_visuals().iter().any(|v| v.kind == CombatVisualKind::VehicleDeath));
+        assert_eq!(
+            battle.campaign_events(),
+            &[
+                CampaignEvent::Destroyed { id: 3, attacker: 0 },
+                CampaignEvent::Destroyed { id: 4, attacker: 0 },
+            ]
+        );
+        assert!(
+            battle
+                .combat_visuals()
+                .iter()
+                .any(|v| v.kind == CombatVisualKind::BuildingDeath)
+        );
+        assert!(
+            battle
+                .combat_visuals()
+                .iter()
+                .any(|v| v.kind == CombatVisualKind::VehicleDeath)
+        );
     }
 
     #[test]
     fn campaign_sale_uses_rules_for_owned_structures_only() {
         let mut b = Battle::new(
-            8, 8, vec![unit(1, 0, super::KIND_BUILDING, 1, 1), unit(2, 1, super::KIND_BUILDING, 5, 5)],
+            8,
+            8,
+            vec![
+                unit(1, 0, super::KIND_BUILDING, 1, 1),
+                unit(2, 1, super::KIND_BUILDING, 5, 5),
+            ],
             vec![false; 64],
         );
         b.set_campaign(true);
@@ -1704,16 +1782,30 @@ mod campaign_owner_sale_tests {
         let rules = Rules::new(&sections(&[
             ("General", &[("RefundPercent", "30%")]),
             ("BuildingTypes", &[("0", "POST")]),
-            ("POST", &[("Strength", "200"), ("Cost", "700"), ("Unsellable", "yes")]),
+            (
+                "POST",
+                &[("Strength", "200"), ("Cost", "700"), ("Unsellable", "yes")],
+            ),
         ]));
         let mut meta = HashMap::new();
         for id in [1, 2] {
-            meta.insert(id, super::UnitMeta {
-                type_id: Some("POST".into()), max_hp: Some(200), sight: Some(2),
-            });
+            meta.insert(
+                id,
+                super::UnitMeta {
+                    type_id: Some("POST".into()),
+                    max_hp: Some(200),
+                    sight: Some(2),
+                },
+            );
         }
         let mut mission = house_mission();
-        super::finish_sale(&mut b, Some(&rules), &mut meta, &mut mission, &[2, 1, 1, 99]);
+        super::finish_sale(
+            &mut b,
+            Some(&rules),
+            &mut meta,
+            &mut mission,
+            &[2, 1, 1, 99],
+        );
         assert_eq!(b.credits(), 1210);
         assert!(meta.is_empty());
     }

@@ -52,7 +52,11 @@ impl Battle {
             let drop = i32::from(rules.gravity);
             point[2] = point[2].saturating_sub(drop);
             if rules.instant != InstantAim::Inaccurate {
-                let radius = if ti.is_some_and(|i| self.air_target(i)) { 128 } else { 42 };
+                let radius = if ti.is_some_and(|i| self.air_target(i)) {
+                    128
+                } else {
+                    42
+                };
                 if (rules.instant == InstantAim::ArmedProximity && drop < 64)
                     || distance(point, target) < radius
                 {
@@ -118,8 +122,14 @@ mod tests {
     #[test]
     fn scatter_uses_slant_range_and_preserves_height() {
         let target = [768, 0, 1024];
-        assert_eq!(displace([0; 3], target, 2560, 128, bearing(ANGLE_MAX / 4)), [768, -64, 1024]);
-        assert_eq!(displace([0; 3], target, 1280, 128, bearing(ANGLE_MAX / 2)), [640, 0, 1024]);
+        assert_eq!(
+            displace([0; 3], target, 2560, 128, bearing(ANGLE_MAX / 4)),
+            [768, -64, 1024]
+        );
+        assert_eq!(
+            displace([0; 3], target, 1280, 128, bearing(ANGLE_MAX / 2)),
+            [640, 0, 1024]
+        );
         assert_eq!(displace([0; 3], target, 1280, 0, 8192), target);
     }
 

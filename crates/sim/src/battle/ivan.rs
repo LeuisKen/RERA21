@@ -15,7 +15,8 @@ impl Battle {
         if self.visible_ivan_ticks(target).is_none() {
             return false;
         }
-        self.pointer_member(ids, target).is_some_and(|id| self.is_player_engineer(id))
+        self.pointer_member(ids, target)
+            .is_some_and(|id| self.is_player_engineer(id))
     }
 
     // Disarming is a directed contact shot. Keep engineers out of passive
@@ -23,11 +24,16 @@ impl Battle {
     fn disarm_pair(&self, ui: usize, ti: usize) -> bool {
         let id = self.units[ui].id;
         let target = self.units[ti];
-        ui != ti && target.hp > 0 && self.agents[ti].motion.bridge_fall == 0
-            && self.is_player_engineer(id) && !self.is_berserk(id)
-            && !self.factory_delivering(ui) && self.weapon_powered(ui)
+        ui != ti
+            && target.hp > 0
+            && self.agents[ti].motion.bridge_fall == 0
+            && self.is_player_engineer(id)
+            && !self.is_berserk(id)
+            && !self.factory_delivering(ui)
+            && self.weapon_powered(ui)
             && self.has_ivan_charge(target.id)
-            && self.select_engage_weapon(ui, ti)
+            && self
+                .select_engage_weapon(ui, ti)
                 .is_some_and(|(slot, _)| self.warhead_effects(id, slot).bomb_disarm)
     }
 
@@ -37,7 +43,8 @@ impl Battle {
         let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.winner.is_none() && self.visible_ivan_ticks(target).is_some()
+        self.winner.is_none()
+            && self.visible_ivan_ticks(target).is_some()
             && self.disarm_pair(ui, ti)
     }
 
@@ -84,9 +91,12 @@ impl Battle {
         let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.units[ui].side == super::SIDE_PLAYER && self.units[ui].hp > 0
-            && self.units[ti].hp > 0 && !self.is_controlled(id)
-            && self.charge_target_open(target) && self.can_engage_target(ui, ti)
+        self.units[ui].side == super::SIDE_PLAYER
+            && self.units[ui].hp > 0
+            && self.units[ti].hp > 0
+            && !self.is_controlled(id)
+            && self.charge_target_open(target)
+            && self.can_engage_target(ui, ti)
     }
 
     /// True when `ui`'s selected (or primary) warhead plants timed charges.
@@ -165,10 +175,15 @@ impl Battle {
         }
         self.ensure_occupancy();
         let building_walk = self.units[ti].kind == KIND_BASE && self.is_walking_infantry(ui);
-        let measured = self.select_engage_weapon(ui, ti).filter(|(slot, _)| {
-            building_walk && self.agents[ui].ballistics[usize::from(*slot)].cell_rangefinding
-        }).map(|(slot, weapon)| (slot, weapon.range_256));
-        if let Some((slot, range)) = measured && range >= 512 {
+        let measured = self
+            .select_engage_weapon(ui, ti)
+            .filter(|(slot, _)| {
+                building_walk && self.agents[ui].ballistics[usize::from(*slot)].cell_rangefinding
+            })
+            .map(|(slot, weapon)| (slot, weapon.range_256));
+        if let Some((slot, range)) = measured
+            && range >= 512
+        {
             let held = match self.agents[ui].maneuver {
                 Maneuver::ChargeStation { target: old, cell } if old == target => Some(cell),
                 _ => None,
@@ -265,16 +280,24 @@ mod tests {
     }
 
     fn disarm_fixture(x: i32, kind: u8) -> Battle {
-        let mut b = Battle::new(16, 16, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, x, 5),
-            u(2, SIDE_PLAYER, kind, 5, 5),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 10, 10),
-            u(4, SIDE_ENEMY, KIND_BASE, 14, 14),
-        ], open(16, 16));
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, x, 5),
+                u(2, SIDE_PLAYER, kind, 5, 5),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 10, 10),
+                u(4, SIDE_ENEMY, KIND_BASE, 14, 14),
+            ],
+            open(16, 16),
+        );
         if kind == KIND_BASE {
             assert!(b.reserve_structure(2, 2, 2));
         }
-        b.set_combat_damage(CombatDamage { ivan_timed_delay: 240, ..CombatDamage::default() });
+        b.set_combat_damage(CombatDamage {
+            ivan_timed_delay: 240,
+            ..CombatDamage::default()
+        });
         let mut kit = bomber_spec(1);
         kit.damage = 1;
         kit.range_256 = 384;
@@ -283,12 +306,27 @@ mod tests {
         b.agents[0].special.engineer = true;
         b.agents[0].ballistics[0].cell_rangefinding = true;
         b.configure_bomb_sight(1, 4);
-        assert!(b.configure_warhead(1, 0, WarheadEffects {
-            bomb_disarm: true, ..WarheadEffects::default()
-        }));
-        assert!(b.warhead_hit(3, 1, 0, 0, Some(WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        })).applied_special);
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                bomb_disarm: true,
+                ..WarheadEffects::default()
+            }
+        ));
+        assert!(
+            b.warhead_hit(
+                3,
+                1,
+                0,
+                0,
+                Some(WarheadEffects {
+                    ivan_bomb: true,
+                    ..WarheadEffects::default()
+                })
+            )
+            .applied_special
+        );
         b
     }
 
@@ -299,7 +337,11 @@ mod tests {
         assert_eq!(b.visible_ivan_ticks(2), None);
         b.tick_status();
         b.tick_status();
-        assert_eq!(b.visible_ivan_ticks(2), None, "four cells is outside BombSight=4");
+        assert_eq!(
+            b.visible_ivan_ticks(2),
+            None,
+            "four cells is outside BombSight=4"
+        );
         b.configure_bomb_sight(1, 5);
         for _ in 0..45 {
             b.tick_status();
@@ -308,13 +350,22 @@ mod tests {
         b.tick_status();
         assert!(b.can_disarm_charge(1, 2));
         b.configure_bomb_sight(1, 0);
-        for _ in 0..46 { b.tick_status(); }
+        for _ in 0..46 {
+            b.tick_status();
+        }
         assert!(!b.can_disarm_charge(1, 2));
         assert!(b.has_ivan_charge(2));
         // The planting owner sees the new bomb without a detector.
-        b.warhead_hit(0, 2, 0, 0, Some(WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        b.warhead_hit(
+            0,
+            2,
+            0,
+            0,
+            Some(WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }),
+        );
         b.tick_status();
         assert_eq!(b.visible_ivan_ticks(3), None);
         b.tick_status();
@@ -332,12 +383,17 @@ mod tests {
             b.tick_status();
             assert!(b.disarm_cursor(&[3, 1], 2));
             assert_eq!(b.order_disarm_charge(&[3, 1, 1], 2), &[1]);
-            assert_eq!(b.player_order_target(1), Some(crate::battle::OrderTarget::Attack { target: 2 }));
+            assert_eq!(
+                b.player_order_target(1),
+                Some(crate::battle::OrderTarget::Attack { target: 2 })
+            );
             assert_eq!(b.player_order_target(3), None);
             assert!(!b.can_player_attack(&[1], 4));
             for _ in 0..160 {
                 b.tick();
-                if !b.has_ivan_charge(2) { break; }
+                if !b.has_ivan_charge(2) {
+                    break;
+                }
             }
             assert!(!b.has_ivan_charge(2));
             assert_eq!(b.agents[0].cooldown, 20);
@@ -359,16 +415,25 @@ mod tests {
         b.tick();
         assert!(b.has_ivan_charge(2));
         b.stop(&[1]);
-        for _ in 0..8 { b.tick(); }
+        for _ in 0..8 {
+            b.tick();
+        }
         assert!(b.has_ivan_charge(2));
         assert_eq!(b.order_disarm_charge(&[1], 2), &[1]);
         b.warhead_hit(0, 1, 0, 0, None);
         b.tick();
         assert_eq!(b.player_order_target(1), None);
         assert_eq!(b.units[1].hp, before);
-        b.warhead_hit(3, 1, 0, 0, Some(WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        b.warhead_hit(
+            3,
+            1,
+            0,
+            0,
+            Some(WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }),
+        );
         b.tick_status();
         b.tick_status();
         assert!(b.configure_warhead(1, 0, WarheadEffects::default()));
@@ -385,9 +450,16 @@ mod tests {
         b.units[2].y = 5;
         assert!(b.disarm_cursor(&[1, 3], 2));
         assert!(!b.disarm_cursor(&[3, 1], 2));
-        b.warhead_hit(3, 0, 0, 0, Some(WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        b.warhead_hit(
+            3,
+            0,
+            0,
+            0,
+            Some(WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }),
+        );
         b.tick_status();
         b.tick_status();
         assert!(b.disarm_cursor(&[1], 1));
@@ -396,18 +468,28 @@ mod tests {
 
     #[test]
     fn plant_order_replaces_an_idle_visit_before_the_first_step() {
-        let mut b = Battle::new(12, 12, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 8, 4),
-            u(2, SIDE_ENEMY, KIND_BASE, 3, 4),
-        ], open(12, 12));
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 8, 4),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 4),
+            ],
+            open(12, 12),
+        );
         b.set_campaign(true);
         b.seed_scenario(3);
         b.set_infantry_attack_ticks(14);
         assert!(b.configure(1, bomber_spec(1)));
         assert!(b.configure_motion(1, 100));
-        assert!(b.configure_warhead(1, 0, WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }
+        ));
         b.seed_infantry_spots(&[(1, 0)]);
         b.agents[0].scan.visit = 90;
         assert_eq!(b.order_place_bomb(&[1], 2, false), 1);
@@ -430,10 +512,15 @@ mod tests {
             (2, 3, false, false),
             (2, 3, true, true),
         ] {
-            let mut b = Battle::new(12, 12, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, 5, 4 + gap),
-                u(2, SIDE_ENEMY, KIND_BASE, 4, 4),
-            ], open(12, 12));
+            let mut b = Battle::new(
+                12,
+                12,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 5, 4 + gap),
+                    u(2, SIDE_ENEMY, KIND_BASE, 4, 4),
+                ],
+                open(12, 12),
+            );
             b.set_campaign(true);
             b.seed_scenario(3);
             b.set_infantry_attack_ticks(14);
@@ -447,24 +534,37 @@ mod tests {
             let period = 14 + rng.range(0..=2);
             b.tick = 1;
             b.tick_cooldowns();
-            assert_eq!(b.agents[0].scan.visit, 1 + if half { period / 2 } else { period });
+            assert_eq!(
+                b.agents[0].scan.visit,
+                1 + if half { period / 2 } else { period }
+            );
             assert_eq!(b.scenario_rng, rng);
         }
     }
 
     #[test]
     fn a_stationary_plant_uses_direct_reach_but_an_approach_finishes_its_walk() {
-        let mut b = Battle::new(12, 12, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 5, 7),
-            u(2, SIDE_ENEMY, KIND_BASE, 4, 4),
-        ], open(12, 12));
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 5, 7),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            open(12, 12),
+        );
         assert!(b.reserve_structure(2, 3, 2));
         let mut spec = bomber_spec(1);
         spec.range_256 = 384;
         assert!(b.configure(1, spec));
-        assert!(b.configure_warhead(1, 0, WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }
+        ));
         b.agents[0].ballistics[0].cell_rangefinding = true;
         assert!(b.ivan_in_range(0, 1));
         b.agents[0].maneuver = Maneuver::ChargeApproach { target: 2 };
@@ -477,17 +577,27 @@ mod tests {
     }
 
     fn ranged_planter(from: (i32, i32)) -> Battle {
-        let mut b = Battle::new(16, 16, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, from.0, from.1),
-            u(2, SIDE_ENEMY, KIND_BASE, 5, 5),
-        ], open(16, 16));
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, from.0, from.1),
+                u(2, SIDE_ENEMY, KIND_BASE, 5, 5),
+            ],
+            open(16, 16),
+        );
         assert!(b.reserve_structure(2, 3, 2));
         let mut spec = bomber_spec(2);
         spec.range_256 = 640;
         assert!(b.configure(1, spec));
-        assert!(b.configure_warhead(1, 0, WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }
+        ));
         assert!(b.configure_motion(1, 1));
         assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Foot));
         b.agents[0].ballistics[0].cell_rangefinding = true;
@@ -526,19 +636,31 @@ mod tests {
             ((0, 5), (4, 5)),
             ((5, 0), (5, 4)),
         ] {
-            let mut b = Battle::new(12, 12, vec![
-                u(1, SIDE_PLAYER, KIND_INFANTRY, x, y),
-                u(2, SIDE_ENEMY, KIND_TANK, 5, 5),
-            ], open(12, 12));
+            let mut b = Battle::new(
+                12,
+                12,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                    u(2, SIDE_ENEMY, KIND_TANK, 5, 5),
+                ],
+                open(12, 12),
+            );
             assert!(b.configure(1, bomber_spec(1)));
-            assert!(b.configure_warhead(1, 0, WarheadEffects {
-                ivan_bomb: true, ..WarheadEffects::default()
-            }));
+            assert!(b.configure_warhead(
+                1,
+                0,
+                WarheadEffects {
+                    ivan_bomb: true,
+                    ..WarheadEffects::default()
+                }
+            ));
             assert_eq!(b.ivan_chase_goal(0, 1), Some(goal));
             assert_eq!(b.order_place_bomb(&[1], 2, false), 1);
             for _ in 0..32 {
                 b.tick();
-                if b.has_ivan_charge(2) { break; }
+                if b.has_ivan_charge(2) {
+                    break;
+                }
             }
             assert!(b.has_ivan_charge(2));
             assert_eq!((b.units[0].x, b.units[0].y), goal);
@@ -565,22 +687,38 @@ mod tests {
         let center = b.index_of(1).unwrap();
         b.queue_charge(center, 0, SIDE_PLAYER);
         b.resolve_death_chain();
-        assert_eq!(b.units[b.index_of(2).unwrap()].hp, default_hp(KIND_INFANTRY) - 10);
-        assert_eq!(b.units[b.index_of(3).unwrap()].hp, default_hp(KIND_INFANTRY));
+        assert_eq!(
+            b.units[b.index_of(2).unwrap()].hp,
+            default_hp(KIND_INFANTRY) - 10
+        );
+        assert_eq!(
+            b.units[b.index_of(3).unwrap()].hp,
+            default_hp(KIND_INFANTRY)
+        );
     }
 
     #[test]
     fn explicit_charge_turns_and_arms_at_the_far_wall() {
-        let mut b = Battle::new(12, 9, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 8, 4),
-            u(2, SIDE_ENEMY, KIND_BASE, 5, 3),
-            u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-        ], open(12, 9));
+        let mut b = Battle::new(
+            12,
+            9,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 8, 4),
+                u(2, SIDE_ENEMY, KIND_BASE, 5, 3),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            ],
+            open(12, 9),
+        );
         assert!(b.reserve_structure(2, 3, 2));
         assert!(b.configure(1, bomber_spec(1)));
-        assert!(b.configure_warhead(1, 0, WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }
+        ));
         assert!(b.configure_body_turn(1, 720));
         assert!(b.seed_body_yaw(1, 64));
         assert!(!b.can_plant_charge(1, 1));
@@ -589,7 +727,9 @@ mod tests {
         let hp = b.units[b.index_of(2).unwrap()].hp;
         for _ in 0..24 {
             b.tick();
-            if b.has_ivan_charge(2) { break; }
+            if b.has_ivan_charge(2) {
+                break;
+            }
         }
         assert!(b.has_ivan_charge(2));
         assert_eq!(b.units[b.index_of(2).unwrap()].hp, hp);
@@ -598,14 +738,24 @@ mod tests {
 
     #[test]
     fn arming_action_needs_continuous_contact_and_restarts_after_stop() {
-        let mut b = Battle::new(12, 8, vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
-            u(2, SIDE_ENEMY, KIND_BASE, 4, 3),
-        ], open(12, 8));
+        let mut b = Battle::new(
+            12,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 3),
+            ],
+            open(12, 8),
+        );
         assert!(b.configure(1, bomber_spec(1)));
-        assert!(b.configure_warhead(1, 0, WarheadEffects {
-            ivan_bomb: true, ..WarheadEffects::default()
-        }));
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }
+        ));
         b.agents[0].ballistics[0].contact_fire_up = 6;
         assert_eq!(b.order_place_bomb(&[1], 2, false), 1);
         for stage in 0..4 {
@@ -648,12 +798,18 @@ mod tests {
         assert!(b.reserve_structure(2, 3, 2));
         let ai = b.index_of(1).unwrap();
         let ti = b.index_of(2).unwrap();
-        assert!(b.ivan_in_range(ai, ti), "direct reach includes the foundation");
+        assert!(
+            b.ivan_in_range(ai, ti),
+            "direct reach includes the foundation"
+        );
         b.agents[ai].ballistics[0].style = 1;
         assert!(!b.ivan_in_range(ai, ti), "an arc must reach the centre");
         b.agents[ai].ballistics[0].style = 0;
         b.agents[ai].move_cooldown = 1;
-        assert!(!b.ivan_in_range(ai, ti), "do not plant from a reserved cell");
+        assert!(
+            !b.ivan_in_range(ai, ti),
+            "do not plant from a reserved cell"
+        );
 
         let mut far = Battle::new(
             16,
@@ -801,8 +957,8 @@ mod tests {
         });
         let ai = b.index_of(1).unwrap();
         let ti = b.index_of(2).unwrap();
-        assert!(b
-            .warhead_hit(
+        assert!(
+            b.warhead_hit(
                 ai,
                 ti,
                 0,
@@ -812,7 +968,8 @@ mod tests {
                     ..WarheadEffects::default()
                 }),
             )
-            .applied_special);
+            .applied_special
+        );
         assert!(b.has_ivan_charge(2));
         let left = b.ivan_ticks_left(2);
         let _ = b.warhead_hit(
@@ -825,7 +982,11 @@ mod tests {
                 ..WarheadEffects::default()
             }),
         );
-        assert_eq!(b.ivan_ticks_left(2), left, "second plant must not reset fuse");
+        assert_eq!(
+            b.ivan_ticks_left(2),
+            left,
+            "second plant must not reset fuse"
+        );
     }
 
     #[test]
@@ -904,8 +1065,8 @@ mod tests {
         b.set_charge_payload(charge(384, 250));
         let ai = b.index_of(1).unwrap();
         let ti = b.index_of(2).unwrap();
-        assert!(b
-            .warhead_hit(
+        assert!(
+            b.warhead_hit(
                 ai,
                 ti,
                 0,
@@ -915,7 +1076,8 @@ mod tests {
                     ..WarheadEffects::default()
                 }),
             )
-            .applied_special);
+            .applied_special
+        );
         let neighbor_before = b.units[b.index_of(3).unwrap()].hp;
         // Premature death while fuse still running → splash on forget/cull.
         b.units[ti].hp = 0;

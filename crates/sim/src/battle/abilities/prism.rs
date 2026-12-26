@@ -125,10 +125,18 @@ impl Battle {
         let i = self.index_of(id)?;
         let unit = &self.units[i];
         let row = self.abilities.rows.get(i)?;
-        let animated = self.abilities.prism_support
+        let animated = self
+            .abilities
+            .prism_support
             .is_some_and(|rule| rule.animated_fire && row.type_key == rule.type_key)
-            || self.agents[i].quarters.as_deref().is_some_and(|q| q.delayed_fire != 0);
-        if !animated || unit.kind != KIND_BASE || unit.hp <= 0 || self.building_up(i)
+            || self.agents[i]
+                .quarters
+                .as_deref()
+                .is_some_and(|q| q.delayed_fire != 0);
+        if !animated
+            || unit.kind != KIND_BASE
+            || unit.hp <= 0
+            || self.building_up(i)
             || self.prism_charge_elapsed(id).is_some()
         {
             return None;
@@ -164,18 +172,37 @@ impl Battle {
     /// All delayed building weapons exchange their active layer for a
     /// charge layer. Only the optical primary reserves other emitters.
     pub(in crate::battle) fn prepare_building_fire(
-        &mut self, ai: usize, target: FireTarget, slot: u8,
+        &mut self,
+        ai: usize,
+        target: FireTarget,
+        slot: u8,
     ) -> bool {
         let support = self.abilities.prism_support.filter(|rule| {
-            slot == 0 && self.abilities.rows.get(ai).is_some_and(|row| row.type_key == rule.type_key)
-                && self.laser_profile(self.agents[ai].ballistics[0].laser_id).is_some()
+            slot == 0
+                && self
+                    .abilities
+                    .rows
+                    .get(ai)
+                    .is_some_and(|row| row.type_key == rule.type_key)
+                && self
+                    .laser_profile(self.agents[ai].ballistics[0].laser_id)
+                    .is_some()
         });
         let rule = if let Some(rule) = support {
             rule
         } else {
-            let delay = self.agents[ai].quarters.as_deref().map_or(0, |q| q.delayed_fire);
-            if delay == 0 { return true; }
-            PrismSupport { animated_fire: true, fire_up: delay, ..Default::default() }
+            let delay = self.agents[ai]
+                .quarters
+                .as_deref()
+                .map_or(0, |q| q.delayed_fire);
+            if delay == 0 {
+                return true;
+            }
+            PrismSupport {
+                animated_fire: true,
+                fire_up: delay,
+                ..Default::default()
+            }
         };
         let gun = self.units[ai];
         if self.abilities.prism_links.contains_key(&gun.id) {
@@ -258,16 +285,20 @@ impl Battle {
         heads.retain_mut(|head| {
             if head.charging && self.prism_charge_elapsed(head.tower).is_none() {
                 self.retire_animation(head.animation);
-                let Some(i) = self.index_of(head.tower).filter(|&i| self.units[i].hp > 0)
-                else { return false };
+                let Some(i) = self.index_of(head.tower).filter(|&i| self.units[i].hp > 0) else {
+                    return false;
+                };
                 // The restored head follows the shot. It can receive the
                 // skipped visit of another tower's retiring charge sequence.
                 self.abilities.rows[i].active_since = self.tick;
                 head.animation = self.admit_animation(u32::MAX);
                 head.charging = false;
             }
-            if !head.charging && (!self.animation_has_predecessor(head.animation)
-                || self.index_of(head.tower).is_none_or(|i| self.units[i].hp <= 0))
+            if !head.charging
+                && (!self.animation_has_predecessor(head.animation)
+                    || self
+                        .index_of(head.tower)
+                        .is_none_or(|i| self.units[i].hp <= 0))
             {
                 self.detach_animation(head.animation);
                 return false;
@@ -284,7 +315,11 @@ impl Battle {
             self.detach_animation(head.animation);
         }
         let animation = self.admit_animation(u32::MAX);
-        self.abilities.prism_heads.push(Head { tower, animation, charging: true });
+        self.abilities.prism_heads.push(Head {
+            tower,
+            animation,
+            charging: true,
+        });
     }
 
     /// Each helper begins one simulation step after the previous helper.
@@ -349,7 +384,10 @@ impl Battle {
                 style: 0,
                 anim: [0; 16],
                 effect: ShotEffect {
-                    report: Some((self.abilities.rows[i].type_key, self.agents[i].report_variant)),
+                    report: Some((
+                        self.abilities.rows[i].type_key,
+                        self.agents[i].report_variant,
+                    )),
                     laser: Some(support),
                     ..ShotEffect::default()
                 },
@@ -378,7 +416,9 @@ impl Battle {
         // A non-optical release also completes its charge immediately.
         let charge = if gun.kind == KIND_BASE && !self.abilities.prism_charges.is_empty() {
             self.abilities.prism_charges.remove(&gun.id)
-        } else { None };
+        } else {
+            None
+        };
         let mut trace = self.laser_profile(laser_id)?.trace(gun.side);
         let Some(rule) = self.abilities.prism_support.filter(|p| {
             gun.kind == KIND_BASE
@@ -504,9 +544,13 @@ mod tests {
         b.set_laser_profiles(&[], None);
         for id in 1..=3 {
             assert!(b.configure_ballistics(id, Ballistics::default(), Ballistics::default()));
-            assert!(b.configure_quarters(id, crate::battle::Quarters {
-                delayed_fire: 3, ..Default::default()
-            }));
+            assert!(b.configure_quarters(
+                id,
+                crate::battle::Quarters {
+                    delayed_fire: 3,
+                    ..Default::default()
+                }
+            ));
         }
         for phase in 0..2 {
             b.tick();
@@ -619,9 +663,21 @@ mod tests {
             for (id, start) in [(2, 1), (3, 2), (1, 3)] {
                 let restored = start + 27;
                 let charging = (start..restored).contains(&tick);
-                let age = if tick < start { tick.saturating_sub(1) } else { tick.saturating_sub(restored) };
-                assert_eq!(b.prism_rotation_elapsed(id), (!charging).then_some(age), "tower {id} tick {tick}");
-                assert_eq!(b.prism_charge_elapsed(id), charging.then(|| tick - start), "tower {id} tick {tick}");
+                let age = if tick < start {
+                    tick.saturating_sub(1)
+                } else {
+                    tick.saturating_sub(restored)
+                };
+                assert_eq!(
+                    b.prism_rotation_elapsed(id),
+                    (!charging).then_some(age),
+                    "tower {id} tick {tick}"
+                );
+                assert_eq!(
+                    b.prism_charge_elapsed(id),
+                    charging.then(|| tick - start),
+                    "tower {id} tick {tick}"
+                );
             }
         }
         assert!(b.abilities.prism_heads.is_empty());
@@ -639,7 +695,13 @@ mod tests {
                 b.tick();
             }
             if tick == 7 {
-                assert!(b.configure_abilities(2, UnitAbilityBind { type_key: 7, ..Default::default() }));
+                assert!(b.configure_abilities(
+                    2,
+                    UnitAbilityBind {
+                        type_key: 7,
+                        ..Default::default()
+                    }
+                ));
             }
             assert_eq!(b.prism_rotation_elapsed(1), Some(tick.saturating_sub(1)));
             assert_eq!(b.prism_rotation_elapsed(2), tick.checked_sub(4));
@@ -695,7 +757,10 @@ mod tests {
             for _ in 0..4 {
                 b.tick();
             }
-            assert!(b.abilities.prism_heads.is_empty(), "{helpers} supporting towers");
+            assert!(
+                b.abilities.prism_heads.is_empty(),
+                "{helpers} supporting towers"
+            );
         }
     }
 
@@ -751,7 +816,9 @@ mod tests {
             // Reproduce the stream at the instant of contact, independently
             // of how long a guard takes to spot and turn to the target.
             b.scenario_rng = crate::time::scenario::ScenarioRng::new(3);
-            for _ in 0..376 { b.scenario_rng.next_u32(); }
+            for _ in 0..376 {
+                b.scenario_rng.next_u32();
+            }
             b.tick();
             assert_eq!(b.units[1].hp, 350);
             if kind == KIND_BASE {
@@ -760,10 +827,18 @@ mod tests {
             }
             assert_eq!(b.shots().len(), 6);
             let rays: Vec<_> = b.shots()[1..].iter().map(|s| (s.to, s.tx, s.ty)).collect();
-            assert_eq!(rays, [(3,7,4), (4,6,5), (0,8,5), (0,5,3), (0,7,2)]);
-            let contacts = |world: &Battle| world.impacts().iter()
-                .map(|s| (s.tx, s.ty)).collect::<Vec<_>>();
-            assert_eq!(contacts(&b), [(6,4), (6,5), (5,3)]);
+            assert_eq!(
+                rays,
+                [(3, 7, 4), (4, 6, 5), (0, 8, 5), (0, 5, 3), (0, 7, 2)]
+            );
+            let contacts = |world: &Battle| {
+                world
+                    .impacts()
+                    .iter()
+                    .map(|s| (s.tx, s.ty))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(contacts(&b), [(6, 4), (6, 5), (5, 3)]);
             for ray in &b.shots()[1..] {
                 assert_eq!((ray.from, ray.x, ray.y, ray.effect.profile), (1, 6, 4, 7));
                 assert!(ray.effect.laser.unwrap().reflected);
@@ -771,9 +846,9 @@ mod tests {
             assert_eq!((b.units[2].hp, b.units[3].hp), (400, 385));
             b.tick();
             assert!(b.shots().is_empty());
-            assert_eq!(contacts(&b), [(7,4), (7,2)]);
+            assert_eq!(contacts(&b), [(7, 4), (7, 2)]);
             b.tick();
-            assert_eq!(contacts(&b), [(8,5)]);
+            assert_eq!(contacts(&b), [(8, 5)]);
             assert_eq!(
                 (b.units[2].hp, b.units[3].hp, b.units[4].hp),
                 (385, 385, 400)

@@ -366,7 +366,10 @@ mod tests {
         ]);
         assert_eq!(empty.len(), 2);
         assert_eq!(empty[1].owner, "SOVIETS");
-        assert!(empty[1].nodes.is_empty(), "NodeCount=0 must not rebuild nodes");
+        assert!(
+            empty[1].nodes.is_empty(),
+            "NodeCount=0 must not rebuild nodes"
+        );
         assert_eq!(empty[1].credits, 4000);
 
         let missing = plans(&[
@@ -384,7 +387,11 @@ mod tests {
             ("Greece", &[("Country", "Greeks")]),
             (
                 "Soviets",
-                &[("NodeCount", "-3"), ("Credits", "10"), ("000", "NAPOWR,1,1")],
+                &[
+                    ("NodeCount", "-3"),
+                    ("Credits", "10"),
+                    ("000", "NAPOWR,1,1"),
+                ],
             ),
             ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
         ]);

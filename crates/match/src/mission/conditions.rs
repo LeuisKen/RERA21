@@ -3,8 +3,7 @@
 //! Discrete pulses (spy / crate / bridge) live in reusable buffers cleared each
 //! advance; ambient and house-discovery are latched state observations.
 
-use super::{Mission, PopCheck, TriggerEvent, TICKS_PER_SECOND};
-
+use super::{Mission, PopCheck, TICKS_PER_SECOND, TriggerEvent};
 
 /// One infiltration / spy pulse against a tagged world target.
 #[derive(Clone, Copy, Debug)]
@@ -145,7 +144,13 @@ impl Mission {
     }
 
     /// Evaluate one authored event. Unknown / factory-invalid kinds block the trigger.
-    fn condition_holds(&self, idx: usize, event_index: usize, ev: &TriggerEvent, tick: u32) -> bool {
+    fn condition_holds(
+        &self,
+        idx: usize,
+        event_index: usize,
+        ev: &TriggerEvent,
+        tick: u32,
+    ) -> bool {
         let t = &self.triggers[idx];
         match ev.kind {
             0 => {
@@ -195,8 +200,24 @@ impl Mission {
                 let threshold = ev.param.max(0) as u32;
                 self.player_credits < threshold
             }
-            1 | 4 | 6 | 7 | 19 | 20 | 21 | 22 | 25 | 26 | 29 | 32 | 33 | 34 | 38..=44 | 48
-            | 57 | 59 => self.world_event_matches(idx, ev),
+            1
+            | 4
+            | 6
+            | 7
+            | 19
+            | 20
+            | 21
+            | 22
+            | 25
+            | 26
+            | 29
+            | 32
+            | 33
+            | 34
+            | 38..=44
+            | 48
+            | 57
+            | 59 => self.world_event_matches(idx, ev),
             60 => self.tech_type_exists(ev),
             61 => self.tech_type_absent(ev),
             2 => self.infil_matches(idx, ev, InfilMode::SpiedBy),
@@ -250,7 +271,9 @@ impl Mission {
             return false;
         }
         // P2 is percent; compare in centi-units.
-        let threshold = param.saturating_mul(100).clamp(i32::MIN.into(),i32::MAX.into()) as i32;
+        let threshold = param
+            .saturating_mul(100)
+            .clamp(i32::MIN.into(), i32::MAX.into()) as i32;
         match edge {
             AmbientEdge::Below => cur <= threshold && prev > threshold,
             AmbientEdge::Above => cur >= threshold && prev < threshold,

@@ -2,15 +2,15 @@
 
 use std::collections::HashMap;
 
-use crate::rules::within_build_reach as rects_within;
 use super::catalog::{
-    PrimaryState, P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, is_aircraft_factory,
+    P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, PrimaryState, is_aircraft_factory,
     is_pad_aircraft,
 };
 use super::{
     Battle, FACTORY_BUILDING, FACTORY_INFANTRY, FACTORY_UNIT, KIND_BUILDING, KIND_INFANTRY,
     KIND_VEHICLE, Rules, SIDE_PLAYER, Techno, Unit, UnitMeta, eq_id, live_foundation,
 };
+use crate::rules::within_build_reach as rects_within;
 
 /// Sim water mobility (`MOBILITY_WATER`).
 pub(super) const MOBILITY_WATER: u8 = 1;
@@ -58,9 +58,10 @@ pub(super) fn adjacent_to_own(
         }
         let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
         let provider = tid.and_then(|id| rules.get(id));
-        let own_base = unit.side == SIDE_PLAYER
-            && provider.is_none_or(|t| rules.base_normal(t.index));
-        let shared_base = ally_build && provider.is_some_and(|t| rules.allows_ally_placement(t.index));
+        let own_base =
+            unit.side == SIDE_PLAYER && provider.is_none_or(|t| rules.base_normal(t.index));
+        let shared_base =
+            ally_build && provider.is_some_and(|t| rules.allows_ally_placement(t.index));
         if !own_base && !shared_base {
             continue;
         }
@@ -79,10 +80,18 @@ pub(super) fn shipyard_anchor(
     primary: &PrimaryState,
     rallies: Option<&super::RallyBook>,
 ) -> Option<(i32, i32, u32)> {
-    find_preferred_anchor(b, meta, rules, SIDE_PLAYER, primary.get(P_SHIP), is_shipyard, |u, tid, _| {
-        let (w, h) = live_foundation(b, u.id, Some(tid));
-        b.shipyard_exit(u.x, u.y, w, h, rallies.and_then(|book| book.assigned(u.id)))
-    })
+    find_preferred_anchor(
+        b,
+        meta,
+        rules,
+        SIDE_PLAYER,
+        primary.get(P_SHIP),
+        is_shipyard,
+        |u, tid, _| {
+            let (w, h) = live_foundation(b, u.id, Some(tid));
+            b.shipyard_exit(u.x, u.y, w, h, rallies.and_then(|book| book.assigned(u.id)))
+        },
+    )
 }
 
 /// Why no yard can launch a ship. A finished yard without open water in reach
@@ -192,9 +201,7 @@ pub(super) fn find_preferred_anchor(
             _ => best = Some((unit.id, ex, ey)),
         }
     }
-    preferred
-        .or(best)
-        .map(|(id, x, y)| (x, y, id))
+    preferred.or(best).map(|(id, x, y)| (x, y, id))
 }
 
 #[cfg(test)]
@@ -411,7 +418,11 @@ mod tests {
         assert!(!placement_anchor_side(&b, 1, false));
         // Unconfigured campaign side 2 is an ally by definition. A skirmish
         // without a shared team must not inherit that relationship.
-        assert!(placement_anchor_side(&b, rera21_sim::battle::SIDE_ALLY, true));
+        assert!(placement_anchor_side(
+            &b,
+            rera21_sim::battle::SIDE_ALLY,
+            true
+        ));
         assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (1, 1), (4, 2)]));
         assert!(placement_anchor_side(&b, 1, true));
         assert!(!placement_anchor_side(&b, 4, true));

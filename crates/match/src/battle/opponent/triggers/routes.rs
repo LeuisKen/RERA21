@@ -78,7 +78,10 @@ impl TriggerEngine {
         {
             return Some(team.team);
         }
-        self.deployed.iter().find(|team| team.ids.contains(&id)).map(|team| team.team)
+        self.deployed
+            .iter()
+            .find(|team| team.ids.contains(&id))
+            .map(|team| team.team)
     }
 
     pub(in crate::battle::opponent) fn response_roles(&self, slots: &mut Vec<(u32, bool)>) {
@@ -96,14 +99,27 @@ impl TriggerEngine {
     }
 
     pub(in crate::battle::opponent) fn respond(
-        &mut self, b: &mut Battle, side: u8, id: u32, attacker: u32, building: u32, defending: bool,
+        &mut self,
+        b: &mut Battle,
+        side: u8,
+        id: u32,
+        attacker: u32,
+        building: u32,
+        defending: bool,
     ) -> bool {
         if b.ai_team_attack(side, &[id], attacker) == 0 {
             return false;
         }
         // Each assigned member consumes a scenario draw, including a guard team.
         let rescue = b.next_ai_choice(0..=99) < 66 && !defending;
-        self.responders.insert(id, super::Response { attacker, building, rescue });
+        self.responders.insert(
+            id,
+            super::Response {
+                attacker,
+                building,
+                rescue,
+            },
+        );
         true
     }
 
@@ -115,9 +131,17 @@ impl TriggerEngine {
                 return true;
             }
             if b.can_ai_attack_move(side, id) {
-                if response.rescue && live_unit(b, response.building).is_some_and(|u| u.side == side) {
-                    b.ai_team_coordinate(side, &[id],
-                        rera21_sim::battle::TeamDestination::Building(response.building), 0, true, true);
+                if response.rescue
+                    && live_unit(b, response.building).is_some_and(|u| u.side == side)
+                {
+                    b.ai_team_coordinate(
+                        side,
+                        &[id],
+                        rera21_sim::battle::TeamDestination::Building(response.building),
+                        0,
+                        true,
+                        true,
+                    );
                 } else {
                     b.ai_area_guard(side, id);
                 }
@@ -257,9 +281,8 @@ impl TriggerEngine {
         let tick = b.tick_count();
         // Keep each completed roster intact while its last recruits walk out.
         // The first script action may stop a member already in gathering range.
-        let released = |roster: &[(u32, usize)]| {
-            roster.iter().all(|&(id, _)| !b.awaiting_factory_exit(id))
-        };
+        let released =
+            |roster: &[(u32, usize)]| roster.iter().all(|&(id, _)| !b.awaiting_factory_exit(id));
         let expired = |at: u32| p.dissolve_delay > 0 && tick.saturating_sub(at) >= p.dissolve_delay;
         let mut changed = false;
         if let Some(active) = &self.active {
@@ -325,9 +348,12 @@ impl TriggerEngine {
             group.ids.retain(|&id| {
                 live_unit(ctx.b, id).is_some_and(|u| u.side == side) || ctx.b.is_carried(id)
             });
-            let responding = group.defending && !self.responders.is_empty()
+            let responding = group.defending
+                && !self.responders.is_empty()
                 && group.ids.iter().any(|id| self.responders.contains_key(id));
-            if responding || (!group.ids.is_empty() && route.step(&mut ctx, &mut group.team, &mut group.ids)) {
+            if responding
+                || (!group.ids.is_empty() && route.step(&mut ctx, &mut group.team, &mut group.ids))
+            {
                 index += 1;
                 continue;
             }

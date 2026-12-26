@@ -17,8 +17,7 @@ use alloc::vec::Vec;
 
 use super::{
     Ballistics, Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
-    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, UnitSpec, WeaponSpec, chebyshev,
-    maneuvers::Maneuver,
+    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, UnitSpec, WeaponSpec, chebyshev, maneuvers::Maneuver,
 };
 
 /// First arrival or last departure. Preserve the owning house before a
@@ -38,8 +37,14 @@ pub struct GarrisonCue {
 pub enum FacilityCue {
     Garrison(GarrisonCue),
     Recycled {
-        tick: u32, building: u32, actor: u32, source: Option<u16>,
-        side: u8, x: i32, y: i32, grinding: bool,
+        tick: u32,
+        building: u32,
+        actor: u32,
+        source: Option<u16>,
+        side: u8,
+        x: i32,
+        y: i32,
+        grinding: bool,
     },
     /// An engineer brought a building back to full strength.
     Repaired {
@@ -210,7 +215,8 @@ impl Battle {
             if old.infantry_absorb == quarters.infantry_absorb {
                 quarters.empty_layer_at = old.empty_layer_at;
             }
-            if old.grinding == quarters.grinding && old.bunker == quarters.bunker
+            if old.grinding == quarters.grinding
+                && old.bunker == quarters.bunker
                 && old.infantry_absorb == quarters.infantry_absorb
             {
                 quarters.facility_start = old.facility_start;
@@ -254,7 +260,9 @@ impl Battle {
             *cursor += 1;
             let Some(i) = self.index_of(id) else { continue };
             let u = self.units[i];
-            if u.hp > 0 && u.side == side && u.kind == KIND_BASE
+            if u.hp > 0
+                && u.side == side
+                && u.kind == KIND_BASE
                 && self.agents[i].quarters.as_ref().is_some_and(|q| q.cloning)
             {
                 return Some(u);
@@ -269,7 +277,9 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return None;
         }
-        self.agents.get(i).and_then(|a| a.quarters.as_ref().map(|q| **q))
+        self.agents
+            .get(i)
+            .and_then(|a| a.quarters.as_ref().map(|q| **q))
     }
 
     /// Read-only admission: shelter / capacity / first-occupant / control (no pathing).
@@ -350,7 +360,9 @@ impl Battle {
 
     /// A player command can release the entire garrison on the command tick.
     pub fn begin_shelter_exit(&mut self, id: u32) -> bool {
-        if !self.evacuate(id) { return false; }
+        if !self.evacuate(id) {
+            return false;
+        }
         if let Some(i) = self.index_of(id) {
             if self.agents[i].quarters.as_ref().and_then(|q| q.evac_at) == Some(self.tick) {
                 self.release_garrison(id, false);
@@ -421,13 +433,15 @@ impl Battle {
     /// Occupation of a civilian site transfers control but never makes it an asset.
     /// A faction fortification remains the owner's property even while occupied.
     pub fn is_temporary_garrison(&self, id: u32) -> bool {
-        self.index_of(id).is_some_and(|i| self.temporary_garrison_at(i))
+        self.index_of(id)
+            .is_some_and(|i| self.temporary_garrison_at(i))
     }
 
     pub(super) fn temporary_garrison_at(&self, i: usize) -> bool {
-        self.agents[i].quarters.as_deref().is_some_and(|q| {
-            q.capacity > 0 && (q.map_garrison || q.claim_side == SIDE_NEUTRAL)
-        })
+        self.agents[i]
+            .quarters
+            .as_deref()
+            .is_some_and(|q| q.capacity > 0 && (q.map_garrison || q.claim_side == SIDE_NEUTRAL))
     }
 
     pub fn set_garrison_sale_pending(&mut self, id: u32, pending: bool) {
@@ -439,13 +453,18 @@ impl Battle {
     }
 
     fn garrison_sale_pending(&self, i: usize) -> bool {
-        self.agents[i].quarters.as_deref().is_some_and(|q| q.sale_pending)
+        self.agents[i]
+            .quarters
+            .as_deref()
+            .is_some_and(|q| q.sale_pending)
     }
 
     /// Sale releases everyone from a common door, including a lone occupant.
     /// Keep the exit armed if no legal step is available on the first visit.
     pub(super) fn release_sold_garrison(&mut self, carrier: u32) -> bool {
-        let Some(i) = self.index_of(carrier) else { return false };
+        let Some(i) = self.index_of(carrier) else {
+            return false;
+        };
         if !self.is_shelter_unit(i) || self.shelter_cargo_count(carrier) == 0 {
             return false;
         }
@@ -469,8 +488,10 @@ impl Battle {
         let ti = self.index_of(target)?;
         let side = self.units[ui].side;
         let capacity = u32::from(self.agents[ti].quarters.as_ref()?.capacity);
-        (self.script_occupant_ok(ui) && self.shelter_structure_ok(ti)
-            && self.shelter_side_permits(ti, side) && self.shelter_accepts_side(target, side)
+        (self.script_occupant_ok(ui)
+            && self.shelter_structure_ok(ti)
+            && self.shelter_side_permits(ti, side)
+            && self.shelter_accepts_side(target, side)
             && (self.computer_controlled(ui) || self.shelter_cargo_count(target) < capacity))
             .then_some(ti)
     }
@@ -480,7 +501,9 @@ impl Battle {
     /// local spots so interruption, death and retargeting release them without
     /// a separate reservation table. Distant approaches have no priority.
     pub(super) fn wait_for_shelter_seat(&self, ui: usize, target: u32) -> bool {
-        let Some(ti) = self.index_of(target) else { return true };
+        let Some(ti) = self.index_of(target) else {
+            return true;
+        };
         if !self.adjacent_to_capture_target(ui, ti) || self.on_shelter_footprint(ui, ti) {
             return false;
         }
@@ -498,7 +521,9 @@ impl Battle {
     }
 
     fn shelter_seat_free(&self, ui: usize, ti: usize) -> bool {
-        let Some(quarters) = self.agents[ti].quarters.as_ref() else { return false };
+        let Some(quarters) = self.agents[ti].quarters.as_ref() else {
+            return false;
+        };
         let shelter = self.units[ti];
         let capacity = u32::from(quarters.capacity);
         let mut taken = self.shelter_cargo_count(shelter.id);
@@ -508,12 +533,20 @@ impl Battle {
         let (x, y, w, h) = self.shelter_footprint(ti);
         for cy in y..y + h {
             for cx in x..x + w {
-                let Some(spots) = self.occ_subs.sub_slots(cx, cy) else { continue };
+                let Some(spots) = self.occ_subs.sub_slots(cx, cy) else {
+                    continue;
+                };
                 for &id in spots.slots() {
-                    if id == 0 { continue; }
-                    let Some(other) = self.index_of(id) else { continue };
+                    if id == 0 {
+                        continue;
+                    }
+                    let Some(other) = self.index_of(id) else {
+                        continue;
+                    };
                     let entrant = self.units[other];
-                    if other == ui || entrant.hp <= 0 || (entrant.x, entrant.y) != (cx, cy)
+                    if other == ui
+                        || entrant.hp <= 0
+                        || (entrant.x, entrant.y) != (cx, cy)
                         || self.agents[other].garrison_target != Some(shelter.id)
                     {
                         continue;
@@ -619,8 +652,12 @@ impl Battle {
                         self.lapse_errands(target);
                     }
                     self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
-                        tick: self.tick, building: target, side: occ_side, entering: true,
-                        x: arriving.x, y: arriving.y,
+                        tick: self.tick,
+                        building: target,
+                        side: occ_side,
+                        entering: true,
+                        x: arriving.x,
+                        y: arriving.y,
                     }));
                     // Permanent house flip only — same-owner first claim is silent.
                     if transfers {
@@ -695,8 +732,12 @@ impl Battle {
         {
             return;
         }
-        let Some(q) = self.agents[ui].quarters.as_mut() else { return };
-        if q.firing_count == 0 { return; }
+        let Some(q) = self.agents[ui].quarters.as_mut() else {
+            return;
+        };
+        if q.firing_count == 0 {
+            return;
+        }
         q.firing_port = (q.firing_port + 1) % q.firing_count;
         let seat = q.firing_port;
         self.bind_firing_port(ui, seat);
@@ -733,14 +774,18 @@ impl Battle {
         if a.motion.scale == 0 {
             return None;
         }
-        a.garrison_target.or(a.engineer_target).or(a.facility_ingress).or_else(|| {
-            let Order::Attack { target } = a.order else {
-                return None;
-            };
-            (self.demolition_delay(ui).is_some() && self.is_walking_infantry(ui)
-                && self.index_of(target).is_some_and(|ti| self.c4_pair(ui, ti)))
+        a.garrison_target
+            .or(a.engineer_target)
+            .or(a.facility_ingress)
+            .or_else(|| {
+                let Order::Attack { target } = a.order else {
+                    return None;
+                };
+                (self.demolition_delay(ui).is_some()
+                    && self.is_walking_infantry(ui)
+                    && self.index_of(target).is_some_and(|ti| self.c4_pair(ui, ti)))
                 .then_some(target)
-        })
+            })
     }
 
     /// True when unit cell lies on the shelter's reserved footprint (or 1×1 anchor).
@@ -947,8 +992,10 @@ impl Battle {
         self.shelter_structure_ok(ti)
             && self.shelter_side_permits(ti, SIDE_PLAYER)
             && self.shelter_accepts_side(target, SIDE_PLAYER)
-            && self.agents[ti].quarters.as_ref().is_some_and(|q|
-                self.shelter_cargo_count(target) < u32::from(q.capacity))
+            && self.agents[ti]
+                .quarters
+                .as_ref()
+                .is_some_and(|q| self.shelter_cargo_count(target) < u32::from(q.capacity))
     }
 
     pub(super) fn approach_shelter(&mut self, id: u32, target: u32) -> bool {
@@ -1060,7 +1107,12 @@ impl Battle {
     }
 
     /// Commit approach / adjacent idle for a pre-validated batch (stable id order).
-    pub(super) fn commit_garrison_batch(&mut self, batch: &[u32], target: u32, path_outside: bool) -> bool {
+    pub(super) fn commit_garrison_batch(
+        &mut self,
+        batch: &[u32],
+        target: u32,
+        path_outside: bool,
+    ) -> bool {
         self.ensure_occupancy();
         for &id in batch {
             let Some(ui) = self.index_of(id) else {
@@ -1325,7 +1377,9 @@ impl Battle {
     }
 
     fn release_garrison(&mut self, carrier: u32, selling: bool) {
-        let Some(ti) = self.index_of(carrier) else { return };
+        let Some(ti) = self.index_of(carrier) else {
+            return;
+        };
         let (bx, by, w, h) = self.shelter_footprint(ti);
         self.ensure_occupancy();
         let exit = if selling {
@@ -1339,11 +1393,19 @@ impl Battle {
         let cargo = self.shelter_cargo_count(carrier);
         // Even one walking soldier starts at the threshold and clears it.
         // Unbound single-passenger scripts use the door as their final cell.
-        let stride = selling || cargo > 1 || self.transport.firing_occupant(carrier, 0)
-            .is_some_and(|slot| self.transport.rider_combat(slot).1.motion.scale > 0);
-        let Some(from) = self.cell_index(dx, dy) else { return };
+        let stride = selling
+            || cargo > 1
+            || self
+                .transport
+                .firing_occupant(carrier, 0)
+                .is_some_and(|slot| self.transport.rider_combat(slot).1.motion.scale > 0);
+        let Some(from) = self.cell_index(dx, dy) else {
+            return;
+        };
         for _ in 0..cargo {
-            let Some(pid) = self.peek_passenger_id(carrier) else { break };
+            let Some(pid) = self.peek_passenger_id(carrier) else {
+                break;
+            };
             // The door is an origin, not a one-unit queue. Each stride claims
             // its destination immediately, just like ordinary infantry movement.
             let mut landing = None;
@@ -1352,7 +1414,9 @@ impl Battle {
                 for step in 0..8 {
                     let (ox, oy) = super::infantry_scatter::scatter_delta(start, step);
                     let (x, y) = (dx + ox, dy + oy);
-                    let Some(to) = self.cell_index(x, y) else { continue };
+                    let Some(to) = self.cell_index(x, y) else {
+                        continue;
+                    };
                     if door::dist_to_rect(x, y, bx, by, w, h) == 0
                         || !self.cell_playable(x, y)
                         || !self.terrain_passable(x, y, MOBILITY_LAND)
@@ -1362,8 +1426,9 @@ impl Battle {
                         continue;
                     }
                     let mark = self.layer_mark(to, MOBILITY_LAND);
-                    if mark != 0 && (!self.mark_is_living_infantry(mark)
-                        || !self.orders_allied(self.units[mark as usize - 1].side, side))
+                    if mark != 0
+                        && (!self.mark_is_living_infantry(mark)
+                            || !self.orders_allied(self.units[mark as usize - 1].side, side))
                     {
                         continue;
                     }
@@ -1392,7 +1457,9 @@ impl Battle {
                     self.walk_from_door(ui, origin)
                 } else if self.agents[ui].motion.scale > 0 {
                     self.start_stride_clock(ui, x != origin.0 && y != origin.1)
-                } else { 0 };
+                } else {
+                    0
+                };
             }
         }
         // Restoring a passenger inserts it in id order, invalidating ti.
@@ -1443,16 +1510,7 @@ impl Battle {
     }
 
     /// Face an unloaded occupant away from the shelter footprint center.
-    fn face_evacuee_outward(
-        &mut self,
-        id: u32,
-        bx: i32,
-        by: i32,
-        w: i32,
-        h: i32,
-        x: i32,
-        y: i32,
-    ) {
+    fn face_evacuee_outward(&mut self, id: u32, bx: i32, by: i32, w: i32, h: i32, x: i32, y: i32) {
         let cx = bx.saturating_add(w.saturating_sub(1) / 2);
         let cy = by.saturating_add(h.saturating_sub(1) / 2);
         let dx = x.saturating_sub(cx);
@@ -1484,8 +1542,12 @@ impl Battle {
         let prior_side = self.units[ti].side;
         if prior_side != SIDE_NEUTRAL && claim != CLAIM_UNSET {
             self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
-                tick: self.tick, building: id, side: prior_side, entering: false,
-                x: self.units[ti].x, y: self.units[ti].y,
+                tick: self.tick,
+                building: id,
+                side: prior_side,
+                entering: false,
+                x: self.units[ti].x,
+                y: self.units[ti].y,
             }));
         }
         self.assign_side(ti, new_side);
@@ -1527,9 +1589,13 @@ impl Battle {
             return;
         }
         let count = self.shelter_cargo_count(self.units[ti].id) as u8;
-        let Some(q) = self.agents[ti].quarters.as_mut() else { return };
+        let Some(q) = self.agents[ti].quarters.as_mut() else {
+            return;
+        };
         q.firing_count = count;
-        if q.firing_port >= count { q.firing_port = 0; }
+        if q.firing_port >= count {
+            q.firing_port = 0;
+        }
         let seat = q.firing_port;
         self.bind_firing_port(ti, seat);
     }
@@ -1537,8 +1603,12 @@ impl Battle {
     /// Exits pop the last seat. A blocked door can leave the rest of the
     /// team inside, so release their share of the reload clock immediately.
     pub(super) fn remove_firing_seat(&mut self, ti: usize) {
-        let Some(q) = self.agents[ti].quarters.as_deref_mut() else { return };
-        if q.firing_count == 0 { return; }
+        let Some(q) = self.agents[ti].quarters.as_deref_mut() else {
+            return;
+        };
+        if q.firing_count == 0 {
+            return;
+        }
         q.firing_count -= 1;
         if q.firing_count == 0 {
             self.clear_occupy_fire(ti);
@@ -1593,7 +1663,6 @@ impl Battle {
         self.agents[ti].order = Order::Idle;
         self.agents[ti].retaliate = false;
     }
-
 }
 
 #[cfg(test)]
@@ -1832,9 +1901,30 @@ mod tests {
     #[test]
     fn several_occupants_generate_one_claim_and_one_departure() {
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 3,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
         ]);
         assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
         for id in [2, 3] {
@@ -1845,7 +1935,10 @@ mod tests {
         assert_eq!(b.shelter_cargo_count(1), 2);
         assert!(b.evacuate(1));
         drain_door_evac(&mut b, 1, 8);
-        let changes = b.drain_garrison_cues().map(|c| (c.side, c.entering)).collect::<Vec<_>>();
+        let changes = b
+            .drain_garrison_cues()
+            .map(|c| (c.side, c.entering))
+            .collect::<Vec<_>>();
         assert_eq!(changes, [(SIDE_PLAYER, true), (SIDE_PLAYER, false)]);
         assert!(b.drain_garrison_cues().next().is_none());
     }
@@ -1883,7 +1976,17 @@ mod tests {
             "the building belongs to its guests"
         );
         let first = b.drain_garrison_cues().collect::<Vec<_>>();
-        assert_eq!(first, [GarrisonCue { tick: 0, building: 1, side: SIDE_PLAYER, entering: true, x: 3, y: 4 }]);
+        assert_eq!(
+            first,
+            [GarrisonCue {
+                tick: 0,
+                building: 1,
+                side: SIDE_PLAYER,
+                entering: true,
+                x: 3,
+                y: 4
+            }]
+        );
         assert!(b.evacuate(1));
         assert!(b.drain_garrison_cues().next().is_none());
         assert!(b.is_carried(2), "normal evacuate arms; exit on tick");
@@ -1893,7 +1996,17 @@ mod tests {
         assert_eq!(b.mission_house(1), Some(7));
         assert!(!b.is_carried(2));
         let exit = b.drain_garrison_cues().collect::<Vec<_>>();
-        assert_eq!(exit, [GarrisonCue { tick: b.tick_count(), building: 1, side: SIDE_PLAYER, entering: false, x: 4, y: 4 }]);
+        assert_eq!(
+            exit,
+            [GarrisonCue {
+                tick: b.tick_count(),
+                building: 1,
+                side: SIDE_PLAYER,
+                entering: false,
+                x: 4,
+                y: 4
+            }]
+        );
         assert!(b.drain_garrison_cues().next().is_none());
         assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
     }
@@ -2093,20 +2206,52 @@ mod tests {
     fn sold_fort_releases_existing_ids_from_one_exit_for_either_sale_path() {
         for campaign in [false, true] {
             let mut b = open_battle(vec![
-                Unit { id: 1, side: SIDE_PLAYER, x: 2, y: 3, hp: 80, kind: KIND_INFANTRY },
-                Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 4, hp: 92, kind: KIND_INFANTRY },
-                Unit { id: 3, side: SIDE_PLAYER, x: 3, y: 3, hp: 800, kind: KIND_BASE },
-                Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 800, kind: KIND_BASE },
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 3,
+                    hp: 80,
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 4,
+                    hp: 92,
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    x: 3,
+                    y: 3,
+                    hp: 800,
+                    kind: KIND_BASE,
+                },
+                Unit {
+                    id: 4,
+                    side: SIDE_ENEMY,
+                    x: 7,
+                    y: 7,
+                    hp: 800,
+                    kind: KIND_BASE,
+                },
             ]);
             b.set_campaign(campaign);
             assert!(b.reserve_structure(3, 2, 2));
-            assert!(b.configure_quarters(3, Quarters {
-                map_garrison: false, ..quarters_building(2, true, 25)
-            }));
-            for id in [1,2] {
+            assert!(b.configure_quarters(
+                3,
+                Quarters {
+                    map_garrison: false,
+                    ..quarters_building(2, true, 25)
+                }
+            ));
+            for id in [1, 2] {
                 assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
             }
-            assert!(b.garrison(&[1,2], 3));
+            assert!(b.garrison(&[1, 2], 3));
             b.tick_garrisons();
             assert_eq!(b.shelter_cargo_count(3), 2);
             assert!(!b.is_temporary_garrison(3));
@@ -2888,7 +3033,11 @@ mod tests {
         let bi = b.index_of(1).unwrap();
         b.units[bi].hp = 200;
         b.tick_garrisons();
-        assert_eq!(b.shelter_cargo_count(1), 0, "urgent red dumps all free exits");
+        assert_eq!(
+            b.shelter_cargo_count(1),
+            0,
+            "urgent red dumps all free exits"
+        );
         assert!(!b.is_carried(2));
         assert!(!b.is_carried(3));
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
@@ -3087,7 +3236,11 @@ mod tests {
         assert_eq!(b.shelter_cargo_count(1), 2);
         b.clear_campaign_events();
         assert!(b.evacuate(1));
-        assert_eq!(b.shelter_cargo_count(1), 2, "arm only — first exit on next door tick");
+        assert_eq!(
+            b.shelter_cargo_count(1),
+            2,
+            "arm only — first exit on next door tick"
+        );
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 0);
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
@@ -3097,7 +3250,10 @@ mod tests {
             "last exit restores neutral after occupants left"
         );
         b.tick_garrisons();
-        assert_eq!(b.campaign_events(), &[CampaignEvent::OwnerChanged { id: 1 }]);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::OwnerChanged { id: 1 }]
+        );
     }
 
     #[test]
@@ -3272,7 +3428,10 @@ mod tests {
             }
         }
         assert!(saw_stride, "ingress must commit a real move stride");
-        assert!(saw_soft, "shelter occupancy must soft-stack under the entrant");
+        assert!(
+            saw_soft,
+            "shelter occupancy must soft-stack under the entrant"
+        );
         assert!(embarked, "embark only after the landing stride finishes");
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_PLAYER);
         // Building mark restored after embark (no permanent pollution).
@@ -3289,20 +3448,57 @@ mod tests {
     fn a_group_contesting_the_last_seat_waits_outside_on_the_near_side() {
         for capacity in [1, 2] {
             let mut b = open_battle(vec![
-                Unit { id: 1, side: SIDE_NEUTRAL, kind: KIND_BASE, x: 3, y: 3, hp: 800 },
-                Unit { id: 2, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 3, hp: 100 },
-                Unit { id: 3, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 4, hp: 100 },
-                Unit { id: 4, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 5, hp: 100 },
+                Unit {
+                    id: 1,
+                    side: SIDE_NEUTRAL,
+                    kind: KIND_BASE,
+                    x: 3,
+                    y: 3,
+                    hp: 800,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    kind: KIND_INFANTRY,
+                    x: 2,
+                    y: 3,
+                    hp: 100,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    kind: KIND_INFANTRY,
+                    x: 2,
+                    y: 4,
+                    hp: 100,
+                },
+                Unit {
+                    id: 4,
+                    side: SIDE_PLAYER,
+                    kind: KIND_INFANTRY,
+                    x: 2,
+                    y: 5,
+                    hp: 100,
+                },
             ]);
             assert!(b.reserve_structure(1, 3, 3));
             assert!(b.configure_quarters(1, quarters_building(capacity, false, 25)));
             for id in 2..=4 {
                 assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
-                assert!(b.configure(id, UnitSpec {
-                    max_hp: 100, targets: 0, range_256: 0, damage: 0,
-                    rof: 0, speed: if id == 2 { 4 } else { 8 }, armor: 0,
-                    verses: [1000; 11], secondary: None,
-                }));
+                assert!(b.configure(
+                    id,
+                    UnitSpec {
+                        max_hp: 100,
+                        targets: 0,
+                        range_256: 0,
+                        damage: 0,
+                        rof: 0,
+                        speed: if id == 2 { 4 } else { 8 },
+                        armor: 0,
+                        verses: [1000; 11],
+                        secondary: None,
+                    }
+                ));
                 assert!(b.configure_locomotor(id, crate::battle::LocomotorKind::Foot));
                 assert!(b.configure_motion(id, 100));
             }
@@ -3311,9 +3507,15 @@ mod tests {
                 b.tick();
                 for id in u32::from(capacity) + 2..=4 {
                     let u = b.units[b.index_of(id).expect("overflow must remain on the map")];
-                    assert_eq!((u.x, u.y), (2, id as i32 + 1), "waiting walker crossed a wall");
+                    assert_eq!(
+                        (u.x, u.y),
+                        (2, id as i32 + 1),
+                        "waiting walker crossed a wall"
+                    );
                 }
-                if b.shelter_cargo_count(1) == u32::from(capacity) { break; }
+                if b.shelter_cargo_count(1) == u32::from(capacity) {
+                    break;
+                }
             }
             assert_eq!(b.shelter_cargo_count(1), u32::from(capacity));
             b.tick();
@@ -3417,9 +3619,30 @@ mod tests {
     #[test]
     fn occupied_firing_port_revisits_readiness_without_a_rotating_turret() {
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 3, side: SIDE_ENEMY, x: 7, y: 7, hp: 300, kind: KIND_TANK },
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 7,
+                y: 7,
+                hp: 300,
+                kind: KIND_TANK,
+            },
         ]);
         b.guard_aa_ticks = Some(1);
         assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
@@ -3443,16 +3666,48 @@ mod tests {
     #[test]
     fn garrison_launch_captures_each_occupant_before_rotation() {
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 300, kind: KIND_TANK },
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 3,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 4,
+                side: SIDE_ENEMY,
+                x: 7,
+                y: 7,
+                hp: 300,
+                kind: KIND_TANK,
+            },
         ]);
         assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
         for id in [2, 3] {
-            assert!(b.configure_abilities(id, crate::battle::UnitAbilityBind {
-                type_key: id as u16, ..Default::default()
-            }));
+            assert!(b.configure_abilities(
+                id,
+                crate::battle::UnitAbilityBind {
+                    type_key: id as u16,
+                    ..Default::default()
+                }
+            ));
             let i = b.index_of(id).unwrap();
             b.agents[i].report_variant = 50 + id as u16;
             if id == 3 {
@@ -3473,23 +3728,61 @@ mod tests {
             assert_eq!(shot.effect.report, Some((key, 50 + key)));
             assert_eq!(shot.effect.occupant_elite, Some(key == 3));
         }
-        b.agents[shelter].quarters.as_mut().unwrap().building_reports = true;
+        b.agents[shelter]
+            .quarters
+            .as_mut()
+            .unwrap()
+            .building_reports = true;
         b.agents[shelter].cooldown = 0;
         b.shot_buf.clear();
         b.collect_shot(shelter, 4, 7, 7);
         b.fire_collected_shots(0);
         let shot = b.shots()[0];
         assert_eq!(shot.effect.occupant_elite, None);
-        assert_eq!(shot.effect.report, Some((b.abilities.rows[shelter].type_key, b.agents[shelter].report_variant)));
+        assert_eq!(
+            shot.effect.report,
+            Some((
+                b.abilities.rows[shelter].type_key,
+                b.agents[shelter].report_variant
+            ))
+        );
     }
 
     #[test]
     fn firing_ports_preserve_boarding_order_use_live_rank_and_share_one_reload() {
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 300, kind: KIND_TANK },
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 3,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 4,
+                side: SIDE_ENEMY,
+                x: 7,
+                y: 7,
+                hp: 300,
+                kind: KIND_TANK,
+            },
         ]);
         let mut quarters = quarters_building(4, true, 25);
         quarters.occupy_rof_1000 = 1500;
@@ -3499,9 +3792,13 @@ mod tests {
         elite.rof = 18;
         b.configure_elite_occupant(3, elite, Ballistics::default());
         for id in [2, 3] {
-            assert!(b.configure_abilities(id, crate::battle::UnitAbilityBind {
-                type_key: id as u16, ..Default::default()
-            }));
+            assert!(b.configure_abilities(
+                id,
+                crate::battle::UnitAbilityBind {
+                    type_key: id as u16,
+                    ..Default::default()
+                }
+            ));
             let i = b.index_of(id).unwrap();
             if id == 3 {
                 b.abilities.rows[i].veteran.level = crate::battle::VeteranLevel::Elite;
@@ -3519,8 +3816,14 @@ mod tests {
             let shot = b.shots()[0];
             assert_eq!(shot.effect.damage, damage);
             assert_eq!(b.agents[shelter].cooldown, delay);
-            assert_eq!(shot.effect.projectile_position, Some([896 + offset, 896 - offset, 0]));
-            assert_eq!(b.passengers().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 3]);
+            assert_eq!(
+                shot.effect.projectile_position,
+                Some([896 + offset, 896 - offset, 0])
+            );
+            assert_eq!(
+                b.passengers().map(|(_, u)| u.id).collect::<Vec<_>>(),
+                [2, 3]
+            );
         }
         // The next seat exits first. The remaining occupant now has the
         // first muzzle, their own weapon, and an unshared reload.
@@ -3540,16 +3843,49 @@ mod tests {
     fn garrison_award_uses_the_current_fire_slot_and_announces_on_exit() {
         use crate::battle::{AbilityPulse, UnitAbilityBind, VeteranLevel};
         let mut b = open_battle(vec![
-            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
-            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
-            Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 100, kind: KIND_TANK },
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 3,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 4,
+                side: SIDE_ENEMY,
+                x: 7,
+                y: 7,
+                hp: 100,
+                kind: KIND_TANK,
+            },
         ]);
         assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
         for (id, cost) in [(1, 500), (2, 100), (3, 100), (4, 300)] {
-            assert!(b.configure_abilities(id, UnitAbilityBind {
-                cost, trainable: false, ..Default::default()
-            }));
+            assert!(b.configure_abilities(
+                id,
+                UnitAbilityBind {
+                    cost,
+                    trainable: false,
+                    ..Default::default()
+                }
+            ));
         }
         for id in [2, 3] {
             assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
@@ -3562,13 +3898,20 @@ mod tests {
         assert!(b.abilities_award_kill(1, 4));
         assert_eq!(b.veteran_level(1), Some(VeteranLevel::None));
         b.tick_abilities();
-        assert!(!b.ability_pulses().iter().any(|p| matches!(p, AbilityPulse::Promoted { .. })));
+        assert!(
+            !b.ability_pulses()
+                .iter()
+                .any(|p| matches!(p, AbilityPulse::Promoted { .. }))
+        );
         assert!(b.evacuate(1));
         drain_door_evac(&mut b, 1, 8);
         assert_eq!(b.veteran_level(2), Some(VeteranLevel::None));
         assert_eq!(b.veteran_level(3), Some(VeteranLevel::Veteran));
         b.tick_abilities();
-        assert!(b.ability_pulses().contains(&AbilityPulse::Promoted { id: 3, level: VeteranLevel::Veteran }));
+        assert!(b.ability_pulses().contains(&AbilityPulse::Promoted {
+            id: 3,
+            level: VeteranLevel::Veteran
+        }));
     }
 
     #[test]
@@ -3682,7 +4025,10 @@ mod tests {
         for (id, dx, dy) in exits {
             assert_eq!((dx, dy), (5, 5));
             let ui = b.index_of(id).unwrap();
-            assert!(b.stride_ticks(id) > 1, "each soldier walks from the same threshold");
+            assert!(
+                b.stride_ticks(id) > 1,
+                "each soldier walks from the same threshold"
+            );
             assert_eq!(b.agents[ui].order, Order::Idle);
             assert_eq!(chebyshev(b.units[ui].x, b.units[ui].y, dx, dy), 1);
         }

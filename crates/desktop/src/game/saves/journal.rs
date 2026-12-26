@@ -100,7 +100,10 @@ impl Decision {
             }
             Self::ChronoShift { source, target, .. } => {
                 let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
-                source.iter().chain(target).all(|coord| cells.contains(coord))
+                source
+                    .iter()
+                    .chain(target)
+                    .all(|coord| cells.contains(coord))
             }
             _ => true,
         }

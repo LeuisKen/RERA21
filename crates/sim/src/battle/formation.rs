@@ -61,7 +61,9 @@ impl Battle {
         self.ensure_occupancy();
         self.formation.clear();
         let mut sum = [0i64; 3];
-        let flight = self.index_of(self.order_ids[0]).is_some_and(|i| self.agents[i].motion.jet != 0);
+        let flight = self
+            .index_of(self.order_ids[0])
+            .is_some_and(|i| self.agents[i].motion.jet != 0);
         for (order, &id) in self.order_ids.iter().enumerate() {
             let Some(ui) = self.index_of(id) else {
                 return false;
@@ -75,7 +77,9 @@ impl Battle {
                     return false;
                 }
             } else {
-                if a.mobility != MOBILITY_LAND || a.motion.jet != 0 || self.unit_on_bridge(id)
+                if a.mobility != MOBILITY_LAND
+                    || a.motion.jet != 0
+                    || self.unit_on_bridge(id)
                     || !(self.is_walking_infantry(ui) || self.is_ground_drive(ui))
                 {
                     return false;
@@ -441,7 +445,10 @@ mod tests {
     #[test]
     fn formation_even_center_choices_follow_selection_and_odd_center_is_stable() {
         let mut b = squad(&[
-            (KIND_TANK, 2, 2), (KIND_TANK, 3, 2), (KIND_TANK, 4, 2), (KIND_TANK, 5, 2),
+            (KIND_TANK, 2, 2),
+            (KIND_TANK, 3, 2),
+            (KIND_TANK, 4, 2),
+            (KIND_TANK, 5, 2),
         ]);
         for (ids, center) in [
             (&[1, 2, 3, 4][..], 3),

@@ -408,7 +408,13 @@ mod tests {
         let (surface, a, z, contact) = run(LaunchSite::Surface);
         let (blast, b, raised, later) = run(LaunchSite::Blast);
         assert_eq!(a, b);
-        assert_eq!(Motion { z: blast.z, ..surface }, blast);
+        assert_eq!(
+            Motion {
+                z: blast.z,
+                ..surface
+            },
+            blast
+        );
         assert_eq!((z, contact), ([218, 245, 271], 41));
         assert_eq!((raised, later), ([238, 265, 291], 42));
         launch.voxel = true;

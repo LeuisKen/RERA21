@@ -9,7 +9,9 @@ impl Battle {
     /// A repair-only armament has no hostile fallback when a damaged
     /// opponent is under the pointer.
     pub fn player_repair_weapon(&self, id: u32) -> bool {
-        let Some(ui) = self.index_of(id) else { return false };
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
         let unit = self.units[ui];
         unit.side == SIDE_PLAYER && unit.hp > 0 && self.mends(ui)
     }

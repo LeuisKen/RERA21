@@ -57,11 +57,17 @@ impl GunMount {
     /// The flight frame uses the visible heading. The socket also turns
     /// relative to the course, before bank and pitch are applied.
     pub(super) fn airborne_offset(
-        self, yaw: u16, pose: super::super::airfield::LaunchAttitude,
+        self,
+        yaw: u16,
+        pose: super::super::airfield::LaunchAttitude,
     ) -> [i32; 3] {
         use super::guidance::SCALE;
         let course = Self::facing(pose.course);
-        let mount = if self.hull_fixed { course } else { Self::facing(yaw) };
+        let mount = if self.hull_fixed {
+            course
+        } else {
+            Self::facing(yaw)
+        };
         let (s, c) = Self::rotation(mount - course);
         let [forward, left, height] = self.flh.map(i64::from);
         let f = forward * c - left * s + i64::from(self.pivot) * SCALE;
@@ -77,8 +83,10 @@ impl GunMount {
         let (l, h) = rotate_plane(l, h, pose.roll);
         let (f, h) = rotate_plane(f, h, pose.pitch);
         let (s, c) = Self::rotation(mount - 8);
-        let project = |x: i64, y: i64| ((i128::from(x) * i128::from(c)
-            + i128::from(y) * i128::from(s)) / i128::from(SCALE).pow(2)) as i32;
+        let project = |x: i64, y: i64| {
+            ((i128::from(x) * i128::from(c) + i128::from(y) * i128::from(s))
+                / i128::from(SCALE).pow(2)) as i32
+        };
         [project(f, -l), -project(l, f), (h / SCALE) as i32]
     }
 
@@ -110,7 +118,10 @@ impl GunMount {
             let (s, c) = Self::rotation(Self::facing(yaw) - 8);
             let (f, l) = (i64::from(f), i64::from(l));
             let scale = super::guidance::SCALE;
-            (((f * c - l * s) / scale) as i32, ((-f * s - l * c) / scale) as i32)
+            (
+                ((f * c - l * s) / scale) as i32,
+                ((-f * s - l * c) / scale) as i32,
+            )
         } else {
             rotate(f, l, yaw)
         };
@@ -295,7 +306,8 @@ fn elevation(bin: i64) -> usize {
         let mid = (low + high + 1) / 2;
         let left = 18_432 - mid as i64;
         let right = 32_767 - left;
-        let at_boundary = guidance::phase_wave(mid - 1).1 * left + guidance::phase_wave(mid).1 * right;
+        let at_boundary =
+            guidance::phase_wave(mid - 1).1 * left + guidance::phase_wave(mid).1 * right;
         if at_boundary > bin * (guidance::SCALE / 2048) * 32_767 {
             low = mid;
         } else {
@@ -340,7 +352,12 @@ pub(super) fn muzzle_speed(distance: i64, gravity: i64) -> i64 {
 }
 
 pub(super) fn trajectory(
-    dx: i64, dy: i64, dz: i64, g: i64, d: i64, speed: i64,
+    dx: i64,
+    dy: i64,
+    dz: i64,
+    g: i64,
+    d: i64,
+    speed: i64,
 ) -> (u16, [i32; 4], bool) {
     if d == 0 || g == 0 || speed == 0 {
         return (0, [0; 4], false);

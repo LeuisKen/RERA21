@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 use rera21_sim::battle::{Battle, LightingState};
 
 use super::{
-    Arrival, Mission, TriggerAction, SightEffect, WorldEffect,
-    flashes, is_none, normalize, parse_alpha_waypoint, parse_i64, parse_positive_ticks,
-    parse_timer_seconds, parse_variable_index, parse_waypoint_number, sanitize_cue_value,
+    Arrival, Mission, SightEffect, TriggerAction, WorldEffect, flashes, is_none, normalize,
+    parse_alpha_waypoint, parse_i64, parse_positive_ticks, parse_timer_seconds,
+    parse_variable_index, parse_waypoint_number, sanitize_cue_value,
 };
 
 const DROP_ZONE_RADIUS: i32 = 4;
@@ -147,11 +147,7 @@ impl Mission {
     }
 
     /// Seed map [Lighting] / Ion* profiles (cross-card map load).
-    pub(crate) fn set_map_lighting_profiles(
-        &mut self,
-        map: LightingState,
-        ion: LightingState,
-    ) {
+    pub(crate) fn set_map_lighting_profiles(&mut self, map: LightingState, ion: LightingState) {
         self.acts.map_lighting = map;
         self.acts.ion_lighting = ion;
     }
@@ -238,10 +234,7 @@ impl Mission {
             if house.is_empty() || is_none(house) {
                 return;
             }
-            if out
-                .iter()
-                .any(|(h, _)| h.eq_ignore_ascii_case(house))
-            {
+            if out.iter().any(|(h, _)| h.eq_ignore_ascii_case(house)) {
                 return;
             }
             out.push((house.to_string(), side));
@@ -443,7 +436,11 @@ impl Mission {
                 if self.trigger_radius > 0
                     && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1])
                 {
-                    self.sight.push(SightEffect::Waypoint { x, y, radius: self.trigger_radius });
+                    self.sight.push(SightEffect::Waypoint {
+                        x,
+                        y,
+                        radius: self.trigger_radius,
+                    });
                 }
             }
             18 => {
@@ -705,8 +702,33 @@ impl Mission {
                 }
             }
             // World-mutating effects (decode in effects.rs, apply in battle/effects.rs).
-            6 | 9 | 14 | 32 | 33 | 34 | 36 | 42 | 60 | 61 | 62 | 63 | 81 | 90 | 95 | 102
-            | 106 | 108 | 109 | 111 | 113 | 118 | 119..=122 | 125 | 128..=130 | 132 | 133 => {
+            6
+            | 9
+            | 14
+            | 32
+            | 33
+            | 34
+            | 36
+            | 42
+            | 60
+            | 61
+            | 62
+            | 63
+            | 81
+            | 90
+            | 95
+            | 102
+            | 106
+            | 108
+            | 109
+            | 111
+            | 113
+            | 118
+            | 119..=122
+            | 125
+            | 128..=130
+            | 132
+            | 133 => {
                 self.queue_effect(idx, action);
             }
             // Factory-unhandled or presentation-only leftovers.
@@ -809,11 +831,8 @@ impl Mission {
             }
         }
         let _ = idx;
-        self.effects.push(WorldEffect::Alliance {
-            owner,
-            other,
-            form,
-        });
+        self.effects
+            .push(WorldEffect::Alliance { owner, other, form });
     }
 
     /// P7 waypoint → packed cell `y * 1000 + x` (CellTags convention).
@@ -841,11 +860,7 @@ impl Mission {
 fn ally_pair(a: &str, b: &str) -> (String, String) {
     let a = normalize(a);
     let b = normalize(b);
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 /// CellTags packing shared by preferred / base center actions and battle sync.

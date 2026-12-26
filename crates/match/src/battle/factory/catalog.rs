@@ -51,7 +51,9 @@ impl RallyBook {
     }
 
     pub(super) fn assigned(&self, producer: u32) -> Option<(i32, i32)> {
-        self.entry(producer).filter(|r| r.assigned).and_then(|r| r.cell)
+        self.entry(producer)
+            .filter(|r| r.assigned)
+            .and_then(|r| r.cell)
     }
 
     pub(super) fn set(&mut self, producer: u32, cell: (i32, i32), assigned: bool) {
@@ -63,7 +65,11 @@ impl RallyBook {
     }
 
     pub(super) fn store(&mut self, producer: u32, cell: Option<(i32, i32)>, assigned: bool) {
-        let point = Rally { producer, cell, assigned };
+        let point = Rally {
+            producer,
+            cell,
+            assigned,
+        };
         match self.entries.binary_search_by_key(&producer, |e| e.producer) {
             Ok(i) => self.entries[i] = point,
             Err(i) => self.entries.insert(i, point),
@@ -78,7 +84,8 @@ impl RallyBook {
 
     /// Drop rallies whose producer is no longer a living player building.
     pub(super) fn retain_live(&mut self, live: &[u32]) {
-        self.entries.retain(|e| live.binary_search(&e.producer).is_ok());
+        self.entries
+            .retain(|e| live.binary_search(&e.producer).is_ok());
     }
 }
 
@@ -192,7 +199,11 @@ impl PadBook {
     }
 
     pub(super) fn occupy(&mut self, pad: u32, dock: u8, craft: u32) {
-        if let Some(slot) = self.slots.iter_mut().find(|(p, d, _)| *p == pad && *d == dock) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|(p, d, _)| *p == pad && *d == dock)
+        {
             slot.2 = craft;
             return;
         }
@@ -244,8 +255,11 @@ impl PadBook {
                         .unwrap_or((1, 1))
                 }
             };
-            let offsets = meta.get(&pad).and_then(|m| m.type_id.as_deref())
-                .and_then(|name| rules.get(name)).and_then(|t| rules.abilities(t.index))
+            let offsets = meta
+                .get(&pad)
+                .and_then(|m| m.type_id.as_deref())
+                .and_then(|name| rules.get(name))
+                .and_then(|t| rules.abilities(t.index))
                 .map_or(&[][..], |ab| ab.docking_offsets.as_slice());
             let (dx, dy) = dock_cell(pad_u.x, pad_u.y, w, h, dock, offsets);
             let craft_u = &b.units()[ci];
@@ -363,7 +377,10 @@ pub(in crate::battle) fn veteran_cameo(mask: u8, rules: &Rules, t: &Techno) -> b
         KIND_BUILDING => mask & VET_UNIT != 0 && !t.undeploys_into.is_empty(),
         _ => false,
     };
-    unlocked && rules.abilities(t.index).map_or(t.kind != KIND_BUILDING, |a| a.trainable)
+    unlocked
+        && rules
+            .abilities(t.index)
+            .map_or(t.kind != KIND_BUILDING, |a| a.trainable)
 }
 
 pub(super) fn veteran_covers(mask: u8, rules: &Rules, t: &Techno) -> bool {
@@ -493,19 +510,11 @@ pub(super) fn catalog_admits(
     if rules.build_limit_of(techno) == 0 {
         return false;
     }
-    matches!(
-        techno.kind,
-        KIND_INFANTRY | KIND_VEHICLE | KIND_BUILDING
-    )
+    matches!(techno.kind, KIND_INFANTRY | KIND_VEHICLE | KIND_BUILDING)
 }
 
 /// True when owned + queued count is under BuildLimit (negative = lifetime counter).
-pub(super) fn admits_build_limit(
-    limit: i32,
-    owned: u32,
-    queued: u32,
-    lifetime: u32,
-) -> bool {
+pub(super) fn admits_build_limit(limit: i32, owned: u32, queued: u32, lifetime: u32) -> bool {
     if limit == i32::MAX {
         return true;
     }
@@ -584,12 +593,9 @@ pub(super) fn has_factory_for(owned: &[String], rules: &Rules, techno: &Techno) 
                 .map(|t| eq_id(&t.factory, FACTORY_INFANTRY))
                 .unwrap_or(false)
         }),
-        KIND_VEHICLE if is_pad_aircraft(rules, techno) => owned.iter().any(|id| {
-            rules
-                .get(id)
-                .map(is_aircraft_factory)
-                .unwrap_or(false)
-        }),
+        KIND_VEHICLE if is_pad_aircraft(rules, techno) => owned
+            .iter()
+            .any(|id| rules.get(id).map(is_aircraft_factory).unwrap_or(false)),
         KIND_VEHICLE => {
             let want_yard = needs_shipyard(techno);
             owned.iter().any(|id| {
@@ -651,21 +657,15 @@ fn prereq_satisfied(owned: &[String], rules: &Rules, req: &str, proc_alt: bool) 
             PrereqCategory::Power => {
                 owned_intersects(owned, &["GAPOWR", "NAPOWR", "NANRCT", "YAPOWR"])
             }
-            PrereqCategory::Barracks => {
-                owned_intersects(owned, &["NAHAND", "GAPILE", "YABRCK"])
-            }
+            PrereqCategory::Barracks => owned_intersects(owned, &["NAHAND", "GAPILE", "YABRCK"]),
             PrereqCategory::Proc => {
                 owned_intersects(owned, &["GAREFN", "NAREFN", "YAREFN"]) || proc_alt
             }
-            PrereqCategory::Factory => {
-                owned_intersects(owned, &["GAWEAP", "NAWEAP", "YAWEAP"])
-            }
+            PrereqCategory::Factory => owned_intersects(owned, &["GAWEAP", "NAWEAP", "YAWEAP"]),
             PrereqCategory::Radar => {
                 owned_intersects(owned, &["GAAIRC", "NARADR", "AMRADR", "NAPSIS"])
             }
-            PrereqCategory::Tech => {
-                owned_intersects(owned, &["GATECH", "NATECH", "YATECH"])
-            }
+            PrereqCategory::Tech => owned_intersects(owned, &["GATECH", "NATECH", "YATECH"]),
         };
     }
     owned.iter().any(|id| eq_id(id, req))
@@ -736,19 +736,26 @@ pub(super) fn default_rally_for(
     let apron = rules
         .factory_lane(factory_t.index)
         .is_some_and(|lane| lane.apron);
-    let door_x = fx
-        .saturating_add(w)
-        .saturating_sub(i32::from(apron));
+    let door_x = fx.saturating_add(w).saturating_sub(i32::from(apron));
     let lane_y = fy.saturating_add(h / 2);
     Some((door_x.saturating_add(1), lane_y))
 }
 
 /// Production, landing and dock accounting use the same authored offset.
-fn dock_cell(fx: i32, fy: i32, w: i32, h: i32, dock: u8,
-    offsets: &[Option<rera21_sim::battle::AirfieldSlot>]) -> (i32, i32) {
+fn dock_cell(
+    fx: i32,
+    fy: i32,
+    w: i32,
+    h: i32,
+    dock: u8,
+    offsets: &[Option<rera21_sim::battle::AirfieldSlot>],
+) -> (i32, i32) {
     let authored = offsets.get(usize::from(dock)).copied().flatten();
     let (x, y) = rera21_sim::battle::AirfieldSlot::offset(w, h, dock, authored);
-    (fx + (x + 128).div_euclid(256), fy + (y + 128).div_euclid(256))
+    (
+        fx + (x + 128).div_euclid(256),
+        fy + (y + 128).div_euclid(256),
+    )
 }
 
 /// Pick primary (then id-ordered) air factory with a free dock for AirportBound spawn.

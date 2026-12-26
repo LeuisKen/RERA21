@@ -860,7 +860,9 @@ impl Battle {
         let site_verses = self.field.radiation.site_verses;
         for ui in 0..self.units.len() {
             let u = self.units[ui];
-            if u.hp <= 0 || u.kind == KIND_BASE || self.agents[ui].mobility == MOBILITY_FLY
+            if u.hp <= 0
+                || u.kind == KIND_BASE
+                || self.agents[ui].mobility == MOBILITY_FLY
                 || self.air_target(ui)
             {
                 continue;
@@ -1118,7 +1120,10 @@ mod tests {
         b.tick_field();
         let events = b.combat_visuals();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, CombatVisualKind::InfantryDeath { code: 7, position });
+        assert_eq!(
+            events[0].kind,
+            CombatVisualKind::InfantryDeath { code: 7, position }
+        );
         assert_eq!((events[0].target, events[0].x, events[0].y), (1, 1, 1));
         assert!(b.units[b.index_of(2).unwrap()].hp > 0);
         b.tick_field();
