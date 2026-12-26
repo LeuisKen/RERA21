@@ -1054,8 +1054,12 @@ impl Art {
             CombatVisualKind::Power(phase) => self.power_clip(lib, phase),
             // Self-warp and sphere relocation use the same configured ring
             // at both endpoints. Audio distinguishes arrival from departure.
-            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => self.chrono_clip(lib, "WarpOut"),
+            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => {
+                self.chrono_clip(lib, "WarpOut")
+            }
             CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
+            // These events have no animation here. The water pass draws the hull
+            // of a sinking ship.
             CombatVisualKind::ReactorTransfer { .. }
             | CombatVisualKind::TurretMotion { .. }
             | CombatVisualKind::ControlTaken { .. }
@@ -1065,7 +1069,6 @@ impl Art {
             | CombatVisualKind::Crushed
             | CombatVisualKind::ChargeAttached
             | CombatVisualKind::Restored
-            // The retained hull is drawn in the water pass.
             | CombatVisualKind::ShipSinking
             | CombatVisualKind::CrashStarted
             | CombatVisualKind::CrashImpact
@@ -1073,8 +1076,14 @@ impl Art {
             | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
             CombatVisualKind::WreckSmoke(_) => self.clip(lib, "SGRYSMK1"),
-            CombatVisualKind::ChronoBlast { destination } =>
-                self.chrono_clip(lib, if destination { "ChronoBlastDest" } else { "ChronoBlast" }),
+            CombatVisualKind::ChronoBlast { destination } => self.chrono_clip(
+                lib,
+                if destination {
+                    "ChronoBlastDest"
+                } else {
+                    "ChronoBlast"
+                },
+            ),
             CombatVisualKind::AirborneInfantryDeath(fall) => {
                 if let Some(land) = land {
                     self.note_air_loss_blast(lib, event, land, fall);
@@ -1084,20 +1093,31 @@ impl Art {
                 }
                 return;
             }
-            CombatVisualKind::BridgeBlast | CombatVisualKind::CratePickup(_) => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::BridgeBlast | CombatVisualKind::CratePickup(_) => {
+                tid.and_then(|name| self.clip(lib, name))
+            }
             CombatVisualKind::ImpactDebris if tid.is_none() => {
-                if let Some(loss) = loss { self.note_metallic(lib, event, loss); }
+                if let Some(loss) = loss {
+                    self.note_metallic(lib, event, loss);
+                }
                 return;
             }
-            CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
-            | CombatVisualKind::ImpactDebris | CombatVisualKind::VehicleDeath
-            | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
-                self.combat_loss_prepared(lib, event, id, plan)
-            }),
+            CombatVisualKind::AirLoss { .. }
+            | CombatVisualKind::WreckImpact { .. }
+            | CombatVisualKind::ImpactDebris
+            | CombatVisualKind::VehicleDeath
+            | CombatVisualKind::BuildingDeath => tid
+                .zip(loss)
+                .and_then(|(id, plan)| self.combat_loss_prepared(lib, event, id, plan)),
             CombatVisualKind::InfantryMutation { owner, .. } => self.mutation_clip(lib, owner),
-            CombatVisualKind::InfantryDeath { code: code @ (1 | 2), .. } => {
-                let wet = event.deck == 0 && land.is_some_and(|l|
-                    l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER);
+            CombatVisualKind::InfantryDeath {
+                code: code @ (1 | 2),
+                ..
+            } => {
+                let wet = event.deck == 0
+                    && land.is_some_and(|l| {
+                        l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER
+                    });
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code, wet))
             }
             CombatVisualKind::InfantryDeath { code, .. }
