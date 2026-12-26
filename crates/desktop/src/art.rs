@@ -14,6 +14,7 @@ use house_ramp::Paint;
 pub(crate) use house_ramp::{Owner, SeatPalette, message_rgb};
 mod mining;
 mod incline;
+mod turret;
 pub(crate) use incline::Incline;
 mod voxel_layers;
 mod voxel_light;
@@ -206,6 +207,7 @@ enum TypeKind {
     },
     VehicleVxl {
         stem: String,
+        rig: Rc<turret::Rig>,
         shadow_index: Option<usize>,
         /// Parsed geometry for this type; `Rc` shares across pose clones, `RefCell`
         /// lets the Art-wide byte budget drop a resident kit without replacing the type.
@@ -254,14 +256,15 @@ pub struct SpritePose {
     pub idle: Option<(u32, u32)>,
 }
 
-/// VXL chassis / turret yaw for [`Art::raster_vehicle`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// VXL chassis yaw and turret pose for [`Art::raster_vehicle`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct VehicleYaw {
     incline: Incline,
-    turret_model: u16,
+    /// `None` for a type without a turret.
+    turret_model: Option<u16>,
     facing8: u8,
     chassis_yaw32: Option<u16>,
-    turret_yaw32: Option<u16>,
+    mount: turret::Pose,
 }
 
 /// One retained pulsed beam (slots grow with active events on [`BeamBag`]).
@@ -675,6 +678,7 @@ impl Art {
         };
         // Walking frames and eight-way facings may map to the exact same VXL
         // pose. Reuse the parsed kit to avoid rasterizing those duplicates.
+        let mut lowered = None;
         if pose.kind == KIND_VEHICLE {
             self.key_buf.clear();
             self.key_buf.push_str(tid);
@@ -697,7 +701,16 @@ impl Art {
                 }
             }
             let resident = match self.types.get(&self.key_buf) {
-                Some(Some(TypeArt { kind: TypeKind::VehicleVxl { kit, .. } })) => Some(kit.borrow()),
+                Some(Some(TypeArt {
+                    kind: TypeKind::VehicleVxl { kit, rig, .. },
+                })) => {
+                    if let Some((_, tick, _)) = clock {
+                        rig.open(pose.chassis_yaw32, pose.turret_yaw32, pose.incline, tick);
+                    }
+                    let steps = rig.elevation(pose.chassis_yaw32, pose.turret_yaw32, pose.incline);
+                    lowered = (steps != rig.settled()).then_some(steps);
+                    Some(kit.borrow())
+                }
                 _ => None,
             };
             pose = vehicle_display_pose(pose, resident.as_deref().and_then(Option::as_ref));
@@ -739,6 +752,9 @@ impl Art {
         }
         let idle_key = idle_tag.map(|(slot, anim, _)| (slot, anim));
         write_sprite_cache_key(&mut self.key_buf, tid, pose, stance_tag, idle_key);
+        if let Some(steps) = lowered {
+            let _ = write!(self.key_buf, "|e{steps}");
+        }
         self.cached_pose(lib, tid, pose, None)
     }
 
@@ -836,7 +852,8 @@ impl Art {
                     ShpAnchor::Infantry,
                 )
             }
-            TypeKind::VehicleVxl { stem, kit, .. } => {
+            TypeKind::VehicleVxl { stem, kit, rig, .. } => {
+                let steps = rig.elevation(pose.chassis_yaw32, pose.turret_yaw32, pose.incline);
                 let hva_frame = if pose.frame == 0 {
                     0
                 } else {
@@ -847,11 +864,11 @@ impl Art {
                     &stem,
                     &kit,
                     VehicleYaw {
-                        turret_model: pose.turret_model,
+                        turret_model: rig.turreted.then_some(pose.turret_model),
                         facing8: pose.facing,
                         chassis_yaw32: pose.chassis_yaw32,
                         incline: pose.incline,
-                        turret_yaw32: pose.turret_yaw32,
+                        mount: rig.mount(pose.turret_yaw32.map(yaw32_to_rad), steps),
                     },
                     hva_frame,
                     team,
@@ -961,6 +978,12 @@ impl Art {
             return Some(TypeArt {
                 kind: TypeKind::VehicleVxl {
                     stem,
+                    rig: Rc::new(turret::Rig::read(
+                        &self.rules,
+                        &self.art_ini,
+                        raw,
+                        &art_name,
+                    )),
                     shadow_index: flight::shadow_index(&self.art_ini, &art_name),
                     kit: Rc::new(RefCell::new(None)),
                 },
@@ -1086,11 +1109,12 @@ impl Art {
         // Independently cached mount planes also need the variant. The
         // chassis and muzzle yaw continue through the existing depth pass.
         let variant;
-        let key = if yaw.turret_model == 0 {
-            stem
-        } else {
-            variant = turret_stem(stem, yaw.turret_model);
-            variant.as_str()
+        let key = match yaw.turret_model {
+            None | Some(0) => stem,
+            Some(model) => {
+                variant = turret_stem(stem, model);
+                variant.as_str()
+            }
         };
         // Hit: borrow retained geometry only — no type-table walk.
         {
@@ -1215,8 +1239,18 @@ impl Art {
     }
 }
 
-#[derive(Debug)]
+/// Which controller turns a model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Role {
+    #[default]
+    Hull,
+    Turret,
+    Barrel,
+}
+
+#[derive(Debug, Default)]
 struct VxlPart {
+    role: Role,
     sections: Vec<Section>,
     hva: Option<Hva>,
 }
@@ -1247,7 +1281,7 @@ impl VxlVehicleKit {
 fn vehicle_display_pose(mut pose: SpritePose, kit: Option<&VxlVehicleKit>) -> SpritePose {
     if pose.chassis_yaw32.is_some() {
         pose.chassis_yaw32 = pose.chassis_yaw32.map(voxel_display_yaw);
-        pose.turret_yaw32 = pose.turret_yaw32.map(voxel_display_yaw);
+        pose.turret_yaw32 = pose.turret_yaw32.map(turret::display_yaw);
     }
     if let Some(kit) = kit {
         let frame = kit.animation_frame(pose.frame.saturating_sub(1) as usize);
@@ -1282,24 +1316,31 @@ fn raster_vehicle_kit(
         Some(chassis) => yaw32_to_rad(chassis),
         None => facing8_to_rad(yaw.facing8),
     };
-    let turret_rad = yaw.turret_yaw32.map(yaw32_to_rad);
     let frame = kit.animation_frame(hva_frame);
     // The hull and the rotating assembly can reuse projections independently.
-    // Single-part and clipped models still use a single depth buffer.
-    // A rocking mount depends on hull yaw and dimensions. Only the complete
-    // sprite cache has both angles, so draw these parts in one depth buffer.
+    // Single-part and clipped models are drawn in one pass. A rocking mount
+    // depends on hull yaw and dimensions. Only the complete sprite cache has
+    // both angles, so draw these parts together as well.
     if kit.parts.len() > 1 && !yaw.incline.rocking() {
-        let angles = (body_rad, turret_rad.unwrap_or(body_rad));
-        if let Some(sprite) = layers.composite(stem, &kit.parts, pal, team, angles, frame, yaw.incline) {
+        if let Some(sprite) = layers.composite(
+            stem,
+            &kit.parts,
+            pal,
+            team,
+            body_rad,
+            yaw.mount,
+            frame,
+            yaw.incline,
+        ) {
             return Some(sprite);
         }
     }
-    rasterize_vxl(&kit.parts, pal, body_rad, turret_rad, frame, yaw.incline)
+    rasterize_vxl(&kit.parts, pal, body_rad, yaw.mount, frame, yaw.incline)
         .map(voxel_layers::Plane::sprite)
 }
 
-fn load_vxl_vehicle_kit(lib: &Library, stem: &str) -> Option<VxlVehicleKit> {
-    load_mounted_vehicle_kit(lib, stem, 0)
+fn load_vxl_vehicle_kit(lib: &Library, stem: &str, rig: &turret::Rig) -> Option<VxlVehicleKit> {
+    load_mounted_vehicle_kit(lib, stem, rig.turreted.then_some(0))
 }
 
 fn turret_stem(stem: &str, model: u16) -> String {
@@ -1312,20 +1353,33 @@ fn append_mount_key(key: &mut String, model: u16) {
     }
 }
 
-fn load_mounted_vehicle_kit(lib: &Library, stem: &str, model: u16) -> Option<VxlVehicleKit> {
+fn load_mounted_vehicle_kit(
+    lib: &Library,
+    stem: &str,
+    model: Option<u16>,
+) -> Option<VxlVehicleKit> {
     let mut parts = Vec::with_capacity(3);
     parts.push(load_vxl_part(
         lib,
         &format!("{stem}.vxl"),
         &format!("{stem}.hva"),
     )?);
-    // First part keeps body facing; tur + barl share absolute turret yaw when present.
-    let turret = turret_stem(stem, model);
-    if let Some(p) = load_vxl_part(lib, &format!("{turret}.vxl"), &format!("{turret}.hva")) {
-        parts.push(p);
-    }
-    if let Some(p) = load_vxl_part(lib, &format!("{stem}barl.vxl"), &format!("{stem}barl.hva")) {
-        parts.push(p);
+    if let Some(model) = model {
+        // First part keeps body facing; tur + barl share absolute turret yaw when present.
+        let turret = turret_stem(stem, model);
+        if let Some(p) = load_vxl_part(lib, &format!("{turret}.vxl"), &format!("{turret}.hva")) {
+            parts.push(VxlPart {
+                role: Role::Turret,
+                ..p
+            });
+        }
+        let barrel = format!("{stem}barl");
+        if let Some(p) = load_vxl_part(lib, &format!("{barrel}.vxl"), &format!("{barrel}.hva")) {
+            parts.push(VxlPart {
+                role: Role::Barrel,
+                ..p
+            });
+        }
     }
     let bytes = vxl_storage_bytes(&parts);
     Some(VxlVehicleKit { parts, bytes })
@@ -1349,6 +1403,7 @@ fn load_vxl_part(lib: &Library, vxl_name: &str, hva_name: &str) -> Option<VxlPar
         None
     };
     Some(VxlPart {
+        role: Role::Hull,
         sections: vxl.sections,
         hva,
     })
@@ -1399,11 +1454,18 @@ fn rasterize_vxl(
     parts: &[VxlPart],
     pal: VoxelPalette<'_>,
     body_rad: f32,
-    turret_rad: Option<f32>,
+    mount: turret::Pose,
     frame: usize,
     incline: Incline,
 ) -> Option<voxel_layers::Plane> {
-    rasterize_voxel_parts(parts, pal, body_rad, turret_rad, frame, VoxelPass::Vehicle(incline))
+    rasterize_voxel_parts(
+        parts,
+        pal,
+        body_rad,
+        mount,
+        frame,
+        VoxelPass::Vehicle(incline),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1418,7 +1480,7 @@ fn rasterize_voxel_parts(
     parts: &[VxlPart],
     pal: VoxelPalette<'_>,
     body_rad: f32,
-    turret_rad: Option<f32>,
+    mount: turret::Pose,
     frame: usize,
     pass: VoxelPass,
 ) -> Option<voxel_layers::Plane> {
@@ -1437,7 +1499,8 @@ fn rasterize_voxel_parts(
         t.offset = t.offset.map(|x| x * UNIT_SCALE);
         t
     });
-    let mut body = Vec::new();
+    // One list for each role, painted in turn.
+    let mut body = [const { Vec::new() }; 3];
     let mut shadow = Vec::new();
     let mut min_sx = f32::INFINITY;
     let mut min_sy = f32::INFINITY;
@@ -1445,6 +1508,7 @@ fn rasterize_voxel_parts(
     let mut max_sy = f32::NEG_INFINITY;
     let mut model_bottom = None;
     let mut model_top = i32::MAX;
+    let socket = mount.socket(body_rad);
 
     let expand = |min_sx: &mut f32,
                   min_sy: &mut f32,
@@ -1461,11 +1525,17 @@ fn rasterize_voxel_parts(
     };
 
     for (part_index, part) in parts.iter().enumerate() {
-        let angle = part_yaw_rad(part_index, body_rad, turret_rad);
+        let angle = part_yaw_rad(part.role, body_rad, mount.yaw);
+        let [ox, oy, _] = if part.role == Role::Hull {
+            [0.; 3]
+        } else {
+            socket
+        };
         let cos = angle.cos();
         let sin = angle.sin();
         let pitch = match pass {
             VoxelPass::Mount(transform) => transform.pitch_rad(part_index),
+            _ if part.role == Role::Barrel => mount.pitch(),
             _ => 0.0,
         };
         let mut lit_normals = None;
@@ -1477,6 +1547,13 @@ fn rasterize_voxel_parts(
                 }
             }
             let mut mat = section_matrix(part, section, si, frame);
+            if part.role == Role::Barrel && pitch != 0. {
+                turret::raise(
+                    &mut mat,
+                    pitch,
+                    transform.map_or(socket, |t| t.point(socket)),
+                );
+            }
             if matches!(pass, VoxelPass::Vehicle(_)) {
                 // Depth follows the projected section boxes, including empty
                 // space inside the model. Soft shadows have their own plane.
@@ -1484,12 +1561,9 @@ fn rasterize_voxel_parts(
                     for y in [section.min[1], section.max[1]] {
                         for z in [section.min[2], section.max[2]] {
                             let [u, v, w] = mul_mat_point(&mat, x, y, z);
-                            let row = if let Some(t) = transform {
-                                let [x, y, z] = t.point([u*cos + v*sin, u*sin - v*cos, w]);
-                                (HALF_H * (x + y) - HEIGHT*z) * UNIT_SCALE
-                            } else {
-                                (HALF_H * (u*(cos+sin) - v*(cos-sin)) - HEIGHT*w) * UNIT_SCALE
-                            };
+                            let point = [ox + u * cos + v * sin, oy + u * sin - v * cos, w];
+                            let [x, y, z] = transform.map_or(point, |t| t.point(point));
+                            let row = (HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE;
                             extent.0 = extent.0.min(row);
                             extent.1 = extent.1.max(row);
                         }
@@ -1527,9 +1601,12 @@ fn rasterize_voxel_parts(
                 let local = mul_mat_point(&mat, lx, ly, lz);
                 // VXL local Y is left-handed relative to map XY. Convert
                 // after section animation and before world yaw, for all passes.
-                let rx = (local[0] * cos + local[1] * sin) * UNIT_SCALE;
-                let ry = (local[0] * sin - local[1] * cos) * UNIT_SCALE;
-                if matches!(pass, VoxelPass::Vehicle(_) | VoxelPass::GroundProjection(_)) {
+                let rx = (ox + local[0] * cos + local[1] * sin) * UNIT_SCALE;
+                let ry = (oy + local[0] * sin - local[1] * cos) * UNIT_SCALE;
+                // The hull alone darkens the ground, whatever the gun overhangs.
+                if part.role == Role::Hull
+                    && matches!(pass, VoxelPass::Vehicle(_) | VoxelPass::GroundProjection(_))
+                {
                     let [gx, gy, gz] = match transform {
                         Some(t) => t.ground.apply([rx, ry, 0.]),
                         None => [rx, ry, 0.],
@@ -1588,7 +1665,7 @@ fn rasterize_voxel_parts(
                 if rgba[3] == 0 {
                     continue;
                 }
-                body.push(Frag {
+                body[part.role as usize].push(Frag {
                     sx,
                     sy,
                     z: depth,
@@ -1622,7 +1699,7 @@ fn rasterize_voxel_parts(
         }
     }
 
-    if body.is_empty() && shadow.is_empty() {
+    if body.iter().all(Vec::is_empty) && shadow.is_empty() {
         return None;
     }
     let origin_x = min_sx.floor() as i32 - PAD;
@@ -1635,12 +1712,36 @@ fn rasterize_voxel_parts(
     paint_points(
         &shadow, origin_x, origin_y, width, height, &mut out, &mut zbuf, &mut material,
     );
-    paint_points(
-        &body, origin_x, origin_y, width, height, &mut out, &mut zbuf, &mut material,
-    );
+    // Depth sorts the voxels of one model. The models cover each other whole:
+    // the turret assembly covers the hull, and the barrel covers the turret
+    // only while it points towards the viewer.
+    let order = if turret::barrel_in_front(mount.yaw.unwrap_or(body_rad)) {
+        [Role::Hull, Role::Turret, Role::Barrel]
+    } else {
+        [Role::Hull, Role::Barrel, Role::Turret]
+    };
+    for role in order {
+        let points = &body[role as usize];
+        if points.is_empty() {
+            continue;
+        }
+        if role != Role::Hull {
+            zbuf.fill(f32::NEG_INFINITY);
+        }
+        paint_points(
+            points,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            &mut out,
+            &mut zbuf,
+            &mut material,
+        );
+    }
     Some(voxel_layers::Plane {
         x: origin_x, y: origin_y, w: width, h: height,
-        rgba: out, material, depth: zbuf, model_bottom, model_top,
+        rgba: out, material, model_bottom, model_top,
     })
 }
 
@@ -1944,20 +2045,19 @@ fn facing8_to_rad(facing8: u8) -> f32 {
     (facing32 as f32 / VXL_FACINGS as f32) * PI * 2.0
 }
 
+/// Turret and barrel share one heading when it is set.
+fn part_yaw_rad(role: Role, body_rad: f32, turret_rad: Option<f32>) -> f32 {
+    match role {
+        Role::Hull => body_rad,
+        Role::Turret | Role::Barrel => turret_rad.unwrap_or(body_rad),
+    }
+}
+
 /// Absolute turret yaw → radians: `(-yaw32/32 - 90)` degrees.
 fn yaw32_to_rad(yaw32: u16) -> f32 {
     let yaw = (yaw32 % YAW32_CIRCLE) as f32;
     let deg = -(yaw / 32.0) - 90.0;
     deg * (PI / 180.0)
-}
-
-/// Part 0 = chassis (body); tur/barl (index ≥ 1) share turret yaw when set.
-fn part_yaw_rad(part_index: usize, body_rad: f32, turret_rad: Option<f32>) -> f32 {
-    if part_index == 0 {
-        body_rad
-    } else {
-        turret_rad.unwrap_or(body_rad)
-    }
 }
 
 /// Test-only owned-key helper; production reuses `write_sprite_cache_key` into a buffer.
@@ -3550,8 +3650,8 @@ mod tests {
     #[test]
     fn body_facing_stays_put_when_turret_yaw_changes() {
         let body = facing8_to_rad(0);
-        let a = part_yaw_rad(0, body, Some(yaw32_to_rad(90 * 32)));
-        let b = part_yaw_rad(0, body, Some(yaw32_to_rad(270 * 32)));
+        let a = part_yaw_rad(Role::Hull, body, Some(yaw32_to_rad(90 * 32)));
+        let b = part_yaw_rad(Role::Hull, body, Some(yaw32_to_rad(270 * 32)));
         assert!((a - body).abs() < 1e-6);
         assert!((b - body).abs() < 1e-6);
         assert!((a - b).abs() < 1e-6);
@@ -3561,12 +3661,17 @@ mod tests {
     fn tur_and_barl_share_turret_yaw() {
         let body = facing8_to_rad(2);
         let tur = yaw32_to_rad(45 * 32);
-        assert!((part_yaw_rad(1, body, Some(tur)) - tur).abs() < 1e-6);
-        assert!((part_yaw_rad(2, body, Some(tur)) - tur).abs() < 1e-6);
-        assert!((part_yaw_rad(1, body, Some(tur)) - part_yaw_rad(2, body, Some(tur))).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Turret, body, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Barrel, body, Some(tur)) - tur).abs() < 1e-6);
+        assert!(
+            (part_yaw_rad(Role::Turret, body, Some(tur))
+                - part_yaw_rad(Role::Barrel, body, Some(tur)))
+            .abs()
+                < 1e-6
+        );
         // Missing turret yaw falls back to body for every part.
-        assert!((part_yaw_rad(1, body, None) - body).abs() < 1e-6);
-        assert!((part_yaw_rad(2, body, None) - body).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Turret, body, None) - body).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Barrel, body, None) - body).abs() < 1e-6);
     }
 
     fn cache_pose(
@@ -3782,13 +3887,13 @@ mod tests {
         assert!(same(body_ortho, facing8_to_rad(6)));
         // Same turret, different chassis → part 0 moves, tur/barl stay.
         let tur = yaw32_to_rad(45 * 32);
-        assert!((part_yaw_rad(0, body_mid, Some(tur)) - body_mid).abs() < 1e-6);
-        assert!((part_yaw_rad(0, body_ortho, Some(tur)) - body_ortho).abs() < 1e-6);
-        assert!((part_yaw_rad(1, body_mid, Some(tur)) - tur).abs() < 1e-6);
-        assert!((part_yaw_rad(1, body_ortho, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Hull, body_mid, Some(tur)) - body_mid).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Hull, body_ortho, Some(tur)) - body_ortho).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Turret, body_mid, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Turret, body_ortho, Some(tur)) - tur).abs() < 1e-6);
         assert!(!same(
-            part_yaw_rad(0, body_mid, Some(tur)),
-            part_yaw_rad(0, body_ortho, Some(tur))
+            part_yaw_rad(Role::Hull, body_mid, Some(tur)),
+            part_yaw_rad(Role::Hull, body_ortho, Some(tur))
         ));
     }
 
@@ -4965,6 +5070,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             voxels: Vec::new(),
         };
         let part = VxlPart {
+            role: Role::Hull,
             sections: vec![section.clone()],
             hva: Some(Hva {
                 names: vec!["body".into()],
@@ -4978,6 +5084,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_ne!(got, mul_mat(&expect, &base));
         // Missing HVA falls back to section base.
         let no_hva = VxlPart {
+            role: Role::Hull,
             sections: vec![section.clone()],
             hva: None,
         };
@@ -4989,6 +5096,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     fn split_vehicle_projection_matches_shared_depth_buffer() {
         let mut kit = tiny_vxl_kit(1);
         let mut turret = tiny_vxl_kit(1).parts.pop().unwrap();
+        turret.role = Role::Barrel;
         let s = &mut turret.sections[0];
         s.voxels[0].color = 16;
         s.voxels[0].normal = 5;
@@ -5004,16 +5112,159 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
                     let a = yaw32_to_rad(body);
                     let b = yaw32_to_rad(tur);
                     let colors = VoxelPalette { colors: &pal, pages: None };
-                    let expected = rasterize_vxl(&kit.parts, colors, a, Some(b), 0, incline)
-                        .unwrap().sprite();
-                    let got = cache.composite("vehicle", &kit.parts, colors, team, (a, b), 0, incline)
-                        .unwrap();
-                    assert_eq!((got.ox, got.oy), (expected.ox, expected.oy));
-                    assert_eq!(got.image, expected.image);
+                    for (forward, steps) in [(0., 0), (-13.25, 1)] {
+                        let mount = turret::Pose {
+                            yaw: Some(b),
+                            forward,
+                            steps,
+                        };
+                        let expected = rasterize_vxl(&kit.parts, colors, a, mount, 0, incline)
+                            .unwrap()
+                            .sprite();
+                        let got = cache
+                            .composite("vehicle", &kit.parts, colors, team, a, mount, 0, incline)
+                            .unwrap();
+                        assert_eq!((got.ox, got.oy), (expected.ox, expected.oy));
+                        assert_eq!(got.image, expected.image);
+                    }
                 }
             }
-            // Five distinct inclines. The last pass reuses the flat layers.
-            assert_eq!(cache.entry_count(), 12 * (pass + 1).min(5));
+            // Five hulls and seven guns, which only need one layer per hull
+            // when they are offset. Five distinct inclines: the last pass
+            // reuses the flat layers.
+            assert_eq!(cache.entry_count(), (5 + 7 + 5 * 7) * (pass + 1).min(5));
+        }
+    }
+
+    #[test]
+    fn an_offset_turret_moves_over_the_hull_without_a_shadow_of_its_own() {
+        let mut kit = tiny_vxl_kit(1);
+        let mut turret = tiny_vxl_kit(1).parts.pop().unwrap();
+        turret.role = Role::Turret;
+        turret.sections[0].voxels[0].color = 16;
+        kit.parts.push(turret);
+        for part in &mut kit.parts {
+            // Centred on the axis of rotation, and wide enough for several pixels.
+            part.sections[0].min = [-3., -3., 0.];
+            part.sections[0].max = [3., 3., 6.];
+        }
+        let mut rgb = [0; 768];
+        rgb[3 * 7] = 63;
+        rgb[3 * 16 + 1] = 63;
+        let pal = Palette::parse(&rgb).unwrap();
+        let colors = VoxelPalette {
+            colors: &pal,
+            pages: None,
+        };
+        // Mean position of the pixels accepted by a predicate.
+        let place = |plane: &voxel_layers::Plane, pick: fn(&[u8]) -> bool| {
+            let mut sum = (0., 0., 0.);
+            for (i, _) in plane
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| pick(&p[..]))
+            {
+                sum.0 += (plane.x + (i % plane.w) as i32) as f32;
+                sum.1 += (plane.y + (i / plane.w) as i32) as f32;
+                sum.2 += 1.;
+            }
+            (sum.0 / sum.2, sum.1 / sum.2, sum.2)
+        };
+        let green = |p: &[u8]| p[1] > 0;
+        let red = |p: &[u8]| p[0] > 0;
+        let ground = |p: &[u8]| p[3] == SHADOW_A;
+        for hull in [0, 1440, 2880, 7200] {
+            let body = yaw32_to_rad(hull);
+            for gun in [0, 4320] {
+                let mount = |forward| turret::Pose {
+                    yaw: Some(yaw32_to_rad(gun)),
+                    forward,
+                    steps: 0,
+                };
+                let draw = |forward| {
+                    rasterize_vxl(
+                        &kit.parts,
+                        colors,
+                        body,
+                        mount(forward),
+                        0,
+                        Incline::default(),
+                    )
+                    .unwrap()
+                };
+                // Over the same spot the turret hides the hull completely.
+                let near = place(&draw(0.), green);
+                let far = draw(-60.);
+                let moved = place(&far, green);
+                let [x, y, _] = mount(-60.).socket(body).map(|v| v * UNIT_SCALE);
+                assert!(
+                    (moved.0 - near.0 - HALF_W * (x - y)).abs() < 1.5,
+                    "{hull} {gun}"
+                );
+                assert!(
+                    (moved.1 - near.1 - HALF_H * (x + y)).abs() < 1.5,
+                    "{hull} {gun}"
+                );
+                let alone = rasterize_vxl(
+                    &kit.parts[..1],
+                    colors,
+                    body,
+                    turret::Pose::default(),
+                    0,
+                    Incline::default(),
+                )
+                .unwrap();
+                assert_eq!(place(&far, red), place(&alone, red));
+                assert_eq!(place(&far, ground), place(&alone, ground));
+            }
+        }
+    }
+
+    #[test]
+    fn a_sunken_turret_covers_the_hull_and_the_barrel_turns_behind_it() {
+        let mut parts = Vec::new();
+        for (role, color, floor) in [
+            (Role::Hull, 7, 0.),
+            (Role::Turret, 8, -4.),
+            (Role::Barrel, 9, -4.),
+        ] {
+            let mut part = tiny_vxl_kit(1).parts.pop().unwrap();
+            part.role = role;
+            let section = &mut part.sections[0];
+            section.voxels[0].color = color;
+            section.min = [-3., -3., floor];
+            section.max = [3., 3., floor + 6.];
+            parts.push(part);
+        }
+        let mut rgb = [0; 768];
+        for channel in 0..3 {
+            rgb[3 * (7 + channel) + channel] = 63;
+        }
+        let pal = Palette::parse(&rgb).unwrap();
+        let colors = VoxelPalette {
+            colors: &pal,
+            pages: None,
+        };
+        // Clockwise from north. The viewer looks from the south-east.
+        for (heading, shown, hidden) in [(45, 2, 1), (180, 2, 1), (225, 1, 2), (0, 1, 2)] {
+            let yaw = Some(yaw32_to_rad((360 - heading) % 360 * 32));
+            let mount = turret::Pose {
+                yaw,
+                ..Default::default()
+            };
+            let plane = rasterize_vxl(&parts, colors, 0., mount, 0, Incline::default()).unwrap();
+            let pixels = plane.rgba.as_chunks::<4>().0;
+            let count = |channel: usize| pixels.iter().filter(|p| p[channel] > 0).count();
+            assert_eq!(count(hidden), 0, "{heading}");
+            assert!(count(shown) > 4, "{heading}");
+            // The upper rows of the hull rise above the sunken pair.
+            let alone =
+                rasterize_vxl(&parts[..1], colors, 0., mount, 0, Incline::default()).unwrap();
+            let hull = alone.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 0);
+            assert!(count(0) < hull.count(), "{heading}");
         }
     }
 
@@ -5039,6 +5290,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             voxel_count.max(1)
         ];
         let part = VxlPart {
+            role: Role::Hull,
             sections: vec![Section {
                 name: "body".into(),
                 size: [1, 1, 1],
@@ -5063,6 +5315,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         TypeArt {
             kind: TypeKind::VehicleVxl {
                 stem: stem.to_ascii_lowercase(),
+                rig: Rc::default(),
                 shadow_index: Some(0),
                 kit: Rc::new(RefCell::new(None)),
             },
@@ -5081,7 +5334,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     #[test]
     fn a_vehicle_turn_has_the_same_angles_before_and_after_kit_caching() {
         let mut kit = tiny_vxl_kit(1);
-        kit.parts.push(VxlPart { sections: vec![], hva: None });
+        kit.parts.push(VxlPart {
+            role: Role::Turret,
+            ..Default::default()
+        });
         let pose = cache_pose(KIND_VEHICLE, 0, 4, 5, Some(4050), Some(4035), false);
         let cold = vehicle_display_pose(pose, None);
         let warm = vehicle_display_pose(pose, Some(&kit));
@@ -5113,7 +5369,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(vehicle_display_pose(pose, Some(&kit)).facing, 4);
         let hva = kit.parts[0].hva.as_mut().unwrap();
         hva.frames.push(hva.frames[0].clone());
-        kit.parts.push(VxlPart { sections: vec![], hva: None });
+        kit.parts.push(VxlPart {
+            role: Role::Turret,
+            ..Default::default()
+        });
         let animated = vehicle_display_pose(pose, Some(&kit));
         assert_eq!(animated.frame, 2);
         assert_eq!(animated.turret_yaw32, Some(1800));
@@ -5136,6 +5395,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let a = TypeArt {
             kind: TypeKind::VehicleVxl {
                 stem: "mtnk".into(),
+                rig: Rc::default(),
                 shadow_index: Some(0),
                 kit: Rc::clone(&cell),
             },
@@ -5259,8 +5519,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert!(Rc::strong_count(&cell) >= 1);
         let body = facing8_to_rad(2);
         let tur = yaw32_to_rad(90 * 32);
-        assert!((part_yaw_rad(0, body, Some(tur)) - body).abs() < 1e-6);
-        assert!((part_yaw_rad(1, body, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Hull, body, Some(tur)) - body).abs() < 1e-6);
+        assert!((part_yaw_rad(Role::Turret, body, Some(tur)) - tur).abs() < 1e-6);
     }
 
     #[test]

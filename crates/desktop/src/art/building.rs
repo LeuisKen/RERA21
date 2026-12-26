@@ -1506,7 +1506,7 @@ impl TurretLayer {
                     let plane = super::rasterize_voxel_parts(
                         &model.parts,
                         super::VoxelPalette { colors: art.house_palettes.get(team.0)?, pages: art.voxel_pages.as_ref() },
-                        super::yaw32_to_rad(frame as u16), None, hva, super::VoxelPass::Mount(transform),
+                        super::yaw32_to_rad(frame as u16), Default::default(), hva, super::VoxelPass::Mount(transform),
                     )?;
                     art.insert_cache(key.clone(), plane.sprite());
                 }

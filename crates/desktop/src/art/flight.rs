@@ -191,6 +191,7 @@ impl Art {
             TypeKind::VehicleVxl {
                 stem,
                 kit,
+                rig,
                 shadow_index,
             } => {
                 let pass = if shadow {
@@ -199,7 +200,7 @@ impl Art {
                     VoxelPass::Airframe(pose.incline)
                 };
                 let temporary = if kit.borrow().is_none() {
-                    let loaded = load_vxl_vehicle_kit(lib, stem)?;
+                    let loaded = load_vxl_vehicle_kit(lib, stem, rig)?;
                     self.install_vxl_kit(kit, loaded)
                 } else {
                     None
@@ -238,7 +239,7 @@ impl Art {
                         &model.parts,
                         super::VoxelPalette { colors: self.house_palettes.get(team.0)?, pages: self.voxel_pages.as_ref() },
                         body,
-                        turret,
+                        rig.mount(turret, rig.settled()),
                         frame,
                         pass,
                     )?;

@@ -311,6 +311,8 @@ impl TargetLines {
                     && let Some((x, y, lift)) = view.session.terrain_attack_endpoint(id)
                     && let Some((x0, y0)) = pose_xy(view.poses, id)
                 {
+                    let (dx, dy) = turret_anchor(&view, id);
+                    let (x0, y0) = (x0 + dx, y0 + dy);
                     let (x1, y1) = world_to_screen(view.cam, view.land.world_lifted(x, y, lift));
                     paint_segment(c, x0, y0, x1, y1, ATTACK_COLOR);
                 }
@@ -362,7 +364,13 @@ impl TargetLines {
                     (tx, ty, color)
                 }
             };
-            let painted = paint_segment(c, x0, y0, x1, y1, color);
+            // An attack is traced from the gun, a move from the centre.
+            let (dx, dy) = if color == ATTACK_COLOR {
+                turret_anchor(&view, id)
+            } else {
+                (0, 0)
+            };
+            let painted = paint_segment(c, x0 + dx, y0 + dy, x1, y1, color);
             if !painted || !matches!(order, OrderTarget::Move { .. }) {
                 continue;
             }
@@ -387,6 +395,18 @@ impl TargetLines {
         }
         new_move
     }
+}
+
+/// Screen offset from a vehicle's footpoint to the foot of its turret axis.
+fn turret_anchor(view: &DrawView<'_>, id: u32) -> (i32, i32) {
+    let anchor = || {
+        let tid = unit_by_id(view.units, id)?.type_id.as_deref()?;
+        let contacts = view.session.vehicle_attitude(id)?.contacts;
+        let hull = view.session.render_body_yaw32(id)?;
+        view.art?
+            .turret_anchor(tid, hull, crate::art::Incline::sample(contacts))
+    };
+    anchor().unwrap_or_default()
 }
 
 fn trail(view: &DrawView<'_>, id: u32, (x, y): (i32, i32)) -> Option<OrderTarget> {
