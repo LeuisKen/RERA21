@@ -118,7 +118,7 @@ pub(super) struct Scratch {
     /// The second route cell on the lower surface, including straight legs.
     pub(super) next_floor: Option<(i32, i32)>,
     /// Only movers with a retained path pay for a cell queue.
-    routes: BTreeMap<u32, Vec<u32>>,
+    routes: BTreeMap<u32, corridor::RetainedRoute>,
     /// Bounded prefixes from expensive, successful ground vehicle searches.
     detours: BTreeMap<u32, detour::Plan>,
     sectors: corridor::SectorChain,

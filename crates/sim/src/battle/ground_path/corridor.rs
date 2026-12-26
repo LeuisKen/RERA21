@@ -144,6 +144,12 @@ mod chain_tests {
     }
 }
 
+/// Two orders can share endpoints but require different path policies.
+pub(super) struct RetainedRoute {
+    cells: Vec<u32>,
+    lane_assist: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Corridor {
     floor: u8,
@@ -311,6 +317,26 @@ impl Battle {
         u.kind == crate::battle::KIND_BASE && self.is_factory_apron_cell(u.id, x, y)
     }
 
+    // Ordinary skirmish drives include both trips to resources and returns
+    // to a refinery. Keep scripted movement and facility entry independent.
+    fn uses_miner_lane_assist(&self, mover: &MoverFacts) -> bool {
+        if !self.miner_lane_assist() || self.campaign || mover.infantry || mover.facility != 0 {
+            return false;
+        }
+        let Some(i) = self.index_of(mover.id) else { return false };
+        let a = &self.agents[i];
+        a.worker
+            && self.is_ground_drive(i)
+            && matches!(a.order, crate::battle::Order::Move { .. })
+            && a.maneuver == crate::battle::maneuvers::Maneuver::None
+            && !a.path_outside
+            && !a.body.is_some_and(|body| body.scripted)
+            && a.factory_producer.is_none()
+            && a.facility_ingress.is_none()
+            && a.garrison_target.is_none()
+            && a.engineer_target.is_none()
+    }
+
     /// Walk the parent chain once. Store the destination first so a
     /// successful reservation consumes one cell without shifting the tail.
     pub(super) fn retain_ground_route(
@@ -336,10 +362,11 @@ impl Battle {
             node = usize::try_from(parent).ok()?;
         }
         self.straighten_ground_route(&mut route, mover);
-        self.shortcut_ground_route(&mut route, mover);
+        let lane_assist = self.uses_miner_lane_assist(mover);
+        self.shortcut_ground_route(&mut route, mover, lane_assist);
         let at = self.cell_xy(*route.last()? as usize);
         let goal = self.cell_xy(*route.first()? as usize);
-        self.ground_path.routes.insert(mover.id, route);
+        self.ground_path.routes.insert(mover.id, RetainedRoute { cells: route, lane_assist });
         self.retained_ground_step(at, goal, mover)
     }
 
@@ -349,7 +376,12 @@ impl Battle {
         goal: Point,
         mover: &MoverFacts,
     ) -> Option<Point> {
-        let route = self.ground_path.routes.get(&mover.id)?;
+        let retained = self.ground_path.routes.get(&mover.id)?;
+        if retained.lane_assist != self.uses_miner_lane_assist(mover) {
+            self.ground_path.routes.remove(&mover.id);
+            return None;
+        }
+        let route = &retained.cells;
         let mut back = route.iter().rev().map(|&v| v as usize);
         let from = back.next()?;
         let first = back.next()?;
@@ -385,7 +417,8 @@ impl Battle {
     pub(in crate::battle) fn consume_ground_step(&mut self, ui: usize) {
         let u = self.units[ui];
         let reserved = self.cell_index(u.x, u.y).map(|i| i as u32);
-        if let Some(route) = self.ground_path.routes.get_mut(&u.id) {
+        if let Some(retained) = self.ground_path.routes.get_mut(&u.id) {
+            let route = &mut retained.cells;
             route.pop();
             if route.len() <= 1 || route.last().copied() != reserved {
                 self.ground_path.routes.remove(&u.id);

@@ -498,6 +498,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_display_follows_the_paid_bend_for_both_route_settings() {
+        for enabled in [false, true] {
+            let mut b = ground_worker_at(5, 2);
+            b.set_campaign(false);
+            assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (crate::battle::SIDE_ENEMY, 0)]));
+            b.manage_skirmish_end();
+            b.set_miner_lane_assist(enabled);
+            assert_eq!(b.miner_lane_assist(), enabled);
+            assert!(b.seed_body_yaw(1, 128));
+            b.agents[0].motion.sail.throttle = MIN_APPROACH;
+            b.move_to(&[1], 6, 7);
+            let mut legs = [false; 2];
+            for _ in 0..160 {
+                b.tick();
+                let motion = &b.agents[0].motion;
+                if let Some(bend) = motion.track.bend
+                    && motion.sail.underway()
+                {
+                    legs[usize::from(motion.track.exiting())] = true;
+                    let heading = Some(bend.heading(motion.sail.sample));
+                    assert_eq!(b.body_yaw32(1), heading);
+                    assert_eq!(b.render_body_yaw32(1), heading);
+                }
+            }
+            assert_eq!(legs, [true; 2]);
+        }
+    }
+
+    #[test]
     fn stopped_drive_discards_queued_cells_but_completes_the_bend() {
         let mut b = ground_worker_at(5, 2);
         assert!(b.seed_body_yaw(1, 128));
