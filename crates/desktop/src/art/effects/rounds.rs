@@ -41,6 +41,7 @@ struct Plan {
     shadows: Vec<std::cell::OnceCell<crate::canvas::Image>>,
     smoke: Option<(String, u32)>,
     line: Option<Line>,
+    sparks: Option<Rc<super::particles::SparkStyle>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +402,7 @@ impl Art {
             voxel: name.and_then(|w| FlightModel::rocket(&self.rules, tid, w)),
             bolt: name.filter(|w| flag_yes(self.rules.get(w, "IsElectricBolt")))
                 .map(|w| flag_yes(self.rules.get(w, "IsAlternateColor"))),
+            sparks: name.and_then(|w| super::particles::SparkStyle::attached(&self.rules, w)),
             ..Plan::default()
         };
         if !names.is_empty() {
@@ -496,6 +498,11 @@ impl Art {
                 clip: Rc::clone(clip),
                 at: (x + plan.offset.0, y + plan.offset.1),
             });
+        }
+        if let Some(style) = &plan.sparks {
+            let floor = flight_origin(land, shot.x, shot.y, shot.source_lift, 0).1;
+            let origin = [at.0, at.2, at.1].map(|v| v as i32);
+            self.throw_sparks(style, shot.from, shot.tick, origin, floor as i32);
         }
         if let Some(alternate) = plan.bolt {
             let target = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);

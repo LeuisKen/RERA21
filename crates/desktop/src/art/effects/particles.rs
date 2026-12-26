@@ -14,6 +14,7 @@ pub(super) struct Clouds {
     puffs: Vec<Puff>,
     surface_puffs: Vec<Puff>,
     sparks: Vec<Spark>,
+    fountains: Vec<Fountain>,
     tick: Option<u32>,
 }
 
@@ -91,9 +92,13 @@ struct Puff {
     born: u32,
 }
 
-struct SparkStyle {
+pub(super) struct SparkStyle {
     damaging: bool,
     colors: Vec<[u8; 3]>,
+    /// Two ends of the first color, which then replaces the head of `colors`.
+    first: Option<[[u8; 3]; 2]>,
+    /// Size of the light redrawn on every step while sparks are in the air.
+    glow: u8,
     speed: f64,
     life: u32,
     count: u16,
@@ -112,6 +117,33 @@ struct Spark {
     style: Rc<SparkStyle>,
     velocity: (f64, f64, f64),
     born: u32,
+}
+
+/// Sparks thrown by one shot from a fixed point in the world. All draws are
+/// made at the release from its own identity, so a redraw, a skipped frame and
+/// a fast-forward show the same picture and no gameplay randomness is used.
+struct Fountain {
+    origin: [i32; 3],
+    born: u32,
+    style: Rc<SparkStyle>,
+    jets: Vec<Jet>,
+    /// Light level of each step. The last spark ends the list.
+    glow: Vec<u8>,
+}
+
+struct Jet {
+    velocity: [i32; 3],
+    first: [u8; 3],
+    born: u32,
+    life: u32,
+}
+
+impl Jet {
+    /// Steps already travelled. A new spark moves in the step that throws it.
+    fn steps(&self, now: u32) -> Option<u32> {
+        let steps = now.checked_sub(self.born)? + 1;
+        (steps < self.life).then_some(steps)
+    }
 }
 
 impl Spark {
@@ -165,6 +197,17 @@ fn variation(id: u32, tick: u32, slot: u32) -> f64 {
     f64::from(value) / (f64::from(u32::MAX) + 1.)
 }
 
+fn rgb(text: &str) -> Option<[u8; 3]> {
+    let mut parts = text.split(',').map(|v| v.trim().parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+fn mix(a: [u8; 3], b: [u8; 3], share: f64) -> [u8; 3] {
+    std::array::from_fn(|i| {
+        (f64::from(a[i]) * (1. - share) + f64::from(b[i]) * share).round() as u8
+    })
+}
+
 impl Smoke {
     fn read(rules: &Ini, system: &str, kind: &str, frames: usize) -> Option<Self> {
         let states = number(rules, kind, "EndStateAI", frames as u32).min(frames as u32);
@@ -207,27 +250,25 @@ impl SparkStyle {
             .get(kind, "ColorList")?
             .split('(')
             .skip(1)
-            .filter_map(|s| {
-                let mut components = s
-                    .split_once(')')?
-                    .0
-                    .split(',')
-                    .map(|v| v.trim().parse().ok());
-                Some([
-                    components.next()??,
-                    components.next()??,
-                    components.next()??,
-                ])
-            })
+            .filter_map(|s| rgb(s.split_once(')')?.0))
             .collect();
         let count = number(rules, system, "ParticleCap", 0u16);
         let life = number(rules, kind, "MaxEC", 0u32);
         if colors.len() < 2 || count == 0 || life == 0 {
             return None;
         }
+        let start = |key| rules.get(kind, key).and_then(rgb).unwrap_or_default();
+        let first = [start("StartColor1"), start("StartColor2")];
+        let glow = if flag_yes(rules.get(system, "OneFrameLight")) {
+            number(rules, system, "LightSize", 0u8).min(63)
+        } else {
+            0
+        };
         Some(Self {
             damaging: number(rules, kind, "Damage", 0i32) != 0,
             colors,
+            first: (first != [[0; 3]; 2]).then_some(first),
+            glow,
             count,
             life,
             speed: number(rules, kind, "ColorSpeed", 0.),
@@ -252,6 +293,92 @@ impl SparkStyle {
             (f64::from(a[i]) * (1. - step.fract()) + f64::from(b[i]) * step.fract()).round() as u8
         };
         Some([mix(0), mix(1), mix(2), 255])
+    }
+
+    /// A weapon's system named by `AttachedParticleSystem`.
+    pub(super) fn attached(rules: &Ini, weapon: &str) -> Option<Rc<Self>> {
+        if !flag_yes(rules.get(weapon, "UseSparkParticles")) {
+            return None;
+        }
+        let system = rules.get(weapon, "AttachedParticleSystem")?.trim();
+        if !rules.get(system, "BehavesLike")?.trim().eq_ignore_ascii_case("Spark") {
+            return None;
+        }
+        Self::read(rules, system, rules.get(system, "HoldsWhat")?.trim()).map(Rc::new)
+    }
+
+    /// Lift above the origin. Gravity is applied before each move and again
+    /// to the distance moved.
+    fn lift(&self, speed: i32, steps: u32) -> i32 {
+        let n = f64::from(steps);
+        (n * (f64::from(speed) - self.gravity * (n + 3.) / 2.)) as i32
+    }
+
+    fn fountain(self: &Rc<Self>, owner: u32, born: u32, origin: [i32; 3], floor: i32) -> Fountain {
+        // Neighbouring draws set neighbouring sparks apart, so the sequence
+        // needs better mixing than one lookup per effect.
+        let mut state = (u64::from(owner) << 32) | u64::from(born);
+        let mut draw = || {
+            state = state.wrapping_add(11_400_714_819_323_198_485);
+            let mut z = (state ^ (state >> 30)).wrapping_mul(13_787_848_793_156_543_929);
+            z = (z ^ (z >> 27)).wrapping_mul(10_723_151_780_598_845_931);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let half = u32::from(self.count / 2);
+        let mut jets = Vec::new();
+        for frame in 0..u32::from(self.duration) {
+            // The last frame always throws, whatever the odds were before it.
+            if draw() > self.chance && frame + 1 != u32::from(self.duration) {
+                continue;
+            }
+            for _ in 0..half + (draw() * f64::from(half)) as u32 {
+                let mut spread = |limit: f64| ((draw() * 2. - 1.) * limit) as i32;
+                let (vx, vy) = (spread(self.vx), spread(self.vy));
+                let vz = (self.vz + draw() * self.range) as i32;
+                let blend = draw();
+                let first = self.first.map_or(self.colors[0], |[a, b]| mix(a, b, blend));
+                let life = (1..self.life)
+                    .find(|&n| origin[2] + self.lift(vz, n) <= floor)
+                    .unwrap_or(self.life);
+                jets.push(Jet { velocity: [vx, vy, vz], first, born: born + frame, life });
+            }
+        }
+        let end = jets.iter().map(|j| j.born + j.life - 1).max().unwrap_or(born);
+        // The light wanders between two sizes for as long as sparks are thrown.
+        let mut phase = 29;
+        let glow = (born..end)
+            .map(|now| {
+                let step = if now - born < u32::from(self.duration) { draw() } else { 1. };
+                if step < 0.3 {
+                    phase = (phase - 3).max(17);
+                } else if step < 0.6 {
+                    phase = (phase + 3).min(41);
+                }
+                let live = jets.iter().filter(|j| j.steps(now).is_some()).count();
+                if live == 0 {
+                    return 0;
+                }
+                let share = (live as f64 / f64::from(self.count)).clamp(0.4, 1.);
+                ((share * f64::from(self.glow)) as i32 * (79 - phase) / 64) as u8
+            })
+            .collect();
+        Fountain { origin, born, style: self.clone(), jets, glow }
+    }
+
+    /// A spark cools through the listed colors and keeps the last one until it
+    /// lands. Each color starts afresh once the previous step count is spent.
+    fn cooled(&self, first: [u8; 3], steps: u32) -> [u8; 3] {
+        let rate = self.speed + 0.025;
+        let span = (1. / rate) as u32 + 1;
+        let last = self.colors.len() - 2;
+        let index = (steps / span) as usize;
+        let (index, share) = if index > last {
+            (last, 1.)
+        } else {
+            (index, f64::from(steps % span) * rate)
+        };
+        let from = if index == 0 { first } else { self.colors[index] };
+        mix(from, self.colors[index + 1], share)
     }
 
     fn burst(self: &Rc<Self>, into: &mut Vec<Spark>, unit: &UnitDto, offset: (i32, i32), now: u32) {
@@ -316,6 +443,7 @@ impl Clouds {
         if self.tick.is_some_and(|last| now < last) {
             self.emitters.clear();
             self.sparks.clear();
+            self.fountains.clear();
             self.puffs.clear();
             self.surface_puffs.clear();
         }
@@ -329,6 +457,7 @@ impl Clouds {
         };
         self.puffs.retain(alive);
         self.surface_puffs.retain(alive);
+        self.fountains.retain(|f| (now.saturating_sub(f.born) as usize) < f.glow.len());
         self.sparks.retain(|s| {
             let age = now.saturating_sub(s.born);
             age < s.style.life
@@ -455,6 +584,13 @@ impl Art {
             .particles
             .emitters
             .retain(|_, state| state.seen == now);
+    }
+
+    /// The muzzle is fixed in the world: a turn or a move leaves it behind.
+    pub(super) fn throw_sparks(
+        &mut self, style: &Rc<SparkStyle>, owner: u32, tick: u32, origin: [i32; 3], floor: i32,
+    ) {
+        self.effects.particles.fountains.push(style.fountain(owner, tick, origin, floor));
     }
 
     pub(crate) fn trail_particle(
@@ -604,6 +740,32 @@ impl Art {
             let (x, y) = s.anchor.screen(land, cam, s.offset);
             c.rect(x + dx, y + dy, 1, 1, color);
         }
+        for f in &fx.particles.fountains {
+            if !fx.detail.admits(f.style.damaging) {
+                continue;
+            }
+            let Some(&level) = now.checked_sub(f.born).and_then(|age| f.glow.get(age as usize))
+            else {
+                continue;
+            };
+            let screen = |[x, y, z]: [i32; 3]| {
+                let (wx, wy) =
+                    crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
+                (556 + wx - cam.0, 480 + wy - cam.1)
+            };
+            if level != 0 {
+                fx.bursts.paint_light(c, level, screen(f.origin));
+            }
+            for jet in &f.jets {
+                let Some(steps) = jet.steps(now) else { continue };
+                let [vx, vy, vz] = jet.velocity;
+                let n = steps as i32;
+                let [x, y, z] = f.origin;
+                let (x, y) = screen([x + vx * n, y + vy * n, z + f.style.lift(vz, steps)]);
+                let [r, g, b] = f.style.cooled(jet.first, steps);
+                c.rect(x, y, 1, 1, [r, g, b, 255]);
+            }
+        }
     }
 }
 
@@ -685,6 +847,41 @@ mod tests {
         assert!(clouds.sparks.is_empty());
         assert!(clouds.begin_step(0));
         assert!(clouds.emitters.is_empty());
+    }
+
+    #[test]
+    fn thrown_sparks_fill_the_window_and_go_out_on_the_ground() {
+        let rules = Ini::parse(b"[AudioVisual]\nGravity=6\n\
+            [Tool]\nUseSparkParticles=yes\nAttachedParticleSystem=Weld\n\
+            [Gun]\nAttachedParticleSystem=Weld\n\
+            [Weld]\nHoldsWhat=Bead\nBehavesLike=Spark\nParticleCap=15\nSparkSpawnFrames=20\n\
+            LightSize=25\nOneFrameLight=true\nSpawnSparkPercentage=.4\n\
+            [Bead]\nMaxEC=500\nXVelocity=16\nYVelocity=16\nMinZVelocity=40\nZVelocityRange=15\n\
+            ColorList=(0,128,255),(255,255,255),(200,200,150),(80,80,80),(0,0,0)\n\
+            StartColor1=80,255,255\nStartColor2=255,255,100\nColorSpeed=.13\n").unwrap();
+        assert!(SparkStyle::attached(&rules, "Gun").is_none());
+        let style = SparkStyle::attached(&rules, "Tool").unwrap();
+        for owner in 0..200 {
+            let f = style.fountain(owner, 100, [1000, 2000, 592], 416);
+            let again = style.fountain(owner, 100, [1000, 2000, 592], 416);
+            assert_eq!((f.jets.len(), &f.glow), (again.jets.len(), &again.glow));
+            let thrown = |step| f.jets.iter().filter(|j| j.born == step).count();
+            assert!((100..119).all(|step| matches!(thrown(step), 0 | 7..=13)));
+            assert!((7..=13).contains(&thrown(119)), "the last step always throws");
+            for jet in &f.jets {
+                let [x, y, z] = jet.velocity;
+                assert!(x.abs() < 16 && y.abs() < 16 && (40..55).contains(&z));
+                assert!(592 + style.lift(z, jet.life - 1) > 416);
+                assert!(592 + style.lift(z, jet.life) <= 416);
+                assert!((80..=255).contains(&jet.first[0]) && jet.first[1] == 255);
+                assert_eq!(style.cooled(jet.first, 0), jet.first);
+                assert_eq!(style.cooled(jet.first, 7), [255; 3]);
+                assert_eq!(style.cooled(jet.first, 90), [0; 3]);
+            }
+            assert!((34..=40).contains(&f.glow.len()), "{}", f.glow.len());
+            assert!(f.glow.iter().all(|&level| level <= 24));
+            assert_ne!(f.glow[f.glow.len() - 1], 0);
+        }
     }
 
     #[test]

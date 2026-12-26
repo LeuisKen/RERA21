@@ -1221,7 +1221,7 @@ impl Audio {
                 return;
             }
             CombatVisualKind::ImpactDebris | CombatVisualKind::ChronoSparkle(_)
-            | CombatVisualKind::WreckSmoke(_) => return,
+            | CombatVisualKind::WreckSmoke(_) | CombatVisualKind::Restored => return,
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
             | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {
                 let actor = self.cues.actors.get(&event.target);

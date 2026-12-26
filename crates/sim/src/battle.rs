@@ -183,6 +183,8 @@ pub enum CombatVisualKind {
     ControlTaken { previous_side: u8 },
     ControlReleased,
     ControlOverload,
+    /// A weapon returned hit points to this object.
+    Restored,
     /// A hull made lethal contact without a weapon death sequence.
     Crushed,
     InfantryDeath { code: u8, position: [i32; 3] },

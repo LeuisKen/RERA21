@@ -1,8 +1,8 @@
 //! Player-directed restorative fire. The active armament (including an
 //! embarked gunner) determines the eligible armor, dose, reach and reload.
 use super::{
-    Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
-    maneuvers::Maneuver, select_slot, targets_match, turret,
+    Battle, CombatVisualKind, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER,
+    WeaponRef, maneuvers::Maneuver, select_slot, targets_match, turret,
 };
 
 impl Battle {
@@ -166,7 +166,12 @@ impl Battle {
     /// A restorative round lands on its target with the full authored dose.
     /// Armor only decides whether the weapon may be used, never the amount.
     pub(super) fn restore_health(&mut self, target: u32, dose: i32) {
-        self.heal_hitpoints(target, dose);
+        if !self.heal_hitpoints(target, dose) {
+            return;
+        }
+        if let Some(ti) = self.index_of(target) {
+            self.emit_visual(ti, CombatVisualKind::Restored);
+        }
     }
 }
 
@@ -295,10 +300,17 @@ mod tests {
             b.tick();
             assert!(b.hits().is_empty() && b.combat_wounds().is_empty());
             assert!(b.projectiles.disclosures.is_empty());
+            let restored = b.combat_visuals().iter()
+                .filter(|e| e.kind == CombatVisualKind::Restored)
+                .map(|e| (e.target, e.tick));
             if b.units[1].hp == before {
                 assert!(b.shots().is_empty());
+                assert_eq!(restored.count(), 0);
+                b.combat_visuals.clear();
                 continue;
             }
+            assert!(restored.eq([(2, b.tick_count())]));
+            b.combat_visuals.clear();
             let [round] = b.shots() else { panic!("one round per dose") };
             assert_eq!((round.from, round.to, round.tick), (1, 2, b.tick_count()));
             assert_eq!((round.effect.damage, round.flight, round.style), (-50, 0, 0));

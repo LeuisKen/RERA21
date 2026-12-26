@@ -1739,6 +1739,9 @@ impl Game {
                         if let rera21_match::battle::CombatVisualKind::Power(phase) = event.kind {
                             self.hud.power_notice(phase, art);
                         }
+                        if event.kind == rera21_match::battle::CombatVisualKind::Restored {
+                            self.motion.note_restored(event.target, event.tick);
+                        }
                         self.audio.loss(&mut self.hud, event, tid.as_deref(), loss.as_ref(), land, self.cam);
                         art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
                     }
