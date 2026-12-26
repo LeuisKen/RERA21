@@ -277,7 +277,7 @@ impl Battle {
         let step = self.tick.saturating_sub(1);
         let frame = agent.motion.rotor_frame;
         let rate = if moving { walk_rate.max(1) } else { idle_rate };
-        if rate != 0 && step % rate == 0 {
+        if rate != 0 && step.is_multiple_of(rate) {
             self.agents[i].motion.rotor_frame = frame.wrapping_add(1);
         }
         (!moving).then_some(step.wrapping_add(frame))
@@ -804,7 +804,7 @@ fn yaw32_arc_abs(from: u16, to: u16) -> u16 {
     const CIRCLE: u16 = 11_520;
     let a = from % CIRCLE;
     let b = to % CIRCLE;
-    let raw = if a >= b { a - b } else { b - a };
+    let raw = a.abs_diff(b);
     raw.min(CIRCLE.saturating_sub(raw))
 }
 
@@ -1169,12 +1169,13 @@ mod tests {
             let mut previous = (256, 256);
             for _ in 0..100 {
                 b.tick();
-                let Some((pair, _)) = b.drive_samples(1) else {
+                let Some(samples) = b.drive_samples(1) else {
                     break;
                 };
                 let u = b.units()[0];
-                let [from, to] =
-                    pair.map(|(x, y)| (u.x * 256 + i32::from(x), u.y * 256 + i32::from(y)));
+                let [from, to] = samples
+                    .offsets
+                    .map(|(x, y)| (u.x * 256 + i32::from(x), u.y * 256 + i32::from(y)));
                 assert_eq!(from, previous, "discontinuity at tick {}", b.tick_count());
                 let distance = to.0 - from.0;
                 assert_eq!(to.1 - from.1, dy * distance);

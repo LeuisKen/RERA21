@@ -1,6 +1,6 @@
 //! Theater smudges are ground art, below decorations, buildings and the shroud.
-use super::{Art, Canvas, Cel, Library, Shp, Terrain};
-use crate::lighting::{FrameLight, Mode};
+use super::{Art, Canvas, Cel, Library, Shp, Terrain, View};
+use crate::lighting::Mode;
 use rera21_match::battle::BattleSession;
 
 impl Art {
@@ -29,22 +29,18 @@ impl Art {
         })
     }
 
-    pub(crate) fn paint_ground_marks(
-        &mut self,
-        c: &mut Canvas,
-        lib: &Library,
-        land: &Terrain,
-        cam: (i32, i32),
-        session: &BattleSession,
-        light: FrameLight<'_>,
-    ) {
-        for m in session.ground_marks() {
+    pub(crate) fn paint_ground_marks(&mut self, c: &mut Canvas, lib: &Library, view: &View<'_>) {
+        let land = view.land;
+        for m in view
+            .session
+            .into_iter()
+            .flat_map(BattleSession::ground_marks)
+        {
             let (x, y) = (i32::from(m.x), i32::from(m.y));
-            let (wx, wy) = land.world(x, y);
-            let sx = 556 + wx - cam.0;
+            let (sx, top) = view.on_canvas(land.world(x, y));
             // The anchor is the north vertex of the first cell. The SHP
             // already contains the offset for the rest of the foundation.
-            let sy = 480 + wy - cam.1 - crate::art::HALF_H as i32;
+            let sy = top - crate::art::HALF_H as i32;
             let pad = 60 * i32::from(m.width.max(m.height));
             if sx < -pad || sx >= 1112 + pad || sy < -pad || sy >= 960 + pad {
                 continue;
@@ -58,7 +54,7 @@ impl Art {
                     &cel.image,
                     sx + cel.dx,
                     sy + cel.dy,
-                    light.gain(land, x, y, Mode::Full),
+                    view.light.gain(land, x, y, Mode::Full),
                 );
             }
         }

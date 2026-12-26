@@ -40,7 +40,7 @@ pub use tilt::slope_change;
 
 use super::{
     Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, ShotContact, ShotEffect,
-    TARGETS_ALL, WeaponSpec, kind_stats, mul_millipercent, targets_match,
+    TARGETS_ALL, WeaponRef, kind_stats, mul_millipercent, targets_match,
 };
 
 /// Prepared once per type, mount and rank, independent of artwork.
@@ -55,7 +55,44 @@ pub struct CrashPayload {
     pub anim: [u8; 16],
 }
 
-type ShotPayload = (u8, Ballistics, i32, [i32; 11], u16, u8);
+/// What a weapon puts into one shot.
+pub(super) struct ShotPayload {
+    /// Weapon slot that profiles and presentation refer to.
+    slot: u8,
+    ballistics: Ballistics,
+    damage: i32,
+    verses: [i32; 11],
+    rof: u16,
+    targets: u8,
+}
+
+impl ShotPayload {
+    pub(super) fn new(slot: u8, ballistics: Ballistics, weapon: WeaponRef<'_>) -> Self {
+        Self {
+            slot,
+            ballistics,
+            damage: weapon.damage,
+            verses: *weapon.verses,
+            rof: weapon.rof,
+            targets: weapon.targets,
+        }
+    }
+}
+
+/// One shot that leaves its weapon in this step.
+struct Launch {
+    /// Row in the shot buffer.
+    index: usize,
+    /// Row that the shot keeps after refused shots have been removed.
+    output: usize,
+    /// Unit that releases the shot. It is the carrier when a passenger fires.
+    shooter: usize,
+    target: Option<usize>,
+    /// Cell that the shot is aimed at, with or without a target.
+    cell: (i32, i32),
+    /// Cargo row of the firing passenger.
+    rider: Option<usize>,
+}
 
 /// Visit the centre first, then the newly exposed rows of each spread
 /// ring. Only the first north row runs from east to west. Derive this key
@@ -878,10 +915,18 @@ impl Battle {
         let Some(payload) = self.shot_payload(ai, ti, cell) else {
             return false;
         };
-        if self.agents[ai].area_slot == Some(payload.0) {
+        if self.agents[ai].area_slot == Some(payload.slot) {
             return self.enqueue_area(index, output, ai);
         }
-        self.launch_payload(index, output, ai, ti, cell, payload, None)
+        let launch = Launch {
+            index,
+            output,
+            shooter: ai,
+            target: ti,
+            cell,
+            rider: None,
+        };
+        self.launch_payload(launch, payload)
     }
 
     /// Area fire targets the firer's own cell. It has no contact to track,
@@ -907,15 +952,16 @@ impl Battle {
         self.shot_buf[index].y = cell.1;
         self.shot_buf[index].tx = cell.0;
         self.shot_buf[index].ty = cell.1;
-        let payload = (
-            slot,
-            agent.ballistics[slot as usize],
-            weapon.damage,
-            *weapon.verses,
-            weapon.rof,
-            weapon.targets,
-        );
-        self.launch_payload(index, output, ai, None, cell, payload, None)
+        let payload = ShotPayload::new(slot, agent.ballistics[slot as usize], weapon);
+        let launch = Launch {
+            index,
+            output,
+            shooter: ai,
+            target: None,
+            cell,
+            rider: None,
+        };
+        self.launch_payload(launch, payload)
     }
 
     /// A passenger fires from its carrier's position. The weapon, cooldown,
@@ -926,41 +972,42 @@ impl Battle {
         target: usize,
         rider: usize,
         id: u32,
-        slot: u8,
-        weapon: WeaponSpec,
-        gun: Ballistics,
-        multiplier: u16,
+        payload: ShotPayload,
     ) {
         let victim = self.units[target];
-        let damage = mul_millipercent(weapon.damage, i32::from(multiplier));
-        let payload = (slot, gun, damage, weapon.verses, weapon.rof, weapon.targets);
         let index = self.shot_buf.len();
         self.collect_shot(carrier, victim.id, victim.x, victim.y);
         self.shot_buf[index].from = id;
-        if !self.launch_payload(
+        let launch = Launch {
             index,
-            index,
-            carrier,
-            Some(target),
-            (victim.x, victim.y),
-            payload,
-            Some(rider),
-        ) {
+            output: index,
+            shooter: carrier,
+            target: Some(target),
+            cell: (victim.x, victim.y),
+            rider: Some(rider),
+        };
+        if !self.launch_payload(launch, payload) {
             self.shot_buf.pop();
         }
     }
 
-    fn launch_payload(
-        &mut self,
-        index: usize,
-        output: usize,
-        ai: usize,
-        ti: Option<usize>,
-        cell: (i32, i32),
-        payload: ShotPayload,
-        rider: Option<usize>,
-    ) -> bool {
-        let (slot, mut ballistics, mut damage, verses, rof, targets) = payload;
+    fn launch_payload(&mut self, launch: Launch, payload: ShotPayload) -> bool {
+        let Launch {
+            index,
+            output,
+            shooter: ai,
+            target: ti,
+            cell,
+            rider,
+        } = launch;
+        let ShotPayload {
+            slot,
+            mut ballistics,
+            mut damage,
+            verses,
+            rof,
+            targets,
+        } = payload;
         let boarding = ballistics.limbo_launch
             && rider.is_none()
             && self.warhead_effects(self.units[ai].id, slot).parasite
@@ -1009,7 +1056,7 @@ impl Battle {
             || self.veteran_damage_at(ai),
             |(r, _)| {
                 r.effective_rate(
-                    super::AbilityBits::FIREPOWER,
+                    super::ability_bits::FIREPOWER,
                     &self.abilities.globals.veteran,
                 )
             },
@@ -1166,13 +1213,13 @@ impl Battle {
         };
         let mut flight_aim_x = aim_x;
         let mut flight_aim_y = aim_y;
-        if impact.subject_to_walls {
-            if let Some((wx, wy)) = self.first_wall_on_path(from_x, from_y, aim_x, aim_y) {
-                flight_aim_x = wx;
-                flight_aim_y = wy;
-                scattered = None;
-                collision = ImpactCollision::Wall;
-            }
+        if impact.subject_to_walls
+            && let Some((wx, wy)) = self.first_wall_on_path(from_x, from_y, aim_x, aim_y)
+        {
+            flight_aim_x = wx;
+            flight_aim_y = wy;
+            scattered = None;
+            collision = ImpactCollision::Wall;
         }
 
         let mut effect = effect;
@@ -1324,16 +1371,8 @@ impl Battle {
                 target[2] = self.missile_target(ti, flight_aim_x, flight_aim_y)[2];
             }
             self.shot_buf[index].effect.projectile_position = Some(origin);
-            self.launch_rocket(
-                from_id,
-                usize::from(rail - 1),
-                kind,
-                ballistics,
-                origin,
-                target,
-                hull_yaw32,
-                floor,
-            )
+            self.fire_rail(from_id, usize::from(rail - 1), kind);
+            self.launch_rocket(kind, ballistics, origin, target, hull_yaw32, floor)
         } else {
             0
         };
@@ -1638,7 +1677,7 @@ impl Battle {
             let (row, _) = self.transport.rider_combat(i);
             let delay = row
                 .veteran
-                .multiplier(super::AbilityBits::ROF, &self.abilities.globals.veteran)
+                .multiplier(super::ability_bits::ROF, &self.abilities.globals.veteran)
                 .apply_u16(base);
             self.status_weapon_delay(id, delay)
         } else {
@@ -1833,25 +1872,18 @@ impl Battle {
                 // position. Profiles and presentation still use the source
                 // weapon slot, even if the shooter packs up before impact.
                 let source = self.stance_weapon_source(ai, slot);
-                Some((
-                    source,
-                    ballistics,
-                    weapon.damage,
-                    *weapon.verses,
-                    weapon.rof,
-                    weapon.targets,
-                ))
+                Some(ShotPayload::new(source, ballistics, weapon))
             }
             None => {
                 let stats = kind_stats(self.units[ai].kind);
-                Some((
-                    0,
-                    self.agents[ai].ballistics[0],
-                    stats.damage,
-                    [1000; 11],
-                    stats.cooldown,
-                    TARGETS_ALL,
-                ))
+                Some(ShotPayload {
+                    slot: 0,
+                    ballistics: self.agents[ai].ballistics[0],
+                    damage: stats.damage,
+                    verses: [1000; 11],
+                    rof: stats.cooldown,
+                    targets: TARGETS_ALL,
+                })
             }
         }
     }
@@ -1859,10 +1891,10 @@ impl Battle {
     /// Sample once while the attacker and the target are still indexed.
     fn fire_bearings(&self, ai: usize, cell: (i32, i32)) -> (u16, u16) {
         let agent = &self.agents[ai];
-        if agent.mobility == MOBILITY_FLY {
-            if let Some(yaw) = self.airfield.yaw(self.units[ai].id) {
-                return (yaw, yaw);
-            }
+        if agent.mobility == MOBILITY_FLY
+            && let Some(yaw) = self.airfield.yaw(self.units[ai].id)
+        {
+            return (yaw, yaw);
         }
         if let Some(turret) = agent.turret {
             let hull = agent.body.map_or(turret.body_yaw32, |body| body.yaw32);
@@ -2075,24 +2107,18 @@ impl Battle {
         // Consuming warheads skip HP splash and terrain (baseline detonateNormally=false).
         let mut detonate_normally = true;
         let mut delay_kill_primary = false;
-        if flight.collision != ImpactCollision::Wall {
-            if let Some((primary_id, _)) =
+        if flight.collision != ImpactCollision::Wall
+            && let Some((primary_id, _)) =
                 self.direct_victim(&flight, impact_x, impact_y, homing_alive)
-            {
-                if let (Some(ai), Some(ti)) =
-                    (self.index_of(flight.from_id), self.index_of(primary_id))
-                {
-                    if self.units[ai].hp > 0 && self.units[ti].hp > 0 {
-                        if effects.any() {
-                            let hit =
-                                self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
-                            detonate_normally = hit.detonate_normally;
-                            delay_kill_primary = effects.causes_delay_kill
-                                && self.units[ti].kind == super::KIND_BASE;
-                        }
-                    }
-                }
-            }
+            && let (Some(ai), Some(ti)) = (self.index_of(flight.from_id), self.index_of(primary_id))
+            && self.units[ai].hp > 0
+            && self.units[ti].hp > 0
+            && effects.any()
+        {
+            let hit = self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
+            detonate_normally = hit.detonate_normally;
+            delay_kill_primary =
+                effects.causes_delay_kill && self.units[ti].kind == super::KIND_BASE;
         }
 
         if !detonate_normally {
@@ -2517,10 +2543,11 @@ impl Battle {
         }
         match flight.style {
             2 => {
-                if let Some(ti) = self.index_of(flight.to_id) {
-                    if self.units[ti].hp > 0 && !self.units[ti].in_parasite_limbo() {
-                        return (self.units[ti].x, self.units[ti].y, true);
-                    }
+                if let Some(ti) = self.index_of(flight.to_id)
+                    && self.units[ti].hp > 0
+                    && !self.units[ti].in_parasite_limbo()
+                {
+                    return (self.units[ti].x, self.units[ti].y, true);
                 }
                 (flight.aim_x, flight.aim_y, false)
             }
@@ -2889,9 +2916,7 @@ impl Battle {
     /// First living wall cell on the inclusive line from `(fx,fy)` toward `(tx,ty)`.
     /// Skips the firer's own cell. Returns `None` when the path is clear.
     fn first_wall_on_path(&self, fx: i32, fy: i32, tx: i32, ty: i32) -> Option<(i32, i32)> {
-        let Some(grid) = self.terrain_grid() else {
-            return None;
-        };
+        let grid = self.terrain_grid()?;
         let steps = (tx - fx).unsigned_abs().max((ty - fy).unsigned_abs());
         if steps == 0 {
             return None;
@@ -2901,10 +2926,11 @@ impl Battle {
         while i <= steps_i {
             let x = fx + ((tx - fx).saturating_mul(i)) / steps_i;
             let y = fy + ((ty - fy).saturating_mul(i)) / steps_i;
-            if let Some(cell) = grid.get(x, y) {
-                if cell.wall && cell.wall_hp > 0 {
-                    return Some((x, y));
-                }
+            if let Some(cell) = grid.get(x, y)
+                && cell.wall
+                && cell.wall_hp > 0
+            {
+                return Some((x, y));
             }
             i = i.saturating_add(1);
         }
@@ -3354,7 +3380,8 @@ fn isqrt_u64(n: u64) -> u64 {
 mod tests {
     use super::super::{
         CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
-        SIDE_PLAYER, TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec, default_hp,
+        SIDE_PLAYER, StatusBind, TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec,
+        WeaponSpec, default_hp,
     };
     use super::*;
     use alloc::vec;
@@ -6932,7 +6959,13 @@ mod tests {
             for id in 2..=5 {
                 b.configure(id, unarmed());
             }
-            b.configure_status(4, 1, true, false, true, true, false, true, false);
+            b.configure_status(
+                4,
+                StatusBind {
+                    immune_psionics: true,
+                    ..Default::default()
+                },
+            );
             b.configure_warhead(
                 1,
                 0,
@@ -7042,7 +7075,13 @@ mod tests {
                 }
             ));
         }
-        assert!(b.configure_status(4, 1, true, false, true, true, false, true, false));
+        assert!(b.configure_status(
+            4,
+            StatusBind {
+                immune_psionics: true,
+                ..Default::default()
+            }
+        ));
         assert!(b.configure_warhead(
             1,
             0,
@@ -7152,7 +7191,15 @@ mod tests {
             ],
             open_map(6, 3),
         );
-        b.configure_status(2, 1, false, true, false, true, false, false, false);
+        b.configure_status(
+            2,
+            StatusBind {
+                parasiteable: false,
+                drainable: true,
+                warpable: false,
+                ..Default::default()
+            },
+        );
         b.configure_drain_target(2, false, true);
         let initial = b.credits();
         assert!(b.drain_attach(1, 2, 2));
@@ -7350,8 +7397,16 @@ mod tests {
         );
         assert!(b.configure(1, gunner(25, 8)));
         assert!(b.configure_drain_weapon(1, true, false));
-        // size, parasiteable, drainable, warpable, bombable, organic, immune_psionics, immune_poison
-        assert!(b.configure_status(2, 1, false, true, false, false, false, false, false));
+        assert!(b.configure_status(
+            2,
+            StatusBind {
+                parasiteable: false,
+                drainable: true,
+                warpable: false,
+                bombable: false,
+                ..Default::default()
+            }
+        ));
         let ei = ai(&b, 2);
         let hp_before = b.units[ei].hp;
         b.shot_buf.push(Shot {
@@ -7795,7 +7850,7 @@ mod tests {
             0,
             ImpactProfile {
                 rad_level: 50,
-                rad_radius_256: 1 * 256,
+                rad_radius_256: 256,
                 ..ImpactProfile::default()
             },
         ));

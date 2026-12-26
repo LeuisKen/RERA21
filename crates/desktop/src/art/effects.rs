@@ -22,7 +22,8 @@ use super::{
 use crate::audio::AnimationKey;
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
-use crate::lighting::FrameLight;
+use crate::motion::Pose;
+use crate::scene::View;
 use crate::terrain::Terrain;
 use rera21_assets::{ini::Ini, pal::Palette, shp::Shp};
 use rera21_match::battle::{
@@ -98,6 +99,15 @@ impl Clip {
             Some((step % n) as usize)
         } else {
             (step < n).then_some(step as usize)
+        }
+    }
+
+    /// Brightness on the ground of `cell`. Some clips always keep full light.
+    fn gain(&self, view: &View<'_>, cell: (i32, i32, u8)) -> u32 {
+        if self.full_light {
+            4096
+        } else {
+            view.light.animation_gain(cell)
         }
     }
 
@@ -253,16 +263,8 @@ impl Playing {
         })
     }
 
-    fn paint(
-        &self,
-        c: &mut Canvas,
-        drawn: &mut Option<Vec<Drawn>>,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) -> bool {
-        let Some(age) = self.age(now) else {
+    fn paint(&self, c: &mut Canvas, drawn: &mut Option<Vec<Drawn>>, view: &View<'_>) -> bool {
+        let Some(age) = self.age(view.tick) else {
             return true;
         };
         let Some(frame) = self.frame(age) else {
@@ -273,7 +275,7 @@ impl Playing {
             Some([x, y, z]) => {
                 crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z))
             }
-            None => land.world_lifted(e.x, e.y, e.deck),
+            None => view.land.world_lifted(e.x, e.y, e.deck),
         };
         use rera21_match::battle::PowerPhase;
         let (dx, dy) = if let CombatVisualKind::Power(phase) = e.kind {
@@ -294,15 +296,9 @@ impl Playing {
         } else {
             center(e.footprint.0, e.footprint.1)
         };
-        paint_at(
-            c,
-            drawn,
-            &self.clip,
-            e.target,
-            frame,
-            (556 + wx - cam.0 + dx, 480 + wy - cam.1 + dy),
-            Some((light, (e.x, e.y, land.z_at(e.x, e.y)))),
-        );
+        let at = view.on_canvas((wx + dx, wy + dy));
+        let lit = Some((view, view.ground(e.x, e.y)));
+        paint_at(c, drawn, &self.clip, e.target, frame, at, lit);
         true
     }
 
@@ -312,19 +308,17 @@ impl Playing {
         c: &mut Canvas,
         drawn: &mut Option<Vec<Drawn>>,
         [x, y, z]: [i32; 3],
-        cam: (i32, i32),
-        now: u32,
-        (light, land): (FrameLight<'_>, &Terrain),
-        (walls, scroll): (&crate::canvas::depth::Walls, i32),
+        view: &View<'_>,
+        walls: &crate::canvas::depth::Walls,
     ) -> bool {
-        let Some(age) = self.age(now) else {
+        let Some(age) = self.age(view.tick) else {
             return true;
         };
         let Some(frame) = self.frame(age) else {
             return false;
         };
-        let (wx, wy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
-        let at = (556 + wx - cam.0, 480 + wy - cam.1);
+        let world = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
+        let at = view.on_canvas(world);
         let e = self.event;
         paint_frame(
             drawn,
@@ -334,14 +328,10 @@ impl Playing {
             at,
             |image, left, top| {
                 let mut shown = std::borrow::Cow::Borrowed(image);
-                walls.clip_from(&mut shown, (left, top), at.1, scroll, || {
+                walls.clip_from(&mut shown, (left, top), at.1, || {
                     crate::motion::height_pixels(f64::from(z))
                 });
-                let gain = if self.clip.full_light {
-                    4096
-                } else {
-                    light.animation_gain((e.x, e.y, land.z_at(e.x, e.y)))
-                };
+                let gain = self.clip.gain(view, view.ground(e.x, e.y));
                 c.blit_animation(&shown, left, top, gain);
             },
         );
@@ -375,13 +365,11 @@ fn paint_at(
     clip: &Rc<Clip>,
     id: u32,
     frame: usize,
-    (x, y): (i32, i32),
-    surface: Option<(FrameLight<'_>, (i32, i32, u8))>,
+    at: (i32, i32),
+    surface: Option<(&View<'_>, (i32, i32, u8))>,
 ) {
-    paint_frame(drawn, clip, id, frame, (x, y), |image, left, top| {
-        let gain = surface
-            .filter(|_| !clip.full_light)
-            .map_or(4096, |(light, cell)| light.animation_gain(cell));
+    paint_frame(drawn, clip, id, frame, at, |image, left, top| {
+        let gain = surface.map_or(4096, |(view, cell)| clip.gain(view, cell));
         canvas.blit_animation(image, left, top, gain);
     });
 }
@@ -398,12 +386,11 @@ fn paint_frame(
         return;
     };
     // Skip cold offscreen frames before allocating palettes or decoding pixels.
-    if slot.get().is_none() {
-        if let Some(&[l, t, r, b]) = clip.bounds.get(frame) {
-            if x + l >= 1112 || y + t >= 960 || x + r <= 0 || y + b <= 0 {
-                return;
-            }
-        }
+    if slot.get().is_none()
+        && let Some(&[l, t, r, b]) = clip.bounds.get(frame)
+        && (x + l >= 1112 || y + t >= 960 || x + r <= 0 || y + b <= 0)
+    {
+        return;
     }
     let Some(cel) = slot.get_or_init(|| clip.decode(frame)) else {
         return;
@@ -541,10 +528,20 @@ fn source_frame(step: usize, release: Option<usize>, start: usize, end: usize) -
     current + (step - held)
 }
 
-fn charge_frame(tick: u32, duration: u32, left: u32, rate: u32) -> usize {
-    let stage = duration.saturating_sub(left) / (duration / 6).max(1);
-    let phase = (tick / rate.max(1)) & 1;
-    (stage.min(5) * 2 + phase) as usize
+/// Time until a planted charge goes off, and the time it had at first.
+#[derive(Clone, Copy)]
+pub(crate) struct Fuse {
+    pub left: u32,
+    pub duration: u32,
+}
+
+impl Fuse {
+    /// Six pictures count down, and each has a second one to flicker with.
+    fn frame(self, tick: u32, rate: u32) -> usize {
+        let stage = self.duration.saturating_sub(self.left) / (self.duration / 6).max(1);
+        let phase = (tick / rate.max(1)) & 1;
+        (stage.min(5) * 2 + phase) as usize
+    }
 }
 
 pub(crate) fn death_name(rules: &Ini, code: u8) -> Option<&str> {
@@ -723,25 +720,16 @@ impl Art {
         c: &mut Canvas,
         index: usize,
         at: (i32, i32),
-        land: &Terrain,
-        now: u32,
-        light: FrameLight<'_>,
+        view: &View<'_>,
     ) {
         let fx = &mut self.effects;
         let p = &fx.infantry_bodies[index];
-        let Some(frame) = p.age(now).and_then(|age| p.frame(age)) else {
+        let Some(frame) = p.age(view.tick).and_then(|age| p.frame(age)) else {
             return;
         };
         let e = p.event;
-        paint_at(
-            c,
-            &mut fx.drawn,
-            &p.clip,
-            e.target,
-            frame,
-            at,
-            Some((light, (e.x, e.y, land.z_at(e.x, e.y)))),
-        );
+        let lit = Some((view, view.ground(e.x, e.y)));
+        paint_at(c, &mut fx.drawn, &p.clip, e.target, frame, at, lit);
     }
 
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
@@ -767,14 +755,14 @@ impl Art {
         &mut self,
         c: &mut Canvas,
         lib: &Library,
-        host: u32,
-        facing: u8,
-        at: (i32, i32),
+        view: &View<'_>,
+        host: &UnitDto,
+        pose: &Pose,
         grip: rera21_match::battle::GrapplePose,
-        house: Option<u32>,
-        light: FrameLight<'_>,
-        cell: (i32, i32, u8),
     ) {
+        let house = view
+            .session
+            .and_then(|s| s.campaign_unit_house(grip.attacker));
         let team = self.owner_for_slot(grip.side, house).paint(self).0;
         let clip = self.effects.grips.entry(team).or_insert_with(|| {
             let palette = self.house_palettes.get(team)?.clone();
@@ -786,16 +774,20 @@ impl Art {
             Some(Rc::new(clip))
         });
         let Some(clip) = clip else { return };
+        let facing = view
+            .session
+            .and_then(|s| s.render_body_yaw32(host.id))
+            .map_or(pose.facing, crate::motion::map_facing_from_yaw32);
         let frame =
             (usize::from(grip.bank) * 8 + usize::from(facing % 8)) * 10 + usize::from(grip.stage);
         paint_at(
             c,
             &mut self.effects.drawn,
             clip,
-            host,
+            host.id,
             frame,
-            at,
-            Some((light, cell)),
+            (pose.x, pose.y),
+            Some((view, view.ground(host.x, host.y))),
         );
     }
 
@@ -851,8 +843,9 @@ impl Art {
             WarheadIntro => return self.clip(lib, "NUKEBALL"),
             Warhead => {
                 let wh = self.rules.get("SpecialWeapons", "NukeWarhead")?.trim();
-                let name = self.rules.get(wh, "AnimList")?.split(',').next()?.trim();
-                return self.clip(lib, &name.to_owned());
+                let list = self.rules.get(wh, "AnimList")?;
+                let name = list.split(',').next()?.trim().to_owned();
+                return self.clip(lib, &name);
             }
             IonBlast(_) => ("IonBlast", 0),
             Mutate => return None,
@@ -864,7 +857,8 @@ impl Art {
         if let Some(clip) = self.effects.clips.get(name) {
             return clip.clone();
         }
-        self.clip(lib, &name.to_owned())
+        let name = name.to_owned();
+        self.clip(lib, &name)
     }
 
     fn clip_palette(&self, lib: &Library, key: &str) -> Option<Palette> {
@@ -956,7 +950,8 @@ impl Art {
         if let Some(cached) = self.effects.clips.get(name) {
             return cached.clone();
         }
-        self.clip(lib, &name.to_owned())
+        let name = name.to_owned();
+        self.clip(lib, &name)
     }
 
     /// Releasing a held animation plays the frames following LoopEnd.
@@ -1052,8 +1047,12 @@ impl Art {
             CombatVisualKind::Power(phase) => self.power_clip(lib, phase),
             // Self-warp and sphere relocation use the same configured ring
             // at both endpoints. Audio distinguishes arrival from departure.
-            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => self.chrono_clip(lib, "WarpOut"),
+            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => {
+                self.chrono_clip(lib, "WarpOut")
+            }
             CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
+            // These events have no animation here. The water pass draws the hull
+            // of a sinking ship.
             CombatVisualKind::ReactorTransfer { .. }
             | CombatVisualKind::TurretMotion { .. }
             | CombatVisualKind::ControlTaken { .. }
@@ -1063,7 +1062,6 @@ impl Art {
             | CombatVisualKind::Crushed
             | CombatVisualKind::ChargeAttached
             | CombatVisualKind::Restored
-            // The retained hull is drawn in the water pass.
             | CombatVisualKind::ShipSinking
             | CombatVisualKind::CrashStarted
             | CombatVisualKind::CrashImpact
@@ -1071,8 +1069,14 @@ impl Art {
             | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
             CombatVisualKind::WreckSmoke(_) => self.clip(lib, "SGRYSMK1"),
-            CombatVisualKind::ChronoBlast { destination } =>
-                self.chrono_clip(lib, if destination { "ChronoBlastDest" } else { "ChronoBlast" }),
+            CombatVisualKind::ChronoBlast { destination } => self.chrono_clip(
+                lib,
+                if destination {
+                    "ChronoBlastDest"
+                } else {
+                    "ChronoBlast"
+                },
+            ),
             CombatVisualKind::AirborneInfantryDeath(fall) => {
                 if let Some(land) = land {
                     self.note_air_loss_blast(lib, event, land, fall);
@@ -1082,20 +1086,31 @@ impl Art {
                 }
                 return;
             }
-            CombatVisualKind::BridgeBlast | CombatVisualKind::CratePickup(_) => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::BridgeBlast | CombatVisualKind::CratePickup(_) => {
+                tid.and_then(|name| self.clip(lib, name))
+            }
             CombatVisualKind::ImpactDebris if tid.is_none() => {
-                if let Some(loss) = loss { self.note_metallic(lib, event, loss); }
+                if let Some(loss) = loss {
+                    self.note_metallic(lib, event, loss);
+                }
                 return;
             }
-            CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
-            | CombatVisualKind::ImpactDebris | CombatVisualKind::VehicleDeath
-            | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
-                self.combat_loss_prepared(lib, event, id, plan)
-            }),
+            CombatVisualKind::AirLoss { .. }
+            | CombatVisualKind::WreckImpact { .. }
+            | CombatVisualKind::ImpactDebris
+            | CombatVisualKind::VehicleDeath
+            | CombatVisualKind::BuildingDeath => tid
+                .zip(loss)
+                .and_then(|(id, plan)| self.combat_loss_prepared(lib, event, id, plan)),
             CombatVisualKind::InfantryMutation { owner, .. } => self.mutation_clip(lib, owner),
-            CombatVisualKind::InfantryDeath { code: code @ (1 | 2), .. } => {
-                let wet = event.deck == 0 && land.is_some_and(|l|
-                    l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER);
+            CombatVisualKind::InfantryDeath {
+                code: code @ (1 | 2),
+                ..
+            } => {
+                let wet = event.deck == 0
+                    && land.is_some_and(|l| {
+                        l.surface(event.x, event.y) == crate::terrain::SURFACE_WATER
+                    });
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code, wet))
             }
             CombatVisualKind::InfantryDeath { code, .. }
@@ -1210,53 +1225,29 @@ impl Art {
         }
     }
 
-    pub(crate) fn paint_ground_effects(
-        &mut self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) {
+    pub(crate) fn paint_ground_effects(&mut self, c: &mut Canvas, view: &View<'_>) {
         let fx = &mut self.effects;
-        fx.ground
-            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+        fx.ground.retain(|p| p.paint(c, &mut fx.drawn, view));
         if let Some(twinkles) = &fx.ore_twinkles {
-            let Some(frame) = twinkles.clip.index(now, false) else {
+            let Some(frame) = twinkles.clip.index(view.tick, false) else {
                 fx.ore_twinkles = None;
                 return;
             };
             for &(x, y) in &twinkles.cells {
-                let (wx, wy) = land.world_lifted(x, y, 0);
-                paint_at(
-                    c,
-                    &mut fx.drawn,
-                    &twinkles.clip,
-                    0,
-                    frame,
-                    (556 + wx - cam.0, 480 + wy - cam.1),
-                    Some((light, (x, y, land.z_at(x, y)))),
-                );
+                let at = view.on_canvas(view.land.world_lifted(x, y, 0));
+                let lit = Some((view, view.ground(x, y)));
+                paint_at(c, &mut fx.drawn, &twinkles.clip, 0, frame, at, lit);
             }
         }
     }
 
-    pub(crate) fn paint_combat(
-        &mut self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) {
-        self.paint_ground_contacts(c, land, cam, now, light);
+    pub(crate) fn paint_combat(&mut self, c: &mut Canvas, view: &View<'_>) {
+        self.paint_ground_contacts(c, view);
         let fx = &mut self.effects;
         fx.falling
-            .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now, light));
-        fx.runners
-            .retain(|r| r.paint(c, &mut fx.drawn, land, cam, now, light));
-        fx.active
-            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+            .retain_mut(|loss| loss.paint(c, &mut fx.drawn, view));
+        fx.runners.retain(|r| r.paint(c, &mut fx.drawn, view));
+        fx.active.retain(|p| p.paint(c, &mut fx.drawn, view));
     }
 
     /// The body of a hovering unit falls level unless its type allows it to tilt.
@@ -1267,42 +1258,22 @@ impl Art {
     pub(crate) fn paint_behind_wrecks(
         &mut self,
         c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
+        view: &View<'_>,
         walls: &crate::canvas::depth::Walls,
-        scroll: i32,
     ) {
         let fx = &mut self.effects;
         fx.behind_wrecks.retain(|p| {
             if let CombatVisualKind::WreckSmoke(position) = p.event.kind {
-                p.paint_smoke(
-                    c,
-                    &mut fx.drawn,
-                    position,
-                    cam,
-                    now,
-                    (light, land),
-                    (walls, scroll),
-                )
+                p.paint_smoke(c, &mut fx.drawn, position, view, walls)
             } else {
-                p.paint(c, &mut fx.drawn, land, cam, now, light)
+                p.paint(c, &mut fx.drawn, view)
             }
         });
     }
 
-    pub(crate) fn paint_top_effects(
-        &mut self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
-    ) {
+    pub(crate) fn paint_top_effects(&mut self, c: &mut Canvas, view: &View<'_>) {
         let fx = &mut self.effects;
-        fx.top
-            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+        fx.top.retain(|p| p.paint(c, &mut fx.drawn, view));
     }
 
     pub(crate) fn control_flash(&mut self) -> u32 {
@@ -1361,10 +1332,8 @@ impl Art {
         lib: &Library,
         id: u32,
         tick: u32,
-        duration: u32,
-        left: u32,
+        fuse: Fuse,
         pos: (i32, i32),
-        building: bool,
     ) {
         if self.effects.bomb.is_none() {
             self.effects.flicker = self
@@ -1376,11 +1345,8 @@ impl Art {
         }
         let fx = &mut self.effects;
         if let Some(Some(clip)) = &fx.bomb {
-            let frame = charge_frame(tick, duration, left, fx.flicker).min(clip.frames.len() - 1);
-            // A structure carries its status at the north corner of the
-            // anchor cell. Foundation size only affects its targeting point.
-            let y = if building { pos.1 - 15 } else { pos.1 };
-            paint(c, &mut fx.drawn, clip, id, frame, pos.0, y);
+            let frame = fuse.frame(tick, fx.flicker).min(clip.frames.len() - 1);
+            paint(c, &mut fx.drawn, clip, id, frame, pos.0, pos.1);
         }
     }
 
@@ -1568,11 +1534,12 @@ mod tests {
 
     #[test]
     fn clock_uses_six_pairs_and_global_flicker() {
-        assert_eq!(charge_frame(0, 450, 450, 8), 0);
-        assert_eq!(charge_frame(8, 450, 376, 8), 1);
-        assert_eq!(charge_frame(16, 450, 375, 8), 2);
-        assert_eq!(charge_frame(440, 450, 1, 8), 11);
-        assert_eq!(charge_frame(0, 1, 1, 0), 0);
+        let frame = |tick, duration, left, rate| Fuse { left, duration }.frame(tick, rate);
+        assert_eq!(frame(0, 450, 450, 8), 0);
+        assert_eq!(frame(8, 450, 376, 8), 1);
+        assert_eq!(frame(16, 450, 375, 8), 2);
+        assert_eq!(frame(440, 450, 1, 8), 11);
+        assert_eq!(frame(0, 1, 1, 0), 0);
     }
 
     #[test]

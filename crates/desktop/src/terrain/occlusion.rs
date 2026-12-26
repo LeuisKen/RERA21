@@ -93,12 +93,11 @@ impl Surface {
         for (band, maxima) in self
             .rows
             .chunks(STRIDE * SIDE)
-            .zip(self.maxima.chunks_exact_mut(COLS))
+            .zip(self.maxima.as_chunks_mut::<COLS>().0)
         {
             maxima.fill(EMPTY);
-            for line in band.chunks_exact(STRIDE) {
-                let full = line.chunks_exact(SIDE);
-                let tail = full.remainder();
+            for line in band.as_chunks::<STRIDE>().0 {
+                let (full, tail) = line.as_chunks::<SIDE>();
                 for (top, samples) in maxima.iter_mut().zip(full) {
                     *top = (*top).max(samples.iter().copied().max().unwrap());
                 }
@@ -417,13 +416,13 @@ mod tests {
         let mut moving = apron;
         moving.model_bottom = Some(3);
         let mut low = Cow::Borrowed(&moving);
-        walls.clip(&mut low, (125, 32), 32, 0, || 0);
+        walls.clip(&mut low, (125, 32), 32, || 0);
         assert_eq!(
             [low.pixels[3], low.pixels[15], low.pixels[23]],
             [0, 255, 255]
         );
         let mut high = Cow::Borrowed(&moving);
-        walls.clip(&mut high, (125, 32), 32, 0, || 15);
+        walls.clip(&mut high, (125, 32), 32, || 15);
         assert!(matches!(high, Cow::Borrowed(_)));
     }
 

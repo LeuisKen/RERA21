@@ -27,10 +27,10 @@ pub(crate) fn place_spec(state: &BattleResponse, type_id: &str) -> PlaceSpec {
         catalog, current, ..
     } = state
     {
-        if let Some(cur) = current.as_deref() {
-            if cur.type_id.eq_ignore_ascii_case(want) {
-                return place_spec_from(cur.w, cur.h, cur.water_bound, cur.adjacent);
-            }
+        if let Some(cur) = current.as_deref()
+            && cur.type_id.eq_ignore_ascii_case(want)
+        {
+            return place_spec_from(cur.w, cur.h, cur.water_bound, cur.adjacent);
         }
         if let Some(card) = catalog
             .iter()

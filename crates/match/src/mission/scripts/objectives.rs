@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::{Battle, KIND_BASE, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER};
 
+use super::Action;
+
 const ACT_ATTACK_WAYPOINT: u32 = 1;
 const ACT_FOLLOW_FRIENDLIES: u32 = 10;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
@@ -37,14 +39,11 @@ pub(super) fn choose(
     battle: &Battle,
     side: u8,
     members: &[u32],
-    kind: u32,
-    param: i32,
+    action: Action,
     waypoints: &HashMap<u32, (i32, i32)>,
     ordinals: &HashMap<u32, usize>,
 ) -> Option<(u32, i32, i32)> {
-    choose_with_owners(
-        battle, side, members, kind, param, waypoints, ordinals, None,
-    )
+    choose_with_owners(battle, side, members, action, waypoints, ordinals, None)
 }
 
 /// Same as [`choose`], with optional house ownership for FollowFriendlies (10).
@@ -52,13 +51,13 @@ pub(super) fn choose_with_owners(
     battle: &Battle,
     side: u8,
     members: &[u32],
-    kind: u32,
-    param: i32,
+    action: Action,
     waypoints: &HashMap<u32, (i32, i32)>,
     ordinals: &HashMap<u32, usize>,
     owners: Option<&HashMap<u32, usize>>,
 ) -> Option<(u32, i32, i32)> {
-    match kind {
+    let param = action.param;
+    match action.kind {
         ACT_FOLLOW_FRIENDLIES => pick_follow_friendly(battle, side, members, owners),
         ACT_ATTACK_ENEMY_BUILDING | ACT_MOVE_TO_ENEMY_BUILDING => {
             pick_typed(battle, side, members, param, ordinals, Pool::Enemy)
@@ -103,13 +102,13 @@ fn pick_follow_friendly(
         if u.hp <= 0 || u.side != side {
             continue;
         }
-        if members.iter().any(|&m| m == u.id) {
+        if members.contains(&u.id) {
             continue;
         }
-        if let (Some(want), Some(map)) = (house, owners) {
-            if map.get(&u.id).copied() != Some(want) {
-                continue;
-            }
+        if let (Some(want), Some(map)) = (house, owners)
+            && map.get(&u.id).copied() != Some(want)
+        {
+            continue;
         }
         match best {
             None => best = Some((u.id, u.x, u.y)),
@@ -322,8 +321,10 @@ mod tests {
                 &b,
                 SIDE_ENEMY,
                 &[1],
-                ACT_ATTACK_ENEMY_BUILDING,
-                1,
+                Action {
+                    kind: ACT_ATTACK_ENEMY_BUILDING,
+                    param: 1
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -334,8 +335,10 @@ mod tests {
                 &b,
                 SIDE_ENEMY,
                 &[1],
-                ACT_MOVE_TO_ENEMY_BUILDING,
-                -1,
+                Action {
+                    kind: ACT_MOVE_TO_ENEMY_BUILDING,
+                    param: -1
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -346,8 +349,10 @@ mod tests {
                 &b,
                 SIDE_ENEMY,
                 &[1],
-                ACT_MOVE_TO_OWN_BUILDING,
-                -65_536,
+                Action {
+                    kind: ACT_MOVE_TO_OWN_BUILDING,
+                    param: -65_536
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -372,8 +377,10 @@ mod tests {
                 &b,
                 side,
                 &[member],
-                ACT_ATTACK_ENEMY_BUILDING,
-                param,
+                Action {
+                    kind: ACT_ATTACK_ENEMY_BUILDING,
+                    param,
+                },
                 &waypoints,
                 &ordinals,
             )
@@ -389,8 +396,10 @@ mod tests {
                 &b,
                 SIDE_ENEMY,
                 &[1],
-                ACT_GATHER_AT_ENEMY,
-                0,
+                Action {
+                    kind: ACT_GATHER_AT_ENEMY,
+                    param: 0
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -420,8 +429,10 @@ mod tests {
             &b,
             SIDE_ENEMY,
             &[1],
-            ACT_ATTACK_ENEMY_BUILDING,
-            (PREF_NEAREST * PREF_STRIDE) as i32,
+            Action {
+                kind: ACT_ATTACK_ENEMY_BUILDING,
+                param: (PREF_NEAREST * PREF_STRIDE) as i32,
+            },
             &waypoints,
             &ordinals,
         );
@@ -431,8 +442,10 @@ mod tests {
             &b,
             SIDE_ENEMY,
             &[1],
-            ACT_MOVE_TO_ENEMY_BUILDING,
-            (PREF_FARTHEST * PREF_STRIDE) as i32,
+            Action {
+                kind: ACT_MOVE_TO_ENEMY_BUILDING,
+                param: (PREF_FARTHEST * PREF_STRIDE) as i32,
+            },
             &waypoints,
             &ordinals,
         );
@@ -445,8 +458,10 @@ mod tests {
             &b,
             SIDE_ENEMY,
             &[1],
-            ACT_ATTACK_ENEMY_BUILDING,
-            (PREF_LEAST_THREAT * PREF_STRIDE) as i32,
+            Action {
+                kind: ACT_ATTACK_ENEMY_BUILDING,
+                param: (PREF_LEAST_THREAT * PREF_STRIDE) as i32,
+            },
             &waypoints,
             &ordinals,
         );
@@ -454,8 +469,10 @@ mod tests {
             &b,
             SIDE_ENEMY,
             &[1],
-            ACT_ATTACK_ENEMY_BUILDING,
-            (PREF_GREATEST_THREAT * PREF_STRIDE) as i32,
+            Action {
+                kind: ACT_ATTACK_ENEMY_BUILDING,
+                param: (PREF_GREATEST_THREAT * PREF_STRIDE) as i32,
+            },
             &waypoints,
             &ordinals,
         );
@@ -489,8 +506,10 @@ mod tests {
             &b,
             SIDE_PLAYER,
             &[1],
-            ACT_MOVE_TO_OWN_BUILDING,
-            (PREF_NEAREST * PREF_STRIDE + 7) as i32,
+            Action {
+                kind: ACT_MOVE_TO_OWN_BUILDING,
+                param: (PREF_NEAREST * PREF_STRIDE + 7) as i32,
+            },
             &waypoints,
             &ordinals,
         );
@@ -500,8 +519,10 @@ mod tests {
             &b,
             SIDE_PLAYER,
             &[1],
-            ACT_GATHER_AT_BASE,
-            0,
+            Action {
+                kind: ACT_GATHER_AT_BASE,
+                param: 0,
+            },
             &waypoints,
             &ordinals,
         );
@@ -511,8 +532,10 @@ mod tests {
             &b,
             SIDE_PLAYER,
             &[1],
-            ACT_GATHER_AT_ENEMY,
-            0,
+            Action {
+                kind: ACT_GATHER_AT_ENEMY,
+                param: 0,
+            },
             &waypoints,
             &ordinals,
         );
@@ -522,8 +545,10 @@ mod tests {
             &b,
             SIDE_PLAYER,
             &[1],
-            ACT_ATTACK_BUILDING_AT_WAYPOINT,
-            3,
+            Action {
+                kind: ACT_ATTACK_BUILDING_AT_WAYPOINT,
+                param: 3,
+            },
             &waypoints,
             &ordinals,
         );
@@ -533,8 +558,10 @@ mod tests {
                 &b,
                 SIDE_PLAYER,
                 &[1],
-                ACT_ATTACK_BUILDING_AT_WAYPOINT,
-                4,
+                Action {
+                    kind: ACT_ATTACK_BUILDING_AT_WAYPOINT,
+                    param: 4
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -545,8 +572,10 @@ mod tests {
                 &b,
                 SIDE_PLAYER,
                 &[1],
-                ACT_ATTACK_BUILDING_AT_WAYPOINT,
-                -2,
+                Action {
+                    kind: ACT_ATTACK_BUILDING_AT_WAYPOINT,
+                    param: -2
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -571,8 +600,10 @@ mod tests {
                 &b,
                 SIDE_PLAYER,
                 &[1, 2],
-                ACT_FOLLOW_FRIENDLIES,
-                0,
+                Action {
+                    kind: ACT_FOLLOW_FRIENDLIES,
+                    param: 0
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -589,8 +620,10 @@ mod tests {
                 &b,
                 SIDE_PLAYER,
                 &[1],
-                ACT_FOLLOW_FRIENDLIES,
-                0,
+                Action {
+                    kind: ACT_FOLLOW_FRIENDLIES,
+                    param: 0
+                },
                 &waypoints,
                 &ordinals,
                 Some(&owners)
@@ -603,8 +636,10 @@ mod tests {
                 &b,
                 SIDE_ALLY,
                 &[4],
-                ACT_FOLLOW_FRIENDLIES,
-                0,
+                Action {
+                    kind: ACT_FOLLOW_FRIENDLIES,
+                    param: 0
+                },
                 &waypoints,
                 &ordinals
             ),
@@ -622,13 +657,25 @@ mod tests {
         ]);
         let waypoints = HashMap::new();
         let ordinals = HashMap::new();
-        let scout = choose(&b, SIDE_PLAYER, &[1], ACT_SCOUT, 0, &waypoints, &ordinals);
+        let scout = choose(
+            &b,
+            SIDE_PLAYER,
+            &[1],
+            Action {
+                kind: ACT_SCOUT,
+                param: 0,
+            },
+            &waypoints,
+            &ordinals,
+        );
         let gather = choose(
             &b,
             SIDE_PLAYER,
             &[1],
-            ACT_GATHER_AT_ENEMY,
-            0,
+            Action {
+                kind: ACT_GATHER_AT_ENEMY,
+                param: 0,
+            },
             &waypoints,
             &ordinals,
         );
@@ -636,7 +683,17 @@ mod tests {
         assert_eq!(scout, gather);
         // Ally team has no enemy building pool.
         assert_eq!(
-            choose(&b, SIDE_ALLY, &[1], ACT_SCOUT, 0, &waypoints, &ordinals),
+            choose(
+                &b,
+                SIDE_ALLY,
+                &[1],
+                Action {
+                    kind: ACT_SCOUT,
+                    param: 0
+                },
+                &waypoints,
+                &ordinals
+            ),
             None
         );
     }

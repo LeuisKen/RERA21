@@ -129,18 +129,21 @@ fn placed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     c: &mut Canvas,
-    land: &Terrain,
-    state: &BattleResponse,
-    input: &Input,
-    cam: (i32, i32),
-    snap: &Snapshot<'_>,
     art: &mut Art,
+    scene: &Scene<'_>,
+    snap: &Snapshot<'_>,
     session: &BattleSession,
     frame: Frame<'_>,
 ) {
+    let &Scene {
+        land,
+        state,
+        input,
+        cam,
+        ..
+    } = scene;
     let own = |u: &UnitDto| u.kind == KIND_BASE && u.side == SIDE_PLAYER && u.hp > 0;
     let draw_existing = |c: &mut Canvas, unit: &UnitDto, rgb: [u8; 3], selected: bool| {
         let Some(ty) = unit.type_id.as_deref() else {

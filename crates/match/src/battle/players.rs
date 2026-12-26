@@ -4,7 +4,7 @@
 //! Wired through [`super::settlement::Settlement`] (path-included). Integrator may
 //! later promote `mod players;` in `battle.rs` and drop the path include.
 
-use rera21_sim::world::{AllianceTable, VisionParty, WorldRelations};
+use rera21_sim::world::{VisionParty, WorldRelations};
 
 /// Highest skirmish owner side (computer seat 160 → side 162).
 pub const SIDE_MAX: u8 = 162;
@@ -114,12 +114,6 @@ impl Default for RedistributePlan {
     }
 }
 
-impl RedistributePlan {
-    pub fn allies(&self) -> &[u8] {
-        &self.allies[..self.ally_len as usize]
-    }
-}
-
 /// Deterministic stalemate detector (grace → warn → force wipe).
 #[derive(Clone, Debug)]
 pub struct StalemateClock {
@@ -148,10 +142,12 @@ impl StalemateClock {
         }
     }
 
+    #[cfg(test)]
     pub fn is_stale(&self) -> bool {
         self.stale
     }
 
+    #[cfg(test)]
     pub fn countdown_ticks(&self) -> u32 {
         self.countdown
     }
@@ -364,36 +360,12 @@ impl Players {
         &self.order
     }
 
-    pub fn defeated(&self, side: u8) -> bool {
-        self.seat(side).defeated
-    }
-
-    pub fn is_combatant(&self, side: u8) -> bool {
-        self.seat(side).is_combatant()
-    }
-
     pub fn stalemate(&self) -> &StalemateClock {
         &self.stalemate
     }
 
     pub fn stalemate_mut(&mut self) -> &mut StalemateClock {
         &mut self.stalemate
-    }
-
-    pub fn relations(&self) -> &WorldRelations {
-        &self.relations
-    }
-
-    pub fn relations_mut(&mut self) -> &mut WorldRelations {
-        &mut self.relations
-    }
-
-    pub fn alliances(&self) -> &AllianceTable {
-        &self.relations.alliances
-    }
-
-    pub fn alliances_mut(&mut self) -> &mut AllianceTable {
-        &mut self.relations.alliances
     }
 
     pub fn set_credits(&mut self, side: u8, credits: u32) {
@@ -493,8 +465,7 @@ impl Players {
         // Highest score wins the units; credits split evenly.
         let mut best = plan.allies[0];
         let mut best_score = self.seat(best).score;
-        for i in 1..len as usize {
-            let side = plan.allies[i];
+        for &side in &plan.allies[1..usize::from(len)] {
             let score = self.seat(side).score;
             if score > best_score {
                 best = side;
@@ -634,56 +605,6 @@ impl Players {
         self.events.push(LifeEvent::Defeated { side, kind });
         true
     }
-
-    /// Whether any undefeated human still participates in a hostile pair.
-    pub fn human_hostility_remains(&self) -> bool {
-        self.relations
-            .alliances
-            .human_hostility_remains(|side| self.is_combatant(side))
-    }
-
-    /// Local solo end: player defeated, or no human hostility among undefeated seats.
-    pub fn should_end_match(&self, local_side: u8) -> bool {
-        if self.defeated(local_side) && !self.seat(local_side).observer {
-            return true;
-        }
-        if self.order.len() <= 1 {
-            return self.defeated(local_side);
-        }
-        !self.human_hostility_remains()
-            && self.order.iter().any(|&s| {
-                let seat = self.seat(s);
-                seat.present && seat.cpu == 0
-            })
-    }
-
-    /// Dialog result: 0 if local not defeated or an undefeated ally remains.
-    pub fn end_result(&self, local_side: u8) -> u8 {
-        if !self.defeated(local_side) {
-            return 0;
-        }
-        let mut buf = [0u8; SIDE_SLOTS];
-        let n = self.relations.alliances.allies_into(local_side, &mut buf);
-        for i in 0..n {
-            if !self.defeated(buf[i]) {
-                return 0;
-            }
-        }
-        // Also honour team-mates via seat.team without collapsing side/team identity.
-        let local_team = self.seat(local_side).team;
-        if local_team != 0 {
-            for &side in &self.order {
-                if side == local_side {
-                    continue;
-                }
-                let s = self.seat(side);
-                if s.team == local_team && !s.defeated {
-                    return 0;
-                }
-            }
-        }
-        1
-    }
 }
 
 fn slot(side: u8) -> Option<usize> {
@@ -711,7 +632,7 @@ mod tests {
         let p = seats(3);
         assert_eq!(p.seat(0).team, 3);
         assert_eq!(p.seat(4).team, 0);
-        assert!(p.is_combatant(0));
+        assert!(p.seat(0).is_combatant());
         assert!(p.seat(4).is_ai());
     }
 
@@ -727,7 +648,7 @@ mod tests {
         let mut p = seats(0);
         assert!(p.observe(1));
         assert!(p.seat(1).defeated && p.seat(1).observer && p.seat(1).resigned);
-        assert!(!p.is_combatant(1));
+        assert!(!p.seat(1).is_combatant());
 
         let mut p = seats(0);
         let (_, ok) = p.drop_player(0);
@@ -740,7 +661,7 @@ mod tests {
     #[test]
     fn redistribute_splits_credits_to_highest_score_ally() {
         let mut p = Players::from_seats(&[(0, 1, 0), (1, 1, 0), (4, 0, 2)], true, false);
-        assert!(p.alliances_mut().set_formed(0, 1, false, true));
+        assert!(p.relations.alliances.set_formed(0, 1, false, true));
         p.set_credits(0, 100);
         p.add_score(1, 50);
         let plan = p.plan_redistribute(0);

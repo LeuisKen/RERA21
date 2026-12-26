@@ -369,17 +369,17 @@ impl Presenter {
         }
 
         // Allocate at most once per presented frame, even during a live resize.
-        if let Some((_, _, w, h)) = fit(self.width, self.height) {
-            if (w, h) != (self.text_texture.width(), self.text_texture.height()) {
-                (self.overlay, self.text_texture, self.bind_group) = Self::layers(
-                    &self.device,
-                    &self.layout,
-                    &self.sampler,
-                    &self.content,
-                    self.width,
-                    self.height,
-                );
-            }
+        if let Some((_, _, w, h)) = fit(self.width, self.height)
+            && (w, h) != (self.text_texture.width(), self.text_texture.height())
+        {
+            (self.overlay, self.text_texture, self.bind_group) = Self::layers(
+                &self.device,
+                &self.layout,
+                &self.sampler,
+                &self.content,
+                self.width,
+                self.height,
+            );
         }
         if self.overlay.update(&canvas.labels) {
             self.overlay.upload(&self.queue, &self.text_texture);

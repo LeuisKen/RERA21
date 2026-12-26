@@ -265,7 +265,7 @@ impl Motion {
             cam,
             alpha,
             |id, x, y| session.deck_elevation(id, x, y),
-            |id| session.drive_samples(id),
+            |id| session.drive_samples(id).map(|s| (s.offsets, s.heights)),
         );
         for id in session.visible_charge_flashes() {
             if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
@@ -484,10 +484,10 @@ impl Motion {
     /// veteran/elite glow. Identical `flash_until` does not replay; in-flight pulses
     /// of the same kind do not reset. Skip-frame safe via absolute start tick.
     fn sync_flash(track: &mut Track, tick: u32, unit: &UnitDto) {
-        if let Some(start) = track.flash_start {
-            if flash_finished(start, tick) {
-                track.flash_start = None;
-            }
+        if let Some(start) = track.flash_start
+            && flash_finished(start, tick)
+        {
+            track.flash_start = None;
         }
         if track.flash_start.is_some() {
             // Running: remember a later exclusive end without restarting the play.
@@ -639,16 +639,7 @@ impl Motion {
             // First Track: optional barracks door seed when birth cell was skipped.
             let type_id = normalize_type_id(incoming);
             let mut track = if let Some((door_x, door_y)) = self.doorway_births.remove(&unit.id) {
-                if let Some(seed) = doorway::try_seed(
-                    door_x,
-                    door_y,
-                    unit.x,
-                    unit.y,
-                    kind,
-                    unit.stride,
-                    unit.stride_age,
-                    tick,
-                ) {
+                if let Some(seed) = doorway::try_seed((door_x, door_y), unit, tick) {
                     // Exit walk owns facing; drop any pending scene facing.
                     let _ = self.initial_facings.remove(&unit.id);
                     let facing = facing_from_delta(

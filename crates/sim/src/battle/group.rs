@@ -23,9 +23,7 @@ impl Battle {
     /// Higher priority wins. Within a class use the nearest center in world
     /// space, retaining selection order on equal quantized distances.
     pub(super) fn pointer_member(&self, ids: &[u32], target: u32) -> Option<u32> {
-        let Some(ti) = self.index_of(target) else {
-            return None;
-        };
+        let ti = self.index_of(target)?;
         self.pointer_member_at(ids, self.object_center_256(ti))
     }
 
@@ -149,10 +147,10 @@ impl Battle {
             return Some(Plant);
         }
         if tgt.kind == KIND_BASE {
-            if let Some(capture) = self.engineer_target(id, target) {
-                if self.visible_ivan_ticks(target).is_none() {
-                    return Some(if capture { Capture } else { Repair });
-                }
+            if let Some(capture) = self.engineer_target(id, target)
+                && self.visible_ivan_ticks(target).is_none()
+            {
+                return Some(if capture { Capture } else { Repair });
             }
             if self.can_infiltrate(id, target) {
                 return Some(Infiltrate);
@@ -631,9 +629,9 @@ mod tests {
         assert!(b.attack_in_reach(&[1], 3) && b.attack_in_reach(&[2], 3));
         assert!(!b.attack_in_reach(&[1, 2], 3));
         b.attack(&[1, 2], 3);
-        for i in 0..2 {
+        for agent in &b.agents[..2] {
             assert!(matches!(
-                b.agents[i].order,
+                agent.order,
                 super::super::Order::Attack { target: 3 }
             ));
         }

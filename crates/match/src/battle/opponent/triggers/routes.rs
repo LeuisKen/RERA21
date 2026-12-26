@@ -5,6 +5,7 @@ mod commands;
 use super::super::{Battle, Rules, StrategyShare, UnitMeta, live_unit};
 use super::{ForceMember, Formation, TriggerEngine};
 use crate::rules::ai_plan::Programs;
+pub(in crate::battle::opponent) use commands::ScriptContext;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -14,6 +15,16 @@ pub(super) struct Support {
     pub(super) created_tick: u32,
     pub(super) force: Vec<ForceMember>,
     assigned: Vec<(u32, usize)>,
+}
+
+/// The computer house that recruits a team.
+#[derive(Clone, Copy)]
+pub(in crate::battle::opponent) struct TeamOwner<'a> {
+    pub country: Option<&'a str>,
+    pub faction: u8,
+    /// Difficulty of the seat.
+    pub level: u8,
+    pub max_tech: i32,
 }
 
 impl Support {
@@ -155,13 +166,10 @@ impl TriggerEngine {
         slot: usize,
         tick: u32,
         rules: &Rules,
-        country: Option<&str>,
-        faction: u8,
-        level: u8,
-        max_tech: i32,
+        owner: TeamOwner<'_>,
         mut available: impl FnMut(&super::super::Techno, u32) -> bool,
     ) {
-        let row = super::difficulty_row(level);
+        let row = super::difficulty_row(owner.level);
         if self.support.is_some() || self.total_teams >= self.total_cap[row] {
             return;
         }
@@ -182,13 +190,13 @@ impl TriggerEngine {
             + usize::from(self.triggers[slot].team == team);
         if def.script.is_none()
             || def.members.is_empty()
-            || def.tech > max_tech
+            || def.tech > owner.max_tech
             || (def.max >= 0 && living >= def.max as usize)
             || (def.defending && self.defense_teams >= self.max_defense[row])
             || def
                 .house
                 .as_ref()
-                .is_some_and(|h| !country.is_some_and(|c| h.eq_ignore_ascii_case(c)))
+                .is_some_and(|h| !owner.country.is_some_and(|c| h.eq_ignore_ascii_case(c)))
         {
             return;
         }
@@ -199,9 +207,9 @@ impl TriggerEngine {
             };
             if t.harvester
                 || t.cost == 0
-                || !(0..=max_tech).contains(&t.tech_level)
-                || !rules.available_to_country(t, country)
-                || !rules.faction_owns(faction, t)
+                || !(0..=owner.max_tech).contains(&t.tech_level)
+                || !rules.available_to_country(t, owner.country)
+                || !rules.faction_owns(owner.faction, t)
                 || !available(t, member.count)
             {
                 return;
@@ -314,30 +322,11 @@ impl TriggerEngine {
         changed
     }
 
-    pub(in crate::battle::opponent) fn run_scripts(
-        &mut self,
-        b: &mut Battle,
-        rules: &Rules,
-        programs: &Programs,
-        meta: &mut HashMap<u32, UnitMeta>,
-        side: u8,
-        enemy: Option<u8>,
-        share: &StrategyShare,
-        powers: &mut crate::battle::support::Support,
-    ) {
-        if self.deployed.is_empty() || !b.ai_team_active(side) {
+    pub(in crate::battle::opponent) fn run_scripts(&mut self, ctx: &mut ScriptContext<'_>) {
+        let side = ctx.side;
+        if self.deployed.is_empty() || !ctx.b.ai_team_active(side) {
             return;
         }
-        let mut ctx = commands::Context {
-            b,
-            rules,
-            programs,
-            meta,
-            side,
-            enemy,
-            share,
-            powers,
-        };
         let mut index = 0;
         while index < self.deployed.len() {
             let group = &mut self.deployed[index];
@@ -352,7 +341,7 @@ impl TriggerEngine {
                 && !self.responders.is_empty()
                 && group.ids.iter().any(|id| self.responders.contains_key(id));
             if responding
-                || (!group.ids.is_empty() && route.step(&mut ctx, &mut group.team, &mut group.ids))
+                || (!group.ids.is_empty() && route.step(ctx, &mut group.team, &mut group.ids))
             {
                 index += 1;
                 continue;

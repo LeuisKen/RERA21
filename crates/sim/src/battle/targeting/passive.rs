@@ -1048,11 +1048,11 @@ impl Battle {
             self.agents[ui].scan.pending = 0;
         }
         let scan = &mut self.agents[ui].scan;
-        if let Some(base) = guard {
-            if tick >= scan.visit {
-                let delay = base.saturating_add(self.scenario_rng.range(0..=2));
-                scan.visit = tick.saturating_add(delay.max(1));
-            }
+        if let Some(base) = guard
+            && tick >= scan.visit
+        {
+            let delay = base.saturating_add(self.scenario_rng.range(0..=2));
+            scan.visit = tick.saturating_add(delay.max(1));
         }
         if tick < scan.next {
             return None;

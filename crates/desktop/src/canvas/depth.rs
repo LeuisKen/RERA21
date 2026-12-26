@@ -3,6 +3,7 @@
 
 use super::shade::{Cast, Shade};
 use super::{Canvas, Image, SHADOW_A};
+use crate::canvas::as_pixels;
 use crate::terrain::occlusion::Surface;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -115,12 +116,13 @@ impl Image {
         let mut samples = Vec::new();
         let mut spans = Vec::with_capacity(self.h);
         for (row, rgba) in self.pixels.chunks_exact(self.w * 4).enumerate() {
-            let opaque = |p: &[u8]| p[3] > SHADOW_A;
-            let Some(first) = rgba.chunks_exact(4).position(opaque) else {
+            let line = as_pixels(rgba);
+            let opaque = |p: &[u8; 4]| p[3] > SHADOW_A;
+            let Some(first) = line.iter().position(opaque) else {
                 spans.push(Span::default());
                 continue;
             };
-            let end = self.w - rgba.rchunks_exact(4).position(opaque).unwrap_or_default();
+            let end = self.w - line.iter().rev().position(opaque).unwrap_or_default();
             spans.push(Span {
                 first: first as i32,
                 len: (end - first) as i32,
@@ -180,7 +182,7 @@ impl Image {
         let shadow = |alpha: u8| alpha != 0 && alpha <= SHADOW_A;
         let mut casts: Vec<CastRun> = Vec::new();
         for (row, line) in (0..).zip(self.pixels.chunks_exact(self.w * 4)) {
-            for (col, pixel) in (0..).zip(line.chunks_exact(4)) {
+            for (col, pixel) in (0..).zip(as_pixels(line)) {
                 let own = shadow(pixel[3]);
                 let below = body.map_or(own, |(body, (dx, dy))| {
                     let (x, y) = ((col - dx) as usize, (row - dy) as usize);
@@ -248,7 +250,7 @@ impl Image {
             let rgba = &layer.pixels[src..src + 4 * count];
             for (id, pixel) in layers.slots[start..start + count]
                 .iter_mut()
-                .zip(rgba.chunks_exact(4))
+                .zip(as_pixels(rgba))
             {
                 if pixel[3] > SHADOW_A {
                     *id = slot;
@@ -462,7 +464,7 @@ impl Structure<'_> {
 fn hide_shadow(mask: &mut Occlusion, image: &Image, first: usize, samples: &[i16]) {
     let pixels = &image.pixels[4 * first..4 * (first + samples.len())];
     let mut start = None;
-    for (offset, (pixel, &sample)) in pixels.chunks_exact(4).zip(samples).enumerate() {
+    for (offset, (pixel, &sample)) in as_pixels(pixels).iter().zip(samples).enumerate() {
         let byte = 4 * (first + offset);
         if pixel[3] != 0 && pixel[3] <= SHADOW_A && sample != CLEAR {
             start.get_or_insert(byte);
@@ -509,6 +511,7 @@ fn hide_dark_ground(
 }
 
 impl Walls {
+    /// `scroll` is the row of the depth plane at the top of the canvas.
     pub(crate) fn begin_scene(&mut self, scroll: i32) {
         self.scroll = scroll;
     }
@@ -785,13 +788,12 @@ impl Walls {
         sprite: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
         pivot: i32,
-        scroll: i32,
         lift: impl FnOnce() -> i32,
     ) {
         let Some(bottom) = foot(sprite, y, pivot) else {
             return;
         };
-        self.clip_from(sprite, (x, y), bottom, scroll, lift);
+        self.clip_from(sprite, (x, y), bottom, lift);
     }
 
     /// The detached shadow of a body above the ground, drawn at the spot
@@ -802,18 +804,11 @@ impl Walls {
         shadow: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
         pivot: i32,
-        scroll: i32,
         lift: i32,
     ) {
         let bottom = foot(shadow, y, pivot).unwrap_or(y + shadow.h as i32);
-        let upright = Upright::new(bottom, lift, scroll);
-        self.cut(
-            shadow,
-            (x, y),
-            scroll,
-            || lift,
-            |row| Row::all(upright.at(row)),
-        );
+        let upright = Upright::new(bottom, lift, self.scroll);
+        self.cut(shadow, (x, y), || lift, |row| Row::all(upright.at(row)));
     }
 
     /// `bottom` is the screen row of the point that stands at height `lift`.
@@ -824,17 +819,15 @@ impl Walls {
         sprite: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
         bottom: i32,
-        scroll: i32,
         lift: impl FnOnce() -> i32,
     ) {
         let lift = std::cell::LazyCell::new(lift);
-        let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, scroll));
+        let upright = std::cell::LazyCell::new(|| Upright::new(bottom, *lift, self.scroll));
         // The attached shadow of a body falls on the ground around it, never
         // on a structure.
         self.cut(
             sprite,
             (x, y),
-            scroll,
             || *lift,
             |row| Row {
                 body: upright.at(row),
@@ -845,14 +838,8 @@ impl Walls {
     }
 
     /// A wake lies flat on the water at height `lift`.
-    pub(crate) fn clip_flat(
-        &self,
-        sprite: &mut Cow<'_, Image>,
-        at: (i32, i32),
-        scroll: i32,
-        lift: i32,
-    ) {
-        self.cut(sprite, at, scroll, || lift, |row| Row::all(flat(row, lift)));
+    pub(crate) fn clip_flat(&self, sprite: &mut Cow<'_, Image>, at: (i32, i32), lift: i32) {
+        self.cut(sprite, at, || lift, |row| Row::all(flat(row, lift)));
     }
 
     /// Clear the pixels of a sprite that lie behind raised ground or behind a
@@ -861,7 +848,6 @@ impl Walls {
         &self,
         sprite: &mut Cow<'_, Image>,
         (x, y): (i32, i32),
-        scroll: i32,
         lift: impl FnOnce() -> i32,
         depths: impl Fn(i32) -> Row,
     ) {
@@ -905,7 +891,7 @@ impl Walls {
                 if left >= right || top >= end {
                     continue;
                 }
-                let base = wall.depth_base(scroll);
+                let base = wall.depth_base(self.scroll);
                 for row in top..end {
                     let span = &wall.relief.spans[(row - wall.y) as usize];
                     let origin = wall.x + span.first;
@@ -969,6 +955,7 @@ fn flat(row: i32, lift: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels_mut;
 
     fn pixel(c: &Canvas, x: usize, y: usize) -> [u8; 4] {
         let i = 4 * (y * c.w + x);
@@ -1014,7 +1001,7 @@ mod tests {
         hangar.cache_relief(0, None, |_, _| -10);
         // One body pixel casts a shadow over four columns.
         let mut pole = Image::new(5, 1, BODY.to_vec());
-        for pixel in pole.pixels.chunks_exact_mut(4).skip(1) {
+        for pixel in as_pixels_mut(&mut pole.pixels).iter_mut().skip(1) {
             pixel.copy_from_slice(&[0, 0, 0, SHADOW_A]);
         }
         pole.cache_relief(0, None, |_, _| -20);
@@ -1098,11 +1085,12 @@ mod tests {
             );
 
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&composite, at, 0);
             let mut moving = Image::new(5, 1, BODY.repeat(5));
             moving.shp_bottom = Some(1);
             let mut visible = Cow::Borrowed(&moving);
-            walls.clip(&mut visible, at, at.1, scroll, || 0);
+            walls.clip(&mut visible, at, at.1, || 0);
             assert_eq!(
                 [0, 1, 2, 3, 4].map(|i| visible.pixels[i * 4 + 3]),
                 [0, 0, 0, 0, 255]
@@ -1184,16 +1172,16 @@ mod tests {
             let mut walls = Walls::default();
             walls.register(&tree, (x, 40), 0);
             let mut rear = Cow::Borrowed(&unit);
-            walls.clip(&mut rear, (x, 40), 40, 0, || 0);
+            walls.clip(&mut rear, (x, 40), 40, || 0);
             assert_eq!(
-                rear.pixels
-                    .chunks_exact(4)
+                as_pixels(&rear.pixels)
+                    .iter()
                     .map(|p| p[3])
                     .collect::<Vec<_>>(),
                 [0, 255, 0, 255, 0]
             );
             let mut front = Cow::Borrowed(&unit);
-            walls.clip(&mut front, (x, 40), 40, 0, || 60);
+            walls.clip(&mut front, (x, 40), 40, || 60);
             assert!(matches!(front, Cow::Borrowed(_)));
         }
     }
@@ -1209,18 +1197,17 @@ mod tests {
         let mut body = Image::new(6, 1, vec![255; 24]);
         body.model_bottom = Some(4);
         let mut visible = Cow::Borrowed(&body);
-        walls.clip(&mut visible, (49, 40), 40, 0, || 0);
+        walls.clip(&mut visible, (49, 40), 40, || 0);
         assert_eq!(
-            visible
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&visible.pixels)
+                .iter()
                 .map(|c| c[3])
                 .collect::<Vec<_>>(),
             [255, 0, 255, 255, 255, 255]
         );
         assert_eq!(body.pixels[7], 255);
         let mut front = Cow::Borrowed(&body);
-        walls.clip(&mut front, (49, 40), 56, 0, || 0);
+        walls.clip(&mut front, (49, 40), 56, || 0);
         assert!(matches!(front, Cow::Borrowed(_)));
     }
 
@@ -1238,16 +1225,15 @@ mod tests {
         sprite.pixels[3] = 0;
         sprite.shp_bottom = Some(1);
         let mut shown = Cow::Borrowed(&sprite);
-        walls.clip(&mut shown, (57, 24), 24, 0, || 0);
+        walls.clip(&mut shown, (57, 24), 24, || 0);
         assert_eq!(
-            shown
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&shown.pixels)
+                .iter()
                 .map(|c| c[3])
                 .collect::<Vec<_>>(),
             [0, 0, 0, 255, 0, 255]
         );
-        walls.clip(&mut shown, (70, 24), 24, 0, || panic!("empty margin"));
+        walls.clip(&mut shown, (70, 24), 24, || panic!("empty margin"));
     }
 
     #[test]
@@ -1261,7 +1247,7 @@ mod tests {
         // stands in front of it and is higher up.
         for (lift, visible) in [(0, false), (30, true), (150, true)] {
             let mut shown = Cow::Borrowed(&body);
-            walls.clip_from(&mut shown, (10, 60), 50, 0, || lift);
+            walls.clip_from(&mut shown, (10, 60), 50, || lift);
             assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
         }
     }
@@ -1276,15 +1262,16 @@ mod tests {
         for scroll in [0, 17] {
             let row = 60 - scroll;
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&deck, (10, row), 0);
             for (lift, visible) in [(13, false), (27, false), (36, true), (150, true)] {
                 let mut shown = Cow::Borrowed(&shadow);
-                walls.clip_cast(&mut shown, (10, row), row, scroll, lift);
+                walls.clip_cast(&mut shown, (10, row), row, lift);
                 assert_eq!(shown.pixels[3] != 0, visible, "lift {lift}");
             }
             // The shadow a body carries itself never climbs a structure.
             let mut shown = Cow::Borrowed(&shadow);
-            walls.clip(&mut shown, (10, row), row, scroll, || 150);
+            walls.clip(&mut shown, (10, row), row, || 150);
             assert_eq!(shown.pixels[3], 0);
         }
     }
@@ -1297,7 +1284,7 @@ mod tests {
         walls.register(&bridge, (10, 80), 0);
         let wake = Image::new(3, 1, vec![160; 12]);
         let mut shown = Cow::Borrowed(&wake);
-        walls.clip_flat(&mut shown, (10, 80), 0, 0);
+        walls.clip_flat(&mut shown, (10, 80), 0);
         assert_eq!([3, 7, 11].map(|i| shown.pixels[i]), [0, 160, 160]);
     }
 
@@ -1310,11 +1297,12 @@ mod tests {
         for (lift, scroll) in [(0, 0), (15, 7), (45, -13)] {
             let top = 90 - lift - scroll;
             let mut walls = Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&wall, (-1, top), lift);
             let mut shown = Cow::Borrowed(&person);
-            walls.clip(&mut shown, (-1, top), top, scroll, || lift);
+            walls.clip(&mut shown, (-1, top), top, || lift);
             assert_eq!((shown.pixels[3], shown.pixels[7]), (0, 255));
-            walls.clip(&mut shown, (1, top), top, scroll, || panic!("disjoint"));
+            walls.clip(&mut shown, (1, top), top, || panic!("disjoint"));
         }
     }
 }

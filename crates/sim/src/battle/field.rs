@@ -1,5 +1,5 @@
 //! Global map field simulation: radiation, crates, bridges, overlays, lighting,
-//! smudges, debris, and gas clouds.
+//! smudges, and gas clouds.
 //!
 //! Active gas particles take their turn between weapon dispatch and
 //! projectile impact. The field pass then admits new particles. Standalone
@@ -11,7 +11,7 @@
 //! |---|---|
 //! | Open / rules | [`Battle::set_radiation_rules`], [`Battle::field_configure_crates`], [`Battle::field_set_invuln_ticks`], [`Battle::field_set_powerups`], [`Battle::field_set_lighting`], [`Battle::field_add_overlay`], [`Battle::field_add_smudge`], [`Battle::field_add_bridge`] |
 //! | Warhead impact | [`Battle::create_rad_site`] |
-//! | Anim / warhead FX | [`Battle::field_spawn_smudge`], [`Battle::field_spawn_debris`], [`Battle::field_spawn_gas`] |
+//! | Anim / warhead FX | [`Battle::field_spawn_gas`] |
 //! | Mission crate | [`Battle::field_spawn_crate`] / [`Battle::field_spawn_random_crate`] |
 //! | Cab hut | [`Battle::field_repair_bridge`] |
 //! | Per tick | [`Battle::tick_field`] |
@@ -33,7 +33,7 @@ use super::{Battle, MOBILITY_FLY, MOBILITY_LAND, TICKS_PER_SECOND};
 
 pub use bridges::{BridgeHead, BridgeKind, BridgePiece, BridgeSpec, overlay_ids};
 pub use crates::{CrateBonuses, CrateGrant, CrateRules, FieldCrate, PowerupKind, PowerupWeight};
-pub use radiation::{RadDeployBind, RadSite, RadiationRules};
+pub use radiation::{RadSite, RadiationRules};
 
 /// Leptons per tile (baseline `Coords.LEPTONS_PER_TILE`).
 const LEPTONS: i32 = 256;
@@ -111,22 +111,6 @@ impl MarkCatalog {
                 .get(y.saturating_mul(self.width).saturating_add(x))
                 == Some(&true)
     }
-}
-
-/// Flying debris shard (integer leptons / tick).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Debris {
-    x_lep: i32,
-    y_lep: i32,
-    z_lep: i32,
-    vx: i16,
-    vy: i16,
-    vz: i16,
-    age: u16,
-    duration: u16,
-    damage: i16,
-    damage_radius: u8,
-    elasticity_1000: u16,
 }
 
 /// Gas particle (BehavesLike=gas).
@@ -228,9 +212,9 @@ pub struct FieldGlobals {
 /// Continuous field tables. Empty vecs allocate nothing on ordinary maps.
 #[derive(Default)]
 pub(super) struct Field {
-    pub(super) radiation: radiation::Radiation,
-    pub(super) crates: crates::Crates,
-    pub(super) bridges: bridges::Bridges,
+    radiation: radiation::Radiation,
+    crates: crates::Crates,
+    bridges: bridges::Bridges,
     // Keep insertion order for presentation, with sparse indices for map loading.
     overlays: Vec<FieldOverlay>,
     overlay_at: BTreeMap<(i16, i16), usize>,
@@ -241,7 +225,6 @@ pub(super) struct Field {
     smudge_at: BTreeMap<(i16, i16), usize>,
     smudges: Vec<FieldSmudge>,
     mark_catalog: MarkCatalog,
-    debris: Vec<Debris>,
     gas: Vec<GasParticle>,
     gas_pending: Vec<GasPending>,
     gas_events: Vec<GasParticleView>,
@@ -257,7 +240,7 @@ pub(super) struct Field {
     gas_emitters: Vec<Option<GasEmitter>>,
     death_marks: Vec<Option<GroundEffect>>,
     death_sequences: Vec<DeathSequence>,
-    /// Reused ground-occupant ids for one cell (radiation / gas / crates / debris).
+    /// Reused ground-occupant ids for one cell (radiation / gas / crates).
     pub(super) cell_scratch: Vec<u32>,
     /// Reused accumulator when walking a small cell radius.
     radius_scratch: Vec<u32>,
@@ -286,7 +269,6 @@ impl Battle {
         self.tick_crates();
         self.tick_bridges();
         self.tick_lighting();
-        self.tick_debris();
         self.admit_field_gas();
     }
 
@@ -422,14 +404,14 @@ impl Battle {
         let step = self.field.globals.ambient_change_step_1000.max(1);
         if self.field.ambient_wait.is_none() {
             // 60 * BASE_TICKS * rate_1000 / 1000
-            let wait = (60u32 * u32::from(TICKS_PER_SECOND) * u32::from(rate)) / 1000;
+            let wait = (60 * TICKS_PER_SECOND * u32::from(rate)) / 1000;
             self.field.ambient_wait = Some(wait.min(u32::from(u16::MAX)) as u16);
         }
-        if let Some(w) = self.field.ambient_wait {
-            if w > 0 {
-                self.field.ambient_wait = Some(w - 1);
-                return;
-            }
+        if let Some(w) = self.field.ambient_wait
+            && w > 0
+        {
+            self.field.ambient_wait = Some(w - 1);
+            return;
         }
         self.field.ambient_wait = None;
         step_channel(
@@ -736,35 +718,6 @@ impl Battle {
         self.field_can_place_mark(mark) && self.field_add_smudge(mark)
     }
 
-    /// Spawn a crater/burn smudge from an animation effect.
-    pub fn field_spawn_smudge(
-        &mut self,
-        x: i32,
-        y: i32,
-        kind: u16,
-        crater: bool,
-        burn: bool,
-        big: bool,
-    ) -> bool {
-        if !self.in_bounds(x, y) || (!crater && !burn) {
-            return false;
-        }
-        // Clear flat cell without non-unit blockers.
-        if self.field.overlay_blocks_crate(x, y) {
-            return false;
-        }
-        let size = if big { 2 } else { 1 };
-        self.field_add_smudge(FieldSmudge {
-            x: x as i16,
-            y: y as i16,
-            kind,
-            width: size,
-            height: size,
-            crater,
-            burn,
-        })
-    }
-
     pub fn field_smudges(&self) -> &[FieldSmudge] {
         &self.field.smudges
     }
@@ -775,129 +728,14 @@ impl Battle {
         self.field.smudge_at.clear();
     }
 
-    // --- Debris -------------------------------------------------------------
-
-    /// Spawn a debris shard at cell center (leptons).
-    pub fn field_spawn_debris(
-        &mut self,
-        x: i32,
-        y: i32,
-        max_xy_vel: i16,
-        min_z_vel: i16,
-        max_z_vel: i16,
-        duration: u16,
-        damage: i16,
-        damage_radius: u8,
-        elasticity_1000: u16,
-        seed: u32,
-    ) -> bool {
-        if !self.in_bounds(x, y) {
-            return false;
-        }
-        let mut rng = seed | 1;
-        let xy = (i32::from(max_xy_vel) * (xorshift(&mut rng) as i32 % 1000) / 1000) as i16;
-        let z_span = i32::from(max_z_vel.saturating_sub(min_z_vel)).max(0);
-        let vz =
-            min_z_vel.saturating_add((z_span * (xorshift(&mut rng) as i32 % 1000) / 1000) as i16);
-        let dir = (xorshift(&mut rng) % 4) as i16;
-        let (vx, vy) = match dir {
-            0 => (xy, 0),
-            1 => (-xy, 0),
-            2 => (0, xy),
-            _ => (0, -xy),
-        };
-        self.field.debris.push(Debris {
-            x_lep: x.saturating_mul(LEPTONS) + LEPTONS / 2,
-            y_lep: y.saturating_mul(LEPTONS) + LEPTONS / 2,
-            z_lep: 64,
-            vx,
-            vy,
-            vz,
-            age: 0,
-            duration: duration.max(1),
-            damage,
-            damage_radius,
-            elasticity_1000: elasticity_1000.min(1000),
-        });
-        true
-    }
-
-    fn tick_debris(&mut self) {
-        let mut i = 0;
-        while i < self.field.debris.len() {
-            self.field.debris[i].age = self.field.debris[i].age.saturating_add(1);
-            self.field.debris[i].vz = self.field.debris[i].vz.saturating_sub(1);
-            self.field.debris[i].x_lep = self.field.debris[i]
-                .x_lep
-                .saturating_add(i32::from(self.field.debris[i].vx));
-            self.field.debris[i].y_lep = self.field.debris[i]
-                .y_lep
-                .saturating_add(i32::from(self.field.debris[i].vy));
-            self.field.debris[i].z_lep = self.field.debris[i]
-                .z_lep
-                .saturating_add(i32::from(self.field.debris[i].vz));
-            let expired = self.field.debris[i].age >= self.field.debris[i].duration;
-            let grounded = self.field.debris[i].z_lep <= 0;
-            if !expired
-                && grounded
-                && self.field.debris[i].elasticity_1000 > 0
-                && self.field.debris[i].vz.unsigned_abs() >= 1
-            {
-                // Bounce once.
-                let e = i32::from(self.field.debris[i].elasticity_1000);
-                self.field.debris[i].vz = (-i32::from(self.field.debris[i].vz) * e / 1000) as i16;
-                self.field.debris[i].z_lep = 1;
-                i += 1;
-                continue;
-            }
-            if expired || grounded {
-                let d = self.field.debris.swap_remove(i);
-                self.detonate_debris(&d);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn detonate_debris(&mut self, d: &Debris) {
-        if d.damage <= 0 {
-            return;
-        }
-        let cx = d.x_lep.div_euclid(LEPTONS);
-        let cy = d.y_lep.div_euclid(LEPTONS);
-        let mut ids = core::mem::take(&mut self.field.radius_scratch);
-        self.collect_ground_square(cx, cy, d.damage_radius, &mut ids);
-        let dmg = i32::from(d.damage);
-        for &id in &ids {
-            let Some(ui) = self.index_of(id) else {
-                continue;
-            };
-            let before = self.units[ui].hp;
-            let after = before.saturating_sub(dmg);
-            if after == before {
-                continue;
-            }
-            self.units[ui].hp = after;
-            self.push_campaign_health_change(id, ui, before, after, true);
-            if before > 0 && after == 0 {
-                self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
-            }
-        }
-        self.field.radius_scratch = ids;
-        // Crater smudge on ground impact.
-        let _ = self.field_spawn_smudge(cx, cy, 1, true, false, false);
-    }
-
     // --- Gas clouds ---------------------------------------------------------
 
-    /// Schedule a gas emission (animation spawn or immediate).
+    /// Release a cloud of gas at the centre of a cell in this step.
     pub fn field_spawn_gas(
         &mut self,
         x: i32,
         y: i32,
-        _kind: u16,
         count: u8,
-        delay: u16,
         damage: u16,
         damage_period: u16,
         lifetime: u16,
@@ -905,11 +743,10 @@ impl Battle {
         if !self.in_bounds(x, y) || count == 0 {
             return false;
         }
-        let tick = self.tick.saturating_add(u32::from(delay));
         self.field.gas_pending.push(GasPending {
             animation: 0,
             contact_age: 0,
-            tick,
+            tick: self.tick,
             count: u16::from(count),
             mark: None,
             damage,
@@ -972,15 +809,6 @@ fn step_channel(cur: &mut LightMilli, target: &mut Option<LightMilli>, step: u16
     if *cur == t {
         *target = None;
     }
-}
-
-fn xorshift(state: &mut u32) -> u32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    x
 }
 
 #[cfg(test)]
@@ -1200,24 +1028,13 @@ mod tests {
     }
 
     #[test]
-    fn debris_expires_even_when_it_would_bounce_on_the_last_tick() {
-        let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
-        for seed in 0..300 {
-            assert!(b.field_spawn_debris(0, 0, 0, -100, -100, 1, 0, 0, 1000, seed));
-        }
-        assert_eq!(b.field.debris.len(), 300);
-        b.tick_debris();
-        assert!(b.field.debris.is_empty());
-    }
-
-    #[test]
     fn particles_alive_during_fire_are_not_advanced_again_on_field_settlement() {
         let mut b = Battle::new(4, 4, vec![], vec![false; 16]);
         b.set_campaign(true);
-        assert!(b.field_spawn_gas(0, 0, 0, 1, 0, 0, 2, 8));
+        assert!(b.field_spawn_gas(0, 0, 1, 0, 2, 8));
         b.tick();
         let old = b.field.gas[0].remaining;
-        assert!(b.field_spawn_gas(1, 1, 0, 1, 0, 0, 2, 8));
+        assert!(b.field_spawn_gas(1, 1, 1, 0, 2, 8));
         b.tick();
         assert_eq!(b.field.gas.len(), 2);
         let mut events = Vec::new();
@@ -1230,10 +1047,10 @@ mod tests {
     #[test]
     fn overlapping_gas_batches_keep_their_lifetimes_and_all_expiry_events() {
         let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
-        for kind in 0..65 {
-            assert!(b.field_spawn_gas(0, 0, kind, 8, 0, 0, 1, 2));
+        for _ in 0..65 {
+            assert!(b.field_spawn_gas(0, 0, 8, 0, 1, 2));
         }
-        assert!(b.field_spawn_gas(0, 0, 0, 100, 0, 0, 1, 1));
+        assert!(b.field_spawn_gas(0, 0, 100, 0, 1, 1));
         b.tick_gas();
         assert_eq!(b.field.gas.len(), 520);
         b.tick += 1;
@@ -1274,7 +1091,7 @@ mod tests {
                 ..Default::default()
             });
             b.scenario_ground_guard(1, 26);
-            assert!(b.field_spawn_gas(4, 4, 0, 3, 0, 5, 1, 1));
+            assert!(b.field_spawn_gas(4, 4, 3, 5, 1, 1));
             b.tick_gas();
             assert_eq!(b.units[0].hp, 85);
             assert_eq!(matches!(b.agents[0].order, Order::Move { .. }), moves);
@@ -1573,7 +1390,7 @@ mod tests {
             "spatial query must list every sub-cell holder"
         );
         // Gas damage path uses the same collector — all three must be reachable.
-        assert!(b.field_spawn_gas(1, 0, 0, 1, 0, 1, 1, 1));
+        assert!(b.field_spawn_gas(1, 0, 1, 1, 1, 1));
         b.tick_gas();
         assert!(
             b.units
@@ -1600,12 +1417,9 @@ mod tests {
         b.reseed_infantry_subs();
         b.infantry_release_at(1, 0, 0);
         let slots = b.occ_subs.sub_slots(0, 0).unwrap();
+        assert!(slots.slots().contains(&2), "stayer must keep its sub-cell");
         assert!(
-            slots.slots().iter().any(|&id| id == 2),
-            "stayer must keep its sub-cell"
-        );
-        assert!(
-            !slots.slots().iter().any(|&id| id == 1),
+            !slots.slots().contains(&1),
             "leaver must not leave a ghost claim"
         );
     }

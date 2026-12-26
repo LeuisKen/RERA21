@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use super::radar_events::RadarEventState;
 use crate::art::Art;
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels_mut};
 use crate::terrain::Terrain;
 use crate::terrain::radar::Radar;
 
@@ -324,9 +324,8 @@ impl RadarScreen {
         self.lit.extend(self.probes.iter().map(|&(x, y, half)| {
             vision.is_none_or(|v| v.explored(x, y) || (half && v.explored(x - 1, y - 1)))
         }));
-        for (pixel, _) in ground
-            .pixels
-            .chunks_exact_mut(4)
+        for (pixel, _) in as_pixels_mut(&mut ground.pixels)
+            .iter_mut()
             .zip(&self.lit)
             .filter(|(_, lit)| !**lit)
         {
@@ -572,7 +571,7 @@ mod tests {
             flash_until: 0,
         };
         assert!(!RadarSources::default().online(
-            &[unit.clone()],
+            std::slice::from_ref(&unit),
             &Power {
                 output: 10,
                 drain: 50

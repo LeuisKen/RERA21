@@ -20,18 +20,14 @@ use super::UnitMeta;
 use crate::rules::{Sections, eq_key, parse_bool, parse_i32_floor, parse_number};
 
 use energy::{
-    CargoHeads, EnergyBonus, grid_power_adjust, index_cargo_heads, passenger_extra_power,
-    scaled_power_output,
+    CargoHeads, grid_power_adjust, index_cargo_heads, passenger_extra_power, scaled_power_output,
 };
 use infiltration::{
     InfiltrateEffects, InfiltrateTarget, SpyGlobals, apply_infiltrated, parse_build_tech,
     parse_infiltrate_target, parse_spy_globals,
 };
 
-pub(super) use energy::{
-    EnergyBonus as FacilityEnergyBonus, scaled_power_output as facility_scaled_power,
-};
-pub(super) use infiltration::InfiltrateEffects as FacilityInfiltrateEffects;
+pub(super) use energy::scaled_power_output as facility_scaled_power;
 
 #[derive(Clone, Copy, Debug)]
 struct CashRules {
@@ -144,8 +140,6 @@ pub(super) struct Facilities {
     resolved: BTreeMap<u32, ResolvedEntry>,
     /// Reused heal target buffer (cleared after each heal pass).
     heal_targets: Vec<(u32, i32)>,
-    /// Reused ExtraPower bonus buffer.
-    energy_buf: Vec<EnergyBonus>,
     /// Reused carrier → cargo heads (one passenger pass per economy tick).
     cargo_heads: HashMap<u32, CargoHeads>,
     spy: SpyGlobals,
@@ -174,7 +168,6 @@ impl Default for Facilities {
             wells: BTreeMap::new(),
             resolved: BTreeMap::new(),
             heal_targets: Vec::new(),
-            energy_buf: Vec::new(),
             cargo_heads: HashMap::new(),
             spy: SpyGlobals::default(),
             pending: InfiltrateEffects::default(),
@@ -348,7 +341,7 @@ impl Facilities {
     }
 
     /// HP-scaled power for one absorb building: `(Power + ExtraPower×cargo) × hp/max`.
-    /// Uses the last [`Self::refresh_extra_power`] / [`Self::energy_bonuses`] cargo index
+    /// Uses the last [`Self::refresh_extra_power`] cargo index
     /// when present; otherwise counts that carrier once via `Battle::cargo_count`.
     pub(super) fn absorb_power_output(
         &self,
@@ -385,45 +378,6 @@ impl Facilities {
             .filter(|&h| h > 0)
             .unwrap_or_else(|| unit.hp.max(1));
         scaled_power_output(marks.power, passenger, unit.hp, max_hp)
-    }
-
-    /// Per-building ExtraPower passenger rows for `side` (fills reusable buffer).
-    pub(super) fn energy_bonuses(
-        &mut self,
-        battle: &Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        side: u8,
-    ) -> &[EnergyBonus] {
-        index_cargo_heads(battle, &mut self.cargo_heads);
-        self.fill_energy_bonuses(battle, meta, side);
-        self.energy_buf.as_slice()
-    }
-
-    /// Living infantry / vehicle cargo inside kind-2 carriers of `side`.
-    /// Match power grids pair this with `ExtraPower` for bio-reactor income.
-    /// Enter admission (absorb vs bunker vs hospital) stays in sim `entry`.
-    /// One passenger pass + id binary search — no per-rider full roster scan.
-    pub(super) fn absorb_cargo_count(battle: &Battle, side: u8) -> (u32, u32) {
-        let mut infantry = 0u32;
-        let mut units = 0u32;
-        let roster = battle.units();
-        for (carrier, passenger) in battle.passengers() {
-            if passenger.hp <= 0 {
-                continue;
-            }
-            let Some(host) = super::unit_by_sorted_id(roster, carrier) else {
-                continue;
-            };
-            if host.hp <= 0 || host.side != side || host.kind != KIND_BASE {
-                continue;
-            }
-            if passenger.kind == KIND_INFANTRY {
-                infantry = infantry.saturating_add(1);
-            } else if passenger.kind == KIND_TANK {
-                units = units.saturating_add(1);
-            }
-        }
-        (infantry, units)
     }
 
     fn ingest(&mut self, sections: &Sections) {
@@ -638,7 +592,6 @@ impl Facilities {
         self.extra_power_by_side = [0; 256];
         // One passenger index for every absorb building — not once per side / building.
         index_cargo_heads(battle, &mut self.cargo_heads);
-        self.energy_buf.clear();
         if self.cargo_heads.is_empty() {
             return;
         }
@@ -670,13 +623,6 @@ impl Facilities {
                 .unwrap_or_else(|| unit.hp.max(1));
             // Factory scan already added HP-scaled max(0, Power=); fold the GetPowerOutput delta.
             let adjust = grid_power_adjust(marks.power, passenger, unit.hp, max_hp);
-            if passenger != 0 {
-                self.energy_buf.push(EnergyBonus {
-                    building: unit.id,
-                    side: unit.side,
-                    passenger_power: passenger,
-                });
-            }
             if adjust == 0 {
                 continue;
             }
@@ -687,43 +633,15 @@ impl Facilities {
         }
     }
 
-    fn fill_energy_bonuses(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>, side: u8) {
-        // Caller must have refreshed `cargo_heads` (see energy_bonuses / refresh_extra_power).
-        self.energy_buf.clear();
-        for unit in battle.units() {
-            if unit.hp <= 0 || unit.side != side || unit.kind != KIND_BASE {
-                continue;
-            }
-            let Some(marks) = meta
-                .get(&unit.id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| self.lookup_facility(tid))
-            else {
-                continue;
-            };
-            if marks.extra_power <= 0 || !(marks.infantry_absorb || marks.unit_absorb) {
-                continue;
-            }
-            let passengers = self.cargo_heads.get(&unit.id).map(|h| h.total).unwrap_or(0);
-            let passenger = passenger_extra_power(marks.extra_power, passengers);
-            if passenger == 0 {
-                continue;
-            }
-            self.energy_buf.push(EnergyBonus {
-                building: unit.id,
-                side,
-                passenger_power: passenger,
-            });
-        }
-    }
-
     fn heal_due(&self, tick: u32) -> bool {
         if !self.any_heal {
             return false;
         }
         let h = &self.heal;
-        let inf = h.infantry_frames > 0 && h.infantry_amount > 0 && tick % h.infantry_frames == 0;
-        let unt = h.unit_frames > 0 && h.unit_amount > 0 && tick % h.unit_frames == 0;
+        let inf = h.infantry_frames > 0
+            && h.infantry_amount > 0
+            && tick.is_multiple_of(h.infantry_frames);
+        let unt = h.unit_frames > 0 && h.unit_amount > 0 && tick.is_multiple_of(h.unit_frames);
         inf || unt
     }
 
@@ -752,14 +670,14 @@ impl Facilities {
     fn resolve(&mut self, id: u32, type_id: Option<&str>) -> ResolvedView {
         let epoch = self.sync_epoch;
         // Same unit id may morph (deploy.rs keeps id, swaps type_id).
-        if let Some(entry) = self.resolved.get_mut(&id) {
-            if type_keys_equal(entry.type_key.as_deref(), type_id) {
-                entry.epoch = epoch;
-                return ResolvedView {
-                    bonus: entry.bonus,
-                    mobile: entry.mobile,
-                };
-            }
+        if let Some(entry) = self.resolved.get_mut(&id)
+            && type_keys_equal(entry.type_key.as_deref(), type_id)
+        {
+            entry.epoch = epoch;
+            return ResolvedView {
+                bonus: entry.bonus,
+                mobile: entry.mobile,
+            };
         }
         let bonus = type_id
             .and_then(|tid| self.lookup_bonus(tid))
@@ -890,9 +808,10 @@ impl Facilities {
     fn tick_heal(&mut self, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>, tick: u32) {
         let h = self.heal;
         // Interval 0 / amount 0 pauses that arm (RepairRules trunc defaults still apply at parse).
-        let heal_inf =
-            h.infantry_frames > 0 && h.infantry_amount > 0 && tick % h.infantry_frames == 0;
-        let heal_unt = h.unit_frames > 0 && h.unit_amount > 0 && tick % h.unit_frames == 0;
+        let heal_inf = h.infantry_frames > 0
+            && h.infantry_amount > 0
+            && tick.is_multiple_of(h.infantry_frames);
+        let heal_unt = h.unit_frames > 0 && h.unit_amount > 0 && tick.is_multiple_of(h.unit_frames);
         if !heal_inf && !heal_unt {
             return;
         }
@@ -2876,7 +2795,7 @@ mod tests {
     }
 
     #[test]
-    fn absorb_cargo_count_splits_infantry_and_vehicles() {
+    fn loaded_reactor_powers_only_its_own_side() {
         // EnterBioReactor script opcode value (sim scenario FACILITY_BIO_REACTOR).
         const BIO: u8 = 62;
         let units = vec![
@@ -2912,6 +2831,14 @@ mod tests {
                 hp: 100,
                 kind: KIND_INFANTRY,
             },
+            Unit {
+                id: 5,
+                side: SIDE_ENEMY,
+                x: 8,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
         ];
         let mut b = open_battle(units);
         assert!(b.configure_lift(1, 4, 2, 1));
@@ -2923,10 +2850,25 @@ mod tests {
         assert!(b.script_facility_enter(SIDE_PLAYER, 3, 1, BIO, marks));
         assert!(b.is_carried(2));
         assert!(b.is_carried(3));
-        let (inf, unt) = Facilities::absorb_cargo_count(&b, SIDE_PLAYER);
-        assert_eq!((inf, unt), (1, 1));
-        let (e_inf, e_unt) = Facilities::absorb_cargo_count(&b, SIDE_ENEMY);
-        assert_eq!((e_inf, e_unt), (0, 0));
+        let sections = Sections::from([
+            ("BuildingTypes".into(), vec![("0".into(), "REACTOR".into())]),
+            (
+                "REACTOR".into(),
+                vec![
+                    ("Strength".into(), "800".into()),
+                    ("InfantryAbsorb".into(), "yes".into()),
+                    ("UnitAbsorb".into(), "yes".into()),
+                    ("ExtraPower".into(), "50".into()),
+                ],
+            ),
+        ]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "REACTOR");
+        insert_meta(&mut meta, 5, "REACTOR");
+        let mut fac = Facilities::new(Some(&sections), &b, &meta);
+        fac.tick_by_side(&mut b, &meta, &mut [0; 256]);
+        assert_eq!(fac.extra_power(SIDE_PLAYER), 100, "infantry and vehicle");
+        assert_eq!(fac.extra_power(SIDE_ENEMY), 0, "empty reactor");
     }
 
     /// Legacy `tick` adapter matches `tick_by_side` side-1 slot (test-only path).

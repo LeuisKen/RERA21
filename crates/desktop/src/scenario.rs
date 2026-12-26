@@ -23,7 +23,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, NativeOpening, OpeningPlan, SkirmishSeat, StartRequest, UnitDto,
 };
 use rera21_match::mission::Sections;
-use rera21_match::rules::InfantryDeployTiming;
+use rera21_match::rules::{InfantryDeployTiming, Rules};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_match::battle::MAX_MAP_AXIS as MAX_DIM;
@@ -34,43 +34,13 @@ const HP_INFANTRY: i32 = 100;
 const HP_TANK: i32 = 240;
 const HP_BASE: i32 = 800;
 const BASE_FOOTPRINT: i32 = 4;
-const FORMATION_MIN: i32 = 3;
-const FORMATION_MAX: i32 = 5;
 const DEPLOY_ANCHOR_OFFSET: i32 = 1;
 const ORE_STAGE_CREDITS: u32 = 25;
 const GEM_STAGE_CREDITS: u32 = 50;
 const SKIRMISH_START_SLOTS: u8 = 8;
 
-/// Faction index 0 allied / 1 soviet / 2 yuri.
-struct FactionKit {
-    base: &'static str,
-    mcv: &'static str,
-    /// Kit tank id retained for faction tables (escorts resolve from rules costs).
-    #[allow(dead_code)]
-    tank: &'static str,
-    infantry: &'static str,
-}
-
-const FACTION_SKIRMISH: [FactionKit; 3] = [
-    FactionKit {
-        base: "GACNST",
-        mcv: "AMCV",
-        tank: "MTNK",
-        infantry: "E1",
-    },
-    FactionKit {
-        base: "NACNST",
-        mcv: "SMCV",
-        tank: "HTNK",
-        infantry: "E2",
-    },
-    FactionKit {
-        base: "YACNST",
-        mcv: "PCV",
-        tank: "LTNK",
-        infantry: "INIT",
-    },
-];
+/// Opening construction vehicle by faction: 0 allied, 1 soviet, 2 yuri.
+const FACTION_MCV: [&str; 3] = ["AMCV", "SMCV", "PCV"];
 
 /// Keep the selection policy fixed alongside the merged UI rules for this battle.
 pub struct ClientRules {
@@ -78,16 +48,17 @@ pub struct ClientRules {
     pub front_types: Vec<String>,
 }
 
-/// Loaded session tuple: terrain, match session, start response, map INI, client rules, and
-/// map-authored initial facings (final unit id → map facing `0..255`).
-pub type LoadedScenario = (
-    Terrain,
-    BattleSession,
-    BattleResponse,
-    Ini,
-    ClientRules,
-    HashMap<u32, u8>,
-);
+/// A started battle, and the map and rules that the client draws it with.
+pub struct LoadedScenario {
+    pub land: Terrain,
+    pub session: BattleSession,
+    /// The first response of the session.
+    pub state: BattleResponse,
+    pub map: Ini,
+    pub client: ClientRules,
+    /// Final unit id → facing `0..255` from the map. Empty in a skirmish.
+    pub facings: HashMap<u32, u8>,
+}
 
 /// Load map + rules, build a typed start request, and dispatch into a new session.
 ///
@@ -263,10 +234,11 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         .unwrap_or_default();
     // AI definitions belong to the simulation. Keep them out of the sidebar,
     // art lookup and campaign trigger tables.
-    if req.skirmish_ai && !req.campaign {
-        if let Some(rules) = req.rules.as_mut() {
-            skirmish_ai::attach(lib, profile, &map_ini, rules);
-        }
+    if req.skirmish_ai
+        && !req.campaign
+        && let Some(rules) = req.rules.as_mut()
+    {
+        skirmish_ai::attach(lib, profile, &map_ini, rules);
     }
     let mut session = BattleSession::new();
     // Playable / height / facings bind inside start_native after reserve and before
@@ -443,7 +415,14 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         hud: hud_rules,
         front_types,
     };
-    Ok((land, session, response, map_ini, client, initial_facings))
+    Ok(LoadedScenario {
+        land,
+        session,
+        state: response,
+        map: map_ini,
+        client,
+        facings: initial_facings,
+    })
 }
 
 /// Resolve the ground slots once, using the rules and art for this scenario.
@@ -644,13 +623,6 @@ fn clamp_faction(faction: u8) -> u8 {
     if faction > 2 { 0 } else { faction }
 }
 
-/// Local match identity → repeatable seed when no platform gameId is present.
-///
-/// Non-numeric identifiers use the same CRC32 path as the game PRNG factory.
-fn local_simulation_seed(map_name: &str) -> u32 {
-    crc32fast::hash(map_name.as_bytes())
-}
-
 fn apply_skirmish_switches(rules: &mut Sections, setup: &Setup) {
     let section = "MultiplayerDialogSettings";
     let name = rules
@@ -844,8 +816,8 @@ fn assign_start_origins(map: &Map, seats: &[(usize, Seat)]) -> Result<Vec<(i32, 
     Ok(origins)
 }
 
-fn faction_kit(faction: u8) -> &'static FactionKit {
-    &FACTION_SKIRMISH[usize::from(clamp_faction(faction))]
+fn faction_mcv(faction: u8) -> &'static str {
+    FACTION_MCV[usize::from(clamp_faction(faction))]
 }
 
 fn hp_for(kind: u8) -> i32 {
@@ -1079,12 +1051,11 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
         if !name.is_empty() {
             used_names.insert(name);
         }
-        if is_safe_list_key(key) {
-            if let Ok(n) = key.trim().parse::<u64>() {
-                if n >= next_key {
-                    next_key = n.saturating_add(1);
-                }
-            }
+        if is_safe_list_key(key)
+            && let Ok(n) = key.trim().parse::<u64>()
+            && n >= next_key
+        {
+            next_key = n.saturating_add(1);
         }
     }
 
@@ -1128,12 +1099,11 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
 
         used_keys.insert(key_str.clone());
         used_names.insert(name_lower);
-        if is_safe_list_key(&key_str) {
-            if let Ok(assigned) = key_str.parse::<u64>() {
-                if assigned >= next_key {
-                    next_key = assigned.saturating_add(1);
-                }
-            }
+        if is_safe_list_key(&key_str)
+            && let Ok(assigned) = key_str.parse::<u64>()
+            && assigned >= next_key
+        {
+            next_key = assigned.saturating_add(1);
         }
         target.push((key_str, name.to_string()));
     }
@@ -1310,13 +1280,12 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
                 base_index.insert(lower, id.to_owned());
                 continue;
             };
-            if let Some(fields) = out.get_mut(key) {
-                if !fields
+            if let Some(fields) = out.get_mut(key)
+                && !fields
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("TechLevel"))
-                {
-                    fields.push(("TechLevel".into(), "-1".into()));
-                }
+            {
+                fields.push(("TechLevel".into(), "-1".into()));
             }
         }
         out.insert(name, entries);
@@ -2019,159 +1988,6 @@ fn mcv_pad_clear(
     true
 }
 
-fn chebyshev_to_footprint(x: i32, y: i32, bx: i32, by: i32, fw: i32, fh: i32) -> i32 {
-    let dx = if x < bx {
-        bx - x
-    } else if x >= bx + fw {
-        x - (bx + fw - 1)
-    } else {
-        0
-    };
-    let dy = if y < by {
-        by - y
-    } else if y >= by + fh {
-        y - (by + fh - 1)
-    } else {
-        0
-    };
-    dx.max(dy)
-}
-
-/// Integer center of the reserved deploy pad (used for octant bucketing).
-fn formation_pad_center(bx: i32, by: i32, fw: i32, fh: i32) -> (i32, i32) {
-    (bx.saturating_add(fw / 2), by.saturating_add(fh / 2))
-}
-
-/// Local scan window: pad expanded by [`FORMATION_MAX`] and clipped to the board.
-fn formation_search_bounds(
-    bx: i32,
-    by: i32,
-    fw: i32,
-    fh: i32,
-    width: i32,
-    height: i32,
-) -> (i32, i32, i32, i32) {
-    let x0 = bx.saturating_sub(FORMATION_MAX).max(0);
-    let y0 = by.saturating_sub(FORMATION_MAX).max(0);
-    let x1 = bx
-        .saturating_add(fw.saturating_sub(1))
-        .saturating_add(FORMATION_MAX)
-        .min(width.saturating_sub(1).max(0));
-    let y1 = by
-        .saturating_add(fh.saturating_sub(1))
-        .saturating_add(FORMATION_MAX)
-        .min(height.saturating_sub(1).max(0));
-    (x0, y0, x1, y1)
-}
-
-/// Eight compass wedges from pad center. Equal-length integer approximations
-/// of unit vectors keep 45° cones balanced under i64 max-dot (E SE S SW W NW N NE).
-fn formation_dir8(dx: i32, dy: i32) -> usize {
-    // Length ≈ 1000: cardinals (1000,0); diagonals ≈ 1000/√2 → 707.
-    const DIR8: [(i32, i32); 8] = [
-        (1000, 0),
-        (707, 707),
-        (0, 1000),
-        (-707, 707),
-        (-1000, 0),
-        (-707, -707),
-        (0, -1000),
-        (707, -707),
-    ];
-    let mut best_i = 0usize;
-    let mut best = i64::MIN;
-    for (i, &(ux, uy)) in DIR8.iter().enumerate() {
-        let dot = i64::from(dx) * i64::from(ux) + i64::from(dy) * i64::from(uy);
-        if dot > best {
-            best = dot;
-            best_i = i;
-        }
-    }
-    best_i
-}
-
-/// Disperse `need` slots around the pad: ring [`FORMATION_MIN`]..=[`FORMATION_MAX`],
-/// eight-direction round-robin, deterministic within each wedge.
-///
-/// `size` / `pad` / `footprint` are tuples so the call stays under clippy's
-/// argument limit while keeping the uniform eight-wedge formation.
-fn select_formation_slots(
-    size: (i32, i32),
-    pad: (i32, i32),
-    occupied: &HashSet<u64>,
-    need: usize,
-    footprint: (i32, i32),
-    mut is_blocked: impl FnMut(i32, i32) -> bool,
-) -> Vec<(i32, i32)> {
-    let (width, height) = size;
-    let (bx, by) = pad;
-    let (fw, fh) = footprint;
-    if need == 0 || width < 1 || height < 1 || fw < 1 || fh < 1 {
-        return Vec::new();
-    }
-
-    let (cx, cy) = formation_pad_center(bx, by, fw, fh);
-    let (x0, y0, x1, y1) = formation_search_bounds(bx, by, fw, fh, width, height);
-    if x1 < x0 || y1 < y0 {
-        return Vec::new();
-    }
-
-    let mut buckets: [Vec<(i32, i32, i32)>; 8] = [
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let dist = chebyshev_to_footprint(x, y, bx, by, fw, fh);
-            if !(FORMATION_MIN..=FORMATION_MAX).contains(&dist) {
-                continue;
-            }
-            if occupied.contains(&cell_key(x, y)) {
-                continue;
-            }
-            if is_blocked(x, y) {
-                continue;
-            }
-            let dir = formation_dir8(x.saturating_sub(cx), y.saturating_sub(cy));
-            buckets[dir].push((x, y, dist));
-        }
-    }
-    for bucket in &mut buckets {
-        bucket.sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
-    }
-
-    let mut heads = [0usize; 8];
-    let mut out = Vec::with_capacity(need);
-    let mut dir = 0usize;
-    while out.len() < need {
-        let mut progressed = false;
-        for _ in 0..8 {
-            if heads[dir] < buckets[dir].len() {
-                let (x, y, _) = buckets[dir][heads[dir]];
-                heads[dir] += 1;
-                out.push((x, y));
-                progressed = true;
-                dir = (dir + 1) % 8;
-                if out.len() >= need {
-                    break;
-                }
-            } else {
-                dir = (dir + 1) % 8;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    out
-}
-
 /// Register one faction MCV on the authored start cell (MCV position, not yard TL).
 fn register_skirmish_mcv(
     units: &mut Vec<UnitDto>,
@@ -2181,11 +1997,10 @@ fn register_skirmish_mcv(
     fac: u8,
     mcv_cell: (i32, i32),
 ) {
-    let kit = faction_kit(fac);
     let base_id = *next_id;
     *next_id = next_id.saturating_add(1);
     units.push(unit_dto(base_id, side, KIND_TANK, mcv_cell.0, mcv_cell.1));
-    types.insert(base_id.to_string(), kit.mcv.to_string());
+    types.insert(base_id.to_string(), faction_mcv(fac).to_string());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2216,8 +2031,7 @@ fn place_skirmish_mcv(
     register_skirmish_mcv(units, types, next_id, side, fac, origin);
 
     // Reserve deploy pad when free so budget escorts and AI deploy stay clear.
-    let kit = faction_kit(fac);
-    let (fw, fh) = deploy_pad_size(&deploys_into_of(rules, kit.mcv));
+    let (fw, fh) = deploy_pad_size(&deploys_into_of(rules, faction_mcv(fac)));
     let pad = mcv_pad_top_left(ox, oy);
     let pad_ok = mcv_pad_clear((width, height), pad, (fw, fh), origin, occupied, |x, y| {
         cell_placement_blocked(land, x, y)
@@ -2308,11 +2122,11 @@ fn skirmish_units_with_sites(
         .saturating_sub(1)
         .max(1);
     let land_ref = &*land;
-    let (plan, escorts) = opening::plan_seat_placements(
-        rules.unwrap_or(&empty_rules),
-        setup,
-        profile,
-        map_id,
+    let rules = Rules::new(rules.unwrap_or(&empty_rules));
+    let mut plan = opening::plan_opening(&rules, setup, profile, map_id, &seats)?;
+    let escorts = opening::place_escorts(
+        &mut plan,
+        &rules,
         &seats,
         &origins,
         map_last,
@@ -3303,22 +3117,17 @@ mod tests {
     }
 
     #[test]
-    fn deploy_pad_and_chebyshev_edges() {
+    fn deploy_pad_size_follows_the_building() {
         assert_eq!(deploy_pad_size("GAWEAP"), (5, 3));
         assert_eq!(deploy_pad_size("GACNST"), (4, 4));
-        // Anchor (2,2) size 4x4 covers [2..=5]×[2..=5].
-        assert_eq!(chebyshev_to_footprint(0, 0, 2, 2, 4, 4), 2);
-        assert_eq!(chebyshev_to_footprint(5, 5, 2, 2, 4, 4), 0);
-        assert_eq!(chebyshev_to_footprint(6, 6, 2, 2, 4, 4), 1);
-        assert_eq!(chebyshev_to_footprint(3, 3, 2, 2, 4, 4), 0);
     }
 
     #[test]
-    fn faction_kits_and_clamp() {
-        assert_eq!(faction_kit(0).mcv, "AMCV");
-        assert_eq!(faction_kit(1).base, "NACNST");
-        assert_eq!(faction_kit(2).infantry, "INIT");
-        assert_eq!(clamp_faction(9), 0);
+    fn unknown_factions_open_as_the_first_one() {
+        assert_eq!(
+            [0, 1, 2, 9].map(faction_mcv),
+            ["AMCV", "SMCV", "PCV", "AMCV"]
+        );
     }
 
     #[test]
@@ -3336,24 +3145,6 @@ mod tests {
         assert_eq!(req.starting_credits, Some(15_000));
         req.starting_credits = resolve_starting_credits(true, 15_000);
         assert!(req.starting_credits.is_none());
-    }
-
-    #[test]
-    fn local_simulation_seed_hashes_map_name_repeatably() {
-        // Default StartRequest leaves seed 0 until load fills it from map_name.
-        assert_eq!(StartRequest::default().simulation_seed, 0);
-        let a = local_simulation_seed("campaign/all01umd.map");
-        let b = local_simulation_seed("campaign/all01umd.map");
-        let c = local_simulation_seed("campaign/sov01umd.map");
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_eq!(a, crc32fast::hash(b"campaign/all01umd.map"));
-        // Load path assigns the helper result onto StartRequest.simulation_seed.
-        let req = StartRequest {
-            simulation_seed: local_simulation_seed("maps/foo.map"),
-            ..StartRequest::default()
-        };
-        assert_eq!(req.simulation_seed, crc32fast::hash(b"maps/foo.map"));
     }
 
     #[test]
@@ -3443,14 +3234,6 @@ mod tests {
             req.skirmish_countries[1].1,
             crate::menu::loading::COUNTRY_KEYS[a.rows[1].country as usize]
         );
-        // Explicit seed overrides map hash.
-        assert_eq!(cfg.match_seed(), 12345);
-        assert_eq!(
-            local_simulation_seed("seeded.map"),
-            crc32fast::hash(b"seeded.map")
-        );
-        cfg.setup.seed = None;
-        assert_eq!(cfg.match_seed(), local_simulation_seed("seeded.map"));
     }
 
     #[test]
@@ -3533,8 +3316,10 @@ mod tests {
                 ],
             );
         }
-        let mut setup = Setup::default();
-        setup.unit_count = 10;
+        let mut setup = Setup {
+            unit_count: 10,
+            ..Setup::default()
+        };
         setup.rows[0].country = 0;
         setup.rows[0].start = 1;
         setup.rows[1].cpu = 2;
@@ -3546,18 +3331,13 @@ mod tests {
         let mut occupied = HashSet::new();
         occupied.insert(cell_key(10, 10));
         occupied.insert(cell_key(30, 30));
-        let (plan, placed) = opening::plan_seat_placements(
-            &sections,
-            &setup,
-            "yuri",
-            "map",
-            &active,
-            &origins,
-            80,
-            11,
-            |x, y| occupied.insert(cell_key(x, y)),
-        )
-        .expect("budget escorts");
+        let rules = Rules::new(&sections);
+        let mut plan = opening::plan_opening(&rules, &setup, "yuri", "map", &active).unwrap();
+        let placed =
+            opening::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
+                occupied.insert(cell_key(x, y))
+            })
+            .expect("budget escorts");
         assert!(plan.stock_economy);
         assert!(setup.unit_count > 0);
         for seat in &placed {
@@ -3574,18 +3354,14 @@ mod tests {
         let mut occupied0 = HashSet::new();
         occupied0.insert(cell_key(10, 10));
         occupied0.insert(cell_key(30, 30));
-        let (_plan0, placed0) = opening::plan_seat_placements(
-            &sections,
-            &setup,
-            "yuri",
-            "map",
-            &active,
-            &origins,
-            80,
-            11,
-            |x, y| occupied0.insert(cell_key(x, y)),
-        )
-        .expect("zero escorts");
+        let rules = Rules::new(&sections);
+        let mut plan =
+            opening::plan_opening(&rules, &setup, "yuri", "map", &active).expect("zero escorts");
+        let placed0 =
+            opening::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
+                occupied0.insert(cell_key(x, y))
+            })
+            .expect("zero escorts");
         assert!(placed0.iter().all(|s| s.is_empty()));
     }
 
@@ -3948,132 +3724,6 @@ mod tests {
     }
 
     #[test]
-    fn formation_search_stays_near_pad_not_whole_map() {
-        let (x0, y0, x1, y1) = formation_search_bounds(20, 30, 4, 4, 200, 200);
-        assert_eq!((x0, y0), (20 - FORMATION_MAX, 30 - FORMATION_MAX));
-        assert_eq!(
-            (x1, y1),
-            (20 + 4 - 1 + FORMATION_MAX, 30 + 4 - 1 + FORMATION_MAX)
-        );
-        // Clipped to board edges.
-        let (cx0, cy0, cx1, cy1) = formation_search_bounds(0, 0, 4, 4, 8, 8);
-        assert_eq!((cx0, cy0), (0, 0));
-        assert!(cx1 < 8 && cy1 < 8);
-        assert!(cx1 <= 4 - 1 + FORMATION_MAX);
-    }
-
-    #[test]
-    fn formation_dir8_covers_eight_compass_wedges() {
-        assert_eq!(formation_dir8(5, 0), 0); // E
-        assert_eq!(formation_dir8(4, 4), 1); // SE
-        assert_eq!(formation_dir8(0, 5), 2); // S
-        assert_eq!(formation_dir8(-4, 4), 3); // SW
-        assert_eq!(formation_dir8(-5, 0), 4); // W
-        assert_eq!(formation_dir8(-4, -4), 5); // NW
-        assert_eq!(formation_dir8(0, -5), 6); // N
-        assert_eq!(formation_dir8(4, -4), 7); // NE
-        assert_eq!(formation_pad_center(10, 20, 4, 4), (12, 22));
-        assert_eq!(formation_pad_center(10, 20, 5, 3), (12, 21));
-    }
-
-    #[test]
-    fn formation_slots_disperse_across_directions_not_one_diagonal() {
-        let occupied = HashSet::new();
-        let open = |_x: i32, _y: i32| false;
-        let bx = 16;
-        let by = 16;
-        let fw = 4;
-        let fh = 4;
-        let (cx, cy) = formation_pad_center(bx, by, fw, fh);
-        let need = 8;
-        let spots = select_formation_slots((64, 64), (bx, by), &occupied, need, (fw, fh), open);
-        assert_eq!(spots.len(), need);
-
-        let mut dirs = HashSet::new();
-        for &(x, y) in &spots {
-            let dist = chebyshev_to_footprint(x, y, bx, by, fw, fh);
-            assert!(
-                (FORMATION_MIN..=FORMATION_MAX).contains(&dist),
-                "slot {x},{y} dist {dist} outside ring"
-            );
-            dirs.insert(formation_dir8(x - cx, y - cy));
-        }
-        assert_eq!(
-            dirs.len(),
-            8,
-            "prefer eight distinct directions, got {dirs:?}"
-        );
-
-        // Old sort-by-(dist,y,x) collapsed onto one diagonal edge; refuse that.
-        let d0 = spots[0].0 - spots[0].1;
-        let s0 = spots[0].0 + spots[0].1;
-        let all_main = spots.iter().all(|&(x, y)| x - y == d0);
-        let all_anti = spots.iter().all(|&(x, y)| x + y == s0);
-        assert!(
-            !all_main && !all_anti,
-            "slots must not lie on one straight diagonal: {spots:?}"
-        );
-
-        // Classic 2 tanks + 4 infantry: six headcount, first two (vehicles) apart.
-        let six = select_formation_slots((64, 64), (bx, by), &occupied, 6, (fw, fh), open);
-        assert_eq!(six.len(), 6);
-        let tank_a = formation_dir8(six[0].0 - cx, six[0].1 - cy);
-        let tank_b = formation_dir8(six[1].0 - cx, six[1].1 - cy);
-        assert_ne!(tank_a, tank_b, "starting vehicles share a direction");
-        let mut infantry_dirs = HashSet::new();
-        for &(x, y) in &six[2..] {
-            infantry_dirs.insert(formation_dir8(x - cx, y - cy));
-        }
-        assert!(
-            infantry_dirs.len() >= 3,
-            "infantry squad should fan out, got {infantry_dirs:?}"
-        );
-    }
-
-    #[test]
-    fn formation_slots_skip_blocked_occupied_and_stay_deterministic() {
-        let mut occupied = HashSet::new();
-        // Block the natural east pick at dist 3 from a 4x4 pad at (16,16):
-        // pad covers [16..=19]×[16..=19]; east ring starts at x=22.
-        occupied.insert(cell_key(22, 17));
-        occupied.insert(cell_key(22, 18));
-        let blocked_cells: HashSet<(i32, i32)> =
-            [(22, 16), (23, 17), (24, 18)].into_iter().collect();
-        let is_blocked = |x: i32, y: i32| blocked_cells.contains(&(x, y));
-
-        let a = select_formation_slots((48, 48), (16, 16), &occupied, 6, (4, 4), is_blocked);
-        let b = select_formation_slots((48, 48), (16, 16), &occupied, 6, (4, 4), is_blocked);
-        assert_eq!(a, b, "deterministic");
-        assert_eq!(a.len(), 6);
-        for &(x, y) in &a {
-            assert!(!occupied.contains(&cell_key(x, y)));
-            assert!(!blocked_cells.contains(&(x, y)));
-            assert!((0..48).contains(&x) && (0..48).contains(&y));
-            let dist = chebyshev_to_footprint(x, y, 16, 16, 4, 4);
-            assert!((FORMATION_MIN..=FORMATION_MAX).contains(&dist));
-        }
-
-        // Tiny board: never walks off-map; may return fewer than requested.
-        let tight =
-            select_formation_slots((6, 6), (1, 1), &HashSet::new(), 8, (2, 2), |_x, _y| false);
-        assert!(tight.len() <= 8);
-        for &(x, y) in &tight {
-            assert!((0..6).contains(&x) && (0..6).contains(&y));
-        }
-    }
-
-    #[test]
-    fn formation_slots_zero_need_and_full_block_are_empty() {
-        assert!(
-            select_formation_slots((32, 32), (8, 8), &HashSet::new(), 0, (4, 4), |_, _| false)
-                .is_empty()
-        );
-        let none =
-            select_formation_slots((32, 32), (8, 8), &HashSet::new(), 4, (4, 4), |_, _| true);
-        assert!(none.is_empty());
-    }
-
-    #[test]
     fn skirmish_opens_as_faction_mcv_for_player_and_extra_seats() {
         // Slider 0: escorts empty via opening budget; each seat still registers a faction MCV.
         assert_eq!(DEPLOY_ANCHOR_OFFSET, 1);
@@ -4111,10 +3761,6 @@ mod tests {
                 "expected MCV type, got {tid}"
             );
             assert!(!matches!(tid.as_str(), "GACNST" | "NACNST" | "YACNST"));
-        }
-        for fac in 0..=2u8 {
-            let kit = faction_kit(fac);
-            assert_ne!(kit.mcv, kit.base);
         }
     }
 

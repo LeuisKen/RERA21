@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 
-use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, Unit, maneuvers::Maneuver};
+use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver};
 
 // Local object interactions have no wire discriminant. Keep the capability
 // chosen at issue time so a captured target cannot turn a shot into a repair.
@@ -302,14 +302,13 @@ impl Battle {
                 }
                 // Buildings: rally markers; mobiles: one shared formation assign.
                 for &id in ids {
-                    if let Some(i) = self.index_of(id) {
-                        if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                            self.order_bank.effects.push(OrderEffect::RallyAt {
-                                building: id,
-                                x,
-                                y,
-                            });
-                        }
+                    if let Some(i) = self.index_of(id)
+                        && self.units[i].kind == KIND_BASE
+                        && self.units[i].hp > 0
+                    {
+                        self.order_bank
+                            .effects
+                            .push(OrderEffect::RallyAt { building: id, x, y });
                     }
                 }
                 self.move_mobile_group(ids, x, y, Some(selection));
@@ -926,15 +925,15 @@ impl Battle {
                 self.order_bank.pending_total -= queue.len() as u32;
                 return false;
             }
-            if self.unit_order_idle(id) {
-                if let Some(head) = queue.pop_front() {
-                    if head.kind == QueuedKind::Patrol {
-                        queue.push_back(head);
-                    } else {
-                        self.order_bank.pending_total -= 1;
-                    }
-                    ready.push((id, head));
+            if self.unit_order_idle(id)
+                && let Some(head) = queue.pop_front()
+            {
+                if head.kind == QueuedKind::Patrol {
+                    queue.push_back(head);
+                } else {
+                    self.order_bank.pending_total -= 1;
                 }
+                ready.push((id, head));
             }
             !queue.is_empty()
         });
@@ -1062,13 +1061,14 @@ impl Battle {
             return false;
         }
         // Factory / pad Move: change rally point instead of pathing (baseline MoveOrder).
-        if let Some(i) = self.index_of(id) {
-            if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank
-                    .effects
-                    .push(OrderEffect::RallyAt { building: id, x, y });
-                return true;
-            }
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.order_bank
+                .effects
+                .push(OrderEffect::RallyAt { building: id, x, y });
+            return true;
         }
         if !force && !self.player_dest_playable(x, y) {
             return false;
@@ -1086,13 +1086,14 @@ impl Battle {
 
     /// Deploy on a factory crowns primary; otherwise match morph / unload / brace.
     fn exec_deploy(&mut self, id: u32) -> bool {
-        if let Some(i) = self.index_of(id) {
-            if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank
-                    .effects
-                    .push(OrderEffect::SetPrimary { building: id });
-                return true;
-            }
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.order_bank
+                .effects
+                .push(OrderEffect::SetPrimary { building: id });
+            return true;
         }
         self.order_bank
             .effects
@@ -1382,12 +1383,11 @@ impl Battle {
         }
         // Sortie craft: dock_sorties; ground units: move to dock cell.
         self.dock_sorties(&[id]);
-        if self.living_player(id) {
-            if let Some(i) = self.index_of(id) {
-                if self.unit_mobile(i) {
-                    self.move_to(&[id], x, y);
-                }
-            }
+        if self.living_player(id)
+            && let Some(i) = self.index_of(id)
+            && self.unit_mobile(i)
+        {
+            self.move_to(&[id], x, y);
         }
         self.order_bank
             .effects
@@ -1427,12 +1427,13 @@ impl Battle {
             .effects
             .push(OrderEffect::HarvestStop { unit: id });
         // Buildings with a rally book reset to the default exit cell (baseline StopOrder).
-        if let Some(i) = self.index_of(id) {
-            if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank
-                    .effects
-                    .push(OrderEffect::RallyReset { building: id });
-            }
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.order_bank
+                .effects
+                .push(OrderEffect::RallyReset { building: id });
         }
         true
     }
@@ -1553,81 +1554,10 @@ impl Battle {
     }
 }
 
-/// Resolve which order kind a unit should receive for a clicked focus.
-/// Walks fallback priorities when the primary kind is not applicable.
-pub fn resolve_order_kind(
-    primary: OrderKind,
-    unit: &Unit,
-    focus: OrderFocus,
-    engineer: bool,
-    harvester: bool,
-    armed: bool,
-    can_occupy: bool,
-    can_dock: bool,
-) -> OrderKind {
-    if kind_fits(
-        primary, unit, focus, engineer, harvester, armed, can_occupy, can_dock,
-    ) {
-        return primary;
-    }
-    for &kind in OrderKind::fallback_priority() {
-        if kind == OrderKind::RepeatCapture {
-            continue;
-        }
-        if kind_fits(
-            kind, unit, focus, engineer, harvester, armed, can_occupy, can_dock,
-        ) {
-            return kind;
-        }
-    }
-    if !focus.is_none() {
-        OrderKind::Move
-    } else {
-        OrderKind::Stop
-    }
-}
-
-fn kind_fits(
-    kind: OrderKind,
-    unit: &Unit,
-    focus: OrderFocus,
-    engineer: bool,
-    harvester: bool,
-    armed: bool,
-    can_occupy: bool,
-    can_dock: bool,
-) -> bool {
-    if unit.hp <= 0 {
-        return false;
-    }
-    match kind {
-        // Buildings accept Move/ForceMove as rally-point changes.
-        OrderKind::Move | OrderKind::ForceMove => focus.cell().is_some(),
-        OrderKind::AttackMove | OrderKind::GuardArea => {
-            focus.cell().is_some() && unit.kind != KIND_BASE
-        }
-        OrderKind::ForceAttack => armed && (focus.unit().is_some() || focus.cell().is_some()),
-        OrderKind::Attack | OrderKind::PlaceBomb => armed && focus.unit().is_some(),
-        OrderKind::Guard | OrderKind::Scatter => unit.kind != KIND_BASE,
-        // Stop is valid for techno (units and buildings — buildings reset rally).
-        OrderKind::Stop => true,
-        OrderKind::Capture | OrderKind::RepeatCapture => {
-            engineer && focus.unit().is_some() && unit.kind == super::KIND_INFANTRY
-        }
-        OrderKind::Repair => engineer && focus.unit().is_some(),
-        OrderKind::Occupy => can_occupy && focus.unit().is_some(),
-        OrderKind::EnterTransport => focus.unit().is_some() && unit.kind != KIND_BASE,
-        OrderKind::Dock => can_dock && focus.unit().is_some() && unit.kind != KIND_BASE,
-        OrderKind::Gather => harvester && focus.cell().is_some(),
-        // Deploy on a factory crowns primary; DeploySelected / Cheer stay broadly valid.
-        OrderKind::Deploy | OrderKind::DeploySelected | OrderKind::Cheer => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, default_hp};
+    use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, Unit, default_hp};
     use alloc::vec;
 
     fn roster(count: u32, kind: u8) -> Battle {

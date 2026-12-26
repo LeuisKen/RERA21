@@ -9,8 +9,6 @@
 mod flight;
 mod missile;
 
-pub use missile::{MissileFlightRules, MissileRules, staging_ticks};
-
 use super::{Battle, Order, SIDE_ALLY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver};
 
 /// Primary weapon is a wing launcher.

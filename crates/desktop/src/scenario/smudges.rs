@@ -185,13 +185,13 @@ pub(super) fn configure(
         // Read the middle frame header once. Canvas and opening flash
         // dimensions are not the explosion's footprint.
         let file = format!("{}.shp", image.to_ascii_lowercase());
-        if let Ok(bytes) = lib.read(&file) {
-            if let Ok(shp) = Shp::parse(&bytes) {
-                let middle = shp.frame_count() / 2;
-                e.delay = (middle.saturating_sub(start) as u32 * 900).div_ceil(rate);
-                if let Some((_, _, w, h)) = shp.frame_bounds(middle) {
-                    e.wide = w > 60 && h > 50;
-                }
+        if let Ok(bytes) = lib.read(&file)
+            && let Ok(shp) = Shp::parse(&bytes)
+        {
+            let middle = shp.frame_count() / 2;
+            e.delay = (middle.saturating_sub(start) as u32 * 900).div_ceil(rate);
+            if let Some((_, _, w, h)) = shp.frame_bounds(middle) {
+                e.wide = w > 60 && h > 50;
             }
         }
         marks.animation(name, e);

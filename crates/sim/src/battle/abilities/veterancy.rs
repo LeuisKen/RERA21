@@ -2,7 +2,7 @@
 //! Rank progress is accumulated with integer arithmetic and rounded once
 //! per award, independently of the host's floating-point environment.
 
-use super::AbilityBits;
+use super::ability_bits;
 
 /// Rank ladder: None → Veteran → Elite (cap usually 2).
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -195,11 +195,11 @@ impl VeteranState {
             return VeteranRate::ONE;
         }
         match bit {
-            AbilityBits::FASTER => rules.speed,
-            AbilityBits::STRONGER => rules.armor,
-            AbilityBits::FIREPOWER => rules.combat,
-            AbilityBits::ROF => rules.rof,
-            AbilityBits::SIGHT => rules.sight,
+            ability_bits::FASTER => rules.speed,
+            ability_bits::STRONGER => rules.armor,
+            ability_bits::FIREPOWER => rules.combat,
+            ability_bits::ROF => rules.rof,
+            ability_bits::SIGHT => rules.sight,
             _ => VeteranRate::ONE,
         }
     }
@@ -298,15 +298,15 @@ pub fn set_level(state: &mut VeteranState, level: VeteranLevel, rules: &VeteranR
 /// Bits newly granted by promotion that need side effects (SELF_HEAL / CLOAK / …).
 pub fn fresh_passive_bits(state: &VeteranState) -> u16 {
     let want = state.active_bits()
-        & (AbilityBits::SELF_HEAL
-            | AbilityBits::CLOAK
-            | AbilityBits::EXPLODES
-            | AbilityBits::RADAR_INVISIBLE
-            | AbilityBits::SENSORS
-            | AbilityBits::FEARLESS
-            | AbilityBits::C4
-            | AbilityBits::GUARD_AREA
-            | AbilityBits::CRUSHER);
+        & (ability_bits::SELF_HEAL
+            | ability_bits::CLOAK
+            | ability_bits::EXPLODES
+            | ability_bits::RADAR_INVISIBLE
+            | ability_bits::SENSORS
+            | ability_bits::FEARLESS
+            | ability_bits::C4
+            | ability_bits::GUARD_AREA
+            | ability_bits::CRUSHER);
     want & !state.granted
 }
 
@@ -333,20 +333,20 @@ mod tests {
         s.bind(
             100,
             true,
-            AbilityBits::FASTER,
-            AbilityBits::SELF_HEAL,
+            ability_bits::FASTER,
+            ability_bits::SELF_HEAL,
             &rules,
         );
         assert_eq!(s.thresh, 300);
         assert_eq!(gain_xp(&mut s, 300, 100, false, &rules), 1);
         assert_eq!(s.level, VeteranLevel::Veteran);
         assert_eq!(s.xp, 0);
-        assert!(s.has_ability(AbilityBits::FASTER));
-        assert!(!s.has_ability(AbilityBits::SELF_HEAL));
+        assert!(s.has_ability(ability_bits::FASTER));
+        assert!(!s.has_ability(ability_bits::SELF_HEAL));
         assert_eq!(gain_xp(&mut s, 300, 100, false, &rules), 1);
         assert_eq!(s.level, VeteranLevel::Elite);
-        assert!(s.has_ability(AbilityBits::FASTER));
-        assert!(s.has_ability(AbilityBits::SELF_HEAL));
+        assert!(s.has_ability(ability_bits::FASTER));
+        assert!(s.has_ability(ability_bits::SELF_HEAL));
     }
 
     #[test]

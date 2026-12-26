@@ -154,16 +154,7 @@ impl BattleSession {
         self.harvest.release_sold(b, id);
         let _ = b.exit_building(id);
         let side = self.bindings.abilities().house_side_for(rules, SIDE_PLAYER);
-        b.abilities_on_crewed_destroy(
-            id,
-            self.factory.structure_refund(rules, t),
-            side,
-            false,
-            false,
-            false,
-            false,
-            false,
-        );
+        b.queue_sale_crew(id, self.factory.structure_refund(rules, t), side);
         if t.undeploys_into.is_empty() || t.foundation != Some((1, 1)) {
             self.sale_cues.push(SaleCue::Started {
                 tick: b.tick_count(),
@@ -178,10 +169,7 @@ impl BattleSession {
         &mut self,
         source: u32,
         side: u8,
-        type_id: &str,
-        mobility: u8,
-        hp: i32,
-        sight: u16,
+        new: &super::NewUnit,
     ) -> Option<u32> {
         let b = self.battle.as_mut()?;
         if !super::advance_next_id(b, &self.unit_meta, &mut self.next_id) {
@@ -193,22 +181,15 @@ impl BattleSession {
             side,
             x: 0,
             y: 0,
-            hp,
+            hp: new.hp,
             kind: 0,
         };
-        if !b.spawn_sale_crew(crew, mobility, source) {
+        if !b.spawn_sale_crew(crew, new.mobility, source) {
             return None;
         }
         self.next_id += 1;
-        self.unit_meta.insert(
-            id,
-            super::UnitMeta {
-                type_id: Some(type_id.to_owned()),
-                max_hp: Some(hp),
-                sight: Some(sight),
-            },
-        );
-        self.finish_spawn_bind(id, type_id, false);
+        self.unit_meta.insert(id, new.meta());
+        self.finish_spawn_bind(id, &new.type_id, false);
         self.battle.as_mut()?.scatter_sale_crew(id, source);
         Some(id)
     }

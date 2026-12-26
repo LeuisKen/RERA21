@@ -95,11 +95,11 @@ mod turret;
 mod air_tests;
 
 pub use abilities::{
-    AbilityBits, AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
+    AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
     DisguiseKind, DisguiseState, HealthBand, LaserProfile, LaserSplit, LaserTrace, MutationJob,
     OverpowerState, PowerCenter, PoweredUnitState, PrismSupport, Q16, RepairGlobals, RepairStatus,
     SurvivorPlan, ThreatGlobals, UnitAbilityBind, VeteranLevel, VeteranRate, VeteranRules,
-    VeteranState,
+    VeteranState, ability_bits,
 };
 pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
@@ -108,7 +108,8 @@ pub use control::{
     CombatDamage, ControlChange, ControlLoad, Overload, Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{RadarEventKind, RadarPulse};
-pub use entry::{BuildingPulse, BuildingUse};
+pub use drive::DriveSamples;
+pub use entry::{BerthPose, BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
@@ -126,7 +127,7 @@ pub use motion::loco::{
     hover_brake_distance, hover_rate,
 };
 pub use naval::NavalProfile;
-pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
+pub use orders::{AllianceIntent, OrderBank, OrderEffect};
 pub use projectiles::{
     Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount, ImpactTiming,
     InstantAim, MissileSample, RocketRules, RoundHold, slope_change,
@@ -1809,7 +1810,16 @@ impl Battle {
                     let animation = self
                         .admit_animation(self.abilities.mutation.anim_duration.saturating_sub(1));
                     self.abilities.mutation.enqueue_mutation(
-                        self.tick, u.id, animation, source, u.x, u.y, slot, deck, true,
+                        self.tick,
+                        abilities::MutationVictim {
+                            id: u.id,
+                            animation,
+                            owner: source,
+                            x: u.x,
+                            y: u.y,
+                            sub_cell: slot,
+                            on_bridge: deck,
+                        },
                     );
                     CombatVisualKind::InfantryMutation {
                         owner: source,
@@ -2080,14 +2090,13 @@ impl Battle {
         }
         self.order_ids.clear();
         for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i)
-                    && self.accepts_move_destination(i)
-                    && !self.chrono_frozen(i)
-                    && !self.deployment_blocks_move(i)
-                {
-                    self.order_ids.push(id);
-                }
+            if let Some(i) = self.index_of(id)
+                && self.player_controls_at(i)
+                && self.accepts_move_destination(i)
+                && !self.chrono_frozen(i)
+                && !self.deployment_blocks_move(i)
+            {
+                self.order_ids.push(id);
             }
         }
         self.order_ids.sort_unstable();
@@ -2148,13 +2157,12 @@ impl Battle {
             return;
         }
         for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i)
-                    && self.agents[i].motion.bridge_fall == 0
-                    && self.hostile_contact(i, ti)
-                {
-                    self.order_ids.push(id);
-                }
+            if let Some(i) = self.index_of(id)
+                && self.player_controls_at(i)
+                && self.agents[i].motion.bridge_fall == 0
+                && self.hostile_contact(i, ti)
+            {
+                self.order_ids.push(id);
             }
         }
         self.order_ids.sort_unstable();
@@ -2742,12 +2750,11 @@ impl Battle {
                 if self.schedule_building_visit(ei) {
                     continue;
                 }
-                if let Some(target) = self.passive_target(ei) {
-                    if let Some(ti) = self.index_of(target) {
-                        if self.can_engage_target(ei, ti) {
-                            self.agents[ei].order = Order::Attack { target };
-                        }
-                    }
+                if let Some(target) = self.passive_target(ei)
+                    && let Some(ti) = self.index_of(target)
+                    && self.can_engage_target(ei, ti)
+                {
+                    self.agents[ei].order = Order::Attack { target };
                 }
             }
             return;
@@ -3480,22 +3487,21 @@ impl Battle {
                 && self.ivan_in_range(ui, ti)
                 && self.turret_may_fire(ui, ti)
                 && self.body_may_fire(ui, ti)
+                && let Some((slot, weapon)) = self.select_engage_weapon(ui, ti)
             {
-                if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
-                    let rof = weapon.rof;
-                    if self.units[ui].kind == KIND_INFANTRY {
-                        let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
-                        if !self.infantry_release_ready(ui, target, previous_action, delay) {
-                            return;
-                        }
+                let rof = weapon.rof;
+                if self.units[ui].kind == KIND_INFANTRY {
+                    let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
+                    if !self.infantry_release_ready(ui, target, previous_action, delay) {
+                        return;
                     }
-                    self.warhead_hit(ui, ti, 0, slot, None);
-                    if self.agents[ui].special.engineer {
-                        self.release_weapon_contact(ui);
-                        self.clear_maneuver(ui);
-                    }
-                    self.agents[ui].cooldown = rof;
                 }
+                self.warhead_hit(ui, ti, 0, slot, None);
+                if self.agents[ui].special.engineer {
+                    self.release_weapon_contact(ui);
+                    self.clear_maneuver(ui);
+                }
+                self.agents[ui].cooldown = rof;
             }
             return;
         }
@@ -3854,13 +3860,11 @@ impl Battle {
                         }))
             });
             if let Some(cell) = cell {
-                if !air {
-                    if let Some(i) = self.cell_index(cell.0, cell.1) {
-                        if upper {
-                            upper_claims.insert(i);
-                        } else {
-                            self.bfs_seen[i] = stamp;
-                        }
+                if !air && let Some(i) = self.cell_index(cell.0, cell.1) {
+                    if upper {
+                        upper_claims.insert(i);
+                    } else {
+                        self.bfs_seen[i] = stamp;
                     }
                 }
                 self.dests[n] = cell;
@@ -3968,15 +3972,16 @@ impl Battle {
             return self.ground_step((sx, sy), goal, self_id);
         }
         let manh = (goal.0 - sx).abs() + (goal.1 - sy).abs();
-        if manh >= 8 {
-            if let Some(step) = self.monotone_step((sx, sy), goal, self_id) {
-                return Some(step);
-            }
+        if manh >= 8
+            && let Some(step) = self.monotone_step((sx, sy), goal, self_id)
+        {
+            return Some(step);
         }
-        if manh >= 80 && self.cell_count() >= 65536 {
-            if let Some(result) = self.field_step((sx, sy), goal, self_id) {
-                return result;
-            }
+        if manh >= 80
+            && self.cell_count() >= 65536
+            && let Some(result) = self.field_step((sx, sy), goal, self_id)
+        {
+            return result;
         }
         let start = self.cell_index(sx, sy)?;
         let goal_i = self.cell_index(goal.0, goal.1)?;
@@ -4992,10 +4997,10 @@ impl Battle {
                 while dx < fp.w {
                     let cx = u.x.saturating_add(dx);
                     let cy = u.y.saturating_add(dy);
-                    if let Some(c) = self.cell_index(cx, cy) {
-                        if self.layer_mark(c, MOBILITY_LAND) == old_mark {
-                            self.set_layer_mark(c, MOBILITY_LAND, new_mark);
-                        }
+                    if let Some(c) = self.cell_index(cx, cy)
+                        && self.layer_mark(c, MOBILITY_LAND) == old_mark
+                    {
+                        self.set_layer_mark(c, MOBILITY_LAND, new_mark);
                     }
                     dx = dx.saturating_add(1);
                 }
@@ -6145,9 +6150,9 @@ mod tests {
         );
         b.set_campaign(true);
         b.script_move(SIDE_PLAYER, &[2, 1, 2, 3], 5, 2);
-        for i in 0..2 {
-            assert!(matches!(b.agents[i].order, Order::Move { x: 5, y: 2 }));
-            assert!(b.agents[i].path_outside);
+        for agent in &b.agents[..2] {
+            assert!(matches!(agent.order, Order::Move { x: 5, y: 2 }));
+            assert!(agent.path_outside);
         }
         assert!(b.order_idle(3));
         b.move_to(&[1, 2], 5, 2);
@@ -8082,7 +8087,7 @@ mod tests {
         b.occ_clear_unit_cells(owner_ui);
         let slots = b.occ_subs.sub_slots(0, 0).unwrap();
         assert!(
-            !slots.slots().iter().any(|&id| id == owner_id),
+            !slots.slots().contains(&owner_id),
             "dead unit must release sub-cell"
         );
         assert_eq!(slots.occupied_count(), 2, "both stayers remain");

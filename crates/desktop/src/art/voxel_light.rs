@@ -79,8 +79,8 @@ pub(super) fn light_pages(
     };
     let half = unit([light[0], light[1], light[2] + 1.0]);
     let mut result = [16; 256];
-    for (page, v) in result[..253].iter_mut().zip(normals.chunks_exact(3)) {
-        let normal = unit([v[0], v[1], v[2]]);
+    for (page, v) in result[..253].iter_mut().zip(normals.as_chunks().0) {
+        let normal = unit(*v);
         let diffuse = dot(light, normal).max(0.);
         let h = dot(half, normal).clamp(0., 1.);
         let specular = h / (3.0 - 2.0 * h);

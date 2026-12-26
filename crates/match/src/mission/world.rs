@@ -15,12 +15,7 @@ use rera21_sim::battle::{Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_T
 
 use super::{Mission, RepeatMode, Sections, TriggerEvent};
 
-use conditions::{
-    BridgeState, DeliveredEntries, EventSubject, is_compound_entry_set, is_immediate_entry_set,
-    push_unique,
-};
-
-pub(crate) use conditions::EventSubject as EnterLossSubject;
+use conditions::{BridgeState, DeliveredEntries, is_immediate_entry_set, push_unique};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TargetId {
@@ -164,8 +159,6 @@ pub(super) struct WorldEvents {
     bridge: BridgeState,
     /// Immediately delivered EnterObject pulses (compound dedup).
     delivered_entries: DeliveredEntries,
-    /// Same-tick Enter targets that preceded a loss on the same id (capture path).
-    pre_loss_enters: Vec<EventSubject>,
 }
 
 impl WorldEvents {
@@ -301,7 +294,6 @@ impl WorldEvents {
             tile_enters: Vec::new(),
             bridge: BridgeState::default(),
             delivered_entries: DeliveredEntries::default(),
-            pre_loss_enters: Vec::new(),
         }
     }
 
@@ -420,7 +412,6 @@ impl WorldEvents {
         // Bridge pulses / delivered-entry ledger live until `clear` so the host can
         // feed bridges (`Mission::observe_bridges`) and note immediate Enter delivery
         // after `observe` this tick.
-        self.pre_loss_enters.clear();
         self.building_counts.clear();
         self.building_ordinals.clear();
         self.next_alive.clear();
@@ -433,21 +424,21 @@ impl WorldEvents {
             }
             self.next_alive.insert(unit.id);
             self.next_pos.insert(unit.id, (unit.x, unit.y));
-            if let Some((type_id, _)) = resolve(unit.id) {
-                if unit.kind == KIND_BASE {
-                    let key = normalize(type_id);
-                    if let Some(&bidx) = self.building_index.get(&key) {
-                        // Ordinals cover every live registered building; house is optional.
-                        self.building_ordinals.insert(unit.id, bidx);
-                        self.next_buildings.insert(unit.id);
-                        if let Some(&house) = owner_by_unit.get(&unit.id) {
-                            *self
-                                .building_counts
-                                .entry(house)
-                                .or_default()
-                                .entry(bidx)
-                                .or_insert(0) += 1;
-                        }
+            if let Some((type_id, _)) = resolve(unit.id)
+                && unit.kind == KIND_BASE
+            {
+                let key = normalize(type_id);
+                if let Some(&bidx) = self.building_index.get(&key) {
+                    // Ordinals cover every live registered building; house is optional.
+                    self.building_ordinals.insert(unit.id, bidx);
+                    self.next_buildings.insert(unit.id);
+                    if let Some(&house) = owner_by_unit.get(&unit.id) {
+                        *self
+                            .building_counts
+                            .entry(house)
+                            .or_default()
+                            .entry(bidx)
+                            .or_insert(0) += 1;
                     }
                 }
             }
@@ -515,14 +506,14 @@ impl WorldEvents {
                             house,
                         });
                     }
-                } else if unit.kind == KIND_TANK {
-                    if let Some(&tidx) = self.vehicle_index.get(&key) {
-                        self.produces.push(ProducePulse {
-                            kind: 20,
-                            tidx,
-                            house,
-                        });
-                    }
+                } else if unit.kind == KIND_TANK
+                    && let Some(&tidx) = self.vehicle_index.get(&key)
+                {
+                    self.produces.push(ProducePulse {
+                        kind: 20,
+                        tidx,
+                        house,
+                    });
                 }
             }
         }
@@ -551,15 +542,16 @@ impl WorldEvents {
                 if self.enter_watch {
                     self.enter_cell(battle, id, x, y, airborne, house);
                 }
-                if self.line_watch && !airborne {
-                    if let Some(cell) = cell_key(x, y) {
-                        let pulse = MovePulse { cell, house };
-                        if !self.line_cells_h.is_empty() {
-                            self.move_by_y.entry(y).or_default().push(pulse);
-                        }
-                        if !self.line_cells_v.is_empty() {
-                            self.move_by_x.entry(x).or_default().push(pulse);
-                        }
+                if self.line_watch
+                    && !airborne
+                    && let Some(cell) = cell_key(x, y)
+                {
+                    let pulse = MovePulse { cell, house };
+                    if !self.line_cells_h.is_empty() {
+                        self.move_by_y.entry(y).or_default().push(pulse);
+                    }
+                    if !self.line_cells_v.is_empty() {
+                        self.move_by_x.entry(x).or_default().push(pulse);
                     }
                 }
             }
@@ -591,9 +583,7 @@ impl WorldEvents {
 
         // Object enter / loss pulses from the campaign event chain (real order).
         // Absence alone never raises 7 / 29 / 48; Deleted is silent; cargo hide is not death.
-        // Enter that precedes same-target OwnerChanged / Destroyed / Sold → pre_loss_enters
-        // (Mission fires immediate EnteredBy before evaluating linked 29 / 48).
-        let mut pending_enter: HashMap<u32, u32> = HashMap::new();
+        // Mission fires immediate EnteredBy before evaluating linked 29 / 48.
         for event in battle.campaign_events() {
             match *event {
                 CampaignEvent::Touchdown { id, x, y } => {
@@ -602,15 +592,13 @@ impl WorldEvents {
                     }
                 }
                 CampaignEvent::Enter { target, actor } => {
-                    // No EnteredBy (1/59) bound → skip pulses and capture pre_loss tracking.
+                    // No EnteredBy (1/59) bound → skip pulses.
                     if !self.enter_watch {
                         continue;
                     }
                     let Some(tag) = self.object_tags.get(&target) else {
                         continue;
                     };
-                    // Capture path: Enter before same-target loss → pre_loss_enters.
-                    pending_enter.insert(target, actor);
                     // Source = actor house; target = entered object (never the building owner).
                     let house = owner_by_unit.get(&actor).copied();
                     self.enters
@@ -627,15 +615,11 @@ impl WorldEvents {
                         continue;
                     };
                     // 29 / 48 always; event 7 only when a real firer is present (never 0).
-                    let sub = EventSubject::destroyed(id, attacker);
                     let bucket = self.removed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
-                    if sub.sourced_kill() {
+                    if attacker != 0 {
                         let sourced = self.destroy_sourced.entry(tag.clone()).or_default();
                         push_unique(sourced, id);
-                    }
-                    if let Some(actor) = pending_enter.remove(&id) {
-                        self.pre_loss_enters.push(EventSubject::enter(id, actor));
                     }
                 }
                 CampaignEvent::OwnerChanged { id } | CampaignEvent::Sold { id } => {
@@ -644,9 +628,6 @@ impl WorldEvents {
                     };
                     let bucket = self.removed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
-                    if let Some(actor) = pending_enter.remove(&id) {
-                        self.pre_loss_enters.push(EventSubject::enter(id, actor));
-                    }
                 }
                 CampaignEvent::Consumed { id } => {
                     let Some(tag) = self.object_tags.get(&id) else {
@@ -857,10 +838,10 @@ impl WorldEvents {
                             }
                             // Compound dedup: skip EnterObject already delivered on
                             // this same trigger instance (peer compounds still debit).
-                            if let TargetId::Unit(uid) = p.target {
-                                if self.entry_was_delivered(idx, uid) {
-                                    continue;
-                                }
+                            if let TargetId::Unit(uid) = p.target
+                                && self.entry_was_delivered(idx, uid)
+                            {
+                                continue;
                             }
                             debit.push(p.target);
                         }
@@ -1026,7 +1007,6 @@ impl WorldEvents {
         }
         self.bridge.clear_pulses();
         self.delivered_entries.clear();
-        self.pre_loss_enters.clear();
     }
 
     /// Unit ids carrying the trigger's inherited object tag, sorted ascending.
@@ -1060,16 +1040,6 @@ impl WorldEvents {
         is_immediate_entry_set(events)
     }
 
-    /// True when EnterObject shares the set with another discrete pulse (deferred).
-    pub(super) fn compound_entry_events(events: &[TriggerEvent]) -> bool {
-        is_compound_entry_set(events)
-    }
-
-    /// Enter subjects that preceded a same-target loss this observe (capture / C4).
-    pub(super) fn pre_loss_enters(&self) -> &[EventSubject] {
-        &self.pre_loss_enters
-    }
-
     /// Mark an object-enter as immediately delivered so this trigger's OnceAll
     /// consume skips re-debiting the same target (compound peers are untouched).
     pub(super) fn note_delivered_entry(&mut self, idx: usize, target: u32) -> bool {
@@ -1080,11 +1050,6 @@ impl WorldEvents {
             return false;
         };
         self.delivered_entries.note(trigger, target)
-    }
-
-    /// Bridge collapse cell keys this observe (event 31); empty after `clear`.
-    pub(super) fn bridge_pulses(&self) -> &[i32] {
-        self.bridge.pulses()
     }
 
     fn entry_was_delivered(&self, idx: usize, target: u32) -> bool {
@@ -1161,10 +1126,10 @@ impl WorldEvents {
             let Some((_, cy)) = cell_xy(cell) else {
                 continue;
             };
-            if let Some(pulses) = self.move_by_y.get(&cy) {
-                if pulses.iter().any(|p| house_ok(house, p.house)) {
-                    return true;
-                }
+            if let Some(pulses) = self.move_by_y.get(&cy)
+                && pulses.iter().any(|p| house_ok(house, p.house))
+            {
+                return true;
             }
         }
         false
@@ -1179,10 +1144,10 @@ impl WorldEvents {
             let Some((cx, _)) = cell_xy(cell) else {
                 continue;
             };
-            if let Some(pulses) = self.move_by_x.get(&cx) {
-                if pulses.iter().any(|p| house_ok(house, p.house)) {
-                    return true;
-                }
+            if let Some(pulses) = self.move_by_x.get(&cx)
+                && pulses.iter().any(|p| house_ok(house, p.house))
+            {
+                return true;
             }
         }
         false
@@ -1345,8 +1310,7 @@ impl Mission {
         self.recruits.exclude_engaged = module.exclude_engaged_recruits;
     }
 
-    /// Diff real field bridge pieces for event 31, then mirror collapse into
-    /// the condition pulse buffer so `conditions_met` / `bridge_matches` holds.
+    /// Diff real field bridge pieces for event 31.
     ///
     /// Call after `observe_world` each advance. Include wrecks (`hp == 0`) so
     /// collapse is visible. Tag-aware checks use [`Self::bridge_event_matches`].
@@ -1357,18 +1321,6 @@ impl Mission {
                 .iter()
                 .map(|p| (i32::from(p.x), i32::from(p.y), p.hp)),
         );
-        // Copy pulse keys before mutating condition buffers (avoid borrow overlap).
-        let pulses: Vec<i32> = self.world.bridge_pulses().to_vec();
-        if pulses.is_empty() {
-            return;
-        }
-        // Wildcard so the stub `bridge_matches` (any non-empty) holds.
-        self.observe_bridge_destroy(0);
-        for cell in pulses {
-            if cell > 0 {
-                self.observe_bridge_destroy(cell as u32);
-            }
-        }
     }
 
     /// Tag-aware event 31: collapsed CellTag cell shares the trigger's bind tag.
@@ -1444,21 +1396,6 @@ impl Mission {
             self.fire_trigger(idx, tick, &mut arrivals);
         }
         arrivals
-    }
-
-    /// Enter subjects that preceded same-target OwnerChanged / Destroyed / Sold.
-    pub(crate) fn pre_loss_enters(&self) -> &[EnterLossSubject] {
-        self.world.pre_loss_enters()
-    }
-
-    /// Whether the trigger's event set is EnterObject-only (immediate path).
-    pub(crate) fn immediate_entry_events(events: &[TriggerEvent]) -> bool {
-        WorldEvents::immediate_entry_events(events)
-    }
-
-    /// Whether EnterObject shares the set with another discrete pulse.
-    pub(crate) fn compound_entry_events(events: &[TriggerEvent]) -> bool {
-        WorldEvents::compound_entry_events(events)
     }
 }
 
@@ -3777,12 +3714,8 @@ mod tests {
         assert_eq!(removed, &vec![8]);
         let consumed = world.consumed.get("OBJ").expect("consumed");
         assert_eq!(consumed, &vec![9]);
-        // Pre-capture: Enter on 8 preceded OwnerChanged — immediate entry subject.
-        assert_eq!(world.pre_loss_enters().len(), 1);
-        assert_eq!(world.pre_loss_enters()[0].target, 8);
-        assert_eq!(world.pre_loss_enters()[0].source, 9);
         assert!(WorldEvents::immediate_entry_events(&[ev(1)]));
-        assert!(WorldEvents::compound_entry_events(&[ev(1), ev(29)]));
+        assert!(!WorldEvents::immediate_entry_events(&[ev(1), ev(29)]));
         world.clear();
         // Cleared buffer: re-observe with no events must not re-fire.
         let b = battle(vec![unit(8, SIDE_PLAYER, KIND_BASE, 2, 2)]);
@@ -3790,7 +3723,6 @@ mod tests {
         assert!(!world.matches(0, 1, -1, None));
         assert!(!world.matches(0, 29, 0, None));
         assert!(!world.matches(0, 48, 0, None));
-        assert!(world.pre_loss_enters().is_empty());
     }
 
     #[test]
@@ -3827,7 +3759,7 @@ mod tests {
             "Collapsed CellTag bridge raises 31"
         );
         assert!(!world.matches(1, 31, 0, None), "other tag must not match");
-        assert_eq!(world.bridge_pulses(), &[3002]);
+        assert_eq!(world.bridge.pulses(), &[3002]);
 
         // Duplicate Destroyed + OwnerChanged on same id → one removed entry.
         world.clear();

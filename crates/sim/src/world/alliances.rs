@@ -371,14 +371,9 @@ impl AllianceTable {
         if a == b {
             return None;
         }
-        let len = self.rows.len();
-        for i in 0..len {
-            let row = &self.rows[i];
-            if (row.a == a && row.b == b) || (row.a == b && row.b == a) {
-                return Some(i);
-            }
-        }
-        None
+        self.rows
+            .iter()
+            .position(|row| (row.a == a && row.b == b) || (row.a == b && row.b == a))
     }
 
     fn push(

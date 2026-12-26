@@ -167,7 +167,12 @@ mod tests {
 #[test]
 #[ignore = "requires both game profiles and a local output folder"]
 fn capture_installed_titles() {
-    use crate::{canvas::Canvas, config, game::Game, menu::font::Overlay};
+    use crate::{
+        canvas::{Canvas, as_pixels},
+        config,
+        game::Game,
+        menu::font::Overlay,
+    };
     let assets = std::env::var_os("RERA21_ASSETS").expect("RERA21_ASSETS");
     let dir = std::path::PathBuf::from(
         std::env::var_os("RERA21_TEST_OUTPUT").expect("RERA21_TEST_OUTPUT"),
@@ -183,9 +188,8 @@ fn capture_installed_titles() {
         assert!(overlay.update(&canvas.labels));
         let frame = overlay.capture(&canvas);
         assert!(
-            frame
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&frame.pixels)
+                .iter()
                 .filter(|px| px[..3] != [0, 0, 0])
                 .count()
                 > canvas.w * canvas.h / 4

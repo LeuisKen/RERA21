@@ -848,13 +848,12 @@ impl Battle {
         }
         self.order_ids.clear();
         for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i)
-                    && !self.leaving_producer(id)
-                    && !self.unloading_on_ground(id)
-                {
-                    self.order_ids.push(id);
-                }
+            if let Some(i) = self.index_of(id)
+                && self.player_controls_at(i)
+                && !self.leaving_producer(id)
+                && !self.unloading_on_ground(id)
+            {
+                self.order_ids.push(id);
             }
         }
         if self.order_ids.is_empty() {
@@ -882,10 +881,10 @@ impl Battle {
 
     /// Advance production `next_id` after an exact factory exit spawn (no spiral).
     pub(super) fn note_spawned_id(&mut self, id: u32) {
-        if let Some(p) = self.production.as_mut() {
-            if p.next_id <= id {
-                p.next_id = id.saturating_add(1);
-            }
+        if let Some(p) = self.production.as_mut()
+            && p.next_id <= id
+        {
+            p.next_id = id.saturating_add(1);
         }
     }
 
@@ -928,10 +927,10 @@ impl Battle {
         if self.has_living_base(SIDE_PLAYER) {
             return;
         }
-        if let Some(p) = self.production.as_mut() {
-            if !p.queue.is_empty() {
-                p.refund_queue();
-            }
+        if let Some(p) = self.production.as_mut()
+            && !p.queue.is_empty()
+        {
+            p.refund_queue();
         }
     }
 

@@ -256,18 +256,23 @@ impl Teams {
                         self.facility_seeks.push(seek);
                     }
                 }
-                k if k == ACT_ENTER_BIO_REACTOR as u8 || k == ACT_ENTER_TANK_BUNKER as u8 => {
-                    if battle.script_facility_ok(seek.unit, seek.building, seek.kind, seek.marks) {
-                        let _ = battle.script_facility_enter(
-                            seek.side,
-                            seek.unit,
-                            seek.building,
-                            seek.kind,
-                            seek.marks,
-                        );
-                        if !battle.is_carried(seek.unit) {
-                            self.facility_seeks.push(seek);
-                        }
+                k if (k == ACT_ENTER_BIO_REACTOR as u8 || k == ACT_ENTER_TANK_BUNKER as u8)
+                    && battle.script_facility_ok(
+                        seek.unit,
+                        seek.building,
+                        seek.kind,
+                        seek.marks,
+                    ) =>
+                {
+                    let _ = battle.script_facility_enter(
+                        seek.side,
+                        seek.unit,
+                        seek.building,
+                        seek.kind,
+                        seek.marks,
+                    );
+                    if !battle.is_carried(seek.unit) {
+                        self.facility_seeks.push(seek);
                     }
                 }
                 _ => {}
@@ -303,7 +308,7 @@ fn find_facility_target(
     if own_garrison {
         buildings.reverse();
     } else {
-        buildings.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        buildings.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id));
     }
     for &(bid, bi) in &buildings {
         let marks = teams

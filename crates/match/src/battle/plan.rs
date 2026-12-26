@@ -4,7 +4,7 @@ use super::{
     BattleSession, KIND_BASE, MemberAction, Mission, OrderKind, Request, SIDE_PLAYER, UnitDto,
     orders, unit_by_sorted_id, unit_visible,
 };
-use rera21_sim::orders::OrderFocus;
+use rera21_sim::orders::{OrderFocus, OrderSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -410,9 +410,11 @@ impl BattleSession {
                         if !orders::dispatch_order(
                             battle,
                             &ids,
-                            kind,
-                            step.focus,
-                            queued,
+                            OrderSpec {
+                                kind,
+                                focus: step.focus,
+                                queued,
+                            },
                             self.width,
                             self.height,
                         )

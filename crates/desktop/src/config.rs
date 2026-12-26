@@ -633,20 +633,20 @@ pub(crate) fn default_roots() -> Vec<PathBuf> {
     };
     push(PathBuf::from("./assets"));
     push(PathBuf::from("./game"));
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            push(dir.join("assets"));
-            push(dir.join("game"));
-            // Keep imported data outside the signed application bundle.
-            #[cfg(target_os = "macos")]
-            if dir.ends_with("Contents/MacOS")
-                && let Some(bundle) = dir.ancestors().nth(2)
-                && bundle.extension().is_some_and(|ext| ext == "app")
-                && let Some(parent) = bundle.parent()
-            {
-                push(parent.join("assets"));
-                push(parent.join("game"));
-            }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        push(dir.join("assets"));
+        push(dir.join("game"));
+        // Keep imported data outside the signed application bundle.
+        #[cfg(target_os = "macos")]
+        if dir.ends_with("Contents/MacOS")
+            && let Some(bundle) = dir.ancestors().nth(2)
+            && bundle.extension().is_some_and(|ext| ext == "app")
+            && let Some(parent) = bundle.parent()
+        {
+            push(parent.join("assets"));
+            push(parent.join("game"));
         }
     }
     roots

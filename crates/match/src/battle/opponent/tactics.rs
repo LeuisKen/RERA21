@@ -12,9 +12,6 @@ pub(super) struct UnitNeed {
     pub created_tick: u32,
 }
 
-/// `AI.FillEarliestTeamPercentage` default (percent).
-pub(super) const DEFAULT_FILL_EARLIEST_PERCENT: i32 = 0;
-
 const UNIT_ROLL_MAX: i32 = i32::MAX - 1;
 
 /// Type-array pass + two draw paths of House AI_Choose_Unit.
@@ -77,7 +74,15 @@ pub(super) fn choose_unit(
         .map(|c| c.index)
 }
 
-/// Team under-strength gate: desired>2 → total ≤ desired/3; else total < desired.
+/// Whether a team of `total` members has lost too many of the `desired` ones:
+/// two thirds of a larger team, any member of a team of one or two.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Not connected yet: a team does not recruit again after it has left"
+    )
+)]
 pub(super) fn under_strength(total: i32, desired: i32) -> bool {
     if desired > 2 {
         total <= desired / 3
@@ -108,18 +113,6 @@ fn int_sqrt(n: i32) -> i32 {
         y = (x + n / x) / 2;
     }
     x
-}
-
-/// FindOwnBuilding / Find_Best_Target_Building score families.
-/// mode 0 max-threat inverted, 1 threat, 2 max-distance inverted, 3 distance, else -1.
-pub(super) fn building_target_score(mode: u8, threat: i32, distance: i32) -> i32 {
-    match mode {
-        0 => i32::MAX.wrapping_sub(threat),
-        1 => threat,
-        2 => i32::MAX.wrapping_sub(distance),
-        3 => distance,
-        _ => -1,
-    }
 }
 
 /// Engagement score for cooperative fire: closer + higher posed threat wins.
@@ -180,10 +173,6 @@ impl SquadProduction {
         self.needs.clear();
     }
 
-    pub(super) fn begin_needs(&mut self) {
-        self.needs.clear();
-    }
-
     pub(super) fn need_len(&self) -> usize {
         self.needs.len()
     }
@@ -230,17 +219,8 @@ impl SquadProduction {
             .and_then(|n| n.type_name.clone())
     }
 
-    pub(super) fn choice(&self, class: u8) -> Option<usize> {
-        self.choice[class.min(2) as usize]
-    }
-
     pub(super) fn clear_class(&mut self, class: u8) {
         self.choice[class.min(2) as usize] = None;
-    }
-
-    /// Under-strength gate for a squad of `desired` vs live `total`.
-    pub(super) fn needs_reinforcement(total: i32, desired: i32) -> bool {
-        under_strength(total, desired)
     }
 }
 
@@ -285,6 +265,14 @@ pub(super) fn assign_fire_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn under_strength_thresholds() {
+        assert!(under_strength(1, 4));
+        assert!(!under_strength(2, 4));
+        assert!(under_strength(0, 2));
+        assert!(!under_strength(2, 2));
+    }
 
     #[test]
     fn choose_unit_prefers_largest_need_pool() {
@@ -349,21 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn under_strength_thresholds() {
-        assert!(under_strength(1, 4));
-        assert!(!under_strength(2, 4));
-        assert!(under_strength(0, 2));
-        assert!(!under_strength(2, 2));
-    }
-
-    #[test]
-    fn building_target_score_modes() {
-        assert_eq!(building_target_score(1, 7, 99), 7);
-        assert_eq!(building_target_score(3, 7, 99), 99);
-        assert_eq!(building_target_score(9, 7, 99), -1);
-    }
-
-    #[test]
     fn assign_fire_spreads_across_targets() {
         let shooters = [(1, 0, 0), (2, 1, 0), (3, 2, 0)];
         let targets = [(10, 8, 0, 5), (11, 9, 0, 5)];
@@ -397,7 +370,6 @@ mod tests {
     #[test]
     fn squad_production_picks_by_need_and_keeps_choice() {
         let mut squad = SquadProduction::default();
-        squad.begin_needs();
         squad.offer_need(TeamNeed {
             index: 2,
             count: 3,
@@ -418,6 +390,5 @@ mod tests {
         let first = squad.choose_for_class(1, 2000, 0, &mut draw).unwrap();
         assert_eq!(first, 2, "largest need wins the pool");
         assert_eq!(squad.choose_for_class(1, 2000, 0, &mut draw), Some(2));
-        assert!(SquadProduction::needs_reinforcement(1, 4));
     }
 }

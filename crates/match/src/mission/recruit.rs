@@ -3,13 +3,14 @@
 //! never spawns. Script launch goes through `scripts::Teams::{start,attach}`.
 //!
 //! Also hosts [`house_ai::HouseAi`]: AITriggersBegin switches, condition/weight
-//! picks, and CreateTeam intents run at the top of [`Recruiter::run`].
+//! picks, and CreateTeam intents run at the top of [`Recruiter::run_after_house_order`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rera21_sim::battle::{Battle, KIND_BASE, RecruitMission};
 
 use super::Sections;
+use super::actions;
 use super::scripts::Teams;
 
 #[path = "house_ai.rs"]
@@ -165,15 +166,11 @@ pub(super) struct Recruiter {
     /// Reused `(distance, id)` ranking buffer for waypoint teams.
     scratch_ranked: Vec<(u64, u32)>,
     scratch_queue: Vec<String>,
-    /// Aggregated missing TaskForce `(type_idx, count)` for production houses.
-    production_needs: Vec<(u32, u16)>,
-    /// Scratch map while rebuilding [`Self::production_needs`].
-    production_need_scratch: HashMap<u32, u16>,
     /// Ordered fill rows `(house_slot, type_idx, count)` — house_order × request order.
     production_rows: Vec<(u32, u32, u16)>,
     /// Scratch under-construction counts keyed by type_idx (deducted from needs).
     under_scratch: HashMap<u32, u16>,
-    /// AI picks from the latest `run` (diagnostics / upper-layer sync).
+    /// AI picks of the current pass (capacity reused).
     last_picks: Vec<TeamPick>,
     /// Last tick that ran the Autocreate sweep (`u32::MAX` = never).
     last_autocreate: u32,
@@ -316,8 +313,6 @@ impl Recruiter {
             scratch_ranked: Vec::new(),
             candidates: HashMap::new(),
             scratch_queue: Vec::new(),
-            production_needs: Vec::new(),
-            production_need_scratch: HashMap::new(),
             production_rows: Vec::new(),
             under_scratch: HashMap::new(),
             last_picks: Vec::new(),
@@ -354,10 +349,6 @@ impl Recruiter {
         self.ai.set_preferred_target(house, target_type);
     }
 
-    pub(super) fn set_preferred_cell(&mut self, house: &str, cell: Option<u32>) {
-        self.ai.set_preferred_cell(house, cell);
-    }
-
     pub(super) fn make_ally(&mut self, a: &str, b: &str) {
         self.ai.make_ally(a, b);
     }
@@ -390,11 +381,6 @@ impl Recruiter {
         self.ai.record_team_outcome(team_id, succeeded);
     }
 
-    /// Last AI CreateTeam picks from the most recent [`Self::run`] (for diagnostics).
-    pub(super) fn last_ai_picks(&self) -> &[TeamPick] {
-        &self.last_picks
-    }
-
     /// Stable unique house keys (by pop slot) from the latest order refresh.
     pub(super) fn house_order_keys(&self) -> &[String] {
         &self.house_order
@@ -405,18 +391,12 @@ impl Recruiter {
         &self.house_slots
     }
 
-    /// Missing TaskForce type slots for houses with BeginProduction / action-3 latch.
-    /// `(type_idx, count)` sorted by type index — factory maps names via [`Self::type_name`].
-    pub(super) fn production_needs(&self) -> &[(u32, u16)] {
-        &self.production_needs
-    }
-
-    /// House-ordered fill rows after the last [`Self::run`] (slot, type_idx, count).
+    /// House-ordered fill rows after the last pass (slot, type_idx, count).
     pub(super) fn production_rows(&self) -> &[(u32, u32, u16)] {
         &self.production_rows
     }
 
-    /// Interned type name for a dense index from [`Self::production_needs`].
+    /// Interned type name for a dense index from [`Self::production_rows`].
     pub(super) fn type_name(&self, type_idx: u32) -> Option<&str> {
         self.type_names.get(type_idx as usize).map(String::as_str)
     }
@@ -555,6 +535,7 @@ impl Recruiter {
         self.reindex_reserved();
     }
 
+    #[cfg(test)]
     pub(super) fn run(
         &mut self,
         battle: &mut Battle,
@@ -574,8 +555,8 @@ impl Recruiter {
         );
     }
 
-    /// Same as [`Self::run`] after the caller already refreshed house order
-    /// (avoids per-tick double rebuild of `house_order` / TeamType slots).
+    /// One recruit pass. The caller has refreshed the house order and the active
+    /// TeamType counts of this step.
     pub(super) fn run_after_house_order(
         &mut self,
         battle: &mut Battle,
@@ -595,41 +576,32 @@ impl Recruiter {
             self.progress_requests(battle, scripted, house_pop_index);
             self.promote_waiting(battle, scripted, house_pop_index);
         }
-        self.rebuild_production_needs(under_construction);
+        self.rebuild_production_rows(under_construction);
     }
 
     /// Replay campaign-control flags after the recruiter is rebuilt (`with_rules`).
     pub(super) fn resync_from_acts(
         &mut self,
-        ai_triggers: &HashMap<String, bool>,
-        ai_ratio: &HashMap<String, i32>,
-        preferred_target: &HashMap<String, i32>,
-        preferred_cell: &HashMap<String, u32>,
-        production: &HashSet<String>,
-        autocreate: &HashMap<String, bool>,
-        alliances: &HashSet<(String, String)>,
+        acts: &actions::State,
         player_keys: &HashSet<String>,
         ally_keys: &HashSet<String>,
     ) {
-        for (house, &on) in ai_triggers {
+        for (house, &on) in &acts.ai_triggers {
             self.set_ai_triggers(house, on);
         }
-        for (house, &ratio) in ai_ratio {
+        for (house, &ratio) in &acts.ai_ratio {
             self.set_ai_ratio(house, ratio);
         }
-        for (house, &ty) in preferred_target {
+        for (house, &ty) in &acts.preferred_target {
             self.set_preferred_target(house, ty);
         }
-        for (house, &cell) in preferred_cell {
-            self.set_preferred_cell(house, Some(cell));
-        }
-        for house in production {
+        for house in &acts.production {
             self.set_production(house, true);
         }
-        for (house, &on) in autocreate {
+        for (house, &on) in &acts.autocreate {
             self.set_autocreate(house, on);
         }
-        for (a, b) in alliances {
+        for (a, b) in &acts.alliances {
             self.make_ally(a, b);
         }
         for p in player_keys {
@@ -1019,9 +991,8 @@ impl Recruiter {
     /// Rebuild missing TaskForce slots for houses with production latch on.
     /// Walks `house_order` then requests in queue order; deducts under-construction
     /// counts so factory enqueue does not double-book the same vacancy.
-    fn rebuild_production_needs(&mut self, under_construction: &[(u32, u16)]) {
+    fn rebuild_production_rows(&mut self, under_construction: &[(u32, u16)]) {
         self.production_rows.clear();
-        self.production_need_scratch.clear();
         let n_houses = self.house_order.len();
         for hi in 0..n_houses {
             let house = self.house_order[hi].as_str();
@@ -1077,14 +1048,6 @@ impl Recruiter {
             }
             self.production_rows.truncate(write);
         }
-        for &(_, type_idx, count) in &self.production_rows {
-            let agg = self.production_need_scratch.entry(type_idx).or_insert(0);
-            *agg = agg.saturating_add(count);
-        }
-        self.production_needs.clear();
-        self.production_needs
-            .extend(self.production_need_scratch.iter().map(|(&k, &v)| (k, v)));
-        self.production_needs.sort_unstable_by_key(|&(t, _)| t);
     }
 
     /// Action 13 houses: every 90 ticks queue Autocreate=yes TeamTypes (recruit path).
@@ -1324,8 +1287,7 @@ impl Recruiter {
                 (&mut picks, &mut ranked),
             );
             self.scratch_ranked = ranked;
-            for i in 0..picks.len() {
-                let id = picks[i];
+            for &id in &picks {
                 let Some(&type_idx) = self.unit_types.get(&id) else {
                     continue;
                 };
@@ -1634,10 +1596,10 @@ fn side_of_first(battle: &Battle, ids: &[u32]) -> u8 {
                 return u.side;
             }
         }
-        if let Some((_, u)) = battle.passengers().find(|(_, u)| u.id == id) {
-            if u.hp > 0 {
-                return u.side;
-            }
+        if let Some((_, u)) = battle.passengers().find(|(_, u)| u.id == id)
+            && u.hp > 0
+        {
+            return u.side;
         }
     }
     1
@@ -1757,6 +1719,12 @@ mod tests {
             );
         }
         map
+    }
+
+    /// Missing `(type_idx, count)` of the last pass, without the house slots.
+    fn needs(rec: &Recruiter) -> Vec<(u32, u16)> {
+        let rows = rec.production_rows();
+        rows.iter().map(|&(_, kind, count)| (kind, count)).collect()
     }
 
     #[test]
@@ -2273,7 +2241,7 @@ mod tests {
         rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
         assert_eq!(rec.requests.len(), 2);
         assert_eq!(rec.reserved.get(&1), Some(&0));
-        assert_eq!(rec.production_needs(), &[(rec.type_index["E1"], 3)]);
+        assert_eq!(needs(&rec), [(rec.type_index["E1"], 3)]);
         rec.queue_automatic("ALLYTEAM".into(), &teams);
         assert!(rec.waiting.is_empty());
 
@@ -2291,7 +2259,7 @@ mod tests {
         assert_eq!(teams.active_count("allyTeam"), 1);
         assert_eq!(teams.members_for_flash("allyTeam"), [2, 4]);
         assert_eq!(rec.reserved, HashMap::from([(3, 0)]));
-        assert_eq!(rec.production_needs(), &[(rec.type_index["E1"], 1)]);
+        assert_eq!(needs(&rec), [(rec.type_index["E1"], 1)]);
 
         rec.queue(ACT_CREATE_TEAM, "allyTeam");
         rec.queue(ACT_DESTROY_TEAM, "allyTeam");
@@ -2305,7 +2273,7 @@ mod tests {
         assert_eq!(teams.active_count("allyTeam"), 1);
         assert_eq!(teams.members_for_flash("allyTeam"), [2, 3]);
         assert!(rec.reserved.is_empty() && rec.requests.is_empty());
-        assert!(rec.production_needs().is_empty());
+        assert!(needs(&rec).is_empty());
         assert!(!teams.busy(4));
     }
 
@@ -2491,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn production_needs_lists_remaining_when_latched() {
+    fn production_rows_list_remaining_when_latched() {
         let secs = catalog_two_houses(true, 1);
         let mut rec = Recruiter::new(&secs);
         let mut scripted = Teams::new(&secs);
@@ -2504,16 +2472,16 @@ mod tests {
         rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
         // Full=yes with only 1 of 2 E1 → Forming request keeps one remaining slot.
         assert!(
-            !rec.production_needs().is_empty(),
+            !needs(&rec).is_empty(),
             "production latch should surface missing TaskForce slots"
         );
-        let (idx, count) = rec.production_needs()[0];
+        let (idx, count) = needs(&rec)[0];
         assert!(count >= 1);
         assert_eq!(rec.type_name(idx), Some("E1"));
     }
 
     #[test]
-    fn under_construction_deducts_from_production_needs() {
+    fn under_construction_deducts_from_production_rows() {
         let secs = catalog_two_houses(true, 1);
         let mut rec = Recruiter::new(&secs);
         let mut scripted = Teams::new(&secs);
@@ -2526,7 +2494,7 @@ mod tests {
         // One vacancy remains (Full=yes wants 2); covering it via under-construction
         // must clear the factory need list without inventing units.
         rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
-        let (idx, count) = rec.production_needs()[0];
+        let (idx, count) = needs(&rec)[0];
         assert!(count >= 1);
         rec.run(
             &mut battle,
@@ -2536,7 +2504,7 @@ mod tests {
             &[(idx, count)],
         );
         assert!(
-            rec.production_needs().is_empty(),
+            needs(&rec).is_empty(),
             "under-construction must cover the remaining vacancy"
         );
     }

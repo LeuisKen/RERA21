@@ -90,10 +90,10 @@ impl ScreenSight {
                     if grid.get(ox, oy).is_some_and(|c| i32::from(c.z) > level + 3) {
                         continue;
                     }
-                    if let Some(shared) = overlap.as_deref_mut() {
-                        if plane.explored.get(index) {
-                            shared.set(index, true);
-                        }
+                    if let Some(shared) = overlap.as_deref_mut()
+                        && plane.explored.get(index)
+                    {
+                        shared.set(index, true);
                     }
                     changed |= if FIRE {
                         plane.expose(index)

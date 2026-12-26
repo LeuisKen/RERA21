@@ -4,9 +4,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    Battle, CombatVisualKind, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY,
-    MOBILITY_LAND, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver,
-    rings,
+    Battle, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order,
+    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
 };
 use crate::combat::debris::Blast;
 
@@ -600,9 +599,9 @@ fn transfer_side_ok(side: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_FLY,
-        MOBILITY_LAND, MOBILITY_WATER, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
-        Special, Unit, UnitSpec, default_hp,
+        CampaignEvent, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS,
+        MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+        SIDE_PLAYER, Special, Unit, UnitSpec, default_hp,
     };
     use crate::battle::Battle;
     use crate::combat::debris::Blast;
@@ -1690,13 +1689,10 @@ mod tests {
         assert_eq!((events[0].x, events[0].y), (0, 0));
         assert_eq!((events[1].x, events[1].y), (3, 2));
         assert!(events.iter().all(|event| event.tick == b.tick_count()));
-        assert!(matches!(
-            events[0].kind,
-            super::CombatVisualKind::WarpOut(_)
-        ));
+        assert!(matches!(events[0].kind, CombatVisualKind::WarpOut(_)));
         assert!(matches!(
             events[1].kind,
-            super::CombatVisualKind::WarpArrival {
+            CombatVisualKind::WarpArrival {
                 defer_ring: false,
                 ..
             }

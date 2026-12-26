@@ -7,6 +7,15 @@ mod curves;
 type Step = (i8, i8);
 type Offset = (i16, i16);
 
+/// Where a moving body is drawn at the start and at the end of a step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DriveSamples {
+    /// Distance from the centre of its cell, in leptons.
+    pub offsets: [(i16, i16); 2],
+    /// Height of the floor below both points, on maps with terrain.
+    pub heights: Option<[i32; 2]>,
+}
+
 /// Interpolation moves the hull between track points. Its floor changes
 /// only when a point has been crossed.
 #[derive(Clone, Copy, Default)]
@@ -563,7 +572,7 @@ impl Battle {
     }
 
     /// Drive interpolation samples use the same floor as projectile targeting.
-    pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
+    pub fn drive_samples(&self, id: u32) -> Option<DriveSamples> {
         let i = self.index_of(id)?;
         let samples = self.travel_samples_with(i, Track::display_sample)?;
         // An aircraft is drawn above the exact point below it, which is also
@@ -580,7 +589,10 @@ impl Battle {
             let lift = self.ramp_height(i);
             samples.map(|p| self.floor_at_offset(i, p.contact).0 + lift)
         });
-        Some((samples.map(|p| p.offset), heights))
+        Some(DriveSamples {
+            offsets: samples.map(|p| p.offset),
+            heights,
+        })
     }
 
     fn travel_samples(&self, i: usize) -> Option<[TravelSample; 2]> {
@@ -727,9 +739,11 @@ mod tests {
         let a = track.sample((-1, 0), 5);
         assert_eq!(a.offset, (123, 0));
         assert_eq!(a.contact, (124, 0));
-        let mut ramp = crate::map::terrain::Cell::default();
-        ramp.z = 2;
-        ramp.ramp = 3;
+        let ramp = crate::map::terrain::Cell {
+            z: 2,
+            ramp: 3,
+            ..Default::default()
+        };
         assert_eq!(ramp.surface_z(false, i32::from(a.contact.0), 0), 209);
         let b = track.sample((-1, 0), 7);
         assert_eq!(b.offset, (69, 0));

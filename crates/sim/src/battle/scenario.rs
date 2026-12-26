@@ -4,8 +4,8 @@
 //! Outer script layer reissues idle members on a 15-tick cadence when targets are lost.
 
 use super::{
-    Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_NEUTRAL, SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+    SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
 };
 
 /// Current mobile missions that affect team admission.
@@ -680,7 +680,7 @@ impl Battle {
     }
 
     /// Consume a living grinder entrant that is already footprint-adjacent.
-    /// Records [`CampaignEvent::Consumed`] (not combat Destroyed).
+    /// Records [`super::CampaignEvent::Consumed`] (not combat Destroyed).
     pub fn script_grind_consume(&mut self, side: u8, unit: u32, building: u32) -> bool {
         if !self.campaign || self.winner.is_some() {
             return false;
@@ -961,12 +961,11 @@ impl Battle {
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
         // Prefer an in-range quarry via the spatial index before a full nearest scan.
-        if let Some(target) = self.nearest_living_in_weapon_range(ui, foe) {
-            if let Some(ti) = self.index_of(target) {
-                if self.can_engage_target(ui, ti) {
-                    return Some(target);
-                }
-            }
+        if let Some(target) = self.nearest_living_in_weapon_range(ui, foe)
+            && let Some(ti) = self.index_of(target)
+            && self.can_engage_target(ui, ti)
+        {
+            return Some(target);
         }
         let target = self.nearest_living(ui, foe, ux, uy)?;
         let ti = self.index_of(target)?;

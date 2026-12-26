@@ -13,21 +13,12 @@ use super::super::UnitMeta;
 const MAX_STEAL_1000: u32 = 1000;
 
 /// Once-parsed spy globals from `[General]`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SpyGlobals {
     /// Frames of house power blackout when a power plant is infiltrated.
     pub blackout_frames: u32,
     /// Steal share as millipercent of victim credits (0..=1000).
     pub steal_1000: u32,
-}
-
-impl Default for SpyGlobals {
-    fn default() -> Self {
-        Self {
-            blackout_frames: 0,
-            steal_1000: 0,
-        }
-    }
 }
 
 /// Per-building marks needed to resolve an infiltrate pulse.
@@ -101,15 +92,6 @@ impl Default for InfiltrateEffects {
 }
 
 impl InfiltrateEffects {
-    pub(super) fn clear(&mut self) {
-        self.shroud_reset.clear();
-        self.cues.clear();
-        self.power_blackout.clear();
-        self.stolen_tech.clear();
-        self.veteran_factory.clear();
-        self.side_credits = [0; 256];
-    }
-
     pub(super) fn take(&mut self) -> Self {
         let out = Self {
             shroud_reset: core::mem::take(&mut self.shroud_reset),

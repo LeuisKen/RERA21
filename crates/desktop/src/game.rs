@@ -64,6 +64,14 @@ enum PressOrigin {
     Bar,
 }
 
+/// The latest order given on the battlefield, for the report of a scripted run.
+#[derive(Clone, Copy)]
+struct FieldAction {
+    tick: u32,
+    kind: &'static str,
+    target: Option<(i32, i32)>,
+}
+
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
     pub quit: bool,
@@ -80,7 +88,7 @@ pub struct Game {
     pub(crate) timing_ms: (f64, f64),
     /// Only allocated for scripted measurement runs.
     move_inputs: Option<Box<MoveInputs>>,
-    last_field_action: Option<(u32, &'static str, Option<(i32, i32)>)>,
+    last_field_action: Option<FieldAction>,
     pointer_icon: crate::cursor::Icon,
     // Reuse the topmost opaque sprite hit from the frame the player just saw.
     body_hit: Option<(i32, i32, PaintedPick)>,
@@ -1036,7 +1044,7 @@ impl Game {
             "carriers":occupied,
             "deployed":deployed_ids,
             "orders":orders,
-            "fieldAction":self.last_field_action,
+            "fieldAction":self.last_field_action.map(|a| (a.tick, a.kind, a.target)),
             "charges":charges,
             "drawnEffects": self.art.as_ref().map(Art::effect_report),
             "impactLights": self.art.as_ref().map(Art::painted_impact_lights),
@@ -1948,7 +1956,11 @@ impl Game {
                     Some(Request::Place { x, y, .. }) => Some((*x, *y)),
                     _ => cell,
                 };
-                self.last_field_action = Some((self.tick(), kind, target));
+                self.last_field_action = Some(FieldAction {
+                    tick: self.tick(),
+                    kind,
+                    target,
+                });
             }
             intent
         };
@@ -2241,17 +2253,15 @@ impl Game {
                     self.pending_order_tick = Some(tick);
                 }
                 // After Move succeeds and before the next Step: store assigned cells.
-                if moving {
-                    if let Some(session) = self.session.as_ref() {
-                        let stamp = self.target_lines.remember_moves(session);
-                        if stamp.is_some() {
-                            self.pending_order_tick = Some(tick);
-                        }
-                        if let (Some(inputs), Some(stamp), Some(released)) =
-                            (self.move_inputs.as_mut(), stamp, input_at)
-                        {
-                            inputs.record(stamp, released);
-                        }
+                if moving && let Some(session) = self.session.as_ref() {
+                    let stamp = self.target_lines.remember_moves(session);
+                    if stamp.is_some() {
+                        self.pending_order_tick = Some(tick);
+                    }
+                    if let (Some(inputs), Some(stamp), Some(released)) =
+                        (self.move_inputs.as_mut(), stamp, input_at)
+                    {
+                        inputs.record(stamp, released);
                     }
                 }
                 // Local harvest frame deltas → decor (click / step success; no full rescan).
@@ -2558,16 +2568,18 @@ impl Game {
             c,
             &self.lib,
             self.art.as_mut().unwrap(),
-            self.land.as_ref().unwrap(),
-            &self.ground.surface,
-            self.state.as_ref().unwrap(),
-            &self.input,
-            cam,
-            &poses,
-            self.views.drawn_feet(),
-            self.decor.as_ref().unwrap(),
             &mut self.fog,
-            self.session.as_ref(),
+            &scene::Scene {
+                land: self.land.as_ref().unwrap(),
+                surface: &self.ground.surface,
+                decor: self.decor.as_ref().unwrap(),
+                state: self.state.as_ref().unwrap(),
+                session: self.session.as_ref(),
+                input: &self.input,
+                cam,
+                poses: &poses,
+                drawn: self.views.drawn_feet(),
+            },
             self.range_clock
                 .frame(self.hud.ui_now(), self.show_action_lines),
         );
@@ -3188,8 +3200,10 @@ mod tests {
                 occupied: false,
             }],
         };
-        let mut views = BattleViews::default();
-        views.ready = Some(view(19, 450));
+        let mut views = BattleViews {
+            ready: Some(view(19, 450)),
+            ..BattleViews::default()
+        };
         assert!(views.publish());
         views.ready = Some(view(20, 560));
         assert!(views.take_current(20, (590, 25)).is_none());
@@ -4039,8 +4053,10 @@ mod tests {
 
     #[test]
     fn report_seats_show_seeded_random_country_not_sentinel() {
-        let mut setup = Setup::default();
-        setup.seed = Some(42);
+        let mut setup = Setup {
+            seed: Some(42),
+            ..Setup::default()
+        };
         setup.rows[1].country = crate::config::RANDOM_COUNTRY;
         let resolved = setup.resolve_random_countries(42, country_count_for_profile("yuri"));
         setup.apply_countries(&resolved);

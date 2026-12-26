@@ -89,24 +89,6 @@ impl OrderKind {
                 | Self::Repair
         )
     }
-
-    /// Fallback priority walk when the clicked order is invalid for a unit.
-    /// Mirrors baseline `orderPriorities` (RepeatCapture is present but skipped
-    /// by [`crate::battle::resolve_order_kind`]).
-    pub fn fallback_priority() -> &'static [Self] {
-        &[
-            Self::Occupy,
-            Self::Dock,
-            Self::Attack,
-            Self::Capture,
-            Self::RepeatCapture,
-            Self::Repair,
-            Self::EnterTransport,
-            Self::PlaceBomb,
-            Self::Deploy,
-            Self::Gather,
-        ]
-    }
 }
 
 /// Baseline `ActionType` discriminant. Stable numeric order — do not renumber.

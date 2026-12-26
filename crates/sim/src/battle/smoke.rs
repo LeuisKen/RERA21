@@ -143,7 +143,7 @@ impl SmokeEmitter {
         self.puffs.retain_mut(|puff| puff.update(frame, rng, p));
         if self.remaining > 0 {
             let interval = (self.timer / ONE).max(1) as u32;
-            if frame % interval == 0 {
+            if frame.is_multiple_of(interval) {
                 let id = *serial;
                 *serial = serial.wrapping_add(1);
                 self.puffs

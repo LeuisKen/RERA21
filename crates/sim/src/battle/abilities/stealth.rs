@@ -236,31 +236,6 @@ impl DetectProfile {
     }
 }
 
-/// Sprite / targeting visibility for a cloaked unit as seen by one viewer.
-/// Allies and observers always pierce; otherwise `sensor_hit` must be true.
-#[inline]
-pub fn cloak_visible_to(cloaked: bool, allied_or_observer: bool, sensor_hit: bool) -> bool {
-    !cloaked || allied_or_observer || sensor_hit
-}
-
-/// Match / targeting gate for disguise (terrain mirage still occupies the cell).
-#[inline]
-pub fn disguise_visible_to(disguised: bool, allied_or_observer: bool, detected: bool) -> bool {
-    !disguised || allied_or_observer || detected
-}
-
-/// Combined combat-visibility predicate (shroud already passed).
-#[inline]
-pub fn stealth_combat_visible(
-    cloaked: bool,
-    cloak_detected: bool,
-    disguised: bool,
-    disguise_detected: bool,
-) -> bool {
-    cloak_visible_to(cloaked, false, cloak_detected)
-        && disguise_visible_to(disguised, false, disguise_detected)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,9 +276,6 @@ mod tests {
         c.bind(true, 0, false);
         assert!(c.tick(true));
         assert!(c.active);
-        assert!(!cloak_visible_to(true, false, false));
-        assert!(cloak_visible_to(true, true, false));
-        assert!(cloak_visible_to(true, false, true));
     }
 
     #[test]
@@ -318,8 +290,6 @@ mod tests {
         d.acquire_terrain(4, 16);
         assert_eq!(d.as_type, 4);
         assert_eq!(d.acquired_at, 16);
-        assert!(stealth_combat_visible(false, false, true, false) == false);
-        assert!(stealth_combat_visible(false, false, true, true));
     }
 
     #[test]

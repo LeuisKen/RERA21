@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque, btree_map::Entry};
 
 use rera21_sim::battle::{AirLaunch, Battle, MOBILITY_FLY, Unit};
 
+use super::live::LiveBattle;
 use super::{UnitMeta, advance_next_id, configure_techno};
 use crate::rules::{Rules, WingRules};
 
@@ -247,16 +248,8 @@ impl Wings {
             let edge = support.sortie_edge(battle, side);
             let mut planes = Vec::new();
             for _ in 0..count {
-                let Some(id) = spawn_craft(
-                    battle,
-                    Some(rules),
-                    meta,
-                    next_id,
-                    aircraft,
-                    side,
-                    edge,
-                    None,
-                ) else {
+                let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+                let Some(id) = spawn_craft(live, aircraft, side, edge, None) else {
                     break;
                 };
                 if !battle.start_airlift(id, Some(host), aim, profile)
@@ -381,17 +374,18 @@ impl Wings {
             if carrier.next_launch.is_some_and(|due| tick >= due) {
                 let target = carrier.target;
                 carrier.next_launch = None;
-                Self::dispatch(
-                    carrier,
-                    &mut self.launched,
-                    &mut self.deck,
-                    battle,
-                    rules,
-                    meta,
-                    next_id,
-                    AirLaunch { host, target },
-                    tick,
-                );
+                if let Some(rules) = rules {
+                    let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+                    let (launched, deck) = (&mut self.launched, &mut self.deck);
+                    Self::dispatch(
+                        carrier,
+                        launched,
+                        deck,
+                        live,
+                        AirLaunch { host, target },
+                        tick,
+                    );
+                }
             }
         }
         self.drive_airborne(battle, meta, tick, support);
@@ -523,17 +517,11 @@ impl Wings {
         carrier.designate(battle, launch.host, launch.target, tick);
         if carrier.next_launch.is_none() {
             if carrier.flight_level == 0 {
-                Self::dispatch(
-                    carrier,
-                    &mut self.launched,
-                    &mut self.deck,
-                    battle,
-                    rules,
-                    meta,
-                    next_id,
-                    launch,
-                    tick,
-                );
+                if let Some(rules) = rules {
+                    let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+                    let (launched, deck) = (&mut self.launched, &mut self.deck);
+                    Self::dispatch(carrier, launched, deck, live, launch, tick);
+                }
             } else if carrier.air.is_empty() && carrier.hangar.front().is_some_and(|&a| a != 0) {
                 carrier.next_launch = Some(first_launch_visit(tick));
             }
@@ -544,30 +532,29 @@ impl Wings {
         carrier: &mut Carrier,
         launched: &mut Vec<u32>,
         deck: &mut Vec<DeckEvent>,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
+        live: &mut LiveBattle<'_>,
         launch: AirLaunch,
         tick: u32,
     ) {
         // Hangar queue: front is head; zero ammo does not skip past it.
         if carrier.hangar.front().copied().unwrap_or(0) == 0
-            || !target_attackable(battle, launch.host, launch.target)
-            || (carrier.flight_level != 0 && !battle.wing_can_launch(launch.host, launch.target))
+            || !target_attackable(live.battle, launch.host, launch.target)
+            || (carrier.flight_level != 0
+                && !live.battle.wing_can_launch(launch.host, launch.target))
         {
             return;
         }
 
-        let Some(host_pos) = unit_pos(battle, launch.host) else {
+        let Some(host_pos) = unit_pos(live.battle, launch.host) else {
             return;
         };
-        let Some(side) = unit_side(battle, launch.host) else {
+        let Some(side) = unit_side(live.battle, launch.host) else {
             return;
         };
         let aircraft = &carrier.aircraft;
         let ammo_max = carrier.ammo_max;
-        let Some((catalog, plane)) = rules.and_then(|r| r.get(aircraft).map(|t| (r, t))) else {
+        let catalog = live.rules;
+        let Some(plane) = catalog.get(aircraft) else {
             return;
         };
         carrier.flight_level = u32::from(catalog.flight_level_of(plane));
@@ -596,37 +583,37 @@ impl Wings {
         // Commit the head only after a successful launch. Retrying a rejected
         // order here would attempt the same aircraft forever in a single tick.
         while let Some(ammo) = carrier.hangar.front().copied().filter(|&a| a > 0) {
-            let Some(craft) = spawn_craft(
-                battle, rules, meta, next_id, &aircraft, side, host_pos, deck_host,
-            ) else {
+            let Some(craft) = spawn_craft(live, aircraft, side, host_pos, deck_host) else {
                 break;
             };
             // Bind before Attack so a failed engage still has sortie_home for dock.
-            if !battle.bind_sortie(craft, launch.host) {
-                meta.remove(&craft);
+            if !live.battle.bind_sortie(craft, launch.host) {
+                live.meta.remove(&craft);
                 break;
             }
             let pad_ammo = ammo.clamp(1, ammo_max);
-            let _ = battle.configure_craft(craft, pad_ammo, ammo_max, plane.naval.crashable);
+            let _ = live
+                .battle
+                .configure_craft(craft, pad_ammo, ammo_max, plane.naval.crashable);
             // MissileSpawn craft: pause → tilt → optional raise before Attack.
             let staging = if let Some((pause, tilt, raise)) = stage {
-                battle.begin_missile_stage(craft, pause, tilt, raise)
+                live.battle.begin_missile_stage(craft, pause, tilt, raise)
             } else {
                 false
             };
             let on_deck = !staging && carrier.flight_level > 0;
             if on_deck {
-                if !battle.start_deck_flight(craft, flight) {
-                    battle.dock_sorties(&[craft]);
-                    meta.remove(&craft);
+                if !live.battle.start_deck_flight(craft, flight) {
+                    live.battle.dock_sorties(&[craft]);
+                    live.meta.remove(&craft);
                     break;
                 }
             } else if !staging
-                && (!battle.sortie_may_takeoff(craft)
-                    || !battle.sortie_attack(craft, launch.host, launch.target))
+                && (!live.battle.sortie_may_takeoff(craft)
+                    || !live.battle.sortie_attack(craft, launch.host, launch.target))
             {
-                battle.dock_sorties(&[craft]);
-                meta.remove(&craft);
+                live.battle.dock_sorties(&[craft]);
+                live.meta.remove(&craft);
                 break;
             }
             carrier.hangar.pop_front();
@@ -794,50 +781,46 @@ impl Wings {
                     }
                 }
 
-                if slot.returning {
-                    if let (Some((hx, hy)), Some((cx, cy))) = (host_pos, unit_pos(battle, craft_id))
-                    {
-                        let over_deck = if carrier.flight_level != 0 {
-                            // An exhausted aircraft first gets its normal departure
-                            // route. The hangar takes it back at the next service.
-                            if target_ok
-                                && battle.deck_needs_egress(craft_id)
-                                && let Some(side) = unit_side(battle, host)
-                            {
-                                let edge = support.sortie_edge(battle, side);
-                                let recall = hangar_visit(tick.saturating_add(1));
-                                battle.route_deck_egress(craft_id, edge, recall);
-                            }
-                            // Touchdown leaves the aircraft in the world until the
-                            // hangar services its berth. Only then can the hull
-                            // show a parked aircraft and begin rearming it.
-                            battle.recover_deck_flight(craft_id) && service
-                        } else {
-                            chebyshev(hx, hy, cx, cy) <= 1
-                        };
-                        if over_deck {
-                            dock_ids.push(craft_id);
-                            clear_meta.push(craft_id);
-                            if carrier.flight_level != 0 && slot.ammo < carrier.ammo_max {
-                                let ready = tick.saturating_add(u32::from(carrier.reload));
-                                carrier.servicing.push_back(ready);
-                            } else {
-                                carrier.hangar.push_back(slot.ammo);
-                            }
-                            self.deck.push(DeckEvent::Recovery(host));
-                            continue;
-                        }
-                        // No remote docking or replacement of a living aircraft.
-                        // Keep an active route intact while the pad remains still.
-                        if carrier.flight_level == 0
-                            && (slot.return_to != host_pos
-                                || (refresh && battle.order_idle(craft_id)))
+                if slot.returning
+                    && let (Some((hx, hy)), Some((cx, cy))) = (host_pos, unit_pos(battle, craft_id))
+                {
+                    let over_deck = if carrier.flight_level != 0 {
+                        // An exhausted aircraft first gets its normal departure
+                        // route. The hangar takes it back at the next service.
+                        if target_ok
+                            && battle.deck_needs_egress(craft_id)
+                            && let Some(side) = unit_side(battle, host)
                         {
-                            if battle.sortie_land(craft_id, hx, hy) {
-                                slot.return_to = host_pos;
-                                slot.last_refresh = tick;
-                            }
+                            let edge = support.sortie_edge(battle, side);
+                            let recall = hangar_visit(tick.saturating_add(1));
+                            battle.route_deck_egress(craft_id, edge, recall);
                         }
+                        // Touchdown leaves the aircraft in the world until the
+                        // hangar services its berth. Only then can the hull
+                        // show a parked aircraft and begin rearming it.
+                        battle.recover_deck_flight(craft_id) && service
+                    } else {
+                        chebyshev(hx, hy, cx, cy) <= 1
+                    };
+                    if over_deck {
+                        dock_ids.push(craft_id);
+                        clear_meta.push(craft_id);
+                        if carrier.flight_level != 0 && slot.ammo < carrier.ammo_max {
+                            let ready = tick.saturating_add(u32::from(carrier.reload));
+                            carrier.servicing.push_back(ready);
+                        } else {
+                            carrier.hangar.push_back(slot.ammo);
+                        }
+                        self.deck.push(DeckEvent::Recovery(host));
+                        continue;
+                    }
+                    // No remote docking or replacement of a living aircraft.
+                    // Keep an active route intact while the pad remains still.
+                    let needs_order = carrier.flight_level == 0
+                        && (slot.return_to != host_pos || (refresh && battle.order_idle(craft_id)));
+                    if needs_order && battle.sortie_land(craft_id, hx, hy) {
+                        slot.return_to = host_pos;
+                        slot.last_refresh = tick;
                     }
                 }
 
@@ -945,21 +928,18 @@ fn wing_rules<'a>(
 }
 
 fn spawn_craft(
-    battle: &mut Battle,
-    rules: Option<&Rules>,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     aircraft: &str,
     side: u8,
     at: (i32, i32),
     deck_host: Option<u32>,
 ) -> Option<u32> {
-    let rules = rules?;
+    let rules = live.rules;
     let techno = rules.get(aircraft)?;
-    if !advance_next_id(battle, meta, next_id) {
+    if !advance_next_id(live.battle, live.meta, live.next_id) {
         return None;
     }
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
@@ -970,13 +950,13 @@ fn spawn_craft(
         kind: techno.kind.min(2),
     };
     let placed = match deck_host {
-        Some(host) => battle.place_deck_flight(unit, host),
-        None => battle.reinforce_as(unit, MOBILITY_FLY),
+        Some(host) => live.battle.place_deck_flight(unit, host),
+        None => live.battle.reinforce_as(unit, MOBILITY_FLY),
     };
     if !placed {
         return None;
     }
-    meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -984,9 +964,10 @@ fn spawn_craft(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(battle, id, techno);
-    battle.set_air_height(id, u32::from(rules.flight_level_of(techno)));
-    *next_id = next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    live.battle
+        .set_air_height(id, u32::from(rules.flight_level_of(techno)));
+    *live.next_id = live.next_id.saturating_add(1);
     Some(id)
 }
 
@@ -1474,7 +1455,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1619,7 +1600,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 2, 3);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             // A still outbound (has ammo, target live) so it does not dock this tick.
             assert!(air_push(
                 carrier,
@@ -1730,7 +1711,7 @@ mod tests {
         // Empty hangar (no Ready) must drop the shared reload clock.
         {
             let c = wings.carriers.get_mut(&1).unwrap();
-            c.hangar.truncate(0);
+            c.hangar.clear();
             c.regen_left = vec![5, 2];
         }
         wings.tick(&mut battle, None, &mut meta, &mut next_id);
@@ -1828,7 +1809,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1862,7 +1843,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1919,7 +1900,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {
@@ -1964,7 +1945,7 @@ mod tests {
         seed_carrier(&mut wings, 1, 2, 1, 2);
         {
             let carrier = wings.carriers.get_mut(&1).unwrap();
-            carrier.hangar.truncate(0);
+            carrier.hangar.clear();
             assert!(air_push(
                 carrier,
                 Airborne {

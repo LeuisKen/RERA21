@@ -3,10 +3,9 @@
 use rera21_sim::battle::Battle;
 use rera21_sim::orders::admission::{Limits, QueueUpdate, admit_queue_update};
 use rera21_sim::orders::batch::ActorQueue;
-use rera21_sim::orders::undo::UndoLog;
 use rera21_sim::orders::{ActionKind, OrderFocus, OrderKind, OrderSpec};
 
-use super::orders::{OrderResult, dispatch_alliance, dispatch_order, dispatch_stop};
+use super::orders::{OrderResult, dispatch_alliance, dispatch_order};
 
 /// Decoded player action (strong types — no script objects).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,141 +91,9 @@ impl PlayerAction {
     }
 }
 
-/// Compact OrderUnits payload (baseline encode/decode layout).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OrderUnitsPayload {
-    pub order_type: u8,
-    pub queued: bool,
-    pub has_target: bool,
-    pub rx: u16,
-    pub ry: u16,
-    pub object_id: Option<u32>,
-}
-
-impl OrderUnitsPayload {
-    /// Decode baseline OrderUnits bytes: type, flags, optional tile/queue/object.
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() {
-            return None;
-        }
-        let order_type = bytes[0];
-        let flags = *bytes.get(1).unwrap_or(&0);
-        if flags == 0 {
-            return Some(Self {
-                order_type,
-                queued: false,
-                has_target: false,
-                rx: 0,
-                ry: 0,
-                object_id: None,
-            });
-        }
-        if bytes.len() < 6 {
-            return None;
-        }
-        let rx = u16::from_le_bytes([bytes[2], bytes[3]]);
-        let ry = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let mut queued = false;
-        let mut object_id = None;
-        let mut pos = 6usize;
-        if flags > 2 {
-            queued = *bytes.get(pos).unwrap_or(&0) != 0;
-            pos += 1;
-        }
-        if flags > 3 {
-            if bytes.len() < pos + 4 {
-                return None;
-            }
-            object_id = Some(u32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]));
-        }
-        Some(Self {
-            order_type,
-            queued,
-            has_target: true,
-            rx,
-            ry,
-            object_id,
-        })
-    }
-
-    /// Encode to the baseline wire layout (max 11 bytes).
-    pub fn encode(self) -> [u8; 11] {
-        let mut out = [0u8; 11];
-        out[0] = self.order_type;
-        if !self.has_target {
-            return out;
-        }
-        let mut flags = 2u8;
-        out[2] = self.rx.to_le_bytes()[0];
-        out[3] = self.rx.to_le_bytes()[1];
-        out[4] = self.ry.to_le_bytes()[0];
-        out[5] = self.ry.to_le_bytes()[1];
-        let mut pos = 6usize;
-        if self.queued || self.object_id.is_some() {
-            out[pos] = u8::from(self.queued);
-            pos += 1;
-            flags += 1;
-        }
-        if let Some(id) = self.object_id {
-            let b = id.to_le_bytes();
-            out[pos..pos + 4].copy_from_slice(&b);
-            flags += 1;
-        }
-        out[1] = flags;
-        out
-    }
-
-    pub fn focus(self) -> OrderFocus {
-        if !self.has_target {
-            return OrderFocus::None;
-        }
-        let x = i32::from(self.rx);
-        let y = i32::from(self.ry);
-        match self.object_id {
-            Some(id) => OrderFocus::CellUnit { x, y, id },
-            None => OrderFocus::Cell { x, y },
-        }
-    }
-
-    pub fn order_kind(self) -> Option<OrderKind> {
-        OrderKind::from_u8(self.order_type)
-    }
-}
-
-/// Alliance toggle wire payload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AlliancePayload {
-    pub player_id: u8,
-    pub toggle: bool,
-}
-
-impl AlliancePayload {
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 2 {
-            return None;
-        }
-        Some(Self {
-            player_id: bytes[0],
-            toggle: bytes[1] != 0,
-        })
-    }
-
-    pub fn encode(self) -> [u8; 2] {
-        [self.player_id, u8::from(self.toggle)]
-    }
-}
-
-/// Session action bag: attributed queue + undo log + selection scratch.
+/// Actions of the session that wait for the next step.
 pub struct SessionActions {
     queue: ActorQueue<PlayerAction>,
-    undo: UndoLog,
-    /// Last SelectUnits set (reused by OrderUnits when ids omitted).
-    selection: Vec<u32>,
     /// Issuing side for alliance / ownership (default player 0).
     side: u8,
 }
@@ -235,132 +102,13 @@ impl SessionActions {
     pub fn new(side: u8) -> Self {
         Self {
             queue: ActorQueue::new(u16::from(side)),
-            undo: UndoLog::new(),
-            selection: Vec::new(),
             side,
         }
     }
 
-    pub fn set_side(&mut self, side: u8) {
-        self.side = side;
-        self.queue.set_actor(u16::from(side));
-    }
-
-    pub fn selection(&self) -> &[u32] {
-        &self.selection
-    }
-
     pub fn push(&mut self, action: PlayerAction) -> bool {
-        let actor = u16::from(self.side);
-        let select = match &action {
-            PlayerAction::SelectUnits { ids } => Some(ids.clone()),
-            _ => None,
-        };
-        self.queue.push_for(actor, action);
-        if let Some(ids) = select {
-            self.selection = ids;
-        }
-        let _ = self.undo.push(actor);
+        self.queue.push_for(u16::from(self.side), action);
         true
-    }
-
-    pub fn push_order_units(
-        &mut self,
-        kind: OrderKind,
-        focus: OrderFocus,
-        queued: bool,
-        ids: &[u32],
-    ) -> bool {
-        let mut owned = ids.to_vec();
-        if owned.is_empty() {
-            owned.extend_from_slice(&self.selection);
-        }
-        self.push(PlayerAction::OrderUnits {
-            kind,
-            focus,
-            queued,
-            ids: owned,
-        })
-    }
-
-    pub fn push_alliance(&mut self, to_side: u8, form: bool) -> bool {
-        self.push(PlayerAction::ToggleAlliance { to_side, form })
-    }
-
-    pub fn push_gather(&mut self, x: i32, y: i32, queued: bool, ids: &[u32]) -> bool {
-        self.push_order_units(OrderKind::Gather, OrderFocus::Cell { x, y }, queued, ids)
-    }
-
-    pub fn push_dock_rearm(&mut self, dock: u32, queued: bool, ids: &[u32]) -> bool {
-        self.push_order_units(OrderKind::Dock, OrderFocus::Unit { id: dock }, queued, ids)
-    }
-
-    pub fn push_reload(&mut self, dock: u32, queued: bool, ids: &[u32]) -> bool {
-        self.push_dock_rearm(dock, queued, ids)
-    }
-
-    pub fn push_load(&mut self, carrier: u32, queued: bool, ids: &[u32]) -> bool {
-        self.push_order_units(
-            OrderKind::EnterTransport,
-            OrderFocus::Unit { id: carrier },
-            queued,
-            ids,
-        )
-    }
-
-    pub fn push_deploy(&mut self, id: u32) -> bool {
-        self.push_order_units(OrderKind::Deploy, OrderFocus::None, false, &[id])
-    }
-
-    pub fn push_deploy_selected(&mut self, ids: &[u32]) -> bool {
-        self.push_order_units(OrderKind::DeploySelected, OrderFocus::None, false, ids)
-    }
-
-    pub fn push_rally(&mut self, building: u32, x: i32, y: i32) -> bool {
-        self.push_order_units(
-            OrderKind::Move,
-            OrderFocus::Cell { x, y },
-            false,
-            &[building],
-        )
-    }
-
-    pub fn push_set_primary(&mut self, building: u32) -> bool {
-        self.push_deploy(building)
-    }
-
-    pub fn push_force_move(&mut self, x: i32, y: i32, queued: bool, ids: &[u32]) -> bool {
-        self.push_order_units(OrderKind::ForceMove, OrderFocus::Cell { x, y }, queued, ids)
-    }
-
-    pub fn push_force_attack(&mut self, target: u32, queued: bool, ids: &[u32]) -> bool {
-        self.push_order_units(
-            OrderKind::ForceAttack,
-            OrderFocus::Unit { id: target },
-            queued,
-            ids,
-        )
-    }
-
-    pub fn push_repair(&mut self, engineer: u32, target: u32, queued: bool) -> bool {
-        self.push_order_units(
-            OrderKind::Repair,
-            OrderFocus::Unit { id: target },
-            queued,
-            &[engineer],
-        )
-    }
-
-    /// Undo last action for this side (queue tip only).
-    pub fn undo_last(&mut self) -> Option<PlayerAction> {
-        let actor = u16::from(self.side);
-        let _ = self.undo.undo(actor)?;
-        self.queue.dequeue_last(Some(actor))
-    }
-
-    pub fn clear(&mut self) {
-        self.queue.clear();
-        self.undo.clear();
     }
 
     pub fn pending_len(&self) -> usize {
@@ -370,7 +118,6 @@ impl SessionActions {
     /// Drain and apply every pending action through `ctx`.
     pub fn dequeue_and_apply(&mut self, ctx: &mut ApplyCtx<'_>) -> ApplySummary {
         let mut summary = ApplySummary::default();
-        self.undo.clear();
         for entry in self.queue.dequeue_attributed() {
             match apply_one(&entry.action, ctx) {
                 ApplyOne::Ok => summary.applied = summary.applied.saturating_add(1),
@@ -415,37 +162,6 @@ pub trait ExternalActions {
     fn race_input(&mut self, code: u32);
 }
 
-/// No-op external hooks for tests / partial wiring.
-pub struct NopExternal;
-
-impl ExternalActions for NopExternal {
-    fn place_building(&mut self, _: i32, _: i32, _: u32) -> bool {
-        false
-    }
-    fn sell_object(&mut self, _: u32) -> bool {
-        false
-    }
-    fn toggle_repair(&mut self, _: u32, _: bool) -> bool {
-        false
-    }
-    fn activate_support(&mut self, _: u32, _: i32, _: i32) -> bool {
-        false
-    }
-    fn update_production(&mut self, _: u8, _: QueueUpdate, _: u32, _: u32) -> bool {
-        false
-    }
-    fn resign(&mut self) -> bool {
-        false
-    }
-    fn drop_player(&mut self, _: u8) -> bool {
-        false
-    }
-    fn ping(&mut self, _: i32, _: i32) {}
-    fn set_test_full_map(&mut self, _: bool) {}
-    fn debug_command(&mut self, _: u32) {}
-    fn race_input(&mut self, _: u32) {}
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ApplySummary {
     pub applied: u32,
@@ -469,13 +185,16 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
             ids,
         } => {
             // Stop is never queued.
-            let result = if *kind == OrderKind::Stop {
-                dispatch_stop(ctx.battle, ids, ctx.width, ctx.height)
+            let spec = if *kind == OrderKind::Stop {
+                OrderSpec::immediate(OrderKind::Stop, OrderFocus::None)
             } else {
-                dispatch_order(
-                    ctx.battle, ids, *kind, *focus, *queued, ctx.width, ctx.height,
-                )
+                OrderSpec {
+                    kind: *kind,
+                    focus: *focus,
+                    queued: *queued,
+                }
             };
+            let result = dispatch_order(ctx.battle, ids, spec, ctx.width, ctx.height);
             match result {
                 OrderResult::Ok { .. } => ApplyOne::Ok,
                 OrderResult::Err(_) => ApplyOne::Rejected,
@@ -487,11 +206,8 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
                 OrderResult::Err(_) => ApplyOne::Rejected,
             }
         }
-        PlayerAction::SelectUnits { ids } => {
-            // Selection is session UI state; ApplyCtx consumers read via SessionActions.
-            let _ = ids;
-            ApplyOne::Ok
-        }
+        // The client keeps the selection.
+        PlayerAction::SelectUnits { .. } => ApplyOne::Ok,
         PlayerAction::UpdateQueue {
             queue_type,
             update,
@@ -577,63 +293,25 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
     }
 }
 
-/// Build an OrderUnits action from wire payload + current selection.
-pub fn order_units_from_payload(
-    payload: OrderUnitsPayload,
-    selection: &[u32],
-) -> Option<PlayerAction> {
-    let kind = payload.order_kind()?;
-    let ids = selection.to_vec();
-    Some(PlayerAction::OrderUnits {
-        kind,
-        focus: payload.focus(),
-        queued: payload.queued,
-        ids,
-    })
-}
-
-/// Immediate apply helper when the session does not keep a queue.
-pub fn apply_order_spec(
-    battle: &mut Battle,
-    ids: &[u32],
-    spec: OrderSpec,
-    width: i32,
-    height: i32,
-) -> OrderResult {
-    if spec.kind == OrderKind::Stop {
-        return dispatch_stop(battle, ids, width, height);
-    }
-    dispatch_order(
-        battle,
-        ids,
-        spec.kind,
-        spec.focus,
-        spec.queued,
-        width,
-        height,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn large_selection_survives_wire_and_pending_actions() {
-        let ids: Vec<_> = (1..=512).rev().collect();
+    fn large_selection_survives_pending_actions() {
+        let order = PlayerAction::OrderUnits {
+            kind: OrderKind::Move,
+            focus: OrderFocus::Cell { x: 7, y: 8 },
+            queued: false,
+            ids: (1..=512).rev().collect(),
+        };
         let mut actions = SessionActions::new(0);
-        assert!(actions.push(PlayerAction::SelectUnits { ids: ids.clone() }));
-        let payload = OrderUnitsPayload::decode(&[OrderKind::Move as u8, 1, 7, 0, 8, 0]).unwrap();
-        let decoded = order_units_from_payload(payload, actions.selection()).unwrap();
         for _ in 0..300 {
-            assert!(actions.push_order_units(OrderKind::Move, payload.focus(), false, &[]));
+            assert!(actions.push(order.clone()));
         }
-        assert_eq!(actions.pending_len(), 301);
-        for _ in 0..300 {
-            assert_eq!(actions.undo_last().as_ref(), Some(&decoded));
-        }
-        assert!(
-            matches!(decoded, PlayerAction::OrderUnits { ids: received, .. } if received == ids)
-        );
+        assert_eq!(actions.pending_len(), 300);
+        let pending = actions.queue.dequeue_attributed();
+        assert_eq!(pending.len(), 300);
+        assert!(pending.iter().all(|entry| entry.action == order));
     }
 }

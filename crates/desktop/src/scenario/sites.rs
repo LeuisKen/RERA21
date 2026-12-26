@@ -238,17 +238,17 @@ fn find_existing_site_id(out: &SiteOut<'_>, rx: i32, ry: i32, type_id: &str) -> 
 /// First successful bind wins: later same-anchor rows must not overwrite.
 fn bind_site_meta(out: &mut SiteOut<'_>, id: u32, row: &SiteCand, known_tags: &HashSet<String>) {
     let key = id.to_string();
-    if let Some(ref mut owners_map) = out.owners {
-        if !row.owner.is_empty() {
-            owners_map
-                .entry(key.clone())
-                .or_insert_with(|| row.owner.clone());
-        }
+    if let Some(ref mut owners_map) = out.owners
+        && !row.owner.is_empty()
+    {
+        owners_map
+            .entry(key.clone())
+            .or_insert_with(|| row.owner.clone());
     }
-    if let Some(ref mut tags_map) = out.object_tags {
-        if let Some(tag) = crate::campaign::resolve_object_tag(&row.tag_raw, known_tags) {
-            tags_map.entry(key).or_insert(tag);
-        }
+    if let Some(ref mut tags_map) = out.object_tags
+        && let Some(tag) = crate::campaign::resolve_object_tag(&row.tag_raw, known_tags)
+    {
+        tags_map.entry(key).or_insert(tag);
     }
 }
 
@@ -339,10 +339,10 @@ fn is_excluded_light(rules: &Sections, type_id: &str) -> bool {
 
 /// Merged rules/art `Foundation` (map overlay already applied by the loader).
 fn site_foundation(rules: &Sections, type_id: &str) -> (i32, i32) {
-    if let Some(raw) = super::section_field(Some(rules), type_id, "Foundation") {
-        if let Some(fh) = super::parse_valid_foundation(raw) {
-            return fh;
-        }
+    if let Some(raw) = super::section_field(Some(rules), type_id, "Foundation")
+        && let Some(fh) = super::parse_valid_foundation(raw)
+    {
+        return fh;
     }
     (1, 1)
 }

@@ -1,7 +1,7 @@
 //! A single controller owns the trajectory. The roster supplies target identity,
 //! relations, health and occupancy while the motor is running.
 use super::{AIR_TARGET_HEIGHT, Battle, Flight, KIND_TANK, MOBILITY_FLY, Rocket, Unit, UnitSpec};
-use crate::battle::{LocomotorKind, MoveZone, idle_agent};
+use crate::battle::{LocomotorKind, MoveZone, StatusBind, idle_agent};
 
 impl Battle {
     /// Embarked units and stored workers keep their ids off the active roster.
@@ -94,7 +94,16 @@ impl Battle {
         self.abilities.rows[i].type_key = rules.type_key;
         self.abilities.rows[i].dont_score = rules.dont_score;
         if rules.immune_psionics {
-            self.configure_status(id, 1, false, false, false, false, false, true, false);
+            self.configure_status(
+                id,
+                StatusBind {
+                    parasiteable: false,
+                    warpable: false,
+                    bombable: false,
+                    immune_psionics: true,
+                    ..Default::default()
+                },
+            );
         }
         Some(i)
     }

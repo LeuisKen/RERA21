@@ -281,10 +281,8 @@ pub fn parse_csf(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
 
 fn decode_inverted_utf16(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let lo = !chunk[0];
-        let hi = !chunk[1];
-        units.push(u16::from_le_bytes([lo, hi]));
+    for &[lo, hi] in bytes.as_chunks::<2>().0 {
+        units.push(u16::from_le_bytes([!lo, !hi]));
     }
     String::from_utf16_lossy(&units)
 }

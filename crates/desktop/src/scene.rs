@@ -22,12 +22,13 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto,
 };
 
-use crate::art::{Art, Playback, SpritePose};
+use crate::art::{Art, DoorPose, Playback, SpritePose, StructurePose, UnitAction};
 use crate::canvas::{Canvas, Image};
 use crate::decor::{Decks, Decor};
 use crate::fog::Fog;
 use crate::input::{Input, Mode};
 use crate::library::Library;
+use crate::lighting::FrameLight;
 use crate::motion::{Pose, air_lift};
 #[cfg(test)]
 use crate::placement::PlaceSpec;
@@ -48,7 +49,6 @@ const KIND_INFANTRY: u8 = 0;
 const KIND_VEHICLE: u8 = 1;
 const KIND_BASE: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
-const SIDE_ENEMY: u8 = 1;
 /// Real Allied/Soviet/Yuri yards when catalog omits Foundation=.
 const CNST_MISSING_FOUNDATION: i32 = 4;
 /// Matches art ground-shadow alpha; body pixels are opaque (255).
@@ -125,15 +125,7 @@ pub fn accept_effects(
         } else {
             beams::muzzle_delta_for(art, units, shot)
         };
-        art.note_round(
-            lib,
-            land,
-            units,
-            shot,
-            delta,
-            samples.port_shooter(shot),
-            || samples.source_house(shot.from),
-        );
+        art.note_round(lib, land, units, shot, delta, &samples);
     }
     art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
@@ -170,26 +162,87 @@ impl DrawnFeet<'_> {
     }
 }
 
+/// The battlefield as one frame shows it: the ground, the camera above it, the
+/// battle step and the light of that step. The passes of a frame that sample the
+/// light draw from the same view. Without a session there is no shroud, no light
+/// and no turret yaw.
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    pub land: &'a Terrain,
+    pub session: Option<&'a BattleSession>,
+    pub cam: (i32, i32),
+    pub tick: u32,
+    pub light: FrameLight<'a>,
+}
+
+impl<'a> View<'a> {
+    #[cfg(test)]
+    pub(crate) fn unlit(land: &'a Terrain, cam: (i32, i32), tick: u32) -> Self {
+        Self {
+            land,
+            session: None,
+            cam,
+            tick,
+            light: FrameLight::default(),
+        }
+    }
+
+    /// Canvas position of a point in world pixels.
+    pub(crate) fn on_canvas(&self, world: (i32, i32)) -> (i32, i32) {
+        world_to_screen(self.cam, world)
+    }
+
+    /// A cell with the height of its ground, as the light samples it.
+    pub(crate) fn ground(&self, x: i32, y: i32) -> (i32, i32, u8) {
+        (x, y, self.land.z_at(x, y))
+    }
+}
+
+/// The battle, the camera and the player's input that one frame is drawn from.
+pub(crate) struct Scene<'a> {
+    pub land: &'a Terrain,
+    pub surface: &'a std::sync::Arc<crate::terrain::occlusion::Surface>,
+    pub decor: &'a Decor,
+    pub state: &'a BattleResponse,
+    pub session: Option<&'a BattleSession>,
+    pub input: &'a Input,
+    pub cam: (i32, i32),
+    pub poses: &'a [Pose],
+    pub drawn: DrawnFeet<'a>,
+}
+
+impl<'a> Scene<'a> {
+    fn view(&self) -> View<'a> {
+        View {
+            land: self.land,
+            session: self.session,
+            cam: self.cam,
+            tick: Snapshot::from(self.state).map_or(0, |snap| snap.tick),
+            light: self.decor.frame_light(self.session),
+        }
+    }
+}
+
 /// Draw the world below shroud, then unit markers, placement hints and the marquee.
-/// Does not paint the right-hand HUD strip.
-/// `session` supplies per-visible-vehicle turret yaw; `None` keeps body-only sprites.
-#[allow(clippy::too_many_arguments)]
-pub fn draw(
+/// Does not paint the right-hand HUD strip. Returns the unit under the pointer.
+pub(crate) fn draw(
     c: &mut Canvas,
     lib: &Library,
     art: &mut Art,
-    land: &Terrain,
-    surface: &std::sync::Arc<crate::terrain::occlusion::Surface>,
-    state: &BattleResponse,
-    input: &Input,
-    cam: (i32, i32),
-    poses: &[Pose],
-    drawn: DrawnFeet<'_>,
-    decor: &Decor,
     fog: &mut Fog,
-    session: Option<&BattleSession>,
+    scene: &Scene<'_>,
     range_frame: ranges::Frame<'_>,
 ) -> Option<u32> {
+    let &Scene {
+        land,
+        decor,
+        state,
+        session,
+        input,
+        cam,
+        poses,
+        ..
+    } = scene;
     art.reset_effect_report();
     fog.prepare_projected(
         land,
@@ -197,25 +250,14 @@ pub fn draw(
         state,
         session.and_then(BattleSession::projected_shroud),
     );
-    let light = decor.frame_light(session);
-    if let Some(session) = session {
-        art.paint_ground_marks(c, lib, land, cam, session, light);
-    }
-    let mut decks = decor.paint_items(
-        c,
-        land,
-        cam,
-        state,
-        Some(light),
-        session,
-        Some(surface),
-        fog.visible_rows(),
-    );
+    let view = &scene.view();
+    art.paint_ground_marks(c, lib, view);
+    let mut decks = decor.paint_items(c, view, state, Some(scene.surface), fog.visible_rows());
 
     let Some(snap) = Snapshot::from(state) else {
         art.beams.clear();
         decks.paint_before(c, i32::MAX, None);
-        decor.draw_alpha_layer(c, land, cam, session);
+        decor.draw_alpha_layer(c, view);
         fog.apply(c);
         draw_cursors(c, land, state, input, cam, &[], session);
         draw_marquee(c, input.drag);
@@ -224,20 +266,11 @@ pub fn draw(
 
     // Bridge shadows have darkened the water. Solid deck pixels and hulls
     // are still pending, so they occlude individual trail pixels naturally.
-    if let Some(session) = session {
-        decor.paint_crates(c, land, cam, session, light);
-    }
-    art.paint_wakes(
-        c,
-        land,
-        cam,
-        snap.tick,
-        light,
-        (&decks.scenery, decks.scroll_y),
-    );
+    decor.paint_crates(c, view);
+    art.paint_wakes(c, view, &decks.scenery);
     art.paint_surface_trails(c, land, cam, snap.tick);
     art.paint_voxel_rounds(c, lib, land, cam, snap.tick, true);
-    art.paint_ground_effects(c, land, cam, snap.tick, light);
+    art.paint_ground_effects(c, view);
     if let BattleResponse::State {
         descents: Some(drops),
         ..
@@ -275,15 +308,13 @@ pub fn draw(
             );
         }
     }
-    let markers = draw_units(
-        c, lib, art, &snap, input, poses, drawn, session, land, cam, fog, decor, &mut decks,
-    );
+    let markers = draw_units(c, lib, art, fog, scene, view, &mut decks);
     // Alpha sprites composite after the objects that receive their light.
-    decor.draw_alpha_layer(c, land, cam, session);
+    decor.draw_alpha_layer(c, view);
     if let Some(session) = session {
         art.paint_refinery_smoke(c, lib, land, cam, session);
         art.paint_gas(c, lib, cam, session);
-        art.paint_nuclear(c, lib, cam, session, snap.tick);
+        art.paint_nuclear(c, lib, cam, session);
     }
     // At takeoff the exhaust covers the foot of the emerging rocket.
     art.paint_voxel_rounds(c, lib, land, cam, snap.tick, false);
@@ -296,7 +327,7 @@ pub fn draw(
         _ => None,
     };
     art.paint_chrono_source(c, lib, land, cam, placement, snap.tick);
-    art.paint_combat(c, land, cam, snap.tick, light);
+    art.paint_combat(c, view);
     art.paint_grounded_canopies(c, poses, snap.tick);
     if let BattleResponse::State {
         descents: Some(drops),
@@ -312,10 +343,10 @@ pub fn draw(
     }
     art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
     fog.apply(c);
-    art.paint_top_effects(c, land, cam, snap.tick, light);
+    art.paint_top_effects(c, view);
     finish_world(c, &markers, art, cargo, session);
     if let Some(session) = session {
-        ranges::draw(c, land, state, input, cam, &snap, art, session, range_frame);
+        ranges::draw(c, art, scene, &snap, session, range_frame);
         let armed = match &input.mode {
             Mode::Support(key) => session.support_preview(key),
             Mode::ChronoTarget { key, .. } => session.chrono_preview(key, true),
@@ -488,19 +519,27 @@ fn draw_units<'a>(
     c: &mut Canvas,
     lib: &Library,
     art: &mut Art,
-    snap: &Snapshot<'a>,
-    input: &'a Input,
-    poses: &'a [Pose],
-    drawn: DrawnFeet<'_>,
-    session: Option<&BattleSession>,
-    land: &Terrain,
-    cam: (i32, i32),
     fog: &Fog,
-    decor: &Decor,
+    scene: &Scene<'a>,
+    view: &View<'_>,
     decks: &mut Decks<'_>,
 ) -> UnitMarkers<'a> {
-    let light = decor.frame_light(session);
-    let (order, first_above) = visible_order(poses, snap.units, art, |unit| {
+    let &Scene {
+        decor,
+        input,
+        poses,
+        drawn,
+        ..
+    } = scene;
+    let View {
+        land,
+        session,
+        cam,
+        tick,
+        light,
+    } = *view;
+    let units = Snapshot::from(scene.state).map_or(&[][..], |snap| snap.units);
+    let (order, first_above) = visible_order(poses, units, art, |unit| {
         !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
     });
 
@@ -539,13 +578,13 @@ fn draw_units<'a>(
                 lib,
                 art,
                 door::DoorPlanCtx {
-                    units: snap.units,
+                    units,
                     poses,
                     unit,
                     type_id,
                     in_view: true,
                     buildup,
-                    tick: snap.tick,
+                    tick,
                     session,
                 },
                 &mut door_plans,
@@ -555,10 +594,10 @@ fn draw_units<'a>(
     }
 
     // Detached shadows are painted onto the surface, never on top of a body.
-    art.paint_falling_shadows(c, land, cam, snap.tick);
-    paint_wrecks(c, lib, art, session, cam, snap.tick, light, None);
+    art.paint_falling_shadows(c, land, cam, tick);
+    paint_wrecks(c, lib, art, view, None);
     // Submerged hulls participate in pointer feedback only, below the bridge deck.
-    art.paint_sinking(c, lib, session, cam, light, &mut decks.scenery);
+    art.paint_sinking(c, lib, view, &mut decks.scenery);
     // The floor under a unit. A hovercraft and an aircraft are drawn above it.
     let floor = |unit: &UnitDto| {
         session
@@ -579,15 +618,8 @@ fn draw_units<'a>(
         {
             continue;
         }
-        paint_cast_shadow(
-            c,
-            lib,
-            art,
-            session,
-            snap.tick,
-            (unit, pose, floor(unit)),
-            (&decks.scenery, decks.scroll_y),
-        );
+        let caster = (unit, pose, floor(unit));
+        paint_cast_shadow(c, lib, art, view, caster, &decks.scenery);
     }
 
     // Rear selection edges belong behind the building. The same predicate
@@ -625,9 +657,9 @@ fn draw_units<'a>(
     }
     let paint_body = |c: &mut Canvas, art: &mut Art, body, at| match body {
         SurfaceBody::Disguise(form) => {
-            decor.paint_disguise(c, land, light, form, at, 255);
+            decor.paint_disguise(c, view, form, at, 255);
         }
-        SurfaceBody::Infantry(i) => art.paint_infantry_body(c, i, at, land, snap.tick, light),
+        SurfaceBody::Infantry(i) => art.paint_infantry_body(c, i, at, view),
     };
     terrain.sort_unstable_by_key(|(key, _)| *key);
     let mut terrain = terrain.into_iter().peekable();
@@ -673,7 +705,7 @@ fn draw_units<'a>(
         // Air bursts sit behind the flying bodies, including a surviving
         // target. The last victim can already be absent from this snapshot.
         if air_pending && unit.air_height != 0 {
-            art.paint_air_impacts(c, cam, snap.tick, light);
+            art.paint_air_impacts(c, view);
             air_pending = false;
         }
         if fields_pending && unit.air_height >= AIR_LAYER {
@@ -728,7 +760,7 @@ fn draw_units<'a>(
                 lift,
                 type_id,
             };
-            if decor.paint_disguise(c, land, light, form, (pose.x, pose.y), opacity) {
+            if decor.paint_disguise(c, view, form, (pose.x, pose.y), opacity) {
                 if hover.point.is_some() && land.in_playable(unit.x, unit.y) {
                     hover.ground_from(index, order, (1, 1), drawn.anchor(pose, cam));
                 }
@@ -737,15 +769,8 @@ fn draw_units<'a>(
         }
 
         if index >= first_above && unit.air_height == 0 && pose.shadow_drop > 0 {
-            paint_cast_shadow(
-                c,
-                lib,
-                art,
-                session,
-                snap.tick,
-                (unit, pose, floor(unit)),
-                (&walls, decks.scroll_y),
-            );
+            let caster = (unit, pose, floor(unit));
+            paint_cast_shadow(c, lib, art, view, caster, &walls);
         }
 
         let type_id = unit_type_id_ref(unit);
@@ -755,27 +780,25 @@ fn draw_units<'a>(
                 let shape = art.building_shape(type_id);
                 art.pips.draw_building_rear(c, (pose.x, pose.y), shape);
             }
-            if let Some(&plan) = door_plans.get(&unit.id) {
-                if !type_id.is_empty() && !is_synthetic(type_id) {
-                    drew = door::blit_factory_door_sandwich(
-                        c,
-                        lib,
-                        art,
-                        &mut walls,
-                        door::DoorBlit {
-                            light,
-                            land,
-                            units: snap.units,
-                            poses,
-                            session,
-                            factory: unit,
-                            factory_pose: pose,
-                            type_id,
-                            plan,
-                            tick: snap.tick,
-                        },
-                    );
-                }
+            if let Some(&plan) = door_plans.get(&unit.id)
+                && !type_id.is_empty()
+                && !is_synthetic(type_id)
+            {
+                drew = door::blit_factory_door_sandwich(
+                    c,
+                    lib,
+                    art,
+                    &mut walls,
+                    door::DoorBlit {
+                        view,
+                        units,
+                        poses,
+                        factory: unit,
+                        factory_pose: pose,
+                        type_id,
+                        plan,
+                    },
+                );
             }
         }
         if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
@@ -800,9 +823,7 @@ fn draw_units<'a>(
                     .and_then(|_| art.designation_color())
             };
             let uniform = infantry_uniform(session, unit);
-            if let Some((img, ox, oy)) = unit_sprite(
-                lib, art, unit, pose, poses, snap.tick, session, type_id, uniform,
-            ) {
+            if let Some((img, ox, oy)) = unit_sprite(lib, art, view, poses, unit, pose, uniform) {
                 let mut shade = false;
                 let on_ground = index < first_above && unit.kind != KIND_BASE;
                 // The pose of a hovercraft or an aircraft includes its height.
@@ -834,7 +855,7 @@ fn draw_units<'a>(
                 };
                 let at = (pose.x + ox, pose.y + oy);
                 if unit.kind != KIND_BASE {
-                    walls.clip(&mut visible, at, pose.y, decks.scroll_y, || {
+                    walls.clip(&mut visible, at, pose.y, || {
                         ground_depth_lift(unit.kind, lift)
                     });
                 }
@@ -892,26 +913,9 @@ fn draw_units<'a>(
                     c.blit_faded(img, at.0, at.1, gain, opacity);
                 }
                 if unit.kind == KIND_VEHICLE
-                    && let Some(game) = session
-                    && let Some(grip) = game.grapple_pose(unit.id)
+                    && let Some(grip) = session.and_then(|s| s.grapple_pose(unit.id))
                 {
-                    let (face, yaw) = unit_body_facing(session, unit, pose);
-                    let facing = yaw
-                        .map(crate::motion::map_facing_from_yaw32)
-                        .unwrap_or(face);
-                    let owner = game.campaign_unit_house(grip.attacker);
-                    let cell = (unit.x, unit.y, land.z_at(unit.x, unit.y));
-                    art.paint_grapple(
-                        c,
-                        lib,
-                        unit.id,
-                        facing,
-                        (pose.x, pose.y),
-                        grip,
-                        owner,
-                        light,
-                        cell,
-                    );
+                    art.paint_grapple(c, lib, view, unit, pose, grip);
                 }
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
@@ -936,7 +940,7 @@ fn draw_units<'a>(
                 // The marker belongs to the north corner of the anchor cell.
                 markers.status.push(StatusMark::Wrench {
                     center: (pose.x, pose.y - crate::art::BUILDING_TOP_DY),
-                    frame: crate::pips::wrench_frame(snap.tick, art.animation_speed),
+                    frame: crate::pips::wrench_frame(tick, art.animation_speed),
                 });
             }
         }
@@ -959,40 +963,22 @@ fn draw_units<'a>(
         hover.front = None;
     }
     if air_pending {
-        art.paint_air_impacts(c, cam, snap.tick, light);
+        art.paint_air_impacts(c, view);
     }
     art.paint_debris(c, lib, cam, true);
-    art.paint_behind_wrecks(c, land, cam, snap.tick, light, &walls, decks.scroll_y);
-    paint_wrecks(
-        c,
-        lib,
-        art,
-        session,
-        cam,
-        snap.tick,
-        light,
-        Some((&walls, decks.scroll_y)),
-    );
+    art.paint_behind_wrecks(c, view, &walls);
+    paint_wrecks(c, lib, art, view, Some(&walls));
     if fields_pending {
         paint_fields(c, &walls, decks);
     }
     decor.keep_shade(walls.shade);
     markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
+        let uniform = infantry_uniform(session, unit);
         !tid.is_empty()
             && !is_synthetic(tid)
-            && unit_sprite(
-                lib,
-                art,
-                unit,
-                pose,
-                poses,
-                snap.tick,
-                session,
-                tid,
-                infantry_uniform(session, unit),
-            )
-            .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
+            && unit_sprite(lib, art, view, poses, unit, pose, uniform)
+                .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
     });
     markers
 }
@@ -1003,21 +989,17 @@ fn paint_wrecks(
     c: &mut Canvas,
     lib: &Library,
     art: &mut Art,
-    session: Option<&BattleSession>,
-    cam: (i32, i32),
-    tick: u32,
-    light: crate::lighting::FrameLight<'_>,
-    structures: Option<(&crate::canvas::depth::Walls, i32)>,
+    view: &View<'_>,
+    structures: Option<&crate::canvas::depth::Walls>,
 ) {
     let shadow = structures.is_none();
-    let Some(session) = session else { return };
+    let tick = view.tick;
+    let Some(session) = view.session else { return };
     for (body, tid) in session.visible_wrecks() {
         let [x, y, z] = body.position;
         let lift = if shadow { body.floor } else { z };
-        let at = world_to_screen(
-            cam,
-            crate::motion::project_leptons(x.into(), y.into(), lift.into()),
-        );
+        let world = crate::motion::project_leptons(x.into(), y.into(), lift.into());
+        let at = view.on_canvas(world);
         if !unit_near_view(at.0, at.1) {
             continue;
         }
@@ -1045,7 +1027,7 @@ fn paint_wrecks(
             idle: None,
         };
         if let Some((image, ox, oy)) =
-            art.flight_sprite(lib, tid, body.id, tick, pose, None, shadow)
+            art.flight_sprite(lib, tid, Playback::of(tick, body.id), pose, None, shadow)
         {
             if shadow {
                 c.blit(image, at.0 + ox, at.1 + oy);
@@ -1057,9 +1039,9 @@ fn paint_wrecks(
                 );
                 let mut visible = Cow::Borrowed(image);
                 if body.aircraft
-                    && let Some((walls, scroll)) = structures
+                    && let Some(walls) = structures
                 {
-                    walls.clip(&mut visible, (at.0 + ox, at.1 + oy), at.1, scroll, || {
+                    walls.clip(&mut visible, (at.0 + ox, at.1 + oy), at.1, || {
                         crate::motion::height_pixels(z.into())
                     });
                 }
@@ -1067,7 +1049,7 @@ fn paint_wrecks(
                     &visible,
                     at.0 + ox,
                     at.1 + oy,
-                    light.falling_vehicle(cell, body.aircraft),
+                    view.light.falling_vehicle(cell, body.aircraft),
                 );
             }
         }
@@ -1493,18 +1475,16 @@ fn paint_cast_shadow(
     c: &mut Canvas,
     lib: &Library,
     art: &mut Art,
-    session: Option<&BattleSession>,
-    tick: u32,
+    view: &View<'_>,
     (unit, pose, floor): (&UnitDto, &Pose, i32),
-    (walls, scroll): (&crate::canvas::depth::Walls, i32),
+    walls: &crate::canvas::depth::Walls,
 ) {
-    let sprite = flight_pose(art, session, unit, pose);
-    let windup = infantry_windup(lib, art, session, unit, pose.facing, None);
+    let sprite = flight_pose(art, view.session, unit, pose);
+    let windup = infantry_windup(lib, art, view.session, unit, pose.facing, None);
     let Some((img, ox, oy)) = art.flight_sprite(
         lib,
         unit_type_id_ref(unit),
-        unit.id,
-        tick,
+        Playback::of(view.tick, unit.id),
         sprite,
         windup,
         true,
@@ -1514,13 +1494,10 @@ fn paint_cast_shadow(
     let foot = pose.y + pose.shadow_drop;
     let at = (pose.x + ox, foot + oy);
     let mut visible = Cow::Borrowed(img);
-    walls.clip_cast(&mut visible, at, foot, scroll, floor + pose.shadow_drop);
+    walls.clip_cast(&mut visible, at, foot, floor + pose.shadow_drop);
     c.blit(&visible, at.0, at.1);
 }
 
-/// Infantry/vehicle via `Art::sprite`; buildings via multilayer `building_sprite`.
-/// Ground war-factory vehicle delivery uses the front door layer for hover hits
-/// so opaque picks match the top painted door sandwich (body/Idle hidden).
 fn infantry_uniform<'a>(
     session: Option<&'a BattleSession>,
     unit: &UnitDto,
@@ -1530,32 +1507,40 @@ fn infantry_uniform<'a>(
         .infantry_uniform(unit.id, unit.side)
 }
 
+/// Infantry/vehicle via `Art::sprite`; buildings via multilayer `building_sprite`.
+/// Ground war-factory vehicle delivery uses the front door layer for hover hits
+/// so opaque picks match the top painted door sandwich (body/Idle hidden).
 fn unit_sprite<'a>(
     lib: &Library,
     art: &'a mut Art,
+    view: &View<'_>,
+    poses: &[Pose],
     unit: &UnitDto,
     pose: &Pose,
-    poses: &[Pose],
-    tick: u32,
-    session: Option<&BattleSession>,
-    type_id: &str,
     uniform: Option<rera21_match::battle::InfantryUniform<'_>>,
 ) -> Option<(&'a Image, i32, i32)> {
+    let View { session, tick, .. } = *view;
+    let type_id = unit_type_id_ref(unit);
     if unit.kind == KIND_BASE {
         let owner = art.unit_owner(session, unit);
         let buildup = unit_buildup(session, unit);
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
-        if buildup.is_none() {
-            if let Some((_, elapsed)) = door::unit_factory_delivery(session, unit) {
-                let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
-                if let Some(age) = door::door_age(roof, elapsed) {
-                    let time = (Playback::of(tick, unit.id), age);
-                    if art
-                        .factory_door(lib, type_id, owner, damaged, time, true, roof)
-                        .is_some()
-                    {
-                        return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
-                    }
+        if buildup.is_none()
+            && let Some((_, elapsed)) = door::unit_factory_delivery(session, unit)
+        {
+            let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
+            if let Some(elapsed) = door::door_age(roof, elapsed) {
+                let clock = Playback::of(tick, unit.id);
+                let door = DoorPose {
+                    elapsed,
+                    damaged,
+                    roof,
+                };
+                if art
+                    .factory_door(lib, type_id, owner, clock, door, true)
+                    .is_some()
+                {
+                    return art.factory_door(lib, type_id, owner, clock, door, true);
                 }
             }
         }
@@ -1566,30 +1551,32 @@ fn unit_sprite<'a>(
             type_id,
             owner,
             Playback::of(tick, unit.id),
-            buildup,
-            damaged,
-            delivery,
-            pose.occupied,
-            session
-                .and_then(|s| s.turret_pose(unit.id))
-                .map(|(yaw, age)| (unit.id, yaw, age)),
-            session.and_then(|s| s.prism_head(unit.id)),
-            session.and_then(|s| {
-                let facility = s.facility_pose(unit.id)?;
-                let delta = match facility {
-                    rera21_match::battle::FacilityPose::Berth {
-                        departing: Some(id),
-                        ..
-                    } => {
-                        let vehicle = crate::input::pose_by_id(poses, id)?;
-                        let (w, h) = s.structure_size(unit.id)?;
-                        let (cx, cy) = crate::input::building_art_center(pose, w, h);
-                        (vehicle.x - cx, vehicle.y - cy)
-                    }
-                    _ => (0, 0),
-                };
-                Some((facility, delta))
-            }),
+            StructurePose {
+                buildup,
+                damaged,
+                occupied: pose.occupied,
+                delivery,
+                mount: session
+                    .and_then(|s| s.turret_pose(unit.id))
+                    .map(|(yaw, age)| (unit.id, yaw, age)),
+                head: session.and_then(|s| s.prism_head(unit.id)),
+                facility: session.and_then(|s| {
+                    let facility = s.facility_pose(unit.id)?;
+                    let delta = match facility {
+                        rera21_match::battle::FacilityPose::Berth {
+                            departing: Some(id),
+                            ..
+                        } => {
+                            let vehicle = crate::input::pose_by_id(poses, id)?;
+                            let (w, h) = s.structure_size(unit.id)?;
+                            let (cx, cy) = crate::input::building_art_center(pose, w, h);
+                            (vehicle.x - cx, vehicle.y - cy)
+                        }
+                        _ => (0, 0),
+                    };
+                    Some((facility, delta))
+                }),
+            },
         );
     }
     let type_id = uniform.map_or(type_id, |form| form.type_id);
@@ -1609,8 +1596,7 @@ fn unit_sprite<'a>(
         return art.flight_sprite(
             lib,
             type_id,
-            unit.id,
-            body_tick,
+            Playback::of(body_tick, unit.id),
             flight_pose(art, session, unit, pose),
             windup,
             false,
@@ -1713,18 +1699,27 @@ fn unit_sprite<'a>(
             .then_some((unit.id, pose.idle_ticks)),
     };
     if hovering {
-        return art.flight_sprite(lib, type_id, unit.id, tick, body, body_frame, false);
+        return art.flight_sprite(
+            lib,
+            type_id,
+            Playback::of(tick, unit.id),
+            body,
+            body_frame,
+            false,
+        );
     }
     art.sprite_for_unit(
         lib,
         alternate.as_deref().or(empty.as_deref()).unwrap_or(type_id),
-        unit.id,
-        tick,
         body,
-        body_frame,
-        swimming.then_some((sentry, pose.idle_ticks)),
-        posture,
-        animation,
+        UnitAction {
+            id: unit.id,
+            tick,
+            frame: body_frame,
+            swimming: swimming.then_some((sentry, pose.idle_ticks)),
+            posture,
+            vehicle: animation,
+        },
     )
 }
 
@@ -1852,49 +1847,44 @@ fn draw_cursors(
         return;
     };
 
-    match &input.mode {
-        Mode::Place(type_id) => {
-            let spec = place_spec(state, type_id);
-            let (cx, cy) = spec.origin((cx, cy));
-            let catalog = catalog_slice(state);
-            let shroud = if session.is_none() {
-                vision_shroud(state)
-            } else {
-                None
-            };
-            let adjacent = match session {
-                Some(s) => s.placement_adjacent(cx, cy, spec.w, spec.h, spec.adjacent),
-                None => {
-                    adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent)
-                }
-            };
-            let wall = session.filter(|s| s.is_wall_type(type_id));
-            let mut all_clear = adjacent;
-            for dy in 0..spec.h {
-                for dx in 0..spec.w {
-                    let (x, y) = (cx + dx, cy + dy);
-                    let clear = adjacent
-                        && match (wall, session) {
-                            (Some(s), _) => s.can_place_wall(x, y),
-                            (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
-                            _ => {
-                                place_terrain_ok(land, x, y, spec.water_bound)
-                                    && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
-                                    && !cell_occupied(units, catalog, None, x, y)
-                            }
-                        };
-                    all_clear &= clear;
-                    let color = if clear { PLACE_OK } else { PLACE_BAD };
-                    draw_iso_cell(c, land, cam, (x, y), color);
-                }
-            }
-            if all_clear && let Some(s) = wall {
-                s.wall_preview(type_id, cx, cy, |x, y| {
-                    draw_iso_cell(c, land, cam, (x, y), WALL_LINK);
-                });
+    if let Mode::Place(type_id) = &input.mode {
+        let spec = place_spec(state, type_id);
+        let (cx, cy) = spec.origin((cx, cy));
+        let catalog = catalog_slice(state);
+        let shroud = if session.is_none() {
+            vision_shroud(state)
+        } else {
+            None
+        };
+        let adjacent = match session {
+            Some(s) => s.placement_adjacent(cx, cy, spec.w, spec.h, spec.adjacent),
+            None => adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent),
+        };
+        let wall = session.filter(|s| s.is_wall_type(type_id));
+        let mut all_clear = adjacent;
+        for dy in 0..spec.h {
+            for dx in 0..spec.w {
+                let (x, y) = (cx + dx, cy + dy);
+                let clear = adjacent
+                    && match (wall, session) {
+                        (Some(s), _) => s.can_place_wall(x, y),
+                        (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
+                        _ => {
+                            place_terrain_ok(land, x, y, spec.water_bound)
+                                && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
+                                && !cell_occupied(units, catalog, None, x, y)
+                        }
+                    };
+                all_clear &= clear;
+                let color = if clear { PLACE_OK } else { PLACE_BAD };
+                draw_iso_cell(c, land, cam, (x, y), color);
             }
         }
-        _ => {}
+        if all_clear && let Some(s) = wall {
+            s.wall_preview(type_id, cx, cy, |x, y| {
+                draw_iso_cell(c, land, cam, (x, y), WALL_LINK);
+            });
+        }
     }
 }
 
@@ -2062,10 +2052,10 @@ fn unit_foundation(
     catalog: &[Card],
     session: Option<&BattleSession>,
 ) -> (i32, i32) {
-    if let Some(session) = session {
-        if let Some((w, h)) = session.structure_size(unit.id) {
-            return (w.max(1), h.max(1));
-        }
+    if let Some(session) = session
+        && let Some((w, h)) = session.structure_size(unit.id)
+    {
+        return (w.max(1), h.max(1));
     }
     let tid = unit
         .type_id
@@ -2280,8 +2270,11 @@ fn under_bridge_cell(([x, y, _], on_deck): ([i32; 3], bool)) -> Option<(i32, i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use crate::motion::Pose;
     use rera21_match::battle::Power;
+
+    const SIDE_ENEMY: u8 = 1;
 
     #[test]
     fn bridge_shadow_follows_hull_position_on_both_edges() {
@@ -2426,12 +2419,13 @@ mod tests {
         for (surface, scroll) in [(0, 0), (0, 1), (15, 17)] {
             let top = 104 - surface - scroll;
             let mut walls = crate::canvas::depth::Walls::default();
+            walls.begin_scene(scroll);
             walls.register(&building, (10, top), surface);
             let mut shown = Cow::Borrowed(&body);
-            walls.clip(&mut shown, (10, top), top + 26, scroll, || {
+            walls.clip(&mut shown, (10, top), top + 26, || {
                 ground_depth_lift(KIND_INFANTRY, surface)
             });
-            for (row, pixels) in shown.pixels.chunks_exact(8).enumerate() {
+            for (row, pixels) in shown.pixels.as_chunks::<8>().0.iter().enumerate() {
                 assert_eq!(pixels[3], 255);
                 assert_eq!(pixels[7], if row < 15 { 0 } else { 255 });
             }
@@ -3375,8 +3369,8 @@ mod tests {
     fn placement_cells_tile_without_writing_over_their_neighbours() {
         let mut canvas = Canvas::new();
         let pixels = |c: &Canvas, color: [u8; 4]| {
-            c.pixels
-                .chunks_exact(4)
+            as_pixels(&c.pixels)
+                .iter()
                 .filter(|p| *p == color.as_slice())
                 .count()
         };
@@ -3510,7 +3504,7 @@ mod tests {
         );
         if let BattleResponse::State { tick, shots, .. } = &mut state {
             *tick = 3;
-            *shots = Box::new(vec![beam_shot.clone()]);
+            **shots = vec![beam_shot.clone()];
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut c = Canvas::new();
@@ -3518,7 +3512,7 @@ mod tests {
         beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_ne!(c.pixels, before, "beam must paint on fire tick");
         // Ordinary tracer colour must not be used when beam RGB is set.
-        let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
+        let painted_tracer = as_pixels(&c.pixels).contains(&TRACER);
         assert!(!painted_tracer);
         // Fire-time PrimaryFireFLH vertical is frozen on the retained beam (not feet).
         assert_eq!(art.beams.len(), 1);
@@ -3541,7 +3535,7 @@ mod tests {
         // Later ticks: shot list empty, retained beam still draws until life ends.
         if let BattleResponse::State { tick, shots, .. } = &mut state {
             *tick = 3 + crate::art::BEAM_LIFE_TICKS - 1;
-            *shots = Box::new(Vec::new());
+            shots.clear();
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut mid = Canvas::new();
@@ -3649,7 +3643,7 @@ mod tests {
         } = &mut state
         {
             *tick = 5;
-            *out = Box::new(shots);
+            **out = shots;
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut c = Canvas::new();
@@ -3665,7 +3659,7 @@ mod tests {
             "bag grows with active volume"
         );
         assert_ne!(c.pixels, before, "dense beams must paint");
-        let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
+        let painted_tracer = as_pixels(&c.pixels).contains(&TRACER);
         assert!(
             !painted_tracer,
             "no substitute tracer for a shot without artwork"
@@ -3747,12 +3741,12 @@ mod tests {
         let mut state_a = state_with(vec![], vec![]);
         if let BattleResponse::State { tick, shots, .. } = &mut state_a {
             *tick = 4;
-            *shots = Box::new(vec![shot_a]);
+            **shots = vec![shot_a];
         }
         let mut state_b = state_with(vec![], vec![]);
         if let BattleResponse::State { tick, shots, .. } = &mut state_b {
             *tick = 4;
-            *shots = Box::new(vec![shot_b]);
+            **shots = vec![shot_b];
         }
         let snap_a = Snapshot::from(&state_a).expect("a");
         let snap_b = Snapshot::from(&state_b).expect("b");

@@ -41,7 +41,7 @@ use rera21_match::battle::{
 };
 use rera21_match::mission::MissionStatus;
 
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels_mut};
 use crate::input::{Input, Mode};
 use crate::library::Library;
 use crate::terrain::Terrain;
@@ -1779,11 +1779,11 @@ impl Hud {
         let ink = sidebar_ink(self.side);
         let label = |canvas: &mut Canvas, text: &str, right: Option<i32>| {
             let left = |width| right.map_or(SIDEBAR_X + (SIDEBAR_W - width) / 2, |x| x - width);
-            if let Some(font) = numbers {
-                if let Some(width) = font.width(text) {
-                    font.line(canvas, text, left(width), 2, ink);
-                    return;
-                }
+            if let Some(font) = numbers
+                && let Some(width) = font.width(text)
+            {
+                font.line(canvas, text, left(width), 2, ink);
+                return;
             }
             canvas.text(text, left(text_width(text, 12)), y, 12, ink);
         };
@@ -1993,10 +1993,10 @@ impl Hud {
                 queue_slice,
                 current,
                 |card| {
-                    if let Some(map) = meta {
-                        if let Some(entry) = map.get(&normalize_type_id(&card.type_id)) {
-                            return sort_key_for_card(card, entry, player_side);
-                        }
+                    if let Some(map) = meta
+                        && let Some(entry) = map.get(&normalize_type_id(&card.type_id))
+                    {
+                        return sort_key_for_card(card, entry, player_side);
                     }
                     fallback_sort_key(card)
                 },
@@ -2057,10 +2057,11 @@ impl Hud {
                 }
                 // The linked factory owns this slot until placement or delivery.
                 // Disabled neighbours use the original mask, never the ready item.
-                if !is_head && !item.enabled {
-                    if let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref()) {
-                        c.blit(mask, x, y);
-                    }
+                if !is_head
+                    && !item.enabled
+                    && let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref())
+                {
+                    c.blit(mask, x, y);
                 }
                 if let Some(h) = overlay.head.filter(|h| !h.ready) {
                     self.blit_cameo_clock(c, x, y, h.remaining, h.total);
@@ -2506,7 +2507,7 @@ fn scale_image_alpha(img: &mut Image, num: u16, den: u16) {
     if den == 0 {
         return;
     }
-    for px in img.pixels.chunks_exact_mut(4) {
+    for px in as_pixels_mut(&mut img.pixels) {
         let a = u16::from(px[3]);
         px[3] = ((a * num) / den) as u8;
     }
@@ -2556,15 +2557,15 @@ fn visible_sheet_hit(
         return (draw_x, draw_y, fallback_w.max(1), fallback_h.max(1));
     };
     let img = art.frames.get(frame).or_else(|| art.frames.first());
-    if let Some(img) = img {
-        if let Some((min_x, min_y, max_x, max_y)) = opaque_bounds(img) {
-            return (
-                draw_x + min_x,
-                draw_y + min_y,
-                (max_x - min_x + 1).max(1),
-                (max_y - min_y + 1).max(1),
-            );
-        }
+    if let Some(img) = img
+        && let Some((min_x, min_y, max_x, max_y)) = opaque_bounds(img)
+    {
+        return (
+            draw_x + min_x,
+            draw_y + min_y,
+            (max_x - min_x + 1).max(1),
+            (max_y - min_y + 1).max(1),
+        );
     }
     (draw_x, draw_y, art.w.max(1), art.h.max(1))
 }
@@ -2732,10 +2733,10 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
         if !lib.has(name) {
             continue;
         }
-        if let Ok(bytes) = lib.read(name) {
-            if let Ok(ini) = Ini::parse(&bytes) {
-                return ini;
-            }
+        if let Ok(bytes) = lib.read(name)
+            && let Ok(ini) = Ini::parse(&bytes)
+        {
+            return ini;
         }
     }
     Ini::default()
@@ -2889,6 +2890,7 @@ fn icon_flash_active(flashes: &mut HashMap<String, u32>, type_id: &str, tick: u3
 mod tests {
     use super::cameo::{TAB_AIRCRAFT, cameo_page_max_offset, sidebar_tab, type_in_tab_queues};
     use super::*;
+    use crate::canvas::as_pixels;
     use crate::input::Input;
     use rera21_assets::map::Map;
     use rera21_match::battle::Power;
@@ -3141,7 +3143,7 @@ mod tests {
     #[test]
     fn sheet_runs_preserve_transparency_clipping_and_frame_fallback() {
         let mut image = Image::new(12, 4, vec![]);
-        for (i, pixel) in image.pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in as_pixels_mut(&mut image.pixels).iter_mut().enumerate() {
             if (3..16).contains(&i) || i > 38 {
                 pixel.copy_from_slice(&[i as u8, 29, 14, 255]);
             }
@@ -3502,12 +3504,12 @@ mod tests {
         let (mut message, mut timer) = (0, 0);
         for (y, row) in frame.pixels.chunks_exact(frame.w * 4).enumerate() {
             assert!(
-                row[BATTLE_W as usize * 4..]
-                    .chunks_exact(4)
+                as_pixels(&row[BATTLE_W as usize * 4..])
+                    .iter()
                     .all(|p| p[..3] == [0; 3])
             );
             // The countdown is written in the player's color on the bottom edge.
-            let written = row.chunks_exact(4).rposition(|p| p[1] > 125);
+            let written = as_pixels(row).iter().rposition(|p| p[1] > 125);
             if (bar - 20..bar).contains(&y) {
                 timer += usize::from(written.is_some_and(|x| x > BATTLE_W as usize - 12));
             } else {
@@ -4918,12 +4920,11 @@ mod tests {
             clock
                 .frames
                 .iter()
-                .all(|f| f.pixels.chunks_exact(4).any(|p| p[3] == 0)),
+                .all(|f| as_pixels(&f.pixels).iter().any(|p| p[3] == 0)),
             "transparent source pixels must stay α=0"
         );
-        let marker = clock.frames[3]
-            .pixels
-            .chunks_exact(4)
+        let marker = as_pixels(&clock.frames[3].pixels)
+            .iter()
             .find(|p| p[3] != 0)
             .expect("frame 3 marker");
         assert_eq!(marker[3], 127, "0.5 source α baked once at load");

@@ -82,10 +82,10 @@ pub(super) fn job_to_current(job: &Job) -> Current {
 /// Ready heads first (queue ascending: land before naval before air), else first non-empty head.
 pub(super) fn project_current(queues: &[TabQueue; QUEUE_COUNT]) -> Option<(u8, &Job)> {
     for (qi, queue) in queues.iter().enumerate() {
-        if let Some(job) = queue.head() {
-            if job.ready {
-                return Some((qi as u8, job));
-            }
+        if let Some(job) = queue.head()
+            && job.ready
+        {
+            return Some((qi as u8, job));
         }
     }
     for (qi, queue) in queues.iter().enumerate() {

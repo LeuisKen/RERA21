@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use super::super::{
     Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ENEMY, SIDE_PLAYER,
-    Unit, chebyshev,
+    StatusBind, Unit, chebyshev,
 };
 use super::warheads::{CombatDamage, clear_orders_at};
 
@@ -61,7 +61,7 @@ pub(super) struct Status {
     poison: Vec<Poison>,
     /// Units that refuse psychedelic / temporal / poison when set.
     immunities: Vec<Immunity>,
-    /// Per-unit size / strength / drainable / parasiteable / warpable profile.
+    /// Per-unit size / drainable / parasiteable / warpable profile.
     profiles: Vec<UnitProfile>,
     /// Absolute ticks until iron-curtain style invulnerability expires (`None` row = none).
     invuln: Vec<Invuln>,
@@ -78,6 +78,20 @@ struct Berserk {
     ticks_left: u32,
 }
 
+/// What a parasite does to its host.
+#[derive(Clone, Copy, Default)]
+pub(in crate::battle) struct ParasiteBite {
+    pub damage: u16,
+    /// Idle ticks between two bites.
+    pub period: u16,
+    /// The host is held and cannot act.
+    pub paralyzes: bool,
+    /// A weak host dies at once.
+    pub culling: bool,
+    /// The hull rocks with each bite.
+    pub rocker: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Parasite {
     attached: u32,
@@ -85,12 +99,8 @@ struct Parasite {
     last_roll: i8,
     host: u32,
     parasite: u32,
-    damage: u16,
-    period: u16,
+    bite: ParasiteBite,
     cooldown: u16,
-    paralyzes: bool,
-    culling: bool,
-    rocker: bool,
     being_boarded: bool,
 }
 
@@ -111,7 +121,7 @@ impl Parasite {
     fn grip_phase(self, age: u32) -> (u8, u8, i16) {
         // A release between two draws must never leave a stale arm overlay.
         let elapsed = age.saturating_sub(u32::from(GRIP_LEAD));
-        let period = u32::from(self.period) + 1;
+        let period = u32::from(self.bite.period) + 1;
         let phase = (elapsed + 1) % period;
         let stage = (phase * 10 / period) as u8;
         let retained = if phase == 0 {
@@ -127,7 +137,7 @@ impl Parasite {
         }
         // pi/4 * sin(stage*pi/10) in milliradians. No platform math in the clock.
         let arc = [0, 243, 462, 635, 747, 785, 747, 635, 462, 243];
-        let roll = if self.rocker {
+        let roll = if self.bite.rocker {
             arc[stage as usize] * i16::from(self.roll)
         } else {
             0
@@ -232,14 +242,12 @@ struct Immunity {
     id: u32,
     psionics: bool,
     poison: bool,
-    radiation: bool,
 }
 
 #[derive(Clone, Copy)]
 struct UnitProfile {
     id: u32,
     size: u8,
-    strength: i32,
     parasiteable: bool,
     boarding_infantry: bool,
     drainable: bool,
@@ -255,7 +263,6 @@ impl Default for UnitProfile {
         Self {
             id: 0,
             size: 1,
-            strength: 0,
             parasiteable: true,
             boarding_infantry: false,
             drainable: false,
@@ -341,51 +348,34 @@ impl Battle {
     }
 
     /// Bind immunity / size / parasiteable flags on a living unit.
-    pub fn configure_status(
-        &mut self,
-        id: u32,
-        size: u8,
-        parasiteable: bool,
-        drainable: bool,
-        warpable: bool,
-        bombable: bool,
-        organic: bool,
-        immune_psionics: bool,
-        immune_poison: bool,
-    ) -> bool {
+    pub fn configure_status(&mut self, id: u32, bind: StatusBind) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
         if self.units[i].hp <= 0 {
             return false;
         }
-        let strength = self.agents[i]
-            .spec
-            .map(|s| s.max_hp)
-            .unwrap_or(self.units[i].hp);
         upsert_profile(
             &mut self.control.status.profiles,
             UnitProfile {
                 id,
-                size: size.max(1),
-                strength,
-                parasiteable,
+                size: bind.size.max(1),
+                parasiteable: bind.parasiteable,
                 boarding_infantry: false,
-                drainable,
+                drainable: bind.drainable,
                 refinery: false,
                 generator: false,
-                warpable,
-                bombable,
-                organic,
+                warpable: bind.warpable,
+                bombable: bind.bombable,
+                organic: bind.organic,
             },
         );
         upsert_immunity(
             &mut self.control.status.immunities,
             Immunity {
                 id,
-                psionics: immune_psionics,
-                poison: immune_poison,
-                radiation: false,
+                psionics: bind.immune_psionics,
+                poison: bind.immune_poison,
             },
         );
         true
@@ -477,7 +467,7 @@ impl Battle {
             return None;
         }
         let link = &links[links.binary_search_by_key(&host, |e| e.host).ok()?];
-        if !link.paralyzes || link.parasite == 0 {
+        if !link.bite.paralyzes || link.parasite == 0 {
             return None;
         }
         let attacker = &self.units[self.index_of(link.parasite)?];
@@ -496,7 +486,7 @@ impl Battle {
     pub fn grapple_age(&self, host: u32) -> Option<u32> {
         let links = &self.control.status.parasites;
         let link = links.get(links.binary_search_by_key(&host, |e| e.host).ok()?)?;
-        (link.paralyzes && link.parasite != 0).then(|| self.tick.saturating_sub(link.attached))
+        (link.bite.paralyzes && link.parasite != 0).then(|| self.tick.saturating_sub(link.attached))
     }
 
     pub fn is_infested(&self, id: u32) -> bool {
@@ -867,12 +857,8 @@ impl Battle {
                         last_roll: 0,
                         host,
                         parasite: 0,
-                        damage: 0,
-                        period: 0,
+                        bite: ParasiteBite::default(),
                         cooldown: 0,
-                        paralyzes: false,
-                        culling: false,
-                        rocker: false,
                         being_boarded: true,
                     },
                 );
@@ -882,25 +868,16 @@ impl Battle {
         }
     }
 
-    pub(super) fn status_infest(
-        &mut self,
-        ai: usize,
-        ti: usize,
-        damage: u16,
-        period: u16,
-        paralyzes: bool,
-        culling: bool,
-        rocker: bool,
-    ) -> bool {
+    pub(super) fn status_infest(&mut self, ai: usize, ti: usize, bite: ParasiteBite) -> bool {
         if ai >= self.units.len() || ti >= self.units.len() {
             return false;
         }
         let host = self.units[ti].id;
         let parasite = self.units[ai].id;
-        if let Some(profile) = profile_of(&self.control.status.profiles, host) {
-            if !profile.parasiteable {
-                return false;
-            }
+        if let Some(profile) = profile_of(&self.control.status.profiles, host)
+            && !profile.parasiteable
+        {
+            return false;
         }
         if self.status_invulnerable(host)
             || self.units[ai].in_parasite_limbo()
@@ -924,16 +901,15 @@ impl Battle {
             last_roll: 0,
             host,
             parasite,
-            damage,
-            period: period.max(1),
-            cooldown: if paralyzes {
-                period.saturating_add(GRIP_LEAD)
-            } else {
-                period
+            bite: ParasiteBite {
+                period: bite.period.max(1),
+                ..bite
             },
-            paralyzes,
-            culling,
-            rocker,
+            cooldown: if bite.paralyzes {
+                bite.period.saturating_add(GRIP_LEAD)
+            } else {
+                bite.period
+            },
             being_boarded: false,
         };
         let entries = &mut self.control.status.parasites;
@@ -941,7 +917,7 @@ impl Battle {
             Ok(i) => entries[i] = link,
             Err(i) => entries.insert(i, link),
         }
-        if paralyzes {
+        if bite.paralyzes {
             self.interrupt_move(host);
             clear_orders_at(self, ti);
             self.agents[ti].gripped = true;
@@ -955,10 +931,10 @@ impl Battle {
         }
         let attacker = self.units[ai].id;
         let victim = self.units[ti].id;
-        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
-            if !p.warpable {
-                return false;
-            }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim)
+            && !p.warpable
+        {
+            return false;
         }
         if self.status_invulnerable(victim) && !self.is_warped(victim) {
             return false;
@@ -978,10 +954,9 @@ impl Battle {
             .iter()
             .find(|l| l.attacker == attacker)
             .map(|l| l.victim)
+            && old != victim
         {
-            if old != victim {
-                self.temporal_release_attacker(attacker);
-            }
+            self.temporal_release_attacker(attacker);
         }
         let max_hp = self.unit_max_hp(ti).max(1);
         let first = !self.is_warped(victim);
@@ -1053,10 +1028,10 @@ impl Battle {
         if self.agents[ti].mobility == MOBILITY_FLY {
             return false;
         }
-        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
-            if p.organic {
-                return false;
-            }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim)
+            && p.organic
+        {
+            return false;
         }
         if self.status_invulnerable(victim) || self.is_magnet_lifted(victim) {
             return false;
@@ -1312,10 +1287,10 @@ impl Battle {
         if self.units[ai].side == self.units[ti].side {
             return false;
         }
-        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
-            if !p.drainable {
-                return false;
-            }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim)
+            && !p.drainable
+        {
+            return false;
         }
         if self
             .control
@@ -1592,7 +1567,9 @@ impl Battle {
                 self.uninfest_at(i, false);
                 continue;
             }
-            if row.paralyzes && (row.cooldown == row.period && row.roll == 0 || row.cooldown == 0) {
+            if row.bite.paralyzes
+                && (row.cooldown == row.bite.period && row.roll == 0 || row.cooldown == 0)
+            {
                 if row.cooldown == 0 {
                     self.disturb_water(hi, true);
                 }
@@ -1613,12 +1590,12 @@ impl Battle {
                 i += 1;
                 continue;
             }
-            let mut dmg = i32::from(row.damage);
+            let mut dmg = i32::from(row.bite.damage);
             // Veteran FIREPOWER scales parasite weapon damage (baseline VeteranTrait).
             if dmg > 0 {
                 dmg = self.veteran_damage_at(pi).apply(dmg);
             }
-            if row.culling {
+            if row.bite.culling {
                 let max_hp = self.unit_max_hp(hi).max(1);
                 let hp = self.units[hi].hp;
                 // Elite parasites cull at ConditionYellow; otherwise ConditionRed.
@@ -1667,7 +1644,7 @@ impl Battle {
                     continue;
                 }
             }
-            self.control.status.parasites[i].cooldown = row.period.max(1);
+            self.control.status.parasites[i].cooldown = row.bite.period.max(1);
             i += 1;
         }
     }
@@ -1751,7 +1728,7 @@ impl Battle {
         self.set_rolling_heading(pi, DriveTurn::yaw_from_raw(side));
         self.agents[pi].reentered = core::num::NonZeroU32::new(self.tick);
         self.emerge(link.parasite);
-        if sonic && link.paralyzes {
+        if sonic && link.bite.paralyzes {
             let rof = self.agents[pi].spec.map_or(0, |spec| spec.rof);
             self.agents[pi].disabled_until = self.tick.saturating_add(u32::from(rof) * 3);
         }
@@ -1904,21 +1881,20 @@ impl Battle {
             }
             let dec_victim = (link.attacker == id).then_some(link.victim);
             self.control.status.temporal_links.remove(i);
-            if let Some(v) = dec_victim {
-                if let Ok(vi) = self
+            if let Some(v) = dec_victim
+                && let Ok(vi) = self
                     .control
                     .status
                     .temporal_victims
                     .binary_search_by_key(&v, |e| e.id)
-                {
-                    let left = self.control.status.temporal_victims[vi]
-                        .attackers
-                        .saturating_sub(1);
-                    if left == 0 {
-                        self.control.status.temporal_victims.remove(vi);
-                    } else {
-                        self.control.status.temporal_victims[vi].attackers = left;
-                    }
+            {
+                let left = self.control.status.temporal_victims[vi]
+                    .attackers
+                    .saturating_sub(1);
+                if left == 0 {
+                    self.control.status.temporal_victims.remove(vi);
+                } else {
+                    self.control.status.temporal_victims[vi].attackers = left;
                 }
             }
         }
@@ -1944,21 +1920,20 @@ impl Battle {
             .status
             .temporal_links
             .retain(|l| l.attacker != attacker);
-        if let Some(v) = victim {
-            if let Ok(i) = self
+        if let Some(v) = victim
+            && let Ok(i) = self
                 .control
                 .status
                 .temporal_victims
                 .binary_search_by_key(&v, |e| e.id)
-            {
-                let left = self.control.status.temporal_victims[i]
-                    .attackers
-                    .saturating_sub(1);
-                if left == 0 {
-                    self.control.status.temporal_victims.remove(i);
-                } else {
-                    self.control.status.temporal_victims[i].attackers = left;
-                }
+        {
+            let left = self.control.status.temporal_victims[i]
+                .attackers
+                .saturating_sub(1);
+            if left == 0 {
+                self.control.status.temporal_victims.remove(i);
+            } else {
+                self.control.status.temporal_victims[i].attackers = left;
             }
         }
     }
@@ -2502,7 +2477,8 @@ mod tests {
     use super::super::warheads::{CombatDamage, WarheadEffects};
     use super::*;
     use crate::battle::{
-        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit, UnitSpec, default_hp,
+        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, SensorBind, Unit, UnitSpec,
+        default_hp,
     };
     use alloc::vec;
 
@@ -2572,7 +2548,14 @@ mod tests {
         assert_eq!(b.infantry_uniform(3).unwrap().as_side, Some(SIDE_PLAYER));
         assert_eq!(b.infantry_uniform(3).unwrap().as_type, 11);
         assert!(b.insignia_for(SIDE_PLAYER, 3).is_none());
-        assert!(b.configure_sensors(5, false, 0, true, 5, false, 1, 1));
+        assert!(b.configure_sensors(
+            5,
+            SensorBind {
+                detect_disguise: true,
+                detect_disguise_range: 5,
+                ..Default::default()
+            }
+        ));
         b.tick_detection();
         assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
         assert!(b.insignia_for(SIDE_PLAYER, 2).is_some());
@@ -2774,7 +2757,13 @@ mod tests {
         b.configure_mission_houses(Some(10), [(20, 10), (10, 30)]);
         b.assign_mission_house(2, 20);
         b.assign_mission_house(3, 30);
-        assert!(b.configure_status(5, 1, true, false, true, true, false, true, false));
+        assert!(b.configure_status(
+            5,
+            StatusBind {
+                immune_psionics: true,
+                ..Default::default()
+            }
+        ));
         for i in 0..7 {
             b.psychedelic_hit(SIDE_PLAYER, Some(0), i, 300);
             assert_eq!(
@@ -3020,7 +3009,12 @@ mod tests {
             ..Default::default()
         };
         assert!(b.configure_abilities(2, bind));
-        assert!(b.status_infest(0, 1, 10_000, 1, false, false, false));
+        let bite = ParasiteBite {
+            damage: 10_000,
+            period: 1,
+            ..Default::default()
+        };
+        assert!(b.status_infest(0, 1, bite));
         for _ in 0..4 {
             b.tick_status();
         }

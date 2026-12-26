@@ -5,6 +5,7 @@
 
 mod absorber;
 mod bunker;
+pub use bunker::BerthPose;
 mod service;
 
 use alloc::vec::Vec;
@@ -1527,7 +1528,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(b.bunker_wall_pose(1).unwrap().0, 2);
+        assert_eq!(b.bunker_wall_pose(1).unwrap().vehicle, 2);
         assert_eq!(b.bunker_vehicle(1), None);
         assert_eq!(b.bunker_host(2), None);
         assert!(b.unit_mobile(b.index_of(2).unwrap()));
@@ -1570,14 +1571,14 @@ mod tests {
         ));
         assert!(b.tick_count() >= 4 * TICKS_PER_SECOND);
         assert_eq!(b.quarters(1).unwrap().facility_start, Some(lift));
-        assert_eq!(b.bunker_vehicle(1).unwrap().0, 2);
+        assert_eq!(b.bunker_vehicle(1).unwrap().vehicle, 2);
         assert!(b.exit_building(1));
         assert!(!b.exit_building(1));
         b.tick();
         assert_eq!(b.bunker_lowering(1), Some(0));
         assert_eq!(b.bunker_host(2), None);
         assert!(b.vehicle_between_walls(2));
-        assert_eq!(b.departing_vehicle(1).unwrap().0, 2);
+        assert_eq!(b.departing_vehicle(1).unwrap().vehicle, 2);
         for _ in 0..TICKS_PER_SECOND {
             b.tick();
         }

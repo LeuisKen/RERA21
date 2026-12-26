@@ -18,7 +18,6 @@ impl Art {
         lib: &Library,
         cam: (i32, i32),
         session: &BattleSession,
-        _now: u32,
     ) {
         for missile in session.nuclear_samples() {
             let team = missile

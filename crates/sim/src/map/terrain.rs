@@ -11,7 +11,7 @@ pub use objects::TerrainObject;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::occupancy::{INFANTRY_SUB_CELLS, OccupationBits, SubCellSlots};
+use super::occupancy::OccupationBits;
 
 /// Surface kind for path / placement (matches baseline land enum order).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -749,58 +749,6 @@ impl Grid {
         }
     }
 
-    /// Octile edge base for a neighbour delta (baseline Terrain `distance`).
-    ///
-    /// Cardinal → 1000, diagonal → 1414 (`≈1000·√2`). Non-neighbour deltas still
-    /// classify as diagonal when both axes are non-zero (caller must gate adjacency).
-    #[inline]
-    pub fn octile_step_base(dx: i32, dy: i32) -> u32 {
-        if dx != 0 && dy != 0 {
-            COST_DIAG
-        } else {
-            COST_ORTH
-        }
-    }
-
-    /// Edge travel cost in milliscale of a cardinal/diagonal base cost.
-    ///
-    /// `base` is [`Self::octile_step_base`] (1000 ortho / 1414 diag). Destination
-    /// land speed scales the cost: slower tiles cost more (`ceil(base * 1000 / speed)`).
-    /// Missing / blocked land → `0`. No extra slow-tile bias beyond the multiplier.
-    pub fn weighted_step_cost(
-        &self,
-        to_x: i32,
-        to_y: i32,
-        speed: SpeedClass,
-        infantry: bool,
-        to_bridge: bool,
-        crush_walls: impl Into<WallPass>,
-        base: u32,
-    ) -> u32 {
-        let mod_speed = self.passable_speed(to_x, to_y, speed, infantry, to_bridge, crush_walls);
-        if mod_speed == 0 {
-            return 0;
-        }
-        // Integer ceil so a 500‰ tile costs 2× a clear tile.
-        let m = u32::from(mod_speed);
-        base.saturating_mul(1000).saturating_add(m - 1) / m
-    }
-
-    /// Neighbour step cost: octile base × destination land speed.
-    #[inline]
-    pub fn neighbour_step_cost(
-        &self,
-        from: (i32, i32),
-        to: (i32, i32),
-        speed: SpeedClass,
-        infantry: bool,
-        to_bridge: bool,
-        crush_walls: impl Into<WallPass>,
-    ) -> u32 {
-        let base = Self::octile_step_base(to.0 - from.0, to.1 - from.1);
-        self.weighted_step_cost(to.0, to.1, speed, infantry, to_bridge, crush_walls, base)
-    }
-
     /// Rebuild dual-deck island ids into `ids` (length `2 * cell_count`).
     ///
     /// Even index = ground deck, odd = bridge deck. `0` = impassable.
@@ -908,11 +856,6 @@ impl Grid {
     }
 }
 
-/// Cardinal step cost (×1000 integer scale of tile edge).
-const COST_ORTH: u32 = 1000;
-/// Diagonal step cost (≈1000·√2) — baseline Terrain octile distance.
-const COST_DIAG: u32 = 1414;
-
 /// 8-neighbour offsets shared with ground path (N,E,S,W,diags).
 const ISLAND_NEIGH8: [(i32, i32); 8] = [
     (0, -1),
@@ -924,6 +867,24 @@ const ISLAND_NEIGH8: [(i32, i32); 8] = [
     (-1, 1),
     (-1, -1),
 ];
+
+/// One level of a cell: its ground, or the bridge deck above the ground.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellLevel {
+    pub x: i32,
+    pub y: i32,
+    pub bridge: bool,
+}
+
+impl CellLevel {
+    pub fn ground(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            bridge: false,
+        }
+    }
+}
 
 #[inline]
 pub fn pack_deck(cell: usize, on_bridge: bool) -> usize {
@@ -974,25 +935,6 @@ fn land_speed(land: LandKind, speed: SpeedClass) -> u16 {
         },
         LandKind::Wall => 0,
     }
-}
-
-/// Pick a free infantry sub-cell preferring `preferred`, then baseline order.
-pub fn pick_sub_cell(slots: &SubCellSlots, preferred: u8) -> Option<u8> {
-    if preferred <= 4 && slots.is_free(preferred) {
-        return Some(preferred);
-    }
-    for &sub in &INFANTRY_SUB_CELLS {
-        if slots.is_free(sub) {
-            return Some(sub);
-        }
-    }
-    // Center / unused slots 0,1 as last resort when bits allow.
-    for sub in [0u8, 1] {
-        if slots.is_free(sub) {
-            return Some(sub);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1099,21 +1041,21 @@ mod tests {
         grid.set_land_speeds(speeds);
         grid.cells_mut()[1].terrain = 11;
         grid.cells_mut()[2].terrain = 9;
-        let cost = |g: &Grid, x, walls: WallPass| {
-            g.weighted_step_cost(x, 0, SpeedClass::Track, false, false, walls, 1000)
+        let speed = |g: &Grid, x, walls: WallPass| {
+            g.passable_speed(x, 0, SpeedClass::Track, false, false, walls)
         };
         for x in [1, 1, 2] {
             assert!(grid.set_wall_with_crushability(x, 0, 50, true));
         }
         assert!(grid.has_crushable_walls());
-        assert_eq!(cost(&grid, 1, WallPass::Blocked), 0);
-        assert_eq!(cost(&grid, 1, WallPass::Crushable), 1250);
-        assert_eq!(cost(&grid, 2, WallPass::All), 0);
+        assert_eq!(speed(&grid, 1, WallPass::Blocked), 0);
+        assert_eq!(speed(&grid, 1, WallPass::Crushable), 800);
+        assert_eq!(speed(&grid, 2, WallPass::All), 0);
         assert!(!grid.damage_wall(1, 0, 49));
-        assert_eq!(cost(&grid, 1, WallPass::Crushable), 1250);
+        assert_eq!(speed(&grid, 1, WallPass::Crushable), 800);
         assert!(grid.set_wall(1, 0, 50));
-        assert_eq!(cost(&grid, 1, WallPass::Crushable), 0);
-        assert_eq!(cost(&grid, 1, WallPass::All), 1250);
+        assert_eq!(speed(&grid, 1, WallPass::Crushable), 0);
+        assert_eq!(speed(&grid, 1, WallPass::All), 800);
         assert!(grid.has_crushable_walls());
         assert!(grid.damage_wall(2, 0, 50));
         assert!(!grid.has_crushable_walls());
@@ -1170,17 +1112,6 @@ mod tests {
         assert!(g.set_bridge(1, 0, BridgeDeck::Low, 2, Some(LandKind::Road)));
         assert!(g.destroy_bridge(1, 0));
         assert!(!g.get(1, 0).unwrap().has_bridge());
-    }
-
-    #[test]
-    fn pick_sub_cell_prefers_baseline_order() {
-        let mut slots = SubCellSlots::default();
-        assert_eq!(pick_sub_cell(&slots, 4), Some(4));
-        slots.occupy(4, 7);
-        assert_eq!(pick_sub_cell(&slots, 4), Some(2));
-        slots.occupy(2, 8);
-        slots.occupy(3, 9);
-        assert_eq!(pick_sub_cell(&slots, 2), Some(0));
     }
 
     #[test]
@@ -1267,48 +1198,13 @@ mod tests {
     }
 
     #[test]
-    fn weighted_step_cost_scales_with_land_speed() {
-        let mut g = Grid::default();
-        g.resize(1, 1);
-        g.cells_mut()[0].land = LandKind::Clear;
-        assert_eq!(
-            g.weighted_step_cost(0, 0, SpeedClass::Wheel, false, false, false, 1000),
-            1000
-        );
-        g.cells_mut()[0].land = LandKind::Rough;
-        assert_eq!(
-            g.weighted_step_cost(0, 0, SpeedClass::Wheel, false, false, false, 1000),
-            2000
-        );
-        g.cells_mut()[0].land = LandKind::Water;
-        assert_eq!(
-            g.weighted_step_cost(0, 0, SpeedClass::Foot, true, false, false, 1000),
-            0
-        );
-    }
-
-    #[test]
-    fn octile_base_and_diagonal_neighbour_cost() {
-        assert_eq!(Grid::octile_step_base(1, 0), 1000);
-        assert_eq!(Grid::octile_step_base(0, -1), 1000);
-        assert_eq!(Grid::octile_step_base(1, 1), 1414);
-        assert_eq!(Grid::octile_step_base(-1, 1), 1414);
+    fn islands_join_diagonally_across_open_land() {
         let mut g = Grid::default();
         g.resize(2, 2);
         for c in g.cells_mut() {
             c.land = LandKind::Road;
         }
         g.cells_mut()[3].land = LandKind::Rough; // (1,1)
-        // Diagonal onto rough Wheel → ceil(1414 * 1000 / 500) = 2828.
-        assert_eq!(
-            g.neighbour_step_cost((0, 0), (1, 1), SpeedClass::Wheel, false, false, false),
-            2828
-        );
-        assert_eq!(
-            g.neighbour_step_cost((0, 0), (1, 0), SpeedClass::Wheel, false, false, false),
-            1000
-        );
-        // 8-neighbour islands still join diagonally across open land.
         let mut ids = Vec::new();
         let mut stack = Vec::new();
         g.rebuild_islands(SpeedClass::Wheel, false, false, &mut ids, &mut stack);

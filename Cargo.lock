@@ -1894,7 +1894,6 @@ dependencies = [
  "png",
  "pollster",
  "rera21-assets",
- "rera21-client",
  "rera21-match",
  "rera21-profiles",
  "rfd",

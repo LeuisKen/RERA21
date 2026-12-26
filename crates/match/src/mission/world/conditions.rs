@@ -47,27 +47,6 @@ pub(super) fn is_immediate_entry_set(events: &[TriggerEvent]) -> bool {
     saw_driven && saw_enter
 }
 
-/// Has an EnterObject condition plus at least one other discrete pulse
-/// (e.g. EnteredBy + DestroyedOrCaptured on the same tag).
-pub(super) fn is_compound_entry_set(events: &[TriggerEvent]) -> bool {
-    let mut has_enter = false;
-    let mut has_other = false;
-    for ev in events {
-        if !is_event_driven(ev.kind) {
-            continue;
-        }
-        if needs_object_enter(ev.kind) {
-            has_enter = true;
-        } else {
-            has_other = true;
-        }
-        if has_enter && has_other {
-            return true;
-        }
-    }
-    false
-}
-
 /// Stable key for one immediately delivered EnterObject pulse.
 ///
 /// Keyed by trigger index + target so a same-tag compound trigger still sees
@@ -96,46 +75,6 @@ impl DeliveredEntries {
 
     pub(super) fn contains(&self, trigger: u32, target: u32) -> bool {
         self.keys.contains(&EntryKey { trigger, target })
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.keys.is_empty()
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.keys.len()
-    }
-}
-
-/// One campaign loss / enter subject with explicit source and target roles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EventSubject {
-    /// Object the condition watches (entered building, destroyed unit, …).
-    pub target: u32,
-    /// Actor / attacker id when known; `0` means source-free (never event 7).
-    pub source: u32,
-}
-
-impl EventSubject {
-    #[inline]
-    pub(super) fn enter(target: u32, actor: u32) -> Self {
-        Self {
-            target,
-            source: actor,
-        }
-    }
-
-    #[inline]
-    pub(super) fn destroyed(id: u32, attacker: u32) -> Self {
-        Self {
-            target: id,
-            source: attacker,
-        }
-    }
-
-    #[inline]
-    pub(super) fn sourced_kill(&self) -> bool {
-        self.source != 0
     }
 }
 
@@ -172,10 +111,6 @@ impl BridgeState {
 
     pub(super) fn pulses(&self) -> &[i32] {
         &self.pulses
-    }
-
-    pub(super) fn seeded(&self) -> bool {
-        self.seeded
     }
 
     /// Diff living bridge pieces. `pieces` yields `(x, y, hp)` for each piece
@@ -244,24 +179,13 @@ mod tests {
     }
 
     #[test]
-    fn immediate_entry_only_vs_compound() {
+    fn immediate_entry_needs_only_enter_events() {
         assert!(is_immediate_entry_set(&[ev(1)]));
         assert!(is_immediate_entry_set(&[ev(1), ev(59)]));
         assert!(is_immediate_entry_set(&[ev(8), ev(1)])); // AnyEvent is not driven
         assert!(!is_immediate_entry_set(&[ev(1), ev(29)]));
-        assert!(is_compound_entry_set(&[ev(1), ev(29)]));
-        assert!(!is_compound_entry_set(&[ev(1)]));
         assert!(!is_immediate_entry_set(&[ev(29)]));
         assert!(!is_immediate_entry_set(&[]));
-    }
-
-    #[test]
-    fn sourced_kill_rejects_zero_attacker() {
-        assert!(!EventSubject::destroyed(5, 0).sourced_kill());
-        assert!(EventSubject::destroyed(5, 9).sourced_kill());
-        let enter = EventSubject::enter(20, 9);
-        assert_eq!(enter.target, 20);
-        assert_eq!(enter.source, 9);
     }
 
     #[test]
@@ -275,9 +199,9 @@ mod tests {
         assert!(d.contains(0, 20));
         assert!(d.contains(1, 20));
         assert!(!d.contains(2, 20));
-        assert_eq!(d.len(), 3);
+        assert_eq!(d.keys.len(), 3);
         d.clear();
-        assert!(d.is_empty());
+        assert!(d.keys.is_empty());
     }
 
     #[test]
@@ -295,7 +219,7 @@ mod tests {
         // Seed two living pieces.
         b.observe([(2, 3, 100), (3, 3, 80)].into_iter());
         assert!(b.pulses().is_empty());
-        assert!(b.seeded());
+        assert!(b.seeded);
 
         // Collapse (2,3); keep (3,3). Cell key = y*1000+x → 3002.
         b.observe([(2, 3, 0), (3, 3, 80)].into_iter());

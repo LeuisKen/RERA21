@@ -9,7 +9,7 @@ use rera21_sim::battle::{Battle, LightingState};
 use super::{
     Arrival, Mission, SightEffect, TriggerAction, WorldEffect, flashes, is_none, normalize,
     parse_alpha_waypoint, parse_i64, parse_positive_ticks, parse_timer_seconds,
-    parse_variable_index, parse_waypoint_number, sanitize_cue_value,
+    parse_variable_index, sanitize_cue_value,
 };
 
 const DROP_ZONE_RADIUS: i32 = 4;
@@ -259,11 +259,7 @@ impl Mission {
         decode_target_cell(cell)
     }
 
-    /// Pack map coords into the CellTags cell index (`y * 1000 + x`).
-    pub(crate) fn encode_target_cell(x: i32, y: i32) -> Option<u32> {
-        encode_target_cell(x, y)
-    }
-
+    #[cfg(test)]
     pub(crate) fn houses_allied(&self, a: &str, b: &str) -> bool {
         let pair = ally_pair(a, b);
         self.acts.alliances.contains(&pair)
@@ -355,26 +351,25 @@ impl Mission {
                 }
             }
             53 => {
-                if let Some(tidx) = self.find_trigger(&action.params[1]) {
-                    if !self.difficulty_allows(tidx) {
-                    } else if self.triggers[tidx].destroyed {
-                    } else {
-                        let was_finished = {
-                            let t = &mut self.triggers[tidx];
-                            // Every enable restarts relative time, including
-                            // an already-running countdown. Preserve live tag progress.
-                            t.timer_origin = tick;
-                            let was_finished = t.finished;
-                            if t.disabled || was_finished {
-                                t.disabled = false;
-                                t.fired_edge = false;
-                                t.finished = false;
-                            }
-                            was_finished
-                        };
-                        if was_finished {
-                            self.world.restart_once_all(tidx);
+                let target = self
+                    .find_trigger(&action.params[1])
+                    .filter(|&t| self.difficulty_allows(t) && !self.triggers[t].destroyed);
+                if let Some(tidx) = target {
+                    let was_finished = {
+                        let t = &mut self.triggers[tidx];
+                        // Every enable restarts relative time, including
+                        // an already-running countdown. Preserve live tag progress.
+                        t.timer_origin = tick;
+                        let was_finished = t.finished;
+                        if t.disabled || was_finished {
+                            t.disabled = false;
+                            t.fired_edge = false;
+                            t.finished = false;
                         }
+                        was_finished
+                    };
+                    if was_finished {
+                        self.world.restart_once_all(tidx);
                     }
                 }
             }
@@ -493,17 +488,17 @@ impl Mission {
             }
             98 => {
                 // PlaySoundFxRandom: deterministic waypoint among known ids.
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.pick_random_waypoint(tick) {
-                        self.push_cue(tick, 98, value, Some(x), Some(y), None);
-                    }
+                if let Some(value) = sanitize_cue_value(&action.params[1])
+                    && let Some((x, y)) = self.pick_random_waypoint(tick)
+                {
+                    self.push_cue(tick, 98, value, Some(x), Some(y), None);
                 }
             }
             99 => {
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 99, value, Some(x), Some(y), None);
-                    }
+                if let Some(value) = sanitize_cue_value(&action.params[1])
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
+                {
+                    self.push_cue(tick, 99, value, Some(x), Some(y), None);
                 }
             }
             116 => {
@@ -525,18 +520,18 @@ impl Mission {
                 }
             }
             55 => {
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 55, value, Some(x), Some(y), None);
-                    }
+                if let Some(value) = sanitize_cue_value(&action.params[1])
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
+                {
+                    self.push_cue(tick, 55, value, Some(x), Some(y), None);
                 }
             }
             41 | 64 | 65 | 66 | 88 | 89 => {
                 // Anim / light flash / particle at waypoint (P2 index, P7 cell).
-                if let Some(index) = flashes::parse_anim_index(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, action.kind, index.to_string(), Some(x), Some(y), None);
-                    }
+                if let Some(index) = flashes::parse_anim_index(&action.params[1])
+                    && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
+                {
+                    self.push_cue(tick, action.kind, index.to_string(), Some(x), Some(y), None);
                 }
             }
             58 => {
@@ -648,7 +643,7 @@ impl Mission {
                     self.recruits.set_ai_ratio(&house, value);
                 }
             }
-            77 | 78 | 79 => {
+            77..=79 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     let value = parse_i64(&action.params[1]).unwrap_or(0) as i32;
                     let map = match action.kind {
@@ -665,7 +660,7 @@ impl Mission {
             86 => {
                 self.acts.tiberium_growth = parse_i64(&action.params[1]).unwrap_or(0) != 0;
             }
-            142 | 143 | 144 => {
+            142..=144 => {
                 // RetintRed/Green/Blue: P2 percent → channel target; keep presentation cue.
                 let channel = (action.kind - 142) as usize;
                 let percent = parse_i64(&action.params[1]).unwrap_or(0);
@@ -676,24 +671,22 @@ impl Mission {
                 self.push_cue(tick, action.kind, centi.to_string(), None, None, None);
             }
             135 => {
-                if let Some(house) = self.trigger_house_key(idx) {
-                    if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        self.acts.preferred_cell.insert(house.clone(), cell);
-                        self.recruits.set_preferred_cell(&house, Some(cell));
-                    }
+                if let Some(house) = self.trigger_house_key(idx)
+                    && let Some(cell) = self.cell_from_waypoint_param(&action.params[6])
+                {
+                    self.acts.preferred_cell.insert(house, cell);
                 }
             }
             136 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     self.acts.preferred_cell.remove(&house);
-                    self.recruits.set_preferred_cell(&house, None);
                 }
             }
             137 => {
-                if let Some(house) = self.trigger_house_key(idx) {
-                    if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        self.acts.base_center.insert(house, cell);
-                    }
+                if let Some(house) = self.trigger_house_key(idx)
+                    && let Some(cell) = self.cell_from_waypoint_param(&action.params[6])
+                {
+                    self.acts.base_center.insert(house, cell);
                 }
             }
             138 => {
@@ -701,38 +694,9 @@ impl Mission {
                     self.acts.base_center.remove(&house);
                 }
             }
-            // World-mutating effects (decode in effects.rs, apply in battle/effects.rs).
-            6
-            | 9
-            | 14
-            | 32
-            | 33
-            | 34
-            | 36
-            | 42
-            | 60
-            | 61
-            | 62
-            | 63
-            | 81
-            | 90
-            | 95
-            | 102
-            | 106
-            | 108
-            | 109
-            | 111
-            | 113
-            | 118
-            | 119..=122
-            | 125
-            | 128..=130
-            | 132
-            | 133 => {
-                self.queue_effect(idx, action);
-            }
-            // Factory-unhandled or presentation-only leftovers.
-            _ => {}
+            // The other kinds change the world, or do nothing. `queue_effect` has an
+            // arm for each kind that changes the world.
+            _ => self.queue_effect(idx, action),
         }
     }
 
@@ -749,22 +713,22 @@ impl Mission {
         match action.kind {
             3 => {
                 // ProductionBegins: also enables base plan via queue_effect.
-                if let Some(id) = parse_i64(&action.params[1]) {
-                    if let Some(owner) = self.house_by_id.get(&id).cloned() {
-                        let key = normalize(&owner);
-                        self.acts.production.insert(key.clone());
-                        self.recruits.set_production(&key, true);
-                    }
+                if let Some(id) = parse_i64(&action.params[1])
+                    && let Some(owner) = self.house_by_id.get(&id).cloned()
+                {
+                    let key = normalize(&owner);
+                    self.acts.production.insert(key.clone());
+                    self.recruits.set_production(&key, true);
                 }
                 self.queue_effect(idx, action);
             }
             13 => {
-                if let Some(id) = parse_i64(&action.params[1]) {
-                    if let Some(owner) = self.house_by_id.get(&id).cloned() {
-                        let key = normalize(&owner);
-                        self.acts.autocreate.insert(key.clone(), true);
-                        self.recruits.set_autocreate(&key, true);
-                    }
+                if let Some(id) = parse_i64(&action.params[1])
+                    && let Some(owner) = self.house_by_id.get(&id).cloned()
+                {
+                    let key = normalize(&owner);
+                    self.acts.autocreate.insert(key.clone(), true);
+                    self.recruits.set_autocreate(&key, true);
                 }
             }
             30 => {

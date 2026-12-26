@@ -202,11 +202,11 @@ impl Game {
                 }
             }
             PanelCommand::Restart => {
-                if self.cfg.campaign {
-                    if let Err(err) = self.begin_battle() {
-                        self.message = Some(err);
-                        self.close_battle_menu();
-                    }
+                if self.cfg.campaign
+                    && let Err(err) = self.begin_battle()
+                {
+                    self.message = Some(err);
+                    self.close_battle_menu();
                 }
             }
             PanelCommand::Save => {

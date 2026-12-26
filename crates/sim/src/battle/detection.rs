@@ -27,7 +27,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Battle, KIND_BASE, Order, chebyshev};
+use super::{Battle, KIND_BASE, Order, SensorBind, chebyshev};
 
 /// Gap shroud refresh period: `5 * BASE_TICKS_PER_SECOND` (75).
 const GAP_REFRESH_TICKS: u16 = 75;
@@ -330,76 +330,46 @@ impl Battle {
     /// Bind sensor / detect-disguise detector. Zero ranges disable that probe.
     /// Prefer this after abilities bind so footprint is known; abilities
     /// `DetectProfile` alone is also scanned when no explicit row exists.
-    pub fn configure_sensors(
-        &mut self,
-        id: u32,
-        sensors: bool,
-        sensor_range: u16,
-        detect_disguise: bool,
-        detect_disguise_range: u16,
-        needs_power: bool,
-        footprint_w: i32,
-        footprint_h: i32,
-    ) -> bool {
+    pub fn configure_sensors(&mut self, id: u32, bind: SensorBind) -> bool {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
-        let is_building = self.units[ui].kind == KIND_BASE;
-        let side = self.units[ui].side;
-        let x = self.units[ui].x;
-        let y = self.units[ui].y;
+        let u = self.units[ui];
+        let is_building = u.kind == KIND_BASE;
+        let sensors = bind.sensors && bind.sensor_range > 0;
         // Mobile units have personal recognition. Only a building registers
         // disguise coverage for its house, even if a mobile type has a range.
-        let detect_disguise = is_building && detect_disguise && detect_disguise_range > 0;
-        let live = (sensors && sensor_range > 0) || detect_disguise;
-        let cloak_sensors = sensors && sensor_range > 0;
+        let detect_disguise = is_building && bind.detect_disguise && bind.detect_disguise_range > 0;
+        let live = sensors || detect_disguise;
         if live {
             self.detection.forget_ability_probe(id);
         }
-        // Unstamp previous row before mutate / remove.
-        if let Ok(i) = self.detection.sensors.binary_search_by_key(&id, |r| r.id) {
-            self.unstamp_sensor_at(i);
-            if !live {
-                self.detection.sensors.remove(i);
-                return true;
+        let row = SensorRow {
+            id,
+            sensors,
+            sensor_range: bind.sensor_range,
+            detect_disguise,
+            detect_disguise_range: bind.detect_disguise_range,
+            needs_power: bind.needs_power && is_building,
+            footprint_w: bind.footprint_w.max(1),
+            footprint_h: bind.footprint_h.max(1),
+            stamp_x: u.x,
+            stamp_y: u.y,
+            stamped: false,
+            stamp_side: u.side,
+        };
+        match self.detection.sensors.binary_search_by_key(&id, |r| r.id) {
+            Ok(i) => {
+                // Take back the old coverage before the row changes.
+                self.unstamp_sensor_at(i);
+                if !live {
+                    self.detection.sensors.remove(i);
+                    return true;
+                }
+                self.detection.sensors[i] = row;
             }
-            self.detection.sensors[i] = SensorRow {
-                id,
-                sensors: cloak_sensors,
-                sensor_range,
-                detect_disguise,
-                detect_disguise_range,
-                needs_power: needs_power && is_building,
-                footprint_w: footprint_w.max(1),
-                footprint_h: footprint_h.max(1),
-                stamp_x: x,
-                stamp_y: y,
-                stamped: false,
-                stamp_side: side,
-            };
-        } else if live {
-            let i = self
-                .detection
-                .sensors
-                .binary_search_by_key(&id, |r| r.id)
-                .unwrap_err();
-            self.detection.sensors.insert(
-                i,
-                SensorRow {
-                    id,
-                    sensors: cloak_sensors,
-                    sensor_range,
-                    detect_disguise,
-                    detect_disguise_range,
-                    needs_power: needs_power && is_building,
-                    footprint_w: footprint_w.max(1),
-                    footprint_h: footprint_h.max(1),
-                    stamp_x: x,
-                    stamp_y: y,
-                    stamped: false,
-                    stamp_side: side,
-                },
-            );
+            Err(i) if live => self.detection.sensors.insert(i, row),
+            Err(_) => {}
         }
         // Stamp / unstamp only — pierce runs on [`Battle::tick_detection`] /
         // [`Battle::detection_refresh_power`] so configure-then-power-off stays cloaked.
@@ -759,17 +729,18 @@ impl Battle {
         self.refresh_radar_for_side(side);
         self.detection.scratch.clear();
         for row in &self.detection.sensors {
-            if let Some(ui) = self.index_of(row.id) {
-                if self.units[ui].side == side && row.needs_power {
-                    self.detection.scratch.push(row.id);
-                }
+            if let Some(ui) = self.index_of(row.id)
+                && self.units[ui].side == side
+                && row.needs_power
+            {
+                self.detection.scratch.push(row.id);
             }
         }
         for row in &self.detection.gaps {
-            if let Some(ui) = self.index_of(row.id) {
-                if self.units[ui].side == side {
-                    self.detection.scratch.push(row.id);
-                }
+            if let Some(ui) = self.index_of(row.id)
+                && self.units[ui].side == side
+            {
+                self.detection.scratch.push(row.id);
             }
         }
         // Reset gap clocks without cloning scratch (gap ids are unique from sensors).
@@ -1276,10 +1247,8 @@ impl Battle {
         for side in 0..=HOUSE_SIDE_MAX {
             let house = Detection::house(&self.detection.houses, side);
             let expired = house.blackout_until != 0 && tick >= house.blackout_until;
-            if expired {
-                if let Some(h) = Detection::house_mut(&mut self.detection.houses, side) {
-                    h.blackout_until = 0;
-                }
+            if expired && let Some(h) = Detection::house_mut(&mut self.detection.houses, side) {
+                h.blackout_until = 0;
             }
             let provider = providers[usize::from(side)];
             if expired || house.radar_on || provider {
@@ -1670,7 +1639,14 @@ mod tests {
         check_sub_view(&b, 4, true);
         check_sub_view(&b, SIDE_PLAYER, false);
         check_sub_view(&b, 5, false);
-        assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 4,
+                ..Default::default()
+            }
+        ));
         b.tick_detection();
         let sub = b.index_of(2).unwrap();
         let detector = b.index_of(1).unwrap();
@@ -1698,15 +1674,29 @@ mod tests {
         b.set_campaign(true);
         assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, true));
         assert!(b.set_campaign_alliance(SIDE_PLAYER, 4, true));
-        assert!(b.configure_sensors(3, true, 5, false, 0, false, 1, 1));
+        assert!(b.configure_sensors(
+            3,
+            SensorBind {
+                sensors: true,
+                sensor_range: 5,
+                ..Default::default()
+            }
+        ));
         b.tick_detection();
         check_sub_view(&b, SIDE_ENEMY, true);
         check_sub_view(&b, 4, true);
         check_sub_view(&b, SIDE_PLAYER, false);
-        assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 4,
+                ..Default::default()
+            }
+        ));
         b.tick_detection();
         check_sub_view(&b, SIDE_PLAYER, true);
-        assert!(b.configure_sensors(1, false, 0, false, 0, false, 1, 1));
+        assert!(b.configure_sensors(1, SensorBind::default()));
         check_sub_view(&b, SIDE_PLAYER, false);
     }
 
@@ -1724,7 +1714,14 @@ mod tests {
                     }
                 ));
             } else {
-                assert!(b.configure_sensors(1, true, 4, false, 0, false, 1, 1));
+                assert!(b.configure_sensors(
+                    1,
+                    SensorBind {
+                        sensors: true,
+                        sensor_range: 4,
+                        ..Default::default()
+                    }
+                ));
             }
             b.tick_detection();
             check_sub_view(&b, SIDE_PLAYER, true);
@@ -1735,7 +1732,14 @@ mod tests {
             assert!(b.power_relocate(1, 3, 1));
             b.tick_detection();
             check_sub_view(&b, SIDE_PLAYER, true);
-            assert!(b.configure_sensors(1, true, 1, false, 0, false, 1, 1));
+            assert!(b.configure_sensors(
+                1,
+                SensorBind {
+                    sensors: true,
+                    sensor_range: 1,
+                    ..Default::default()
+                }
+            ));
             check_sub_view(&b, SIDE_PLAYER, false);
         }
     }
@@ -1770,7 +1774,15 @@ mod tests {
         let pi = b.index_of(1).unwrap();
         assert!(!b.auto_target_visible(pi, ei));
 
-        assert!(b.configure_sensors(3, true, 5, false, 0, true, 1, 1));
+        assert!(b.configure_sensors(
+            3,
+            SensorBind {
+                sensors: true,
+                sensor_range: 5,
+                needs_power: true,
+                ..Default::default()
+            }
+        ));
         b.detection_set_power(SIDE_PLAYER, true);
         b.tick_detection();
         assert!(!b.is_cloaked(2), "sensor must force-uncloak");
@@ -1791,7 +1803,15 @@ mod tests {
         b.abilities.ensure_len(b.units().len());
         assert!(b.configure_abilities(2, cloak_bind()));
         b.tick_abilities();
-        assert!(b.configure_sensors(1, true, 4, false, 0, true, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 4,
+                needs_power: true,
+                ..Default::default()
+            }
+        ));
         b.detection_set_power(SIDE_PLAYER, false);
         b.tick_detection();
         assert!(b.is_cloaked(2));
@@ -1819,7 +1839,14 @@ mod tests {
         b.set_ability_globals(g);
         assert!(b.configure_abilities(2, disguise_bind(SIDE_ENEMY)));
         assert!(b.is_disguised(2));
-        assert!(b.configure_sensors(3, false, 0, true, 5, false, 1, 1));
+        assert!(b.configure_sensors(
+            3,
+            SensorBind {
+                detect_disguise: true,
+                detect_disguise_range: 5,
+                ..Default::default()
+            }
+        ));
         b.tick_detection();
         assert!(b.disguise_detected_by(4, 2));
         assert!(!b.disguise_detected_by(SIDE_PLAYER, 2));
@@ -1831,7 +1858,14 @@ mod tests {
                 ..Default::default()
             }
         ));
-        assert!(b.configure_sensors(1, false, 0, true, 5, false, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                detect_disguise: true,
+                detect_disguise_range: 5,
+                ..Default::default()
+            }
+        ));
         b.tick_detection();
         assert!(b.attacker_has_detect_disguise(0));
         assert!(!b.disguise_detected_by(SIDE_PLAYER, 2));
@@ -1854,13 +1888,31 @@ mod tests {
             ],
             open(36, 36),
         );
-        assert!(b.configure_sensors(1, true, 3, true, 15, true, 2, 2));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 3,
+                detect_disguise: true,
+                detect_disguise_range: 15,
+                needs_power: true,
+                footprint_w: 2,
+                footprint_h: 2
+            }
+        ));
         assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
         for id in 3..=5 {
             assert!(!b.disguise_detected_by(SIDE_PLAYER, id));
         }
         assert_eq!(b.sensor_count_at(SIDE_PLAYER, 30, 16), 0);
-        assert!(b.configure_sensors(6, false, 0, true, 2, false, 1, 1));
+        assert!(b.configure_sensors(
+            6,
+            SensorBind {
+                detect_disguise: true,
+                detect_disguise_range: 2,
+                ..Default::default()
+            }
+        ));
         b.detection_set_power(SIDE_PLAYER, false);
         b.detection_refresh_power(SIDE_PLAYER);
         assert!(b.disguise_detected_by(SIDE_PLAYER, 2));
@@ -2067,7 +2119,15 @@ mod tests {
             open(12, 4),
         );
         b.abilities.ensure_len(b.units().len());
-        assert!(b.configure_sensors(1, true, 3, false, 0, true, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 3,
+                needs_power: true,
+                ..Default::default()
+            }
+        ));
         b.detection_set_power(SIDE_PLAYER, true);
         b.tick_detection();
         assert!(b.sensor_count_at(SIDE_PLAYER, 4, 1) > 0);
@@ -2207,7 +2267,15 @@ mod tests {
         b.tick_abilities();
         assert!(b.is_cloaked(2));
         assert!(b.is_cloaked(3));
-        assert!(b.configure_sensors(1, true, 5, false, 0, true, 1, 1));
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: true,
+                sensor_range: 5,
+                needs_power: true,
+                ..Default::default()
+            }
+        ));
         b.detection_set_power(SIDE_PLAYER, true);
         b.tick_detection();
         assert!(!b.is_cloaked(2), "first sub-cell infantry must uncloak");

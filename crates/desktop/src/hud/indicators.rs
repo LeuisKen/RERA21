@@ -184,10 +184,10 @@ impl PowerMeter {
 }
 
 pub(super) fn power_title(format: Option<&str>, power: &Power) -> String {
-    if let Some((prefix, rest)) = format.and_then(|s| s.split_once("%d")) {
-        if let Some((mid, suffix)) = rest.split_once("%d") {
-            return format!("{prefix}{}{mid}{}{suffix}", power.output, power.drain);
-        }
+    if let Some((prefix, rest)) = format.and_then(|s| s.split_once("%d"))
+        && let Some((mid, suffix)) = rest.split_once("%d")
+    {
+        return format!("{prefix}{}{mid}{}{suffix}", power.output, power.drain);
     }
     format!("电力={}\n负载={}", power.output, power.drain)
 }

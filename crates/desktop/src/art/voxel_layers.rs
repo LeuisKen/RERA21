@@ -1,5 +1,5 @@
 //! Projected vehicle parts. Angles remain at their original precision.
-use super::{CachedSprite, Image, MAX_CANVAS, VoxelPalette, VxlPart, rasterize_vxl, turret::Pose};
+use super::{CachedSprite, Image, MAX_CANVAS, ModelPose, VoxelPalette, VxlPart, rasterize_vxl};
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
@@ -114,20 +114,12 @@ impl Layers {
         key: Key,
         parts: &[VxlPart],
         pal: VoxelPalette<'_>,
-        hull: f32,
-        mount: Pose,
+        pose: ModelPose,
     ) -> Option<Rc<Plane>> {
         if let Some(hit) = self.entries.get(&key) {
             return Some(Rc::clone(hit));
         }
-        let layer = Rc::new(rasterize_vxl(
-            parts,
-            pal,
-            hull,
-            mount,
-            key.frame,
-            key.incline,
-        )?);
+        let layer = Rc::new(rasterize_vxl(parts, pal, pose)?);
         let bytes = layer.bytes();
         if bytes <= LAYER_BYTES {
             while self.bytes + bytes > LAYER_BYTES {
@@ -147,11 +139,14 @@ impl Layers {
         parts: &[VxlPart],
         pal: VoxelPalette<'_>,
         team: super::Paint,
-        hull: f32,
-        mount: Pose,
-        frame: usize,
-        incline: super::Incline,
+        pose: ModelPose,
     ) -> Option<CachedSprite> {
+        let ModelPose {
+            hull,
+            mount,
+            frame,
+            incline,
+        } = pose;
         let key = Key {
             stem: Rc::from(stem),
             team,
@@ -171,8 +166,8 @@ impl Layers {
             rotating: true,
             ..key.clone()
         };
-        let body = self.project(key, &parts[..1], pal, hull, mount)?;
-        let rotating = self.project(top_key, &parts[1..], pal, hull, mount)?;
+        let body = self.project(key, &parts[..1], pal, pose)?;
+        let rotating = self.project(top_key, &parts[1..], pal, pose)?;
         body.compose(&rotating)
     }
 }

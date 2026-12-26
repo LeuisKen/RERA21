@@ -8,8 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::Battle;
 
-/// Classic growth pulse (TiberiumGrowthTrait / 15 tps × 20 s).
-pub(super) const GROWTH_INTERVAL: u32 = 300;
 /// Overlay bail cap (TiberiumTrait.maxBails); actions = data + 1 ≤ this.
 pub(super) const MAX_ACTIONS: i32 = 12;
 
@@ -47,10 +45,11 @@ pub(super) struct OreField {
 impl OreField {
     /// Build from start payload `ore: [[x, y, amount], ...]`.
     pub(super) fn from_start(rows: &[[i32; 3]]) -> Self {
-        let mut field = Self::default();
-        // Skirmish maps grow by default; campaign scripts may clear the flags.
-        field.tiberium_growth = true;
-        field.vein_growth = false;
+        let mut field = Self {
+            // Skirmish maps grow by default; campaign scripts may clear the flag.
+            tiberium_growth: true,
+            ..Self::default()
+        };
         for row in rows {
             let x = row[0];
             let y = row[1];
@@ -175,12 +174,14 @@ impl OreField {
         if exclude != Some((x, y)) && self.stock((x, y)) > 0 {
             return Some((x, y));
         }
-        let mut limit = i32::from(radius) - 1;
-        if limit < 1 || self.ore.is_empty() {
+        let reach = i32::from(radius) - 1;
+        if reach < 1 || self.ore.is_empty() {
             return None;
         }
+        // The ring of the best cell so far. No column beyond it can be closer.
+        let mut limit = reach;
         let mut best = None;
-        for offset in 0..=limit {
+        for offset in 0..=reach {
             if offset > limit {
                 break;
             }
@@ -281,7 +282,7 @@ impl OreField {
     /// `interval` is [`Rules::mineral_growth_interval`] (Riparius.Growth / GrowthRate / 300).
     pub(super) fn tick_growth(&mut self, b: &mut Battle, tick: u32, interval: u32) {
         let pulse = interval.max(1);
-        if tick == self.last_growth_tick || tick % pulse != 0 {
+        if tick == self.last_growth_tick || !tick.is_multiple_of(pulse) {
             return;
         }
         self.last_growth_tick = tick;

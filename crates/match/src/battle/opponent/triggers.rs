@@ -3,6 +3,7 @@
 //! chooseNativeTeamProduction need emission — no preset wave counters.
 
 mod routes;
+pub(super) use routes::{ScriptContext, TeamOwner};
 
 use super::tactics::TeamNeed;
 
@@ -123,8 +124,6 @@ struct TriggerDef {
     condition: ConditionKind,
     /// Ownership / cash comparator operand (when applicable).
     cmp: Option<(Comparator, i32)>,
-    /// Object type name for Owns conditions (empty = none).
-    object: Option<std::sync::Arc<str>>,
     weight_current: i32,
     weight_min: i32,
     weight_max: i32,
@@ -149,7 +148,6 @@ impl Default for TriggerDef {
             team: 0,
             condition: ConditionKind::None,
             cmp: None,
-            object: None,
             weight_current: 50,
             weight_min: 30,
             weight_max: 70,
@@ -176,9 +174,6 @@ struct WeightRecord {
 /// Live observation snapshot for condition evaluation (no heap).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TriggerObs {
-    pub credits: i32,
-    /// power - drain (yellow < 100, red < 0).
-    pub power_surplus: i32,
     pub iron_nearly: bool,
     pub chrono_nearly: bool,
     /// Country side 0..=2 for authored sideIndex 1..=3.
@@ -193,14 +188,6 @@ pub(super) struct TriggerObs {
     pub enemy_type_count: i32,
     /// Neutral / civilian living count for a named type.
     pub neutral_type_count: i32,
-}
-
-/// One weighted CreateTeam pick ready for squad production.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TeamPick {
-    pub trigger_slot: usize,
-    pub base_defense: bool,
-    pub desired: u32,
 }
 
 /// Active recruit request remaining counts (per class / type).
@@ -251,10 +238,6 @@ pub(super) struct TriggerEngine {
     success_delta: i32,
     failure_delta: i32,
     track_coeff: i32,
-    /// RatioOfAITriggerTeams percent (default 100).
-    ratio: i32,
-    /// Skirmish seats stay armed; campaign uses house switches.
-    armed: bool,
     active: Option<ActiveRecruit>,
     /// Scratch eligible indices.
     eligible: Vec<usize>,
@@ -285,8 +268,6 @@ impl Default for TriggerEngine {
             success_delta: DEFAULT_SUCCESS_DELTA,
             failure_delta: DEFAULT_FAILURE_DELTA,
             track_coeff: DEFAULT_TRACK_COEFF,
-            ratio: 100,
-            armed: true,
             active: None,
             eligible: Vec::new(),
             defaults_ready: false,
@@ -335,14 +316,6 @@ impl TriggerEngine {
         // can contain holes for closed seats and campaign-only owners.
         let ordinal = (0..side).filter(|&owner| b.is_combatant(owner)).count() as u32;
         self.next_tick = self.team_delays[row].saturating_add(ordinal * OPENING_SEAT_SPACING);
-    }
-
-    pub(super) fn set_armed(&mut self, on: bool) {
-        self.armed = on;
-    }
-
-    pub(super) fn set_ratio(&mut self, ratio: i32) {
-        self.ratio = ratio.clamp(0, 100);
     }
 
     pub(super) fn set_team_delays(&mut self, delays: [u32; 3]) {
@@ -439,7 +412,7 @@ impl TriggerEngine {
             });
         }
         if let Some(wing) = &mut self.support {
-            changed |= wing.repair_roster(&alive);
+            changed |= wing.repair_roster(alive);
         }
         self.deployed.retain_mut(|team| {
             if team.route.is_some() {
@@ -551,61 +524,21 @@ impl TriggerEngine {
         self.push_trigger(assault);
         // Without an authored AITriggerTypes catalog, skip MinimumAIDefensiveTeams
         // gating so the assault TaskForce can fire (structure defenses stay on
-        // try_queue_defense). Callers may push_member_trigger base-defense rows.
+        // try_queue_defense). An authored catalog can add base-defense rows.
         self.use_min_defense = false;
         self.defaults_ready = true;
     }
 
-    /// Append one authored trigger (map / rules CSV already parsed by caller).
-    pub(super) fn push_member_trigger(
-        &mut self,
-        condition: ConditionKind,
-        cmp: Option<(i32, i32)>,
-        object: Option<&str>,
-        weight_current: i32,
-        weight_min: i32,
-        weight_max: i32,
-        side_index: i32,
-        base_defense: bool,
-        difficulties: (bool, bool, bool),
-        members: &[ForceMember],
-    ) -> bool {
-        if members.is_empty() {
-            return false;
-        }
-        let cmp = match cmp {
-            Some((operand, ty)) => match Comparator::from_i32(ty) {
-                Some(c) => Some((c, operand)),
-                None => return false,
-            },
-            None => None,
-        };
-        let slot = self.triggers.len();
-        let mut def = TriggerDef {
-            slot,
-            condition,
-            cmp,
-            weight_current,
-            weight_min,
-            weight_max,
-            side_index,
-            base_defense,
-            skirmish: true,
-            easy: difficulties.0,
-            medium: difficulties.1,
-            hard: difficulties.2,
-            enabled: true,
-            ..TriggerDef::default()
-        };
-        def.object = object.map(Into::into);
-        let mut desired = 0u32;
-        for m in members {
-            def.force.push(m.clone());
-            desired = desired.saturating_add(m.count);
-        }
-        def.desired = desired.max(1);
+    /// Append an authored trigger. Its place in the catalog and the size of its
+    /// team follow from the catalog and the force.
+    fn push_authored(&mut self, mut def: TriggerDef) {
+        def.slot = self.triggers.len();
+        let size = def
+            .force
+            .iter()
+            .fold(0u32, |n, m| n.saturating_add(m.count));
+        def.desired = size.max(1);
         self.push_trigger(def);
-        true
     }
 
     fn push_trigger(&mut self, def: TriggerDef) {
@@ -686,50 +619,53 @@ impl TriggerEngine {
                     .with_type(&m.type_id),
                 );
             }
-            if members.len() != team.members.len() {
+            if members.is_empty() || members.len() != team.members.len() {
                 continue;
             }
-            let cmp = matches!(
+            let compares = matches!(
                 kind,
                 ConditionKind::EnemyOwns
                     | ConditionKind::HouseOwns
                     | ConditionKind::NeutralOwns
                     | ConditionKind::EnemyCashExceeds
-            )
-            .then_some((team.operand, team.comparator));
-            if self.push_member_trigger(
-                kind,
-                cmp,
-                team.object.as_deref(),
-                team.weight_current,
-                team.weight_min,
-                team.weight_max,
-                team.side_index,
-                team.base_defense || team.team_base_defense,
-                (easy, medium, hard),
-                &members,
-            ) {
-                let def = self.triggers.last_mut().expect("newly installed trigger");
-                def.rule = Some(row);
-                def.team = rules
-                    .ai_plan
-                    .as_ref()
-                    .and_then(|p| p.programs.team(&team.primary_team))
-                    .unwrap_or_else(|| {
-                        *types
-                            .entry(team.primary_team.to_ascii_lowercase())
-                            .or_insert(row)
-                    });
+            );
+            let comparator = Comparator::from_i32(team.comparator);
+            if compares && comparator.is_none() {
+                continue;
             }
+            let program = rules
+                .ai_plan
+                .as_ref()
+                .and_then(|p| p.programs.team(&team.primary_team));
+            self.push_authored(TriggerDef {
+                rule: Some(row),
+                team: program.unwrap_or_else(|| {
+                    *types
+                        .entry(team.primary_team.to_ascii_lowercase())
+                        .or_insert(row)
+                }),
+                condition: kind,
+                cmp: comparator.filter(|_| compares).map(|c| (c, team.operand)),
+                weight_current: team.weight_current,
+                weight_min: team.weight_min,
+                weight_max: team.weight_max,
+                side_index: team.side_index,
+                base_defense: team.base_defense || team.team_base_defense,
+                easy,
+                medium,
+                hard,
+                force: members,
+                ..TriggerDef::default()
+            });
         }
     }
 
     pub(super) fn due(&self, tick: u32) -> bool {
-        self.armed && !self.triggers.is_empty() && self.active.is_none() && tick >= self.next_tick
+        !self.triggers.is_empty() && self.active.is_none() && tick >= self.next_tick
     }
 
     /// Evaluate due triggers; start a recruit when selected and no active request.
-    /// Returns the pick when a new team starts (caller feeds SquadProduction).
+    /// Returns the trigger slot when a new team starts.
     #[cfg(test)]
     pub(super) fn tick(
         &mut self,
@@ -737,8 +673,7 @@ impl TriggerEngine {
         level: u8,
         obs: TriggerObs,
         enemy_present: bool,
-        draw_ratio: u32,
-    ) -> Option<TeamPick> {
+    ) -> Option<usize> {
         let mut battle = super::Battle::new(1, 1, vec![], vec![false]);
         self.tick_observed(
             &mut battle,
@@ -746,7 +681,6 @@ impl TriggerEngine {
             level,
             obs,
             enemy_present,
-            draw_ratio,
             |_, _, _, _| true,
         )
     }
@@ -758,10 +692,9 @@ impl TriggerEngine {
         level: u8,
         obs: TriggerObs,
         enemy_present: bool,
-        draw_ratio: u32,
         mut observe: impl FnMut(usize, usize, &mut TriggerObs, &super::Battle) -> bool,
-    ) -> Option<TeamPick> {
-        if !self.armed || self.triggers.is_empty() {
+    ) -> Option<usize> {
+        if self.triggers.is_empty() {
             return None;
         }
         if self.active.is_some() {
@@ -774,9 +707,6 @@ impl TriggerEngine {
         let delay = self.team_delays[row].max(1);
         self.next_tick = tick.saturating_add(delay);
 
-        if draw_ratio > self.ratio.max(0) as u32 {
-            return None;
-        }
         let team_total = self.total_teams.max(obs.team_total);
         let team_defense = self.defense_teams.max(obs.team_defense);
         if team_total >= self.total_cap[row] {
@@ -863,11 +793,7 @@ impl TriggerEngine {
         if trigger.base_defense {
             self.defense_teams = self.defense_teams.saturating_add(1);
         }
-        Some(TeamPick {
-            trigger_slot: trigger.slot,
-            base_defense: trigger.base_defense,
-            desired: trigger.desired.max(1),
-        })
+        Some(trigger.slot)
     }
 
     /// Emit remaining demand using stable row indices, even when an earlier
@@ -1037,14 +963,6 @@ impl TriggerEngine {
         }
         self.eligible.last().copied()
     }
-
-    pub(super) fn ratio_roll(&self, b: &mut super::Battle) -> u32 {
-        if self.ratio >= 100 {
-            1
-        } else {
-            b.next_ai_choice(1..=100)
-        }
-    }
 }
 
 fn difficulty_row(level: u8) -> usize {
@@ -1064,7 +982,7 @@ fn diff_allows(t: &TriggerDef, level: u8) -> bool {
 }
 
 fn side_matches(side_index: i32, country_side: u8) -> bool {
-    if side_index < 1 || side_index > 3 {
+    if !(1..=3).contains(&side_index) {
         return true;
     }
     i32::from(country_side) == side_index - 1
@@ -1170,7 +1088,7 @@ mod tests {
         op.triggers.ensure_default_assault("A", "B", 50, 100, 0);
         assert!(
             op.triggers
-                .tick(0, 2, TriggerObs::default(), true, 1)
+                .tick(0, 2, TriggerObs::default(), true)
                 .is_none()
         );
         assert_eq!(op.triggers.next_tick, 60, "a zero cap excludes recruitment");
@@ -1201,7 +1119,7 @@ mod tests {
             country_side: 1,
             ..TriggerObs::default()
         };
-        let pick = eng.tick(0, 2, obs, true, 1);
+        let pick = eng.tick(0, 2, obs, true);
         assert!(pick.is_some());
         let mut needs = 0u32;
         eng.emit_needs(&mut |_| needs += 1);
@@ -1213,7 +1131,7 @@ mod tests {
         eng.emit_needs(&mut |_| panic!("completed request still has unfilled slots"));
         eng.record_outcome(true);
         assert!(eng.active.is_none());
-        assert!(eng.tick(eng.next_tick, 2, obs, true, 1).is_some());
+        assert!(eng.tick(eng.next_tick, 2, obs, true).is_some());
         let mut fresh = 0;
         eng.emit_needs(&mut |need| fresh += need.count);
         assert_eq!(fresh, 5, "the next request still has the original roster");
@@ -1228,20 +1146,15 @@ mod tests {
             ..ForceMember::default()
         }
         .with_type("E1");
-        assert!(engine.push_member_trigger(
-            ConditionKind::None,
-            None,
-            None,
-            50,
-            10,
-            100,
-            0,
-            false,
-            (true, true, true),
-            &[member],
-        ));
-        let pick = engine.tick(0, 2, TriggerObs::default(), true, 1).unwrap();
-        assert_eq!(pick.desired, 70_000);
+        engine.push_authored(TriggerDef {
+            condition: ConditionKind::None,
+            weight_min: 10,
+            weight_max: 100,
+            force: vec![member],
+            ..TriggerDef::default()
+        });
+        assert!(engine.tick(0, 2, TriggerObs::default(), true).is_some());
+        assert_eq!(engine.active_desired(), Some(70_000));
         engine.note_mobile_exit("E1", false);
         let mut remaining = Vec::new();
         engine.emit_needs(&mut |need| remaining.push(need.count));
@@ -1256,23 +1169,18 @@ mod tests {
             cost: 200,
             ..ForceMember::default()
         };
-        assert!(eng.push_member_trigger(
-            ConditionKind::None,
-            None,
-            None,
-            50,
-            10,
-            100,
-            0,
-            false,
-            (true, true, true),
-            &[
+        eng.push_authored(TriggerDef {
+            condition: ConditionKind::None,
+            weight_min: 10,
+            weight_max: 100,
+            force: vec![
                 infantry.clone(),
                 infantry.clone().with_type("B"),
-                infantry.with_type("E1")
+                infantry.with_type("E1"),
             ],
-        ));
-        assert!(eng.tick(0, 2, TriggerObs::default(), true, 1).is_some());
+            ..TriggerDef::default()
+        });
+        assert!(eng.tick(0, 2, TriggerObs::default(), true).is_some());
         eng.note_mobile_exit("B", true);
         eng.note_mobile_exit("unrelated", false);
         assert_eq!(eng.active_produced(), 0);
@@ -1298,37 +1206,35 @@ mod tests {
             ..ForceMember::default()
         }
         .with_type("E1");
-        assert!(eng.push_member_trigger(
-            ConditionKind::EnemyCashExceeds,
-            Some((500, 4)), // Greater, operand 500
-            None,
-            50,
-            10,
-            100,
-            0,
-            false,
-            (true, true, true),
-            &[member],
-        ));
+        eng.push_authored(TriggerDef {
+            condition: ConditionKind::EnemyCashExceeds,
+            cmp: Some((Comparator::Greater, 500)),
+            weight_min: 10,
+            weight_max: 100,
+            force: vec![member],
+            ..TriggerDef::default()
+        });
         let poor = TriggerObs {
             enemy_credits: 100,
             country_side: 0,
             ..TriggerObs::default()
         };
-        assert!(eng.tick(0, 2, poor, true, 1).is_none());
+        assert!(eng.tick(0, 2, poor, true).is_none());
         eng.next_tick = 0;
         let rich = TriggerObs {
             enemy_credits: 900,
             country_side: 0,
             ..TriggerObs::default()
         };
-        assert!(eng.tick(0, 2, rich, true, 1).is_some());
+        assert!(eng.tick(0, 2, rich, true).is_some());
     }
 
     #[test]
     fn defense_full_blocks_defense_triggers() {
-        let mut eng = TriggerEngine::default();
-        eng.use_min_defense = true;
+        let mut eng = TriggerEngine {
+            use_min_defense: true,
+            ..TriggerEngine::default()
+        };
         let member = ForceMember {
             class: 0,
             count: 1,
@@ -1336,18 +1242,14 @@ mod tests {
             ..ForceMember::default()
         }
         .with_type("E1");
-        assert!(eng.push_member_trigger(
-            ConditionKind::None,
-            None,
-            None,
-            50,
-            10,
-            100,
-            0,
-            true,
-            (true, true, true),
-            &[member],
-        ));
+        eng.push_authored(TriggerDef {
+            condition: ConditionKind::None,
+            weight_min: 10,
+            weight_max: 100,
+            base_defense: true,
+            force: vec![member],
+            ..TriggerDef::default()
+        });
         eng.defense_teams = 10;
         let obs = TriggerObs {
             team_defense: 10,
@@ -1355,7 +1257,7 @@ mod tests {
             ..TriggerObs::default()
         };
         // Defense-full blocks further IsBaseDefense picks.
-        assert!(eng.tick(0, 2, obs, false, 1).is_none());
+        assert!(eng.tick(0, 2, obs, false).is_none());
     }
 }
 

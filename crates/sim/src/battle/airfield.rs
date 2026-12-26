@@ -638,10 +638,10 @@ impl Battle {
                 })
             })
             .flat_map(move |(&id, pad)| {
-                pad.slots.iter().filter_map(move |&spot| {
-                    self.berth_open(spot, None)
-                        .then(|| (id, pad.kind, spot.slot, self.cell_xy(spot.cell)))
-                })
+                pad.slots
+                    .iter()
+                    .filter(move |&&spot| self.berth_open(spot, None))
+                    .map(move |spot| (id, pad.kind, spot.slot, self.cell_xy(spot.cell)))
             })
     }
 

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::factory;
 use super::field;
+use super::live::{LiveBattle, MissionHouses};
 use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
 use crate::mission::{Mission, WorldEffect};
@@ -94,19 +95,14 @@ pub(super) fn apply(
                 x,
                 y,
             } => {
-                let _ = create_building(
-                    battle,
-                    rules.as_deref(),
-                    meta,
-                    next_id,
-                    mission,
-                    registered,
-                    &type_id,
-                    &owner,
-                    side,
-                    x,
-                    y,
-                );
+                if let Some(rules) = rules.as_deref() {
+                    let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+                    let houses = &mut MissionHouses {
+                        mission,
+                        registered,
+                    };
+                    create_building(live, houses, &type_id, &owner, side, x, y);
+                }
             }
             WorldEffect::Teleport { owner, x, y } => {
                 let ids = teleport_targets(battle, rules.as_deref(), meta, mission, &owner);
@@ -119,8 +115,10 @@ pub(super) fn apply(
                     rules.as_deref(),
                     meta,
                     next_id,
-                    mission,
-                    registered,
+                    &mut MissionHouses {
+                        mission,
+                        registered,
+                    },
                     &owner,
                     side,
                 );
@@ -147,10 +145,10 @@ pub(super) fn apply(
             }
             WorldEffect::SetObjectTechLevel { type_id, level } => {
                 // Unknown / missing rules → consume effect, no invent, no tech_changed.
-                if let Some(rules) = rules.as_deref_mut() {
-                    if rules.set_object_tech_level(&type_id, level) {
-                        tech_changed = true;
-                    }
+                if let Some(rules) = rules.as_deref_mut()
+                    && rules.set_object_tech_level(&type_id, level)
+                {
+                    tech_changed = true;
                 }
             }
             WorldEffect::SuperWeaponCharge {
@@ -177,17 +175,10 @@ pub(super) fn apply(
                 detonate_warhead_action(battle, rules.as_deref(), weapon_id, x, y);
             }
             WorldEffect::Strike { kind, side, x, y } => {
-                apply_strike(
-                    support,
-                    battle,
-                    rules.as_deref(),
-                    meta,
-                    next_id,
-                    kind,
-                    side,
-                    x,
-                    y,
-                );
+                if let Some(rules) = rules.as_deref() {
+                    let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+                    apply_strike(support, live, kind, side, x, y);
+                }
             }
             WorldEffect::CreateCrate { crate_type, x, y } => {
                 // Action 108: spawn powerup crate at waypoint cell (no regen in campaign).
@@ -235,29 +226,24 @@ pub(super) fn apply(
 }
 
 /// Spawn a mobile unit beside `(x, y)` for campaign factory exit / recruit fill.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_mobile(
-    battle: &mut Battle,
-    rules: Option<&Rules>,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mission: &mut Mission,
-    registered: &mut HashSet<u32>,
+    live: &mut LiveBattle<'_>,
+    houses: &mut MissionHouses<'_>,
     type_id: &str,
     owner: &str,
     side: u8,
     x: i32,
     y: i32,
 ) -> Option<u32> {
-    let rules = rules?;
+    let rules = live.rules;
     let techno = rules.get(type_id)?;
     if techno.kind == KIND_BUILDING {
         return None;
     }
-    if !advance_next_id(battle, meta, next_id) {
+    if !advance_next_id(live.battle, live.meta, live.next_id) {
         return None;
     }
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let kind = techno.kind.min(2);
     let unit = Unit {
@@ -268,10 +254,10 @@ pub(super) fn create_mobile(
         hp,
         kind,
     };
-    if !battle.reinforce_as(unit, techno.mobility) {
+    if !live.battle.reinforce_as(unit, techno.mobility) {
         return None;
     }
-    meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -279,12 +265,9 @@ pub(super) fn create_mobile(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(battle, id, techno);
-    if !owner.is_empty() {
-        mission.bind_battle_owner(battle, id, owner);
-        registered.insert(id);
-    }
-    *next_id = next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    houses.assign(live.battle, id, owner);
+    *live.next_id = live.next_id.saturating_add(1);
     Some(id)
 }
 
@@ -311,20 +294,14 @@ fn detonate_warhead_action(
 /// Baseline IronCurtainAt / Nuke / LightningStrike call `activateEffect(..., true)`.
 fn apply_strike(
     support: &mut Support,
-    battle: &mut Battle,
-    rules: Option<&Rules>,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
+    live: &mut LiveBattle<'_>,
     kind: u32,
     side: u8,
     x: i32,
     y: i32,
 ) {
-    let Some(rules) = rules else {
-        return;
-    };
     for key in strike_aliases(kind) {
-        if support.force_activate(side, key, x, y, battle, rules, meta, next_id) {
+        if support.force_activate(side, key, x, y, live) {
             return;
         }
     }
@@ -574,18 +551,16 @@ fn teleport_targets(
 }
 
 /// Heal same-side same-type bases in place; rebuild only when the anchor is clear.
-#[allow(clippy::too_many_arguments)]
 fn restore_bases(
     battle: &mut Battle,
     rules: Option<&Rules>,
     meta: &mut HashMap<u32, UnitMeta>,
     next_id: &mut u32,
-    mission: &mut Mission,
-    registered: &mut HashSet<u32>,
+    houses: &mut MissionHouses<'_>,
     owner: &str,
     side: u8,
 ) {
-    for (type_id, x, y) in mission.starting_bases(owner) {
+    for (type_id, x, y) in houses.mission.starting_bases(owner) {
         let resident = battle
             .units()
             .iter()
@@ -596,34 +571,28 @@ fn restore_bases(
                 .get(&id)
                 .and_then(|m| m.type_id.as_deref())
                 .is_some_and(|tid| tid.eq_ignore_ascii_case(&type_id));
-            if unit_side == side && same_type && mission.owns(id, owner) {
+            if unit_side == side && same_type && houses.mission.owns(id, owner) {
                 let _ = battle.scenario_heal_base(id);
             }
             continue;
         }
-        let _ = create_building(
-            battle, rules, meta, next_id, mission, registered, &type_id, owner, side, x, y,
-        );
+        if let Some(rules) = rules {
+            let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+            create_building(live, houses, &type_id, owner, side, x, y);
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_building(
-    battle: &mut Battle,
-    rules: Option<&Rules>,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mission: &mut Mission,
-    registered: &mut HashSet<u32>,
+    live: &mut LiveBattle<'_>,
+    houses: &mut MissionHouses<'_>,
     type_id: &str,
     owner: &str,
     side: u8,
     x: i32,
     y: i32,
 ) -> bool {
-    let Some(rules) = rules else {
-        return false;
-    };
+    let rules = live.rules;
     let Some(techno) = rules.get(type_id) else {
         return false;
     };
@@ -631,13 +600,13 @@ pub(super) fn create_building(
         return false;
     }
     let (w, h) = factory::techno_foundation(techno);
-    if !battle.can_build(x, y, w, h) {
+    if !live.battle.can_build(x, y, w, h) {
         return false;
     }
-    if !advance_next_id(battle, meta, next_id) {
+    if !advance_next_id(live.battle, live.meta, live.next_id) {
         return false;
     }
-    let id = *next_id;
+    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
@@ -647,17 +616,17 @@ pub(super) fn create_building(
         hp,
         kind: KIND_BUILDING,
     };
-    if !battle.reinforce_as(unit, 0) {
+    if !live.battle.reinforce_as(unit, 0) {
         return false;
     }
-    let placed = battle.units().iter().find(|u| u.id == id);
-    if placed.is_none_or(|u| u.x != x || u.y != y) || !battle.reserve_structure(id, w, h) {
+    let placed = live.battle.units().iter().find(|u| u.id == id);
+    if placed.is_none_or(|u| u.x != x || u.y != y) || !live.battle.reserve_structure(id, w, h) {
         // Roll back placement without firing a death weapon or reporting a loss.
-        let _ = battle.scenario_sell(&[id]);
-        meta.remove(&id);
+        let _ = live.battle.scenario_sell(&[id]);
+        live.meta.remove(&id);
         return false;
     }
-    meta.insert(
+    live.meta.insert(
         id,
         UnitMeta {
             type_id: Some(techno.id.clone()),
@@ -665,12 +634,9 @@ pub(super) fn create_building(
             sight: Some(techno.sight),
         },
     );
-    let _ = configure_techno(battle, id, techno);
-    if !owner.is_empty() {
-        mission.bind_battle_owner(battle, id, owner);
-        registered.insert(id);
-    }
-    *next_id = next_id.saturating_add(1);
+    let _ = configure_techno(live.battle, id, techno);
+    houses.assign(live.battle, id, owner);
+    *live.next_id = live.next_id.saturating_add(1);
     true
 }
 

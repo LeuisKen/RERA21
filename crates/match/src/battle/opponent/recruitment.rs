@@ -1,5 +1,6 @@
 //! Observations used only when a house has an opportunity to form a team.
 
+use super::triggers::TeamOwner;
 use super::{Battle, Opponent, Rules, SIDE_NEUTRAL, StrategyShare, TriggerObs, UnitMeta};
 use super::{P_AIR, P_INFANTRY, P_SHIP, P_WAR, Techno, product_primary_slot};
 use super::{legal_produce_with, meets_prerequisites, techno_armed};
@@ -28,7 +29,7 @@ impl Opponent {
         factory: &super::super::factory::Factory,
         support: &super::super::support::Support,
     ) {
-        if b.tick_count() % super::SKIRMISH_PLAN_MOD != 0 {
+        if !b.tick_count().is_multiple_of(super::SKIRMISH_PLAN_MOD) {
             return;
         }
         let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);
@@ -97,8 +98,6 @@ impl Opponent {
             .copied()
             .unwrap_or_default();
         let obs = TriggerObs {
-            credits: self.credits.min(i32::MAX as u32) as i32,
-            power_surplus: self.power_out.saturating_sub(self.power_drain),
             iron_nearly: own.iron,
             chrono_nearly: own.chrono,
             country_side: self.faction.min(2),
@@ -114,7 +113,6 @@ impl Opponent {
         if !self.triggers.due(tick) {
             return;
         }
-        let ratio_roll = self.triggers.ratio_roll(b);
         let infantry = self.factory_count(rules, P_INFANTRY) != 0;
         let land = self.factory_count(rules, P_WAR) != 0;
         let water = self.factory_count(rules, P_SHIP) != 0;
@@ -154,7 +152,6 @@ impl Opponent {
             self.level,
             obs,
             enemy.is_some(),
-            ratio_roll,
             |idx, live, o, b| {
                 let team = &rules.skirmish_teams[idx];
                 if team.max > 0 && live >= team.max as usize
@@ -236,7 +233,7 @@ impl Opponent {
                 true
             },
         );
-        if let Some(pick) = choose {
+        if let Some(slot) = choose {
             let mut reserved = 0;
             self.triggers.emit_needs(&mut |need| {
                 if let Some(t) = need.type_id().and_then(|name| rules.get(name)) {
@@ -244,13 +241,15 @@ impl Opponent {
                 }
             });
             self.triggers.request_support(
-                pick.trigger_slot,
+                slot,
                 tick,
                 rules,
-                self.country.as_deref(),
-                self.faction,
-                self.level,
-                self.kit.max_tech,
+                TeamOwner {
+                    country: self.country.as_deref(),
+                    faction: self.faction,
+                    level: self.level,
+                    max_tech: self.kit.max_tech,
+                },
                 |t, count| {
                     rules.meets_stolen_tech(t, self.stolen_mask)
                         && rules.ai_plan.as_ref().is_some_and(|plan| {

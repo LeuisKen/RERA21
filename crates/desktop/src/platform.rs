@@ -280,10 +280,10 @@ impl App {
             return;
         }
         self.finished = true;
-        if let Some(path) = self.snapshot.take() {
-            if let Err(err) = self.write_canvas(&path) {
-                self.fatal = Some(err);
-            }
+        if let Some(path) = self.snapshot.take()
+            && let Err(err) = self.write_canvas(&path)
+        {
+            self.fatal = Some(err);
         }
         if self.offscreen.is_some() {
             for (frame, (elapsed, tick)) in self.submissions.iter().enumerate() {
@@ -609,11 +609,11 @@ impl App {
         if self.finished {
             return Ok(());
         }
-        if let Some(limit) = self.frames_limit {
-            if self.presented >= limit {
-                self.finish_frames();
-                return Ok(());
-            }
+        if let Some(limit) = self.frames_limit
+            && self.presented >= limit
+        {
+            self.finish_frames();
+            return Ok(());
         }
 
         if self.present_title()? {
@@ -705,10 +705,10 @@ impl App {
 
         let submitted = submit.map(|_| Instant::now());
         self.game.presented();
-        if std::mem::take(&mut self.game.capture_requested) {
-            if let Err(e) = self.save_screenshot() {
-                eprintln!("Screenshot: {e}");
-            }
+        if std::mem::take(&mut self.game.capture_requested)
+            && let Err(e) = self.save_screenshot()
+        {
+            eprintln!("Screenshot: {e}");
         }
         // Optional mid-run PNG: same canvas as this present, never the final path.
         self.write_capture_if_needed()?;
@@ -782,11 +782,11 @@ impl App {
     }
 
     fn set_cursor_hidden(&mut self, hidden: bool) {
-        if self.cursor_hidden != hidden {
-            if let Some(window) = &self.window {
-                window.set_cursor_visible(!hidden);
-                self.cursor_hidden = hidden;
-            }
+        if self.cursor_hidden != hidden
+            && let Some(window) = &self.window
+        {
+            window.set_cursor_visible(!hidden);
+            self.cursor_hidden = hidden;
         }
     }
 
@@ -1356,10 +1356,10 @@ fn wheel_direction(delta: MouseScrollDelta) -> Option<bool> {
 }
 
 pub(crate) fn write_png(path: &Path, canvas: &Canvas) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("snapshot mkdir: {e}"))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("snapshot mkdir: {e}"))?;
     }
     let file = fs::File::create(path).map_err(|e| format!("snapshot create: {e}"))?;
     let mut encoder = png::Encoder::new(file, canvas.w as u32, canvas.h as u32);

@@ -88,15 +88,15 @@ impl LaunchModule for classic::ClassicRts {
         if !self.opening.validate_map_id(&opts.map_id) {
             return Err("invalid_map");
         }
-        if let Some(credits) = opts.credits {
-            if !self.opening.validate_credits(credits) {
-                return Err("invalid_credits");
-            }
+        if let Some(credits) = opts.credits
+            && !self.opening.validate_credits(credits)
+        {
+            return Err("invalid_credits");
         }
-        if let Some(units) = opts.unit_count {
-            if !self.opening.validate_unit_count(units) {
-                return Err("invalid_unit_count");
-            }
+        if let Some(units) = opts.unit_count
+            && !self.opening.validate_unit_count(units)
+        {
+            return Err("invalid_unit_count");
         }
         if opts.seats.len() > usize::from(self.opening.max_seats) {
             return Err("invalid_seats");

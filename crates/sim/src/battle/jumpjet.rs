@@ -604,8 +604,8 @@ impl Battle {
                 && !self.is_braced(i)
                 && matches!(agent.order, Order::Attack { .. } | Order::Guard { .. }));
         let step = self.tick.saturating_sub(1);
-        if (walking && step % profile.walk_rate.max(1) == 0)
-            || (!moving && profile.idle_rate != 0 && step % profile.idle_rate == 0)
+        if (walking && step.is_multiple_of(profile.walk_rate.max(1)))
+            || (!moving && profile.idle_rate != 0 && step.is_multiple_of(profile.idle_rate))
             || (m.air_height != 0 && profile.deploy_to_land)
         {
             self.agents[i].motion.rotor_frame = m.rotor_frame.wrapping_add(1);
@@ -1937,7 +1937,7 @@ mod tests {
             b.tick();
             let z = b.air_height(1);
             peak = peak.max(z);
-            if z > h && h >= 500 && h < 10 * super::super::LEVEL_HEIGHT + 250 {
+            if z > h && (500..10 * super::super::LEVEL_HEIGHT + 250).contains(&h) {
                 assert_eq!(position(&b), p);
                 held += 1;
             }

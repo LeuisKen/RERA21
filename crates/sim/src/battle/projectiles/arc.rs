@@ -300,10 +300,10 @@ fn root_q24(value: u128) -> u128 {
 /// sample i is (8i - 4.5) * 8192 / 65534. Interpolate the adjacent cosines
 /// at that boundary so a half phase isn't rounded twice.
 fn elevation(bin: i64) -> usize {
-    let mut low = 0;
+    let mut low = 0_usize;
     let mut high = 2048;
     while low < high {
-        let mid = (low + high + 1) / 2;
+        let mid = (low + high).div_ceil(2);
         let left = 18_432 - mid as i64;
         let right = 32_767 - left;
         let at_boundary =

@@ -280,10 +280,11 @@ fn rebuild(source: Source, mut cfg: Config, progress: &Progress) -> Result<Box<R
         return Err("地图或游戏规则已改变，无法恢复此存档。".into());
     }
     update(16)?;
-    let (land, mut session, _, map, rules, facings) = startup::load_scenario(&mut lib, &mut cfg)?;
-    let mut decor = startup::load_decor(&lib, &cfg, &land, &map, &session);
+    let mut scenario = startup::load_scenario(&mut lib, &mut cfg)?;
+    let mut decor = startup::load_decor(&lib, &cfg, &scenario);
     update(24)?;
-    let state = journal::restore(&mut body, header.tick, &mut session, &mut decor, |tick| {
+    let session = &mut scenario.session;
+    scenario.state = journal::restore(&mut body, header.tick, session, &mut decor, |tick| {
         let ratio = u64::from(tick) * 70 / u64::from(header.tick.max(1));
         update(24 + ratio as u8)
     })?;
@@ -291,7 +292,7 @@ fn rebuild(source: Source, mut cfg: Config, progress: &Progress) -> Result<Box<R
     Ok(Box::new(Restored {
         cfg,
         lib,
-        scenario: (land, session, state, map, rules, facings),
+        scenario,
         decor,
         body,
     }))
@@ -456,12 +457,11 @@ impl Game {
         let Restored {
             cfg,
             lib,
-            scenario: (land, session, state, map, rules, facings),
+            scenario,
             decor,
             body,
         } = restored;
-        let bundle =
-            startup::load_art_hud(&lib, &cfg, &land, &state, &session, &map, rules, facings);
+        let parts = startup::assemble(&lib, &cfg, scenario, decor);
         let ui_now = self.hud.ui_now();
         self.lib = lib;
         // The journal owns this match's options, not the next lobby's.
@@ -470,16 +470,8 @@ impl Game {
         self.results = None;
         self.deliver_parts(Parts {
             home: None,
-            land,
-            session,
-            state,
-            decor,
-            art: bundle.art,
-            fog: bundle.fog,
             motion: body.motion,
-            input: bundle.input,
-            hud: bundle.hud,
-            bar: bundle.bar,
+            ..parts
         });
         let view = body.view;
         if let Some(art) = self.art.as_mut() {

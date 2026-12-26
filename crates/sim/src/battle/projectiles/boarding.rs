@@ -146,7 +146,8 @@ impl Battle {
 mod tests {
     use super::*;
     use crate::battle::{
-        Ballistics, SIDE_ENEMY, SIDE_PLAYER, TARGETS_GROUND, Unit, UnitSpec, WarheadEffects,
+        Ballistics, SIDE_ENEMY, SIDE_PLAYER, StatusBind, TARGETS_GROUND, Unit, UnitSpec,
+        WarheadEffects,
     };
     use alloc::vec;
 
@@ -189,7 +190,14 @@ mod tests {
                 secondary: None,
             }
         ));
-        assert!(battle.configure_status(1, 1, true, true, true, true, true, false, false));
+        assert!(battle.configure_status(
+            1,
+            StatusBind {
+                drainable: true,
+                organic: true,
+                ..Default::default()
+            }
+        ));
         assert!(battle.configure_ballistics(
             1,
             Ballistics {
@@ -311,11 +319,26 @@ mod tests {
     #[test]
     fn boarding_respects_immunity_and_prevents_a_second_reservation() {
         let mut battle = pair();
-        assert!(battle.configure_status(2, 1, false, true, true, true, true, false, false));
+        assert!(battle.configure_status(
+            2,
+            StatusBind {
+                parasiteable: false,
+                drainable: true,
+                organic: true,
+                ..Default::default()
+            }
+        ));
         assert!(!battle.can_launch_parasite(0, 1, 0));
         assert!(!battle.warhead_hit(0, 1, 30, 0, None).applied_special);
         assert_eq!(battle.units[1].hp, 125);
-        assert!(battle.configure_status(2, 1, true, true, true, true, true, false, false));
+        assert!(battle.configure_status(
+            2,
+            StatusBind {
+                drainable: true,
+                organic: true,
+                ..Default::default()
+            }
+        ));
         assert!(battle.can_launch_parasite(0, 1, 0));
         assert!(battle.status_parasite_boarding(2, true));
         assert!(!battle.can_launch_parasite(0, 1, 0));

@@ -2,9 +2,10 @@
 use super::{
     Art, Canvas, Clip, Library, Terrain, flag_yes, paint, resolve_art_section, resolve_rules_image,
 };
+use crate::canvas::{as_pixels, as_pixels_mut};
 use crate::motion::{height_pixels, project_leptons};
 use rera21_assets::{ini::Ini, pal::Palette};
-use rera21_match::battle::{MissileSample, RoundHold, ShotDto, UnitDto};
+use rera21_match::battle::{MissileSample, RoundBatch, RoundHold, ShotDto, UnitDto};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 mod discharge;
@@ -517,14 +518,15 @@ impl Art {
         units: &[UnitDto],
         shot: &ShotDto,
         delta: (i32, i32, i32),
-        port: Option<(&str, Option<bool>)>,
-        house: impl FnOnce() -> Option<u32>,
+        batch: &RoundBatch<'_>,
     ) {
         if shot.beam.is_some() || shot.from == 0 {
             return;
         }
         let firer = unit(units, shot.from);
         let side = firer.map_or(0, |u| u.side);
+        // The rider that fired from a port of its carrier.
+        let port = batch.port_shooter(shot);
         let (tid, rider, weapon) = match port {
             Some((tid, Some(elite))) => (
                 tid,
@@ -555,6 +557,7 @@ impl Art {
                 )
             }
         };
+        let house = || batch.source_house(shot.from);
         let plan = self.round_plan(lib, tid.trim(), rider, weapon, side, house);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
@@ -649,7 +652,7 @@ impl Art {
         land: &Terrain,
         units: &[UnitDto],
         now: u32,
-        batch: rera21_match::battle::RoundBatch<'_>,
+        batch: RoundBatch<'_>,
         impacts: &[ShotDto],
     ) {
         let rounds = &mut self.effects.rounds;
@@ -666,14 +669,12 @@ impl Art {
         // during the existing flight pass, including simultaneous volleys.
         let mut contacts = std::mem::take(&mut rounds.contacts);
         contacts.clear();
-        contacts.extend(impacts.iter().filter_map(|hit| {
-            (hit.style == 1 && hit.projectile_position.is_some()).then(|| {
-                (
-                    hit.tick.saturating_sub(u32::from(hit.flight)),
-                    hit.from,
-                    hit.slot,
-                )
-            })
+        let intercepted = impacts
+            .iter()
+            .filter(|hit| hit.style == 1 && hit.projectile_position.is_some());
+        contacts.extend(intercepted.map(|hit| {
+            let launched = hit.tick.saturating_sub(u32::from(hit.flight));
+            (launched, hit.from, hit.slot)
         }));
         contacts.sort_unstable();
         // Reuse capacity while allowing the particle system to access Art.
@@ -694,10 +695,10 @@ impl Art {
             if contacts.binary_search(&key).is_ok() {
                 return false;
             }
-            if let Some((id, lift)) = round.tracking {
-                if let Some(u) = unit(units, id).filter(|u| u.hp > 0) {
-                    round.aim = flight_origin(land, u.x, u.y, lift, u.air_height);
-                }
+            if let Some((id, lift)) = round.tracking
+                && let Some(u) = unit(units, id).filter(|u| u.hp > 0)
+            {
+                round.aim = flight_origin(land, u.x, u.y, lift, u.air_height);
             }
             round.progress_with_holds(now, batch.holds, |sample| match sample {
                 Trail::Line(segment) => self.effects.rounds.lines.push(segment),
@@ -774,8 +775,9 @@ impl Art {
                 } else {
                     0
                 };
+                let clock = crate::art::Playback::of(now, round.id);
                 if let Some((img, ox, oy)) =
-                    self.flight_sprite(lib, &model.model, round.id, now, pose, None, shadow)
+                    self.flight_sprite(lib, &model.model, clock, pose, None, shadow)
                 {
                     c.blit(img, x + 556 - cam.0 + ox, y + 480 - cam.1 + oy + lift);
                 }
@@ -835,9 +837,9 @@ impl Art {
             {
                 let mask = shadow.get_or_init(|| {
                     let mut pixels = vec![0; cel.image.pixels.len()];
-                    for (dest, src) in pixels
-                        .chunks_exact_mut(4)
-                        .zip(cel.image.pixels.chunks_exact(4))
+                    for (dest, src) in as_pixels_mut(&mut pixels)
+                        .iter_mut()
+                        .zip(as_pixels(&cel.image.pixels))
                     {
                         dest[3] = src[3] / 2;
                     }
@@ -989,10 +991,11 @@ impl Round {
                 if let Some(line) = self.plan.line {
                     line.connect(previous, self.at, tick, now, &mut emit);
                 }
-                if let Some((kind, delay)) = &self.plan.smoke {
-                    if self.elapsed < self.duration && self.elapsed % *delay == 0 {
-                        emit(Trail::Smoke(kind, project(self.at), tick, self.id));
-                    }
+                if let Some((kind, delay)) = &self.plan.smoke
+                    && self.elapsed < self.duration
+                    && self.elapsed.is_multiple_of(*delay)
+                {
+                    emit(Trail::Smoke(kind, project(self.at), tick, self.id));
                 }
             }
         }
@@ -1074,7 +1077,7 @@ impl Segment {
         // depth samples can cover the same pixel, each contributing light.
         let (dx, dy) = (i64::from(tx - x), i64::from(ty - y));
         let count = dx.abs().max(dy.abs()).max(i64::from(self.depth_steps));
-        let add = self.line.color.map(|v| u32::from(v) * strength >> 8);
+        let add = self.line.color.map(|v| (u32::from(v) * strength) >> 8);
         let (mut px, mut py) = (x, y);
         let (mut ex, mut ey) = (-count, -count);
         for _ in 0..count {
@@ -1085,8 +1088,8 @@ impl Segment {
                     .zip(add)
                     .zip([248, 252, 248])
                 {
-                    let base = u32::from(*v & mask) * (256 - strength) >> 8;
-                    *v = ((base + src) * 127 >> 7) as u8 & mask;
+                    let base = (u32::from(*v & mask) * (256 - strength)) >> 8;
+                    *v = (((base + src) * 127) >> 7) as u8 & mask;
                 }
             }
             ex += dx.abs() * 2;

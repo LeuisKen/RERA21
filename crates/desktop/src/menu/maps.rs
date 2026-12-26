@@ -828,10 +828,10 @@ pub(super) fn load_preview(
     let Ok(bytes) = lib.read(name) else {
         return (None, 0, None);
     };
-    if let Some(dialogs) = dialogs {
-        if let Some(rows) = super::setup::map_dialog(&bytes) {
-            dialogs.insert(name.to_owned(), rows);
-        }
+    if let Some(dialogs) = dialogs
+        && let Some(rows) = super::setup::map_dialog(&bytes)
+    {
+        dialogs.insert(name.to_owned(), rows);
     }
     let Ok((p, title)) = map::preview_with_name(&bytes) else {
         return (None, 0, None);
@@ -1227,10 +1227,10 @@ fn resolve_label(desc: &str, path: &str, csf: &HashMap<String, String>, campaign
         if let Some(text) = lookup_csf(csf, stripped) {
             return text;
         }
-        if !stripped.to_ascii_lowercase().starts_with("name:") {
-            if let Some(text) = lookup_csf(csf, &format!("Name:{stripped}")) {
-                return text;
-            }
+        if !stripped.to_ascii_lowercase().starts_with("name:")
+            && let Some(text) = lookup_csf(csf, &format!("Name:{stripped}"))
+        {
+            return text;
         }
         if raw.chars().any(|c| c.is_whitespace() || !c.is_ascii())
             || !raw
@@ -1260,10 +1260,10 @@ fn skirmish_fallback_label(path: &str, csf: &HashMap<String, String>) -> String 
 
 fn campaign_label(path: &str, profile: &str, csf: &HashMap<String, String>) -> String {
     let base = basename_display(path);
-    if let Some(key) = campaign_csf_key(&base, profile) {
-        if let Some(text) = lookup_csf(csf, &key) {
-            return text;
-        }
+    if let Some(key) = campaign_csf_key(&base, profile)
+        && let Some(text) = lookup_csf(csf, &key)
+    {
+        return text;
     }
     let stem = stem_of(path);
     if let Some(rest) = stem.strip_prefix("all") {
@@ -1365,7 +1365,7 @@ fn is_coop_map(name: &str) -> bool {
                         nums = true;
                         continue;
                     }
-                    return nums && matches!(d, 'a' | 'b' | 'c') && chars.next().is_none();
+                    return nums && matches!(d, 'a'..='c') && chars.next().is_none();
                 }
             }
             break;
@@ -1504,10 +1504,13 @@ fn load_scroll_chrome(lib: &Library) -> (Image, Image, Image) {
 
 fn load_first_pcx(lib: &Library, names: &[&str], max_w: usize, max_h: usize) -> Option<Image> {
     for name in names {
-        if let Some(img) = load_pcx(lib, name) {
-            if img.w > 0 && img.h > 0 && img.w <= max_w && img.h <= max_h {
-                return Some(img);
-            }
+        if let Some(img) = load_pcx(lib, name)
+            && img.w > 0
+            && img.h > 0
+            && img.w <= max_w
+            && img.h <= max_h
+        {
+            return Some(img);
         }
     }
     None
@@ -1592,6 +1595,7 @@ fn blit_in_slot(c: &mut Canvas, img: &Image, x: i32, y: i32, slot_w: i32, slot_h
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::{as_pixels, as_pixels_mut};
 
     fn empty_catalog() -> Catalog {
         Catalog {
@@ -1626,8 +1630,8 @@ mod tests {
     }
 
     fn count_color(pixels: &[u8], want: [u8; 4]) -> usize {
-        pixels
-            .chunks_exact(4)
+        as_pixels(pixels)
+            .iter()
             .filter(|c| *c == want.as_slice())
             .count()
     }
@@ -1975,7 +1979,7 @@ mod tests {
             let h = 32usize;
             let mut pixels = vec![0u8; w * h * 4];
             // Red badge-like backdrop.
-            for p in pixels.chunks_exact_mut(4) {
+            for p in as_pixels_mut(&mut pixels) {
                 p.copy_from_slice(&MARKER_FILL);
             }
             let cx = 16i32;

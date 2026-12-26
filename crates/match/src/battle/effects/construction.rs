@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use super::super::factory;
+use super::super::live::{LiveBattle, MissionHouses};
 use super::{Battle, Rules, UnitMeta};
 use super::{create_building, create_mobile};
 use crate::mission::{BaseNode, Mission, UnitProdJob};
@@ -41,20 +42,18 @@ pub(super) fn update(
     let Some(rules) = rules else {
         return;
     };
-    update_base_plans(battle, rules, meta, next_id, mission, registered, tick);
-    update_recruit_production(battle, rules, meta, next_id, mission, registered, tick);
+    let live = &mut LiveBattle::new(battle, rules, meta, next_id);
+    let houses = &mut MissionHouses {
+        mission,
+        registered,
+    };
+    update_base_plans(live, houses, tick);
+    update_recruit_production(live, houses, tick);
 }
 
-fn update_base_plans(
-    battle: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mission: &mut Mission,
-    registered: &mut HashSet<u32>,
-    tick: u32,
-) {
-    let mut plans = mem::take(&mut mission.plans);
+fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
+    let rules = live.rules;
+    let mut plans = mem::take(&mut houses.mission.plans);
     for plan in &mut plans {
         // Inactive / player plans: no unit scan.
         if !plan.enabled || plan.side == 0 {
@@ -62,7 +61,14 @@ fn update_base_plans(
         }
 
         if let Some((node_idx, producer_id, done_tick)) = plan.job {
-            if !building_producer_ok(battle, meta, mission, &plan.owner, producer_id, rules) {
+            if !building_producer_ok(
+                live.battle,
+                live.meta,
+                houses.mission,
+                &plan.owner,
+                producer_id,
+                rules,
+            ) {
                 plan.job = None;
                 plan.retry = tick.saturating_add(RETRY_TICKS);
                 continue;
@@ -78,7 +84,7 @@ fn update_base_plans(
                 plan.job = None;
                 continue;
             };
-            if node_present(battle, meta, mission, &plan.owner, &node) {
+            if node_present(live.battle, live.meta, houses.mission, &plan.owner, &node) {
                 plan.job = None;
                 continue;
             }
@@ -96,12 +102,8 @@ fn update_base_plans(
                 continue;
             }
             let placed = create_building(
-                battle,
-                Some(rules),
-                meta,
-                next_id,
-                mission,
-                registered,
+                live,
+                houses,
                 &node.type_id,
                 &plan.owner,
                 plan.side,
@@ -130,11 +132,13 @@ fn update_base_plans(
             if techno.kind != KIND_BUILDING {
                 continue;
             }
-            if node_present(battle, meta, mission, &plan.owner, node) {
+            if node_present(live.battle, live.meta, houses.mission, &plan.owner, node) {
                 continue;
             }
             missing = true;
-            let Some(producer_id) = find_producer(battle, meta, mission, &plan.owner, rules) else {
+            let Some(producer_id) =
+                find_producer(live.battle, live.meta, houses.mission, &plan.owner, rules)
+            else {
                 plan.retry = tick.saturating_add(RETRY_TICKS);
                 break;
             };
@@ -144,7 +148,7 @@ fn update_base_plans(
                 break;
             }
             let (w, h) = factory::techno_foundation(techno);
-            if !battle.can_build(node.x, node.y, w, h) {
+            if !live.battle.can_build(node.x, node.y, w, h) {
                 plan.retry = tick.saturating_add(RETRY_TICKS);
                 break;
             }
@@ -157,41 +161,27 @@ fn update_base_plans(
             plan.retry = tick.saturating_add(RETRY_TICKS);
         }
     }
-    mission.plans = plans;
+    houses.mission.plans = plans;
 }
 
 /// Complete due recruit factory jobs, then enqueue missing TaskForce fills.
 /// House order and request order come from indexed [`Mission::recruit_production_row`].
-fn update_recruit_production(
-    battle: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mission: &mut Mission,
-    registered: &mut HashSet<u32>,
-    tick: u32,
-) {
-    complete_recruit_jobs(battle, rules, meta, next_id, mission, registered, tick);
-    enqueue_recruit_needs(battle, rules, meta, mission, tick);
+fn update_recruit_production(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
+    let rules = live.rules;
+    complete_recruit_jobs(live, houses, tick);
+    enqueue_recruit_needs(live.battle, rules, live.meta, houses.mission, tick);
 }
 
-fn complete_recruit_jobs(
-    battle: &mut Battle,
-    rules: &Rules,
-    meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mission: &mut Mission,
-    registered: &mut HashSet<u32>,
-    tick: u32,
-) {
-    let mut jobs = mem::take(&mut mission.recruit_jobs);
+fn complete_recruit_jobs(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
+    let rules = live.rules;
+    let mut jobs = mem::take(&mut houses.mission.recruit_jobs);
     let mut keep = Vec::with_capacity(jobs.len());
     for job in jobs.drain(..) {
         if tick < job.done_tick {
             keep.push(job);
             continue;
         }
-        if !owned_building_alive(battle, mission, &job.owner, job.producer_id) {
+        if !owned_building_alive(live.battle, houses.mission, &job.owner, job.producer_id) {
             // Producer lost: credits were never charged until exit; drop the job.
             continue;
         }
@@ -201,14 +191,16 @@ fn complete_recruit_jobs(
         if techno.kind == KIND_BUILDING {
             continue;
         }
-        let side = mission
+        let side = houses
+            .mission
             .plans
             .iter()
             .find(|p| p.owner.eq_ignore_ascii_case(&job.owner))
             .map(|p| p.side)
-            .unwrap_or_else(|| mission.house_effect_side(&job.owner));
+            .unwrap_or_else(|| houses.mission.house_effect_side(&job.owner));
         let cost = job.cost;
-        let plan_credits = mission
+        let plan_credits = houses
+            .mission
             .plans
             .iter()
             .find(|p| p.owner.eq_ignore_ascii_case(&job.owner))
@@ -221,25 +213,14 @@ fn complete_recruit_jobs(
             });
             continue;
         }
-        let Some(producer) = battle.units().iter().find(|u| u.id == job.producer_id) else {
+        let Some(producer) = live.battle.units().iter().find(|u| u.id == job.producer_id) else {
             continue;
         };
         let (px, py) = (producer.x, producer.y);
-        let spawned = create_mobile(
-            battle,
-            Some(rules),
-            meta,
-            next_id,
-            mission,
-            registered,
-            &job.type_id,
-            &job.owner,
-            side,
-            px,
-            py,
-        );
+        let spawned = create_mobile(live, houses, &job.type_id, &job.owner, side, px, py);
         if spawned.is_some() {
-            if let Some(plan) = mission
+            if let Some(plan) = houses
+                .mission
                 .plans
                 .iter_mut()
                 .find(|p| p.owner.eq_ignore_ascii_case(&job.owner))
@@ -253,7 +234,7 @@ fn complete_recruit_jobs(
             });
         }
     }
-    mission.recruit_jobs = keep;
+    houses.mission.recruit_jobs = keep;
 }
 
 fn enqueue_recruit_needs(
@@ -263,8 +244,7 @@ fn enqueue_recruit_needs(
     mission: &mut Mission,
     tick: u32,
 ) {
-    // Index walk: copy one Copy row per step (short borrow). Never whole-table
-    // extend_from_slice into recruit_row_scratch (E0502 vs production_rows).
+    // Copy one row per step, so its borrow ends before the mission changes.
     let n_rows = mission.recruit_production_row_count();
     if n_rows == 0 {
         return;
@@ -479,19 +459,8 @@ fn find_producer(
     None
 }
 
-/// Same-house factory whose `Factory=` class matches the product's required class.
-fn find_product_producer(
-    battle: &Battle,
-    meta: &HashMap<u32, UnitMeta>,
-    mission: &Mission,
-    owner: &str,
-    rules: &Rules,
-    product: &crate::rules::Techno,
-) -> Option<u32> {
-    find_product_producer_free(battle, meta, mission, owner, rules, product, &[])
-}
-
-/// Like [`find_product_producer`], skipping producers already holding an exit job.
+/// Same-house factory whose `Factory=` class matches the product's required class,
+/// except producers that already hold an exit job.
 fn find_product_producer_free(
     battle: &Battle,
     meta: &HashMap<u32, UnitMeta>,
@@ -510,7 +479,7 @@ fn find_product_producer_free(
         if unit.hp <= 0 || unit.kind != KIND_BUILDING {
             continue;
         }
-        if busy.iter().any(|&id| id == unit.id) {
+        if busy.contains(&unit.id) {
             continue;
         }
         if !mission.owns(unit.id, owner) {
@@ -570,7 +539,7 @@ mod tests {
     use rera21_sim::battle::{KIND_BASE, Unit, default_hp};
 
     use super::super::{Battle, Rules, UnitMeta};
-    use super::{find_product_producer, find_product_producer_free};
+    use super::find_product_producer_free;
     use crate::mission::{Mission, Sections};
 
     fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
@@ -700,9 +669,10 @@ mod tests {
         );
         let e1 = rules.get("E1").expect("E1");
         // Soviets must use NAHAND (id 2), never Greece GAPILE (id 1).
-        let got = find_product_producer(&battle, &meta, &mission, "Soviets", &rules, e1);
+        let got = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[]);
         assert_eq!(got, Some(2));
-        let allied = find_product_producer(&battle, &meta, &mission, "Greece", &rules, e1);
+        let allied =
+            find_product_producer_free(&battle, &meta, &mission, "Greece", &rules, e1, &[]);
         assert_eq!(allied, Some(1));
         assert_ne!(got, allied);
     }
@@ -775,7 +745,8 @@ mod tests {
             },
         );
         let e1 = rules.get("E1").expect("E1");
-        let first = find_product_producer(&battle, &meta, &mission, "Soviets", &rules, e1);
+        let first =
+            find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[]);
         assert_eq!(first, Some(2));
         let second =
             find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2]);

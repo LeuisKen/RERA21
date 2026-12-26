@@ -1,6 +1,6 @@
 //! Directional burning infantry art consists of eight run banks and a
 //! one-shot collapse. Plan the route once, independent of paint frequency.
-use super::{Canvas, Clip, CombatVisual, Drawn, FrameLight, Ini, Rc, Terrain, flag_yes, paint_at};
+use super::{Canvas, Clip, CombatVisual, Drawn, Ini, Rc, Terrain, View, flag_yes, paint_at};
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER};
 
 const CELL: i32 = 256;
@@ -159,11 +159,11 @@ impl Runner {
         &self,
         canvas: &mut Canvas,
         drawn: &mut Option<Vec<Drawn>>,
-        land: &Terrain,
-        cam: (i32, i32),
-        now: u32,
-        light: FrameLight<'_>,
+        view: &View<'_>,
     ) -> bool {
+        let View {
+            land, tick: now, ..
+        } = *view;
         if !self.alive(now) {
             return false;
         }
@@ -181,16 +181,10 @@ impl Runner {
         } else {
             i32::from(level) * 104 + land.rise(cx, cy, x - cx * CELL, y - cy * CELL)
         };
-        let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
-        paint_at(
-            canvas,
-            drawn,
-            &self.clip,
-            self.id,
-            frame,
-            (556 + wx - cam.0, 480 + wy - cam.1),
-            Some((light, (cx, cy, level))),
-        );
+        let world = crate::motion::project_leptons(x.into(), y.into(), z.into());
+        let at = view.on_canvas(world);
+        let lit = Some((view, (cx, cy, level)));
+        paint_at(canvas, drawn, &self.clip, self.id, frame, at, lit);
         true
     }
 }

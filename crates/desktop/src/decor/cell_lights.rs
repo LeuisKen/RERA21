@@ -68,17 +68,14 @@ impl Decor {
     }
 
     pub(crate) fn prepare_lights(&mut self, land: &Terrain, state: &BattleResponse) {
-        if self.lamp_recipes.is_empty()
-            && self.alpha_recipes.is_empty()
-            && self.lamps.items.is_empty()
-        {
+        if self.lamp_recipes.is_empty() && self.alpha_recipes.is_empty() && self.lamps.is_empty() {
             return;
         }
         let BattleResponse::State { units, .. } = state else {
             return;
         };
         let key = live_building_key(units);
-        let live = self.live_lamps.get_mut();
+        let live = &mut self.live_lamps;
         if live.key == Some(key) {
             return;
         }
@@ -119,7 +116,7 @@ impl Decor {
             .saturating_add(land.map.height)
             .min(i32::MAX as usize) as i64;
         self.cell_lights.cells.clear();
-        for lamp in self.lamps.items.iter().chain(&live.items) {
+        for lamp in self.lamps.iter().chain(&live.items) {
             self.cell_lights.add_lamp(lamp, limit);
         }
         self.cell_lights.revision = self.cell_lights.revision.wrapping_add(1).max(1);
@@ -128,12 +125,11 @@ impl Decor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::lighting::Lamps;
+    use super::super::lighting::LampRecipe;
     use super::*;
 
     #[test]
     fn contributions_use_cell_distance_and_keep_signed_intensity_separate_from_tint() {
-        let mut lamps = Lamps::default();
         let fields = HashMap::from([
             ("LightVisibility".into(), "512".into()),
             ("LightIntensity".into(), "-0.15".into()),
@@ -141,7 +137,7 @@ mod tests {
             ("LightGreenTint".into(), "0,01".into()),
             ("LightBlueTint".into(), "70%".into()),
         ]);
-        let recipe = lamps.recipe_from_rules(&fields, (1, 1)).unwrap();
+        let recipe = LampRecipe::from_rules(&fields, (1, 1)).unwrap();
         let mut grid = CellLights::default();
         grid.add_lamp(&recipe.to_lamp(7., 7.), 20);
         assert_eq!(
@@ -165,12 +161,11 @@ mod tests {
 
     #[test]
     fn fractional_centers_are_symmetric_and_unbounded_input_is_clipped_by_map() {
-        let mut lamps = Lamps::default();
         let fields = HashMap::from([
             ("LightVisibility".into(), "2147483647".into()),
             ("LightIntensity".into(), "0.2".into()),
         ]);
-        let recipe = lamps.recipe_from_rules(&fields, (2, 2)).unwrap();
+        let recipe = LampRecipe::from_rules(&fields, (2, 2)).unwrap();
         let mut grid = CellLights::default();
         let (x, y) = recipe.center(1, 1);
         grid.add_lamp(&recipe.to_lamp(x, y), 3);

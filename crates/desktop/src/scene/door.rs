@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 
 use rera21_match::battle::{BattleSession, UnitDto};
 
-use crate::art::{Art, Playback};
+use crate::art::{Art, DoorPose, Playback};
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::motion::Pose;
 
 use super::{
-    KIND_BASE, KIND_VEHICLE, is_synthetic, note_missing, unit_by_id, unit_hp_max, unit_in_view,
-    unit_turret_yaw, unit_type_id_ref,
+    KIND_BASE, KIND_VEHICLE, View, is_synthetic, note_missing, unit_by_id, unit_hp_max,
+    unit_in_view, unit_turret_yaw, unit_type_id_ref,
 };
 
 /// Map facing for factory-lane exit along +x (east).
@@ -128,12 +128,17 @@ pub(super) fn plan_factory_door(
         return;
     };
     let damaged = art.building_damaged(ctx.unit.hp, unit_hp_max(ctx.unit));
-    let time = (Playback::of(ctx.tick, ctx.unit.id), elapsed);
+    let clock = Playback::of(ctx.tick, ctx.unit.id);
+    let door = DoorPose {
+        elapsed,
+        damaged,
+        roof,
+    };
     let owner = art.unit_owner(Some(ctx.session), ctx.unit);
     // Short-lived probe — borrow ends before maps are updated.
     // Either layer missing → Art returns None for both; fall back to body sprite.
     if art
-        .factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
+        .factory_door(lib, ctx.type_id, owner, clock, door, false)
         .is_none()
     {
         return;
@@ -174,16 +179,13 @@ pub(super) fn record_door_plan(
 
 /// Borrowed inputs for one factory door sandwich blit.
 pub(super) struct DoorBlit<'a> {
-    pub light: crate::lighting::FrameLight<'a>,
-    pub land: &'a crate::terrain::Terrain,
+    pub view: &'a View<'a>,
     pub units: &'a [UnitDto],
     pub poses: &'a [Pose],
-    pub session: Option<&'a BattleSession>,
     pub factory: &'a UnitDto,
     pub factory_pose: &'a Pose,
     pub type_id: &'a str,
     pub plan: DoorPlan,
-    pub tick: u32,
 }
 
 /// Blit UnderDoor → optional product (east facing) → Deploying+Active at the factory foot.
@@ -196,20 +198,28 @@ pub(super) fn blit_factory_door_sandwich(
     walls: &mut crate::canvas::depth::Walls,
     ctx: DoorBlit<'_>,
 ) -> bool {
-    let light = ctx.light;
+    let View {
+        land,
+        session,
+        tick,
+        light,
+        ..
+    } = *ctx.view;
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
-    let time = (Playback::of(ctx.tick, ctx.factory.id), ctx.plan.elapsed);
-    let owner = art.unit_owner(ctx.session, ctx.factory);
-    let roof = ctx
-        .session
-        .is_some_and(|s| s.factory_roof_open(ctx.factory.id));
+    let clock = Playback::of(tick, ctx.factory.id);
+    let owner = art.unit_owner(session, ctx.factory);
+    let roof = session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));
+    let door = DoorPose {
+        elapsed: ctx.plan.elapsed,
+        damaged,
+        roof,
+    };
 
-    let Some((under, uox, uoy)) =
-        art.factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
+    let Some((under, uox, uoy)) = art.factory_door(lib, ctx.type_id, owner, clock, door, false)
     else {
         return false;
     };
-    let lift = i32::from(ctx.land.z_at(ctx.factory.x, ctx.factory.y)) * super::HALF_H;
+    let lift = i32::from(land.z_at(ctx.factory.x, ctx.factory.y)) * super::HALF_H;
     // These layers occlude neighbours. Our own product stays between them.
     let at = (ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy);
     walls.begin_structure();
@@ -218,57 +228,45 @@ pub(super) fn blit_factory_door_sandwich(
         under,
         at,
         lift,
-        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8),
+        light.body(land, ctx.factory, ctx.factory_pose.flash_q8),
         255,
     );
     walls.register(under, at, lift);
 
-    if ctx.plan.paint_vehicle {
-        if let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id) {
-            if let Some(vehicle) = unit_by_id(ctx.units, ctx.plan.vehicle_id) {
-                let vtype = unit_type_id_ref(vehicle);
-                if !vtype.is_empty() && !is_synthetic(vtype) {
-                    let sprite = if roof {
-                        // Use the flight controller's live yaw and HVA phase during the lift.
-                        super::unit_sprite(
-                            lib,
-                            art,
-                            vehicle,
-                            vpose,
-                            ctx.poses,
-                            ctx.tick,
-                            ctx.session,
-                            vtype,
-                            None,
-                        )
-                    } else {
-                        art.sprite(
-                            lib,
-                            vtype,
-                            vehicle.kind,
-                            art.unit_owner(ctx.session, vehicle),
-                            FACTORY_EXIT_FACING,
-                            vpose.frame,
-                            unit_turret_yaw(ctx.session, vehicle),
-                        )
-                    };
-                    if let Some((img, ox, oy)) = sprite {
-                        c.blit_gain(
-                            img,
-                            vpose.x + ox,
-                            vpose.y + oy,
-                            light.body(ctx.land, vehicle, vpose.flash_q8),
-                        );
-                    } else {
-                        note_missing(vtype);
-                    }
-                }
+    if ctx.plan.paint_vehicle
+        && let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id)
+        && let Some(vehicle) = unit_by_id(ctx.units, ctx.plan.vehicle_id)
+    {
+        let vtype = unit_type_id_ref(vehicle);
+        if !vtype.is_empty() && !is_synthetic(vtype) {
+            let sprite = if roof {
+                // Use the flight controller's live yaw and HVA phase during the lift.
+                super::unit_sprite(lib, art, ctx.view, ctx.poses, vehicle, vpose, None)
+            } else {
+                art.sprite(
+                    lib,
+                    vtype,
+                    vehicle.kind,
+                    art.unit_owner(session, vehicle),
+                    FACTORY_EXIT_FACING,
+                    vpose.frame,
+                    unit_turret_yaw(session, vehicle),
+                )
+            };
+            if let Some((img, ox, oy)) = sprite {
+                c.blit_gain(
+                    img,
+                    vpose.x + ox,
+                    vpose.y + oy,
+                    light.body(land, vehicle, vpose.flash_q8),
+                );
+            } else {
+                note_missing(vtype);
             }
         }
     }
 
-    let Some((front, fox, foy)) =
-        art.factory_door(lib, ctx.type_id, owner, damaged, time, true, roof)
+    let Some((front, fox, foy)) = art.factory_door(lib, ctx.type_id, owner, clock, door, true)
     else {
         // Under already painted; contract says both-or-neither after probe, but if
         // front vanishes mid-frame leave under and treat as handled (no double body).
@@ -280,7 +278,7 @@ pub(super) fn blit_factory_door_sandwich(
         front,
         at,
         lift,
-        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8),
+        light.body(land, ctx.factory, ctx.factory_pose.flash_q8),
         255,
     );
     walls.register(front, at, lift);

@@ -2,8 +2,9 @@
 
 use rera21_sim::battle::{Battle, PowerPhase};
 
+use super::entry_value;
 use super::powers::{PowerGlobals, Powers};
-use crate::rules::Rules;
+use crate::rules::{Rules, parse_bool, parse_i32_floor};
 
 const DEFAULT_DEFERMENT: u32 = 50;
 const DEFAULT_DURATION: u32 = 300;
@@ -38,26 +39,33 @@ pub(super) struct WeatherGlobals {
 }
 
 impl WeatherGlobals {
-    pub(super) fn parse(
-        deferment: Option<u32>,
-        duration: Option<u32>,
-        damage: Option<i32>,
-        hit_delay: Option<u32>,
-        scatter_delay: Option<u32>,
-        cell_spread: Option<i32>,
-        separation: Option<i32>,
-        warhead: &str,
-    ) -> Self {
+    /// Read the storm keys of `[General]`.
+    pub(super) fn read(general: &[(String, String)]) -> Self {
+        let number = |key| entry_value(general, key).and_then(parse_i32_floor);
+        let ticks = |key| number(key).and_then(|v| u32::try_from(v).ok());
         Self {
-            deferment: deferment.unwrap_or(DEFAULT_DEFERMENT),
-            print_text: true,
-            duration: duration.unwrap_or(DEFAULT_DURATION).max(1),
-            damage: damage.unwrap_or(DEFAULT_DAMAGE).max(0),
-            hit_delay: hit_delay.unwrap_or(DEFAULT_HIT_DELAY).max(1),
-            scatter_delay: scatter_delay.unwrap_or(DEFAULT_SCATTER_DELAY).max(1),
-            cell_spread: cell_spread.unwrap_or(DEFAULT_CELL_SPREAD).max(0),
-            separation: separation.unwrap_or(DEFAULT_SEPARATION).max(0),
-            warhead: warhead.to_string(),
+            deferment: ticks("LightningDeferment").unwrap_or(DEFAULT_DEFERMENT),
+            print_text: entry_value(general, "LightningPrintText")
+                .is_none_or(|value| parse_bool(value, true)),
+            duration: ticks("LightningStormDuration")
+                .unwrap_or(DEFAULT_DURATION)
+                .max(1),
+            damage: number("LightningDamage").unwrap_or(DEFAULT_DAMAGE).max(0),
+            hit_delay: ticks("LightningHitDelay")
+                .unwrap_or(DEFAULT_HIT_DELAY)
+                .max(1),
+            scatter_delay: ticks("LightningScatterDelay")
+                .unwrap_or(DEFAULT_SCATTER_DELAY)
+                .max(1),
+            cell_spread: number("LightningCellSpread")
+                .unwrap_or(DEFAULT_CELL_SPREAD)
+                .max(0),
+            separation: number("LightningSeparation")
+                .unwrap_or(DEFAULT_SEPARATION)
+                .max(0),
+            warhead: entry_value(general, "LightningWarhead")
+                .unwrap_or("")
+                .to_string(),
             cloud_ticks: Vec::new(),
             strike_ticks: Vec::new(),
             bolt_count: 0,
@@ -269,6 +277,14 @@ mod tests {
     use rera21_sim::battle::Battle;
     use std::collections::BTreeMap;
 
+    fn storm(general: &[(&str, &str)]) -> WeatherGlobals {
+        let entries: Vec<_> = general
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        WeatherGlobals::read(&entries)
+    }
+
     #[test]
     fn strike_is_consumed_once_before_object_visits_and_dispatches_sound_with_the_bolt() {
         use rera21_sim::battle::CombatVisualKind;
@@ -372,16 +388,15 @@ mod tests {
 
     #[test]
     fn lighting_waits_for_manifest_not_deferment() {
-        let g = WeatherGlobals::parse(
-            Some(3),
-            Some(5),
-            Some(10),
-            Some(2),
-            Some(4),
-            Some(2),
-            Some(1),
-            "",
-        );
+        let g = storm(&[
+            ("LightningDeferment", "3"),
+            ("LightningStormDuration", "5"),
+            ("LightningDamage", "10"),
+            ("LightningHitDelay", "2"),
+            ("LightningScatterDelay", "4"),
+            ("LightningCellSpread", "2"),
+            ("LightningSeparation", "1"),
+        ]);
         let mut fx = LightningEffect::new(0, 2, 2, &g);
         assert!(!fx.visible(), "approaching must not tint the sky");
         let blocked = vec![false; 16];
@@ -422,16 +437,15 @@ mod tests {
     #[test]
     fn last_cloud_expires_and_restores_sky_same_tick() {
         // One short cloud, no follow-up bolts: end_left drains on the spawn tick.
-        let mut g = WeatherGlobals::parse(
-            Some(0),
-            Some(1),
-            Some(10),
-            Some(99),
-            Some(99),
-            Some(0),
-            Some(1),
-            "",
-        );
+        let mut g = storm(&[
+            ("LightningDeferment", "0"),
+            ("LightningStormDuration", "1"),
+            ("LightningDamage", "10"),
+            ("LightningHitDelay", "99"),
+            ("LightningScatterDelay", "99"),
+            ("LightningCellSpread", "0"),
+            ("LightningSeparation", "1"),
+        ]);
         g.cloud_ticks = vec![4];
         let mut fx = LightningEffect::new(0, 2, 2, &g);
         let blocked = vec![false; 16];

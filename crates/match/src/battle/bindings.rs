@@ -16,13 +16,13 @@
 use std::collections::HashMap;
 
 use rera21_sim::battle::{
-    Battle, CrateGrant, GasParticleView, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY,
-    MOBILITY_WATER, PowerupKind, WarheadEffects,
+    Battle, CrateGrant, GasParticleView, KIND_BASE, PowerupKind, SensorBind, StatusBind,
+    WarheadEffects,
 };
 use rera21_sim::map::terrain::Grid as TerrainGrid;
 
 use super::abilities::SessionAbilities;
-use super::field::{FieldHost, FieldSink};
+use super::field::{FieldHost, FieldSink, MapPieces};
 use super::vision::VisionBank;
 use super::{Rules, Techno, UnitMeta};
 use crate::rules::{AbilityProfile, WarheadProfile};
@@ -51,6 +51,15 @@ pub struct BindContext {
     pub grid_powered: bool,
 }
 
+/// The imported ground of a map: land type and height of every cell, row by row.
+#[derive(Clone, Copy)]
+pub struct MapSurface<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub terrain: &'a [u8],
+    pub levels: &'a [u8],
+}
+
 /// Session binder: abilities + field hosts and reusable scratch.
 #[derive(Default)]
 pub struct SessionBindings {
@@ -60,7 +69,7 @@ pub struct SessionBindings {
     vision_bank: Option<VisionBank>,
     open: FieldOpen,
     ctx: BindContext,
-    /// True after a successful [`Self::open`].
+    /// True after a successful [`Self::open_with_context`].
     live: bool,
     /// Building id → (wall, insignificant); stamped at bind (no per-tick rules string lookup).
     building_marks: HashMap<u32, (bool, bool)>,
@@ -73,23 +82,6 @@ pub struct SessionBindings {
 }
 
 impl SessionBindings {
-    /// Open abilities + field for a prepared battle (start / restart).
-    ///
-    /// Order: ability globals + roster binds → field rules → unit rad flags.
-    /// Overlays / smudges / bridges are optional and applied via [`Self::seed_field`].
-    pub fn open(
-        &mut self,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &HashMap<u32, UnitMeta>,
-        open: FieldOpen,
-    ) {
-        let ctx = BindContext::default();
-        let abilities =
-            SessionAbilities::from_rules(rules, battle, ctx.faction, None, ctx.grid_powered);
-        self.open_with_context(battle, rules, meta, open, ctx, abilities);
-    }
-
     /// Open with faction / country / vision-bank / power-grid context.
     pub fn open_with_context(
         &mut self,
@@ -157,49 +149,36 @@ impl SessionBindings {
 
     /// Bind imported theater surface into the sim terrain grid (opening path).
     ///
-    /// `terrain` / `levels` are row-major `width × height`. Builds a fresh
-    /// [`TerrainGrid`] and calls [`Battle::bind_terrain`]. Bridge / wall decks
+    /// Builds a fresh [`TerrainGrid`] and calls [`Battle::bind_terrain`]. Bridge / wall decks
     /// are applied afterward via [`Self::seed_field`].
-    pub fn bind_terrain(
-        &self,
-        battle: &mut Battle,
-        width: u16,
-        height: u16,
-        terrain: &[u8],
-        levels: &[u8],
-    ) -> bool {
+    pub fn bind_terrain(&self, battle: &mut Battle, surface: MapSurface<'_>) -> bool {
         if !self.live {
             return false;
         }
+        let MapSurface {
+            width,
+            height,
+            terrain,
+            levels,
+        } = surface;
         let Some(grid) = TerrainGrid::from_surface(width, height, terrain, levels) else {
             return false;
         };
         battle.bind_terrain(grid)
     }
 
-    /// Authored map overlays / smudges / bridges after [`Self::open`].
+    /// Authored map overlays / smudges / bridges after [`Self::open_with_context`].
     ///
-    /// When `terrain` + `levels` match the battle cell count and no grid is
-    /// bound yet, binds the imported surface first so bridge / wall overlays
-    /// can stamp decks onto real land. Otherwise only seeds field pieces.
-    pub fn seed_field(
-        &self,
-        battle: &mut Battle,
-        width: u16,
-        height: u16,
-        terrain: &[u8],
-        levels: &[u8],
-        overlays: &[(i32, i32, u16, u8)],
-        smudges: &[(i32, i32, u16, u8, u8, bool, bool)],
-        bridges: &[(i32, i32, u16, u16)],
-    ) {
+    /// Without a terrain grid, the surface is bound first, so that bridges and
+    /// walls find real land below them.
+    pub fn seed_field(&self, battle: &mut Battle, surface: MapSurface<'_>, pieces: MapPieces<'_>) {
         if !self.live {
             return;
         }
         if battle.terrain_grid().is_none() {
-            let _ = self.bind_terrain(battle, width, height, terrain, levels);
+            let _ = self.bind_terrain(battle, surface);
         }
-        self.field.seed_map(battle, overlays, smudges, bridges);
+        self.field.seed_map(battle, pieces);
     }
 
     /// Bind one living unit after spawn / reinforce / capture.
@@ -259,14 +238,6 @@ impl SessionBindings {
             self.building_marks.remove(&id);
         }
         self.abilities.bind_unit(battle, meta, rules, id, side)
-    }
-
-    /// Cached (wall, insignificant) for a building id; `(false, false)` when unknown.
-    pub fn building_mark(&self, id: u32) -> (bool, bool) {
-        self.building_marks
-            .get(&id)
-            .copied()
-            .unwrap_or((false, false))
     }
 
     /// Return cached building marks, stamping once from rules when missing.
@@ -357,39 +328,9 @@ impl SessionBindings {
             .settle_after_sim(battle, meta, rules, grid_powered);
     }
 
-    /// Legacy alias for [`Self::settle_after_sim`] (no second field/ability tick).
-    pub fn tick(
-        &mut self,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &HashMap<u32, UnitMeta>,
-        sink: &mut FieldSink<'_>,
-    ) {
-        self.settle_after_sim(battle, rules, meta, sink, self.ctx.grid_powered);
-    }
-
-    /// Same as [`Self::settle_after_sim`].
-    pub fn tick_with_power(
-        &mut self,
-        battle: &mut Battle,
-        rules: Option<&Rules>,
-        meta: &HashMap<u32, UnitMeta>,
-        sink: &mut FieldSink<'_>,
-        grid_powered: bool,
-    ) {
-        self.settle_after_sim(battle, rules, meta, sink, grid_powered);
-    }
-
-    /// Drain ICBM crate sides queued during the last settle (plus any leftover
-    /// FieldHost buffer from older paths).
+    /// Drain ICBM crate sides queued during the last settle.
     pub fn drain_icbm_gifts(&mut self) -> Vec<u8> {
-        let mut out = core::mem::take(&mut self.icbm_pending);
-        for side in self.field.drain_icbm_gifts() {
-            if !out.contains(&side) {
-                out.push(side);
-            }
-        }
-        out
+        core::mem::take(&mut self.icbm_pending)
     }
 
     fn drain_field_side_effects(&mut self, battle: &mut Battle, sink: &mut FieldSink<'_>) {
@@ -405,30 +346,12 @@ impl SessionBindings {
         self.gas_scratch.clear();
     }
 
-    /// Forward CreateCrate mission / trigger.
-    pub fn on_create_crate(&self, battle: &mut Battle, crate_type: u32, x: i32, y: i32) -> bool {
-        self.field.on_create_crate(battle, crate_type, x, y)
-    }
-
-    /// Forward ClearAllSmudges.
-    pub fn on_clear_smudges(&self, battle: &mut Battle) {
-        self.field.on_clear_smudges(battle);
-    }
-
     pub fn abilities(&self) -> &SessionAbilities {
         &self.abilities
     }
 
     pub fn abilities_mut(&mut self) -> &mut SessionAbilities {
         &mut self.abilities
-    }
-
-    pub fn field(&self) -> &FieldHost {
-        &self.field
-    }
-
-    pub fn field_mut(&mut self) -> &mut FieldHost {
-        &mut self.field
     }
 
     pub fn vision_bank(&self) -> Option<&VisionBank> {
@@ -462,18 +385,8 @@ impl SessionBindings {
             .is_some_and(|bank| bank.sync_shared(viewer, peers))
     }
 
-    pub fn player_faction(&self) -> u8 {
-        self.ctx.faction
-    }
-
     pub fn is_live(&self) -> bool {
         self.live
-    }
-
-    /// Drop hosts on session clear / failed restart keep-prior path is external.
-    pub fn clear(&mut self) {
-        self.abilities.clear();
-        *self = Self::default();
     }
 }
 
@@ -562,15 +475,15 @@ pub fn bind_warheads(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u3
         );
         battle.configure_area_deploy(id, profile.area_deploy);
     }
-    if let Some(weapon) = techno.primary.as_ref() {
-        if let Some(profile) = rules.warhead(&weapon.warhead) {
-            let _ = battle.configure_warhead(id, 0, warhead_effects(profile));
-        }
+    if let Some(weapon) = techno.primary.as_ref()
+        && let Some(profile) = rules.warhead(&weapon.warhead)
+    {
+        let _ = battle.configure_warhead(id, 0, warhead_effects(profile));
     }
-    if let Some(weapon) = techno.secondary.as_ref() {
-        if let Some(profile) = rules.warhead(&weapon.warhead) {
-            let _ = battle.configure_warhead(id, 1, warhead_effects(profile));
-        }
+    if let Some(weapon) = techno.secondary.as_ref()
+        && let Some(profile) = rules.warhead(&weapon.warhead)
+    {
+        let _ = battle.configure_warhead(id, 1, warhead_effects(profile));
     }
 }
 
@@ -588,13 +501,15 @@ pub fn bind_sensors(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32
     };
     let _ = battle.configure_sensors(
         id,
-        sensors,
-        sensor_range,
-        profile.detect_disguise,
-        profile.detect_disguise_range,
-        techno.special.powered,
-        fw,
-        fh,
+        SensorBind {
+            sensors,
+            sensor_range,
+            detect_disguise: profile.detect_disguise,
+            detect_disguise_range: profile.detect_disguise_range,
+            needs_power: techno.special.powered,
+            footprint_w: fw,
+            footprint_h: fh,
+        },
     );
     if kind == KIND_BASE {
         let _ = battle.configure_spy_sat(id, profile.spy_sat);
@@ -618,14 +533,16 @@ pub fn bind_status(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32)
         .unwrap_or_else(AbilityProfile::default);
     let _ = battle.configure_status(
         id,
-        techno.size,
-        profile.parasiteable,
-        profile.drainable,
-        profile.warpable,
-        profile.bombable,
-        profile.organic,
-        profile.immune || techno.special.immune,
-        profile.immune_to_poison,
+        StatusBind {
+            size: techno.size,
+            parasiteable: profile.parasiteable,
+            drainable: profile.drainable,
+            warpable: profile.warpable,
+            bombable: profile.bombable,
+            organic: profile.organic,
+            immune_psionics: profile.immune || techno.special.immune,
+            immune_poison: profile.immune_to_poison,
+        },
     );
     battle.configure_bomb_sight(id, profile.bomb_sight);
     battle.configure_drain_target(id, techno.refinery, techno.power > 0);
@@ -658,14 +575,6 @@ pub fn growth_flags(rules: Option<&Rules>, campaign: bool) -> (bool, bool) {
     (tib, false)
 }
 
-/// Mineral growth pulse interval for harvest / field (Riparius.Growth / GrowthRate / 300).
-pub fn mineral_growth_interval(rules: Option<&Rules>) -> u32 {
-    rules
-        .map(Rules::mineral_growth_interval)
-        .unwrap_or(300)
-        .max(1)
-}
-
 /// CratesAppear: campaign maps author crates via triggers; skirmish uses MpDialog
 /// when present, otherwise defaults on.
 pub fn crates_appear(rules: Option<&Rules>, campaign: bool) -> bool {
@@ -676,31 +585,12 @@ pub fn crates_appear(rules: Option<&Rules>, campaign: bool) -> bool {
 }
 
 fn footprint_for(techno: &Techno, kind: u8) -> (i32, i32) {
-    if kind == KIND_BASE {
-        if let Some((w, h)) = techno.foundation {
-            return (w.max(1), h.max(1));
-        }
+    if kind == KIND_BASE
+        && let Some((w, h)) = techno.foundation
+    {
+        return (w.max(1), h.max(1));
     }
     (1, 1)
-}
-
-/// Locomotor hint from mobility + scale.
-pub fn loco_kind_for(techno: &Techno, kind: u8, mobility: u8) -> u8 {
-    if mobility == MOBILITY_FLY {
-        return 5; // Winged
-    }
-    if let Some(class) = techno.locomotor {
-        return class as u8;
-    }
-    if mobility == MOBILITY_WATER {
-        return 1;
-    }
-    match kind {
-        KIND_INFANTRY => 0,
-        KIND_TANK => 1,
-        KIND_BASE => 0,
-        _ => 0,
-    }
 }
 
 #[cfg(test)]
@@ -747,10 +637,5 @@ mod tests {
     fn growth_flags_default_tiberium_only() {
         assert_eq!(growth_flags(None, false), (true, false));
         assert_eq!(growth_flags(None, true), (true, false));
-    }
-
-    #[test]
-    fn mineral_growth_interval_defaults_to_classic_pulse() {
-        assert_eq!(mineral_growth_interval(None), 300);
     }
 }

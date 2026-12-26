@@ -75,6 +75,18 @@ pub fn stream(
     Ok((count, hash.finalize()))
 }
 
+/// Only the owner may read the directory.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
 /// Create a new directory or leave the destination untouched on failure.
 /// Returns CRCs in profile order for subsequent verification of managed copies.
 pub fn install(
@@ -90,13 +102,7 @@ pub fn install(
     {
         return Err("Invalid profile file list".into());
     }
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dest)?;
+    create_private_dir(dest)?;
     let result = (|| -> Result<_> {
         let mut remaining = LIMIT;
         let mut hashes = vec![0; names.len()];

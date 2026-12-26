@@ -165,7 +165,7 @@ impl Capture {
         while todo > 0 {
             let n = todo.min(block.len());
             self.mixer.mix(&mut block[..n]);
-            for (p, pair) in bytes.chunks_exact_mut(4).zip(&block[..n]) {
+            for (p, pair) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&block[..n]) {
                 p[..2].copy_from_slice(&((pair[0] * 32767.) as i16).to_le_bytes());
                 p[2..].copy_from_slice(&((pair[1] * 32767.) as i16).to_le_bytes());
             }
@@ -229,10 +229,10 @@ impl Output {
             .spawn(move || pump(mixer, rx, sink))
             .map_err(|e| eprintln!("Audio worker: {e}"))
             .ok();
-        if let Some(d) = &device {
-            if let Err(e) = d.stream.play() {
-                eprintln!("Audio output: {e}");
-            }
+        if let Some(d) = &device
+            && let Err(e) = d.stream.play()
+        {
+            eprintln!("Audio output: {e}");
         }
         Self {
             effects: EffectClock::default(),

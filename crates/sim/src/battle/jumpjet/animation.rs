@@ -16,6 +16,114 @@ pub(in crate::battle) enum FlightAction {
     },
 }
 
+impl FlightAction {
+    pub(super) fn fire_stage(self, tick: u32) -> Option<u16> {
+        match self {
+            Self::Firing { started, until } if tick < until => {
+                Some(tick.saturating_sub(started) as u16)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Battle {
+    /// The rendered sequence includes recovery after release. This cannot
+    /// delay rearming or extend the combat windup.
+    pub fn infantry_fire_frame(&self, id: u32) -> Option<u16> {
+        self.infantry_fire_pose(id).map(|(stage, _, _)| stage)
+    }
+
+    /// Current firing action as (stage, weapon slot, prone). The flight
+    /// action has a single strip independent of the weapon's ground art.
+    pub fn infantry_fire_pose(&self, id: u32) -> Option<(u16, u8, bool)> {
+        let i = self.index_of(id)?;
+        let a = &self.agents[i];
+        if a.motion.jet == 0 {
+            return self.infantry_windup_at(i);
+        }
+        if self.units[i].hp <= 0 {
+            return None;
+        }
+        if let Some(frame) = a.motion.flight_action.fire_stage(self.tick) {
+            return Some((frame, 0, false));
+        }
+        if a.scan.fire_at == self.tick && a.motion.air_height > 0 && self.jet_profile(i).speed == 0
+        {
+            return None;
+        }
+        self.infantry_windup_at(i)
+    }
+
+    /// The first hovering cel is already visible on accepting a destination
+    /// on the ground. Its timer starts with the first vertical step.
+    pub fn flight_infantry_pose(&self, id: u32) -> Option<(bool, u32)> {
+        let i = self.index_of(id)?;
+        let m = &self.agents[i].motion;
+        if m.jet == 0 || self.units[i].kind != KIND_INFANTRY {
+            return None;
+        }
+        Some(match m.flight_action {
+            FlightAction::Hover(start) => {
+                (false, self.tick.saturating_sub(start) / HOVER_FRAME_TICKS)
+            }
+            FlightAction::Fly(start) => (true, self.tick.saturating_sub(start)),
+            FlightAction::Firing { .. } => (false, 0),
+            FlightAction::Ground
+                if m.air_height != 0
+                    || m.jet_leg.turn.is_some()
+                    || m.guard_station.is_some_and(|s| !s.pending) =>
+            {
+                (false, 0)
+            }
+            FlightAction::Ground => return None,
+        })
+    }
+
+    pub(super) fn advance_infantry_action(&mut self, i: usize, profile: JumpjetProfile) {
+        let m = &mut self.agents[i].motion;
+        if m.air_height == 0 {
+            m.flight_action = FlightAction::Ground;
+            return;
+        }
+        if m.flight_action.fire_stage(self.tick).is_some() {
+            return;
+        }
+        let leg = &m.jet_leg;
+        let flying = m.air_height >= profile.height
+            && u32::from(leg.velocity) * 5 > u32::from(leg.cruise) * 4;
+        match (m.flight_action, flying) {
+            (FlightAction::Hover(start), false) => {
+                // At rest the counter outlives the strip. Only drawing wraps
+                // the cel. Renewing motion restarts an expired action once.
+                if profile.hover_frames != 0
+                    && leg.infantry_in_motion()
+                    && self.tick.saturating_sub(start)
+                        >= u32::from(profile.hover_frames) * HOVER_FRAME_TICKS
+                {
+                    m.flight_action = FlightAction::Hover(self.tick);
+                }
+            }
+            (FlightAction::Fly(_), true) => {}
+            (_, true) => m.flight_action = FlightAction::Fly(self.tick),
+            (_, false) => m.flight_action = FlightAction::Hover(self.tick),
+        }
+    }
+
+    pub(super) fn release_infantry_action(&mut self, i: usize) {
+        let profile = self.jet_profile(i);
+        let tail = profile.fire_frames.saturating_sub(profile.ground_fire_up);
+        self.agents[i].motion.flight_action = if profile.speed == 0 || tail == 0 {
+            FlightAction::Hover(self.tick)
+        } else {
+            FlightAction::Firing {
+                started: self.tick.saturating_sub(u32::from(profile.ground_fire_up)),
+                until: self.tick.saturating_add(u32::from(tail)),
+            }
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,113 +256,5 @@ mod tests {
             }
             assert_eq!(b.flight_infantry_pose(1), Some((false, expected)));
         }
-    }
-}
-
-impl FlightAction {
-    pub(super) fn fire_stage(self, tick: u32) -> Option<u16> {
-        match self {
-            Self::Firing { started, until } if tick < until => {
-                Some(tick.saturating_sub(started) as u16)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Battle {
-    /// The rendered sequence includes recovery after release. This cannot
-    /// delay rearming or extend the combat windup.
-    pub fn infantry_fire_frame(&self, id: u32) -> Option<u16> {
-        self.infantry_fire_pose(id).map(|(stage, _, _)| stage)
-    }
-
-    /// Current firing action as (stage, weapon slot, prone). The flight
-    /// action has a single strip independent of the weapon's ground art.
-    pub fn infantry_fire_pose(&self, id: u32) -> Option<(u16, u8, bool)> {
-        let i = self.index_of(id)?;
-        let a = &self.agents[i];
-        if a.motion.jet == 0 {
-            return self.infantry_windup_at(i);
-        }
-        if self.units[i].hp <= 0 {
-            return None;
-        }
-        if let Some(frame) = a.motion.flight_action.fire_stage(self.tick) {
-            return Some((frame, 0, false));
-        }
-        if a.scan.fire_at == self.tick && a.motion.air_height > 0 && self.jet_profile(i).speed == 0
-        {
-            return None;
-        }
-        self.infantry_windup_at(i)
-    }
-
-    /// The first hovering cel is already visible on accepting a destination
-    /// on the ground. Its timer starts with the first vertical step.
-    pub fn flight_infantry_pose(&self, id: u32) -> Option<(bool, u32)> {
-        let i = self.index_of(id)?;
-        let m = &self.agents[i].motion;
-        if m.jet == 0 || self.units[i].kind != KIND_INFANTRY {
-            return None;
-        }
-        Some(match m.flight_action {
-            FlightAction::Hover(start) => {
-                (false, self.tick.saturating_sub(start) / HOVER_FRAME_TICKS)
-            }
-            FlightAction::Fly(start) => (true, self.tick.saturating_sub(start)),
-            FlightAction::Firing { .. } => (false, 0),
-            FlightAction::Ground
-                if m.air_height != 0
-                    || m.jet_leg.turn.is_some()
-                    || m.guard_station.is_some_and(|s| !s.pending) =>
-            {
-                (false, 0)
-            }
-            FlightAction::Ground => return None,
-        })
-    }
-
-    pub(super) fn advance_infantry_action(&mut self, i: usize, profile: JumpjetProfile) {
-        let m = &mut self.agents[i].motion;
-        if m.air_height == 0 {
-            m.flight_action = FlightAction::Ground;
-            return;
-        }
-        if m.flight_action.fire_stage(self.tick).is_some() {
-            return;
-        }
-        let leg = &m.jet_leg;
-        let flying = m.air_height >= profile.height
-            && u32::from(leg.velocity) * 5 > u32::from(leg.cruise) * 4;
-        match (m.flight_action, flying) {
-            (FlightAction::Hover(start), false) => {
-                // At rest the counter outlives the strip. Only drawing wraps
-                // the cel. Renewing motion restarts an expired action once.
-                if profile.hover_frames != 0
-                    && leg.infantry_in_motion()
-                    && self.tick.saturating_sub(start)
-                        >= u32::from(profile.hover_frames) * HOVER_FRAME_TICKS
-                {
-                    m.flight_action = FlightAction::Hover(self.tick);
-                }
-            }
-            (FlightAction::Fly(_), true) => {}
-            (_, true) => m.flight_action = FlightAction::Fly(self.tick),
-            (_, false) => m.flight_action = FlightAction::Hover(self.tick),
-        }
-    }
-
-    pub(super) fn release_infantry_action(&mut self, i: usize) {
-        let profile = self.jet_profile(i);
-        let tail = profile.fire_frames.saturating_sub(profile.ground_fire_up);
-        self.agents[i].motion.flight_action = if profile.speed == 0 || tail == 0 {
-            FlightAction::Hover(self.tick)
-        } else {
-            FlightAction::Firing {
-                started: self.tick.saturating_sub(u32::from(profile.ground_fire_up)),
-                until: self.tick.saturating_add(u32::from(tail)),
-            }
-        };
     }
 }

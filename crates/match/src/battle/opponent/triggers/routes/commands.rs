@@ -8,15 +8,16 @@ use rera21_sim::battle::{
     TeamDestination,
 };
 
-pub(super) struct Context<'a> {
-    pub(super) b: &'a mut Battle,
-    pub(super) rules: &'a Rules,
-    pub(super) programs: &'a Programs,
-    pub(super) meta: &'a mut HashMap<u32, UnitMeta>,
-    pub(super) powers: &'a mut crate::battle::support::Support,
-    pub(super) side: u8,
-    pub(super) enemy: Option<u8>,
-    pub(super) share: &'a StrategyShare,
+/// What the scripts of one computer house read and change.
+pub(in crate::battle::opponent) struct ScriptContext<'a> {
+    pub(in crate::battle::opponent) b: &'a mut Battle,
+    pub(in crate::battle::opponent) rules: &'a Rules,
+    pub(in crate::battle::opponent) programs: &'a Programs,
+    pub(in crate::battle::opponent) meta: &'a mut HashMap<u32, UnitMeta>,
+    pub(in crate::battle::opponent) powers: &'a mut crate::battle::support::Support,
+    pub(in crate::battle::opponent) side: u8,
+    pub(in crate::battle::opponent) enemy: Option<u8>,
+    pub(in crate::battle::opponent) share: &'a StrategyShare,
 }
 
 fn distance((x, y): (i32, i32), (tx, ty): (i32, i32)) -> i64 {
@@ -25,7 +26,7 @@ fn distance((x, y): (i32, i32), (tx, ty): (i32, i32)) -> i64 {
     dx * dx + dy * dy
 }
 
-impl Context<'_> {
+impl ScriptContext<'_> {
     fn techno(&self, id: u32) -> Option<&Techno> {
         self.meta
             .get(&id)?
@@ -225,7 +226,7 @@ impl Context<'_> {
 impl Route {
     pub(super) fn step(
         &mut self,
-        c: &mut Context<'_>,
+        c: &mut ScriptContext<'_>,
         team: &mut usize,
         ids: &mut Vec<u32>,
     ) -> bool {
@@ -254,7 +255,7 @@ impl Route {
             }
             Phase::Guard(until) if now < until => return true,
             Phase::Mission(mission) => {
-                if now % TICKS_PER_SECOND == 0 {
+                if now.is_multiple_of(TICKS_PER_SECOND) {
                     c.b.ai_team_assign(c.side, ids, mission, c.enemy);
                 }
                 return true;

@@ -700,6 +700,7 @@ fn parse_ratio(raw: Option<&str>, fallback: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use rera21_assets::mix;
     use std::fs::{self, File};
     use std::io::Write;
@@ -1140,7 +1141,7 @@ mod tests {
             let pl = p.layout;
             let image = |s: &Option<Crop>| {
                 let img = &s.as_ref().unwrap().img;
-                assert!(img.pixels.chunks_exact(4).any(|p| p[3] != 0));
+                assert!(as_pixels(&img.pixels).iter().any(|p| p[3] != 0));
                 (img.w, img.h, img.pixels.clone())
             };
             [

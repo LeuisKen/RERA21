@@ -1,9 +1,11 @@
 //! Player-directed mining. The same admission checks serve hover and dispatch.
+use super::super::foundation::Foundation;
 use super::super::{
     BattleResponse, BattleSession, OrderKind, OrderTarget, Request, orders, player_owned,
     unit_by_sorted_id, unit_visible, valid_ids_len,
 };
 use super::{Battle, dock};
+use rera21_sim::orders::{OrderFocus, OrderSpec};
 
 impl BattleSession {
     /// A repaint can read the same cutting pose repeatedly without spending
@@ -68,7 +70,12 @@ impl BattleSession {
             return None;
         }
         let (w, h) = battle.structure_size(target)?;
-        Some(dock::docking_tile(pad.x, pad.y, w, h))
+        Some(dock::docking_tile(Foundation {
+            x: pad.x,
+            y: pad.y,
+            w,
+            h,
+        }))
     }
 
     /// Re-selecting the active cutter on its own deposit cannot start a drive.
@@ -193,36 +200,27 @@ impl BattleSession {
         if miners.is_empty() {
             return self.snapshot_shots(Vec::new(), Vec::new());
         }
-        self.issue_mining_order(&miners, x, y, None)
+        self.issue_mining_order(&miners, OrderKind::Gather, OrderFocus::Cell { x, y })
     }
 
     pub(in crate::battle) fn dock_miners(&mut self, ids: &[u32], target: u32) -> BattleResponse {
         let Some(Request::Dock { ids, .. }) = self.mining_dock_order(ids, target) else {
             return BattleResponse::error("invalid_dock");
         };
-        self.issue_mining_order(&ids, -1, -1, Some(target))
+        self.issue_mining_order(&ids, OrderKind::Dock, OrderFocus::Unit { id: target })
     }
 
     fn issue_mining_order(
         &mut self,
         ids: &[u32],
-        x: i32,
-        y: i32,
-        target: Option<u32>,
+        kind: OrderKind,
+        focus: OrderFocus,
     ) -> BattleResponse {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
-        let (kind, result) = match target {
-            Some(dock) => (
-                OrderKind::Dock,
-                orders::dispatch_dock_rearm(battle, ids, dock, false, self.width, self.height),
-            ),
-            None => (
-                OrderKind::Gather,
-                orders::dispatch_gather(battle, ids, x, y, false, self.width, self.height),
-            ),
-        };
+        let spec = OrderSpec::immediate(kind, focus);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -235,8 +233,7 @@ impl BattleSession {
         // A later Move or Stop in this same game tick must win. Consume the
         // effects now so a stale gather cannot be replayed over that command.
         self.apply_session_order_effects();
-        self.feedback
-            .record_order(kind, tick, ids[0], x, y, target.unwrap_or(0), false);
+        self.feedback.record_order(kind, tick, ids[0], focus, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 }

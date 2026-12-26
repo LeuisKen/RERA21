@@ -24,6 +24,7 @@ pub use facilities::{InfiltrationCue, InfiltrationKind};
 mod factory;
 mod feedback;
 mod field;
+mod foundation;
 pub use field::{GroundCover, SceneryAction};
 mod environment;
 mod radiation_light;
@@ -42,6 +43,7 @@ pub use rera21_sim::combat::debris;
 pub use smudges::{GroundEffect, GroundMarks};
 mod harvest;
 mod home;
+mod live;
 mod map_view;
 pub use map_view::MapView;
 mod opening;
@@ -65,20 +67,21 @@ pub(crate) use deploy::ScriptDeploy;
 use base64::Engine;
 use factory::Factory;
 use harvest::Harvest;
+use live::{LiveBattle, MissionHouses, NewUnit};
 use rera21_profiles::classic;
 use rera21_sim::battle::{
     Battle, CampaignEvent, KIND_BASE, MOBILITY_FLY, MOBILITY_WATER, SIDE_PLAYER, Shot, SpinProfile,
     SpinStage, Unit, UnitSpec, WeaponSpec, default_hp,
 };
-use rera21_sim::orders::OrderKind;
 use rera21_sim::orders::admission::{Limits, QueueUpdate};
+use rera21_sim::orders::{OrderFocus, OrderKind, OrderSpec};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vision::{
-    RadarHud, SightSource, VisionDto, VisionState, ally_reveal_applies, ingest_sim_radar,
-    shares_live_sight, sync_detection_after_tick,
+    SightSource, VisionDto, VisionState, ally_reveal_applies, collect_bridge_repairs,
+    drain_and_apply_gaps, shares_live_sight,
 };
 
 use crate::clock::MatchClock;
@@ -99,8 +102,9 @@ pub use opening::{
 };
 pub use rera21_sim::battle::{Ballistics, FieldSpan, SonicSpan};
 pub use rera21_sim::battle::{
-    BridgePiece, CombatVisual, CombatVisualKind, GunMount, InfantryFall, InfantryStance,
-    MissileSample, OrderTarget, PowerPhase, PowerupKind, RoundHold, WakeSample, slope_change,
+    BridgePiece, CombatVisual, CombatVisualKind, DriveSamples, GunMount, InfantryFall,
+    InfantryStance, MissileSample, OrderTarget, PowerPhase, PowerupKind, RoundHold, WakeSample,
+    slope_change,
 };
 pub use rera21_sim::map::terrain::{TerrainObject, ramp_rise};
 /// Deterministic draw used by openings and local country fills.
@@ -1012,8 +1016,8 @@ pub struct BattleSession {
     sight_scratch: Vec<SightSource>,
     /// Sorted `(lo, hi)` ally pairs already shared-vision / AllyReveal synced.
     ally_vision_pairs: Vec<(u8, u8)>,
-    /// Local radar HUD (lamp + recent pulses); fed after each sim tick.
-    radar_hud: RadarHud,
+    /// Bridge repairs that the client has not presented yet.
+    bridge_repairs: Vec<BridgeRepairCue>,
     /// True when the map grants radar or indexed buildings declare radar policy.
     radar_configured: bool,
 }
@@ -1082,7 +1086,7 @@ impl Default for BattleSession {
             crew_filtered: Vec::new(),
             sight_scratch: Vec::new(),
             ally_vision_pairs: Vec::new(),
-            radar_hud: RadarHud::new(16),
+            bridge_repairs: Vec::new(),
             radar_configured: false,
         }
     }
@@ -1492,12 +1496,6 @@ impl BattleSession {
         battle.vehicle_mount(id)
     }
 
-    /// Fetch the mount and recent ground contacts under one visibility check.
-    pub fn vehicle_pose(&self, id: u32) -> Option<(Option<(u16, u16)>, [u8; 4])> {
-        self.vehicle_attitude(id)
-            .map(|pose| (pose.mount, pose.contacts))
-    }
-
     pub fn vehicle_attitude(&self, id: u32) -> Option<VehicleAttitude> {
         let battle = self.battle.as_ref()?;
         let i = battle
@@ -1749,7 +1747,7 @@ impl BattleSession {
 
     /// Consume the current presentation batch once, in simulation tick order.
     pub fn drain_bridge_repairs(&mut self) -> impl Iterator<Item = BridgeRepairCue> + '_ {
-        self.radar_hud.drain_bridge_repairs()
+        self.bridge_repairs.drain(..)
     }
 
     /// Current infantry spot used by the rendered feet and the pick target.
@@ -1787,7 +1785,7 @@ impl BattleSession {
         battle.drive_offsets_256(id)
     }
 
-    pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
+    pub fn drive_samples(&self, id: u32) -> Option<DriveSamples> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         if !unit_visible(unit, self.vision.as_ref(), battle) {
@@ -2118,7 +2116,7 @@ impl BattleSession {
                 .is_none()
                 .then(|| battle.departing_vehicle(id))
                 .flatten();
-            let Some((passenger, hull, mount)) = parked.or(departing) else {
+            let Some(berth) = parked.or(departing) else {
                 return Some(FacilityPose::Berth {
                     vehicle: None,
                     hull: 0,
@@ -2127,13 +2125,13 @@ impl BattleSession {
                     departing: None,
                 });
             };
-            let vehicle = self.unit_meta.get(&passenger)?.type_id.as_deref()?;
+            let vehicle = self.unit_meta.get(&berth.vehicle)?.type_id.as_deref()?;
             return Some(FacilityPose::Berth {
                 vehicle: Some(vehicle),
-                hull,
-                mount,
+                hull: berth.hull,
+                mount: berth.mount,
                 elapsed,
-                departing: departing.map(|p| p.0),
+                departing: departing.map(|p| p.vehicle),
             });
         }
         None
@@ -2465,41 +2463,32 @@ impl BattleSession {
         self.battle.as_ref()?.ground_attack_reach(ids, x, y)
     }
 
-    fn force_attack(
-        &mut self,
-        mut ids: Vec<u32>,
-        focus: rera21_sim::orders::OrderFocus,
-    ) -> BattleResponse {
-        use rera21_sim::orders::OrderFocus;
+    fn force_attack(&mut self, mut ids: Vec<u32>, focus: OrderFocus) -> BattleResponse {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
         if !valid_ids_len(&ids) || !player_owned(battle, &ids) {
             return BattleResponse::error("invalid_request");
         }
-        let (target, x, y) = match focus {
+        match focus {
             OrderFocus::Unit { id }
                 if unit_by_sorted_id(battle.units(), id)
                     .is_some_and(|t| unit_visible(t, self.vision.as_ref(), battle)) =>
             {
                 ids.retain(|&unit| battle.can_force_attack(&[unit], id));
-                (id, -1, -1)
             }
             OrderFocus::Cell { x, y } => {
                 ids.retain(|&unit| battle.ground_attack_reach(&[unit], x, y).is_some());
-                (0, x, y)
             }
             _ => return BattleResponse::error("invalid_request"),
-        };
+        }
         let Some(&unit) = ids.first() else {
             return BattleResponse::error("invalid_request");
         };
         let result = orders::dispatch_order(
             battle,
             &ids,
-            OrderKind::ForceAttack,
-            focus,
-            false,
+            OrderSpec::immediate(OrderKind::ForceAttack, focus),
             self.width,
             self.height,
         );
@@ -2512,7 +2501,7 @@ impl BattleSession {
             mission.detach_orders(&ids);
         }
         self.feedback
-            .record_order(OrderKind::ForceAttack, tick, unit, x, y, target, false);
+            .record_order(OrderKind::ForceAttack, tick, unit, focus, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -2548,11 +2537,21 @@ impl BattleSession {
                         .and_then(|tid| self.rules.as_ref().and_then(|r| r.get(tid)))
                         .is_some_and(|t| t.special.capacity > 0)
                 });
-                self.feedback
-                    .record_order(OrderKind::Attack, tick, unit, -1, -1, target, control);
+                self.feedback.record_order(
+                    OrderKind::Attack,
+                    tick,
+                    unit,
+                    OrderFocus::Unit { id: target },
+                    control,
+                );
             } else if battle.player_interaction_target(first) == Some(target) {
-                self.feedback
-                    .record_order(OrderKind::Occupy, tick, first, -1, -1, target, false);
+                self.feedback.record_order(
+                    OrderKind::Occupy,
+                    tick,
+                    first,
+                    OrderFocus::Unit { id: target },
+                    false,
+                );
             }
             self.refresh_session_vision();
         }
@@ -2588,10 +2587,10 @@ impl BattleSession {
             return (battle.bunker_host(target).is_some() || battle.can_toggle_stance(target))
                 .then_some(Request::Deploy { id: target });
         }
-        if let [id] = ids {
-            if battle.can_plant_charge(*id, target) {
-                return Some(Request::PlantCharge { id: *id, target });
-            }
+        if let [id] = ids
+            && battle.can_plant_charge(*id, target)
+        {
+            return Some(Request::PlantCharge { id: *id, target });
         }
         if tgt.kind != KIND_BASE && battle.orders_allied(0, tgt.side) {
             let repairers: Vec<_> = ids
@@ -2749,10 +2748,10 @@ impl BattleSession {
         else {
             return false;
         };
-        if let Some(vision) = self.vision.as_ref() {
-            if !unit_visible(tgt, Some(vision), battle) {
-                return false;
-            }
+        if let Some(vision) = self.vision.as_ref()
+            && !unit_visible(tgt, Some(vision), battle)
+        {
+            return false;
         }
         battle.can_garrison(ids, target)
     }
@@ -2955,10 +2954,10 @@ impl BattleSession {
             Request::Dock { ids, target } => self.dock_miners(&ids, target),
             Request::Attack { ids, target } => self.attack_units(&ids, target, false),
             Request::ForceAttack { ids, target } => {
-                self.force_attack(ids, rera21_sim::orders::OrderFocus::Unit { id: target })
+                self.force_attack(ids, OrderFocus::Unit { id: target })
             }
             Request::AttackGround { ids, x, y } => {
-                self.force_attack(ids, rera21_sim::orders::OrderFocus::Cell { x, y })
+                self.force_attack(ids, OrderFocus::Cell { x, y })
             }
             Request::AttackTerrain { ids, x, y, force } => self.attack_terrain(ids, x, y, force),
             Request::Produce { kind } => self.produce_unit(kind),
@@ -3469,13 +3468,17 @@ impl BattleSession {
             }
             session_bindings.seed_field(
                 &mut prepared,
-                w,
-                h,
-                &pending_terrain,
-                &pending_levels,
-                &pending_overlays,
-                &pending_smudges,
-                &pending_bridges,
+                bindings::MapSurface {
+                    width: w,
+                    height: h,
+                    terrain: &pending_terrain,
+                    levels: &pending_levels,
+                },
+                field::MapPieces {
+                    overlays: &pending_overlays,
+                    smudges: &pending_smudges,
+                    bridges: &pending_bridges,
+                },
             );
         }
         for &id in &req.bridge_units {
@@ -3602,18 +3605,19 @@ impl BattleSession {
                 &mut registered_owners,
                 &mut support,
             );
-            if tech_changed {
-                if let Some(rules_ref) = rules.as_ref() {
-                    factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
-                }
+            if tech_changed && let Some(rules_ref) = rules.as_ref() {
+                factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
             }
+            let mut bare = None;
+            let known = rules
+                .as_ref()
+                .unwrap_or_else(|| &*bare.insert(Rules::default()));
             spawn_bound_arrivals(
-                &mut prepared,
-                rules.as_ref(),
-                &mut unit_meta,
-                &mut next_id,
-                Some(mission),
-                Some(&mut registered_owners),
+                &mut LiveBattle::new(&mut prepared, known, &mut unit_meta, &mut next_id),
+                Some(MissionHouses {
+                    mission,
+                    registered: &mut registered_owners,
+                }),
                 &mut support,
                 &mut session_bindings,
                 arrivals,
@@ -3763,7 +3767,7 @@ impl BattleSession {
         self.actions = actions::SessionActions::new(0);
         self.clock = MatchClock::new();
         self.opening_sync = opening::OpeningSync::default();
-        self.feedback.clear();
+        self.feedback.finish_frame();
         self.allow_pause = allow_pause;
         self.strategy_share = opponent::StrategyShare::default();
         self.alive_roster.clear();
@@ -3771,7 +3775,7 @@ impl BattleSession {
         self.crew_filtered.clear();
         self.sight_scratch.clear();
         self.ally_vision_pairs.clear();
-        self.radar_hud = RadarHud::new(16);
+        self.bridge_repairs.clear();
         self.radar_configured = radar_configured;
         // Bind AI rule kits once at open; tick_with_share refreshes when Rules mutate.
         if let Some(rules) = self.rules.as_ref() {
@@ -3947,18 +3951,19 @@ impl BattleSession {
                 .battle
                 .as_ref()
                 .is_some_and(|battle| battle.tick_count() == 0);
-            if tick0 && !self.opponents.is_empty() {
-                if let Some(rules) = self.rules.as_ref() {
-                    let sides: Vec<u8> = self
-                        .opponents
-                        .iter()
-                        .map(opponent::Opponent::side)
-                        .filter(|&side| !self.settlement.defeated(side))
-                        .collect();
-                    let battle = self.battle.as_mut().unwrap();
-                    for side in sides {
-                        deploy::deploy_idle_ai(battle, rules, &mut self.unit_meta, side);
-                    }
+            if tick0
+                && !self.opponents.is_empty()
+                && let Some(rules) = self.rules.as_ref()
+            {
+                let sides: Vec<u8> = self
+                    .opponents
+                    .iter()
+                    .map(opponent::Opponent::side)
+                    .filter(|&side| !self.settlement.defeated(side))
+                    .collect();
+                let battle = self.battle.as_mut().unwrap();
+                for side in sides {
+                    deploy::deploy_idle_ai(battle, rules, &mut self.unit_meta, side);
                 }
             }
             {
@@ -4021,14 +4026,18 @@ impl BattleSession {
                         self.support.discharge_clouds(world, rules);
                         // Crew escaping before the object pass can already walk this step.
                         Self::bind_crew_arrivals(
-                            world,
-                            rules,
+                            &mut LiveBattle::new(
+                                world,
+                                rules,
+                                &mut self.unit_meta,
+                                &mut self.next_id,
+                            ),
                             &mut self.bindings,
-                            &mut self.unit_meta,
-                            &mut self.next_id,
                             &self.settlement,
-                            self.mission.as_mut(),
-                            &mut self.registered_owners,
+                            self.mission.as_mut().map(|mission| MissionHouses {
+                                mission,
+                                registered: &mut self.registered_owners,
+                            }),
                         );
                     }
                     world.sync_flight_ids(&mut self.next_id);
@@ -4081,7 +4090,6 @@ impl BattleSession {
                         }
                     }
                 }
-                drop(battle);
                 for &(owner_neutral, owner_defeated, wall, insignificant) in &self.destroy_notes {
                     self.settlement.note_destroy_building(
                         owner_neutral,
@@ -4161,12 +4169,12 @@ impl BattleSession {
             {
                 self.harvest.visit_missions(battle, rules, &self.unit_meta);
                 let first = self.next_id;
-                self.support.visit_transports(
+                self.support.visit_transports(&mut LiveBattle::new(
                     battle,
                     rules,
                     &mut self.unit_meta,
                     &mut self.next_id,
-                );
+                ));
                 self.bind_additions(first);
                 if let (Some(battle), Some(mission)) = (&mut self.battle, &mut self.mission) {
                     self.support
@@ -4985,11 +4993,9 @@ impl BattleSession {
                 &mut self.registered_owners,
                 &mut self.support,
             );
-            if tech_changed {
-                if let Some(rules) = self.rules.as_ref() {
-                    self.factory
-                        .refresh_after_tech_change(battle, rules, &self.unit_meta);
-                }
+            if tech_changed && let Some(rules) = self.rules.as_ref() {
+                self.factory
+                    .refresh_after_tech_change(battle, rules, &self.unit_meta);
             }
             // Occupation / transfer OwnerChanged → AllyReveal for the new owner's allies.
             battle
@@ -5013,13 +5019,17 @@ impl BattleSession {
                     .and_then(|b| b.units().iter().map(|u| u.id).max())
                     .unwrap_or(0);
                 let battle = self.battle.as_mut().expect("checked above");
+                let mut bare = None;
+                let known = self
+                    .rules
+                    .as_ref()
+                    .unwrap_or_else(|| &*bare.insert(Rules::default()));
                 spawn_bound_arrivals(
-                    battle,
-                    self.rules.as_ref(),
-                    &mut self.unit_meta,
-                    &mut self.next_id,
-                    self.mission.as_mut(),
-                    Some(&mut self.registered_owners),
+                    &mut LiveBattle::new(battle, known, &mut self.unit_meta, &mut self.next_id),
+                    self.mission.as_mut().map(|mission| MissionHouses {
+                        mission,
+                        registered: &mut self.registered_owners,
+                    }),
                     &mut self.support,
                     &mut self.bindings,
                     arrivals,
@@ -5074,9 +5084,8 @@ impl BattleSession {
             return BattleResponse::error("invalid_request");
         }
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_move(battle, ids, x, y, false, false, width, height);
+        let spec = OrderSpec::immediate(OrderKind::Move, OrderFocus::Cell { x, y });
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5087,8 +5096,13 @@ impl BattleSession {
             mission.detach_orders(ids);
         }
         let unit = ids.first().copied().unwrap_or(0);
-        self.feedback
-            .record_order(OrderKind::Move, tick, unit, x, y, 0, false);
+        self.feedback.record_order(
+            OrderKind::Move,
+            tick,
+            unit,
+            OrderFocus::Cell { x, y },
+            false,
+        );
         self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5139,8 +5153,13 @@ impl BattleSession {
                 target,
             );
         } else {
-            self.feedback
-                .record_order(OrderKind::Attack, tick, unit, -1, -1, target, false);
+            self.feedback.record_order(
+                OrderKind::Attack,
+                tick,
+                unit,
+                OrderFocus::Unit { id: target },
+                false,
+            );
         }
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5196,9 +5215,8 @@ impl BattleSession {
             return BattleResponse::error("no_session");
         };
         let pending = battle.order_effects().len();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_stop(battle, ids, width, height);
+        let spec = OrderSpec::immediate(OrderKind::Stop, OrderFocus::None);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5228,9 +5246,8 @@ impl BattleSession {
             return BattleResponse::error("invalid_request");
         }
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_attack_move(battle, ids, x, y, None, false, width, height);
+        let spec = OrderSpec::immediate(OrderKind::AttackMove, OrderFocus::Cell { x, y });
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5240,8 +5257,13 @@ impl BattleSession {
             mission.detach_orders(ids);
         }
         let unit = ids.first().copied().unwrap_or(0);
-        self.feedback
-            .record_order(OrderKind::AttackMove, tick, unit, x, y, 0, false);
+        self.feedback.record_order(
+            OrderKind::AttackMove,
+            tick,
+            unit,
+            OrderFocus::Cell { x, y },
+            false,
+        );
         self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5254,9 +5276,8 @@ impl BattleSession {
             return BattleResponse::error("no_session");
         };
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_guard(battle, ids, None, false, width, height);
+        let spec = OrderSpec::immediate(OrderKind::Guard, OrderFocus::None);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5267,7 +5288,7 @@ impl BattleSession {
         }
         let unit = ids.first().copied().unwrap_or(0);
         self.feedback
-            .record_order(OrderKind::Guard, tick, unit, -1, -1, 0, false);
+            .record_order(OrderKind::Guard, tick, unit, OrderFocus::None, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -5279,17 +5300,8 @@ impl BattleSession {
             return BattleResponse::error("no_session");
         };
         let tick = battle.tick_count();
-        let width = self.width;
-        let height = self.height;
-        let result = orders::dispatch_order(
-            battle,
-            ids,
-            OrderKind::Scatter,
-            rera21_sim::orders::OrderFocus::None,
-            false,
-            width,
-            height,
-        );
+        let spec = OrderSpec::immediate(OrderKind::Scatter, OrderFocus::None);
+        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
@@ -5300,7 +5312,7 @@ impl BattleSession {
         }
         let unit = ids.first().copied().unwrap_or(0);
         self.feedback
-            .record_order(OrderKind::Scatter, tick, unit, -1, -1, 0, false);
+            .record_order(OrderKind::Scatter, tick, unit, OrderFocus::None, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -5406,10 +5418,10 @@ impl BattleSession {
             if tgt.side == SIDE_NEUTRAL && battle.is_shelter(target) {
                 return BattleResponse::error("invalid_capture");
             }
-            if let Some(vision) = self.vision.as_ref() {
-                if !unit_visible(tgt, Some(vision), battle) {
-                    return BattleResponse::error("invalid_capture");
-                }
+            if let Some(vision) = self.vision.as_ref()
+                && !unit_visible(tgt, Some(vision), battle)
+            {
+                return BattleResponse::error("invalid_capture");
             }
         }
         let battle = self.battle.as_mut().expect("checked above");
@@ -5489,10 +5501,10 @@ impl BattleSession {
             if !battle.can_demolish(id, target) {
                 return BattleResponse::error("invalid_request");
             }
-            if let Some(vision) = self.vision.as_ref() {
-                if !unit_visible(tgt, Some(vision), battle) {
-                    return BattleResponse::error("invalid_request");
-                }
+            if let Some(vision) = self.vision.as_ref()
+                && !unit_visible(tgt, Some(vision), battle)
+            {
+                return BattleResponse::error("invalid_request");
             }
         }
         let battle = self.battle.as_mut().expect("checked above");
@@ -5905,10 +5917,7 @@ impl BattleSession {
             .tick_with_factory(battle, &self.unit_meta, &mut income, &mut self.factory);
         let id_before = self.next_id;
         self.factory.tick_with_side_income(
-            battle,
-            rules,
-            &mut self.unit_meta,
-            &mut self.next_id,
+            &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
             Some(factory::FreeCredit::sides(
                 &mut income,
                 self.bindings.abilities(),
@@ -5923,10 +5932,7 @@ impl BattleSession {
             // completion-time owner. Per-AI tick then sees an empty Ready set.
             for i in 0..self.opponents.len() {
                 self.opponents[i].sweep_pending_into(
-                    battle,
-                    rules,
-                    &mut self.unit_meta,
-                    &mut self.next_id,
+                    &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
                     factory::FreeCredit::sides(&mut income, self.bindings.abilities()),
                 );
             }
@@ -5949,10 +5955,7 @@ impl BattleSession {
                 }
                 let gained = income[usize::from(side)];
                 self.opponents[i].tick_with_share(
-                    battle,
-                    rules,
-                    &mut self.unit_meta,
-                    &mut self.next_id,
+                    &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
                     gained,
                     &self.strategy_share,
                     &mut self.support,
@@ -5966,8 +5969,6 @@ impl BattleSession {
             }
         }
         let spawned = produced || self.next_id > id_before;
-        drop(battle);
-        drop(rules);
         self.bind_additions(first_new_id);
         // Consume infiltrate follow-ups: shroud reset, AI credit losses, AI blackouts.
         self.apply_infiltrate_effects();
@@ -5992,12 +5993,10 @@ impl BattleSession {
         }
         for side in effects.shroud_reset {
             let touch_player = self.bindings.apply_side_sight(side, false);
-            if touch_player {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::Reset);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::Reset);
-                    }
+            if touch_player && let Some(vision) = self.vision.as_mut() {
+                vision.apply_effect(SightEffect::Reset);
+                if let Some(screen) = &mut self.screen_sight {
+                    screen.plane.apply_effect(SightEffect::Reset);
                 }
             }
         }
@@ -6117,7 +6116,6 @@ impl BattleSession {
                 jobs.push((viewer, peers));
             }
         }
-        drop(battle);
         for (viewer, peers) in jobs {
             let _ = self.bindings.sync_shared_vision(viewer, &peers);
             for &peer in &peers {
@@ -6167,7 +6165,6 @@ impl BattleSession {
                 }
             }
         }
-        drop(battle);
         let mut touch_player = false;
         for (viewer, peers) in &jobs {
             if self.bindings.sync_shared_vision(*viewer, peers)
@@ -6187,13 +6184,11 @@ impl BattleSession {
         if let Some(battle) = self.battle.as_mut() {
             battle.detection_refresh_diplomacy();
         }
-        if touch_player {
-            if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
-            {
-                if let Some(layer) = bank.get(0) {
-                    let _ = vision.merge_explored_from(layer);
-                }
-            }
+        if touch_player
+            && let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
+            && let Some(layer) = bank.get(0)
+        {
+            let _ = vision.merge_explored_from(layer);
         }
     }
 
@@ -6242,7 +6237,6 @@ impl BattleSession {
             self.ally_vision_pairs = current;
             return;
         }
-        drop(battle);
         for &(a, b) in &fresh {
             let peers_a = [a, b];
             let _ = self.bindings.sync_shared_vision(a, &peers_a);
@@ -6250,30 +6244,27 @@ impl BattleSession {
             self.apply_ally_reveal_between(a, b);
         }
         // Opening force: also merge every current peer group (teams > 2).
-        if force {
-            if let Some(battle) = self.battle.as_ref() {
-                let mut jobs: Vec<(u8, Vec<u8>)> = Vec::new();
-                for &viewer in &sides {
-                    let mut peers = Vec::new();
-                    for &peer in &sides {
-                        if battle.orders_allied(viewer, peer) {
-                            peers.push(peer);
-                        }
-                    }
-                    if peers.len() > 1 {
-                        jobs.push((viewer, peers));
+        if force && let Some(battle) = self.battle.as_ref() {
+            let mut jobs: Vec<(u8, Vec<u8>)> = Vec::new();
+            for &viewer in &sides {
+                let mut peers = Vec::new();
+                for &peer in &sides {
+                    if battle.orders_allied(viewer, peer) {
+                        peers.push(peer);
                     }
                 }
-                drop(battle);
-                for (viewer, peers) in jobs {
-                    let _ = self.bindings.sync_shared_vision(viewer, &peers);
+                if peers.len() > 1 {
+                    jobs.push((viewer, peers));
                 }
+            }
+            for (viewer, peers) in jobs {
+                let _ = self.bindings.sync_shared_vision(viewer, &peers);
             }
         }
-        if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank()) {
-            if let Some(layer) = bank.get(0) {
-                let _ = vision.merge_explored_from(layer);
-            }
+        if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
+            && let Some(layer) = bank.get(0)
+        {
+            let _ = vision.merge_explored_from(layer);
         }
         if let Some(battle) = self.battle.as_mut() {
             battle.detection_refresh_diplomacy();
@@ -6329,7 +6320,6 @@ impl BattleSession {
                 jobs.push((b, unit.x, unit.y, radius));
             }
         }
-        drop(battle);
         for (viewer, x, y, radius) in jobs {
             self.reveal_building_to(viewer, x, y, radius);
         }
@@ -6381,7 +6371,6 @@ impl BattleSession {
                 viewers.push(side);
             }
         }
-        drop(battle);
         for viewer in viewers {
             self.reveal_building_to(viewer, x, y, radius);
         }
@@ -6394,13 +6383,13 @@ impl BattleSession {
         if let Some(bank) = self.bindings.vision_bank_mut() {
             let _ = bank.reveal_building_for(viewer, x, y, 1, 1, radius);
         }
-        if viewer == SIDE_PLAYER {
-            if let Some(vision) = self.vision.as_mut() {
-                vision.reveal_building(x, y, 1, 1, radius);
-                if let (Some(screen), Some(battle)) = (&mut self.screen_sight, &self.battle) {
-                    let dz = ground_sight_shift(battle, x, y);
-                    screen.plane.reveal_building(x - dz, y - dz, 1, 1, radius);
-                }
+        if viewer == SIDE_PLAYER
+            && let Some(vision) = self.vision.as_mut()
+        {
+            vision.reveal_building(x, y, 1, 1, radius);
+            if let (Some(screen), Some(battle)) = (&mut self.screen_sight, &self.battle) {
+                let dz = ground_sight_shift(battle, x, y);
+                screen.plane.reveal_building(x - dz, y - dz, 1, 1, radius);
             }
         }
     }
@@ -6446,14 +6435,13 @@ impl BattleSession {
             let tick = self.battle.as_ref().map(|b| b.tick_count()).unwrap_or(0);
             self.feedback.record_ping(tick, x, y);
         }
-        if let Some(enable) = pending.test_full_map {
-            if enable {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::RevealAll);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::RevealAll);
-                    }
-                }
+        if let Some(enable) = pending.test_full_map
+            && enable
+            && let Some(vision) = self.vision.as_mut()
+        {
+            vision.apply_effect(SightEffect::RevealAll);
+            if let Some(screen) = &mut self.screen_sight {
+                screen.plane.apply_effect(SightEffect::RevealAll);
             }
         }
         let _ = pending.debug;
@@ -6601,7 +6589,11 @@ impl BattleSession {
     fn tick_session_bindings(&mut self) {
         if !self.bindings.is_live() {
             if let Some(battle) = self.battle.as_mut() {
-                ingest_sim_radar(&mut self.radar_hud, battle, SIDE_PLAYER);
+                collect_bridge_repairs(
+                    &mut self.bridge_repairs,
+                    battle.drain_radar_pulses(),
+                    SIDE_PLAYER,
+                );
             }
             return;
         }
@@ -6642,11 +6634,13 @@ impl BattleSession {
                     grid_powered,
                 );
             }
-            // Radar HUD + gap refresh on the multi-faction bank (dedicated detection channel).
+            collect_bridge_repairs(
+                &mut self.bridge_repairs,
+                battle.drain_radar_pulses(),
+                SIDE_PLAYER,
+            );
             if let Some(bank) = self.bindings.vision_bank_mut() {
-                let _ = sync_detection_after_tick(bank, &mut self.radar_hud, battle, 0);
-            } else {
-                ingest_sim_radar(&mut self.radar_hud, battle, 0);
+                drain_and_apply_gaps(bank, battle);
             }
         }
         for (side, amount) in credit_grants {
@@ -6665,23 +6659,19 @@ impl BattleSession {
         // Vision by picker side: bank layer + local player DTO when side 0.
         for &side in &reveal_sides {
             let touch_player = self.bindings.apply_side_sight(side, true);
-            if touch_player {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::RevealAll);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::RevealAll);
-                    }
+            if touch_player && let Some(vision) = self.vision.as_mut() {
+                vision.apply_effect(SightEffect::RevealAll);
+                if let Some(screen) = &mut self.screen_sight {
+                    screen.plane.apply_effect(SightEffect::RevealAll);
                 }
             }
         }
         for &side in &reset_sides {
             let touch_player = self.bindings.apply_side_sight(side, false);
-            if touch_player {
-                if let Some(vision) = self.vision.as_mut() {
-                    vision.apply_effect(SightEffect::Reset);
-                    if let Some(screen) = &mut self.screen_sight {
-                        screen.plane.apply_effect(SightEffect::Reset);
-                    }
+            if touch_player && let Some(vision) = self.vision.as_mut() {
+                vision.apply_effect(SightEffect::Reset);
+                if let Some(screen) = &mut self.screen_sight {
+                    screen.plane.apply_effect(SightEffect::Reset);
                 }
             }
         }
@@ -6701,30 +6691,28 @@ impl BattleSession {
     }
 
     fn bind_crew_arrivals(
-        battle: &mut Battle,
-        rules: &Rules,
+        live: &mut LiveBattle<'_>,
         bindings: &mut bindings::SessionBindings,
-        meta: &mut HashMap<u32, UnitMeta>,
-        next_id: &mut u32,
         settlement: &settlement::Settlement,
-        mut mission: Option<&mut Mission>,
-        registered: &mut HashSet<u32>,
+        mut houses: Option<MissionHouses<'_>>,
     ) {
-        while battle.has_crew_arrivals() && advance_next_id(battle, meta, next_id) {
-            let id = *next_id;
-            let Some((key, side)) = battle.place_next_crew(id) else {
+        let rules = live.rules;
+        while live.battle.has_crew_arrivals()
+            && advance_next_id(live.battle, live.meta, live.next_id)
+        {
+            let id = *live.next_id;
+            let Some((key, side)) = live.battle.place_next_crew(id) else {
                 continue;
             };
             let Some(t) = bindings.abilities.techno_for_type_key(rules, key) else {
                 continue;
             };
-            *next_id += 1;
-            if let (Some(mission), Some(slot)) = (mission.as_deref_mut(), battle.mission_house(id))
-            {
-                mission.register_crew_owner(id, slot);
-                registered.insert(id);
+            *live.next_id += 1;
+            if let (Some(houses), Some(slot)) = (houses.as_mut(), live.battle.mission_house(id)) {
+                houses.mission.register_crew_owner(id, slot);
+                houses.registered.insert(id);
             }
-            meta.insert(
+            live.meta.insert(
                 id,
                 UnitMeta {
                     type_id: Some(t.id.clone()),
@@ -6732,12 +6720,13 @@ impl BattleSession {
                     sight: Some(t.sight),
                 },
             );
-            let _ = configure_techno(battle, id, t);
+            let _ = configure_techno(live.battle, id, t);
             if settlement.players().seat(side).is_ai() {
-                let _ = battle.power_set_hunt(id, true);
+                let _ = live.battle.power_set_hunt(id, true);
             }
-            let _ = bindings.bind_unit(battle, Some(rules), meta, id);
-            battle.activate_survivor(id, rules.general.guard_ground_ticks);
+            let _ = bindings.bind_unit(live.battle, Some(rules), live.meta, id);
+            live.battle
+                .activate_survivor(id, rules.general.guard_ground_ticks);
         }
     }
 
@@ -6756,14 +6745,13 @@ impl BattleSession {
             let battle = self.battle.as_mut().unwrap();
             if let Some(rules) = &self.rules {
                 Self::bind_crew_arrivals(
-                    battle,
-                    rules,
+                    &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
                     &mut self.bindings,
-                    &mut self.unit_meta,
-                    &mut self.next_id,
                     &self.settlement,
-                    self.mission.as_mut(),
-                    &mut self.registered_owners,
+                    self.mission.as_mut().map(|mission| MissionHouses {
+                        mission,
+                        registered: &mut self.registered_owners,
+                    }),
                 );
             }
             self.bindings
@@ -6796,14 +6784,9 @@ impl BattleSession {
             if techno.kind != 0 {
                 return None;
             }
-            Some((
-                techno.id.clone(),
-                techno.mobility,
-                techno.strength.max(1),
-                techno.sight,
-            ))
+            Some(NewUnit::from(techno))
         });
-        let Some((type_id, mobility, hp, sight)) = resolved else {
+        let Some(recruit) = resolved else {
             return;
         };
         let Some(battle) = self.battle.as_mut() else {
@@ -6812,40 +6795,32 @@ impl BattleSession {
         if !advance_next_id(battle, &self.unit_meta, &mut self.next_id) {
             return;
         }
+        let victim = job.victim;
         let id = self.next_id;
         let unit = Unit {
             id,
-            side: job.side,
-            x: job.x,
-            y: job.y,
-            hp,
+            side: victim.owner,
+            x: victim.x,
+            y: victim.y,
+            hp: recruit.hp,
             kind: rera21_sim::battle::KIND_INFANTRY,
         };
-        if !battle.spawn_mutant(unit, mobility, job.sub_cell, job.on_bridge) {
+        if !battle.spawn_mutant(unit, recruit.mobility, victim.sub_cell, victim.on_bridge) {
             return;
         }
         self.next_id += 1;
-        self.unit_meta.insert(
-            id,
-            UnitMeta {
-                type_id: Some(type_id.clone()),
-                max_hp: Some(hp),
-                sight: Some(sight),
-            },
-        );
-        let hunt = self.settlement.players().seat(job.side).is_ai();
-        self.finish_spawn_bind(id, &type_id, hunt);
+        self.unit_meta.insert(id, recruit.meta());
+        let hunt = self.settlement.players().seat(victim.owner).is_ai();
+        self.finish_spawn_bind(id, &recruit.type_id, hunt);
     }
 
-    /// Eject crew / survivors around a destroyed crewed unit.
+    /// Spawn the crew that leaves a sold unit.
     fn spawn_survivor_plan(&mut self, plan: rera21_sim::battle::SurvivorPlan) {
         let count = plan.crew_count.min(5);
         if count == 0 {
             return;
         }
-        let sale = plan.survivor_type.is_none()
-            && plan.from_building
-            && self.sales.iter().any(|order| order.id == plan.source);
+        let sale = plan.from_building && self.sales.iter().any(|order| order.id == plan.source);
         let house = {
             let Some(rules) = self.rules.as_ref() else {
                 return;
@@ -6856,9 +6831,7 @@ impl BattleSession {
         let eng_key = self.bindings.abilities().engineer_type();
         for i in 0..count {
             let use_eng = plan.last_is_engineer && i + 1 == count;
-            let key = if let Some(t) = plan.survivor_type {
-                t
-            } else if use_eng && eng_key > 0 {
+            let key = if use_eng && eng_key > 0 {
                 eng_key
             } else {
                 crew_key
@@ -6868,28 +6841,16 @@ impl BattleSession {
                 if techno.kind != 0 {
                     return None;
                 }
-                Some((
-                    techno.id.clone(),
-                    techno.mobility,
-                    techno.strength.max(1),
-                    techno.sight,
-                ))
+                Some(NewUnit::from(techno))
             });
-            let Some((type_id, mobility, hp, sight)) = resolved else {
+            let Some(recruit) = resolved else {
                 continue;
             };
-            let id = if sale {
-                self.spawn_sale_crew(plan.source, plan.side, &type_id, mobility, hp, sight)
+            let _ = if sale {
+                self.spawn_sale_crew(plan.source, plan.side, &recruit)
             } else {
-                self.spawn_infantry_near(
-                    plan.side, plan.x, plan.y, &type_id, mobility, hp, sight, false,
-                )
+                self.spawn_infantry_near(plan.side, plan.x, plan.y, &recruit)
             };
-            if plan.veteran {
-                if let (Some(id), Some(battle)) = (id, self.battle.as_mut()) {
-                    let _ = self.bindings.abilities().promote(battle, id, 1);
-                }
-            }
         }
     }
 
@@ -6900,38 +6861,20 @@ impl BattleSession {
                 .bindings
                 .abilities()
                 .techno_for_type_key(rules, job.child_type)?;
-            Some((
-                techno.id.clone(),
-                techno.mobility,
-                techno.strength.max(1),
-                techno.sight,
-                techno.kind,
-            ))
+            Some(NewUnit::from(techno))
         });
-        let Some((type_id, mobility, hp, sight, kind)) = resolved else {
+        let Some(child) = resolved else {
             return;
         };
         let _ = (job.parent, job.kind, job.ammo);
-        if kind == 0 {
-            let _ = self
-                .spawn_infantry_near(job.side, job.x, job.y, &type_id, mobility, hp, sight, false);
+        if child.kind == 0 {
+            let _ = self.spawn_infantry_near(job.side, job.x, job.y, &child);
             return;
         }
-        self.place_mobile(job.side, job.x, job.y, type_id, hp, sight, kind, mobility);
+        self.place_mobile(job.side, job.x, job.y, &child);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn place_mobile(
-        &mut self,
-        side: u8,
-        x: i32,
-        y: i32,
-        type_id: String,
-        hp: i32,
-        sight: u16,
-        kind: u8,
-        mobility: u8,
-    ) -> bool {
+    fn place_mobile(&mut self, side: u8, x: i32, y: i32, new: &NewUnit) -> bool {
         let id = {
             let Some(battle) = self.battle.as_mut() else {
                 return false;
@@ -6945,39 +6888,22 @@ impl BattleSession {
                 side,
                 x,
                 y,
-                hp,
-                kind,
+                hp: new.hp,
+                kind: new.kind,
             };
-            if !battle.reinforce_as(unit, mobility) {
+            if !battle.reinforce_as(unit, new.mobility) {
                 return false;
             }
-            self.unit_meta.insert(
-                id,
-                UnitMeta {
-                    type_id: Some(type_id.clone()),
-                    max_hp: Some(hp),
-                    sight: Some(sight),
-                },
-            );
+            self.unit_meta.insert(id, new.meta());
             self.next_id = self.next_id.saturating_add(1);
             id
         };
-        self.finish_spawn_bind(id, &type_id, false);
+        self.finish_spawn_bind(id, &new.type_id, false);
         true
     }
 
     /// Place infantry near `(x, y)` walking a 3×3; returns spawned id.
-    fn spawn_infantry_near(
-        &mut self,
-        side: u8,
-        x: i32,
-        y: i32,
-        type_id: &str,
-        mobility: u8,
-        hp: i32,
-        sight: u16,
-        hunt: bool,
-    ) -> Option<u32> {
+    fn spawn_infantry_near(&mut self, side: u8, x: i32, y: i32, new: &NewUnit) -> Option<u32> {
         let id = {
             let battle = self.battle.as_mut()?;
             const CELL_3X3: [(i32, i32); 9] = [
@@ -7007,27 +6933,20 @@ impl BattleSession {
                     side,
                     x: px,
                     y: py,
-                    hp,
+                    hp: new.hp,
                     kind: 0,
                 };
-                if !battle.reinforce_as(unit, mobility) {
+                if !battle.reinforce_as(unit, new.mobility) {
                     continue;
                 }
-                self.unit_meta.insert(
-                    id,
-                    UnitMeta {
-                        type_id: Some(type_id.to_string()),
-                        max_hp: Some(hp),
-                        sight: Some(sight),
-                    },
-                );
+                self.unit_meta.insert(id, new.meta());
                 self.next_id = self.next_id.saturating_add(1);
                 placed = Some(id);
                 break;
             }
             placed
         }?;
-        self.finish_spawn_bind(id, type_id, hunt);
+        self.finish_spawn_bind(id, &new.type_id, false);
         Some(id)
     }
 
@@ -7036,10 +6955,10 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return;
         };
-        if let Some(rules) = self.rules.as_ref() {
-            if let Some(techno) = rules.get(type_id) {
-                let _ = configure_techno(battle, id, techno);
-            }
+        if let Some(rules) = self.rules.as_ref()
+            && let Some(techno) = rules.get(type_id)
+        {
+            let _ = configure_techno(battle, id, techno);
         }
         if hunt {
             let _ = battle.power_set_hunt(id, true);
@@ -7073,8 +6992,12 @@ impl BattleSession {
                     .is_none_or(|o| o.grid_online())
             }
         });
-        self.support
-            .tick(battle, rules, &mut self.unit_meta, &mut self.next_id);
+        self.support.tick(&mut LiveBattle::new(
+            battle,
+            rules,
+            &mut self.unit_meta,
+            &mut self.next_id,
+        ));
         for (side, id) in self.support.drain_captures() {
             if self.settlement.players().seat(side).is_ai() {
                 battle.power_set_hunt(id, true);
@@ -7200,10 +7123,7 @@ impl BattleSession {
             key,
             x,
             y,
-            battle,
-            rules,
-            &mut self.unit_meta,
-            &mut self.next_id,
+            &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
         );
         if !ok {
             return BattleResponse::error("invalid_support");
@@ -8389,18 +8309,17 @@ fn prepare_battle(
                 max_hp: None,
                 sight: unit.sight,
             };
-            if let (Some(rules), Some(tid)) = (rules, type_id.as_deref()) {
-                if let Some(techno) = rules.get(tid) {
-                    if techno.strength > 0 {
-                        hp = match req.map_health.get(&unit.id) {
-                            Some(&fraction) => map_hp(unit.kind, fraction, techno.strength),
-                            None => scale_hp(unit.hp, unit.kind, techno.strength),
-                        };
-                        meta.type_id = Some(techno.id.clone());
-                        meta.max_hp = Some(techno.strength);
-                        meta.sight = Some(techno.sight);
-                    }
-                }
+            if let (Some(rules), Some(tid)) = (rules, type_id.as_deref())
+                && let Some(techno) = rules.get(tid)
+                && techno.strength > 0
+            {
+                hp = match req.map_health.get(&unit.id) {
+                    Some(&fraction) => map_hp(unit.kind, fraction, techno.strength),
+                    None => scale_hp(unit.hp, unit.kind, techno.strength),
+                };
+                meta.type_id = Some(techno.id.clone());
+                meta.max_hp = Some(techno.strength);
+                meta.sight = Some(techno.sight);
             }
             unit_meta.insert(unit.id, meta);
             Unit {
@@ -8716,42 +8635,26 @@ fn techno_spawn_mobility(techno: &Techno) -> u8 {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn spawn_arrivals(
-    battle: &mut Battle,
-    rules: Option<&Rules>,
-    unit_meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mission: Option<&mut Mission>,
-    registered: Option<&mut HashSet<u32>>,
+    live: &mut LiveBattle<'_>,
+    houses: Option<MissionHouses<'_>>,
     support: &mut support::Support,
     arrivals: Vec<Arrival>,
 ) {
-    spawn_bound_arrivals(
-        battle,
-        rules,
-        unit_meta,
-        next_id,
-        mission,
-        registered,
-        support,
-        &mut bindings::SessionBindings::default(),
-        arrivals,
-    );
+    let bindings = &mut bindings::SessionBindings::default();
+    spawn_bound_arrivals(live, houses, support, bindings, arrivals);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Place the units that a mission sends. A type without rules arrives as an
+/// ordinary soldier.
 fn spawn_bound_arrivals(
-    battle: &mut Battle,
-    rules: Option<&Rules>,
-    unit_meta: &mut HashMap<u32, UnitMeta>,
-    next_id: &mut u32,
-    mut mission: Option<&mut Mission>,
-    mut registered: Option<&mut HashSet<u32>>,
+    live: &mut LiveBattle<'_>,
+    mut houses: Option<MissionHouses<'_>>,
     support: &mut support::Support,
     bindings: &mut bindings::SessionBindings,
     arrivals: Vec<Arrival>,
 ) {
+    let rules = live.rules;
     let mut remaining = arrivals.into_iter();
     let mut previous_group = 0;
     while let Some(first) = remaining.as_slice().first() {
@@ -8759,25 +8662,16 @@ fn spawn_bound_arrivals(
         if group != 0
             && group != previous_group
             && first.airlift.is_none()
-            && let (Some(rules), Some(mission)) = (rules, mission.as_deref_mut())
-            && mission.pending_full_transport(group)
+            && let Some(houses) = houses.as_mut()
+            && houses.mission.pending_full_transport(group)
         {
             let lines = remaining.as_slice();
             let count = lines
                 .iter()
                 .take_while(|a| a.group == group && a.airlift.is_none())
                 .count();
-            if reinforcement::spawn_loaded(
-                battle,
-                rules,
-                unit_meta,
-                next_id,
-                mission,
-                registered.as_deref_mut(),
-                bindings,
-                &lines[..count],
-            ) {
-                mission.finish_full_transport(group);
+            if reinforcement::spawn_loaded(live, houses, bindings, &lines[..count]) {
+                houses.mission.finish_full_transport(group);
                 let _ = remaining.nth(count - 1);
                 continue;
             }
@@ -8785,23 +8679,19 @@ fn spawn_bound_arrivals(
         previous_group = group;
         let mut arrival = remaining.next().expect("arrival at the front of the slice");
         if let Some(lift) = arrival.airlift.take() {
-            if let (Some(rules), Some(mission)) = (rules, mission.as_deref_mut()) {
-                let plane = support
-                    .launch_air_team(*lift, arrival, battle, rules, unit_meta, next_id, mission);
-                if let Some(id) = plane {
-                    if let Some(registered) = registered.as_deref_mut() {
-                        registered.insert(id);
-                    }
-                }
+            if let Some(houses) = houses.as_mut()
+                && let Some(id) = support.launch_air_team(*lift, arrival, live, houses.mission)
+            {
+                houses.registered.insert(id);
             }
             continue;
         }
         for _ in 0..arrival.count {
-            if !advance_next_id(battle, unit_meta, next_id) {
+            if !advance_next_id(live.battle, live.meta, live.next_id) {
                 return;
             }
-            let id = *next_id;
-            let techno = rules.and_then(|rules| rules.get(&arrival.type_id));
+            let id = *live.next_id;
+            let techno = rules.get(&arrival.type_id);
             let mobility = techno.map(techno_spawn_mobility).unwrap_or(0);
             let (kind, hp, meta, bind) = match techno {
                 Some(techno) if techno.strength > 0 => {
@@ -8831,26 +8721,21 @@ fn spawn_bound_arrivals(
                 hp,
                 kind,
             };
-            if !battle.reinforce_as(unit, mobility) {
+            if !live.battle.reinforce_as(unit, mobility) {
                 // No free cell for this arrival; try later arrivals.
                 break;
             }
             // Never overwrite an existing meta/id mapping.
-            unit_meta.entry(id).or_insert(meta);
+            live.meta.entry(id).or_insert(meta);
             if let Some(techno) = bind {
-                let _ = configure_techno(battle, id, techno);
-                battle.orient_rolling_arrival(id, arrival.heading);
+                let _ = configure_techno(live.battle, id, techno);
+                live.battle.orient_rolling_arrival(id, arrival.heading);
             }
-            if let Some(mission) = mission.as_mut() {
-                if !arrival.owner.is_empty() {
-                    mission.bind_battle_owner(battle, id, &arrival.owner);
-                    if let Some(registered) = registered.as_mut() {
-                        registered.insert(id);
-                    }
-                }
-                mission.bind_arrival(arrival.group, id);
+            if let Some(houses) = houses.as_mut() {
+                houses.assign(live.battle, id, &arrival.owner);
+                houses.mission.bind_arrival(arrival.group, id);
             }
-            *next_id = next_id.saturating_add(1);
+            *live.next_id = live.next_id.saturating_add(1);
         }
     }
 }
@@ -8990,10 +8875,10 @@ fn configure_techno(battle: &mut Battle, id: u32, techno: &Techno) -> bool {
     if !battle.configure_special(id, special) {
         return false;
     }
-    if let Some(profile) = techno.jumpjet {
-        if !battle.configure_jumpjet(id, profile) {
-            return false;
-        }
+    if let Some(profile) = techno.jumpjet
+        && !battle.configure_jumpjet(id, profile)
+    {
+        return false;
     }
     // After specials only; re-running each tick would drop an active brace stash.
     if !battle.configure_stance(id, techno.brace) {
@@ -9069,10 +8954,10 @@ fn configure_techno(battle: &mut Battle, id: u32, techno: &Techno) -> bool {
         return false;
     }
     // Hull turn before turret so an existing body yaw can seed a new barrel bind.
-    if let Some(step32) = techno.body_turn {
-        if !battle.configure_body_turn(id, step32) {
-            return false;
-        }
+    if let Some(step32) = techno.body_turn
+        && !battle.configure_body_turn(id, step32)
+    {
+        return false;
     }
     // Turret bind after weapons so guided/omni follow weapon_pair promotion.
     if let Some(step32) = techno.turret {
@@ -12012,11 +11897,7 @@ mod tests {
         unit_meta.insert(2, UnitMeta::default());
         let mut next_id = 2;
         spawn_arrivals(
-            &mut battle,
-            None,
-            &mut unit_meta,
-            &mut next_id,
-            None,
+            &mut LiveBattle::new(&mut battle, &Rules::default(), &mut unit_meta, &mut next_id),
             None,
             &mut support::Support::default(),
             vec![Arrival {
@@ -14471,12 +14352,12 @@ mod tests {
             let BattleResponse::State { units, .. } = stepped else {
                 panic!("expected state");
             };
-            if let Some(site) = units.iter().find(|u| u.id == 3) {
-                if site.side == 0 {
-                    captured = true;
-                    assert!(site.hp > 0, "building survives capture");
-                    break;
-                }
+            if let Some(site) = units.iter().find(|u| u.id == 3)
+                && site.side == 0
+            {
+                captured = true;
+                assert!(site.hp > 0, "building survives capture");
+                break;
             }
         }
         assert!(captured, "adjacent engineer should capture within 8 steps");

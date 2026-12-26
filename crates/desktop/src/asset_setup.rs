@@ -338,7 +338,7 @@ impl Page {
         match id {
             Action::Language => self.zh = !self.zh,
             Action::AskScan if self.interactive => self.discovery = Discovery::Prompt(None),
-            Action::AskScan | Action::AllowScan | Action::UseFound => return,
+            Action::AskScan | Action::AllowScan | Action::UseFound => {}
             Action::Back => self.leave = true,
             Action::Tab(tab) => {
                 self.tab = tab;

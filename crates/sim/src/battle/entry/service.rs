@@ -576,8 +576,8 @@ mod tests {
             }
             assert!(b.enter(&[2, 3, 4], 1, BuildingUse::Service));
             let (x, y) = waiting;
-            for ui in 2..=3 {
-                assert_eq!(b.agents[ui].order, Order::Move { x, y });
+            for agent in &b.agents[2..=3] {
+                assert_eq!(agent.order, Order::Move { x, y });
             }
             for (n, (heading, cross)) in headings.into_iter().zip(crossings).enumerate() {
                 let ui = n + 1;

@@ -616,7 +616,7 @@ impl Library {
                     loc.len,
                 )
             };
-        if len < 8 || len > MAX_READ || len > MAX_BYTES {
+        if !(8..=MAX_READ.min(MAX_BYTES)).contains(&len) {
             return None;
         }
         let bytes = read_file_range(path, offset, 8).ok()?;

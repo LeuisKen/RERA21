@@ -312,7 +312,7 @@ fn pcm16_le_output(
         return Err("invalid sampleRate".into());
     }
     let channels_usize = usize::try_from(channels).map_err(|_| "invalid channels".to_string())?;
-    if channels_usize == 0 || samples.len() % channels_usize != 0 {
+    if channels_usize == 0 || !samples.len().is_multiple_of(channels_usize) {
         return Err("pcm sample count not divisible by channels".into());
     }
     let frames = samples.len() / channels_usize;

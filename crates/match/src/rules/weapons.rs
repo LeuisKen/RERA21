@@ -1054,12 +1054,12 @@ pub(crate) fn parse_ballistics(
     warhead: &str,
     burst_delays: &[u8; MAX_BURST_DELAYS],
 ) -> Ballistics {
-    let mut ballistics = Ballistics::default();
-    ballistics.omni_fire = parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false);
-    ballistics.concealed_fire =
-        !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true);
-    ballistics.silent_fire =
-        !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true);
+    let mut ballistics = Ballistics {
+        omni_fire: parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false),
+        concealed_fire: !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true),
+        silent_fire: !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true),
+        ..Ballistics::default()
+    };
     if parse_bool(lookup.value(weapon, "IsSonic").unwrap_or(""), false) {
         let ambient = lookup
             .value(weapon, "AmbientDamage")

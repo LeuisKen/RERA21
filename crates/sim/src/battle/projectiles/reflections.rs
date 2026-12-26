@@ -33,7 +33,7 @@ impl Battle {
 
         // Visit occupied cells in concentric rings. A large footprint may be
         // reached from several cells. Each visit spends one ray.
-        let radius = i32::from(split.weapon.range_256 / 256);
+        let radius = split.weapon.range_256 / 256;
         let mut cells = core::mem::take(&mut self.projectiles.reflection_cells);
         cells.clear();
         for cy in (y - radius).max(0)..=(y + radius).min(self.height - 1) {
@@ -101,11 +101,11 @@ impl Battle {
         } else {
             ImpactCollision::None
         };
-        if split.subject_to_walls {
-            if let Some((wx, wy)) = self.first_wall_on_path(x, y, tx, ty) {
-                (to, tx, ty) = (0, wx, wy);
-                collision = ImpactCollision::Wall;
-            }
+        if split.subject_to_walls
+            && let Some((wx, wy)) = self.first_wall_on_path(x, y, tx, ty)
+        {
+            (to, tx, ty) = (0, wx, wy);
+            collision = ImpactCollision::Wall;
         }
         let damage = optics.firepower.apply(split.weapon.damage);
         let from_air_height = self.air_height(parent.to_id);

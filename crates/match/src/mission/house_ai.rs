@@ -13,7 +13,6 @@
 //! | `Recruiter::set_ai_triggers(house, on)` | actions 74 / 75 → `acts` + here |
 //! | `Recruiter::set_ai_ratio(house, ratio)` | action 76 → `acts` + here |
 //! | `Recruiter::set_preferred_target(house, ty)` | action 35 → `acts` + here |
-//! | `Recruiter::set_preferred_cell(house, cell)` | actions 135 / 136 (`y*1000+x`) |
 //! | `Recruiter::make_ally` / `make_enemy` | actions 37 / 38 (+ map Allies= seed) |
 //! | `Recruiter::set_production` / `set_autocreate` | actions 3 / 13 → plans / Autocreate |
 //! | `Recruiter::set_ai_difficulty` | `Mission::with_rules` |
@@ -156,8 +155,6 @@ struct TriggerDef {
     weight_min: u32,
     weight_max: u32,
     side_index: i32,
-    /// Grants multiplayer eligibility. Campaigns accept either value.
-    skirmish: bool,
     difficulties: DiffFlags,
     global: bool,
     enabled: bool,
@@ -222,8 +219,6 @@ pub(crate) struct HouseAi {
     ratio: HashMap<String, i32>,
     /// House → PreferredTarget type.
     preferred_target: HashMap<String, i32>,
-    /// House → preferred cell index (map cell).
-    preferred_cell: HashMap<String, u32>,
     /// House → anger enemy house key.
     anger: HashMap<String, String>,
     /// Unordered ally pairs.
@@ -278,7 +273,6 @@ impl HouseAi {
             ai_on: HashMap::new(),
             ratio: HashMap::new(),
             preferred_target: HashMap::new(),
-            preferred_cell: HashMap::new(),
             anger: HashMap::new(),
             alliances: HashSet::new(),
             production: HashSet::new(),
@@ -432,7 +426,8 @@ impl HouseAi {
         }
     }
 
-    /// Toggle General.UseMinDefenseRule (tests / rules overlay).
+    /// Toggle General.UseMinDefenseRule.
+    #[cfg(test)]
     pub(crate) fn set_use_min_defense(&mut self, on: bool) {
         self.use_min_defense = on;
     }
@@ -468,25 +463,6 @@ impl HouseAi {
             .unwrap_or(1)
     }
 
-    pub(crate) fn set_preferred_cell(&mut self, house: &str, cell: Option<u32>) {
-        let key = normalize(house);
-        if key.is_empty() {
-            return;
-        }
-        match cell {
-            Some(c) => {
-                self.preferred_cell.insert(key, c);
-            }
-            None => {
-                self.preferred_cell.remove(&key);
-            }
-        }
-    }
-
-    pub(crate) fn preferred_cell(&self, house: &str) -> Option<u32> {
-        self.preferred_cell.get(&normalize(house)).copied()
-    }
-
     pub(crate) fn make_ally(&mut self, a: &str, b: &str) {
         let a = normalize(a);
         let b = normalize(b);
@@ -515,6 +491,7 @@ impl HouseAi {
         self.alliances.contains(&ally_pair(a, b))
     }
 
+    #[cfg(test)]
     pub(crate) fn anger_of(&self, house: &str) -> Option<&str> {
         self.anger.get(&normalize(house)).map(String::as_str)
     }
@@ -562,11 +539,11 @@ impl HouseAi {
         if key.is_empty() {
             return;
         }
-        if key != house {
-            if let Some(slot) = self.obs.get_mut(&key) {
-                *slot = obs;
-                return;
-            }
+        if key != house
+            && let Some(slot) = self.obs.get_mut(&key)
+        {
+            *slot = obs;
+            return;
         }
         self.obs.insert(key, obs);
     }
@@ -949,7 +926,7 @@ impl HouseAi {
     }
 
     fn side_matches(&self, side_index: i32, country_side: u8) -> bool {
-        if side_index < 1 || side_index > 3 {
+        if !(1..=3).contains(&side_index) {
             return true;
         }
         country_side as i32 == side_index - 1
@@ -1060,10 +1037,10 @@ impl HouseAi {
         if !check(&trigger.primary_team) {
             return false;
         }
-        if let Some(sec) = &trigger.secondary_team {
-            if !check(sec) {
-                return false;
-            }
+        if let Some(sec) = &trigger.secondary_team
+            && !check(sec)
+        {
+            return false;
         }
         true
     }
@@ -1118,9 +1095,7 @@ fn parse_trigger(
     }
     let owner = {
         let o = fields[2].trim();
-        if o.is_empty() || is_none(o) {
-            "<ALL>".to_string()
-        } else if o.eq_ignore_ascii_case("<all>") {
+        if o.is_empty() || is_none(o) || o.eq_ignore_ascii_case("<all>") {
             "<ALL>".to_string()
         } else {
             normalize(o)
@@ -1147,7 +1122,6 @@ fn parse_trigger(
     let current = parse_weight(fields[7])?;
     let weight_min = parse_weight(fields[8])?;
     let weight_max = parse_weight(fields[9])?;
-    let skirmish = parse_i32(fields[10]).unwrap_or(0) != 0;
     let side_index = parse_i32(fields[12]).unwrap_or(0);
     let secondary = {
         let s = fields[14].trim();
@@ -1182,7 +1156,6 @@ fn parse_trigger(
         weight_max,
         side_index,
         global: false,
-        skirmish,
         difficulties,
         enabled,
     })
@@ -1193,7 +1166,7 @@ fn parse_trigger(
 fn parse_weight(raw: &str) -> Option<u32> {
     let n = raw.trim().parse::<f64>().ok()?;
     let lower = i64::MIN as f64;
-    (lower..-lower).contains(&n).then(|| n as i64 as u32)
+    (lower..-lower).contains(&n).then_some(n as i64 as u32)
 }
 
 fn parse_scalar(raw: &str) -> Option<f64> {
@@ -1212,9 +1185,9 @@ fn read_i32_le_hex(hex: &str, byte_offset: usize) -> Option<i32> {
         return None;
     }
     let mut bytes = [0u8; 4];
-    for i in 0..4 {
+    for (i, byte) in bytes.iter_mut().enumerate() {
         let s = start + i * 2;
-        bytes[i] = u8::from_str_radix(&hex[s..s + 2], 16).ok()?;
+        *byte = u8::from_str_radix(&hex[s..s + 2], 16).ok()?;
     }
     Some(i32::from_le_bytes(bytes))
 }
@@ -1430,7 +1403,6 @@ mod tests {
             ("AITriggerTypesEnable", &[("t", "yes")]),
         ]);
         let mut ai = HouseAi::new(&map, Some(&rules), &mut HashMap::new(), &mut Vec::new());
-        assert!(ai.triggers[0].skirmish);
         assert_eq!(ai.team_delays[AiDifficulty::Easy.ai_row()], 3);
         assert_eq!(ai.team_delays[AiDifficulty::Hard.ai_row()], 7);
         let houses = ["NORTH".into(), "PLAYER".into()];

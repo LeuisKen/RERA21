@@ -69,11 +69,8 @@ const MIN_FOUNDATION: i32 = 1;
 pub const DEFAULT_ADJACENT: i32 = 3;
 const DEFAULT_ORE_VALUE: u32 = 25;
 const DEFAULT_GEM_VALUE: u32 = 50;
-const DEFAULT_CHRONO_HARV_TOO_FAR: u32 = 50;
-const MAX_CHRONO_HARV_TOO_FAR: u32 = 2_048;
 /// General.HarvesterTooFarDistance default (rules.ini); beyond this, return waits in queue.
 const DEFAULT_HARVESTER_TOO_FAR: u32 = 5;
-const MAX_HARVESTER_TOO_FAR: u32 = 2_048;
 const MAX_MINER_STORAGE: u32 = 65_535;
 /// Hard / medium / easy.
 const DEFAULT_HARVESTERS_PER_REFINERY: [u32; 3] = [2, 2, 1];
@@ -120,6 +117,26 @@ pub fn civilian_structure(rules: &crate::mission::Sections, name: &str) -> bool 
         && !yes("InvisibleInGame")
 }
 
+/// A crate drawn on the map as an overlay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CrateOverlay {
+    /// The crate floats on water.
+    pub water: bool,
+    /// Bonus of this crate image in a single player mission.
+    pub solo: Option<PowerupKind>,
+}
+
+/// What the rules say about the types in `[OverlayTypes]`.
+#[derive(Default)]
+struct OverlayTypes {
+    /// One entry for each map overlay slot. Overlays that are not walls have strength 0.
+    walls: Vec<WallMaterial>,
+    /// Wall building index → overlay slot.
+    wall_links: BTreeMap<u16, u16>,
+    /// Overlay slot → crate.
+    crates: BTreeMap<u16, CrateOverlay>,
+}
+
 /// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
 #[derive(Debug)]
 pub struct Rules {
@@ -134,7 +151,7 @@ pub struct Rules {
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<WallMaterial>,
-    pub(crate) crate_overlays: BTreeMap<u16, (bool, Option<PowerupKind>)>,
+    pub(crate) crate_overlays: BTreeMap<u16, CrateOverlay>,
     pub(crate) crate_unit: Option<u16>,
     pub(crate) crate_candidates: Vec<(u16, bool)>,
     /// Wall building index → ToOverlay slot, resolved once at load.
@@ -468,7 +485,7 @@ impl Rules {
                 Some((index, base))
             })
             .collect();
-        let (overlay_walls, wall_links, crate_overlays) = parse_overlays(&lookup, &by_id);
+        let overlays = parse_overlays(&lookup, &by_id);
         Self {
             skirmish_teams: teams::load(&lookup, &by_id),
             has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
@@ -490,11 +507,11 @@ impl Rules {
             overload: parse_overload(&lookup),
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
-            overlay_walls,
-            crate_overlays,
+            overlay_walls: overlays.walls,
+            crate_overlays: overlays.crates,
             crate_unit,
             crate_candidates,
-            wall_links,
+            wall_links: overlays.wall_links,
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
                 DEFAULT_ORE_VALUE,
@@ -891,9 +908,7 @@ impl Rules {
 
     /// Crew occupy-fire weapon name for garrison swap (`elite` = Elite rank).
     pub fn crew_occupy_weapon(&self, techno: &Techno, elite: bool) -> Option<String> {
-        let Some(ab) = self.abilities.get(&techno.index) else {
-            return None;
-        };
+        let ab = self.abilities.get(&techno.index)?;
         crew_occupy_weapon_name(
             &ab.occupy_weapon,
             &ab.elite_occupy_weapon,
@@ -2035,10 +2050,10 @@ fn parse_spin(
     for i in 0..n {
         let stage_key = format!("Stage{}", i + 1);
         let threshold = parse_u32_clamped(lookup.value(section, &stage_key).unwrap_or(""))?;
-        if let Some(p) = prev {
-            if threshold <= p {
-                return None;
-            }
+        if let Some(p) = prev
+            && threshold <= p
+        {
+            return None;
         }
         prev = Some(threshold);
 
@@ -2560,10 +2575,10 @@ fn parse_free_units_and_soylents(
     let mut soylents = BTreeMap::new();
     for techno in by_id.values() {
         let section = techno.id.as_str();
-        if let Some(v) = parse_u32_clamped(lookup.value(section, "Soylent").unwrap_or("")) {
-            if v > 0 {
-                soylents.insert(techno.index, v);
-            }
+        if let Some(v) = parse_u32_clamped(lookup.value(section, "Soylent").unwrap_or(""))
+            && v > 0
+        {
+            soylents.insert(techno.index, v);
         }
         if techno.kind != 2 {
             continue;
@@ -2594,16 +2609,9 @@ fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
 
 /// Map IDs index the ordered, case-insensitively deduplicated type list.
 /// Numeric keys in the INI are labels and can start at one or have gaps.
-fn parse_overlays(
-    lookup: &SectionIndex<'_>,
-    by_id: &BTreeMap<String, Techno>,
-) -> (
-    Vec<WallMaterial>,
-    BTreeMap<u16, u16>,
-    BTreeMap<u16, (bool, Option<PowerupKind>)>,
-) {
+fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -> OverlayTypes {
     let Some(types) = lookup.get("OverlayTypes") else {
-        return Default::default();
+        return OverlayTypes::default();
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
@@ -2649,7 +2657,7 @@ fn parse_overlays(
                         .and_then(powerup_kind_from_name);
                 }
             }
-            crates.insert(overlay, (water, solo));
+            crates.insert(overlay, CrateOverlay { water, solo });
         }
         if hp != 0 {
             slots.insert(name.to_ascii_lowercase(), overlay);
@@ -2670,7 +2678,7 @@ fn parse_overlays(
             range: 0,
         });
     }
-    let mut links = BTreeMap::new();
+    let mut wall_links = BTreeMap::new();
     let mut bound = BTreeSet::new();
     for (_, building) in lookup.get("BuildingTypes").unwrap_or_default() {
         let Some(t) = map_get_normalized(by_id, building).filter(|t| t.kind == 2 && t.wall) else {
@@ -2680,14 +2688,18 @@ fn parse_overlays(
             continue;
         };
         if let Some(&id) = map_get_normalized(&slots, target) {
-            links.insert(t.index, id);
+            wall_links.insert(t.index, id);
             // Sale checks the first building that declares the overlay.
             if bound.insert(id) {
                 walls[usize::from(id)].sellable = !t.unsellable;
             }
         }
     }
-    (walls, links, crates)
+    OverlayTypes {
+        walls,
+        wall_links,
+        crates,
+    }
 }
 
 /// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.
@@ -3507,12 +3519,6 @@ pub(crate) fn faction_side(faction: u8) -> Option<CountrySide> {
     }
 }
 
-/// True when `techno.owner` is empty or intersects [`faction_houses`] (case-insensitive).
-/// Prefer [`Rules::faction_owns`] when a parsed country catalog is available.
-pub(crate) fn faction_owns(faction: u8, techno: &Techno) -> bool {
-    faction_owns_with_countries(faction, techno, None)
-}
-
 fn available_to_country_gate(gate: &ProdGate, country_id: Option<&str>) -> bool {
     if let Some(name) = country_id {
         if !gate.required_houses.is_empty() && !gate.required_houses.iter().any(|h| eq_key(h, name))
@@ -3654,26 +3660,26 @@ pub(crate) fn faction_owns_with_countries(
     if techno.owner.is_empty() {
         return true;
     }
-    if let (Some(side), Some(map)) = (faction_side(faction), countries) {
-        if !map.is_empty() {
-            let mut matched_country = false;
-            for owner in &techno.owner {
-                if let Some(country) = map_get_normalized(map, owner) {
-                    matched_country = true;
-                    if country.side == side {
-                        return true;
-                    }
+    if let (Some(side), Some(map)) = (faction_side(faction), countries)
+        && !map.is_empty()
+    {
+        let mut matched_country = false;
+        for owner in &techno.owner {
+            if let Some(country) = map_get_normalized(map, owner) {
+                matched_country = true;
+                if country.side == side {
+                    return true;
                 }
             }
-            // All Owner tokens resolved to countries of other sides → refuse.
-            if matched_country
-                && techno
-                    .owner
-                    .iter()
-                    .all(|o| map_get_normalized(map, o).is_some())
-            {
-                return false;
-            }
+        }
+        // All Owner tokens resolved to countries of other sides → refuse.
+        if matched_country
+            && techno
+                .owner
+                .iter()
+                .all(|o| map_get_normalized(map, o).is_some())
+        {
+            return false;
         }
     }
     let houses = faction_houses(faction);
@@ -3685,6 +3691,9 @@ pub(crate) fn faction_owns_with_countries(
 
 #[cfg(test)]
 mod tests {
+    use super::general::{
+        DEFAULT_CHRONO_HARV_TOO_FAR, MAX_CHRONO_HARV_TOO_FAR, MAX_HARVESTER_TOO_FAR,
+    };
     use super::*;
 
     fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {

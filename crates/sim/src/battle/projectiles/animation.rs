@@ -84,7 +84,7 @@ impl Animation {
         // catching up multiple images. Single-tick clips count visits.
         if held
             && (self.frame_ticks <= 1
-                || (self.elapsed != 0 && self.elapsed % self.frame_ticks == 0))
+                || (self.elapsed != 0 && self.elapsed.is_multiple_of(self.frame_ticks)))
         {
             return false;
         }

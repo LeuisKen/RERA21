@@ -2,8 +2,7 @@
 //!
 //! Rated output for an absorb building is
 //! `trunc((max(0, Power) + ExtraPower × passenger_count) × hp / max_hp)`.
-//! Match [`super::Facilities::absorb_cargo_count`] supplies the passenger total;
-//! this module keeps the ExtraPower scaling and HP ratio deterministic.
+//! This module keeps the ExtraPower scaling and HP ratio deterministic.
 //!
 //! Passenger headcounts are indexed once per pass — never rescanned per building.
 
@@ -12,15 +11,6 @@ use std::collections::HashMap;
 use rera21_sim::battle::{Battle, KIND_BASE};
 
 use super::super::unit_by_sorted_id;
-
-/// One building's ExtraPower-scaled passenger bonus (before HP ratio).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct EnergyBonus {
-    pub building: u32,
-    pub side: u8,
-    /// `ExtraPower × live passengers` (may be negative for exotic rules).
-    pub passenger_power: i32,
-}
 
 /// Living cargo headcount per carrier (total / infantry / vehicle).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -87,47 +77,11 @@ pub(super) fn index_cargo_heads(battle: &Battle, out: &mut HashMap<u32, CargoHea
     }
 }
 
-/// Sum ExtraPower passenger bonuses for every living absorb building of `side`.
-///
-/// `extra_of` maps unit id → ExtraPower from the session type table.
-/// `cargo` is a reusable carrier→heads map filled once via [`index_cargo_heads`].
-pub(super) fn side_absorb_bonus(
-    battle: &Battle,
-    side: u8,
-    extra_of: impl Fn(u32) -> i32,
-    cargo: &HashMap<u32, CargoHeads>,
-    out: &mut Vec<EnergyBonus>,
-) -> i32 {
-    out.clear();
-    let mut total = 0i32;
-    for unit in battle.units() {
-        if unit.hp <= 0 || unit.side != side || unit.kind != KIND_BASE {
-            continue;
-        }
-        let extra = extra_of(unit.id);
-        if extra == 0 {
-            continue;
-        }
-        let passengers = cargo.get(&unit.id).map(|h| h.total).unwrap_or(0);
-        let bonus = passenger_extra_power(extra, passengers);
-        if bonus == 0 {
-            continue;
-        }
-        out.push(EnergyBonus {
-            building: unit.id,
-            side,
-            passenger_power: bonus,
-        });
-        total = total.saturating_add(bonus);
-    }
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rera21_sim::battle::{
-        BuildingUse, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp,
+        BuildingUse, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_PLAYER, Unit, default_hp,
     };
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -167,45 +121,6 @@ mod tests {
         assert_eq!(grid_power_adjust(0, 150, 1000, 1000), 150);
         // Damaged + cargo: trunc(200×½) − trunc(100×½) = 100 − 50 = +50.
         assert_eq!(grid_power_adjust(100, 100, 500, 1000), 50);
-    }
-
-    #[test]
-    fn side_absorb_bonus_counts_only_own_cargo() {
-        let mut b = Battle::new(
-            8,
-            4,
-            vec![
-                u(1, SIDE_PLAYER, KIND_BASE, 2, 1),
-                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
-                u(3, SIDE_ENEMY, KIND_BASE, 6, 1),
-                u(4, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
-            ],
-            vec![false; 32],
-        );
-        assert!(b.configure_quarters(
-            1,
-            Quarters {
-                infantry_absorb: true,
-                ..Quarters::default()
-            },
-        ));
-        assert!(b.configure_lift(1, 2, 1, 1));
-        assert!(b.enter(&[2], 1, BuildingUse::BioReactor));
-        let mut cargo = HashMap::new();
-        index_cargo_heads(&b, &mut cargo);
-        let mut buf = Vec::new();
-        let total = side_absorb_bonus(
-            &b,
-            SIDE_PLAYER,
-            |id| if id == 1 { 50 } else { 0 },
-            &cargo,
-            &mut buf,
-        );
-        assert_eq!(total, 50);
-        assert_eq!(buf.len(), 1);
-        assert_eq!(buf[0].passenger_power, 50);
-        let enemy = side_absorb_bonus(&b, SIDE_ENEMY, |_| 50, &cargo, &mut buf);
-        assert_eq!(enemy, 0, "empty enemy reactor adds nothing");
     }
 
     #[test]

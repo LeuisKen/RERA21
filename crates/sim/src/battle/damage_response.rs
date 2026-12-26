@@ -3,7 +3,7 @@
 //! The unit's next mission visit may change its goal without snapping that stride.
 
 use super::{
-    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::AbilityBits,
+    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::ability_bits,
     engineers::Errand, infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
@@ -100,8 +100,8 @@ impl Battle {
         }
         let trained = self.abilities.rows.get(i).is_some_and(|row| {
             let rank = row.veteran;
-            rank.has_ability(AbilityBits::SCATTER)
-                || (rank.is_elite() && rank.veteran_bits & AbilityBits::SCATTER != 0)
+            rank.has_ability(ability_bits::SCATTER)
+                || (rank.is_elite() && rank.veteran_bits & ability_bits::SCATTER != 0)
         });
         if !rules.player_scatter && !trained && !self.computer_controlled(i) {
             return;
@@ -260,7 +260,7 @@ mod tests {
             let mut b = engineer_pair();
             b.tick = tick;
             let before = [b.surface_position_at(0), b.surface_position_at(1)];
-            assert!(b.field_spawn_gas(4, 4, 0, 3, 0, 5, 1, 1));
+            assert!(b.field_spawn_gas(4, 4, 3, 5, 1, 1));
             b.tick_field();
             assert_eq!((b.units[0].hp, b.units[1].hp, b.units[2].hp), (60, 60, 75));
             assert_eq!((b.units[1].x, b.units[1].y), second);
@@ -272,7 +272,7 @@ mod tests {
                 assert_eq!(b.agents[i].scan.visit, tick + 1);
             }
             // A pulse over the reserved spot cannot hit the departing body.
-            assert!(b.field_spawn_gas(second.0, second.1, 0, 1, 0, 5, 1, 1));
+            assert!(b.field_spawn_gas(second.0, second.1, 1, 5, 1, 1));
             b.tick += 1;
             b.tick_cooldowns();
             b.tick_field();
@@ -592,7 +592,7 @@ mod tests {
                 1,
                 UnitAbilityBind {
                     no_retaliation: true,
-                    veteran_bits: AbilityBits::SCATTER,
+                    veteran_bits: ability_bits::SCATTER,
                     initial_level: if promoted {
                         VeteranLevel::Veteran
                     } else {

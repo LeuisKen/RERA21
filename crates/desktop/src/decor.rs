@@ -18,11 +18,12 @@ pub(crate) use cell_lights::CellLights;
 
 use crate::canvas::{Canvas, Image, shade::Shade};
 use crate::library::Library;
+use crate::scene::View;
 use crate::terrain::Terrain;
 use alpha::{AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items};
 use lighting::{
-    Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items, is_invisible_in_game,
-    is_pure_lightpost, resolve_object_mode,
+    Lamp, LampRecipe, LightHints, ObjectKind, is_invisible_in_game, is_pure_lightpost,
+    resolve_object_mode,
 };
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -257,12 +258,12 @@ pub struct Decor {
     anim_layers: Vec<AnimLayer>,
     pub(crate) animation_speed: u32,
     max_z: u8,
-    /// Independent / decor-only ground lamps (not tied to a living building).
-    lamps: Lamps,
-    /// Type id (lower) → pre-baked lamp recipe; sheets live in `lamps`.
+    /// Light sources that do not depend on a living building.
+    lamps: Vec<Lamp>,
+    /// Type id (lower) → the light of its buildings.
     lamp_recipes: HashMap<String, LampRecipe>,
     /// Living KIND_BASE lamps synced from battle state (create / destroy / sell).
-    live_lamps: RefCell<LiveLamps>,
+    live_lamps: LiveLamps,
     /// Shadows on the ground of the current frame.
     shade: RefCell<Shade>,
     next_lamps: Vec<Lamp>,
@@ -670,11 +671,11 @@ impl Decor {
             }
         }
 
-        let mut lamps = Lamps::default();
+        let mut lamps = Vec::new();
         let mut static_emitters = HashMap::new();
         let mut lamp_recipes: HashMap<String, LampRecipe> = HashMap::new();
-        // Pre-bake every BuildingTypes light / AlphaImage (with map overlays) so
-        // mid-game construction can light without rescanning rules or rebuilding sheets.
+        // Read every BuildingTypes light / AlphaImage (with map overlays) so
+        // mid-game construction can light without rescanning rules.
         if let Some(entries) = rules.section("BuildingTypes") {
             for (_, name) in entries {
                 let type_name = name.trim();
@@ -685,7 +686,7 @@ impl Decor {
                 let art = resolve_object_art(&art_ini, type_name, Kind::Building, &rules_fields);
                 let foundation = parse_foundation(&art.foundation);
                 // Intensity 0 / missing after map merge → no recipe (disabled).
-                if let Some(recipe) = lamps.recipe_from_rules(&rules_fields, foundation) {
+                if let Some(recipe) = LampRecipe::from_rules(&rules_fields, foundation) {
                     lamp_recipes.insert(type_name.to_ascii_lowercase(), recipe);
                 }
                 if let Some(frame) =
@@ -725,7 +726,7 @@ impl Decor {
                 let entityized = land.site_size(rx, ry).is_some();
                 let live_owner = !is_neutral_owner(owner);
                 let recipe_key = type_name.to_ascii_lowercase();
-                match lamps.recipe_from_rules(&rules_fields, foundation) {
+                match LampRecipe::from_rules(&rules_fields, foundation) {
                     Some(recipe) => {
                         // Map overrides win over the BuildingTypes bake.
                         lamp_recipes.insert(recipe_key.clone(), recipe);
@@ -735,7 +736,7 @@ impl Decor {
                         let keep_static = independent || (!entityized && !live_owner);
                         if keep_static {
                             static_emitters.insert((rx, ry), recipe_key.clone());
-                            lamps.push_recipe(recipe, frx, fry);
+                            lamps.push(recipe.to_lamp(frx, fry));
                         }
                     }
                     None => {
@@ -890,7 +891,7 @@ impl Decor {
             max_z,
             lamps,
             lamp_recipes,
-            live_lamps: RefCell::new(LiveLamps::default()),
+            live_lamps: LiveLamps::default(),
             shade: RefCell::default(),
             next_lamps: Vec::new(),
             static_emitters,
@@ -923,26 +924,23 @@ impl Decor {
         })
     }
 
-    pub(crate) fn paint_crates(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        session: &BattleSession,
-        light: crate::lighting::FrameLight<'_>,
-    ) {
-        for row in session.live_crates() {
+    pub(crate) fn paint_crates(&self, c: &mut Canvas, view: &View<'_>) {
+        for row in view
+            .session
+            .into_iter()
+            .flat_map(BattleSession::live_crates)
+        {
             let Some(sprite) = &self.crates[usize::from(row.water)] else {
                 continue;
             };
             let (x, y) = (i32::from(row.x), i32::from(row.y));
-            let (wx, wy) = land.world_lifted(x, y, 0);
+            let center = view.on_canvas(view.land.world_lifted(x, y, 0));
             let image = &self.frames[sprite.body];
-            let (left, top) = crate_origin(image, (ORIGIN_X + wx - cam.0, ORIGIN_Y + wy - cam.1));
+            let (left, top) = crate_origin(image, center);
             if let Some(shadow) = sprite.shadow {
                 blit_shadow(c, &self.frames[shadow], left, top, None, None);
             }
-            let gain = light.at(x, y, land.z_at(x, y), sprite.light, 0);
+            let gain = view.light.gain(view.land, x, y, sprite.light);
             c.blit_faded(image, left, top, gain, 255);
         }
     }
@@ -952,8 +950,7 @@ impl Decor {
     pub(crate) fn paint_disguise(
         &self,
         c: &mut Canvas,
-        land: &Terrain,
-        light: crate::lighting::FrameLight<'_>,
+        view: &View<'_>,
         form: rera21_match::battle::TerrainImage<'_>,
         (x, y): (i32, i32),
         opacity: u8,
@@ -967,8 +964,8 @@ impl Decor {
         if let Some(shadow) = sprite.shadow {
             blit_shadow(c, &self.frames[shadow], left, top, None, None);
         }
-        let z = land.z_at(form.x, form.y).saturating_add(form.lift);
-        let gain = light.at(form.x, form.y, z, sprite.light, 0);
+        let z = view.land.z_at(form.x, form.y).saturating_add(form.lift);
+        let gain = view.light.at(form.x, form.y, z, sprite.light, 0);
         c.blit_faded(image, left, top, gain, opacity);
         true
     }
@@ -1022,119 +1019,11 @@ impl Decor {
         self.ink.sync(session, radar);
     }
 
-    /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.
-    /// Ground lamps still run when `items` is empty.
-    pub fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-        self.paint_items(c, land, cam, state, None, None, None, &[])
-            .paint_before(c, i32::MAX, None);
-        self.draw_lights(c, land, cam, Some(state));
-    }
-
-    /// Lit decor bodies via shared [`crate::lighting::FrameLight`].
-    ///
-    /// Shadows stay unmodulated. Building layers with `UseNormalLight` sample
-    /// [`crate::lighting::Mode::None`]. The battle already includes
-    /// building lights in the cell samples supplied here.
-    pub fn draw_lit(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        state: &BattleResponse,
-        light: crate::lighting::FrameLight<'_>,
-    ) {
-        self.paint_items(c, land, cam, state, Some(light), None, None, &[])
-            .paint_before(c, i32::MAX, None);
-    }
-
-    pub(crate) fn draw_alpha_layer(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        session: Option<&BattleSession>,
-    ) {
-        draw_alpha_items(&self.alphas, &self.alphas.items, c, land, cam, session);
-        draw_alpha_items(
-            &self.alphas,
-            &self.live_lamps.borrow().alphas,
-            c,
-            land,
-            cam,
-            session,
-        );
-    }
-
-    /// Draw a view with no shroud, including previews outside a battle.
-    pub fn draw_lights(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        state: Option<&BattleResponse>,
-    ) {
-        self.draw_visible_lights(c, land, cam, state, &[], None);
-    }
-
-    /// Paint cached ground lamps and AlphaImage sprites into the battle
-    /// viewport (not the HUD strip).
-    ///
-    /// Independent map posts always draw. When `state` is `Some`, living
-    /// buildings with a pre-baked recipe add/remove lamps and AlphaImage
-    /// sprites with create, destroy, and sell — sheets are never rebuilt from
-    /// rules on the hot path.
-    pub fn draw_visible_lights(
-        &self,
-        c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
-        state: Option<&BattleResponse>,
-        visible_rows: &[(u16, u16)],
-        session: Option<&BattleSession>,
-    ) {
-        draw_lamp_items(&self.lamps, &self.lamps.items, c, land, cam, visible_rows);
-        draw_alpha_items(&self.alphas, &self.alphas.items, c, land, cam, session);
-        let Some(state) = state else {
-            return;
-        };
-        if self.lamp_recipes.is_empty() && self.alpha_recipes.is_empty() {
-            return;
-        }
-        let units = match state {
-            BattleResponse::State { units, .. } => units.as_slice(),
-            BattleResponse::Error { .. } => &[],
-        };
-        let key = live_building_key(units);
-        let mut live = self.live_lamps.borrow_mut();
-        if live.key != Some(key) {
-            live.items.clear();
-            live.alphas.clear();
-            for unit in units {
-                if unit.kind != 2 || unit.hp <= 0 {
-                    continue;
-                }
-                let Some(id) = unit
-                    .type_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let id = id.to_ascii_lowercase();
-                if let Some(recipe) = self.lamp_recipes.get(&id) {
-                    let (x, y) = recipe.center(unit.x, unit.y);
-                    live.items.push(recipe.to_lamp(x, y));
-                }
-                if let Some(recipe) = self.alpha_recipes.get(&id) {
-                    let (x, y) = recipe.center(unit.x, unit.y);
-                    live.alphas.push(recipe.to_sprite(x, y));
-                }
-            }
-            live.key = Some(key);
-        }
-        draw_lamp_items(&self.lamps, &live.items, c, land, cam, visible_rows);
-        draw_alpha_items(&self.alphas, &live.alphas, c, land, cam, None);
+    /// Brighten the battle viewport with the AlphaImage sprites of the map and
+    /// of living buildings.
+    pub(crate) fn draw_alpha_layer(&self, c: &mut Canvas, view: &View<'_>) {
+        draw_alpha_items(&self.alphas, &self.alphas.items, c, view);
+        draw_alpha_items(&self.alphas, &self.live_lamps.alphas, c, view);
     }
 
     /// Resolve only culled-in items. A removed piece must skip the entire
@@ -1171,18 +1060,20 @@ impl Decor {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Paint the ground objects in view and return the bridge decks, which
+    /// units can still pass under. Cells in `state.depleted` have no ore.
+    /// `visible_rows` leaves out sprites that the shroud covers completely.
     pub(crate) fn paint_items(
         &self,
         c: &mut Canvas,
-        land: &Terrain,
-        cam: (i32, i32),
+        view: &View<'_>,
         state: &BattleResponse,
-        light: Option<crate::lighting::FrameLight<'_>>,
-        session: Option<&BattleSession>,
         surface: Option<&std::sync::Arc<crate::terrain::occlusion::Surface>>,
         visible_rows: &[(u16, u16)],
     ) -> Decks<'_> {
+        let View {
+            land, session, cam, ..
+        } = *view;
         let mut decks = Decks::default();
         decks.origin = viewport_top(cam);
         decks.scroll_y = decks.origin - self.bridges.depth_origin;
@@ -1196,7 +1087,6 @@ impl Decor {
         }
         // Only initialize the index if a visible ore sprite needs a lookup.
         let mut depleted = None;
-        let tick = battle_tick(state);
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
         let right = VIEW_W + VIEW_PAD;
@@ -1239,9 +1129,7 @@ impl Decor {
                     if item.ore && item.ore_gone {
                         continue;
                     }
-                    let (wx, wy) = project_point(land, item.rx, item.ry);
-                    let sx = wx - cam.0 + ORIGIN_X;
-                    let sy = wy - cam.1 + ORIGIN_Y;
+                    let (sx, sy) = view.on_canvas(project_point(land, item.rx, item.ry));
                     if sx < left || sx > right || sy < top || sy > bottom {
                         continue;
                     }
@@ -1287,25 +1175,17 @@ impl Decor {
             let Some(body) = self.frames.get(frame.body) else {
                 continue;
             };
-            let (wx, wy) = project_point(land, item.rx, item.ry);
-            let sx = wx - cam.0 + ORIGIN_X;
-            let sy = wy - cam.1 + ORIGIN_Y;
+            let (sx, sy) = view.on_canvas(project_point(land, item.rx, item.ry));
             let dw = body.w as i32;
             let dh = body.h as i32;
             let (dx, dy) = (sx - dw / 2, item.anchor.top(sy, dh));
-            let body_gain = light.map(|l| {
-                if item.deck_elev == 0 {
-                    l.gain(land, item.cell_rx, item.cell_ry, item.light)
-                } else {
-                    l.at(
-                        item.cell_rx,
-                        item.cell_ry,
-                        item_light_z(land, item),
-                        item.light,
-                        0,
-                    )
-                }
-            });
+            let gain = view.light.at(
+                item.cell_rx,
+                item.cell_ry,
+                item_light_z(land, item),
+                item.light,
+                0,
+            );
             if dx + dw <= 0
                 || dy + dh <= 0
                 || dx > VIEW_W
@@ -1334,18 +1214,13 @@ impl Decor {
                     blit_shadow(c, &self.frames[frame.shadow], dx, dy, bank, tree);
                 }
                 if item.deck_elev != 0 {
-                    decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
+                    decks.push(body, dx, dy, sy, item_light_z(land, item), gain);
                 } else if item.anchor == Anchor::Foundation {
                     let lift =
                         i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
-                    decks.scenery.blit_structure(
-                        c,
-                        body,
-                        (dx, dy),
-                        lift,
-                        body_gain.unwrap_or([4096; 3]),
-                        255,
-                    );
+                    decks
+                        .scenery
+                        .blit_structure(c, body, (dx, dy), lift, gain, 255);
                     decks.scenery.register_scenery(body, (dx, dy), lift);
                 } else {
                     if body.has_relief() {
@@ -1353,10 +1228,7 @@ impl Decor {
                             * crate::terrain::HALF_H;
                         decks.scenery.register_scenery(body, (dx, dy), lift);
                     }
-                    match body_gain {
-                        Some(gain) => c.blit_gain(body, dx, dy, gain),
-                        None => c.blit(body, dx, dy),
-                    }
+                    c.blit_gain(body, dx, dy, gain);
                 }
             }
             for &layer_id in &item.anims {
@@ -1371,7 +1243,7 @@ impl Decor {
                     layer.interval(self.animation_speed),
                     layer.reverse,
                     layer.loop_count,
-                    tick,
+                    view.tick,
                 );
                 let Some(&body_id) = layer.bodies.get(rel) else {
                     continue;
@@ -1392,14 +1264,15 @@ impl Decor {
                 {
                     continue;
                 }
-                if let Some(&shadow_id) = layer.shadows.get(rel) {
-                    if shadow_id < self.frames.len() {
-                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
-                    }
+                if let Some(&shadow_id) = layer.shadows.get(rel)
+                    && shadow_id < self.frames.len()
+                {
+                    blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
                 }
-                match body_gain {
-                    Some(gain) if !layer.normal_light => c.blit_gain(frame, ldx, ldy, gain),
-                    _ => c.blit(frame, ldx, ldy),
+                if layer.normal_light {
+                    c.blit(frame, ldx, ldy);
+                } else {
+                    c.blit_gain(frame, ldx, ldy, gain);
                 }
             }
         }
@@ -1456,13 +1329,6 @@ impl<'a> DepletedCells<'a> {
             Self::Sorted(cells) => cells.binary_search(&cell).is_ok(),
             Self::Unsorted(cells) => cells.contains(&cell),
         }
-    }
-}
-
-fn battle_tick(state: &BattleResponse) -> u32 {
-    match state {
-        BattleResponse::State { tick, .. } => *tick,
-        BattleResponse::Error { .. } => 0,
     }
 }
 
@@ -1596,10 +1462,10 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
         if !lib.has(name) {
             continue;
         }
-        if let Ok(bytes) = lib.read(name) {
-            if let Ok(ini) = Ini::parse(&bytes) {
-                return ini;
-            }
+        if let Ok(bytes) = lib.read(name)
+            && let Ok(ini) = Ini::parse(&bytes)
+        {
+            return ini;
         }
     }
     Ini::default()
@@ -2951,9 +2817,10 @@ fn parse_positive_i32(value: Option<&String>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use rera21_assets::map::{Map, Overlay};
     use rera21_assets::mix;
-    use rera21_match::battle::Power;
+    use rera21_match::battle::{LocalLight, Power};
     use std::collections::BTreeMap;
     use std::fs::{self, File};
     use std::io::Write;
@@ -3104,6 +2971,18 @@ mod tests {
         land
     }
 
+    impl Decor {
+        /// Paint the scenery without light, shroud or a running battle.
+        fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
+            let BattleResponse::State { tick, .. } = state else {
+                panic!("{state:?}");
+            };
+            let view = View::unlit(land, cam, *tick);
+            self.paint_items(c, &view, state, None, &[])
+                .paint_before(c, i32::MAX, None);
+        }
+    }
+
     fn state_depleted(cells: Vec<[i32; 2]>) -> BattleResponse {
         state_at_tick(0, cells)
     }
@@ -3111,7 +2990,7 @@ mod tests {
     fn state_with_units(units: Vec<UnitDto>) -> BattleResponse {
         let mut state = state_at_tick(0, vec![]);
         if let BattleResponse::State { units: slot, .. } = &mut state {
-            *slot = Box::new(units);
+            **slot = units;
         }
         state
     }
@@ -3247,7 +3126,7 @@ mod tests {
     }
 
     fn first_non_bg_pixel(c: &Canvas, bg: [u8; 4]) -> Option<[u8; 4]> {
-        c.pixels.chunks_exact(4).find_map(|p| {
+        as_pixels(&c.pixels).iter().find_map(|p| {
             let pix = [p[0], p[1], p[2], p[3]];
             if pix != bg { Some(pix) } else { None }
         })
@@ -3636,7 +3515,7 @@ mod tests {
         // Camera at (0,0) world — cell 50,50 is far outside the 1112×960 view.
         decor.draw(&mut c, &land, (0, 0), &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).all(|p| p == [7, 7, 7, 255]),
+            as_pixels(&c.pixels).iter().all(|p| *p == [7, 7, 7, 255]),
             "far overlay must be culled"
         );
 
@@ -3645,7 +3524,7 @@ mod tests {
         let cam = land.world(50, 50);
         decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p != [7, 7, 7, 255]),
+            as_pixels(&c.pixels).iter().any(|p| *p != [7, 7, 7, 255]),
             "overlay in viewport must draw"
         );
         let _ = fs::remove_dir_all(&root);
@@ -3695,7 +3574,7 @@ mod tests {
                 .find(|i| i.cell_rx == rx && i.cell_ry == ry)
                 .expect("item");
             let body = &decor.frames[item.body];
-            body.pixels.chunks_exact(4).find_map(|p| {
+            as_pixels(&body.pixels).iter().find_map(|p| {
                 if p[3] > 0 {
                     Some([p[0], p[1], p[2], p[3]])
                 } else {
@@ -3787,9 +3666,8 @@ mod tests {
                 .iter()
                 .find(|i| i.cell_rx == rx && i.cell_ry == ry)
                 .expect("item");
-            decor.frames[item.body]
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&decor.frames[item.body].pixels)
+                .iter()
                 .find_map(|p| {
                     if p[3] > 0 {
                         Some([p[0], p[1], p[2], p[3]])
@@ -3851,7 +3729,7 @@ mod tests {
             let decor = Decor::load(&lib, "ra2", &land, &Ini::default());
             assert_eq!(decor.items.len(), 1, "{theater}");
             let body = &decor.frames[decor.items[0].body];
-            let pix = body.pixels.chunks_exact(4).find_map(|p| {
+            let pix = as_pixels(&body.pixels).iter().find_map(|p| {
                 if p[3] > 0 {
                     Some([p[0], p[1], p[2], p[3]])
                 } else {
@@ -4065,9 +3943,8 @@ mod tests {
 
         let overlay_green = rgba8(0, 63, 0);
         let opaque_slots = |body: usize| -> Vec<(usize, [u8; 4])> {
-            decor.frames[body]
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&decor.frames[body].pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(i, p)| {
                     if p[3] == 0 {
@@ -4223,9 +4100,8 @@ mod tests {
 
         let overlay_green = rgba8(0, 63, 0);
         let opaque_slots = |decor: &Decor, body: usize| -> Vec<(usize, [u8; 4])> {
-            decor.frames[body]
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&decor.frames[body].pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(i, p)| {
                     if p[3] == 0 {
@@ -4292,7 +4168,7 @@ mod tests {
         let cam = land.world(0, 0);
         decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p == overlay_green),
+            as_pixels(&c.pixels).contains(&overlay_green),
             "Some(0) must still blit ore"
         );
 
@@ -4305,7 +4181,7 @@ mod tests {
         // Tree (iso red) remains on the cleared ore cell; neighbor ore untouched.
         let tree_red = rgba8(63, 0, 0);
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p == tree_red),
+            as_pixels(&c.pixels).contains(&tree_red),
             "same-cell tree must remain after ore None"
         );
         assert_eq!(
@@ -4318,7 +4194,7 @@ mod tests {
         let cam1 = land.world(1, 0);
         decor.draw(&mut c, &land, cam1, &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p == overlay_green),
+            as_pixels(&c.pixels).contains(&overlay_green),
             "neighbor ore must keep drawing"
         );
         let _ = fs::remove_dir_all(&root);
@@ -4416,6 +4292,17 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         ]
     }
 
+    /// Light of one cell once the living buildings of `state` are known.
+    fn cell_light(
+        decor: &mut Decor,
+        land: &Terrain,
+        state: &BattleResponse,
+        (x, y): (i32, i32),
+    ) -> Option<LocalLight> {
+        decor.prepare_lights(land, state);
+        decor.cell_lights.at(x, y)
+    }
+
     #[test]
     fn map_override_changes_light_intensity_and_tint() {
         let (root, lib) = fixture_lib_with_lights();
@@ -4428,15 +4315,23 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         .expect("ini");
         let decor_base = Decor::load(&lib, "ra2", &land, &base);
         let decor_over = Decor::load(&lib, "ra2", &land, &over);
-        assert_eq!(decor_base.lamps.items.len(), 1);
-        assert_eq!(decor_over.lamps.items.len(), 1);
-        let tb = decor_base.lamps.items[0].tex;
-        let to = decor_over.lamps.items[0].tex;
-        // Override intensity/tint must bake a different cached sheet (BuildingTypes
-        // may have pre-warmed the base colour — compare the placed lamp's sheet).
-        assert_ne!(
-            decor_base.lamps.textures[tb].pixels,
-            decor_over.lamps.textures[to].pixels
+        let light = |decor: &Decor| {
+            assert_eq!(decor.lamps.len(), 1);
+            decor.lamps[0].sample
+        };
+        assert_eq!(
+            light(&decor_base),
+            LocalLight {
+                power: 10,
+                tint: [1000; 3]
+            }
+        );
+        assert_eq!(
+            light(&decor_over),
+            LocalLight {
+                power: 400,
+                tint: [2000, 0, 0]
+            }
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -4445,78 +4340,14 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
     fn positive_and_negative_lamps_brighten_or_darken() {
         let (root, lib) = fixture_lib_with_lights();
         let land = bare_land("TEMPERATE", vec![]);
-        let pos = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,1,1,0\n").expect("ini");
-        let neg = Ini::parse(b"[Structures]\n0=Neutral,NEGLAMP,256,1,1,0\n").expect("ini");
-        let decor_pos = Decor::load(&lib, "ra2", &land, &pos);
-        let decor_neg = Decor::load(&lib, "ra2", &land, &neg);
-        assert_eq!(decor_pos.lamps.items.len(), 1);
-        assert!(decor_pos.lamps.items[0].positive);
-        assert_eq!(decor_neg.lamps.items.len(), 1);
-        assert!(!decor_neg.lamps.items[0].positive);
-
-        let cam = land.world(1, 1);
-        let bg = [80u8, 80, 80, 255];
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor_pos.draw_lights(&mut c, &land, cam, None);
-        let (wx, wy) = {
-            let (a, b) = land.world(1, 1);
-            (a - cam.0 + ORIGIN_X, b - cam.1 + ORIGIN_Y)
-        };
-        let lit = pixel_at(&c, wx, wy);
-        assert!(lit[0] > bg[0] || lit[1] > bg[1] || lit[2] > bg[2]);
-
-        c.clear(bg);
-        decor_neg.draw_lights(&mut c, &land, cam, None);
-        let dim = pixel_at(&c, wx, wy);
-        assert!(dim[0] < bg[0] || dim[1] < bg[1] || dim[2] < bg[2]);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn light_radius_reaches_near_cell_not_far() {
-        let (root, lib) = fixture_lib_with_lights();
-        let land = bare_land("TEMPERATE", vec![]);
-        // Visibility 512 leptons = 2 cells half-extent.
-        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert_eq!(decor.lamps.items[0].visibility, 512.0);
-        let cam = land.world(2, 2);
-        let bg = [60u8, 60, 60, 255];
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam, None);
-        let near = {
-            let (wx, wy) = land.world(2, 2);
-            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
-        };
-        assert!(near != bg, "center must receive light");
-        // Three cells east is outside a ±2-cell (512 lepton) square, still on-screen.
-        let far = {
-            let (wx, wy) = land.world(5, 2);
-            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
-        };
-        assert_eq!(far, bg, "cell outside lamp radius must stay unlit");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn lights_outside_viewport_do_not_paint() {
-        let (root, lib) = fixture_lib_with_lights();
-        let land = bare_land("TEMPERATE", vec![]);
-        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        let mut c = Canvas::new();
-        let bg = [55u8, 55, 55, 255];
-        c.clear(bg);
-        let before = c.pixels.clone();
-        // Camera centered far away — lamp AABB misses the 1112×960 view.
-        let cam = land.world(80, 80);
-        decor.draw_lights(&mut c, &land, cam, None);
-        assert_eq!(
-            c.pixels, before,
-            "off-screen lamp must leave canvas unchanged"
-        );
+        let state = state_depleted(vec![]);
+        for (lamp, power) in [("POSLAMP", 200), ("NEGLAMP", -199)] {
+            let map = format!("[Structures]\n0=Neutral,{lamp},256,1,1,0\n");
+            let map_ini = Ini::parse(map.as_bytes()).expect("ini");
+            let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
+            let light = cell_light(&mut decor, &land, &state, (1, 1)).unwrap();
+            assert_eq!(light.power, power);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4529,9 +4360,9 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
 2=Americans,GALITE,256,5,5,0\n",
         )
         .expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         // Three lamps (all Structures), zero body items (pure / invisible).
-        assert_eq!(decor.lamps.items.len(), 3);
+        assert_eq!(decor.lamps.len(), 3);
         assert!(decor.items.is_empty());
         assert!(decor.frames.is_empty());
 
@@ -4539,37 +4370,13 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let bg = [40u8, 40, 40, 255];
         c.clear(bg);
         let cam = land.world(3, 3);
-        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
-        // Fixture body color is unit-palette blue (0,0,252) — must not appear.
-        let body_blue = rgba8(0, 0, 63);
+        let state = state_depleted(vec![]);
+        decor.draw(&mut c, &land, cam, &state);
         assert!(
-            c.pixels.chunks_exact(4).all(|p| {
-                let pix = [p[0], p[1], p[2], p[3]];
-                pix != body_blue
-            }),
+            as_pixels(&c.pixels).iter().all(|p| *p == bg),
             "pure/invisible lamps must not blit structure SHP pixels"
         );
-        // Light still modulates the clear color near the post.
-        let (wx, wy) = land.world(3, 3);
-        let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
-        assert_ne!(lit, bg);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn draw_lights_runs_when_items_empty() {
-        let (root, lib) = fixture_lib_with_lights();
-        let land = bare_land("TEMPERATE", vec![]);
-        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert!(decor.items.is_empty());
-        assert_eq!(decor.lamps.items.len(), 1);
-        let mut c = Canvas::new();
-        let bg = [70u8, 70, 70, 255];
-        c.clear(bg);
-        let cam = land.world(1, 1);
-        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
-        assert!(c.pixels.chunks_exact(4).any(|p| p != [70, 70, 70, 255]));
+        assert!(cell_light(&mut decor, &land, &state, (3, 3)).is_some());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4613,7 +4420,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
             !decor.items.iter().any(|i| i.cell_rx == 3 && i.cell_ry == 3),
             "pure light post must stay model-less"
         );
-        assert_eq!(decor.lamps.items.len(), 2, "POSLAMP + GALITE lamps");
+        assert_eq!(decor.lamps.len(), 2, "POSLAMP + GALITE lamps");
         // mark_site must not be treated as path / surface mutation by decor.
         assert_eq!(land.site_size(4, 5), Some((1, 1)));
         assert_eq!(land.site_size(7, 7), None);
@@ -4626,9 +4433,9 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let mut land = bare_land("TEMPERATE", vec![]);
         land.mark_site(2, 2, 1, 1);
         let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
-            decor.lamps.items.is_empty(),
+            decor.lamps.is_empty(),
             "entityized lit building must not keep a static orphan lamp"
         );
         assert!(
@@ -4640,21 +4447,15 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
             "recipe must stay for live sync"
         );
 
-        let cam = land.world(2, 2);
-        let bg = [90u8, 90, 90, 255];
         let alive = state_with_units(vec![base_unit(1, 2, 2, 800, "POSLAMP")]);
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam, Some(&alive));
-        let (wx, wy) = land.world(2, 2);
-        let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
-        assert_ne!(lit, bg, "living building must light its foundation center");
-
-        // Destroy / sell: unit gone → glow must disappear (no static leftover).
-        c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam, Some(&state_depleted(vec![])));
-        let gone = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
-        assert_eq!(gone, bg, "destroyed / sold building must drop its lamp");
+        let lit = cell_light(&mut decor, &land, &alive, (2, 2));
+        assert!(
+            lit.is_some(),
+            "living building must light its foundation center"
+        );
+        let sold = state_depleted(vec![]);
+        let gone = cell_light(&mut decor, &land, &sold, (2, 2));
+        assert_eq!(gone, None, "destroyed / sold building must drop its lamp");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4664,53 +4465,25 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let land = bare_land("TEMPERATE", vec![]);
         // Independent GALITE stays static; POSLAMP only appears when a unit lives.
         let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert_eq!(
-            decor.lamps.items.len(),
-            1,
-            "independent post stays map-static"
-        );
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.lamps.len(), 1, "independent post stays map-static");
         assert!(decor.lamp_recipes.contains_key("poslamp"));
 
-        let cam = land.world(4, 4);
-        let bg = [70u8, 70, 70, 255];
         // Measure the independent post first. Its light also reaches (4,4).
-        let mut before = Canvas::new();
-        before.clear(bg);
-        decor.draw_lights(&mut before, &land, cam, None);
-        let post = pixel_at(&before, ORIGIN_X, ORIGIN_Y);
-        assert_ne!(post, bg);
-        // Mid-game place at (4,4): recipe from BuildingTypes, no rules rescan / new sheet.
-        let sheets = decor.lamps.textures.len();
+        let none = state_depleted(vec![]);
+        let post = cell_light(&mut decor, &land, &none, (4, 4));
+        assert!(post.is_some());
         let built = state_with_units(vec![base_unit(9, 4, 4, 800, "POSLAMP")]);
-        let mut after = Canvas::new();
-        after.clear(bg);
-        decor.draw_lights(&mut after, &land, cam, Some(&built));
-        assert_eq!(
-            decor.lamps.textures.len(),
-            sheets,
-            "live sync must not rebuild lamp sheets"
-        );
-        let (wx, wy) = land.world(4, 4);
-        let lit = pixel_at(&after, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        let lit = cell_light(&mut decor, &land, &built, (4, 4));
         assert_ne!(lit, post, "newly built building must add light");
-        // Same fingerprint must not grow the live list twice.
-        decor.draw_lights(&mut after, &land, cam, Some(&built));
-        assert_eq!(decor.live_lamps.borrow().items.len(), 1);
+        // The same buildings must not add the light twice.
+        assert_eq!(cell_light(&mut decor, &land, &built, (4, 4)), lit);
+        assert_eq!(decor.live_lamps.items.len(), 1);
 
-        // hp<=0 (wreck) drops the live lamp; independent GALITE still paints elsewhere.
+        // hp<=0 (wreck) drops the live lamp; the independent post still shines.
         let wrecked = state_with_units(vec![base_unit(9, 4, 4, 0, "POSLAMP")]);
-        let mut dead = Canvas::new();
-        dead.clear(bg);
-        decor.draw_lights(&mut dead, &land, cam, Some(&wrecked));
-        let cold = pixel_at(&dead, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
-        assert_eq!(cold, post, "zero-hp building must not keep its lamp");
-        assert_eq!(before.pixels, dead.pixels);
-        assert_eq!(
-            decor.live_lamps.borrow().items.len(),
-            0,
-            "wreck must clear the live list"
-        );
+        assert_eq!(cell_light(&mut decor, &land, &wrecked, (4, 4)), post);
+        assert!(decor.live_lamps.items.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4720,81 +4493,13 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let land = bare_land("TEMPERATE", vec![]);
         // Non-neutral lit building is a battle unit — no static orphan.
         let map_ini = Ini::parse(b"[Structures]\n0=Americans,POSLAMP,256,3,3,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
-            decor.lamps.items.is_empty(),
+            decor.lamps.is_empty(),
             "player structure lamp must not be baked as permanent decor"
         );
-        let cam = land.world(3, 3);
-        let bg = [65u8, 65, 65, 255];
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor.draw_lights(
-            &mut c,
-            &land,
-            cam,
-            Some(&state_with_units(vec![base_unit(2, 3, 3, 500, "POSLAMP")])),
-        );
-        let (wx, wy) = land.world(3, 3);
-        assert_ne!(
-            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y),
-            bg
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn huge_visibility_clips_to_view_and_spares_hud_strip() {
-        let (root, lib) = fixture_lib_with_lights();
-        let land = bare_land("TEMPERATE", vec![]);
-        // Oversized LightVisibility via map override — must not overflow or paint HUD.
-        let map_ini = Ini::parse(
-            b"[POSLAMP]\nLightVisibility=2147483647\n\
-[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n",
-        )
-        .expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert_eq!(decor.lamps.items.len(), 1);
-        assert_eq!(decor.lamps.items[0].visibility, 2_147_483_647.0);
-
-        let mut c = Canvas::new();
-        let bg = [45u8, 45, 45, 255];
-        let hud = [9u8, 8, 7, 255];
-        c.clear(bg);
-        // HUD strip is x >= VIEW_W (1112) on the 1280-wide canvas.
-        for y in 0..960 {
-            for x in 1112..1280 {
-                let i = (y * c.w + x) * 4;
-                c.pixels[i..i + 4].copy_from_slice(&hud);
-            }
-        }
-        let cam = land.world(2, 2);
-        decor.draw_lights(&mut c, &land, cam, None);
-        for y in 0i32..960 {
-            for x in 1112i32..1280 {
-                assert_eq!(pixel_at(&c, x, y), hud, "HUD strip must stay untouched");
-            }
-        }
-        let (wx, wy) = land.world(2, 2);
-        let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
-        assert_ne!(lit, bg, "center inside view still receives light");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn distant_small_lamp_does_not_scan_paint() {
-        let (root, lib) = fixture_lib_with_lights();
-        let land = bare_land("TEMPERATE", vec![]);
-        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        let mut c = Canvas::new();
-        let bg = [33u8, 33, 33, 255];
-        c.clear(bg);
-        let before = c.pixels.clone();
-        // Camera far from the lamp; finite 512-lepton AABB must miss the view.
-        let cam = land.world(90, 90);
-        decor.draw_lights(&mut c, &land, cam, None);
-        assert_eq!(c.pixels, before);
+        let alive = state_with_units(vec![base_unit(2, 3, 3, 500, "POSLAMP")]);
+        assert!(cell_light(&mut decor, &land, &alive, (3, 3)).is_some());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4912,11 +4617,16 @@ ActiveAnim=GAPOLE_A\n\
             lift: 0,
             type_id: "TREE01",
         };
-        assert!(decor.paint_disguise(&mut canvas, &land, Default::default(), form, (60, 50), 255));
+        assert!(decor.paint_disguise(
+            &mut canvas,
+            &View::unlit(&land, (0, 0), 0),
+            form,
+            (60, 50),
+            255
+        ));
         assert!(
-            canvas
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&canvas.pixels)
+                .iter()
                 .any(|pixel| pixel[..3] != [0; 3])
         );
         let _ = fs::remove_dir_all(&root);
@@ -5026,16 +4736,14 @@ ActiveAnim=GAPOLE_A\n\
         );
         // AnimPalette → yellow; body stays unit blue. Sample a non-zero anim pixel.
         let frame0 = &decor.frames[layer.bodies[0]];
-        let yellow = frame0
-            .pixels
-            .chunks_exact(4)
+        let yellow = as_pixels(&frame0.pixels)
+            .iter()
             .find(|p| p[3] > 0)
             .map(|p| [p[0], p[1], p[2], p[3]]);
         assert_eq!(yellow, Some(rgba8(63, 63, 0)));
         let body = &decor.frames[decor.items[0].body];
-        let blue = body
-            .pixels
-            .chunks_exact(4)
+        let blue = as_pixels(&body.pixels)
+            .iter()
             .find(|p| p[3] > 0)
             .map(|p| [p[0], p[1], p[2], p[3]]);
         assert_eq!(blue, Some(rgba8(0, 0, 63)));
@@ -5225,59 +4933,6 @@ UseNormalLight=yes\nShadow=no\n",
     }
 
     #[test]
-    fn draw_keeps_lamps_while_draw_lit_is_sprite_only() {
-        // draw still paints the independent lamp layer; draw_lit must not
-        // (FrameLight must not double-tint additive glow).
-        let (root, lib) = fixture_lib_with_lights();
-        let land = bare_land("TEMPERATE", vec![]);
-        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,3,3,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert!(decor.items.is_empty(), "pure lamp has no SHP body");
-        assert_eq!(decor.lamps.items.len(), 1);
-
-        let cam = land.world(3, 3);
-        let bg = [50u8, 50, 50, 255];
-        let state = state_depleted(vec![]);
-
-        let mut lit_only = Canvas::new();
-        lit_only.clear(bg);
-        decor.draw_lit(
-            &mut lit_only,
-            &land,
-            cam,
-            &state,
-            crate::lighting::FrameLight::new(None),
-        );
-        assert!(
-            lit_only
-                .pixels
-                .chunks_exact(4)
-                .all(|p| p == [50, 50, 50, 255]),
-            "draw_lit must leave the lamp layer for draw_lights"
-        );
-
-        let mut via_draw = Canvas::new();
-        via_draw.clear(bg);
-        decor.draw(&mut via_draw, &land, cam, &state);
-        assert!(
-            via_draw
-                .pixels
-                .chunks_exact(4)
-                .any(|p| p != [50, 50, 50, 255]),
-            "draw must still paint ground lamps when items are empty"
-        );
-
-        let mut lamps_only = Canvas::new();
-        lamps_only.clear(bg);
-        decor.draw_lights(&mut lamps_only, &land, cam, None);
-        assert_eq!(
-            via_draw.pixels, lamps_only.pixels,
-            "empty-item draw must equal the independent lamp pass"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn map_zero_intensity_disables_prebake_without_structure() {
         // Map overlay LightIntensity=0 clears BuildingTypes bake even when no
         // Structure of that type is pre-placed (mid-game builds stay dark).
@@ -5288,24 +4943,20 @@ UseNormalLight=yes\nShadow=no\n",
 [Structures]\n0=Neutral,GALITE,256,1,1,0\n",
         )
         .expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
             !decor.lamp_recipes.contains_key("poslamp"),
             "map intensity 0 must drop the prebake recipe"
         );
         assert!(decor.lamp_recipes.contains_key("galite"));
-        let cam = land.world(4, 4);
-        let bg = [60u8, 60, 60, 255];
+        // GALITE at (1,1) still reaches (4,4).
+        let none = state_depleted(vec![]);
+        let post = cell_light(&mut decor, &land, &none, (4, 4));
+        assert!(post.is_some());
         let built = state_with_units(vec![base_unit(3, 4, 4, 800, "POSLAMP")]);
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam, Some(&built));
-        // GALITE at (1,1) still reaches (4,4); compare against static-only pass.
-        let mut static_only = Canvas::new();
-        static_only.clear(bg);
-        decor.draw_lights(&mut static_only, &land, cam, None);
         assert_eq!(
-            c.pixels, static_only.pixels,
+            cell_light(&mut decor, &land, &built, (4, 4)),
+            post,
             "disabled recipe must not add a live lamp"
         );
         let _ = fs::remove_dir_all(&root);
@@ -5320,29 +4971,19 @@ UseNormalLight=yes\nShadow=no\n",
 [Structures]\n0=Neutral,POSLAMP,256,2,2,0\n",
         )
         .expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
             !decor.lamp_recipes.contains_key("poslamp"),
             "placed structure with intensity 0 must remove the recipe"
         );
         assert!(
-            decor.lamps.items.is_empty(),
+            decor.lamps.is_empty(),
             "disabled light must not place a static lamp"
         );
-        let cam = land.world(2, 2);
-        let bg = [55u8, 55, 55, 255];
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor.draw_lights(
-            &mut c,
-            &land,
-            cam,
-            Some(&state_with_units(vec![base_unit(1, 2, 2, 800, "POSLAMP")])),
-        );
-        let (wx, wy) = land.world(2, 2);
+        let alive = state_with_units(vec![base_unit(1, 2, 2, 800, "POSLAMP")]);
         assert_eq!(
-            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y),
-            bg,
+            cell_light(&mut decor, &land, &alive, (2, 2)),
+            None,
             "live unit of a disabled type must stay dark"
         );
         let _ = fs::remove_dir_all(&root);
@@ -5358,29 +4999,18 @@ UseNormalLight=yes\nShadow=no\n",
 [Structures]\n0=Neutral,GALITE,256,1,1,0\n",
         )
         .expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
             decor.lamp_recipes.contains_key("poslamp"),
             "absent Structure must still keep BuildingTypes+map recipe"
         );
-        let base = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
-        let decor_base = Decor::load(&lib, "ra2", &land, &base);
-        let over_tex = decor.lamp_recipes["poslamp"].tex;
-        let base_tex = decor_base.lamp_recipes["poslamp"].tex;
-        assert_ne!(
-            decor.lamps.textures[over_tex].pixels, decor_base.lamps.textures[base_tex].pixels,
-            "map tint must merge into the prebake sheet"
-        );
-        let cam = land.world(5, 5);
-        let bg = [70u8, 70, 70, 255];
+        assert_eq!(decor.lamp_recipes["poslamp"].sample.tint, [2000, 0, 0]);
+        let none = state_depleted(vec![]);
+        let post = cell_light(&mut decor, &land, &none, (5, 5));
         let built = state_with_units(vec![base_unit(8, 5, 5, 800, "POSLAMP")]);
-        let mut c = Canvas::new();
-        c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam, Some(&built));
-        let (wx, wy) = land.world(5, 5);
         assert_ne!(
-            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y),
-            bg,
+            cell_light(&mut decor, &land, &built, (5, 5)),
+            post,
             "mid-game build without a pre-placed peer must still light"
         );
         let _ = fs::remove_dir_all(&root);
@@ -5456,8 +5086,11 @@ UseNormalLight=yes\nShadow=no\n",
             let point = (ORIGIN_X, ORIGIN_Y + bridges::origin_y(24));
             let bg = [7, 7, 7, 255];
             canvas.clear(bg);
-            let mut decks =
-                decor.paint_items(&mut canvas, &land, cam, state, None, session, None, &[]);
+            let view = View {
+                session,
+                ..View::unlit(&land, cam, 0)
+            };
+            let mut decks = decor.paint_items(&mut canvas, &view, state, None, &[]);
             let covered = decks.paint_before(&mut canvas, i32::MAX, Some(point));
             assert_eq!(pixel_at(&canvas, point.0, point.1) != bg, covered);
             covered
@@ -5601,16 +5234,8 @@ UseNormalLight=yes\nShadow=no\n",
         let ground = [0, 0, 80, 255];
         c.clear(ground);
         let cam = land.world(2, 2);
-        let mut decks = decor.paint_items(
-            &mut c,
-            &land,
-            cam,
-            &state_depleted(vec![]),
-            None,
-            None,
-            None,
-            &[],
-        );
+        let state = state_depleted(vec![]);
+        let mut decks = decor.paint_items(&mut c, &View::unlit(&land, cam, 0), &state, None, &[]);
         let (sx, sy) = (ORIGIN_X, ORIGIN_Y - 16);
         let (lx, ly) = land.world(4, 4);
         assert_eq!(
@@ -5631,8 +5256,8 @@ UseNormalLight=yes\nShadow=no\n",
         decor.set_depth_origin(cam);
         for scroll in [0, 7, -13] {
             let cam = (cam.0, cam.1 + scroll);
-            let state = state_depleted(vec![]);
-            let decks = decor.paint_items(&mut c, &land, cam, &state, None, None, None, &[]);
+            let view = View::unlit(&land, cam, 0);
+            let decks = decor.paint_items(&mut c, &view, &state, None, &[]);
             assert_eq!(decks.scroll_y, scroll);
         }
         let _ = fs::remove_dir_all(&root);
@@ -5749,7 +5374,7 @@ UseNormalLight=yes\nShadow=no\n",
         let bg = [80u8, 80, 80, 255];
         let mut c = Canvas::new();
         c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam, None);
+        decor.draw_alpha_layer(&mut c, &View::unlit(&land, cam, 0));
         let (wx, wy) = land.world(2, 2);
         // Sprite center after diamond-top lift.
         let sx = wx - cam.0 + ORIGIN_X;
@@ -5771,7 +5396,7 @@ UseNormalLight=yes\nShadow=no\n",
         let land = bare_land("TEMPERATE", vec![]);
         // No pre-placed ALPHUT structure — only BuildingTypes prebake.
         let map_ini = Ini::parse(b"[Structures]\n0=Neutral,NOALPHA,256,1,1,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert!(
             decor.alpha_recipes.contains_key("alphut"),
             "BuildingTypes must prebake AlphaImage for mid-game builds"
@@ -5782,66 +5407,49 @@ UseNormalLight=yes\nShadow=no\n",
         );
 
         let cam = land.world(4, 4);
-        let bg = [70u8, 70, 70, 255];
-        let mut before = Canvas::new();
-        before.clear(bg);
-        decor.draw_lights(&mut before, &land, cam, None);
-
+        let mut paint = |state: &BattleResponse| {
+            decor.prepare_lights(&land, state);
+            let mut c = Canvas::new();
+            c.clear([70, 70, 70, 255]);
+            decor.draw_alpha_layer(&mut c, &View::unlit(&land, cam, 0));
+            c.pixels
+        };
+        let before = paint(&state_depleted(vec![]));
         let built = state_with_units(vec![base_unit(9, 4, 4, 800, "ALPHUT")]);
-        let mut after = Canvas::new();
-        after.clear(bg);
-        decor.draw_lights(&mut after, &land, cam, Some(&built));
-        assert_ne!(
-            after.pixels, before.pixels,
+        let after = paint(&built);
+        assert!(
+            after != before,
             "newly built building must add AlphaImage light"
         );
-
-        // Idempotent — same fingerprint must not stack another pass differently.
-        let mut again = Canvas::new();
-        again.clear(bg);
-        decor.draw_lights(&mut again, &land, cam, Some(&built));
-        assert_eq!(
-            again.pixels, after.pixels,
-            "must not double-stack AlphaImage"
-        );
-
+        assert!(paint(&built) == after, "must not double-stack AlphaImage");
         let wrecked = state_with_units(vec![base_unit(9, 4, 4, 0, "ALPHUT")]);
-        let mut dead = Canvas::new();
-        dead.clear(bg);
-        decor.draw_lights(&mut dead, &land, cam, Some(&wrecked));
-        assert_eq!(
-            dead.pixels, before.pixels,
+        assert!(
+            paint(&wrecked) == before,
             "destroyed building must remove AlphaImage light"
         );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn draw_lit_leaves_alpha_for_draw_lights() {
+    fn scenery_leaves_alpha_sprites_to_their_own_layer() {
         let (root, lib) = fixture_lib_with_alphas();
         let land = bare_land("TEMPERATE", vec![]);
         let map_ini = Ini::parse(b"[Structures]\n0=Neutral,ALPHUT,256,2,2,0\n").expect("ini");
-        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
         let cam = land.world(2, 2);
-        let bg = [60u8, 60, 60, 255];
         let state = state_depleted(vec![]);
-
-        let mut lit_only = Canvas::new();
-        lit_only.clear(bg);
-        decor.draw_lit(
-            &mut lit_only,
-            &land,
-            cam,
-            &state,
-            crate::lighting::FrameLight::new(None),
-        );
-        let mut lamps_and_alpha = Canvas::new();
-        lamps_and_alpha.clear(bg);
-        decor.draw_lights(&mut lamps_and_alpha, &land, cam, None);
-        assert_ne!(
-            lit_only.pixels, lamps_and_alpha.pixels,
-            "draw_lit must leave AlphaImage for draw_lights"
-        );
+        let paint = |decor: &Decor| {
+            let mut c = Canvas::new();
+            c.clear([60, 60, 60, 255]);
+            decor.draw(&mut c, &land, cam, &state);
+            c
+        };
+        let mut c = paint(&decor);
+        let scenery = c.pixels.clone();
+        decor.draw_alpha_layer(&mut c, &View::unlit(&land, cam, 0));
+        assert!(c.pixels != scenery);
+        decor.alphas.items.clear();
+        assert!(paint(&decor).pixels == scenery);
         let _ = fs::remove_dir_all(&root);
     }
 }

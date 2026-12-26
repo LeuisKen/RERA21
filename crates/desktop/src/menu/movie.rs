@@ -12,7 +12,7 @@
 mod subtitles;
 
 use crate::audio::MoviePort;
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels};
 use crate::library::Library;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
@@ -121,7 +121,7 @@ impl FrameCadence {
 struct Session {
     audio: Option<(MoviePort, u64)>,
     running: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
+    child: ChildSlot,
     worker: Option<JoinHandle<()>>,
     rx: Receiver<Image>,
     err_rx: Receiver<String>,
@@ -388,12 +388,7 @@ impl Session {
         let (orphan_tx, orphan_rx) = mpsc::sync_channel(FRAME_QUEUE);
         drop(orphan_tx);
         self.rx = orphan_rx;
-        if let Ok(mut slot) = self.child_slot.lock() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.child.stop();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -450,9 +445,16 @@ fn spawn_session<L: FrameLayout>(
     let (tx, rx) = mpsc::sync_channel::<Image>(FRAME_QUEUE);
     let (err_tx, err_rx) = mpsc::sync_channel::<String>(1);
     let running = Arc::new(AtomicBool::new(true));
-    let child_slot = Arc::new(Mutex::new(None));
-    let running_worker = Arc::clone(&running);
-    let child_worker = Arc::clone(&child_slot);
+    let child = ChildSlot::default();
+    let decoder = Decoder {
+        ffmpeg,
+        bik,
+        layout,
+        frames: tx,
+        errors: err_tx,
+        running: Arc::clone(&running),
+        child: child.clone(),
+    };
 
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let audio = if let LoopMode::Once(Some(port)) = &mode {
@@ -464,267 +466,227 @@ fn spawn_session<L: FrameLayout>(
     };
     let sink = audio.clone();
     let worker = thread::spawn(move || match mode {
-        LoopMode::Loop => decoder_loop(
-            ffmpeg,
-            bik,
-            tx,
-            err_tx,
-            running_worker,
-            child_worker,
-            layout,
-        ),
-        LoopMode::Once(_) => clip_decoder_once(
-            ffmpeg,
-            bik,
-            tx,
-            err_tx,
-            running_worker,
-            child_worker,
-            layout,
-            sink,
-        ),
+        LoopMode::Loop => decoder.repeat(),
+        LoopMode::Once(_) => decoder.play_once(sink),
     });
 
     Ok(Session {
         audio,
         running,
-        child_slot,
+        child,
         worker: Some(worker),
         rx,
         err_rx,
     })
 }
 
-fn decoder_loop<L: FrameLayout>(
-    ffmpeg: PathBuf,
-    bik: Arc<Vec<u8>>,
-    tx: SyncSender<Image>,
-    err_tx: SyncSender<String>,
-    running: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
-    layout: L,
-) {
-    while running.load(Ordering::SeqCst) {
-        match run_pass(&ffmpeg, &bik, &tx, &running, &child_slot, layout, None) {
-            Ok(()) => {
-                if !running.load(Ordering::SeqCst) {
-                    break;
-                }
-                // Successful end-of-stream: loop by starting a fresh process once.
-            }
-            Err(err) => {
-                let _ = err_tx.try_send(err);
-                break;
-            }
-        }
+/// The ffmpeg process of a session. The worker starts it, and both sides can
+/// end it.
+#[derive(Clone, Default)]
+struct ChildSlot(Arc<Mutex<Option<Child>>>);
+
+impl ChildSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    if let Ok(mut slot) = child_slot.lock() {
-        if let Some(mut child) = slot.take() {
+
+    /// End the process, if one is running.
+    fn stop(&self) {
+        if let Ok(mut slot) = self.0.lock()
+            && let Some(mut child) = slot.take()
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 }
 
-fn clip_decoder_once<L: FrameLayout>(
+/// The worker side of a [`Session`]: one film, and where its pictures go.
+struct Decoder<L> {
     ffmpeg: PathBuf,
     bik: Arc<Vec<u8>>,
-    tx: SyncSender<Image>,
-    err_tx: SyncSender<String>,
-    running: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
     layout: L,
-    audio: Option<(MoviePort, u64)>,
-) {
-    let result = match run_pass(
-        &ffmpeg,
-        &bik,
-        &tx,
-        &running,
-        &child_slot,
-        layout,
-        audio.as_ref(),
-    ) {
-        Err(err)
-            if audio.is_some() && running.load(Ordering::SeqCst) && is_audio_fallback_err(&err) =>
-        {
-            run_pass(&ffmpeg, &bik, &tx, &running, &child_slot, layout, None)
+    frames: SyncSender<Image>,
+    errors: SyncSender<String>,
+    running: Arc<AtomicBool>,
+    child: ChildSlot,
+}
+
+impl<L: FrameLayout> Decoder<L> {
+    /// Start a fresh process at every end of the film, until the session stops
+    /// or a pass fails.
+    fn repeat(self) {
+        while self.running.load(Ordering::SeqCst) {
+            if let Err(err) = self.run_pass(None) {
+                let _ = self.errors.try_send(err);
+                break;
+            }
         }
-        result => result,
-    };
-    if let Err(err) = result {
-        let _ = err_tx.try_send(err);
+        self.child.stop();
     }
-    if let Ok(mut slot) = child_slot.lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+
+    fn play_once(self, audio: Option<(MoviePort, u64)>) {
+        let result = match self.run_pass(audio.as_ref()) {
+            Err(err)
+                if audio.is_some()
+                    && self.running.load(Ordering::SeqCst)
+                    && is_audio_fallback_err(&err) =>
+            {
+                self.run_pass(None)
+            }
+            result => result,
+        };
+        if let Err(err) = result {
+            let _ = self.errors.try_send(err);
         }
+        self.child.stop();
+    }
+
+    fn run_pass(&self, audio: Option<&(MoviePort, u64)>) -> Result<(), String> {
+        let mut command = Command::new(&self.ffmpeg);
+        command.args([
+            "-v", "quiet", "-nostdin", "-threads", "1", "-f", "bink", "-i", "pipe:0",
+        ]);
+        // Video always goes to stdout as raw RGBA.
+        command.args([
+            "-map", "0:v:0", "-an", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+        ]);
+        if let Some((port, _)) = audio {
+            // A second raw pipe keeps audio on the same timeline. The decoder
+            // must never own an output device, including during silent captures.
+            command.args([
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                &port.rate.to_string(),
+                "-f",
+                "s16le",
+                "pipe:2",
+            ]);
+        }
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if audio.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .map_err(|err| format!("menu movie: failed to start ffmpeg ({err})"))?;
+
+        // Register immediately so stop/Drop can kill even before pipes are taken.
+        *self.child.lock() = Some(child);
+
+        let (mut stdin, mut stdout, pcm) = {
+            let mut slot = self.child.lock();
+            let Some(child) = slot.as_mut() else {
+                // stop/Drop already reaped the just-spawned process.
+                return Ok(());
+            };
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "menu movie: ffmpeg stdin missing".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "menu movie: ffmpeg stdout missing".to_string())?;
+            (stdin, stdout, child.stderr.take())
+        };
+        let sound = pcm.zip(audio.cloned()).map(|(mut pcm, (port, id))| {
+            thread::spawn(move || {
+                let mut bytes = [0; 4096];
+                let mut used = 0;
+                loop {
+                    let n = match pcm.read(&mut bytes[used..]) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    used += n;
+                    if used >= 4 {
+                        let frames = as_pixels(&bytes[..used])
+                            .iter()
+                            .map(|p| {
+                                [
+                                    i16::from_le_bytes([p[0], p[1]]),
+                                    i16::from_le_bytes([p[2], p[3]]),
+                                ]
+                            })
+                            .collect();
+                        port.send(id, frames);
+                        bytes.copy_within(used / 4 * 4..used, 0);
+                        used %= 4;
+                    }
+                }
+            })
+        });
+
+        let bik_writer = Arc::clone(&self.bik);
+        let writer = thread::spawn(move || {
+            let _ = stdin.write_all(&bik_writer);
+            drop(stdin);
+        });
+
+        let frame_bytes = self.layout.frame_bytes();
+        let width = self.layout.width();
+        let height = self.layout.height();
+        let mut buf = vec![0u8; frame_bytes];
+        let mut frames_out: u64 = 0;
+        let mut read_result = Ok(());
+        while self.running.load(Ordering::SeqCst) {
+            match stdout.read_exact(&mut buf) {
+                Ok(()) => {
+                    let pixels = std::mem::replace(&mut buf, vec![0u8; frame_bytes]);
+                    let frame = Image::new(width, height, pixels);
+                    if self.frames.send(frame).is_err() {
+                        // Consumer dropped (stop/Drop) — not a decode fault.
+                        read_result = Ok(());
+                        break;
+                    }
+                    frames_out = frames_out.saturating_add(1);
+                }
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        if frames_out == 0 && self.running.load(Ordering::SeqCst) {
+                            read_result = Err("menu movie: ffmpeg produced no frames".into());
+                        } else {
+                            read_result = Ok(());
+                        }
+                    } else if self.running.load(Ordering::SeqCst) {
+                        read_result = Err(format!("menu movie: ffmpeg read failed ({err})"));
+                    } else {
+                        read_result = Ok(());
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Kill the child and close stdout before joining the stdin writer. Otherwise
+        // a stop right after spawn can deadlock: writer blocks on a full stdin pipe
+        // while the child waits for stdout to be drained.
+        drop(stdout);
+        self.child.stop();
+        let _ = writer.join();
+        if let Some(t) = sound {
+            let _ = t.join();
+        }
+
+        read_result
     }
 }
 
 fn is_audio_fallback_err(err: &str) -> bool {
     // Only retry when the with-audio pass delivered nothing — avoids re-sending frames.
     err.contains("produced no frames") || err.contains("failed to start ffmpeg")
-}
-
-fn run_pass<L: FrameLayout>(
-    ffmpeg: &Path,
-    bik: &Arc<Vec<u8>>,
-    tx: &SyncSender<Image>,
-    running: &AtomicBool,
-    child_slot: &Mutex<Option<Child>>,
-    layout: L,
-    audio: Option<&(MoviePort, u64)>,
-) -> Result<(), String> {
-    let mut command = Command::new(ffmpeg);
-    command.args([
-        "-v", "quiet", "-nostdin", "-threads", "1", "-f", "bink", "-i", "pipe:0",
-    ]);
-    // Video always goes to stdout as raw RGBA.
-    command.args([
-        "-map", "0:v:0", "-an", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
-    ]);
-    if let Some((port, _)) = audio {
-        // A second raw pipe keeps audio on the same timeline. The decoder
-        // must never own an output device, including during silent captures.
-        command.args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            &port.rate.to_string(),
-            "-f",
-            "s16le",
-            "pipe:2",
-        ]);
-    }
-    let child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(if audio.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .spawn()
-        .map_err(|err| format!("menu movie: failed to start ffmpeg ({err})"))?;
-
-    // Register immediately so stop/Drop can kill even before pipes are taken.
-    {
-        let mut slot = child_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = Some(child);
-    }
-
-    let (mut stdin, mut stdout, pcm) = {
-        let mut slot = child_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(child) = slot.as_mut() else {
-            // stop/Drop already reaped the just-spawned process.
-            return Ok(());
-        };
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "menu movie: ffmpeg stdin missing".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "menu movie: ffmpeg stdout missing".to_string())?;
-        (stdin, stdout, child.stderr.take())
-    };
-    let sound = pcm.zip(audio.cloned()).map(|(mut pcm, (port, id))| {
-        thread::spawn(move || {
-            let mut bytes = [0; 4096];
-            let mut used = 0;
-            loop {
-                let n = match pcm.read(&mut bytes[used..]) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                used += n;
-                if used >= 4 {
-                    let frames = bytes[..used]
-                        .chunks_exact(4)
-                        .map(|p| {
-                            [
-                                i16::from_le_bytes([p[0], p[1]]),
-                                i16::from_le_bytes([p[2], p[3]]),
-                            ]
-                        })
-                        .collect();
-                    port.send(id, frames);
-                    bytes.copy_within(used / 4 * 4..used, 0);
-                    used %= 4;
-                }
-            }
-        })
-    });
-
-    let bik_writer = Arc::clone(bik);
-    let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&bik_writer);
-        drop(stdin);
-    });
-
-    let frame_bytes = layout.frame_bytes();
-    let width = layout.width();
-    let height = layout.height();
-    let mut buf = vec![0u8; frame_bytes];
-    let mut frames_out: u64 = 0;
-    let mut read_result = Ok(());
-    while running.load(Ordering::SeqCst) {
-        match stdout.read_exact(&mut buf) {
-            Ok(()) => {
-                let pixels = std::mem::replace(&mut buf, vec![0u8; frame_bytes]);
-                let frame = Image::new(width, height, pixels);
-                if tx.send(frame).is_err() {
-                    // Consumer dropped (stop/Drop) — not a decode fault.
-                    read_result = Ok(());
-                    break;
-                }
-                frames_out = frames_out.saturating_add(1);
-            }
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                    if frames_out == 0 && running.load(Ordering::SeqCst) {
-                        read_result = Err("menu movie: ffmpeg produced no frames".into());
-                    } else {
-                        read_result = Ok(());
-                    }
-                } else if running.load(Ordering::SeqCst) {
-                    read_result = Err(format!("menu movie: ffmpeg read failed ({err})"));
-                } else {
-                    read_result = Ok(());
-                }
-                break;
-            }
-        }
-    }
-
-    // Kill the child and close stdout before joining the stdin writer. Otherwise
-    // a stop right after spawn can deadlock: writer blocks on a full stdin pipe
-    // while the child waits for stdout to be drained.
-    drop(stdout);
-    if let Ok(mut slot) = child_slot.lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-    let _ = writer.join();
-    if let Some(t) = sound {
-        let _ = t.join();
-    }
-
-    read_result
 }
 
 fn resolve_ffmpeg() -> Option<PathBuf> {
@@ -736,13 +698,13 @@ fn resolve_ffmpeg() -> Option<PathBuf> {
         }
     }
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ffmpeg_names() {
-                let candidate = dir.join(name);
-                if is_ffmpeg_bin(&candidate) {
-                    return Some(candidate);
-                }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in ffmpeg_names() {
+            let candidate = dir.join(name);
+            if is_ffmpeg_bin(&candidate) {
+                return Some(candidate);
             }
         }
     }

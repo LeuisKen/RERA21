@@ -137,7 +137,7 @@ impl Band<'_> {
             let y = if sy < 0 { y1 - 1 - (row - y0) } else { row };
             let mut edges = [0; 6];
             let n = cuts(self.corners, y, &mut edges);
-            for pair in edges[..n].chunks_exact(2) {
+            for pair in edges[..n].as_chunks::<2>().0 {
                 let (x0, x1) = (pair[0].max(MARGIN), pair[1].min(limit));
                 if x0 >= x1 {
                     continue;
@@ -199,12 +199,14 @@ mod tests {
         let mut pixels = 0;
         for y in 0..64 {
             let whole: i32 = row(&[a[0], a[1], middle[1], b[1], b[0], middle[0]], y)
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| p[1] - p[0])
                 .sum();
             let parts: i32 = [row(&quad(a, middle), y), row(&quad(middle, b), y)]
                 .iter()
-                .flat_map(|r| r.chunks_exact(2))
+                .flat_map(|r| r.as_chunks::<2>().0)
                 .map(|p| p[1] - p[0])
                 .sum();
             assert_eq!(parts, whole, "row {y}");

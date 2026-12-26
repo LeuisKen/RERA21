@@ -184,6 +184,95 @@ struct OverlayLayer {
     blackout: bool,
 }
 
+impl OverlayLayer {
+    fn cel<'a>(&'a self, variant: &'a AnimVariant, frame: usize) -> LayerCel<'a> {
+        LayerCel {
+            layer: self,
+            variant,
+            frame,
+        }
+    }
+}
+
+/// One picture of an attached layer, in the artwork that the state of the
+/// structure selects.
+#[derive(Clone, Copy)]
+struct LayerCel<'a> {
+    layer: &'a OverlayLayer,
+    variant: &'a AnimVariant,
+    frame: usize,
+}
+
+impl LayerCel<'_> {
+    /// Raster the picture at its authored place on the structure.
+    fn blit(self, art: &mut Art, lib: &Library, team: super::Paint) -> Option<LayerBlit> {
+        let Self {
+            layer,
+            variant,
+            frame,
+        } = self;
+        cached_layer_blit(art, lib, &variant.shp, frame, variant.shadow_start, team).map(|blit| {
+            LayerBlit {
+                normal_light: variant.normal_light,
+                ..blit.moved(layer.x, layer.y)
+            }
+        })
+    }
+
+    /// The same picture, sorted with the other animations of the structure.
+    fn attach(self, art: &mut Art, lib: &Library, team: super::Paint) -> Option<LayerBlit> {
+        self.blit(art, lib, team)
+            .map(|blit| blit.animation(self.layer, self.variant))
+    }
+}
+
+/// What a structure is doing when it is drawn. The default is a finished,
+/// undamaged and empty one without anything in motion.
+#[derive(Clone, Copy, Default)]
+pub struct StructurePose<'a> {
+    /// Age and length of the construction, from `BattleSession::buildup`.
+    pub buildup: Option<(u32, u32)>,
+    pub damaged: bool,
+    /// A garrison selects body frame 2 and the `*Garrisoned` layers.
+    pub occupied: bool,
+    /// Ticks since a construction yard began to deliver. The delivery replaces
+    /// the idle animation until it ends.
+    pub delivery: Option<u32>,
+    /// Unit id, heading and age of the turret.
+    pub mount: Option<(u32, u16, u32)>,
+    pub head: Option<PrismHead>,
+    /// Work of a facility, and the offset of the vehicle that it handles.
+    pub facility: Option<(FacilityPose<'a>, (i32, i32))>,
+}
+
+/// Parts of a structure that move apart from the regular layers.
+#[derive(Clone, Copy, Default)]
+struct MovingParts<'a> {
+    turret: Option<(&'a TurretLayer, TurretPose)>,
+    /// Drawn above the other layers, below the turret.
+    special: Option<LayerCel<'a>>,
+    berth: Option<Berth<'a>>,
+}
+
+/// A bay of a structure. The vehicle stands in front of the rear wall.
+#[derive(Clone, Copy)]
+struct Berth<'a> {
+    vehicle: Option<&'a str>,
+    offset: (i32, i32),
+    pose: super::SpritePose,
+    rear: Option<LayerCel<'a>>,
+}
+
+/// Delivery through the doors of a factory.
+#[derive(Clone, Copy, Default)]
+pub struct DoorPose {
+    /// Ticks since the doors began to open.
+    pub elapsed: u32,
+    pub damaged: bool,
+    /// The vehicle leaves through the roof.
+    pub roof: bool,
+}
+
 /// Independent BibShape underlay (own canvas; never composited into `building_sprite`).
 #[derive(Clone, Debug)]
 struct BibLayer {
@@ -285,6 +374,10 @@ struct TurretPose {
 }
 
 impl BuildingPlan {
+    fn doors(&self, door: DoorPose) -> Option<&FactoryDoorLayers> {
+        if door.roof { &self.roof } else { &self.door }.as_ref()
+    }
+
     pub(super) fn turret_kit(&self) -> Option<&TurretKit> {
         match &self.turret.as_ref()?.art {
             TurretArt::Voxel { kit, .. } => Some(kit),
@@ -515,44 +608,37 @@ impl Art {
     }
 
     /// Multilayer building sprite (body + Idle/Active…, or Buildup-only).
-    /// `buildup` is `(elapsed, total)` from `BattleSession::buildup`; `None` = ready.
-    /// `delivery` is sim ticks since a building-factory Delivering event (`0` = start);
-    /// `None` keeps Idle. Finite ProductionAnim LoopCount completion restores Idle.
-    /// `occupied` selects garrison body frame 2 and `*Garrisoned` overlay art when present.
+    /// Finite ProductionAnim LoopCount completion restores Idle.
     /// `clock` names the structure whose attachments are drawn. A plain tick is a preview.
     /// Does not use the mobile walk-frame cap of 6.
     /// Cache keys use visible frame / damage / side / occupied / buildup / production — never raw tick.
-    #[allow(clippy::too_many_arguments)] // side/tick + buildup + damage + delivery + occupied
     pub fn building_sprite(
         &mut self,
         lib: &Library,
         type_id: &str,
         owner: impl Into<super::Owner>,
         clock: impl Into<Playback>,
-        buildup: Option<(u32, u32)>,
-        damaged: bool,
-        delivery: Option<u32>,
-        occupied: bool,
-        mount: Option<(u32, u16, u32)>,
-        head: Option<PrismHead>,
-        facility: Option<(FacilityPose<'_>, (i32, i32))>,
+        pose: StructurePose<'_>,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
             return None;
         }
         let owner = owner.into();
-        let side = owner.side;
         let team = owner.paint(self);
         let plan = self.building_plan(lib, tid)?;
         let at = clock.into();
         let tick = at.tick;
+        let StructurePose {
+            buildup, damaged, ..
+        } = pose;
 
-        let head = head.filter(|phase| {
+        let head = pose.head.filter(|phase| {
             buildup.is_none()
                 && (!matches!(phase, PrismHead::Charging(_)) || plan.special.is_some())
         });
-        let (facility, delta) = facility
+        let (facility, delta) = pose
+            .facility
             .filter(|_| buildup.is_none())
             .map_or((None, (0, 0)), |(pose, delta)| (Some(pose), delta));
         let arm = match facility {
@@ -578,13 +664,11 @@ impl Art {
             absorber,
             housing,
         };
-        let mut key = composite_key(
-            tid, side, clock, buildup, damaged, delivery, occupied, &plan,
-        );
+        let mut key = composite_key(tid, owner.side, clock, &pose, &plan);
         owner.tag_building(&mut key);
-        if let Some((layer, _, frame)) = arm {
+        if let Some(arm) = arm {
             use std::fmt::Write;
-            let _ = write!(key, "|{}:{frame}", layer.key);
+            let _ = write!(key, "|{}:{}", arm.layer.key, arm.frame);
         }
         let mut berth = None;
         let mut front = None;
@@ -599,14 +683,16 @@ impl Art {
                 let lowering = vehicle.is_none() || departing.is_some();
                 use std::fmt::Write;
                 // Two independent authored layers, one on each side of the hull.
-                let choose = |layer: &'_ OverlayLayer| {
-                    let mut timing = timing_of(overlay_variant(layer, damaged));
+                let choose = |layer| {
+                    let variant = overlay_variant(layer, damaged);
+                    let mut timing = timing_of(variant);
                     timing.loop_count = 1;
-                    if lowering {
-                        production_frame(timing, elapsed)
+                    let frame = if lowering {
+                        production_frame(timing, elapsed)?
                     } else {
-                        Some(anim_frame(timing, elapsed))
-                    }
+                        anim_frame(timing, elapsed)
+                    };
+                    Some(layer.cel(variant, frame))
                 };
                 let (back, front_layer) = if lowering {
                     (&plan.retract_rear, &plan.retract)
@@ -614,15 +700,16 @@ impl Art {
                     (&plan.working, &plan.special)
                 };
                 let rear = back.as_ref().and_then(choose);
-                let face = front_layer.as_ref().and_then(choose);
+                front = front_layer.as_ref().and_then(choose);
+                let cels = [rear, front].map(|cel| cel.map(|cel| cel.frame));
                 let _ = write!(
                     key,
-                    "|berth:{lowering}:{delta:?}:{vehicle:?}:{hull}:{mount:?}:{rear:?}:{face:?}"
+                    "|berth:{lowering}:{delta:?}:{vehicle:?}:{hull}:{mount:?}:{cels:?}"
                 );
-                berth = Some((
+                berth = Some(Berth {
                     vehicle,
-                    delta,
-                    super::SpritePose {
+                    offset: delta,
+                    pose: super::SpritePose {
                         kind: super::KIND_VEHICLE,
                         owner,
                         facing: crate::motion::map_facing_from_yaw32(hull),
@@ -635,20 +722,16 @@ impl Art {
                         stance: None,
                         idle: None,
                     },
-                    back.as_ref().zip(rear),
-                ));
-                front = front_layer
-                    .as_ref()
-                    .zip(face)
-                    .map(|(layer, frame)| (layer, overlay_variant(layer, damaged), frame));
+                    rear,
+                });
             }
             Some(FacilityPose::Recycle(elapsed)) => {
                 if let Some(layer) = plan.special.as_ref() {
                     use std::fmt::Write;
-                    let v = overlay_variant(layer, damaged);
-                    if let Some(frame) = production_frame(timing_of(v), elapsed) {
+                    let variant = overlay_variant(layer, damaged);
+                    if let Some(frame) = production_frame(timing_of(variant), elapsed) {
                         let _ = write!(key, "|recycle:{frame}");
-                        front = Some((layer, v, frame));
+                        front = Some(layer.cel(variant, frame));
                     }
                 }
             }
@@ -666,7 +749,7 @@ impl Art {
                 timing.loop_count = 1;
                 let frame = head_frame(timing, elapsed);
                 let _ = write!(key, "|s{frame}");
-                Some((layer, variant, frame))
+                Some(layer.cel(variant, frame))
             })
         });
         let turret = plan
@@ -675,12 +758,12 @@ impl Art {
             .filter(|_| buildup.is_none())
             .map(|layer| {
                 use std::fmt::Write;
-                let (id, yaw, age) = mount.unwrap_or_default();
+                let (id, yaw, age) = pose.mount.unwrap_or_default();
                 let mut travel = [0, 0];
-                if let Some(&(start, _)) = self.recoil.0.get(&id) {
-                    if let Some(age) = tick.checked_sub(start) {
-                        travel = layer.recoil.map(|stroke| stroke.shift(age));
-                    }
+                if let Some(&(start, _)) = self.recoil.0.get(&id)
+                    && let Some(age) = tick.checked_sub(start)
+                {
+                    travel = layer.recoil.map(|stroke| stroke.shift(age));
                 }
                 let pose = layer.pose(yaw, age, travel);
                 let _ = write!(
@@ -691,10 +774,12 @@ impl Art {
                 (layer, pose)
             });
         if !self.cache.contains_key(&key) {
-            let mut rendered = render_building(
-                self, lib, &plan, side, team, clock, buildup, damaged, delivery, occupied, turret,
-                special, berth,
-            )?;
+            let parts = MovingParts {
+                turret,
+                special,
+                berth,
+            };
+            let mut rendered = render_building(self, lib, &plan, team, clock, &pose, parts)?;
             if !rendered.image.has_relief() {
                 plan.depth.bake(
                     &mut rendered,
@@ -751,8 +836,8 @@ impl Art {
     }
 
     /// The active exit selects a single rear/front layer pair for the entire delivery.
-    /// `time` is `(battle tick, delivery elapsed)`; door sheets advance by elapsed,
-    /// Active overlays on the front layer keep using tick. `front == false` returns
+    /// Door sheets advance with the delivery, Active overlays on the front layer
+    /// keep the clock of the structure. `front == false` returns
     /// UnderDoorAnim alone; `front == true` returns DeployingAnim composited with
     /// ActiveAnim…Four. Body and Idle are not drawn here — caller sandwiches the
     /// vehicle between the two layers and keeps Bib via `building_bib`.
@@ -763,38 +848,38 @@ impl Art {
         lib: &Library,
         type_id: &str,
         owner: impl Into<super::Owner>,
-        damaged: bool,
-        time: (impl Into<Playback>, u32),
+        clock: impl Into<Playback>,
+        door: DoorPose,
         front: bool,
-        roof: bool,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
             return None;
         }
-        let (at, elapsed) = (time.0.into(), time.1);
+        let at = clock.into();
         let owner = owner.into();
         let side = owner.side;
         let team = owner.paint(self);
         let plan = self.building_plan(lib, tid)?;
-        let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
+        let doors = plan.doors(door)?;
 
-        let time = DoorClock {
+        let clock = DoorClock {
             tick: at.tick,
-            elapsed,
             speed: self.animation_speed,
             steps: self.attachments.steps(at),
         };
-        let mut under_key = factory_door_cache_key(tid, side, damaged, false, time, &plan, roof)?;
-        let mut front_key = factory_door_cache_key(tid, side, damaged, true, time, &plan, roof)?;
+        let mut under_key = factory_door_cache_key(tid, side, door, false, clock, &plan)?;
+        let mut front_key = factory_door_cache_key(tid, side, door, true, clock, &plan)?;
         owner.tag_building(&mut under_key);
         owner.tag_building(&mut front_key);
 
         let need_under = !self.cache.contains_key(&under_key);
         let need_front = !self.cache.contains_key(&front_key);
         if need_under || need_front {
-            let under = render_factory_door_under(self, lib, doors, side, team, damaged, elapsed);
-            let face = render_factory_door_front(self, lib, &plan, side, team, damaged, time, roof);
+            let under = door_cel(&doors.under, door)
+                .blit(self, lib, team)
+                .map(layer_to_cached);
+            let face = render_factory_door_front(self, lib, &plan, team, door, clock);
             match (under, face) {
                 (Some(mut u), Some(mut f)) => {
                     if need_under {
@@ -882,12 +967,12 @@ fn composite_key(
     type_id: &str,
     side: u8,
     clock: OverlayClock,
-    buildup: Option<(u32, u32)>,
-    damaged: bool,
-    delivery: Option<u32>,
-    occupied: bool,
+    pose: &StructurePose<'_>,
     plan: &BuildingPlan,
 ) -> String {
+    let &StructurePose {
+        damaged, occupied, ..
+    } = pose;
     let mut key = format!(
         "b|{}|{}|{}|{}",
         normalize_id(type_id),
@@ -895,13 +980,13 @@ fn composite_key(
         damaged as u8,
         occupied as u8
     );
-    if let Some((elapsed, total)) = buildup {
+    if let Some((elapsed, total)) = pose.buildup {
         let frames = plan.buildup.as_ref().map(|b| b.count.max(1)).unwrap_or(1);
         let frame = buildup_frame(frames, elapsed, total);
         // Progress frame only — not raw elapsed/tick (avoids per-tick cache misses).
         key.push_str(&format!("|u{frame}"));
     } else {
-        let prod_frame = playing_production_frame(plan, damaged, delivery, clock.speed);
+        let prod_frame = playing_production_frame(plan, damaged, pose.delivery, clock.speed);
         for layer in &plan.overlays {
             if layer.key == "IdleAnim" && prod_frame.is_some() {
                 // Production replaces Idle for this composite — omit idle frame from key.
@@ -937,59 +1022,29 @@ fn timing_of(v: &AnimVariant) -> AnimTiming {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // plan + side/team + tick-derived frames + buildup + delivery + occupied
 fn render_building(
     art: &mut Art,
     lib: &Library,
     plan: &BuildingPlan,
-    side: u8,
     team: super::Paint,
     clock: OverlayClock,
-    buildup: Option<(u32, u32)>,
-    damaged: bool,
-    delivery: Option<u32>,
-    occupied: bool,
-    turret: Option<(&TurretLayer, TurretPose)>,
-    special: Option<(&OverlayLayer, &AnimVariant, usize)>,
-    berth: Option<(
-        Option<&str>,
-        (i32, i32),
-        super::SpritePose,
-        Option<(&OverlayLayer, usize)>,
-    )>,
+    pose: &StructurePose<'_>,
+    moving: MovingParts<'_>,
 ) -> Option<CachedSprite> {
+    let &StructurePose {
+        damaged, occupied, ..
+    } = pose;
     let body_paint = LayerPaint::body(team, plan.custom);
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
-    if let Some((elapsed, total)) = buildup {
+    if let Some((elapsed, total)) = pose.buildup {
         if let Some(b) = plan.buildup.as_ref() {
             let frame = buildup_frame(b.count.max(1), elapsed, total);
-            let layer = cached_layer_blit(
-                art,
-                lib,
-                &b.shp,
-                frame,
-                b.shadow_start,
-                side,
-                body_paint,
-                0,
-                0,
-                b.normal_light,
-            )?;
+            let mut layer = cached_layer_blit(art, lib, &b.shp, frame, b.shadow_start, body_paint)?;
+            layer.normal_light = b.normal_light;
             return Some(layer_to_cached(layer));
         }
         // Missing buildup resource → ready body only (no overlays while "building").
-        let body = cached_layer_blit(
-            art,
-            lib,
-            &plan.body_shp,
-            0,
-            plan.body_shadow,
-            side,
-            body_paint,
-            0,
-            0,
-            false,
-        )?;
+        let body = cached_layer_blit(art, lib, &plan.body_shp, 0, plan.body_shadow, body_paint)?;
         return Some(layer_to_cached(body));
     }
 
@@ -998,93 +1053,49 @@ fn render_building(
     // Ground factory doors are drawn via `factory_door`, not this composite.
     // Roof factory doors are not drawn here.
     let mut parts: Vec<LayerBlit> = Vec::new();
-    let body_frame = building_body_frame(plan, damaged, occupied);
+    let frame = building_body_frame(plan, damaged, occupied);
     let body = cached_layer_blit(
         art,
         lib,
         &plan.body_shp,
-        body_frame,
+        frame,
         plan.body_shadow,
-        side,
         body_paint,
-        0,
-        0,
-        false,
     )?;
     parts.push(body);
 
-    let prod_frame = playing_production_frame(plan, damaged, delivery, clock.speed);
+    let prod_frame = playing_production_frame(plan, damaged, pose.delivery, clock.speed);
     let mut prod_pending = prod_frame.and_then(|frame| {
         let layer = plan.production.as_ref()?;
-        let v = overlay_draw_variant(layer, damaged, occupied);
-        cached_layer_blit(
-            art,
-            lib,
-            &v.shp,
-            frame,
-            v.shadow_start,
-            side,
-            team,
-            layer.x,
-            layer.y,
-            v.normal_light,
-        )
-        .map(|blit| blit.animation(layer, v))
+        let variant = overlay_draw_variant(layer, damaged, occupied);
+        layer.cel(variant, frame).attach(art, lib, team)
     });
 
     for layer in &plan.overlays {
-        if layer.key == "IdleAnim" {
-            if let Some(blit) = prod_pending.take() {
-                // Delivery replaces Idle; Active layers stay.
-                parts.push(blit);
-                continue;
-            }
+        if layer.key == "IdleAnim"
+            && let Some(blit) = prod_pending.take()
+        {
+            // Delivery replaces Idle; Active layers stay.
+            parts.push(blit);
+            continue;
         }
-        let v = overlay_draw_variant(layer, damaged, occupied);
-        let Some(frame) = clock.frame(layer, v) else {
+        let variant = overlay_draw_variant(layer, damaged, occupied);
+        let Some(frame) = clock.frame(layer, variant) else {
             continue;
         };
-        if let Some(blit) = cached_layer_blit(
-            art,
-            lib,
-            &v.shp,
-            frame,
-            v.shadow_start,
-            side,
-            team,
-            layer.x,
-            layer.y,
-            v.normal_light,
-        ) {
-            parts.push(blit.animation(layer, v));
-        }
         // Missing optional overlay: skip (keep body / other layers).
+        parts.extend(layer.cel(variant, frame).attach(art, lib, team));
     }
     // No IdleAnim slot: still draw production above body when delivering.
     if let Some(blit) = prod_pending {
         parts.insert(1.min(parts.len()), blit);
     }
-    if let Some((vehicle, (dx, dy), pose, rear)) = berth {
-        if let Some((layer, frame)) = rear {
-            let v = overlay_variant(layer, damaged);
-            if let Some(blit) = cached_layer_blit(
-                art,
-                lib,
-                &v.shp,
-                frame,
-                v.shadow_start,
-                side,
-                team,
-                layer.x,
-                layer.y,
-                v.normal_light,
-            ) {
-                parts.push(blit.animation(layer, v));
-            }
-        }
-        if let Some(vehicle) = vehicle
-            && let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, pose)
+    if let Some(berth) = moving.berth {
+        parts.extend(berth.rear.and_then(|cel| cel.attach(art, lib, team)));
+        if let Some(vehicle) = berth.vehicle
+            && let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, berth.pose)
         {
+            let (dx, dy) = berth.offset;
             parts.push(LayerBlit {
                 animation: None,
                 image: image.clone(),
@@ -1094,27 +1105,12 @@ fn render_building(
             });
         }
     }
-    if let Some((layer, v, frame)) = special {
-        if let Some(blit) = cached_layer_blit(
-            art,
-            lib,
-            &v.shp,
-            frame,
-            v.shadow_start,
-            side,
-            team,
-            layer.x,
-            layer.y,
-            v.normal_light,
-        ) {
-            parts.push(blit.animation(layer, v));
-        }
-    }
-    if let Some((layer, pose)) = turret {
-        if let Some(blit) = layer.blit(art, lib, side, team, pose) {
-            parts.push(blit);
-        }
-    }
+    parts.extend(moving.special.and_then(|cel| cel.attach(art, lib, team)));
+    parts.extend(
+        moving
+            .turret
+            .and_then(|(layer, pose)| layer.blit(art, lib, team, pose)),
+    );
 
     Some(composite_structure(parts, art, plan))
 }
@@ -1123,16 +1119,16 @@ fn service_layer(
     plan: &BuildingPlan,
     (active, age): (bool, u32),
     damaged: bool,
-) -> Option<(&OverlayLayer, &AnimVariant, usize)> {
+) -> Option<LayerCel<'_>> {
     let start = if active { &plan.special } else { &plan.retract };
     let mut age = age;
     if let Some(layer) = start {
-        let v = overlay_variant(layer, damaged);
-        let timing = timing_of(v);
+        let variant = overlay_variant(layer, damaged);
+        let timing = timing_of(variant);
         let hold = DEFAULT_RATE.div_ceil(timing.rate.max(1));
         let span = hold.saturating_mul(timing.count as u32);
         if timing.rate == 0 || age < span {
-            return Some((layer, v, head_frame(timing, age)));
+            return Some(layer.cel(variant, head_frame(timing, age)));
         }
         age -= span;
     }
@@ -1140,8 +1136,8 @@ fn service_layer(
         return None;
     }
     let layer = plan.working.as_ref()?;
-    let v = overlay_variant(layer, damaged);
-    Some((layer, v, head_frame(timing_of(v), age)))
+    let variant = overlay_variant(layer, damaged);
+    Some(layer.cel(variant, head_frame(timing_of(variant), age)))
 }
 
 /// Occupied shelters use body frame 2 when the sheet has it; else NORMAL (0).
@@ -1185,6 +1181,12 @@ struct GroundOrder {
 }
 
 impl LayerBlit {
+    fn moved(mut self, x: i32, y: i32) -> Self {
+        self.ox = self.ox.saturating_add(x);
+        self.oy = self.oy.saturating_add(y);
+        self
+    }
+
     fn animation(mut self, layer: &OverlayLayer, variant: &AnimVariant) -> Self {
         let ground = variant.ground_sort.map(|initial| {
             // Inverse ground projection. Each axis is truncated separately.
@@ -1231,32 +1233,28 @@ fn order_attachments(parts: &mut [LayerBlit]) {
 }
 
 /// Raster one SHP sheet frame; reuse Art sprite cache so static bodies are not re-parsed.
-#[allow(clippy::too_many_arguments)] // shp + frame + shadow + side/team + overlay offset + light flag
 fn cached_layer_blit(
     art: &mut Art,
     lib: &Library,
     shp_name: &str,
     body: usize,
     shadow_start: usize,
-    _side: u8,
     paint: impl Into<LayerPaint>,
-    x_off: i32,
-    y_off: i32,
-    normal_light: bool,
 ) -> Option<LayerBlit> {
     let paint = paint.into();
     let key = match paint {
         LayerPaint::Owner(team) => layer_raster_key(shp_name, body, shadow_start, team.0),
         LayerPaint::Custom => format!("L|{shp_name}|{body}|{shadow_start}|custom"),
     };
+    let blit = |sprite: &CachedSprite| LayerBlit {
+        animation: None,
+        image: sprite.image.clone(),
+        ox: sprite.ox,
+        oy: sprite.oy,
+        normal_light: false,
+    };
     if let Some(hit) = art.cache.get(&key) {
-        return Some(LayerBlit {
-            animation: None,
-            image: hit.image.clone(),
-            ox: hit.ox.saturating_add(x_off),
-            oy: hit.oy.saturating_add(y_off),
-            normal_light,
-        });
+        return Some(blit(hit));
     }
     let sprite = art.raster_shp(
         lib,
@@ -1266,16 +1264,11 @@ fn cached_layer_blit(
         paint,
         ShpAnchor::Building,
     )?;
-    let blit = LayerBlit {
-        animation: None,
-        image: sprite.image.clone(),
-        ox: sprite.ox.saturating_add(x_off),
-        oy: sprite.oy.saturating_add(y_off),
-        normal_light,
-    };
-    // Store unoffset sheet; overlay X/Y applied at blit time so combinations share the body.
+    let layer = blit(&sprite);
+    // The sheet is stored without the place of a layer, so every layer that
+    // shows it shares one entry.
     art.insert_cache(key, sprite);
-    Some(blit)
+    Some(layer)
 }
 
 fn layer_to_cached(mut layer: LayerBlit) -> CachedSprite {
@@ -1689,7 +1682,6 @@ impl TurretLayer {
         &self,
         art: &mut Art,
         lib: &Library,
-        side: u8,
         team: super::Paint,
         pose: TurretPose,
     ) -> Option<LayerBlit> {
@@ -1705,18 +1697,10 @@ impl TurretLayer {
                 shadow,
                 normal_light,
                 ..
-            } => cached_layer_blit(
-                art,
-                lib,
-                shp,
-                frame,
-                *shadow,
-                side,
-                team,
-                self.x,
-                self.y,
-                *normal_light,
-            ),
+            } => cached_layer_blit(art, lib, shp, frame, *shadow, team).map(|blit| LayerBlit {
+                normal_light: *normal_light,
+                ..blit.moved(self.x, self.y)
+            }),
             TurretArt::Voxel { gun, no_hva, kit } => {
                 let transform = gun.transform(pitch, travel);
                 let key = format!(
@@ -1840,10 +1824,10 @@ fn resolve_bib_image_stem(art_ini: &Ini, authored: &str) -> String {
 
 fn strip_shape_ext(name: &str) -> String {
     let name = name.trim();
-    if let Some((stem, ext)) = name.rsplit_once('.') {
-        if ext.eq_ignore_ascii_case("shp") || ext.eq_ignore_ascii_case("vxl") {
-            return stem.to_string();
-        }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && (ext.eq_ignore_ascii_case("shp") || ext.eq_ignore_ascii_case("vxl"))
+    {
+        return stem.to_string();
     }
     name.to_string()
 }
@@ -1923,14 +1907,10 @@ fn load_factory_layers(
     Some(FactoryDoorLayers { under, deploying })
 }
 
-/// Visible door-sheet frame from delivery `elapsed` (holds last on finite LoopCount).
-fn door_layer_frame(layer: &OverlayLayer, damaged: bool, elapsed: u32) -> usize {
-    let v = if damaged {
-        layer.damaged.as_ref().unwrap_or(&layer.normal)
-    } else {
-        &layer.normal
-    };
-    anim_frame(timing_of(v), elapsed)
+/// Visible door-sheet frame of a delivery (holds last on finite LoopCount).
+fn door_cel(layer: &OverlayLayer, door: DoorPose) -> LayerCel<'_> {
+    let variant = overlay_variant(layer, door.damaged);
+    layer.cel(variant, anim_frame(timing_of(variant), door.elapsed))
 }
 
 fn overlay_variant(layer: &OverlayLayer, damaged: bool) -> &AnimVariant {
@@ -1945,139 +1925,69 @@ fn overlay_variant(layer: &OverlayLayer, damaged: bool) -> &AnimVariant {
 #[derive(Clone, Copy)]
 struct DoorClock {
     tick: u32,
-    elapsed: u32,
     speed: u32,
     steps: Option<Steps>,
+}
+
+impl DoorClock {
+    fn cel(self, layer: &OverlayLayer, damaged: bool) -> Option<LayerCel<'_>> {
+        let variant = overlay_variant(layer, damaged);
+        let frame = attachment_cel(layer, variant, self.steps, self.tick, self.speed)?;
+        Some(layer.cel(variant, frame))
+    }
 }
 
 /// Cache key for one factory-door canvas: visible frames only — never raw tick/elapsed.
 fn factory_door_cache_key(
     type_id: &str,
     side: u8,
-    damaged: bool,
+    door: DoorPose,
     front: bool,
-    time: DoorClock,
+    clock: DoorClock,
     plan: &BuildingPlan,
-    roof: bool,
 ) -> Option<String> {
-    let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
-    let DoorClock {
-        tick,
-        elapsed,
-        speed,
-        steps,
-    } = time;
+    let doors = plan.doors(door)?;
     let mut key = format!(
         "fd|{}|{}|{}|{}",
         normalize_id(type_id),
         side,
-        damaged as u8,
+        door.damaged as u8,
         front as u8
     );
     if front {
-        let deploy = door_layer_frame(&doors.deploying, damaged, elapsed);
+        let deploy = door_cel(&doors.deploying, door).frame;
         key.push_str(&format!("|{}:{deploy}", doors.deploying.key));
         for layer in &plan.overlays {
             if !ACTIVE_LAYER_KEYS.contains(&layer.key) {
                 continue;
             }
-            let v = overlay_variant(layer, damaged);
-            let Some(frame) = attachment_cel(layer, v, steps, tick, speed) else {
-                continue;
-            };
-            key.push_str(&format!("|{}:{frame}", layer.key));
+            if let Some(cel) = clock.cel(layer, door.damaged) {
+                key.push_str(&format!("|{}:{}", layer.key, cel.frame));
+            }
         }
     } else {
-        let under = door_layer_frame(&doors.under, damaged, elapsed);
+        let under = door_cel(&doors.under, door).frame;
         key.push_str(&format!("|{}:{under}", doors.under.key));
     }
     Some(key)
-}
-
-fn render_factory_door_under(
-    art: &mut Art,
-    lib: &Library,
-    doors: &FactoryDoorLayers,
-    side: u8,
-    team: super::Paint,
-    damaged: bool,
-    elapsed: u32,
-) -> Option<CachedSprite> {
-    let layer = &doors.under;
-    let v = overlay_variant(layer, damaged);
-    let frame = door_layer_frame(layer, damaged, elapsed);
-    let blit = cached_layer_blit(
-        art,
-        lib,
-        &v.shp,
-        frame,
-        v.shadow_start,
-        side,
-        team,
-        layer.x,
-        layer.y,
-        v.normal_light,
-    )?;
-    Some(layer_to_cached(blit))
 }
 
 fn render_factory_door_front(
     art: &mut Art,
     lib: &Library,
     plan: &BuildingPlan,
-    side: u8,
     team: super::Paint,
-    damaged: bool,
-    time: DoorClock,
-    roof: bool,
+    door: DoorPose,
+    clock: DoorClock,
 ) -> Option<CachedSprite> {
-    let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
-    let DoorClock {
-        tick,
-        elapsed,
-        speed,
-        steps,
-    } = time;
-    let mut parts: Vec<LayerBlit> = Vec::new();
-    let layer = &doors.deploying;
-    let v = overlay_variant(layer, damaged);
-    let frame = door_layer_frame(layer, damaged, elapsed);
-    let deploy = cached_layer_blit(
-        art,
-        lib,
-        &v.shp,
-        frame,
-        v.shadow_start,
-        side,
-        team,
-        layer.x,
-        layer.y,
-        v.normal_light,
-    )?;
-    parts.push(deploy);
-
-    for overlay in &plan.overlays {
-        if !ACTIVE_LAYER_KEYS.contains(&overlay.key) {
+    let doors = plan.doors(door)?;
+    let mut parts = vec![door_cel(&doors.deploying, door).blit(art, lib, team)?];
+    for layer in &plan.overlays {
+        if !ACTIVE_LAYER_KEYS.contains(&layer.key) {
             continue;
         }
-        let av = overlay_variant(overlay, damaged);
-        let Some(aframe) = attachment_cel(overlay, av, steps, tick, speed) else {
-            continue;
-        };
-        if let Some(blit) = cached_layer_blit(
-            art,
-            lib,
-            &av.shp,
-            aframe,
-            av.shadow_start,
-            side,
-            team,
-            overlay.x,
-            overlay.y,
-            av.normal_light,
-        ) {
-            parts.push(blit.animation(overlay, av));
-        }
+        let cel = clock.cel(layer, door.damaged);
+        parts.extend(cel.and_then(|cel| cel.attach(art, lib, team)));
     }
 
     Some(composite_structure(parts, art, plan))
@@ -2642,15 +2552,15 @@ fn timing(start: usize, count: usize, rate: u32, reverse: bool, loop_count: i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use rera21_assets::pal::Palette;
     use std::fs::{self, File};
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
-    fn door_clock(tick: u32, elapsed: u32) -> DoorClock {
+    fn door_clock(tick: u32) -> DoorClock {
         DoorClock {
             tick,
-            elapsed,
             speed: 3,
             steps: None,
         }
@@ -2660,10 +2570,7 @@ mod tests {
         type_id: &str,
         side: u8,
         tick: u32,
-        buildup: Option<(u32, u32)>,
-        damaged: bool,
-        delivery: Option<u32>,
-        occupied: bool,
+        pose: &StructurePose<'_>,
         plan: &BuildingPlan,
     ) -> String {
         let clock = OverlayClock {
@@ -2675,9 +2582,7 @@ mod tests {
             housing: None,
             steps: None,
         };
-        composite_key(
-            type_id, side, clock, buildup, damaged, delivery, occupied, plan,
-        )
+        composite_key(type_id, side, clock, pose, plan)
     }
 
     #[test]
@@ -2929,18 +2834,14 @@ mod tests {
                     "PLANT",
                     0,
                     tick,
-                    None,
-                    false,
-                    None,
-                    false,
-                    None,
-                    None,
-                    Some((pose, (0, 0))),
+                    StructurePose {
+                        facility: Some((pose, (0, 0))),
+                        ..StructurePose::default()
+                    },
                 )
                 .unwrap();
-            image
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&image.pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(i, p)| (p[3] != 0).then_some(i))
                 .collect::<Vec<_>>()
@@ -3079,18 +2980,14 @@ mod tests {
                     "TOWER",
                     0,
                     tick,
-                    None,
-                    false,
-                    None,
-                    false,
-                    None,
-                    Some(phase),
-                    None,
+                    StructurePose {
+                        head: Some(phase),
+                        ..StructurePose::default()
+                    },
                 )
                 .unwrap();
-            let dots = image
-                .pixels
-                .chunks_exact(4)
+            let dots = as_pixels(&image.pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(index, p)| (p[3] != 0).then_some(index))
                 .collect::<Vec<_>>();
@@ -3130,13 +3027,11 @@ mod tests {
                     "TOWER",
                     0,
                     8,
-                    buildup,
-                    false,
-                    None,
-                    false,
-                    Some((1, yaw, 0)),
-                    None,
-                    None,
+                    StructurePose {
+                        buildup,
+                        mount: Some((1, yaw, 0)),
+                        ..StructurePose::default()
+                    },
                 )
                 .unwrap();
             (img.clone(), x, y)
@@ -3244,21 +3139,19 @@ mod tests {
         let turret = plan.turret.as_ref().unwrap();
         let paint = art.paint(0);
         let north = turret
-            .blit(&mut art, &lib, 0, paint, turret.pose(0, 0, [0; 2]))
+            .blit(&mut art, &lib, paint, turret.pose(0, 0, [0; 2]))
             .unwrap();
         let bytes = art.resident_vxl_kit_bytes();
         assert!(bytes > 0);
         let kit = plan.turret_kit().unwrap();
         assert_eq!(kit.borrow().as_ref().unwrap().parts.len(), 2);
         assert!(
-            north
-                .image
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&north.image.pixels)
+                .iter()
                 .all(|p| p[3] == 0 || p[3] == 255)
         );
         let south = turret
-            .blit(&mut art, &lib, 0, paint, turret.pose(180 * 32, 0, [0; 2]))
+            .blit(&mut art, &lib, paint, turret.pose(180 * 32, 0, [0; 2]))
             .unwrap();
         assert_eq!(art.resident_vxl_kit_bytes(), bytes);
         assert!(north.ox > south.ox && north.oy < south.oy);
@@ -3269,13 +3162,10 @@ mod tests {
                 "TOWER",
                 0,
                 0,
-                None,
-                false,
-                None,
-                false,
-                Some((1, 0, 0)),
-                None,
-                None,
+                StructurePose {
+                    mount: Some((1, 0, 0)),
+                    ..StructurePose::default()
+                },
             )
             .unwrap();
         assert!(image.storage_bytes() > image.pixels.len());
@@ -3301,13 +3191,10 @@ mod tests {
                         id,
                         0,
                         0,
-                        None,
-                        false,
-                        None,
-                        false,
-                        Some((1, yaw, 0)),
-                        None,
-                        None,
+                        StructurePose {
+                            mount: Some((1, yaw, 0)),
+                            ..StructurePose::default()
+                        },
                     )
                     .unwrap();
                 (image.clone(), x, y)
@@ -3328,13 +3215,10 @@ mod tests {
                             id,
                             0,
                             tick,
-                            None,
-                            false,
-                            None,
-                            false,
-                            Some((unit, 0, tick)),
-                            None,
-                            None,
+                            StructurePose {
+                                mount: Some((unit, 0, tick)),
+                                ..StructurePose::default()
+                            },
                         )
                         .unwrap();
                     (img.clone(), x, y)
@@ -3386,9 +3270,7 @@ ActiveAnim=GLOW\n\
         );
 
         let (img, _, _) = art
-            .building_sprite(
-                &lib, "HUT", 0, 0, None, false, None, false, None, None, None,
-            )
+            .building_sprite(&lib, "HUT", 0, 0, StructurePose::default())
             .expect("sprite");
         assert!(
             img.storage_bytes() > img.pixels.len(),
@@ -3396,9 +3278,8 @@ ActiveAnim=GLOW\n\
         );
 
         // Body+glow share opaque cells; after composite the glow RGB is the visible top.
-        let authored = img
-            .pixels
-            .chunks_exact(4)
+        let authored = as_pixels(&img.pixels)
+            .iter()
             .find(|p| p[3] == 255)
             .map(|p| [p[0], p[1], p[2], p[3]])
             .expect("opaque composite pixel");
@@ -3406,9 +3287,8 @@ ActiveAnim=GLOW\n\
         c.clear([0, 0, 0, 255]);
         // Darken so unlit pixels keep authored RGB while lit body would shift.
         c.blit_gain(img, 0, 0, [2048u32; 3]);
-        let kept = c
-            .pixels
-            .chunks_exact(4)
+        let kept = as_pixels(&c.pixels)
+            .iter()
             .find(|p| p[0] == authored[0] && p[1] == authored[1] && p[2] == authored[2])
             .expect("unlit glow keeps authored palette RGB under gain");
         assert_eq!(kept, &authored);
@@ -3757,18 +3637,18 @@ ActiveAnim=GLOW\n\
     fn building_cache_key_reuses_when_tick_keeps_same_frame() {
         // rate 450 → half speed: ticks 0 and 1 share visible frame 0.
         let plan = sample_plan(450, 4);
-        let a = building_cache_key("GAPOWR", 0, 0, None, false, None, false, &plan);
-        let b = building_cache_key("GAPOWR", 0, 1, None, false, None, false, &plan);
+        let a = building_cache_key("GAPOWR", 0, 0, &StructurePose::default(), &plan);
+        let b = building_cache_key("GAPOWR", 0, 1, &StructurePose::default(), &plan);
         assert_eq!(a, b);
         assert!(a.contains("IdleAnim:0"));
         // Tick 2 advances the idle frame → new key.
-        let c = building_cache_key("GAPOWR", 0, 2, None, false, None, false, &plan);
+        let c = building_cache_key("GAPOWR", 0, 2, &StructurePose::default(), &plan);
         assert_ne!(a, c);
         assert!(c.contains("IdleAnim:1"));
         // rate 0 freezes: distant ticks must still share one key (raw tick not keyed).
         let frozen = sample_plan(0, 4);
-        let t0 = building_cache_key("GAPOWR", 0, 0, None, false, None, false, &frozen);
-        let t_far = building_cache_key("GAPOWR", 0, 99_999, None, false, None, false, &frozen);
+        let t0 = building_cache_key("GAPOWR", 0, 0, &StructurePose::default(), &frozen);
+        let t_far = building_cache_key("GAPOWR", 0, 99_999, &StructurePose::default(), &frozen);
         assert_eq!(t0, t_far);
         assert!(!t0.contains("99999"));
         assert!(!t0.contains("99_999"));
@@ -3777,21 +3657,56 @@ ActiveAnim=GLOW\n\
     #[test]
     fn building_cache_key_updates_for_damage_side_and_buildup() {
         let plan = sample_plan(DEFAULT_RATE, 4);
-        let ready = building_cache_key("GACNST", 0, 5, None, false, None, false, &plan);
-        let dmg = building_cache_key("GACNST", 0, 5, None, true, None, false, &plan);
-        let other_side = building_cache_key("GACNST", 1, 5, None, false, None, false, &plan);
+        let ready = building_cache_key("GACNST", 0, 5, &StructurePose::default(), &plan);
+        let dmg = building_cache_key(
+            "GACNST",
+            0,
+            5,
+            &StructurePose {
+                damaged: true,
+                ..StructurePose::default()
+            },
+            &plan,
+        );
+        let other_side = building_cache_key("GACNST", 1, 5, &StructurePose::default(), &plan);
         assert_ne!(ready, dmg);
         assert_ne!(ready, other_side);
         assert!(dmg.contains("|body:1"));
         assert!(ready.contains("|body:0"));
 
-        let u0 = building_cache_key("GACNST", 0, 0, Some((0, 100)), false, None, false, &plan);
-        let u0_again =
-            building_cache_key("GACNST", 0, 99, Some((5, 100)), false, None, false, &plan);
+        let u0 = building_cache_key(
+            "GACNST",
+            0,
+            0,
+            &StructurePose {
+                buildup: Some((0, 100)),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
+        let u0_again = building_cache_key(
+            "GACNST",
+            0,
+            99,
+            &StructurePose {
+                buildup: Some((5, 100)),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
         // elapsed 0 and 5 with 10 frames / total 100 → both frame 0; tick ignored in buildup.
         assert_eq!(u0, u0_again);
         assert!(u0.contains("|u0"));
-        let u5 = building_cache_key("GACNST", 0, 0, Some((50, 100)), false, None, false, &plan);
+        let u5 = building_cache_key(
+            "GACNST",
+            0,
+            0,
+            &StructurePose {
+                buildup: Some((50, 100)),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
         assert_ne!(u0, u5);
         assert!(u5.contains("|u5"));
     }
@@ -3894,19 +3809,55 @@ ActiveAnim=GLOW\n\
     fn building_cache_key_reuses_production_frame_and_restores_idle() {
         let plan = sample_plan_with_production(200, 20, 1);
         // elapsed 0 and 4 share production frame 0; raw elapsed not in key.
-        let a = building_cache_key("YARD", 0, 10, None, false, Some(0), false, &plan);
-        let b = building_cache_key("YARD", 0, 10, None, false, Some(4), false, &plan);
+        let a = building_cache_key(
+            "YARD",
+            0,
+            10,
+            &StructurePose {
+                delivery: Some(0),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
+        let b = building_cache_key(
+            "YARD",
+            0,
+            10,
+            &StructurePose {
+                delivery: Some(4),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
         assert_eq!(a, b);
         assert!(a.contains("ProductionAnim:0"));
         assert!(!a.contains("IdleAnim:"));
         assert!(a.contains("ActiveAnim:"));
         // Frame advance changes key once.
-        let c = building_cache_key("YARD", 0, 10, None, false, Some(5), false, &plan);
+        let c = building_cache_key(
+            "YARD",
+            0,
+            10,
+            &StructurePose {
+                delivery: Some(5),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
         assert_ne!(a, c);
         assert!(c.contains("ProductionAnim:1"));
         // Finished delivery → Idle path (no ProductionAnim segment).
-        let done = building_cache_key("YARD", 0, 10, None, false, Some(90), false, &plan);
-        let idle = building_cache_key("YARD", 0, 10, None, false, None, false, &plan);
+        let done = building_cache_key(
+            "YARD",
+            0,
+            10,
+            &StructurePose {
+                delivery: Some(90),
+                ..StructurePose::default()
+            },
+            &plan,
+        );
+        let idle = building_cache_key("YARD", 0, 10, &StructurePose::default(), &plan);
         assert_eq!(done, idle);
         assert!(done.contains("IdleAnim:"));
         assert!(!done.contains("ProductionAnim:"));
@@ -3915,14 +3866,23 @@ ActiveAnim=GLOW\n\
     #[test]
     fn building_cache_key_no_delivery_falls_back_to_idle() {
         let plan = sample_plan_with_production(200, 20, 1);
-        let none = building_cache_key("YARD", 0, 3, None, false, None, false, &plan);
+        let none = building_cache_key("YARD", 0, 3, &StructurePose::default(), &plan);
         assert!(none.contains("IdleAnim:"));
         assert!(!none.contains("ProductionAnim:"));
         assert!(none.contains("ActiveAnim:"));
         // Missing production art also ignores delivery elapsed.
         let bare = sample_plan(DEFAULT_RATE, 4);
-        let ignored = building_cache_key("YARD", 0, 3, None, false, Some(0), false, &bare);
-        let ready = building_cache_key("YARD", 0, 3, None, false, None, false, &bare);
+        let ignored = building_cache_key(
+            "YARD",
+            0,
+            3,
+            &StructurePose {
+                delivery: Some(0),
+                ..StructurePose::default()
+            },
+            &bare,
+        );
+        let ready = building_cache_key("YARD", 0, 3, &StructurePose::default(), &bare);
         assert_eq!(ignored, ready);
         assert!(ignored.contains("IdleAnim:"));
     }
@@ -4018,8 +3978,17 @@ ActiveAnim=GLOW\n\
             normalized: false,
             normal_light: false,
         });
-        let empty = building_cache_key("HUT", 0, 3, None, false, None, false, &plan);
-        let occ = building_cache_key("HUT", 0, 3, None, false, None, true, &plan);
+        let empty = building_cache_key("HUT", 0, 3, &StructurePose::default(), &plan);
+        let occ = building_cache_key(
+            "HUT",
+            0,
+            3,
+            &StructurePose {
+                occupied: true,
+                ..StructurePose::default()
+            },
+            &plan,
+        );
         assert_ne!(empty, occ);
         assert!(empty.contains("|body:0"));
         assert!(occ.contains("|body:2"));
@@ -4031,7 +4000,7 @@ ActiveAnim=GLOW\n\
     fn unpowered_owner_does_not_stop_a_layer_without_a_supply() {
         let plan = sample_plan(DEFAULT_RATE, 8);
         for side in [0, 1, 3] {
-            let key = building_cache_key("POLE", side, 5, None, false, None, false, &plan);
+            let key = building_cache_key("POLE", side, 5, &StructurePose::default(), &plan);
             assert!(key.contains("IdleAnim:5"), "side {side}");
         }
     }
@@ -4078,7 +4047,18 @@ ActiveAnim=GLOW\n\
     fn occupied_and_damaged_layers_survive_buildup_path_in_cache() {
         let plan = sample_plan(DEFAULT_RATE, 4);
         // Buildup keys ignore occupied / overlay pause — progress frame only.
-        let u = building_cache_key("HUT", 3, 9, Some((20, 100)), true, None, true, &plan);
+        let u = building_cache_key(
+            "HUT",
+            3,
+            9,
+            &StructurePose {
+                buildup: Some((20, 100)),
+                damaged: true,
+                occupied: true,
+                ..StructurePose::default()
+            },
+            &plan,
+        );
         assert!(
             u.contains("|u2"),
             "10 frames × elapsed 20 / total 100 → frame 2"
@@ -4134,22 +4114,25 @@ ActiveAnim=GLOW\n\
         let mut art = test_art_with_palette(rules, art_ini);
 
         let (empty, _, _) = art
-            .building_sprite(
-                &lib, "MOCKHUT", 0, 0, None, false, None, false, None, None, None,
-            )
+            .building_sprite(&lib, "MOCKHUT", 0, 0, StructurePose::default())
             .expect("empty hut");
         assert_eq!(empty.w, 4);
         let before = art.cache.len();
         let _ = art
-            .building_sprite(
-                &lib, "MOCKHUT", 0, 0, None, false, None, false, None, None, None,
-            )
+            .building_sprite(&lib, "MOCKHUT", 0, 0, StructurePose::default())
             .expect("cache hit");
         assert_eq!(art.cache.len(), before);
 
         let (occ, _, _) = art
             .building_sprite(
-                &lib, "MOCKHUT", 0, 0, None, false, None, true, None, None, None,
+                &lib,
+                "MOCKHUT",
+                0,
+                0,
+                StructurePose {
+                    occupied: true,
+                    ..StructurePose::default()
+                },
             )
             .expect("occupied hut");
         assert_eq!(occ.w, 4);
@@ -4160,12 +4143,12 @@ ActiveAnim=GLOW\n\
 
         // Ownership alone changes neither the clock nor the visible layers.
         let plan = art.building_plan(&lib, "MOCKHUT").unwrap();
-        let neutral = building_cache_key("MOCKHUT", 3, 3, None, false, None, false, &plan);
+        let neutral = building_cache_key("MOCKHUT", 3, 3, &StructurePose::default(), &plan);
         assert!(neutral.contains("ActiveAnimTwo:3"));
         assert!(neutral.contains("IdleAnim:3"));
         // Four frames with Shadow=yes contain two body frames and two shadows.
         assert!(neutral.contains("ActiveAnim:1"));
-        let owned = building_cache_key("MOCKHUT", 0, 3, None, false, None, false, &plan);
+        let owned = building_cache_key("MOCKHUT", 0, 3, &StructurePose::default(), &plan);
         assert_eq!(neutral.replacen("|3|", "|0|", 1), owned);
     }
 
@@ -4208,10 +4191,18 @@ ActiveAnim=GLOW\n\
         let pixel = |art: &mut Art, id, damaged, buildup| {
             let (image, _, _) = art
                 .building_sprite(
-                    &lib, id, 0, 0, buildup, damaged, None, false, None, None, None,
+                    &lib,
+                    id,
+                    0,
+                    0,
+                    StructurePose {
+                        buildup,
+                        damaged,
+                        ..StructurePose::default()
+                    },
                 )
                 .unwrap();
-            let p = image.pixels.chunks_exact(4).find(|p| p[3] != 0).unwrap();
+            let p = as_pixels(&image.pixels).iter().find(|p| p[3] != 0).unwrap();
             [p[0], p[1], p[2]]
         };
         let ordinary = pixel(&mut art, "HALL", false, None);
@@ -4240,11 +4231,9 @@ ActiveAnim=GLOW\n\
         let mut art = test_art_with_palette(rules, art_ini);
         let pixels = |art: &mut Art, owner: super::super::Owner| {
             let (image, _, _) = art
-                .building_sprite(
-                    &lib, "MOCKHUT", owner, 0, None, false, None, false, None, None, None,
-                )
+                .building_sprite(&lib, "MOCKHUT", owner, 0, StructurePose::default())
                 .unwrap();
-            let p = image.pixels.chunks_exact(4).find(|p| p[3] != 0).unwrap();
+            let p = as_pixels(&image.pixels).iter().find(|p| p[3] != 0).unwrap();
             [p[0], p[1], p[2]]
         };
         let grey = pixels(&mut art, 3.into());
@@ -4586,9 +4575,7 @@ ActiveAnim=GLOW\n\
 
         // Body composite stays independent (no bib pixels / size).
         let (body, _, _) = art
-            .building_sprite(
-                &lib, "MOCKBLD", 0, 0, None, false, None, false, None, None, None,
-            )
+            .building_sprite(&lib, "MOCKBLD", 0, 0, StructurePose::default())
             .expect("body");
         assert_eq!(body.w, 4);
         assert_eq!(body.h, 4);
@@ -4601,9 +4588,7 @@ ActiveAnim=GLOW\n\
         assert!(art_nobib.building_bib(&lib2, "NOBIB", 0, false).is_none());
         assert!(
             art_nobib
-                .building_sprite(
-                    &lib2, "NOBIB", 0, 0, None, false, None, false, None, None, None
-                )
+                .building_sprite(&lib2, "NOBIB", 0, 0, StructurePose::default())
                 .is_some()
         );
     }
@@ -4638,38 +4623,81 @@ ActiveAnim=GLOW\n\
         });
 
         // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
-        let under_a =
-            factory_door_cache_key("GAWEAP", 0, false, false, door_clock(0, 0), &plan, false)
-                .expect("under");
-        let under_b =
-            factory_door_cache_key("GAWEAP", 0, false, false, door_clock(99, 1), &plan, false)
-                .expect("under");
+        let under_a = factory_door_cache_key(
+            "GAWEAP",
+            0,
+            DoorPose::default(),
+            false,
+            door_clock(0),
+            &plan,
+        )
+        .expect("under");
+        let under_b = factory_door_cache_key(
+            "GAWEAP",
+            0,
+            DoorPose {
+                elapsed: 1,
+                ..DoorPose::default()
+            },
+            false,
+            door_clock(99),
+            &plan,
+        )
+        .expect("under");
         assert_eq!(under_a, under_b);
         assert!(under_a.contains("UnderDoorAnim:0"));
         assert!(!under_a.contains("|99"));
         assert!(!under_a.contains("ActiveAnim:"));
 
         let front_a =
-            factory_door_cache_key("GAWEAP", 0, false, true, door_clock(0, 0), &plan, false)
+            factory_door_cache_key("GAWEAP", 0, DoorPose::default(), true, door_clock(0), &plan)
                 .expect("front");
-        let front_b =
-            factory_door_cache_key("GAWEAP", 0, false, true, door_clock(1, 1), &plan, false)
-                .expect("front");
+        let front_b = factory_door_cache_key(
+            "GAWEAP",
+            0,
+            DoorPose {
+                elapsed: 1,
+                ..DoorPose::default()
+            },
+            true,
+            door_clock(1),
+            &plan,
+        )
+        .expect("front");
         assert_eq!(front_a, front_b);
         assert!(front_a.contains("DeployingAnim:0"));
         assert!(front_a.contains("ActiveAnim:0"));
         assert!(!front_a.contains("IdleAnim:"));
 
         // Frame advance on door elapsed changes under key; tick alone does not.
-        let under_next =
-            factory_door_cache_key("GAWEAP", 0, false, false, door_clock(0, 2), &plan, false)
-                .expect("under");
+        let under_next = factory_door_cache_key(
+            "GAWEAP",
+            0,
+            DoorPose {
+                elapsed: 2,
+                ..DoorPose::default()
+            },
+            false,
+            door_clock(0),
+            &plan,
+        )
+        .expect("under");
         assert_ne!(under_a, under_next);
         assert!(under_next.contains("UnderDoorAnim:1"));
 
         // Damaged selects damaged door sheets in the key identity via damaged flag.
-        let dmg = factory_door_cache_key("GAWEAP", 0, true, false, door_clock(0, 0), &plan, false)
-            .expect("dmg");
+        let dmg = factory_door_cache_key(
+            "GAWEAP",
+            0,
+            DoorPose {
+                damaged: true,
+                ..DoorPose::default()
+            },
+            false,
+            door_clock(0),
+            &plan,
+        )
+        .expect("dmg");
         assert_ne!(under_a, dmg);
         assert!(dmg.contains("|1|0|"));
 
@@ -4681,11 +4709,14 @@ ActiveAnim=GLOW\n\
         for (speed, expected) in [(3, "ActiveAnim:1"), (4, "ActiveAnim:0")] {
             let time = DoorClock {
                 tick: 4,
-                elapsed: 2,
                 speed,
                 steps: None,
             };
-            let key = factory_door_cache_key("GAWEAP", 0, false, true, time, &plan, false).unwrap();
+            let door = DoorPose {
+                elapsed: 2,
+                ..DoorPose::default()
+            };
+            let key = factory_door_cache_key("GAWEAP", 0, door, true, time, &plan).unwrap();
             assert!(key.contains(expected));
             assert!(key.contains("DeployingAnim:1"));
             let clock = OverlayClock {
@@ -4697,7 +4728,7 @@ ActiveAnim=GLOW\n\
                 housing: None,
                 steps: None,
             };
-            let body = composite_key("GAWEAP", 0, clock, None, false, None, false, &plan);
+            let body = composite_key("GAWEAP", 0, clock, &StructurePose::default(), &plan);
             assert!(body.contains(expected));
         }
     }
@@ -4737,8 +4768,18 @@ ActiveAnim=GLOW\n\
         );
         for front in [false, true] {
             let key = |roof| {
-                factory_door_cache_key("MOCKWEAP", 0, false, front, door_clock(0, 0), &plan, roof)
-                    .unwrap()
+                factory_door_cache_key(
+                    "MOCKWEAP",
+                    0,
+                    DoorPose {
+                        roof,
+                        ..DoorPose::default()
+                    },
+                    front,
+                    door_clock(0),
+                    &plan,
+                )
+                .unwrap()
             };
             assert_ne!(key(false), key(true));
         }
@@ -4835,7 +4876,7 @@ ActiveAnim=GLOW\n\
         let mut art = test_art_with_palette(rules, art_ini);
 
         let (back, box_, boy) = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false, false)
+            .factory_door(&lib, "MOCKWEAP", 0, 0, DoorPose::default(), false)
             .expect("under door");
         assert_eq!(back.w, 6);
         assert_eq!(back.h, 6);
@@ -4846,7 +4887,7 @@ ActiveAnim=GLOW\n\
         );
 
         let (face, fox, foy) = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true, false)
+            .factory_door(&lib, "MOCKWEAP", 0, 0, DoorPose::default(), true)
             .expect("front door");
         // Deploying 8x8 at (3,-4) plus Active 5x5 at (1,-1) → composite spans both.
         assert!(face.w >= 8);
@@ -4862,32 +4903,81 @@ ActiveAnim=GLOW\n\
         // Damaged substitutes door sheets; still returns both layers.
         let before = art.cache.len();
         let (back_d, _, _) = art
-            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), false, false)
+            .factory_door(
+                &lib,
+                "MOCKWEAP",
+                0,
+                0,
+                DoorPose {
+                    damaged: true,
+                    ..DoorPose::default()
+                },
+                false,
+            )
             .expect("damaged under");
         assert_eq!(back_d.w, 6);
         let (face_d, _, _) = art
-            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), true, false)
+            .factory_door(
+                &lib,
+                "MOCKWEAP",
+                0,
+                0,
+                DoorPose {
+                    damaged: true,
+                    ..DoorPose::default()
+                },
+                true,
+            )
             .expect("damaged front");
         assert!(face_d.w >= 8);
         assert!(art.cache.len() > before);
 
         // Door frame advances with delivery elapsed (rate 900 → 1 frame/tick).
         let plan = art.building_plan(&lib, "MOCKWEAP").unwrap();
-        let key0 =
-            factory_door_cache_key("MOCKWEAP", 0, false, false, door_clock(10, 0), &plan, false)
-                .unwrap();
-        let key1 =
-            factory_door_cache_key("MOCKWEAP", 0, false, false, door_clock(10, 1), &plan, false)
-                .unwrap();
+        let key0 = factory_door_cache_key(
+            "MOCKWEAP",
+            0,
+            DoorPose::default(),
+            false,
+            door_clock(10),
+            &plan,
+        )
+        .unwrap();
+        let key1 = factory_door_cache_key(
+            "MOCKWEAP",
+            0,
+            DoorPose {
+                elapsed: 1,
+                ..DoorPose::default()
+            },
+            false,
+            door_clock(10),
+            &plan,
+        )
+        .unwrap();
         assert_ne!(key0, key1);
         assert!(key0.contains("UnderDoorAnim:0"));
         assert!(key1.contains("UnderDoorAnim:1"));
 
         // Front Active advances with tick; Deploying stays on elapsed frame 0 (rate 450).
-        let f0 = factory_door_cache_key("MOCKWEAP", 0, false, true, door_clock(0, 0), &plan, false)
-            .unwrap();
-        let f1 = factory_door_cache_key("MOCKWEAP", 0, false, true, door_clock(1, 0), &plan, false)
-            .unwrap();
+        let f0 = factory_door_cache_key(
+            "MOCKWEAP",
+            0,
+            DoorPose::default(),
+            true,
+            door_clock(0),
+            &plan,
+        )
+        .unwrap();
+        let f1 = factory_door_cache_key(
+            "MOCKWEAP",
+            0,
+            DoorPose::default(),
+            true,
+            door_clock(1),
+            &plan,
+        )
+        .unwrap();
         assert_ne!(f0, f1);
         assert!(f0.contains("ActiveAnim:0"));
         assert!(f1.contains("ActiveAnim:1"));
@@ -4901,29 +4991,27 @@ ActiveAnim=GLOW\n\
         let mut art_nodoor = test_art_with_palette(rules2, art2);
         assert!(
             art_nodoor
-                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), false, false)
+                .factory_door(&lib2, "NODOOR", 0, 0, DoorPose::default(), false)
                 .is_none()
         );
         assert!(
             art_nodoor
-                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), true, false)
+                .factory_door(&lib2, "NODOOR", 0, 0, DoorPose::default(), true)
                 .is_none()
         );
         assert!(
             art_nodoor
-                .building_sprite(
-                    &lib2, "NODOOR", 0, 0, None, false, None, false, None, None, None
-                )
+                .building_sprite(&lib2, "NODOOR", 0, 0, StructurePose::default())
                 .is_some()
         );
 
         // Cache hit: same door inputs do not grow the cache.
         let cached_before = art.cache.len();
         let _ = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false, false)
+            .factory_door(&lib, "MOCKWEAP", 0, 0, DoorPose::default(), false)
             .expect("under cache hit");
         let _ = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true, false)
+            .factory_door(&lib, "MOCKWEAP", 0, 0, DoorPose::default(), true)
             .expect("front cache hit");
         assert_eq!(art.cache.len(), cached_before);
     }

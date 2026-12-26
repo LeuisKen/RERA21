@@ -702,12 +702,6 @@ impl Battle {
         }
     }
 
-    /// Alias for [`Battle::commit_move_stride`] (terrain stretch + cell-enter hooks
-    /// already live on the shared stride commit used by `resolve_movement`).
-    pub(super) fn commit_loco_stride(&mut self, ui: usize, diagonal: bool) -> u16 {
-        self.commit_move_stride(ui, diagonal)
-    }
-
     /// Facing hold gate for Drive / Hover (Foot / Chrono never block here).
     /// Read-only probe — does not stash a pending from-cell (use
     /// [`Battle::drive_facing_blocks`] before a real commit).
@@ -1419,8 +1413,8 @@ mod tests {
                 }
             );
             for _ in 0..4 {
-                let (samples, _) = b.drive_samples(1).unwrap();
-                assert_eq!(samples, [(dx as i16, dy as i16); 2]);
+                let samples = b.drive_samples(1).unwrap();
+                assert_eq!(samples.offsets, [(dx as i16, dy as i16); 2]);
             }
             assert_eq!(b.scenario_rng, after);
         }
@@ -1761,7 +1755,7 @@ mod tests {
         assert!(b.agents[i].motion.flags & FLAG_STEP_PENDING != 0);
         b.units[i].x = 1;
         b.units[i].y = 0;
-        let _ = b.commit_loco_stride(i, false);
+        let _ = b.commit_move_stride(i, false);
         assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, 0);
         assert_eq!(b.agents[i].motion.flags & FLAG_STEP_PENDING, 0);
     }

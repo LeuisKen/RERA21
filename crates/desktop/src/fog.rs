@@ -7,7 +7,7 @@
 //! sight map invalidate projected rows. Panning shifts the cached mask and
 //! rasterizes newly exposed strips on the same world lattice.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, as_pixels_mut};
 use crate::library::Library;
 use crate::terrain::Terrain;
 
@@ -117,11 +117,12 @@ impl Fog {
         self.apply(c);
     }
 
-    /// Prepare before drawing lights; the mask itself still goes on after effects.
+    #[cfg(test)]
     pub(crate) fn prepare(&mut self, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
         self.prepare_projected(land, cam, state, None);
     }
 
+    /// Prepare before drawing lights; the mask itself still goes on after effects.
     pub(crate) fn prepare_projected(
         &mut self,
         land: &Terrain,
@@ -290,7 +291,8 @@ impl Fog {
             // Skip solid black margins a block at a time. This dominates
             // horizontal pans early in a match, when most of the map is dark.
             const OPAQUE: [u8; BLOCK] = [255; BLOCK];
-            let prefix = row.chunks_exact(BLOCK).take_while(|&b| b == OPAQUE).count() * BLOCK;
+            let (blocks, _) = row.as_chunks::<BLOCK>();
+            let prefix = blocks.iter().take_while(|b| **b == OPAQUE).count() * BLOCK;
             let Some(first) = row[prefix..].iter().position(|&a| a != 255) else {
                 self.rows[y] = (0, 0);
                 self.shaded[y] = 0;
@@ -348,7 +350,10 @@ impl Fog {
                 blocks &= blocks - 1;
                 let x1 = (x0 + BLOCK).min(right);
                 let alphas = &self.mask[base + x0..base + x1];
-                for (pixel, &a) in dst[x0 * 4..x1 * 4].chunks_exact_mut(4).zip(alphas) {
+                for (pixel, &a) in as_pixels_mut(&mut dst[x0 * 4..x1 * 4])
+                    .iter_mut()
+                    .zip(alphas)
+                {
                     if a != 0 {
                         let keep = u16::from(255 - a);
                         pixel[0] = ((u16::from(pixel[0]) * keep) / 255) as u8;
@@ -386,7 +391,8 @@ impl Fog {
         if cols.len() == VIEW_W as usize {
             self.mask[pixels.clone()].fill(0);
         } else {
-            for row in self.mask[pixels.clone()].chunks_exact_mut(VIEW_W as usize) {
+            let (rows, _) = self.mask[pixels.clone()].as_chunks_mut::<{ VIEW_W as usize }>();
+            for row in rows {
                 row[cols.clone()].fill(0);
             }
         }

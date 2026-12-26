@@ -17,8 +17,8 @@ pub fn sample(tick: u32) -> Frame {
 #[unsafe(export_name = "rera21_probe_word_v1")]
 pub extern "C" fn probe_word(tick: u32, word: u32) -> u32 {
     let bytes = sample(tick).to_bytes();
-    let Some(chunk) = bytes.chunks_exact(4).nth(word as usize) else {
-        return 0;
-    };
-    u32::from_le_bytes(chunk.try_into().unwrap())
+    let (words, _) = bytes.as_chunks();
+    words
+        .get(word as usize)
+        .map_or(0, |&word| u32::from_le_bytes(word))
 }

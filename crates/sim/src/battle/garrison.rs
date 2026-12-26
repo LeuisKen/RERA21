@@ -363,10 +363,10 @@ impl Battle {
         if !self.evacuate(id) {
             return false;
         }
-        if let Some(i) = self.index_of(id) {
-            if self.agents[i].quarters.as_ref().and_then(|q| q.evac_at) == Some(self.tick) {
-                self.release_garrison(id, false);
-            }
+        if let Some(i) = self.index_of(id)
+            && self.agents[i].quarters.as_ref().and_then(|q| q.evac_at) == Some(self.tick)
+        {
+            self.release_garrison(id, false);
         }
         true
     }
@@ -640,11 +640,11 @@ impl Battle {
             if let Some(bi) = self.index_of(target) {
                 if was_empty {
                     let prior_house = self.agents[bi].house;
-                    if let Some(q) = self.agents[bi].quarters.as_mut() {
-                        if q.claim_side == CLAIM_UNSET {
-                            q.claim_side = prior_side;
-                            q.claim_house = prior_house;
-                        }
+                    if let Some(q) = self.agents[bi].quarters.as_mut()
+                        && q.claim_side == CLAIM_UNSET
+                    {
+                        q.claim_side = prior_side;
+                        q.claim_house = prior_house;
                     }
                     if transfers {
                         self.assign_side(bi, occ_side);
@@ -708,10 +708,10 @@ impl Battle {
             return;
         }
         for &id in ids {
-            if let Some(ui) = self.index_of(id) {
-                if self.agents[ui].garrison_target.is_some() {
-                    self.clear_garrison_at(ui);
-                }
+            if let Some(ui) = self.index_of(id)
+                && self.agents[ui].garrison_target.is_some()
+            {
+                self.clear_garrison_at(ui);
             }
         }
     }
@@ -754,12 +754,11 @@ impl Battle {
         self.clear_maneuver(ui);
         // Interrupt mid Move-Inside: eject off the footprint so building / ring
         // occupancy is not left polluted by a cancelled entrant.
-        if let Some(tid) = target {
-            if let Some(ti) = self.index_of(tid) {
-                if self.on_shelter_footprint(ui, ti) {
-                    self.eject_ingress_to_door(ui, ti);
-                }
-            }
+        if let Some(tid) = target
+            && let Some(ti) = self.index_of(tid)
+            && self.on_shelter_footprint(ui, ti)
+        {
+            self.eject_ingress_to_door(ui, ti);
         }
     }
 
@@ -875,7 +874,7 @@ impl Battle {
             if !self.terrain_passable(nx, ny, mode) {
                 continue;
             }
-            if !self.building_ingress_cell_ok(ui, ti, nx, ny, uid, mode) {
+            if !self.building_ingress_cell_ok(ti, nx, ny, uid, mode) {
                 continue;
             }
             let key = (
@@ -896,15 +895,7 @@ impl Battle {
         best.map(|(_, p)| p)
     }
 
-    fn building_ingress_cell_ok(
-        &self,
-        ui: usize,
-        ti: usize,
-        x: i32,
-        y: i32,
-        uid: u32,
-        mode: u8,
-    ) -> bool {
+    fn building_ingress_cell_ok(&self, ti: usize, x: i32, y: i32, uid: u32, mode: u8) -> bool {
         let Some(c) = self.cell_index(x, y) else {
             return false;
         };
@@ -1333,10 +1324,10 @@ impl Battle {
     }
 
     fn arm_door_evacuate(&mut self, ti: usize) {
-        if let Some(q) = self.agents[ti].quarters.as_mut() {
-            if q.evac_at.is_none() {
-                q.evac_at = Some(self.tick);
-            }
+        if let Some(q) = self.agents[ti].quarters.as_mut()
+            && q.evac_at.is_none()
+        {
+            q.evac_at = Some(self.tick);
         }
     }
 
@@ -1474,10 +1465,10 @@ impl Battle {
 
     /// Urgent: dump every free ring cell then scatter. Clears any paced latch.
     fn evacuate_shelter_burst(&mut self, carrier: u32) {
-        if let Some(ti) = self.index_of(carrier) {
-            if let Some(q) = self.agents[ti].quarters.as_mut() {
-                q.evac_at = None;
-            }
+        if let Some(ti) = self.index_of(carrier)
+            && let Some(q) = self.agents[ti].quarters.as_mut()
+        {
+            q.evac_at = None;
         }
         self.ensure_occupancy();
         let mut exited = Vec::new();
@@ -1486,6 +1477,10 @@ impl Battle {
                 break;
             };
             let (bx, by, w, h) = self.shelter_footprint(ti);
+            let center = (
+                bx.saturating_add(w.saturating_sub(1) / 2),
+                by.saturating_add(h.saturating_sub(1) / 2),
+            );
             let Some((x, y)) = door::first_free_ring(self, bx, by, w, h, MOBILITY_LAND) else {
                 break;
             };
@@ -1495,27 +1490,19 @@ impl Battle {
             if !self.exit_passenger(carrier, x, y) {
                 break;
             }
-            self.face_evacuee_outward(pid, bx, by, w, h, x, y);
+            // The occupant looks away from the middle of the shelter.
+            self.face_exiting_infantry(pid, x.saturating_sub(center.0), y.saturating_sub(center.1));
             exited.push(pid);
         }
         if !exited.is_empty() {
             // Urgent only: disperse stacked exits (player-gated; no-op for other sides).
             self.scatter(&exited);
         }
-        if self.shelter_cargo_count(carrier) == 0 {
-            if let Some(ti) = self.index_of(carrier) {
-                self.finish_empty_shelter(ti);
-            }
+        if self.shelter_cargo_count(carrier) == 0
+            && let Some(ti) = self.index_of(carrier)
+        {
+            self.finish_empty_shelter(ti);
         }
-    }
-
-    /// Face an unloaded occupant away from the shelter footprint center.
-    fn face_evacuee_outward(&mut self, id: u32, bx: i32, by: i32, w: i32, h: i32, x: i32, y: i32) {
-        let cx = bx.saturating_add(w.saturating_sub(1) / 2);
-        let cy = by.saturating_add(h.saturating_sub(1) / 2);
-        let dx = x.saturating_sub(cx);
-        let dy = y.saturating_sub(cy);
-        self.face_exiting_infantry(id, dx, dy);
     }
 
     /// Last living passenger id for `carrier` (matches [`Self::exit_passenger`] pop order).
@@ -3027,6 +3014,7 @@ mod tests {
         assert!(b.configure_quarters(1, quarters_map(3, false, 25)));
         assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
         assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(b.configure_body_turn(2, 0) && b.configure_body_turn(3, 0));
         assert!(b.garrison(&[2, 3], 1));
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 2);
@@ -3040,6 +3028,16 @@ mod tests {
         );
         assert!(!b.is_carried(2));
         assert!(!b.is_carried(3));
+        for id in [2, 3] {
+            let i = b.index_of(id).unwrap();
+            let outward = (b.units[i].x - 4, b.units[i].y - 4);
+            assert_ne!(outward, (0, 0));
+            assert_eq!(
+                b.agents[i].body.unwrap().yaw32,
+                super::super::turret::yaw32_from_delta(outward.0, outward.1),
+                "unit {id} looks away from the shelter"
+            );
+        }
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
     }
 
@@ -3413,14 +3411,12 @@ mod tests {
             if b.stride_ticks(2) > 0 {
                 saw_stride = true;
             }
-            if let Some(ui) = b.index_of(2) {
-                if b.on_shelter_footprint(ui, bi) {
-                    if let Some(c) = b.cell_index(b.units[ui].x, b.units[ui].y) {
-                        if b.occ_covered.get(&c).copied() == Some(shelter_mark) {
-                            saw_soft = true;
-                        }
-                    }
-                }
+            if let Some(ui) = b.index_of(2)
+                && b.on_shelter_footprint(ui, bi)
+                && let Some(c) = b.cell_index(b.units[ui].x, b.units[ui].y)
+                && b.occ_covered.get(&c).copied() == Some(shelter_mark)
+            {
+                saw_soft = true;
             }
             if b.is_carried(2) {
                 embarked = true;

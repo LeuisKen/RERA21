@@ -107,6 +107,7 @@ pub(super) struct SessionAbilities {
 
 impl SessionAbilities {
     /// Build globals + type indexes from rules; push globals into the battle.
+    #[cfg(test)]
     pub(super) fn new(
         rules: Option<&Rules>,
         battle: &mut Battle,
@@ -314,16 +315,6 @@ impl SessionAbilities {
         })
     }
 
-    /// Drop drains / centers on session clear (keeps capacity via Default).
-    pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Refresh house power-grid flag used by PowersUnit centers.
-    pub(super) fn set_grid_powered(&mut self, powered: bool) {
-        self.grid_powered = powered;
-    }
-
     /// Bound mutation infantry (rules index + 1) and duration after open.
     pub(super) fn mutation_bind(&self) -> (u16, u32) {
         (self.mutation_type, self.mutation_duration)
@@ -503,29 +494,7 @@ impl SessionAbilities {
         battle.clear_ability_pulses();
     }
 
-    /// Legacy name: prepare centers only. Prefer [`Self::prepare_tick`] before
-    /// the sim tick and [`Self::settle_after_sim`] after it.
-    pub(super) fn tick(
-        &mut self,
-        battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
-    ) {
-        self.prepare_tick(battle, meta, rules, self.grid_powered);
-    }
-
-    /// Same as [`Self::tick`] (centers only — no second `tick_abilities`).
-    pub(super) fn tick_with_power(
-        &mut self,
-        battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
-        grid_powered: bool,
-    ) {
-        self.prepare_tick(battle, meta, rules, grid_powered);
-    }
-
-    /// Pulses from the last [`Self::tick`].
+    /// Pulses of the last [`Self::settle_after_sim`].
     pub(super) fn pulses(&self) -> &[AbilityPulse] {
         &self.pulses
     }
@@ -588,87 +557,6 @@ impl SessionAbilities {
             .unwrap_or(0)
     }
 
-    /// Forward kill XP into sim abilities (once-per-victim via sim credit table).
-    pub(super) fn award_kill(&self, battle: &mut Battle, killer: u32, victim: u32) -> bool {
-        let _ = self;
-        battle.abilities_award_kill(killer, victim)
-    }
-
-    /// Live sight cells after veteran SIGHT (match shroud / vision refresh).
-    pub(super) fn effective_sight(&self, battle: &Battle, id: u32, base: u16) -> u16 {
-        let _ = self;
-        battle.effective_sight_cells(id, base)
-    }
-
-    /// Q16 combat multipliers for UI / threat estimates.
-    pub(super) fn veteran_combat_q16(&self, battle: &Battle, id: u32) -> (i64, i64, i64, i64, i64) {
-        let _ = self;
-        (
-            battle.veteran_damage_q16(id),
-            battle.veteran_armor_q16(id),
-            battle.veteran_speed_q16(id),
-            battle.veteran_rof_q16(id),
-            battle.veteran_sight_q16(id),
-        )
-    }
-
-    /// Forward promote.
-    pub(super) fn promote(&self, battle: &mut Battle, id: u32, steps: u8) -> bool {
-        let _ = self;
-        battle.abilities_promote(id, steps)
-    }
-
-    /// Toggle wrench auto-repair.
-    pub(super) fn set_auto_repair(&self, battle: &mut Battle, id: u32, enabled: bool) -> bool {
-        let _ = self;
-        battle.set_auto_repair(id, enabled)
-    }
-
-    /// Notify damage for cloak / disguise reveal.
-    pub(super) fn on_damage(&self, battle: &mut Battle, id: u32) {
-        let _ = self;
-        battle.abilities_on_damage_id(id);
-    }
-
-    /// Crewed destroy bridge.
-    pub(super) fn on_crewed_destroy(
-        &self,
-        battle: &mut Battle,
-        id: u32,
-        refund: u32,
-        house_side: u8,
-        silent: bool,
-        suicide_self: bool,
-        moving: bool,
-        crashable: bool,
-        allow_veteran: bool,
-    ) -> bool {
-        let _ = self;
-        battle.abilities_on_crewed_destroy(
-            id,
-            refund,
-            house_side,
-            silent,
-            suicide_self,
-            moving,
-            crashable,
-            allow_veteran,
-        )
-    }
-
-    /// Mutation death bridge.
-    pub(super) fn on_mutate_death(
-        &self,
-        battle: &mut Battle,
-        id: u32,
-        eligible: bool,
-        sub_cell: u8,
-        on_bridge: bool,
-    ) -> bool {
-        let _ = self;
-        battle.abilities_on_mutate_death(id, eligible, sub_cell, on_bridge)
-    }
-
     fn ingest_rules(&mut self, rules: &Rules) {
         self.type_index.clear();
         self.type_keys.clear();
@@ -694,11 +582,11 @@ impl SessionAbilities {
         }
         // Second pass: PowersUnit name → vehicle type_key.
         let mut fill: Vec<(String, u16)> = Vec::new();
-        for (name, _) in self.powers_lookup.iter() {
-            if let Some(&idx) = self.type_index.get(name) {
-                if let Some(&tk) = self.type_keys.get(&idx) {
-                    fill.push((name.clone(), tk));
-                }
+        for name in self.powers_lookup.keys() {
+            if let Some(&idx) = self.type_index.get(name)
+                && let Some(&tk) = self.type_keys.get(&idx)
+            {
+                fill.push((name.clone(), tk));
             }
         }
         for (name, tk) in fill {
@@ -861,14 +749,14 @@ impl SessionAbilities {
             battle.set_charge_payload(payload);
         }
         // C4 overload verses when the named warhead exists.
-        if !c.c4_warhead.is_empty() {
-            if let Some(wh) = rules.warhead(&c.c4_warhead) {
-                let mut verses = [0i32; 11];
-                for (i, v) in wh.verses.iter().take(11).enumerate() {
-                    verses[i] = *v;
-                }
-                battle.set_overload_verses(verses);
+        if !c.c4_warhead.is_empty()
+            && let Some(wh) = rules.warhead(&c.c4_warhead)
+        {
+            let mut verses = [0i32; 11];
+            for (i, v) in wh.verses.iter().take(11).enumerate() {
+                verses[i] = *v;
             }
+            battle.set_overload_verses(verses);
         }
     }
 
@@ -890,35 +778,35 @@ impl SessionAbilities {
 }
 
 fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
-    let mut ag = AbilityGlobals::default();
-    ag.veteran = g.veteran.effects;
-    ag.threat = g.threat;
-    ag.hunt_ticks = Some(g.hunt_ticks);
-    ag.repair = repair_from(g.repair);
-    ag.cloak_delay_ticks = g.cloak_delay;
-    ag.c4_delay_ticks = g.combat.c4_delay_ticks;
-    ag.condition_yellow_1000 = 500;
-    ag.condition_red_1000 = 250;
-    ag.disguise_blink_ticks = g.infantry_blink_ticks;
-    ag.mirage_len = g.mirage_disguises.len() as u32;
     let [allied, soviet, third] = g.infantry_disguises.each_ref().map(|name| {
         rules
             .get(name)
             .filter(|t| t.kind == KIND_INFANTRY)
             .map_or(0, |t| t.index.saturating_add(1))
     });
-    ag.infantry_disguise = [allied, soviet, third, third, third];
-    ag.crew = CrewTables {
-        allied_divisor: g.crew.allied_survivor_divisor,
-        soviet_divisor: g.crew.soviet_survivor_divisor,
-        third_divisor: g.crew.third_survivor_divisor,
-        allied_crew: type_index_of(rules, &g.crew.allied_crew),
-        soviet_crew: type_index_of(rules, &g.crew.soviet_crew),
-        third_crew: type_index_of(rules, &g.crew.third_crew),
-        engineer: type_index_of(rules, &g.engineer_type),
-        technician: type_index_of(rules, &g.technician_type),
-    };
-    ag
+    AbilityGlobals {
+        veteran: g.veteran.effects,
+        threat: g.threat,
+        hunt_ticks: Some(g.hunt_ticks),
+        repair: repair_from(g.repair),
+        cloak_delay_ticks: g.cloak_delay,
+        c4_delay_ticks: g.combat.c4_delay_ticks,
+        condition_yellow_1000: 500,
+        condition_red_1000: 250,
+        disguise_blink_ticks: g.infantry_blink_ticks,
+        mirage_len: g.mirage_disguises.len() as u32,
+        infantry_disguise: [allied, soviet, third, third, third],
+        crew: CrewTables {
+            allied_divisor: g.crew.allied_survivor_divisor,
+            soviet_divisor: g.crew.soviet_survivor_divisor,
+            third_divisor: g.crew.third_survivor_divisor,
+            allied_crew: type_index_of(rules, &g.crew.allied_crew),
+            soviet_crew: type_index_of(rules, &g.crew.soviet_crew),
+            third_crew: type_index_of(rules, &g.crew.third_crew),
+            engineer: type_index_of(rules, &g.engineer_type),
+            technician: type_index_of(rules, &g.technician_type),
+        },
+    }
 }
 
 fn repair_from(r: RepairGlobals) -> SimRepairGlobals {
@@ -958,10 +846,10 @@ fn country_side_for_battle_side(
 ) -> u8 {
     // Side 0: explicit country id wins, else player faction → CountrySide.
     if side == 0 {
-        if let Some(name) = player_country {
-            if let Some(country) = rules.country(name) {
-                return country.side as u8;
-            }
+        if let Some(name) = player_country
+            && let Some(country) = rules.country(name)
+        {
+            return country.side as u8;
         }
         return crate::rules::faction_side(player_faction).unwrap_or(CountrySide::Gdi) as u8;
     }
@@ -975,48 +863,6 @@ fn country_side_for_battle_side(
     }
     // Remaining combatants use Third (Yuri) crew tables when present.
     CountrySide::Third as u8
-}
-
-/// Public re-exports for session / HUD consumers.
-pub use rera21_sim::battle::HealthBand;
-
-/// Query helpers used by HUD / orders without holding SessionAbilities.
-pub fn unit_health_band(battle: &Battle, id: u32) -> Option<HealthBand> {
-    battle.ability_health_band(id)
-}
-
-pub fn unit_veteran_level(battle: &Battle, id: u32) -> Option<VeteranLevel> {
-    battle.veteran_level(id)
-}
-
-pub fn unit_cloaked(battle: &Battle, id: u32) -> bool {
-    battle.is_cloaked(id)
-}
-
-pub fn unit_disguised(battle: &Battle, id: u32) -> bool {
-    battle.is_disguised(id)
-}
-
-pub fn unit_power_offline(battle: &Battle, id: u32) -> bool {
-    battle.is_power_offline(id)
-}
-
-/// Kind→ability expectation matrix for reviewers (documentation as data).
-pub fn role_ability_matrix() -> &'static [(u8, &'static str)] {
-    &[
-        (
-            KIND_INFANTRY,
-            "veteran,self_heal,cloak,disguise,mutation,crew_no,health_band",
-        ),
-        (
-            KIND_TANK,
-            "veteran,self_heal,cloak,disguise,powered_unit,crew_yes,health_band",
-        ),
-        (
-            KIND_BASE,
-            "auto_repair,dock_repair,power_center,overpower,crew_yes,health_band",
-        ),
-    ]
 }
 
 #[cfg(test)]

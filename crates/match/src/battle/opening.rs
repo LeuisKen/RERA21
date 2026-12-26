@@ -20,10 +20,7 @@ use crate::rules::{MpDialog, Rules};
 
 /// Sentinel: random country / color / start on the wire.
 pub const RANDOM_COUNTRY: u8 = 10;
-pub const RANDOM_COLOR: u8 = 8;
 pub const RANDOM_START: u8 = 0;
-/// Observer country id (excluded from combatant draws).
-pub const OBS_COUNTRY: i8 = -3;
 
 /// Eight cardinal offsets for native extra-unit spiral placement.
 pub const START_DIRS: [(i32, i32); 8] = [
@@ -187,7 +184,7 @@ pub struct OpeningPlan {
     pub allow_pause: bool,
     /// Stock-economy native budget path (Yuri) vs classic fixed mix (RA2).
     pub stock_economy: bool,
-    /// Lobby tech-level ceiling from MpDialog (`None` until [`apply_mp_dialog`]).
+    /// Lobby tech-level ceiling from MpDialog (`None` keeps the one of the rules).
     pub tech_level: Option<i8>,
     /// Crates appear for FieldHost bind.
     pub crates_appear: bool,
@@ -204,13 +201,6 @@ pub struct OpeningSync {
 }
 
 impl OpeningSync {
-    pub const fn new() -> Self {
-        Self {
-            paused: false,
-            step_pending: false,
-        }
-    }
-
     pub fn pause(&mut self) {
         self.paused = true;
     }
@@ -218,16 +208,6 @@ impl OpeningSync {
     pub fn resume(&mut self) {
         self.paused = false;
         self.step_pending = false;
-    }
-
-    pub fn toggle(&mut self) -> bool {
-        if self.paused {
-            self.resume();
-            false
-        } else {
-            self.pause();
-            true
-        }
     }
 
     pub const fn is_paused(self) -> bool {
@@ -308,15 +288,6 @@ pub fn plan_opening_at(
         must_ally: false,
         ally_change_allowed: true,
     })
-}
-
-/// Attach MpDialog alliance / tech / crates flags onto an already-planned opening.
-pub fn apply_mp_dialog(plan: &mut OpeningPlan, mp: &MpDialog) {
-    plan.tech_level = Some(mp.tech_level);
-    plan.crates_appear = mp.crates;
-    plan.must_ally = mp.must_ally;
-    plan.ally_change_allowed = mp.ally_change_allowed;
-    plan.budget = OpeningBudget::from_mp(mp);
 }
 
 /// Resolve random country / color / start without reallocating per draw beyond `out`.
@@ -413,22 +384,24 @@ pub fn reorder_starts_farthest(order: &mut [u8], coords: &[(i32, i32)], fixed_pr
         if fixed_prefix.saturating_sub(1) >= output || output >= n {
             continue;
         }
-        if let Some(src) = farthest_index(coords, order, output) {
-            if src > output && src < n {
-                let v = order[src];
-                order.copy_within(output..src, output + 1);
-                order[output] = v;
-            }
+        if let Some(src) = farthest_index(coords, order, output)
+            && src > output
+            && src < n
+        {
+            let v = order[src];
+            order.copy_within(output..src, output + 1);
+            order[output] = v;
         }
     }
-    if n >= 4 && fixed_prefix.saturating_sub(1) < 3 {
-        if let Some(src) = farthest_from_single(coords, order, 2, 3) {
-            if src > 3 && src < n {
-                let v = order[src];
-                order.copy_within(3..src, 4);
-                order[3] = v;
-            }
-        }
+    if n >= 4
+        && fixed_prefix.saturating_sub(1) < 3
+        && let Some(src) = farthest_from_single(coords, order, 2, 3)
+        && src > 3
+        && src < n
+    {
+        let v = order[src];
+        order.copy_within(3..src, 4);
+        order[3] = v;
     }
 }
 
@@ -474,9 +447,7 @@ fn farthest_from_single(
     if origin >= order.len() || from >= order.len() {
         return None;
     }
-    let Some(o) = start_coord(coords, order[origin]) else {
-        return None;
-    };
+    let o = start_coord(coords, order[origin])?;
     let mut best_i = from;
     let mut best_d = i64::MIN;
     for (i, &idx) in order.iter().enumerate().skip(from) {
@@ -530,8 +501,8 @@ pub fn native_budget(unit_count: u32, candidates: &[StartCandidate], country_mas
 }
 
 /// Filter multiplayer-allowed infantry / vehicles under tech level.
-pub fn native_starting_types<'a>(
-    rules: &'a [StartCandidate],
+pub fn native_starting_types(
+    rules: &[StartCandidate],
     base_unit_indices: &[u16],
     tech_level: i8,
 ) -> Vec<StartCandidate> {
@@ -933,12 +904,6 @@ fn div_ceil_count(num: i128, den: i128) -> u32 {
     }
 }
 
-/// Opening AI credit grant: `trunc(credits × coefficient_percent / 100)`.
-pub fn opening_grant(coefficient_percent: u32, starting_credits: u32) -> u32 {
-    let scaled = u64::from(starting_credits).saturating_mul(u64::from(coefficient_percent));
-    u32::try_from(scaled / 100).unwrap_or(u32::MAX)
-}
-
 /// Add native spawn leftovers onto a side-indexed credit table.
 ///
 /// `remainders[i]` pairs with `seats[i]`; sides beyond `credits_by_side` are skipped.
@@ -1010,24 +975,6 @@ where
         }
     }
     false
-}
-
-/// Scale the classic 6-mobile mix (2 tanks + 4 infantry) across `0..=10`.
-///
-/// Legacy ratio helper; skirmish escorts prefer [`OpeningPlan::stock_budget`] /
-/// [`OpeningPlan::classic_lines_for`] cost budgets instead.
-pub fn classic_mobile_kinds(unit_count: u8, max_mobiles: u8) -> MobileKinds {
-    let n = usize::from(unit_count.min(max_mobiles));
-    let tanks = (n * 2) / 6;
-    let infantry = n.saturating_sub(tanks);
-    MobileKinds { tanks, infantry }
-}
-
-/// Tank / infantry counts from [`classic_mobile_kinds`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MobileKinds {
-    pub tanks: usize,
-    pub infantry: usize,
 }
 
 impl OpeningBudget {
@@ -1327,7 +1274,6 @@ mod tests {
         starts.sort_unstable();
         assert_eq!(colors, (0..96).collect::<Vec<u8>>());
         assert_eq!(starts, (1..=96).collect::<Vec<u8>>());
-        assert_eq!(opening_grant(200, u32::MAX), u32::MAX);
     }
 
     #[test]
@@ -1346,7 +1292,7 @@ mod tests {
                 team: 1,
                 cpu: 2,
                 country: RANDOM_COUNTRY,
-                color: RANDOM_COLOR,
+                color: 8,
                 start: RANDOM_START,
             },
         ];
@@ -1395,7 +1341,7 @@ mod tests {
 
     #[test]
     fn sync_pause_step_and_resume() {
-        let mut sync = OpeningSync::new();
+        let mut sync = OpeningSync::default();
         assert!(sync.should_run());
         sync.pause();
         assert!(!sync.should_run());
@@ -1407,53 +1353,17 @@ mod tests {
     }
 
     #[test]
-    fn opening_grant_chops_percent() {
-        assert_eq!(opening_grant(10, 10_000), 1_000);
-        assert_eq!(opening_grant(0, 10_000), 0);
-    }
-
-    #[test]
-    fn classic_mobile_ratio() {
-        let k = classic_mobile_kinds(6, 10);
-        assert_eq!((k.tanks, k.infantry), (2, 4));
-        let k0 = classic_mobile_kinds(0, 10);
-        assert_eq!((k0.tanks, k0.infantry), (0, 0));
-    }
-
-    #[test]
-    fn budget_and_mp_dialog_from_rules_defaults() {
+    fn budget_follows_the_dialog_settings() {
         let mp = MpDialog {
             money: 8_000,
             unit_count: 6,
             max_unit_count: 10,
             min_unit_count: 0,
-            crates: true,
-            tech_level: 9,
-            must_ally: true,
-            ally_change_allowed: false,
             ..MpDialog::default()
         };
         let budget = OpeningBudget::from_mp(&mp);
         assert_eq!(budget.credits, 8_000);
         assert_eq!(budget.unit_count, 6);
-        let mut plan = OpeningPlan {
-            map: MapOverride::new("m", false),
-            budget: OpeningBudget::default(),
-            seats: Vec::new(),
-            remainders: Vec::new(),
-            allow_pause: false,
-            stock_economy: true,
-            tech_level: None,
-            crates_appear: false,
-            must_ally: false,
-            ally_change_allowed: true,
-        };
-        apply_mp_dialog(&mut plan, &mp);
-        assert_eq!(plan.budget.credits, 8_000);
-        assert!(plan.crates_appear);
-        assert_eq!(plan.tech_level, Some(9));
-        assert!(plan.must_ally);
-        assert!(!plan.ally_change_allowed);
     }
 
     #[test]

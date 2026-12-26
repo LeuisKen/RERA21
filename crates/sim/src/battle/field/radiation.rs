@@ -190,17 +190,6 @@ impl Default for Radiation {
 }
 
 impl Radiation {
-    pub(super) fn clear(&mut self) {
-        self.sites.clear();
-        self.levels.clear();
-        self.step = 0;
-        self.next_change = u32::MAX;
-        self.immune.clear();
-        self.deployers.clear();
-        self.pending.clear();
-        self.merge_buf.clear();
-    }
-
     pub(super) fn set_rules(&mut self, rules: RadiationRules) {
         self.rules = rules;
     }
@@ -239,6 +228,7 @@ impl Radiation {
         self.immune.binary_search(&id).is_ok()
     }
 
+    #[cfg(test)]
     pub(super) fn site_count(&self) -> usize {
         self.sites.len()
     }
@@ -875,7 +865,7 @@ impl Battle {
             let armor = self.agents[ui]
                 .spec
                 .map_or(0, |s| usize::from(s.armor.min(10)));
-            let vet = self.veteran_mult_at(ui, crate::battle::AbilityBits::STRONGER);
+            let vet = self.veteran_mult_at(ui, crate::battle::ability_bits::STRONGER);
             let crate_armor = self
                 .abilities
                 .rows
@@ -909,8 +899,8 @@ fn pack_xy(x: i32, y: i32) -> u32 {
 mod tests {
     use super::*;
     use crate::battle::{
-        AbilityBits, AbilityGlobals, KIND_BASE, KIND_INFANTRY, KIND_TANK, PowerupKind, SIDE_ENEMY,
-        SIDE_PLAYER, Unit, UnitAbilityBind, UnitSpec, VeteranLevel, VeteranRate, default_hp,
+        AbilityGlobals, KIND_BASE, KIND_INFANTRY, KIND_TANK, PowerupKind, SIDE_ENEMY, SIDE_PLAYER,
+        Unit, UnitAbilityBind, UnitSpec, VeteranLevel, VeteranRate, ability_bits, default_hp,
     };
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1451,7 +1441,7 @@ mod tests {
         let lost = default_hp(KIND_INFANTRY) - b.units[b.index_of(1).unwrap()].hp;
         assert_eq!(
             lost,
-            i32::from(b.field.radiation.cell_damage(level)),
+            b.field.radiation.cell_damage(level),
             "one pass → one dose at the stacked cell level"
         );
     }
@@ -1705,8 +1695,8 @@ mod tests {
             UnitAbilityBind {
                 cost: 100,
                 trainable: true,
-                veteran_bits: AbilityBits::STRONGER,
-                elite_bits: AbilityBits::STRONGER,
+                veteran_bits: ability_bits::STRONGER,
+                elite_bits: ability_bits::STRONGER,
                 initial_level: VeteranLevel::Veteran,
                 ..UnitAbilityBind::default()
             },

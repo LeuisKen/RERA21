@@ -441,13 +441,13 @@ impl Input {
         // only a selection boundary, never a synthetic click on an edge cell.
         let end = crate::game::field_endpoint((x, y));
         let drag = press.filter(|p| self.mode == Mode::Normal && p.is_drag(x, y));
-        if let Some(press) = &drag {
-            if self.box_select(press.origin, end, shift, &world) || shift {
-                if !self.selected.is_empty() {
-                    self.inspected = None;
-                }
-                return None;
+        if let Some(press) = &drag
+            && (self.box_select(press.origin, end, shift, &world) || shift)
+        {
+            if !self.selected.is_empty() {
+                self.inspected = None;
             }
+            return None;
         }
         if end != (x, y) {
             return None;
@@ -1040,10 +1040,9 @@ impl Input {
                 if world.session.is_none()
                     && t.kind == KIND_BASE
                     && (t.side == SIDE_NEUTRAL || self.is_hostile(t.side))
+                    && let Some(id) = first_selected_engineer(&self.selected, world.units)
                 {
-                    if let Some(id) = first_selected_engineer(&self.selected, world.units) {
-                        return Some(Request::Capture { id, target: t.id });
-                    }
+                    return Some(Request::Capture { id, target: t.id });
                 }
                 if self.is_hostile(t.side) {
                     return Some(Request::Attack {
@@ -1114,10 +1113,8 @@ impl Input {
             return None;
         }
         // Double-select sole MCV / deployable → deploy or unload.
-        if !shift {
-            if let Some(req) = self.try_double_select_special(unit, cargo, deployed) {
-                return Some(req);
-            }
+        if !shift && let Some(req) = self.try_double_select_special(unit, cargo, deployed) {
+            return Some(req);
         }
 
         if !shift {
@@ -1352,10 +1349,10 @@ impl Input {
             if carrier_has_cargo(cargo, id) {
                 return Some(Request::Unload { id });
             }
-            if let Some(unit) = units.iter().find(|u| u.id == id) {
-                if is_mcv(unit) || is_brace_capable(unit, deployed) {
-                    return Some(Request::Deploy { id });
-                }
+            if let Some(unit) = units.iter().find(|u| u.id == id)
+                && (is_mcv(unit) || is_brace_capable(unit, deployed))
+            {
+                return Some(Request::Deploy { id });
             }
             return Some(Request::Deploy { id });
         }
@@ -1777,10 +1774,10 @@ fn foundation_size(
     catalog: &[Card],
     session: Option<&BattleSession>,
 ) -> (i32, i32) {
-    if let Some(session) = session {
-        if let Some((w, h)) = session.structure_size(unit.id) {
-            return (w.max(1), h.max(1));
-        }
+    if let Some(session) = session
+        && let Some((w, h)) = session.structure_size(unit.id)
+    {
+        return (w.max(1), h.max(1));
     }
     let tid = unit
         .type_id
@@ -1847,10 +1844,12 @@ fn carrier_has_cargo(cargo: Option<&[CargoDto]>, id: u32) -> bool {
 
 fn first_selected_engineer(ids: &[u32], units: &[UnitDto]) -> Option<u32> {
     for &id in ids {
-        if let Some(unit) = units.iter().find(|u| u.id == id) {
-            if unit.side == SIDE_PLAYER && unit.hp > 0 && is_engineer(unit) {
-                return Some(id);
-            }
+        if let Some(unit) = units.iter().find(|u| u.id == id)
+            && unit.side == SIDE_PLAYER
+            && unit.hp > 0
+            && is_engineer(unit)
+        {
+            return Some(id);
         }
     }
     None

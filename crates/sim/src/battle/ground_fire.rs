@@ -265,8 +265,10 @@ mod tests {
             ],
             vec![false; 400],
         );
-        let mut gun = Ballistics::default();
-        gun.affects_allies = true;
+        let gun = Ballistics {
+            affects_allies: true,
+            ..Default::default()
+        };
         assert!(b.configure_ballistics(1, gun, Ballistics::default()));
         b
     }
@@ -489,9 +491,11 @@ mod tests {
     #[test]
     fn cell_splash_is_resolved_at_impact_not_by_a_lock_on_the_occupant() {
         let mut b = scene();
-        let mut gun = Ballistics::default();
-        gun.spread_256 = 256;
-        gun.affects_allies = true;
+        let gun = Ballistics {
+            spread_256: 256,
+            affects_allies: true,
+            ..Default::default()
+        };
         assert!(b.configure_ballistics(1, gun, Ballistics::default()));
         let spec = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 4, y: 2 });
         assert_eq!(b.issue_player_orders(&[1], spec), 1);

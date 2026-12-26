@@ -6,8 +6,8 @@
 use super::dialogs::{Name, Rect, contains};
 use crate::canvas::{Canvas, Image};
 use crate::config::{
-    Config, RANDOM_COUNTRY, Seat, Setup, country_display_index, country_dropdown_len,
-    country_from_dropdown, faction_for_country, seat_country_valid,
+    Config, Seat, Setup, country_display_index, country_dropdown_len, country_from_dropdown,
+    faction_for_country,
 };
 use crate::library::Library;
 use rera21_assets::ini::Ini;
@@ -1027,21 +1027,21 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
 fn assign_color(cfg: &mut Config, row: usize, color: u8, n: usize) {
     // TODO(compat): occupied-color swap is a partial stand-in. Full replacement
     // needs taken-color option filtering plus the recorded swap/pick rules.
-    if color < 8 {
-        if let Some(other) = find_color_owner(cfg, color, row, n) {
-            let prev = cfg.setup.rows[row].color;
-            cfg.setup.rows[other].color = prev;
-        }
+    if color < 8
+        && let Some(other) = find_color_owner(cfg, color, row, n)
+    {
+        let prev = cfg.setup.rows[row].color;
+        cfg.setup.rows[other].color = prev;
     }
     cfg.setup.rows[row].color = color;
 }
 
 fn assign_start(cfg: &mut Config, row: usize, start: u8, n: usize) {
-    if start > 0 {
-        if let Some(other) = find_start_owner(cfg, start, row, n) {
-            let prev = cfg.setup.rows[row].start;
-            cfg.setup.rows[other].start = prev;
-        }
+    if start > 0
+        && let Some(other) = find_start_owner(cfg, start, row, n)
+    {
+        let prev = cfg.setup.rows[row].start;
+        cfg.setup.rows[other].start = prev;
     }
     cfg.setup.rows[row].start = start;
 }
@@ -1152,6 +1152,7 @@ fn put_px(pixels: &mut [u8], w: usize, x: usize, y: usize, c: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{RANDOM_COUNTRY, seat_country_valid};
     use rera21_assets::mix;
     use std::fs::{self, File};
     use std::io::Write;

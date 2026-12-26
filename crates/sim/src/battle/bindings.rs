@@ -15,22 +15,18 @@ pub(super) enum BuildingGuard {
     Service(u32),
 }
 
-/// Optional sensor / gap / radar / psychic bind for one living unit.
+/// What one unit detects around itself.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SensorBind {
     pub sensors: bool,
     pub sensor_range: u16,
     pub detect_disguise: bool,
     pub detect_disguise_range: u16,
+    /// Buildings detect only while their house has power.
     pub needs_power: bool,
+    /// Ground plan that the ranges start from. Zero counts as one cell.
     pub footprint_w: i32,
     pub footprint_h: i32,
-    /// Gap radius; `0` skips gap bind.
-    pub gap_radius: u16,
-    pub gap_spy_sat: bool,
-    pub radar: bool,
-    pub radar_warped: bool,
-    pub psychic_radius: u16,
 }
 
 /// Optional locomotor bind.
@@ -59,7 +55,7 @@ impl Default for LocoBind {
     }
 }
 
-/// Status / immunity bind (strength comes from the unit's configured max HP).
+/// Which status effects can reach a unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StatusBind {
     pub size: u8,
@@ -151,55 +147,55 @@ impl Battle {
         }
         self.abilities.ensure_len(self.units.len());
 
-        if let Some(spec) = pack.spec {
-            if !self.configure(id, spec) {
-                return false;
-            }
+        if let Some(spec) = pack.spec
+            && !self.configure(id, spec)
+        {
+            return false;
         }
-        if let Some(special) = pack.special {
-            if !self.configure_special(id, special) {
-                return false;
-            }
+        if let Some(special) = pack.special
+            && !self.configure_special(id, special)
+        {
+            return false;
         }
-        if let Some(naval) = pack.naval {
-            if !self.configure_naval(id, naval) {
-                return false;
-            }
+        if let Some(naval) = pack.naval
+            && !self.configure_naval(id, naval)
+        {
+            return false;
         }
-        if let Some(abilities) = pack.abilities {
-            if !self.configure_abilities(id, abilities) {
-                return false;
-            }
+        if let Some(abilities) = pack.abilities
+            && !self.configure_abilities(id, abilities)
+        {
+            return false;
         }
-        if let Some(sensors) = pack.sensors {
-            if !self.bind_sensors(id, sensors) {
-                return false;
-            }
+        if let Some(sensors) = pack.sensors
+            && !self.configure_sensors(id, sensors)
+        {
+            return false;
         }
-        if let Some(loco) = pack.loco {
-            if !self.bind_loco(id, loco) {
-                return false;
-            }
+        if let Some(loco) = pack.loco
+            && !self.bind_loco(id, loco)
+        {
+            return false;
         }
-        if let Some(effects) = pack.warhead_primary {
-            if !self.configure_warhead(id, 0, effects) {
-                return false;
-            }
+        if let Some(effects) = pack.warhead_primary
+            && !self.configure_warhead(id, 0, effects)
+        {
+            return false;
         }
-        if let Some(effects) = pack.warhead_secondary {
-            if !self.configure_warhead(id, 1, effects) {
-                return false;
-            }
+        if let Some(effects) = pack.warhead_secondary
+            && !self.configure_warhead(id, 1, effects)
+        {
+            return false;
         }
-        if let Some((primary, secondary)) = pack.ballistics {
-            if !self.configure_ballistics(id, primary, secondary) {
-                return false;
-            }
+        if let Some((primary, secondary)) = pack.ballistics
+            && !self.configure_ballistics(id, primary, secondary)
+        {
+            return false;
         }
-        if let Some((cap, limit, size)) = pack.lift {
-            if !self.configure_lift(id, cap, limit, size) {
-                return false;
-            }
+        if let Some((cap, limit, size)) = pack.lift
+            && !self.configure_lift(id, cap, limit, size)
+        {
+            return false;
         }
         if pack.guard_range.is_some() || pack.no_passive.is_some() {
             let range = pack
@@ -219,40 +215,30 @@ impl Battle {
                 return false;
             }
         }
-        if let Some(bonus) = pack.air_range_bonus_256 {
-            if !self.configure_air_range_bonus(id, bonus) {
-                return false;
-            }
+        if let Some(bonus) = pack.air_range_bonus_256
+            && !self.configure_air_range_bonus(id, bonus)
+        {
+            return false;
         }
-        if let Some(slots) = pack.wing_slots {
-            if let Some(i) = self.index_of(id) {
-                self.agents[i].wing_slots = slots;
-            }
+        if let Some(slots) = pack.wing_slots
+            && let Some(i) = self.index_of(id)
+        {
+            self.agents[i].wing_slots = slots;
         }
-        if let Some(status) = pack.status {
-            if !self.configure_status(
-                id,
-                status.size,
-                status.parasiteable,
-                status.drainable,
-                status.warpable,
-                status.bombable,
-                status.organic,
-                status.immune_psionics,
-                status.immune_poison,
-            ) {
-                return false;
-            }
+        if let Some(status) = pack.status
+            && !self.configure_status(id, status)
+        {
+            return false;
         }
-        if let Some(enabled) = pack.open_topped {
-            if !self.configure_open_topped(id, enabled) {
-                return false;
-            }
+        if let Some(enabled) = pack.open_topped
+            && !self.configure_open_topped(id, enabled)
+        {
+            return false;
         }
-        if let Some((ifv_mode, open_weapon, fire_primary, fire_secondary)) = pack.rider {
-            if !self.configure_rider(id, ifv_mode, open_weapon, fire_primary, fire_secondary) {
-                return false;
-            }
+        if let Some((ifv_mode, open_weapon, fire_primary, fire_secondary)) = pack.rider
+            && !self.configure_rider(id, ifv_mode, open_weapon, fire_primary, fire_secondary)
+        {
+            return false;
         }
         true
     }
@@ -278,8 +264,10 @@ impl Battle {
             },
             _ => LocoBind::default(),
         };
-        let mut abilities = UnitAbilityBind::default();
-        abilities.house_side = side;
+        let abilities = UnitAbilityBind {
+            house_side: side,
+            ..UnitAbilityBind::default()
+        };
         self.assemble_unit(
             id,
             UnitAssembly {
@@ -303,11 +291,11 @@ impl Battle {
         // Clear deck flag while the unit is still indexed (path tables + Motion).
         let _ = self.set_loco_bridge(id, false);
         // Death path: release sub-cell so stayers are not left blocked by a ghost.
-        if let Some(ui) = self.index_of(id) {
-            if self.units[ui].kind == KIND_INFANTRY {
-                let (x, y) = (self.units[ui].x, self.units[ui].y);
-                self.infantry_release_at(id, x, y);
-            }
+        if let Some(ui) = self.index_of(id)
+            && self.units[ui].kind == KIND_INFANTRY
+        {
+            let (x, y) = (self.units[ui].x, self.units[ui].y);
+            self.infantry_release_at(id, x, y);
         }
         self.retire_launcher(id);
         self.status_forget(id);
@@ -358,31 +346,6 @@ impl Battle {
         // Birth: claim a free sub-cell without covering a stayer.
         if kind == KIND_INFANTRY {
             let _ = self.infantry_claim_at(id, x, y, None);
-        }
-        true
-    }
-
-    fn bind_sensors(&mut self, id: u32, s: SensorBind) -> bool {
-        if !self.configure_sensors(
-            id,
-            s.sensors,
-            s.sensor_range,
-            s.detect_disguise,
-            s.detect_disguise_range,
-            s.needs_power,
-            s.footprint_w.max(1),
-            s.footprint_h.max(1),
-        ) {
-            return false;
-        }
-        if s.gap_radius > 0 && !self.configure_gap(id, s.gap_radius, s.gap_spy_sat) {
-            return false;
-        }
-        if s.radar && !self.configure_radar(id, true, s.radar_warped) {
-            return false;
-        }
-        if s.psychic_radius > 0 && !self.configure_psychic(id, s.psychic_radius) {
-            return false;
         }
         true
     }

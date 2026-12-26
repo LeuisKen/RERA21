@@ -1017,10 +1017,10 @@ impl Battle {
         if local {
             // Index unchanged: only vacate the proven old ground cell, then paint the yard.
             let mark = (ui as u32).saturating_add(1);
-            if let Some(c) = self.cell_index(old_x, old_y) {
-                if self.layer_mark(c, MOBILITY_LAND) == mark {
-                    self.set_layer_mark(c, MOBILITY_LAND, 0);
-                }
+            if let Some(c) = self.cell_index(old_x, old_y)
+                && self.layer_mark(c, MOBILITY_LAND) == mark
+            {
+                self.set_layer_mark(c, MOBILITY_LAND, 0);
             }
             self.paint_structure_occ(ui, x, y, w, h);
         } else {

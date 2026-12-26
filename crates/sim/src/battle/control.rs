@@ -68,9 +68,9 @@ pub(super) struct Control {
     /// Optional C4-warhead verses for overload damage (millipercent).
     overload_verses: Option<[i32; 11]>,
     /// Special warhead bindings + combat-damage knobs.
-    pub(super) warheads: warheads::Warheads,
+    warheads: warheads::Warheads,
     /// Hit-status clocks (berserk / parasite / temporal / Ivan / …).
-    pub(super) status: status::Status,
+    status: status::Status,
 }
 
 #[derive(Clone, Copy)]

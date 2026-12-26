@@ -9,9 +9,7 @@
 mod players;
 
 pub use players::{ExitKind, LifeEvent};
-pub(super) use players::{
-    Players, RedistributePlan, STALEMATE_GRACE_TICKS, SeatLife, StalemateClock,
-};
+pub(super) use players::{Players, RedistributePlan};
 
 use std::collections::HashMap;
 
@@ -146,7 +144,7 @@ impl Settlement {
 
         let tick = b.tick_count();
         let force = self.players.stalemate().force_defeat_now();
-        if !force && tick != 0 && tick % SETTLE_INTERVAL != 0 {
+        if !force && tick != 0 && !tick.is_multiple_of(SETTLE_INTERVAL) {
             return;
         }
 
@@ -1161,7 +1159,7 @@ mod tests {
         assert!(!s.players().stalemate().is_stale());
         assert_eq!(
             s.players().stalemate().countdown_ticks(),
-            STALEMATE_GRACE_TICKS
+            players::STALEMATE_GRACE_TICKS
         );
         assert!(b.winner().is_none());
     }

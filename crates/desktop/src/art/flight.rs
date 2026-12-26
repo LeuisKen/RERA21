@@ -1,8 +1,8 @@
 //! Airborne artwork and ground projections.
 
 use super::{
-    Art, CachedSprite, Image, Ini, Library, Shp, ShpAnchor, SpritePose, TypeKind, VoxelPass,
-    blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
+    Art, CachedSprite, Image, Ini, Library, Playback, Shp, ShpAnchor, SpritePose, TypeKind,
+    VoxelPass, blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
     rasterize_voxel_parts, sequence_frame, shp_sprite_offset, voxel_display_yaw, yaw32_to_rad,
 };
 use std::fmt::Write as _;
@@ -198,12 +198,12 @@ impl Art {
         &mut self,
         lib: &Library,
         tid: &str,
-        id: u32,
-        tick: u32,
+        clock: impl Into<Playback>,
         pose: SpritePose,
         windup: Option<usize>,
         shadow: bool,
     ) -> Option<(&Image, i32, i32)> {
+        let Playback { tick, id } = clock.into();
         self.key_buf.clear();
         self.key_buf.push_str(tid.trim());
         self.key_buf.make_ascii_uppercase();
@@ -286,7 +286,7 @@ impl Art {
                 ..
             } => {
                 let frame = windup
-                    .or_else(|| self.flying_fire_frame(id, tick, tid))
+                    .or_else(|| self.flying_fire_frame(id?, tick, tid))
                     .or_else(|| fire.flight_frame(pose.facing, pose.frame != 0, pose.frame))
                     .unwrap_or_else(|| {
                         sequence_frame(
@@ -382,6 +382,7 @@ impl Art {
 mod tests {
     use super::super::*;
     use super::{LandingClip, shadow_index};
+    use crate::canvas::as_pixels;
     use std::path::PathBuf;
 
     #[test]
@@ -422,11 +423,9 @@ mod tests {
     fn flight_empty_infantry_shadow_centres_the_widest_row_on_the_ground_point() {
         let shadow = super::infantry_contact_shadow();
         assert_eq!((shadow.ox, shadow.oy), (-4, -2));
-        let rows: Vec<_> = shadow
-            .image
-            .pixels
-            .chunks_exact(9 * 4)
-            .map(|row| row.chunks_exact(4).filter(|p| p[3] == 128).count())
+        let rows: Vec<_> = as_pixels(&shadow.image.pixels)
+            .chunks(9)
+            .map(|row| row.iter().filter(|p| p[3] == 128).count())
             .collect();
         assert_eq!(rows, [5, 7, 9, 7, 5]);
     }
@@ -472,20 +471,20 @@ mod tests {
             };
             let mut draw = |tick, shadow| {
                 let (img, x, y) = art
-                    .flight_sprite(&lib, id, 1, tick, pose, None, shadow)
+                    .flight_sprite(&lib, id, tick, pose, None, shadow)
                     .unwrap_or_else(|| panic!("{id} tick {tick} shadow {shadow}"));
                 let alpha = match (shadow, infantry) {
                     (true, true) => 128,
                     (true, false) => SHADOW_A,
                     (false, _) => 255,
                 };
-                let pixels = img.pixels.chunks_exact(4);
+                let pixels = as_pixels(&img.pixels);
                 assert!(
-                    pixels.clone().any(|p| p[3] == alpha),
+                    pixels.iter().any(|p| p[3] == alpha),
                     "{id} empty layer at {tick}, shadow {shadow}"
                 );
                 assert!(
-                    pixels.clone().all(|p| p[3] == 0 || p[3] == alpha),
+                    pixels.iter().all(|p| p[3] == 0 || p[3] == alpha),
                     "{id} layer overlap"
                 );
                 (img.clone(), x, y)
@@ -505,7 +504,7 @@ mod tests {
                         .infantry_flight_frame(&lib, id, pose.facing, false, phase)
                         .expect("hover sequence");
                     let (img, x, y) = art
-                        .flight_sprite(&lib, id, 1, 3, pose, Some(frame), false)
+                        .flight_sprite(&lib, id, 3, pose, Some(frame), false)
                         .expect("hover image");
                     (img.clone(), x, y)
                 };

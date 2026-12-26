@@ -60,34 +60,6 @@ impl Default for MissileFlightRules {
     }
 }
 
-/// Observable stage for hosts / tests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MissilePhase {
-    None,
-    Pause,
-    Tilt,
-    Raise,
-    Fly,
-    Boost,
-    Midcourse,
-    Terminal,
-}
-
-impl MissilePhase {
-    fn from_stage(stage: u8) -> Self {
-        match stage {
-            STAGE_PAUSE => Self::Pause,
-            STAGE_TILT => Self::Tilt,
-            STAGE_RAISE => Self::Raise,
-            STAGE_FLY => Self::Fly,
-            STAGE_BOOST => Self::Boost,
-            STAGE_MIDCOURSE => Self::Midcourse,
-            STAGE_TERMINAL => Self::Terminal,
-            _ => Self::None,
-        }
-    }
-}
-
 impl Battle {
     /// Mark a living flyer as a missile-spawn craft and start pause→… staging.
     /// Clears orders for the staging window. All-zero still marks spawn and jumps
@@ -184,11 +156,6 @@ impl Battle {
     pub fn missile_stage(&self, id: u32) -> Option<u8> {
         let i = self.index_of(id)?;
         Some(self.agents[i].naval.missile_stage)
-    }
-
-    /// Typed phase view for in-crate tests / sibling battle modules.
-    pub(super) fn missile_phase(&self, id: u32) -> Option<MissilePhase> {
-        self.missile_stage(id).map(MissilePhase::from_stage)
     }
 
     /// Whether staging finished and the craft may begin travel / attack.
@@ -319,8 +286,8 @@ impl Battle {
         let uy = self.units[ui].y;
         let dx = tx - ux;
         let dy = ty - uy;
-        let ground_dist = ((dx.abs() as u32).saturating_mul(256))
-            .saturating_add((dy.abs() as u32).saturating_mul(256));
+        let ground_dist = (dx.unsigned_abs().saturating_mul(256))
+            .saturating_add(dy.unsigned_abs().saturating_mul(256));
 
         // Speed ramp (零倍率 accel → snap to cap).
         let mut base = match self.agents[ui].spec {
@@ -471,12 +438,6 @@ pub fn staging_ticks(rules: MissileRules) -> u16 {
         .saturating_add(rules.raise)
 }
 
-/// Lepton altitude after `ticks` of climb at constant `pace` (boost phase helper).
-pub fn boost_altitude(ticks: u16, pace: u16, cruise: u16) -> u16 {
-    let climbed = u32::from(ticks).saturating_mul(u32::from(pace));
-    climbed.min(u32::from(cruise)) as u16
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,12 +543,6 @@ mod tests {
                 || b.missile_stage(1) == Some(STAGE_MIDCOURSE)
                 || b.missile_stage(1) == Some(STAGE_TERMINAL)
         );
-    }
-
-    #[test]
-    fn zero_accel_snaps_to_cap() {
-        assert_eq!(boost_altitude(3, 50, 200), 150);
-        assert_eq!(boost_altitude(10, 50, 200), 200);
     }
 
     #[test]

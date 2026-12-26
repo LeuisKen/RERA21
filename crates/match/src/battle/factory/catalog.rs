@@ -5,8 +5,8 @@ use super::naval::{is_shipyard, is_war_factory, needs_shipyard};
 use super::queues::{Q_AIRCRAFT, Q_DEFENSES, Q_INFANTRY, Q_LAND, Q_NAVAL, Q_STRUCTURES};
 use super::{
     Battle, Card, FACTORY_BUILDING, FACTORY_INFANTRY, KIND_BUILDING, KIND_INFANTRY, KIND_VEHICLE,
-    ProducerCounts, Rules, SIDE_PLAYER, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES,
-    TAB_VEHICLES, Techno, UnitMeta, eq_id, techno_foundation,
+    Rules, SIDE_PLAYER, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLES,
+    Techno, UnitMeta, eq_id, techno_foundation,
 };
 use crate::rules::PrereqCategory;
 
@@ -124,17 +124,11 @@ impl PrimaryState {
         }
     }
 
-    pub(super) fn count(&self, slot: usize) -> u32 {
-        self.counts.get(slot).copied().unwrap_or(0)
-    }
-
     /// Drop crowns whose producer is no longer live.
     pub(super) fn retain_live(&mut self, live: &[u32]) {
-        for slot in 0..PRIMARY_SLOTS {
-            if let Some(id) = self.crown[slot] {
-                if live.binary_search(&id).is_err() {
-                    self.crown[slot] = None;
-                }
+        for crown in &mut self.crown {
+            if crown.is_some_and(|id| live.binary_search(&id).is_err()) {
+                *crown = None;
             }
         }
     }
@@ -148,14 +142,6 @@ pub(super) struct PadBook {
 }
 
 impl PadBook {
-    pub(super) fn clear(&mut self) {
-        self.slots.clear();
-    }
-
-    pub(super) fn release_craft(&mut self, craft: u32) {
-        self.slots.retain(|(_, _, id)| *id != craft);
-    }
-
     pub(super) fn release_dock(&mut self, pad: u32, dock: u8) {
         self.slots.retain(|(p, d, _)| !(*p == pad && *d == dock));
     }
@@ -183,11 +169,6 @@ impl PadBook {
         self.slots.len() as u32
     }
 
-    /// Count reserved+occupied docks on `pad`.
-    pub(super) fn used_on(&self, pad: u32) -> u8 {
-        self.slots.iter().filter(|(p, _, _)| *p == pad).count() as u8
-    }
-
     /// True when `craft` already holds a dock (any pad).
     pub(super) fn holds_craft(&self, craft: u32) -> bool {
         craft != 0 && self.slots.iter().any(|(_, _, id)| *id == craft)
@@ -213,12 +194,7 @@ impl PadBook {
 
     /// First free dock index on `pad` given `capacity`, or `None`.
     pub(super) fn first_free(&self, pad: u32, capacity: u8) -> Option<u8> {
-        for dock in 0..capacity {
-            if !self.is_taken(pad, dock) {
-                return Some(dock);
-            }
-        }
-        None
+        (0..capacity).find(|&dock| !self.is_taken(pad, dock))
     }
 
     /// Release docks whose craft left the pad cell (takeoff) or died.
@@ -339,12 +315,12 @@ impl PadBook {
             // Binary search the free-cell index by craft position (no per-craft pad walk).
             let key = (unit.x, unit.y);
             let start = free_cells.partition_point(|&((x, y), _, _)| (x, y) < key);
-            if let Some(&((_, _), pad, dock)) = free_cells.get(start) {
-                if free_cells[start].0 == key {
-                    reclaim.push((pad, dock, unit.id));
-                    // Consume this cell so a second craft on the same tile cannot double-book.
-                    free_cells.remove(start);
-                }
+            if let Some(&(cell, pad, dock)) = free_cells.get(start)
+                && cell == key
+            {
+                reclaim.push((pad, dock, unit.id));
+                // Consume this cell so a second craft on the same tile cannot double-book.
+                free_cells.remove(start);
             }
         }
         for (pad, dock, craft) in reclaim {
@@ -538,14 +514,11 @@ pub(super) fn limit_needs_roster_tally(limit: i32) -> bool {
 pub(super) fn rebuild_cards(
     faction: u8,
     rules: &Rules,
-    producers: &ProducerCounts,
-    output: i32,
-    drain: i32,
     max_tech: i32,
     country: Option<&str>,
     stolen: u8,
     prices: &super::PriceBook,
-    charge_ticks: impl Fn(&Techno, &ProducerCounts, i32, i32) -> u32,
+    charge_ticks: impl Fn(&Techno) -> u32,
 ) -> (Vec<Card>, Vec<u8>) {
     let mut paired: Vec<(Card, u8)> = Vec::new();
     for techno in rules.iter() {
@@ -555,14 +528,13 @@ pub(super) fn rebuild_cards(
         let (w, h) = techno_foundation(techno);
         let tab = tab_for(rules, techno);
         let qi = prod_queue_for(rules, techno);
-        let ticks = charge_ticks(techno, producers, output, drain);
         paired.push((
             Card {
                 type_id: techno.id.clone(),
                 kind: techno.kind.min(2),
                 tab,
                 cost: prices.price(rules, techno),
-                ticks,
+                ticks: charge_ticks(techno),
                 w,
                 h,
                 unlocked: false,
@@ -697,10 +669,10 @@ pub(super) fn air_slot_capacity(
         let Some(techno) = rules.get(tid) else {
             continue;
         };
-        if let Some(ab) = rules.abilities(techno.index) {
-            if ab.helipad {
-                docks = docks.saturating_add(u32::from(ab.number_of_docks.max(1)));
-            }
+        if let Some(ab) = rules.abilities(techno.index)
+            && ab.helipad
+        {
+            docks = docks.saturating_add(u32::from(ab.number_of_docks.max(1)));
         }
     }
     docks.saturating_sub(pads.used_total()) as usize
