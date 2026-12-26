@@ -339,28 +339,19 @@ impl Mission {
                 self.push_text(&action.params[1]);
             }
             // ForceTrigger (22) is handled by the iterative action walk.
-            23 => {
-                self.timer_running = self.timer_remaining_ticks.is_some_and(|t| t > 0);
-            }
-            24 => {
-                self.timer_running = false;
-            }
-            25 => {
+            23 => self.countdown.start(tick),
+            24 => self.countdown.stop(tick),
+            25 | 26 => {
                 let secs = parse_timer_seconds(&action.params[1]);
-                self.add_timer_seconds(secs);
-            }
-            26 => {
-                let secs = parse_timer_seconds(&action.params[1]);
-                self.add_timer_seconds(-secs);
+                let change = if action.kind == 25 { secs } else { -secs };
+                let left = self.countdown.remaining(tick);
+                self.countdown.run(change, left, tick);
             }
             27 => {
-                let secs = parse_timer_seconds(&action.params[1]).max(0) as u32;
-                self.set_timer_seconds(secs);
-                self.timer_running = true;
-                if self.timer_remaining_ticks == Some(0) {
-                    self.timer_expire_pulse = true;
-                    self.timer_running = false;
-                }
+                let secs = parse_timer_seconds(&action.params[1]);
+                self.countdown.run(secs, 0, tick);
+                // A new countdown starts unnamed until its text is set.
+                self.timer_label = None;
             }
             103 => {
                 let raw = action.params[1].trim();

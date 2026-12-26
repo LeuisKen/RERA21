@@ -561,6 +561,9 @@ impl Battle {
             // Inside footprint (stride done), or unbound adjacent embark (scale==0).
             let was_empty = self.shelter_cargo_count(target) == 0;
             let prior_side = self.units[ti].side;
+            // Houses can place units and buildings on different sides. Moving
+            // into a building of one's own house transfers nothing.
+            let transfers = prior_side != occ_side && !self.same_owner(ui, ti);
             // Real garrison embark (not Full preload) — Enter once per occupant.
             let arriving = self.units[ui];
             self.embark_at(ui, 1, target, true);
@@ -572,13 +575,15 @@ impl Battle {
                             q.claim_side = prior_side;
                         }
                     }
-                    self.assign_side(bi, occ_side);
+                    if transfers {
+                        self.assign_side(bi, occ_side);
+                    }
                     self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
                         tick: self.tick, building: target, side: occ_side, entering: true,
                         x: arriving.x, y: arriving.y,
                     }));
                     // Permanent house flip only — same-owner first claim is silent.
-                    if prior_side != occ_side {
+                    if transfers {
                         self.set_auto_repair(target, false);
                         self.record_campaign_event(super::CampaignEvent::OwnerChanged {
                             id: target,

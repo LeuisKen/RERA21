@@ -139,14 +139,20 @@ impl Art {
     /// A global message is addressed to the local viewer, regardless of
     /// who launched the strike. Its ink is the unshaded colour from the rules.
     pub(crate) fn message_color(&self) -> [u8; 3] {
-        if self.seat_colors[0].is_none() && let Some(house) = self.local_house {
-            return house.text;
+        self.seat_text(0).unwrap_or(PLAYER_COLORS[0])
+    }
+
+    /// The same unshaded ink for any side that has a color of its own.
+    pub(crate) fn seat_text(&self, side: u8) -> Option<[u8; 3]> {
+        let seat = self.seat_colors.get(usize::from(side)).copied().flatten();
+        if side == 0 && seat.is_none() && let Some(house) = self.local_house {
+            return Some(house.text);
         }
-        let seat = usize::from(self.seat_colors[0].unwrap_or(self.player_color));
-        HOUSE_COLORS.get(seat)
+        let seat = usize::from(seat.or((side == 0).then_some(self.player_color))?);
+        Some(HOUSE_COLORS.get(seat)
             .and_then(|key| self.rules.get("Colors", key))
             .and_then(message_rgb)
-            .unwrap_or_else(|| PLAYER_COLORS[seat % PLAYER_COLORS.len()])
+            .unwrap_or_else(|| PLAYER_COLORS[seat % PLAYER_COLORS.len()]))
     }
 
     /// Selection labels use the same unlit highlight as the owning house.

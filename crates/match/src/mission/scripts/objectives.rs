@@ -136,13 +136,19 @@ fn pick_typed(
     if preference > PREF_FARTHEST {
         return None;
     }
-    let (ox, oy) = super::team_anchor(battle, members);
+    let (leader, ox, oy) = super::team_leader(battle, members)?;
     let mut best: Option<Candidate> = None;
     for u in battle.units() {
-        if u.hp <= 0 || u.kind != KIND_BASE || !in_pool(side, u.side, pool) {
+        if u.hp <= 0 || u.kind != KIND_BASE || ordinals.get(&u.id) != Some(&want) {
             continue;
         }
-        if ordinals.get(&u.id) != Some(&want) {
+        // Naming a type also reaches civilian owners. The nearest-of-any-type
+        // picks below only look for the opposing side.
+        let open = match pool {
+            Pool::Own => in_pool(side, u.side, pool),
+            Pool::Enemy => battle.script_structure_open(leader, u.id),
+        };
+        if !open {
             continue;
         }
         let cand = Candidate {
@@ -347,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn no_matching_building_and_neutrals_are_not_enemies() {
+    fn only_a_named_type_reaches_neutral_buildings() {
         let b = battle(vec![
             unit(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
             unit(2, SIDE_NEUTRAL, KIND_BASE, 1, 0),
@@ -358,18 +364,23 @@ mod tests {
         ordinals.insert(2, 0);
         ordinals.insert(3, 0);
         let waypoints = HashMap::new();
-        assert_eq!(
+        let named = |side, member, param| {
             choose(
                 &b,
-                SIDE_ENEMY,
-                &[1],
+                side,
+                &[member],
                 ACT_ATTACK_ENEMY_BUILDING,
-                0,
+                param,
                 &waypoints,
-                &ordinals
-            ),
-            None
-        );
+                &ordinals,
+            )
+            .map(|t| t.0)
+        };
+        let nearest = (PREF_NEAREST * PREF_STRIDE) as i32;
+        assert_eq!(named(SIDE_ENEMY, 1, nearest), Some(2));
+        // The player's side is allied to building 3 but not to the neutral one.
+        assert_eq!(named(SIDE_PLAYER, 4, nearest), Some(2));
+        assert_eq!(named(SIDE_ENEMY, 1, nearest + 1), None);
         assert_eq!(
             choose(
                 &b,

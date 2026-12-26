@@ -399,6 +399,14 @@ impl Battle {
         }))
     }
 
+    /// Civilians and other owners that never take part in the fighting.
+    pub(super) fn passive_owner(&self, i: usize) -> bool {
+        self.units[i].side == SIDE_NEUTRAL
+            || self
+                .controlling_house(i)
+                .is_some_and(|slot| self.diplomacy.passive_houses.get(slot as usize) == Some(&true))
+    }
+
     /// Explicit diplomatic changes affect the two named houses only.
     pub fn set_house_alliance(&mut self, a: u32, b: u32, form: bool) {
         for edge in [(a, b), (b, a)] {
@@ -412,7 +420,12 @@ impl Battle {
 
     pub fn assign_mission_house(&mut self, id: u32, slot: u32) {
         if let Some(i) = self.index_of(id) {
-            self.agents[i].house = Some((slot, self.units[i].side));
+            let owner = Some((slot, self.units[i].side));
+            // A spy's visit belongs to the house that sent it.
+            if self.agents[i].house != owner && self.infiltrate_spy_ok(i) {
+                self.cancel_capture(&[id]);
+            }
+            self.agents[i].house = owner;
         } else {
             self.assign_cargo_house(id, slot);
         }

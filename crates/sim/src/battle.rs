@@ -586,6 +586,8 @@ enum ExplicitFire {
     Shared,
     /// Return fire at a map unit, which no automatic search may pick.
     Answer,
+    /// A team's script named this building. Its owner need not be a combatant.
+    Objective,
 }
 
 #[derive(Clone, Debug)]

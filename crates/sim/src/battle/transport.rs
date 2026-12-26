@@ -617,6 +617,19 @@ impl Battle {
     /// Force-clears the hold (script / Full unload). Soft player path uses
     /// [`Self::unload`] so Gunner IFVs keep the last rider.
     pub(super) fn scenario_unload_one(&mut self, side: u8, target: u32) -> bool {
+        // A team's driving carrier lets its riders out one per mission visit.
+        if let Some(i) = self.index_of(target)
+            && self.agents[i].motion.scale > 0
+            && self.agents[i].mobility != MOBILITY_FLY
+            && self.units[i].side == side
+            && self.cargo_count(target) > 0
+        {
+            // Answering fire must not make the car drive off meanwhile.
+            if matches!(self.agents[i].order, Order::Attack { .. }) {
+                self.agents[i].order = Order::Idle;
+            }
+            return self.winner.is_none() && self.begin_landed_unload(i, false);
+        }
         self.unload_carrier(side, target, true)
     }
 
