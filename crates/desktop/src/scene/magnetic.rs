@@ -103,8 +103,8 @@ pub(super) fn draw(
 mod tests {
     use super::super::{ORIGIN_X, ORIGIN_Y, VIEW_W};
     use super::*;
-    use crate::canvas::Image;
     use crate::canvas::depth::Walls;
+    use crate::canvas::{Image, as_pixels};
 
     const GROUND: [u8; 4] = [80, 120, 64, 255];
 
@@ -129,10 +129,9 @@ mod tests {
         draw(&mut c, (0, 0), &Fog::default(), [(1, 2, span)], cover);
         let w = c.w;
         let changed =
-            |(i, p): (usize, &[u8])| (p != GROUND).then_some(((i % w) as i32, (i / w) as i32));
-        let at = c
-            .pixels
-            .chunks_exact(4)
+            |(i, p): (usize, &[u8; 4])| (*p != GROUND).then_some(((i % w) as i32, (i / w) as i32));
+        let at = as_pixels(&c.pixels)
+            .iter()
             .enumerate()
             .filter_map(changed)
             .collect();
@@ -224,9 +223,9 @@ mod tests {
             draw(&mut c, cam, &Fog::default(), fields, |_, _, _, _| {});
             for row in c.pixels.chunks_exact(c.w * 4) {
                 assert!(
-                    row[VIEW_W as usize * 4..]
-                        .chunks_exact(4)
-                        .all(|p| p == GROUND)
+                    as_pixels(&row[VIEW_W as usize * 4..])
+                        .iter()
+                        .all(|p| *p == GROUND)
                 );
             }
         }

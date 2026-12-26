@@ -88,6 +88,7 @@ fn refract(c: &mut Canvas, cam: Point, fog: &Fog, span: SonicSpan) {
 mod tests {
     use super::super::{VIEW_H, VIEW_W};
     use super::*;
+    use crate::canvas::as_pixels;
 
     #[test]
     fn wave_refracts_only_its_moving_band_and_never_the_sidebar() {
@@ -105,8 +106,8 @@ mod tests {
         draw(&mut canvas, (0, 0), &fog, [(1, 2, pulse)]);
         let middle = (super::super::ORIGIN_X + 90, super::super::ORIGIN_Y - 4);
         let mut count = 0;
-        for (i, pixel) in canvas.pixels.chunks_exact(4).enumerate() {
-            if pixel == water {
+        for (i, pixel) in as_pixels(&canvas.pixels).iter().enumerate() {
+            if *pixel == water {
                 continue;
             }
             count += 1;
@@ -122,9 +123,9 @@ mod tests {
         }
         for row in canvas.pixels.chunks_exact(canvas.w * 4) {
             assert!(
-                row[VIEW_W as usize * 4..]
-                    .chunks_exact(4)
-                    .all(|p| p == water)
+                as_pixels(&row[VIEW_W as usize * 4..])
+                    .iter()
+                    .all(|p| *p == water)
             );
         }
     }

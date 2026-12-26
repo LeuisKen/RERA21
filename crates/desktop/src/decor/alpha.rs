@@ -5,7 +5,7 @@
 //! viewport only (never the HUD strip). Sheets are cached by SHP name so the
 //! same asset is never decoded twice.
 
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels, as_pixels_mut};
 use crate::terrain::Terrain;
 use rera21_assets::shp::Shp;
 use std::collections::HashMap;
@@ -243,7 +243,7 @@ fn blit_alpha(
         let copy_w = (dst_x1 - dst_x0) as usize;
         let src_row = &frame.pixels[src_off..src_off + copy_w * 4];
         let dst_row = &mut c.pixels[dst_off..dst_off + copy_w * 4];
-        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        for (s, d) in as_pixels(src_row).iter().zip(as_pixels_mut(dst_row)) {
             if s[3] == 0 {
                 continue;
             }
@@ -305,7 +305,11 @@ mod tests {
         let i = 5 * 4;
         assert_eq!(&img.pixels[i..i + 3], &expected);
         // Frame1's index-255 must not appear.
-        assert!(img.pixels.chunks_exact(4).all(|p| p[0] != 255 || p[3] == 0));
+        assert!(
+            as_pixels(&img.pixels)
+                .iter()
+                .all(|p| p[0] != 255 || p[3] == 0)
+        );
     }
 
     #[test]

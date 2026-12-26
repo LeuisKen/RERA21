@@ -41,7 +41,7 @@ use rera21_match::battle::{
 };
 use rera21_match::mission::MissionStatus;
 
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels_mut};
 use crate::input::{Input, Mode};
 use crate::library::Library;
 use crate::terrain::Terrain;
@@ -2507,7 +2507,7 @@ fn scale_image_alpha(img: &mut Image, num: u16, den: u16) {
     if den == 0 {
         return;
     }
-    for px in img.pixels.chunks_exact_mut(4) {
+    for px in as_pixels_mut(&mut img.pixels) {
         let a = u16::from(px[3]);
         px[3] = ((a * num) / den) as u8;
     }
@@ -2890,6 +2890,7 @@ fn icon_flash_active(flashes: &mut HashMap<String, u32>, type_id: &str, tick: u3
 mod tests {
     use super::cameo::{TAB_AIRCRAFT, cameo_page_max_offset, sidebar_tab, type_in_tab_queues};
     use super::*;
+    use crate::canvas::as_pixels;
     use crate::input::Input;
     use rera21_assets::map::Map;
     use rera21_match::battle::Power;
@@ -3142,7 +3143,7 @@ mod tests {
     #[test]
     fn sheet_runs_preserve_transparency_clipping_and_frame_fallback() {
         let mut image = Image::new(12, 4, vec![]);
-        for (i, pixel) in image.pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in as_pixels_mut(&mut image.pixels).iter_mut().enumerate() {
             if (3..16).contains(&i) || i > 38 {
                 pixel.copy_from_slice(&[i as u8, 29, 14, 255]);
             }
@@ -3503,12 +3504,12 @@ mod tests {
         let (mut message, mut timer) = (0, 0);
         for (y, row) in frame.pixels.chunks_exact(frame.w * 4).enumerate() {
             assert!(
-                row[BATTLE_W as usize * 4..]
-                    .chunks_exact(4)
+                as_pixels(&row[BATTLE_W as usize * 4..])
+                    .iter()
                     .all(|p| p[..3] == [0; 3])
             );
             // The countdown is written in the player's color on the bottom edge.
-            let written = row.chunks_exact(4).rposition(|p| p[1] > 125);
+            let written = as_pixels(row).iter().rposition(|p| p[1] > 125);
             if (bar - 20..bar).contains(&y) {
                 timer += usize::from(written.is_some_and(|x| x > BATTLE_W as usize - 12));
             } else {
@@ -4919,12 +4920,11 @@ mod tests {
             clock
                 .frames
                 .iter()
-                .all(|f| f.pixels.chunks_exact(4).any(|p| p[3] == 0)),
+                .all(|f| as_pixels(&f.pixels).iter().any(|p| p[3] == 0)),
             "transparent source pixels must stay α=0"
         );
-        let marker = clock.frames[3]
-            .pixels
-            .chunks_exact(4)
+        let marker = as_pixels(&clock.frames[3].pixels)
+            .iter()
             .find(|p| p[3] != 0)
             .expect("frame 3 marker");
         assert_eq!(marker[3], 127, "0.5 source α baked once at load");

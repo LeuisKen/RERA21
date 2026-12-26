@@ -2642,6 +2642,7 @@ fn timing(start: usize, count: usize, rate: u32, reverse: bool, loop_count: i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use rera21_assets::pal::Palette;
     use std::fs::{self, File};
     use std::io::Write;
@@ -2938,9 +2939,8 @@ mod tests {
                     Some((pose, (0, 0))),
                 )
                 .unwrap();
-            image
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&image.pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(i, p)| (p[3] != 0).then_some(i))
                 .collect::<Vec<_>>()
@@ -3088,9 +3088,8 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let dots = image
-                .pixels
-                .chunks_exact(4)
+            let dots = as_pixels(&image.pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(index, p)| (p[3] != 0).then_some(index))
                 .collect::<Vec<_>>();
@@ -3251,10 +3250,8 @@ mod tests {
         let kit = plan.turret_kit().unwrap();
         assert_eq!(kit.borrow().as_ref().unwrap().parts.len(), 2);
         assert!(
-            north
-                .image
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&north.image.pixels)
+                .iter()
                 .all(|p| p[3] == 0 || p[3] == 255)
         );
         let south = turret
@@ -3396,9 +3393,8 @@ ActiveAnim=GLOW\n\
         );
 
         // Body+glow share opaque cells; after composite the glow RGB is the visible top.
-        let authored = img
-            .pixels
-            .chunks_exact(4)
+        let authored = as_pixels(&img.pixels)
+            .iter()
             .find(|p| p[3] == 255)
             .map(|p| [p[0], p[1], p[2], p[3]])
             .expect("opaque composite pixel");
@@ -3406,9 +3402,8 @@ ActiveAnim=GLOW\n\
         c.clear([0, 0, 0, 255]);
         // Darken so unlit pixels keep authored RGB while lit body would shift.
         c.blit_gain(img, 0, 0, [2048u32; 3]);
-        let kept = c
-            .pixels
-            .chunks_exact(4)
+        let kept = as_pixels(&c.pixels)
+            .iter()
             .find(|p| p[0] == authored[0] && p[1] == authored[1] && p[2] == authored[2])
             .expect("unlit glow keeps authored palette RGB under gain");
         assert_eq!(kept, &authored);
@@ -4211,7 +4206,7 @@ ActiveAnim=GLOW\n\
                     &lib, id, 0, 0, buildup, damaged, None, false, None, None, None,
                 )
                 .unwrap();
-            let p = image.pixels.chunks_exact(4).find(|p| p[3] != 0).unwrap();
+            let p = as_pixels(&image.pixels).iter().find(|p| p[3] != 0).unwrap();
             [p[0], p[1], p[2]]
         };
         let ordinary = pixel(&mut art, "HALL", false, None);
@@ -4244,7 +4239,7 @@ ActiveAnim=GLOW\n\
                     &lib, "MOCKHUT", owner, 0, None, false, None, false, None, None, None,
                 )
                 .unwrap();
-            let p = image.pixels.chunks_exact(4).find(|p| p[3] != 0).unwrap();
+            let p = as_pixels(&image.pixels).iter().find(|p| p[3] != 0).unwrap();
             [p[0], p[1], p[2]]
         };
         let grey = pixels(&mut art, 3.into());

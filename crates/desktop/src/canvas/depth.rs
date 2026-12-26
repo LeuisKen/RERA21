@@ -3,6 +3,7 @@
 
 use super::shade::{Cast, Shade};
 use super::{Canvas, Image, SHADOW_A};
+use crate::canvas::as_pixels;
 use crate::terrain::occlusion::Surface;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -115,12 +116,13 @@ impl Image {
         let mut samples = Vec::new();
         let mut spans = Vec::with_capacity(self.h);
         for (row, rgba) in self.pixels.chunks_exact(self.w * 4).enumerate() {
-            let opaque = |p: &[u8]| p[3] > SHADOW_A;
-            let Some(first) = rgba.chunks_exact(4).position(opaque) else {
+            let line = as_pixels(rgba);
+            let opaque = |p: &[u8; 4]| p[3] > SHADOW_A;
+            let Some(first) = line.iter().position(opaque) else {
                 spans.push(Span::default());
                 continue;
             };
-            let end = self.w - rgba.rchunks_exact(4).position(opaque).unwrap_or_default();
+            let end = self.w - line.iter().rev().position(opaque).unwrap_or_default();
             spans.push(Span {
                 first: first as i32,
                 len: (end - first) as i32,
@@ -180,7 +182,7 @@ impl Image {
         let shadow = |alpha: u8| alpha != 0 && alpha <= SHADOW_A;
         let mut casts: Vec<CastRun> = Vec::new();
         for (row, line) in (0..).zip(self.pixels.chunks_exact(self.w * 4)) {
-            for (col, pixel) in (0..).zip(line.chunks_exact(4)) {
+            for (col, pixel) in (0..).zip(as_pixels(line)) {
                 let own = shadow(pixel[3]);
                 let below = body.map_or(own, |(body, (dx, dy))| {
                     let (x, y) = ((col - dx) as usize, (row - dy) as usize);
@@ -248,7 +250,7 @@ impl Image {
             let rgba = &layer.pixels[src..src + 4 * count];
             for (id, pixel) in layers.slots[start..start + count]
                 .iter_mut()
-                .zip(rgba.chunks_exact(4))
+                .zip(as_pixels(rgba))
             {
                 if pixel[3] > SHADOW_A {
                     *id = slot;
@@ -462,7 +464,7 @@ impl Structure<'_> {
 fn hide_shadow(mask: &mut Occlusion, image: &Image, first: usize, samples: &[i16]) {
     let pixels = &image.pixels[4 * first..4 * (first + samples.len())];
     let mut start = None;
-    for (offset, (pixel, &sample)) in pixels.chunks_exact(4).zip(samples).enumerate() {
+    for (offset, (pixel, &sample)) in as_pixels(pixels).iter().zip(samples).enumerate() {
         let byte = 4 * (first + offset);
         if pixel[3] != 0 && pixel[3] <= SHADOW_A && sample != CLEAR {
             start.get_or_insert(byte);
@@ -969,6 +971,7 @@ fn flat(row: i32, lift: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels_mut;
 
     fn pixel(c: &Canvas, x: usize, y: usize) -> [u8; 4] {
         let i = 4 * (y * c.w + x);
@@ -1014,7 +1017,7 @@ mod tests {
         hangar.cache_relief(0, None, |_, _| -10);
         // One body pixel casts a shadow over four columns.
         let mut pole = Image::new(5, 1, BODY.to_vec());
-        for pixel in pole.pixels.chunks_exact_mut(4).skip(1) {
+        for pixel in as_pixels_mut(&mut pole.pixels).iter_mut().skip(1) {
             pixel.copy_from_slice(&[0, 0, 0, SHADOW_A]);
         }
         pole.cache_relief(0, None, |_, _| -20);
@@ -1186,8 +1189,8 @@ mod tests {
             let mut rear = Cow::Borrowed(&unit);
             walls.clip(&mut rear, (x, 40), 40, 0, || 0);
             assert_eq!(
-                rear.pixels
-                    .chunks_exact(4)
+                as_pixels(&rear.pixels)
+                    .iter()
                     .map(|p| p[3])
                     .collect::<Vec<_>>(),
                 [0, 255, 0, 255, 0]
@@ -1211,9 +1214,8 @@ mod tests {
         let mut visible = Cow::Borrowed(&body);
         walls.clip(&mut visible, (49, 40), 40, 0, || 0);
         assert_eq!(
-            visible
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&visible.pixels)
+                .iter()
                 .map(|c| c[3])
                 .collect::<Vec<_>>(),
             [255, 0, 255, 255, 255, 255]
@@ -1240,9 +1242,8 @@ mod tests {
         let mut shown = Cow::Borrowed(&sprite);
         walls.clip(&mut shown, (57, 24), 24, 0, || 0);
         assert_eq!(
-            shown
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&shown.pixels)
+                .iter()
                 .map(|c| c[3])
                 .collect::<Vec<_>>(),
             [0, 0, 0, 255, 0, 255]

@@ -1,6 +1,6 @@
 //! Snapshot counterpart of the presentation shader. Scene pixels are sRGB,
 //! glyphs are already rasterized and premultiplied at physical resolution.
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, as_pixels_mut};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
@@ -82,7 +82,7 @@ pub(crate) fn composite(base: &Canvas, out: &mut Canvas) {
     let columns: Vec<_> = (0..out.w).map(|x| sample(x, base.w, out.w)).collect();
     for (y, row) in out.pixels.chunks_exact_mut(out.w * 4).enumerate() {
         let sy = sample(y, base.h, out.h);
-        for (&sx, p) in columns.iter().zip(row.chunks_exact_mut(4)) {
+        for (&sx, p) in columns.iter().zip(as_pixels_mut(row)) {
             let inv = 255 - u32::from(p[3]);
             let i = (sy.a * base.w + sx.a) * 4;
             for (k, channel) in p[..3].iter_mut().enumerate() {
@@ -101,6 +101,7 @@ pub(crate) fn composite(base: &Canvas, out: &mut Canvas) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
 
     fn canvas(w: usize, h: usize) -> Canvas {
         Canvas {
@@ -121,7 +122,7 @@ mod tests {
             out.pixels[..4].copy_from_slice(&[40, 72, 91, 255]);
             composite(&art, &mut out);
             assert_eq!(&out.pixels[..4], &[40, 72, 91, 255]);
-            for (i, px) in out.pixels.chunks_exact(4).enumerate().skip(1) {
+            for (i, px) in as_pixels(&out.pixels).iter().enumerate().skip(1) {
                 let offset = (i / scale % 2) * 4;
                 assert_eq!(px, &art.pixels[offset..offset + 4]);
             }
@@ -140,7 +141,10 @@ mod tests {
             let mut out = canvas(w, 1);
             composite(&art, &mut out);
             assert_eq!(
-                out.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+                as_pixels(&out.pixels)
+                    .iter()
+                    .map(|p| p[0])
+                    .collect::<Vec<_>>(),
                 expected
             );
         }

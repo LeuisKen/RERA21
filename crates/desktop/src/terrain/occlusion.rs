@@ -93,12 +93,11 @@ impl Surface {
         for (band, maxima) in self
             .rows
             .chunks(STRIDE * SIDE)
-            .zip(self.maxima.chunks_exact_mut(COLS))
+            .zip(self.maxima.as_chunks_mut::<COLS>().0)
         {
             maxima.fill(EMPTY);
-            for line in band.chunks_exact(STRIDE) {
-                let full = line.chunks_exact(SIDE);
-                let tail = full.remainder();
+            for line in band.as_chunks::<STRIDE>().0 {
+                let (full, tail) = line.as_chunks::<SIDE>();
                 for (top, samples) in maxima.iter_mut().zip(full) {
                     *top = (*top).max(samples.iter().copied().max().unwrap());
                 }

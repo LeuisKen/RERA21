@@ -349,7 +349,7 @@ mod tests {
             ]
         );
         assert_eq!(pcm.len(), 6 * 44100 * 2 * 4);
-        for block in pcm.chunks_exact(44100 * 2 * 4) {
+        for block in pcm.as_chunks::<{ 44100 * 2 * 4 }>().0 {
             assert!(block.iter().any(|&byte| byte != 0));
         }
     }

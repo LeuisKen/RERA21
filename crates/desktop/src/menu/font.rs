@@ -1188,6 +1188,7 @@ fn pick_index(data: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
 
     #[test]
     fn bold_layer_invalidates_cached_text_and_resets_before_menu() {
@@ -1278,7 +1279,7 @@ mod tests {
         );
         let mut layer = Overlay::new(1120, 840);
         assert!(layer.update(&q));
-        assert!(layer.pixels.pixels.chunks_exact(4).any(|p| p[0] > 180));
+        assert!(as_pixels(&layer.pixels.pixels).iter().any(|p| p[0] > 180));
         assert!(!layer.update(&q));
         q.cover(630, 195, 170, 42, 800);
         assert!(layer.update(&q));

@@ -340,6 +340,7 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
 
     #[test]
     fn canopy_binding_respects_profile_and_map_overlay() {
@@ -377,7 +378,7 @@ mod tests {
             let index = cycle.frame(100);
             let a = first.decode(index).unwrap();
             let b = other.decode(index).unwrap();
-            assert!(a.image.pixels.chunks_exact(4).any(|p| p[3] != 0));
+            assert!(as_pixels(&a.image.pixels).iter().any(|p| p[3] != 0));
             assert!(a.image.pixels != b.image.pixels);
         }
     }

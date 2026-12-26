@@ -2,6 +2,7 @@
 use super::{
     Art, Canvas, Clip, Library, Terrain, flag_yes, paint, resolve_art_section, resolve_rules_image,
 };
+use crate::canvas::{as_pixels, as_pixels_mut};
 use crate::motion::{height_pixels, project_leptons};
 use rera21_assets::{ini::Ini, pal::Palette};
 use rera21_match::battle::{MissileSample, RoundHold, ShotDto, UnitDto};
@@ -835,9 +836,9 @@ impl Art {
             {
                 let mask = shadow.get_or_init(|| {
                     let mut pixels = vec![0; cel.image.pixels.len()];
-                    for (dest, src) in pixels
-                        .chunks_exact_mut(4)
-                        .zip(cel.image.pixels.chunks_exact(4))
+                    for (dest, src) in as_pixels_mut(&mut pixels)
+                        .iter_mut()
+                        .zip(as_pixels(&cel.image.pixels))
                     {
                         dest[3] = src[3] / 2;
                     }

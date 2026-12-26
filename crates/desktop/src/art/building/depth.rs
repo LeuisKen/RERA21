@@ -116,7 +116,7 @@ fn sample(frame: &Frame, x: i32, y: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canvas::{Image, depth::Walls};
+    use crate::canvas::{Image, as_pixels, depth::Walls};
     use std::borrow::Cow;
 
     #[test]
@@ -164,7 +164,10 @@ mod tests {
                 walls.clip(&mut shown, (100 + x - 4, foot - 20), foot, scroll, || {
                     lift + crate::art::SHP_BODY_BIAS + 10
                 });
-                shown.pixels.chunks_exact(4).filter(|p| p[3] != 0).count()
+                as_pixels(&shown.pixels)
+                    .iter()
+                    .filter(|p| p[3] != 0)
+                    .count()
             };
             // Standing points of the cells around the two front edges.
             for (x, y) in [

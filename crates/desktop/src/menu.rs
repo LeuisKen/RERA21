@@ -19,7 +19,7 @@ pub(crate) use setup::{FLAG_FILES, load_pcx};
 mod skin;
 mod title;
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, as_pixels_mut};
 use crate::config::Config;
 use crate::library::Library;
 use gallery::Gallery;
@@ -308,7 +308,7 @@ impl Menu {
         }
         // Full-screen presentation: clip or scrolling credits; skip lobby chrome.
         if self.gallery.playing() {
-            for px in c.pixels.chunks_exact_mut(4) {
+            for px in as_pixels_mut(&mut c.pixels) {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             }
             let _ = self.gallery.draw(c, self.ui_now_ms());
@@ -1648,7 +1648,7 @@ fn rail_row_at(x: i32, y: i32) -> Option<usize> {
 }
 
 fn clear_logic(c: &mut Canvas) {
-    for px in c.pixels.chunks_exact_mut(4) {
+    for px in as_pixels_mut(&mut c.pixels) {
         px.copy_from_slice(&[0, 0, 0, 255]);
     }
 }

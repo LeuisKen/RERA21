@@ -4,7 +4,7 @@
 //! All art and CSF strings are resolved once in [`LoadingScreen::new`]; missing
 //! art soft-fails. Integrator declares `mod loading` in the parent menu module.
 
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels_mut};
 use crate::config::{Config, Seat, Setup, country_count_for_profile};
 use crate::library::Library;
 use rera21_assets::ini::Ini;
@@ -685,7 +685,7 @@ fn frame_to_image(
 }
 
 fn clear_black(c: &mut Canvas) {
-    for px in c.pixels.chunks_exact_mut(4) {
+    for px in as_pixels_mut(&mut c.pixels) {
         px.copy_from_slice(&[0, 0, 0, 255]);
     }
 }
@@ -1024,7 +1024,7 @@ mod tests {
     #[test]
     fn campaign_draw_crops_progress_by_frame_width() {
         let mut frame_px = vec![0u8; 456 * 25 * 4];
-        for px in frame_px.chunks_exact_mut(4) {
+        for px in as_pixels_mut(&mut frame_px) {
             px.copy_from_slice(&[200, 40, 40, 255]);
         }
         let screen = LoadingScreen {

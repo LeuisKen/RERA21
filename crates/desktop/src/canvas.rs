@@ -13,6 +13,16 @@ pub(crate) const SHADOW_A: u8 = 128;
 /// Material codes: 0 indexed, 1..=253 directional, 254 lamp, 255 unlit.
 pub(crate) const EMISSIVE: u8 = 254;
 
+/// Packed RGBA bytes as whole pixels. An incomplete pixel at the end is left out.
+pub(crate) fn as_pixels(bytes: &[u8]) -> &[[u8; 4]] {
+    bytes.as_chunks().0
+}
+
+/// The mutable form of [`as_pixels`].
+pub(crate) fn as_pixels_mut(bytes: &mut [u8]) -> &mut [[u8; 4]] {
+    bytes.as_chunks_mut().0
+}
+
 /// Owned RGBA8 image buffer.
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -61,7 +71,7 @@ impl Image {
             .pixels
             .chunks_exact(self.w * 4)
             .map(|row| {
-                let mut pixels = row.chunks_exact(4);
+                let mut pixels = as_pixels(row).iter();
                 let Some(left) = pixels.position(|p| p[3] != 0) else {
                     return (0, 0);
                 };
@@ -154,7 +164,7 @@ impl Canvas {
 
     pub fn clear(&mut self, c: [u8; 4]) {
         self.labels.clear();
-        for px in self.pixels.chunks_exact_mut(4) {
+        for px in as_pixels_mut(&mut self.pixels) {
             px.copy_from_slice(&c);
         }
     }
@@ -245,8 +255,9 @@ impl Canvas {
         for py in y0..y1 {
             let to = (py as usize * self.w + x0 as usize) * 4;
             let from = ((py - y) as usize * mask.w + (x0 - x) as usize) * 4;
-            let row = self.pixels[to..to + span].chunks_exact_mut(4);
-            for (dst, src) in row.zip(mask.pixels[from..from + span].chunks_exact(4)) {
+            let row = as_pixels_mut(&mut self.pixels[to..to + span]);
+            let gains = as_pixels(&mask.pixels[from..from + span]);
+            for (dst, src) in row.iter_mut().zip(gains) {
                 let gain = 255 + u32::from(src[3]);
                 for c in &mut dst[..3] {
                     *c = (u32::from(*c) * gain / 255).min(255) as u8;
@@ -360,7 +371,7 @@ impl Canvas {
             if let Some(mask) = light.designation
                 && img.material.is_empty()
             {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (s, d) in as_pixels(src_row).iter().zip(as_pixels_mut(dst_row)) {
                     if s[3] == 0 {
                         continue;
                     }
@@ -377,9 +388,9 @@ impl Canvas {
             }
             if !img.material.is_empty() {
                 let material = &img.material[src_off / 4..src_off / 4 + bytes / 4];
-                for ((s, d), &m) in src_row
-                    .chunks_exact(4)
-                    .zip(dst_row.chunks_exact_mut(4))
+                for ((s, d), &m) in as_pixels(src_row)
+                    .iter()
+                    .zip(as_pixels_mut(dst_row))
                     .zip(material)
                 {
                     if s[3] == 0 {
@@ -417,13 +428,13 @@ impl Canvas {
                 continue;
             }
             if !FADE && gain == [4096; 3] {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (s, d) in as_pixels(src_row).iter().zip(as_pixels_mut(dst_row)) {
                     blend_over(d, s);
                 }
                 continue;
             }
 
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (s, d) in as_pixels(src_row).iter().zip(as_pixels_mut(dst_row)) {
                 if s[3] == 0 {
                     continue;
                 }
@@ -518,7 +529,7 @@ impl Default for Canvas {
 /// can process a row in parallel. No cached colours survive a light change.
 fn shade_opaque_row(src: &[u8], dst: &mut [u8], gain: [u32; 3], bias: u32) {
     let channel = |c: u8, g: u32| ((u32::from(c) * g + bias) >> 12).min(255) as u8;
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (s, d) in as_pixels(src).iter().zip(as_pixels_mut(dst)) {
         d[0] = channel(s[0], gain[0]);
         d[1] = channel(s[1], gain[1]);
         d[2] = channel(s[2], gain[2]);
@@ -527,7 +538,7 @@ fn shade_opaque_row(src: &[u8], dst: &mut [u8], gain: [u32; 3], bias: u32) {
 }
 
 fn row_fully_opaque(row: &[u8]) -> bool {
-    row.chunks_exact(4).all(|p| p[3] == 255)
+    as_pixels(row).iter().all(|p| p[3] == 255)
 }
 
 fn is_ground_shadow(px: &[u8]) -> bool {

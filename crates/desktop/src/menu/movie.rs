@@ -12,7 +12,7 @@
 mod subtitles;
 
 use crate::audio::MoviePort;
-use crate::canvas::{Canvas, Image};
+use crate::canvas::{Canvas, Image, as_pixels};
 use crate::library::Library;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
@@ -651,8 +651,8 @@ fn run_pass<L: FrameLayout>(
                 };
                 used += n;
                 if used >= 4 {
-                    let frames = bytes[..used]
-                        .chunks_exact(4)
+                    let frames = as_pixels(&bytes[..used])
+                        .iter()
                         .map(|p| {
                             [
                                 i16::from_le_bytes([p[0], p[1]]),

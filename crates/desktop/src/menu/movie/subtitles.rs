@@ -91,8 +91,10 @@ fn read_section(bytes: &[u8], movie: &str) -> Vec<Cue> {
         return vec![];
     };
     let source: String = char::decode_utf16(
-        data.chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+        data.as_chunks()
+            .0
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit)),
     )
     .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
     .collect();

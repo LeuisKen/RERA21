@@ -382,6 +382,7 @@ impl Art {
 mod tests {
     use super::super::*;
     use super::{LandingClip, shadow_index};
+    use crate::canvas::as_pixels;
     use std::path::PathBuf;
 
     #[test]
@@ -422,11 +423,9 @@ mod tests {
     fn flight_empty_infantry_shadow_centres_the_widest_row_on_the_ground_point() {
         let shadow = super::infantry_contact_shadow();
         assert_eq!((shadow.ox, shadow.oy), (-4, -2));
-        let rows: Vec<_> = shadow
-            .image
-            .pixels
-            .chunks_exact(9 * 4)
-            .map(|row| row.chunks_exact(4).filter(|p| p[3] == 128).count())
+        let rows: Vec<_> = as_pixels(&shadow.image.pixels)
+            .chunks(9)
+            .map(|row| row.iter().filter(|p| p[3] == 128).count())
             .collect();
         assert_eq!(rows, [5, 7, 9, 7, 5]);
     }
@@ -479,13 +478,13 @@ mod tests {
                     (true, false) => SHADOW_A,
                     (false, _) => 255,
                 };
-                let pixels = img.pixels.chunks_exact(4);
+                let pixels = as_pixels(&img.pixels);
                 assert!(
-                    pixels.clone().any(|p| p[3] == alpha),
+                    pixels.iter().any(|p| p[3] == alpha),
                     "{id} empty layer at {tick}, shadow {shadow}"
                 );
                 assert!(
-                    pixels.clone().all(|p| p[3] == 0 || p[3] == alpha),
+                    pixels.iter().all(|p| p[3] == 0 || p[3] == alpha),
                     "{id} layer overlap"
                 );
                 (img.clone(), x, y)

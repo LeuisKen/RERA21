@@ -1,6 +1,6 @@
 //! Setup screen with a built-in wordmark and a procedural chassis.
 use super::{Canvas, Rect};
-use crate::canvas::Image;
+use crate::canvas::{Image, as_pixels, as_pixels_mut};
 use std::sync::LazyLock;
 
 pub(super) type Color = [u8; 4];
@@ -117,12 +117,12 @@ static WORDMARK: LazyLock<Image> = LazyLock::new(|| {
     let mut image = Image::new(w.div_ceil(scale), height, Vec::new());
     let source = pixels[..info.buffer_size()].chunks(w * 4 * scale).skip(top);
     for (rows, output) in source.zip(image.pixels.chunks_exact_mut(image.w * 4)) {
-        for (x, dst) in (0..w).step_by(scale).zip(output.chunks_exact_mut(4)) {
+        for (x, dst) in (0..w).step_by(scale).zip(as_pixels_mut(output)) {
             let end = (x + scale).min(w);
             let mut rgb = [0u32; 3];
             let mut alpha = 0;
             for row in rows.chunks_exact(w * 4) {
-                for src in row[x * 4..end * 4].chunks_exact(4) {
+                for src in as_pixels(&row[x * 4..end * 4]) {
                     let a = u32::from(src[3]);
                     alpha += a;
                     for i in 0..3 {
@@ -194,7 +194,7 @@ fn chassis(c: &mut Canvas) {
     for y in 24usize..936 {
         let dy = (y as i32 - 134).abs();
         let row = &mut c.pixels[(y * c.w + 62) * 4..(y * c.w + 1218) * 4];
-        for (i, p) in row.chunks_exact_mut(4).enumerate() {
+        for (i, p) in as_pixels_mut(row).iter_mut().enumerate() {
             let edge = i.min(1155 - i) as i32;
             let light = (84 - dy / 2).max(0) * (750 - edge) / 750;
             let grain = (((i * 31 + y * 13) ^ (i * y)) % 6) as u8;

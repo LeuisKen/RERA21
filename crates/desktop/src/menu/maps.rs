@@ -1595,6 +1595,7 @@ fn blit_in_slot(c: &mut Canvas, img: &Image, x: i32, y: i32, slot_w: i32, slot_h
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::{as_pixels, as_pixels_mut};
 
     fn empty_catalog() -> Catalog {
         Catalog {
@@ -1629,8 +1630,8 @@ mod tests {
     }
 
     fn count_color(pixels: &[u8], want: [u8; 4]) -> usize {
-        pixels
-            .chunks_exact(4)
+        as_pixels(pixels)
+            .iter()
             .filter(|c| *c == want.as_slice())
             .count()
     }
@@ -1978,7 +1979,7 @@ mod tests {
             let h = 32usize;
             let mut pixels = vec![0u8; w * h * 4];
             // Red badge-like backdrop.
-            for p in pixels.chunks_exact_mut(4) {
+            for p in as_pixels_mut(&mut pixels) {
                 p.copy_from_slice(&MARKER_FILL);
             }
             let cx = 16i32;

@@ -2,6 +2,7 @@
 //! Keep the explosion and any thrown parts on the simulation timeline.
 use super::{Art, Canvas, Clip, CombatVisual, Image, Ini, Library, Terrain, flag_yes, paint};
 use crate::art::{KIND_VEHICLE, SpritePose, in_type_list};
+use crate::canvas::{as_pixels, as_pixels_mut};
 use rera21_match::battle::debris::{Blast, Effect, Launch, Loss, Material, Profile, SCALE};
 use rera21_match::battle::{FragmentEffect, FragmentSample};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
@@ -536,9 +537,9 @@ impl Art {
                     {
                         let shadow = shadows[i].get_or_init(|| {
                             let mut pixels = vec![0; cel.image.pixels.len()];
-                            for (dst, src) in pixels
-                                .chunks_exact_mut(4)
-                                .zip(cel.image.pixels.chunks_exact(4))
+                            for (dst, src) in as_pixels_mut(&mut pixels)
+                                .iter_mut()
+                                .zip(as_pixels(&cel.image.pixels))
                             {
                                 dst[3] = src[3] / 2;
                             }

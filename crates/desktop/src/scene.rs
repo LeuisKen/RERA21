@@ -2281,6 +2281,7 @@ fn under_bridge_cell(([x, y, _], on_deck): ([i32; 3], bool)) -> Option<(i32, i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use crate::motion::Pose;
     use rera21_match::battle::Power;
 
@@ -2432,7 +2433,7 @@ mod tests {
             walls.clip(&mut shown, (10, top), top + 26, scroll, || {
                 ground_depth_lift(KIND_INFANTRY, surface)
             });
-            for (row, pixels) in shown.pixels.chunks_exact(8).enumerate() {
+            for (row, pixels) in shown.pixels.as_chunks::<8>().0.iter().enumerate() {
                 assert_eq!(pixels[3], 255);
                 assert_eq!(pixels[7], if row < 15 { 0 } else { 255 });
             }
@@ -3376,8 +3377,8 @@ mod tests {
     fn placement_cells_tile_without_writing_over_their_neighbours() {
         let mut canvas = Canvas::new();
         let pixels = |c: &Canvas, color: [u8; 4]| {
-            c.pixels
-                .chunks_exact(4)
+            as_pixels(&c.pixels)
+                .iter()
                 .filter(|p| *p == color.as_slice())
                 .count()
         };
@@ -3519,7 +3520,7 @@ mod tests {
         beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_ne!(c.pixels, before, "beam must paint on fire tick");
         // Ordinary tracer colour must not be used when beam RGB is set.
-        let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
+        let painted_tracer = as_pixels(&c.pixels).contains(&TRACER);
         assert!(!painted_tracer);
         // Fire-time PrimaryFireFLH vertical is frozen on the retained beam (not feet).
         assert_eq!(art.beams.len(), 1);
@@ -3666,7 +3667,7 @@ mod tests {
             "bag grows with active volume"
         );
         assert_ne!(c.pixels, before, "dense beams must paint");
-        let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
+        let painted_tracer = as_pixels(&c.pixels).contains(&TRACER);
         assert!(
             !painted_tracer,
             "no substitute tracer for a shot without artwork"

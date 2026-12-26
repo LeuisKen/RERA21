@@ -1361,6 +1361,7 @@ fn synthetic_radar_color(terrain: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
 
     fn terrain_with_cells(cells: Vec<(i32, i32, u8, u8)>) -> Terrain {
         terrain_with_map(50, 50, [2, 4, 40, 40], cells)
@@ -1511,7 +1512,7 @@ mod tests {
                 *cache.surface == surface,
                 "cached terrain depth drifted at {cam:?}"
             );
-            assert!(expected.pixels.chunks_exact(4).any(|p| p[0] != 0));
+            assert!(as_pixels(&expected.pixels).iter().any(|p| p[0] != 0));
             assert!(
                 expected.pixels == actual.pixels,
                 "ground diverged at {cam:?}"

@@ -126,6 +126,7 @@ impl Ink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
 
     #[test]
     fn three_strands_redraw_identically_and_expire_on_simulation_time() {
@@ -136,8 +137,8 @@ mod tests {
             canvas.pixels
         };
         let first = draw(50);
-        assert!(first.chunks_exact(4).any(|p| p == [255, 255, 80, 255]));
-        assert!(first.chunks_exact(4).any(|p| p == [255; 4]));
+        assert!(as_pixels(&first).contains(&[255, 255, 80, 255]));
+        assert!(as_pixels(&first).contains(&[255; 4]));
         assert!(first == draw(50));
         assert!(first != draw(51));
         assert!(bolt.live(66));

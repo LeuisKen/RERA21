@@ -1,6 +1,7 @@
 //! Packed in-game bitmap type. One copy of the indexed font serves all HUD
 //! labels. The hot money path keeps its ten pre-expanded, pre-tinted digits.
 use super::{Canvas, Image};
+use crate::canvas::as_pixels_mut;
 
 const TABLE: usize = 28;
 const DATA: usize = TABLE + 65536 * 2;
@@ -157,7 +158,7 @@ impl GameFont {
 
     pub(super) fn tint(&mut self, color: [u8; 4]) {
         for glyph in &mut self.digits {
-            for pixel in glyph.pixels.chunks_exact_mut(4) {
+            for pixel in as_pixels_mut(&mut glyph.pixels) {
                 if pixel[3] != 0 {
                     pixel.copy_from_slice(&color);
                 }

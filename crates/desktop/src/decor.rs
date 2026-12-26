@@ -2951,6 +2951,7 @@ fn parse_positive_i32(value: Option<&String>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::as_pixels;
     use rera21_assets::map::{Map, Overlay};
     use rera21_assets::mix;
     use rera21_match::battle::Power;
@@ -3247,7 +3248,7 @@ mod tests {
     }
 
     fn first_non_bg_pixel(c: &Canvas, bg: [u8; 4]) -> Option<[u8; 4]> {
-        c.pixels.chunks_exact(4).find_map(|p| {
+        as_pixels(&c.pixels).iter().find_map(|p| {
             let pix = [p[0], p[1], p[2], p[3]];
             if pix != bg { Some(pix) } else { None }
         })
@@ -3636,7 +3637,7 @@ mod tests {
         // Camera at (0,0) world — cell 50,50 is far outside the 1112×960 view.
         decor.draw(&mut c, &land, (0, 0), &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).all(|p| p == [7, 7, 7, 255]),
+            as_pixels(&c.pixels).iter().all(|p| *p == [7, 7, 7, 255]),
             "far overlay must be culled"
         );
 
@@ -3645,7 +3646,7 @@ mod tests {
         let cam = land.world(50, 50);
         decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p != [7, 7, 7, 255]),
+            as_pixels(&c.pixels).iter().any(|p| *p != [7, 7, 7, 255]),
             "overlay in viewport must draw"
         );
         let _ = fs::remove_dir_all(&root);
@@ -3695,7 +3696,7 @@ mod tests {
                 .find(|i| i.cell_rx == rx && i.cell_ry == ry)
                 .expect("item");
             let body = &decor.frames[item.body];
-            body.pixels.chunks_exact(4).find_map(|p| {
+            as_pixels(&body.pixels).iter().find_map(|p| {
                 if p[3] > 0 {
                     Some([p[0], p[1], p[2], p[3]])
                 } else {
@@ -3787,9 +3788,8 @@ mod tests {
                 .iter()
                 .find(|i| i.cell_rx == rx && i.cell_ry == ry)
                 .expect("item");
-            decor.frames[item.body]
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&decor.frames[item.body].pixels)
+                .iter()
                 .find_map(|p| {
                     if p[3] > 0 {
                         Some([p[0], p[1], p[2], p[3]])
@@ -3851,7 +3851,7 @@ mod tests {
             let decor = Decor::load(&lib, "ra2", &land, &Ini::default());
             assert_eq!(decor.items.len(), 1, "{theater}");
             let body = &decor.frames[decor.items[0].body];
-            let pix = body.pixels.chunks_exact(4).find_map(|p| {
+            let pix = as_pixels(&body.pixels).iter().find_map(|p| {
                 if p[3] > 0 {
                     Some([p[0], p[1], p[2], p[3]])
                 } else {
@@ -4065,9 +4065,8 @@ mod tests {
 
         let overlay_green = rgba8(0, 63, 0);
         let opaque_slots = |body: usize| -> Vec<(usize, [u8; 4])> {
-            decor.frames[body]
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&decor.frames[body].pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(i, p)| {
                     if p[3] == 0 {
@@ -4223,9 +4222,8 @@ mod tests {
 
         let overlay_green = rgba8(0, 63, 0);
         let opaque_slots = |decor: &Decor, body: usize| -> Vec<(usize, [u8; 4])> {
-            decor.frames[body]
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&decor.frames[body].pixels)
+                .iter()
                 .enumerate()
                 .filter_map(|(i, p)| {
                     if p[3] == 0 {
@@ -4292,7 +4290,7 @@ mod tests {
         let cam = land.world(0, 0);
         decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p == overlay_green),
+            as_pixels(&c.pixels).contains(&overlay_green),
             "Some(0) must still blit ore"
         );
 
@@ -4305,7 +4303,7 @@ mod tests {
         // Tree (iso red) remains on the cleared ore cell; neighbor ore untouched.
         let tree_red = rgba8(63, 0, 0);
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p == tree_red),
+            as_pixels(&c.pixels).contains(&tree_red),
             "same-cell tree must remain after ore None"
         );
         assert_eq!(
@@ -4318,7 +4316,7 @@ mod tests {
         let cam1 = land.world(1, 0);
         decor.draw(&mut c, &land, cam1, &state_depleted(vec![]));
         assert!(
-            c.pixels.chunks_exact(4).any(|p| p == overlay_green),
+            as_pixels(&c.pixels).contains(&overlay_green),
             "neighbor ore must keep drawing"
         );
         let _ = fs::remove_dir_all(&root);
@@ -4543,7 +4541,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         // Fixture body color is unit-palette blue (0,0,252) — must not appear.
         let body_blue = rgba8(0, 0, 63);
         assert!(
-            c.pixels.chunks_exact(4).all(|p| {
+            as_pixels(&c.pixels).iter().all(|p| {
                 let pix = [p[0], p[1], p[2], p[3]];
                 pix != body_blue
             }),
@@ -4569,7 +4567,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         c.clear(bg);
         let cam = land.world(1, 1);
         decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
-        assert!(c.pixels.chunks_exact(4).any(|p| p != [70, 70, 70, 255]));
+        assert!(as_pixels(&c.pixels).iter().any(|p| *p != [70, 70, 70, 255]));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4914,9 +4912,8 @@ ActiveAnim=GAPOLE_A\n\
         };
         assert!(decor.paint_disguise(&mut canvas, &land, Default::default(), form, (60, 50), 255));
         assert!(
-            canvas
-                .pixels
-                .chunks_exact(4)
+            as_pixels(&canvas.pixels)
+                .iter()
                 .any(|pixel| pixel[..3] != [0; 3])
         );
         let _ = fs::remove_dir_all(&root);
@@ -5026,16 +5023,14 @@ ActiveAnim=GAPOLE_A\n\
         );
         // AnimPalette → yellow; body stays unit blue. Sample a non-zero anim pixel.
         let frame0 = &decor.frames[layer.bodies[0]];
-        let yellow = frame0
-            .pixels
-            .chunks_exact(4)
+        let yellow = as_pixels(&frame0.pixels)
+            .iter()
             .find(|p| p[3] > 0)
             .map(|p| [p[0], p[1], p[2], p[3]]);
         assert_eq!(yellow, Some(rgba8(63, 63, 0)));
         let body = &decor.frames[decor.items[0].body];
-        let blue = body
-            .pixels
-            .chunks_exact(4)
+        let blue = as_pixels(&body.pixels)
+            .iter()
             .find(|p| p[3] > 0)
             .map(|p| [p[0], p[1], p[2], p[3]]);
         assert_eq!(blue, Some(rgba8(0, 0, 63)));
@@ -5249,10 +5244,9 @@ UseNormalLight=yes\nShadow=no\n",
             crate::lighting::FrameLight::new(None),
         );
         assert!(
-            lit_only
-                .pixels
-                .chunks_exact(4)
-                .all(|p| p == [50, 50, 50, 255]),
+            as_pixels(&lit_only.pixels)
+                .iter()
+                .all(|p| *p == [50, 50, 50, 255]),
             "draw_lit must leave the lamp layer for draw_lights"
         );
 
@@ -5260,10 +5254,9 @@ UseNormalLight=yes\nShadow=no\n",
         via_draw.clear(bg);
         decor.draw(&mut via_draw, &land, cam, &state);
         assert!(
-            via_draw
-                .pixels
-                .chunks_exact(4)
-                .any(|p| p != [50, 50, 50, 255]),
+            as_pixels(&via_draw.pixels)
+                .iter()
+                .any(|p| *p != [50, 50, 50, 255]),
             "draw must still paint ground lamps when items are empty"
         );
 

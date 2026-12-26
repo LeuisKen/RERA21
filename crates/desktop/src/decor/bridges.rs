@@ -2,6 +2,7 @@
 //! Damage and repairs only switch cached frames.
 
 use super::*;
+use crate::canvas::as_pixels;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -381,7 +382,7 @@ impl<'a> Decks<'a> {
             let start = (row - deck.y) as usize * body.w + (left - deck.x) as usize;
             let pixels = &body.pixels[start * 4..(start + (right - left) as usize) * 4];
             let hidden = hidden[(left - first) as usize..].iter_mut();
-            for (hide, pixel) in hidden.zip(pixels.chunks_exact(4)) {
+            for (hide, pixel) in hidden.zip(as_pixels(pixels)) {
                 *hide |= pixel[3] != 0;
             }
         }
@@ -542,8 +543,8 @@ mod tests {
             assert_eq!(canvas.pixels[71 * canvas.w * 4], 180);
             assert_eq!(canvas.pixels[72 * canvas.w * 4], 8);
         }
-        assert!(bridge.pixels.chunks_exact(4).all(|p| p[3] == 255));
-        assert!(vehicle.pixels.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(as_pixels(&bridge.pixels).iter().all(|p| p[3] == 255));
+        assert!(as_pixels(&vehicle.pixels).iter().all(|p| p[3] == 255));
     }
 
     #[test]
