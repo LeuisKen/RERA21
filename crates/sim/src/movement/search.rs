@@ -280,10 +280,10 @@ impl PathSearch {
             self.heap.swap(i, parent);
             i = parent;
         }
-        if let Some(e) = self.heap.get(i) {
-            if let Some(n) = self.nodes.0.get_mut(e.node as usize) {
-                n.heap_index = Some(i as u32);
-            }
+        if let Some(e) = self.heap.get(i)
+            && let Some(n) = self.nodes.0.get_mut(e.node as usize)
+        {
+            n.heap_index = Some(i as u32);
         }
     }
 

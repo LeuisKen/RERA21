@@ -292,11 +292,11 @@ impl Missile {
             let Some(s) = surface(x, y) else {
                 return Course::Expired;
             };
-            if let Some(deck) = s.deck {
-                if (previous_z < deck && z >= deck) || (previous_z > deck && z <= deck) {
-                    self.position = [x, y, deck];
-                    return Course::Impact;
-                }
+            if let Some(deck) = s.deck
+                && ((previous_z < deck && z >= deck) || (previous_z > deck && z <= deck))
+            {
+                self.position = [x, y, deck];
+                return Course::Impact;
             }
             if z < s.floor || (previous_z > s.floor && z == s.floor) {
                 self.position = [x, y, s.floor];

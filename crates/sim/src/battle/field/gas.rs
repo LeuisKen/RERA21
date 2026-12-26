@@ -277,13 +277,14 @@ impl Battle {
                 p.state = p.state.wrapping_add(1);
             }
             p.remaining = p.remaining.wrapping_sub(1);
-            if let Some(config) = profile {
-                if config.end_state != 0 && p.state >= config.end_state {
-                    if config.delete_on_limit {
-                        p.remaining = 0;
-                    } else {
-                        p.state = 0;
-                    }
+            if let Some(config) = profile
+                && config.end_state != 0
+                && p.state >= config.end_state
+            {
+                if config.delete_on_limit {
+                    p.remaining = 0;
+                } else {
+                    p.state = 0;
                 }
             }
             self.field.gas[i] = p;

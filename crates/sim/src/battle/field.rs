@@ -425,11 +425,11 @@ impl Battle {
             let wait = (60u32 * u32::from(TICKS_PER_SECOND) * u32::from(rate)) / 1000;
             self.field.ambient_wait = Some(wait.min(u32::from(u16::MAX)) as u16);
         }
-        if let Some(w) = self.field.ambient_wait {
-            if w > 0 {
-                self.field.ambient_wait = Some(w - 1);
-                return;
-            }
+        if let Some(w) = self.field.ambient_wait
+            && w > 0
+        {
+            self.field.ambient_wait = Some(w - 1);
+            return;
         }
         self.field.ambient_wait = None;
         step_channel(

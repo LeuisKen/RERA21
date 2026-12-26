@@ -641,10 +641,10 @@ impl Battle {
 
     fn body_yaw_at(&self, i: usize) -> Option<u16> {
         let agent = &self.agents[i];
-        if agent.mobility == super::MOBILITY_FLY {
-            if let Some(yaw) = self.airfield.yaw(self.units[i].id) {
-                return Some(yaw);
-            }
+        if agent.mobility == super::MOBILITY_FLY
+            && let Some(yaw) = self.airfield.yaw(self.units[i].id)
+        {
+            return Some(yaw);
         }
         if self.units[i].kind == super::KIND_INFANTRY
             && agent.motion.jet != 0
@@ -681,11 +681,11 @@ impl Battle {
         if matches!(self.agents[ui].order, Order::Unfold { .. }) {
             cancel_body_turning(&mut self.agents[ui].body);
         }
-        if let Some(body) = self.agents[ui].body.as_mut() {
-            if body.drive.remaining == 0 {
-                body.turning = false;
-                body.scripted = false;
-            }
+        if let Some(body) = self.agents[ui].body.as_mut()
+            && body.drive.remaining == 0
+        {
+            body.turning = false;
+            body.scripted = false;
         }
     }
 

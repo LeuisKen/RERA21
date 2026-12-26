@@ -422,11 +422,11 @@ impl Battle {
                 attacker: attacker.unwrap_or(0),
                 owner,
             });
-            if before > 0 {
-                if let Some(attacker_id) = attacker {
-                    self.record_combat_loss(id, attacker_id, Some(owner));
-                    self.abilities_award_kill(attacker_id, id);
-                }
+            if before > 0
+                && let Some(attacker_id) = attacker
+            {
+                self.record_combat_loss(id, attacker_id, Some(owner));
+                self.abilities_award_kill(attacker_id, id);
             }
         }
         self.charges.truncate(w);

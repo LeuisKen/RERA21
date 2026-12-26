@@ -2025,10 +2025,8 @@ impl Battle {
                 if heal <= 0 {
                     continue;
                 }
-                if cost > 0 && pad_side == super::SIDE_PLAYER {
-                    if !self.spend_repair_credits(cost) {
-                        continue;
-                    }
+                if cost > 0 && pad_side == super::SIDE_PLAYER && !self.spend_repair_credits(cost) {
+                    continue;
                 }
                 if self.heal_hitpoints(pid, heal) {
                     if !repaired {

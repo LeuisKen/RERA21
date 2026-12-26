@@ -867,10 +867,10 @@ impl Battle {
         {
             let vehicle = self.factory_exits[i].vehicle;
             self.factory_exits.remove(i);
-            if let Some(vi) = self.index_of(vehicle) {
-                if self.agents[vi].factory_producer == Some(producer) {
-                    self.agents[vi].factory_producer = None;
-                }
+            if let Some(vi) = self.index_of(vehicle)
+                && self.agents[vi].factory_producer == Some(producer)
+            {
+                self.agents[vi].factory_producer = None;
             }
         }
     }

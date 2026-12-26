@@ -1081,10 +1081,10 @@ impl Battle {
             if !preferred_kind_ok(preferred, u.kind) {
                 continue;
             }
-            if let Some(ai) = attacker {
-                if !self.can_engage_target(ai, ui) || !self.worth_firing_at(ai, ui) {
-                    continue;
-                }
+            if let Some(ai) = attacker
+                && (!self.can_engage_target(ai, ui) || !self.worth_firing_at(ai, ui))
+            {
+                continue;
             }
             let anger_rank = match anger {
                 Some(a) if u.side == a => 0,

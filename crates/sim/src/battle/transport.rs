@@ -478,10 +478,11 @@ impl Battle {
     /// flying carriers via [`Self::scenario_board_one`].
     pub fn enter_transport_air_blocked(&self, passenger: u32, carrier: u32) -> bool {
         for &id in &[passenger, carrier] {
-            if let Some(i) = self.index_of(id) {
-                if self.units[i].hp > 0 && self.agents[i].mobility == MOBILITY_FLY {
-                    return true;
-                }
+            if let Some(i) = self.index_of(id)
+                && self.units[i].hp > 0
+                && self.agents[i].mobility == MOBILITY_FLY
+            {
+                return true;
             }
         }
         false
@@ -1038,10 +1039,10 @@ impl Battle {
         if self.transport.cargo.is_empty() || ids.is_empty() {
             return Vec::new();
         }
-        if let Some(s) = side {
-            if !matches!(s, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
-                return Vec::new();
-            }
+        if let Some(s) = side
+            && !matches!(s, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY)
+        {
+            return Vec::new();
         }
         let mut hit = Vec::new();
         match side {
@@ -1988,12 +1989,12 @@ impl Battle {
         let mut i = 0;
         while i < self.transport.cargo.len() {
             let carrier = self.transport.cargo[i].carrier_id;
-            if let Some(ti) = self.index_of(carrier) {
-                if self.units[ti].hp > 0 {
-                    self.transport.cargo[i].last_x = self.units[ti].x;
-                    self.transport.cargo[i].last_y = self.units[ti].y;
-                    self.transport.cargo[i].last_mobility = self.agents[ti].mobility;
-                }
+            if let Some(ti) = self.index_of(carrier)
+                && self.units[ti].hp > 0
+            {
+                self.transport.cargo[i].last_x = self.units[ti].x;
+                self.transport.cargo[i].last_y = self.units[ti].y;
+                self.transport.cargo[i].last_mobility = self.agents[ti].mobility;
             }
             i += 1;
         }

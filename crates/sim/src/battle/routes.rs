@@ -414,12 +414,11 @@ impl Battle {
             return PathWrapResult::Blocked;
         }
         let dist = chebyshev(start.0, start.1, goal.0, goal.1);
-        if dist <= 7 {
-            if let Some(slot) = self.nearby_slot(start, goal, id) {
-                if slot != start {
-                    return PathWrapResult::Retarget(slot);
-                }
-            }
+        if dist <= 7
+            && let Some(slot) = self.nearby_slot(start, goal, id)
+            && slot != start
+        {
+            return PathWrapResult::Retarget(slot);
         }
         if self.sealed_goal(si, gi, id) {
             return PathWrapResult::Blocked;

@@ -302,14 +302,13 @@ impl Battle {
                 }
                 // Buildings: rally markers; mobiles: one shared formation assign.
                 for &id in ids {
-                    if let Some(i) = self.index_of(id) {
-                        if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                            self.order_bank.effects.push(OrderEffect::RallyAt {
-                                building: id,
-                                x,
-                                y,
-                            });
-                        }
+                    if let Some(i) = self.index_of(id)
+                        && self.units[i].kind == KIND_BASE
+                        && self.units[i].hp > 0
+                    {
+                        self.order_bank
+                            .effects
+                            .push(OrderEffect::RallyAt { building: id, x, y });
                     }
                 }
                 self.move_mobile_group(ids, x, y, Some(selection));
@@ -926,15 +925,15 @@ impl Battle {
                 self.order_bank.pending_total -= queue.len() as u32;
                 return false;
             }
-            if self.unit_order_idle(id) {
-                if let Some(head) = queue.pop_front() {
-                    if head.kind == QueuedKind::Patrol {
-                        queue.push_back(head);
-                    } else {
-                        self.order_bank.pending_total -= 1;
-                    }
-                    ready.push((id, head));
+            if self.unit_order_idle(id)
+                && let Some(head) = queue.pop_front()
+            {
+                if head.kind == QueuedKind::Patrol {
+                    queue.push_back(head);
+                } else {
+                    self.order_bank.pending_total -= 1;
                 }
+                ready.push((id, head));
             }
             !queue.is_empty()
         });
@@ -1062,13 +1061,14 @@ impl Battle {
             return false;
         }
         // Factory / pad Move: change rally point instead of pathing (baseline MoveOrder).
-        if let Some(i) = self.index_of(id) {
-            if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank
-                    .effects
-                    .push(OrderEffect::RallyAt { building: id, x, y });
-                return true;
-            }
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.order_bank
+                .effects
+                .push(OrderEffect::RallyAt { building: id, x, y });
+            return true;
         }
         if !force && !self.player_dest_playable(x, y) {
             return false;
@@ -1086,13 +1086,14 @@ impl Battle {
 
     /// Deploy on a factory crowns primary; otherwise match morph / unload / brace.
     fn exec_deploy(&mut self, id: u32) -> bool {
-        if let Some(i) = self.index_of(id) {
-            if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank
-                    .effects
-                    .push(OrderEffect::SetPrimary { building: id });
-                return true;
-            }
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.order_bank
+                .effects
+                .push(OrderEffect::SetPrimary { building: id });
+            return true;
         }
         self.order_bank
             .effects
@@ -1382,12 +1383,11 @@ impl Battle {
         }
         // Sortie craft: dock_sorties; ground units: move to dock cell.
         self.dock_sorties(&[id]);
-        if self.living_player(id) {
-            if let Some(i) = self.index_of(id) {
-                if self.unit_mobile(i) {
-                    self.move_to(&[id], x, y);
-                }
-            }
+        if self.living_player(id)
+            && let Some(i) = self.index_of(id)
+            && self.unit_mobile(i)
+        {
+            self.move_to(&[id], x, y);
         }
         self.order_bank
             .effects
@@ -1427,12 +1427,13 @@ impl Battle {
             .effects
             .push(OrderEffect::HarvestStop { unit: id });
         // Buildings with a rally book reset to the default exit cell (baseline StopOrder).
-        if let Some(i) = self.index_of(id) {
-            if self.units[i].kind == KIND_BASE && self.units[i].hp > 0 {
-                self.order_bank
-                    .effects
-                    .push(OrderEffect::RallyReset { building: id });
-            }
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.order_bank
+                .effects
+                .push(OrderEffect::RallyReset { building: id });
         }
         true
     }

@@ -382,10 +382,10 @@ impl Battle {
             return;
         }
         for &id in ids {
-            if let Some(ui) = self.index_of(id) {
-                if self.agents[ui].engineer_target.is_some() {
-                    self.clear_capture_at(ui);
-                }
+            if let Some(ui) = self.index_of(id)
+                && self.agents[ui].engineer_target.is_some()
+            {
+                self.clear_capture_at(ui);
             }
         }
     }
@@ -874,10 +874,9 @@ impl Battle {
             .engineer_target
             .take()
             .and_then(|id| self.index_of(id))
+            && self.on_shelter_footprint(ui, ti)
         {
-            if self.on_shelter_footprint(ui, ti) {
-                self.eject_ingress_to_door(ui, ti);
-            }
+            self.eject_ingress_to_door(ui, ti);
         }
         self.agents[ui].order = Order::Idle;
         self.agents[ui].retaliate = false;

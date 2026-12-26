@@ -149,10 +149,10 @@ impl Battle {
             return Some(Plant);
         }
         if tgt.kind == KIND_BASE {
-            if let Some(capture) = self.engineer_target(id, target) {
-                if self.visible_ivan_ticks(target).is_none() {
-                    return Some(if capture { Capture } else { Repair });
-                }
+            if let Some(capture) = self.engineer_target(id, target)
+                && self.visible_ivan_ticks(target).is_none()
+            {
+                return Some(if capture { Capture } else { Repair });
             }
             if self.can_infiltrate(id, target) {
                 return Some(Infiltrate);

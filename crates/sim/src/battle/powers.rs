@@ -153,10 +153,13 @@ impl Battle {
             if u.kind != KIND_BASE {
                 continue;
             }
-            if let Some((w, h)) = self.structure_size(u.id) {
-                if x >= u.x && y >= u.y && x < u.x.saturating_add(w) && y < u.y.saturating_add(h) {
-                    out.push(u.id);
-                }
+            if let Some((w, h)) = self.structure_size(u.id)
+                && x >= u.x
+                && y >= u.y
+                && x < u.x.saturating_add(w)
+                && y < u.y.saturating_add(h)
+            {
+                out.push(u.id);
             }
         }
         out.sort_unstable();

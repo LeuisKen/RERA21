@@ -99,10 +99,10 @@ fn each_ring_cell<R>(
     // Bottom edge east → west (includes corners).
     let mut rx = max_rx;
     loop {
-        if on_ring(rx, max_ry) {
-            if let Some(hit) = f(rx, max_ry) {
-                return Some(hit);
-            }
+        if on_ring(rx, max_ry)
+            && let Some(hit) = f(rx, max_ry)
+        {
+            return Some(hit);
         }
         if rx <= min_rx {
             break;
@@ -117,10 +117,10 @@ fn each_ring_cell<R>(
     if max_ry > min_ry {
         let mut ry = max_ry.saturating_sub(1);
         loop {
-            if on_ring(max_rx, ry) {
-                if let Some(hit) = f(max_rx, ry) {
-                    return Some(hit);
-                }
+            if on_ring(max_rx, ry)
+                && let Some(hit) = f(max_rx, ry)
+            {
+                return Some(hit);
             }
             if ry <= min_ry {
                 break;
@@ -135,10 +135,10 @@ fn each_ring_cell<R>(
     // Top edge west → east (skip right corner).
     rx = min_rx;
     while rx < max_rx {
-        if on_ring(rx, min_ry) {
-            if let Some(hit) = f(rx, min_ry) {
-                return Some(hit);
-            }
+        if on_ring(rx, min_ry)
+            && let Some(hit) = f(rx, min_ry)
+        {
+            return Some(hit);
         }
         let next = rx.saturating_add(1);
         if next == rx {
@@ -149,10 +149,10 @@ fn each_ring_cell<R>(
     // Left edge north → south (skip corners owned by top/bottom).
     let mut ry = min_ry.saturating_add(1);
     while ry < max_ry {
-        if on_ring(min_rx, ry) {
-            if let Some(hit) = f(min_rx, ry) {
-                return Some(hit);
-            }
+        if on_ring(min_rx, ry)
+            && let Some(hit) = f(min_rx, ry)
+        {
+            return Some(hit);
         }
         let next = ry.saturating_add(1);
         if next == ry {

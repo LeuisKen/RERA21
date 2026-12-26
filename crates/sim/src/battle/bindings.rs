@@ -151,55 +151,55 @@ impl Battle {
         }
         self.abilities.ensure_len(self.units.len());
 
-        if let Some(spec) = pack.spec {
-            if !self.configure(id, spec) {
-                return false;
-            }
+        if let Some(spec) = pack.spec
+            && !self.configure(id, spec)
+        {
+            return false;
         }
-        if let Some(special) = pack.special {
-            if !self.configure_special(id, special) {
-                return false;
-            }
+        if let Some(special) = pack.special
+            && !self.configure_special(id, special)
+        {
+            return false;
         }
-        if let Some(naval) = pack.naval {
-            if !self.configure_naval(id, naval) {
-                return false;
-            }
+        if let Some(naval) = pack.naval
+            && !self.configure_naval(id, naval)
+        {
+            return false;
         }
-        if let Some(abilities) = pack.abilities {
-            if !self.configure_abilities(id, abilities) {
-                return false;
-            }
+        if let Some(abilities) = pack.abilities
+            && !self.configure_abilities(id, abilities)
+        {
+            return false;
         }
-        if let Some(sensors) = pack.sensors {
-            if !self.bind_sensors(id, sensors) {
-                return false;
-            }
+        if let Some(sensors) = pack.sensors
+            && !self.bind_sensors(id, sensors)
+        {
+            return false;
         }
-        if let Some(loco) = pack.loco {
-            if !self.bind_loco(id, loco) {
-                return false;
-            }
+        if let Some(loco) = pack.loco
+            && !self.bind_loco(id, loco)
+        {
+            return false;
         }
-        if let Some(effects) = pack.warhead_primary {
-            if !self.configure_warhead(id, 0, effects) {
-                return false;
-            }
+        if let Some(effects) = pack.warhead_primary
+            && !self.configure_warhead(id, 0, effects)
+        {
+            return false;
         }
-        if let Some(effects) = pack.warhead_secondary {
-            if !self.configure_warhead(id, 1, effects) {
-                return false;
-            }
+        if let Some(effects) = pack.warhead_secondary
+            && !self.configure_warhead(id, 1, effects)
+        {
+            return false;
         }
-        if let Some((primary, secondary)) = pack.ballistics {
-            if !self.configure_ballistics(id, primary, secondary) {
-                return false;
-            }
+        if let Some((primary, secondary)) = pack.ballistics
+            && !self.configure_ballistics(id, primary, secondary)
+        {
+            return false;
         }
-        if let Some((cap, limit, size)) = pack.lift {
-            if !self.configure_lift(id, cap, limit, size) {
-                return false;
-            }
+        if let Some((cap, limit, size)) = pack.lift
+            && !self.configure_lift(id, cap, limit, size)
+        {
+            return false;
         }
         if pack.guard_range.is_some() || pack.no_passive.is_some() {
             let range = pack
@@ -219,18 +219,18 @@ impl Battle {
                 return false;
             }
         }
-        if let Some(bonus) = pack.air_range_bonus_256 {
-            if !self.configure_air_range_bonus(id, bonus) {
-                return false;
-            }
+        if let Some(bonus) = pack.air_range_bonus_256
+            && !self.configure_air_range_bonus(id, bonus)
+        {
+            return false;
         }
-        if let Some(slots) = pack.wing_slots {
-            if let Some(i) = self.index_of(id) {
-                self.agents[i].wing_slots = slots;
-            }
+        if let Some(slots) = pack.wing_slots
+            && let Some(i) = self.index_of(id)
+        {
+            self.agents[i].wing_slots = slots;
         }
-        if let Some(status) = pack.status {
-            if !self.configure_status(
+        if let Some(status) = pack.status
+            && !self.configure_status(
                 id,
                 status.size,
                 status.parasiteable,
@@ -240,19 +240,19 @@ impl Battle {
                 status.organic,
                 status.immune_psionics,
                 status.immune_poison,
-            ) {
-                return false;
-            }
+            )
+        {
+            return false;
         }
-        if let Some(enabled) = pack.open_topped {
-            if !self.configure_open_topped(id, enabled) {
-                return false;
-            }
+        if let Some(enabled) = pack.open_topped
+            && !self.configure_open_topped(id, enabled)
+        {
+            return false;
         }
-        if let Some((ifv_mode, open_weapon, fire_primary, fire_secondary)) = pack.rider {
-            if !self.configure_rider(id, ifv_mode, open_weapon, fire_primary, fire_secondary) {
-                return false;
-            }
+        if let Some((ifv_mode, open_weapon, fire_primary, fire_secondary)) = pack.rider
+            && !self.configure_rider(id, ifv_mode, open_weapon, fire_primary, fire_secondary)
+        {
+            return false;
         }
         true
     }
@@ -303,11 +303,11 @@ impl Battle {
         // Clear deck flag while the unit is still indexed (path tables + Motion).
         let _ = self.set_loco_bridge(id, false);
         // Death path: release sub-cell so stayers are not left blocked by a ghost.
-        if let Some(ui) = self.index_of(id) {
-            if self.units[ui].kind == KIND_INFANTRY {
-                let (x, y) = (self.units[ui].x, self.units[ui].y);
-                self.infantry_release_at(id, x, y);
-            }
+        if let Some(ui) = self.index_of(id)
+            && self.units[ui].kind == KIND_INFANTRY
+        {
+            let (x, y) = (self.units[ui].x, self.units[ui].y);
+            self.infantry_release_at(id, x, y);
         }
         self.retire_launcher(id);
         self.status_forget(id);

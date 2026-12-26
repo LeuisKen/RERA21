@@ -297,11 +297,12 @@ impl Battle {
         if self.deploys_to_land(i) {
             self.agents[i].ground_guard = None;
         }
-        if self.deploys_to_land(i) && self.agents[i].motion.air_height > 0 {
-            if let Some(stance) = self.agents[i].stance.as_mut() {
-                stance.landing = !stance.landing;
-                return true;
-            }
+        if self.deploys_to_land(i)
+            && self.agents[i].motion.air_height > 0
+            && let Some(stance) = self.agents[i].stance.as_mut()
+        {
+            stance.landing = !stance.landing;
+            return true;
         }
         // Fire cooldown is intentionally preserved across the swap.
         self.swap_stance_at(i);

@@ -961,12 +961,11 @@ impl Battle {
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
         // Prefer an in-range quarry via the spatial index before a full nearest scan.
-        if let Some(target) = self.nearest_living_in_weapon_range(ui, foe) {
-            if let Some(ti) = self.index_of(target) {
-                if self.can_engage_target(ui, ti) {
-                    return Some(target);
-                }
-            }
+        if let Some(target) = self.nearest_living_in_weapon_range(ui, foe)
+            && let Some(ti) = self.index_of(target)
+            && self.can_engage_target(ui, ti)
+        {
+            return Some(target);
         }
         let target = self.nearest_living(ui, foe, ux, uy)?;
         let ti = self.index_of(target)?;

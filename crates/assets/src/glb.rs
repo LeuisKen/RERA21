@@ -176,16 +176,16 @@ impl Mesh {
         if index_count % 3 != 0 {
             return Err(Invalid("triangle count"));
         }
-        if let Some(colors) = p.get(&Semantic::Colors(0)) {
-            if colors.count() != count
+        let unusable = |colors: gltf::Accessor<'_>| {
+            colors.count() != count
                 || !matches!(colors.dimensions(), Dimensions::Vec3 | Dimensions::Vec4)
                 || !matches!(
                     (colors.data_type(), colors.normalized()),
                     (DataType::F32, false) | (DataType::U8 | DataType::U16, true)
                 )
-            {
-                return Err(Invalid("color format"));
-            }
+        };
+        if p.get(&Semantic::Colors(0)).is_some_and(unusable) {
+            return Err(Invalid("color format"));
         }
         let base = self.positions.len();
         let first = self.indices.len();

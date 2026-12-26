@@ -120,17 +120,17 @@ impl Battle {
                 x: post.0,
                 y: post.1,
             };
-        } else if let Order::Guard { target } = agent.order {
-            if !self.index_of(target).is_some_and(|ti| {
+        } else if let Order::Guard { target } = agent.order
+            && !self.index_of(target).is_some_and(|ti| {
                 self.units[ti].hp > 0
                     && (self.combat_may_target(i, ti) || self.answers_fire(i, ti))
                     && self.tracked_target_visible(i, ti)
                     && self.can_engage_target(i, ti)
-            }) {
-                self.agents[i].order = Order::Idle;
-                self.agents[i].firing_goal = None;
-                self.agents[i].scan.lost(self.tick, &mut self.scenario_rng);
-            }
+            })
+        {
+            self.agents[i].order = Order::Idle;
+            self.agents[i].firing_goal = None;
+            self.agents[i].scan.lost(self.tick, &mut self.scenario_rng);
         }
         let a = &self.agents[i];
         if (a.order == Order::Idle || self.walking_to_post(i))

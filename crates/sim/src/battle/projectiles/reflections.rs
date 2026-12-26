@@ -101,11 +101,11 @@ impl Battle {
         } else {
             ImpactCollision::None
         };
-        if split.subject_to_walls {
-            if let Some((wx, wy)) = self.first_wall_on_path(x, y, tx, ty) {
-                (to, tx, ty) = (0, wx, wy);
-                collision = ImpactCollision::Wall;
-            }
+        if split.subject_to_walls
+            && let Some((wx, wy)) = self.first_wall_on_path(x, y, tx, ty)
+        {
+            (to, tx, ty) = (0, wx, wy);
+            collision = ImpactCollision::Wall;
         }
         let damage = optics.firepower.apply(split.weapon.damage);
         let from_air_height = self.air_height(parent.to_id);

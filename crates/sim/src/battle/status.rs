@@ -897,10 +897,10 @@ impl Battle {
         }
         let host = self.units[ti].id;
         let parasite = self.units[ai].id;
-        if let Some(profile) = profile_of(&self.control.status.profiles, host) {
-            if !profile.parasiteable {
-                return false;
-            }
+        if let Some(profile) = profile_of(&self.control.status.profiles, host)
+            && !profile.parasiteable
+        {
+            return false;
         }
         if self.status_invulnerable(host)
             || self.units[ai].in_parasite_limbo()
@@ -955,10 +955,10 @@ impl Battle {
         }
         let attacker = self.units[ai].id;
         let victim = self.units[ti].id;
-        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
-            if !p.warpable {
-                return false;
-            }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim)
+            && !p.warpable
+        {
+            return false;
         }
         if self.status_invulnerable(victim) && !self.is_warped(victim) {
             return false;
@@ -978,10 +978,9 @@ impl Battle {
             .iter()
             .find(|l| l.attacker == attacker)
             .map(|l| l.victim)
+            && old != victim
         {
-            if old != victim {
-                self.temporal_release_attacker(attacker);
-            }
+            self.temporal_release_attacker(attacker);
         }
         let max_hp = self.unit_max_hp(ti).max(1);
         let first = !self.is_warped(victim);
@@ -1053,10 +1052,10 @@ impl Battle {
         if self.agents[ti].mobility == MOBILITY_FLY {
             return false;
         }
-        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
-            if p.organic {
-                return false;
-            }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim)
+            && p.organic
+        {
+            return false;
         }
         if self.status_invulnerable(victim) || self.is_magnet_lifted(victim) {
             return false;
@@ -1312,10 +1311,10 @@ impl Battle {
         if self.units[ai].side == self.units[ti].side {
             return false;
         }
-        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
-            if !p.drainable {
-                return false;
-            }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim)
+            && !p.drainable
+        {
+            return false;
         }
         if self
             .control
@@ -1904,21 +1903,20 @@ impl Battle {
             }
             let dec_victim = (link.attacker == id).then_some(link.victim);
             self.control.status.temporal_links.remove(i);
-            if let Some(v) = dec_victim {
-                if let Ok(vi) = self
+            if let Some(v) = dec_victim
+                && let Ok(vi) = self
                     .control
                     .status
                     .temporal_victims
                     .binary_search_by_key(&v, |e| e.id)
-                {
-                    let left = self.control.status.temporal_victims[vi]
-                        .attackers
-                        .saturating_sub(1);
-                    if left == 0 {
-                        self.control.status.temporal_victims.remove(vi);
-                    } else {
-                        self.control.status.temporal_victims[vi].attackers = left;
-                    }
+            {
+                let left = self.control.status.temporal_victims[vi]
+                    .attackers
+                    .saturating_sub(1);
+                if left == 0 {
+                    self.control.status.temporal_victims.remove(vi);
+                } else {
+                    self.control.status.temporal_victims[vi].attackers = left;
                 }
             }
         }
@@ -1944,21 +1942,20 @@ impl Battle {
             .status
             .temporal_links
             .retain(|l| l.attacker != attacker);
-        if let Some(v) = victim {
-            if let Ok(i) = self
+        if let Some(v) = victim
+            && let Ok(i) = self
                 .control
                 .status
                 .temporal_victims
                 .binary_search_by_key(&v, |e| e.id)
-            {
-                let left = self.control.status.temporal_victims[i]
-                    .attackers
-                    .saturating_sub(1);
-                if left == 0 {
-                    self.control.status.temporal_victims.remove(i);
-                } else {
-                    self.control.status.temporal_victims[i].attackers = left;
-                }
+        {
+            let left = self.control.status.temporal_victims[i]
+                .attackers
+                .saturating_sub(1);
+            if left == 0 {
+                self.control.status.temporal_victims.remove(i);
+            } else {
+                self.control.status.temporal_victims[i].attackers = left;
             }
         }
     }

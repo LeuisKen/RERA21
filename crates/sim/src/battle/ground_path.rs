@@ -1265,16 +1265,15 @@ impl Battle {
             && !step_bridge
             && !mover.infantry
             && matches!(mover.mode, MOBILITY_LAND | MOBILITY_WATER)
+            && let Some(node) = second
         {
-            if let Some(node) = second {
-                let (exit, bridge) = if dual {
-                    unpack_deck(node)
-                } else {
-                    (node, false)
-                };
-                if !bridge {
-                    self.ground_lookahead(start_i, step_cell, exit);
-                }
+            let (exit, bridge) = if dual {
+                unpack_deck(node)
+            } else {
+                (node, false)
+            };
+            if !bridge {
+                self.ground_lookahead(start_i, step_cell, exit);
             }
         }
         Some(first)

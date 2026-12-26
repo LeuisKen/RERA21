@@ -1166,13 +1166,13 @@ impl Battle {
         };
         let mut flight_aim_x = aim_x;
         let mut flight_aim_y = aim_y;
-        if impact.subject_to_walls {
-            if let Some((wx, wy)) = self.first_wall_on_path(from_x, from_y, aim_x, aim_y) {
-                flight_aim_x = wx;
-                flight_aim_y = wy;
-                scattered = None;
-                collision = ImpactCollision::Wall;
-            }
+        if impact.subject_to_walls
+            && let Some((wx, wy)) = self.first_wall_on_path(from_x, from_y, aim_x, aim_y)
+        {
+            flight_aim_x = wx;
+            flight_aim_y = wy;
+            scattered = None;
+            collision = ImpactCollision::Wall;
         }
 
         let mut effect = effect;
@@ -1859,10 +1859,10 @@ impl Battle {
     /// Sample once while the attacker and the target are still indexed.
     fn fire_bearings(&self, ai: usize, cell: (i32, i32)) -> (u16, u16) {
         let agent = &self.agents[ai];
-        if agent.mobility == MOBILITY_FLY {
-            if let Some(yaw) = self.airfield.yaw(self.units[ai].id) {
-                return (yaw, yaw);
-            }
+        if agent.mobility == MOBILITY_FLY
+            && let Some(yaw) = self.airfield.yaw(self.units[ai].id)
+        {
+            return (yaw, yaw);
         }
         if let Some(turret) = agent.turret {
             let hull = agent.body.map_or(turret.body_yaw32, |body| body.yaw32);
@@ -2075,24 +2075,18 @@ impl Battle {
         // Consuming warheads skip HP splash and terrain (baseline detonateNormally=false).
         let mut detonate_normally = true;
         let mut delay_kill_primary = false;
-        if flight.collision != ImpactCollision::Wall {
-            if let Some((primary_id, _)) =
+        if flight.collision != ImpactCollision::Wall
+            && let Some((primary_id, _)) =
                 self.direct_victim(&flight, impact_x, impact_y, homing_alive)
-            {
-                if let (Some(ai), Some(ti)) =
-                    (self.index_of(flight.from_id), self.index_of(primary_id))
-                {
-                    if self.units[ai].hp > 0 && self.units[ti].hp > 0 {
-                        if effects.any() {
-                            let hit =
-                                self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
-                            detonate_normally = hit.detonate_normally;
-                            delay_kill_primary = effects.causes_delay_kill
-                                && self.units[ti].kind == super::KIND_BASE;
-                        }
-                    }
-                }
-            }
+            && let (Some(ai), Some(ti)) = (self.index_of(flight.from_id), self.index_of(primary_id))
+            && self.units[ai].hp > 0
+            && self.units[ti].hp > 0
+            && effects.any()
+        {
+            let hit = self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
+            detonate_normally = hit.detonate_normally;
+            delay_kill_primary =
+                effects.causes_delay_kill && self.units[ti].kind == super::KIND_BASE;
         }
 
         if !detonate_normally {
@@ -2517,10 +2511,11 @@ impl Battle {
         }
         match flight.style {
             2 => {
-                if let Some(ti) = self.index_of(flight.to_id) {
-                    if self.units[ti].hp > 0 && !self.units[ti].in_parasite_limbo() {
-                        return (self.units[ti].x, self.units[ti].y, true);
-                    }
+                if let Some(ti) = self.index_of(flight.to_id)
+                    && self.units[ti].hp > 0
+                    && !self.units[ti].in_parasite_limbo()
+                {
+                    return (self.units[ti].x, self.units[ti].y, true);
                 }
                 (flight.aim_x, flight.aim_y, false)
             }
@@ -2901,10 +2896,11 @@ impl Battle {
         while i <= steps_i {
             let x = fx + ((tx - fx).saturating_mul(i)) / steps_i;
             let y = fy + ((ty - fy).saturating_mul(i)) / steps_i;
-            if let Some(cell) = grid.get(x, y) {
-                if cell.wall && cell.wall_hp > 0 {
-                    return Some((x, y));
-                }
+            if let Some(cell) = grid.get(x, y)
+                && cell.wall
+                && cell.wall_hp > 0
+            {
+                return Some((x, y));
             }
             i = i.saturating_add(1);
         }

@@ -759,17 +759,18 @@ impl Battle {
         self.refresh_radar_for_side(side);
         self.detection.scratch.clear();
         for row in &self.detection.sensors {
-            if let Some(ui) = self.index_of(row.id) {
-                if self.units[ui].side == side && row.needs_power {
-                    self.detection.scratch.push(row.id);
-                }
+            if let Some(ui) = self.index_of(row.id)
+                && self.units[ui].side == side
+                && row.needs_power
+            {
+                self.detection.scratch.push(row.id);
             }
         }
         for row in &self.detection.gaps {
-            if let Some(ui) = self.index_of(row.id) {
-                if self.units[ui].side == side {
-                    self.detection.scratch.push(row.id);
-                }
+            if let Some(ui) = self.index_of(row.id)
+                && self.units[ui].side == side
+            {
+                self.detection.scratch.push(row.id);
             }
         }
         // Reset gap clocks without cloning scratch (gap ids are unique from sensors).
@@ -1276,10 +1277,8 @@ impl Battle {
         for side in 0..=HOUSE_SIDE_MAX {
             let house = Detection::house(&self.detection.houses, side);
             let expired = house.blackout_until != 0 && tick >= house.blackout_until;
-            if expired {
-                if let Some(h) = Detection::house_mut(&mut self.detection.houses, side) {
-                    h.blackout_until = 0;
-                }
+            if expired && let Some(h) = Detection::house_mut(&mut self.detection.houses, side) {
+                h.blackout_until = 0;
             }
             let provider = providers[usize::from(side)];
             if expired || house.radar_on || provider {

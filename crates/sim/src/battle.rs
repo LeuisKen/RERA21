@@ -2080,14 +2080,13 @@ impl Battle {
         }
         self.order_ids.clear();
         for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i)
-                    && self.accepts_move_destination(i)
-                    && !self.chrono_frozen(i)
-                    && !self.deployment_blocks_move(i)
-                {
-                    self.order_ids.push(id);
-                }
+            if let Some(i) = self.index_of(id)
+                && self.player_controls_at(i)
+                && self.accepts_move_destination(i)
+                && !self.chrono_frozen(i)
+                && !self.deployment_blocks_move(i)
+            {
+                self.order_ids.push(id);
             }
         }
         self.order_ids.sort_unstable();
@@ -2148,13 +2147,12 @@ impl Battle {
             return;
         }
         for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                if self.player_controls_at(i)
-                    && self.agents[i].motion.bridge_fall == 0
-                    && self.hostile_contact(i, ti)
-                {
-                    self.order_ids.push(id);
-                }
+            if let Some(i) = self.index_of(id)
+                && self.player_controls_at(i)
+                && self.agents[i].motion.bridge_fall == 0
+                && self.hostile_contact(i, ti)
+            {
+                self.order_ids.push(id);
             }
         }
         self.order_ids.sort_unstable();
@@ -2742,12 +2740,11 @@ impl Battle {
                 if self.schedule_building_visit(ei) {
                     continue;
                 }
-                if let Some(target) = self.passive_target(ei) {
-                    if let Some(ti) = self.index_of(target) {
-                        if self.can_engage_target(ei, ti) {
-                            self.agents[ei].order = Order::Attack { target };
-                        }
-                    }
+                if let Some(target) = self.passive_target(ei)
+                    && let Some(ti) = self.index_of(target)
+                    && self.can_engage_target(ei, ti)
+                {
+                    self.agents[ei].order = Order::Attack { target };
                 }
             }
             return;
@@ -3480,22 +3477,21 @@ impl Battle {
                 && self.ivan_in_range(ui, ti)
                 && self.turret_may_fire(ui, ti)
                 && self.body_may_fire(ui, ti)
+                && let Some((slot, weapon)) = self.select_engage_weapon(ui, ti)
             {
-                if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
-                    let rof = weapon.rof;
-                    if self.units[ui].kind == KIND_INFANTRY {
-                        let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
-                        if !self.infantry_release_ready(ui, target, previous_action, delay) {
-                            return;
-                        }
+                let rof = weapon.rof;
+                if self.units[ui].kind == KIND_INFANTRY {
+                    let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
+                    if !self.infantry_release_ready(ui, target, previous_action, delay) {
+                        return;
                     }
-                    self.warhead_hit(ui, ti, 0, slot, None);
-                    if self.agents[ui].special.engineer {
-                        self.release_weapon_contact(ui);
-                        self.clear_maneuver(ui);
-                    }
-                    self.agents[ui].cooldown = rof;
                 }
+                self.warhead_hit(ui, ti, 0, slot, None);
+                if self.agents[ui].special.engineer {
+                    self.release_weapon_contact(ui);
+                    self.clear_maneuver(ui);
+                }
+                self.agents[ui].cooldown = rof;
             }
             return;
         }
@@ -3854,13 +3850,11 @@ impl Battle {
                         }))
             });
             if let Some(cell) = cell {
-                if !air {
-                    if let Some(i) = self.cell_index(cell.0, cell.1) {
-                        if upper {
-                            upper_claims.insert(i);
-                        } else {
-                            self.bfs_seen[i] = stamp;
-                        }
+                if !air && let Some(i) = self.cell_index(cell.0, cell.1) {
+                    if upper {
+                        upper_claims.insert(i);
+                    } else {
+                        self.bfs_seen[i] = stamp;
                     }
                 }
                 self.dests[n] = cell;
@@ -3968,15 +3962,16 @@ impl Battle {
             return self.ground_step((sx, sy), goal, self_id);
         }
         let manh = (goal.0 - sx).abs() + (goal.1 - sy).abs();
-        if manh >= 8 {
-            if let Some(step) = self.monotone_step((sx, sy), goal, self_id) {
-                return Some(step);
-            }
+        if manh >= 8
+            && let Some(step) = self.monotone_step((sx, sy), goal, self_id)
+        {
+            return Some(step);
         }
-        if manh >= 80 && self.cell_count() >= 65536 {
-            if let Some(result) = self.field_step((sx, sy), goal, self_id) {
-                return result;
-            }
+        if manh >= 80
+            && self.cell_count() >= 65536
+            && let Some(result) = self.field_step((sx, sy), goal, self_id)
+        {
+            return result;
         }
         let start = self.cell_index(sx, sy)?;
         let goal_i = self.cell_index(goal.0, goal.1)?;
@@ -4992,10 +4987,10 @@ impl Battle {
                 while dx < fp.w {
                     let cx = u.x.saturating_add(dx);
                     let cy = u.y.saturating_add(dy);
-                    if let Some(c) = self.cell_index(cx, cy) {
-                        if self.layer_mark(c, MOBILITY_LAND) == old_mark {
-                            self.set_layer_mark(c, MOBILITY_LAND, new_mark);
-                        }
+                    if let Some(c) = self.cell_index(cx, cy)
+                        && self.layer_mark(c, MOBILITY_LAND) == old_mark
+                    {
+                        self.set_layer_mark(c, MOBILITY_LAND, new_mark);
                     }
                     dx = dx.saturating_add(1);
                 }

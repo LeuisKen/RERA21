@@ -255,10 +255,11 @@ impl Battle {
                 continue;
             }
             if let Order::Attack { target } = self.agents[ui].order {
-                if let Some(ti) = self.index_of(target) {
-                    if self.units[ti].hp > 0 && self.can_engage_target(ui, ti) {
-                        continue;
-                    }
+                if let Some(ti) = self.index_of(target)
+                    && self.units[ti].hp > 0
+                    && self.can_engage_target(ui, ti)
+                {
+                    continue;
                 }
                 self.agents[ui].order = Order::Idle;
             }
