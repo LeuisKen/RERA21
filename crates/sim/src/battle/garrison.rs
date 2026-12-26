@@ -3412,14 +3412,12 @@ mod tests {
             if b.stride_ticks(2) > 0 {
                 saw_stride = true;
             }
-            if let Some(ui) = b.index_of(2) {
-                if b.on_shelter_footprint(ui, bi) {
-                    if let Some(c) = b.cell_index(b.units[ui].x, b.units[ui].y) {
-                        if b.occ_covered.get(&c).copied() == Some(shelter_mark) {
-                            saw_soft = true;
-                        }
-                    }
-                }
+            if let Some(ui) = b.index_of(2)
+                && b.on_shelter_footprint(ui, bi)
+                && let Some(c) = b.cell_index(b.units[ui].x, b.units[ui].y)
+                && b.occ_covered.get(&c).copied() == Some(shelter_mark)
+            {
+                saw_soft = true;
             }
             if b.is_carried(2) {
                 embarked = true;

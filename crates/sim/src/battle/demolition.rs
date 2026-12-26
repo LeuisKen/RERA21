@@ -563,7 +563,7 @@ mod tests {
         let infantry = UnitAbilityBind {
             cost: 100,
             trainable: true,
-            veteran_bits: super::super::AbilityBits::C4,
+            veteran_bits: super::super::ability_bits::C4,
             ..Default::default()
         };
         assert!(b.configure_abilities(1, infantry));

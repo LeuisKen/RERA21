@@ -804,7 +804,7 @@ fn yaw32_arc_abs(from: u16, to: u16) -> u16 {
     const CIRCLE: u16 = 11_520;
     let a = from % CIRCLE;
     let b = to % CIRCLE;
-    let raw = if a >= b { a - b } else { b - a };
+    let raw = a.abs_diff(b);
     raw.min(CIRCLE.saturating_sub(raw))
 }
 

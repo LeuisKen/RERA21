@@ -224,13 +224,13 @@ mod tests {
 
     #[test]
     fn underwater_type_keeps_its_class_but_only_fades_with_live_cloak_ability() {
-        use crate::battle::AbilityBits;
+        use crate::battle::ability_bits;
         let mut b = guard(SIDE_ENEMY, (4, 9));
         let inactive = UnitAbilityBind {
             needs_submerge: true,
             trainable: true,
             cost: 100,
-            veteran_bits: AbilityBits::CLOAK,
+            veteran_bits: ability_bits::CLOAK,
             ..Default::default()
         };
         assert!(b.configure_abilities(1, inactive));

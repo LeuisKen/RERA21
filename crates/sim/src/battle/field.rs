@@ -422,7 +422,7 @@ impl Battle {
         let step = self.field.globals.ambient_change_step_1000.max(1);
         if self.field.ambient_wait.is_none() {
             // 60 * BASE_TICKS * rate_1000 / 1000
-            let wait = (60u32 * u32::from(TICKS_PER_SECOND) * u32::from(rate)) / 1000;
+            let wait = (60 * TICKS_PER_SECOND * u32::from(rate)) / 1000;
             self.field.ambient_wait = Some(wait.min(u32::from(u16::MAX)) as u16);
         }
         if let Some(w) = self.field.ambient_wait
@@ -1600,12 +1600,9 @@ mod tests {
         b.reseed_infantry_subs();
         b.infantry_release_at(1, 0, 0);
         let slots = b.occ_subs.sub_slots(0, 0).unwrap();
+        assert!(slots.slots().contains(&2), "stayer must keep its sub-cell");
         assert!(
-            slots.slots().iter().any(|&id| id == 2),
-            "stayer must keep its sub-cell"
-        );
-        assert!(
-            !slots.slots().iter().any(|&id| id == 1),
+            !slots.slots().contains(&1),
             "leaver must not leave a ghost claim"
         );
     }

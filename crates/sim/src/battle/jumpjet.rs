@@ -1937,7 +1937,7 @@ mod tests {
             b.tick();
             let z = b.air_height(1);
             peak = peak.max(z);
-            if z > h && h >= 500 && h < 10 * super::super::LEVEL_HEIGHT + 250 {
+            if z > h && (500..10 * super::super::LEVEL_HEIGHT + 250).contains(&h) {
                 assert_eq!(position(&b), p);
                 held += 1;
             }

@@ -95,11 +95,11 @@ mod turret;
 mod air_tests;
 
 pub use abilities::{
-    AbilityBits, AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
+    AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
     DisguiseKind, DisguiseState, HealthBand, LaserProfile, LaserSplit, LaserTrace, MutationJob,
     OverpowerState, PowerCenter, PoweredUnitState, PrismSupport, Q16, RepairGlobals, RepairStatus,
     SurvivorPlan, ThreatGlobals, UnitAbilityBind, VeteranLevel, VeteranRate, VeteranRules,
-    VeteranState,
+    VeteranState, ability_bits,
 };
 pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
@@ -6140,9 +6140,9 @@ mod tests {
         );
         b.set_campaign(true);
         b.script_move(SIDE_PLAYER, &[2, 1, 2, 3], 5, 2);
-        for i in 0..2 {
-            assert!(matches!(b.agents[i].order, Order::Move { x: 5, y: 2 }));
-            assert!(b.agents[i].path_outside);
+        for agent in &b.agents[..2] {
+            assert!(matches!(agent.order, Order::Move { x: 5, y: 2 }));
+            assert!(agent.path_outside);
         }
         assert!(b.order_idle(3));
         b.move_to(&[1, 2], 5, 2);
@@ -8077,7 +8077,7 @@ mod tests {
         b.occ_clear_unit_cells(owner_ui);
         let slots = b.occ_subs.sub_slots(0, 0).unwrap();
         assert!(
-            !slots.slots().iter().any(|&id| id == owner_id),
+            !slots.slots().contains(&owner_id),
             "dead unit must release sub-cell"
         );
         assert_eq!(slots.occupied_count(), 2, "both stayers remain");

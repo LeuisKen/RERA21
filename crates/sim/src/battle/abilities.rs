@@ -7,7 +7,7 @@
 //! In `crates/sim/src/battle.rs`:
 //! - `mod abilities;`
 //! - `pub use abilities::{
-//!       AbilityBits, AbilityGlobals, AbilityPulse, CloakState, CrewTables,
+//!       ability_bits, AbilityGlobals, AbilityPulse, CloakState, CrewTables,
 //!       DelayedSpawn, DetectProfile, DisguiseKind, DisguiseState, HealthBand,
 //!       MutationJob, OverpowerState, PowerCenter, PoweredUnitState, RepairGlobals,
 //!       RepairStatus, SurvivorPlan, UnitAbilityBind, VeteranLevel, VeteranRules,
@@ -70,7 +70,7 @@ pub use veterancy::{
 };
 
 /// VeteranAbility bit positions (aligned with match `rules::veteran_bit`).
-pub mod AbilityBits {
+pub mod ability_bits {
     pub const FASTER: u16 = 1 << 0;
     pub const STRONGER: u16 = 1 << 1;
     pub const FIREPOWER: u16 = 1 << 2;
@@ -346,9 +346,9 @@ impl UnitAbility {
     pub(super) fn effective_rate(&self, bit: u16, rules: &VeteranRules) -> VeteranRate {
         let rank = self.veteran.multiplier(bit, rules);
         let factor = match bit {
-            AbilityBits::FASTER => self.crate_bonus.speed_1000,
-            AbilityBits::FIREPOWER => self.crate_bonus.firepower_1000,
-            AbilityBits::STRONGER => self.crate_bonus.armor_1000,
+            ability_bits::FASTER => self.crate_bonus.speed_1000,
+            ability_bits::FIREPOWER => self.crate_bonus.firepower_1000,
+            ability_bits::STRONGER => self.crate_bonus.armor_1000,
             _ => return rank,
         };
         if factor == 1000 {
@@ -582,7 +582,7 @@ impl Battle {
         // Rebuild base flags first. One grant path adds rank effects for newly
         // promoted, restored, and rebound actors, including inherited abilities.
         row.self_heal.enabled = bind.self_healing;
-        let cloakable = bind.cloakable || row.veteran.has_ability(AbilityBits::CLOAK);
+        let cloakable = bind.cloakable || row.veteran.has_ability(ability_bits::CLOAK);
         row.cloak
             .bind(cloakable, g.cloak_delay_ticks, bind.needs_submerge);
         if bind.needs_submerge && !cloakable && self.agents[ui].naval.dive_enabled() {
@@ -960,27 +960,27 @@ impl Battle {
 
     /// Q16 combat multiplier from FIREPOWER veteran ability (1.0 = [`Q16`]).
     pub fn veteran_damage_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::FIREPOWER).q16()
+        self.veteran_mult(id, ability_bits::FIREPOWER).q16()
     }
 
     /// Q16 armor multiplier from STRONGER.
     pub fn veteran_armor_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::STRONGER).q16()
+        self.veteran_mult(id, ability_bits::STRONGER).q16()
     }
 
     /// Q16 speed multiplier from FASTER.
     pub fn veteran_speed_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::FASTER).q16()
+        self.veteran_mult(id, ability_bits::FASTER).q16()
     }
 
     /// Q16 ROF multiplier from ROF (lower is faster fire in baseline).
     pub fn veteran_rof_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::ROF).q16()
+        self.veteran_mult(id, ability_bits::ROF).q16()
     }
 
     /// Q16 sight multiplier from SIGHT.
     pub fn veteran_sight_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::SIGHT).q16()
+        self.veteran_mult(id, ability_bits::SIGHT).q16()
     }
 
     fn veteran_mult(&self, id: u32, bit: u16) -> VeteranRate {
@@ -993,21 +993,21 @@ impl Battle {
     #[inline]
     pub(super) fn veteran_speed_at(&self, ui: usize) -> VeteranRate {
         self.abilities.rows.get(ui).map_or(VeteranRate::ONE, |row| {
-            row.effective_rate(AbilityBits::FASTER, &self.abilities.globals.veteran)
+            row.effective_rate(ability_bits::FASTER, &self.abilities.globals.veteran)
         })
     }
 
     #[inline]
     pub(super) fn veteran_damage_at(&self, ui: usize) -> VeteranRate {
         self.abilities.rows.get(ui).map_or(VeteranRate::ONE, |row| {
-            row.effective_rate(AbilityBits::FIREPOWER, &self.abilities.globals.veteran)
+            row.effective_rate(ability_bits::FIREPOWER, &self.abilities.globals.veteran)
         })
     }
 
     #[inline]
     pub(super) fn veteran_armor_at(&self, ui: usize) -> VeteranRate {
         self.abilities.rows.get(ui).map_or(VeteranRate::ONE, |row| {
-            row.effective_rate(AbilityBits::STRONGER, &self.abilities.globals.veteran)
+            row.effective_rate(ability_bits::STRONGER, &self.abilities.globals.veteran)
         })
     }
 
@@ -1076,12 +1076,12 @@ impl Battle {
         if self.abilities.globals.veteran.sight == VeteranRate::ONE {
             return base;
         }
-        self.veteran_mult(id, AbilityBits::SIGHT).apply_u16(base)
+        self.veteran_mult(id, ability_bits::SIGHT).apply_u16(base)
     }
 
     /// Effective weapon ROF delay after veteran ROF and berserk (/2).
     pub fn effective_rof_delay(&self, id: u32, base: u16) -> u16 {
-        let delay = self.veteran_mult(id, AbilityBits::ROF).apply_u16(base);
+        let delay = self.veteran_mult(id, ability_bits::ROF).apply_u16(base);
         self.status_weapon_delay(id, delay)
     }
 
@@ -1681,34 +1681,34 @@ impl Battle {
         if fresh == 0 {
             return;
         }
-        if fresh & AbilityBits::SELF_HEAL != 0 {
+        if fresh & ability_bits::SELF_HEAL != 0 {
             row.self_heal.enabled = true;
         }
-        if fresh & AbilityBits::CLOAK != 0 && !row.cloak.enabled {
+        if fresh & ability_bits::CLOAK != 0 && !row.cloak.enabled {
             let delay = globals.cloak_delay_ticks;
             let sub = row.cloak.needs_submerge;
             row.cloak.bind(true, delay, sub);
         }
-        if fresh & AbilityBits::EXPLODES != 0 {
+        if fresh & ability_bits::EXPLODES != 0 {
             row.explodes = true;
         }
-        if fresh & AbilityBits::RADAR_INVISIBLE != 0 {
+        if fresh & ability_bits::RADAR_INVISIBLE != 0 {
             row.radar_invisible = true;
             row.detect.radar_invisible = true;
         }
-        if fresh & AbilityBits::SENSORS != 0 {
+        if fresh & ability_bits::SENSORS != 0 {
             row.detect.sensors = true;
         }
-        if fresh & AbilityBits::FEARLESS != 0 {
+        if fresh & ability_bits::FEARLESS != 0 {
             row.fearless = true;
         }
-        if fresh & AbilityBits::C4 != 0 {
+        if fresh & ability_bits::C4 != 0 {
             row.c4 = true;
         }
-        if fresh & AbilityBits::GUARD_AREA != 0 {
+        if fresh & ability_bits::GUARD_AREA != 0 {
             row.guard_area = true;
         }
-        if fresh & AbilityBits::CRUSHER != 0 {
+        if fresh & ability_bits::CRUSHER != 0 {
             row.crusher = true;
         }
         mark_granted(&mut row.veteran, fresh);
@@ -2412,8 +2412,8 @@ mod tests {
             cost: 100,
             trainable: true,
             organic: true,
-            veteran_bits: AbilityBits::C4 | AbilityBits::SENSORS | AbilityBits::SELF_HEAL,
-            elite_bits: AbilityBits::RADAR_INVISIBLE | AbilityBits::CRUSHER,
+            veteran_bits: ability_bits::C4 | ability_bits::SENSORS | ability_bits::SELF_HEAL,
+            elite_bits: ability_bits::RADAR_INVISIBLE | ability_bits::CRUSHER,
             ..Default::default()
         };
         assert!(b.configure_abilities(1, bind));
@@ -2424,7 +2424,8 @@ mod tests {
             if !expected {
                 bind.veteran_bits = 0;
             } else {
-                bind.veteran_bits = AbilityBits::C4 | AbilityBits::SENSORS | AbilityBits::SELF_HEAL;
+                bind.veteran_bits =
+                    ability_bits::C4 | ability_bits::SENSORS | ability_bits::SELF_HEAL;
             }
             assert!(b.configure_abilities(1, bind));
             let row = &b.abilities.rows[0];
@@ -2518,7 +2519,7 @@ mod tests {
                 UnitAbilityBind {
                     self_healing: id <= 2 || id == 5,
                     trainable: true,
-                    veteran_bits: AbilityBits::SELF_HEAL,
+                    veteran_bits: ability_bits::SELF_HEAL,
                     ..UnitAbilityBind::default()
                 }
             ));
@@ -2574,7 +2575,7 @@ mod tests {
             UnitAbilityBind {
                 trainable: true,
                 cost: 100,
-                veteran_bits: AbilityBits::SIGHT,
+                veteran_bits: ability_bits::SIGHT,
                 ..UnitAbilityBind::default()
             }
         ));

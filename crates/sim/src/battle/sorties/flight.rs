@@ -416,7 +416,7 @@ mod tests {
         b.cull_dead();
         b.refresh_winner();
         assert_eq!(b.winner(), Some(SIDE_PLAYER));
-        let before = b.units().iter().find(|x| x.id == 2).unwrap().clone();
+        let before = *b.units().iter().find(|x| x.id == 2).unwrap();
         let prior = b.agents[b.index_of(2).unwrap()].order;
         assert!(!b.bind_sortie(2, 1), "ended: no re-bind");
         assert!(!b.sortie_land(2, 3, 0), "ended: no land order");

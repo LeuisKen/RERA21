@@ -475,7 +475,7 @@ mod tests {
     fn share_words_are_contiguous_not_bool_grid() {
         let share = VisionShare::new();
         assert_eq!(share.words.len(), SHARE_WORDS);
-        assert!(SHARE_WORDS * 64 >= SHARE_BITS);
+        const { assert!(SHARE_WORDS * 64 >= SHARE_BITS) };
         // Empty board: no bit set.
         assert!(!share.shares(0, 1));
     }

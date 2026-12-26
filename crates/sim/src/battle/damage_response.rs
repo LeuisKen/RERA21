@@ -3,7 +3,7 @@
 //! The unit's next mission visit may change its goal without snapping that stride.
 
 use super::{
-    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::AbilityBits,
+    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::ability_bits,
     engineers::Errand, infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
@@ -100,8 +100,8 @@ impl Battle {
         }
         let trained = self.abilities.rows.get(i).is_some_and(|row| {
             let rank = row.veteran;
-            rank.has_ability(AbilityBits::SCATTER)
-                || (rank.is_elite() && rank.veteran_bits & AbilityBits::SCATTER != 0)
+            rank.has_ability(ability_bits::SCATTER)
+                || (rank.is_elite() && rank.veteran_bits & ability_bits::SCATTER != 0)
         });
         if !rules.player_scatter && !trained && !self.computer_controlled(i) {
             return;
@@ -592,7 +592,7 @@ mod tests {
                 1,
                 UnitAbilityBind {
                     no_retaliation: true,
-                    veteran_bits: AbilityBits::SCATTER,
+                    veteran_bits: ability_bits::SCATTER,
                     initial_level: if promoted {
                         VeteranLevel::Veteran
                     } else {

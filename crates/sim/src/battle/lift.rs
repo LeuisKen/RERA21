@@ -766,11 +766,13 @@ mod tests {
         ]);
         assert!(b.configure_lift(1, 0, 1, 1));
         assert!(b.configure_lift(3, 4, 1, 1));
-        let mut bind = UnitAbilityBind::default();
-        bind.purchase = 777;
-        bind.cost = 777;
-        bind.self_healing = true;
-        bind.initial_level = VeteranLevel::Veteran;
+        let bind = UnitAbilityBind {
+            purchase: 777,
+            cost: 777,
+            self_healing: true,
+            initial_level: VeteranLevel::Veteran,
+            ..Default::default()
+        };
         assert!(b.configure_abilities(1, bind));
         let before = b.veteran_level(1);
         let ids = [1, 3];

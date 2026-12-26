@@ -520,7 +520,7 @@ impl Battle {
             }
             if u.kind == KIND_BASE {
                 let (w, h) = self.structure_size(u.id).unwrap_or((1, 1));
-                if u.x + w <= x - 1 || u.y + h <= y - 1 {
+                if u.x + w < x || u.y + h < y {
                     continue;
                 }
             } else if u.x < x - 1
@@ -853,8 +853,10 @@ mod tests {
             secondary: None,
         };
         assert!(b.configure(7, spec));
-        let mut animal = UnitAbilityBind::default();
-        animal.not_human = true;
+        let animal = UnitAbilityBind {
+            not_human: true,
+            ..Default::default()
+        };
         assert!(b.configure_abilities(4, animal));
         b.set_mutation_animation(13, 3);
         b.set_ion_ticks(5);
@@ -1311,8 +1313,10 @@ mod tests {
             globals.crew.allied_divisor = 100;
             globals.crew.allied_crew = 7;
             b.set_ability_globals(globals);
-            let mut bind = crate::battle::UnitAbilityBind::default();
-            bind.crewed = crewed;
+            let bind = crate::battle::UnitAbilityBind {
+                crewed,
+                ..Default::default()
+            };
             assert!(b.configure_abilities(1, bind));
             b.set_crew_types([(7, 125, MOBILITY_LAND)]);
             b.set_crew_quotes(SIDE_PLAYER, 0, [(0, 250, false)]);
@@ -1571,8 +1575,10 @@ mod tests {
             hp: 100,
             kind: KIND_INFANTRY,
         }]);
-        let mut naval = crate::battle::NavalProfile::default();
-        naval.organic = true;
+        let naval = crate::battle::NavalProfile {
+            organic: true,
+            ..Default::default()
+        };
         assert!(b.configure_naval(1, naval));
         assert!(b.power_organic(1));
         let _ = Special::default();

@@ -727,9 +727,11 @@ mod tests {
         let a = track.sample((-1, 0), 5);
         assert_eq!(a.offset, (123, 0));
         assert_eq!(a.contact, (124, 0));
-        let mut ramp = crate::map::terrain::Cell::default();
-        ramp.z = 2;
-        ramp.ramp = 3;
+        let ramp = crate::map::terrain::Cell {
+            z: 2,
+            ramp: 3,
+            ..Default::default()
+        };
         assert_eq!(ramp.surface_z(false, i32::from(a.contact.0), 0), 209);
         let b = track.sample((-1, 0), 7);
         assert_eq!(b.offset, (69, 0));

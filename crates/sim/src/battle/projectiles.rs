@@ -1009,7 +1009,7 @@ impl Battle {
             || self.veteran_damage_at(ai),
             |(r, _)| {
                 r.effective_rate(
-                    super::AbilityBits::FIREPOWER,
+                    super::ability_bits::FIREPOWER,
                     &self.abilities.globals.veteran,
                 )
             },
@@ -1638,7 +1638,7 @@ impl Battle {
             let (row, _) = self.transport.rider_combat(i);
             let delay = row
                 .veteran
-                .multiplier(super::AbilityBits::ROF, &self.abilities.globals.veteran)
+                .multiplier(super::ability_bits::ROF, &self.abilities.globals.veteran)
                 .apply_u16(base);
             self.status_weapon_delay(id, delay)
         } else {
@@ -2884,9 +2884,7 @@ impl Battle {
     /// First living wall cell on the inclusive line from `(fx,fy)` toward `(tx,ty)`.
     /// Skips the firer's own cell. Returns `None` when the path is clear.
     fn first_wall_on_path(&self, fx: i32, fy: i32, tx: i32, ty: i32) -> Option<(i32, i32)> {
-        let Some(grid) = self.terrain_grid() else {
-            return None;
-        };
+        let grid = self.terrain_grid()?;
         let steps = (tx - fx).unsigned_abs().max((ty - fy).unsigned_abs());
         if steps == 0 {
             return None;
@@ -7791,7 +7789,7 @@ mod tests {
             0,
             ImpactProfile {
                 rad_level: 50,
-                rad_radius_256: 1 * 256,
+                rad_radius_256: 256,
                 ..ImpactProfile::default()
             },
         ));

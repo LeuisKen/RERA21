@@ -216,15 +216,11 @@ impl OverpowerState {
         if !self.enabled || charger == 0 {
             return false;
         }
-        for i in 0..self.charger_len as usize {
-            if self.chargers[i] == charger {
-                return false;
-            }
-        }
-        if self.charger_len as usize >= self.chargers.len() {
+        let len = usize::from(self.charger_len);
+        if self.chargers[..len].contains(&charger) || len >= self.chargers.len() {
             return false;
         }
-        self.chargers[self.charger_len as usize] = charger;
+        self.chargers[len] = charger;
         self.charger_len = self.charger_len.saturating_add(1);
         true
     }

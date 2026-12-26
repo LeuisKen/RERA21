@@ -240,17 +240,10 @@ impl SubCellSlots {
         if preferred <= 4 && self.is_free(preferred) {
             return Some(preferred);
         }
-        for &sub in &INFANTRY_SUB_CELLS {
-            if self.is_free(sub) {
-                return Some(sub);
-            }
-        }
-        for sub in [0u8, 1] {
-            if self.is_free(sub) {
-                return Some(sub);
-            }
-        }
-        None
+        INFANTRY_SUB_CELLS
+            .into_iter()
+            .chain([0, 1])
+            .find(|&sub| self.is_free(sub))
     }
 
     /// A terrain object leaves only the unmasked infantry quadrants.
@@ -413,18 +406,10 @@ impl TileMap {
 
     /// Clear all marks / slots / stacks (keeps capacity).
     pub fn clear_dynamic(&mut self) {
-        for v in &mut self.ground {
-            *v = 0;
-        }
-        for v in &mut self.bridge {
-            *v = 0;
-        }
-        for v in &mut self.air {
-            *v = 0;
-        }
-        for s in &mut self.sub {
-            *s = SubCellSlots::default();
-        }
+        self.ground.fill(0);
+        self.bridge.fill(0);
+        self.air.fill(0);
+        self.sub.fill(SubCellSlots::default());
         for stack in &mut self.stacks {
             stack.clear();
         }

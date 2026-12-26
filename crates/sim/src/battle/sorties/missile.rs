@@ -319,8 +319,8 @@ impl Battle {
         let uy = self.units[ui].y;
         let dx = tx - ux;
         let dy = ty - uy;
-        let ground_dist = ((dx.abs() as u32).saturating_mul(256))
-            .saturating_add((dy.abs() as u32).saturating_mul(256));
+        let ground_dist = (dx.unsigned_abs().saturating_mul(256))
+            .saturating_add(dy.unsigned_abs().saturating_mul(256));
 
         // Speed ramp (零倍率 accel → snap to cap).
         let mut base = match self.agents[ui].spec {

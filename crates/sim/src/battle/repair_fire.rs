@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn rank_changes_neither_the_dose_nor_the_reload() {
-        use crate::battle::abilities::{AbilityBits, VeteranLevel, VeteranRate};
+        use crate::battle::abilities::{VeteranLevel, VeteranRate, ability_bits};
         for (stream, reload) in [(true, 80), (false, 48)] {
             let mut b = fixture(3, 4);
             b.agents[0].spec.as_mut().unwrap().rof = 80;
@@ -430,7 +430,7 @@ mod tests {
             rates.rof = VeteranRate::from_parts(VeteranRate::SCALE * 6 / 10);
             rates.combat = VeteranRate::from_parts(VeteranRate::SCALE * 11 / 10);
             let rank = &mut b.abilities.rows[0].veteran;
-            rank.elite_bits = AbilityBits::FIREPOWER | AbilityBits::ROF;
+            rank.elite_bits = ability_bits::FIREPOWER | ability_bits::ROF;
             rank.level = VeteranLevel::Elite;
             assert_eq!(b.order_repair_target(&[1], 2), &[1]);
             b.tick();

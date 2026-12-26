@@ -278,8 +278,10 @@ impl Battle {
             },
             _ => LocoBind::default(),
         };
-        let mut abilities = UnitAbilityBind::default();
-        abilities.house_side = side;
+        let abilities = UnitAbilityBind {
+            house_side: side,
+            ..UnitAbilityBind::default()
+        };
         self.assemble_unit(
             id,
             UnitAssembly {

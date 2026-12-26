@@ -4648,9 +4648,9 @@ mod tests {
         );
         b.set_campaign(true);
         // Two infantry share the carrier cell with distinct sub-cells.
-        for i in 0..2 {
-            b.units[i].x = 1;
-            b.units[i].y = 1;
+        for unit in &mut b.units[..2] {
+            unit.x = 1;
+            unit.y = 1;
         }
         b.reseed_infantry_subs();
         assert_eq!(b.occ_subs.sub_slots(1, 1).unwrap().occupied_count(), 2);
@@ -4658,21 +4658,11 @@ mod tests {
         assert!(b.board(&[(1, 1)], 3, 4, 1));
         assert!(b.is_carried(1));
         assert!(
-            b.occ_subs
-                .sub_slots(1, 1)
-                .unwrap()
-                .slots()
-                .iter()
-                .any(|&id| id == 2),
+            b.occ_subs.sub_slots(1, 1).unwrap().slots().contains(&2),
             "stayer must remain after board"
         );
         assert!(
-            !b.occ_subs
-                .sub_slots(1, 1)
-                .unwrap()
-                .slots()
-                .iter()
-                .any(|&id| id == 1),
+            !b.occ_subs.sub_slots(1, 1).unwrap().slots().contains(&1),
             "boarded rider must release sub-cell"
         );
         // Unload back onto a free adjacent / soft cell with a fresh sub-cell.
@@ -4681,12 +4671,7 @@ mod tests {
         let ui = b.index_of(1).unwrap();
         let (x, y) = (b.units[ui].x, b.units[ui].y);
         assert!(
-            b.occ_subs
-                .sub_slots(x, y)
-                .unwrap()
-                .slots()
-                .iter()
-                .any(|&id| id == 1),
+            b.occ_subs.sub_slots(x, y).unwrap().slots().contains(&1),
             "unload must claim a sub-cell"
         );
     }

@@ -33,7 +33,7 @@ impl Battle {
 
         // Visit occupied cells in concentric rings. A large footprint may be
         // reached from several cells. Each visit spends one ray.
-        let radius = i32::from(split.weapon.range_256 / 256);
+        let radius = split.weapon.range_256 / 256;
         let mut cells = core::mem::take(&mut self.projectiles.reflection_cells);
         cells.clear();
         for cy in (y - radius).max(0)..=(y + radius).min(self.height - 1) {
