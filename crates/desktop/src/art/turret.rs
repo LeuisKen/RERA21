@@ -15,8 +15,9 @@ pub(super) struct Rig {
     /// Without `Turret=yes` a type is one model, even where the archives
     /// hold turret or barrel files under its name.
     pub(super) turreted: bool,
-    /// Distance from the hull centre to the turret axis, in voxels.
-    forward: f32,
+    /// `TurretOffset` along the hull, in voxels. Attack lines start there
+    /// with or without a turret.
+    offset: f32,
     angle: u8,
     // A barrel needs a few steps to reach its angle. An attitude that is
     // first drawn earlier keeps that sample, so a mission that opens on a
@@ -60,27 +61,37 @@ pub(super) fn display_yaw(yaw: u16) -> u16 {
 
 impl Rig {
     pub(super) fn read(rules: &Ini, art: &Ini, id: &str, section: &str) -> Self {
-        if !flag_yes(rules.get(id, "Turret")) {
-            return Self::default();
-        }
         // The offset is authored in leptons, 256 to a cell.
         let leptons = parse_turret_offset(art.get(section, "TurretOffset"));
+        let offset = leptons as f32 / (256. * UNIT_SCALE);
+        if !flag_yes(rules.get(id, "Turret")) {
+            return Self {
+                offset,
+                ..Self::default()
+            };
+        }
         let angle = rules
             .get(id, "FireAngle")
             .and_then(|v| v.trim().parse::<i32>().ok());
         Self {
             turreted: true,
-            forward: leptons as f32 / (256. * UNIT_SCALE),
+            offset,
             angle: angle.unwrap_or(8) as u8,
             opening: Default::default(),
         }
+    }
+
+    /// Distance from the hull centre to the turret axis. Zero without a
+    /// turret, whose picture has nothing to displace.
+    fn forward(&self) -> f32 {
+        if self.turreted { self.offset } else { 0. }
     }
 
     fn attitude(&self, hull: Option<u16>, gun: Option<u16>, incline: Incline) -> Option<Attitude> {
         let hull = step(hull?);
         Some((
             gun.map_or(hull, step),
-            if self.forward == 0. { 0 } else { hull },
+            if self.forward() == 0. { 0 } else { hull },
             incline.key(),
         ))
     }
@@ -113,10 +124,30 @@ impl Rig {
         elevation(self.angle, u32::MAX)
     }
 
+    /// Projected distance from the hull centre to the point the offset marks.
+    fn anchor(&self, hull: u16, incline: Incline) -> Option<(i32, i32)> {
+        if self.offset == 0. {
+            return None;
+        }
+        let yaw = yaw32_to_rad(voxel_display_yaw(hull));
+        let axis = Pose {
+            forward: self.offset,
+            ..Pose::default()
+        };
+        let socket = axis.socket(yaw);
+        let [x, y, z] = incline
+            .transform(yaw, 0, 0)
+            .map_or(socket, |t| t.point(socket));
+        Some((
+            (HALF_W * (x - y) * UNIT_SCALE).round() as i32,
+            ((HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE).round() as i32,
+        ))
+    }
+
     pub(super) fn mount(&self, yaw: Option<f32>, steps: i8) -> Pose {
         Pose {
             yaw,
-            forward: self.forward,
+            forward: self.forward(),
             steps,
         }
     }
@@ -135,9 +166,9 @@ impl Pose {
 }
 
 impl Art {
-    /// Projected distance from the hull centre to the turret axis, with the
-    /// same heading steps and ground slope as the drawn hull. `None` until
-    /// the vehicle has been drawn once.
+    /// Projected distance from the hull centre to the point `TurretOffset`
+    /// marks, with the same heading steps and ground slope as the drawn hull.
+    /// `None` until the vehicle has been drawn once.
     pub(crate) fn turret_anchor(
         &self,
         tid: &str,
@@ -151,18 +182,7 @@ impl Art {
         let TypeKind::VehicleVxl { rig, .. } = &entry.as_ref()?.kind else {
             return None;
         };
-        if rig.forward == 0. {
-            return None;
-        }
-        let yaw = yaw32_to_rad(voxel_display_yaw(hull));
-        let socket = rig.mount(None, 0).socket(yaw);
-        let [x, y, z] = incline
-            .transform(yaw, 0, 0)
-            .map_or(socket, |t| t.point(socket));
-        Some((
-            (HALF_W * (x - y) * UNIT_SCALE).round() as i32,
-            ((HALF_H * (x + y) - HEIGHT * z) * UNIT_SCALE).round() as i32,
-        ))
+        rig.anchor(hull, incline)
     }
 }
 
@@ -218,6 +238,24 @@ mod tests {
             let fixed = rig(rules, "[Track]\nTurretOffset=-80\n");
             assert!(!fixed.turreted);
             assert_eq!(fixed.mount(None, fixed.settled()), Pose::default());
+            // The hull heading does not split its pictures either.
+            let flat = Incline::default();
+            assert_eq!(
+                fixed.attitude(Some(0), Some(0), flat),
+                fixed.attitude(Some(2880), Some(0), flat)
+            );
+        }
+    }
+
+    #[test]
+    fn attack_lines_start_at_the_offset_with_or_without_a_turret() {
+        let flat = Incline::default();
+        for rules in ["[Track]\nTurret=yes\n", "[Track]\nTurret=no\n", "[Track]\n"] {
+            let craft = rig(rules, "[Track]\nTurretOffset=50\n");
+            // Facing north, east, south and west on the map.
+            let ends = [0, 270, 180, 90].map(|hull| craft.anchor(hull * 32, flat).unwrap());
+            assert_eq!(ends, [(6, -3), (6, 3), (-6, 3), (-6, -3)]);
+            assert_eq!(rig(rules, "[Track]\n").anchor(0, flat), None);
         }
     }
 
