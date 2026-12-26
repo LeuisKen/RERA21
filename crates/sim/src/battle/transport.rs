@@ -12,7 +12,8 @@ use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use super::{
     Agent, Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_ALLY,
     SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, WeaponSpec, abilities::UnitAbility, chebyshev,
-    default_hp, entry::BerthPose, maneuvers::Maneuver,
+    default_hp, entry::BerthPose, maneuvers::Maneuver, mul_millipercent, projectiles::ShotPayload,
+    secondary_weapon,
 };
 
 /// Compact limbo cargo + pending board queue for one battle.
@@ -2179,7 +2180,9 @@ impl Battle {
             } else {
                 self.transport.open_damage_1000
             };
-            self.enqueue_rider_shot(ui, vi, ci, id, slot, weapon, gun, multiplier);
+            weapon.damage = mul_millipercent(weapon.damage, i32::from(multiplier));
+            let payload = ShotPayload::new(slot, gun, secondary_weapon(&weapon));
+            self.enqueue_rider_shot(ui, vi, ci, id, payload);
         }
         if indexed {
             self.invalidate_targeting_index();

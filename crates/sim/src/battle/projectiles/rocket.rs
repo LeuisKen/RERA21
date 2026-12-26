@@ -331,10 +331,17 @@ impl Battle {
         self.projectiles.racks.get(&id)?.ready(self.tick)
     }
 
+    /// Empty one rail of the launcher `id` and start its reload.
+    pub(super) fn fire_rail(&mut self, id: u32, rail: usize, kind: RocketRules) {
+        self.projectiles
+            .racks
+            .get_mut(&id)
+            .expect("reserved rail")
+            .fire(rail, self.tick, kind);
+    }
+
     pub(super) fn launch_rocket(
         &mut self,
-        id: u32,
-        index: usize,
         kind: RocketRules,
         gun: super::Ballistics,
         origin: [i32; 3],
@@ -342,11 +349,6 @@ impl Battle {
         yaw: u16,
         floor: i32,
     ) -> u32 {
-        self.projectiles
-            .racks
-            .get_mut(&id)
-            .expect("reserved rail")
-            .fire(index, self.tick, kind);
         self.projectiles.rockets.launch(Rocket {
             aircraft: 0,
             kind,

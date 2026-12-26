@@ -40,7 +40,7 @@ pub use tilt::slope_change;
 
 use super::{
     Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, ShotContact, ShotEffect,
-    TARGETS_ALL, WeaponSpec, kind_stats, mul_millipercent, targets_match,
+    TARGETS_ALL, WeaponRef, kind_stats, mul_millipercent, targets_match,
 };
 
 /// Prepared once per type, mount and rank, independent of artwork.
@@ -55,7 +55,44 @@ pub struct CrashPayload {
     pub anim: [u8; 16],
 }
 
-type ShotPayload = (u8, Ballistics, i32, [i32; 11], u16, u8);
+/// What a weapon puts into one shot.
+pub(super) struct ShotPayload {
+    /// Weapon slot that profiles and presentation refer to.
+    slot: u8,
+    ballistics: Ballistics,
+    damage: i32,
+    verses: [i32; 11],
+    rof: u16,
+    targets: u8,
+}
+
+impl ShotPayload {
+    pub(super) fn new(slot: u8, ballistics: Ballistics, weapon: WeaponRef<'_>) -> Self {
+        Self {
+            slot,
+            ballistics,
+            damage: weapon.damage,
+            verses: *weapon.verses,
+            rof: weapon.rof,
+            targets: weapon.targets,
+        }
+    }
+}
+
+/// One shot that leaves its weapon in this step.
+struct Launch {
+    /// Row in the shot buffer.
+    index: usize,
+    /// Row that the shot keeps after refused shots have been removed.
+    output: usize,
+    /// Unit that releases the shot. It is the carrier when a passenger fires.
+    shooter: usize,
+    target: Option<usize>,
+    /// Cell that the shot is aimed at, with or without a target.
+    cell: (i32, i32),
+    /// Cargo row of the firing passenger.
+    rider: Option<usize>,
+}
 
 /// Visit the centre first, then the newly exposed rows of each spread
 /// ring. Only the first north row runs from east to west. Derive this key
@@ -878,10 +915,18 @@ impl Battle {
         let Some(payload) = self.shot_payload(ai, ti, cell) else {
             return false;
         };
-        if self.agents[ai].area_slot == Some(payload.0) {
+        if self.agents[ai].area_slot == Some(payload.slot) {
             return self.enqueue_area(index, output, ai);
         }
-        self.launch_payload(index, output, ai, ti, cell, payload, None)
+        let launch = Launch {
+            index,
+            output,
+            shooter: ai,
+            target: ti,
+            cell,
+            rider: None,
+        };
+        self.launch_payload(launch, payload)
     }
 
     /// Area fire targets the firer's own cell. It has no contact to track,
@@ -907,15 +952,16 @@ impl Battle {
         self.shot_buf[index].y = cell.1;
         self.shot_buf[index].tx = cell.0;
         self.shot_buf[index].ty = cell.1;
-        let payload = (
-            slot,
-            agent.ballistics[slot as usize],
-            weapon.damage,
-            *weapon.verses,
-            weapon.rof,
-            weapon.targets,
-        );
-        self.launch_payload(index, output, ai, None, cell, payload, None)
+        let payload = ShotPayload::new(slot, agent.ballistics[slot as usize], weapon);
+        let launch = Launch {
+            index,
+            output,
+            shooter: ai,
+            target: None,
+            cell,
+            rider: None,
+        };
+        self.launch_payload(launch, payload)
     }
 
     /// A passenger fires from its carrier's position. The weapon, cooldown,
@@ -926,41 +972,42 @@ impl Battle {
         target: usize,
         rider: usize,
         id: u32,
-        slot: u8,
-        weapon: WeaponSpec,
-        gun: Ballistics,
-        multiplier: u16,
+        payload: ShotPayload,
     ) {
         let victim = self.units[target];
-        let damage = mul_millipercent(weapon.damage, i32::from(multiplier));
-        let payload = (slot, gun, damage, weapon.verses, weapon.rof, weapon.targets);
         let index = self.shot_buf.len();
         self.collect_shot(carrier, victim.id, victim.x, victim.y);
         self.shot_buf[index].from = id;
-        if !self.launch_payload(
+        let launch = Launch {
             index,
-            index,
-            carrier,
-            Some(target),
-            (victim.x, victim.y),
-            payload,
-            Some(rider),
-        ) {
+            output: index,
+            shooter: carrier,
+            target: Some(target),
+            cell: (victim.x, victim.y),
+            rider: Some(rider),
+        };
+        if !self.launch_payload(launch, payload) {
             self.shot_buf.pop();
         }
     }
 
-    fn launch_payload(
-        &mut self,
-        index: usize,
-        output: usize,
-        ai: usize,
-        ti: Option<usize>,
-        cell: (i32, i32),
-        payload: ShotPayload,
-        rider: Option<usize>,
-    ) -> bool {
-        let (slot, mut ballistics, mut damage, verses, rof, targets) = payload;
+    fn launch_payload(&mut self, launch: Launch, payload: ShotPayload) -> bool {
+        let Launch {
+            index,
+            output,
+            shooter: ai,
+            target: ti,
+            cell,
+            rider,
+        } = launch;
+        let ShotPayload {
+            slot,
+            mut ballistics,
+            mut damage,
+            verses,
+            rof,
+            targets,
+        } = payload;
         let boarding = ballistics.limbo_launch
             && rider.is_none()
             && self.warhead_effects(self.units[ai].id, slot).parasite
@@ -1324,16 +1371,8 @@ impl Battle {
                 target[2] = self.missile_target(ti, flight_aim_x, flight_aim_y)[2];
             }
             self.shot_buf[index].effect.projectile_position = Some(origin);
-            self.launch_rocket(
-                from_id,
-                usize::from(rail - 1),
-                kind,
-                ballistics,
-                origin,
-                target,
-                hull_yaw32,
-                floor,
-            )
+            self.fire_rail(from_id, usize::from(rail - 1), kind);
+            self.launch_rocket(kind, ballistics, origin, target, hull_yaw32, floor)
         } else {
             0
         };
@@ -1833,25 +1872,18 @@ impl Battle {
                 // position. Profiles and presentation still use the source
                 // weapon slot, even if the shooter packs up before impact.
                 let source = self.stance_weapon_source(ai, slot);
-                Some((
-                    source,
-                    ballistics,
-                    weapon.damage,
-                    *weapon.verses,
-                    weapon.rof,
-                    weapon.targets,
-                ))
+                Some(ShotPayload::new(source, ballistics, weapon))
             }
             None => {
                 let stats = kind_stats(self.units[ai].kind);
-                Some((
-                    0,
-                    self.agents[ai].ballistics[0],
-                    stats.damage,
-                    [1000; 11],
-                    stats.cooldown,
-                    TARGETS_ALL,
-                ))
+                Some(ShotPayload {
+                    slot: 0,
+                    ballistics: self.agents[ai].ballistics[0],
+                    damage: stats.damage,
+                    verses: [1000; 11],
+                    rof: stats.cooldown,
+                    targets: TARGETS_ALL,
+                })
             }
         }
     }
@@ -3349,7 +3381,7 @@ mod tests {
     use super::super::{
         CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
         SIDE_PLAYER, StatusBind, TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec,
-        default_hp,
+        WeaponSpec, default_hp,
     };
     use super::*;
     use alloc::vec;
