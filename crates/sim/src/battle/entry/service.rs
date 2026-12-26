@@ -1,7 +1,9 @@
 //! Vehicles drive onto a live service pad. They retain their id, selectable
 //! body, ground occupancy and damage throughout the contact.
 use super::{Battle, BuildingUse, KIND_BASE, KIND_TANK, Order, SIDE_PLAYER};
-use crate::battle::{AirfieldSlot, MOBILITY_AMPHIBIOUS, abilities::AbilityPulse};
+use crate::battle::{
+    AirfieldSlot, FacilityCue, MOBILITY_AMPHIBIOUS, Unit, abilities::AbilityPulse,
+};
 
 impl Battle {
     pub fn configure_driveway(
@@ -133,6 +135,17 @@ impl Battle {
         }
     }
 
+    fn push_service_cue(&mut self, pad: Unit, finished: bool) {
+        self.facility_cues.push(FacilityCue::Serviced {
+            tick: self.tick,
+            building: pad.id,
+            side: pad.side,
+            x: pad.x,
+            y: pad.y,
+            finished,
+        });
+    }
+
     /// Return true only when the service contact is released. The final
     /// paid step is followed by one more status check before departure.
     pub(super) fn tick_service(&mut self, ui: usize, ti: usize, index: usize) -> bool {
@@ -185,8 +198,12 @@ impl Battle {
                 // progress counter only begins on the next mission visit.
                 self.abilities.rows[ti].dock.arm = Some((true, self.tick));
                 interval = interval.saturating_add(dock.first_visit.saturating_sub(1));
+                self.push_service_cue(pad, false);
             }
             self.heal_hitpoints(unit.id, heal);
+            if self.units[ui].hp >= max {
+                self.push_service_cue(pad, true);
+            }
         } else {
             if active {
                 self.abilities.rows[ti].dock.arm = Some((false, self.tick));

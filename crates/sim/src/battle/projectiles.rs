@@ -178,6 +178,8 @@ pub struct Ballistics {
     pub omni_fire: bool,
     /// A wave with zero ambient damage still travels and refracts the surface.
     pub sonic_damage: Option<i32>,
+    /// The shot opens a spark, flame or rail stream at the muzzle.
+    pub particle_stream: bool,
     pub acceleration_q8: u16,
     /// Fire-tracer RGB when the bound weapon slot has `IsRadBeam`; else `None`.
     pub beam: Option<[u8; 3]>,
@@ -191,6 +193,12 @@ impl Ballistics {
             return 0;
         }
         ((45 * 32 - i32::from(yaw32) + 45 * 16).rem_euclid(360 * 32) / (45 * 32)) as usize
+    }
+
+    /// Waves and particle streams arm the weapon's own ROF after every shot:
+    /// no burst gap, random draw, rank or status modifier applies.
+    fn fixed_rearm(&self) -> bool {
+        self.sonic_damage.is_some() || self.particle_stream
     }
 }
 
@@ -894,7 +902,7 @@ impl Battle {
             self.suicide_release(ai);
             return false;
         }
-        if damage <= 0 {
+        if damage == 0 {
             return false;
         }
 
@@ -921,7 +929,8 @@ impl Battle {
         let firepower = passenger.map_or_else(|| self.veteran_damage_at(ai), |(r, _)| {
             r.effective_rate(super::AbilityBits::FIREPOWER, &self.abilities.globals.veteran)
         });
-        if firepower != super::VeteranRate::ONE {
+        // A restorative dose is authored outright. No bonus enlarges it.
+        if damage > 0 && firepower != super::VeteranRate::ONE {
             damage = firepower.apply(damage);
             if damage <= 0 {
                 return false;
@@ -1147,11 +1156,12 @@ impl Battle {
         } else {
             None
         };
-        if ((rider.is_some() || occupied) && self.shot_buf[index].effect.projectile_position.is_none())
+        if ((rider.is_some() || occupied || ballistics.particle_stream)
+            && self.shot_buf[index].effect.projectile_position.is_none())
             || (!delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0)
         {
-            // Invisible rounds have no in-flight sample. Their muzzle
-            // flashes still need the launch socket of this particular shot.
+            // Invisible rounds have no in-flight sample. Their muzzle flashes
+            // and sparks still need the launch socket of this particular shot.
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
             self.shot_buf[index].effect.projectile_position = Some(position);
         }
@@ -1501,7 +1511,7 @@ impl Battle {
         }
         let mut burst = core::mem::take(&mut self.agents[ai].burst);
         let mut delay = self.advance_volley(&mut burst, self.units[ai].id, None, to_id, ballistics, rof);
-        if ballistics.sonic_damage.is_none() && burst.left == 0
+        if !ballistics.fixed_rearm() && burst.left == 0
             && let Some(q) = self.agents[ai].quarters.as_deref()
             .filter(|q| q.firing_count > 0)
         {
@@ -1558,9 +1568,7 @@ impl Battle {
         } else {
             *burst = BurstState::default();
         }
-        // Sonic weapons still advance the volley, but every shot arms the weapon's
-        // own ROF before any burst gap, random draw or rate modifier.
-        if ballistics.sonic_damage.is_some() {
+        if ballistics.fixed_rearm() {
             return rof;
         }
         if burst.left == 0 {
@@ -1625,7 +1633,7 @@ impl Battle {
         match self.agents[ai].spec.as_ref() {
             Some(_) => {
                 let (slot, weapon) = match ti {
-                    Some(ti) => self.select_engage_weapon(ai, ti)?,
+                    Some(ti) => self.tracked_weapon(ai, ti)?,
                     None => self.ground_weapon(ai, cell.0, cell.1)?,
                 };
                 let ballistics = self.agents[ai].ballistics[usize::from(slot)];
@@ -1802,6 +1810,10 @@ impl Battle {
             if flight.to_id != 0 {
                 self.boarding_contact(flight, flight.collision != ImpactCollision::Wall);
             }
+            return;
+        }
+        if flight.damage < 0 {
+            self.restore_health(flight.to_id, flight.damage.saturating_neg());
             return;
         }
         // Splits inspect the occupied impact cell before a lethal hit or

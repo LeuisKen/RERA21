@@ -1489,17 +1489,17 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) -> BTreeMap<String,
                 }
             }
         }
-        // Passenger gun ports are numbered, and may be sparse. Preserve
-        // explicit map overrides exactly as for the hull's own weapons.
+        // Passenger gun ports and exchangeable armaments are numbered, and may
+        // be sparse. Preserve explicit map overrides exactly as for the hull's
+        // own weapons.
         for (name, value) in fields {
-            if name.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("AlternateFLH"))
-                && name[12..].parse::<u8>().is_ok()
+            if is_numbered_socket(name)
                 && !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
             {
                 entries.push((name.to_owned(), value.clone()));
             }
         }
-        for name in ["PrimaryFireFLH","SecondaryFireFLH","Weapon1FLH","Weapon2FLH","TurretOffset","SecondSpawnOffset"] {
+        for name in ["PrimaryFireFLH","SecondaryFireFLH","TurretOffset","SecondSpawnOffset"] {
             if !entries.iter().any(|(k,_)| k.eq_ignore_ascii_case(name))
                 && let Some((_,value)) = fields.iter().find(|(k,_)| k.eq_ignore_ascii_case(name)) {
                 entries.push((name.to_owned(),value.clone()));
@@ -1507,6 +1507,28 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) -> BTreeMap<String,
         }
     }
     timings
+}
+
+/// `AlternateFLH0`, `Weapon1FLH` and `EliteWeapon1FLH`, for any number.
+fn is_numbered_socket(name: &str) -> bool {
+    [
+        ("AlternateFLH", ""),
+        ("Weapon", "FLH"),
+        ("EliteWeapon", "FLH"),
+    ]
+    .into_iter()
+    .any(|(head, tail)| {
+        name.len() > head.len() + tail.len()
+            && name
+                .get(..head.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(head))
+            && name
+                .get(name.len() - tail.len()..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(tail))
+            && name[head.len()..name.len() - tail.len()]
+                .parse::<u8>()
+                .is_ok()
+    })
 }
 
 /// Bind the visible cel count and period before the simulation creates any
@@ -2734,6 +2756,35 @@ mod tests {
         let levels: Vec<_> = entries.iter().filter(|(k, _)| k == "DamageLevels")
             .map(|(_, v)| v.as_str()).collect();
         assert_eq!(levels, ["2"]);
+    }
+
+    #[test]
+    fn numbered_weapon_sockets_reach_the_rules_for_every_slot() {
+        let mut rules = Sections::new();
+        rules.insert("VehicleTypes".into(), vec![("0".into(), "RIG".into())]);
+        rules.insert("RIG".into(), vec![("Weapon3FLH".into(), "1,2,3".into())]);
+        let mut art = Sections::new();
+        art.insert(
+            "RIG".into(),
+            vec![
+                ("Weapon3FLH".into(), "9,9,9".into()),
+                ("Weapon17FLH".into(), "64,48,180".into()),
+                ("EliteWeapon2FLH".into(), "8,0,5".into()),
+                ("WeaponFLH".into(), "7,7,7".into()),
+                ("Weapon4Speed".into(), "5".into()),
+            ],
+        );
+        merge_weapon_mounts(&mut rules, &art);
+        let value = |key: &str| {
+            rules["RIG"]
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("Weapon3FLH"), Some("1,2,3"), "a map override wins");
+        assert_eq!(value("Weapon17FLH"), Some("64,48,180"));
+        assert_eq!(value("EliteWeapon2FLH"), Some("8,0,5"));
+        assert!(value("WeaponFLH").is_none() && value("Weapon4Speed").is_none());
     }
 
     #[test]

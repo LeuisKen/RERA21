@@ -12,7 +12,7 @@ use super::{
     MAX_NAME, SectionIndex, Techno, Weapon, clamp_name, eq_key, normalize_key, parse_bool,
     parse_i32_floor, parse_list, parse_number, parse_u16_clamped, resolve_weapon,
 };
-use super::weapons::gunner_mode_tuple;
+use super::weapons::{gunner_mode_tuple, numbered_mount};
 
 const MAX_COUNTRIES: usize = 256;
 const MAX_AMMO: u16 = 65_535;
@@ -886,6 +886,9 @@ fn parse_gunner_modes(
         elite.push(mode_from_primary(
             elite_primary.as_ref().unwrap_or(&primary),
         ));
+        for (modes, promoted) in [(&mut rook, false), (&mut elite, true)] {
+            modes[i - 1].primary_ballistics.mount = numbered_mount(lookup, section, i, promoted);
+        }
     }
     // The named pairs use zero-based weapon slots, independent of
     // WeaponN numbering. Alternate and promoted armaments share mounts.
@@ -1456,6 +1459,10 @@ mod tests {
             (
                 "FV",
                 &[
+                    ("Weapon1FLH", "64,48,180"),
+                    ("Weapon2FLH", "88,0,176"),
+                    ("EliteWeapon2FLH", "90,4,170"),
+                    ("TurretOffset", "-12"),
                     ("Strength", "200"),
                     ("Speed", "6"),
                     ("Gunner", "yes"),
@@ -1544,6 +1551,25 @@ mod tests {
         assert_eq!(ab.gunner_modes[1].primary.damage, 15);
         assert_eq!(ab.gunner_elite_modes[1].primary.damage, 25, "EliteWeapon2");
         assert_eq!(ab.gunner_elite_modes[0].primary.damage, 40, "fallback to Weapon1");
+        let socket = |modes: &[super::GunnerWeaponMode]| {
+            modes
+                .iter()
+                .map(|m| {
+                    (
+                        m.primary_ballistics.mount.flh,
+                        m.primary_ballistics.mount.pivot,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            socket(&ab.gunner_modes),
+            [([64, 48, 180], -12), ([88, 0, 176], -12), ([0; 3], -12)]
+        );
+        assert_eq!(
+            socket(&ab.gunner_elite_modes),
+            [([64, 48, 180], -12), ([90, 4, 170], -12), ([0; 3], -12)]
+        );
         assert_eq!(ab.elite_primary_weapon.as_ref().unwrap().damage, 60);
         assert!(fv.open_topped);
 

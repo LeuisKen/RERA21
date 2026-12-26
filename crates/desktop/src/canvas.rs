@@ -195,6 +195,28 @@ impl Canvas {
         self.blit_modulated(img, x, y, [gain; 3].into(), 0);
     }
 
+    /// Brighten what is already drawn in proportion to the mask's alpha. A
+    /// dark hull keeps its contrast, unlike under a white overlay.
+    pub(crate) fn blit_glow(&mut self, mask: &Image, x: i32, y: i32) {
+        let Some((x0, y0, x1, y1)) =
+            clip_bounds(x, y, mask.w as i32, mask.h as i32, self.w, self.h)
+        else {
+            return;
+        };
+        let span = (x1 - x0) as usize * 4;
+        for py in y0..y1 {
+            let to = (py as usize * self.w + x0 as usize) * 4;
+            let from = ((py - y) as usize * mask.w + (x0 - x) as usize) * 4;
+            let row = self.pixels[to..to + span].chunks_exact_mut(4);
+            for (dst, src) in row.zip(mask.pixels[from..from + span].chunks_exact(4)) {
+                let gain = 255 + u32::from(src[3]);
+                for c in &mut dst[..3] {
+                    *c = (u32::from(*c) * gain / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
     fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {
         self.blit_lit::<false>(img, x, y, light, bias, 255, None);
     }
@@ -769,6 +791,29 @@ mod tests {
         c.rect(1275, 955, 20, 20, [4, 5, 6, 255]);
         assert_eq!(px(&c, 1279, 959), [4, 5, 6, 255]);
         assert_eq!(px(&c, 1274, 959), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn glow_scales_the_canvas_and_clips_at_its_edges() {
+        let mut c = Canvas::new();
+        c.clear([40, 100, 200, 255]);
+        let mask = Image::new(
+            3,
+            1,
+            vec![255, 255, 255, 0, 255, 255, 255, 51, 255, 255, 255, 255],
+        );
+        c.blit_glow(&mask, 4, 0);
+        assert_eq!(px(&c, 4, 0), [40, 100, 200, 255]);
+        assert_eq!(px(&c, 5, 0), [48, 120, 240, 255]);
+        assert_eq!(px(&c, 6, 0), [80, 200, 255, 255]);
+        c.blit_glow(&mask, -2, 1);
+        assert_eq!(
+            (px(&c, 0, 1), px(&c, 1, 1)),
+            ([80, 200, 255, 255], [40, 100, 200, 255])
+        );
+        c.blit_glow(&mask, 1278, 959);
+        assert_eq!(px(&c, 1279, 959), [48, 120, 240, 255]);
+        c.blit_glow(&mask, 1280, 0);
     }
 
     #[test]

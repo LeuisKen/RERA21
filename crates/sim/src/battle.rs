@@ -183,6 +183,8 @@ pub enum CombatVisualKind {
     ControlTaken { previous_side: u8 },
     ControlReleased,
     ControlOverload,
+    /// A weapon returned hit points to this object.
+    Restored,
     /// A hull made lethal contact without a weapon death sequence.
     Crushed,
     InfantryDeath { code: u8, position: [i32; 3] },
@@ -3164,7 +3166,10 @@ impl Battle {
         }
         // Restorative fire has an independent relation and ammunition gate.
         if matches!(self.agents[ui].order, Order::Repair { .. }) {
-            self.resolve_repair_fire(ui, ti);
+            if self.repair_fire_ready(ui, ti) {
+                let (tx, ty) = (self.units[ti].x, self.units[ti].y);
+                self.collect_shot(ui, target, tx, ty);
+            }
             return;
         }
         // Explicit Attack C4: plant before the neutral / hostile fire gate; Guard never plants.
@@ -3331,11 +3336,14 @@ impl Battle {
             if self.agents[ai].cooldown != 0 {
                 continue;
             }
-            if !self.combat_may_target(ai, ti) && !self.directed_fire(ai, ti) {
+            // A repair order was admitted under its own relation. It never
+            // falls back to a weapon that harms the ally it names.
+            let repair = matches!(self.agents[ai].order, Order::Repair { .. });
+            if !repair && !self.combat_may_target(ai, ti) && !self.directed_fire(ai, ti) {
                 continue;
             }
             // A valid launch consumes the intent before direct-damage filtering.
-            if self.try_air_launch(ai, ti) || self.hit_damage(ai, ti) <= 0 {
+            if self.try_air_launch(ai, ti) || (!repair && self.hit_damage(ai, ti) <= 0) {
                 continue;
             }
             if self.enqueue_shot(s, w, ai, ti) {

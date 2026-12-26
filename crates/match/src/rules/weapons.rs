@@ -903,9 +903,31 @@ pub(super) fn parse_mount_flh(raw: &str) -> Option<[i16; 3]> {
 
 pub(super) fn mount(lookup: &SectionIndex<'_>, id: &str, secondary: bool, building: bool)
     -> rera21_sim::battle::GunMount {
+    socket(lookup, id, if secondary { ["SecondaryFireFLH","Weapon2FLH"] } else { ["PrimaryFireFLH","Weapon1FLH"] }, building)
+}
+
+/// A numbered armament fires from its own socket. The promoted weapon shares
+/// it unless the art names a separate one.
+pub(super) fn numbered_mount(
+    lookup: &SectionIndex<'_>,
+    id: &str,
+    number: usize,
+    elite: bool,
+) -> rera21_sim::battle::GunMount {
+    let regular = format!("Weapon{number}FLH");
+    let promoted = format!("EliteWeapon{number}FLH");
+    socket(
+        lookup,
+        id,
+        [if elite { &promoted } else { &regular }, &regular],
+        false,
+    )
+}
+
+fn socket(lookup: &SectionIndex<'_>, id: &str, [first, other]: [&str; 2], building: bool)
+    -> rera21_sim::battle::GunMount {
     let number = |key| lookup.value(id,key).and_then(|s| s.trim().parse::<i16>().ok()).unwrap_or_default();
-    let (named, indexed) = if secondary { ("SecondaryFireFLH","Weapon2FLH") } else { ("PrimaryFireFLH","Weapon1FLH") };
-    let flh = lookup.value(id,named).or_else(|| lookup.value(id,indexed))
+    let flh = lookup.value(id,first).or_else(|| lookup.value(id,other))
         .and_then(parse_mount_flh).unwrap_or_default();
     rera21_sim::battle::GunMount {
         flh,
@@ -932,6 +954,9 @@ pub(crate) fn parse_ballistics(
         let ambient = lookup.value(weapon, "AmbientDamage").and_then(parse_i32_floor);
         ballistics.sonic_damage = Some(ambient.unwrap_or_default());
     }
+    ballistics.particle_stream = ["UseSparkParticles", "UseFireParticles", "IsRailgun"]
+        .iter()
+        .any(|key| parse_bool(lookup.value(weapon, key).unwrap_or(""), false));
     ballistics.designate = parse_bool(lookup.value(warhead, "Airstrike").unwrap_or(""), false);
     ballistics.disguise_flash_ticks = lookup.value(weapon, "DisguiseFakeBlinkTime")
         .and_then(parse_u16_clamped).unwrap_or_default();

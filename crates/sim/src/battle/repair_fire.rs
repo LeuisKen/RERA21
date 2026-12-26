@@ -1,8 +1,8 @@
 //! Player-directed restorative fire. The active armament (including an
 //! embarked gunner) determines the eligible armor, dose, reach and reload.
 use super::{
-    Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
-    maneuvers::Maneuver, mul_millipercent, select_slot, targets_match, turret,
+    Battle, CombatVisualKind, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
+    maneuvers::Maneuver, select_slot, targets_match, turret,
 };
 
 impl Battle {
@@ -149,32 +149,28 @@ impl Battle {
         self.ordered_firing_destination(ui, ti)
     }
 
-    pub(super) fn resolve_repair_fire(&mut self, ui: usize, ti: usize) {
+    /// Whether an ordered repair releases on this visit. The release itself
+    /// shares the queue, reload and projectile pass of every other weapon.
+    pub(super) fn repair_fire_ready(&mut self, ui: usize, ti: usize) -> bool {
         let Some((slot, weapon)) = self.repair_weapon(ui, ti) else {
             self.agents[ui].order = Order::Idle;
-            return;
+            return false;
         };
-        if self.agents[ui].cooldown != 0
-            || !self.repair_in_reach(ui, ti, slot, weapon)
-            || self.entering_firing_position(ui, ti)
-            || !self.turret_may_fire(ui, ti)
-            || !self.body_may_fire(ui, ti)
-        {
+        self.agents[ui].cooldown == 0
+            && self.repair_in_reach(ui, ti, slot, weapon)
+            && !self.entering_firing_position(ui, ti)
+            && self.turret_may_fire(ui, ti)
+            && self.body_may_fire(ui, ti)
+    }
+
+    /// A restorative round lands on its target with the full authored dose.
+    /// Armor only decides whether the weapon may be used, never the amount.
+    pub(super) fn restore_health(&mut self, target: u32, dose: i32) {
+        if !self.heal_hitpoints(target, dose) {
             return;
         }
-        let target = self.units[ti].id;
-        let armor = self.agents[ti]
-            .spec
-            .as_ref()
-            .map_or(0, |v| usize::from(v.armor.min(10)));
-        let amount = mul_millipercent(weapon.damage.saturating_neg(), weapon.verses[armor]);
-        let dose = self.veteran_damage_at(ui).apply(amount);
-        let rof = weapon.rof;
-        if self.heal_hitpoints(target, dose) {
-            self.agents[ui].cooldown = self.full_rearm(self.units[ui].id, None, rof);
-        }
-        if dose <= 0 || self.units[ti].hp >= self.unit_max_hp(ti) {
-            self.agents[ui].order = Order::Idle;
+        if let Some(ti) = self.index_of(target) {
+            self.emit_visual(ti, CombatVisualKind::Restored);
         }
     }
 }
@@ -279,8 +275,8 @@ mod tests {
         let mut health = 75;
         for _ in 0..32 {
             b.tick();
-            assert!(b.shot_buf.is_empty());
             let actual = b.units[b.index_of(2).unwrap()].hp;
+            assert_eq!(b.shots().len(), usize::from(actual != health));
             if actual != health {
                 pulses.push((b.tick_count(), actual));
                 health = actual;
@@ -289,6 +285,77 @@ mod tests {
         assert_eq!(pulses, [(1, 125), (5, 175), (9, 225), (13, 275), (17, 300)]);
         assert!(b.order_repair_target(&[1], 2).is_empty());
         assert_eq!(b.player_order_target(1), None);
+    }
+
+    #[test]
+    fn each_dose_releases_one_reported_round_and_no_combat_events() {
+        let mut b = fixture(3, 4);
+        let shot = Ballistics {
+            inviso: true,
+            particle_stream: true,
+            ..Default::default()
+        };
+        assert!(b.configure_ballistics(1, shot, Ballistics::default()));
+        b.agents[0].report_variant = 7;
+        assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+        let mut doses = 0;
+        for _ in 0..32 {
+            let before = b.units[1].hp;
+            b.tick();
+            assert!(b.hits().is_empty() && b.combat_wounds().is_empty());
+            assert!(b.projectiles.disclosures.is_empty());
+            let restored = b
+                .combat_visuals()
+                .iter()
+                .filter(|e| e.kind == CombatVisualKind::Restored)
+                .map(|e| (e.target, e.tick));
+            if b.units[1].hp == before {
+                assert!(b.shots().is_empty());
+                assert_eq!(restored.count(), 0);
+                b.combat_visuals.clear();
+                continue;
+            }
+            assert!(restored.eq([(2, b.tick_count())]));
+            b.combat_visuals.clear();
+            let [round] = b.shots() else {
+                panic!("one round per dose")
+            };
+            assert_eq!((round.from, round.to, round.tick), (1, 2, b.tick_count()));
+            assert_eq!(
+                (round.effect.damage, round.flight, round.style),
+                (-50, 0, 0)
+            );
+            assert_eq!(round.effect.report.map(|(_, variant)| variant), Some(7));
+            assert!(round.effect.projectile_position.is_some());
+            doses += 1;
+        }
+        assert_eq!((doses, b.units[1].hp), (5, 300));
+        // The recipient never treats the round as an attack.
+        assert_eq!(b.agents[1].order, Order::Idle);
+    }
+
+    #[test]
+    fn rank_changes_neither_the_dose_nor_the_reload() {
+        use crate::battle::abilities::{AbilityBits, VeteranLevel, VeteranRate};
+        for (stream, reload) in [(true, 80), (false, 48)] {
+            let mut b = fixture(3, 4);
+            b.agents[0].spec.as_mut().unwrap().rof = 80;
+            let shot = Ballistics {
+                particle_stream: stream,
+                ..Default::default()
+            };
+            assert!(b.configure_ballistics(1, shot, Ballistics::default()));
+            let rates = &mut b.abilities.globals.veteran;
+            rates.rof = VeteranRate::from_parts(VeteranRate::SCALE * 6 / 10);
+            rates.combat = VeteranRate::from_parts(VeteranRate::SCALE * 11 / 10);
+            let rank = &mut b.abilities.rows[0].veteran;
+            rank.elite_bits = AbilityBits::FIREPOWER | AbilityBits::ROF;
+            rank.level = VeteranLevel::Elite;
+            assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+            b.tick();
+            assert_eq!(b.units[1].hp, 125);
+            assert_eq!(b.agents[0].cooldown, reload);
+        }
     }
 
     #[test]

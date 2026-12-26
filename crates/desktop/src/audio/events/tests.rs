@@ -242,6 +242,16 @@ fn damage_crossings_respect_the_type_and_the_rules_threshold() {
 }
 
 #[test]
+fn sounds_fade_along_the_farther_axis_past_the_view() {
+    assert_eq!(outside_view(556, -464), 0.);
+    assert_eq!(outside_view(-856, 0), 5.);
+    assert_eq!(outside_view(0, 614), 5.);
+    // The nearer axis adds nothing.
+    assert_eq!(outside_view(856, 614), 5.);
+    assert_eq!(outside_view(856, -764), 10.);
+}
+
+#[test]
 #[ignore = "requires standard Yuri audio archives in RERA21_ASSETS"]
 fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
@@ -258,6 +268,10 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     assert!(drone.powered_unit);
     for (slot, name) in [
         (cues.general.get("buildingslam").copied(), "PlaceBuilding"),
+        (
+            cues.general.get("buildingrepairedsound").copied(),
+            "BuildingRepaired",
+        ),
         (cues.general.get("chutesound").copied(), "ParachuteDrop"),
         (cues.units["e1"].occupied_report(false, 0), "AlliedOccupiedAttack"),
         (cues.units["e2"].occupied_report(true, 0), "SovietOccupiedAttack"),

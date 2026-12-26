@@ -27,12 +27,11 @@ const KIND_VEHICLE: u8 = 1;
 /// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
 const TILE_HALF_H: i32 = 15;
 const FACINGS: u8 = 8;
-/// Target-click flash (HighlightAnimRunner): rate=5fps, loop frames 0..=1, loopCount=2.
-/// At 15 sim ticks/s → 3 ticks per anim frame; map `flash_until` only arms the pulse.
-const FLASH_TICKS_PER_FRAME: u32 = 3;
-const FLASH_FRAME_SLOTS: u32 = 4;
-/// Q8 of maxAmount 0.5 — `rgb' = rgb + rgb*q8/256` (palette extraLight).
-const FLASH_Q8_ON: u8 = 128;
+/// A flash counts down one per step and lights the body while the second bit
+/// of the count is set. Map `flash_until` only arms the pulse.
+const FLASH_TICKS: u32 = 7;
+/// Extra brightness in Q8: a lit body is drawn about twice as bright.
+const FLASH_Q8_ON: u8 = 255;
 
 /// Absolute world height is rounded separately from the ground plane.
 /// The seventh level is the first to need an extra scanline.
@@ -457,6 +456,13 @@ impl Motion {
         out
     }
 
+    /// A weapon returned hit points to this unit. A new dose restarts the flash.
+    pub fn note_restored(&mut self, id: u32, tick: u32) {
+        if let Some(track) = self.tracks.get_mut(&id) {
+            track.flash_start = Some(tick);
+        }
+    }
+
     /// Arm a short target-click flash from a new valid `flash_until` pulse.
     ///
     /// Map duration is only the exclusive-end trigger; it never drives a sustained
@@ -746,16 +752,12 @@ impl Track {
 }
 
 fn flash_finished(start: u32, tick: u32) -> bool {
-    tick.saturating_sub(start) >= FLASH_TICKS_PER_FRAME.saturating_mul(FLASH_FRAME_SLOTS)
+    tick.saturating_sub(start) >= FLASH_TICKS
 }
 
-/// Alternating 0.5 / 0 for two loops: slots 0,1,0,1 then off.
 fn flash_q8_at(start: u32, tick: u32) -> u8 {
-    let slot = tick.saturating_sub(start) / FLASH_TICKS_PER_FRAME;
-    if slot >= FLASH_FRAME_SLOTS {
-        return 0;
-    }
-    if (slot & 1) == 0 { FLASH_Q8_ON } else { 0 }
+    let remaining = FLASH_TICKS.saturating_sub(tick.saturating_sub(start));
+    if remaining & 2 != 0 { FLASH_Q8_ON } else { 0 }
 }
 
 fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f64, f64, u8, u32) {
@@ -1441,20 +1443,41 @@ mod tests {
         let track = motion.tracks.get(&1).expect("armed");
         assert_eq!(track.flash_start, Some(10));
         assert_eq!(track.flash_armed, 40);
-        assert_eq!(flash_q8_at(10, 10), FLASH_Q8_ON);
-        assert_eq!(flash_q8_at(10, 12), FLASH_Q8_ON);
-        assert_eq!(flash_q8_at(10, 13), 0); // restore slot
-        assert_eq!(flash_q8_at(10, 16), FLASH_Q8_ON);
-        assert_eq!(flash_q8_at(10, 19), 0);
-        assert!(flash_finished(10, 22));
-        assert_eq!(flash_q8_at(10, 22), 0);
+        let lit = (10..20).map(|tick| flash_q8_at(10, tick) == FLASH_Q8_ON);
+        assert!(lit.eq([
+            true, true, false, false, true, true, false, false, false, false
+        ]));
+        assert!(!flash_finished(10, 16));
+        assert!(flash_finished(10, 17));
 
-        motion.update(&state_with(22, vec![u.clone()]));
+        motion.update(&state_with(17, vec![u.clone()]));
         assert_eq!(motion.tracks.get(&1).expect("done").flash_start, None);
 
         // Same flash_until must not replay after the click anim ends.
-        motion.update(&state_with(23, vec![u.clone()]));
+        motion.update(&state_with(18, vec![u.clone()]));
         assert_eq!(motion.tracks.get(&1).expect("no replay").flash_start, None);
+    }
+
+    #[test]
+    fn each_restored_dose_restarts_the_flash_of_a_live_track() {
+        let mut motion = Motion::default();
+        let u = infantry(1, 2, 2);
+        motion.note_restored(1, 9);
+        assert!(motion.tracks.is_empty());
+        motion.update(&state_with(10, vec![u.clone()]));
+        for tick in [10, 13] {
+            motion.note_restored(1, tick);
+            let land = flat_land();
+            let pose = |now| {
+                motion.poses(&state_with(now, vec![u.clone()]), &land, (0, 0), 0.0)[0].flash_q8
+            };
+            assert_eq!(
+                [pose(tick), pose(tick + 2), pose(tick + 4)],
+                [FLASH_Q8_ON, 0, FLASH_Q8_ON]
+            );
+        }
+        motion.update(&state_with(20, vec![u]));
+        assert_eq!(motion.tracks[&1].flash_start, None);
     }
 
     #[test]
@@ -1523,16 +1546,16 @@ mod tests {
         assert_eq!(motion.tracks.get(&5).expect("arm").flash_start, Some(0));
 
         // Skip several ticks in one update: absolute start keeps phase.
-        motion.update(&state_with(7, vec![u.clone()]));
+        motion.update(&state_with(5, vec![u.clone()]));
         assert_eq!(motion.tracks.get(&5).expect("skip").flash_start, Some(0));
-        // elapsed 7 → slot 2 (0-based) → highlight on.
-        assert_eq!(flash_q8_at(0, 7), FLASH_Q8_ON);
+        // Two of seven steps remain: the second lit pair.
+        assert_eq!(flash_q8_at(0, 5), FLASH_Q8_ON);
 
         // Stop-clock: same tick again does not advance or restart.
-        motion.update(&state_with(7, vec![u.clone()]));
+        motion.update(&state_with(5, vec![u.clone()]));
         assert_eq!(motion.tracks.get(&5).expect("pause").flash_start, Some(0));
         let land = flat_land();
-        let poses = motion.poses(&state_with(7, vec![u.clone()]), &land, (0, 0), 0.0);
+        let poses = motion.poses(&state_with(5, vec![u.clone()]), &land, (0, 0), 0.0);
         assert_eq!(poses[0].flash_q8, FLASH_Q8_ON);
 
         // New pulse after finish.

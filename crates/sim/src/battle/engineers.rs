@@ -497,6 +497,13 @@ impl Battle {
             self.set_auto_repair(building_id, false);
             self.agents[building_ui].order = Order::Idle;
             self.agents[building_ui].retaliate = false;
+            let [x, y, _] = self.object_center_256(building_ui);
+            self.facility_cues.push(super::FacilityCue::Repaired {
+                building: building_id,
+                side: self.units[building_ui].side,
+                x: (x + 128).div_euclid(256),
+                y: (y + 128).div_euclid(256),
+            });
         }
 
         self.units[eng_ui].hp = 0;
@@ -1811,6 +1818,8 @@ mod tests {
             .building_pulses()
             .iter()
             .any(|p| matches!(p, BuildingPulse::Repaired { building: 2, actor: 1 })));
+        assert!(matches!(b.facility_cues(),
+            [crate::battle::FacilityCue::Repaired { building: 2, side: SIDE_PLAYER, x: 2, y: 1 }]));
     }
 
     #[test]

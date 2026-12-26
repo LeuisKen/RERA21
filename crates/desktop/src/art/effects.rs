@@ -909,6 +909,7 @@ impl Art {
             | CombatVisualKind::RotaryReport { .. }
             | CombatVisualKind::Crushed
             | CombatVisualKind::ChargeAttached
+            | CombatVisualKind::Restored
             // The retained hull is drawn in the water pass.
             | CombatVisualKind::ShipSinking
             | CombatVisualKind::CrashStarted

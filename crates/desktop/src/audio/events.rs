@@ -17,6 +17,15 @@ use std::sync::Arc;
 // cannot change which variation belongs to the other shooters.
 type Reports = Arc<[Option<Id>]>;
 
+/// Positional sounds below this level are not started.
+const FAINTEST: f32 = 0.05;
+
+/// Distance past the edge of the 1112 by 928 battlefield view, in cell widths.
+/// The ground is foreshortened by half, and the farther of the two axes decides.
+fn outside_view(dx: i32, dy: i32) -> f32 {
+    (dx.abs() - 556).max(2 * (dy.abs() - 464)).max(0) as f32 / 60.
+}
+
 #[derive(Default)]
 struct UnitSounds {
     select: Option<Id>,
@@ -846,15 +855,12 @@ impl Audio {
 
     fn projected(&self, id: Id, origin: Origin, (dx, dy): (i32, i32)) -> Option<Play> {
         let s = &self.catalog.specs[id];
-        let outside_x = (dx.abs() - 556).max(0) as f32 / 30.;
-        let outside_y = (dy.abs() - 480).max(0) as f32 / 15.;
-        let outside = (0.5 * (outside_x * outside_x + outside_y * outside_y)).sqrt();
         let gain = if s.local {
             1.
         } else {
-            (1. - outside / s.range).max(if s.global { s.min } else { 0. })
+            (1. - outside_view(dx, dy) / s.range).max(if s.global { s.min } else { 0. })
         };
-        if gain <= 0. {
+        if gain < FAINTEST {
             return None;
         }
         let pan = if s.local {
@@ -1215,7 +1221,7 @@ impl Audio {
                 return;
             }
             CombatVisualKind::ImpactDebris | CombatVisualKind::ChronoSparkle(_)
-            | CombatVisualKind::WreckSmoke(_) => return,
+            | CombatVisualKind::WreckSmoke(_) | CombatVisualKind::Restored => return,
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
             | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {
                 let actor = self.cues.actors.get(&event.target);
@@ -1459,6 +1465,32 @@ impl Audio {
                 if grinding {
                     self.at(self.cues.general.get("entergrindersound").copied(),
                         Origin::Actor(building), x, y, land, cam);
+                }
+                return;
+            }
+            FacilityCue::Repaired { building, x, y, .. } => {
+                self.at(
+                    self.cues.general.get("buildingrepairedsound").copied(),
+                    Origin::Actor(building),
+                    x,
+                    y,
+                    land,
+                    cam,
+                );
+                return;
+            }
+            FacilityCue::Serviced { .. } if observer => return,
+            FacilityCue::Serviced {
+                finished,
+                x,
+                y,
+                tick,
+                ..
+            } => {
+                if !finished {
+                    self.eva("eva_repairing");
+                } else if hud.battle_alert(BattleAlert::UnitRepaired, x, y, tick) {
+                    self.eva("eva_unitrepaired");
                 }
                 return;
             }

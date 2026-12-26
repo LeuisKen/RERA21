@@ -50,6 +50,24 @@ fn gradient(level: u8) -> Image {
     Image::new(w as usize, h as usize, pixels)
 }
 
+impl Bursts {
+    /// A light that its owner redraws on every step instead of fading out.
+    pub(super) fn paint_light(&mut self, canvas: &mut Canvas, level: u8, (x, y): (i32, i32)) {
+        let radius = i32::from(level) * 2 + 1;
+        if in_view(radius, (x, y)) {
+            let mask = self
+                .gradients
+                .entry(level)
+                .or_insert_with(|| gradient(level));
+            canvas.blit_glow(mask, x - radius, y - radius / 2);
+        }
+    }
+}
+
+fn in_view(radius: i32, (x, y): (i32, i32)) -> bool {
+    x + radius >= 0 && x - radius < 1112 && y + radius / 2 >= 0 && y - radius / 2 < 960
+}
+
 impl Art {
     /// Debris can finish between presentations. Preserve its actual landing
     /// position and tick without fabricating a second weapon impact.
@@ -211,11 +229,7 @@ impl Art {
             }
             if let Some(level) = event.brightness.and_then(|b| pulse(b, age)) {
                 let radius = i32::from(level) * 2 + 1;
-                if x + radius >= 0
-                    && x - radius < 1112
-                    && y + radius / 2 >= 0
-                    && y - radius / 2 < 960
-                {
+                if in_view(radius, (x, y)) {
                     let sprite = bursts
                         .gradients
                         .entry(level)
