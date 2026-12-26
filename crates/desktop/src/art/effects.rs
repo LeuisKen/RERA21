@@ -472,7 +472,8 @@ pub(super) struct Effects {
     clips: HashMap<String, Option<Rc<Clip>>>,
     grips: HashMap<usize, Option<Rc<Clip>>>,
     nuclear: nuclear::Missiles,
-    vehicle_blasts: Vec<Playing>,
+    /// Death animations that the contact animations are drawn over.
+    victims: Vec<Playing>,
     /// Drawn before the falling wrecks, which stay visible in front.
     behind_wrecks: Vec<Playing>,
     ground: Vec<Playing>,
@@ -631,7 +632,7 @@ impl Art {
             p.age(now)
                 .is_none_or(|age| p.frame(age).is_some())
         };
-        self.effects.vehicle_blasts.retain(keep);
+        self.effects.victims.retain(keep);
         self.effects.behind_wrecks.retain(keep);
         self.effects.ground.retain(keep);
         self.effects.infantry_bodies.retain(keep);
@@ -992,12 +993,14 @@ impl Art {
                     self.effects.behind_wrecks.push(playing),
                 CombatVisualKind::WreckImpact { .. }
                 | CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
-                    self.effects.vehicle_blasts.push(playing);
+                    self.effects.victims.push(playing);
                 }
                 CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } | CombatVisualKind::WarpAway =>
                     self.effects.ground.push(playing),
                 CombatVisualKind::InfantryDeath { code: 1 | 2, .. } =>
                     self.effects.infantry_bodies.push(playing),
+                CombatVisualKind::InfantryDeath { .. } | CombatVisualKind::InfantryDeathClip { .. }
+                    if !playing.clip.above_fog => self.effects.victims.push(playing),
                 _ if playing.clip.above_fog => self.effects.top.push(playing),
                 _ => self.effects.active.push(playing),
             }
@@ -1063,10 +1066,10 @@ impl Art {
         now: u32,
         light: FrameLight<'_>,
     ) {
-        // A lethal hit creates the vehicle explosion before its own contact
-        // animation. Preserve that overlap without moving other death effects.
+        // A lethal hit creates the animation of its victim before its own
+        // contact animation, so an explosion covers the bodies it leaves.
         let fx = &mut self.effects;
-        fx.vehicle_blasts
+        fx.victims
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
         self.paint_impacts(c, cam, now, light);
         let fx = &mut self.effects;

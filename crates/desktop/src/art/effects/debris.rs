@@ -417,7 +417,7 @@ impl Art {
                 let Some(Some(clip)) = plan.explosions.get(burst.index) else {
                     continue;
                 };
-                self.effects.vehicle_blasts.push(super::Playing {
+                self.effects.victims.push(super::Playing {
                     event,
                     clip: Rc::clone(clip),
                     origin: Some(burst.position),
@@ -696,16 +696,16 @@ mod tests {
         };
         let e = event();
         assert!(art.queue_combat_loss(&plan, e, &loss).is_none());
-        assert_eq!(art.effects.vehicle_blasts.len(), 1);
+        assert_eq!(art.effects.victims.len(), 1);
         for (age, visible) in [(0, None), (2, None), (3, Some(0)), (3, Some(0))] {
             art.sync_impact_clocks(|id| (id == 12).then_some(age));
             art.expire_combat_effects(e.tick + 12);
-            let shown = &art.effects.vehicle_blasts[0];
+            let shown = &art.effects.victims[0];
             assert_eq!(shown.origin, Some(burst.position));
             assert_eq!(shown.age(e.tick + 12), visible);
         }
         art.sync_impact_clocks(|_| None);
-        assert!(art.effects.vehicle_blasts.is_empty());
+        assert!(art.effects.victims.is_empty());
     }
 
     #[test]
@@ -762,7 +762,7 @@ mod tests {
         };
         let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
         let mut canvas = Canvas::new();
-        art.effects.vehicle_blasts.push(super::super::Playing {
+        art.effects.victims.push(super::super::Playing {
             event: e,
             clip: marker("Blast"),
             origin: Some([9 * 256, 8 * 256 + 128, 0]),
@@ -794,7 +794,7 @@ mod tests {
         };
         let land = test_terrain_with_map(80, 80, [0, 0, 80, 80], vec![(52, 68, 2, 13)]);
         let mut canvas = Canvas::new();
-        art.effects.vehicle_blasts.push(super::super::Playing {
+        art.effects.victims.push(super::super::Playing {
             event: e,
             clip: marker("Hull"),
             origin: Some([13418, 17408, 208]),
