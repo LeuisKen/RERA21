@@ -1653,23 +1653,33 @@ fn destroyed_all_and_timer_wait_until_house_cleared() {
 }
 
 #[test]
-fn destroyed_all_never_seen_house_does_not_fire() {
-    let secs = houses_vs_countries_sections("1,11,0,0", &end_action(2, "0"));
-    let mut mission = Mission::new(&secs);
-    // No register / observe for Player — missing data must not infer wiped.
-    mission.observe_population(&[], 0);
-    assert!(mission.advance(0).is_empty());
-    assert_eq!(mission.status().winner, None);
+fn empty_house_is_clear_before_its_first_unit_but_missing_house_is_not() {
+    for (id, winner) in [(0, Some(1)), (99, None)] {
+        let events = format!("3,9,0,{id},10,0,{id},11,0,{id}");
+        let secs = houses_vs_countries_sections(&events, &end_action(2, "0"));
+        let mut mission = Mission::new(&secs);
+        mission.observe_population(&[], 0);
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, winner);
+    }
 }
 
 #[test]
-fn reinforcement_only_start_does_not_instant_lose() {
-    // No initial player objects; DestroyedAll(player) must stay false until seen.
-    let secs = houses_vs_countries_sections("1,11,0,0", "2,2,0,0,0,0,0,0,A,7,0,tm,0,0,0,0,A");
+fn population_counts_vehicles_including_fliers_but_excludes_aircraft() {
+    let secs = houses_vs_countries_sections("1,11,0,0", &end_action(2, "0"));
     let mut mission = Mission::new(&secs);
-    mission.observe_population(&[], 0);
-    assert!(mission.advance(0).is_empty());
-    assert_eq!(mission.status().winner, None);
+    let rules = sections(&[
+        ("AircraftTypes", &[("0", "PLANE")]),
+        ("VehicleTypes", &[("0", "BLIMP")]),
+        ("BLIMP", &[("ConsideredAircraft", "yes")]),
+    ]);
+    mission.configure_world(Some(&rules), &BTreeMap::new());
+    let u = pop_unit(1, SIDE_PLAYER, rera21_sim::battle::KIND_TANK, 100);
+    for (tick, name) in ["BLIMP", "UNKNOWN", "plane"].into_iter().enumerate() {
+        mission.observe_population_iter([&u].into_iter(), 0, |_| Some(name));
+        mission.advance(tick as u32);
+        assert_eq!(mission.status().winner, (tick == 2).then_some(1));
+    }
 }
 
 #[test]

@@ -1404,7 +1404,9 @@ impl Mission {
                     && (registered.contains(&u.id) || !battle.is_controlled(u.id))
             }),
             battle.credits(),
+            &resolve,
         );
+        self.refresh_stock(live(), &resolve);
         self.observe_types(rules, live().filter_map(|u| resolve(u.id)));
         self.world.building_counts.clear();
         self.world.building_ordinals.clear();

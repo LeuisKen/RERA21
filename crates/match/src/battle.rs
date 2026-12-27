@@ -3589,7 +3589,9 @@ impl BattleSession {
         if let Some(mission) = mission.as_mut() {
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
-            mission.observe_population(prepared.units(), prepared.credits());
+            mission.observe_population_iter(prepared.units().iter(), prepared.credits(), |id| {
+                unit_meta.get(&id)?.type_id.as_deref()
+            });
             // Bridges already seeded → observe_bridges baselines event 31 at first read.
             observe_mission_world(mission, &prepared, rules.as_ref(), &unit_meta);
             mission.observe_types(rules.as_ref(), live_type_ids(prepared.units(), &unit_meta));
@@ -4873,7 +4875,9 @@ impl BattleSession {
                     mission.bind_battle_owner(battle, id, player);
                 }
             }
-            mission.observe_population(pop_units, credits);
+            mission.observe_population_iter(pop_units.iter(), credits, |id| {
+                unit_meta.get(&id)?.type_id.as_deref()
+            });
             observe_mission_world(mission, battle, rules, unit_meta);
             // Prior-frame shroud only; no shroud → never pretend explored. Locked → empty.
             let focus_buf;

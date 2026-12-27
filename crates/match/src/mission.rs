@@ -257,7 +257,7 @@ pub struct Mission {
     initial_house_links: Vec<(u32, u32)>,
     /// Explicit campaign command permissions, independent of alliances and ownership.
     controlled_house_slots: Vec<u32>,
-    /// Living unit / building counts and whether the house ever appeared on-map.
+    /// Current stock by house, including passengers.
     house_pops: Vec<HousePop>,
     /// Unit id → house population slot from `register_owner` / side-0 default.
     owner_by_unit: HashMap<u32, usize>,
@@ -346,9 +346,8 @@ struct TechTypeObs {
 #[derive(Clone, Copy, Default)]
 struct HousePop {
     edge: Edge,
-    units: u32,
-    buildings: u32,
-    ever_seen: bool,
+    has_units: bool,
+    has_buildings: bool,
 }
 
 #[derive(Clone)]
@@ -1394,14 +1393,19 @@ impl Mission {
     /// Unregistered side-0 units default to `Basic.Player`. Other sides are
     /// ignored unless `register_owner` named their House — never guessed.
     pub fn observe_population(&mut self, units: &[Unit], credits: u32) {
-        self.observe_population_iter(units.iter(), credits);
+        self.observe_population_iter(units.iter(), credits, |_| None);
     }
 
-    fn observe_population_iter<'a>(&mut self, units: impl Iterator<Item = &'a Unit>, credits: u32) {
+    pub(crate) fn observe_population_iter<'a, 'b>(
+        &mut self,
+        units: impl Iterator<Item = &'a Unit>,
+        credits: u32,
+        resolve: impl Fn(u32) -> Option<&'b str>,
+    ) {
         self.player_credits = credits;
         for pop in &mut self.house_pops {
-            pop.units = 0;
-            pop.buildings = 0;
+            pop.has_units = false;
+            pop.has_buildings = false;
         }
         for unit in units {
             if unit.hp <= 0 {
@@ -1421,11 +1425,13 @@ impl Mission {
             let Some(pop) = self.house_pops.get_mut(idx) else {
                 continue;
             };
-            pop.ever_seen = true;
             if unit.kind == KIND_BASE {
-                pop.buildings = pop.buildings.saturating_add(1);
-            } else {
-                pop.units = pop.units.saturating_add(1);
+                pop.has_buildings = true;
+            } else if !pop.has_units {
+                // Aircraft and vehicles share a snapshot kind. Use the rules
+                // category, never current altitude or air targeting flags.
+                pop.has_units = unit.kind == rera21_sim::battle::KIND_INFANTRY
+                    || !self.losses.is_aircraft(resolve(unit.id));
             }
         }
     }

@@ -155,20 +155,24 @@ fn sale_board_unload_and_kind_change_are_not_combat_losses() {
 }
 
 #[test]
-fn empty_type_table_does_not_false_clear_empty_or_building_only() {
+fn sea_and_land_polls_accept_empty_houses_but_reject_unclassified_units() {
     let mut mission = mission_with("1,55,0,0");
-    // No configure → roles empty; unclear rules must not clear.
+    // Even without rules, known buildings do not count as mobile stock.
     mission.register_owner(2, "Greece");
     mission.observe_population(&[unit(2, SIDE_PLAYER, KIND_BASE, 2, 2)], 0);
 
     let types = types_map(&[(2, "FACT")]);
     let b = battle(vec![unit(2, SIDE_PLAYER, KIND_BASE, 2, 2)]);
     mission.observe_losses(&b, resolve_from(&types));
-    assert!(!mission.loss_matches(0, 55, 0));
-    assert!(!mission.loss_matches(0, 56, 0));
+    for house in [0, 1] {
+        assert!(mission.loss_matches(0, 55, house));
+        assert!(mission.loss_matches(0, 56, house));
+    }
+    assert!(!mission.loss_matches(0, 55, 99));
+    assert!(!mission.loss_matches(0, 56, 99));
 
-    let empty = battle(vec![]);
-    mission.observe_losses(&empty, resolve_from(&types));
+    let mobile = battle(vec![unit(2, SIDE_PLAYER, KIND_TANK, 2, 2)]);
+    mission.observe_losses(&mobile, |_| None);
     assert!(!mission.loss_matches(0, 55, 0));
     assert!(!mission.loss_matches(0, 56, 0));
 }
@@ -191,7 +195,6 @@ fn transport_sink_counts_cargo_and_clear_polls_respect_roles() {
     mission.losses.configure(Some(&rules_types()));
     mission.register_owner(1, "Greece");
     mission.register_owner(3, "Greece");
-    // Mark house appeared (observe_population path used by 55 / 56).
     mission.observe_population(
         &[
             unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),

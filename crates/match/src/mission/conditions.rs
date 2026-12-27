@@ -242,7 +242,7 @@ impl Mission {
         self.world.matches(idx, ev.kind, ev.param, house)
     }
 
-    /// True only when the house resolved, has appeared on-map, and matching stock is gone.
+    /// A resolved house with no matching stock is clear, even before its first arrival.
     pub(super) fn house_population_cleared(&self, house_id: i64, check: PopCheck) -> bool {
         let Some(key) = self.house_by_id.get(&house_id) else {
             return false;
@@ -253,13 +253,10 @@ impl Mission {
         let Some(pop) = self.house_pops.get(idx) else {
             return false;
         };
-        if !pop.ever_seen {
-            return false;
-        }
         match check {
-            PopCheck::Units => pop.units == 0,
-            PopCheck::Buildings => pop.buildings == 0,
-            PopCheck::All => pop.units == 0 && pop.buildings == 0,
+            PopCheck::Units => !pop.has_units,
+            PopCheck::Buildings => !pop.has_buildings,
+            PopCheck::All => !pop.has_units && !pop.has_buildings,
         }
     }
 
