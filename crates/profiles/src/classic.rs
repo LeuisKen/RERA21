@@ -114,6 +114,8 @@ pub struct ClassicRts {
     pub parachute_section: &'static str,
     /// Section that supplies the ordered building damage animation list.
     pub damage_fire_section: &'static str,
+    /// The animation changes section between games. Its chance stays in AudioVisual.
+    pub ore_twinkle_section: &'static str,
     /// Opening / lobby policy for this classic-rts profile.
     pub opening: OpeningDefaults,
 }
@@ -191,6 +193,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         exclude_engaged_recruits: false,
         parachute_section: "AudioVisual",
         damage_fire_section: "AudioVisual",
+        ore_twinkle_section: "AudioVisual",
         opening: RA2_OPENING,
     },
 };
@@ -221,6 +224,7 @@ pub const YURI: Profile<ClassicRts> = Profile {
         exclude_engaged_recruits: true,
         parachute_section: "General",
         damage_fire_section: "General",
+        ore_twinkle_section: "General",
         opening: YURI_OPENING,
     },
 };

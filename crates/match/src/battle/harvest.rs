@@ -395,6 +395,7 @@ impl Miner {
 pub(super) struct Harvest {
     field: OreField,
     mineral_rules: minerals::Settings,
+    ore_twinkle: Option<minerals::OreTwinkle>,
     smoke: smoke::Smoke,
     docks: DockBook,
     slaves: SlaveYard,
@@ -455,6 +456,7 @@ impl Harvest {
         Self {
             field: OreField::from_start(ore),
             mineral_rules: minerals::Settings::default(),
+            ore_twinkle: None,
             smoke: smoke::Smoke::default(),
             docks: DockBook::default(),
             slaves: SlaveYard::default(),

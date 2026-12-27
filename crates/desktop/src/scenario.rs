@@ -1115,8 +1115,12 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
         index.insert(key.to_ascii_lowercase(), i);
     }
     for (key, value) in overlay {
-        // A zero-length fire list keeps the previously loaded vector.
-        if value.trim().is_empty() && key.eq_ignore_ascii_case("DamageFireTypes") {
+        // A blank animation override keeps the previous rules value.
+        if value.trim().is_empty()
+            && (key.eq_ignore_ascii_case("DamageFireTypes")
+                || key.eq_ignore_ascii_case("OreTwinkle")
+                || key.eq_ignore_ascii_case("OreTwinkleChance"))
+        {
             continue;
         }
         let lower = key.to_ascii_lowercase();

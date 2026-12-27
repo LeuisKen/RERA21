@@ -51,7 +51,28 @@ pub(super) struct Settings {
     rates: [Species; 4],
     enabled: bool,
     spreads: bool,
-    sparkle: Option<i32>,
+}
+
+/// One choice per mineral cell. A native campaign resolves these before
+/// scripts run, even though prices and terrain bind after the opening.
+pub(super) struct OreTwinkle {
+    animation: String,
+    chance: i32,
+    opening: Option<Vec<Cell>>,
+}
+
+impl OreTwinkle {
+    fn choose(&self, b: &mut Battle, cells: &[Cell]) -> Vec<Cell> {
+        let high = self.chance.wrapping_sub(1);
+        let span = high.unsigned_abs();
+        // A negative upper endpoint reverses the inclusive interval.
+        let hit = if high < 0 { span } else { 0 };
+        cells
+            .iter()
+            .copied()
+            .filter(|_| b.mineral_choice(span) == hit)
+            .collect()
+    }
 }
 
 impl Settings {
@@ -90,6 +111,7 @@ impl Harvest {
         map: Option<&MissionSections>,
         rules: Option<&MissionSections>,
         campaign: bool,
+        twinkle_section: &str,
     ) {
         let get = |sec: &str, key: &str| {
             map.and_then(|m| section_entry(m, sec, key))
@@ -139,23 +161,59 @@ impl Harvest {
                 spread: rate("Spread", "SpreadPercentage", false),
             }
         });
-        let sparkle = get("General", "OreTwinkle")
+        let animation = |data| section_entry(data, twinkle_section, "OreTwinkle");
+        let chance = |data| {
+            section_entry(data, "AudioVisual", "OreTwinkleChance")
+                .and_then(|s| s.trim().parse().ok())
+        };
+        self.ore_twinkle = map
+            .and_then(animation)
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| rules.and_then(animation))
+            .map(str::trim)
             .filter(|name| {
                 !name.is_empty()
                     && !name.eq_ignore_ascii_case("none")
                     && !name.eq_ignore_ascii_case("<none>")
             })
-            .map(|_| {
-                get("AudioVisual", "OreTwinkleChance")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(50)
+            .map(|name| OreTwinkle {
+                animation: name.to_owned(),
+                chance: map
+                    .and_then(chance)
+                    .or_else(|| rules.and_then(chance))
+                    .unwrap_or(50),
+                opening: None,
             });
         self.mineral_rules = Settings {
             rates,
-            sparkle,
             enabled: flag("Basic", "TiberiumGrowthEnabled", true),
             spreads: !campaign || flag("SpecialFlags", "TiberiumSpreads", true),
         };
+    }
+
+    pub(crate) fn seed_ore_twinkles(&mut self, b: &mut Battle, overlays: &[(i32, i32, u16, u8)]) {
+        let Some(twinkle) = self.ore_twinkle.as_mut() else {
+            return;
+        };
+        if twinkle.opening.is_some() {
+            return;
+        }
+        let mut cells: Vec<_> = overlays
+            .iter()
+            .filter_map(|&(x, y, id, _)| {
+                if !(0..b.map_width()).contains(&x) || !(0..b.map_height()).contains(&y) {
+                    return None;
+                }
+                self.mineral_rules.kind(u8::try_from(id).ok()?)?;
+                Some((x, y))
+            })
+            .collect();
+        if cells.is_empty() {
+            return;
+        }
+        cells.sort_unstable_by_key(|&(x, y)| (x + y, x));
+        cells.dedup();
+        twinkle.opening = Some(twinkle.choose(b, &cells));
     }
 
     pub(crate) fn minerals_configured(&self) -> bool {
@@ -232,20 +290,18 @@ impl BattleSession {
         let mut cells: Vec<_> = state.ids.keys().copied().collect();
         // Diamond rows top to bottom, left to right within each row.
         cells.sort_unstable_by_key(|&(x, y)| (x + y, x));
+        if let Some(twinkle) = self.harvest.ore_twinkle.as_mut() {
+            state.twinkles = twinkle
+                .opening
+                .take()
+                .unwrap_or_else(|| twinkle.choose(b, &cells));
+        }
         for p in cells {
             let k = state.kind(p).unwrap();
             if settings.rates[k].base == 27 {
                 field.gems.insert(p);
             } else {
                 field.gems.remove(&p);
-            }
-            if let Some(chance) = settings.sparkle {
-                let high = chance.wrapping_sub(1);
-                let span = high.unsigned_abs();
-                // A negative upper endpoint reverses the inclusive interval.
-                if b.mineral_choice(span) == if high < 0 { span } else { 0 } {
-                    state.twinkles.push(p);
-                }
             }
             if field.tiberium_growth
                 && state.surface(b, p) != MineralSurface::Blocked
@@ -272,6 +328,14 @@ impl BattleSession {
         for (x, y, id, data) in self.harvest.field.dirty.drain(..) {
             apply(x, y, id, data);
         }
+    }
+
+    /// Use the same profile and scenario override for the draw and the clip.
+    pub fn ore_twinkle_animation(&self) -> Option<&str> {
+        self.harvest
+            .ore_twinkle
+            .as_ref()
+            .map(|twinkle| twinkle.animation.as_str())
     }
 
     /// One animation request per successful initial sparkle roll.
@@ -517,7 +581,8 @@ mod tests {
                 ],
             ),
         ]);
-        s.harvest.read_minerals(None, Some(&rules), false);
+        s.harvest
+            .read_minerals(None, Some(&rules), false, "General");
         assert!(s.set_map_resources(rows, &[]));
         s
     }
@@ -615,6 +680,84 @@ mod tests {
         assert!(!s.harvest.field.gems.contains(&(7, 8)));
     }
     #[test]
+    fn twinkle_name_follows_profile_and_map_but_chance_is_always_audiovisual() {
+        use rera21_profiles::classic::{RA2, YURI};
+        let mut s = BattleSession::new();
+        let rules = MissionSections::from([
+            (
+                "General".into(),
+                vec![
+                    ("OreTwinkle".into(), "Y".into()),
+                    ("OreTwinkleChance".into(), "99".into()),
+                ],
+            ),
+            (
+                "AudioVisual".into(),
+                vec![
+                    ("OreTwinkle".into(), "R".into()),
+                    ("OreTwinkleChance".into(), "30".into()),
+                ],
+            ),
+        ]);
+        let mut map = MissionSections::from([(
+            "AudioVisual".into(),
+            vec![
+                ("OreTwinkle".into(), "MAP".into()),
+                ("OreTwinkleChance".into(), "3".into()),
+            ],
+        )]);
+        for (module, art) in [(RA2.module, "R"), (YURI.module, "Y")] {
+            let section = module.ore_twinkle_section;
+            s.harvest.read_minerals(None, Some(&rules), true, section);
+            assert_eq!(s.ore_twinkle_animation(), Some(art));
+            assert_eq!(s.harvest.ore_twinkle.as_ref().unwrap().chance, 30);
+            s.harvest
+                .read_minerals(Some(&map), Some(&rules), true, section);
+            assert_eq!(
+                s.ore_twinkle_animation(),
+                Some(if art == "R" { "MAP" } else { "Y" })
+            );
+            assert_eq!(s.harvest.ore_twinkle.as_ref().unwrap().chance, 3);
+        }
+        map.get_mut("AudioVisual").unwrap()[0].1 = " ".into();
+        s.harvest.read_minerals(
+            Some(&map),
+            Some(&rules),
+            true,
+            RA2.module.ore_twinkle_section,
+        );
+        assert_eq!(s.ore_twinkle_animation(), Some("R"));
+        s.harvest
+            .read_minerals(Some(&map), None, true, YURI.module.ore_twinkle_section);
+        assert_eq!(s.ore_twinkle_animation(), None);
+    }
+
+    #[test]
+    fn opening_ore_draws_precede_creation_and_do_not_repeat_at_terrain_bind() {
+        let rows = [2, 3, 4, 5, 6, 7, 8].map(|x| [x, 10 - x, 10, 25]);
+        let mut s = session(&rows, 3);
+        let variants = rows.map(|[x, y, _, _]| (x, y, 102));
+        let mut overlays: Vec<_> = variants
+            .iter()
+            .rev()
+            .map(|&(x, y, id)| (x, y, u16::from(id), 10))
+            .collect();
+        overlays.extend([(2, 8, 102, 0), (0, 0, 126, 1), (1, 1, 358, 1)]);
+        overlays.extend([(-1, 8, 102, 1), (2, SIZE as i32, 102, 1)]);
+        let b = s.battle.as_mut().unwrap();
+        // Seed 3, one initial random timer, then seven distinct ore cells.
+        // Only the second cell in diamond order rolls zero.
+        assert_eq!(b.next_ai_choice(0..=20), 1);
+        s.harvest.seed_ore_twinkles(b, &overlays);
+        assert_eq!(b.mineral_choice(255), 30);
+        assert!(s.configure_minerals(&variants, vec![MineralSurface::Spread; SIZE * SIZE]));
+        let mut seen = Vec::new();
+        s.drain_ore_twinkles(|x, y| seen.push((x, y)));
+        assert_eq!(seen, [(3, 7)]);
+        assert_eq!(s.battle.as_mut().unwrap().mineral_choice(255), 46);
+    }
+
+    #[test]
     fn sparkles_are_one_shot_in_diamond_order_and_spread_requires_admitted_ground() {
         let mut s = session(&[[4, 6, 11, 25], [6, 4, 11, 25], [7, 4, 11, 50]], 1);
         let mut terrain = vec![MineralSurface::Source; SIZE * SIZE];
@@ -654,7 +797,7 @@ mod tests {
                 ],
             ),
         ]);
-        s.harvest.read_minerals(Some(&map), None, true);
+        s.harvest.read_minerals(Some(&map), None, true, "General");
         assert!(s.configure_minerals(
             &[(4, 6, 102), (6, 4, 27)],
             vec![MineralSurface::Spread; SIZE * SIZE]

@@ -3156,7 +3156,12 @@ impl BattleSession {
             Factory::default()
         };
         let mut harvest = Harvest::new(&req.ore).with_gems(&req.gem_cells);
-        harvest.read_minerals(req.scenario.as_ref(), req.rules.as_ref(), req.campaign);
+        harvest.read_minerals(
+            req.scenario.as_ref(),
+            req.rules.as_ref(),
+            req.campaign,
+            profile.module.ore_twinkle_section,
+        );
         harvest.bind_land(&mut prepared, req.scenario.as_ref(), req.rules.as_ref());
         let damage_fire_types = damage_fire::catalog(
             profile.module.damage_fire_section,
@@ -3619,6 +3624,12 @@ impl BattleSession {
                 live_type_ids(prepared.units().iter(), &unit_meta),
             );
             prepared.clear_campaign_events();
+            if native_field_seed {
+                // Opening Tag timers precede the ore pass. Both precede any
+                // reinforcements or other random work from tick-zero actions.
+                mission.roll_delays(&mut prepared);
+                harvest.seed_ore_twinkles(&mut prepared, &pending_overlays);
+            }
             effects::ActionPass {
                 sales: &mut sales,
                 battle: &mut prepared,

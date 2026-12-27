@@ -1211,16 +1211,10 @@ impl Art {
         if cells.is_empty() {
             return;
         }
-        let Some(name) = self
-            .rules
-            .get("General", "OreTwinkle")
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-            .map(str::to_owned)
-        else {
+        let Some(name) = session.ore_twinkle_animation() else {
             return;
         };
-        if let Some(clip) = self.clip(lib, &name) {
+        if let Some(clip) = self.clip(lib, name) {
             self.effects.ore_twinkles = Some(OreTwinkles { clip, cells });
         }
     }

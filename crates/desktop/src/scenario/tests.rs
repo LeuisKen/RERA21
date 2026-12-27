@@ -373,19 +373,25 @@ fn map_system_sections_rebind_identifiers_but_keep_numeric_defaults() {
 }
 
 #[test]
-fn blank_fire_override_preserves_the_loaded_list_only() {
+fn blank_animation_overrides_preserve_the_loaded_values() {
     let mut entries = vec![
         ("DamageFireTypes".into(), "A,B".into()),
         ("Other".into(), "C".into()),
+        ("OreTwinkle".into(), "SPARK".into()),
+        ("OreTwinkleChance".into(), "30".into()),
     ];
     merge_section_entries(
         &mut entries,
         &[
             ("damagefiretypes".into(), " ".into()),
+            ("oretwinkle".into(), " ".into()),
+            ("oretwinklechance".into(), "".into()),
             ("Other".into(), "".into()),
         ],
     );
     assert_eq!(entries[0].1, "A,B");
+    assert_eq!(entries[2].1, "SPARK");
+    assert_eq!(entries[3].1, "30");
     assert!(entries[1].1.is_empty());
     merge_section_entries(&mut entries, &[("DamageFireTypes".into(), "D".into())]);
     assert_eq!(entries[0].1, "D");
