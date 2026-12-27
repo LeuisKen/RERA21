@@ -463,6 +463,24 @@ pub fn bind_warheads(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u3
             drain(&profile.secondary_weapon),
         );
         battle.configure_area_deploy(id, profile.area_deploy);
+        if let Some(slot) = profile.area_deploy {
+            // A control weapon may bar the secondary from normal targeting.
+            // Bind the self-targeted payload without granting a second attack.
+            let exclusive = if slot == 1 && super::weapon_pair(techno).1.is_none() {
+                techno
+                    .secondary
+                    .as_ref()
+                    .map(|weapon| (super::weapon_to_spec(weapon), weapon.ballistics))
+            } else {
+                None
+            };
+            battle.configure_area_profile(
+                id,
+                profile.area_undeploy_delay,
+                profile.area_pack_frames,
+                exclusive,
+            );
+        }
     }
     if let Some(weapon) = techno.primary.as_ref()
         && let Some(profile) = rules.warhead(&weapon.warhead)

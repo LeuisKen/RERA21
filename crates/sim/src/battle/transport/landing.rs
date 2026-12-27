@@ -1,6 +1,6 @@
 //! A landed or parked transport owns its unload mission. Scripts and repeated orders
 //! only observe the hold, so they cannot accelerate the next passenger's exit.
-use super::{Battle, KIND_INFANTRY, MOBILITY_FLY, Order, Unit};
+use super::{Admission, Battle, KIND_INFANTRY, MOBILITY_FLY, Order, Unit};
 use crate::battle::{
     MOBILITY_LAND,
     infantry_scatter::{scatter_delta, scatter_octant},
@@ -272,7 +272,7 @@ impl Battle {
             .transport
             .cargo
             .iter()
-            .rfind(|e| e.carrier_id == host.id && !e.depot)
+            .rfind(|e| e.carrier_id == host.id && e.admission != Admission::Depot)
         else {
             return;
         };

@@ -253,8 +253,7 @@ impl Battle {
 
     pub fn scenario_area_guard(&mut self, id: u32) {
         let Some(i) = self.index_of(id) else { return };
-        if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY
-        {
+        if self.can_watch_area(i) {
             self.begin_area_watch(i, self.tick.saturating_add(1));
         }
     }
@@ -262,23 +261,26 @@ impl Battle {
     /// Guard the area around `post`, starting with the way there.
     pub(in crate::battle) fn scenario_area_guard_at(&mut self, id: u32, post: (i32, i32)) {
         let Some(i) = self.index_of(id) else { return };
-        if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY
-        {
+        if self.can_watch_area(i) {
             self.watch_area(i, post, self.tick.saturating_add(1));
         }
     }
 
-    pub(super) fn begin_area_watch(&mut self, i: usize, visit: u32) {
+    pub(in crate::battle) fn begin_area_watch(&mut self, i: usize, visit: u32) {
         self.watch_area(i, (self.units[i].x, self.units[i].y), visit);
     }
 
     fn watch_area(&mut self, i: usize, post: (i32, i32), visit: u32) {
         let a = &mut self.agents[i];
+        // A parked sentry polls for a nearby hover station. The area mission
+        // owns both the search and the approach, including the first lift.
+        a.motion.parked_guard = false;
         a.ground_guard = Some(GroundGuard {
             watch: Watch::Area(post),
             ..GroundGuard::new(self.area_guard_ticks)
         });
         a.scan.visit = visit;
+        self.inherit_hover_route(i);
         self.set_sentry_post(i, Some(post));
     }
 

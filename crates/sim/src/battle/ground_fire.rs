@@ -6,11 +6,15 @@ use super::{
 };
 
 impl Battle {
-    /// Only a vehicle free to drive can close the distance after the click.
-    /// Test a parked gun with its live weapon and firing position; reload
-    /// and facing are execution details, not reasons to refuse an order.
-    pub(super) fn berth_allows_attack(&self, ui: usize, ti: usize) -> bool {
-        if self.bunker_vehicle_link(ui).is_none() {
+    /// A deployed gun or parked vehicle cannot close the distance after
+    /// the click. Test its live weapon without requiring reload or facing.
+    pub(super) fn position_allows_attack(&self, ui: usize, ti: usize) -> bool {
+        if self.infantry_holds_ground_at(ui) {
+            if !self.is_braced(ui) {
+                // Self-targeted deployments have no direct-fire slot.
+                return false;
+            }
+        } else if self.bunker_vehicle_link(ui).is_none() {
             return true;
         }
         let (u, t) = (self.units[ui], self.units[ti]);
@@ -20,7 +24,7 @@ impl Battle {
     pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
         !self.parachuting_at(ui)
             && (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
-            && self.berth_allows_attack(ui, ti)
+            && self.position_allows_attack(ui, ti)
     }
 
     pub fn can_force_attack(&self, ids: &[u32], target: u32) -> bool {
@@ -38,7 +42,7 @@ impl Battle {
                             // No weapon harms a bridge hut. A charge there
                             // brings down its span.
                             && (!self.is_bridge_hut(ti) || self.c4_pair(ui, ti))
-                            && self.berth_allows_attack(ui, ti)
+                            && self.position_allows_attack(ui, ti)
                             && self.tracked_target_visible(ui, ti)
                             && self.hit_damage(ui, ti) > 0
                             && self.agents[ui].special.capacity == 0

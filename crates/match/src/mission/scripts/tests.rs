@@ -97,6 +97,45 @@ fn start_returns_zero_without_script_and_group_zero_attach_is_noop() {
 }
 
 #[test]
+fn retained_rider_steps_clear_before_the_next_guard_order() {
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "route")]),
+        ("route", &[("0", "8,0"), ("1", "5,2")]),
+        ("TeamTypes", &[("0", "lift")]),
+        ("lift", &[("Script", "route")]),
+    ]));
+    let group = teams.start("lift", SIDE_PLAYER);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 11, 10),
+        unit(2, SIDE_PLAYER, KIND_TANK, 10, 10),
+    ]);
+    for id in [1, 2] {
+        teams.attach(group, id);
+        assert!(b.configure_lift(id, u8::from(id == 2), 1, 1));
+    }
+    assert!(b.configure_motion(2, 100));
+    assert!(b.configure_body_turn(2, 180));
+    assert!(b.script_load(SIDE_PLAYER, &[1, 2], true));
+    assert!(b.is_carried(1));
+
+    let mut locals = HashMap::new();
+    for _ in 0..MOVE_TIMEOUT_TICKS {
+        teams.tick(&mut b, &mut locals);
+        if !b.is_carried(1) {
+            assert!(!b.order_idle(1), "the exit order must reach the mover");
+            b.tick();
+            teams.tick(&mut b, &mut locals);
+            assert!(matches!(teams.groups[&group].phase, Phase::Guarding { .. }));
+            let rider = b.units().iter().find(|u| u.id == 1).unwrap();
+            assert_eq!((rider.x - 10).abs().max((rider.y - 10).abs()), 2);
+            return;
+        }
+        b.tick();
+    }
+    panic!("passenger never disembarked");
+}
+
+#[test]
 fn script_transport_lands_unloads_detaches_and_flies_back() {
     use rera21_sim::battle::{CampaignEvent, JumpjetProfile};
     let mut teams = Teams::new(&sections(&[
@@ -141,6 +180,7 @@ fn script_transport_lands_unloads_detaches_and_flies_back() {
             walk_rate: 1,
             idle_rate: 0,
             hover_attack: true,
+            turn_to_fire: false,
         }
     ));
     b.set_unload_ticks(7);

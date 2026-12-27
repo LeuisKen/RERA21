@@ -70,6 +70,25 @@ pub struct InfantryStance {
     pub elapsed: u32,
 }
 
+/// A self-targeted weapon keeps its slot while the infantryman holds
+/// the deployed pose. Weapon cooldown does not control this mission.
+#[derive(Clone, Debug)]
+pub(super) struct AreaProfile {
+    /// Some secondary weapons are callable only through the deploy command.
+    pub(super) exclusive: Option<(WeaponSpec, Ballistics)>,
+    delay: Option<u32>,
+    pack_frames: u16,
+    deployed: bool,
+    switched_at: Option<u32>,
+}
+
+impl AreaProfile {
+    pub(super) fn deadline(&self) -> Option<u32> {
+        self.deployed
+            .then_some(self.switched_at?.saturating_add(self.delay?))
+    }
+}
+
 /// Stashed alternate weapon / ballistics for a deployable unit.
 /// `deployed` is true while the alternate profile occupies the primary slots.
 /// `switched_at` is the absolute [`Battle::tick`] of the last successful swap;
@@ -202,11 +221,84 @@ impl Battle {
 
     pub fn configure_area_deploy(&mut self, id: u32, slot: Option<u8>) {
         if let Some(i) = self.index_of(id) {
-            self.agents[i].area_slot = slot.filter(|s| *s < 2);
-            self.agents[i].area_pending = false;
+            let slot = slot.filter(|s| *s < 2);
+            if self.agents[i].area_slot != slot {
+                self.agents[i].area_profile = None;
+                self.agents[i].area_pending = false;
+                self.agents[i].area_slot = slot;
+            }
             if self.agents[i].area_slot.is_none() && self.agents[i].order == Order::AreaUnload {
                 self.agents[i].order = Order::Idle;
             }
+        }
+    }
+
+    pub fn configure_area_profile(
+        &mut self,
+        id: u32,
+        delay: Option<u32>,
+        pack_frames: u16,
+        exclusive: Option<(WeaponSpec, Ballistics)>,
+    ) {
+        let Some(i) = self.index_of(id) else {
+            return;
+        };
+        let a = &mut self.agents[i];
+        let delay = delay.filter(|_| self.units[i].kind == KIND_INFANTRY);
+        if a.area_slot.is_none() || (delay.is_none() && exclusive.is_none()) {
+            a.area_profile = None;
+            return;
+        }
+        if let Some(area) = a.area_profile.as_mut() {
+            area.exclusive = exclusive;
+            area.delay = delay;
+            area.pack_frames = pack_frames;
+            if delay.is_none() {
+                area.deployed = false;
+                area.switched_at = None;
+            }
+        } else {
+            a.area_profile = Some(Box::new(AreaProfile {
+                exclusive,
+                delay,
+                pack_frames,
+                deployed: false,
+                switched_at: None,
+            }));
+        }
+    }
+
+    fn timed_area_deployed(&self, i: usize) -> bool {
+        self.agents[i]
+            .area_profile
+            .as_ref()
+            .is_some_and(|a| a.deployed)
+    }
+
+    /// Self-cell attacks use the body's FireUp stage. They do not wait for
+    /// the whole deployment strip, nor do they release on the input frame.
+    pub(super) fn area_winding_up(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let (Some(profile), Some(slot)) = (a.area_profile.as_ref(), a.area_slot) else {
+            return false;
+        };
+        let Some(start) = profile.switched_at.filter(|_| profile.deployed) else {
+            return false;
+        };
+        let gun = profile
+            .exclusive
+            .as_ref()
+            .map_or(&a.ballistics[usize::from(slot)], |(_, gun)| gun);
+        self.tick.saturating_sub(start) < u32::from(gun.contact_fire_up)
+    }
+
+    pub(super) fn visit_timed_area(&mut self, i: usize) {
+        if let Some(area) = self.agents[i].area_profile.as_mut()
+            && area.deadline().is_some_and(|end| self.tick >= end)
+        {
+            area.deployed = false;
+            area.switched_at = Some(self.tick);
+            self.record_deployment(i, DeploymentChange::Stance(false));
         }
     }
 
@@ -218,6 +310,7 @@ impl Battle {
             && a.area_slot.is_some()
             && a.cooldown == 0
             && !a.area_pending
+            && !self.timed_area_deployed(i)
             && a.order != Order::AreaUnload
             && !self.is_controlled(u.id)
             && !self.is_berserk(u.id)
@@ -264,7 +357,11 @@ impl Battle {
         if self.can_toggle_rad_deploy_for(side, i) {
             return self.toggle_rad_deploy_for(side, id);
         }
-        if self.area_ready(side, i) {
+        let timed = self.agents[i]
+            .area_profile
+            .as_ref()
+            .is_some_and(|p| p.delay.is_some());
+        if !timed && self.area_ready(side, i) {
             if self.units[i].kind == super::KIND_TANK {
                 self.assign_attack_order(i, Order::AreaUnload);
                 self.agents[i].scan.visit = self.tick.saturating_add(1);
@@ -273,7 +370,14 @@ impl Battle {
             }
             return true;
         }
-        if !self.toggle_stance_eligible_for(side, i) {
+        let ready = |b: &Self, i| {
+            if timed {
+                b.area_ready(side, i)
+            } else {
+                b.toggle_stance_eligible_for(side, i)
+            }
+        };
+        if !ready(self, i) {
             return false;
         }
 
@@ -284,13 +388,21 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return false;
         };
-        if !self.toggle_stance_eligible_for(side, i) {
+        if !ready(self, i) {
             return false;
         }
 
         self.agents[i].order = Order::Idle;
         self.agents[i].retaliate = false;
         self.agents[i].maneuver = Maneuver::None;
+        if let Some(area) = self.agents[i].area_profile.as_mut() {
+            area.deployed = true;
+            area.switched_at = Some(self.tick);
+            self.agents[i].firing_goal = None;
+            self.agents[i].area_pending = true;
+            self.record_deployment(i, DeploymentChange::Stance(true));
+            return true;
+        }
         if self.parachuting_at(i) {
             if let Some(stance) = self.agents[i].stance.as_mut() {
                 // A repeated command replaces the pending mission. The weapon
@@ -340,13 +452,15 @@ impl Battle {
         true
     }
 
-    /// Whether unit `id` is currently braced or radiation-deployed.
+    /// Whether unit `id` is currently braced or area-deployed.
     pub fn is_deployed(&self, id: u32) -> bool {
         if self.is_rad_deployed_unit(id) {
             return true;
         }
         match self.index_of(id) {
-            Some(ui) => self.is_braced(ui) != self.changing_deployment(ui),
+            Some(ui) => {
+                self.timed_area_deployed(ui) || self.is_braced(ui) != self.changing_deployment(ui)
+            }
             None => false,
         }
     }
@@ -441,7 +555,22 @@ impl Battle {
             .is_some_and(|(deployed, elapsed, ready)| deployed || elapsed < ready)
     }
 
-    /// Living infantry that has successfully swapped stance / rad-deployed at least once.
+    /// A player ground order cannot pack an infantry stance. Deployment starts
+    /// locking at the stance change and releases as soon as packing starts.
+    /// A pending landing, an instant area attack and a scripted route are distinct.
+    pub fn infantry_holds_ground(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.infantry_holds_ground_at(i))
+    }
+
+    pub(super) fn infantry_holds_ground_at(&self, i: usize) -> bool {
+        let u = self.units[i];
+        u.kind == KIND_INFANTRY
+            && u.hp > 0
+            && (self.is_braced(i) || self.timed_area_deployed(i) || self.is_rad_deployed_unit(u.id))
+    }
+
+    /// Living infantry with an active deployment or packing animation.
     /// Missing / dead / non-infantry / never swapped → `None`. Age is sim ticks
     /// since that last successful swap (0 on the swap tick); no wall clock.
     pub fn infantry_stance(&self, id: u32) -> Option<InfantryStance> {
@@ -455,6 +584,15 @@ impl Battle {
                 deployed: self.is_rad_deployed_unit(id),
                 elapsed: self.tick.saturating_sub(switched_at),
             });
+        }
+        if let Some(area) = self.agents[i].area_profile.as_ref() {
+            let elapsed = self.tick.saturating_sub(area.switched_at?);
+            return (area.deployed || elapsed < u32::from(area.pack_frames)).then_some(
+                InfantryStance {
+                    deployed: area.deployed,
+                    elapsed,
+                },
+            );
         }
         let stance = self.agents[i].stance.as_ref()?;
         let elapsed = self.tick.saturating_sub(stance.switched_at?);

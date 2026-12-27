@@ -31,6 +31,7 @@ fn spec(damage: i32, verses: i32) -> UnitSpec {
 
 fn profiles() -> [LaserProfile; 2] {
     [LaserProfile {
+        disk: false,
         duration: 15,
         house_color: true,
         color: [255, 0, 0],

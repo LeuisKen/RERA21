@@ -591,12 +591,18 @@ impl Rules {
         timings: &BTreeMap<String, InfantryDeployTiming>,
     ) {
         for (id, timing) in timings {
-            if let Some(deploy) = map_get_normalized_mut(&mut self.by_id, id)
-                .and_then(|techno| techno.infantry_deploy.as_mut())
-            {
+            let Some(techno) = map_get_normalized_mut(&mut self.by_id, id) else {
+                continue;
+            };
+            if let Some(deploy) = techno.infantry_deploy.as_mut() {
                 deploy.deploy_frames = timing.deploy;
                 deploy.pack_frames = timing.undeploy;
                 deploy.fire_frames = timing.fire;
+            }
+            if let Some(ability) = self.abilities.get_mut(&techno.index)
+                && ability.area_deploy.is_some()
+            {
+                ability.area_pack_frames = timing.undeploy;
             }
         }
     }
@@ -1156,11 +1162,13 @@ impl<'a> SectionIndex<'a> {
         let laser_ids = map
             .iter()
             .filter(|(_, entries)| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| eq_key(k, "IsLaser") || eq_key(k, "DiskLaser"))
-                    .is_some_and(|(_, raw)| parse_bool(raw, false))
+                ["IsLaser", "DiskLaser"].iter().any(|key| {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| eq_key(k, key))
+                        .is_some_and(|(_, raw)| parse_bool(raw, false))
+                })
             })
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
@@ -2932,6 +2940,7 @@ fn jumpjet_profile(
             .and_then(parse_u32_clamped)
             .unwrap_or(0),
         hover_attack: flag("HoverAttack"),
+        turn_to_fire: kind == rera21_sim::battle::KIND_INFANTRY && flag("JumpJetTurn"),
     }
 }
 

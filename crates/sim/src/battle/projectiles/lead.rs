@@ -15,6 +15,7 @@ pub(super) struct DriveTarget {
 pub(super) struct Travel {
     pub launched: u32,
     pub fractional_z: bool,
+    pub vertical_speed: Option<core::num::NonZeroU16>,
 }
 
 impl Flight {
@@ -110,6 +111,7 @@ impl Battle {
                 lead: Some(Travel {
                     launched: self.tick,
                     fractional_z,
+                    vertical_speed: None,
                 }),
             },
             ticks.max(1),
@@ -154,11 +156,60 @@ impl Battle {
                 lead: Some(Travel {
                     launched: self.tick,
                     fractional_z,
+                    vertical_speed: None,
                 }),
             },
             ticks.max(1),
             cell(target.position),
         ))
+    }
+
+    fn shell_floor(&self, p: [i32; 3]) -> i32 {
+        let [x, y] = cell(p);
+        self.terrain_grid()
+            .and_then(|grid| grid.get(x, y))
+            .map_or(0, |tile| {
+                tile.surface_z(false, p[0] - x * 256, p[1] - y * 256)
+            })
+    }
+
+    /// A released bomb no longer tracks the ordered target. The visit after
+    /// crossing the local surface resolves impact. The estimate is for the
+    /// presentation clock only; holds and bridge contacts use live samples.
+    pub(super) fn vertical_launch(
+        &self,
+        origin: [i32; 3],
+        acceleration: u16,
+        threshold: u16,
+    ) -> (arc::Shell, u16) {
+        let floor = self.shell_floor(origin);
+        let distance = origin[2].saturating_sub(floor).max(0) as u32 + 1;
+        let acceleration = acceleration.min(255);
+        // Speed is tested before applying the full acceleration increment.
+        // Keep the first attained speed at or above the threshold. A profile
+        // with no bound threshold can accelerate for the entire descent.
+        let speed = if acceleration == 0 {
+            1
+        } else if threshold == 0 {
+            u16::MAX
+        } else {
+            threshold
+                .div_ceil(acceleration)
+                .saturating_mul(acceleration)
+        };
+        let estimate = super::flight_ticks(distance, speed, 0, acceleration << 8);
+        (
+            arc::Shell {
+                position: origin,
+                step: [0, 0, -i32::from(acceleration == 0), i32::from(acceleration)],
+                lead: Some(Travel {
+                    launched: self.tick,
+                    fractional_z: false,
+                    vertical_speed: core::num::NonZeroU16::new(speed),
+                }),
+            },
+            estimate,
+        )
     }
 
     /// Only a live target whose footprint contains the launch aim can
@@ -189,19 +240,21 @@ impl Battle {
         let mut point = shell.position;
         if let Some(side) = crossing {
             flight.collision = side;
+        } else if travel.vertical_speed.is_some() {
+            if !self.in_bounds(x, y) {
+                return guidance::Course::Expired;
+            }
+            let floor = self.shell_floor(point);
+            if before.position[2] >= floor {
+                return guidance::Course::Flying;
+            }
+            point[2] = floor;
+            flight.collision = ImpactCollision::Ground;
         } else {
             if !self.in_bounds(x, y) {
                 return guidance::Course::Expired;
             }
-            let ground = |p: [i32; 3]| {
-                let [cx, cy] = cell(p);
-                self.terrain_grid()
-                    .and_then(|grid| grid.get(cx, cy))
-                    .map_or(0, |tile| {
-                        tile.surface_z(false, p[0] - cx * 256, p[1] - cy * 256)
-                    })
-            };
-            let floor = ground(point);
+            let floor = self.shell_floor(point);
             let live = self
                 .index_of(flight.to_id)
                 .filter(|&i| self.units[i].hp > 0);
@@ -216,7 +269,7 @@ impl Battle {
             // Aim at the centre, but test entry at the leading edge. Height
             // belongs to the sample before this integration step.
             let near = self.shell_reached_aim((x, y), (flight.aim_x, flight.aim_y), foundation)
-                && before.position[2] - ground(before.position) < 2 * 104;
+                && before.position[2] - self.shell_floor(before.position) < 2 * 104;
             if near {
                 point[2] = point[2].max(floor);
                 if let Some(target) = target.filter(|&p| close_to_aim(point, p, before.step)) {

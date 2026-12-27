@@ -736,6 +736,7 @@ struct Agent {
     scan: targeting::PassiveScan,
     area_slot: Option<u8>,
     area_pending: bool,
+    area_profile: Option<Box<stance::AreaProfile>>,
     report_variant: u16,
     catalog_index: Option<u16>,
     gunner: Option<transport::GunnerBind>,
@@ -887,6 +888,7 @@ fn idle_agent() -> Agent {
         building_guard: None,
         area_slot: None,
         area_pending: false,
+        area_profile: None,
         sentry_idle: None,
         order: Order::Idle,
         cooldown: 0,
@@ -2115,6 +2117,10 @@ impl Battle {
                     | (u32::from(a.hunting) << 2));
             }
             mix((u32::from(a.move_cooldown) << 16) | u32::from(a.cooldown));
+            if let Some(deadline) = a.area_profile.as_ref().and_then(|area| area.deadline()) {
+                mix(deadline);
+                mix(u32::from(a.area_pending));
+            }
             let words = match a.order {
                 Order::Idle => [0, 0, 0],
                 Order::Unfold {
@@ -2183,6 +2189,7 @@ impl Battle {
                 && self.accepts_move_destination(i)
                 && !self.chrono_frozen(i)
                 && !self.deployment_blocks_move(i)
+                && !self.infantry_holds_ground_at(i)
             {
                 self.order_ids.push(id);
             }
@@ -2203,7 +2210,7 @@ impl Battle {
             let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
                 let (dx, dy) = self.dests[n];
-                // Active move undeploys braced infantry before leaving the cell.
+                // A new route can replace a pending landing, never a deployed post.
                 self.leave_stance(i);
                 self.accept_move_facing(i);
                 self.agents[i].order = Order::Move { x: dx, y: dy };
@@ -2349,7 +2356,9 @@ impl Battle {
                     && (self.agents[i].order == Order::Idle
                         || (matches!(self.agents[i].order, Order::Guard { .. })
                             && self.is_area_watch(i)));
-                if !keep_watch {
+                if keep_watch {
+                    self.stop_hover_patrol(i);
+                } else {
                     self.interrupt_watch(i);
                 }
             }
@@ -3094,6 +3103,10 @@ impl Battle {
                             continue;
                         }
                         let patrol = guard && self.is_area_watch(ui) && !braced;
+                        if patrol && self.hover_patrol(ui) {
+                            // The flight controller owns the route between mission visits.
+                            continue;
+                        }
                         // A vehicle on passive watch checks reach at the next
                         // search. It can keep tracking without chasing or firing.
                         if guard && !patrol && self.targeting_delay != 0 && self.is_ground_drive(ui)
@@ -3540,7 +3553,11 @@ impl Battle {
         }
         let flight_infantry =
             self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
-        if core::mem::take(&mut self.agents[ui].area_pending) {
+        if self.agents[ui].area_pending {
+            if self.area_winding_up(ui) {
+                return;
+            }
+            self.agents[ui].area_pending = false;
             if self.agents[ui].cooldown == 0 && self.agents[ui].area_slot.is_some() {
                 let u = self.units[ui];
                 self.collect_shot(ui, u.id, u.x, u.y);
@@ -4555,7 +4572,7 @@ impl Battle {
             return false;
         }
         if agent.motion.air_height != 0 && (agent.motion.jet != 0 || self.air_target(attacker)) {
-            let (distance, footprint) = self.jet_range(attacker, target);
+            let (distance, footprint) = self.jet_range(attacker, target, gun.cell_rangefinding);
             let range = weapon.range_256.max(0) as u64 + if gun.style == 1 { 0 } else { footprint };
             return weapon.range_256 > 0
                 && (weapon.range_256 == i32::MAX || distance < (range + 1).saturating_pow(2))
@@ -4595,7 +4612,8 @@ impl Battle {
         }
         let agent = &self.agents[attacker];
         if agent.motion.air_height != 0 && (agent.motion.jet != 0 || self.air_target(attacker)) {
-            return self.jet_range(attacker, target).0 < u64::from(minimum).pow(2);
+            return self.jet_range(attacker, target, gun.cell_rangefinding).0
+                < u64::from(minimum).pow(2);
         }
         if agent.spec.is_some() {
             return self

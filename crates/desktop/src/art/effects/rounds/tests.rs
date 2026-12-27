@@ -376,6 +376,36 @@ fn flight(gravity: f64) -> Round {
 }
 
 #[test]
+fn vertical_voxel_uses_its_downward_sample_without_tracking_the_aim_cell() {
+    let rules = Ini::parse(
+        b"[Release]\nProjectile=Payload\n[Payload]\nVertical=yes\nImage=Body\nShadow=no",
+    )
+    .unwrap();
+    let art = Ini::parse(b"[Body]\nVoxel=yes").unwrap();
+    let (_, image, shadow) = weapon_parts(&rules, Some("Release"), false);
+    let model = FlightModel::projectile(&art, image.unwrap(), shadow).unwrap();
+    assert_eq!(model.kind, FlightKind::Air);
+    assert!(!model.shadow);
+    let mut shell = flight(1.0);
+    shell.arc = Some([0, 0, 0, 1]);
+    let sample = MissileSample {
+        motor_age: None,
+        from: shell.id,
+        slot: shell.slot,
+        launched: shell.tick,
+        tick: shell.tick + 2,
+        position: [151, 271, 544],
+        velocity: [0, 0, -3 * 4096],
+    };
+    assert_eq!(
+        shell.progress_samples(sample.tick, &[sample], false, |_| {}),
+        Some(true)
+    );
+    assert_eq!(shell.at, (151., 544., 271.));
+    assert_eq!(shell.direction, Some((151., 541., 271.)));
+}
+
+#[test]
 fn physical_shell_visits_replace_analytic_ticks_and_outlive_the_estimate() {
     let mut shell = flight(6.0);
     shell.pending_launch = true;

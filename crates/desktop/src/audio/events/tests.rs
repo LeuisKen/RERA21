@@ -52,6 +52,7 @@ fn table() -> Cues {
 BuildingDamageSound=Hurt
 BuildingSlam=Metal
 ChuteSound=Engine
+DiskLaserChargeUp=Upgraded
 ConditionRed=20%
 [Basic]
 Report=Gun
@@ -135,6 +136,7 @@ fn occupied_reports_use_the_firing_crew_and_preserve_silent_slots() {
     let cues = table();
     assert_eq!(cues.general["buildingslam"], 5);
     assert_eq!(cues.general["chutesound"], 3);
+    assert_eq!(cues.general["disklaserchargeup"], 1);
     let crew = &cues.units["occupant"];
     assert_eq!(crew.occupied_report(false, 2), Some(1));
     assert_eq!(crew.occupied_report(false, 1), None);

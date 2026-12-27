@@ -358,10 +358,10 @@ impl Cues {
             for (k, v) in rules.section(section).unwrap_or_default() {
                 if let Some(id) = c.sound(v).or_else(|| get(&self.art, v).copied()) {
                     self.general.insert(k.to_ascii_lowercase(), id);
-                } else if k
-                    .as_bytes()
-                    .last_chunk::<5>()
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"sound"))
+                } else if k.eq_ignore_ascii_case("DiskLaserChargeUp")
+                    || k.as_bytes()
+                        .last_chunk::<5>()
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"sound"))
                 {
                     // An explicit empty or unknown override cancels the base cue.
                     self.general.remove(&k.to_ascii_lowercase());
@@ -1727,6 +1727,15 @@ impl Audio {
                 * 104;
             let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
             if let Some(p) = self.projected(id, Origin::Actor(plane), (wx - cam.0, wy - cam.1)) {
+                self.send(Command::Play(p));
+            }
+        }
+        for &(source, [x, y, z]) in batch.disk_charge_cues() {
+            let Some(&id) = self.cues.general.get("disklaserchargeup") else {
+                break;
+            };
+            let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
+            if let Some(p) = self.projected(id, Origin::Actor(source), (wx - cam.0, wy - cam.1)) {
                 self.send(Command::Play(p));
             }
         }

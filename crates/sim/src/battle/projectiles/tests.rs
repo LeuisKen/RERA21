@@ -294,6 +294,83 @@ fn retiring_animation_defers_the_next_shell_without_replacing_its_launch() {
     assert_eq!(impact.tick - u32::from(impact.flight), launch.tick);
 }
 
+fn drop_battle(ceiling: i32) -> Battle {
+    let mut b = Battle::new(
+        8,
+        5,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 4, 2),
+        ],
+        open_map(8, 5),
+    );
+    assert!(b.configure(1, gunner(35, 100)));
+    assert!(b.configure(2, unarmed()));
+    let mut gun = Ballistics {
+        drop_ceiling: Some(ceiling),
+        speed_256: 52,
+        gravity: 1,
+        ..Default::default()
+    };
+    gun.mount.flh = [0, 0, 550];
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    b.attack(&[1], 2);
+    b.tick();
+    b
+}
+
+#[test]
+fn vertical_drop_has_a_physical_sample_until_the_visit_after_surface_crossing() {
+    let mut b = drop_battle(549);
+    let launch = b.shots()[0];
+    assert_eq!((launch.flight, launch.tx, launch.ty), (33, 2, 2));
+    assert_eq!(launch.effect.projectile_position, Some([512, 512, 550]));
+    assert_eq!(launch.effect.arc, Some([0, 0, 0, 1]));
+    let health = hp(&b, 2);
+    for n in 1..=33 {
+        assert!(b.impacts().is_empty());
+        let sample = b.missile_samples().next().unwrap();
+        assert_eq!(sample.position, [512, 512, 550 - n * (n + 1) / 2]);
+        b.tick();
+    }
+    assert!(b.missile_samples().next().is_none());
+    let hit = b.impacts()[0];
+    assert_eq!((hit.tick - launch.tick, hit.tx, hit.ty), (33, 2, 2));
+    assert_eq!(hit.effect.projectile_position, Some([512, 512, 0]));
+    assert_eq!(hp(&b, 2), health);
+}
+
+#[test]
+fn drop_threshold_controls_high_flights_and_keeps_the_last_full_increment() {
+    let b = Battle::new(4, 4, vec![], open_map(4, 4));
+    let start = [512, 512, 1430];
+    for (threshold, ticks, last_speed) in [(52, 54, 52), (0, 53, 53)] {
+        let (mut shell, estimate) = b.vertical_launch(start, 1, threshold);
+        assert_eq!(estimate, ticks);
+        for _ in 0..ticks {
+            assert!(shell.position[2] >= 0);
+            assert!(shell.cross_deck(None).is_none());
+        }
+        assert!(shell.position[2] < 0);
+        assert_eq!(shell.step[2], -last_speed);
+    }
+    let (mut shell, _) = b.vertical_launch(start, 5, 52);
+    for _ in 0..14 {
+        assert!(shell.cross_deck(None).is_none());
+    }
+    assert_eq!(shell.step[2], -55);
+}
+
+#[test]
+fn vertical_ceiling_is_checked_after_the_first_step() {
+    let b = drop_battle(548);
+    assert_eq!(
+        b.impacts()[0].effect.projectile_position,
+        Some([512, 512, 549])
+    );
+    assert!(b.missile_samples().next().is_none());
+}
+
 #[test]
 fn scattered_arc_preserves_aim_for_shroud_and_traces_actual_landing() {
     let mut battle = Battle::new(
@@ -2055,6 +2132,7 @@ fn arcs_enter_a_live_foundation_from_the_side_only_below_two_levels() {
             lead: Some(lead::Travel {
                 launched: 0,
                 fractional_z: false,
+                vertical_speed: None,
             }),
         };
         let mut f = Flight {
@@ -4868,4 +4946,135 @@ fn fire_shot_records_turret_yaw_when_bound() {
     );
     assert_eq!(b.shots()[0].slot, 0);
     assert_eq!(b.shots()[0].beam, Some([1, 2, 3]));
+}
+
+fn launched_disk() -> Battle {
+    let mut battle = Battle::new(
+        14,
+        9,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 3, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 8, 4),
+        ],
+        open_map(14, 9),
+    );
+    assert!(battle.configure(1, gunner(37, 60)));
+    assert!(battle.configure(2, unarmed()));
+    battle.set_laser_profiles(
+        &[crate::battle::LaserProfile {
+            disk: true,
+            duration: 15,
+            color: [190, 20, 210],
+            ..Default::default()
+        }],
+        None,
+    );
+    let mut optics = instant_burst(1, [0; 7], [0; 16]);
+    optics.laser_id = 1;
+    optics.mount.flh = [0, 0, 75];
+    assert!(battle.configure_ballistics(1, optics, Ballistics::default()));
+    battle.agents[0].mobility = MOBILITY_FLY;
+    battle.agents[0].motion.air_height = 750;
+    battle.collect_shot(0, 2, 8, 4);
+    assert!(battle.fire_shot(0, 0, 1));
+    battle
+}
+
+#[test]
+fn disk_laser_releases_one_payload_when_the_two_fronts_meet() {
+    let mut b = launched_disk();
+    let hp = b.units[1].hp;
+    assert!(b.agents[0].cooldown > 0);
+    assert!(b.shots()[0].effect.laser.unwrap().charging);
+    assert!(b.shots()[0].effect.report.is_none());
+    assert!(b.disk_segments().is_empty());
+    b.advance_projectiles();
+    assert!(b.disk_segments().is_empty(), "no same-step discharge");
+    for step in 1..=16 {
+        b.tick += 1;
+        b.advance_projectiles();
+        assert_eq!(b.units[1].hp, hp);
+        assert!(b.impacts().is_empty());
+        let arcs = b.disk_segments();
+        if step % 2 == 0 {
+            assert!(arcs.is_empty());
+            continue;
+        }
+        assert_eq!(arcs.len(), 2);
+        let (a, c) = (arcs[0].1, arcs[1].1);
+        assert_eq!(a[0][2], 825);
+        assert_eq!(a[0] == c[0], step == 1);
+        assert_eq!(a[1] == c[1], step == 15);
+        assert!(arcs.iter().all(|(s, _)| s.effect.report.is_none()));
+        assert_eq!(arcs[0].0.effect.laser.unwrap().starts_charge, step == 1);
+        assert!(!arcs[1].0.effect.laser.unwrap().starts_charge);
+    }
+    b.tick += 1;
+    b.advance_projectiles();
+    assert_eq!(b.units[1].hp, hp - 37);
+    assert!(
+        b.impacts().is_empty(),
+        "direct damage avoids an impact sprite"
+    );
+    let [(pulse, endpoints)] = b.disk_segments() else {
+        panic!("one discharge")
+    };
+    assert!(pulse.effect.report.is_some());
+    assert_eq!(pulse.effect.laser.unwrap().duration, 15);
+    assert!(!pulse.effect.laser.unwrap().starts_charge);
+    assert_eq!(endpoints[0], [3 * 256 + 240, 4 * 256, 825]);
+    assert_eq!(endpoints[1], [8 * 256, 4 * 256, 0]);
+    b.tick += 1;
+    b.advance_projectiles();
+    assert_eq!(b.units[1].hp, hp - 37);
+    assert!(b.disk_segments().is_empty());
+}
+
+#[test]
+fn disk_laser_cancels_on_departure_loss_and_crash_without_reacquisition() {
+    for cause in 0..4 {
+        let mut b = launched_disk();
+        b.tick += 1;
+        b.advance_projectiles();
+        assert_eq!(b.disk_segments().len(), 2);
+        let saved = [b.units[0], b.units[1]];
+        match cause {
+            0 => b.units[1].x += 1,
+            1 => b.units[1].hp = 0,
+            2 => b.units[0].hp = 0,
+            _ => b.agents[0].naval.crash_left = 1,
+        }
+        for _ in 0..2 {
+            b.tick += 1;
+            b.advance_projectiles();
+            assert!(b.disk_segments().is_empty());
+        }
+        b.units[..2].copy_from_slice(&saved);
+        b.agents[0].naval.crash_left = 0;
+        for _ in 0..18 {
+            b.tick += 1;
+            b.advance_projectiles();
+            assert!(b.disk_segments().is_empty());
+            assert!(b.impacts().is_empty());
+        }
+        assert_eq!(b.units[1].hp, saved[1].hp);
+    }
+}
+
+#[test]
+fn disk_laser_tracks_live_positions_and_retains_the_launched_weapon() {
+    let mut b = launched_disk();
+    let hp = b.units[1].hp;
+    b.agents[0].order = Order::Idle;
+    b.agents[0].spec = Some(gunner(99, 10));
+    b.units[0].x += 1;
+    b.units[1].x -= 1;
+    for _ in 0..17 {
+        b.tick += 1;
+        b.advance_projectiles();
+    }
+    assert_eq!(b.units[1].hp, hp - 37);
+    let line = b.disk_segments()[0].1;
+    assert_eq!(line[0][0], 4 * 256 + 240);
+    assert_eq!(line[1][0], 7 * 256);
 }

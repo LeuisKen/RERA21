@@ -1,7 +1,7 @@
 //! Passenger boarding / unload for player transports (kind-1 carriers).
 //! Cargo and pending reservations live in compact vecs; empty pending is O(1).
 //! OpenTopped riders fire from limbo; Gunner IFV swaps the host weapon with the
-//! first passenger's IFV mode. Parent owns `Battle::transport`, tick wiring, and
+//! first actively boarded passenger's IFV mode. Parent owns `Battle::transport`, tick wiring, and
 //! Techno defaults (`configure_lift` / match bind).
 
 mod depot;
@@ -63,7 +63,9 @@ impl Transport {
         self.cargo
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.carrier_id == carrier && e.unit.hp > 0 && !e.depot)
+            .filter(|(_, e)| {
+                e.carrier_id == carrier && e.unit.hp > 0 && e.admission != Admission::Depot
+            })
             .nth(usize::from(port))
             .map(|(slot, _)| slot)
     }
@@ -153,11 +155,19 @@ impl Default for RiderBind {
     }
 }
 
+/// The admission belongs to a single stay in the hold. A rider who leaves
+/// a preloaded group and boards again enters through the normal order path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Preloaded,
+    Boarded,
+    Depot,
+}
+
 #[derive(Clone)]
 struct CargoEntry {
     carrier_id: u32,
-    /// A returning worker occupies a depot slot, never a player transport berth.
-    depot: bool,
+    admission: Admission,
     size: u8,
     unit: Unit,
     agent: Agent,
@@ -731,7 +741,7 @@ impl Battle {
             .transport
             .cargo
             .iter()
-            .any(|e| e.carrier_id == target && !e.depot)
+            .any(|e| e.carrier_id == target && e.admission != Admission::Depot)
         {
             return false;
         }
@@ -756,7 +766,7 @@ impl Battle {
             .transport
             .cargo
             .iter()
-            .rposition(|e| e.carrier_id == target && !e.depot)
+            .rposition(|e| e.carrier_id == target && e.admission != Admission::Depot)
         {
             if keep_last && self.cargo_count(target) <= 1 {
                 break;
@@ -799,7 +809,7 @@ impl Battle {
         self.transport
             .cargo
             .iter()
-            .filter(|e| !e.depot)
+            .filter(|e| e.admission != Admission::Depot)
             .map(|e| (e.carrier_id, &e.unit))
     }
 
@@ -1044,7 +1054,7 @@ impl Battle {
             .transport
             .pending
             .iter()
-            .position(|p| p.player && p.passenger_id == id)?;
+            .position(|p| p.passenger_id == id)?;
         let carrier = self.transport.pending[i].carrier_id;
         Some(
             self.index_of(carrier)
@@ -1095,7 +1105,7 @@ impl Battle {
             let first_for_carrier = !self.transport.pending[..i]
                 .iter()
                 .any(|p| p.carrier_id == pending.carrier_id);
-            let walking = pending.player && self.walk_onto_carrier(ui, ti);
+            let walking = self.walk_onto_carrier(ui, ti);
             if dist <= 1
                 && first_for_carrier
                 && (!walking || (dist == 0 && self.agents[ui].move_cooldown == 0))
@@ -1257,7 +1267,7 @@ impl Battle {
             if entry.unit.hp <= 0 {
                 continue;
             }
-            if kill_all || entry.depot {
+            if kill_all || entry.admission == Admission::Depot {
                 self.record_passenger_carrier_loss(pid, carrier);
 
                 continue;
@@ -1395,11 +1405,12 @@ impl Battle {
         true
     }
 
-    /// A land passenger walks onto the reserved carrier's cell. A ship
-    /// across an unwalkable shoreline, or a scripted transfer, stays adjacent.
+    /// A walking passenger must reach the carrier, whoever issued Enter.
+    /// Aircraft and ships beyond an unwalkable shoreline transfer at the edge.
     fn walk_onto_carrier(&self, ui: usize, ti: usize) -> bool {
         let carrier = self.units[ti];
-        self.is_walking_infantry(ui)
+        self.agents[ti].mobility != MOBILITY_FLY
+            && self.is_walking_infantry(ui)
             && self
                 .move_surface(
                     carrier.x,
@@ -1417,14 +1428,15 @@ impl Battle {
             return None;
         }
         let u = self.units[ui];
-        let index =
-            self.transport.pending.iter().position(|p| {
-                p.player && p.passenger_id == u.id && (p.follow_x, p.follow_y) == goal
-            })?;
+        let index = self
+            .transport
+            .pending
+            .iter()
+            .position(|p| p.passenger_id == u.id && (p.follow_x, p.follow_y) == goal)?;
         let target = self.transport.pending[index].carrier_id;
         let ti = self.index_of(target)?;
         let host = self.units[ti];
-        if host.hp <= 0 || (host.x, host.y) != goal || !self.transport_carrier_idle(ti) {
+        if host.hp <= 0 || (host.x, host.y) != goal {
             return Some(BoardingStep::Wait);
         }
         if !self.walk_onto_carrier(ui, ti) {
@@ -1436,9 +1448,12 @@ impl Battle {
             let y = host.y + (u.y - host.y).signum() * i32::from((u.y - host.y).abs() == distance);
             return Some(BoardingStep::Approach(x, y));
         }
-        if self.transport.pending[..index]
-            .iter()
-            .any(|p| p.carrier_id == target)
+        // Team orders can follow a moving carrier but may not step
+        // onto its occupied cell until it is stationary.
+        if !self.transport_carrier_idle(ti)
+            || self.transport.pending[..index]
+                .iter()
+                .any(|p| p.carrier_id == target)
         {
             return Some(BoardingStep::Wait);
         }
@@ -1465,10 +1480,9 @@ impl Battle {
         self.leave_stance(ui);
         let id = self.units[ui].id;
         let dist = chebyshev(self.units[ui].x, self.units[ui].y, cx, cy);
-        let walking = player
-            && self
-                .index_of(target)
-                .is_some_and(|ti| self.walk_onto_carrier(ui, ti));
+        let walking = self
+            .index_of(target)
+            .is_some_and(|ti| self.walk_onto_carrier(ui, ti));
         if dist <= 1 && !walking {
             // Adjacent board is a real embark (not Full preload).
             self.embark_at(ui, size, target, true);
@@ -1559,7 +1573,7 @@ impl Battle {
             }
         }
         for entry in &mut self.transport.cargo {
-            if entry.carrier_id != id || entry.depot {
+            if entry.carrier_id != id || entry.admission == Admission::Depot {
                 continue;
             }
             entry.agent.order = Order::Idle;
@@ -1574,9 +1588,9 @@ impl Battle {
         if let Some(ui) = self.index_of(pending.passenger_id) {
             self.agents[ui].ingress_visit = 0;
             self.clear_board_follow(ui, pending.follow_x, pending.follow_y);
-            if pending.player
-                && self.is_walking_infantry(ui)
+            if self.is_walking_infantry(ui)
                 && let Some(ti) = self.index_of(pending.carrier_id)
+                && self.agents[ti].mobility != MOBILITY_FLY
                 && self.units[ti].hp > 0
                 && (self.units[ui].x, self.units[ui].y) == (self.units[ti].x, self.units[ti].y)
             {
@@ -1679,10 +1693,17 @@ impl Battle {
     /// Takes ownership via `remove` (Agent is not `Copy`).
     /// Ability row leaves the dense table with the rider so id alignment survives.
     ///
-    /// `record_enter`: real board / garrison arrival records one campaign
-    /// [`super::CampaignEvent::Enter`] per rider. Full (instant) preload passes
-    /// `false` so spawn-time cargo does not raise EnteredBy.
-    pub(super) fn embark_at(&mut self, ui: usize, size: u8, carrier_id: u32, record_enter: bool) {
+    /// Only a real boarding order notifies the host and raises EnteredBy.
+    pub(super) fn embark_at(&mut self, ui: usize, size: u8, carrier_id: u32, boarded: bool) {
+        let admission = if boarded {
+            Admission::Boarded
+        } else {
+            Admission::Preloaded
+        };
+        self.admit_cargo(ui, size, carrier_id, admission);
+    }
+
+    fn admit_cargo(&mut self, ui: usize, size: u8, carrier_id: u32, admission: Admission) {
         let actor = self.units[ui].id;
         self.leave_stance(ui);
         self.ensure_occupancy();
@@ -1719,7 +1740,7 @@ impl Battle {
             .unwrap_or((unit.x, unit.y, MOBILITY_FLY));
         self.transport.cargo.push(CargoEntry {
             carrier_id,
-            depot: false,
+            admission,
             size,
             unit,
             agent,
@@ -1730,16 +1751,13 @@ impl Battle {
             last_mobility: lm,
         });
         self.clear_stale_attack_orders();
-        if record_enter {
+        if admission == Admission::Boarded {
             self.record_campaign_event(super::CampaignEvent::Enter {
                 target: carrier_id,
                 actor,
             });
-        }
-        if record_enter {
             self.note_absorber_transfer(carrier_id, Some((unit.x, unit.y)));
         }
-        // First passenger (or mode change) drives Gunner IFV weapon swap.
         self.refresh_gunner(carrier_id);
     }
 
@@ -1757,7 +1775,7 @@ impl Battle {
             .transport
             .cargo
             .iter()
-            .rposition(|e| e.carrier_id == carrier && !e.depot)
+            .rposition(|e| e.carrier_id == carrier && e.admission != Admission::Depot)
         {
             let e = self.transport.cargo.remove(i);
             if e.unit.hp <= 0 {
@@ -1774,7 +1792,7 @@ impl Battle {
         self.transport
             .cargo
             .iter()
-            .rfind(|e| !e.depot && e.carrier_id == carrier)
+            .rfind(|e| e.admission != Admission::Depot && e.carrier_id == carrier)
             .map(|e| e.unit)
     }
 
@@ -1925,7 +1943,8 @@ impl Battle {
         }
     }
 
-    /// Every admission, exit and rider rebind selects the first live passenger.
+    /// Full teams start with a populated hold but no gunner assignment. Cargo
+    /// ports still work normally and re-binding either unit must preserve this.
     fn refresh_gunner(&mut self, carrier: u32) {
         self.refresh_ports(carrier);
         let Some(i) = self.index_of(carrier) else {
@@ -1936,8 +1955,10 @@ impl Battle {
         }
         let mode = self
             .transport
-            .firing_occupant(carrier, 0)
-            .map_or(0, |slot| self.transport.cargo[slot].agent.rider.ifv_mode);
+            .cargo
+            .iter()
+            .find(|e| e.carrier_id == carrier && e.unit.hp > 0 && e.admission == Admission::Boarded)
+            .map_or(0, |entry| entry.agent.rider.ifv_mode);
         let elite = self
             .abilities
             .rows

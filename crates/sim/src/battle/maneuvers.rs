@@ -206,36 +206,20 @@ impl Battle {
         if !self.player_command_ids_ok(ids) {
             return;
         }
-        self.cancel_boarding(ids);
-        self.cancel_capture(ids);
-        for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                self.agents[i].garrison_target = None;
-                // Discard the old order and pending hull turn.
-                self.agents[i].motion.end_run();
-                turret::cancel_body_turning(&mut self.agents[i].body);
-            }
+        // Let the common movement admission pass cancel work and assign slots.
+        // Only admitted walkers and drivers switch to the advance mission.
+        if !self.move_mobile_group(ids, x, y, None) {
+            return;
         }
-        // Legal attack-move undeploys braced infantry before pathing.
-        for &id in ids {
-            if let Some(i) = self.index_of(id) {
-                self.leave_stance(i);
-            }
-        }
-        // Formation + Move orders; unarmed mobiles still receive a path.
-        self.move_to(ids, x, y);
-        for &id in ids {
+        for &id in &self.order_ids {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
-            // Explicit player order wakes sleep / drops hunt.
-            self.agents[i].sleeping = false;
-            self.agents[i].hunting = false;
-            // Recipients always drop prior maneuver; only pathing units Advance.
-            if let Order::Move { x: dx, y: dy } = self.agents[i].order {
-                self.agents[i].maneuver = Maneuver::Advance { x: dx, y: dy };
-            } else {
-                self.agents[i].maneuver = Maneuver::None;
+            let agent = &mut self.agents[i];
+            agent.motion.end_run();
+            turret::cancel_body_turning(&mut agent.body);
+            if let Order::Move { x, y } = agent.order {
+                agent.maneuver = Maneuver::Advance { x, y };
             }
         }
     }
@@ -269,19 +253,25 @@ impl Battle {
             }
             self.interrupt_watch(i);
             // The player command posts a mobile sentry. Deployed weapons,
-            // aircraft and workers keep the stationary watch.
+            // pad aircraft and workers keep the stationary watch.
             if area
-                && self.units[i].kind != KIND_BASE
-                && self.agents[i].mobility != MOBILITY_FLY
+                && self.can_watch_area(i)
                 && !self.agents[i].worker
                 && !self.is_braced(i)
+                && !self.infantry_holds_ground_at(i)
                 && self.unit_mobile(i)
                 && (self.has_weapon(i) || self.mends(i))
             {
                 self.clear_maneuver(i);
                 self.agents[i].scan.ordered();
                 self.agents[i].firing_goal = None;
-                self.scenario_area_guard(id);
+                self.begin_area_watch(i, self.tick.saturating_add(1));
+                if self.units[i].kind == super::KIND_TANK && self.hover_patrol(i) {
+                    // Vehicles accept a navigation request at their own post.
+                    // Infantry only take off for a different destination.
+                    let unit = self.units[i];
+                    self.agents[i].firing_goal = Some((unit.x as u16, unit.y as u16));
+                }
             } else {
                 self.agents[i].maneuver = Maneuver::Hold;
                 self.agents[i].motion.end_run();
@@ -634,6 +624,9 @@ impl Battle {
         if self.agents[ui].order == Order::AreaUnload {
             self.visit_area_unload(ui);
             return;
+        }
+        if self.agents[ui].area_profile.is_some() {
+            self.visit_timed_area(ui);
         }
         if self.agents[ui].stance.is_some() && self.visit_foot_deployment(ui) {
             // Unfolding holds the mission deadline. A sentry can still refresh

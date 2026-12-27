@@ -21,6 +21,13 @@ impl Search<'_> {
 }
 
 impl Battle {
+    /// Jumpjets keep the same mission when takeoff changes their movement
+    /// layer. Aircraft without a jumpjet use their own flight missions.
+    pub(in crate::battle) fn can_watch_area(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        self.units[i].kind != KIND_BASE && (a.mobility != MOBILITY_FLY || a.motion.jet != 0)
+    }
+
     /// An idle unit stands guard. `DefaultToGuardArea=yes` makes that an area
     /// guard. In a mission this also covers units that the map did not place
     /// on guard, such as reinforcements after their script has ended.
@@ -33,8 +40,7 @@ impl Battle {
             || a.sleeping
             || a.hunting
             || a.move_cooldown != 0
-            || a.mobility == MOBILITY_FLY
-            || self.units[i].kind == KIND_BASE
+            || !self.can_watch_area(i)
             || self.units[i].in_parasite_limbo()
             || self.guard_unavailable(i)
             || self.factory_delivering(i)
@@ -44,6 +50,7 @@ impl Battle {
         if self.abilities.rows[i].guard_area {
             self.begin_area_watch(i, self.tick);
         } else if self.campaign
+            && a.mobility != MOBILITY_FLY
             && self.commanded_by_person(i)
             && let Some(rate) = self.infantry_guard_ticks
         {
@@ -68,7 +75,7 @@ impl Battle {
         explored: &'a dyn Fn(u8, i32, i32) -> bool,
     ) -> Search<'a> {
         let u = self.units[i];
-        let island = if self.agents[i].mobility == MOBILITY_FLY {
+        let island = if self.agents[i].motion.jet != 0 || self.agents[i].mobility == MOBILITY_FLY {
             None
         } else {
             self.island_id(u.x, u.y, self.unit_on_bridge(u.id), u.id)
@@ -162,14 +169,28 @@ impl Battle {
                 // A search reports a contact. The next mission visit can
                 // approach it and draw the normal interval. A crossing
                 // already in progress continues on its own movement clock.
+                let airborne = self.hover_patrol(i) && self.agents[i].firing_goal.is_some();
                 let a = &mut self.agents[i];
                 a.scan.visit = self.tick.saturating_add(1);
-                a.walk_visited = a.move_cooldown == 0;
+                a.walk_visited = !airborne && a.move_cooldown == 0;
                 a.order = Order::Guard { target };
                 a.maneuver = Maneuver::None;
-                a.firing_goal = None;
+                if !airborne {
+                    a.firing_goal = None;
+                }
                 return;
             }
+        }
+        // A sentry with no contact visits its idle clock before the next
+        // mission interval. Both draw from the same scenario stream.
+        if self.agents[i].order == Order::Idle {
+            self.visit_sentry_idle(i);
+        }
+        if self.hover_patrol(i)
+            && let Order::Guard { target } = self.agents[i].order
+            && let Some(ti) = self.index_of(target)
+        {
+            self.visit_hover_patrol(i, ti);
         }
         if self.landing_for_deploy(i)
             && self.is_walking_infantry(i)
@@ -195,6 +216,40 @@ impl Battle {
             }
         }
         self.agents[i].scan.visit = self.tick.saturating_add(delay.max(1));
+    }
+
+    fn visit_hover_patrol(&mut self, i: usize, ti: usize) {
+        let a = &self.agents[i];
+        let (u, target) = (self.units[i], self.units[ti]);
+        let distance = super::super::chebyshev(u.x, u.y, target.x, target.y);
+        if self.in_attack_range(i, ti, distance) {
+            // Finish a leg already under way. A grounded sentry in range
+            // can lift to a nearby hover cell without pursuing the target.
+            if a.motion.air_height == 0
+                && self.jet_profile(i).hover_attack
+                && let Some((dx, dy)) = self.open_hover_cell(i)
+            {
+                self.patrol_route(
+                    i,
+                    Some(((u.x + i32::from(dx)) as u16, (u.y + i32::from(dy)) as u16)),
+                );
+            }
+            return;
+        }
+        let row = &self.abilities.rows[i];
+        if self.below_weapon_minimum(i, ti, distance)
+            || (row.hold_distance && self.computer_controlled(i))
+            || (row.fixed_approach && a.firing_goal.is_some())
+        {
+            return;
+        }
+        self.ensure_occupancy();
+        let goal = self.firing_approach(i, ti, None, self.approach_reset);
+        if u.kind == super::super::KIND_INFANTRY {
+            self.patrol_route(i, goal);
+        } else {
+            self.agents[i].firing_goal = goal;
+        }
     }
 
     pub(in crate::battle) fn area_destination(

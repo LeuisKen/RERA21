@@ -190,7 +190,7 @@ impl Battle {
                     Fire
                 });
             }
-            if self.unit_mobile(ui) {
+            if self.unit_mobile(ui) || self.infantry_holds_ground_at(ui) {
                 return Some(NoFire);
             }
         }
@@ -245,7 +245,9 @@ impl Battle {
         let primary = self.member_action(owner, ti, open);
         // A mobile unit without a suitable weapon still approaches its
         // target. A denied cursor must not discard the current selection.
-        if primary == Some(MemberAction::NoFire) && self.approaches_refused(ti) {
+        if primary == Some(MemberAction::NoFire)
+            && (self.approaches_refused(ti) || self.infantry_holds_ground(owner))
+        {
             return primary;
         }
         if matches!(
@@ -291,11 +293,11 @@ impl Battle {
                 attacks.push(id);
                 false
             }
-            Some(Approach) => {
+            Some(Approach) if !self.infantry_holds_ground(id) => {
                 approaches.push(id);
                 false
             }
-            Some(NoFire) if self.approaches_refused(ti) => {
+            Some(NoFire) if self.approaches_refused(ti) && !self.infantry_holds_ground(id) => {
                 approaches.push(id);
                 false
             }

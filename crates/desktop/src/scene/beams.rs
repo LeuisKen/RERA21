@@ -46,6 +46,9 @@ pub(super) fn retain(art: &mut Art, land: &Terrain, snap: &Snapshot<'_>) {
         }
         let (ox, oy, oz) = match shot.laser {
             Some(LaserDto {
+                segment: Some(_), ..
+            })
+            | Some(LaserDto {
                 reflected: true, ..
             }) => (0, 0, 0),
             Some(LaserDto {
@@ -168,6 +171,24 @@ fn expire(bag: &mut BeamBag, now: u32) {
 }
 
 fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, now: u32) {
+    if let Some(laser) = beam.laser
+        && let Some(points) = laser.segment
+    {
+        let [start, end] = points.map(|[x, y, z]| {
+            world_to_screen(cam, beam_world3_to_iso(x.into(), z.into(), y.into()))
+        });
+        if segment_may_show(start, end) {
+            draw_laser(
+                c,
+                start,
+                end,
+                beam.color,
+                laser,
+                now.saturating_sub(beam.fire_tick),
+            );
+        }
+        return;
+    }
     let src_z = land.z_at(beam.x, beam.y).saturating_add(beam.source_lift);
     let dst_z = land.z_at(beam.tx, beam.ty).saturating_add(beam.target_lift);
     let mut source = beam_muzzle_world3(beam.x, beam.y, src_z, beam.ox, beam.oy, beam.oz);

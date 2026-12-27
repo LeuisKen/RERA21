@@ -1,7 +1,7 @@
 //! Workers that live in a depot. The door lies inside the foundation. It stays
 //! closed to every other unit, while the crew walks in and out through it.
 
-use super::{Battle, KIND_BASE, KIND_INFANTRY, Order, SIDE_NEUTRAL, Unit};
+use super::{Admission, Battle, KIND_BASE, KIND_INFANTRY, Order, SIDE_NEUTRAL, Unit};
 use crate::battle::{
     infantry_scatter::{scatter_delta, scatter_octant},
     turret::yaw32_from_delta,
@@ -139,20 +139,16 @@ impl Battle {
         {
             return false;
         }
-        self.embark_at(ui, 0, carrier, false);
-        self.transport.cargo.last_mut().unwrap().depot = true;
+        self.admit_cargo(ui, 0, carrier, Admission::Depot);
         true
     }
 
     /// Workers rest inside until their depot sends them out again. They leave
     /// healed and step off the door. A full door keeps them in.
     pub fn release_worker(&mut self, carrier: u32, worker: u32) -> bool {
-        let Some(ci) = self
-            .transport
-            .cargo
-            .iter()
-            .position(|e| e.depot && e.carrier_id == carrier && e.unit.id == worker)
-        else {
+        let Some(ci) = self.transport.cargo.iter().position(|e| {
+            e.admission == Admission::Depot && e.carrier_id == carrier && e.unit.id == worker
+        }) else {
             return false;
         };
         let Some((x, y)) = self.open_depot_door(carrier) else {

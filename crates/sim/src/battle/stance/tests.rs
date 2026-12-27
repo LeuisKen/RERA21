@@ -290,6 +290,7 @@ fn landed_profile() -> crate::battle::JumpjetProfile {
         fire_frames: 0,
         hover_frames: 0,
         hover_attack: true,
+        turn_to_fire: false,
         balloon_hover: false,
         deploy_to_land: true,
         deploy_frames: 11,
@@ -1004,7 +1005,7 @@ fn infantry_stance_rapid_toggles_reset_elapsed() {
 }
 
 #[test]
-fn infantry_stance_move_undeploy_resets_age_repeat_leave_does_not() {
+fn infantry_stance_rejects_movement_until_explicit_retraction() {
     let mut b = Battle::new(
         6,
         4,
@@ -1027,6 +1028,11 @@ fn infantry_stance_move_undeploy_resets_age_repeat_leave_does_not() {
     );
 
     b.move_to(&[1], 4, 1);
+    assert!(b.is_deployed(1));
+    assert_eq!(b.infantry_stance(1).unwrap().elapsed, 2);
+    assert!(b.toggle_stance(1));
+    b.move_to(&[1], 4, 1);
+    assert!(matches!(b.agents[0].order, Order::Move { .. }));
     assert!(!b.is_deployed(1));
     assert_eq!(
         b.infantry_stance(1),
@@ -1059,6 +1065,114 @@ fn infantry_stance_move_undeploy_resets_age_repeat_leave_does_not() {
         }),
         "repeat leave must not restart animation age"
     );
+}
+
+#[test]
+fn timed_area_deployment_holds_only_until_the_mission_deadline() {
+    for (delay, fire_up) in [(3, 0), (24, 4)] {
+        let mut b = Battle::new(
+            16,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 14, 6),
+            ],
+            open_map(16, 8),
+        );
+        assert!(b.configure(1, dual_infantry()));
+        b.agents[0].ballistics[1].contact_fire_up = fire_up;
+        b.configure_area_deploy(1, Some(1));
+        b.configure_area_profile(1, Some(delay), 2, None);
+        assert!(b.toggle_stance(1));
+        for tick in 1..=delay {
+            assert!(b.is_deployed(1));
+            assert!(b.infantry_holds_ground(1));
+            assert!(!b.toggle_stance(1));
+            assert_eq!(b.order_move(&[1], 4, 1, false), 0);
+            b.tick();
+            assert_eq!(
+                b.shots().len(),
+                usize::from(tick == u32::from(fire_up).max(1))
+            );
+        }
+        assert!(!b.is_deployed(1));
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 0
+            })
+        );
+        assert_eq!(b.order_move(&[1], 4, 1, false), 1);
+        b.tick();
+        b.tick();
+        assert_eq!(b.infantry_stance(1), None);
+    }
+}
+
+#[test]
+fn deployed_direct_fire_refuses_an_approach_but_keeps_in_range_targets() {
+    use crate::battle::MemberAction;
+    let mut b = Battle::new(
+        16,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+            u(9, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            u(10, SIDE_ENEMY, KIND_INFANTRY, 6, 1),
+        ],
+        open_map(16, 8),
+    );
+    ready_brace(&mut b, 1);
+    assert!(b.configure_infantry_deploy(1, foot_profile()));
+    assert!(b.configure(2, dual_infantry()));
+    assert!(b.toggle_stance(1));
+    assert!(!b.can_player_attack(&[1], 9));
+    assert_eq!(b.group_pointer(&[1], 9), Some(MemberAction::NoFire));
+    assert_eq!(b.order_attack(&[1], 9, true), 0);
+    assert!(b.order_attack_now(&[1], 9).is_empty());
+    assert_eq!(b.order_group_target(vec![1, 2], 9), [2]);
+    assert!(b.is_deployed(1));
+    assert_eq!(b.agents[0].order, Order::Idle);
+
+    assert!(b.can_player_attack(&[1], 10));
+    assert_eq!(b.group_pointer(&[1], 10), Some(MemberAction::Fire));
+    assert_eq!(b.order_attack_now(&[1], 10), &[1]);
+    assert!(b.is_deployed(1));
+}
+
+#[test]
+fn a_ground_order_only_replaces_the_mobile_members_waypoints() {
+    let mut b = Battle::new(
+        16,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+            u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+        ],
+        open_map(16, 8),
+    );
+    for id in [1, 2] {
+        ready_brace(&mut b, id);
+        assert!(b.configure_infantry_deploy(id, foot_profile()));
+    }
+    assert!(b.toggle_stance(1));
+    assert!(b.infantry_holds_ground(1));
+    assert!(!b.infantry_holds_ground(2));
+    assert_eq!(b.order_attack(&[1], 9, true), 1);
+    assert_eq!(b.order_move(&[1], 5, 2, true), 0);
+    assert_eq!(b.order_force_move(&[1], 5, 2, false), 0);
+    assert_eq!(b.order_attack_move(&[1], 5, 2, false), 0);
+    assert_eq!(b.order_move(&[1, 2], 5, 2, false), 1);
+    assert_eq!(b.unit_order_depth(1), 1);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[1].order, Order::Move { x: 5, y: 2 });
+    assert!(b.is_deployed(1));
+    assert!(b.toggle_stance(1));
+    assert_eq!(b.order_move(&[1], 7, 2, false), 1);
+    assert_eq!(b.unit_order_depth(1), 0);
 }
 
 #[test]
@@ -1348,7 +1462,11 @@ fn rad_deploy_shares_toggle_leave_and_is_deployed() {
     assert!(b.rad_site_level_at(3, 3) >= 80);
     assert!(b.radiation_active());
 
-    // Move-site leave retracts pulses.
+    // A ground click does not retract the emitter; an explicit toggle does.
+    b.move_to(&[1], 5, 3);
+    assert!(b.is_deployed(1));
+    assert_eq!(b.order_move(&[1], 5, 3, false), 0);
+    assert!(b.toggle_stance(1));
     b.move_to(&[1], 5, 3);
     assert!(!b.is_deployed(1));
     assert_eq!(

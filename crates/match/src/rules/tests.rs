@@ -161,6 +161,7 @@ fn flight_turn_rate_and_braking_share_the_same_authored_key() {
             &[
                 ("Locomotor", "Jumpjet"),
                 ("JumpjetTurnRate", "7"),
+                ("JumpJetTurn", "yes"),
                 ("JumpJetTurnRate", "9"),
             ],
         ),
@@ -168,6 +169,7 @@ fn flight_turn_rate_and_braking_share_the_same_authored_key() {
     for (name, expected) in [("GUARD", 4), ("ROTOR", 4), ("SCOUT", 7)] {
         let unit = rules.get(name).unwrap();
         assert_eq!(unit.jumpjet.unwrap().turn_rate, expected, "{name}");
+        assert_eq!(unit.jumpjet.unwrap().turn_to_fire, name == "SCOUT");
         assert_eq!(unit.body_turn, Some(expected * 45), "{name}");
     }
 }
@@ -1840,10 +1842,31 @@ fn primary_deployment_slot_distinguishes_direct_and_area_fire() {
     ini.get_mut("P")
         .unwrap()
         .push(("AreaFire".into(), "yes".into()));
-    let rules = Rules::new(&ini);
+    let mut rules = Rules::new(&ini);
+    rules.bind_infantry_deploy_timing(&BTreeMap::from([(
+        "GUARD".to_string(),
+        InfantryDeployTiming {
+            undeploy: 7,
+            ..Default::default()
+        },
+    )]));
     let unit = rules.get("GUARD").unwrap();
     assert!(!unit.brace && unit.infantry_deploy.is_none());
-    assert_eq!(rules.abilities(unit.index).unwrap().area_deploy, Some(0));
+    let profile = rules.abilities(unit.index).unwrap();
+    assert_eq!(profile.area_deploy, Some(0));
+    assert_eq!(profile.area_undeploy_delay, Some(49));
+    assert_eq!(profile.area_pack_frames, 7);
+    ini.get_mut("GUARD")
+        .unwrap()
+        .retain(|(key, _)| key != "UndeployDelay");
+    let rules = Rules::new(&ini);
+    assert_eq!(
+        rules
+            .abilities(rules.get("GUARD").unwrap().index)
+            .unwrap()
+            .area_undeploy_delay,
+        None
+    );
 }
 
 #[test]
