@@ -102,7 +102,7 @@ impl Battle {
 
     /// Sustained hover uses the same flight path to approach a weapon target
     /// and to move. The combat order stays live when the craft reaches range.
-    fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
+    pub(super) fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
         let a = &self.agents[ui];
         match a.order {
             Order::Move { x, y } => Some((x, y)),
@@ -202,7 +202,9 @@ impl Battle {
         let offset = self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]);
         // At lift-off the controller owns an eastward bearing independent
         // of the parked hull. Retargeting in flight retains the live heading.
-        let heading = if profile.balloon_hover && a.motion.air_height == 0 {
+        let heading = if (profile.balloon_hover || a.motion.guard_station.is_some())
+            && a.motion.air_height == 0
+        {
             JetHeading::new(DriveTurn::heading(270 * 32))
         } else {
             JetHeading::new(DriveTurn::heading(body.yaw32))

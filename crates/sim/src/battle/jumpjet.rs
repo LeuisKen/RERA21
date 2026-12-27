@@ -315,7 +315,14 @@ impl Battle {
         {
             return None;
         }
-        let (dx, dy) = self.open_hover_cell(ui)?;
+        // Cancelling a weapon station creates a fresh navigation request
+        // at command admission, before the next motion visit. An ordinary
+        // Move already has a locomotor destination from the last visit.
+        let (dx, dy) = if motion.guard_station.is_some() && has_attack_order(agent.order) {
+            self.hover_neighbor((unit.x, unit.y), false, self.tick)
+        } else {
+            self.open_hover_cell(ui)
+        }?;
         Some(Order::Move {
             x: unit.x + i32::from(dx),
             y: unit.y + i32::from(dy),
@@ -324,10 +331,14 @@ impl Battle {
 
     fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
         let unit = self.units[ui];
-        self.hover_neighbor((unit.x, unit.y), unit.kind == KIND_INFANTRY)
+        self.hover_neighbor(
+            (unit.x, unit.y),
+            unit.kind == KIND_INFANTRY,
+            self.tick.saturating_sub(1),
+        )
     }
 
-    fn hover_neighbor(&self, origin: (i32, i32), infantry: bool) -> Option<(i8, i8)> {
+    fn hover_neighbor(&self, origin: (i32, i32), infantry: bool, phase: u32) -> Option<(i8, i8)> {
         // Enumerate top and bottom edges column by column, then the sides.
         // The frame selects among legal cells. Only the subcell draws from
         // the simulation stream, once, when the destination is assigned.
@@ -361,7 +372,22 @@ impl Battle {
         if count == 0 {
             return None;
         }
-        Some(open[self.tick.saturating_sub(1) as usize % count])
+        Some(open[phase as usize % count])
+    }
+
+    // A pursuit already owns a navigation goal. Only a weapon that
+    // can fire from here needs a separate hover station on takeoff.
+    fn needs_hover_station(&self, ui: usize) -> bool {
+        match self.agents[ui].order {
+            Order::AttackGround { x, y, .. } => self.in_ground_range(ui, x, y),
+            Order::Attack { target } | Order::Guard { target } => {
+                self.index_of(target).is_some_and(|ti| {
+                    let (a, t) = (self.units[ui], self.units[ti]);
+                    t.hp > 0 && self.in_attack_range(ui, ti, super::chebyshev(a.x, a.y, t.x, t.y))
+                })
+            }
+            _ => false,
+        }
     }
 
     fn open_hover_station(&mut self, ui: usize) -> Option<HoverStation> {
@@ -974,7 +1000,11 @@ impl Battle {
                 }
                 // Hover fire sends the locomotor to a nearby open cell. Keep
                 // that navigation request separate from the weapon's aim.
-                if attacking && profile.hover_attack && self.agents[ui].body.is_some() {
+                if attacking
+                    && profile.hover_attack
+                    && self.agents[ui].body.is_some()
+                    && self.needs_hover_station(ui)
+                {
                     self.agents[ui].motion.guard_station =
                         self.open_hover_cell(ui).map(|(dx, dy)| HoverStation {
                             dx,
@@ -1001,9 +1031,9 @@ impl Battle {
         let prior = self.agents[ui].motion.jet_leg;
         let mut level_off = false;
         if steering && let Some(departure) = prior.departure {
-            let a = &mut self.agents[ui];
             let at_hover_cell = unit.kind == super::KIND_TANK
-                && matches!(a.order, Order::Move { x, y } if (x, y) == (unit.x, unit.y));
+                && self.rotor_goal(ui, profile) == Some((unit.x, unit.y));
+            let a = &mut self.agents[ui];
             let (next, hold) = if at_hover_cell {
                 departure.enter_hover_cell()
             } else if height == 0 {
