@@ -7,6 +7,7 @@
 
 mod conditions;
 mod health;
+mod team_tags;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -71,6 +72,8 @@ struct TileEnter {
 
 #[derive(Clone)]
 pub(super) struct TagBind {
+    /// Authored trigger slot of a team instance; absent on map bindings.
+    prototype: Option<usize>,
     pub(super) tag: String,
     pub(super) repeat: RepeatMode,
 }
@@ -87,7 +90,8 @@ pub(super) struct WorldEvents {
     line_cells_v: HashMap<String, Vec<i32>>,
     /// Any line-cross CellTag registered; gates per-tick move-pulse work.
     line_watch: bool,
-    /// Unit id → normalized tag (from `objectTags` only).
+    team_tags: team_tags::TeamTags,
+    /// Unit id → static tag name or per-team pulse key.
     object_tags: HashMap<u32, String>,
     /// Registered objects still unknown to the player, in stable id order.
     unseen: Vec<u32>,
@@ -186,6 +190,7 @@ impl WorldEvents {
             let mut idx = start;
             while idx < binds.len() && binds[idx].is_none() {
                 binds[idx] = Some(TagBind {
+                    prototype: None,
                     tag: tag.clone(),
                     repeat: info.repeat,
                 });
@@ -257,6 +262,7 @@ impl WorldEvents {
             line_cells_h,
             line_cells_v,
             line_watch,
+            team_tags: team_tags::TeamTags::default(),
             object_tags: HashMap::new(),
             unseen: Vec::new(),
             building_index: HashMap::new(),
@@ -586,6 +592,26 @@ impl WorldEvents {
         // Mission fires immediate EnteredBy before evaluating linked 29 / 48.
         for event in battle.campaign_events() {
             match *event {
+                CampaignEvent::Controlled {
+                    target,
+                    controller,
+                    controller_house,
+                } => {
+                    // Mind control is an attack, but causes no health transition.
+                    let Some(tag) = self.object_tags.get(&target) else {
+                        continue;
+                    };
+                    let attacker_house = controller_house
+                        .map(|slot| slot as usize)
+                        .or_else(|| owner_by_unit.get(&controller).copied());
+                    self.attacks
+                        .entry(tag.clone())
+                        .or_default()
+                        .push(AttackPulse {
+                            unit: target,
+                            attacker_house,
+                        });
+                }
                 CampaignEvent::Touchdown { id, x, y } => {
                     if self.enter_watch {
                         self.enter_cell(battle, id, x, y, false, owner_by_unit.get(&id).copied());
@@ -1032,7 +1058,8 @@ impl WorldEvents {
         let Some(bind) = self.bind(idx) else {
             return false;
         };
-        tag_eq_normalized(tag, &bind.tag)
+        let source = bind.prototype.and_then(|i| self.bind(i)).unwrap_or(bind);
+        tag_eq_normalized(tag, &source.tag)
     }
 
     /// True when the trigger's event set is EnterObject-only (immediate capture path).

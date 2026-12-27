@@ -56,6 +56,12 @@ impl Mission {
         }
     }
 
+    pub(crate) fn tag_air_member(&mut self, lift: &AirInsertion, group: u32, id: u32) {
+        if self.assignment_live(lift) {
+            self.scripted.tag_air_member(group, &lift.team, id);
+        }
+    }
+
     pub(crate) fn claim_air_member(&mut self, id: u32) {
         self.recruits.claim_air_member(id);
     }

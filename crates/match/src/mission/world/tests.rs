@@ -2137,3 +2137,135 @@ fn delivered_entry_peer_compound_still_debits_enter() {
             .contains(&TargetId::Unit(20))
     );
 }
+
+#[test]
+fn team_tag_control_uses_capture_house_after_orders_detach_and_does_not_damage() {
+    let secs = sections(&[
+        ("Basic", &[("Player", "Blue")]),
+        ("Houses", &[("7", "Blue"), ("2", "Red")]),
+        ("Blue", &[("Country", "Blue")]),
+        ("Red", &[("Country", "Red")]),
+        ("TeamTypes", &[("0", "escort")]),
+        ("escort", &[("Tag", " obj "), ("Script", "wait")]),
+        ("ScriptTypes", &[("0", "wait")]),
+        ("wait", &[("0", "5,8")]),
+        ("Tags", &[("Obj", "0,Watch,hurt")]),
+        (
+            "Triggers",
+            &[
+                ("hurt", "Red,taken,Hurt,0,1,1,1,0"),
+                ("taken", "Red,<none>,Taken,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("hurt", "1,41,0,0"), ("taken", "1,44,0,7")]),
+        (
+            "Actions",
+            &[
+                ("hurt", "1,2,0,7,0,0,0,0,A"),
+                ("taken", "1,1,0,7,0,0,0,0,A"),
+            ],
+        ),
+    ]);
+    let mut m = Mission::new(&secs);
+    let group = m.scripted.start_arrival("escort", SIDE_ENEMY);
+    let mut b = battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+    ]);
+    b.set_campaign(true);
+    m.bind_arrival(group, 2);
+    m.detach_orders(&[2]);
+    let blue = m.house_slot("Blue").unwrap();
+    let red = m.house_slot("Red").unwrap();
+    m.register_owner(1, "Red");
+    for (tick, house) in [red, blue].into_iter().enumerate() {
+        b.record_campaign_event(CampaignEvent::Controlled {
+            target: 2,
+            controller: 1,
+            controller_house: Some(house),
+        });
+        m.observe_world(&b, |_| Some(("Foot", false)));
+        m.advance(tick as u32);
+        b.clear_campaign_events();
+        assert_eq!(
+            m.ending.map(|result| result.won),
+            (house == blue).then_some(true)
+        );
+    }
+    assert!(b.settled_wounds().is_empty());
+    assert_eq!(m.triggers.iter().map(|t| t.execution_count).sum::<u32>(), 1);
+}
+
+#[test]
+fn team_tag_once_all_keeps_instances_and_static_objects_independent() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "group")]),
+        ("group", &[("Tag", "loss")]),
+        ("Tags", &[("loss", "1,Loss,watch")]),
+        ("Triggers", &[("watch", "Red,<none>,Watch,0,1,1,1,0")]),
+        ("Events", &[("watch", "1,48,0,0")]),
+    ]);
+    let mut m = Mission::new(&data);
+    m.world
+        .configure(None, &BTreeMap::from([("4".into(), "loss".into())]));
+    let first = m.scripted.start_arrival("group", SIDE_ENEMY);
+    let second = m.scripted.start_arrival("group", SIDE_ENEMY);
+    let mut b = battle(
+        (1..=4)
+            .map(|id| unit(id, SIDE_ENEMY, KIND_INFANTRY, id as i32, 1))
+            .collect(),
+    );
+    b.set_campaign(true);
+    m.bind_arrival(first, 1);
+    m.bind_arrival(first, 2);
+    m.bind_arrival(second, 3);
+    m.bind_team_tags(&b);
+    assert_eq!(m.world.tagged_ids(0), vec![4]);
+    assert_eq!(m.world.tagged_ids(1), vec![1, 2]);
+    assert_eq!(m.world.tagged_ids(2), vec![3]);
+    for (tick, (id, counts)) in [
+        (1, [0, 0, 0]),
+        (3, [0, 0, 1]),
+        (2, [0, 1, 1]),
+        (4, [1, 1, 1]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.record_campaign_event(CampaignEvent::Destroyed { id, attacker: 0 });
+        m.observe_world(&b, |_| Some(("Foot", false)));
+        m.advance(tick as u32);
+        b.clear_campaign_events();
+        assert_eq!(
+            m.triggers
+                .iter()
+                .map(|t| t.execution_count)
+                .collect::<Vec<_>>(),
+            counts
+        );
+    }
+}
+
+#[test]
+fn team_tag_transport_filter_checks_passengers_not_unit_category() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "column")]),
+        ("column", &[("Tag", "loss"), ("OnTransOnly", "yes")]),
+        ("Tags", &[("loss", "0,Loss,watch")]),
+        ("Triggers", &[("watch", "Red,<none>,Watch,0,1,1,1,0")]),
+        ("Events", &[("watch", "1,48,0,0")]),
+    ]);
+    let mut m = Mission::new(&data);
+    let group = m.scripted.start_arrival("column", SIDE_ENEMY);
+    let mut b = battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+        unit(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+    ]);
+    b.set_campaign(true);
+    assert!(b.configure_lift(1, 0, 1, 1));
+    assert!(b.configure_lift(2, 2, 1, 1));
+    m.bind_arrival(group, 1);
+    m.bind_arrival(group, 2);
+    m.bind_team_tags(&b);
+    assert_eq!(m.world.tagged_ids(1), vec![2]);
+}

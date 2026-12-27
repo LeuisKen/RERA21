@@ -4255,3 +4255,71 @@ fn enter_grinder_via_script_line_consumes_adjacent() {
         "grinder must consume adjacent infantry or retain a seek"
     );
 }
+
+#[test]
+fn team_airlift_quarry_finishes_in_transit_and_never_restarts_at_touchdown() {
+    let data = sections(&[
+        ("ScriptTypes", &[("0", "attack")]),
+        ("attack", &[("0", "0,5")]),
+        ("TeamTypes", &[("0", "drop")]),
+        ("drop", &[("Script", "attack")]),
+    ]);
+    let mut teams = Teams::new(&data);
+    let mut locals = HashMap::new();
+    let group = teams.start_airlift("drop", SIDE_PLAYER);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        unit(2, SIDE_ENEMY, KIND_TANK, 7, 1),
+    ]);
+    teams.tick(&mut b, &mut locals);
+    assert_eq!(teams.groups[&group].phase, Phase::JumpPending { index: 1 });
+    b.tick();
+    teams.tick(&mut b, &mut locals);
+    assert!(!teams.group_alive(group));
+    teams.land_airlift_member(group, 1, &mut b);
+    assert!(!teams.finish_airlift(group));
+    assert!(!teams.busy(1));
+    assert!(b.order_idle(1));
+    // Same script, but a member is on the ground at the time of acquisition.
+    let ground = teams.start_airlift("drop", SIDE_PLAYER);
+    teams.land_airlift_member(ground, 1, &mut b);
+    teams.tick(&mut b, &mut locals);
+    assert!(matches!(
+        teams.groups[&ground].phase,
+        Phase::Attacking {
+            target: Some(2),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn team_airlift_empty_quarry_preserves_following_ground_line() {
+    let data = sections(&[
+        ("Waypoints", &[("3", "4004")]),
+        ("ScriptTypes", &[("0", "route")]),
+        ("route", &[("0", "0,4"), ("1", "3,3")]),
+        ("TeamTypes", &[("0", "drop")]),
+        ("drop", &[("Script", "route")]),
+    ]);
+    let mut teams = Teams::new(&data);
+    let group = teams.start_airlift("drop", SIDE_ENEMY);
+    let mut locals = HashMap::new();
+    let mut b = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1)]);
+    teams.tick(&mut b, &mut locals);
+    b.tick();
+    teams.tick(&mut b, &mut locals);
+    assert_eq!(teams.groups[&group].phase, Phase::AwaitingLanding);
+    teams.land_airlift_member(group, 1, &mut b);
+    assert!(teams.finish_airlift(group));
+    teams.tick(&mut b, &mut locals);
+    assert!(matches!(
+        teams.groups[&group].phase,
+        Phase::Moving {
+            x: 4,
+            y: 4,
+            issued: true,
+            ..
+        }
+    ));
+}

@@ -92,6 +92,16 @@ fn only_automated_receivers_roll_and_temporary_ownership_is_reversible() {
         assert_eq!(released.side, victim);
         assert_eq!(released.roll, (victim == SIDE_ENEMY).then_some(expected));
         assert_eq!(b.mission_house(2), Some(19 - house));
+        // Failed attempts and release must not count as additional attacks.
+        assert_eq!(
+            b.campaign_events(),
+            &[super::super::CampaignEvent::Controlled {
+                target: 2,
+                controller: 1,
+                controller_house: Some(house),
+            }]
+        );
+        assert!(b.settled_wounds().is_empty());
         assert!(b.next_control_change().is_none());
         assert_eq!(b.scenario_rng.range(1..=1000), rng.range(1..=1000));
     }
