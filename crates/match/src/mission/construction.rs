@@ -35,7 +35,7 @@ pub(crate) struct BasePlan {
 }
 
 /// In-flight TaskForce fill for a production-latched house.
-/// Paid from [`BasePlan::credits`]; a blocked exit retains the paid product.
+/// Paid from [`BasePlan::credits`]; only a temporary refusal retains the paid product.
 #[derive(Debug, Clone)]
 pub(crate) struct UnitProdJob {
     pub owner: String,

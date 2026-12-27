@@ -17,7 +17,7 @@ pub(super) const FACTORY_AIRCRAFT: &str = "AircraftType";
 pub(super) const DEFAULT_MAX_TECH: i32 = 10;
 
 /// Primary / count slots: Building, Infantry, War, Ship, Aircraft.
-pub(super) const PRIMARY_SLOTS: usize = 5;
+pub(in crate::battle) const PRIMARY_SLOTS: usize = 5;
 pub(in crate::battle) const P_BUILDING: usize = 0;
 pub(in crate::battle) const P_INFANTRY: usize = 1;
 pub(in crate::battle) const P_WAR: usize = 2;

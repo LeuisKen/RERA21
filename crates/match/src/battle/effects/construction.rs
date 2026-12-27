@@ -13,12 +13,13 @@ use std::mem;
 use super::super::factory;
 use super::super::factory::catalog::{P_BUILDING, producer_slot};
 use super::super::gatherers::starts_in_vain;
-use super::super::houses::CampaignCharge;
+use super::super::houses::{CampaignCharge, Capacity};
 use super::super::live::{LiveBattle, MissionHouses};
 use super::create_building;
 use super::{Battle, Rules, UnitMeta};
 use crate::mission::{BaseNode, Mission, UnitProdJob};
 use crate::rules::Techno;
+use rera21_sim::battle::ExitRefusal;
 
 const KIND_BUILDING: u8 = 2;
 const RETRY_TICKS: u32 = 15;
@@ -79,15 +80,22 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
                 charge.cancel(&mut plan.credits);
                 continue;
             }
-            if !charge.advance(&mut plan.credits, tick) {
-                plan.job = Some((idx, producer, charge));
-                continue;
-            }
             let node = &plan.nodes[idx];
             let Some(techno) = rules.get(&node.type_id) else {
                 charge.cancel(&mut plan.credits);
                 continue;
             };
+            if !charge.advance(&mut plan.credits, tick, || {
+                let slot = live.battle.mission_house(producer)?;
+                houses
+                    .mission
+                    .houses
+                    .capacity(slot as usize)?
+                    .duration(rules, techno, P_BUILDING)
+            }) {
+                plan.job = Some((idx, producer, charge));
+                continue;
+            }
             if node_present(live.battle, live.meta, houses.mission, &plan.owner, node) {
                 charge.cancel(&mut plan.credits);
                 continue;
@@ -237,14 +245,17 @@ fn complete_recruit_jobs(
             return false;
         }
         let plan = &mut houses.mission.plans[index];
-        if tick < job.retry || !job.charge.advance(&mut plan.credits, tick) {
+        if tick < job.retry
+            || !job.charge.advance(&mut plan.credits, tick, || {
+                houses
+                    .mission
+                    .houses
+                    .capacity(job.house_slot as usize)?
+                    .duration(rules, product, lane)
+            })
+        {
             return true;
         }
-        // The house is free to decide again even if the exit is blocked.
-        houses
-            .mission
-            .houses
-            .finished(job.house_slot, job.type_idx, tick);
         let base = houses.mission.recruit_base(job.house_slot);
         let mut register = |battle: &mut Battle, id| {
             battle.assign_mission_house(id, job.house_slot);
@@ -253,18 +264,36 @@ fn complete_recruit_jobs(
                 .register_delivery(id, job.house_slot, job.type_idx);
             houses.registered.insert(id);
         };
-        let Some(id) = factory.release_campaign_product(
+        let result = factory.release_campaign_product(
             live,
             product,
             job.producer_id,
             lane,
             base,
             &mut register,
-        ) else {
-            job.retry = tick.saturating_add(RETRY_TICKS);
-            return true;
+        );
+        if let Ok(id) = result {
+            register(live.battle, id);
+        }
+        // A busy barracks has not yet accepted the handoff. Other producers
+        // release the house choice even when their exit needs another visit.
+        if lane != factory::catalog::P_INFANTRY || result != Err(ExitRefusal::Busy) {
+            houses
+                .mission
+                .houses
+                .finished(job.house_slot, job.type_idx, tick);
+        }
+        let id = match result {
+            Ok(id) => id,
+            Err(ExitRefusal::Busy) => {
+                job.retry = tick.saturating_add(rules.general.placement_delay);
+                return true;
+            }
+            Err(ExitRefusal::Sealed) => {
+                job.charge.cancel(&mut houses.mission.plans[index].credits);
+                return false;
+            }
         };
-        register(live.battle, id);
         houses
             .mission
             .houses
@@ -469,22 +498,13 @@ fn node_present(
 #[derive(Default)]
 struct ProductionSite {
     id: u32,
-    factories: u32,
-    output: i32,
-    drain: i32,
+    lane: usize,
+    capacity: Capacity,
 }
 
 impl ProductionSite {
     fn charge(&self, rules: &Rules, product: &Techno, tick: u32) -> CampaignCharge {
-        let duration = rules.build_rate.as_ref().map(|rate| {
-            rate.charge_ticks(
-                &product.id,
-                product.cost,
-                self.factories,
-                self.output,
-                self.drain,
-            )
-        });
+        let duration = self.capacity.duration(rules, product, self.lane);
         CampaignCharge::new(product.cost, duration, tick)
     }
 }
@@ -519,7 +539,10 @@ fn visit_product_producers(
     mut visit: impl FnMut(u32),
 ) -> Option<ProductionSite> {
     let lane = factory::campaign_slot(rules, product)?;
-    let mut site = ProductionSite::default();
+    let mut site = ProductionSite {
+        lane,
+        ..Default::default()
+    };
     let mut consider = |unit: &rera21_sim::battle::Unit| {
         if unit.hp <= 0
             || unit.kind != KIND_BUILDING
@@ -532,19 +555,12 @@ fn visit_product_producers(
         let Some(producer) = super::super::techno_for(meta, rules, unit.id) else {
             return;
         };
-        if producer.power > 0 {
-            site.output = site.output.saturating_add(producer.power);
-        } else {
-            site.drain = site.drain.saturating_sub(producer.power);
-        }
-        if producer_slot(producer) == Some(lane) {
-            site.factories += 1;
-            if lane != factory::catalog::P_AIR
+        if site.capacity.include(producer) == Some(lane)
+            && (lane != factory::catalog::P_AIR
                 || factory::available_pad(battle, rules, product, unit.side, Some(unit.id))
-                    .is_some()
-            {
-                visit(unit.id);
-            }
+                    .is_some())
+        {
+            visit(unit.id);
         }
     };
     if let Some(buildings) = mission

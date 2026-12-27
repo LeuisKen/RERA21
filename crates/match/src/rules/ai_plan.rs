@@ -2,7 +2,6 @@
 use super::general::parse_difficulty_triple;
 use super::{
     General, PrereqCategory, SectionIndex, Techno, map_get_normalized, parse_bool, parse_i32_floor,
-    parse_nonneg_minutes_ticks_900,
 };
 use std::collections::BTreeMap;
 
@@ -251,10 +250,7 @@ impl PlanRules {
                 .value("General", "AINavalYardAdjacency")
                 .and_then(parse_i32_floor)
                 .unwrap_or(20),
-            placement_delay: lookup
-                .value("General", "PlacementDelay")
-                .and_then(parse_nonneg_minutes_ticks_900)
-                .unwrap_or(45),
+            placement_delay: general.placement_delay,
             placement_failures: lookup
                 .value("General", "MaximumBuildingPlacementFailures")
                 .and_then(super::parse_u32_clamped)

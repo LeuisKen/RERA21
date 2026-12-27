@@ -25,6 +25,10 @@ impl Billing {
         u32::from(self.stage) == STAGES
     }
 
+    pub(in crate::battle) fn due(&self, total: u32) -> bool {
+        !self.ready() && total != 0 && u32::from(self.elapsed) + 1 >= total / STAGES
+    }
+
     pub(super) fn restart_timer(&mut self) {
         self.elapsed = 0;
     }
@@ -35,8 +39,8 @@ impl Billing {
         if self.ready() || total == 0 {
             return 0;
         }
-        self.elapsed += 1;
-        if u32::from(self.elapsed) < total / STAGES {
+        if !self.due(total) {
+            self.elapsed += 1;
             return 0;
         }
         self.elapsed = 0;

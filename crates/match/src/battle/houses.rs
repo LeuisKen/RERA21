@@ -1,9 +1,43 @@
 //! Bind map houses to campaign strategy clocks and recruit factory requests.
 
+use super::factory::catalog::{PRIMARY_SLOTS, producer_slot};
 use super::gatherers::{DEFAULT_IQ_HARVESTER, GathererPolicy, OreFleet};
 use super::{Battle, Mission, MissionSections, Rules, StartRequest, Unit, UnitMeta, section_entry};
+use crate::rules::Techno;
 use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need, ProductionCadence};
 use std::collections::{BTreeMap, HashMap};
+
+/// Only active sites in the producing house contribute to a timer reload.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Capacity {
+    counts: [u32; PRIMARY_SLOTS],
+    output: i32,
+    drain: i32,
+}
+
+impl Capacity {
+    pub(super) fn include(&mut self, site: &Techno) -> Option<usize> {
+        if site.power > 0 {
+            self.output = self.output.saturating_add(site.power);
+        } else {
+            self.drain = self.drain.saturating_sub(site.power);
+        }
+        let slot = producer_slot(site)?;
+        self.counts[slot] += 1;
+        Some(slot)
+    }
+
+    pub(super) fn duration(&self, rules: &Rules, product: &Techno, lane: usize) -> Option<u32> {
+        let rate = rules.build_rate.as_ref()?;
+        Some(rate.charge_ticks(
+            &product.id,
+            product.cost,
+            self.counts[lane],
+            self.output,
+            self.drain,
+        ))
+    }
+}
 
 /// A paid product leaves on the house visit after its last installment.
 /// Bare rules without a build rate retain the single payment on delivery.
@@ -27,14 +61,32 @@ impl CampaignCharge {
         }
     }
 
-    pub(super) fn advance(&mut self, credits: &mut u32, tick: u32) -> bool {
+    fn due(&self) -> bool {
+        self.billing.due(self.ticks)
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        credits: &mut u32,
+        tick: u32,
+        next: impl FnOnce() -> Option<u32>,
+    ) -> bool {
         if let Some(due) = self.flat_due {
             return tick >= due && *credits >= self.cost;
         }
         if self.billing.ready() {
             return true;
         }
+        let reload = self.due();
         *credits -= self.billing.advance(self.cost, self.ticks, *credits);
+        // A rate change applies when the current timer expires, even if
+        // the house cannot afford this installment and must try it again.
+        if reload
+            && !self.billing.ready()
+            && let Some(ticks) = next()
+        {
+            self.ticks = ticks;
+        }
         false
     }
 
@@ -65,8 +117,55 @@ struct House {
     fleet: Option<OreFleet>,
     /// Living sites in the order of the current population census.
     buildings: Vec<u32>,
+    capacity: Option<Capacity>,
     /// No factory could take the ordered ore gatherer.
     postponed: bool,
+}
+
+/// Snapshot before map actions change ownership. Only houses reloading a
+/// production timer need a visit, shared by all their factories this step.
+pub(super) fn sample_capacity(
+    mission: &mut Mission,
+    battle: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+) {
+    // A map action may force a second population census during this step.
+    // Invalidate here so that census cannot discard the pre-action rates.
+    for house in &mut mission.houses.rows {
+        house.capacity = None;
+    }
+    let mut sample = |slot: usize| {
+        let Some(&Some(index)) = mission.houses.by_slot.get(slot) else {
+            return;
+        };
+        let house = &mut mission.houses.rows[index];
+        house.capacity.get_or_insert_with(|| {
+            let mut capacity = Capacity::default();
+            for &id in &house.buildings {
+                if battle.buildup(id).is_none()
+                    && battle.is_building_turned_on(id)
+                    && let Some(site) = super::techno_for(meta, rules, id)
+                {
+                    capacity.include(site);
+                }
+            }
+            capacity
+        });
+    };
+    for job in &mission.recruit_jobs {
+        if job.charge.due() {
+            sample(job.house_slot as usize);
+        }
+    }
+    for plan in &mission.plans {
+        if let Some((_, id, charge)) = &plan.job
+            && charge.due()
+            && let Some(slot) = battle.mission_house(*id)
+        {
+            sample(slot as usize);
+        }
+    }
 }
 
 impl House {
@@ -170,6 +269,7 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest, continuous: bo
             ore_short: false,
             fleet: None,
             buildings: Vec::new(),
+            capacity: None,
             postponed: false,
         });
     }
@@ -316,6 +416,10 @@ impl Houses {
         for house in &mut self.rows {
             house.buildings.clear();
         }
+    }
+
+    pub(super) fn capacity(&self, slot: usize) -> Option<Capacity> {
+        self.rows[(*self.by_slot.get(slot)?)?].capacity
     }
 
     pub(crate) fn note_building(&mut self, slot: usize, id: u32) {
