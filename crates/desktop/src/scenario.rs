@@ -1214,20 +1214,15 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
             continue;
         };
         if lower == "countries" || is_type_list_section_name(&base_key) {
-            let track = lower != "countries";
-            let before = if track {
-                Some(type_names_from_entries(target))
-            } else {
-                None
-            };
+            // List merging appends unique identifiers and keeps existing slots.
+            // Include each new definition so house rules see the map's country side.
+            let start = target.len();
             merge_type_list_entries(target, map_entries);
-            if let Some(before) = before {
-                for name in type_names_from_entries(target) {
-                    if !before.contains(&name) {
-                        new_type_ids.insert(name);
-                    }
-                }
-            }
+            new_type_ids.extend(
+                target[start..]
+                    .iter()
+                    .map(|(_, id)| id.to_ascii_lowercase()),
+            );
         } else {
             // A reloaded system reads its two identifiers from this layer.
             // Numeric parameters still default to the previous values.

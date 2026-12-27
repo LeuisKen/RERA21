@@ -1687,3 +1687,26 @@ fn escort_pad_clear_keeps_other_seat_mcv_starts_reserved() {
         open
     ));
 }
+
+#[test]
+fn country_overlay_keeps_new_definitions_and_existing_indices() {
+    use rera21_match::rules::CountrySide;
+    let base = ini_to_sections(
+        &Ini::parse(b"[Countries]\n0=Home\n1=Other\n[Home]\nSide=GDI\n[Other]\nSide=Nod\n")
+            .unwrap(),
+    );
+    let map = ini_to_sections(&Ini::parse(
+        b"[cOuntries]\n0=Guest\n1=home\n2=GUEST\n3=NoSide\n[guEST]\nSide=ThirdSide\n[HOME]\nSide=Nod\n[NoSide]\nName=Missing\n[Unlisted]\nSide=GDI\n",
+    ).unwrap());
+    let merged = apply_map_rules_overlay(base, &map);
+    let rules = Rules::new(&merged);
+    let guest = rules.country("guest").unwrap();
+    assert_eq!(guest.side, CountrySide::Third);
+    assert_eq!(guest.index, 2);
+    assert_eq!(rules.country("Home").unwrap().index, 0);
+    assert_eq!(rules.country("Home").unwrap().side, CountrySide::Nod);
+    assert_eq!(rules.country("other").unwrap().index, 1);
+    assert_eq!(rules.countries().count(), 3);
+    assert!(rules.country("NoSide").is_none());
+    assert!(find_section_key(&merged, "Unlisted").is_none());
+}
