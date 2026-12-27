@@ -1534,3 +1534,35 @@ fn hover_sentries_keep_their_map_positions_behind_cliffs_and_below_spans() {
         assert!(matches!(b.agents[0].order, Order::Move { .. }));
     }
 }
+
+#[test]
+fn infantry_share_by_current_house_and_its_directed_alliances() {
+    use super::super::{SIDE_ALLY, SIDE_NEUTRAL};
+    let mut b = Battle::new(
+        8,
+        8,
+        vec![
+            u(1, SIDE_ALLY, KIND_INFANTRY, 3, 4),
+            u(2, SIDE_NEUTRAL, KIND_INFANTRY, 4, 4),
+            u(3, SIDE_ALLY, KIND_INFANTRY, 5, 4),
+        ],
+        open_map(8, 8),
+    );
+    b.set_campaign(true);
+    b.configure_mission_houses(None, [(5, 7)]);
+    let can_enter = |b: &Battle| b.walk_cell_open(cell(8, 4, 4), false, 1, SIDE_ALLY);
+    assert!(!can_enter(&b));
+    b.assign_mission_house(1, 5);
+    b.assign_mission_house(2, 5);
+    b.assign_mission_house(3, 8);
+    assert!(can_enter(&b));
+    assert!(!b.walk_cell_open(cell(8, 5, 4), false, 1, SIDE_ALLY));
+    b.assign_mission_house(2, 7);
+    assert!(can_enter(&b));
+    assert!(!b.walk_cell_open(cell(8, 3, 4), false, 2, SIDE_NEUTRAL));
+    b.set_house_alliance(5, 7, false);
+    assert!(!can_enter(&b));
+    b.assign_mission_house(2, 5);
+    assert!(can_enter(&b));
+    assert!(!b.walk_cell_open(cell(8, 4, 4), false, 0, SIDE_ALLY));
+}

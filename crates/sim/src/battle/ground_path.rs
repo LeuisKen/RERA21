@@ -68,7 +68,7 @@ pub(super) struct MoverFacts {
     pub(super) infantry: bool,
     pub(super) crush_walls: WallPass,
     sub: Option<u8>,
-    walker_side: Option<u8>,
+    walker: Option<(u8, Option<u32>)>,
     /// One-based occupancy mark, valid only for the current entry search.
     facility: u32,
     /// Require the upper node at the destination only, never on intermediate edges.
@@ -757,9 +757,18 @@ impl Battle {
                     !self.agents[i].path_outside
                         && matches!(self.agents[i].order, Order::Move { .. })
                 }),
-            walker_side: ui
+            walker: ui
                 .filter(|&i| infantry && self.is_walking_infantry(i))
-                .map(|i| self.units[i].side),
+                .map(|i| {
+                    (
+                        self.units[i].side,
+                        if self.campaign {
+                            self.controlling_house(i)
+                        } else {
+                            None
+                        },
+                    )
+                }),
         }
     }
 
@@ -773,7 +782,7 @@ impl Battle {
     ) -> MoverFacts {
         let mut mover = self.ground_mover_at(0, mode, None);
         mover.infantry = true;
-        mover.walker_side = Some(side);
+        mover.walker = Some((side, None));
         mover.speed = speed.unwrap_or(match mode {
             MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
             _ => SpeedClass::Foot,
@@ -1688,9 +1697,12 @@ impl Battle {
         {
             return (true, speed);
         }
-        if let Some(side) = mover.walker_side {
+        if let Some((side, house)) = mover.walker {
             let upper = on_bridge && self.high_deck_at(cell);
-            return (self.walk_cell_open(cell, upper, mover.id, side), speed);
+            return (
+                self.walk_cell_open_for(cell, upper, mover.id, side, house),
+                speed,
+            );
         }
         if on_bridge && self.high_deck_at(cell) {
             let Some(deck) = self.deck_traffic.get(&cell) else {
@@ -1743,17 +1755,44 @@ impl Battle {
     /// Route planning and goal selection must accept every spot that the
     /// actual stride can reserve. Probing must never advance the walk RNG.
     pub(super) fn walk_cell_open(&self, cell: usize, upper: bool, id: u32, side: u8) -> bool {
+        let house = if self.campaign {
+            self.mission_house(id)
+        } else {
+            None
+        };
+        self.walk_cell_open_for(cell, upper, id, side, house)
+    }
+
+    // A mission house may field both placed and arriving infantry. Tactical
+    // side alone neither identifies that house nor conveys its alliances.
+    fn walk_cell_open_for(
+        &self,
+        cell: usize,
+        upper: bool,
+        id: u32,
+        side: u8,
+        house: Option<u32>,
+    ) -> bool {
         let mark = self.deck_mark(cell, upper);
         if mark != 0 {
-            let Some(other) = self.units.get(mark as usize - 1) else {
+            let index = mark as usize - 1;
+            let Some(other) = self.units.get(index) else {
                 return false;
             };
-            if other.id != id
-                && (other.kind != KIND_INFANTRY
-                    || other.hp <= 0
-                    || !self.orders_allied(side, other.side))
-            {
-                return false;
+            if other.id != id {
+                if other.kind != KIND_INFANTRY || other.hp <= 0 {
+                    return false;
+                }
+                let friendly = if house.is_some()
+                    && let Some(owner) = self.controlling_house(index)
+                {
+                    self.considers_friendly(side, house, other.side, Some(owner))
+                } else {
+                    self.orders_allied(side, other.side)
+                };
+                if !friendly {
+                    return false;
+                }
             }
         }
         let (x, y) = self.cell_xy(cell);

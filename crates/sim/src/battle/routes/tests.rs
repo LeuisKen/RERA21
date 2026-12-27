@@ -455,6 +455,35 @@ fn nearby_slot_none_when_no_improving_reachable() {
 }
 
 #[test]
+fn nearby_infantry_slot_rejects_overlay_wall_and_sealed_pocket() {
+    let start = (1, 1);
+    let mut b = Battle::new(
+        5,
+        3,
+        vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)],
+        open_map(5, 3),
+    );
+    let mut grid = crate::map::Grid::default();
+    grid.resize(5, 3);
+    for y in 0..3 {
+        assert!(grid.set_wall_with_crushability(2, y, 100, true));
+    }
+    assert!(b.bind_terrain(grid));
+    assert!(b.terrain_passable(2, 1, MOBILITY_LAND));
+    assert!(!b.passable_for(2, 1, 1));
+    assert_eq!(b.nearby_slot(start, (2, 1), 1), None);
+    assert_eq!(b.nearby_slot(start, (4, 1), 1), None);
+
+    // The opening is off the direct line. Walk through it, never onto the
+    // remaining wall, and see a newly opened destination without rebinding.
+    assert!(b.damage_terrain_wall(2, 2, 100));
+    assert_eq!(b.nearby_slot(start, (4, 1), 1), Some((4, 1)));
+    assert_eq!(b.nearby_slot(start, (2, 1), 1), None);
+    assert!(b.damage_terrain_wall(2, 1, 100));
+    assert_eq!(b.nearby_slot(start, (2, 1), 1), Some((2, 1)));
+}
+
+#[test]
 fn nearby_slot_does_not_cross_wall() {
     // Partial wall blocks the straight corridor; only a south detour reaches goal.
     // Must not report a cell that would require stepping onto blocked terrain.

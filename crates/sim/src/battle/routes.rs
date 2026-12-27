@@ -386,6 +386,17 @@ impl Battle {
     ) -> Option<(i32, i32)> {
         let si = self.cell_index(start.0, start.1)?;
         let mode = self.mobility_of(id);
+        // Overlay walls live in the detailed grid, outside the coarse blocked
+        // mask. Use the same surface check as infantry destination selection
+        // throughout the flood, so a fence cannot also lead to a slot behind it.
+        let foot = self
+            .index_of(id)
+            .filter(|&ui| {
+                mode == super::MOBILITY_LAND
+                    && self.units[ui].kind == super::KIND_INFANTRY
+                    && self.terrain_grid().is_some()
+            })
+            .map(|ui| (ui, self.ground_mover_at(id, mode, Some(ui))));
         let start_key = (
             chebyshev(start.0, start.1, goal.0, goal.1),
             (goal.0 - start.0)
@@ -436,6 +447,9 @@ impl Battle {
                     continue;
                 }
                 if self.route_layer_blocked(ni, mode, id) {
+                    continue;
+                }
+                if foot.is_some() && self.move_surface_at(nx, ny, mode, foot).is_none() {
                     continue;
                 }
                 self.bfs_seen[ni] = stamp;
