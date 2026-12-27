@@ -132,8 +132,14 @@ fn weapon_choice_uses_difficulty_and_honors_live_authority_and_charge() {
     let sections = catalog();
     let rules = Rules::new(&sections);
     let mut sw = Support::new(Some(&sections), 0);
-    assert_eq!(sw.strategy.strike(&mut b, &meta, 1, 0, 0), Some((6, 7)));
-    assert_eq!(sw.strategy.strike(&mut b, &meta, 1, 0, 1), Some((3, 4)));
+    assert_eq!(
+        sw.strategy.strike(&mut b, &meta, 1.into(), 0, 0),
+        Some((6, 7))
+    );
+    assert_eq!(
+        sw.strategy.strike(&mut b, &meta, 1.into(), 0, 1),
+        Some((3, 4))
+    );
     sw.sync_grid(&b, &meta, |s| s != 1);
     sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
     sw.fire_strategy(
@@ -169,8 +175,8 @@ fn weapon_choice_uses_difficulty_and_honors_live_authority_and_charge() {
     );
     assert_eq!(sw.powers.storm_owner(), Some(1));
     assert!(sw.team_super_gate(1, true).ready);
-    assert!(!sw.owned[&(1, sw.by_rule[&2])].ready);
-    assert!(sw.owned[&(0, sw.by_rule[&2])].ready);
+    assert!(!sw.owned[&(1.into(), sw.by_rule[&2])].ready);
+    assert!(sw.owned[&(0.into(), sw.by_rule[&2])].ready);
 }
 #[test]
 fn incoming_launch_arms_only_a_local_and_unexpired_defense() {
@@ -205,7 +211,7 @@ fn incoming_launch_arms_only_a_local_and_unexpired_defense() {
         None,
         true,
     );
-    assert!(!sw.owned.contains_key(&(1, sw.by_rule[&3])));
+    assert!(!sw.owned.contains_key(&(1.into(), sw.by_rule[&3])));
 }
 #[test]
 fn cluster_counts_share_cells_and_ignore_allied_and_wrong_kinds() {
@@ -235,14 +241,14 @@ fn cluster_counts_share_cells_and_ignore_allied_and_wrong_kinds() {
     let mut strategy = Strategy::default();
     let powers = powers::Powers::default();
     assert_eq!(
-        strategy.crowded(&b, &rules, &HashMap::new(), &powers, 1, true),
+        strategy.crowded(&b, &rules, &HashMap::new(), &powers, 1.into(), true),
         Some((6, 6))
     );
     assert_eq!(strategy.rally(&mut b, 1, Some((11, 3))), Some((13, 5)));
     b.set_preferred_target_cell(1, Some((4, 4)));
     assert_eq!(strategy.rally(&mut b, 1, None), Some((4, 4)));
     assert_eq!(
-        strategy.crowded(&b, &rules, &HashMap::new(), &powers, 1, true),
+        strategy.crowded(&b, &rules, &HashMap::new(), &powers, 1.into(), true),
         None
     );
 }

@@ -560,7 +560,7 @@ impl Battle {
             bind.elite_bits,
             &g.veteran,
         );
-        if bind.initial_level > row.veteran.level {
+        if !row.veteran.authored && bind.initial_level > row.veteran.level {
             set_level(&mut row.veteran, bind.initial_level, &g.veteran);
         }
         row.purchase = if bind.purchase == 0 {
@@ -832,7 +832,18 @@ impl Battle {
         self.abilities.rows.get(ui).map(|r| r.veteran.level)
     }
 
-    /// Merge a scenario percentage with the country's starting rank, silently.
+    /// Set a placement rank before the first ability bind. This keeps an
+    /// overridden country rank from granting passive effects in the first place.
+    pub fn place_veterancy(&mut self, id: u32, percent: i32) {
+        if let Some(ui) = self.index_of(id) {
+            self.abilities.ensure_len(self.units.len());
+            self.abilities.rows[ui]
+                .veteran
+                .place(percent, &self.abilities.globals.veteran);
+        }
+    }
+
+    /// Add a starting bonus without reducing a unit's existing rank.
     /// Call once for an authored spawn after binding its ability profile.
     pub fn seed_veterancy(&mut self, id: u32, percent: u32) -> bool {
         let Some(ui) = self.index_of(id) else {

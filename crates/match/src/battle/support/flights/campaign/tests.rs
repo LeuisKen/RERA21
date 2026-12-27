@@ -117,7 +117,10 @@ fn team_airlift_edge_uses_actual_house_even_without_starting_units() {
 #[test]
 fn team_airlift_mixed_manifest_and_carrier_loss() {
     for interrupt in [false, true] {
-        let map = sections();
+        let mut map = sections();
+        map.get_mut("Team")
+            .unwrap()
+            .push(("VeteranLevel".into(), "3".into()));
         let rules = Rules::new(&map);
         let mut mission = Mission::new(&map);
         let mut battle = Battle::new(40, 40, vec![], vec![false; 1600]);
@@ -155,6 +158,10 @@ fn team_airlift_mixed_manifest_and_carrier_loss() {
             for (drop, _) in support.released_at(battle.tick_count()) {
                 assert_eq!(drop.source.0, carrier.id);
                 assert!(registered.contains(&drop.id));
+                assert_eq!(
+                    battle.veteran_level(drop.id),
+                    Some(rera21_sim::battle::VeteranLevel::Elite)
+                );
                 assert_eq!(battle.mission_house(drop.id), mission.house_slot("Red"));
                 assert!(battle.air_height(drop.id) > 0);
                 released.push(drop.id);

@@ -385,8 +385,8 @@ fn high_index_support_and_large_squad_keep_rule_identity() {
     assert!(support.gift_by_index(SIDE_PLAYER, 100, true));
     for _ in 0..2 {
         support.sync(&battle, &meta, true);
-        assert!(support.owned.contains_key(&(SIDE_PLAYER, 100)));
-        assert!(support.owned.contains_key(&(SIDE_PLAYER, 129)));
+        assert!(support.owned.contains_key(&(SIDE_PLAYER.into(), 100)));
+        assert!(support.owned.contains_key(&(SIDE_PLAYER.into(), 129)));
         assert_eq!(support.owned.len(), 3);
     }
 }
@@ -421,7 +421,7 @@ fn sabotage_restarts_only_the_affected_house_and_keeps_the_grant() {
     support.sync(&b, &meta, true);
     let idx = support.owned.keys().next().unwrap().1;
     let id = *support.by_rule.iter().find(|(_, i)| **i == idx).unwrap().0;
-    let charge = support.owned.get_mut(&(SIDE_PLAYER, idx)).unwrap();
+    let charge = support.owned.get_mut(&(SIDE_PLAYER.into(), idx)).unwrap();
     charge.remaining = 0;
     charge.ready = true;
     support.sabotage(SIDE_ENEMY, id);
@@ -714,14 +714,14 @@ fn a_mission_house_without_power_holds_its_own_charge_only() {
         b.add_house_power(6, 500);
         support.sync_grid(b, &meta, |_| true);
         support.tick(&mut LiveBattle::new(b, &rules, &mut meta, &mut next_id));
-        let charge = &support.owned[&(SIDE_ENEMY, 0)];
+        let charge = &support.owned[&((SIDE_ENEMY, Some(5)).into(), 0)];
         (charge.house, charge.paused, charge.remaining)
     };
     assert_eq!(state(&mut b, 0), (Some(5), false, 899));
     assert_eq!(state(&mut b, -1), (Some(5), true, 899));
     assert_eq!(state(&mut b, -1), (Some(5), true, 899));
     assert_eq!(state(&mut b, 100), (Some(5), false, 898));
-    // The charge goes on if the other house has such a building too.
+    // A new host for a different house starts an independent countdown.
     assert!(b.reinforce(Unit {
         side: SIDE_ENEMY,
         x: 9,
@@ -729,7 +729,11 @@ fn a_mission_house_without_power_holds_its_own_charge_only() {
     }));
     b.assign_mission_house(3, 6);
     assert_eq!(state(&mut b, 100), (Some(5), false, 897));
-    assert_eq!(state(&mut b, -1), (Some(6), false, 896));
+    assert_eq!(state(&mut b, -1), (Some(5), true, 897));
+    assert_eq!(
+        support.owned[&((SIDE_ENEMY, Some(6)).into(), 0)].remaining,
+        898
+    );
 }
 
 #[test]
@@ -846,11 +850,11 @@ fn team_charge_has_a_precise_boundary_and_does_not_consume_another_source() {
     let mut support = Support::new(Some(&sections), 0);
     assert!(support.gift_by_index(0, 0, true));
     assert!(support.gift_by_index(4, 0, false));
-    let source = Some((0, 3, 4, 0));
+    let source = Some((0, 3, 4, 0.into()));
     support.pending_chrono = source;
-    support.owned.get_mut(&(4, 0)).unwrap().remaining = 1081;
+    support.owned.get_mut(&(4.into(), 0)).unwrap().remaining = 1081;
     assert!(!support.team_super_gate(4, false).nearly);
-    support.owned.get_mut(&(4, 0)).unwrap().remaining = 1080;
+    support.owned.get_mut(&(4.into(), 0)).unwrap().remaining = 1080;
     assert!(support.team_super_gate(4, false).nearly);
     assert!(support.gift_by_index(4, 0, true));
     assert_eq!(

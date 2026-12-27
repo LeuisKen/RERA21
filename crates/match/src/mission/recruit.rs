@@ -84,6 +84,7 @@ struct TeamSpec {
     /// Automatic creation quota. Negative means unlimited. Explicit actions bypass it.
     max: i32,
     recruiter: bool,
+    reinforce: bool,
     base_defense: bool,
     /// TeamType.Autocreate=yes — factory/recruit path after action 13.
     autocreate: bool,
@@ -98,6 +99,8 @@ enum Mode {
     Forming,
     /// Keep filling an already-started Recruiter instance.
     Augment { group: u32 },
+    /// A running team keeps its script and quota while it replaces casualties.
+    Replace { group: u32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,6 +283,7 @@ impl Recruiter {
                         full,
                         max,
                         recruiter,
+                        reinforce: entry(entries, "Reinforce").is_some_and(parse_bool_flag),
                         base_defense,
                         autocreate,
                         origin,
@@ -544,7 +548,7 @@ impl Recruiter {
         house_pop_index: &HashMap<String, usize>,
         under_construction: &[(u32, u32, u16)],
     ) {
-        scripted.rebuild_active_counts();
+        scripted.rebuild_active_counts(battle);
         self.refresh_house_order(house_pop_index);
         self.run_after_house_order(
             battle,
@@ -570,6 +574,26 @@ impl Recruiter {
         self.run_autocreate(battle.tick_count(), scripted);
         self.apply_cancels(battle, scripted);
         self.prune_lost(battle, owner_by_unit, house_pop_index);
+        for &(group, team) in &scripted.losses {
+            let key = &scripted.team_order()[team as usize];
+            let Some(spec) = self.teams.get(key).filter(|t| t.reinforce) else {
+                continue;
+            };
+            if !scripted.group_alive(group)
+                || self.requests.iter().any(
+                    |r| matches!(r.mode,Mode::Augment{group:g}|Mode::Replace{group:g} if g==group),
+                )
+            {
+                continue;
+            }
+            self.requests.push(Request {
+                team_key: key.clone(),
+                pending: Vec::new(),
+                remaining: remaining_from_task_force(&spec.task_force),
+                mode: Mode::Replace { group },
+                born_seq: group,
+            });
+        }
         if !self.requests.is_empty() || !self.waiting.is_empty() {
             self.index_candidates(battle, owner_by_unit);
             // Give earlier incomplete instances first claim on newly available units.
@@ -1243,7 +1267,7 @@ impl Recruiter {
 
     fn progress_requests(
         &mut self,
-        battle: &Battle,
+        battle: &mut Battle,
         scripted: &mut Teams,
         house_pop_index: &HashMap<String, usize>,
     ) {
@@ -1258,7 +1282,7 @@ impl Recruiter {
                 continue;
             };
             let full = spec.full;
-            if let Mode::Augment { group } = self.requests[idx].mode {
+            if let Mode::Augment { group } | Mode::Replace { group } = self.requests[idx].mode {
                 if !scripted.group_alive(group) {
                     self.remove_request(idx);
                     continue;
@@ -1339,6 +1363,24 @@ impl Recruiter {
                         self.remove_request(idx);
                     }
                 }
+                Mode::Replace { group } => {
+                    let members = std::mem::take(&mut self.requests[idx].pending);
+                    let desired = spec.task_force.iter().map(|e| usize::from(e.count)).sum();
+                    for &id in &members {
+                        self.reserved.remove(&id);
+                        scripted.join_line(group, id, battle, true);
+                    }
+                    let hold = crate::battle::under_strength(
+                        scripted.forming_members(group).len(),
+                        desired,
+                    );
+                    scripted.hold_for_replacements(group, battle, hold, complete);
+                    if complete {
+                        self.remove_request(idx);
+                    } else {
+                        idx += 1;
+                    }
+                }
                 Mode::Augment { group } => {
                     if group == 0 || !scripted.group_alive(group) {
                         self.remove_request(idx);
@@ -1395,15 +1437,18 @@ impl Recruiter {
         let (name, spec, mode) = team;
         let active = match mode {
             Mode::Forming => None,
-            Mode::Augment { group } => Some(group),
+            Mode::Augment { group } | Mode::Replace { group } => Some(group),
         };
         let (group, priority, unloading) = scripted.recruit_policy(name, active);
         let (remaining, pending) = slots;
         let (out, ranked) = buffers;
         let position = |id| battle.surface_position(id).map(|(p, _)| [p[0], p[1]]);
-        let mut center = spec.origin.or_else(|| {
-            battle.script_team_center(active.map_or(pending, |g| scripted.forming_members(g)))
-        });
+        let mut center = spec
+            .origin
+            .filter(|_| !matches!(mode, Mode::Replace { .. }))
+            .or_else(|| {
+                battle.script_team_center(active.map_or(pending, |g| scripted.forming_members(g)))
+            });
 
         // Slots of the same type are merged. Pending members are reserved.
         for &(kind, count) in remaining {

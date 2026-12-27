@@ -48,6 +48,7 @@ mod map_view;
 pub use map_view::MapView;
 mod opening;
 mod opponent;
+pub(crate) use opponent::under_strength;
 mod orders;
 mod reinforcement;
 mod score;
@@ -3355,7 +3356,6 @@ impl BattleSession {
             environment.ambient_step_1000,
             environment.dominator.ambient,
         );
-        support.sync(&prepared, &unit_meta, factory.control_powered());
 
         // Field + bridges before first mission observe so event 31 can seed at tick 0.
         let seat_pairs: Vec<(u8, u8)> =
@@ -3417,6 +3417,7 @@ impl BattleSession {
                 mission.houses.passive_slots(mission),
             );
             if let Some(rules) = rules.as_ref() {
+                support.bind_house_factions(mission, rules);
                 abilities.bind_campaign_crew(
                     &mut prepared,
                     rules,
@@ -3425,6 +3426,7 @@ impl BattleSession {
                 );
             }
         }
+        support.sync(&prepared, &unit_meta, factory.control_powered());
         if !req.campaign {
             // Every skirmish seat starts allied with this one of the passive
             // map owners. The other stays open to direct attacks.
@@ -3436,6 +3438,11 @@ impl BattleSession {
                 if let Ok(id) = id.parse() {
                     prepared.set_common_ally(id);
                 }
+            }
+        }
+        if rules.is_some() {
+            for &(id, percent) in &req.map_veterancy {
+                prepared.place_veterancy(id, percent.min(200) as i32);
             }
         }
         let mut session_bindings = bindings::SessionBindings::default();
@@ -3513,9 +3520,6 @@ impl BattleSession {
                         prepared.seed_veterancy(unit.id, 100);
                     }
                 }
-            }
-            for &(id, percent) in &req.map_veterancy {
-                prepared.seed_veterancy(id, percent);
             }
         }
 
@@ -5956,7 +5960,7 @@ impl BattleSession {
         let effects = self.facilities.take_infiltrate_effects();
         for cue in effects.cues {
             if let InfiltrationKind::SuperWeapon(rule) = cue.kind {
-                self.support.sabotage(cue.victim, rule);
+                self.support.sabotage((cue.victim, cue.victim_house), rule);
             }
             if cue.spy == SIDE_PLAYER || cue.victim == SIDE_PLAYER {
                 self.infiltration_cues.push(cue);
@@ -6966,12 +6970,14 @@ impl BattleSession {
                     .is_none_or(|o| o.grid_online())
             }
         });
-        self.support.tick(&mut LiveBattle::new(
-            battle,
-            rules,
-            &mut self.unit_meta,
-            &mut self.next_id,
-        ));
+        let mut live = LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id);
+        if let Some(mission) = &self.mission {
+            for (side, house, level) in mission.houses.power_visits(live.battle.tick_count()) {
+                self.support
+                    .fire_campaign_strategy(&mut live, side, house, level);
+            }
+        }
+        self.support.tick(&mut live);
         for (side, id) in self.support.drain_captures() {
             if self.settlement.players().seat(side).is_ai() {
                 battle.power_set_hunt(id, true);
@@ -8698,6 +8704,9 @@ fn spawn_bound_arrivals(
             if !live.battle.reinforce_as(unit, mobility) {
                 // No free cell for this arrival; try later arrivals.
                 break;
+            }
+            if let Some(percent) = arrival.veteran_percent {
+                live.battle.place_veterancy(id, percent);
             }
             // Never overwrite an existing meta/id mapping.
             live.meta.entry(id).or_insert(meta);

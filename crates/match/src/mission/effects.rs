@@ -87,6 +87,7 @@ pub(crate) enum WorldEffect {
         rule_index: u32,
         value: i32,
         side: u8,
+        house: Option<u32>,
     },
     /// Toggle powered state on tagged buildings (actions 61 / 62).
     TurnPower {
@@ -97,6 +98,7 @@ pub(crate) enum WorldEffect {
     AddSuperWeapon {
         rule_index: u32,
         side: u8,
+        house: Option<u32>,
         one_time: bool,
     },
     /// Detonate a rules weapon warhead at a cell (action 42).
@@ -386,6 +388,7 @@ impl Mission {
                     rule_index,
                     value,
                     side,
+                    house: self.house_slot(&owner),
                 });
             }
             61 | 62 => {
@@ -412,6 +415,7 @@ impl Mission {
                 self.effects.push(WorldEffect::AddSuperWeapon {
                     rule_index,
                     side,
+                    house: self.house_slot(&owner),
                     one_time: action.kind == 33,
                 });
             }

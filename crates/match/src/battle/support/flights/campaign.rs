@@ -19,7 +19,10 @@ pub(super) struct DropTeam {
 }
 
 impl DropTeam {
-    pub(super) fn released(&mut self, id: u32, cargo: &mut CargoGroup) {
+    pub(super) fn released(&mut self, battle: &mut Battle, id: u32, cargo: &mut CargoGroup) {
+        if let Some(percent) = self.lift.veteran_percent {
+            battle.place_veterancy(id, percent);
+        }
         self.released.push(id);
         self.falling += 1;
         if cargo.count == 0 {
@@ -151,9 +154,6 @@ impl Support {
                 mission.tag_air_member(&team.lift, team.group, id);
                 mission.claim_air_member(id);
                 registered.insert(id);
-                if team.lift.veteran_percent != 0 {
-                    battle.seed_veterancy(id, team.lift.veteran_percent);
-                }
             }
             // Process each touchdown or casualty exactly once, in activation
             // order. A blocked outlet must not hold up survivors already down.

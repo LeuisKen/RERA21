@@ -1634,6 +1634,7 @@ fn infiltrate_pulse_queues_power_blackout() {
             y: 1,
             spy: SIDE_PLAYER,
             victim: SIDE_ENEMY,
+            victim_house: None,
             kind: InfiltrationKind::Power,
         }]
     );

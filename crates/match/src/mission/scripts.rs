@@ -264,6 +264,7 @@ enum Phase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Assembly {
     Filling,
+    Replacing,
     Joined,
     Regroup,
     Ready,
@@ -271,6 +272,7 @@ enum Assembly {
 
 struct Group {
     assembly: Assembly,
+    lost_member: bool,
     /// Normalized TeamType id — not ScriptType; shared scripts stay distinct.
     team: String,
     /// Dense TeamType index for O(1) active counts (House×TeamType key).
@@ -322,10 +324,12 @@ pub(super) struct Teams {
     pending_tags: Vec<(u32, u32, u32)>,
     /// Live non-done group counts by dense TeamType index (capacity reused).
     active_by_team: Vec<u32>,
+    pub(super) losses: Vec<(u32, u32)>,
     waypoints: HashMap<u32, (i32, i32)>,
     stray: u32,
     patrol_scan: u32,
     leadership: Vec<i32>,
+    quarry: Vec<Quarry>,
     patrol_cell: Vec<u32>,
     groups: BTreeMap<u32, Group>,
     unit_group: HashMap<u32, u32>,
@@ -395,6 +399,20 @@ impl Teams {
         }
         self.leadership.clear();
         self.leadership.resize(rules.iter().count(), 5);
+        self.quarry.resize(self.leadership.len(), Quarry::default());
+        for t in rules.iter() {
+            if let Some(q) = self.quarry.get_mut(usize::from(t.index)) {
+                *q = Quarry {
+                    harvester: t.harvester,
+                    aircraft: t.wing.is_some() || t.mobility == rera21_sim::battle::MOBILITY_FLY,
+                    factory: !t.factory.is_empty(),
+                    armed: t.primary.is_some() || t.secondary.is_some(),
+                    power: t.power > 0,
+                    shelter: t.quarters.capacity > 0,
+                    needs_engineer: t.needs_engineer,
+                };
+            }
+        }
         for (section, entries) in sections {
             let last = |key: &str| {
                 entries
@@ -439,10 +457,12 @@ impl Teams {
             team_order,
             pending_tags: Vec::new(),
             active_by_team,
+            losses: Vec::new(),
             waypoints,
             stray: 2 * 256,
             patrol_scan: patrol_interval(None),
             leadership: Vec::new(),
+            quarry: Vec::new(),
             patrol_cell: Vec::new(),
             groups: BTreeMap::new(),
             unit_group: HashMap::new(),
@@ -527,6 +547,7 @@ impl Teams {
             id,
             Group {
                 assembly: Assembly::Ready,
+                lost_member: false,
                 team: key,
                 team_idx,
                 side,
@@ -598,8 +619,31 @@ impl Teams {
         if g.done || !g.in_transit || self.busy(id) {
             return;
         }
+        self.join_line(group, id, battle, false);
+    }
+
+    /// A replacement inherits only the current order. During a guard line
+    /// it must first travel to the survivors, not the original team waypoint.
+    pub(super) fn join_line(
+        &mut self,
+        group: u32,
+        id: u32,
+        battle: &mut Battle,
+        replacement: bool,
+    ) {
+        let Some(g) = self.groups.get(&group) else {
+            return;
+        };
         let (side, phase) = (g.side, g.phase);
+        let rally = (replacement
+            && (matches!(phase, Phase::Guarding { .. }) || g.assembly == Assembly::Replacing))
+            .then(|| battle.script_team_center(&g.members))
+            .flatten();
         self.attach(group, id);
+        if let Some([x, y]) = rally {
+            battle.script_move(side, &[id], x / 256, y / 256);
+            return;
+        }
         match phase {
             Phase::AwaitingLanding => {
                 if let Some(g) = self.groups.get_mut(&group) {
@@ -693,6 +737,32 @@ impl Teams {
         }
     }
 
+    pub(super) fn hold_for_replacements(
+        &mut self,
+        group: u32,
+        battle: &mut Battle,
+        hold: bool,
+        complete: bool,
+    ) {
+        let Some(g) = self.groups.get_mut(&group) else {
+            return;
+        };
+        if g.assembly == Assembly::Replacing {
+            if complete {
+                g.assembly = Assembly::Ready;
+                match &mut g.phase {
+                    Phase::Moving { issued, .. }
+                    | Phase::Patrolling { issued, .. }
+                    | Phase::Attacking { issued, .. } => *issued = false,
+                    _ => {}
+                }
+            }
+        } else if hold && !complete {
+            battle.script_stop(g.side, &g.members);
+            g.assembly = Assembly::Replacing;
+        }
+    }
+
     /// Whether `id` is still bound to a live script group.
     pub(super) fn busy(&self, id: u32) -> bool {
         self.unit_group.contains_key(&id)
@@ -734,11 +804,18 @@ impl Teams {
     }
 
     /// Rebuild dense active counts from live groups (call once per recruit pass).
-    pub(super) fn rebuild_active_counts(&mut self) {
+    pub(super) fn rebuild_active_counts(&mut self, battle: &Battle) {
+        // Reconcile casualties before the recruitment pass, while a replacement
+        // can still join in the same tick. Group order breaks simultaneous losses.
+        self.prune_members(battle);
         self.active_by_team.fill(0);
-        for g in self.groups.values() {
-            if g.done {
+        self.losses.clear();
+        for (&group, g) in &mut self.groups {
+            if !g.alive() {
                 continue;
+            }
+            if !g.in_transit && std::mem::take(&mut g.lost_member) {
+                self.losses.push((group, g.team_idx));
             }
             if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
                 *c = c.saturating_add(1);
@@ -912,6 +989,7 @@ impl Teams {
                 return;
             }
             if let Some(old) = self.groups.get_mut(&prev) {
+                old.lost_member = true;
                 old.members.retain(|&m| m != id);
                 old.deploy_retry.retain(|&m| m != id);
             }
@@ -942,6 +1020,7 @@ impl Teams {
                 continue;
             };
             if let Some(g) = self.groups.get_mut(&group) {
+                g.lost_member = true;
                 g.members.retain(|&m| m != id);
                 g.deploy_retry.retain(|&m| m != id);
             }
@@ -973,6 +1052,7 @@ impl Teams {
             deploy: None,
             support: None,
         };
+        self.prune_members(battle);
         self.tick_with_targets(battle, locals, &empty, &mut fx);
     }
 
@@ -984,7 +1064,6 @@ impl Teams {
         fx: &mut ScriptFx<'_>,
     ) {
         self.local_changes.clear();
-        self.prune_members(battle);
         self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
         self.scratch_ids
@@ -1063,6 +1142,7 @@ impl Teams {
             if let Some(gid) = self.unit_group.remove(&id)
                 && let Some(g) = self.groups.get_mut(&gid)
             {
+                g.lost_member = true;
                 g.members.retain(|&m| m != id);
                 g.deploy_retry.retain(|&m| m != id);
             }
@@ -1150,6 +1230,12 @@ impl Teams {
         // roster, then gather within the configured radius before line zero.
         if let Some(g) = self.groups.get_mut(&group_id) {
             match g.assembly {
+                Assembly::Replacing => {
+                    if let Phase::Guarding { end_tick } = &mut g.phase {
+                        *end_tick = end_tick.saturating_add(1);
+                    }
+                    return false;
+                }
                 Assembly::Filling => return false,
                 // Membership changed during this visit. Recount before the
                 // next visit's gathering orders. The script has its own turn.
@@ -1401,9 +1487,16 @@ impl Teams {
                 issued,
             } => match target {
                 Some(tid) => {
-                    if !target_alive(battle, tid) {
+                    let quarry = self.scripts[script_idx].actions[index].kind == ACT_ATTACK;
+                    let members = &self.groups[&group_id].members;
+                    let depleted = quarry && !battle.script_team_ready(members);
+                    if depleted || !target_alive(battle, tid) {
                         if let Some(g) = self.groups.get_mut(&group_id) {
-                            g.index = index.saturating_add(1);
+                            // A waypoint names a single object. A quarry line
+                            // continues with a fresh search until exhausted.
+                            if !quarry || depleted {
+                                g.index = index.saturating_add(1);
+                            }
                             g.phase = Phase::Ready;
                         }
                         return true;
@@ -1427,30 +1520,20 @@ impl Teams {
                         }
                         return false;
                     }
-                    // A waypoint attack holds its object until it is lost. Long
-                    // salvos do not inherit the movement timeout.
-                    let waypoint =
-                        self.scripts[script_idx].actions[index].kind == ACT_ATTACK_WAYPOINT;
-                    let idle = team_all_idle(battle, &members);
-                    let lost = waypoint && idle && !battle.script_can_attack(side, &members, tid);
-                    if idle && !lost {
+                    if team_all_idle(battle, &members) {
+                        if !battle.script_can_attack(side, &members, tid) {
+                            self.scratch_members = members;
+                            if let Some(g) = self.groups.get_mut(&group_id) {
+                                if !quarry {
+                                    g.index = index.saturating_add(1);
+                                }
+                                g.phase = Phase::Ready;
+                            }
+                            return true;
+                        }
                         battle.script_attack(side, &members, tid);
                     }
                     self.scratch_members = members;
-                    if lost || (!waypoint && waited >= MOVE_TIMEOUT_TICKS) {
-                        if let Some(g) = self.groups.get_mut(&group_id) {
-                            g.index = index.saturating_add(1);
-                            g.phase = Phase::Ready;
-                        }
-                        return true;
-                    }
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.phase = Phase::Attacking {
-                            target: Some(tid),
-                            waited: waited.saturating_add(1),
-                            issued: true,
-                        };
-                    }
                     return false;
                 }
                 None => {
@@ -1855,7 +1938,7 @@ impl Teams {
                     return false;
                 }
                 let members = std::mem::take(&mut self.scratch_members);
-                let target = pick_quarry_target(battle, side, &members, action.param);
+                let target = self.pick_quarry_target(battle, side, &members, action.param);
                 self.scratch_members = members;
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.phase = Phase::Attacking {
@@ -2842,6 +2925,7 @@ impl Teams {
             new_id,
             Group {
                 assembly: Assembly::Ready,
+                lost_member: false,
                 team: team_key,
                 team_idx,
                 side,
@@ -3098,41 +3182,50 @@ fn target_alive(battle: &Battle, id: u32) -> bool {
         .is_ok_and(|i| units[i].hp > 0)
 }
 
-fn quarry_matches(kind: u8, quarry: i32) -> bool {
-    match quarry {
-        0 | 1 | 8 => true,
-        2 | 6 | 7 | 9 | 10 | 11 => kind == KIND_BASE,
-        3 | 5 => kind == KIND_TANK,
-        4 => kind == KIND_INFANTRY,
-        _ => true,
-    }
+/// Static target properties are indexed once by the final type catalog.
+/// Garrison occupancy and diplomacy are evaluated when a target is needed.
+#[derive(Default, Clone, Copy)]
+struct Quarry {
+    harvester: bool,
+    aircraft: bool,
+    factory: bool,
+    armed: bool,
+    power: bool,
+    shelter: bool,
+    needs_engineer: bool,
 }
 
-pub(super) fn pick_quarry_target(
-    battle: &Battle,
-    side: u8,
-    members: &[u32],
-    quarry: i32,
-) -> Option<u32> {
-    let (ox, oy) = team_anchor(battle, members);
-    let mut best: Option<(i64, u32)> = None;
-    for u in battle.units() {
-        if u.hp <= 0 || !quarry_matches(u.kind, quarry) {
-            continue;
-        }
-        let dx = i64::from(u.x) - i64::from(ox);
-        let dy = i64::from(u.y) - i64::from(oy);
-        let dist = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
-        // Display sides can group unrelated houses. Check the same directed
-        // relations and weapon eligibility that issuing the order will use.
-        let rank = (dist, u.id);
-        if best.is_none_or(|current| rank < current)
-            && battle.script_can_attack(side, members, u.id)
-        {
-            best = Some(rank);
-        }
+impl Teams {
+    fn pick_quarry_target(
+        &self,
+        battle: &Battle,
+        side: u8,
+        members: &[u32],
+        quarry: i32,
+    ) -> Option<u32> {
+        battle.script_quarry_target(side, members, &self.leadership, |u, index| {
+            let profile = index
+                .and_then(|i| self.quarry.get(usize::from(i)))
+                .copied()
+                .unwrap_or_default();
+            match quarry {
+                0 | 1 | 8 => true,
+                2 => u.kind == KIND_BASE,
+                3 => u.kind == KIND_TANK && profile.harvester,
+                4 => u.kind == KIND_INFANTRY,
+                5 => u.kind == KIND_TANK && !profile.aircraft,
+                6 => u.kind == KIND_BASE && profile.factory,
+                7 => {
+                    u.kind == KIND_BASE
+                        && (profile.armed || (profile.shelter && battle.cargo_count(u.id) > 0))
+                }
+                9 => u.kind == KIND_BASE && profile.power,
+                10 => u.kind == KIND_BASE && profile.shelter,
+                11 => u.kind == KIND_BASE && profile.needs_engineer,
+                _ => false,
+            }
+        })
     }
-    best.map(|(_, id)| id)
 }
 
 pub(super) fn team_anchor(battle: &Battle, members: &[u32]) -> (i32, i32) {

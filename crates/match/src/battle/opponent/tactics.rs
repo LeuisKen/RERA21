@@ -76,14 +76,7 @@ pub(super) fn choose_unit(
 
 /// Whether a team of `total` members has lost too many of the `desired` ones:
 /// two thirds of a larger team, any member of a team of one or two.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Not connected yet: a team does not recruit again after it has left"
-    )
-)]
-pub(super) fn under_strength(total: i32, desired: i32) -> bool {
+pub(crate) fn under_strength(total: usize, desired: usize) -> bool {
     if desired > 2 {
         total <= desired / 3
     } else {

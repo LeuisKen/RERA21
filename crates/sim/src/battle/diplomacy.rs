@@ -386,6 +386,18 @@ impl Battle {
             })
     }
 
+    /// Named houses may share a tactical side. Resolve ownership at target
+    /// selection time so captures, mind control and changes of treaty apply.
+    pub fn mission_enemy_at(&self, house: u32, index: usize) -> bool {
+        self.campaign
+            && index < self.units.len()
+            && self.controlling_house(index).is_some_and(|other| {
+                other != house
+                    && !self.passive_house(other)
+                    && !self.diplomacy.house_links.contains(&(house, other))
+            })
+    }
+
     /// Evaluate a live contact from the acting house's perspective.
     /// Other owners can share either tactical side without sharing its treaties.
     /// A mission holds its map owners to their treaties like any house. In a

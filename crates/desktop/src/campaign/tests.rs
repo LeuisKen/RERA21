@@ -553,7 +553,8 @@ Allies=
     assert_eq!(facings.len(), 3);
     assert!(req.map_veterancy.contains(&(e1_a.id, 100)));
     assert!(req.map_veterancy.contains(&(tank.id, 200)));
-    assert_eq!(req.map_veterancy.len(), 2);
+    assert!(req.map_veterancy.contains(&(e1_b.id, 0)));
+    assert_eq!(req.map_veterancy.len(), 3);
 }
 
 #[test]

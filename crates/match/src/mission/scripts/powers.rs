@@ -109,9 +109,9 @@ impl Teams {
             if houses.is_empty() {
                 continue;
             }
-            let iron = SuperGate::from(support.team_super_gate(side, true));
-            let chrono = SuperGate::from(support.team_super_gate(side, false));
             for &h in houses.iter() {
+                let iron = SuperGate::from(support.team_super_gate((side, Some(h)), true));
+                let chrono = SuperGate::from(support.team_super_gate((side, Some(h)), false));
                 self.set_iron_gate(h, iron);
                 self.set_chrono_gate(h, chrono);
             }
@@ -154,7 +154,7 @@ impl Teams {
         let house = self.leader_house(group_id, fx);
         let center = self.team_center_cell(group_id, battle);
         let step = if let (Some(support), Some((x, y))) = (fx.support.as_deref_mut(), center) {
-            SuperStep::from(support.team_iron_curtain(side, x, y))
+            SuperStep::from(support.team_iron_curtain((side, house), x, y))
         } else {
             match house {
                 Some(h) => self.super_step(self.iron_gates.get(&h).copied()),
@@ -214,7 +214,7 @@ impl Teams {
         let house = self.leader_house(group_id, fx);
         // Prefer live Support gate (实战就绪); fall back to synced SuperGate.
         let step = if let Some(support) = fx.support.as_deref() {
-            SuperStep::from(match support.team_super_gate(side, false) {
+            SuperStep::from(match support.team_super_gate((side, house), false) {
                 g if g.ready => TeamSuperStep::Fired,
                 g if g.nearly => TeamSuperStep::Waiting,
                 g if g.present => TeamSuperStep::Skipped,
@@ -260,14 +260,14 @@ impl Teams {
                     )
                     .map(|(id, _, _)| id)
                 } else {
-                    super::pick_quarry_target(battle, side, &members, action.param)
+                    self.pick_quarry_target(battle, side, &members, action.param)
                 };
                 let dest = target.and_then(|id| battle.script_chrono_destination(id));
                 let source = self.team_center_from_members(battle, &members);
                 let fired = match (fx.support.as_deref_mut(), source, dest) {
                     (Some(support), Some((sx, sy)), Some((dx, dy))) => {
                         matches!(
-                            support.team_chronoshift(side, sx, sy, dx, dy),
+                            support.team_chronoshift((side, house), sx, sy, dx, dy),
                             TeamSuperStep::Fired
                         )
                     }

@@ -143,12 +143,19 @@ impl Battle {
         self.commit_engineer_approach(id, target, ui, ti)
     }
 
+    // Campaign allies do not run the enemy guard AI. Their scripted orders
+    // still use computer capture and repair rules throughout the visit.
+    fn computer_engineer(&self, ui: usize) -> bool {
+        self.computer_controlled(ui)
+            || (self.campaign && self.units[ui].side == SIDE_ALLY && !self.player_controls_at(ui))
+    }
+
     fn pending_engineer_action(&self, ui: usize, target: u32) -> Option<(usize, EngineerMode)> {
         let ti = self.index_of(target)?;
         if self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti) {
             return Some((ti, EngineerMode::Infiltrate));
         }
-        if self.computer_controlled(ui) {
+        if self.computer_engineer(ui) {
             return self.computer_errand(ui, ti).map(|mode| (ti, mode));
         }
         if self.agents[ui].scan.errand == Errand::Guard || !self.capture_engineer_ok(ui) {
@@ -536,7 +543,7 @@ impl Battle {
             let hut = self.units[building_ui];
             let restored = self.engineer_restore_span(hut.x, hut.y);
             // A computer engineer goes inside even if the span is intact.
-            if !restored && !self.computer_controlled(eng_ui) {
+            if !restored && !self.computer_engineer(eng_ui) {
                 self.clear_capture_at(eng_ui);
                 return;
             }
@@ -640,7 +647,7 @@ impl Battle {
                     .unwrap_or(0);
                 capacity == 0
             }
-            side => self.hostile(self.units[ui].side, side) && !self.declared_ally(ui, ti),
+            _ => self.hostile_contact(ui, ti) && !self.declared_ally(ui, ti),
         }
     }
 
@@ -953,7 +960,7 @@ impl Battle {
             if self.agents[i].engineer_target == Some(building)
                 && self.agents[i].special.engineer
                 && self.agents[i].scan.errand == Errand::Ordered
-                && self.computer_controlled(i)
+                && self.computer_engineer(i)
                 && self.declared_ally(i, ti)
             {
                 self.agents[i].scan.errand = Errand::Lapsed;

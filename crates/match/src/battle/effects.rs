@@ -268,8 +268,9 @@ pub(super) fn apply(
                 rule_index,
                 value,
                 side,
+                house,
             } => {
-                support.apply_charge_action(kind, rule_index, value, side);
+                support.apply_charge_action(kind, rule_index, value, (side, house));
             }
             WorldEffect::TurnPower { ids, on } => {
                 // Actions 61 / 62: per-building poweredTrait.setTurnedOn.
@@ -278,9 +279,10 @@ pub(super) fn apply(
             WorldEffect::AddSuperWeapon {
                 rule_index,
                 side,
+                house,
                 one_time,
             } => {
-                let _ = support.gift_by_index(side, rule_index, one_time);
+                let _ = support.gift_by_index((side, house), rule_index, one_time);
             }
             WorldEffect::DetonateWarhead { weapon_id, x, y } => {
                 // Action 42: P2 is WeaponTypes ordinal → weapon.damage + warhead verses.

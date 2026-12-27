@@ -116,6 +116,85 @@ fn resolve_map<'a>(
 }
 
 #[test]
+fn reinforce_fills_a_guarding_team_and_rejoins_its_survivors() {
+    for enabled in [false, true] {
+        let mut secs = catalog_two_houses(true, 1);
+        secs.get_mut("enemyTeam").unwrap().push((
+            "Reinforce".into(),
+            if enabled { "yes" } else { "no" }.into(),
+        ));
+        secs.insert("sc".into(), vec![("0".into(), "5,500".into())]);
+        secs.insert("tf".into(), vec![("0".into(), "3,Tank".into())]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        owners.insert(12, 1);
+        owners.insert(13, 1);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_TANK, 19, 8),
+            unit(10, SIDE_ENEMY, KIND_TANK, 20, 8),
+            unit(11, SIDE_ENEMY, KIND_TANK, 20, 9),
+            unit(12, SIDE_ENEMY, KIND_TANK, 20, 10),
+            unit(13, SIDE_ENEMY, KIND_TANK, 2, 8),
+        ]);
+        let group = teams.start("enemyTeam", SIDE_ENEMY);
+        for id in 10..=12 {
+            teams.attach(group, id);
+        }
+        teams.tick(&mut b, &mut HashMap::new());
+        b.scenario_destroy(&[12]);
+        rec.observe(&b, |_| Some(("Tank", false)));
+        rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        teams.tick(&mut b, &mut HashMap::new());
+        assert_eq!(teams.busy(13), enabled);
+        assert_eq!(b.order_idle(13), !enabled);
+        assert!(!teams.busy(1));
+        assert_eq!(teams.active_count("enemyTeam"), 1);
+        assert!(rec.requests.is_empty());
+    }
+}
+
+#[test]
+fn reinforce_stops_a_depleted_team_and_requests_only_its_missing_type() {
+    let mut secs = catalog_two_houses(true, 1);
+    secs.get_mut("enemyTeam")
+        .unwrap()
+        .push(("Reinforce".into(), "yes".into()));
+    secs.insert(
+        "tf".into(),
+        vec![("0".into(), "1,E1".into()), ("1".into(), "1,Tank".into())],
+    );
+    let mut rec = Recruiter::new(&secs);
+    let mut teams = Teams::new(&secs);
+    let (mut owners, houses) = owners_two_houses();
+    let mut b = campaign_battle(vec![
+        unit(10, SIDE_ENEMY, KIND_INFANTRY, 20, 8),
+        unit(11, SIDE_ENEMY, KIND_TANK, 20, 9),
+        unit(12, SIDE_ENEMY, KIND_TANK, 21, 9),
+    ]);
+    let group = teams.start("enemyTeam", SIDE_ENEMY);
+    teams.attach(group, 10);
+    teams.attach(group, 11);
+    teams.tick(&mut b, &mut HashMap::new());
+    assert!(!b.order_idle(10));
+    rec.set_production("Russians", true);
+    b.scenario_destroy(&[11]);
+    rec.observe(&b, |id| Some((if id == 10 { "E1" } else { "Tank" }, false)));
+    for _ in 0..3 {
+        rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        teams.tick(&mut b, &mut HashMap::new());
+        assert!(b.order_idle(10));
+        assert_eq!(rec.production_rows(), &[(1, rec.type_index["TANK"], 1)]);
+    }
+    owners.insert(12, 1);
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    teams.tick(&mut b, &mut HashMap::new());
+    assert_eq!(teams.forming_members(group), &[10, 12]);
+    assert!(rec.production_rows().is_empty());
+    assert!(!b.order_idle(10));
+}
+
+#[test]
 fn automatic_teams_keep_fifo_order_and_reject_duplicate_polls() {
     let mut secs = catalog_two_houses(false, 1);
     for i in 0..129 {

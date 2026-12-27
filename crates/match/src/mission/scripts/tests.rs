@@ -540,7 +540,84 @@ fn guard_zero_completes_on_entry_and_next_line_runs_on_next_visit() {
 }
 
 #[test]
+fn attack_quarry_keeps_the_line_until_the_last_eligible_target() {
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "sc")]),
+        ("sc", &[("0", "0,2"), ("1", "39,7")]),
+        ("TeamTypes", &[("0", "tm")]),
+        ("tm", &[("Script", "sc")]),
+    ]));
+    let group = teams.start("tm", SIDE_ENEMY);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 0, 0),
+        unit(2, SIDE_PLAYER, KIND_BASE, 5, 0),
+        unit(3, SIDE_PLAYER, KIND_BASE, 10, 0),
+        unit(4, SIDE_PLAYER, KIND_BASE, 15, 0),
+        unit(5, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+    ]);
+    teams.attach(group, 1);
+    let mut locals = HashMap::new();
+    for target in 2..=4 {
+        teams.tick(&mut b, &mut locals);
+        assert!(matches!(teams.groups.get(&group).map(|g|g.phase),
+            Some(Phase::Attacking {target:Some(t),issued:true,..}) if t == target));
+        assert!(locals.is_empty());
+        b.scenario_destroy(&[target]);
+    }
+    for _ in 0..3 {
+        teams.tick(&mut b, &mut locals);
+    }
+    assert_eq!(locals.get(&7), Some(&true));
+}
+
+#[test]
+fn attack_quarry_has_no_movement_timeout() {
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "sc")]),
+        ("sc", &[("0", "0,1"), ("1", "39,7")]),
+        ("TeamTypes", &[("0", "tm")]),
+        ("tm", &[("Script", "sc")]),
+    ]));
+    let group = teams.start("tm", SIDE_ENEMY);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 0, 0),
+        unit(2, SIDE_PLAYER, KIND_BASE, 5, 0),
+    ]);
+    teams.attach(group, 1);
+    let mut locals = HashMap::new();
+    for _ in 0..MOVE_TIMEOUT_TICKS + 3 {
+        teams.tick(&mut b, &mut locals);
+    }
+    assert!(locals.is_empty());
+    assert_eq!(teams.groups[&group].index, 0);
+}
+
+#[test]
+fn quarry_ranks_eligible_targets_by_the_configured_threat() {
+    use rera21_sim::battle::UnitAbilityBind;
+    let teams = Teams::new(&sections(&[]));
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 0, 0),
+        unit(2, SIDE_PLAYER, KIND_BASE, 3, 0),
+        unit(3, SIDE_PLAYER, KIND_BASE, 15, 0),
+    ]);
+    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 2), Some(2));
+    let mut globals = *b.ability_globals();
+    globals.threat.target_special_threat_q16 = 200 * 65536;
+    b.set_ability_globals(globals);
+    assert!(b.configure_abilities(
+        3,
+        UnitAbilityBind {
+            special_threat_q16: 65536,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 2), Some(3));
+}
+
+#[test]
 fn quarry_checks_directed_house_ties_even_for_shared_display_sides() {
+    let teams = Teams::new(&sections(&[]));
     let mut b = campaign_battle(vec![
         unit(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
         unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
@@ -550,11 +627,11 @@ fn quarry_checks_directed_house_ties_even_for_shared_display_sides() {
     for id in 1..=3 {
         b.assign_mission_house(id, id);
     }
-    assert_eq!(pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(2));
+    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(2));
     b.set_house_alliance(1, 2, true);
-    assert_eq!(pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), None);
+    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), None);
     b.set_house_alliance(1, 3, false);
-    assert_eq!(pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(3));
+    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(3));
 }
 
 #[test]
@@ -577,7 +654,10 @@ fn attack_quarry_prefers_matching_kind_and_waypoint_picks_cell() {
     ]);
     teams.attach(g_inf, 1);
     let mut locals = HashMap::new();
-    assert_eq!(pick_quarry_target(&battle, SIDE_ENEMY, &[1], 4), Some(2));
+    assert_eq!(
+        teams.pick_quarry_target(&battle, SIDE_ENEMY, &[1], 4),
+        Some(2)
+    );
     teams.tick(&mut battle, &mut locals);
     teams.tick(&mut battle, &mut locals);
     assert!(!battle.order_idle(1));

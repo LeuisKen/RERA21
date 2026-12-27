@@ -420,6 +420,7 @@ fn superweapon_charge_decodes_index_value_and_trigger_side() {
             rule_index: 7,
             value: 90,
             side: 1,
+            house: mission.house_slot("Soviets"),
         }]
     );
     mission.queue_effect(0, &action(132, "0", "4500"));
@@ -430,6 +431,7 @@ fn superweapon_charge_decodes_index_value_and_trigger_side() {
             rule_index: 0,
             value: 4500,
             side: 1,
+            house: mission.house_slot("Soviets"),
         }]
     );
     // 133 ignores P7 (even garbage) once the index parses.
@@ -441,6 +443,7 @@ fn superweapon_charge_decodes_index_value_and_trigger_side() {
             rule_index: 3,
             value: 0,
             side: 1,
+            house: mission.house_slot("Soviets"),
         }]
     );
 

@@ -17,6 +17,7 @@ mod sites;
 mod spatial;
 mod strategy;
 mod tactics;
+pub(crate) use tactics::under_strength;
 mod threat;
 mod triggers;
 

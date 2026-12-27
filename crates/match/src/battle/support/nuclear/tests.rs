@@ -262,3 +262,53 @@ fn launch_to_contact_is_measured_in_world_height_and_intro_follows_on_the_next_v
     }
     assert_eq!(descent.age, 204);
 }
+
+#[test]
+fn campaign_nuclear_launch_needs_an_enemy_and_uses_the_charged_houses_own_silo() {
+    let (template, mut meta, mut sections) = battlefield();
+    sections.get_mut("SiloStrike").unwrap()[1].1 = "10".to_owned();
+    let mut units = template.units().to_vec();
+    units[0].side = SIDE_ENEMY;
+    units[1].side = SIDE_PLAYER;
+    units[2] = Unit {
+        id: 3,
+        x: 9,
+        ..units[0]
+    };
+    meta.insert(3, meta[&1].clone());
+    let mut b = Battle::new(16, 16, units, vec![false; 256]);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(0), [(5, 0), (5, 4)]);
+    for (id, house) in [(1, 4), (2, 0), (3, 5)] {
+        b.assign_mission_house(id, house);
+    }
+    assert!(b.reserve_structure(1, 3, 3));
+    assert!(b.reserve_structure(3, 3, 3));
+    let rules = Rules::new(&sections);
+    let mut support = Support::new(Some(&sections), 0);
+    support.sync(&b, &meta, true);
+    let owner = (SIDE_ENEMY, Some(5));
+    support.apply_charge_action(129, 0, 100, owner);
+    support.apply_charge_action(132, 0, 4500, owner);
+    let mut next = 4;
+    let mut live = LiveBattle::new(&mut b, &rules, &mut meta, &mut next);
+    support.tick(&mut live);
+    support.fire_campaign_strategy(&mut live, SIDE_ENEMY, 5, 1);
+    assert!(support.powers.nuclear_samples().next().is_none());
+    live.battle.configure_mission_houses(Some(0), [(5, 4)]);
+    support.fire_campaign_strategy(&mut live, SIDE_ENEMY, 5, 1);
+    assert_eq!(support.owned[&(owner.into(), 0)].remaining, 4500);
+    assert_eq!(
+        support.owned[&((SIDE_ENEMY, Some(4)).into(), 0)].remaining,
+        8999
+    );
+    support.tick(&mut live);
+    let missile = support.powers.nuclear_samples().next().unwrap();
+    assert_eq!(&missile.position[..2], &[10, 2]);
+    for _ in 1..420 {
+        support.tick(&mut live);
+    }
+    assert_eq!(live.battle.units()[1].hp, 600);
+    assert_eq!(live.battle.units()[0].hp, 800);
+    assert_eq!(live.battle.units()[2].hp, 800);
+}

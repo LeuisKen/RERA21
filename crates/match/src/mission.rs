@@ -105,6 +105,8 @@ pub struct Arrival {
     pub heading: u8,
     /// Scripted team instance from `Teams::start_arrival`; `0` means no script.
     pub group: u32,
+    /// New members only. None preserves any country bonus.
+    pub veteran_percent: Option<i32>,
     /// An airborne task force stays together on one transport until release.
     pub airlift: Option<Box<AirInsertion>>,
 }
@@ -360,7 +362,7 @@ struct TeamDef {
     transport_waypoint: Option<u32>,
     drop_pod: bool,
     use_transport_origin: bool,
-    veteran_percent: u32,
+    veteran_percent: Option<i32>,
     generation: u64,
 }
 
@@ -1025,16 +1027,6 @@ impl Mission {
             let e = power.entry(slot).or_insert(0);
             *e = e.saturating_add(add);
         }
-        // Cache side gates once (at most 3 sides) instead of per-house Support queries.
-        let mut side_gates: [(bool, bool); 3] = [(false, false); 3];
-        if let Some(support) = support {
-            for side in 0u8..3 {
-                let iron = support.team_super_gate(side, true);
-                let chrono = support.team_super_gate(side, false);
-                side_gates[side as usize] =
-                    (iron.nearly || iron.ready, chrono.nearly || chrono.ready);
-            }
-        }
         let houses: Vec<(String, usize)> = self
             .recruits
             .house_order_keys()
@@ -1045,15 +1037,12 @@ impl Mission {
         for (name, slot) in houses {
             let mut obs = self.recruits.ai().obs_snapshot(&name);
             obs.power_surplus = power.get(&slot).copied().unwrap_or(0);
-            if support.is_some() {
-                let side = self.side_of(&name) as usize;
-                let (iron, chrono) = if side < 3 {
-                    side_gates[side]
-                } else {
-                    (false, false)
-                };
-                obs.iron_nearly = iron;
-                obs.chrono_nearly = chrono;
+            if let Some(support) = support {
+                let owner = (self.side_of(&name), Some(slot as u32));
+                let iron = support.team_super_gate(owner, true);
+                let chrono = support.team_super_gate(owner, false);
+                obs.iron_nearly = iron.nearly || iron.ready;
+                obs.chrono_nearly = chrono.nearly || chrono.ready;
             } else {
                 // No live Support → never pretend supers are nearly ready.
                 obs.iron_nearly = false;
@@ -1275,7 +1264,7 @@ impl Mission {
         self.refresh_house_ai_combat(battle, support.as_deref());
         self.refresh_house_ai_credits();
         self.fold_recruit_under_construction();
-        self.scripted.rebuild_active_counts();
+        self.scripted.rebuild_active_counts(battle);
         self.recruits.run_after_house_order(
             battle,
             &mut self.scripted,
@@ -1828,6 +1817,7 @@ impl Mission {
                 count: entry.count,
                 heading,
                 group,
+                veteran_percent: team.veteran_percent,
                 airlift: None,
             });
         }
@@ -2206,12 +2196,12 @@ fn read_team(index: &SectionIndex<'_>, id: &str) -> Option<TeamDef> {
         transport_waypoint,
         drop_pod: entry(entries, "Droppod").is_some_and(parse_bool_flag),
         use_transport_origin: entry(entries, "UseTransportOrigin").is_some_and(parse_bool_flag),
-        veteran_percent: entry(entries, "VeteranLevel")
-            .and_then(parse_i64)
-            .unwrap_or(1)
-            .clamp(1, 3)
-            .saturating_sub(1) as u32
-            * 100,
+        veteran_percent: match entry(entries, "VeteranLevel").and_then(parse_i64) {
+            Some(0) => Some(-25),
+            Some(2) => Some(100),
+            Some(3) => Some(200),
+            _ => None,
+        },
         generation: 0,
     })
 }

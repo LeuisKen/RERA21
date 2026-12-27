@@ -98,6 +98,9 @@ pub(super) fn spawn_loaded(
             );
             let _ = configure_techno(battle, unit.id, t);
             houses.assign(battle, unit.id, &first.owner);
+            if let Some(percent) = first.veteran_percent {
+                battle.place_veterancy(unit.id, percent);
+            }
             // Roster synchronization only sees the aircraft. Complete the
             // passenger's ability row here before moving it into the hold.
             if mobility != MOBILITY_FLY && bindings.is_live() {

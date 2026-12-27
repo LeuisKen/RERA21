@@ -468,7 +468,7 @@ where
         if campaign && c.recruitment != Recruitment::default() {
             map_recruitment.push((id, c.recruitment));
         }
-        if c.experience != 0 {
+        if (campaign && c.kind != KIND_BASE) || c.experience != 0 {
             map_veterancy.push((id, c.experience));
         }
         if c.health < 256 {

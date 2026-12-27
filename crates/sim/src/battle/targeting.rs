@@ -424,18 +424,7 @@ impl Battle {
         Some(best.map(|(_, id)| id))
     }
 
-    /// A patrol takes one representative's in-range contact for the whole
-    /// group. Members arrive in stable order, which also breaks rating ties.
-    pub fn script_patrol_target(
-        &mut self,
-        side: u8,
-        members: &[u32],
-        ratings: &[i32],
-        cell: &mut Vec<u32>,
-    ) -> Option<u32> {
-        if !self.campaign || self.winner.is_some() {
-            return None;
-        }
+    fn script_leader(&self, side: u8, members: &[u32], ratings: &[i32]) -> Option<usize> {
         let mut leader = None;
         let mut best = -1;
         for &id in members {
@@ -454,7 +443,56 @@ impl Battle {
                 best = rating;
             }
         }
-        let leader = leader?;
+        leader
+    }
+
+    /// A team searches the whole map only when acquiring a quarry. The
+    /// representative scores contacts with the same rules as a hunting unit.
+    pub fn script_quarry_target(
+        &self,
+        side: u8,
+        members: &[u32],
+        ratings: &[i32],
+        accepts: impl Fn(&Unit, Option<u16>) -> bool,
+    ) -> Option<u32> {
+        if !self.campaign || self.winner.is_some() || !self.script_team_ready(members) {
+            return None;
+        }
+        let leader = self.script_leader(side, members, ratings)?;
+        let origin = self.object_center_256(leader);
+        let mut best = None;
+        for (ti, u) in self.units.iter().enumerate() {
+            if u.hp <= 0
+                || !accepts(u, self.agents[ti].catalog_index)
+                || !self.hostile_contact(leader, ti)
+                || !self.acquisition_candidate(leader, ti)
+                || !self.auto_target_visible(leader, ti)
+            {
+                continue;
+            }
+            let score = self.threat_score(leader, ti, self.threat_distance(origin, ti));
+            // The live roster is in stable id order. A mixed force can reach
+            // a target even if its representative lacks the right weapon.
+            if best.is_none_or(|(s, _)| score > s) && self.script_can_attack(side, members, u.id) {
+                best = Some((score, u.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// A patrol takes one representative's in-range contact for the whole
+    /// group. Members arrive in stable order, which also breaks rating ties.
+    pub fn script_patrol_target(
+        &mut self,
+        side: u8,
+        members: &[u32],
+        ratings: &[i32],
+        cell: &mut Vec<u32>,
+    ) -> Option<u32> {
+        if !self.campaign || self.winner.is_some() {
+            return None;
+        }
+        let leader = self.script_leader(side, members, ratings)?;
         self.ensure_occupancy();
         let mut contacts = self
             .targeting
