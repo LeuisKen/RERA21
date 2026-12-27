@@ -847,3 +847,46 @@ fn a_shipyard_stays_within_reach_of_the_yard_and_ignores_a_negative_tech_level()
         assert_eq!(ai.inland, !found);
     }
 }
+
+#[test]
+fn legacy_defenses_follow_house_role_and_reach_placement() {
+    let mut config = sections();
+    let ai = config.get_mut("AI").unwrap();
+    ai.retain(|(key, _)| key != "AlliedBaseDefenses");
+    ai.extend([
+        ("BuildDummy".into(), "Gun".into()),
+        ("BuildAA".into(), "Hidden".into()),
+    ]);
+    let gun = config.get_mut("Gun").unwrap();
+    gun.retain(|(key, _)| !key.starts_with("Anti"));
+    gun.push(("AIBasePlanningSide".into(), "0".into()));
+    config.get_mut("Hidden").unwrap().extend([
+        ("AIBasePlanningSide".into(), "1".into()),
+        ("IsBaseDefense".into(), "yes".into()),
+    ]);
+    let rules = Rules::new(&config);
+    let plan = rules.ai_plan.as_ref().unwrap();
+    let gun = rules.get("Gun").unwrap().index;
+    let other = rules.get("Hidden").unwrap().index;
+    assert_eq!(plan.defenses, [vec![gun], vec![other], vec![]]);
+    assert_eq!(plan.defense(gun), [0, 0, 1]);
+    assert_eq!(plan.defense(other), [1, 0, 0]);
+    let (mut ai, mut b, mut meta) = house(&rules, 2);
+    let mut next = 3;
+    let share = StrategyShare::default();
+    for _ in 0..12 {
+        if !ai.plan_building(&mut b, &rules, &meta, &share) {
+            break;
+        }
+        ai.job.as_mut().unwrap().ready = true;
+        ai.try_place(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
+    }
+    assert!(cell_of(&b, &meta, "Gun").is_some());
+    assert!(cell_of(&b, &meta, "Hidden").is_none());
+    config
+        .get_mut("AI")
+        .unwrap()
+        .push(("AlliedBaseDefenses".into(), String::new()));
+    let rules = Rules::new(&config);
+    assert!(rules.ai_plan.as_ref().unwrap().defenses[0].is_empty());
+}
