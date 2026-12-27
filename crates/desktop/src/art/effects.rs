@@ -6,6 +6,7 @@ mod detail;
 mod falling;
 pub(super) mod hidden;
 mod impacts;
+mod mission;
 mod nuclear;
 mod paradrop;
 mod particles;
@@ -135,6 +136,7 @@ impl Clip {
     fn load(
         lib: &Library,
         ini: &Ini,
+        theater: &super::TheaterInfo,
         name: &str,
         pal: Palette,
         sequence: Option<(&str, usize, usize)>,
@@ -146,12 +148,13 @@ impl Clip {
                 None
             }
         });
-        Self::load_range(lib, ini, name, pal, sequence, end)
+        Self::load_range(lib, ini, theater, name, pal, sequence, end)
     }
 
     fn load_range(
         lib: &Library,
         ini: &Ini,
+        theater: &super::TheaterInfo,
         name: &str,
         pal: Palette,
         sequence: Option<(&str, usize, usize)>,
@@ -161,7 +164,11 @@ impl Clip {
             (file.to_owned(), start, Some(count), 900)
         } else {
             let stem = ini.get(name, "Image").unwrap_or(name).trim();
-            let file = format!("{}.shp", stem.to_ascii_lowercase());
+            let file = if flag_yes(ini.get(name, "Theater")) {
+                resolve_shp(lib, stem, true, theater)?
+            } else {
+                format!("{}.shp", stem.to_ascii_lowercase())
+            };
             let rate = ini
                 .get(name, "Rate")
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -484,11 +491,13 @@ pub(super) struct Effects {
     fall_shadow: OnceCell<super::CachedSprite>,
     berserk: OnceCell<Option<[u8; 3]>>,
     curtain: [OnceCell<Option<[u8; 3]>>; 2],
+    markers: mission::Markers,
     bursts: impacts::Bursts,
     detail: detail::ParticleDetail,
     particles: particles::Clouds,
     rounds: rounds::Rounds,
     smudges: HashMap<u16, Option<Cel>>,
+    pub(super) rubble: HashMap<u16, Option<super::CachedSprite>>,
     wakes: wakes::Wakes,
     waterlines: sinking::Waterlines,
     clips: HashMap<String, Option<Rc<Clip>>>,
@@ -766,7 +775,7 @@ impl Art {
         let team = self.owner_for_slot(grip.side, house).paint(self).0;
         let clip = self.effects.grips.entry(team).or_insert_with(|| {
             let palette = self.house_palettes.get(team)?.clone();
-            let mut clip = Clip::load(lib, &self.art_ini, "SQDG", palette, None)?;
+            let mut clip = Clip::load(lib, &self.art_ini, &self.theater, "SQDG", palette, None)?;
             if clip.frames.len() < 3 * 8 * 10 {
                 return None;
             }
@@ -883,7 +892,7 @@ impl Art {
         }
         let clip = self
             .clip_palette(lib, key)
-            .and_then(|p| Clip::load(lib, &self.art_ini, key, p, None))
+            .and_then(|p| Clip::load(lib, &self.art_ini, &self.theater, key, p, None))
             .map(Rc::new);
         self.effects.clips.insert(key.to_owned(), clip.clone());
         clip
@@ -899,7 +908,7 @@ impl Art {
         // The final cels contain the new infantry, so the entire sequence
         // uses the owning house's unit palette, including the initial flash.
         let palette = self.house_palettes.get(paint.0)?.clone();
-        let clip = Clip::load(lib, &self.art_ini, name, palette, None).map(Rc::new);
+        let clip = Clip::load(lib, &self.art_ini, &self.theater, name, palette, None).map(Rc::new);
         self.effects.clips.insert(key, clip.clone());
         clip
     }
@@ -935,6 +944,7 @@ impl Art {
         let clip = Clip::load(
             lib,
             &self.art_ini,
+            &self.theater,
             &key,
             self.house_palettes.get(team.0)?.clone(),
             Some((&file, seq.start, seq.frames)),
@@ -967,6 +977,7 @@ impl Art {
         let clip = Clip::load_range(
             lib,
             &self.art_ini,
+            &self.theater,
             name,
             palette,
             None,
@@ -1173,7 +1184,8 @@ impl Art {
             {
                 self.effects.runners.push(running::Runner::new(
                     playing.clip,
-                    event,
+                    event.tick,
+                    event.target,
                     position,
                     land,
                 ));
@@ -1227,6 +1239,7 @@ impl Art {
     pub(crate) fn paint_ground_effects(&mut self, c: &mut Canvas, view: &View<'_>) {
         let fx = &mut self.effects;
         fx.ground.retain(|p| p.paint(c, &mut fx.drawn, view));
+        fx.paint_markers(c, view, mission::Layer::Ground);
         if let Some(twinkles) = &fx.ore_twinkles {
             let Some(frame) = twinkles.clip.index(view.tick, false) else {
                 fx.ore_twinkles = None;
@@ -1247,6 +1260,7 @@ impl Art {
             .retain_mut(|loss| loss.paint(c, &mut fx.drawn, view));
         fx.runners.retain(|r| r.paint(c, &mut fx.drawn, view));
         fx.active.retain(|p| p.paint(c, &mut fx.drawn, view));
+        fx.paint_markers(c, view, mission::Layer::Objects);
     }
 
     /// The body of a hovering unit falls level unless its type allows it to tilt.
@@ -1273,6 +1287,7 @@ impl Art {
     pub(crate) fn paint_top_effects(&mut self, c: &mut Canvas, view: &View<'_>) {
         let fx = &mut self.effects;
         fx.top.retain(|p| p.paint(c, &mut fx.drawn, view));
+        fx.paint_markers(c, view, mission::Layer::Top);
     }
 
     pub(crate) fn control_flash(&mut self) -> u32 {

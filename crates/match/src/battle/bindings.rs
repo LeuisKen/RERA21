@@ -66,6 +66,7 @@ pub struct SessionBindings {
     pub abilities: SessionAbilities,
     pub field: FieldHost,
     /// Multi-faction fog layers (crate reveal / darkness by picker side).
+    pub(super) broadcasts: super::vision::Broadcasts,
     vision_bank: Option<VisionBank>,
     open: FieldOpen,
     ctx: BindContext,
@@ -103,6 +104,7 @@ impl SessionBindings {
             open.seed,
         );
         self.field.bind_unit_flags(battle, meta, rules);
+        self.broadcasts = Default::default();
         self.vision_bank = if self.ctx.map_w > 0 && self.ctx.map_h > 0 {
             let mut bank = VisionBank::new(self.ctx.map_w, self.ctx.map_h);
             if self.ctx.vision_sides.is_empty() {
@@ -201,12 +203,18 @@ impl SessionBindings {
             return false;
         };
         let side = unit.side;
+        let techno = meta
+            .get(&id)
+            .and_then(|m| m.type_id.as_deref())
+            .and_then(|tid| rules.and_then(|r| r.get(tid)));
+        self.broadcasts.bind(
+            id,
+            techno
+                .filter(|t| unit.kind == KIND_BASE && t.reveal_to_all)
+                .map(|t| t.sight),
+        );
         if let Some(rules) = rules {
-            if let Some(techno) = meta
-                .get(&id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| rules.get(tid))
-            {
+            if let Some(techno) = techno {
                 bind_warheads(battle, rules, techno, id);
                 bind_sensors(battle, rules, techno, id, unit.kind);
                 bind_status(battle, rules, techno, id);
@@ -345,6 +353,12 @@ impl SessionBindings {
 
     pub fn abilities_mut(&mut self) -> &mut SessionAbilities {
         &mut self.abilities
+    }
+
+    pub(super) fn refresh_broadcast_sight(&mut self, opening: bool) {
+        if let Some(bank) = self.vision_bank.as_mut() {
+            self.broadcasts.refresh_bank(bank, opening);
+        }
     }
 
     pub fn vision_bank(&self) -> Option<&VisionBank> {

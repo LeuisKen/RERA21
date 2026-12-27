@@ -1109,7 +1109,7 @@ fn building_cache_key_updates_for_damage_side_and_buildup() {
         0,
         5,
         &StructurePose {
-            damaged: true,
+            damage: BuildingDamage::resolve(1, 5, (0.5, 0.25), || None),
             ..StructurePose::default()
         },
         &plan,
@@ -1334,17 +1334,17 @@ fn building_cache_key_no_delivery_falls_back_to_idle() {
 }
 
 #[test]
-fn occupied_body_frame_uses_slot_two_when_present() {
-    let mut plan = sample_plan(DEFAULT_RATE, 4);
-    plan.body_frames = 4;
-    assert_eq!(building_body_frame(&plan, false, false), 0);
-    assert_eq!(building_body_frame(&plan, true, false), 1);
-    assert_eq!(building_body_frame(&plan, true, true), 2);
-    assert_eq!(building_body_frame(&plan, false, true), 2);
-    // Too few body frames → occupied falls back to NORMAL (0).
-    plan.body_frames = 2;
-    assert_eq!(building_body_frame(&plan, false, true), 0);
-    assert_eq!(building_body_frame(&plan, true, true), 0);
+fn occupied_body_frame_separates_empty_occupied_and_civilian_damage() {
+    let intact = BuildingDamage::default();
+    let hurt = |level| BuildingDamage::resolve(1, 4, (0.5, 0.25), || Some(level));
+    assert_eq!(intact.frame(4, false), 0);
+    assert_eq!(intact.frame(4, true), 2);
+    assert_eq!(intact.frame(2, true), 0);
+    assert_eq!(hurt(-1).frame(4, true), 1);
+    assert_eq!(hurt(0).frame(4, true), 3);
+    assert_eq!(hurt(1).frame(3, true), 0);
+    assert_eq!(hurt(1).frame(4, false), 1);
+    assert_eq!(hurt(1).frame(1, false), 0);
 }
 
 #[test]
@@ -1499,7 +1499,7 @@ fn occupied_and_damaged_layers_survive_buildup_path_in_cache() {
         9,
         &StructurePose {
             buildup: Some((20, 100)),
-            damaged: true,
+            damage: BuildingDamage::resolve(1, 5, (0.5, 0.25), || Some(-1)),
             occupied: true,
             ..StructurePose::default()
         },
@@ -1642,7 +1642,11 @@ fn custom_building_palette_follows_image_theater_and_layer_cache() {
                 0,
                 StructurePose {
                     buildup,
-                    damaged,
+                    damage: BuildingDamage {
+                        layers: damaged,
+                        body: damaged,
+                        civilian: false,
+                    },
                     ..StructurePose::default()
                 },
             )
@@ -1777,12 +1781,22 @@ fn building_plan_cache_shares_rc_without_deep_copy() {
 }
 
 #[test]
-fn damaged_threshold_uses_condition_yellow() {
-    let rules = Ini::parse(b"[AudioVisual]\nConditionYellow=0.5\n").unwrap();
-    assert!(!is_damaged(&rules, 800, 800));
-    assert!(!is_damaged(&rules, 401, 800));
-    assert!(is_damaged(&rules, 400, 800));
-    assert!(is_damaged(&rules, 1, 800));
+fn occupied_damage_uses_red_except_for_the_body_of_buildable_shelters() {
+    let at = |hp, level| BuildingDamage::resolve(hp, 800, (0.5, 0.25), || level);
+    assert_eq!(at(401, None), BuildingDamage::default());
+    assert!(at(400, None).layers);
+    assert_eq!(at(400, None).frame(4, false), 1);
+    for tech in [-1, 0, 1] {
+        assert!(!at(400, Some(tech)).layers);
+        assert_eq!(at(400, Some(tech)).frame(4, false), usize::from(tech > 0));
+        assert!(!at(201, Some(tech)).layers);
+        assert!(at(200, Some(tech)).layers);
+        assert_eq!(at(200, Some(tech)).frame(4, false), 1);
+        assert_eq!(at(0, Some(tech)), BuildingDamage::default());
+    }
+    let custom = |hp| BuildingDamage::resolve(hp, 100, (0.6, 0.4), || Some(-1));
+    assert_eq!(custom(41).frame(4, false), 0);
+    assert_eq!(custom(40).frame(4, false), 1);
 }
 
 #[test]

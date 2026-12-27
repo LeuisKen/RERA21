@@ -679,3 +679,67 @@ fn rad_deploy_toggle_rejects_after_winner() {
     );
     assert!(!battle.is_deployed(1));
 }
+
+#[test]
+fn overlay_land_follows_deduplicated_slots_and_restores_the_tile() {
+    use rera21_sim::map::terrain::{Grid, LandKind, SpeedClass};
+    let rules = Rules::new(&sections(&[
+        (
+            "OverlayTypes",
+            &[
+                ("10", "Boulder"),
+                ("11", "BOULDER"),
+                ("14", "Gravel"),
+                ("20", "Marker"),
+                ("23", "Block"),
+            ],
+        ),
+        (
+            "Boulder",
+            &[
+                ("Land", "rOcK"),
+                ("NoUseTileLandType", "true"),
+                ("IsARock", "yes"),
+            ],
+        ),
+        ("Gravel", &[("Land", "Rough"), ("NoUseTileLandType", "yes")]),
+        ("Marker", &[("Land", "Rock"), ("NoUseTileLandType", "no")]),
+        ("Block", &[("Wall", "yes")]),
+    ]));
+    let mut b = Battle::new(4, 1, vec![], vec![false; 4]);
+    let mut grid = Grid::default();
+    grid.resize(4, 1);
+    grid.get_mut(0, 0).unwrap().terrain = 11;
+    grid.get_mut(0, 0).unwrap().land = LandKind::Road;
+    assert!(b.bind_terrain(grid));
+    let host = FieldHost::bind(&mut b, Some(&rules), 1, false, 3);
+    let seed = |b: &mut Battle, id| {
+        host.seed_map(
+            b,
+            MapPieces {
+                overlays: &[(0, 0, id, 0), (1, 0, 1, 0), (2, 0, 2, 0)],
+                ..MapPieces::default()
+            },
+        )
+    };
+    seed(&mut b, 0);
+    let grid = b.terrain_grid().unwrap();
+    let first = grid.generation();
+    assert_eq!(grid.cells()[0].land, LandKind::Rock);
+    assert_eq!(grid.cells()[1].land, LandKind::Rough);
+    assert_eq!(grid.cells()[2].land, LandKind::Clear);
+    assert_eq!(
+        grid.passable_speed(0, 0, SpeedClass::Track, false, false, true),
+        0
+    );
+    seed(&mut b, 0);
+    assert_eq!(b.terrain_grid().unwrap().generation(), first);
+    seed(&mut b, 3);
+    assert_eq!(b.terrain_grid().unwrap().cells()[0].land, LandKind::Wall);
+    seed(&mut b, 0);
+    assert_eq!(b.terrain_grid().unwrap().cells()[0].land, LandKind::Rock);
+    assert!(b.field_clear_overlay(0, 0));
+    assert!(b.field_overlay_at(0, 0).is_none());
+    assert_eq!(b.terrain_grid().unwrap().cells()[0].land, LandKind::Road);
+    assert_ne!(b.terrain_grid().unwrap().generation(), first);
+}

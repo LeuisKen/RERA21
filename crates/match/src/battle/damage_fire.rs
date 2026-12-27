@@ -24,6 +24,13 @@ pub(super) fn catalog(
 }
 
 impl BattleSession {
+    /// Use the live technology level, including mission changes. Capacity
+    /// limits admission, but does not select the building's damage artwork.
+    pub fn occupiable_level(&self, type_id: &str) -> Option<i32> {
+        let ty = self.rules.as_ref()?.get(type_id)?;
+        ty.can_be_occupied.then_some(ty.tech_level)
+    }
+
     pub fn damage_fire_types(&self) -> impl ExactSizeIterator<Item = &str> {
         self.damage_fire_types.iter().map(String::as_str)
     }

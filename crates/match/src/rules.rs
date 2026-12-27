@@ -40,6 +40,7 @@ use rera21_sim::battle::{
     Ballistics, BarracksDoor, CrateRules, InfantryDeploy, LocomotorKind, NavalProfile, Overload,
     PowerupKind, PowerupWeight, Quarters, RadiationRules, Special, WallMaterial, WeaponSpec,
 };
+use rera21_sim::map::terrain::LandKind;
 
 /// Ordered INI sections: section name → `(key, value)` entries.
 pub type Sections = BTreeMap<String, Vec<(String, String)>>;
@@ -135,11 +136,13 @@ pub(crate) struct CrateOverlay {
 struct OverlayTypes {
     /// One entry for each map overlay slot. Overlays that are not walls have strength 0.
     walls: Vec<WallMaterial>,
+    land: Vec<Option<LandKind>>,
     wall_names: BTreeMap<u16, String>,
     /// Wall building index → overlay slot.
     wall_links: BTreeMap<u16, u16>,
     /// Overlay slot → crate.
     crates: BTreeMap<u16, CrateOverlay>,
+    rubble: Option<u16>,
 }
 
 /// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
@@ -156,9 +159,13 @@ pub struct Rules {
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<WallMaterial>,
+    pub(crate) overlay_land: Vec<Option<LandKind>>,
     /// The overlay section can differ from the building that placed it.
     pub(crate) wall_names: BTreeMap<u16, String>,
     pub(crate) crate_overlays: BTreeMap<u16, CrateOverlay>,
+    pub(crate) rubble_overlay: Option<u16>,
+    /// Sorted building type indices with their ground footprint.
+    pub(crate) rubble_types: Vec<(u16, (i32, i32))>,
     pub(crate) crate_unit: Option<u16>,
     pub(crate) crate_candidates: Vec<(u16, bool)>,
     /// Wall building index → ToOverlay slot, resolved once at load.
@@ -256,8 +263,11 @@ impl Default for Rules {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
+            overlay_land: Vec::new(),
             wall_names: BTreeMap::new(),
             crate_overlays: BTreeMap::new(),
+            rubble_overlay: None,
+            rubble_types: Vec::new(),
             crate_unit: None,
             crate_candidates: Vec::new(),
             wall_links: BTreeMap::new(),
@@ -404,9 +414,13 @@ impl Rules {
         ingest_types(&lookup, "BuildingTypes", 2, false, &mut by_id);
 
         let mut index_keys = Vec::with_capacity(by_id.len());
+        let mut rubble_types = Vec::new();
         for (i, (key, techno)) in by_id.iter_mut().enumerate() {
             let idx = i.min(usize::from(u16::MAX)) as u16;
             techno.index = idx;
+            if techno.kind == 2 && is_explicit_yes(lookup.value(key, "LeaveRubble")) {
+                rubble_types.push((idx, techno.foundation.unwrap_or((1, 1))));
+            }
             techno.quarters.building_reports = base_game && techno.quarters.capacity != 0;
             if techno.quarters.building_reports
                 && let Some(primary) = techno.primary.as_ref()
@@ -516,8 +530,11 @@ impl Rules {
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
             overlay_walls: overlays.walls,
+            overlay_land: overlays.land,
             wall_names: overlays.wall_names,
             crate_overlays: overlays.crates,
+            rubble_overlay: overlays.rubble,
+            rubble_types,
             crate_unit,
             crate_candidates,
             wall_links: overlays.wall_links,
@@ -944,6 +961,8 @@ pub struct Techno {
     pub strength: i32,
     pub speed: u16,
     pub sight: u16,
+    /// Share this building's sight when it opens, independent of treaties.
+    pub reveal_to_all: bool,
     pub cost: u32,
     pub power: i32,
     pub image: String,
@@ -1327,6 +1346,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         .map(|n| n.trunc() as i64)
         .unwrap_or(1);
     let sight = sight_raw.clamp(0, i64::from(u16::MAX)) as u16;
+    let reveal_to_all = parse_bool(lookup.value(section, "RevealToAll").unwrap_or(""), false);
     let cost = parse_u32_clamped(lookup.value(section, "Cost").unwrap_or("")).unwrap_or(0);
     let power = parse_i32_floor(lookup.value(section, "Power").unwrap_or("")).unwrap_or(0);
     let image_raw = lookup.value(section, "Image").unwrap_or("").trim();
@@ -1682,6 +1702,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         strength,
         speed,
         sight,
+        reveal_to_all,
         cost,
         power,
         image,
@@ -2622,8 +2643,10 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
+    let mut land = Vec::with_capacity(types.len());
     let mut wall_names = BTreeMap::new();
     let mut crates = BTreeMap::new();
+    let mut rubble = None;
     let mut slots = BTreeMap::new();
     for (key, raw) in types {
         let name = raw.trim();
@@ -2645,6 +2668,9 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
         let Ok(overlay) = u16::try_from(walls.len()) else {
             break;
         };
+        if is_explicit_yes(lookup.value(name, "IsRubble")) {
+            rubble = Some(overlay);
+        }
         if is_explicit_yes(lookup.value(name, "Crate")) {
             let water = lookup
                 .value(name, "Land")
@@ -2671,6 +2697,18 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
             slots.insert(name.to_ascii_lowercase(), overlay);
             wall_names.insert(overlay, name.to_owned());
         }
+        // Bridges and live walls have their own movement layers. For other
+        // overlays only an explicit land override replaces the underlying tile.
+        let surface = if hp == 0 && is_explicit_yes(lookup.value(name, "NoUseTileLandType")) {
+            lookup.value(name, "Land").and_then(|value| {
+                LAND_SECTIONS
+                    .iter()
+                    .find_map(|(section, kind)| eq_key(value.trim(), section).then_some(*kind))
+            })
+        } else {
+            None
+        };
+        land.push(surface);
         walls.push(WallMaterial {
             overlay,
             strength: hp,
@@ -2706,9 +2744,11 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
     }
     OverlayTypes {
         walls,
+        land,
         wall_names,
         wall_links,
         crates,
+        rubble,
     }
 }
 
@@ -3085,6 +3125,23 @@ pub fn general_animations<'a>(field: &str, raw: &'a str) -> impl Iterator<Item =
         }
     }
     split_list(&raw[..end])
+}
+
+/// A scenario indexes the distinct effects registered in declaration order.
+/// Return source row numbers as well, so clients can cache an ordinal lookup
+/// without retaining a second copy of the identifiers.
+pub fn effect_rows<'a>(
+    rows: impl Iterator<Item = &'a (String, String)>,
+) -> impl Iterator<Item = (usize, &'a str)> {
+    let mut seen = std::collections::HashSet::new();
+    rows.enumerate().filter_map(move |(index, (_, value))| {
+        let name = value.trim();
+        (!name.is_empty()
+            && !name.eq_ignore_ascii_case("none")
+            && !name.eq_ignore_ascii_case("<none>")
+            && seen.insert(name.to_ascii_uppercase()))
+        .then_some((index, name))
+    })
 }
 
 fn split_list(raw: &str) -> impl Iterator<Item = &str> + Clone {

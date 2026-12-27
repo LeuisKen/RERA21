@@ -74,6 +74,7 @@ fn vehicle_rules_filter_sparks_and_share_smoke_profiles_with_map_overrides() {
         Some(&map),
         Some(&rules),
         ["Tank", "Scout", "Gun"].into_iter(),
+        None,
     );
     assert_eq!(vents.len(), 2);
     let tank = &vents[0].1;
@@ -110,7 +111,7 @@ fn vehicle_rules_filter_sparks_and_share_smoke_profiles_with_map_overrides() {
     let mut reload = |map| {
         session
             .harvest
-            .read_smoke(Some(map), Some(&rules), ["Tank"].into_iter())
+            .read_smoke(Some(map), Some(&rules), ["Tank"].into_iter(), None)
     };
     assert!(reload(&partial).is_empty());
     assert_eq!(reload(&full)[0].1.sources[0].profile.interval, 10);
@@ -180,7 +181,7 @@ fn completed_empty_dump_opens_vents_once_and_smoke_survives_the_berth() {
     let mut s = BattleSession::new();
     assert!(
         s.harvest
-            .read_smoke(None, Some(&art), std::iter::empty())
+            .read_smoke(None, Some(&art), std::iter::empty(), None)
             .is_empty()
     );
     let mut b = Battle::new(
@@ -252,4 +253,73 @@ fn completed_empty_dump_opens_vents_once_and_smoke_survives_the_berth() {
     s.harvest.visit_missions(&mut b, &rules, &s.unit_meta);
     assert_eq!(s.refinery_smoke().count(), 2);
     assert!(s.refinery_smoke().all(|p| p.offset[2] > 322));
+}
+
+#[test]
+fn scenario_sources_keep_other_system_slots_and_honor_map_extensions() {
+    let rules = MissionSections::from([
+        (
+            "ParticleSystems".into(),
+            vec![("7".into(), "Flash".into()), ("8".into(), "Vent".into())],
+        ),
+        (
+            "Vent".into(),
+            vec![
+                ("BehavesLike".into(), "Smoke".into()),
+                ("HoldsWhat".into(), "Dust".into()),
+                ("Spawns".into(), "yes".into()),
+                ("SpawnFrames".into(), "4".into()),
+            ],
+        ),
+        (
+            "Dust".into(),
+            vec![
+                ("BehavesLike".into(), "Smoke".into()),
+                ("Image".into(), "Cloud".into()),
+                ("MaxEC".into(), "70".into()),
+            ],
+        ),
+    ]);
+    let map = MissionSections::from([
+        (
+            "ParticleSystems".into(),
+            vec![("1".into(), "VENT".into()), ("2".into(), "Local".into())],
+        ),
+        (
+            "Local".into(),
+            vec![
+                ("BehavesLike".into(), "Smoke".into()),
+                ("HoldsWhat".into(), "Dust".into()),
+                ("Spawns".into(), "yes".into()),
+                ("SpawnFrames".into(), "1".into()),
+            ],
+        ),
+        ("Dust".into(), vec![("Image".into(), "Override".into())]),
+    ]);
+    let mut b = Battle::new(
+        8,
+        8,
+        vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_BASE,
+            x: 2,
+            y: 2,
+            hp: 100,
+        }],
+        vec![false; 64],
+    );
+    b.set_campaign(true);
+    let mut s = BattleSession::new();
+    let _ = s
+        .harvest
+        .read_smoke(Some(&map), Some(&rules), std::iter::empty(), Some(&mut b));
+    for id in 0..=3 {
+        b.start_scenario_smoke(id, 3, 4);
+    }
+    b.tick();
+    assert_eq!(b.damage_smoke().count(), 2);
+    assert!(b.damage_smoke().all(|p| p.image == "Override"));
+    b.tick();
+    assert_eq!(b.damage_smoke().count(), 3);
 }

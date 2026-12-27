@@ -106,11 +106,18 @@ fn offset(value: &str) -> Option<[i32; 3]> {
 }
 
 impl Harvest {
+    pub(in crate::battle) fn stop_cell_smoke(&mut self, x: i32, y: i32) {
+        for outlet in &mut self.smoke.active {
+            outlet.emitter.stop_in_cell(outlet.cell, (x, y));
+        }
+    }
+
     pub(crate) fn read_smoke<'a>(
         &mut self,
         map: Option<&MissionSections>,
         rules: Option<&MissionSections>,
         types: impl Iterator<Item = &'a str>,
+        campaign: Option<&mut Battle>,
     ) -> Vec<(&'a str, DamageVent)> {
         let get = |section: &str, key: &str| {
             map.and_then(|m| section_entry(m, section, key))
@@ -252,6 +259,24 @@ impl Harvest {
             }))
         };
         let mut cache = std::collections::BTreeMap::new();
+        if let Some(battle) = campaign {
+            // A separate scenario layer can append a type. Keep the positions
+            // of the earlier entries, even those with another behaviour.
+            let systems = rules
+                .into_iter()
+                .chain(map)
+                .filter_map(|layer| {
+                    layer
+                        .iter()
+                        .find(|(section, _)| section.eq_ignore_ascii_case("ParticleSystems"))
+                        .map(|(_, rows)| rows)
+                })
+                .flatten();
+            let sources = crate::rules::effect_rows(systems)
+                .map(|(_, id)| cache.entry(id).or_insert_with(|| source(id)).clone())
+                .collect();
+            battle.bind_scenario_smoke(sources);
+        }
         let mut vents = Vec::new();
         for name in types {
             let Some(systems) = get(name, "DamageParticleSystems") else {

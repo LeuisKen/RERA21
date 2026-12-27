@@ -259,7 +259,7 @@ fn collect_ore_keeps_raw_data_and_unit_price() {
     let mut rules = Sections::new();
     rules.insert("Riparius".into(), vec![("Value".into(), "10".into())]);
     rules.insert("Cruentus".into(), vec![("Value".into(), "20".into())]);
-    let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
+    let (ore, gems, _) = collect_ore_list(&map, 8, 8, &resolve_ore_unit_prices(Some(&rules)));
     assert_eq!(gems, vec![[1, 2]]);
     assert_eq!(ore, vec![[1, 2, 3, 20], [2, 2, 1, 10]]);
 }
@@ -319,7 +319,7 @@ fn collect_ore_includes_data_zero_skips_oob_dedups_and_orders() {
     // Explicit Vinifera/Aboreus Values must win over the Riparius fallback.
     rules.insert("Vinifera".into(), vec![("Value".into(), "7".into())]);
     rules.insert("Aboreus".into(), vec![("Value".into(), "11".into())]);
-    let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
+    let (ore, gems, _) = collect_ore_list(&map, 8, 8, &resolve_ore_unit_prices(Some(&rules)));
     assert!(
         gems.is_empty(),
         "a duplicate overlay cannot change the mineral"
@@ -348,7 +348,7 @@ fn collect_ore_vinifera_aboreus_fallback_to_riparius_price() {
     let mut rules = Sections::new();
     rules.insert("Riparius".into(), vec![("Value".into(), "15".into())]);
     // No Vinifera/Aboreus Value → temporary ordinary-ore price.
-    let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
+    let (ore, gems, _) = collect_ore_list(&map, 8, 8, &resolve_ore_unit_prices(Some(&rules)));
     assert!(gems.is_empty());
     assert_eq!(ore, vec![[1, 1, 2, 15], [2, 1, 3, 15]]);
 }

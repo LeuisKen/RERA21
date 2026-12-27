@@ -18,6 +18,8 @@
 //! - On AllyReveal (diplomacy / birth / capture): [`VisionState::reveal_building`] /
 //!   [`VisionBank::reveal_building_for`] gated by [`ally_reveal_applies`].
 
+mod broadcast;
+pub(super) use broadcast::Broadcasts;
 mod detection;
 pub(super) use detection::visible_at;
 

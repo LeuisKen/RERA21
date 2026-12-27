@@ -304,6 +304,10 @@ impl SparkStyle {
             return None;
         }
         let system = rules.get(weapon, "AttachedParticleSystem")?.trim();
+        Self::system(rules, system)
+    }
+
+    pub(super) fn system(rules: &Ini, system: &str) -> Option<Rc<Self>> {
         if !rules
             .get(system, "BehavesLike")?
             .trim()
@@ -618,6 +622,28 @@ impl Art {
             .particles
             .emitters
             .retain(|_, state| state.seen == now);
+    }
+
+    pub(super) fn stop_cell_sparks(&mut self, x: i32, y: i32, tick: u32) {
+        for f in &mut self.effects.particles.fountains {
+            let [ox, oy, _] = f.origin;
+            if f.born > tick
+                || ox.saturating_add(128).div_euclid(256) != x
+                || oy.saturating_add(128).div_euclid(256) != y
+            {
+                continue;
+            }
+            // Fountains precompute their flight paths. Remove only emissions
+            // which have yet to be born, letting airborne sparks cool normally.
+            f.jets.retain(|j| j.born < tick);
+            let end = f
+                .jets
+                .iter()
+                .map(|j| j.born + j.life - 1)
+                .max()
+                .unwrap_or(f.born);
+            f.glow.truncate((end - f.born) as usize);
+        }
     }
 
     /// The muzzle is fixed in the world: a turn or a move leaves it behind.

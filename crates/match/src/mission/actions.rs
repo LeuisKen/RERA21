@@ -532,8 +532,32 @@ impl Mission {
                     self.push_cue(tick, 55, value, Some(x), Some(y), None);
                 }
             }
-            41 | 64 | 65 | 66 | 88 | 89 => {
-                // Anim / light flash / particle at waypoint (P2 index, P7 cell).
+            88 | 89 => {
+                let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) else {
+                    return;
+                };
+                // The stop action is cell-wide. Its second argument is unused,
+                // even when the map author left a different type number there.
+                let system = if action.kind == 88 {
+                    let Some(index) = flashes::parse_anim_index(&action.params[1]) else {
+                        return;
+                    };
+                    Some(index)
+                } else {
+                    None
+                };
+                self.effects.push(WorldEffect::Particles { system, x, y });
+                self.push_cue(
+                    tick,
+                    action.kind,
+                    system.map(|s| s.to_string()).unwrap_or_default(),
+                    Some(x),
+                    Some(y),
+                    None,
+                );
+            }
+            41 | 64 | 65 | 66 => {
+                // Anim / light flash at waypoint (P2 index, P7 cell).
                 if let Some(index) = flashes::parse_anim_index(&action.params[1])
                     && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
                 {

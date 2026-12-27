@@ -665,22 +665,15 @@ impl Terrain {
         surface_of(self.cells[idx].terrain)
     }
 
-    /// Static eligibility only. Moving units and building occupation are
-    /// resolved by the simulation when it attempts to spread.
+    /// Only immutable tile constraints belong here. Current land and overlays
+    /// are evaluated in the simulation when a spread or terrain cycle ends.
     pub(crate) fn mineral_surface(
         &self,
         width: i32,
         height: i32,
-        rules: &rera21_assets::ini::Ini,
         playable: &[bool],
     ) -> Vec<rera21_match::battle::MineralSurface> {
         use rera21_match::battle::MineralSurface::{Blocked, Source, Spread};
-        let buildable = rera21_match::rules::buildable_terrain(|section| {
-            rules.get(section, "Buildable").is_some_and(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-            })
-        });
         let index = |x: i32, y: i32| {
             ((0..width).contains(&x) && (0..height).contains(&y))
                 .then(|| y as usize * width as usize + x as usize)
@@ -692,23 +685,11 @@ impl Terrain {
             };
             surface[i] = if cell.ramp != 0 {
                 Blocked
-            } else if playable[i]
-                && !cell.bridge_column
-                && cell.allow_tiberium
-                && buildable[usize::from(cell.terrain)]
-            {
+            } else if playable[i] && !cell.bridge_column && cell.allow_tiberium {
                 Spread
             } else {
                 Source
             };
-        }
-        for overlay in &self.map.overlays {
-            if rera21_match::battle::mineral_base_for_id(overlay.id).is_none()
-                && let Some(i) = index(overlay.rx, overlay.ry)
-                && matches!(surface[i], Spread)
-            {
-                surface[i] = Source;
-            }
         }
         surface
     }
@@ -1236,7 +1217,7 @@ fn floor_div(v: i32, d: i32) -> i32 {
     if v >= 0 { v / d } else { -(((-v) + d - 1) / d) }
 }
 
-fn cell_range_for_view(cam: (i32, i32), max_z: u8) -> (i32, i32, i32, i32) {
+pub(crate) fn cell_range_for_view(cam: (i32, i32), max_z: u8) -> (i32, i32, i32, i32) {
     let corners = [(0, 0), (VIEW_W, 0), (0, VIEW_H), (VIEW_W, VIEW_H)];
     let mut min_rx = f64::INFINITY;
     let mut max_rx = f64::NEG_INFINITY;

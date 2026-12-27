@@ -1,8 +1,10 @@
-//! A wall's low four frame bits are its joins. The simulation supplies
-//! the complete frame (including damage) for both map and player walls.
+//! Shared sheets for upright overlays. Static obstacles use the map frame.
+//! A wall's joins and damage determine its current frame during play.
 use super::*;
 
 struct Sheet {
+    wall: bool,
+    anchor: Anchor,
     art: Vec<Option<bridges::Frame>>,
     light: crate::lighting::Mode,
 }
@@ -33,7 +35,11 @@ impl Sheets {
                 continue;
             };
             let fields = rules_for_placed_type(rules, map, name);
-            if !flag_yes(lighting::rules_get(&fields, "Wall")) {
+            let wall = flag_yes(lighting::rules_get(&fields, "Wall"));
+            let rock = flag_yes(lighting::rules_get(&fields, "IsARock"));
+            let rocky_land = lighting::rules_get(&fields, "Land")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("Rock"));
+            if !wall && !rock && !rocky_land {
                 continue;
             }
             let art = resolve_object_art(art_ini, name, Kind::Overlay, &fields);
@@ -55,8 +61,12 @@ impl Sheets {
                 continue;
             };
             let count = shp.frame_count();
-            let shadow_start = if art.has_shadow && levels.is_some_and(|n| count == 32 * n as usize)
-            {
+            let shadow_start = if art.has_shadow
+                && if wall {
+                    levels.is_some_and(|n| count == 32 * n as usize)
+                } else {
+                    count.is_multiple_of(2)
+                } {
                 count / 2
             } else {
                 0
@@ -87,6 +97,12 @@ impl Sheets {
             sheets.0.insert(
                 id,
                 Sheet {
+                    wall,
+                    anchor: if wall {
+                        Anchor::CELL_OBJECT
+                    } else {
+                        Anchor::Center(0)
+                    },
                     art: art_frames,
                     light: light_mode_for(&art, &fields, Kind::Overlay),
                 },
@@ -110,7 +126,9 @@ impl Sheets {
         let sheet = self.0.get(&id)?;
         let frame = (*sheet.art.get(usize::from(data))?)?;
         Some(DrawItem {
-            overlay: if authored {
+            overlay: if !sheet.wall {
+                OverlayState::Obstacle(id)
+            } else if authored {
                 OverlayState::Wall(id)
             } else {
                 OverlayState::Cached
@@ -121,9 +139,7 @@ impl Sheets {
             cell_ry: y,
             depth: depth(x, y),
             shadow_start: frame.shadow_start,
-            // Wall sheets share a cell-relative center, regardless of the
-            // canvas height or the extent of the artwork in the current frame.
-            anchor: Anchor::CELL_OBJECT,
+            anchor: sheet.anchor,
             ore: false,
             ore_gone: false,
             ore_sheet: usize::MAX,

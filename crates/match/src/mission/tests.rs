@@ -4216,3 +4216,28 @@ fn tag_cursor_keeps_attachment_and_house_delivery_order() {
     m.advance(1);
     assert_eq!(m.texts.len(), 5);
 }
+
+#[test]
+fn waypoint_particles_start_by_ordinal_stop_by_cell_and_keep_trigger_order() {
+    let mut mission = cue_mission(concat!(
+        "5,88,0,0,0,0,0,0,F,89,0,-1,0,0,0,0,F,",
+        "88,0,3,0,0,0,0,A,88,0,-1,0,0,0,0,A,89,0,0,0,0,0,0,ZZ"
+    ));
+    let _ = mission.advance(0);
+    let expected = |system, x, y| WorldEffect::Particles { system, x, y };
+    assert_eq!(
+        mission.drain_effects(),
+        [
+            expected(Some(0), 8, 7),
+            expected(None, 8, 7),
+            expected(Some(3), 1, 1)
+        ]
+    );
+    let cues = mission.status().cues;
+    assert_eq!(
+        cues.iter()
+            .map(|c| (c.kind, c.value.as_str()))
+            .collect::<Vec<_>>(),
+        [(88, "0"), (89, ""), (88, "3")]
+    );
+}

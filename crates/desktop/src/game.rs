@@ -1379,9 +1379,10 @@ impl Game {
             fog,
             motion,
             input,
-            hud,
+            mut hud,
             bar,
         } = parts;
+        hud.show_structure_announcements(&mut session);
         art.start_ore_twinkles(&self.lib, &mut session);
         session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
         if let Some(view) = session.map_view().filter(|&view| view != land.view()) {
@@ -2227,6 +2228,7 @@ impl Game {
                     for event in session.drain_deck_events() {
                         self.audio.deck(event, &resp, land, self.cam);
                     }
+                    self.hud.show_structure_announcements(session);
                     for cue in session.drain_sensor_cues() {
                         self.hud.battle_alert(
                             crate::hud::BattleAlert::Sensed,

@@ -209,6 +209,7 @@ impl FieldHost {
         seed: u32,
     ) -> Self {
         battle.bind_wall_types(rules.map_or(&[], |r| r.overlay_walls.as_slice()));
+        battle.bind_overlay_land(rules.map_or(&[], |r| r.overlay_land.as_slice()));
         let rad = radiation_from_rules(rules);
         battle.set_radiation_rules(rad);
         bind_rad_site_warhead(battle, rules);
@@ -436,6 +437,15 @@ impl super::BattleSession {
             .as_ref()
             .and_then(|b| b.terrain_grid())
             .is_none_or(|grid| !grid.object_destroyed(x, y) || !self.explored_cell(x, y))
+    }
+
+    pub fn overlay_visible(&self, x: i32, y: i32, id: u8) -> bool {
+        self.battle.as_ref().is_none_or(|battle| {
+            !self.explored_cell(x, y)
+                || battle
+                    .field_overlay_at(x, y)
+                    .is_some_and(|o| o.overlay_id == u16::from(id))
+        })
     }
 
     /// Live state of a destructible map wall. Keep the authored frame for

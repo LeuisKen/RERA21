@@ -68,6 +68,10 @@ impl Battle {
         }
     }
 
+    pub(super) fn invalidate_construction(&mut self) {
+        self.construction.revision = self.construction.revision.wrapping_add(1);
+    }
+
     pub fn construction_revision(&self) -> u64 {
         self.construction.revision
     }
@@ -79,13 +83,30 @@ impl Battle {
             .is_some_and(|word| word & (1u64 << (i % 64)) != 0)
     }
 
+    /// Check the current ground at the moment a deposit is created. A moving
+    /// unit is allowed to stand over a new deposit, unlike a foundation.
+    pub fn mineral_land_open(&self, x: i32, y: i32) -> bool {
+        self.buildable_land_at(x, y)
+            && !self.field_has_live_crate(x, y)
+            && self.terrain_grid().is_none_or(|grid| {
+                grid.get(x, y).is_some_and(|cell| {
+                    !cell.wall
+                        && !cell.terrain_object
+                        && cell.bridge == crate::map::terrain::BridgeDeck::None
+                })
+            })
+    }
+
     pub(super) fn buildable_land_at(&self, x: i32, y: i32) -> bool {
         let Some(i) = self.cell_index(x, y) else {
             return false;
         };
         // A live resource overlay occupies a foundation even when its underlying
         // land class is buildable. It does not occupy the movement grid.
-        if self.mineral_present_at(i) || self.construction.hidden.binary_search(&i).is_ok() {
+        if self.mineral_present_at(i)
+            || self.construction.hidden.binary_search(&i).is_ok()
+            || self.rubble_at(x, y)
+        {
             return false;
         }
         // Foundations need flat ground. Vehicles may still cross the ramp.

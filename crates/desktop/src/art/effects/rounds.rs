@@ -377,7 +377,7 @@ impl Art {
             return clip.clone();
         }
         let palette = self.house_palettes.get(paint)?.clone();
-        let clip = Clip::load(lib, &self.art_ini, name, palette, None).map(Rc::new);
+        let clip = Clip::load(lib, &self.art_ini, &self.theater, name, palette, None).map(Rc::new);
         self.effects.clips.insert(key, clip.clone());
         clip
     }
@@ -403,7 +403,7 @@ impl Art {
             .get_or_init(|| Palette::parse(&lib.read("palette.pal").ok()?).ok());
         let clip = palette
             .as_ref()
-            .and_then(|pal| Clip::load(lib, &self.art_ini, name, pal.clone(), None))
+            .and_then(|pal| Clip::load(lib, &self.art_ini, &self.theater, name, pal.clone(), None))
             .map(Rc::new);
         self.effects.clips.insert(key, clip.clone());
         clip

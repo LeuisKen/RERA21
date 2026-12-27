@@ -257,6 +257,7 @@ pub(crate) fn draw(
     );
     let view = &scene.view();
     art.paint_ground_marks(c, lib, view);
+    art.paint_rubble(c, lib, view);
     let mut decks = decor.paint_items(c, view, state, Some(scene.surface), fog.visible_rows());
 
     let Some(snap) = Snapshot::from(state) else {
@@ -268,6 +269,14 @@ pub(crate) fn draw(
         draw_marquee(c, input.drag);
         return None;
     };
+
+    if let BattleResponse::State {
+        mission: Some(mission),
+        ..
+    } = state
+    {
+        art.update_waypoint_cues(lib, view, &mission.cues);
+    }
 
     // Bridge shadows have darkened the water. Solid deck pixels and hulls
     // are still pending, so they occlude individual trail pixels naturally.
@@ -588,7 +597,9 @@ fn draw_units<'a>(
         if !should_blit_building_bib(unit, type_id, true, buildup) {
             continue;
         }
-        let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
+        let damaged = art
+            .building_damage(session, type_id, unit.hp, unit_hp_max(unit))
+            .layers;
         if let Some((img, ox, oy)) =
             art.building_bib(lib, type_id, art.unit_owner(session, unit), damaged)
         {
@@ -1563,7 +1574,7 @@ fn unit_sprite<'a>(
     if unit.kind == KIND_BASE {
         let owner = art.unit_owner(session, unit);
         let buildup = unit_buildup(session, unit);
-        let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
+        let damage = art.building_damage(session, type_id, unit.hp, unit_hp_max(unit));
         if buildup.is_none()
             && let Some((_, elapsed)) = door::unit_factory_delivery(session, unit)
         {
@@ -1572,7 +1583,7 @@ fn unit_sprite<'a>(
                 let clock = Playback::of(tick, unit.id);
                 let door = DoorPose {
                     elapsed,
-                    damaged,
+                    damaged: damage.layers,
                     roof,
                 };
                 if art
@@ -1592,7 +1603,7 @@ fn unit_sprite<'a>(
             Playback::of(tick, unit.id),
             StructurePose {
                 buildup,
-                damaged,
+                damage,
                 occupied: pose.occupied,
                 delivery,
                 mount: session

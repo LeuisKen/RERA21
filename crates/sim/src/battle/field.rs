@@ -22,6 +22,7 @@ mod bridges;
 mod crates;
 mod gas;
 mod radiation;
+mod rubble;
 pub use gas::{GasEmitter, GasProfile, GasSample};
 mod walls;
 
@@ -30,6 +31,7 @@ pub use walls::WallMaterial;
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use super::{Battle, MOBILITY_FLY, MOBILITY_LAND, TICKS_PER_SECOND};
+use crate::map::terrain::LandKind;
 
 pub use bridges::{BridgeHead, BridgeKind, BridgePiece, BridgeSpec, overlay_ids};
 pub use crates::{CrateBonuses, CrateGrant, CrateRules, FieldCrate, PowerupKind, PowerupWeight};
@@ -213,6 +215,7 @@ pub struct FieldGlobals {
 #[derive(Default)]
 pub(super) struct Field {
     radiation: radiation::Radiation,
+    rubble: rubble::Rubble,
     crates: crates::Crates,
     bridges: bridges::Bridges,
     // Keep insertion order for presentation, with sparse indices for map loading.
@@ -221,6 +224,7 @@ pub(super) struct Field {
     /// Only placed walls have an owner. Key by row first for viewport queries.
     wall_owners: BTreeMap<(i16, i16), u8>,
     wall_types: Vec<WallMaterial>,
+    overlay_land: Vec<Option<LandKind>>,
     live_walls: usize,
     smudge_at: BTreeMap<(i16, i16), usize>,
     smudges: Vec<FieldSmudge>,
@@ -438,6 +442,39 @@ impl Battle {
 
     // --- Overlays -----------------------------------------------------------
 
+    pub fn field_overlay_at(&self, x: i32, y: i32) -> Option<&FieldOverlay> {
+        let key = (i16::try_from(x).ok()?, i16::try_from(y).ok()?);
+        self.field.overlays.get(*self.field.overlay_at.get(&key)?)
+    }
+
+    pub fn bind_overlay_land(&mut self, land: &[Option<LandKind>]) {
+        self.field.overlay_land.clear();
+        self.field.overlay_land.extend_from_slice(land);
+    }
+
+    fn overlay_land(&self, id: u16) -> Option<LandKind> {
+        self.field
+            .overlay_land
+            .get(usize::from(id))
+            .copied()
+            .flatten()
+    }
+
+    fn apply_overlay_land(&mut self, x: i16, y: i16, land: Option<LandKind>) {
+        if let Some(mut grid) = self.terrain_grid_mut()
+            && let Some(mut cell) = grid.get_mut(i32::from(x), i32::from(y))
+        {
+            let next = land.unwrap_or_else(|| LandKind::from_terrain_byte(cell.terrain));
+            if next == cell.land {
+                return;
+            }
+            cell.land = next;
+        } else {
+            return;
+        }
+        self.invalidate_construction();
+    }
+
     /// Upsert a non-bridge overlay cell.
     pub fn field_add_overlay(&mut self, overlay: FieldOverlay) -> bool {
         self.field_add_overlay_with_crushability(overlay, false)
@@ -453,16 +490,21 @@ impl Battle {
             return false;
         }
         let key = (overlay.x, overlay.y);
-        let previous_hp = if let Some(&i) = self.field.overlay_at.get(&key) {
+        let (previous_hp, old_land) = if let Some(&i) = self.field.overlay_at.get(&key) {
             let old = core::mem::replace(&mut self.field.overlays[i], overlay);
+            if overlay.overlay_id != old.overlay_id {
+                self.forget_rubble(old);
+                self.note_rubble(overlay.overlay_id);
+            }
             if old.wall_hp > 0 {
                 self.field.detach_wall(old);
             }
-            old.wall_hp
+            (old.wall_hp, self.overlay_land(old.overlay_id))
         } else {
             self.field.overlay_at.insert(key, self.field.overlays.len());
             self.field.overlays.push(overlay);
-            0
+            self.note_rubble(overlay.overlay_id);
+            (0, None)
         };
         if overlay.wall_hp > 0 || previous_hp > 0 {
             self.field.live_walls += usize::from(overlay.wall_hp > 0);
@@ -473,6 +515,10 @@ impl Battle {
                 overlay.wall_hp,
                 crushable,
             );
+        }
+        let land = self.overlay_land(overlay.overlay_id);
+        if overlay.wall_hp == 0 && old_land != land {
+            self.apply_overlay_land(overlay.x, overlay.y, land);
         }
         true
     }
@@ -514,6 +560,10 @@ impl Battle {
         }
         let i = entry.remove();
         let old = self.field.overlays.swap_remove(i);
+        self.forget_rubble(old);
+        if self.overlay_land(old.overlay_id).is_some() {
+            self.apply_overlay_land(x, y, None);
+        }
         // The moved tail can be one of the neighbors about to be retiled.
         // Publish its new index before any lookup, even for mixed overlays.
         if let Some(moved) = self.field.overlays.get(i) {

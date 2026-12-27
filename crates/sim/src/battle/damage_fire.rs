@@ -18,6 +18,13 @@ pub struct DamageFireClip {
 }
 
 impl DamageFireClip {
+    /// An animation starting at its first cel. The prefix and tail run once,
+    /// while the authored loop between them may run indefinitely.
+    pub fn frame_at(self, age: u32) -> Option<usize> {
+        let frame = self.frame(0, age);
+        (frame < self.frames).then_some(frame as usize)
+    }
+
     fn cycle(self) -> (u32, u32) {
         let end = self.loop_end.min(self.frames);
         if self.loop_start < end {

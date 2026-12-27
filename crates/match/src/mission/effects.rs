@@ -1,6 +1,6 @@
 //! Queued campaign world mutations from trigger actions
 //! 3 / 6 / 9 / 14 / 32 / 33 / 34 / 36 / 37 / 38 / 42 / 44 / 45 / 60..=63 /
-//! 81 / 90 / 95 / 102 / 106 / 108 / 109 / 111 / 113 / 118 / 119..=122 /
+//! 81 / 88 / 89 / 90 / 95 / 102 / 106 / 108 / 109 / 111 / 113 / 118 / 119..=122 /
 //! 125 / 128..=130 / 132 / 133.
 //! Decode only; battle apply is elsewhere. Action 3 / 30 enable an existing
 //! base plan in place (no `WorldEffect` for the plan toggle itself).
@@ -136,6 +136,12 @@ pub(crate) enum WorldEffect {
         active: bool,
         duration: u32,
         side: u8,
+    },
+    /// Start an indexed system or stop emissions in a waypoint cell.
+    Particles {
+        system: Option<u32>,
+        x: i32,
+        y: i32,
     },
     /// Remove every map smudge (action 118).
     ClearSmudges,

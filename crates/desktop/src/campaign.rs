@@ -401,7 +401,11 @@ where
         if !campaign && !in_bounds {
             continue;
         }
-        let cell = if shared {
+        // Zero-strength structures still consume a creation slot, but
+        // neither reserve a footprint nor acquire a controllable id.
+        let cell = if c.kind == KIND_BASE && c.health == 0 {
+            None
+        } else if shared {
             Some(anchor)
         } else if let Some(upper) = deck {
             let layer = if upper { &occupied_deck } else { &*occupied };

@@ -92,6 +92,11 @@ impl Pips {
         }
     }
 
+    /// Resolved once from the same scenario as the health bars.
+    pub(crate) fn damage_thresholds(&self) -> (f64, f64) {
+        (self.yellow, self.red)
+    }
+
     /// Load palette + SHPs and AudioVisual thresholds once. Missing assets soft-fail.
     pub fn load(lib: &Library, rules: &Ini) -> Self {
         let yellow = parse_ratio(rules.get("AudioVisual", "ConditionYellow"), DEFAULT_YELLOW);
@@ -687,14 +692,20 @@ fn parse_ratio(raw: Option<&str>, fallback: f64) -> f64 {
     let Some(raw) = raw else {
         return fallback;
     };
-    let s = raw.trim().trim_end_matches('%').trim();
+    let raw = raw.trim();
+    let s = raw.strip_suffix('%').unwrap_or(raw).trim();
     let Ok(n) = s.parse::<f64>() else {
         return fallback;
     };
     if !n.is_finite() || n < 0.0 {
         return fallback;
     }
-    if n > 1.0 { n / 100.0 } else { n }
+    let ratio = if raw.ends_with('%') || n > 1.0 {
+        n / 100.0
+    } else {
+        n
+    };
+    if ratio <= 1.0 { ratio } else { fallback }
 }
 
 #[cfg(test)]

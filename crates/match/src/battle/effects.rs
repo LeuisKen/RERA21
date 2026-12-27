@@ -52,6 +52,7 @@ fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Opti
 /// Disjoint live state borrowed for the duration of one trigger walk.
 pub(super) struct ActionPass<'a> {
     pub sales: &'a mut Vec<Sale>,
+    pub harvest: &'a mut super::Harvest,
     pub battle: &'a mut Battle,
     pub rules: Option<&'a mut Rules>,
     pub meta: &'a mut HashMap<u32, UnitMeta>,
@@ -130,6 +131,7 @@ impl ActionPass<'_> {
         let refresh = !arrivals.is_empty() || mission.roster_effect_pending();
         let tech_changed = apply_with_sales(
             self.sales,
+            self.harvest,
             self.battle,
             self.rules.as_deref_mut(),
             self.meta,
@@ -193,6 +195,7 @@ fn apply(
 ) -> bool {
     apply_with_sales(
         &mut Vec::new(),
+        &mut super::Harvest::new(&[]),
         battle,
         rules,
         meta,
@@ -208,6 +211,7 @@ fn apply(
 #[allow(clippy::too_many_arguments)]
 fn apply_with_sales(
     sales: &mut Vec<Sale>,
+    harvest: &mut super::Harvest,
     battle: &mut Battle,
     mut rules: Option<&mut Rules>,
     meta: &mut HashMap<u32, UnitMeta>,
@@ -381,6 +385,13 @@ fn apply_with_sales(
                 let _ = (duration, side, &support);
                 mission.apply_ion_storm_lighting(active, battle);
             }
+            WorldEffect::Particles { system, x, y } => match system {
+                Some(id) => battle.start_scenario_smoke(id, x, y),
+                None => {
+                    battle.stop_cell_smoke(x, y);
+                    harvest.stop_cell_smoke(x, y);
+                }
+            },
             WorldEffect::ClearSmudges => {
                 // Action 118: remove every map smudge / residue mark.
                 battle.field_clear_smudges();

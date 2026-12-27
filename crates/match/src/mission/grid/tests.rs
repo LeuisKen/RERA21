@@ -45,6 +45,7 @@ fn techno(id: &str, power: i32, factory: &str) -> Techno {
         strength: 1000,
         speed: 0,
         sight: 1,
+        reveal_to_all: false,
         cost: 0,
         power,
         image: String::new(),

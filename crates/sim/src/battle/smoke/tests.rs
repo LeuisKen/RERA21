@@ -281,3 +281,72 @@ fn two_vents_consume_position_velocity_lifetime_then_drift_in_order() {
     assert_eq!(serial, 2);
     assert!(a.puffs.is_empty() && c.puffs.is_empty());
 }
+
+#[test]
+fn waypoint_smoke_uses_full_ordinals_and_stops_emission_only_in_the_target_cell() {
+    let mut b = vehicle();
+    let smoke = Arc::clone(&b.damage_smoke.vents[&1].sources[0]);
+    b.bind_scenario_smoke(vec![None, Some(smoke)]);
+    for (index, x, y) in [(0, 1, 2), (2, 1, 2), (1, -1, 2), (1, 1, 4)] {
+        b.start_scenario_smoke(index, x, y);
+    }
+    assert!(b.damage_smoke.active.is_empty());
+    for x in [1, 1, 2] {
+        b.start_scenario_smoke(1, x, 2);
+    }
+    b.tick = 1;
+    b.visit_projectiles(0);
+    assert_eq!(b.damage_smoke().count(), 3);
+    assert!(b.damage_smoke().all(|s| s.owner == 0));
+    b.stop_cell_smoke(1, 2);
+    b.stop_cell_smoke(1, 2);
+    assert_eq!(b.damage_smoke().count(), 3);
+    for tick in 2..=11 {
+        b.tick = tick;
+        b.visit_projectiles(0);
+    }
+    assert_eq!(b.damage_smoke().count(), 4);
+    assert!(b.damage_smoke().all(|s| s.frame > 0 || s.position[0] > 384));
+    b.start_scenario_smoke(1, 1, 2);
+    for tick in 12..=140 {
+        b.tick = tick;
+        b.visit_projectiles(0);
+    }
+    assert_eq!(b.damage_smoke.active.len(), 2);
+    assert!(b.damage_smoke.attached.is_empty());
+}
+
+#[test]
+fn stopping_a_vent_uses_its_offset_from_the_building_anchor() {
+    let mut vent = SmokeEmitter::new([-92, -208, 322], &profile(200));
+    assert!(!vent.stop_in_cell((2, 2), (2, 2)));
+    assert!(!vent.stop_in_cell((2, 2), (2, 3)));
+    assert!(vent.stop_in_cell((2, 2), (2, 1)));
+    assert!(!vent.stop_in_cell((2, 2), (2, 1)));
+    assert_eq!(vent.remaining, 0);
+}
+
+#[test]
+fn stopping_a_world_source_and_a_mobile_source_does_not_orphan_an_owner() {
+    let mut b = vehicle();
+    let smoke = Arc::clone(&b.damage_smoke.vents[&1].sources[0]);
+    b.bind_scenario_smoke(vec![Some(smoke)]);
+    b.start_scenario_smoke(0, 1, 2);
+    let half = b.unit_max_hp(0) / 2;
+    b.power_damage(1, half, 0, SIDE_ENEMY, true);
+    assert!(b.damage_smoke.attached.contains(&1));
+    b.stop_cell_smoke(1, 2);
+    assert!(b.damage_smoke.attached.is_empty());
+    b.tick = 1;
+    b.visit_projectiles(0);
+    // Removing the stationary system defers the neighbouring visit. That
+    // slot must already be inactive and must not claim its former owner.
+    assert_eq!(b.damage_smoke.active.len(), 1);
+    assert_eq!(b.damage_smoke.active[0].emitter.remaining, 0);
+    assert!(b.damage_smoke.attached.is_empty());
+    assert_eq!(b.damage_smoke().count(), 0);
+    b.tick = 2;
+    b.visit_projectiles(0);
+    assert!(b.damage_smoke.active.is_empty());
+    assert_eq!(b.damage_smoke().count(), 0);
+}
