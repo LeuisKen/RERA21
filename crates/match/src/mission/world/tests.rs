@@ -2178,6 +2178,7 @@ fn team_tag_control_uses_capture_house_after_orders_detach_and_does_not_damage()
     let blue = m.house_slot("Blue").unwrap();
     let red = m.house_slot("Red").unwrap();
     m.register_owner(1, "Red");
+    m.observe_world(&b, |_| Some(("Foot", false))); // opening population, before any attack
     for (tick, house) in [red, blue].into_iter().enumerate() {
         b.record_campaign_event(CampaignEvent::Controlled {
             target: 2,
@@ -2219,7 +2220,7 @@ fn team_tag_once_all_keeps_instances_and_static_objects_independent() {
     m.bind_arrival(first, 1);
     m.bind_arrival(first, 2);
     m.bind_arrival(second, 3);
-    m.bind_team_tags(&b);
+    m.observe_world(&b, |_| Some(("Foot", false))); // opening population, before any death
     assert_eq!(m.world.tagged_ids(0), vec![4]);
     assert_eq!(m.world.tagged_ids(1), vec![1, 2]);
     assert_eq!(m.world.tagged_ids(2), vec![3]);
