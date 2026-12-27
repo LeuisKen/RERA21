@@ -893,7 +893,7 @@ fn sample_plan(rate: u32, count: usize) -> BuildingPlan {
     BuildingPlan {
         turret: None,
         depth: depth::Profile::default(),
-        custom: false,
+        palette: BodyPalette::Unit,
         body_shp: "body.shp".into(),
         body_shadow: 0,
         body_frames: 2,
@@ -1657,6 +1657,54 @@ fn custom_building_palette_follows_image_theater_and_layer_cache() {
     assert_eq!(pixel(&mut art, "SECOND", false, None), ordinary);
     assert_eq!(pixel(&mut art, "MISS", false, None), ordinary);
     assert_eq!(pixel(&mut art, "HALL", false, None), ordinary);
+}
+
+#[test]
+fn custom_palette_uses_the_owner_ramp_only_when_requested_and_keeps_cached_layers_separate() {
+    // Fixed and remappable buildings deliberately share the same sheet.
+    let mut body = [16u8; 16];
+    body[1] = 32;
+    let shadow = [0u8; 16];
+    let shp = raw_shp(4, 4, &[&body, &shadow]);
+    let mut palette = [0u8; 768];
+    palette[16 * 3..16 * 3 + 3].copy_from_slice(&[45, 34, 23]);
+    palette[32 * 3..32 * 3 + 3].copy_from_slice(&[12, 21, 32]);
+    let (_root, lib) = bib_fixture_lib(&[
+        ("shared.shp", &shp),
+        ("yard.shp", &shp),
+        ("bronzetem.pal", &palette),
+    ]);
+    let rules = Ini::parse(b"[BuildingTypes]\n0=HALL\n1=MONUMENT\n[HALL]\nImage=LOBBY\n").unwrap();
+    let ini = Ini::parse(
+        b"[LOBBY]\nImage=shared\nPalette=Bronze\nRemapable=yes\nBibShape=yard\nFoundation=1x1\n\
+          [MONUMENT]\nImage=shared\nPalette=Bronze\nBibShape=yard\nFoundation=1x1\n",
+    )
+    .unwrap();
+    let mut art = test_art_with_palette(rules, ini);
+    art.building_scheme = Scheme::load(&lib, &art.rules, &art.art_ini, &art.theater);
+    let rgb = |image: &Image| {
+        let pixels = as_pixels(&image.pixels);
+        assert_eq!(&pixels[1][..3], &[48, 84, 128]);
+        [pixels[0][0], pixels[0][1], pixels[0][2]]
+    };
+    let fixed = [180, 136, 92];
+    let allied = art.house_palettes[0].colors[16];
+    let enemy = art.house_palettes[1].colors[16];
+    assert_ne!(allied, enemy);
+    for (name, side, expected) in [
+        ("MONUMENT", 0u8, fixed),
+        ("HALL", 0, allied),
+        ("HALL", 1, enemy),
+        ("MONUMENT", 1, fixed),
+        ("HALL", 0, allied),
+    ] {
+        let (image, _, _) = art
+            .building_sprite(&lib, name, side, 0, StructurePose::default())
+            .unwrap();
+        assert_eq!(rgb(image), expected);
+        let (bib, _, _) = art.building_bib(&lib, name, side, false).unwrap();
+        assert_eq!(rgb(bib), expected);
+    }
 }
 
 #[test]

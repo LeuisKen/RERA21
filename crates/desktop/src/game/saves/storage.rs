@@ -32,6 +32,16 @@ pub(super) struct Source {
 }
 
 impl Store {
+    pub fn for_session(cfg: &crate::config::Config) -> Result<Self, String> {
+        let mut store = Self::open(&cfg.profile)?;
+        if let Some(id) = cfg.mod_id.as_deref() {
+            if !crate::mod_session::valid_id(id) {
+                return Err("Invalid MOD identifier".into());
+            }
+            store.root = store.root.join("mods").join(id);
+        }
+        Ok(store)
+    }
     pub fn open(profile: &str) -> Result<Self, String> {
         let root = if let Some(dir) = std::env::var_os("RERA21_SAVE_DIR").filter(|d| !d.is_empty())
         {

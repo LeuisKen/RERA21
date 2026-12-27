@@ -45,6 +45,7 @@ fn fixture() -> (Header, Body) {
         setup: Setup::default(),
         tick: 12,
         speed: 5,
+        content: None,
         assets: 42,
         mission_globals: 1 << 13,
     };
@@ -169,10 +170,14 @@ fn damaged_version_truncation_lengths_and_body_are_detected() {
 #[ignore = "requires mounted game resources in RERA21_ASSETS"]
 fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
     let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    let installed = std::env::var("RERA21_TEST_MOD").ok();
     for profile in ["ra2", "yuri"] {
+        let mod_id = (profile == "ra2").then(|| installed.clone()).flatten();
         let dir = Directory::new();
         let store = dir.store(profile);
         let cfg = Config {
+            manage_mods: false,
+            mod_id: mod_id.clone(),
             profile: profile.into(),
             roots: vec![root.clone()],
             map: default_map_for_profile(profile).into(),
@@ -216,6 +221,28 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
         let saved_cam = game.cam;
         game.save_to(&store, "侧翼", None).unwrap();
         let slot = store.list().unwrap().pop().unwrap();
+        if let Some(id) = mod_id.as_deref() {
+            let active = Store::for_session(&game.cfg).unwrap();
+            let stock = Store::open(profile).unwrap();
+            assert_ne!(active.root, stock.root);
+            assert_eq!(
+                store.read(&slot.id).unwrap().header.content.unwrap().mod_id,
+                id
+            );
+            let mut wrong = store.read(&slot.id).unwrap();
+            wrong.header.content = None;
+            assert!(game.start_restore(wrong).is_err());
+            let mut wrong = store.read(&slot.id).unwrap();
+            wrong.header.content.as_mut().unwrap().mod_id = "f".repeat(64);
+            assert!(game.start_restore(wrong).is_err());
+        } else {
+            let mut wrong = store.read(&slot.id).unwrap();
+            wrong.header.content = Some(super::super::SaveContent {
+                mod_id: "a".repeat(64),
+                library: [0; 32],
+            });
+            assert!(game.start_restore(wrong).is_err());
+        }
         assert_eq!(slot.tick, 11);
         game.close_battle_menu();
         game.run_steps(37);

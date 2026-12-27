@@ -894,6 +894,8 @@ fn interactive_skirmish_seed_restores_then_rearms_for_rematch() {
     // Mirrors commit_skirmish_countries / restore_lobby_countries seed policy
     // without constructing a full Game (assets not required).
     let mut cfg = Config {
+        manage_mods: false,
+        mod_id: None,
         roots: Vec::new(),
         profile: "yuri".into(),
         map: "XMP29U2.map".into(),

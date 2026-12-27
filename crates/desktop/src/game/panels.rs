@@ -133,6 +133,7 @@ impl Game {
         };
         match action {
             MenuAction::GameData => self.manage_assets(),
+            MenuAction::Mods => self.manage_mods(None),
             MenuAction::SaveAssists => {
                 if let Err(error) = crate::settings::save_assists(self.cfg.setup.assists) {
                     self.show_load_error(error.to_string());

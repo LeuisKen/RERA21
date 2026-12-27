@@ -537,3 +537,26 @@ fn ra2_country_pool_rejects_yuri_faction_and_maps_dropdown() {
     assert_eq!(soviet.setup.rows[0].country, 4);
     assert!(seat_country_valid("ra2", soviet.setup.rows[0].country));
 }
+
+#[test]
+fn explicit_mod_launch_is_unambiguous_and_cannot_name_a_path() {
+    let root = tempfile::tempdir().unwrap();
+    let parse = |flags: &[&str]| {
+        parse_with_profile(
+            args(flags),
+            Some(root.path().to_owned().into_os_string()),
+            None,
+        )
+    };
+    let digest = "AB".repeat(32);
+    let selected = parse(&["--direct", "--profile", "ra2", "--mod", &digest]).unwrap();
+    assert_eq!(selected.mod_id, Some(digest.to_ascii_lowercase()));
+    assert!(!selected.manage_mods);
+    assert!(parse(&["--vanilla"]).unwrap().mod_id.is_none());
+    assert!(parse(&["--manage-mods"]).unwrap().manage_mods);
+    assert!(parse(&["--direct", "--manage-mods"]).is_err());
+    assert!(parse(&["--mod", "../other"]).is_err());
+    assert!(parse(&["--mod", &digest, "--mod", &digest]).is_err());
+    assert!(parse(&["--vanilla", "--mod", &digest]).is_err());
+    assert!(parse(&["--manage-assets", "--mod", &digest]).is_err());
+}

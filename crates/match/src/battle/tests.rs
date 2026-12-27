@@ -11730,6 +11730,26 @@ fn maritime_native_sites_use_physical_tiles_and_real_strength_without_changing_c
             )
         };
         let mut session = BattleSession::new();
+        // Occupied campaign structures, like neutral sites, are authored
+        // on tiles which may be impassable. A void is never a valid anchor.
+        let owned = || {
+            let mut req = request();
+            req.units[3].side = 0;
+            req.blocked = vec![3];
+            req
+        };
+        let result = start(&mut session, owned());
+        if campaign {
+            assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        } else {
+            assert_eq!(result, BattleResponse::error("invalid_layout"));
+        }
+        let mut owned = owned();
+        owned.void_bits = encode_blocked_bits(8, 6, &[3]);
+        assert_eq!(
+            start(&mut session, owned),
+            BattleResponse::error("invalid_layout")
+        );
         let mut invalid = request();
         invalid.void_bits = encode_blocked_bits(8, 6, &[4]);
         assert_eq!(

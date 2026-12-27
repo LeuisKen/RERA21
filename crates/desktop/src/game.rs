@@ -264,14 +264,19 @@ impl Game {
     pub fn new(cfg: Config) -> Result<Self, String> {
         let profile = crate::library::ProfileId::parse(&cfg.profile).ok_or("Unknown profile")?;
         let interactive = cfg.interactive();
-        let (lib, page) = if cfg.roots.is_empty() && !cfg.direct {
+        let (lib, page) = if cfg.manage_mods {
+            (Library::empty(profile), Some(Page::new_mods(&cfg, None)))
+        } else if cfg.roots.is_empty() && !cfg.direct {
             (
                 Library::empty(profile),
                 Some(Page::startup(profile, interactive)),
             )
         } else {
-            match Library::open(&cfg.roots, &cfg.profile) {
+            match crate::mod_session::mount(&cfg) {
                 Ok(lib) => (lib, None),
+                Err(e) if interactive && !cfg.direct && cfg.mod_id.is_some() => {
+                    (Library::empty(profile), Some(Page::new_mods(&cfg, Some(e))))
+                }
                 Err(e) if interactive && !cfg.direct => (
                     Library::empty(profile),
                     Some(Page::new(profile, &[], true, Some(e))),
@@ -379,33 +384,74 @@ impl Game {
 
     fn manage_assets(&mut self) {
         let profile = crate::library::ProfileId::parse(&self.cfg.profile).expect("loaded profile");
-        let page = Page::new(profile, &self.cfg.roots, self.cfg.interactive(), None);
+        let page = Page::new_assets(&self.cfg, None);
         // Release all mounted data, movie readers and playback before allowing removal.
         *self = Self::with_library(self.cfg.clone(), Library::empty(profile), Some(page))
             .expect("opening setup never starts a battle");
     }
 
+    fn manage_mods(&mut self, error: Option<String>) {
+        let profile = self.lib.profile();
+        let page = Page::new_mods(&self.cfg, error);
+        *self = Self::with_library(self.cfg.clone(), Library::empty(profile), Some(page))
+            .expect("the MOD library is a menu screen");
+    }
+
+    pub(crate) fn dropped_file(&mut self, path: &std::path::Path) {
+        if self.asset_page.is_none()
+            && self
+                .menu
+                .as_ref()
+                .is_some_and(|m| m.page() == "main" && !m.transitioning())
+            && !self.is_loading()
+        {
+            self.manage_mods(None);
+        }
+        if let Some(page) = &mut self.asset_page {
+            page.choose(path);
+        }
+    }
+
     fn asset_outcome(&mut self, outcome: Outcome) {
         let mut cfg = self.cfg.clone();
-        match outcome {
-            Outcome::Quit => self.quit = true,
-            Outcome::Return => match Self::new(cfg) {
-                Ok(game) => *self = game,
-                Err(e) => self.message = Some(e),
-            },
-            Outcome::Start(profile, path, lib) => {
-                cfg.roots = vec![path];
-                if profile.name() != cfg.profile {
-                    cfg.profile = profile.name().into();
-                    cfg.map = crate::config::default_map_for_profile(&cfg.profile).into();
-                    cfg.faction = 0;
-                    cfg.faction_pinned = false;
-                    cfg.campaign = false;
-                    cfg.setup = Default::default();
-                    cfg.setup.assists = crate::settings::load_assists();
-                }
-                *self = Self::with_library(cfg, *lib, None).expect("setup enters the menu");
+        let (profile, roots, digest, lib) = match outcome {
+            Outcome::Quit => {
+                self.quit = true;
+                return;
             }
+            Outcome::Return => {
+                cfg.manage_mods = false;
+                match Self::new(cfg) {
+                    Ok(game) => *self = game,
+                    Err(error) => self.manage_mods(Some(error)),
+                }
+                return;
+            }
+            Outcome::Start(profile, path, lib) => (profile, vec![path], None, lib),
+            Outcome::PlayMod(profile, roots, entry, lib) => {
+                (profile, roots, entry.map(|e| e.digest), lib)
+            }
+        };
+        // A switch also drops the old lobby, per-map caches and command journal.
+        cfg.roots = roots;
+        cfg.mod_id = digest;
+        cfg.profile = profile.name().into();
+        cfg.map = crate::config::default_map_for_profile(&cfg.profile).into();
+        cfg.faction = 0;
+        cfg.faction_pinned = false;
+        cfg.campaign = false;
+        cfg.mission_globals = 0;
+        let seed = cfg.setup.seed;
+        cfg.setup = Setup {
+            seed,
+            assists: crate::settings::load_assists(),
+            ..Default::default()
+        };
+        let next = Self::with_library(cfg, *lib, None).expect("setup enters the menu");
+        if let Err(error) = crate::mod_session::remember(profile, next.cfg.mod_id.clone()) {
+            self.manage_mods(Some(error));
+        } else {
+            *self = next;
         }
     }
 
@@ -1098,6 +1144,9 @@ impl Game {
         }
         if !self.cfg.campaign && !self.cfg.setup.assists.disabled() {
             value["skirmishAssists"] = serde_json::json!(self.cfg.setup.assists);
+        }
+        if let Some(digest) = &self.cfg.mod_id {
+            value["modDigest"] = serde_json::json!(digest);
         }
         value["inspected"] = serde_json::json!(self.input.inspected);
         value["groups"] = serde_json::json!(&self.input.groups);

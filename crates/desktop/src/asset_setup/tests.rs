@@ -60,7 +60,7 @@ fn folder_or_mix_is_linked_in_place_and_unlink_never_touches_the_source() {
     );
     assert!(store::saved_in(&base, Some("yuri")).is_none());
     let mut storage = page(&base);
-    click(&mut storage, 1010, 295);
+    click(&mut storage, 773, 300);
     click(&mut storage, 490, 674);
     storage.key("Escape");
     assert_eq!(store::entries(&base).unwrap().len(), 1);
@@ -87,7 +87,7 @@ fn removing_the_current_import_returns_to_setup_instead_of_reopening_deleted_fil
     .unwrap();
     let mut storage = page(&base);
     storage.return_roots = vec![path.clone()];
-    click(&mut storage, 1000, 298);
+    click(&mut storage, 773, 300);
     click(&mut storage, 490, 674);
     assert!(storage.confirm);
     storage.key("Escape");
@@ -124,7 +124,7 @@ fn imported_yuri_detects_payload_damage_and_safely_removes_only_its_copy() {
     assert_eq!(store::saved_in(&base, Some("yuri")).unwrap().1, path);
     assert!(!path.join("save.sav").exists());
     let mut storage = page(&base);
-    click(&mut storage, 1000, 298);
+    click(&mut storage, 773, 300);
     click(&mut storage, 202, 664);
     assert!(wait(&mut storage).is_none());
     assert!(matches!(storage.status, Some((_, false))));
@@ -249,7 +249,7 @@ fn player_zip_to_menu_and_offline_reopen() {
     assert_eq!(store::saved_in(base, None).unwrap().1, path);
     assert!(lib.read("rules.ini").is_ok());
     let mut storage = page(base);
-    click(&mut storage, 982, 300);
+    click(&mut storage, 773, 300);
     click(&mut storage, 205, 663);
     wait(&mut storage);
     assert!(matches!(storage.status, Some((_, false))));

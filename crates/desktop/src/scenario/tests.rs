@@ -1057,6 +1057,8 @@ fn country_maps_to_faction_and_player_setup() {
 #[test]
 fn resolved_skirmish_setup_fills_random_from_match_seed() {
     let mut cfg = Config {
+        manage_mods: false,
+        mod_id: None,
         roots: vec![],
         profile: "yuri".into(),
         map: "seeded.map".into(),

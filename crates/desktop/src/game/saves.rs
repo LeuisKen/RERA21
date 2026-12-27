@@ -32,6 +32,12 @@ pub(crate) struct SaveInfo {
 }
 
 #[derive(Serialize, Deserialize)]
+struct SaveContent {
+    mod_id: String,
+    library: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
 struct Header {
     name: String,
     time_ms: u64,
@@ -44,6 +50,8 @@ struct Header {
     tick: u32,
     speed: u32,
     assets: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<SaveContent>,
     /// Global variables the mission started from.
     mission_globals: u64,
 }
@@ -67,7 +75,13 @@ impl Header {
         {
             return Err("请输入有效的存档名称。".into());
         }
-        if self.profile != profile || self.faction > max_faction_for_profile(profile) {
+        if self.profile != profile
+            || self.faction > max_faction_for_profile(profile)
+            || self
+                .content
+                .as_ref()
+                .is_some_and(|c| !crate::mod_session::valid_id(&c.mod_id))
+        {
             return Err("存档与当前游戏版本不符。".into());
         }
         if self.map.trim().is_empty()
@@ -274,7 +288,12 @@ fn rebuild(source: Source, mut cfg: Config, progress: &Progress) -> Result<Box<R
     update(2)?;
     let (header, mut body) = source.decode()?;
     update(8)?;
-    let mut lib = Library::open(&cfg.roots, &cfg.profile)?;
+    let mut lib = crate::mod_session::mount(&cfg)?;
+    if let Some(expected) = header.content.as_ref()
+        && lib.content_digest()? != expected.library
+    {
+        return Err("存档资源已变化 / Game content changed".into());
+    }
     startup::mount_side(&mut lib, cfg.faction)?;
     if asset_crc(&lib, &cfg)? != header.assets {
         return Err("地图或游戏规则已改变，无法恢复此存档。".into());
@@ -300,18 +319,18 @@ fn rebuild(source: Source, mut cfg: Config, progress: &Progress) -> Result<Box<R
 
 impl Game {
     pub(crate) fn list_saves(&self) -> Result<Vec<SaveInfo>, String> {
-        Store::open(&self.cfg.profile)?.list()
+        Store::for_session(&self.cfg)?.list()
     }
 
     pub(crate) fn delete_save(&self, id: &str) -> Result<(), String> {
         if self.is_loading() {
             return Err("正在读取存档。".into());
         }
-        Store::open(&self.cfg.profile)?.delete(id)
+        Store::for_session(&self.cfg)?.delete(id)
     }
 
     pub(crate) fn save_game(&mut self, name: &str, replace: Option<&str>) -> Result<(), String> {
-        self.save_to(&Store::open(&self.cfg.profile)?, name, replace)
+        self.save_to(&Store::for_session(&self.cfg)?, name, replace)
     }
 
     fn save_to(&mut self, store: &Store, name: &str, replace: Option<&str>) -> Result<(), String> {
@@ -336,6 +355,13 @@ impl Game {
             setup: self.cfg.setup.clone(),
             tick: self.tick(),
             speed: self.clock.speed(),
+            content: match &self.cfg.mod_id {
+                Some(id) => Some(SaveContent {
+                    mod_id: id.clone(),
+                    library: self.lib.content_digest()?,
+                }),
+                None => None,
+            },
             assets: self.saves.assets.ok_or("无法确认本局所用的地图和规则。")?,
             mission_globals: self.cfg.mission_globals,
         };
@@ -379,11 +405,14 @@ impl Game {
         if self.is_loading() {
             return Err("已经在读取存档。".into());
         }
-        let source = Store::open(&self.cfg.profile)?.read(id)?;
+        let source = Store::for_session(&self.cfg)?.read(id)?;
         self.start_restore(source)
     }
 
     fn start_restore(&mut self, source: Source) -> Result<(), String> {
+        if source.header.content.as_ref().map(|c| c.mod_id.as_str()) != self.cfg.mod_id.as_deref() {
+            return Err("存档使用了不同的 MOD / This save uses a different MOD".into());
+        }
         let cfg = source.header.config(&self.cfg);
         let screen = LoadingScreen::from_save(&self.lib, &cfg);
         let progress = Arc::new(Progress::default());
@@ -453,7 +482,13 @@ impl Game {
     }
 
     fn accept_restored(&mut self, mut restored: Restored) {
-        restored.lib.movie_audio = self.lib.movie_audio.clone();
+        // The restored mount may point at relocated files. Reopen the audio
+        // regions along with the other resources instead of retaining old paths.
+        self.audio = crate::audio::Audio::open(
+            &mut restored.lib,
+            &restored.cfg.profile,
+            restored.cfg.offscreen,
+        );
         let Restored {
             cfg,
             lib,

@@ -1,5 +1,6 @@
 //! Fixed logical pixels match the rest of the desktop shell. Both rendering
 //! and hit testing consume the same controls, including the confirmation page.
+use super::manager::Command as Mod;
 use super::skin::{self, ALERT, DIM, GOLD, Key, LIGHT, RULE, TEXT};
 use super::{Action, Canvas, Discovery, Page, ProfileId, Rect, Relaxed, Tab, contains};
 use crate::branding::{LICENSE, REPOSITORY, RIGHTS};
@@ -8,7 +9,7 @@ use std::sync::LazyLock;
 
 pub(super) const FIELD: Rect = (148, 510, 816, 68);
 
-fn fitted_size(text: &str, width: i32, max: u32) -> u32 {
+pub(super) fn fitted_size(text: &str, width: i32, max: u32) -> u32 {
     (16..=max)
         .rev()
         .find(|&s| line_width(text, s) <= width)
@@ -75,6 +76,27 @@ pub(super) struct Button {
 }
 
 impl Page {
+    pub(super) fn profile_name(&self, profile: ProfileId) -> &str {
+        match profile {
+            ProfileId::Ra2 => self.t("红色警戒 2", "Red Alert 2"),
+            ProfileId::Yuri => self.t("尤里的复仇", "Yuri’s Revenge"),
+        }
+    }
+
+    pub(super) fn profile_options(
+        &self,
+        (x, y, width, h): Rect,
+        gap: i32,
+        mut add: impl FnMut(ProfileId, Rect, &str),
+    ) {
+        let profiles = [ProfileId::Ra2, ProfileId::Yuri];
+        let stride = (width + gap) / profiles.len() as i32;
+        for (index, profile) in profiles.into_iter().enumerate() {
+            let rect = (x + index as i32 * stride, y, stride - gap, h);
+            add(profile, rect, self.profile_name(profile));
+        }
+    }
+
     pub(super) fn buttons(&self) -> Vec<Button> {
         use Action::*;
         let mut controls = Vec::with_capacity(14);
@@ -182,6 +204,10 @@ impl Page {
             }
             Discovery::Idle => {}
         }
+        if self.tab == super::Tab::Mods && self.mods.modal() {
+            self.mod_controls(&mut add);
+            return controls;
+        }
         for (i, (tab, title)) in [
             (
                 super::Tab::Local,
@@ -199,13 +225,14 @@ impl Page {
                     self.entries.len()
                 ),
             ),
+            (super::Tab::Mods, self.t("MOD 管理", "Mods").into()),
         ]
         .into_iter()
         .enumerate()
         {
             add(
                 Tab(tab),
-                (108 + i as i32 * 355, 266, 354, 74),
+                (108 + i as i32 * 266, 266, 265, 74),
                 &title,
                 self.tab == tab,
             );
@@ -220,6 +247,10 @@ impl Page {
             },
             false,
         );
+        if self.tab == super::Tab::Mods {
+            self.mod_controls(&mut add);
+            return controls;
+        }
         if self.tab == super::Tab::Storage {
             if item.is_some() {
                 if self.index > 0 {
@@ -253,18 +284,9 @@ impl Page {
             }
             return controls;
         }
-        add(
-            Profile(ProfileId::Ra2),
-            (392, 374, 364, 58),
-            self.t("红色警戒 2", "Red Alert 2"),
-            self.profile == ProfileId::Ra2,
-        );
-        add(
-            Profile(ProfileId::Yuri),
-            (768, 374, 364, 58),
-            self.t("尤里的复仇", "Yuri’s Revenge"),
-            self.profile == ProfileId::Yuri,
-        );
+        self.profile_options((392, 374, 740, 58), 12, |profile, rect, title| {
+            add(Profile(profile), rect, title, self.profile == profile);
+        });
         add(Field, FIELD, "", self.editing);
         add(Paste, (978, 510, 154, 68), self.t("粘贴", "Paste"), false);
         if self.tab == super::Tab::Local {
@@ -327,7 +349,8 @@ impl Page {
         let scope = matches!(
             self.discovery,
             Discovery::Prompt(_) | Discovery::Searching(_)
-        ) || self.job.is_some();
+        ) || self.job.is_some()
+            || (self.tab == Tab::Mods && self.mods.busy());
         self.backdrop.paint(c, scope);
         let text = |c: &mut Canvas, s: &str, x, y, w, size, color| {
             label(c, s, x, y, w, size, false, color)
@@ -375,6 +398,7 @@ impl Page {
                     )
                 }
             }
+            Discovery::Idle if self.tab == Tab::Mods => self.mod_heading(),
             Discovery::Idle if storage => (
                 self.t("资源管理", "Storage"),
                 self.t(
@@ -426,6 +450,8 @@ impl Page {
                 22,
                 TEXT,
             );
+        } else if self.tab == Tab::Mods {
+            self.draw_mods(c);
         } else if storage {
             let managed = self
                 .entries
@@ -454,11 +480,7 @@ impl Page {
                     22,
                     GOLD,
                 );
-                let name = if e.profile == ProfileId::Ra2 {
-                    self.t("红色警戒 2", "Red Alert 2")
-                } else {
-                    self.t("尤里的复仇", "Yuri’s Revenge")
-                };
+                let name = self.profile_name(e.profile);
                 text(c, name, 148, 459, 984, 35, GOLD);
                 if let Some(base) = &self.base
                     && let Ok(path) = e.path(base)
@@ -736,14 +758,25 @@ impl Page {
         let (x, y, w, h) = b.rect;
         let hot = self.hover.is_some_and(|pt| contains(pt, b.rect));
         let down = hot && self.pressed == Some(b.id);
+        if let Action::Mod(command) = b.id
+            && self.draw_mod_control(c, command, b.rect, hot, down)
+        {
+            return;
+        }
         let tab = matches!(b.id, Action::Tab(_));
         let primary = matches!(
             b.id,
-            Action::Launch | Action::Confirm | Action::AllowScan | Action::UseFound
+            Action::Launch
+                | Action::Confirm
+                | Action::AllowScan
+                | Action::UseFound
+                | Action::Mod(Mod::Play | Mod::InstallPlay | Mod::Import)
         );
         let kind = match b.id {
             Action::Field => Key::Field,
-            Action::Remove | Action::Confirm => Key::Destructive,
+            Action::Remove | Action::Confirm | Action::Mod(Mod::Remove | Mod::Confirm) => {
+                Key::Destructive
+            }
             _ if b.selected => Key::Selected,
             _ if primary => Key::Primary,
             _ => Key::Normal,

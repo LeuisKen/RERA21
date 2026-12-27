@@ -17,6 +17,7 @@ pub struct Location {
 
 #[derive(Debug)]
 struct Mount {
+    active: bool,
     source: u32,
     name: String,
     /// Filename hash → (root-absolute offset, length).
@@ -80,6 +81,7 @@ impl Archive {
         }
 
         self.mounts.push(Mount {
+            active: true,
             source,
             name: name.to_string(),
             by_id,
@@ -89,18 +91,33 @@ impl Archive {
 
     /// First hit across mounts in priority order (filename hash, Westwood style).
     pub fn locate(&self, name: &str) -> Option<Location> {
-        let id = mix::hash_filename(name);
-        for mount in &self.mounts {
-            if let Some(&(offset, len)) = mount.by_id.get(&id) {
-                return Some(Location {
-                    source: mount.source,
-                    offset,
-                    len,
-                    archive: mount.name.clone(),
-                });
-            }
+        let (mount, offset, len) = self.find(mix::hash_filename(name))?;
+        Some(Location {
+            source: mount.source,
+            offset,
+            len,
+            archive: mount.name.clone(),
+        })
+    }
+
+    fn find(&self, id: u32) -> Option<(&Mount, usize, usize)> {
+        self.mounts.iter().filter(|m| m.active).find_map(|mount| {
+            let &(offset, len) = mount.by_id.get(&id)?;
+            Some((mount, offset, len))
+        })
+    }
+
+    /// Resolve a precomputed asset ID without allocating the owning archive name.
+    pub fn region(&self, id: u32) -> Option<(u32, usize, usize)> {
+        self.find(id)
+            .map(|(m, offset, len)| (m.source, offset, len))
+    }
+
+    /// Keep an inactive archive indexed when switching between resource groups.
+    pub fn set_active(&mut self, name: &str, active: bool) {
+        if let Some(mount) = self.mounts.iter_mut().find(|m| m.name == name) {
+            mount.active = active;
         }
-        None
     }
 
     /// Move already-mounted packages named in `names` to the front, in that order.

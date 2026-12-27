@@ -36,6 +36,10 @@ mod lighting;
 #[cfg(not(target_arch = "wasm32"))]
 mod menu;
 #[cfg(not(target_arch = "wasm32"))]
+mod mod_session;
+#[cfg(not(target_arch = "wasm32"))]
+mod mods;
+#[cfg(not(target_arch = "wasm32"))]
 mod motion;
 #[cfg(not(target_arch = "wasm32"))]
 mod pips;
