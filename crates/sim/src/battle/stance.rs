@@ -87,6 +87,12 @@ pub(super) struct Stance {
 }
 
 impl super::Agent {
+    /// The other stance contributes to the type's search radius, even
+    /// though its weapon is unavailable for firing in the current stance.
+    pub(super) fn stowed_weapon_range(&self) -> i32 {
+        self.stance.as_deref().map_or(0, |s| s.weapon.range_256)
+    }
+
     /// Boarding leaves a brace stance. Its alternate gun is still a valid
     /// transport slot even though it cannot fire while walking.
     pub(super) fn rider_secondary(&self) -> Option<(&WeaponSpec, &Ballistics)> {
@@ -294,8 +300,26 @@ impl Battle {
             }
             return false;
         }
+        // A walking sentry accepts the change at its next footfall.
+        // Until then its existing mission clock can still issue a route.
+        if self.is_area_watch(i)
+            && self.is_walking_infantry(i)
+            && self.agents[i].move_cooldown != 0
+            && self.foot_deployment(i).is_some()
+        {
+            self.agents[i].firing_goal = None;
+            self.agents[i].scan.ordered();
+            if let Some(stance) = self.agents[i].stance.as_mut() {
+                stance.landing = true;
+            }
+            return true;
+        }
         if self.deploys_to_land(i) {
             self.agents[i].ground_guard = None;
+        } else if self.is_area_watch(i) {
+            // An explicit change of stance replaces the sentry assignment.
+            // Automatic bracing at a post does not pass through this command.
+            self.leave_sentry_post(i);
         }
         if self.deploys_to_land(i)
             && self.agents[i].motion.air_height > 0
@@ -508,6 +532,8 @@ impl Battle {
     pub(super) fn cancel_deploy_landing(&mut self, ui: usize) {
         if let Some(stance) = self.agents[ui].stance.as_mut() {
             stance.landing = false;
+            // Cancel the remaining route, not an already completed deployment.
+            stance.clear_foot_approach();
         }
     }
 
@@ -542,6 +568,7 @@ impl Battle {
             agent.scan.fire_at = 0;
             agent.scan.discharge_slot = None;
         }
+        stance.clear_foot_approach();
         stance.deployed = !stance.deployed;
         stance.switched_at = Some(tick);
         // Stance change cancels a committed burst; fire cooldown stays (caller / toggle).

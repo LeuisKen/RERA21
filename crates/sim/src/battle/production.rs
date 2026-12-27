@@ -17,6 +17,12 @@ const ENEMY_REINFORCE_INTERVAL: u32 = 300;
 const STALEMATE_LIMIT: u32 = 90;
 
 #[derive(Clone, Copy)]
+pub(super) enum ArrivalSite {
+    Deck(u32),
+    Shared { cell: usize, mark: u32 },
+}
+
+#[derive(Clone, Copy)]
 enum Interior {
     Barracks(u32),
     Selling(u32),
@@ -223,10 +229,52 @@ impl Battle {
         self.place_arrival(unit, mode, None, None)
     }
 
+    /// An unloaded transport and its infantry can enter at the same waypoint
+    /// in one task force. Both remain active until a subsequent boarding order.
+    pub fn reinforce_team_member(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        first_member: u32,
+        transport: bool,
+    ) -> bool {
+        let mut shared = None;
+        if self.campaign
+            && matches!(mode, super::MOBILITY_LAND | super::MOBILITY_AMPHIBIOUS)
+            && (unit.kind == KIND_INFANTRY || (unit.kind == KIND_TANK && transport))
+            && let Some(cell) = self.cell_index(unit.x, unit.y)
+            && self.terrain_passable_at(cell, mode)
+            && !self.high_deck_at(cell)
+        {
+            self.ensure_occupancy();
+            let mark = self.layer_mark(cell, mode);
+            if let Some(i) = mark.checked_sub(1).map(|n| n as usize)
+                && let Some(other) = self.units.get(i).copied()
+                && other.id >= first_member
+                && other.id < unit.id
+                && other.hp > 0
+                && other.side == unit.side
+                && !self.occ_covered.contains_key(&cell)
+                && ((unit.kind == KIND_TANK && other.kind == KIND_INFANTRY)
+                    || (unit.kind == KIND_INFANTRY
+                        && self.script_carrier(other.id)
+                        && self.infantry_sub_free_at(unit.x, unit.y)))
+            {
+                shared = Some(ArrivalSite::Shared { cell, mark });
+            }
+        }
+        self.place_arrival(unit, mode, None, shared)
+    }
+
     /// A launched aircraft enters the column above the ship. An earlier
     /// aircraft may still occupy that column at a different altitude.
     pub fn place_deck_flight(&mut self, unit: Unit, host: u32) -> bool {
-        self.place_arrival(unit, super::MOBILITY_FLY, None, Some(host))
+        self.place_arrival(
+            unit,
+            super::MOBILITY_FLY,
+            None,
+            Some(ArrivalSite::Deck(host)),
+        )
     }
 
     /// Transport creation precedes selecting a map entrance.
@@ -250,12 +298,12 @@ impl Battle {
         self.place_arrival(unit, super::MOBILITY_FLY, Some(report), None)
     }
 
-    fn place_arrival(
+    pub(super) fn place_arrival(
         &mut self,
         mut unit: Unit,
         mode: u8,
         report: Option<u16>,
-        deck: Option<u32>,
+        site: Option<ArrivalSite>,
     ) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
@@ -273,7 +321,9 @@ impl Battle {
         // Occupancy is kept in sync across ticks/inserts; rebuild only if dirty.
         self.ensure_occupancy();
         let mut agent = agent_with_mobility(mode);
-        let (x, y) = if let Some(id) = deck {
+        let (x, y) = if let Some(ArrivalSite::Shared { .. }) = site {
+            (unit.x, unit.y)
+        } else if let Some(ArrivalSite::Deck(id)) = site {
             let Some(i) = self.index_of(id) else {
                 return false;
             };
@@ -302,6 +352,9 @@ impl Battle {
         self.agents.insert(pos, agent);
         self.note_spawned_id(id);
         self.occ_note_insert(pos, x, y);
+        if let Some(ArrivalSite::Shared { cell, mark }) = site {
+            self.stack_ground_marks(cell, mark, (pos + 1) as u32);
+        }
         let _ = self.register_arrival(id, report);
         true
     }

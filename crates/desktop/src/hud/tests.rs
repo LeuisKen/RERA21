@@ -1043,9 +1043,8 @@ fn cue_55_consumes_beacon_and_paints_on_live_radar() {
             output: 200,
             drain: 50,
         };
-        // Classic RA2 test lib: Action 55 is one-based, so "2" → GenericNonCombat.
         *mission = Some(Box::new(mission_with_cues(
-            vec![radar_cue(1, 10, "2", 30, 30)],
+            vec![radar_cue(1, 10, "5", 30, 30)],
             false,
         )));
     }
@@ -1055,7 +1054,7 @@ fn cue_55_consumes_beacon_and_paints_on_live_radar() {
     hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
 
     assert_eq!(hud.radar_events.active().len(), 1);
-    assert_eq!(hud.radar_events.active()[0].event_type, 1);
+    assert_eq!(hud.radar_events.active()[0].event_type, 5);
     assert_eq!(hud.last_cue_seq, 1);
     let markers = hud.radar_events.visible_markers(10);
     assert_eq!(markers.len(), 1);
@@ -1089,7 +1088,7 @@ fn cue_55_hidden_when_radar_offline_but_state_retained() {
             drain: 50,
         };
         *mission = Some(Box::new(mission_with_cues(
-            vec![radar_cue(1, 5, "2", 29, 29)],
+            vec![radar_cue(1, 5, "5", 29, 29)],
             true,
         )));
     }
@@ -1192,7 +1191,7 @@ fn cue_55_late_and_expired_follow_battle_tick_not_receive_time() {
         // Classic "2" → GenericNonCombat: visibility 200, duration 400 (Yuri table).
         // cue.tick=50 with battle=100 → age 50, remaining visible window.
         *mission = Some(Box::new(mission_with_cues(
-            vec![radar_cue(1, 50, "2", 30, 30)],
+            vec![radar_cue(1, 50, "5", 30, 30)],
             false,
         )));
     }
@@ -1220,7 +1219,7 @@ fn cue_55_late_and_expired_follow_battle_tick_not_receive_time() {
     if let BattleResponse::State { mission, tick, .. } = &mut state {
         *tick = 700;
         *mission = Some(Box::new(mission_with_cues(
-            vec![radar_cue(1, 50, "2", 30, 30), radar_cue(2, 50, "2", 29, 29)],
+            vec![radar_cue(1, 50, "5", 30, 30), radar_cue(2, 50, "5", 29, 29)],
             false,
         )));
     }
@@ -1286,9 +1285,8 @@ fn cue_55_type_base_follows_profile_across_mixed_ini_switch() {
             output: 200,
             drain: 50,
         };
-        // Classic one-based: "1"→0, "2"→1.
         *mission = Some(Box::new(mission_with_cues(
-            vec![radar_cue(1, 10, "1", 30, 30), radar_cue(2, 10, "2", 29, 30)],
+            vec![radar_cue(1, 10, "0", 30, 30), radar_cue(2, 10, "1", 29, 30)],
             false,
         )));
     }

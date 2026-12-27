@@ -728,7 +728,9 @@ impl Mission {
             }
         }
         let mut scripted = scripts::Teams::new(sections);
-        if recruits.ai().uses_regions() {
+        // Recruits receive a post in their own base even if the team script
+        // has no explicit gathering action.
+        if recruits.ai().uses_regions() || (rules.is_some() && !teams.is_empty()) {
             scripted.enable_house_sites();
         }
         if let Some(book) = scripted.rallies.as_mut() {

@@ -154,7 +154,10 @@ impl Battle {
             let scan = &a.scan;
             state.word(u32::from(a.commissioned));
             if a.stance.is_some() {
-                state.word(u32::from(self.landing_for_deploy(i)));
+                state.word(
+                    u32::from(self.landing_for_deploy(i))
+                        | u32::from(self.continuing_foot_approach(i)) << 1,
+                );
                 state.word(u32::from(self.is_braced(i)));
             }
             state.word(scan.next);

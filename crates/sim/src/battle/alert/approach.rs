@@ -1,6 +1,6 @@
 //! Fire and repair keep a navigation cell separately from the weapon target.
 
-use crate::battle::{Battle, KIND_BASE, airfield::steering, chebyshev, range_square};
+use crate::battle::{Battle, KIND_BASE, Order, airfield::steering, chebyshev, range_square};
 use crate::map::terrain::CellLevel;
 
 type Cell = (i32, i32);
@@ -61,17 +61,19 @@ impl Battle {
         {
             return Some(station);
         }
-        // A walking cell-range weapon needs an open launch spot. Routing
-        // to the occupied victim would bias the last stride to a corner.
+        // A sentry needs a separate destination even with a continuous
+        // weapon range. The occupied victim is not the end of its route.
+        let sentry = matches!(self.agents[ai].order, Order::Guard { .. }) && self.is_area_watch(ai);
         let walking = self.is_walking_infantry(ai)
-            && self.tracked_weapon(ai, ti).is_some_and(|(slot, _)| {
-                self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding
-            });
-        // A ship attacking a water building also needs a firing cell. A path
-        // to the occupied foundation approaches its corner instead of aiming
-        // along the line to its centre. Leave pursuit of moving hulls alone.
+            && (sentry
+                || self.tracked_weapon(ai, ti).is_some_and(|(slot, _)| {
+                    self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding
+                }));
+        // A ship needs a firing cell to approach a foundation along its
+        // centre line, or to brake at a sentry's chosen firing position.
+        // Direct pursuit of moving hulls keeps tracking the hull itself.
         let drive = if self.is_water_target(ti) {
-            t.kind == KIND_BASE
+            (t.kind == KIND_BASE || sentry)
                 && self.agents[ai].mobility == crate::battle::MOBILITY_WATER
                 && self.is_ship_drive(ai)
         } else {
@@ -221,10 +223,15 @@ impl Battle {
         let ([ax, ay, _], [cx, cy, _]) = ray;
         let direction = steering::bearing(ax - cx, ay - cy).wrapping_add(128) & !255;
         let mut fallback = cell_at(cx, cy);
-        // Subtract 0.7 cells before truncating. A positive sub-cell approach
-        // distance starts at one cell. Shrink in full-cell increments.
-        let mut radius = if radius > 179 {
-            (radius - 180).max(256)
+        // Subtract 1.1 cells on foot or 0.7 cells in a vehicle before
+        // truncation. A positive sub-cell approach starts at one cell.
+        let inset = if self.is_walking_infantry(ai) {
+            282
+        } else {
+            180
+        };
+        let mut radius = if radius >= inset {
+            (radius - inset).max(256)
         } else {
             0
         };

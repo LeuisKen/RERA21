@@ -8722,6 +8722,7 @@ fn spawn_bound_arrivals(
     let rules = live.rules;
     let mut remaining = arrivals.into_iter();
     let mut previous_group = 0;
+    let mut first_member = None;
     while let Some(first) = remaining.as_slice().first() {
         let group = first.group;
         if group != 0
@@ -8740,6 +8741,9 @@ fn spawn_bound_arrivals(
                 let _ = remaining.nth(count - 1);
                 continue;
             }
+        }
+        if previous_group != group {
+            first_member = None;
         }
         previous_group = group;
         let mut arrival = remaining.next().expect("arrival at the front of the slice");
@@ -8786,9 +8790,22 @@ fn spawn_bound_arrivals(
                 hp,
                 kind,
             };
-            if !live.battle.reinforce_as(unit, mobility) {
+            let placed = if let Some(first_member) = first_member {
+                live.battle.reinforce_team_member(
+                    unit,
+                    mobility,
+                    first_member,
+                    bind.is_some_and(|t| t.passengers > 0),
+                )
+            } else {
+                live.battle.reinforce_as(unit, mobility)
+            };
+            if !placed {
                 // No free cell for this arrival; try later arrivals.
                 break;
+            }
+            if group != 0 {
+                first_member.get_or_insert(id);
             }
             if let Some(percent) = arrival.veteran_percent {
                 live.battle.place_veterancy(id, percent);

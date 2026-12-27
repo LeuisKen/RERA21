@@ -1,4 +1,4 @@
-//! A loaded flight has only aircraft on the tactical map. Its passengers
+//! A preloaded team places only its carriers on the map. Its passengers
 //! own IDs, orders and ability state, but no cells or birth events.
 use super::{
     Battle, CargoEntry, KIND_BASE, KIND_TANK, MOBILITY_FLY, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER,
@@ -15,6 +15,17 @@ impl Battle {
     pub fn reinforce_loaded_flight(
         &mut self,
         members: &[(Unit, u8)],
+        bind: impl FnMut(&mut Self, usize),
+    ) -> bool {
+        self.reinforce_loaded_team(members, None, bind)
+    }
+
+    /// Place an already validated team with all passengers aboard. The
+    /// surface carrier index is absent for a flight. Only hosts reserve cells.
+    pub fn reinforce_loaded_team(
+        &mut self,
+        members: &[(Unit, u8)],
+        surface: Option<usize>,
         mut bind: impl FnMut(&mut Self, usize),
     ) -> bool {
         let Some((first, _)) = members.first() else {
@@ -23,6 +34,7 @@ impl Battle {
         if !self.campaign
             || self.winner.is_some()
             || !matches!(first.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY)
+            || surface.is_some_and(|i| members.get(i).is_none_or(|(u, _)| u.kind != KIND_TANK))
             || first.id == 0
             || !self.can_append_unit_id(first.id)
             || members.windows(2).any(|w| w[0].0.id >= w[1].0.id)
@@ -31,23 +43,24 @@ impl Battle {
                     || u.hp <= 0
                     || u.kind == KIND_BASE
                     || *mode > MOBILITY_AMPHIBIOUS
-                    || (*mode == MOBILITY_FLY && u.kind != KIND_TANK)
+                    || (*mode == MOBILITY_FLY && (surface.is_some() || u.kind != KIND_TANK))
                     || matches!(u.x, i32::MIN | i32::MAX)
                     || matches!(u.y, i32::MIN | i32::MAX)
             })
         {
             return false;
         }
-        // Reserve only the air layer. At binding time each aircraft
-        // independently tests the real ground below for a legal landing.
+        // Aircraft reserve only their air layer and test for landing on bind.
+        // Ground and naval transports use their own movement layer directly.
+        let is_host = |i, mode| surface == Some(i) || mode == MOBILITY_FLY;
         self.ensure_occupancy();
         let mut craft = Vec::<(usize, Unit, u16)>::new();
         for (i, &(mut unit, mode)) in members.iter().enumerate().rev() {
-            if mode != MOBILITY_FLY {
+            if !is_host(i, mode) {
                 continue;
             }
             let cell = Rings::new(unit.x, unit.y, self.width, self.height).find(|&(x, y)| {
-                self.spawn_cell_open_ready(x, y, MOBILITY_FLY)
+                self.spawn_cell_open_ready(x, y, mode)
                     && !craft
                         .iter()
                         .any(|(_, other, _)| (other.x, other.y) == (x, y))
@@ -62,14 +75,15 @@ impl Battle {
             return false;
         }
         let host = craft[0].1;
+        let host_mode = members[craft[0].0].1;
         let mut pending = Vec::with_capacity(members.len() - craft.len());
-        let mut flights = craft.iter_mut().rev();
+        let mut hosts = craft.iter_mut().rev();
         for (i, &(unit, mode)) in members.iter().enumerate() {
             let report = self.allocate_unit_report();
-            if mode == MOBILITY_FLY {
-                let flight = flights.next().expect("reserved aircraft");
-                debug_assert_eq!(flight.0, i);
-                flight.2 = report;
+            if is_host(i, mode) {
+                let vehicle = hosts.next().expect("reserved transport");
+                debug_assert_eq!(vehicle.0, i);
+                vehicle.2 = report;
                 continue;
             }
             // Supply a dense binding row without register_arrival: no
@@ -101,13 +115,16 @@ impl Battle {
                 port: [0; 3],
                 last_x: host.x,
                 last_y: host.y,
-                last_mobility: MOBILITY_FLY,
+                last_mobility: host_mode,
             });
         }
         // Publish the prepared holds after placement. A passenger can have
         // a greater ID than its carrier and is no longer a future spawn.
         for (i, unit, report) in craft.into_iter().rev() {
-            assert!(self.place_airlift(unit, report), "reserved aircraft slot");
+            assert!(
+                self.place_arrival(unit, members[i].1, Some(report), None),
+                "reserved transport slot"
+            );
             bind(self, i);
         }
         self.transport.cargo.extend(pending);

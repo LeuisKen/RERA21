@@ -264,6 +264,9 @@ impl Battle {
             self.agents[i].order = Order::Idle;
             self.agents[i].retaliate = false;
             self.agents[i].path_outside = false;
+            if self.is_walking_infantry(i) && !self.parachuting_at(i) {
+                self.cancel_deploy_landing(i);
+            }
             self.interrupt_watch(i);
             // The player command posts a mobile sentry. Deployed weapons,
             // aircraft and workers keep the stationary watch.

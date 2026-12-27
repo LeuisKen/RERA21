@@ -1,6 +1,6 @@
 use super::super::{
-    KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, SIDE_ALLY,
-    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, default_hp,
+    KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, NavalProfile,
+    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, default_hp,
 };
 use super::*;
 use alloc::vec;
@@ -78,13 +78,101 @@ fn instant_prefers_last_carrier_and_splits_capacity() {
 }
 
 #[test]
-fn instant_prefers_naval_over_ground_when_team_has_water() {
+fn preloaded_vehicle_reserves_the_arrival_cell_in_either_order() {
+    for host in [0, 1] {
+        let mut b = Battle::new(1, 1, vec![], open_map(1, 1));
+        b.set_campaign(true);
+        let members = [0, 1].map(|i| {
+            let (kind, mode) = if i == host {
+                (KIND_TANK, MOBILITY_LAND)
+            } else {
+                (KIND_INFANTRY, MOBILITY_AMPHIBIOUS)
+            };
+            (u(i as u32 + 1, SIDE_PLAYER, kind, 0, 0), mode)
+        });
+        assert!(b.reinforce_loaded_team(&members, Some(host), |b, i| {
+            assert!(b.configure_lift(members[i].0.id, u8::from(i == host), 1, 1));
+        }));
+        assert_eq!(b.units, vec![members[host].0]);
+        assert!(b.is_carried(members[1 - host].0.id));
+        assert!(b.campaign_events().is_empty());
+        assert!(!b.spawn_cell_open(0, 0, MOBILITY_LAND));
+    }
+}
+
+#[test]
+fn swimming_passenger_can_board_a_ground_transport_in_either_order() {
+    for instant in [true, false] {
+        for ids in [[1, 2], [2, 1]] {
+            let mut b = with_enemy(vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+            ]);
+            assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+            assert!(b.configure_lift(1, 0, 1, 1));
+            assert!(b.configure_lift(2, 1, 1, 3));
+            assert!(b.script_load(SIDE_PLAYER, &ids, instant));
+            let cargo: Vec<_> = b.passengers().map(|(c, u)| (c, u.id)).collect();
+            assert_eq!(cargo, vec![(2, 1)], "instant={instant}, ids={ids:?}");
+        }
+    }
+}
+
+#[test]
+fn water_mobility_and_foreign_aircraft_do_not_set_team_priority() {
+    let mut b = with_enemy(vec![
+        u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+        u(3, SIDE_PLAYER, KIND_TANK, 3, 1),
+        u(4, SIDE_ENEMY, KIND_TANK, 4, 1),
+    ]);
+    assert!(b.configure_lift(1, 0, 1, 1));
+    assert!(b.configure_lift(2, 1, 1, 3));
+    assert!(b.configure_lift(3, 0, 1, 3));
+    assert!(b.configure_lift(4, 1, 1, 3));
+    assert!(b.set_mobility(3, MOBILITY_WATER));
+    assert!(b.set_mobility(4, MOBILITY_FLY));
+    assert!(b.script_load(SIDE_PLAYER, &[1, 2, 3, 4], true));
+    let cargo: Vec<_> = b.passengers().map(|(c, u)| (c, u.id)).collect();
+    assert_eq!(cargo, vec![(2, 1)]);
+}
+
+#[test]
+fn naval_team_without_a_naval_transport_only_boards_in_play() {
+    let mut b = with_enemy(vec![
+        u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+    ]);
+    assert!(b.configure_lift(1, 0, 1, 1));
+    assert!(b.configure_lift(2, 1, 1, 3));
+    assert!(b.configure_naval(
+        1,
+        NavalProfile {
+            naval: true,
+            ..NavalProfile::default()
+        }
+    ));
+    assert!(b.script_load(SIDE_PLAYER, &[2, 1], true));
+    assert!(!b.is_carried(1));
+    assert!(b.script_load(SIDE_PLAYER, &[2, 1], false));
+    assert!(b.is_carried(1));
+}
+
+#[test]
+fn instant_prefers_a_naval_transport_for_a_naval_team() {
     let mut b = with_enemy(vec![
         u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
         u(2, SIDE_PLAYER, KIND_TANK, 2, 3),
         u(3, SIDE_PLAYER, KIND_TANK, 3, 3),
     ]);
     assert!(b.set_mobility(2, MOBILITY_LAND));
+    assert!(b.configure_naval(
+        3,
+        NavalProfile {
+            naval: true,
+            ..NavalProfile::default()
+        }
+    ));
     assert!(b.set_mobility(3, MOBILITY_WATER));
     assert!(b.configure_lift(1, 0, 1, 1));
     // Empty land APC is not a preferred naval carrier — it rides as cargo.
@@ -317,13 +405,20 @@ fn air_class_selected_when_team_has_flying_carrier() {
 }
 
 #[test]
-fn amphibious_counts_as_naval_carrier_band() {
+fn amphibious_transport_is_preferred_when_marked_naval() {
     let mut b = with_enemy(vec![
         u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
         u(2, SIDE_PLAYER, KIND_TANK, 1, 2),
         u(3, SIDE_PLAYER, KIND_TANK, 2, 2),
     ]);
     assert!(b.set_mobility(2, MOBILITY_LAND));
+    assert!(b.configure_naval(
+        3,
+        NavalProfile {
+            naval: true,
+            ..NavalProfile::default()
+        }
+    ));
     assert!(b.set_mobility(3, MOBILITY_AMPHIBIOUS));
     assert!(b.configure_lift(1, 0, 1, 1));
     assert!(b.configure_lift(2, 5, 1, 1));
@@ -443,4 +538,92 @@ fn script_load_unload_preserves_ability_row() {
         b.abilities.rows[ui].self_heal.enabled,
         "self-heal survives exit so off-carrier repair still works"
     );
+}
+
+#[test]
+fn transport_and_foot_share_only_their_own_team_entry_until_approach() {
+    for tank_first in [true, false] {
+        let mut b = Battle::new(8, 8, vec![], open_map(8, 8));
+        b.set_campaign(true);
+        let (tank, foot) = if tank_first { (1, 2) } else { (2, 1) };
+        for id in [1, 2] {
+            let kind = if id == tank { KIND_TANK } else { KIND_INFANTRY };
+            assert!(b.reinforce_team_member(
+                u(id, SIDE_PLAYER, kind, 3, 3),
+                MOBILITY_LAND,
+                1,
+                id == tank
+            ));
+            assert!(b.configure_lift(id, u8::from(id == tank), 1, 1));
+        }
+        assert!(b.units.iter().all(|u| (u.x, u.y) == (3, 3)));
+        let cell = b.cell_index(3, 3).unwrap();
+        for rebuild in [false, true] {
+            if rebuild {
+                b.rebuild_occupancy_with_structures();
+            }
+            assert_eq!(b.layer_mark(cell, MOBILITY_LAND), tank);
+            assert_eq!(b.occ_covered.get(&cell), Some(&foot));
+            assert!(!b.walk_cell_open(cell, false, 3, SIDE_PLAYER));
+        }
+        assert!(!b.script_load(SIDE_PLAYER, &[1, 2], false));
+        assert!(!b.is_carried(foot));
+        assert!(b.campaign_events().is_empty());
+        let moving = if tank_first { foot } else { tank };
+        assert_eq!(b.scenario_teleport(&[moving], 4, 3), vec![moving]);
+        assert!(!b.spawn_cell_open(3, 3, MOBILITY_LAND));
+        assert!(b.script_load(SIDE_PLAYER, &[1, 2], false));
+        assert!(b.is_carried(foot));
+        let (vehicle_x, empty_x) = if moving == tank { (4, 3) } else { (3, 4) };
+        assert!(b.spawn_cell_open(empty_x, 3, MOBILITY_LAND));
+        assert!(!b.spawn_cell_open(vehicle_x, 3, MOBILITY_LAND));
+        assert!(b.reinforce_team_member(
+            u(3, SIDE_PLAYER, KIND_INFANTRY, vehicle_x, 3),
+            MOBILITY_LAND,
+            3,
+            false
+        ));
+        assert_ne!(
+            (b.units.last().unwrap().x, b.units.last().unwrap().y),
+            (vehicle_x, 3)
+        );
+    }
+}
+
+#[test]
+fn preloaded_surface_chain_keeps_all_riders_but_new_orders_obey_capacity() {
+    let mut b = Battle::new(8, 8, vec![], open_map(8, 8));
+    b.set_campaign(true);
+    let members = [
+        (u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3), MOBILITY_LAND),
+        (u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 3), MOBILITY_AMPHIBIOUS),
+        (u(3, SIDE_PLAYER, KIND_TANK, 3, 3), MOBILITY_LAND),
+    ];
+    assert!(b.reinforce_loaded_team(&members, Some(2), |b, i| {
+        let id = members[i].0.id;
+        let size = if i == 1 { 2 } else { 1 };
+        assert!(b.configure_lift(id, u8::from(i == 2), 1, size));
+        assert!(b.configure_abilities(
+            id,
+            super::super::UnitAbilityBind {
+                purchase: id,
+                ..Default::default()
+            }
+        ));
+    }));
+    assert_eq!(b.cargo_count(3), 2);
+    assert_eq!(b.transport_occupied_size(3), 3);
+    assert_eq!(b.script_transport_vacancies(3), 0);
+    assert!(b.reinforce(u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 4)));
+    assert!(b.configure_lift(4, 0, 1, 1));
+    assert!(!b.board(&[(4, 1)], 3, 1, 1));
+    assert!(b.script_load(SIDE_PLAYER, &[3, 4], false));
+    assert!(!b.is_carried(4));
+    assert!(b.script_unload(SIDE_PLAYER, &[3]));
+    assert_eq!(b.script_transport_vacancies(3), 1);
+    assert!(!b.board(&[(2, 2)], 3, 5, 1));
+    for id in [1, 2] {
+        let ui = b.index_of(id).unwrap();
+        assert_eq!(b.abilities.rows[ui].purchase, id);
+    }
 }

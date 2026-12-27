@@ -1,5 +1,5 @@
 //! Campaign script load / unload over team member ids.
-//! Prefers air / naval carriers, then ordinary vehicles; Full preload embarks
+//! Full prefers air carriers, then naval carriers for naval teams. It embarks
 //! instantly, opcode 14 approaches via [`Battle::scenario_board_one`].
 //!
 //! Script boarding may use flying carriers; the player [`Battle::board`] API
@@ -11,27 +11,25 @@
 
 use alloc::vec::Vec;
 
-use super::{
-    Battle, KIND_BASE, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_WATER, SIDE_ALLY,
-    SIDE_ENEMY, SIDE_PLAYER,
-};
+use super::{Battle, KIND_BASE, KIND_TANK, MOBILITY_FLY, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER};
 
-/// Preferred carrier band for one team load.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Carrier priority, from lowest to highest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CarrierClass {
-    Air,
-    Naval,
     Ground,
+    Naval,
+    Air,
 }
 
 impl Battle {
     /// Whether `id` is a living on-map kind-1 unit with lift capacity.
     pub fn script_carrier(&self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
-        let u = self.units[i];
-        u.hp > 0 && u.kind == KIND_TANK && self.agents[i].lift[0] > 0
+        self.index_of(id)
+            .is_some_and(|i| self.units[i].hp > 0 && self.has_transport_hold(i))
+    }
+
+    fn has_transport_hold(&self, i: usize) -> bool {
+        self.units[i].kind == KIND_TANK && self.agents[i].lift[0] > 0
     }
 
     /// Load team members onto preferred carriers among `ids`.
@@ -91,8 +89,7 @@ impl Battle {
     }
 
     fn script_load_instant(&mut self, side: u8, ids: &[u32]) {
-        let class = self.lift_class(ids);
-        let carriers = self.lift_carriers(ids, class);
+        let carriers = self.lift_carriers(side, ids, true);
         if carriers.is_empty() {
             return;
         }
@@ -161,12 +158,12 @@ impl Battle {
         if ids.iter().any(|&id| self.scenario_pending(id)) {
             return false;
         }
-        let class = self.lift_class(ids);
-        let carriers = self.lift_carriers(ids, class);
+        let carriers = self.lift_carriers(side, ids, false);
         if carriers.is_empty() {
             return true;
         }
 
+        let mut waiting_for_approach = false;
         for &pid in ids {
             if carriers.contains(&pid) || !self.lift_passenger_ok(side, pid) {
                 continue;
@@ -188,6 +185,20 @@ impl Battle {
                 }
                 let capacity = self.agents[ci].lift[0];
                 let limit = self.agents[ci].lift[1];
+                // Sharing a ground entrance is not a completed approach.
+                // Keep looking for another carrier until the pair separates.
+                if self.units[ui].kind == super::KIND_INFANTRY
+                    && self.agents[ci].mobility != MOBILITY_FLY
+                    && self.units[ci].x == self.units[ui].x
+                    && self.units[ci].y == self.units[ui].y
+                {
+                    waiting_for_approach |= size <= limit
+                        && self
+                            .lift_cargo_slots(carrier)
+                            .saturating_add(u32::from(size))
+                            <= u32::from(capacity);
+                    continue;
+                }
                 if self.scenario_board_one(side, pid, size, carrier, capacity, limit) {
                     boarded = true;
                     break;
@@ -203,59 +214,39 @@ impl Battle {
             // Adjacent embark finished this foot; more eligible → wait next tick.
             return !self.lift_has_boardable(side, ids, &carriers);
         }
-        true
+        !waiting_for_approach
     }
 
-    fn lift_class(&self, ids: &[u32]) -> CarrierClass {
-        let mut air = false;
-        let mut naval = false;
+    // Full checks the team's Naval flag independently of movement zones.
+    // A swimmer can use ground transports. In-play boarding only distinguishes
+    // aircraft from surface vehicles. Preserve team order within each class.
+    fn lift_carriers(&self, side: u8, ids: &[u32], preload: bool) -> Vec<u32> {
+        let mut preferred = CarrierClass::Ground;
+        let mut carriers = Vec::new();
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
-            if self.units[i].hp <= 0 {
+            if self.units[i].side != side || self.units[i].hp <= 0 {
                 continue;
             }
-            let mobility = self.agents[i].mobility;
-            if mobility == MOBILITY_WATER || mobility == MOBILITY_AMPHIBIOUS {
-                naval = true;
+            let host = self.has_transport_hold(i);
+            let class = if host && self.agents[i].mobility == MOBILITY_FLY {
+                CarrierClass::Air
+            } else if preload && self.agents[i].naval.naval {
+                CarrierClass::Naval
+            } else {
+                CarrierClass::Ground
+            };
+            if class > preferred {
+                preferred = class;
+                carriers.clear();
             }
-            if self.script_carrier(id) && mobility == MOBILITY_FLY {
-                air = true;
-            }
-        }
-        if air {
-            CarrierClass::Air
-        } else if naval {
-            CarrierClass::Naval
-        } else {
-            CarrierClass::Ground
-        }
-    }
-
-    fn lift_carriers(&self, ids: &[u32], class: CarrierClass) -> Vec<u32> {
-        let mut out = Vec::new();
-        for &id in ids {
-            if self.lift_carrier_in_class(id, class) {
-                out.push(id);
+            if host && class == preferred {
+                carriers.push(id);
             }
         }
-        out
-    }
-
-    fn lift_carrier_in_class(&self, id: u32, class: CarrierClass) -> bool {
-        if !self.script_carrier(id) {
-            return false;
-        }
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
-        let mobility = self.agents[i].mobility;
-        match class {
-            CarrierClass::Air => mobility == MOBILITY_FLY,
-            CarrierClass::Naval => mobility == MOBILITY_WATER || mobility == MOBILITY_AMPHIBIOUS,
-            CarrierClass::Ground => mobility != MOBILITY_FLY,
-        }
+        carriers
     }
 
     fn lift_passenger_ok(&self, side: u8, id: u32) -> bool {

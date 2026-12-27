@@ -188,6 +188,189 @@ fn scanner_discovers_without_extending_fire_or_overriding_guard_range() {
 }
 
 #[test]
+fn stowed_gun_extends_search_only_and_respects_explicit_range() {
+    for (distance, alternate, override_range, found) in [
+        (8, 5, 0, true),
+        (9, 5, 0, true),
+        (10, 5, 0, false),
+        (12, 8, 0, true),
+        (8, 5, 4, false),
+        (7, 2, 0, true),
+        (8, 2, 0, false),
+    ] {
+        let mut b = patrol(distance);
+        let spec = b.agents[0].spec.as_mut().unwrap();
+        spec.range_256 = 4 * 256;
+        spec.secondary.as_mut().unwrap().range_256 = alternate * 256;
+        assert!(b.configure_stance(1, true));
+        assert!(b.configure_guard(1, override_range, false));
+        b.visit_ground_guard(0);
+        assert_eq!(b.agents[0].order == Order::Guard { target: 2 }, found);
+        assert!(!b.in_attack_range(0, 1, distance));
+        assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 0);
+    }
+}
+
+fn chasing_sentry() -> Battle {
+    let mut b = patrol(7);
+    b.interrupt_watch(0);
+    b.abilities.rows[0].guard_area = false;
+    assert!(b.configure_stance(1, true));
+    assert_eq!(b.order_guard(&[1], false), 1);
+    for _ in 0..80 {
+        b.tick();
+        if b.agents[0].order == (Order::Guard { target: 2 }) {
+            return b;
+        }
+    }
+    panic!("sentry did not find a contact");
+}
+
+#[test]
+fn a_successful_search_revisits_before_scheduling_the_next_patrol() {
+    let mut b = patrol(4);
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+    let search = b.agents[0].scan.next;
+    assert_eq!(b.agents[0].scan.visit, b.tick + 1);
+    assert!(b.agents[0].walk_visited);
+    b.tick += 1;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].scan.next, search);
+    assert!(b.agents[0].scan.visit > b.tick);
+    let mut empty = patrol(10);
+    empty.visit_ground_guard(0);
+    assert_eq!(empty.agents[0].order, Order::Idle);
+    assert!(!empty.agents[0].walk_visited);
+}
+
+#[test]
+fn stop_drops_contact_but_preserves_post_and_next_search() {
+    let mut b = chasing_sentry();
+    let next = b.agents[0].scan.next;
+    assert!(next > b.tick);
+    b.stop(&[1]);
+    assert!(b.is_area_watch(0));
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[0].scan.next, next);
+    for _ in 0..80 {
+        b.tick();
+        if b.agents[0].order == (Order::Guard { target: 2 }) {
+            assert!(b.tick >= next);
+            return;
+        }
+    }
+    panic!("sentry did not resume its search");
+}
+
+#[test]
+fn a_foot_sentry_approaches_a_firing_cell_without_cell_rangefinding() {
+    let mut b = patrol(7);
+    b.agents[0].spec.as_mut().unwrap().range_256 = 4 * 256;
+    b.agents[0].ballistics[0].cell_rangefinding = false;
+    b.agents[0].order = Order::Guard { target: 2 };
+    b.ensure_occupancy();
+    assert_eq!(b.area_destination(0, 1), Some((7, 2)));
+}
+
+fn walking_sentry_with_deploy_order() -> Battle {
+    let mut b = chasing_sentry();
+    assert!(b.configure_infantry_deploy(
+        1,
+        crate::battle::InfantryDeploy {
+            weapon: 1,
+            undeploy_delay: -1,
+            immune_to_radiation: false,
+            deploy_frames: 3,
+            pack_frames: 3,
+            fire_frames: 1,
+        }
+    ));
+    b.agents[0].move_cooldown = 2;
+    b.agents[0].firing_goal = Some((4, 2));
+    assert!(b.toggle_stance(1));
+    assert!(b.is_area_watch(0));
+    assert!(!b.is_braced(0));
+    assert!(b.agents[0].firing_goal.is_none());
+    b
+}
+
+#[test]
+fn walking_sentry_deploys_at_footfall_but_a_renewed_route_interrupts_it() {
+    for (new_contact, stop) in [(false, false), (true, false), (false, true)] {
+        let mut b = walking_sentry_with_deploy_order();
+        if stop {
+            b.stop(&[1]);
+        } else if new_contact {
+            b.agents[0].order = Order::Guard { target: 2 };
+            b.agents[0].firing_goal = Some((7, 2));
+        }
+        b.agents[0].move_cooldown = 0;
+        b.visit_foot_deployment(0);
+        assert_eq!(b.is_braced(0), !stop);
+        assert_eq!(b.continuing_foot_approach(0), new_contact);
+        assert_eq!(b.is_area_watch(0), stop);
+        assert!(!b.landing_for_deploy(0));
+        if new_contact {
+            assert_eq!(b.agents[0].order, Order::Move { x: 7, y: 2 });
+            b.tick += 1;
+            b.agents[0].motion.walk_arrival = b.tick;
+            b.visit_foot_deployment(0);
+            assert!(!b.is_braced(0));
+            assert!(!b.continuing_foot_approach(0));
+        }
+    }
+}
+
+#[test]
+fn stop_or_repost_cancels_the_reissued_route_without_packing_the_sentry() {
+    let renewed = || {
+        let mut b = walking_sentry_with_deploy_order();
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.agents[0].firing_goal = Some((7, 2));
+        b.agents[0].move_cooldown = 0;
+        b.visit_foot_deployment(0);
+        assert!(b.continuing_foot_approach(0));
+        assert!(b.is_braced(0));
+        b
+    };
+    let mut b = renewed();
+    let stamp = b.sync_stamp();
+    b.cancel_deploy_landing(0);
+    assert_ne!(b.sync_stamp(), stamp);
+    for repost in [false, true] {
+        let mut b = renewed();
+        assert_eq!(b.sync_stamp(), stamp);
+        if repost {
+            b.set_guard(&[1], true);
+        } else {
+            b.stop(&[1]);
+        }
+        assert!(!b.continuing_foot_approach(0));
+        b.tick += 1;
+        b.agents[0].motion.walk_arrival = b.tick;
+        b.visit_foot_deployment(0);
+        assert!(b.is_braced(0));
+        assert_eq!(b.agents[0].order, Order::Idle);
+    }
+}
+
+#[test]
+fn bracing_and_packing_do_not_resume_the_old_sentry_assignment() {
+    let mut b = chasing_sentry();
+    for _ in 0..2 {
+        assert!(b.toggle_stance(1));
+        assert!(!b.is_area_watch(0));
+        for _ in 0..80 {
+            b.tick();
+            assert_eq!(b.agents[0].order, Order::Idle);
+        }
+    }
+    assert_eq!(b.order_guard(&[1], false), 1);
+    assert!(b.is_area_watch(0));
+}
+
+#[test]
 fn area_scan_respects_exploration_and_computer_control() {
     for (human, revealed, found) in [
         (true, false, false),

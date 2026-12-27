@@ -1,4 +1,4 @@
-//! Assemble preloaded flights before placing their carriers on the map.
+//! Assemble preloaded teams before placing their carriers on the map.
 
 use super::live::{LiveBattle, MissionHouses};
 use super::{
@@ -17,9 +17,11 @@ pub(super) fn spawn_loaded(
     let Some(first) = lines.first() else {
         return false;
     };
-    // A Full team with ground transports, other flyers or surplus ground
-    // members keeps the normal mixed-team placement and boarding rules.
+    // Mixed fleets still use individual placement and script loading.
     let mut carrier = None;
+    let mut surface = None;
+    let mut naval_team = false;
+    let mut count = 0;
     let mut seats = 0u32;
     let mut largest = 0;
     for line in lines {
@@ -34,8 +36,10 @@ pub(super) fn spawn_loaded(
         {
             return false;
         }
+        naval_team |= t.naval.naval;
         if techno_spawn_mobility(t) == MOBILITY_FLY {
-            if t.kind != KIND_TANK
+            if surface.is_some()
+                || t.kind != KIND_TANK
                 || t.passengers == 0
                 || !t
                     .jumpjet
@@ -44,26 +48,40 @@ pub(super) fn spawn_loaded(
                 return false;
             }
             carrier = Some(t);
+        } else if t.passengers > 0 {
+            if carrier.is_some() || t.kind != KIND_TANK || line.count != 1 {
+                return false;
+            }
+            surface = Some(count);
+            carrier = Some(t);
         } else {
-            if t.passengers != 0 || t.size == 0 {
+            if t.size == 0 {
                 return false;
             }
             largest = largest.max(t.size);
             seats = seats.saturating_add(u32::from(line.count) * u32::from(t.size));
         }
+        count += line.count as usize;
     }
     let Some(host) = carrier else {
         return false;
     };
-    if seats == 0 || largest > host.size_limit || seats > u32::from(host.passengers) {
+    if surface.is_some() && naval_team && !host.naval.naval {
+        return false;
+    }
+    // Full links the entire passenger chain to a single surface host at
+    // creation. Seat and size limits govern subsequent Enter orders.
+    if seats == 0
+        || (surface.is_none() && (largest > host.size_limit || seats > u32::from(host.passengers)))
+    {
         return false;
     }
 
     // Object IDs and voice choices follow task-force order even when the
     // carrier precedes its riders. No row may consume another member's ID.
     let mut cursor = *live.next_id;
-    let mut members = Vec::new();
-    let mut types = Vec::new();
+    let mut members = Vec::with_capacity(count);
+    let mut types = Vec::with_capacity(count);
     for line in lines {
         let t = rules.get(&line.type_id).expect("checked task force member");
         for _ in 0..line.count {
@@ -79,15 +97,15 @@ pub(super) fn spawn_loaded(
                 hp: t.strength,
             };
             members.push((unit, techno_spawn_mobility(t)));
-            types.push(t);
+            types.push((t, line));
             cursor += 1;
         }
     }
     let spawned = live
         .battle
-        .reinforce_loaded_flight(&members, |battle, index| {
+        .reinforce_loaded_team(&members, surface, |battle, index| {
             let (unit, mobility) = members[index];
-            let t = types[index];
+            let (t, line) = types[index];
             live.meta.insert(
                 unit.id,
                 UnitMeta {
@@ -97,13 +115,14 @@ pub(super) fn spawn_loaded(
                 },
             );
             let _ = configure_techno(battle, unit.id, t);
-            houses.assign(battle, unit.id, &first.owner);
-            if let Some(percent) = first.veteran_percent {
+            battle.orient_rolling_arrival(unit.id, line.heading);
+            houses.assign(battle, unit.id, &line.owner);
+            if let Some(percent) = line.veteran_percent {
                 battle.place_veterancy(unit.id, percent);
             }
-            // Roster synchronization only sees the aircraft. Complete the
+            // Roster synchronization only sees the transports. Complete the
             // passenger's ability row here before moving it into the hold.
-            if mobility != MOBILITY_FLY && bindings.is_live() {
+            if surface != Some(index) && mobility != MOBILITY_FLY && bindings.is_live() {
                 let _ = bindings.bind_unit(battle, Some(rules), live.meta, unit.id);
             }
         });

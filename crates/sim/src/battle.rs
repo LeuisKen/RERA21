@@ -747,7 +747,7 @@ struct Agent {
     order: Order,
     cooldown: u16,
     move_cooldown: u16,
-    /// The walking mission may reserve its spot during the active object pass.
+    /// No further stride admission after a walk reservation or a fresh area search.
     walk_visited: bool,
     /// Exclusive simulation deadline. Movement resets must not shorten a warp.
     warp_until: u32,
@@ -816,7 +816,7 @@ struct Agent {
     /// First ground search waits for the team to receive the passenger.
     landing_search: bool,
     /// A vehicle retains a firing position separately from the ordered object.
-    /// Used by ground Hunt, directed fire and mobile repair, never by Guard.
+    /// Shared by area sentries, ground Hunt, directed fire and mobile repair.
     firing_goal: Option<(u16, u16)>,
     /// Land / naval targeting profile ([`NavalProfile`]).
     naval: NavalProfile,
@@ -2321,7 +2321,12 @@ impl Battle {
                         self.agents[i].cooldown = 0;
                     }
                 }
-                if !stopping || self.agents[i].order != Order::Idle {
+                // Stop drops a sentry's contact, not its post or search timer.
+                let keep_watch = stopping
+                    && (self.agents[i].order == Order::Idle
+                        || (matches!(self.agents[i].order, Order::Guard { .. })
+                            && self.is_area_watch(i)));
+                if !keep_watch {
                     self.interrupt_watch(i);
                 }
             }
@@ -2947,7 +2952,10 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
-            if self.agents[ui].stance.is_some() && self.transitioning_on_foot(ui) {
+            if self.agents[ui].stance.is_some()
+                && self.transitioning_on_foot(ui)
+                && !self.continuing_foot_approach(ui)
+            {
                 continue;
             }
             // Keep the mission interval and destination sub-cell choices
@@ -3511,6 +3519,14 @@ impl Battle {
             return;
         }
         let target = match self.weapon_order(ui) {
+            // A reservation is not a firing position until the walker arrives.
+            Order::Guard { .. }
+                if self.agents[ui].move_cooldown != 0
+                    && self.is_walking_infantry(ui)
+                    && !self.agents[ui].opportunity_fire =>
+            {
+                return;
+            }
             Order::AttackGround { x, y, scenery } => {
                 if scenery && !self.has_scenery(x, y) {
                     self.release_weapon_contact(ui);

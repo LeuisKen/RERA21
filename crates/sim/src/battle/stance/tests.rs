@@ -1143,6 +1143,36 @@ fn infantry_stance_idle_advances_and_rejects_invalid() {
 }
 
 #[test]
+fn regroup_packs_only_the_braced_members_outside_the_rally_radius() {
+    let mut b = Battle::new(
+        16,
+        4,
+        vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 13, 1),
+        ],
+        open_map(16, 4),
+    );
+    b.set_campaign(true);
+    for id in 1..=3 {
+        ready_brace(&mut b, id);
+        assert!(b.script_toggle_stance(SIDE_ENEMY, id));
+    }
+    let team = &[1, 2, 3];
+    assert!(!b.script_regroup(SIDE_ENEMY, team, 2 * 256));
+    assert!(b.is_deployed(2));
+    for id in [1, 3] {
+        assert!(!b.is_deployed(id));
+        assert_eq!(primary_damage(&b, id), 10);
+        let i = b.index_of(id).unwrap();
+        assert!(matches!(b.agents[i].order, Order::Move { x: 7, y: 1 }));
+    }
+    assert!(b.script_regroup(SIDE_ENEMY, team, 2 * 256));
+    assert!(b.is_deployed(2));
+}
+
+#[test]
 fn regroup_preserves_routes_and_only_stationary_members_brace() {
     let mut b = Battle::new(
         16,

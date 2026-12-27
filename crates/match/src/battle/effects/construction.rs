@@ -230,13 +230,15 @@ fn complete_recruit_jobs(
         if tick < job.retry || !job.charge.advance(&mut plan.credits, tick) {
             return true;
         }
+        let side = plan.side;
+        let base = houses.mission.recruit_base(job.house_slot);
         let Some(id) =
-            factory.release_campaign_product(live, product, plan.side, job.producer_id, lane)
+            factory.release_campaign_product(live, product, side, job.producer_id, lane, base)
         else {
             job.retry = tick.saturating_add(RETRY_TICKS);
             return true;
         };
-        plan.credits -= job.charge.unpaid();
+        houses.mission.plans[index].credits -= job.charge.unpaid();
         houses.assign(live.battle, id, &job.owner);
         false
     });
@@ -279,7 +281,9 @@ fn enqueue_recruit_needs(
         };
         if count == 0
             || product.kind == KIND_BUILDING
-            || !mission.houses.chose(house_slot, name, type_idx)
+            || !mission
+                .houses
+                .chose(house_slot, name, type_idx, product.tech_level)
         {
             continue;
         }

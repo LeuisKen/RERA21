@@ -2161,6 +2161,7 @@ impl Factory {
         side: u8,
         producer: u32,
         lane: usize,
+        base: Option<HomeBase>,
     ) -> Option<u32> {
         let building = live_unit(live.battle, producer)?;
         let anchor = (building.x, building.y, producer);
@@ -2171,7 +2172,7 @@ impl Factory {
                     product,
                     producer,
                     side,
-                    RecruitOrders::Guard(None),
+                    RecruitOrders::Guard(base),
                     &mut self.doorway_births,
                 )
                 .ok()?;

@@ -16,9 +16,17 @@ pub(super) struct FootDeployment {
     pub(super) profile: InfantryDeploy,
     guard_since: Option<u32>,
     post: Option<(i32, i32)>,
+    /// A renewed approach can overlap the deployment until the next footfall.
+    continuing: bool,
 }
 
 impl Stance {
+    pub(super) fn clear_foot_approach(&mut self) {
+        if let Some(foot) = self.infantry.as_mut() {
+            foot.continuing = false;
+        }
+    }
+
     pub(super) fn swaps_guns(&self) -> bool {
         self.infantry.is_none_or(|foot| foot.profile.weapon == 1)
     }
@@ -42,6 +50,7 @@ impl Battle {
             profile,
             guard_since: Some(self.tick),
             post: None,
+            continuing: false,
         });
         true
     }
@@ -77,6 +86,14 @@ impl Battle {
 
     pub(in crate::battle) fn foot_deployment(&self, i: usize) -> Option<InfantryDeploy> {
         Some(self.agents[i].stance.as_ref()?.infantry?.profile)
+    }
+
+    pub(in crate::battle) fn continuing_foot_approach(&self, i: usize) -> bool {
+        self.agents[i]
+            .stance
+            .as_ref()
+            .and_then(|s| s.infantry)
+            .is_some_and(|foot| foot.continuing)
     }
 
     pub(in crate::battle) fn transitioning_on_foot(&self, i: usize) -> bool {
@@ -117,6 +134,43 @@ impl Battle {
         let Some(profile) = self.foot_deployment(i) else {
             return false;
         };
+        if self.continuing_foot_approach(i)
+            && self.agents[i].move_cooldown == 0
+            && (self.agents[i].motion.walk_arrival == self.tick
+                || !matches!(self.agents[i].order, Order::Move { .. }))
+        {
+            self.leave_stance(i);
+        }
+        if self.landing_for_deploy(i)
+            && self.is_walking_infantry(i)
+            && !self.parachuting_at(i)
+            && self.agents[i].move_cooldown == 0
+        {
+            self.cancel_deploy_landing(i);
+            if self.is_area_watch(i) {
+                self.leave_sentry_post(i);
+                let a = &mut self.agents[i];
+                // A route reissued during the stride survives the mission
+                // change. The unit continues to it on foot under local Guard.
+                let approach = a.firing_goal.take();
+                a.order = match approach {
+                    Some((x, y)) => Order::Move {
+                        x: i32::from(x),
+                        y: i32::from(y),
+                    },
+                    None => Order::Idle,
+                };
+                self.swap_stance_at(i);
+                if let Some(foot) = self.agents[i]
+                    .stance
+                    .as_mut()
+                    .and_then(|s| s.infantry.as_mut())
+                {
+                    foot.continuing = approach.is_some();
+                }
+                return true;
+            }
+        }
         let a = &self.agents[i];
         let computer = self.computer_controlled(i);
         let guarding = computer
