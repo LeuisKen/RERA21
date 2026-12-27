@@ -856,7 +856,7 @@ fn map_to_start_duplicate_same_anchor_keeps_first_tag_owner() {
 }
 
 #[test]
-fn map_to_start_rejects_missing_and_blocked_pads() {
+fn map_to_start_rejects_missing_tiles_but_keeps_rock_under_an_existing_site() {
     let map_missing = Ini::parse(b"[Structures]\n0=Neutral,CAOILD,256,20,20,0\n").expect("ini");
     let map_blocked = Ini::parse(b"[Structures]\n0=Neutral,CAOILD,256,35,35,0\n").expect("ini");
     let rules = site_rules();
@@ -919,8 +919,9 @@ fn map_to_start_rejects_missing_and_blocked_pads() {
             &mut object_tags,
         ),
     );
-    assert!(units.is_empty(), "blocked cell must reject");
-    assert_eq!(land_blocked.site_size(35, 35), None);
+    assert_eq!(units.len(), 1);
+    assert_eq!(land_blocked.site_size(35, 35), Some((1, 1)));
+    assert!(super::super::cell_placement_blocked(&land_blocked, 35, 35));
 }
 
 #[test]
@@ -940,4 +941,75 @@ fn structure_rows_capture_seventh_field_tag() {
     let rows = collect_structure_rows(&map);
     assert_eq!(rows[0].tag_raw, "MyTag");
     assert!(rows[1].tag_raw.is_empty());
+}
+
+#[test]
+fn maritime_site_keeps_fraction_and_tag_and_leaves_zero_health_gap_free() {
+    let map = Ini::parse(
+        b"[Tags]\nLoss=0,Loss\n[Structures]\n0=Neutral,PIER,0,30,31,0,Loss\n\
+1=Neutral,PIER,64,32,31,0,Loss\n2=Neutral,YARD,128,34,31,0,None\n",
+    )
+    .unwrap();
+    let rules = rules_with(&[
+        (
+            "PIER",
+            &[
+                ("Foundation", "2x1"),
+                ("WaterBound", "yes"),
+                ("Strength", "1000"),
+                ("Nominal", "yes"),
+            ],
+        ),
+        (
+            "YARD",
+            &[
+                ("Foundation", "2x1"),
+                ("Naval", "yes"),
+                ("Strength", "1500"),
+                ("Capturable", "no"),
+            ],
+        ),
+        (
+            "LAND",
+            &[("Naval", "yes"), ("WaterBound", "no"), ("Strength", "500")],
+        ),
+    ]);
+    assert_eq!(classify_site(&rules, "LAND"), None);
+    let water = (30..36).map(|x| (x, 31, 9)).collect::<Vec<_>>();
+    let mut land = harness_land_with(&water);
+    let mut occupied = HashSet::new();
+    let mut units = Vec::new();
+    let mut types = BTreeMap::new();
+    let mut foundations = BTreeMap::new();
+    let mut facings = HashMap::new();
+    let mut owners = BTreeMap::new();
+    let mut tags = BTreeMap::new();
+    let hp = adopt_neutral_sites(
+        &mut land,
+        &map,
+        Some(&rules),
+        HARNESS_W,
+        HARNESS_H,
+        &mut empty_out(
+            &mut occupied,
+            &mut units,
+            &mut types,
+            &mut foundations,
+            &mut facings,
+            &mut owners,
+            &mut tags,
+        ),
+    );
+    assert_eq!(units.len(), 2);
+    assert_eq!((units[0].x, units[0].y, units[0].hp), (32, 31, 200));
+    assert_eq!(hp[&1], 64);
+    assert_eq!(hp[&2], 128);
+    assert_eq!(tags["1"], "Loss");
+    assert_eq!(owners["1"], "Neutral");
+    assert_eq!(land.site_size(30, 31), None);
+    assert_eq!(land.site_size(32, 31), Some((2, 1)));
+    for x in 30..36 {
+        assert_eq!(land.surface(x, 31), crate::terrain::SURFACE_WATER);
+        assert_eq!(occupied.contains(&super::super::cell_key(x, 31)), x >= 32);
+    }
 }

@@ -2633,3 +2633,16 @@ fn scenery_leaves_alpha_sprites_to_their_own_layer() {
     assert!(paint(&decor).pixels == scenery);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn maritime_zero_health_structure_has_neither_scenery_nor_lamp() {
+    let (root, lib) = fixture_lib_with_lights();
+    let land = bare_land("TEMPERATE", vec![]);
+    let map = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,0,2,2,0\n1=Neutral,POSLAMP,64,6,6,0\n")
+        .unwrap();
+    let decor = Decor::load(&lib, "ra2", &land, &map);
+    assert_eq!(decor.lamps.len(), 1);
+    assert!(!decor.items.iter().any(|i| (i.cell_rx, i.cell_ry) == (2, 2)));
+    assert!(decor.items.iter().any(|i| (i.cell_rx, i.cell_ry) == (6, 6)));
+    let _ = fs::remove_dir_all(&root);
+}

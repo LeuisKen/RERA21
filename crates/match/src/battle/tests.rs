@@ -11093,3 +11093,80 @@ fn support_shaped_power_wounds_clear_on_next_step() {
         battle.combat_wounds()
     );
 }
+
+#[test]
+fn maritime_native_sites_use_physical_tiles_and_real_strength_without_changing_construction() {
+    for (profile, campaign) in [("ra2", false), ("yuri", true)] {
+        let request = || -> StartRequest {
+            serde_json::from_value(json!({
+                "profileId": profile, "width":8, "height":6, "campaign":campaign,
+                "blocked":[4], "waterBits":encode_blocked_bits(8,6,&[17,18,19,25,26,27]),
+                "rules":{
+                    "BuildingTypes":[["0","PIER"],["1","POST"]],
+                    "PIER":[["WaterBound","yes"],["Strength","1000"],["Foundation","2x2"]],
+                    "POST":[["Capturable","yes"],["Strength","750"],["Foundation","2x1"]]
+                },
+                "types":{"3":"PIER","4":"POST"},
+                "foundations":{"3":[2,2],"4":[2,1]},
+                "units":[
+                    {"id":1,"side":0,"kind":0,"x":1,"y":1,"hp":100},
+                    {"id":2,"side":1,"kind":1,"x":6,"y":4,"hp":240},
+                    {"id":3,"side":3,"kind":2,"x":1,"y":2,"hp":200},
+                    {"id":4,"side":3,"kind":2,"x":3,"y":0,"hp":400}
+                ]
+            }))
+            .unwrap()
+        };
+        let mut req = request();
+        req.map_health.extend([(3, 64), (4, 128)]);
+        let start = |session: &mut BattleSession, req| {
+            session.start_native(
+                req,
+                NativeOpening {
+                    playable: vec![true; 48],
+                    ground_levels: vec![0; 48],
+                    facings: &HashMap::new(),
+                    terrain: Vec::new(),
+                    overlays: Vec::new(),
+                    smudges: Vec::new(),
+                    ramps: Vec::new(),
+                    terrain_objects: Vec::new(),
+                    bridges: Vec::new(),
+                },
+            )
+        };
+        let mut session = BattleSession::new();
+        let mut invalid = request();
+        invalid.void_bits = encode_blocked_bits(8, 6, &[4]);
+        assert_eq!(
+            start(&mut session, invalid),
+            BattleResponse::error("invalid_layout")
+        );
+        let mut overlap = request();
+        overlap.units[0].y = 3;
+        assert_eq!(
+            start(&mut session, overlap),
+            BattleResponse::error("invalid_layout")
+        );
+        let response = start(&mut session, req);
+        assert!(
+            matches!(response, BattleResponse::State { .. }),
+            "{response:?}"
+        );
+        let b = session.battle.as_mut().unwrap();
+        assert_eq!(b.structure_size(3), Some((2, 2)));
+        assert_eq!(b.structure_size(4), Some((2, 1)));
+        assert_eq!(unit_by_sorted_id(b.units(), 3).unwrap().hp, 250);
+        assert_eq!(unit_by_sorted_id(b.units(), 4).unwrap().hp, 375);
+        assert!(b.structure_on_cell(2, 3));
+        assert!(b.structure_on_cell(4, 0));
+        assert!(!b.can_place_water(2, 3, 1, 1));
+        assert!(b.can_place_water(3, 3, 1, 1));
+        b.set_campaign(true);
+        assert_eq!(b.scenario_sell(&[3, 4]), [3, 4]);
+        assert!(b.can_place_water(2, 3, 1, 1));
+        assert!(!b.can_place(2, 3, 1, 1));
+        assert!(b.can_place(3, 0, 1, 1));
+        assert!(!b.can_place(4, 0, 1, 1));
+    }
+}
