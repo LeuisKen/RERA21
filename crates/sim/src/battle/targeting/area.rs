@@ -76,6 +76,8 @@ impl Battle {
         let a = &self.agents[i];
         let range = if a.guard_range_256 > 0 {
             a.guard_range_256
+        } else if let Some(range) = a.gunner_watch_range() {
+            range
         } else if let Some(spec) = a.spec {
             spec.range_256
                 .max(spec.secondary.map_or(0, |s| s.range_256))
@@ -122,6 +124,9 @@ impl Battle {
             };
         } else if let Order::Guard { target } = agent.order
             && !self.index_of(target).is_some_and(|ti| {
+                if self.mends(i) {
+                    return self.repair_weapon(i, ti).is_some();
+                }
                 self.units[ti].hp > 0
                     && (self.combat_may_target(i, ti) || self.answers_fire(i, ti))
                     && self.tracked_target_visible(i, ti)
@@ -135,7 +140,7 @@ impl Battle {
         let a = &self.agents[i];
         if (a.order == Order::Idle || self.walking_to_post(i))
             && self.tick >= a.scan.next
-            && self.has_weapon(i)
+            && (self.has_weapon(i) || self.mends(i))
             && !self.refuses_passive_acquire(i)
             && search.radius > 0
         {

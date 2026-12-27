@@ -86,7 +86,7 @@ fn restorative_fire_rechecks_alliances_and_rejects_ineligible_receivers() {
 
 #[test]
 fn a_repair_unit_on_guard_serves_damaged_allies_without_an_order() {
-    // The reach of the weapon limits an ordinary guard and a guard order.
+    // A local watch and a stationary hold both use physical weapon reach.
     for (campaign, ordered, x, served) in [
         (true, false, 3, true),
         (true, false, 4, false),
@@ -120,6 +120,50 @@ fn a_repair_unit_on_guard_serves_damaged_allies_without_an_order() {
         assert_eq!(b.units[0].x, 2, "{label:?}");
         assert_eq!(b.agents[0].order, Order::Idle, "{label:?}");
         assert_eq!(b.player_order_target(1), None);
+    }
+}
+
+#[test]
+fn player_guard_closes_for_repairs_but_respects_the_post_and_weapon_reach() {
+    for (campaign, range, distance, served) in [
+        (true, 0, 2, true),
+        (true, 0, 3, false),
+        (true, 3, 5, true),
+        (true, 3, 6, false),
+        (false, 3, 5, true),
+        (false, 3, 6, false),
+    ] {
+        let mut b = fixture(2 + distance, 3);
+        if !campaign {
+            b.set_campaign(false);
+            assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+            b.set_base_ai(true);
+        }
+        b.set_infantry_guard_ticks(26, 40, 5, 36);
+        b.set_passive_search(27, None);
+        assert!(b.configure_guard(1, range, false));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert_eq!(b.order_guard(&[1], false), 1);
+        assert!(b.is_area_watch(0));
+        let mut hp = 75;
+        for _ in 0..240 {
+            b.tick();
+            if b.units[1].hp != hp {
+                assert!(b.vehicle_reach(0, 1).within_horizontal(460));
+                hp = (hp + 50).min(300);
+                assert_eq!(b.units[1].hp, hp);
+            }
+        }
+        let label = (campaign, range, distance);
+        assert_eq!(hp, if served { 300 } else { 75 }, "{label:?}");
+        assert_eq!(b.units[0].x > 2, served, "{label:?}");
+        assert_eq!(b.units[3].hp, 125);
+        // An idle sentry keeps its watch on Stop. A new route ends it.
+        assert_eq!(b.order_stop(&[1]), 1);
+        assert!(b.is_area_watch(0));
+        assert_eq!(b.order_move(&[1], 2, 6, false), 1);
+        assert!(!b.is_area_watch(0));
     }
 }
 

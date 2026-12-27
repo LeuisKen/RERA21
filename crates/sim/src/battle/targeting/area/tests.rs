@@ -53,6 +53,20 @@ fn health(b: &Battle, id: u32) -> i32 {
 }
 
 #[test]
+fn a_player_can_post_a_sentry_without_default_area_guard() {
+    let mut b = patrol(5);
+    b.interrupt_watch(0);
+    b.abilities.rows[0].guard_area = false;
+    assert!(!b.is_area_watch(0));
+    assert_eq!(b.order_guard(&[1], false), 1);
+    for _ in 0..160 {
+        b.tick();
+    }
+    assert!(b.units[0].x > 2);
+    assert!(health(&b, 2) < 100);
+}
+
+#[test]
 fn an_area_guard_leaves_enemies_on_other_ground_alone() {
     use crate::map::terrain::{Grid, LandKind};
     for river in [true, false] {

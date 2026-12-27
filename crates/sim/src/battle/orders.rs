@@ -1215,7 +1215,7 @@ impl Battle {
     }
 
     fn exec_guard(&mut self, id: u32) -> bool {
-        self.guard(&[id]);
+        self.set_guard(&[id], true);
         self.order_bank
             .effects
             .push(OrderEffect::HarvestStop { unit: id });
@@ -1229,23 +1229,20 @@ impl Battle {
         if !self.in_bounds(x, y) || !self.player_dest_playable(x, y) {
             return false;
         }
-        // Move then hold when the actor becomes idle,
-        // but for immediate issue we move and stamp Hold when already adjacent.
         let Some(i) = self.index_of(id) else {
             return false;
         };
         let here = self.units[i].x == x && self.units[i].y == y;
         if here {
-            self.guard(&[id]);
+            self.set_guard(&[id], true);
         } else {
             self.move_to(&[id], x, y);
             if let Some(i) = self.index_of(id) {
-                // After move completes, tick_order_queues is not needed: stamp Hold
-                // so attack-move style resume becomes area guard once idle.
+                // Approach the post with attack-move before starting the watch.
                 if matches!(self.agents[i].order, Order::Move { .. }) {
                     self.agents[i].maneuver = Maneuver::Advance { x, y };
                 }
-                // Queue a follow-up Guard so Hold engages after arrival.
+                // Anchor the watch where the unit actually stops.
                 let sequence = self.order_bank.new_sequence();
                 self.order_bank.enqueue(
                     id,

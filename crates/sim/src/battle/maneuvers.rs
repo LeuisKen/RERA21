@@ -243,6 +243,10 @@ impl Battle {
     /// Manual hold-ground for living player units. Rejects foreign / missing / dead ids
     /// without changing any orders. Does not undeploy braced infantry (hold in place).
     pub fn guard(&mut self, ids: &[u32]) {
+        self.set_guard(ids, false);
+    }
+
+    pub(super) fn set_guard(&mut self, ids: &[u32], area: bool) {
         if self.winner.is_some() {
             return;
         }
@@ -261,10 +265,25 @@ impl Battle {
             self.agents[i].retaliate = false;
             self.agents[i].path_outside = false;
             self.interrupt_watch(i);
-            self.agents[i].maneuver = Maneuver::Hold;
-            // Hold preempts an in-flight walk / chrono arm.
-            self.agents[i].motion.end_run();
-            turret::cancel_body_turning(&mut self.agents[i].body);
+            // The player command posts a mobile sentry. Deployed weapons,
+            // aircraft and workers keep the stationary watch.
+            if area
+                && self.units[i].kind != KIND_BASE
+                && self.agents[i].mobility != MOBILITY_FLY
+                && !self.agents[i].worker
+                && !self.is_braced(i)
+                && self.unit_mobile(i)
+                && (self.has_weapon(i) || self.mends(i))
+            {
+                self.clear_maneuver(i);
+                self.agents[i].scan.ordered();
+                self.agents[i].firing_goal = None;
+                self.scenario_area_guard(id);
+            } else {
+                self.agents[i].maneuver = Maneuver::Hold;
+                self.agents[i].motion.end_run();
+                turret::cancel_body_turning(&mut self.agents[i].body);
+            }
             // Explicit player order wakes sleep / drops hunt.
             self.agents[i].sleeping = false;
             self.agents[i].hunting = false;

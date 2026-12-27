@@ -2283,6 +2283,19 @@ fn cargo_entry_max_hp(e: &CargoEntry) -> i32 {
 }
 
 impl Agent {
+    /// A sentry scans with the first two numbered weapons of its type.
+    /// A passenger changes the weapon used to act on a contact.
+    pub(super) fn gunner_watch_range(&self) -> Option<i32> {
+        let binding = self.gunner.as_ref()?;
+        let (_, elite) = binding.applied?;
+        binding
+            .modes(elite)
+            .iter()
+            .take(2)
+            .map(|mode| mode.weapons[0].range_256)
+            .max()
+    }
+
     pub(super) fn gunner_mode(&self) -> Option<u8> {
         self.gunner.as_ref()?.applied.map(|(mode, _)| mode)
     }

@@ -3897,20 +3897,22 @@ fn garrison_rules() -> serde_json::Value {
     })
 }
 
-#[test]
-fn boarding_a_repair_gunner_changes_the_contextual_order_and_rechecks_health() {
+fn boarded_repair_gunner(profile: &str, x: i32, y: i32) -> BattleSession {
     let mut body = start_body();
+    body["profileId"] = json!(profile);
+    body["width"] = json!(10);
     body["rules"] = json!({
         "InfantryTypes": [["0","MECH"]],
         "VehicleTypes": [["0","RIG"],["1","TRUCK"]],
         "MECH": [["Strength","100"],["Speed","4"],["Size","1"],["IFVMode","1"]],
         "RIG": [["Strength","200"],["Speed","6"],["Sight","6"],["Gunner","yes"],
-            ["Primary","Gun"],["WeaponCount","2"],["Weapon1","Gun"],["Weapon2","Tool"],
+            ["Primary","Gun"],["WeaponCount","3"],["Weapon1","Gun"],["Weapon2","Tool"],["Weapon3","LongGun"],
             ["Turret","yes"],["ROT","8"],["TurretCount","4"],
             ["ToolTurretWeapon","1"],["ToolTurretIndex","2"],
             ["Passengers","1"],["SizeLimit","1"]],
         "TRUCK": [["Strength","300"],["Speed","5"],["Armor","heavy"]],
         "Gun": [["Damage","15"],["Range","3"],["ROF","20"]],
+        "LongGun": [["Damage","10"],["Range","8"],["ROF","30"]],
         "Tool": [["Damage","-50"],["Range","1.8"],["ROF","80"],
             ["Warhead","Repair"],["Projectile","Beam"],["UseSparkParticles","yes"]],
         "Repair": [["Verses","0%,0%,0%,100%,100%,100%,0%,0%,0%,100%,100%"]],
@@ -3920,24 +3922,13 @@ fn boarding_a_repair_gunner_changes_the_contextual_order_and_rechecks_health() {
     // The session accepts vehicle health on a 240-point scale.
     body["units"] = json!([
         {"id":1,"side":0,"kind":1,"x":2,"y":3,"hp":240},
-        {"id":2,"side":0,"kind":1,"x":3,"y":4,"hp":220},
+        {"id":2,"side":0,"kind":1,"x":x,"y":y,"hp":220},
         {"id":3,"side":0,"kind":0,"x":1,"y":3,"hp":100},
         {"id":4,"side":1,"kind":1,"x":7,"y":5,"hp":180}
     ]);
     let mut session = BattleSession::new();
     let start = handle(&mut session, &body);
     assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
-    let truck_hp = |s: &BattleSession| {
-        s.battle
-            .as_ref()
-            .unwrap()
-            .units()
-            .iter()
-            .find(|u| u.id == 2)
-            .unwrap()
-            .hp
-    };
-    assert_eq!(truck_hp(&session), 275);
     assert!(session.contextual_order(&[1], 2).is_none());
     let load = session.contextual_order(&[3], 1).unwrap();
     assert!(matches!(
@@ -3953,6 +3944,50 @@ fn boarding_a_repair_gunner_changes_the_contextual_order_and_rechecks_health() {
     assert!(session.repair_only_selection(&[1]));
     assert!(!session.repair_only_selection(&[1, 2]));
     assert_eq!(session.vehicle_mount(1).map(|(_, model)| model), Some(2));
+    session
+}
+
+#[test]
+fn guard_uses_the_carriers_first_two_weapons_for_search_and_the_rider_for_repairs() {
+    // The carrier scans twice the longer range (3 cells) while the
+    // passenger needs to be within 1.8 cells to actually repair.
+    for profile in ["ra2", "yuri"] {
+        for (distance, served) in [(2, true), (5, true), (6, false)] {
+            let mut session = boarded_repair_gunner(profile, 2 + distance, 3);
+            assert!(matches!(
+                handle(&mut session, &json!({"op":"guard","ids":[1]})),
+                BattleResponse::State { .. }
+            ));
+            for _ in 0..200 {
+                session.step(1, &[]);
+            }
+            let units = session.battle.as_ref().unwrap().units();
+            let carrier = units.iter().find(|u| u.id == 1).unwrap();
+            let truck = units.iter().find(|u| u.id == 2).unwrap();
+            assert_eq!(
+                truck.hp,
+                if served { 300 } else { 275 },
+                "{profile} {distance}"
+            );
+            assert_eq!(carrier.x > 2, served, "{profile} {distance}");
+        }
+    }
+}
+
+#[test]
+fn boarding_a_repair_gunner_changes_the_contextual_order_and_rechecks_health() {
+    let mut session = boarded_repair_gunner("ra2", 3, 4);
+    let truck_hp = |s: &BattleSession| {
+        s.battle
+            .as_ref()
+            .unwrap()
+            .units()
+            .iter()
+            .find(|u| u.id == 2)
+            .unwrap()
+            .hp
+    };
+    assert_eq!(truck_hp(&session), 275);
     let request = session.contextual_order(&[1, 2], 2).unwrap();
     assert!(matches!(&request, Request::RepairTarget { ids, target: 2 } if ids == &[1]));
     assert!(matches!(
