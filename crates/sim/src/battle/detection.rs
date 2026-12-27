@@ -1520,7 +1520,7 @@ impl Battle {
         }
     }
 
-    fn restamp_sensor_id(&mut self, id: u32) {
+    pub(super) fn restamp_sensor_id(&mut self, id: u32) {
         let Ok(i) = self.detection.sensors.binary_search_by_key(&id, |r| r.id) else {
             return;
         };

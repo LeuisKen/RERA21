@@ -75,6 +75,11 @@ impl Battle {
             self.wing_missions.remove(&u.id);
         }
         self.units[ui].side = side;
+        // Scenario and control transfers can follow the detector tick. No query
+        // in the same step should see the old owner credited for this disk.
+        if side != u.side {
+            self.restamp_sensor_id(u.id);
+        }
     }
 }
 

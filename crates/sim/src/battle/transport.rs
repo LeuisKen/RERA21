@@ -845,7 +845,7 @@ impl Battle {
         self.clear_scenario_orders(i);
         self.set_worker(id, false);
         let previous = (self.units[i].side, self.controlling_house(i));
-        self.units[i].side = side;
+        self.assign_side(i, side);
         self.agents[i].house = house.map(|slot| (slot, side));
         if previous != (side, self.controlling_house(i)) {
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });

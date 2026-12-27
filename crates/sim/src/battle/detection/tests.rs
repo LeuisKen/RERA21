@@ -749,3 +749,35 @@ fn sensor_uncloaks_every_sub_cell_infantry_on_tile() {
     assert!(!b.is_cloaked(2), "first sub-cell infantry must uncloak");
     assert!(!b.is_cloaked(3), "second sub-cell infantry must uncloak");
 }
+
+#[test]
+fn transfer_moves_the_sensor_disk_before_same_step_contact_queries() {
+    let mut b = submerged_veteran();
+    b.set_campaign(true);
+    let probe = SensorBind {
+        sensors: true,
+        sensor_range: 4,
+        ..Default::default()
+    };
+    assert!(b.configure_sensors(2, probe));
+    b.tick_detection();
+    let contact = b.index_of(2).unwrap();
+    assert_eq!(b.sensor_count_at(SIDE_ENEMY, 5, 1), 1);
+    for other in [false, true] {
+        if other {
+            assert!(b.configure_sensors(1, probe));
+        }
+        assert_eq!(b.scenario_transfer(&[2], SIDE_PLAYER), [2]);
+        assert_eq!(b.sensor_count_at(SIDE_ENEMY, 5, 1), 0);
+        assert_eq!(b.sensor_count_at(SIDE_PLAYER, 5, 1), 1 + i16::from(other));
+        assert!(b.sensed_enemies(SIDE_PLAYER).next().is_none());
+        assert_eq!(b.scenario_transfer(&[2], SIDE_ENEMY), [2]);
+        assert_eq!(b.sensor_count_at(SIDE_PLAYER, 5, 1), i16::from(other));
+        assert_eq!(
+            b.sensed_enemies(SIDE_PLAYER).next(),
+            other.then_some(contact)
+        );
+        b.tick_detection();
+        assert_eq!(b.sensor_count_at(SIDE_PLAYER, 5, 1), i16::from(other));
+    }
+}

@@ -345,7 +345,7 @@ impl Battle {
         };
         self.clear_scenario_orders(ui);
         let changed = self.units[ui].side != side;
-        self.units[ui].side = side;
+        self.assign_side(ui, side);
         self.control.permanent.insert(id, self.tick);
         if changed {
             self.record_campaign_event(CampaignEvent::OwnerChanged { id });
