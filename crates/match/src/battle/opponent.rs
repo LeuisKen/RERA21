@@ -94,6 +94,7 @@ struct Job {
 #[derive(Default)]
 pub(super) struct Opponent {
     credits: u32,
+    next_repair: u32,
     side: u8,
     level: u8,
     job: Option<Job>,
@@ -207,6 +208,14 @@ impl Opponent {
 
     pub(super) fn side(&self) -> u8 {
         self.side
+    }
+
+    pub(super) fn repair_account(&mut self, minimum_iq: u8) -> Option<(&mut u32, &mut u32, usize)> {
+        (AiRuleKit::house_iq(self.level) >= minimum_iq).then_some((
+            &mut self.credits,
+            &mut self.next_repair,
+            difficulty_row(self.level),
+        ))
     }
 
     /// Local AI credit ledger (never the player bank).

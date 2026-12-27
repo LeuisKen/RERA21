@@ -541,6 +541,8 @@ pub struct SkirmishAiRules {
     pub iq_super_weapons: Option<u8>,
     /// Lowest house IQ that repairs and sells its buildings.
     pub iq_repair_sell: Option<u8>,
+    /// Minimum and maximum wait between starting two repairs in one house.
+    pub repair_delay: [[u32; 2]; 3],
 }
 
 impl SkirmishAiRules {
@@ -590,6 +592,14 @@ impl SkirmishAiRules {
             iq_production: iq("Production"),
             iq_super_weapons: iq("SuperWeapons"),
             iq_repair_sell: iq("RepairSell"),
+            // The strongest computer gets the most favorable handicap.
+            repair_delay: ["Easy", "Normal", "Difficult"].map(|section| {
+                let minutes = lookup
+                    .value(section, "RepairDelay")
+                    .and_then(parse_number)
+                    .unwrap_or(0.0);
+                [(minutes * 225.0) as u32, (minutes * 1800.0) as u32]
+            }),
         }
     }
 }

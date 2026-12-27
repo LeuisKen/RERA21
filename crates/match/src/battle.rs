@@ -591,6 +591,13 @@ pub struct StartRequest {
     /// type Strength is resolved. Omitted for legacy baseline-HP requests.
     #[serde(skip)]
     pub map_health: HashMap<u32, u16>,
+    /// Preplaced structures whose map row disallows computer repairs.
+    #[serde(
+        default,
+        rename = "mapRepairDisabled",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub map_repair_disabled: Vec<u32>,
     /// Sparse scenario experience, in hundredths of a rank per final unit id.
     #[serde(
         default,
@@ -681,6 +688,7 @@ impl Default for StartRequest {
             infantry_spots: Vec::new(),
             bridge_units: Vec::new(),
             map_health: HashMap::new(),
+            map_repair_disabled: Vec::new(),
             map_veterancy: Vec::new(),
             map_recruitment: Vec::new(),
             placement_order: Vec::new(),
@@ -3403,6 +3411,9 @@ impl BattleSession {
         abilities.set_seat_countries(&req.skirmish_countries);
         if let Some(mission) = mission.as_mut() {
             mission.houses = campaign_houses;
+            for &id in &req.map_repair_disabled {
+                prepared.disable_computer_repair(id);
+            }
             if let Some(rules) = rules.as_ref() {
                 mission.bind_house_iq(rules);
             }
@@ -4131,6 +4142,7 @@ impl BattleSession {
             // Order effects once — produced by the single tick_order_queues inside Battle::tick.
             self.finish_packing();
             self.advance_sales();
+            self.repair_computer_buildings();
             self.apply_session_order_effects();
             {
                 let battle = self.battle.as_mut().unwrap();
@@ -5182,6 +5194,49 @@ impl BattleSession {
             return BattleResponse::error(code);
         }
         self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
+    fn repair_computer_buildings(&mut self) {
+        let (Some(battle), Some(rules)) = (self.battle.as_mut(), self.rules.as_ref()) else {
+            return;
+        };
+        let policy = &rules.general.skirmish_ai;
+        let Some(iq) = policy.iq_repair_sell else {
+            return;
+        };
+        let reserve = policy.credit_reserve.unwrap_or(0);
+        for i in 0..battle.computer_repair_sites().len() {
+            let (id, side, owner) = battle.computer_repair_sites()[i];
+            if let Some(mission) = &mut self.mission {
+                let Some((plan, ready, row)) =
+                    owner.and_then(|slot| mission.houses.repair_account(slot))
+                else {
+                    continue;
+                };
+                let Some(plan) = mission.plans.get_mut(plan).filter(|plan| plan.iq >= iq) else {
+                    continue;
+                };
+                battle.service_computer_repair(
+                    id,
+                    &mut plan.credits,
+                    ready,
+                    reserve,
+                    policy.repair_delay[row],
+                );
+            } else if let Ok(i) = self
+                .opponents
+                .binary_search_by_key(&side, opponent::Opponent::side)
+                && let Some((balance, ready, row)) = self.opponents[i].repair_account(iq)
+            {
+                battle.service_computer_repair(
+                    id,
+                    balance,
+                    ready,
+                    reserve,
+                    policy.repair_delay[row],
+                );
+            }
+        }
     }
 
     fn repair_unit(&mut self, id: u32) -> BattleResponse {

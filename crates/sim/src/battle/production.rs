@@ -730,7 +730,16 @@ impl Battle {
     fn repair_site(&self, id: u32) -> Result<(usize, i32), &'static str> {
         let i = self.index_of(id).ok_or("invalid_target")?;
         let unit = self.units[i];
-        if unit.side != SIDE_PLAYER || unit.kind != KIND_BASE || unit.hp <= 0 {
+        if unit.side != SIDE_PLAYER {
+            return Err("invalid_target");
+        }
+        self.damaged_structure(i)
+    }
+
+    fn damaged_structure(&self, i: usize) -> Result<(usize, i32), &'static str> {
+        let unit = self.units[i];
+        let id = unit.id;
+        if unit.kind != KIND_BASE || unit.hp <= 0 {
             return Err("invalid_target");
         }
         if self.agents[i].quarters.as_ref().is_some_and(|q| {
@@ -767,6 +776,11 @@ impl Battle {
     }
 
     pub fn repairing_structure(&self, id: u32) -> bool {
+        if let Some(i) = self.index_of(id)
+            && self.agents[i].computer_repairing
+        {
+            return self.units[i].side != SIDE_PLAYER && self.damaged_structure(i).is_ok();
+        }
         self.production
             .as_ref()
             .is_some_and(|p| p.repairs.binary_search(&id).is_ok())
@@ -787,6 +801,9 @@ impl Battle {
     }
 
     pub fn set_auto_repair(&mut self, id: u32, enabled: bool) -> bool {
+        if !enabled && let Some(i) = self.index_of(id) {
+            self.agents[i].computer_repairing = false;
+        }
         if enabled && !self.can_repair_structure(id) {
             return false;
         }
@@ -801,6 +818,80 @@ impl Battle {
             _ => {}
         }
         true
+    }
+
+    fn repair_price(&self, i: usize, max: i32) -> u32 {
+        // Round the step count and base cost before the percentage. The
+        // final partial step still costs the full quote.
+        let rules = self.abilities.globals.repair;
+        let steps = (max as u32 / u32::from(rules.repair_step)).max(1);
+        let share = self.abilities.rows[i].veteran.cost / steps;
+        (u64::from(share) * u64::from(rules.repair_percent_1000) / 1000)
+            .clamp(1, u64::from(u32::MAX)) as u32
+    }
+
+    fn restore_structure(&mut self, i: usize, max: i32) -> bool {
+        let hp = &mut self.units[i].hp;
+        *hp = hp
+            .saturating_add(i32::from(self.abilities.globals.repair.repair_step))
+            .min(max);
+        *hp < max
+    }
+
+    pub fn disable_computer_repair(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].computer_repair_disabled = true;
+        }
+    }
+
+    pub fn computer_repair_sites(&self) -> &[(u32, u8, Option<u32>)] {
+        &self.abilities.repair_sites
+    }
+
+    /// The house delay and credit reserve govern starts only. Each active
+    /// repair pays its own ledger on the same clock as manual repairs.
+    pub fn service_computer_repair(
+        &mut self,
+        id: u32,
+        credits: &mut u32,
+        ready: &mut u32,
+        reserve: u32,
+        delay: [u32; 2],
+    ) {
+        let Some(i) = self.index_of(id) else { return };
+        let rules = self.abilities.globals.repair;
+        if self.winner.is_some()
+            || self.units[i].side == SIDE_PLAYER
+            || self.agents[i].computer_repair_disabled
+            || self.building_up(i)
+            || self.is_controlled(id)
+            || self.is_warped(id)
+            || self.temporary_garrison_at(i)
+            || rules.repair_step == 0
+            || rules.self_heal_period == 0
+        {
+            return;
+        }
+        let Ok((_, max)) = self.damaged_structure(i) else {
+            return;
+        };
+        let frame = self.tick.saturating_sub(1);
+        if !self.agents[i].computer_repairing {
+            if *credits < reserve || frame < *ready {
+                return;
+            }
+            self.agents[i].computer_repairing = true;
+            *ready = frame.saturating_add(self.scenario_rng.range(delay[0]..=delay[1]).max(1));
+        }
+        if rules.self_heal_due(self.tick) {
+            let price = self.repair_price(i, max);
+            self.agents[i].computer_repairing = if *credits >= price {
+                *credits -= price;
+                self.restore_structure(i, max)
+            } else {
+                false
+            };
+        }
     }
 
     pub(super) fn tick_building_repairs(&mut self) {
@@ -823,17 +914,12 @@ impl Battle {
             if !due || self.is_warped(id) {
                 return true;
             }
-            // Round the step count and the base cost per step before applying
-            // the percentage. Even the final partial step costs a full quote.
-            let steps = (max as u32 / u32::from(rules.repair_step)).max(1);
-            let share = self.abilities.rows[i].veteran.cost / steps;
-            let price = (u64::from(share) * u64::from(rules.repair_percent_1000) / 1000).max(1);
-            if !self.production.as_mut().unwrap().pay_repair(price) {
-                return false;
-            }
-            let hp = &mut self.units[i].hp;
-            *hp = hp.saturating_add(i32::from(rules.repair_step)).min(max);
-            *hp < max
+            let price = self.repair_price(i, max);
+            self.production
+                .as_mut()
+                .unwrap()
+                .pay_repair(u64::from(price))
+                && self.restore_structure(i, max)
         });
         self.production.as_mut().unwrap().repairs = repairs;
     }

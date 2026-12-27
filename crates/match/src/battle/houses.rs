@@ -51,6 +51,7 @@ struct House {
     country: String,
     passive: bool,
     state: CampaignHouse,
+    next_repair: u32,
     plan: Option<usize>,
     needs: [Vec<Need>; 3],
 }
@@ -123,6 +124,7 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
             country: country.to_owned(),
             passive,
             state,
+            next_repair: 0,
             plan: None,
             needs: Default::default(),
         });
@@ -184,6 +186,13 @@ pub(super) fn bind_plans(mission: &mut Mission) {
 }
 
 impl Houses {
+    pub(super) fn repair_account(&mut self, slot: u32) -> Option<(usize, &mut u32, usize)> {
+        let index = (*self.by_slot.get(slot as usize)?)?;
+        let house = &mut self.rows[index];
+        house.state.next_strategy_frame()?;
+        Some((house.plan?, &mut house.next_repair, self.difficulty))
+    }
+
     /// A house liquidates on its next strategy visit. Resolve the roster
     /// then, since buildings and teams can change hands in the meantime.
     pub(super) fn request_fire_sale(&mut self, owner: String) {

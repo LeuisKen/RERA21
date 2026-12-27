@@ -11535,3 +11535,81 @@ fn maritime_native_sites_use_physical_tiles_and_real_strength_without_changing_c
         assert!(!b.can_place(4, 0, 1, 1));
     }
 }
+
+#[test]
+fn campaign_repairs_charge_only_the_eligible_house_on_the_global_clock() {
+    let mut req = base_operations_setup();
+    req["units"][2]["hp"] = json!(400);
+    req["units"][3]["hp"] = json!(400);
+    let mut session = BattleSession::new();
+    let result = handle(&mut session, &req);
+    assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+    let local = session.battle.as_ref().unwrap().credits();
+    for (ticks, hp, credits) in [(1, 383, 999), (8, 383, 999), (5, 383, 999), (1, 391, 998)] {
+        handle(&mut session, &json!({"op":"step","ticks":ticks}));
+        let b = session.battle.as_ref().unwrap();
+        assert_eq!(unit_by_sorted_id(b.units(), 3).unwrap().hp, hp);
+        assert_eq!(unit_by_sorted_id(b.units(), 4).unwrap().hp, 375);
+        assert!(b.repairing_structure(3));
+        assert!(!b.can_repair_structure(3));
+        assert!(!b.repairing_structure(4));
+        assert_eq!(session.mission.as_ref().unwrap().plans[1].credits, credits);
+        assert_eq!(session.mission.as_ref().unwrap().plans[2].credits, 1000);
+        assert_eq!(b.credits(), local);
+    }
+}
+
+#[test]
+fn campaign_repair_start_respects_map_flag_control_reserve_and_house_delay() {
+    for gate in ["map", "control", "reserve", "delay"] {
+        let mut req = base_operations_setup();
+        req["units"][2]["hp"] = json!(400);
+        match gate {
+            "map" => req["mapRepairDisabled"] = json!([3]),
+            "control" => req["scenario"]["Blue"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["PlayerControl", "yes"])),
+            "reserve" => req["scenario"]["Blue"][2][1] = json!("0"),
+            _ => {
+                req["owners"]["4"] = json!("Blue");
+                req["units"][3]["hp"] = json!(400);
+                req["rules"]["Normal"] = json!([["RepairDelay", ".1"]]);
+            }
+        }
+        let mut session = BattleSession::new();
+        let result = handle(&mut session, &req);
+        assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        for _ in 0..2 {
+            handle(&mut session, &json!({"op":"step","ticks":8}));
+        }
+        let b = session.battle.as_ref().unwrap();
+        assert_eq!(b.repairing_structure(3), gate == "delay", "{gate}");
+        assert_eq!(
+            unit_by_sorted_id(b.units(), 3).unwrap().hp,
+            if gate == "delay" { 391 } else { 375 },
+            "{gate}"
+        );
+        assert!(!b.repairing_structure(4), "{gate}");
+    }
+}
+
+#[test]
+fn skirmish_repair_finishes_a_partial_step_with_the_opponent_balance() {
+    let mut req = base_operations_setup();
+    req["campaign"] = json!(false);
+    req["skirmishAi"] = json!(true);
+    req.as_object_mut().unwrap().remove("scenario");
+    req["units"][2]["hp"] = json!(797);
+    let mut session = BattleSession::new();
+    let result = handle(&mut session, &req);
+    assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+    let local = session.battle.as_ref().unwrap().credits();
+    let ai = session.opponents[0].credits();
+    handle(&mut session, &json!({"op":"step","ticks":1}));
+    let b = session.battle.as_ref().unwrap();
+    assert_eq!(unit_by_sorted_id(b.units(), 3).unwrap().hp, 750);
+    assert!(!b.repairing_structure(3));
+    assert_eq!(session.opponents[0].credits(), ai - 1);
+    assert_eq!(b.credits(), local);
+}
