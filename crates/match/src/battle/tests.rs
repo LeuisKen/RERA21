@@ -343,6 +343,37 @@ fn start_step_and_state_round_trip() {
 }
 
 #[test]
+fn factory_tabs_follow_the_order_of_the_buildings_and_skip_other_owners() {
+    let mut session = BattleSession::new();
+    let building = |id: u32, side: u8, x: i32| json!({"id": id, "side": side, "kind": 2, "x": x, "y": 2, "hp": 100});
+    let request = json!({
+        "op": "start", "profileId": "yuri", "width": 40, "height": 16, "blocked": [],
+        "units": [
+            building(1, 1, 1), building(2, 0, 6), building(3, 0, 11), building(4, 0, 16),
+            building(5, 0, 21), building(6, 0, 26), building(7, 1, 31)
+        ],
+        "types": {
+            "1": "BARRACKS", "2": "POWER", "3": "DOCK", "4": "FIELD",
+            "5": "YARD", "6": "BARRACKS", "7": "YARD"
+        },
+        "rules": {
+            "BuildingTypes": [["0", "POWER"], ["1", "DOCK"], ["2", "FIELD"], ["3", "YARD"], ["4", "BARRACKS"]],
+            "POWER": [["Strength", "100"], ["Power", "200"]],
+            "DOCK": [["Strength", "100"], ["Factory", "UnitType"], ["Naval", "yes"]],
+            "FIELD": [["Strength", "100"], ["Factory", "AircraftType"]],
+            "YARD": [["Strength", "100"], ["Factory", "BuildingType"]],
+            "BARRACKS": [["Strength", "100"], ["Factory", "InfantryType"]]
+        }
+    });
+    let response = handle(&mut session, &request);
+    assert!(
+        matches!(response, BattleResponse::State { .. }),
+        "{response:?}"
+    );
+    assert_eq!(session.factory_tabs().collect::<Vec<_>>(), [3, 4, 0, 2]);
+}
+
+#[test]
 fn failed_start_keeps_previous_battle() {
     let mut session = BattleSession::new();
     assert!(matches!(

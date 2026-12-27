@@ -792,7 +792,7 @@ fn build_ready_enters_place_mode() {
     }
     let mut hud = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -1501,7 +1501,7 @@ fn production_pause_resume_cancel_and_empty_consume() {
     );
     let mut hud = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -1639,7 +1639,7 @@ fn ready_right_click_cancels_and_leaves_place() {
     );
     let mut hud = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -1705,7 +1705,7 @@ fn locked_catalog_cards_hidden_unlocked_and_queued_compact_from_first_slot() {
     );
     let mut hud = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -1801,7 +1801,7 @@ fn dual_column_tips_follow_card_corners_and_fit_the_screen() {
     let state = state_with_queues(catalog, None, Vec::new());
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -2013,7 +2013,7 @@ fn gclock_overlay_pixels_progress_hold_ready_missing() {
     let catalog = vec![structures_card("GAPOWR")];
     let mut hud = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let input = Input::default();
@@ -2188,7 +2188,7 @@ fn gclock_overlay_pixels_progress_hold_ready_missing() {
     let land_miss = empty_land(&lib_miss);
     let mut hud_miss = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let state_miss = state_with_queue(
@@ -2251,7 +2251,7 @@ fn support_slot_uses_same_clock_rule() {
     }
     let mut hud = Hud {
         active_tab: TAB_DEFENSE,
-        catalog_tab_ready: false,
+        tabs: tabs::Tabs::showing(TAB_DEFENSE),
         ..Hud::default()
     };
     let input = Input::default();
@@ -2330,7 +2330,7 @@ fn support_ready_hit_arms_mode_unready_and_paused_block() {
     }
     let mut hud = Hud {
         active_tab: TAB_DEFENSE,
-        catalog_tab_ready: false,
+        tabs: tabs::Tabs::showing(TAB_DEFENSE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -2444,7 +2444,7 @@ fn support_hud_draw_click_map_release_chain_cancel_and_stale() {
     }
     let mut hud = Hud {
         active_tab: TAB_DEFENSE,
-        catalog_tab_ready: false,
+        tabs: tabs::Tabs::showing(TAB_DEFENSE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -2734,6 +2734,92 @@ fn tab_hotkey_only_navigates_populated_mobile_and_support_tabs() {
     assert_eq!(hud.active_tab, TAB_DEFENSE);
 }
 
+fn tab_cue(seq: u32, tab: u8) -> MissionCue {
+    MissionCue {
+        kind: CUE_TAB,
+        value: tab.to_string(),
+        ..radar_cue(seq, 0, "", 0, 0)
+    }
+}
+
+#[test]
+fn a_mission_and_a_click_open_only_tabs_that_have_items() {
+    let (root, lib) = test_lib();
+    let land = radar_land();
+    let mut hud = Hud::default();
+    let mut input = Input::default();
+    let mut canvas = Canvas::new();
+    let mut state = state_with(
+        0,
+        10,
+        vec![structures_card("GAPOWR"), vehicle_card("MTNK", true)],
+    );
+    let mut show = |hud: &mut Hud, input: &Input, cue: Option<MissionCue>| {
+        let BattleResponse::State { mission, .. } = &mut state else {
+            unreachable!();
+        };
+        *mission = cue.map(|cue| Box::new(mission_with_cues(vec![cue], false)));
+        hud.draw(&mut canvas, &lib, &state, input, 4, &land, (0, 0));
+        hud.active_tab
+    };
+    assert_eq!(show(&mut hud, &input, None), TAB_STRUCTURES);
+    assert_eq!(
+        show(&mut hud, &input, Some(tab_cue(1, TAB_INFANTRY))),
+        TAB_STRUCTURES
+    );
+    assert_eq!(
+        show(&mut hud, &input, Some(tab_cue(2, TAB_VEHICLE))),
+        TAB_VEHICLE
+    );
+
+    let tabs: Vec<_> = hud
+        .hits
+        .iter()
+        .filter_map(|hit| match hit.kind {
+            HitKind::Tab(tab) => Some((tab, hit.x + 1, hit.y + 1)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tabs.iter().map(|tab| tab.0).collect::<Vec<_>>(),
+        [TAB_STRUCTURES, TAB_VEHICLE]
+    );
+    let empty = hud
+        .hits
+        .iter()
+        .find(|hit| hit.title == "步兵\n(不可用)")
+        .map(|hit| (hit.x + 1, hit.y + 1))
+        .expect("the tab without items keeps its place");
+    let (mut speed, mut cam) = (4, (0, 0));
+    for ((x, y), open) in [
+        (empty, TAB_VEHICLE),
+        ((tabs[0].1, tabs[0].2), TAB_STRUCTURES),
+    ] {
+        hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
+        assert_eq!(hud.active_tab, open);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_loaded_game_keeps_the_tab_that_was_open() {
+    let state = state_with(
+        0,
+        10,
+        vec![structures_card("GAPOWR"), vehicle_card("MTNK", true)],
+    );
+    let mut hud = Hud::default();
+    hud.sync_tabs(&state, None);
+    assert_eq!(hud.active_tab, TAB_STRUCTURES);
+    hud.active_tab = TAB_VEHICLE;
+    let saved = hud.saved_sidebar();
+
+    let mut loaded = Hud::default();
+    loaded.restore_sidebar(saved, Instant::now());
+    loaded.sync_tabs(&state, None);
+    assert_eq!(loaded.active_tab, TAB_VEHICLE);
+}
+
 #[test]
 fn production_plate_uses_full_line_for_status_and_counter() {
     let mut canvas = Canvas::new();
@@ -2802,7 +2888,7 @@ fn hovered_queue_rim_covers_the_clock_but_not_the_quantity_plate() {
     );
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -2890,7 +2976,7 @@ fn multi_queue_same_tab_progress_pause_quantity_and_isolation() {
     );
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -3013,7 +3099,7 @@ fn multi_queue_same_tab_full_queue_locked_keep_and_other_tab_untouched() {
 
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let input = Input::default();
@@ -3092,7 +3178,7 @@ fn empty_queues_falls_back_to_current_without_tab_pollution() {
     );
     let mut hud = Hud {
         active_tab: TAB_STRUCTURES,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_STRUCTURES),
         ..Hud::default()
     };
     let input = Input::default();
@@ -3194,7 +3280,7 @@ fn vehicle_panel_sorts_land_before_aircraft_with_independent_clocks() {
     );
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -3298,7 +3384,7 @@ fn catalog_native_order_and_hover_use_cached_rules_names() {
     let state = state_with_queues(catalog, None, Vec::new());
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         side: 0,
         ..Hud::default()
     };
@@ -3384,7 +3470,7 @@ fn support_hover_tip_shows_ready_hold_and_timer() {
     }
     let mut hud = Hud {
         active_tab: TAB_DEFENSE,
-        catalog_tab_ready: false,
+        tabs: tabs::Tabs::showing(TAB_DEFENSE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -3423,7 +3509,7 @@ fn pause_quantity_hold_and_chinese_hover_tip_beside_card() {
     );
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let mut input = Input::default();
@@ -3518,7 +3604,7 @@ fn opening_side_ignores_captured_e1_and_keeps_allied_chrome_sort() {
         assets.cameo_meta.clear();
     }
     hud.active_tab = TAB_VEHICLE;
-    hud.catalog_tab_ready = true;
+    hud.tabs = tabs::Tabs::showing(TAB_VEHICLE);
     canvas = Canvas::new();
     hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
 
@@ -3575,7 +3661,7 @@ fn report_controls_exposes_side_status_words_and_quantity() {
     );
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     hud.set_side(1);
@@ -3678,7 +3764,7 @@ fn dual_column_last_odd_card_pages_into_view() {
     let state = state_with_queues(catalog, None, Vec::new());
     let mut hud = Hud {
         active_tab: TAB_VEHICLE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
         ..Hud::default()
     };
     let input = Input::default();
@@ -3754,7 +3840,7 @@ fn mixed_support_production_odd_page_and_tip_timing() {
     }
     let mut hud = Hud {
         active_tab: TAB_DEFENSE,
-        catalog_tab_ready: true,
+        tabs: tabs::Tabs::showing(TAB_DEFENSE),
         ..Hud::default()
     };
     let mut input = Input::default();
