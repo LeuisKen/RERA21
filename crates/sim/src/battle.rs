@@ -3091,9 +3091,13 @@ impl Battle {
                 continue;
             }
             let uid = self.units[ui].id;
-            // Only an active script Move may leave the mask; chase / player Move stay gated.
-            let restrict = !(self.agents[ui].path_outside
-                && matches!(self.agents[ui].order, Order::Move { .. }));
+            let internal = self.naval_waypoint_inside(ui);
+            if internal && self.with_path_playable_gate(true, |b| b.waterway_closed(ui, gx, gy)) {
+                continue;
+            }
+            let restrict = internal
+                || !(self.agents[ui].path_outside
+                    && matches!(self.agents[ui].order, Order::Move { .. }));
             if self.agents[ui].motion.kind == LocomotorKind::Chrono as u8 {
                 let rules = self.chrono;
                 self.with_path_playable_gate(restrict, |battle| {

@@ -61,6 +61,22 @@ impl Battle {
                     .is_some_and(|grid| grid.cells()[cell].has_bridge()))
     }
 
+    /// Pending navigation survives a closed channel. Reuse the static
+    /// connectivity plane across vessels and retry when the map changes.
+    /// Shoreline approaches and live traffic still use normal path finding.
+    pub(in crate::battle) fn waterway_closed(&mut self, ui: usize, x: i32, y: i32) -> bool {
+        let u = self.units[ui];
+        let (Some(start), Some(goal)) = (self.cell_index(u.x, u.y), self.cell_index(x, y)) else {
+            return false;
+        };
+        let mover = self.ground_mover_at(u.id, MOBILITY_WATER, Some(ui));
+        if !self.potential_surface(goal, &mover) {
+            return false;
+        }
+        self.label_surface(start, &mover);
+        self.no_surface_progress(start, goal, &mover, false)
+    }
+
     /// A ship cannot approach a disconnected sea by sailing up to the
     /// obstacle. Prove separation without treating other ships as walls.
     pub(in crate::battle) fn sealed_water_order(&mut self, ui: usize, x: i32, y: i32) -> bool {
@@ -325,6 +341,73 @@ mod tests {
         b.units[1].hp = 0;
         b.rebuild_occupancy();
         assert_eq!(step(&mut b), Some((16, 30)));
+    }
+
+    fn channel(start: i32) -> Battle {
+        let mut b = Battle::new(15, 3, vec![tank(1, start)], vec![false; 45]);
+        b.set_campaign(true);
+        b.set_surfaces(vec![true; 45], vec![]);
+        let mut grid = Grid::default();
+        grid.resize(15, 3);
+        for cell in grid.cells_mut() {
+            cell.land = LandKind::Water;
+        }
+        assert!(b.bind_terrain(grid));
+        assert!(b.set_mobility(1, MOBILITY_WATER));
+        let mut playable = vec![true; 45];
+        for row in playable.chunks_mut(15) {
+            row[..2].fill(false);
+            row[7] = false;
+        }
+        assert!(b.set_playable(playable));
+        b
+    }
+
+    #[test]
+    fn naval_waypoint_waits_for_a_connected_play_area_and_resumes() {
+        let mut b = channel(3);
+        b.script_move(SIDE_PLAYER, &[1], 13, 0);
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert_eq!((b.units[0].x, b.units[0].y), (3, 0));
+        assert_eq!(b.agents[0].order, Order::Move { x: 13, y: 0 });
+        let mut area = b.playable.clone();
+        area[37] = true;
+        assert!(b.reopen_playable(area));
+        let mut passed = false;
+        for _ in 0..100 {
+            b.tick();
+            let u = b.units[0];
+            assert!(b.cell_playable(u.x, u.y));
+            passed |= (u.x, u.y) == (7, 2);
+        }
+        assert!(passed);
+        assert_eq!((b.units[0].x, b.units[0].y), (13, 0));
+    }
+
+    #[test]
+    fn naval_waypoint_allows_arrivals_departures_and_cancellation() {
+        let mut b = channel(0);
+        b.script_move(SIDE_PLAYER, &[1], 13, 0);
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert!((2..7).contains(&b.units[0].x));
+        assert!(!b.order_idle(1));
+        b.script_move(SIDE_PLAYER, &[1], 0, 0);
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x, 0);
+        b.script_move(SIDE_PLAYER, &[1], 13, 0);
+        b.script_stop(SIDE_PLAYER, &[1]);
+        assert!(b.reopen_playable(vec![true; 45]));
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x, 0);
+        assert!(b.order_idle(1));
     }
 
     #[test]

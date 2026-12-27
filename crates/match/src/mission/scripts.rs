@@ -1483,17 +1483,19 @@ impl Teams {
                         }
                     }
                 }
+                let waypoint = self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT;
+                let mut waiting = false;
                 g.suspended_movers.clear();
-                g.suspended_movers.extend(
-                    g.members
-                        .iter()
-                        .copied()
-                        .filter(|&id| battle.script_move_suspended(id)),
-                );
-                if issued && !g.suspended_movers.is_empty() {
+                for &id in &g.members {
+                    if battle.script_move_suspended(id) {
+                        g.suspended_movers.push(id);
+                    } else if issued && waypoint && !waiting {
+                        waiting = battle.script_waiting_for_channel(id);
+                    }
+                }
+                if issued && (waiting || !g.suspended_movers.is_empty()) {
                     return false;
                 }
-                let waypoint = self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT;
                 let members = &self.scratch_members;
                 if !issued {
                     // A resting squad can already be within the waypoint's

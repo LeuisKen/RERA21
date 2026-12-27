@@ -265,6 +265,21 @@ impl Battle {
             .is_some_and(|i| self.units[i].hp > 0 && self.grip_blocks_action(i))
     }
 
+    /// A blocked sea lane is not an arrival or a failed script action.
+    /// A map expansion can reopen the channel under the current order.
+    pub fn script_waiting_for_channel(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 || !self.naval_waypoint_inside(i) {
+            return false;
+        }
+        let super::Order::Move { x, y } = self.agents[i].order else {
+            return false;
+        };
+        self.with_path_playable_gate(true, |b| b.waterway_closed(i, x, y))
+    }
+
     /// An outbound waypoint retires units as they cross the playable edge.
     /// The cell reserved for the next stride is not an arrival. Track each
     /// member separately so incoming reinforcements can start outside.

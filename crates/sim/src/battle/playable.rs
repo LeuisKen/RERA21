@@ -72,6 +72,18 @@ impl Battle {
         }
     }
 
+    /// A naval reinforcement can start outside the current play area, and
+    /// an exit waypoint can lead out of it. Neither grants a shortcut
+    /// between two separate bodies of water inside the mission boundary.
+    pub(super) fn naval_waypoint_inside(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        a.mobility == super::MOBILITY_WATER
+            && a.path_outside
+            && a.outside_source == super::MoveSource::Script
+            && matches!(a.order, super::Order::Move { x, y } if self.cell_playable(x, y))
+            && self.entered_play_area(ui)
+    }
+
     /// Player Move / AttackMove destination gate: with a mask, reject cells outside
     /// the playable area (and off-map). Without a mask, defer to legacy callers.
     #[inline]

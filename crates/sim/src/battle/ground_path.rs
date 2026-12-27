@@ -373,7 +373,9 @@ impl Battle {
             return false;
         };
         let a = &self.agents[ui];
-        let outside = a.path_outside && matches!(a.order, Order::Move { .. });
+        let outside = a.path_outside
+            && matches!(a.order, Order::Move { .. })
+            && !self.naval_waypoint_inside(ui);
         if !outside && !self.cell_playable(to.0, to.1) {
             return false;
         }

@@ -290,6 +290,38 @@ fn an_outgoing_team_exits_before_the_next_script_line() {
 }
 
 #[test]
+fn naval_waypoint_stays_pending_until_the_waterway_opens() {
+    use rera21_sim::battle::MOBILITY_WATER;
+    let mut teams = Teams::new(&sections(&[
+        ("Waypoints", &[("0", "1024")]),
+        ("ScriptTypes", &[("0", "cross")]),
+        ("cross", &[("0", "3,0"), ("1", "39,2")]),
+        ("TeamTypes", &[("0", "fleet")]),
+        ("fleet", &[("Script", "cross")]),
+    ]));
+    let mut b = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_TANK, 2, 1)]);
+    b.set_surfaces(vec![true; 1600], vec![]);
+    assert!(b.set_mobility(1, MOBILITY_WATER));
+    assert!(b.set_playable((0..1600).map(|i| i % 40 != 12).collect()));
+    let group = teams.start("fleet", SIDE_PLAYER);
+    teams.attach(group, 1);
+    let mut locals = HashMap::new();
+    for _ in 0..MOVE_TIMEOUT_TICKS + 10 {
+        teams.tick(&mut b, &mut locals);
+        b.tick();
+    }
+    assert_eq!(b.units()[0].x, 2);
+    assert!(!locals.contains_key(&2));
+    assert!(b.reopen_playable(vec![true; 1600]));
+    for _ in 0..200 {
+        teams.tick(&mut b, &mut locals);
+        b.tick();
+    }
+    assert_eq!(b.units()[0].x, 24);
+    assert!(locals.contains_key(&2));
+}
+
+#[test]
 fn move_large_waypoint_issues_once_then_advances_when_idle() {
     let secs = catalog_move_patrol_jump();
     let mut teams = Teams::new(&secs);
