@@ -81,6 +81,7 @@ impl Battle {
         } else if let Some(spec) = a.spec {
             spec.range_256
                 .max(spec.secondary.map_or(0, |s| s.range_256))
+                .max(a.stowed_weapon_range())
         } else {
             super::kind_stats(self.units[i].kind).range * 256
         };
@@ -158,13 +159,29 @@ impl Battle {
                 SIDE_PLAYER
             };
             if let Some(target) = super::acquire(self, i, side, Some(search)) {
-                // The foot locomotor already visited this step. A new contact
-                // can start firing now but cannot reserve a stride until the next step.
-                self.agents[i].walk_visited = self.is_walking_infantry(i);
-                self.agents[i].order = Order::Guard { target };
-                self.agents[i].maneuver = Maneuver::None;
-                self.agents[i].firing_goal = None;
+                // A search reports a contact. The next mission visit can
+                // approach it and draw the normal interval. A crossing
+                // already in progress continues on its own movement clock.
+                let a = &mut self.agents[i];
+                a.scan.visit = self.tick.saturating_add(1);
+                a.walk_visited = a.move_cooldown == 0;
+                a.order = Order::Guard { target };
+                a.maneuver = Maneuver::None;
+                a.firing_goal = None;
+                return;
             }
+        }
+        if self.landing_for_deploy(i)
+            && self.is_walking_infantry(i)
+            && let Order::Guard { target } = self.agents[i].order
+            && let Some(ti) = self.index_of(target)
+            && !self.in_attack_range(
+                i,
+                ti,
+                super::super::chebyshev(unit.x, unit.y, self.units[ti].x, self.units[ti].y),
+            )
+        {
+            self.area_destination(i, ti);
         }
         let mut delay = rate.saturating_add(self.scenario_rng.range(1..=5));
         let a = &self.agents[i];

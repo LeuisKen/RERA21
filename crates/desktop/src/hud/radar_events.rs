@@ -161,14 +161,8 @@ impl RadarEventState {
     /// Ingest never advances or rewinds the battle watermark (no receive-time
     /// revive via `max(cue.tick, battle)`).
     pub fn ingest_cue(&mut self, value: &str, x: i32, y: i32, tick: u32) {
-        let Some(type_index) = parse_type_param(value) else {
+        let Some(radar_type) = parse_type_param(value) else {
             return;
-        };
-        // Yuri forwards the map value; classic Action 55 stays one-based (typeIndex - 1).
-        let radar_type = if self.uses_yuri {
-            type_index
-        } else {
-            type_index - 1
         };
         if !is_radar_event_type(radar_type) {
             return;
@@ -279,7 +273,8 @@ impl RadarEventState {
         if !e.within(visibility, tick) {
             return None;
         }
-        let (high, low) = self.event_marker_colors(e.event_type)?;
+        // Scripted and live events share the same zero-based palette in both editions.
+        let (high, low) = event_rule(e.event_type)?.colors?;
         Some(RadarEventMarker {
             x: e.x,
             y: e.y,
@@ -306,7 +301,7 @@ impl RadarEventState {
     }
 
     fn should_suppress_event(&self, event_type: u8) -> bool {
-        self.uses_classic_event(event_type) || yuri_rule(event_type).is_some_and(|r| r.unique)
+        self.uses_classic_event(event_type) || event_rule(event_type).is_some_and(|r| r.unique)
     }
 
     fn uses_classic_event(&self, event_type: u8) -> bool {
@@ -315,37 +310,26 @@ impl RadarEventState {
 
     fn event_suppression(&self, event_type: u8) -> u32 {
         if self.uses_yuri {
-            return yuri_rule(event_type).map(|r| r.suppression).unwrap_or(0);
+            return event_rule(event_type).map(|r| r.suppression).unwrap_or(0);
         }
         self.classic_suppression
             .get(event_type as usize)
             .copied()
             .flatten()
-            .or_else(|| yuri_rule(event_type).map(|r| r.suppression))
+            .or_else(|| event_rule(event_type).map(|r| r.suppression))
             .unwrap_or(0)
     }
 
     fn event_visibility(&self, event_type: u8) -> u32 {
         if self.uses_yuri || event_type == 13 {
-            return yuri_rule(event_type).map(|r| r.visibility).unwrap_or(0);
+            return event_rule(event_type).map(|r| r.visibility).unwrap_or(0);
         }
         self.classic_visibility
             .get(event_type as usize)
             .copied()
             .flatten()
-            .or_else(|| yuri_rule(event_type).map(|r| r.visibility))
+            .or_else(|| event_rule(event_type).map(|r| r.visibility))
             .unwrap_or(0)
-    }
-
-    fn event_marker_colors(&self, event_type: u8) -> Option<(u32, u32)> {
-        if self.uses_classic_event(event_type) {
-            return Some(match event_type {
-                5 => (rgb(255, 255, 0), rgb(132, 132, 0)),
-                1 => (rgb(0, 255, 255), rgb(0, 132, 132)),
-                _ => (rgb(255, 0, 255), rgb(132, 0, 132)),
-            });
-        }
-        yuri_rule(event_type).and_then(|r| r.colors)
     }
 }
 
@@ -356,13 +340,13 @@ fn duration_for(
     event_type: u8,
 ) -> u32 {
     if uses_yuri || event_type == 13 {
-        return yuri_rule(event_type).map(|r| r.duration).unwrap_or(0);
+        return event_rule(event_type).map(|r| r.duration).unwrap_or(0);
     }
     classic_duration
         .get(event_type as usize)
         .copied()
         .flatten()
-        .or_else(|| yuri_rule(event_type).map(|r| r.duration))
+        .or_else(|| event_rule(event_type).map(|r| r.duration))
         .unwrap_or(0)
 }
 
@@ -406,7 +390,7 @@ fn fill_classic_array(raw: Option<&str>, out: &mut [Option<u32>; EVENT_TYPE_COUN
     }
 }
 
-fn yuri_rule(event_type: u8) -> Option<EventRule> {
+fn event_rule(event_type: u8) -> Option<EventRule> {
     // Rows: suppression, visibility, duration, unique, optional high/low marker.
     // Gap: type 16 (AllyUnderAttack) has visibility 200 but no marker colors yet —
     // resource/art wiring for that ping is not connected; markers stay hidden.

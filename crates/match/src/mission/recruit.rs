@@ -1526,6 +1526,11 @@ impl Recruiter {
                 } else if !state.scripted {
                     return None;
                 }
+                // A delivered recruit already counts in the production census,
+                // but the producer retains control until the exit is clear.
+                if battle.awaiting_factory_exit(id) {
+                    return None;
+                }
                 let mission = battle.recruit_mission(id, self.exclude_engaged)?;
                 if self.blocked_missions & (1 << mission as u32) != 0 {
                     return None;

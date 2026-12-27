@@ -1179,9 +1179,29 @@ impl Battle {
         self.footprint(id).map(|fp| (fp.w, fp.h))
     }
 
+    /// Ground pathing consults the top mark. A transport sharing a mission
+    /// entry must block other walkers in either creation order, including on
+    /// a later rebuild. Infantry still owns its sub-cell below the vehicle.
+    pub(super) fn stack_ground_marks(&mut self, cell: usize, prior: u32, incoming: u32) {
+        let old = (prior - 1) as usize;
+        let new = (incoming - 1) as usize;
+        let keep = self.agents[old].motion.crush_layer == Some(false)
+            || (self.campaign
+                && self.units[old].kind == KIND_TANK
+                && self.agents[old].lift[0] > 0
+                && self.units[new].kind == super::KIND_INFANTRY
+                && self.units[new].side == self.units[old].side);
+        let (top, covered) = if keep {
+            (prior, incoming)
+        } else {
+            (incoming, prior)
+        };
+        self.occ_covered.insert(cell, covered);
+        self.set_layer_mark(cell, MOBILITY_LAND, top);
+    }
+
     /// Paint every living unit into ground `occ` / air `air_occ` by mobility.
     /// Kind-2 footprints always land on the ground layer (bases cannot fly).
-    /// Same-cell ground stacks: last paint wins; prior marks go into `occ_covered`.
     pub(super) fn rebuild_occupancy_with_structures(&mut self) {
         self.occ.fill(0);
         self.air_occ.clear();
@@ -1232,11 +1252,8 @@ impl Battle {
                 if mode != MOBILITY_FLY {
                     let cur = self.occ.get(c).copied().unwrap_or(0);
                     if cur != 0 && cur != mark {
-                        if self.agents[(cur - 1) as usize].motion.crush_layer == Some(false) {
-                            self.occ_covered.insert(c, mark);
-                            continue;
-                        }
-                        self.occ_covered.insert(c, cur);
+                        self.stack_ground_marks(c, cur, mark);
+                        continue;
                     }
                 }
                 self.set_layer_mark(c, mode, mark);

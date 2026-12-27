@@ -58,6 +58,65 @@ fn ship_at(facing: u8, x: i32) -> Battle {
     battle
 }
 
+#[test]
+fn approaching_a_guard_contact_uses_its_position_like_an_attack() {
+    let own = ship(64).units[0];
+    let contact = Unit {
+        id: 2,
+        side: crate::battle::SIDE_ENEMY,
+        x: 9,
+        ..own
+    };
+    let mut b = Battle::new(16, 16, vec![own, contact], vec![false; 256]);
+    b.scenario_ground_guard(1, 27);
+    b.agents[0].order = Order::Guard { target: 2 };
+    assert!(b.ship_in_approach(0, (0, 0), 500));
+    b.scenario_area_guard(1);
+    assert!(b.set_mobility(1, MOBILITY_WATER));
+    b.agents[0].firing_goal = Some((3, 2));
+    assert!(b.ship_in_approach(0, (0, 0), 500));
+    b.agents[0].firing_goal = None;
+    for order in [Order::Guard { target: 2 }, Order::Attack { target: 2 }] {
+        b.agents[0].order = order;
+        b.units[1].x = 9;
+        assert!(!b.ship_in_approach(0, (0, 0), 500));
+        b.units[1].x = 4;
+        assert!(!b.ship_in_approach(0, (12, 0), 500));
+        assert!(b.ship_in_approach(0, (13, 0), 500));
+        assert!(!b.ship_in_approach(0, (13, 0), 0));
+    }
+}
+
+#[test]
+fn open_sentry_courses_admit_the_bend_only_at_the_corner() {
+    let mut b = ship_at(128, 8);
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    b.agents[0].firing_goal = Some((4, 7));
+    assert_eq!(b.ground_step((8, 2), (4, 7), 1), Some((8, 3)));
+    assert_eq!(b.following_ground_step(), Some((7, 4)));
+    b.admit_drive_bend(0, (8, 3));
+    assert!(b.agents[0].motion.track.bending());
+    b.agents[0].firing_goal = Some((3, 6));
+    assert_eq!(b.ground_step((8, 2), (3, 6), 1), Some((7, 3)));
+    assert!(b.following_ground_step().is_none());
+}
+
+#[test]
+fn a_sentry_turns_into_the_open_course_before_committing_a_bend() {
+    for heading in [0, 32, 64, 128, 192, 224] {
+        let mut b = ship_at(heading, 8);
+        b.scenario_area_guard(1);
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.agents[0].firing_goal = Some((12, 7));
+        let first = b.ground_step((8, 2), (12, 7), 1).unwrap();
+        assert_eq!(first, (8, 3));
+        assert_eq!(b.following_ground_step(), Some((9, 4)));
+        b.admit_drive_bend(0, first);
+        assert_eq!(b.agents[0].motion.track.bending(), heading == 128);
+    }
+}
+
 fn displacement(b: &Battle) -> (i32, i32) {
     let ([x, y, _], _) = b.surface_position(1).unwrap();
     (x - 512, y - 512)

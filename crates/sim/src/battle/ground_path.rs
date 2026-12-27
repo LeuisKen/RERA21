@@ -706,6 +706,13 @@ impl Battle {
             self.ground_path.last_arrive_bridge = on_bridge;
             return Some(step);
         }
+        if mode == MOBILITY_WATER
+            && ui.and_then(|i| self.sentry_ship_goal(i)) == Some(goal)
+            && let Some(step) = self.clear_sentry_course(start, goal, &mover)
+        {
+            self.ground_path.last_arrive_bridge = false;
+            return Some(step);
+        }
         let corridor = if retain && !self.unit_on_bridge(id) {
             self.flat_corridor(start, goal, &mover)
         } else {
@@ -788,6 +795,41 @@ impl Battle {
             _ => SpeedClass::Foot,
         });
         mover
+    }
+
+    /// An open-water firing approach spends the excess rows before the
+    /// diagonal and excess columns after it. Validate both legs before
+    /// admitting the turn. Uneven or obstructed routes still use A*.
+    fn clear_sentry_course(
+        &mut self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        mover: &MoverFacts,
+    ) -> Option<(i32, i32)> {
+        let dx = goal.0 - start.0;
+        let dy = goal.1 - start.1;
+        if dx == 0 || dy == 0 || dx.abs() == dy.abs() || self.unit_on_bridge(mover.id) {
+            return None;
+        }
+        let corner = if dy.abs() > dx.abs() {
+            (start.0, goal.1 - dy.signum() * dx.abs())
+        } else {
+            (start.0 + dx.signum() * dy.abs(), goal.1)
+        };
+        let (first, false) = self.ground_clear_line(start, corner, mover)? else {
+            return None;
+        };
+        let (exit, false) = self.ground_clear_line(corner, goal, mover)? else {
+            return None;
+        };
+        if first == corner {
+            self.ground_lookahead(
+                self.cell_index(start.0, start.1)?,
+                self.cell_index(first.0, first.1)?,
+                self.cell_index(exit.0, exit.1)?,
+            );
+        }
+        Some(first)
     }
 
     /// Full-run clear cardinal or pure-diagonal corridor → first step + deck.

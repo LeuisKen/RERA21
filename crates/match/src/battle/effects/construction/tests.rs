@@ -314,6 +314,86 @@ fn triggered_teams_fill_from_parallel_factories_and_stop_after_delivery() {
 }
 
 #[test]
+fn recruits_walk_to_the_producing_houses_post_while_the_team_fills() {
+    let mut session = production_session(json!({
+        "Remote":[["Credits","100"],["IQ","1"]],
+        "Waypoints":[["2","18024"]],
+        "ScriptTypes":[["0","hold"]],"hold":[["0","5,600"]],
+        "TaskForces":[["0","squad"]],"squad":[["0","10,SOLDIER"]],
+        "TeamTypes":[["0","foot"]],
+        "foot":[["House","Remote"],["TaskForce","squad"],["Script","hold"]],
+        "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"]],
+        "Events":[["ask","1,47,0,5"]],
+        "Actions":[["ask","3,137,0,0,0,0,0,0,2,3,0,1,0,0,0,0,A,4,1,foot,0,0,0,0,A"]]
+    }));
+    let first = session.next_id;
+    for _ in 0..900 {
+        assert!(session.advance_saved(1, &[]));
+    }
+    let mission = session.mission.as_ref().unwrap();
+    let base = mission
+        .recruit_base(mission.house_slot("Remote").unwrap())
+        .unwrap();
+    assert_eq!(base.centre, (24, 18));
+    // A single starting building has no earlier sites to form a base.
+    assert_eq!(
+        mission.recruit_base(mission.house_slot("Local").unwrap()),
+        None
+    );
+    let b = session.battle.as_ref().unwrap();
+    let u = b.units().iter().find(|u| u.id == first).unwrap();
+    assert!(session.next_id < first + 10);
+    assert!(u.x > 17 && u.y > 11, "recruit stayed at ({}, {})", u.x, u.y);
+}
+
+#[test]
+fn campaign_team_training_obeys_the_live_type_level_and_map_house_ceiling() {
+    for (level, delivered) in [(-1, false), (0, true), (3, true), (4, false)] {
+        let mut session = production_session(json!({
+            "Remote":[["Credits","100"],["IQ","1"],["techlevel","3"]],
+            "ScriptTypes":[["0","move"]],"move":[["0","42,2"]],
+            "TaskForces":[["0","squad"]],"squad":[["0","1,SOLDIER"]],
+            "TeamTypes":[["0","foot"]],
+            "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
+            "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"]],
+            "Events":[["ask","1,47,0,5"]],
+            "Actions":[["ask","2,3,0,1,0,0,0,0,A,4,1,foot,0,0,0,0,A"]]
+        }));
+        session
+            .rules
+            .as_mut()
+            .unwrap()
+            .set_object_tech_level("Soldier", level);
+        let (log, credits) = production_log(session, 500);
+        assert_eq!(log.len(), usize::from(delivered), "level {level}: {log:?}");
+        assert_eq!(credits, if delivered { 9800 } else { 10000 });
+    }
+}
+
+#[test]
+fn campaign_team_training_keeps_paid_work_when_a_trigger_changes_eligibility() {
+    let session = production_session(json!({
+        "Remote":[["Credits","100"],["IQ","1"]],
+        "ScriptTypes":[["0","move"]],"move":[["0","42,2"]],
+        "TaskForces":[["0","squad"]],"squad":[["0","2,SOLDIER"]],
+        "TeamTypes":[["0","foot"]],
+        "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
+        "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"],
+                    ["raise","Remote,<none>,raise,0,1,1,1,0"],
+                    ["restore","Remote,<none>,restore,0,1,1,1,0"]],
+        "Events":[["ask","1,47,0,5"],["raise","1,47,0,10"],["restore","1,47,0,30"]],
+        "Actions":[["ask","2,3,0,1,0,0,0,0,A,4,1,foot,0,0,0,0,A"],
+                   ["raise","1,106,9,Soldier,0,0,0,0,2"],
+                   ["restore","1,106,9,Soldier,0,0,0,0,1"]]
+    }));
+    let (log, credits) = production_log(session, 750);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0].0, 190, "the funded job must finish on schedule");
+    assert!(log[1].0 > 30 * 15, "wait for the level to be restored");
+    assert_eq!(credits, 9600);
+}
+
+#[test]
 fn iq_starts_ordered_base_and_delivers_the_refinery_vehicle_to_its_house() {
     let session = production_session(json!({
         "Remote":[["Credits","100"],["IQ","5"],["NodeCount","6"],

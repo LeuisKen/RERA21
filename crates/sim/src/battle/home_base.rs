@@ -64,6 +64,12 @@ impl Battle {
         let centre = self
             .base_center_cell(side)
             .unwrap_or_else(|| self.open_base_cell(mean, frame));
+        self.home_base_at(centre, sites)
+    }
+
+    /// A campaign house can share its side with unrelated producers.
+    /// Measure its own building list around its independently resolved centre.
+    pub fn home_base_at(&self, centre: (i32, i32), sites: &[BaseSite]) -> Option<HomeBase> {
         let from = self.rally_point(centre.0, centre.1);
         let (mut distance, mut total) = (0i64, 0i64);
         for site in sites {
@@ -72,9 +78,10 @@ impl Battle {
             total += i64::from(site.weight);
         }
         // The distances of all buildings are shared out over the weights.
+        let radius = distance.checked_div(total)? as i32;
         Some(HomeBase {
             centre,
-            radius: ((distance / total) as i32).max(SMALLEST_BASE),
+            radius: radius.max(SMALLEST_BASE),
         })
     }
 

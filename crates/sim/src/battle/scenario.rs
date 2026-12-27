@@ -104,10 +104,11 @@ impl Battle {
                 continue;
             }
             // Only a new destination request holds the group in this phase.
-            // Do not replace a live route or force a braced member to pack up.
+            // Keep live routes. A fresh order packs up a stationary infantry
+            // stance through the same path as the next scripted waypoint.
             if !moving {
                 together = false;
-                if !self.is_deployed(id) && !self.deployment_blocks_move(i) {
+                if !self.deployment_blocks_move(i) {
                     self.script_move(side, &[id], x / 256, y / 256);
                 }
             }

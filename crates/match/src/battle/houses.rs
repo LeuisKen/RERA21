@@ -50,10 +50,17 @@ struct House {
     name: String,
     country: String,
     passive: bool,
+    tech_level: i32,
     state: CampaignHouse,
     next_repair: u32,
     plan: Option<usize>,
     needs: [Vec<Need>; 3],
+}
+
+impl House {
+    fn can_train(&self, level: i32) -> bool {
+        (0..=self.tech_level).contains(&level)
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +130,11 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
             name: name.to_ascii_uppercase(),
             country: country.to_owned(),
             passive,
+            // A new campaign scenario starts at level one. Its house overrides
+            // are independent of the multiplayer lobby and the country type.
+            tech_level: section_entry(map, name, "TechLevel")
+                .and_then(crate::rules::parse_i32_floor)
+                .unwrap_or(1),
             state,
             next_repair: 0,
             plan: None,
@@ -287,7 +299,12 @@ impl Houses {
                     .plan
                     .and_then(|i| mission.plans.get(i))
                     .map_or(0, |p| p.credits);
-                if rules.get(name).is_none_or(|t| t.cost > credits) {
+                // Only filter requests for new production. A team may still
+                // recruit a placed unit whose type cannot be built here.
+                if rules
+                    .get(name)
+                    .is_none_or(|t| t.cost > credits || !house.can_train(t.tech_level))
+                {
                     continue;
                 }
                 let lane = &mut house.needs[class as usize];
@@ -353,13 +370,17 @@ impl Houses {
         }
     }
 
-    pub(super) fn chose(&self, slot: u32, name: &str, product: u32) -> bool {
+    pub(super) fn chose(&self, slot: u32, name: &str, product: u32, level: i32) -> bool {
         let Some(&Some(index)) = self.by_slot.get(slot as usize) else {
             return false;
         };
-        self.catalog
-            .get(name)
-            .is_some_and(|&(class, _)| self.rows[index].state.choice(class) == Some(product))
+        // Trigger actions can change a type after the last strategy visit.
+        let house = &self.rows[index];
+        house.can_train(level)
+            && self
+                .catalog
+                .get(name)
+                .is_some_and(|&(class, _)| house.state.choice(class) == Some(product))
     }
 
     /// Reuse the house strategy clock. The economy pass precedes effect settlement.
@@ -602,6 +623,9 @@ mod tests {
             m.houses.rows[1].state.choice(FactoryClass::Vehicle),
             Some(product)
         );
+        assert!(m.houses.chose(slot, "HEAVY", product, 1));
+        assert!(!m.houses.chose(slot, "HEAVY", product, 2));
+        assert!(!m.houses.chose(slot, "HEAVY", product, -1));
         m.houses.started(slot, product);
         assert_eq!(m.houses.rows[1].state.choice(FactoryClass::Vehicle), None);
     }

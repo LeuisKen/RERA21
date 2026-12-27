@@ -2,7 +2,7 @@
 //! different houses share the same tactical side.
 use super::{Battle, HashMap};
 use crate::rules::Techno;
-use rera21_sim::battle::{BaseSite, mean_cell};
+use rera21_sim::battle::{BaseSite, HomeBase, mean_cell};
 
 type Cell = (i32, i32);
 
@@ -11,7 +11,7 @@ struct House {
     members: Vec<u32>,
     next: Vec<u32>,
     sites: Vec<BaseSite>,
-    centre: Option<Cell>,
+    base: Option<HomeBase>,
     alternate: Option<Cell>,
     hostilities: Vec<(usize, u32)>,
     rival: Option<usize>,
@@ -42,15 +42,15 @@ impl House {
                 });
             }
         }
-        self.centre = self.open_centre(battle);
+        self.base = mean_cell(&self.sites).and_then(|mean| {
+            let centre = battle.open_base_cell(mean, battle.tick_count().saturating_sub(1));
+            battle.home_base_at(centre, &self.sites)
+        });
         std::mem::swap(&mut self.members, &mut self.next);
     }
 
-    fn open_centre(&self, battle: &Battle) -> Option<Cell> {
-        Some(battle.open_base_cell(
-            mean_cell(&self.sites)?,
-            battle.tick_count().saturating_sub(1),
-        ))
+    fn centre(&self) -> Option<Cell> {
+        self.alternate.or_else(|| self.base.map(|base| base.centre))
     }
 
     fn hit(&mut self, from: usize, amount: u32) {
@@ -151,7 +151,7 @@ impl Rallies {
             obs.base = house
                 .alternate
                 .filter(|&at| at != (0, 0))
-                .or(house.centre.filter(|_| scored));
+                .or_else(|| house.base.filter(|_| scored).map(|base| base.centre));
             obs.rival = house.rival;
         }
     }
@@ -202,6 +202,15 @@ impl Rallies {
 }
 
 impl super::super::Mission {
+    pub(crate) fn recruit_base(&self, slot: u32) -> Option<HomeBase> {
+        let house = self.scripted.rallies.as_ref()?.houses.get(slot as usize)?;
+        let mut base = house.base?;
+        if let Some(centre) = house.alternate.filter(|&cell| cell != (0, 0)) {
+            base.centre = centre;
+        }
+        Some(base)
+    }
+
     pub(crate) fn observe_rallies<'a>(
         &mut self,
         battle: &Battle,
@@ -225,11 +234,11 @@ impl super::Teams {
         let leader = *battle.script_commander(side, members, &self.leadership)?;
         let owner = battle.mission_house(leader.id)? as usize;
         let house = book.houses.get(owner)?;
-        let home = house.alternate.or(house.centre);
+        let home = house.centre();
         let (x, y) = match house.enemy(battle, owner, &book.order) {
             Some(slot) => {
                 let rival = book.houses.get(slot)?;
-                let enemy = rival.alternate.or(rival.centre);
+                let enemy = rival.centre();
                 if near_enemy {
                     Battle::project_base_rally(
                         enemy?,

@@ -85,12 +85,42 @@ fn yuri_cue_type_index_is_forwarded_raw() {
 }
 
 #[test]
-fn classic_cue_type_index_is_one_based() {
-    let mut s = classic_state_with_duration(37);
-    // Classic Action 55 param 1 → GenericCombat (0).
-    s.ingest_cue("1", 2, 3, 0);
-    assert_eq!(s.active().len(), 1);
-    assert_eq!(s.active()[0].event_type, 0);
+fn mission_and_sensor_events_share_the_zero_based_palette() {
+    let magenta = [255, 0, 255, 255];
+    let yellow = [255, 255, 0, 255];
+    let cyan = [0, 255, 255, 255];
+    for mut s in [classic_state_with_duration(37), yuri_state()] {
+        for (index, expected) in [magenta, yellow, yellow, magenta, magenta, cyan]
+            .into_iter()
+            .enumerate()
+        {
+            s.ingest_cue(&index.to_string(), index as i32, 3, 0);
+            assert_eq!(s.active()[index].event_type, index as u8);
+            assert_eq!(s.visible_markers(0)[index].high, expected);
+        }
+        let sensor = rera21_match::battle::SensorCue::EVENT_TYPE;
+        assert!(!s.notify(sensor, 5, 3, 1));
+        assert!(s.notify(sensor, 20, 3, 1));
+        assert_eq!(s.visible_markers(1).last().unwrap().high, cyan);
+    }
+}
+
+#[test]
+fn classic_cue_uses_the_matching_duration_and_visibility_slots() {
+    let ini =
+        Ini::parse(b"[General]\nRadarEventDurations=17,21\nRadarEventVisibilityDurations=4,6\n")
+            .unwrap();
+    let mut s = RadarEventState::default();
+    s.configure(false, &ini);
+    s.ingest_cue("0", 3, 4, 10);
+    s.ingest_cue("1", 3, 4, 10);
+    assert_eq!(s.visible_markers(13).len(), 2);
+    assert_eq!(s.visible_markers(14).len(), 1);
+    assert!(s.visible_markers(16).is_empty());
+    s.expire(27);
+    assert_eq!(s.active()[0].event_type, 1);
+    s.expire(31);
+    assert!(s.active().is_empty());
 }
 
 #[test]
@@ -124,10 +154,10 @@ fn non_unique_events_are_not_suppressed() {
 #[test]
 fn classic_near_duplicate_uses_inclusive_range() {
     let mut s = classic_state_with_duration(37);
-    s.ingest_cue("1", 0, 0, 0); // type 0, unique via classic 0..=5
-    s.ingest_cue("1", 2, 0, 1); // dist 2 <= suppression 2 → suppressed
+    s.ingest_cue("0", 0, 0, 0); // type 0, unique via classic 0..=5
+    s.ingest_cue("0", 2, 0, 1); // dist 2 <= suppression 2 → suppressed
     assert_eq!(s.active().len(), 1);
-    s.ingest_cue("1", 3, 0, 2); // dist 3 > 2 → kept
+    s.ingest_cue("0", 3, 0, 2); // dist 3 > 2 → kept
     assert_eq!(s.active().len(), 2);
 }
 
@@ -243,14 +273,14 @@ fn delayed_batch_cues_keep_remaining_or_skip_expired() {
 #[test]
 fn configure_reads_classic_ini_duration_and_visibility() {
     let mut s = classic_state_with_duration(37);
-    s.ingest_cue("1", 0, 0, 0);
+    s.ingest_cue("0", 0, 0, 0);
     // Duration 37 from INI (not Yuri table 400).
     s.expire(36);
     assert_eq!(s.active().len(), 1);
     s.expire(37);
     assert!(s.active().is_empty());
 
-    s.ingest_cue("1", 0, 0, 100);
+    s.ingest_cue("0", 0, 0, 100);
     assert_eq!(s.visible_markers(100).len(), 1);
     // Visibility 200 from INI.
     assert!(s.visible_markers(300).is_empty());

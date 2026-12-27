@@ -224,6 +224,15 @@ impl Battle {
             && a.spec.is_some_and(|s| s.speed > 0)
     }
 
+    pub(super) fn sentry_ship_goal(&self, i: usize) -> Option<(i32, i32)> {
+        let a = &self.agents[i];
+        let (x, y) = a.firing_goal?;
+        (a.mobility == MOBILITY_WATER
+            && matches!(a.order, Order::Guard { .. })
+            && self.is_area_watch(i))
+        .then_some((i32::from(x), i32::from(y)))
+    }
+
     fn ship_step(&self, i: usize) -> (i16, i16) {
         let m = &self.agents[i].motion;
         let u = &self.units[i];
@@ -238,11 +247,19 @@ impl Battle {
             return false;
         }
         let u = &self.units[i];
-        let goal = match self.agents[i].order {
+        let agent = &self.agents[i];
+        let contact = |target| {
+            self.index_of(target)
+                .map_or((u.x, u.y), |t| (self.units[t].x, self.units[t].y))
+        };
+        let goal = match agent.order {
             Order::Move { x, y } => (x, y),
-            Order::Attack { target } | Order::Repair { target } => self
-                .index_of(target)
-                .map_or((u.x, u.y), |t| (self.units[t].x, self.units[t].y)),
+            Order::Attack { target } | Order::Repair { target } => contact(target),
+            // Only area sentries pursue a contact. A passive contact during
+            // a scatter belongs to the gun while the hull finishes its cell.
+            Order::Guard { target } if self.is_area_watch(i) => {
+                self.sentry_ship_goal(i).unwrap_or_else(|| contact(target))
+            }
             _ => (u.x, u.y),
         };
         let dx = ((i64::from(u.x) - i64::from(goal.0)) * 256 + i64::from(offset.0)).unsigned_abs();
