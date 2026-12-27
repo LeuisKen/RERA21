@@ -2074,6 +2074,46 @@ fn arcs_enter_a_live_foundation_from_the_side_only_below_two_levels() {
 }
 
 #[test]
+fn a_walkable_foundation_takes_hits_even_when_a_vehicle_shares_the_cell() {
+    for (x, height, loss, vehicle_loss) in [(8, 144, 58, 0), (8, 0, 58, 58), (9, 0, 0, 0)] {
+        let mut b = Battle::new(
+            12,
+            9,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 11, 3),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 2),
+                u(3, SIDE_ENEMY, KIND_TANK, 8, 3),
+            ],
+            open_map(12, 9),
+        );
+        assert!(b.reserve_starting_factory(2, 5, 3));
+        let building = hp(&b, 2);
+        let vehicle = hp(&b, 3);
+        b.detonate_flight(Flight {
+            from_id: 1,
+            firer_side: SIDE_PLAYER,
+            to_id: 2,
+            aim_x: x,
+            aim_y: 3,
+            contact_point: Some([x * 256, 3 * 256, height]),
+            targets: TARGETS_GROUND,
+            style: 1,
+            damage: 90,
+            verses: [650; 11],
+            spread_256: 77,
+            edge_1000: 500,
+            ..Flight::default()
+        });
+        assert_eq!(building - hp(&b, 2), loss, "foundation at {x}, z={height}");
+        assert_eq!(
+            vehicle - hp(&b, 3),
+            vehicle_loss,
+            "vehicle at {x}, z={height}"
+        );
+    }
+}
+
+#[test]
 fn direct_fire_and_subcell_blasts_hit_a_large_building_only_once() {
     for spread in [0, 77, 128] {
         let mut b = Battle::new(

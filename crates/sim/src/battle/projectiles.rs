@@ -2685,6 +2685,13 @@ impl Battle {
                     self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
                 }
             }
+            // A drivable foundation cell has a separate owner so a vehicle
+            // can share it. Both still participate in the same blast.
+            if let Some(&id) = self.apron_cells.get(&ci)
+                && let Some(i) = self.index_of(id)
+            {
+                self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
+            }
         }
     }
 

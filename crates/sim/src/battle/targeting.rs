@@ -650,20 +650,11 @@ impl Battle {
                 } else if max_range <= 0 {
                     Some(0)
                 } else {
-                    // Search both classes. Floor only after combining fractional
-                    // cells. The selected slot and actual height decide the hit.
+                    // Height affects reach against a known target. The
+                    // sentry still scans the normal weapon and air rings.
                     let air = self.agents[ui].target_range(max_range, true);
-                    let ground = if self.agents[ui]
-                        .ballistics
-                        .iter()
-                        .any(|gun| gun.subject_to_elevation)
-                    {
-                        let z = self.surface_position_at(ui).0[2];
-                        max_range.saturating_add(self.elevation.bonus(z, 0, false))
-                    } else {
-                        max_range
-                    };
-                    u16::try_from(ground.max(air).saturating_add(self.bunker_range(ui)) / 256).ok()
+                    u16::try_from(max_range.max(air).saturating_add(self.bunker_range(ui)) / 256)
+                        .ok()
                 }
             }
             None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),

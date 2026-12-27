@@ -2924,6 +2924,9 @@ impl Battle {
                 _ if station.is_some() => station,
                 _ if exit.is_some() => exit,
                 Order::Move { x, y } => Some((x, y)),
+                Order::Guard { target } if self.is_area_watch(ui) && self.mends(ui) => {
+                    self.repair_destination(ui, target)
+                }
                 Order::Attack { target } | Order::Guard { target } => {
                     let guard = matches!(self.agents[ui].order, Order::Guard { .. });
                     let braced = self.is_braced(ui);
@@ -2936,7 +2939,6 @@ impl Battle {
                         continue;
                     }
                     if guard && self.mends(ui) {
-                        // A guard repairs from where it stands.
                         self.agents[ui].firing_goal = None;
                         if !self.mends_from_here(ui, ti) {
                             self.agents[ui].order = Order::Idle;
