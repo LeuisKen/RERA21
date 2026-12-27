@@ -19,6 +19,8 @@ struct Key {
     elevation: i8,
     rotating: bool,
     incline: super::Incline,
+    /// Types that share a model can cast different shadows.
+    shadow: Option<super::HullShadow>,
 }
 
 #[derive(Default)]
@@ -146,6 +148,7 @@ impl Layers {
             mount,
             frame,
             incline,
+            shadow,
         } = pose;
         let key = Key {
             stem: Rc::from(stem),
@@ -156,6 +159,7 @@ impl Layers {
             elevation: 0,
             rotating: false,
             incline,
+            shadow,
         };
         let [x, y, _] = mount.socket(hull);
         let top_key = Key {
@@ -164,6 +168,7 @@ impl Layers {
             socket: [x + 0., y + 0.].map(f32::to_bits),
             elevation: mount.steps,
             rotating: true,
+            shadow: None,
             ..key.clone()
         };
         let body = self.project(key, &parts[..1], pal, pose)?;

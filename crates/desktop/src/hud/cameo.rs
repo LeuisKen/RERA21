@@ -222,13 +222,7 @@ pub(super) fn resolve_cameo_rules_meta(
 ) -> CameoRulesMeta {
     let id = normalize_type_id(type_id);
     let planning_side = rules.get(&id, "AIBasePlanningSide").and_then(parse_ini_i32);
-    let considered_aircraft = match rules.get(&id, "ConsideredAircraft") {
-        Some(v) => ini_flag_yes(Some(v)),
-        None => rules
-            .section("AircraftTypes")
-            .map(|rows| rows.iter().any(|(_, value)| same_type_id(value, &id)))
-            .unwrap_or(false),
-    };
+    let considered_aircraft = crate::art::considered_aircraft(rules, &id);
     let naval = ini_flag_yes(rules.get(&id, "Naval"));
     let tech_level = rules
         .get(&id, "TechLevel")

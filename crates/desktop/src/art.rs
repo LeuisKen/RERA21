@@ -8,10 +8,13 @@ pub(crate) use effects::hidden::Cover;
 pub(crate) use effects::{Attachment, Fuse, LossArt, death_name};
 mod flight;
 mod house_ramp;
+mod hull_shadow;
 mod infantry_fire;
 mod vehicle_sheet;
 use house_ramp::{HousePaint, Paint};
 pub(crate) use house_ramp::{Owner, SeatPalette, civilian_dot, message_rgb};
+use hull_shadow::HullShadow;
+pub(crate) use hull_shadow::considered_aircraft;
 mod incline;
 mod mining;
 mod turret;
@@ -215,7 +218,7 @@ enum TypeKind {
     VehicleVxl {
         stem: String,
         rig: Rc<turret::Rig>,
-        shadow_index: Option<usize>,
+        shadow: Option<HullShadow>,
         /// Parsed geometry for this type; `Rc` shares across pose clones, `RefCell`
         /// lets the Art-wide byte budget drop a resident kit without replacing the type.
         kit: Rc<RefCell<Option<VxlVehicleKit>>>,
@@ -281,6 +284,7 @@ pub(crate) struct UnitAction {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct VehicleYaw {
     incline: Incline,
+    shadow: Option<HullShadow>,
     /// `None` for a type without a turret.
     turret_model: Option<u16>,
     facing8: u8,
@@ -289,13 +293,15 @@ struct VehicleYaw {
 }
 
 /// Pose of the voxel model of a vehicle: the heading of its hull in radians,
-/// the parts mounted on it, the animation frame and the slope it stands on.
+/// the parts mounted on it, the animation frame, the slope it stands on and
+/// the shadow it casts there.
 #[derive(Clone, Copy)]
 struct ModelPose {
     hull: f32,
     mount: turret::Pose,
     frame: usize,
     incline: Incline,
+    shadow: Option<HullShadow>,
 }
 
 /// One retained pulsed beam (slots grow with active events on [`BeamBag`]).
@@ -915,7 +921,12 @@ impl Art {
                 );
                 self.raster_shp(lib, &shp, body, shadow_start, team, ShpAnchor::Infantry)
             }
-            TypeKind::VehicleVxl { stem, kit, rig, .. } => {
+            TypeKind::VehicleVxl {
+                stem,
+                kit,
+                rig,
+                shadow,
+            } => {
                 let steps = rig.elevation(pose.chassis_yaw32, pose.turret_yaw32, pose.incline);
                 let hva_frame = if pose.frame == 0 {
                     0
@@ -931,6 +942,7 @@ impl Art {
                         facing8: pose.facing,
                         chassis_yaw32: pose.chassis_yaw32,
                         incline: pose.incline,
+                        shadow,
                         mount: rig.mount(pose.turret_yaw32.map(yaw32_to_rad), steps),
                     },
                     hva_frame,
@@ -1066,7 +1078,7 @@ impl Art {
                         raw,
                         &art_name,
                     )),
-                    shadow_index: flight::shadow_index(&self.art_ini, &art_name),
+                    shadow: HullShadow::read(&self.rules, &self.art_ini, raw, &art_name),
                     kit: Rc::new(RefCell::new(None)),
                 },
             });
@@ -1447,6 +1459,7 @@ fn raster_vehicle_kit(
         mount: yaw.mount,
         frame: kit.animation_frame(hva_frame),
         incline: yaw.incline,
+        shadow: yaw.shadow,
     };
     // The hull and the rotating assembly can reuse projections independently.
     // Single-part and clipped models are drawn in one pass. A rocking mount
@@ -1583,16 +1596,26 @@ fn rasterize_vxl(
     pal: VoxelPalette<'_>,
     pose: ModelPose,
 ) -> Option<voxel_layers::Plane> {
-    let pass = VoxelPass::Vehicle(pose.incline);
+    let pass = VoxelPass::Vehicle(pose.incline, pose.shadow);
     rasterize_voxel_parts(parts, pal, pose.hull, pose.mount, pose.frame, pass)
 }
 
 #[derive(Clone, Copy)]
 enum VoxelPass {
-    Vehicle(Incline),
+    Vehicle(Incline, Option<HullShadow>),
     Mount(building::mount::Transform),
     Airframe(Incline),
-    GroundProjection(usize),
+    GroundProjection(HullShadow),
+}
+
+impl VoxelPass {
+    fn shadow(self) -> Option<HullShadow> {
+        match self {
+            Self::Vehicle(_, shadow) => shadow,
+            Self::GroundProjection(shadow) => Some(shadow),
+            Self::Mount(_) | Self::Airframe(_) => None,
+        }
+    }
 }
 
 fn rasterize_voxel_parts(
@@ -1605,11 +1628,11 @@ fn rasterize_voxel_parts(
 ) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
     let transform = match pass {
-        VoxelPass::Airframe(incline) | VoxelPass::Vehicle(incline) => {
+        VoxelPass::Airframe(incline) | VoxelPass::Vehicle(incline, _) => {
             let [length, width, _] = parts.first()?.sections.first()?.size;
             // Airborne aircraft pitch around the origin. A floating hull
             // with a detached shadow uses the same beam as a surface vessel.
-            let length = if matches!(pass, VoxelPass::Vehicle(_)) {
+            let length = if matches!(pass, VoxelPass::Vehicle(..)) {
                 length
             } else {
                 0
@@ -1624,7 +1647,7 @@ fn rasterize_voxel_parts(
     });
     // One list for each role, painted in turn.
     let mut body = [const { Vec::new() }; 3];
-    let mut shadow = Vec::new();
+    let mut shadows = Vec::new();
     let mut min_sx = f32::INFINITY;
     let mut min_sy = f32::INFINITY;
     let mut max_sx = f32::NEG_INFINITY;
@@ -1664,9 +1687,10 @@ fn rasterize_voxel_parts(
         let mut lit_normals = None;
         let mut extent = (f32::INFINITY, f32::NEG_INFINITY);
         for (si, section) in part.sections.iter().enumerate() {
-            if let VoxelPass::GroundProjection(index) = pass
-                && (part_index != 0 || si != index)
-            {
+            let shadow = pass
+                .shadow()
+                .filter(|s| part.role == Role::Hull && s.section == si);
+            if matches!(pass, VoxelPass::GroundProjection(_)) && shadow.is_none() {
                 continue;
             }
             let mut mat = section_matrix(part, section, si, frame);
@@ -1681,10 +1705,9 @@ fn rasterize_voxel_parts(
                 // Depth follows the projected section boxes, including empty
                 // space inside the model. A detached shadow is the same box
                 // pressed flat.
-                let height = if matches!(pass, VoxelPass::GroundProjection(_)) {
-                    0.
-                } else {
-                    HEIGHT
+                let (scale, height) = match pass {
+                    VoxelPass::GroundProjection(shadow) => (UNIT_SCALE * shadow.scale(), 0.),
+                    _ => (UNIT_SCALE, HEIGHT),
                 };
                 for x in [section.min[0], section.max[0]] {
                     for y in [section.min[1], section.max[1]] {
@@ -1692,7 +1715,7 @@ fn rasterize_voxel_parts(
                             let [u, v, w] = mul_mat_point(&mat, x, y, z);
                             let point = [ox + u * cos + v * sin, oy + u * sin - v * cos, w];
                             let [x, y, z] = transform.map_or(point, |t| t.point(point));
-                            let row = (HALF_H * (x + y) - height * z) * UNIT_SCALE;
+                            let row = (HALF_H * (x + y) - height * z) * scale;
                             extent.0 = extent.0.min(row);
                             extent.1 = extent.1.max(row);
                         }
@@ -1702,9 +1725,15 @@ fn rasterize_voxel_parts(
             if let VoxelPass::Mount(transform) = pass {
                 transform.apply(part_index, &mut mat);
             }
+            if let Some(cast) = shadow {
+                let ground = transform.map(|t| t.ground);
+                cast.project(part, section, (cos, sin), ground, &mut shadows);
+                if matches!(pass, VoxelPass::GroundProjection(_)) {
+                    continue;
+                }
+            }
             let normals = normals_for(section.normals_mode)?;
             if pal.pages.is_some()
-                && !matches!(pass, VoxelPass::GroundProjection(_))
                 && !matches!(lit_normals, Some((mode, _)) if mode == section.normals_mode)
             {
                 let pages =
@@ -1715,12 +1744,6 @@ fn rasterize_voxel_parts(
             let cover = match transform {
                 Some(t) => t.body.coverage(step, cos, sin),
                 None => coverage_from_step(step, cos, sin),
-            };
-            let footprint = match (pass, transform) {
-                (VoxelPass::Vehicle(incline), Some(t)) if incline.rocking() => {
-                    t.ground.coverage(step, cos, sin)
-                }
-                _ => cover,
             };
             for v in &section.voxels {
                 if v.color == 0 {
@@ -1734,43 +1757,6 @@ fn rasterize_voxel_parts(
                 // after section animation and before world yaw, for all passes.
                 let rx = (ox + local[0] * cos + local[1] * sin) * UNIT_SCALE;
                 let ry = (oy + local[0] * sin - local[1] * cos) * UNIT_SCALE;
-                // The hull alone darkens the ground, whatever the gun overhangs.
-                if part.role == Role::Hull
-                    && matches!(pass, VoxelPass::Vehicle(_) | VoxelPass::GroundProjection(_))
-                {
-                    let [gx, gy, gz] = match transform {
-                        Some(t) => t.ground.apply([rx, ry, 0.]),
-                        None => [rx, ry, 0.],
-                    };
-                    let shy = HALF_H * (gx + gy) - HEIGHT * gz;
-                    let shx = HALF_W * (gx - gy);
-                    let shy_h = footprint.1.min(footprint.0);
-                    shadow.push(Frag {
-                        normal: 0,
-                        sx: shx,
-                        sy: shy,
-                        z: gx + gy + 2.0 * gz - 1_000.0,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                        a: SHADOW_A,
-                        hx: footprint.0,
-                        hy: shy_h,
-                    });
-                    expand(
-                        &mut min_sx,
-                        &mut min_sy,
-                        &mut max_sx,
-                        &mut max_sy,
-                        shx,
-                        shy,
-                        footprint.0,
-                        shy_h,
-                    );
-                    if matches!(pass, VoxelPass::GroundProjection(_)) {
-                        continue;
-                    }
-                }
                 let point = [rx, ry, local[2] * UNIT_SCALE];
                 let [rx, ry, rz] = match scaled {
                     Some(t) => t.point(point),
@@ -1831,15 +1817,27 @@ fn rasterize_voxel_parts(
         }
     }
 
-    if body.iter().all(Vec::is_empty) && shadow.is_empty() {
+    if body.iter().all(Vec::is_empty) && shadows.is_empty() {
         return None;
+    }
+    for p in &shadows {
+        expand(
+            &mut min_sx,
+            &mut min_sy,
+            &mut max_sx,
+            &mut max_sy,
+            p.sx,
+            p.sy,
+            p.hx,
+            p.hy,
+        );
     }
     let origin_x = min_sx.floor() as i32 - PAD;
     let origin_y = min_sy.floor() as i32 - PAD;
     let width = ((max_sx.ceil() as i32 - origin_x + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
     let height = ((max_sy.ceil() as i32 - origin_y + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
     let mut raster = VoxelRaster::new((origin_x, origin_y), (width, height));
-    raster.paint(&shadow);
+    raster.paint(&shadows);
     // Depth sorts the voxels of one model. The models cover each other whole:
     // the turret assembly covers the hull, and the barrel covers the turret
     // only while it points towards the viewer.
