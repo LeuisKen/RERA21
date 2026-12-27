@@ -4888,3 +4888,49 @@ fn radiation_crates_powerups_mp_and_rule_readers() {
     assert!(rules.is_pad_aircraft("ORCA"));
     assert!(!rules.is_pad_aircraft("BEAG2"));
 }
+
+#[test]
+fn elevation_model_binds_independently_of_the_projectile_switch() {
+    let rules = Rules::new(&sections(&[
+        (
+            "ElevationModel",
+            &[
+                ("ElevationIncrement", "3"),
+                ("ElevationIncrementBonus", "1.5"),
+                ("ElevationBonusCap", "4"),
+            ],
+        ),
+        ("VehicleTypes", &[("0", "Truck")]),
+        ("Truck", &[("Primary", "Gun"), ("Secondary", "Other")]),
+        (
+            "Gun",
+            &[("Damage", "10"), ("Range", "5"), ("Projectile", "Round")],
+        ),
+        (
+            "Other",
+            &[("Damage", "10"), ("Range", "5"), ("Projectile", "Plain")],
+        ),
+        ("Round", &[("SubjectToElevation", "yes")]),
+        ("Plain", &[("AG", "yes")]),
+    ]));
+    assert_eq!(
+        rules.general.combat.elevation,
+        rera21_sim::battle::ElevationModel::new(3, 1.5, 4.0)
+    );
+    let unit = rules.get("Truck").unwrap();
+    assert!(
+        unit.primary
+            .as_ref()
+            .unwrap()
+            .ballistics
+            .subject_to_elevation
+    );
+    assert!(
+        !unit
+            .secondary
+            .as_ref()
+            .unwrap()
+            .ballistics
+            .subject_to_elevation
+    );
+}

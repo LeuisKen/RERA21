@@ -1,12 +1,48 @@
 //! Physical range for ground weapons. The grid identifies possible contacts,
 //! including a moving unit that has reserved the next cell on its route.
-use super::super::{Battle, KIND_BASE, range_square};
+use super::super::{Ballistics, Battle, KIND_BASE, LEVEL_HEIGHT, range_square};
+
+/// Direct and arcing bonuses in leptons, indexed by whole downhill levels.
+/// Tile and deck elevations are independent bytes. Bind fractional INI
+/// settings once so all live range comparisons stay in integer arithmetic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElevationModel(alloc::vec::Vec<[i32; 2]>);
+
+impl ElevationModel {
+    pub fn new(increment: u32, per_step: f64, cap: f64) -> Self {
+        if increment == 0 || !per_step.is_finite() || !cap.is_finite() {
+            return Self::default();
+        }
+        let entries = (0..=2 * u32::from(u8::MAX))
+            .map(|drop| {
+                let cells = (f64::from(drop / increment) * per_step).min(cap).max(0.0) as u32;
+                let arc = cells.saturating_mul(256).min(i32::MAX as u32);
+                let direct =
+                    (u64::from(arc).pow(2) + u64::from(drop * LEVEL_HEIGHT).pow(2)).isqrt();
+                [direct.min(i32::MAX as u64) as i32, arc as i32]
+            })
+            .collect();
+        Self(entries)
+    }
+
+    pub(super) fn bonus(&self, from: i32, to: i32, arcing: bool) -> i32 {
+        if from <= to {
+            return 0;
+        }
+        let level = LEVEL_HEIGHT as i32;
+        let drop = from.div_euclid(level) - to.div_euclid(level);
+        self.0
+            .get(drop as usize)
+            .map_or(0, |pair| pair[usize::from(arcing)])
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::battle) struct VehicleReach {
     planar: u64,
     spatial: u64,
     allowance: u64,
+    floor: [i32; 2],
 }
 
 impl VehicleReach {
@@ -34,6 +70,7 @@ impl VehicleReach {
             planar: range_square(xy),
             spatial: range_square(xy.saturating_add(dz * dz)),
             allowance,
+            floor: [from[2], target[2]],
         }
     }
 
@@ -45,6 +82,21 @@ impl VehicleReach {
 
     pub(in crate::battle) fn below_minimum(self, minimum: u32) -> bool {
         self.spatial < u64::from(minimum).pow(2)
+    }
+
+    pub(in crate::battle) fn allows_gun(
+        self,
+        range: i32,
+        gun: &Ballistics,
+        elevation: &ElevationModel,
+    ) -> bool {
+        let arc = gun.style == 1;
+        let extra = if gun.subject_to_elevation && range > 0 {
+            elevation.bonus(self.floor[0], self.floor[1], arc)
+        } else {
+            0
+        };
+        self.allows(range.saturating_add(extra), gun.minimum_256, arc)
     }
 
     pub(in crate::battle) fn allows(self, range: i32, minimum: u32, arcing: bool) -> bool {
@@ -63,6 +115,51 @@ impl VehicleReach {
 }
 
 impl Battle {
+    pub fn set_elevation_model(&mut self, model: &ElevationModel) {
+        self.elevation.clone_from(model);
+    }
+
+    pub(in crate::battle) fn weapon_origin(&self, ai: usize, cell_rangefinding: bool) -> [i32; 3] {
+        let mut origin = self.object_center_256(ai);
+        if cell_rangefinding {
+            origin[0] = (origin[0] + 128).div_euclid(256) * 256;
+            origin[1] = (origin[1] + 128).div_euclid(256) * 256;
+            origin[2] = self.floor_at_offset(ai, (0, 0)).0;
+        }
+        origin
+    }
+
+    pub(in crate::battle) fn weapon_reach(
+        &self,
+        ai: usize,
+        ti: usize,
+        cell_rangefinding: bool,
+    ) -> VehicleReach {
+        if let Some(reach) = self.elevated_reach(ai, ti, cell_rangefinding) {
+            return reach;
+        }
+        self.vehicle_reach_from(ai, ti, self.weapon_origin(ai, cell_rangefinding))
+    }
+
+    pub(in crate::battle) fn ground_weapon_reach_from(
+        &self,
+        mut origin: [i32; 3],
+        target: [i32; 3],
+        high: bool,
+    ) -> VehicleReach {
+        if high {
+            origin[2] = target[2];
+        }
+        let mut reach = Self::cell_reach_from(origin, target);
+        if self.cell_is_water(
+            (target[0] + 128).div_euclid(256),
+            (target[1] + 128).div_euclid(256),
+        ) {
+            reach.floor = [0; 2];
+        }
+        reach
+    }
+
     pub(in crate::battle) fn cell_reach_from(origin: [i32; 3], target: [i32; 3]) -> VehicleReach {
         VehicleReach::between(origin, target, None)
     }
@@ -83,17 +180,16 @@ impl Battle {
         {
             return None;
         }
-        let mut origin = self.object_center_256(ai);
-        if cell_rangefinding {
-            origin[0] = (origin[0] + 128).div_euclid(256) * 256;
-            origin[1] = (origin[1] + 128).div_euclid(256) * 256;
-            origin[2] = self.floor_at_offset(ai, (0, 0)).0;
-        }
+        let origin = self.weapon_origin(ai, cell_rangefinding);
         let mut target = self.fire_target_position(ai, ti);
         if !self.air_target(ti) {
             target[2] = target[2].saturating_sub(altitude.min(i32::MAX as u32 / 2) as i32);
         }
-        Some(VehicleReach::between(origin, target, None))
+        let mut reach = VehicleReach::between(origin, target, None);
+        if self.air_target(ti) {
+            reach.floor = [0; 2];
+        }
+        Some(reach)
     }
 
     /// Cell-based weapons aim from the launcher's floor centre to the
@@ -148,4 +244,17 @@ mod tests {
             assert!(!r.allows(895, 0, false));
         }
     }
+}
+
+#[test]
+fn downhill_bonus_is_quantized_before_capping_and_never_applies_uphill() {
+    let model = ElevationModel::new(4, 1.5, 2.5);
+    let level = LEVEL_HEIGHT as i32;
+    assert_eq!(model.bonus(0, level, true), 0);
+    assert_eq!(model.bonus(3 * level, 0, true), 0);
+    assert_eq!(model.bonus(3 * level, 0, false), 3 * level);
+    assert_eq!(model.bonus(4 * level, 0, true), 256);
+    assert_eq!(model.bonus(8 * level, 0, true), 512);
+    assert_eq!(model.bonus(12 * level, 0, true), 512);
+    assert_eq!(ElevationModel::default().bonus(8 * level, 0, false), 0);
 }

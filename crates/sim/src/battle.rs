@@ -86,7 +86,7 @@ mod stance;
 mod structures;
 pub use structures::{BaseRefresh, SiteAnswer};
 mod targeting;
-pub use targeting::SearchTraits;
+pub use targeting::{ElevationModel, SearchTraits};
 mod tasks;
 mod transport;
 mod turret;
@@ -414,16 +414,6 @@ fn weapon_can_hit(weapon: WeaponRef<'_>, air: bool, armor: u8) -> bool {
     }
     let idx = usize::from(armor.min(10));
     weapon.verses[idx] > 0
-}
-
-fn weapon_in_range(weapon: WeaponRef<'_>, dist_cells: i32) -> bool {
-    if weapon.range_256 == i32::MAX {
-        return true;
-    }
-    if weapon.range_256 <= 0 {
-        return false;
-    }
-    i64::from(dist_cells).saturating_mul(256) <= i64::from(weapon.range_256)
 }
 
 /// Minimum range gate: Chebyshev×256 < `minimum_256` is too close; equal may fire.
@@ -1108,6 +1098,7 @@ pub struct Battle {
     ground_path: ground_path::Scratch,
     /// Per-cell ground height (tile.z), row-major. Empty = height checks off.
     ground_levels: Vec<u8>,
+    elevation: ElevationModel,
     /// Row-major playable mask (`true` = playable). Empty = unrestricted legacy.
     playable: Vec<bool>,
     /// When set, [`Battle::terrain_passable`] also requires a playable cell.
@@ -1255,6 +1246,7 @@ impl Battle {
             base_refreshes: Vec::new(),
             ground_path: ground_path::Scratch::default(),
             ground_levels: Vec::new(),
+            elevation: ElevationModel::default(),
             playable: Vec::new(),
             path_playable_gate: false,
             factory_aprons: Vec::new(),
@@ -4402,90 +4394,41 @@ impl Battle {
         if !self.weapon_powered(attacker) {
             return false;
         }
-        if self.agents[attacker].special.capacity > 0 {
-            if !self.control_eligible(attacker, target) {
-                return false;
-            }
-            let in_max = match self.agents[attacker].spec.as_ref() {
-                Some(spec) => weapon_in_range(primary_weapon(spec), dist_cells),
-                None => dist_cells <= kind_stats(self.units[attacker].kind).range,
-            };
-            if !in_max {
-                return false;
-            }
-            let minimum = self.agents[attacker].ballistics[0].minimum_256;
-            return weapon_above_minimum(minimum, dist_cells);
+        let agent = &self.agents[attacker];
+        let control = agent.special.capacity > 0;
+        if control && !self.control_eligible(attacker, target) {
+            return false;
         }
-        match self.agents[attacker].spec.as_ref() {
-            Some(_) => match self.select_engage_weapon(attacker, target) {
-                Some((slot, weapon)) => {
-                    let minimum = self.agents[attacker].ballistics[usize::from(slot)].minimum_256;
-                    if let Some(spot) = self.drain_station(attacker, target, slot) {
-                        return spot == (self.units[attacker].x, self.units[attacker].y);
-                    }
-                    let gun = &self.agents[attacker].ballistics[usize::from(slot)];
-                    if let Some(reach) =
-                        self.elevated_reach(attacker, target, gun.cell_rangefinding)
-                    {
-                        return !(gun.cell_rangefinding
-                            && self.is_walking_infantry(attacker)
-                            && self.agents[attacker].move_cooldown != 0)
-                            && reach.allows(weapon.range_256, minimum, gun.style == 1)
-                            && self.has_clear_shot(attacker, target, *gun);
-                    }
-                    if gun.cell_rangefinding && self.is_walking_infantry(attacker) {
-                        return self.agents[attacker].move_cooldown == 0
-                            && self.cell_weapon_reach(attacker, target).allows(
-                                weapon.range_256,
-                                minimum,
-                                gun.style == 1,
-                            )
-                            && self.has_clear_shot(attacker, target, *gun);
-                    }
-                    if self.is_ground_drive(attacker)
-                        || (self.is_braced(attacker) && self.foot_deployment(attacker).is_some())
-                    {
-                        return self.vehicle_reach(attacker, target).allows(
-                            weapon.range_256,
-                            minimum,
-                            gun.style == 1,
-                        ) && self.has_clear_shot(attacker, target, *gun);
-                    }
-                    if self.agents[attacker].motion.jet != 0
-                        && self.agents[attacker].motion.air_height != 0
-                    {
-                        let (distance, footprint) = self.jet_range(attacker, target);
-                        let arc = self.agents[attacker].ballistics[usize::from(slot)].style == 1;
-                        let range =
-                            weapon.range_256.max(0) as u64 + if arc { 0 } else { footprint };
-                        // A distance truncated to whole leptons is in range
-                        // until it reaches the next whole unit.
-                        return weapon.range_256 > 0
-                            && (weapon.range_256 == i32::MAX
-                                || distance < (range + 1).saturating_pow(2))
-                            && distance >= u64::from(minimum).pow(2);
-                    }
-                    if !weapon_in_range(weapon, dist_cells) {
-                        return false;
-                    }
-                    weapon_above_minimum(minimum, dist_cells)
-                        && self.has_clear_shot(
-                            attacker,
-                            target,
-                            self.agents[attacker].ballistics[usize::from(slot)],
-                        )
-                }
-                None => false,
-            },
-            None => {
-                if dist_cells > kind_stats(self.units[attacker].kind).range {
-                    return false;
-                }
-                let minimum = self.agents[attacker].ballistics[0].minimum_256;
-                weapon_above_minimum(minimum, dist_cells)
-                    && self.has_clear_shot(attacker, target, self.agents[attacker].ballistics[0])
-            }
+        let Some(spec) = &agent.spec else {
+            let gun = agent.ballistics[0];
+            return dist_cells <= kind_stats(self.units[attacker].kind).range
+                && weapon_above_minimum(gun.minimum_256, dist_cells)
+                && (control || self.has_clear_shot(attacker, target, gun));
+        };
+        let (slot, weapon) = if control {
+            (0, primary_weapon(spec))
+        } else if let Some(selected) = self.select_engage_weapon(attacker, target) {
+            selected
+        } else {
+            return false;
+        };
+        if !control && let Some(spot) = self.drain_station(attacker, target, slot) {
+            return spot == (self.units[attacker].x, self.units[attacker].y);
         }
+        let gun = &agent.ballistics[usize::from(slot)];
+        if gun.cell_rangefinding && self.is_walking_infantry(attacker) && agent.move_cooldown != 0 {
+            return false;
+        }
+        if agent.motion.air_height != 0 && (agent.motion.jet != 0 || self.air_target(attacker)) {
+            let (distance, footprint) = self.jet_range(attacker, target);
+            let range = weapon.range_256.max(0) as u64 + if gun.style == 1 { 0 } else { footprint };
+            return weapon.range_256 > 0
+                && (weapon.range_256 == i32::MAX || distance < (range + 1).saturating_pow(2))
+                && distance >= u64::from(gun.minimum_256).pow(2);
+        }
+        self.weapon_reach(attacker, target, gun.cell_rangefinding)
+            .allows_gun(weapon.range_256, gun, &self.elevation)
+            && self.has_clear_shot(attacker, target, *gun)
     }
 
     fn selected_ballistics(&self, attacker: usize, target: usize) -> Option<&Ballistics> {
@@ -4516,16 +4459,13 @@ impl Battle {
             return false;
         }
         let agent = &self.agents[attacker];
-        if agent.special.capacity == 0 {
-            if let Some(reach) = self.elevated_reach(attacker, target, gun.cell_rangefinding) {
-                return reach.below_minimum(minimum);
-            }
-            if self.is_ground_drive(attacker) {
-                return self.vehicle_reach(attacker, target).below_minimum(minimum);
-            }
-        }
-        if agent.motion.jet != 0 && agent.motion.air_height != 0 {
+        if agent.motion.air_height != 0 && (agent.motion.jet != 0 || self.air_target(attacker)) {
             return self.jet_range(attacker, target).0 < u64::from(minimum).pow(2);
+        }
+        if agent.spec.is_some() {
+            return self
+                .weapon_reach(attacker, target, gun.cell_rangefinding)
+                .below_minimum(minimum);
         }
         weapon_below_minimum(minimum, dist_cells)
     }

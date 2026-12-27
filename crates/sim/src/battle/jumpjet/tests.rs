@@ -1960,3 +1960,51 @@ fn anti_air_tracks_live_layer_and_freezes_event_heights() {
         228
     );
 }
+
+#[test]
+fn fixed_cell_fire_survives_takeoff_retarget_and_stop() {
+    use crate::battle::OrderTarget;
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    let attack = |x| OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x, y: 0 });
+    for deploy_to_land in [false, true] {
+        let mut b = runway(KIND_TANK);
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                deploy_to_land,
+                ..craft()
+            }
+        ));
+        b.scenario_jumpjet_guard(1);
+        assert_eq!(b.air_height(1), 0);
+        assert_eq!(b.issue_player_orders(&[1], attack(3)), 1);
+        let mut fired_in_air = false;
+        for _ in 0..80 {
+            b.tick();
+            assert_eq!(
+                b.player_order_target(1),
+                Some(OrderTarget::AttackGround { x: 3, y: 0 })
+            );
+            fired_in_air |= b.air_height(1) > 0
+                && b.shots()
+                    .iter()
+                    .any(|s| (s.from, s.to, s.tx, s.ty) == (1, 0, 3, 0));
+        }
+        assert_eq!(b.air_height(1), craft().height);
+        assert!(fired_in_air);
+        assert_eq!(b.issue_player_orders(&[1], attack(4)), 1);
+        assert_eq!(
+            b.player_order_target(1),
+            Some(OrderTarget::AttackGround { x: 4, y: 0 })
+        );
+        b.order_stop(&[1]);
+        for _ in 0..80 {
+            b.tick();
+            assert!(!b.shots().iter().any(|s| s.from == 1));
+        }
+        assert_eq!(
+            b.air_height(1),
+            if deploy_to_land { craft().height } else { 0 }
+        );
+    }
+}

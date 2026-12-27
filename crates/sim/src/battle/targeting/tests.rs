@@ -1145,3 +1145,97 @@ fn limbo_cell_scan_skips_undetected_cloak() {
         "cloaked enemy must not win limbo passive scan"
     );
 }
+
+#[test]
+fn configured_guns_share_radial_limits_across_search_and_direct_orders() {
+    use crate::battle::{MOBILITY_WATER, Special};
+    for (kind, water, controller) in [
+        (KIND_INFANTRY, false, false),
+        (KIND_BASE, false, false),
+        (KIND_TANK, true, false),
+        (KIND_INFANTRY, false, true),
+    ] {
+        let mut b = Battle::new(
+            32,
+            24,
+            vec![
+                u(1, SIDE_PLAYER, kind, 6, 6),
+                u(2, SIDE_ENEMY, KIND_TANK, 11, 11),
+            ],
+            open_map(32, 24),
+        );
+        assert!(b.configure(1, range_spec(5)));
+        if water {
+            assert!(b.set_mobility(1, MOBILITY_WATER));
+        }
+        if controller {
+            assert!(b.configure_special(
+                1,
+                Special {
+                    capacity: 1,
+                    ..Default::default()
+                }
+            ));
+        }
+        assert!(b.configure_ballistics(1, min_ballistics(5), Ballistics::default()));
+        for (x, y, close, expected) in [
+            (11, 11, false, None),
+            (9, 10, false, Some(2)),
+            (9, 9, true, None),
+            (11, 6, false, Some(2)),
+        ] {
+            b.test_set_unit_xy(2, x, y);
+            let d = chebyshev(6, 6, x, y);
+            assert_eq!(b.below_weapon_minimum(0, 1, d), close);
+            assert_eq!(
+                b.in_attack_range(0, 1, d),
+                expected.is_some(),
+                "kind={kind}, controller={controller}, ({x},{y})"
+            );
+            b.prepare_targeting_index();
+            assert_eq!(
+                b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+                expected
+            );
+            assert_eq!(
+                b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn high_ground_requires_a_projectile_opt_in_for_objects_and_cells() {
+    use crate::map::terrain::Grid;
+    let mut b = Battle::new(
+        16,
+        12,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 3, 3),
+            u(2, SIDE_ENEMY, KIND_TANK, 10, 3),
+        ],
+        open_map(16, 12),
+    );
+    let mut grid = Grid::default();
+    grid.resize(16, 12);
+    grid.get_mut(3, 3).unwrap().z = 4;
+    assert!(b.bind_terrain(grid));
+    assert!(b.configure(1, range_spec(5)));
+    b.set_elevation_model(&ElevationModel::new(4, 2.0, 2.0));
+    for style in [0, 1] {
+        for enabled in [true, false] {
+            let mut gun = min_ballistics(0);
+            gun.style = style;
+            gun.subject_to_elevation = enabled;
+            assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+            assert_eq!(b.in_attack_range(0, 1, 7), enabled);
+            assert_eq!(b.ground_attack_reach(&[1], 10, 3), Some(enabled));
+            b.prepare_targeting_index();
+            assert_eq!(
+                b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+                Some(enabled.then_some(2))
+            );
+        }
+    }
+}

@@ -45,6 +45,15 @@ pub struct JumpjetProfile {
     pub hover_attack: bool,
 }
 
+/// Both object and cell attacks keep a hover mission alive. The cell
+/// remains a fixed aim point even when a unit moves across it.
+fn has_attack_order(order: Order) -> bool {
+    matches!(
+        order,
+        Order::Attack { .. } | Order::Guard { .. } | Order::AttackGround { .. }
+    )
+}
+
 /// A lethal hit releases occupancy and targeting immediately. This snapshot
 /// keeps the remaining descent independent of the deleted unit and render rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,9 +268,16 @@ impl Battle {
             self.visit_ground_guard(ui);
             return;
         }
+        let has_target = match a.order {
+            Order::Attack { target } | Order::Guard { target } => {
+                self.index_of(target).is_some_and(|i| self.units[i].hp > 0)
+            }
+            Order::AttackGround { x, y, scenery } => !scenery || self.has_scenery(x, y),
+            _ => false,
+        };
         if self.jet_profile(ui).hover_attack
-            && let Order::Attack { target } | Order::Guard { target } = a.order
-            && self.index_of(target).is_some_and(|i| self.units[i].hp > 0)
+            && has_target
+            && !self.is_braced(ui)
             && let Some(station) = self.open_hover_station(ui)
         {
             self.agents[ui].motion.guard_station = Some(station);
@@ -451,9 +467,7 @@ impl Battle {
         let HoverStation { dx, dy, .. } = a.motion.guard_station?;
         let x = self.units[ui].x + i32::from(dx);
         let y = self.units[ui].y + i32::from(dy);
-        if matches!(a.order, Order::Attack { .. } | Order::Guard { .. })
-            && self.spawn_cell_open_ready(x, y, MOBILITY_FLY)
-        {
+        if has_attack_order(a.order) && self.spawn_cell_open_ready(x, y, MOBILITY_FLY) {
             return Some((x, y));
         }
         self.agents[ui].motion.parked_guard = false;
@@ -599,10 +613,8 @@ impl Battle {
                     || (m.air_height != 0 && matches!(agent.order, Order::Move { .. }))
             }
         };
-        let walking = moving
-            || (profile.hover_attack
-                && !self.is_braced(i)
-                && matches!(agent.order, Order::Attack { .. } | Order::Guard { .. }));
+        let walking =
+            moving || (profile.hover_attack && !self.is_braced(i) && has_attack_order(agent.order));
         let step = self.tick.saturating_sub(1);
         if (walking && step.is_multiple_of(profile.walk_rate.max(1)))
             || (!moving && profile.idle_rate != 0 && step.is_multiple_of(profile.idle_rate))
@@ -886,7 +898,7 @@ impl Battle {
             && (!self.loco_can_land(ui)
                 || matches!(
                     self.agents[ui].order,
-                    Order::Move { .. } | Order::Attack { .. }
+                    Order::Move { .. } | Order::Attack { .. } | Order::AttackGround { .. }
                 ))
         {
             self.cancel_deploy_landing(ui);
@@ -896,7 +908,7 @@ impl Battle {
         // A cell is reserved at stride start. During the last stride the
         // order can already be idle, but touchdown must wait for arrival.
         let moving = agent.move_cooldown != 0 || matches!(agent.order, Order::Move { .. });
-        let attacking = matches!(agent.order, Order::Attack { .. } | Order::Guard { .. });
+        let attacking = has_attack_order(agent.order);
         let rotor = unit.kind == super::KIND_TANK
             && !profile.balloon_hover
             && (!agent.hunting || self.rotor_hunt_ticks.is_some());
@@ -1037,7 +1049,7 @@ impl Battle {
         }
         if !steering && height <= profile.height / 2 {
             let goal = match self.agents[ui].order {
-                Order::Move { x, y } => Some((x, y)),
+                Order::Move { x, y } | Order::AttackGround { x, y, .. } => Some((x, y)),
                 Order::Attack { target } => self
                     .index_of(target)
                     .map(|ti| (self.units[ti].x, self.units[ti].y)),
