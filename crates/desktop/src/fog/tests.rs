@@ -213,7 +213,7 @@ fn row_bounds_and_mask_match_full_scan_for_all_alphas_and_clipped_views() {
             fog.mask[y * w + 31 + a] = a as u8;
         }
     }
-    fog.index_rows(0..VIEW_H as usize);
+    fog.index_rows(0..VIEW_H as usize, None);
     assert_eq!(fog.visible_rows().len(), VIEW_H as usize);
     assert_eq!(
         &fog.visible_rows()[..6],
@@ -419,6 +419,28 @@ fn diamond_patch_keeps_opaque_core_and_soft_rim() {
 }
 
 #[test]
+fn horizontal_pan_keeps_relative_blocks_only_for_intact_visible_spans() {
+    let w = VIEW_W as usize;
+    let mut row = vec![255; w];
+    for dx in [-33, -1, 1, 33] {
+        row.fill(255);
+        let shift = |x: i32| (x - dx) as u16;
+        let bounds = |row: &[u8], old| Fog::shifted_bounds(old, row, dx, 31);
+        assert_eq!(bounds(&row, (0, 0)), Some((0, 0)));
+        row[shift(197) as usize..shift(302) as usize].fill(0);
+        row[shift(229) as usize] = 127;
+        assert_eq!(bounds(&row, (197, 302)), Some((shift(197), shift(302))));
+        // A span cut off at one edge, or within reach of a stamp at the
+        // other, needs a fresh index even when the new strip is opaque.
+        assert_eq!(bounds(&row, (0, 302)), None);
+        assert_eq!(bounds(&row, (197, VIEW_W as u16)), None);
+        row[if dx > 0 { w - 1 } else { 0 }] = 254;
+        assert_eq!(bounds(&row, (197, 302)), None);
+        assert_eq!(bounds(&row, (0, 0)), None);
+    }
+}
+
+#[test]
 fn panning_preserves_every_alpha_and_shaded_block_in_both_directions() {
     let (root, lib) = test_lib_with_shroud();
     let land = empty_land(&lib);
@@ -446,6 +468,9 @@ fn panning_preserves_every_alpha_and_shaded_block_in_both_directions() {
         for (dx, dy) in [
             (0, 0),
             (1, 0),
+            (-1, 0),
+            (32, 0),
+            (-31, 0),
             (-9, 0),
             (0, 7),
             (0, -1),
@@ -474,6 +499,14 @@ fn panning_preserves_every_alpha_and_shaded_block_in_both_directions() {
             assert!(fog.mask == full.mask, "alpha at {cam:?} after {dx},{dy}");
             assert!(fog.rows == full.rows, "bounds at {cam:?}");
             assert!(fog.shaded == full.shaded, "blocks at {cam:?}");
+            if dy == 0 && matches!(dx, -1 | 1) {
+                let mut actual = Canvas::new();
+                actual.clear([19, 72, 217, 153]);
+                let mut expected = actual.clone();
+                fog.apply(&mut actual);
+                apply_mask_reference(&mut expected, &full.mask);
+                assert!(actual.pixels == expected.pixels, "pixels at {cam:?}");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(root);

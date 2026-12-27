@@ -178,7 +178,7 @@ impl Fog {
         if !band.is_empty() {
             self.mask.resize(mask_len(), 0);
             self.rebuild_mask(land, cam, band.clone(), 0..VIEW_W as usize, extent);
-            self.index_rows(band);
+            self.index_rows(band, None);
             self.cam = Some(cam);
             self.rebuilds = self.rebuilds.saturating_add(1);
         }
@@ -227,7 +227,7 @@ impl Fog {
             let src = dy.max(0) as usize..h - top;
             self.rows.copy_within(src.clone(), top);
             self.shaded.copy_within(src, top);
-            self.index_rows(exposed);
+            self.index_rows(exposed, None);
         } else {
             let cols = if dx < 0 {
                 0..(-dx) as usize
@@ -235,7 +235,7 @@ impl Fog {
                 w - dx as usize..w
             };
             self.rebuild_mask(land, cam, top..bottom, cols, extent);
-            self.index_rows(0..h);
+            self.index_rows(0..h, (dy == 0).then_some((dx, extent.0)));
         }
         true
     }
@@ -281,13 +281,50 @@ impl Fog {
         self.mask.get((y * VIEW_W + x) as usize) == Some(&255)
     }
 
-    fn index_rows(&mut self, band: std::ops::Range<usize>) {
+    /// Shaded blocks are relative to the first visible pixel. Keep their bits
+    /// when a horizontal pan translates the entire visible interval intact.
+    fn shifted_bounds(
+        (left, right): (u16, u16),
+        row: &[u8],
+        dx: i32,
+        radius: i32,
+    ) -> Option<(u16, u16)> {
+        let (left, right) = (i32::from(left), i32::from(right));
+        // A stamp touching the new strip can reach back by up to its full
+        // width. Retained opaque pixels stay opaque under max blending.
+        let (strip, intact) = if dx > 0 {
+            (
+                &row[(VIEW_W - dx) as usize..],
+                left >= dx && right <= VIEW_W - 2 * radius,
+            )
+        } else {
+            (
+                &row[..(-dx) as usize],
+                right <= VIEW_W + dx && left >= 2 * radius,
+            )
+        };
+        if (left != right && !intact) || strip.iter().any(|&a| a != 255) {
+            return None;
+        }
+        if left == right {
+            return Some((0, 0));
+        }
+        Some(((left - dx) as u16, (right - dx) as u16))
+    }
+
+    fn index_rows(&mut self, band: std::ops::Range<usize>, horizontal: Option<(i32, i32)>) {
         const CLEAR: [u8; BLOCK] = [0; BLOCK];
         self.rows.resize(VIEW_H as usize, (0, 0));
         self.shaded.resize(VIEW_H as usize, 0);
         for y in band {
             let offset = y * VIEW_W as usize;
             let row = &self.mask[offset..offset + VIEW_W as usize];
+            if let Some((dx, radius)) = horizontal
+                && let Some(bounds) = Self::shifted_bounds(self.rows[y], row, dx, radius)
+            {
+                self.rows[y] = bounds;
+                continue;
+            }
             // Skip solid black margins a block at a time. This dominates
             // horizontal pans early in a match, when most of the map is dark.
             const OPAQUE: [u8; BLOCK] = [255; BLOCK];
