@@ -2,6 +2,7 @@
 //! trigger latches across its members, isolated from other teams and map objects.
 use super::{
     Battle, CampaignEvent, HashMap, HashSet, Mission, RepeatMode, TagBind, TargetId, WorldEvents,
+    conditions,
 };
 use crate::mission::TriggerInst;
 
@@ -85,6 +86,24 @@ impl WorldEvents {
             }
         }
 
+        for pos in 0..self.live_tags.len() {
+            let mut polled = false;
+            let mut next = Some(self.live_tags[pos]);
+            while let Some(slot) = next {
+                polled |= triggers[slot]
+                    .events
+                    .iter()
+                    .any(|ev| conditions::notice(ev.kind).is_none());
+                next = self.binds[slot].as_ref().and_then(|b| b.next);
+            }
+            let mut next = Some(self.live_tags[pos]);
+            while let Some(slot) = next {
+                let bind = self.binds[slot].as_mut().expect("bound tag");
+                bind.polled = polled;
+                next = bind.next;
+            }
+        }
+
         // Follow the resolved chain once, before a map tag can retire.
         // A global-only listener is omitted but must not break the chain.
         for &tail in &self.live_tags {
@@ -145,7 +164,8 @@ impl WorldEvents {
                 t.finished = false;
                 t.last_executed_tick = None;
                 t.execution_count = 0;
-                let repeat = self.binds[source].as_ref().unwrap().repeat;
+                let authored = self.binds[source].as_ref().expect("authored tag");
+                let (repeat, polled) = (authored.repeat, authored.polled);
                 let binding = Some(TagBind {
                     tag: key.clone(),
                     repeat,
@@ -153,6 +173,7 @@ impl WorldEvents {
                     head: slot,
                     next: None,
                     finished_at: None,
+                    polled,
                     losses: None,
                 });
                 // Keep discrete delivery before state polls, and preserve the

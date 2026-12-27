@@ -304,6 +304,38 @@ fn attached_trigger_inherits_once_all_and_multi_cell_accumulates() {
 }
 
 #[test]
+fn mind_control_and_its_end_take_the_object_from_its_house() {
+    let secs = sections(&[
+        ("Tags", &[("obj", "2,Taken,trig")]),
+        ("Triggers", &[("trig", "Greece,<none>,Taken,0,1,1,1,0")]),
+    ]);
+    let mut world = WorldEvents::new(&secs, &by_id(&[("trig", 0)]));
+    world.configure(None, &BTreeMap::from([("10".into(), "obj".into())]));
+    let owners = HashMap::from([(10, 0)]);
+    let mut b = battle(vec![unit(10, SIDE_PLAYER, KIND_TANK, 1, 1)]);
+    b.set_campaign(true);
+    world.observe(&b, |_| None, &owners); // opening population
+    let taken = CampaignEvent::Controlled {
+        target: 10,
+        controller: 5,
+        controller_house: None,
+    };
+    for (event, attack) in [
+        (taken, true),
+        (CampaignEvent::OwnerChanged { id: 10 }, false),
+    ] {
+        world.clear();
+        b.clear_campaign_events();
+        b.record_campaign_event(event);
+        world.observe(&b, |_| None, &owners);
+        assert!(world.matches(0, 48, 0, None));
+        assert!(world.matches(0, 29, 0, None));
+        assert!(!world.matches(0, 7, 0, None));
+        assert_eq!(world.matches(0, 6, 0, None), attack);
+    }
+}
+
+#[test]
 fn once_all_objects_accumulate_across_frames() {
     let secs = sections(&[
         ("Tags", &[("obj", "1,KillAll,trig")]),
@@ -2573,4 +2605,195 @@ fn a_sourced_loss_survives_pause_and_rearms_its_timer() {
     assert_eq!(mission.triggers[killed].execution_count, 2);
     mission.advance(49);
     assert_eq!(mission.triggers[killed].execution_count, 3);
+}
+
+/// A repeating tag on tank 10 and on cell (5,5). `both` waits for the loss and
+/// for `event`, `loss` waits for the loss alone. No trigger has a clock.
+struct LateNotice {
+    mission: Mission,
+    battle: Battle,
+    tick: u32,
+}
+
+impl LateNotice {
+    fn after_a_change_of_owner(event: &str) -> Self {
+        let both = format!("2,48,0,0,{event}");
+        let mut mission = Mission::new(&sections(&[
+            ("Houses", &[("0", "Blue"), ("1", "Red")]),
+            ("Blue", &[("Country", "Blue")]),
+            ("Red", &[("Country", "Red")]),
+            ("Waypoints", &[("7", "9009")]),
+            ("Tags", &[("obj", "2,Lost,both")]),
+            (
+                "Triggers",
+                &[
+                    ("both", "Red,loss,Both,0,1,1,1,0"),
+                    ("loss", "Red,<none>,Loss,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("both", both.as_str()), ("loss", "1,48,0,0")]),
+            ("CellTags", &[("5005", "obj")]),
+        ]));
+        mission.configure_world(None, &BTreeMap::from([("10".into(), "obj".into())]));
+        mission.register_owner(10, "Red");
+        mission.register_owner(11, "Red");
+        let mut battle = battle(vec![
+            unit(10, SIDE_ENEMY, KIND_TANK, 2, 2),
+            unit(11, SIDE_ENEMY, KIND_TANK, 14, 14),
+        ]);
+        battle.set_campaign(true);
+        let mut late = Self {
+            mission,
+            battle,
+            tick: 0,
+        };
+        assert_eq!(late.step(|_| {}), [0, 0]);
+        late.battle
+            .record_campaign_event(CampaignEvent::OwnerChanged { id: 10 });
+        assert_eq!(late.step(|_| {}), [0, 1]);
+        assert_eq!(late.step(|_| {}), [0, 1], "nothing has arrived");
+        late
+    }
+
+    /// One mission step. Returns how often `both` and `loss` have run.
+    fn step(&mut self, notice: impl FnOnce(&mut WorldEvents)) -> [u32; 2] {
+        self.mission.observe_world(&self.battle, |_| None);
+        self.battle.clear_campaign_events();
+        notice(&mut self.mission.world);
+        self.mission.advance(self.tick);
+        self.tick += 1;
+        ["BOTH", "LOSS"].map(|name| self.mission.triggers[self.mission.by_id[name]].execution_count)
+    }
+
+    fn drive(&mut self, id: u32, x: i32, y: i32) -> [u32; 2] {
+        let mut units = self.battle.units().to_vec();
+        let tank = units.iter_mut().find(|u| u.id == id).expect("tank");
+        (tank.x, tank.y) = (x, y);
+        self.battle = battle(units);
+        self.battle.set_campaign(true);
+        self.step(|_| {})
+    }
+}
+
+#[test]
+fn a_new_selection_finds_a_loss_that_the_tag_remembers() {
+    let mut late = LateNotice::after_a_change_of_owner("33,0,0");
+    let select = |world: &mut WorldEvents| {
+        world.selected.insert("OBJ".into(), vec![10]);
+    };
+    assert_eq!(late.step(select), [1, 2]);
+    assert_eq!(late.step(select), [1, 2], "the tank is still selected");
+    assert_eq!(late.step(|_| {}), [1, 2]);
+    assert_eq!(late.step(select), [2, 3]);
+}
+
+#[test]
+fn an_arrival_of_the_tagged_object_finds_a_loss_that_the_tag_remembers() {
+    let mut late = LateNotice::after_a_change_of_owner("34,0,7");
+    // A tank without the tag tells the tag nothing.
+    assert_eq!(late.drive(11, 9, 8), [0, 1]);
+    // Every arrival reaches the tag. Only the second one is near the waypoint.
+    assert_eq!(late.drive(10, 3, 3), [0, 2]);
+    assert_eq!(late.drive(10, 9, 9), [1, 3]);
+    assert_eq!(late.step(|_| {}), [1, 3]);
+}
+
+#[test]
+fn a_collapsed_bridge_finds_a_loss_that_the_tag_remembers() {
+    let mut late = LateNotice::after_a_change_of_owner("31,0,0");
+    let piece = |world: &mut WorldEvents| world.observe_bridges([(5, 5, 100)].into_iter());
+    assert_eq!(late.step(piece), [0, 1]);
+    // The next step no longer finds the piece.
+    assert_eq!(late.step(|_| {}), [1, 2]);
+    assert_eq!(late.step(|_| {}), [1, 2]);
+}
+
+/// Raise one notice for the tag OBJ in the way the battle reports it. The
+/// waypoint is 7 and the house is 1. Returns false for kinds without a source.
+fn raise(world: &mut WorldEvents, notice: conditions::Notice) -> bool {
+    use conditions::Notice;
+    let tag = || "OBJ".to_string();
+    let house = Some(1);
+    match notice {
+        Notice::Entry => {
+            let pulse = EnterPulse {
+                target: TargetId::Unit(10),
+                airborne: false,
+                house,
+            };
+            world.enters.insert(tag(), vec![pulse]);
+        }
+        Notice::Discovery => {
+            world.discovered.insert(tag(), vec![TargetId::Unit(10)]);
+        }
+        Notice::Attack => {
+            let pulse = AttackPulse {
+                unit: 10,
+                attacker_house: house,
+            };
+            world.attacks.insert(tag(), vec![pulse]);
+        }
+        Notice::Loss => {
+            world.losses.removed.insert(tag(), vec![10]);
+            world.losses.destroy_sourced.insert(tag(), vec![10]);
+        }
+        Notice::Crossing => {
+            let pulse = MovePulse { cell: 5007, house };
+            world.move_by_x.insert(5, vec![pulse]);
+            world.move_by_y.insert(5, vec![pulse]);
+        }
+        Notice::Collapse => {
+            world.observe_bridges([(5, 5, 100)].into_iter());
+            world.observe_bridges([].into_iter());
+        }
+        Notice::Selection => {
+            world.selected.insert(tag(), vec![10]);
+        }
+        Notice::Arrival => {
+            world.next_pos.insert(10, (2, 2));
+            world.prev_pos.insert(10, (3, 3));
+            world.tile_enters.push(TileEnter { x: 3, y: 3, house });
+        }
+        Notice::Health => {
+            for bands in [&mut world.health_any, &mut world.health_combat] {
+                for band in bands {
+                    band.insert(tag(), vec![10]);
+                }
+            }
+        }
+        Notice::Crate => world.crate_pickers.push(10),
+        Notice::Unreported => return false,
+    }
+    true
+}
+
+#[test]
+fn every_event_that_a_tag_can_match_also_reaches_the_tag() {
+    use conditions::{EVENT_KINDS, notice};
+    let world = || {
+        let secs = sections(&[
+            ("Waypoints", &[("7", "3003")]),
+            ("Tags", &[("obj", "2,Any,trig")]),
+            ("Triggers", &[("trig", "Red,<none>,Any,0,1,1,1,0")]),
+            ("CellTags", &[("5005", "obj")]),
+        ]);
+        let mut world = WorldEvents::new(&secs, &by_id(&[("trig", 0)]));
+        world.configure(None, &BTreeMap::from([("10".into(), "obj".into())]));
+        world
+    };
+    let mut full = world();
+    for kind in EVENT_KINDS {
+        let Some(notice) = notice(kind) else { continue };
+        let mut single = world();
+        assert!(!single.reached("OBJ"));
+        if raise(&mut single, notice) {
+            assert!(single.matches(0, kind, 7, Some(1)), "{kind}");
+            assert!(single.reached("OBJ"), "{kind}");
+            raise(&mut full, notice);
+        }
+    }
+    // With every notice raised, no other kind may match.
+    for kind in EVENT_KINDS.filter(|&kind| full.matches(0, kind, 7, Some(1))) {
+        assert!(notice(kind).is_some(), "{kind}");
+    }
 }

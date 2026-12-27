@@ -171,8 +171,8 @@ fn enabled_conditions_see_committed_arrivals_and_transfers() {
 
 #[test]
 fn scripted_loss_notifications_do_not_reenter_the_executing_tag() {
-    // A delayed loss can still notify a repeating chain. The first action
-    // exhausts a one-shot chain before the later loss notification arrives.
+    // A sale ends after the action, so it still notifies a repeating chain.
+    // Every other loss happens while the tag of the building runs.
     for (action, repeat, expected) in [
         ("14,0,0", false, 0),
         ("36,0,0", false, 0),
@@ -180,7 +180,10 @@ fn scripted_loss_notifications_do_not_reenter_the_executing_tag() {
         ("60,0,0", false, 0),
         ("119,0,1", false, 0),
         ("60,0,0", true, 6),
-        ("119,0,1", true, 6),
+        ("14,0,0", true, 0),
+        ("36,0,0", true, 0),
+        ("32,0,0", true, 0),
+        ("119,0,1", true, 0),
     ] {
         let mut session =
             trigger_session(&format!("1,{action},0,0,0,0,A"), "1,8,0,0", false, repeat);
@@ -196,4 +199,106 @@ fn scripted_loss_notifications_do_not_reenter_the_executing_tag() {
             "{action}"
         );
     }
+}
+
+/// Two generators of Red with the tags `own` and `other`, both repeating. The
+/// losses of `own` set the globals 0 and 1, the losses of `other` 2 and 3.
+fn two_tag_session(root: &str, extra: &[(&str, &str, &str)]) -> BattleSession {
+    let mut tags = vec![
+        json!(["own", "2,Own,root"]),
+        json!(["other", "2,Other,other48"]),
+    ];
+    let mut triggers = vec![
+        json!(["root", "Red,own48,Root,0,1,1,1,0"]),
+        json!(["own48", "Red,own29,Own,0,1,1,1,0"]),
+        json!(["own29", "Red,<none>,Own,0,1,1,1,0"]),
+        json!(["other48", "Red,other29,Other,0,1,1,1,0"]),
+        json!(["other29", "Red,<none>,Other,0,1,1,1,0"]),
+    ];
+    let mut events = vec![
+        json!(["own48", "1,48,0,0"]),
+        json!(["own29", "1,29,0,0"]),
+        json!(["other48", "1,48,0,0"]),
+        json!(["other29", "1,29,0,0"]),
+    ];
+    let mut actions = vec![
+        json!(["own48", "1,28,0,0,0,0,0,0,A"]),
+        json!(["own29", "1,28,0,1,0,0,0,0,A"]),
+        json!(["other48", "1,28,0,2,0,0,0,0,A"]),
+        json!(["other29", "1,28,0,3,0,0,0,0,A"]),
+    ];
+    let (event, action) = root.split_once('|').unwrap();
+    events.push(json!(["root", event]));
+    actions.push(json!(["root", action]));
+    for &(id, event, action) in extra {
+        tags.push(json!([format!("t{id}"), format!("0,{id},{id}")]));
+        triggers.push(json!([id, format!("Red,<none>,{id},0,1,1,1,0")]));
+        events.push(json!([id, event]));
+        actions.push(json!([id, action]));
+    }
+    let request = json!({
+        "op": "start", "profileId": "ra2", "campaign": true,
+        "width": 16, "height": 8, "blocked": [],
+        "units": [
+            {"id": 1, "side": 1, "kind": 2, "hp": 800, "x": 3, "y": 3},
+            {"id": 2, "side": 1, "kind": 2, "hp": 800, "x": 6, "y": 3},
+            {"id": 3, "side": 0, "kind": 1, "hp": 200, "x": 12, "y": 3}
+        ],
+        "types": {"1": "Generator", "2": "Generator", "3": "Truck"},
+        "owners": {"1": "Red", "2": "Red", "3": "Blue"},
+        "objectTags": {"1": "own", "2": "other"},
+        "rules": {
+            "BuildingTypes": [["0", "Generator"]], "Generator": [["Strength", "800"]],
+            "VehicleTypes": [["0", "Truck"]], "Truck": [["Strength", "200"], ["Speed", "4"]]
+        },
+        "scenario": {
+            "Basic": [["Player", "Blue"]],
+            "Houses": [["0", "Blue"], ["1", "Red"]],
+            "Blue": [["Country", "Greeks"]], "Red": [["Country", "Russians"]],
+            "Tags": tags, "Triggers": triggers, "Events": events, "Actions": actions
+        }
+    });
+    let mut session = BattleSession::new();
+    let state = session.handle(&serde_json::to_vec(&request).unwrap());
+    assert!(
+        matches!(state, BattleResponse::State { tick: 0, .. }),
+        "{state:?}"
+    );
+    session
+}
+
+fn run_to(session: &mut BattleSession, tick: u32) -> u64 {
+    while session.battle.as_ref().unwrap().tick_count() < tick {
+        session.step(1, &[]);
+    }
+    session.mission.as_ref().unwrap().globals()
+}
+
+#[test]
+fn an_action_reports_losses_to_every_tag_except_the_running_one() {
+    for action in ["36,0,0", "119,0,1"] {
+        let root = format!("1,13,0,1|1,{action},0,0,0,0,A");
+        let mut session = two_tag_session(&root, &[]);
+        assert_eq!(run_to(&mut session, 17), 0b1100, "{action}");
+    }
+}
+
+#[test]
+fn a_forced_action_reports_the_losses_of_its_objects() {
+    // The tag of the forcing trigger runs. The tag of the forced one does not.
+    for action in ["14,0,0", "32,0,0"] {
+        let root = format!("1,13,0,900|1,{action},0,0,0,0,A");
+        let force = ("force", "1,13,0,1", "1,22,2,root,0,0,0,0,A");
+        let mut session = two_tag_session(&root, &[force]);
+        assert_eq!(run_to(&mut session, 17), 0b0011, "{action}");
+    }
+}
+
+#[test]
+fn a_repeating_tag_without_a_clock_runs_once_for_each_loss() {
+    // The tag `other` has no clock. The building survives the change of owner.
+    let clear = ("clear", "1,13,0,2", "2,29,0,2,0,0,0,0,A,29,0,3,0,0,0,0,A");
+    let mut session = two_tag_session("1,13,0,1|1,36,0,0,0,0,0,0,A", &[clear]);
+    assert_eq!(run_to(&mut session, 17), 0b1100);
+    assert_eq!(run_to(&mut session, 60), 0);
 }

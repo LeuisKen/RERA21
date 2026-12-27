@@ -93,13 +93,17 @@ fn only_automated_receivers_roll_and_temporary_ownership_is_reversible() {
         assert_eq!(released.roll, (victim == SIDE_ENEMY).then_some(expected));
         assert_eq!(b.mission_house(2), Some(19 - house));
         // Failed attempts and release must not count as additional attacks.
+        // The release returns the object to its house.
         assert_eq!(
             b.campaign_events(),
-            &[super::super::CampaignEvent::Controlled {
-                target: 2,
-                controller: 1,
-                controller_house: Some(house),
-            }]
+            &[
+                super::super::CampaignEvent::Controlled {
+                    target: 2,
+                    controller: 1,
+                    controller_house: Some(house),
+                },
+                super::super::CampaignEvent::OwnerChanged { id: 2 },
+            ]
         );
         assert!(b.settled_wounds().is_empty());
         assert!(b.next_control_change().is_none());

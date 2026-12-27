@@ -1537,6 +1537,12 @@ impl Battle {
         &self.projectiles.health_changes
     }
 
+    /// Script damage that waits for the next step. The rows keep their index
+    /// when they move to [`Self::campaign_health_changes`].
+    pub fn pending_health_changes(&self) -> &[(u32, i32, i32, i32, bool)] {
+        &self.projectiles.health_pending
+    }
+
     /// Seat for a wound packet. `firer_id == 0` is source-free (seat 0) and must
     /// not be confused with a living player-0 unit (`firer_id != 0`, side 0).
     /// Missing / dead firers also resolve to source-free seat 0.

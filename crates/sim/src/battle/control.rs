@@ -679,6 +679,7 @@ impl Battle {
         };
         self.emit_visual(ti, super::CombatVisualKind::ControlReleased);
         self.switch_control(ti, side, link.original_house);
+        self.record_campaign_event(super::CampaignEvent::OwnerChanged { id: link.target });
         self.control_changed(link, ti);
     }
 
