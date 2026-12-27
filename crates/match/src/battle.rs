@@ -3767,6 +3767,8 @@ impl BattleSession {
         if let Some(rules) = self.rules.as_ref() {
             for opp in &mut self.opponents {
                 opp.bind_rules(rules);
+                self.harvest
+                    .set_virtual_purifiers(opp.side(), opp.virtual_purifiers(rules));
                 self.settlement
                     .players_mut()
                     .set_credits(opp.side(), opp.credits());

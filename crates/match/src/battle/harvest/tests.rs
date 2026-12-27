@@ -5018,3 +5018,56 @@ fn campaign_miners_drive_and_settle_only_with_their_own_house() {
         assert_eq!(b.credits(), 1000);
     }
 }
+
+#[test]
+fn virtual_purifiers_follow_each_computer_difficulty_and_stack_with_real_ones() {
+    use crate::battle::{BattleResponse, BattleSession};
+    use serde_json::json;
+    for profile in ["ra2", "yuri"] {
+        for (counts, bonus, expected) in [
+            ("4,2,0", ".25", [1000, 2000, 1500, 1000]),
+            ("3,1,0", ".40", [1000, 2200, 1400, 1000]),
+        ] {
+            let mut session = BattleSession::new();
+            let request = json!({
+                "op":"start","profileId":profile,"width":24,"height":18,"blocked":[],
+                "skirmishAi":true,
+                "skirmishSeats":[
+                    {"side":0,"team":0,"cpu":0},{"side":4,"team":0,"cpu":3},
+                    {"side":7,"team":0,"cpu":2},{"side":9,"team":0,"cpu":1}
+                ],
+                "units":[
+                    {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+                    {"id":2,"side":4,"kind":2,"x":16,"y":1,"hp":800},
+                    {"id":3,"side":7,"kind":2,"x":1,"y":10,"hp":800},
+                    {"id":4,"side":9,"kind":2,"x":16,"y":10,"hp":800}
+                ],
+                "rules":{
+                    "General":[["AIVirtualPurifiers",counts],["PurifierBonus",bonus]],
+                    "BuildingTypes":[["0","PLANT"]],
+                    "PLANT":[["Strength","800"],["OrePurifier","yes"]]
+                }
+            });
+            assert!(matches!(
+                session.handle(&serde_json::to_vec(&request).unwrap()),
+                BattleResponse::State { .. }
+            ));
+            let rules = session.rules.as_ref().unwrap();
+            let battle = session.battle.as_mut().unwrap();
+            let harvest = &mut session.harvest;
+            harvest.prepare(battle, rules, &session.unit_meta);
+            for (side, credits) in [0, 4, 7, 9].into_iter().zip(expected) {
+                assert_eq!(
+                    harvest.docks.settle_purifiers(rules, side, 10, 1000),
+                    credits
+                );
+            }
+            insert_meta(&mut session.unit_meta, 3, "PLANT");
+            harvest.prepare(battle, rules, &session.unit_meta);
+            assert_eq!(
+                harvest.docks.settle_purifiers(rules, 7, 10, 1000),
+                expected[2] + u32::from(rules.general.purifier_bonus_1000)
+            );
+        }
+    }
+}

@@ -62,7 +62,9 @@ pub(super) struct DockBook {
     pub(super) forced: BTreeMap<u32, (i32, i32)>,
     /// Living ready docks from the last [`Self::rebuild_index`] (stable roster order).
     ready: Vec<ReadyPad>,
-    /// Live OrePurifier counts by side from the same index pass.
+    /// Opening computer bonuses, kept apart from live buildings.
+    pub(super) virtual_purifiers: [u32; 256],
+    /// Combined OrePurifier counts by skirmish side.
     purifiers: [u32; 256],
     /// Only campaign miners carry house slots. Maintained in roster id order.
     owners: Vec<(u32, u32)>,
@@ -81,6 +83,7 @@ impl Default for DockBook {
             holders: BTreeMap::new(),
             forced: BTreeMap::new(),
             ready: Vec::new(),
+            virtual_purifiers: [0; 256],
             purifiers: [0; 256],
             owners: Vec::new(),
             house_purifiers: Vec::new(),
@@ -139,7 +142,7 @@ impl DockBook {
     /// Preserve unit order for equal-distance candidate pads.
     pub(super) fn rebuild_index(&mut self, b: &Battle, roster: &super::Roster) {
         self.ready.clear();
-        self.purifiers.fill(0);
+        self.purifiers = self.virtual_purifiers;
         self.owners.clear();
         self.house_purifiers.clear();
         for &(slot, role) in &roster.rows {
@@ -376,7 +379,8 @@ impl DockBook {
             return base_credits;
         }
         let bonus_num = u64::from(rules.general.purifier_bonus_1000);
-        let bonus = (u64::from(base_credits) * u64::from(purifiers) * bonus_num) / 1000;
+        let bonus =
+            (u64::from(base_credits) * u64::from(purifiers)).saturating_mul(bonus_num) / 1000;
         base_credits.saturating_add(bonus.min(u64::from(u32::MAX)) as u32)
     }
 

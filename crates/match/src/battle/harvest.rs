@@ -471,6 +471,11 @@ impl Harvest {
         self
     }
 
+    /// Only skirmish computer seats supply a virtual purifier count.
+    pub(super) fn set_virtual_purifiers(&mut self, side: u8, count: u32) {
+        self.docks.virtual_purifiers[usize::from(side)] = count;
+    }
+
     /// Campaign actions 85/86 / Basic growth gates.
     pub(super) fn set_growth_flags(&mut self, tiberium: bool, vein: bool) {
         self.field.set_growth_flags(tiberium, vein);

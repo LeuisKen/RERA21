@@ -200,6 +200,10 @@ impl Opponent {
         (self.prices, self.faction, self.country.as_deref())
     }
 
+    pub(super) fn virtual_purifiers(&self, rules: &Rules) -> u32 {
+        rules.general.ai_virtual_purifiers[difficulty_row(self.level)]
+    }
+
     pub(super) fn side(&self) -> u8 {
         self.side
     }
