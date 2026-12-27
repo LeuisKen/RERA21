@@ -121,6 +121,13 @@ impl Battle {
 
     pub(in crate::battle) fn weapon_origin(&self, ai: usize, cell_rangefinding: bool) -> [i32; 3] {
         let mut origin = self.object_center_256(ai);
+        if self.agents[ai].motion.air_height != 0
+            && self.air_target(ai)
+            && let Some(([x, y, _], _, _)) = self.airfield.previous_launch(self.units[ai].id)
+        {
+            origin[0] = x;
+            origin[1] = y;
+        }
         if cell_rangefinding {
             origin[0] = (origin[0] + 128).div_euclid(256) * 256;
             origin[1] = (origin[1] + 128).div_euclid(256) * 256;

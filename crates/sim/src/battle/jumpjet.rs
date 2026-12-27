@@ -305,7 +305,8 @@ impl Battle {
             || motion.jet == 0
             || motion.jet_leg.departure.is_none()
             || motion.air_height == 0
-            || !matches!(agent.order, Order::Move { .. })
+            || !(matches!(agent.order, Order::Move { .. })
+                || (has_attack_order(agent.order) && motion.guard_station.is_some()))
         {
             return None;
         }
@@ -943,6 +944,9 @@ impl Battle {
                 || profile.deploy_to_land
                 || (attacking
                     && (profile.hover_attack || matches!(agent.order, Order::Attack { .. }))));
+        if rotor && (!attacking || deployed) {
+            self.agents[ui].motion.guard_station = None;
+        }
         if !moving && !attacking {
             self.agents[ui].motion.pace = 0;
             self.agents[ui].motion.carry = 0;
@@ -967,6 +971,17 @@ impl Battle {
                     && !self.spawn_cell_open(unit.x, unit.y, MOBILITY_FLY)
                 {
                     return false;
+                }
+                // Hover fire sends the locomotor to a nearby open cell. Keep
+                // that navigation request separate from the weapon's aim.
+                if attacking && profile.hover_attack && self.agents[ui].body.is_some() {
+                    self.agents[ui].motion.guard_station =
+                        self.open_hover_cell(ui).map(|(dx, dy)| HoverStation {
+                            dx,
+                            dy,
+                            spot: 0,
+                            pending: false,
+                        });
                 }
                 self.agents[ui].motion.jet_leg.departure = Some(rotor::Departure::new(profile));
                 return true;

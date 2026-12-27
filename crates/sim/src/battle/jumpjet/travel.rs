@@ -103,8 +103,26 @@ impl Battle {
     /// Sustained hover uses the same flight path to approach a weapon target
     /// and to move. The combat order stays live when the craft reaches range.
     fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
-        match self.agents[ui].order {
+        let a = &self.agents[ui];
+        match a.order {
             Order::Move { x, y } => Some((x, y)),
+            order
+                if super::has_attack_order(order)
+                    && self.units[ui].kind != KIND_INFANTRY
+                    && a.motion.guard_station.is_some() =>
+            {
+                // The world destination stays fixed as the craft crosses
+                // the boundary into its reserved hover cell.
+                if let Some(turn) = a.motion.jet_leg.turn {
+                    return Some(turn.destination);
+                }
+                let station = a.motion.guard_station?;
+                let unit = self.units[ui];
+                Some((
+                    unit.x + i32::from(station.dx),
+                    unit.y + i32::from(station.dy),
+                ))
+            }
             Order::Attack { target } if profile.balloon_hover => {
                 let ti = self.index_of(target)?;
                 let (a, t) = (self.units[ui], self.units[ti]);
@@ -158,6 +176,7 @@ impl Battle {
         }
         if a.motion.jet_leg.turn.is_some() {
             if matches!(a.order, Order::Move { .. })
+                || (super::has_attack_order(a.order) && a.motion.guard_station.is_some())
                 || (profile.balloon_hover && matches!(a.order, Order::Idle | Order::Attack { .. }))
             {
                 return true;
@@ -403,6 +422,7 @@ impl Battle {
                 self.agents[ui].motion.jet_leg.turn = None;
             } else {
                 self.agents[ui].motion.jet_leg = FlightLeg::default();
+                self.agents[ui].motion.guard_station = None;
             }
             if moving {
                 // Revalidate from the settled subcell. A lost attack has no

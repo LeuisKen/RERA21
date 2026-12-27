@@ -2008,3 +2008,38 @@ fn fixed_cell_fire_survives_takeoff_retarget_and_stop() {
         );
     }
 }
+
+#[test]
+fn rotor_approach_uses_a_neighbor_without_replacing_the_force_fire_cell() {
+    use crate::battle::OrderTarget;
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    for enabled in [false, true] {
+        let mut b = helicopter();
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                hover_attack: enabled,
+                ..craft()
+            }
+        ));
+        b.scenario_jumpjet_guard(1);
+        let order = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 14, y: 10 });
+        assert_eq!(b.issue_player_orders(&[1], order), 1);
+        let mut fired = false;
+        for _ in 0..100 {
+            b.tick();
+            assert_eq!(
+                b.player_order_target(1),
+                Some(OrderTarget::AttackGround { x: 14, y: 10 })
+            );
+            fired |= b
+                .shots()
+                .iter()
+                .any(|s| (s.from, s.to, s.tx, s.ty) == (1, 0, 14, 10));
+        }
+        assert!(fired);
+        assert_eq!(b.air_height(1), if enabled { craft().height } else { 0 });
+        let (x, y) = position(&b);
+        assert_eq!(x.abs().max(y.abs()), if enabled { 256 } else { 0 });
+    }
+}

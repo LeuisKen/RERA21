@@ -606,7 +606,7 @@ fn repaint_moves_with_the_camera_without_restarting_a_flash_or_advancing_a_shell
     let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(2, 2, 0, 13)]);
     let mut canvas = Canvas::new();
     let mut dusk = View::unlit(&land, origin, 90_000);
-    dusk.light = crate::lighting::FrameLight::test_ambient(500);
+    dusk.light = crate::lighting::FrameLight::test_ambient(512);
     art.effects.rounds.flashes[0].at.0 += 10;
     for (normal, red) in [(false, 40), (true, 80)] {
         art.reset_effect_report();
