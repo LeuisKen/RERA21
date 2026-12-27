@@ -16,6 +16,88 @@ fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
 }
 
 #[test]
+fn ordinary_vertical_rounds_use_the_projectile_not_artillery_gravity() {
+    for (properties, expected) in [
+        (
+            vec![
+                ("Vertical", "yes"),
+                ("DetonationAltitude", "8192"),
+                ("Acceleration", "2"),
+            ],
+            (Some(8192), 2),
+        ),
+        (vec![("Vertical", "yes")], (Some(0), 3)),
+        (vec![("Vertical", "yes"), ("Inviso", "yes")], (None, 0)),
+        (vec![("Vertical", "no")], (None, 0)),
+    ] {
+        let rows = sections(&[
+            ("VehicleTypes", &[("0", "Carrier")]),
+            ("Carrier", &[("Primary", "Release")]),
+            (
+                "Release",
+                &[("Damage", "50"), ("Range", "2"), ("Projectile", "Payload")],
+            ),
+            ("Payload", &properties),
+            ("AudioVisual", &[("Gravity", "12")]),
+        ]);
+        let rules = Rules::new(&rows);
+        let gun = rules
+            .get("Carrier")
+            .unwrap()
+            .primary
+            .as_ref()
+            .unwrap()
+            .ballistics;
+        assert_eq!((gun.drop_ceiling, gun.gravity), expected);
+        assert_eq!(gun.style, 0);
+    }
+}
+
+#[test]
+fn drop_speed_uses_final_range_and_reserves_authored_speed_for_turning_rounds() {
+    for (rot, floater, gravity, expected) in [
+        ("0", "no", "6", 52),
+        ("0", "yes", "6", 37),
+        ("0", "yes", "7", 40),
+        ("1", "no", "6", 51),
+        ("1", "yes", "7", 51),
+    ] {
+        let rows = sections(&[
+            ("VehicleTypes", &[("0", "Carrier")]),
+            ("Carrier", &[("Primary", "Release")]),
+            (
+                "Release",
+                &[
+                    ("Damage", "50"),
+                    ("Range", "1.5"),
+                    ("Speed", "20"),
+                    ("Projectile", "Payload"),
+                ],
+            ),
+            (
+                "Payload",
+                &[
+                    ("Vertical", "yes"),
+                    ("ROT", rot),
+                    ("Floater", floater),
+                    ("Acceleration", "1"),
+                ],
+            ),
+            ("AudioVisual", &[("Gravity", gravity)]),
+        ]);
+        let rules = Rules::new(&rows);
+        let gun = rules
+            .get("Carrier")
+            .unwrap()
+            .primary
+            .as_ref()
+            .unwrap()
+            .ballistics;
+        assert_eq!((gun.speed_256, gun.gravity), (expected, 1));
+    }
+}
+
+#[test]
 fn wave_emission_does_not_depend_on_a_positive_ambient_damage_or_warhead_name() {
     for ambient in [None, Some("0"), Some("15")] {
         let mut weapon = vec![
@@ -650,6 +732,7 @@ fn area_and_drain_roles_survive_rules_ingestion() {
             "Beam",
             &[
                 ("DiskLaser", "yes"),
+                ("IsLaser", "no"),
                 ("Warhead", "Pulse"),
                 ("Damage", "12"),
                 ("Range", "6"),
@@ -677,6 +760,9 @@ fn area_and_drain_roles_survive_rules_ingestion() {
         Some(0)
     );
     assert!(rules.weapon_flags("Draw").unwrap().drain_weapon);
+    let beam = &rules.weapons.lasers[0];
+    assert!(beam.disk);
+    assert_eq!(beam.duration, 10);
     assert_ne!(
         rules
             .get("Siphon")

@@ -106,6 +106,52 @@ fn brace_start(shroud: bool) -> serde_json::Value {
 }
 
 #[test]
+fn self_targeted_deploy_remains_available_outside_the_regular_weapon_pair() {
+    let mut start = brace_start(false);
+    start["rules"]["SA"] = json!([["MindControl", "yes"]]);
+    start["rules"]["GI"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["FireUp", "6"]));
+    start["rules"]["GI"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["UndeployDelay", "19"]));
+    start["rules"]["Para"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["AreaFire", "yes"]));
+    let mut session = BattleSession::new();
+    assert_state(&handle(&mut session, &start));
+    let unit = session.rules.as_ref().unwrap().get("GI").unwrap();
+    assert!(super::super::weapon_pair(unit).1.is_none());
+    let deploy = json!({"op": "deploySelected", "ids": [1]});
+    assert_eq!(deployed_ids(&handle(&mut session, &deploy)), [1]);
+    let BattleResponse::State { shots, .. } =
+        handle(&mut session, &json!({"op": "step", "ticks": 5}))
+    else {
+        panic!("expected windup state")
+    };
+    assert!(shots.iter().all(|s| s.from != 1));
+    let BattleResponse::State { shots, .. } =
+        handle(&mut session, &json!({"op": "step", "ticks": 1}))
+    else {
+        panic!("expected combat state")
+    };
+    let own: Vec<_> = shots.iter().filter(|s| s.from == 1).collect();
+    assert_eq!(own.len(), 1);
+    let shot = own[0];
+    assert_eq!((shot.slot, shot.x, shot.y), (1, shot.tx, shot.ty));
+    assert!(session.infantry_stance(1).unwrap().deployed);
+    for _ in 0..2 {
+        assert_state(&handle(&mut session, &json!({"op": "step", "ticks": 6})));
+    }
+    assert!(session.infantry_stance(1).unwrap().deployed);
+    assert_state(&handle(&mut session, &json!({"op": "step", "ticks": 1})));
+    assert!(!session.infantry_stance(1).unwrap().deployed);
+}
+
+#[test]
 fn infantry_stance_deploy_selected_batch_retract_move_timing_and_gates() {
     let mut session = BattleSession::new();
     assert_state(&handle(&mut session, &brace_start(false)));
@@ -191,7 +237,7 @@ fn infantry_stance_deploy_selected_batch_retract_move_timing_and_gates() {
         })
     );
 
-    // Re-expand one, then move auto-undeploys with age reset.
+    // A ground click cannot restart the animation or retract the stance.
     assert_state(&handle(
         &mut session,
         &json!({"op": "deploySelected", "ids": [1]}),
@@ -211,6 +257,13 @@ fn infantry_stance_deploy_selected_batch_retract_move_timing_and_gates() {
             elapsed: 3
         })
     );
+    let refused = handle(
+        &mut session,
+        &json!({"op": "move", "ids": [1], "x": 6, "y": 2}),
+    );
+    assert_eq!(deployed_ids(&refused), [1]);
+    assert_eq!(session.infantry_stance(1).unwrap().elapsed, 3);
+    assert_state(&handle(&mut session, &json!({"op":"deploy", "id":1})));
     let moved = handle(
         &mut session,
         &json!({"op": "move", "ids": [1], "x": 6, "y": 2}),
@@ -223,7 +276,7 @@ fn infantry_stance_deploy_selected_batch_retract_move_timing_and_gates() {
             deployed: false,
             elapsed: 0
         }),
-        "move leave is a successful swap for Undeploy anim"
+        "the move must preserve the packing animation"
     );
 
     // Illegal-only batch rejects without clearing existing stance age.
@@ -257,6 +310,70 @@ fn infantry_stance_deploy_selected_batch_retract_move_timing_and_gates() {
     assert_eq!(session.infantry_stance(1), None);
     assert_eq!(session.infantry_stance(2), None);
     assert!(deployed_ids(&handle(&mut session, &json!({"op": "state"}))).is_empty());
+}
+
+#[test]
+fn a_deployed_pointer_uses_revealed_ground_and_not_the_recipient_set() {
+    let mut session = BattleSession::new();
+    assert_state(&handle(&mut session, &brace_start(true)));
+    assert_state(&handle(&mut session, &json!({"op":"deploy", "id":1})));
+    assert!(session.deployment_blocks_pointer(&[1], 1, 2));
+    assert!(session.deployment_blocks_pointer(&[2, 1], 1, 2));
+    assert!(!session.deployment_blocks_pointer(&[1, 2], 5, 2));
+    assert!(!session.explored_cell(13, 11));
+    assert!(!session.deployment_blocks_pointer(&[1], 13, 11));
+    let hidden = handle(&mut session, &json!({"op":"move","ids":[1],"x":13,"y":11}));
+    assert_eq!(deployed_ids(&hidden), [1]);
+    let mut ids = vec![3, 1, 2];
+    session.retain_ground_movers(&mut ids);
+    assert_eq!(ids, [3, 2]);
+    let mixed = handle(&mut session, &json!({"op":"move","ids":[1,2],"x":5,"y":2}));
+    assert_eq!(deployed_ids(&mixed), [1]);
+    let invalid = handle(&mut session, &json!({"op":"move","ids":[1,4],"x":5,"y":2}));
+    assert_eq!(invalid, BattleResponse::error("invalid_request"));
+}
+
+#[test]
+fn a_route_recorded_before_deployment_rechecks_each_recipient_on_commit() {
+    use super::super::{PlannedOrder, Request};
+    let mut session = BattleSession::new();
+    assert_state(&handle(&mut session, &brace_start(false)));
+    let steps = [
+        Request::Move {
+            ids: vec![1, 2],
+            x: 5,
+            y: 2,
+        },
+        Request::AttackMove {
+            ids: vec![1, 2],
+            x: 7,
+            y: 2,
+        },
+    ]
+    .map(|request| PlannedOrder::from_request(request).unwrap());
+    assert!(session.check_waypoint(&[], &steps[0]).is_ok());
+    assert!(session.check_waypoint(&steps[..1], &steps[1]).is_ok());
+    assert_state(&handle(&mut session, &json!({"op":"deploy", "id":1})));
+    assert!(!session.can_patrol(1));
+    for request in [
+        Request::Attack {
+            ids: vec![1],
+            target: 4,
+        },
+        Request::GroupTarget {
+            ids: vec![1],
+            target: 4,
+        },
+    ] {
+        let unreachable = PlannedOrder::from_request(request).unwrap();
+        assert!(!session.commit_plan(core::iter::once(unreachable)));
+    }
+    assert!(session.commit_plan(steps.into_iter()));
+    assert!(session.player_order_target(1).is_none());
+    assert!(session.player_order_target(2).is_some());
+    let battle = session.battle.as_ref().unwrap();
+    assert_eq!(battle.unit_order_depth(1), 0);
+    assert_eq!(battle.unit_order_depth(2), 1);
 }
 
 #[test]

@@ -16,6 +16,7 @@ mod animation;
 mod boarding;
 mod clusters;
 mod death;
+mod disk;
 mod fragments;
 pub use animation::ImpactTiming;
 pub use fragments::{FragmentEffect, FragmentSample};
@@ -60,6 +61,7 @@ pub(super) struct ShotPayload {
     /// Weapon slot that profiles and presentation refer to.
     slot: u8,
     ballistics: Ballistics,
+    range_256: i32,
     damage: i32,
     verses: [i32; 11],
     rof: u16,
@@ -71,6 +73,7 @@ impl ShotPayload {
         Self {
             slot,
             ballistics,
+            range_256: weapon.range_256,
             damage: weapon.damage,
             verses: *weapon.verses,
             rof: weapon.rof,
@@ -186,6 +189,9 @@ pub struct Ballistics {
     pub wood: bool,
     /// Vertical acceleration of shells or the first drop of an invisible round.
     pub gravity: u16,
+    /// A vertical release uses the socket's XY and detonates above this height.
+    /// It retains ordinary (non-artillery) target reach before release.
+    pub drop_ceiling: Option<i32>,
     pub instant: InstantAim,
     pub inviso: bool,
     /// Ordinary rounds iterate Cluster, including the default single burst.
@@ -236,6 +242,13 @@ pub struct Ballistics {
 }
 
 impl Ballistics {
+    /// Non-turning projectiles derive their acceleration threshold from
+    /// weapon range and world gravity, independently of the drop's acceleration.
+    pub fn drop_speed(range: i32, gravity: u16, floater: bool) -> u16 {
+        let speed = arc::scaled_muzzle_speed(i64::from(range.max(0)), i64::from(gravity), floater);
+        u16::try_from(speed).unwrap_or(u16::MAX)
+    }
+
     /// Eight-way flash lists start at screen north and run clockwise.
     /// Other lists use their first entry for every facing.
     pub fn muzzle_index(yaw32: u16, count: usize) -> usize {
@@ -326,6 +339,8 @@ pub(super) struct Projectiles {
     jitter_rearm: bool,
     burst_tails: BTreeMap<u32, BurstTail>,
     flights: Vec<Flight>,
+    disks: Vec<disk::Charge>,
+    disk_segments: Vec<(Shot, [[i32; 3]; 2])>,
     landings: Vec<boarding::Landing>,
     waves: Vec<sonic::Wave>,
     fields: Vec<magnetic::Field>,
@@ -484,6 +499,12 @@ impl Battle {
     }
 
     pub(super) fn stamp_projectile_payloads(&self, stamp: &mut super::SyncStamp) {
+        if !self.projectiles.disks.is_empty() {
+            stamp.word(self.projectiles.disks.len() as u32);
+            for charge in &self.projectiles.disks {
+                charge.stamp(stamp);
+            }
+        }
         stamp.word(self.projectiles.flights.len() as u32);
         for flight in &self.projectiles.flights {
             stamp.word(flight.from_id);
@@ -742,6 +763,8 @@ impl Battle {
             &mut self.projectiles.health_pending,
         );
         self.resolve_landings();
+        // A newly released disk first advances on the following combat step.
+        self.advance_disks();
     }
 
     pub fn round_holds(&self) -> &[RoundHold] {
@@ -943,10 +966,18 @@ impl Battle {
         let (Some(slot), Some(spec)) = (agent.area_slot, agent.spec.as_ref()) else {
             return false;
         };
-        let weapon = match slot {
-            0 => super::primary_weapon(spec),
-            1 if spec.secondary.is_some() => {
-                super::secondary_weapon(spec.secondary.as_ref().unwrap())
+        let (weapon, ballistics) = match (slot, spec.secondary.as_ref()) {
+            (0, _) => (super::primary_weapon(spec), agent.ballistics[0]),
+            (1, Some(secondary)) => (super::secondary_weapon(secondary), agent.ballistics[1]),
+            (1, None) => {
+                let Some((weapon, gun)) = agent
+                    .area_profile
+                    .as_ref()
+                    .and_then(|profile| profile.exclusive.as_ref())
+                else {
+                    return false;
+                };
+                (super::secondary_weapon(weapon), *gun)
             }
             _ => return false,
         };
@@ -959,7 +990,7 @@ impl Battle {
         self.shot_buf[index].y = cell.1;
         self.shot_buf[index].tx = cell.0;
         self.shot_buf[index].ty = cell.1;
-        let payload = ShotPayload::new(slot, agent.ballistics[slot as usize], weapon);
+        let payload = ShotPayload::new(slot, ballistics, weapon);
         let launch = Launch {
             index,
             output,
@@ -1010,6 +1041,7 @@ impl Battle {
         let ShotPayload {
             slot,
             mut ballistics,
+            range_256,
             mut damage,
             verses,
             rof,
@@ -1169,6 +1201,49 @@ impl Battle {
         impact.wall_absolute |= ballistics.wall_absolute;
         impact.wood |= ballistics.wood;
 
+        if self
+            .laser_profile(ballistics.laser_id)
+            .is_some_and(|p| p.disk)
+        {
+            self.rearm_weapon(ai, rider, from_id, to_id, &ballistics, rof);
+            let shot = &mut self.shot_buf[index];
+            shot.slot = slot;
+            shot.effect = effect;
+            shot.effect.report = None;
+            if let Some(trace) = &mut shot.effect.laser {
+                trace.charging = true;
+            }
+            // Disk emitters never create a conventional bullet. Capture the
+            // payload now, so changing rank or slot cannot change its damage.
+            let round = Flight {
+                from_id: self.units[ai].id,
+                to_id,
+                aim_x: cell.0,
+                aim_y: cell.1,
+                firer_side,
+                slot,
+                elite,
+                gunner_mode,
+                impact_id: ballistics.impact_id,
+                payload_id: ballistics.payload_id,
+                damage,
+                verses,
+                targets,
+                spread_256: ballistics.spread_256,
+                edge_1000: ballistics.edge_1000,
+                affects_allies: ballistics.affects_allies || self.is_berserk(from_id),
+                infantry_death: self
+                    .projectile_effects(ballistics.payload_id, from_id, slot)
+                    .infantry_death,
+                wall: impact.wall,
+                wall_absolute: impact.wall_absolute,
+                wood: impact.wood,
+                ..Flight::default()
+            };
+            self.start_disk(ai, ti, round, ballistics.laser_id, range_256, report);
+            return true;
+        }
+
         let (mut aim_x, mut aim_y) = cell;
         let mut scattered = self.flak_aim(
             ai,
@@ -1188,7 +1263,10 @@ impl Battle {
         }
 
         // launch_ticks > 0 (spawned missiles): aim at launch-time ground cell like style 1.
-        let style = if ballistics.launch_ticks > 0 {
+        let drop_ceiling = ballistics
+            .drop_ceiling
+            .filter(|_| ballistics.launch_ticks == 0 && ballistics.rocket.is_none());
+        let style = if ballistics.launch_ticks > 0 || drop_ceiling.is_some() {
             1
         } else {
             match ballistics.style {
@@ -1198,7 +1276,10 @@ impl Battle {
         };
         let powered = style != 0 && ballistics.speed_256 > 0;
 
-        let ballistic = style == 1 && ballistics.launch_ticks == 0 && ballistics.gravity > 0;
+        let ballistic = drop_ceiling.is_none()
+            && style == 1
+            && ballistics.launch_ticks == 0
+            && ballistics.gravity > 0;
         let foundation = ti
             .filter(|&i| {
                 ballistic
@@ -1220,7 +1301,8 @@ impl Battle {
         };
         let mut flight_aim_x = aim_x;
         let mut flight_aim_y = aim_y;
-        if impact.subject_to_walls
+        if drop_ceiling.is_none()
+            && impact.subject_to_walls
             && let Some((wx, wy)) = self.first_wall_on_path(from_x, from_y, aim_x, aim_y)
         {
             flight_aim_x = wx;
@@ -1241,7 +1323,26 @@ impl Battle {
                 (victim, flight_aim_x, flight_aim_y),
             )
         });
-        let flight = if ballistic {
+        let flight = if let Some(ceiling) = drop_ceiling {
+            let origin = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
+            [flight_aim_x, flight_aim_y] = lead::cell(origin);
+            collision = ImpactCollision::None;
+            effect.target_air_height = 0;
+            let (shell, estimate) =
+                self.vertical_launch(origin, ballistics.gravity, ballistics.speed_256);
+            let next = origin[2]
+                .saturating_add(shell.step[2])
+                .saturating_sub(shell.step[3]);
+            if next > ceiling {
+                scattered = Some([origin[0], origin[1], next]);
+                0
+            } else {
+                scattered = None;
+                effect.arc = Some(shell.step);
+                travelling = Some(shell);
+                estimate
+            }
+        } else if ballistic {
             let (flight, step) = if let Some(position) = scattered {
                 let base = self.missile_target(Some(ai), 0, 0);
                 let offset = self.mount_offset(ai, ballistics.mount, yaw32, hull_yaw32);
@@ -1913,6 +2014,7 @@ impl Battle {
                 Some(ShotPayload {
                     slot: 0,
                     ballistics: self.agents[ai].ballistics[0],
+                    range_256: stats.range * 256,
                     damage: stats.damage,
                     verses: [1000; 11],
                     rof: stats.cooldown,

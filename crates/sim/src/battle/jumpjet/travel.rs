@@ -9,6 +9,19 @@ use crate::battle::turret::{DriveTurn, YAW_CIRCLE, flight_vector, turn_toward, y
 
 const CELL: i32 = 256;
 
+fn inside_arrival_radius(dx: i32, dy: i32) -> bool {
+    u64::from(dx.unsigned_abs()).pow(2) + u64::from(dy.unsigned_abs()).pow(2) < 20 * 20
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Takeoff {
+    Requested,
+    Climbing,
+    Hovering,
+    #[default]
+    Travelling,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct RotorTurn {
     offset: (i16, i16),
@@ -16,9 +29,25 @@ pub(super) struct RotorTurn {
     pub(super) heading: JetHeading,
     destination: (i32, i32),
     pub(super) hold: bool,
+    takeoff: Takeoff,
+    next_spot: Option<u8>,
 }
 
 impl RotorTurn {
+    pub(super) fn admit_lift(&mut self) -> bool {
+        if self.takeoff != Takeoff::Requested {
+            return false;
+        }
+        self.takeoff = Takeoff::Climbing;
+        true
+    }
+
+    pub(super) fn visit_height(&mut self, altitude: u32, cruise: u32) {
+        if self.takeoff == Takeoff::Climbing && altitude >= cruise {
+            self.takeoff = Takeoff::Hovering;
+        }
+    }
+
     pub(super) fn samples(self) -> [(i16, i16); 2] {
         let (x, y) = self.offset;
         [
@@ -42,18 +71,122 @@ impl RotorTurn {
 }
 
 impl Battle {
+    /// Posting a sentry changes its search policy. A lift already in
+    /// progress keeps the previously selected cell and infantry subcell.
+    pub(in crate::battle) fn inherit_hover_route(&mut self, i: usize) {
+        let motion = &self.agents[i].motion;
+        if motion.air_height != 0 && self.units[i].kind == KIND_INFANTRY && self.hover_patrol(i) {
+            let unit = self.units[i];
+            let goal = motion
+                .jet_leg
+                .turn
+                .map(|turn| turn.destination)
+                .or_else(|| {
+                    let station = motion.guard_station?;
+                    (self.agents[i].move_cooldown == 0).then_some((
+                        unit.x + i32::from(station.dx),
+                        unit.y + i32::from(station.dy),
+                    ))
+                });
+            if let Some((x, y)) = goal {
+                self.agents[i].firing_goal = Some((x as u16, y as u16));
+                self.prepare_hover_move(i, self.jet_profile(i));
+            }
+        }
+        self.agents[i].motion.guard_station = None;
+    }
+
     /// Reserve a quarter-cell once per destination. A changed order keeps
     /// the physical position, current steering arc and horizontal speed.
     pub(super) fn prepare_hover_move(&mut self, ui: usize, profile: JumpjetProfile) -> bool {
-        let a = &self.agents[ui];
-        let (Order::Move { x, y }, Some(body)) = (a.order, a.body) else {
+        let Some(goal) = self.hover_destination(ui) else {
             return false;
         };
+        self.hover_route(ui, profile, goal)
+    }
+
+    /// A stop and a new destination are separate navigation requests.
+    /// Choose the hover point on admission, before scheduling the next visit.
+    pub(in crate::battle) fn patrol_route(&mut self, i: usize, goal: Option<(u16, u16)>) {
+        if self.agents[i].firing_goal == goal {
+            return;
+        }
+        if !self.infantry_flight_leg(i) {
+            if let Some((x, y)) = goal
+                && self.hover_route(i, self.jet_profile(i), (i32::from(x), i32::from(y)))
+            {
+                self.agents[i].firing_goal = goal;
+            }
+            return;
+        }
+
+        // The mission changes navigation after the locomotor has committed
+        // this step. Interrupting a route first requests a local hover. Keep
+        // it if the requested destination cannot accommodate another flyer.
+        let Some(cell) = self.patrol_stop_cell(i) else {
+            return;
+        };
+        if goal == Some(cell) {
+            return;
+        }
+        let local = self.local_hover_slot(i, cell);
+        let assigned = goal.and_then(|(x, y)| {
+            self.hover_spot(i32::from(x), i32::from(y))
+                .map(|s| ((x, y), s))
+        });
+        if let Some((destination, spot)) = assigned.or(local) {
+            self.queue_hover_slot(i, destination, spot);
+        }
+    }
+
+    fn local_hover_slot(&mut self, i: usize, cell: (u16, u16)) -> Option<((u16, u16), u8)> {
+        let (x, y) = (i32::from(cell.0), i32::from(cell.1));
+        if let Some(index) = self.cell_index(x, y) {
+            let mark = self.layer_mark(index, MOBILITY_FLY);
+            if mark != 0 && mark != i as u32 + 1 {
+                return None;
+            }
+        }
+        self.hover_spot(x, y).map(|spot| (cell, spot))
+    }
+
+    fn queue_hover_slot(&mut self, i: usize, cell: (u16, u16), spot: u8) {
+        let a = &mut self.agents[i];
+        if let Some(turn) = &mut a.motion.jet_leg.turn {
+            a.firing_goal = Some(cell);
+            turn.next_spot = Some(spot);
+        }
+    }
+
+    pub(in crate::battle) fn stop_hover_patrol(&mut self, i: usize) {
+        if !self.infantry_flight_leg(i) || !self.is_area_watch(i) {
+            return;
+        }
+        if let Some(cell) = self.patrol_stop_cell(i) {
+            // Release the tracked target before clearing the route. Each
+            // cancellation requests a local station without resetting thrust.
+            if super::has_attack_order(self.agents[i].order)
+                && let Some((cell, spot)) = self.local_hover_slot(i, cell)
+            {
+                self.queue_hover_slot(i, cell, spot);
+            }
+            if let Some((cell, spot)) = self.local_hover_slot(i, cell) {
+                self.queue_hover_slot(i, cell, spot);
+            }
+        }
+    }
+
+    fn hover_route(&mut self, ui: usize, profile: JumpjetProfile, (x, y): (i32, i32)) -> bool {
+        let a = &self.agents[ui];
+        let Some(body) = a.body else { return false };
         if !profile.balloon_hover || profile.speed == 0 || body.scripted || a.path_outside {
             return false;
         }
         let leg = a.motion.jet_leg;
-        if leg.turn.is_some_and(|turn| turn.destination == (x, y)) {
+        if leg
+            .turn
+            .is_some_and(|turn| turn.destination == (x, y) || turn.next_spot.is_some())
+        {
             return true;
         }
         let unit = self.units[ui];
@@ -68,15 +201,21 @@ impl Battle {
             },
             |pair| pair[0],
         );
-        let heading = if a.mobility == MOBILITY_FLY {
+        let heading = if a.mobility == MOBILITY_FLY && a.motion.guard_station.is_none() {
             leg.station_heading()
                 .unwrap_or_else(|| JetHeading::new(DriveTurn::heading(body.yaw32)))
         } else {
             JetHeading::takeoff()
         };
-        let Some(spot) = self.hover_spot(x, y) else {
+        let spot = a
+            .motion
+            .guard_station
+            .filter(|s| (unit.x + i32::from(s.dx), unit.y + i32::from(s.dy)) == (x, y))
+            .map(|s| s.spot);
+        let Some(spot) = spot.or_else(|| self.hover_spot(x, y)) else {
             return false;
         };
+        let patrol = self.hover_patrol(ui);
         let cruise = self.veteran_speed_at(ui).apply_u16(profile.speed).max(1);
         let a = &mut self.agents[ui];
         a.move_cooldown = 0;
@@ -86,6 +225,13 @@ impl Battle {
             turn: Some(RotorTurn {
                 offset,
                 destination: (x, y),
+                takeoff: if a.mobility != MOBILITY_FLY && patrol {
+                    Takeoff::Requested
+                } else if a.motion.air_height < profile.height {
+                    Takeoff::Climbing
+                } else {
+                    Takeoff::Travelling
+                },
                 ..Default::default()
             }),
             station: super::station::Approach::cruise(heading, cruise),
@@ -98,12 +244,26 @@ impl Battle {
         true
     }
 
+    fn hover_destination(&self, ui: usize) -> Option<(i32, i32)> {
+        let a = &self.agents[ui];
+        match a.order {
+            Order::Move { x, y } => Some((x, y)),
+            Order::Idle | Order::Guard { .. } if self.hover_patrol(ui) => {
+                a.firing_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
+            }
+            _ => None,
+        }
+    }
+
     /// Sustained hover uses the same flight path to approach a weapon target
     /// and to move. The combat order stays live when the craft reaches range.
     pub(super) fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
         let a = &self.agents[ui];
         match a.order {
-            Order::Move { x, y } => Some((x, y)),
+            Order::Move { .. } => self.hover_destination(ui),
+            Order::Idle | Order::Guard { .. } if self.hover_patrol(ui) => {
+                self.hover_destination(ui)
+            }
             order
                 if super::has_attack_order(order)
                     && self.units[ui].kind != KIND_INFANTRY
@@ -174,6 +334,7 @@ impl Battle {
         }
         if a.motion.jet_leg.turn.is_some() {
             if matches!(a.order, Order::Move { .. })
+                || self.hover_patrol(ui)
                 || (super::has_attack_order(a.order) && a.motion.guard_station.is_some())
                 || (profile.balloon_hover && matches!(a.order, Order::Idle | Order::Attack { .. }))
             {
@@ -185,7 +346,8 @@ impl Battle {
         let Some((x, y)) = self.rotor_goal(ui, profile) else {
             return false;
         };
-        if (body.turning && !profile.balloon_hover) || (x, y) == (unit.x, unit.y) {
+        let vertical = (x, y) == (unit.x, unit.y);
+        if (body.turning && !profile.balloon_hover) || (vertical && !self.hover_patrol(ui)) {
             return false;
         }
         let desired = yaw32_from_delta(x - unit.x, y - unit.y);
@@ -194,7 +356,7 @@ impl Battle {
         let (dx, dy) = flight_vector(bearing, CELL);
         let tx = unit.x + (dx + CELL / 2).div_euclid(CELL);
         let ty = unit.y + (dy + CELL / 2).div_euclid(CELL);
-        if !self.rotor_cell_open(ui, tx, ty) {
+        if !vertical && !self.rotor_cell_open(ui, tx, ty) {
             return false;
         }
         let offset = self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]);
@@ -222,6 +384,8 @@ impl Battle {
                 offset,
                 delta: (0, 0),
                 hold: false,
+                takeoff: Takeoff::Travelling,
+                next_spot: None,
                 heading,
                 destination: (x, y),
             }),
@@ -293,20 +457,64 @@ impl Battle {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
             return true;
         }
-        let (dx, dy, distance) = turn.remaining((x - unit.x, y - unit.y));
         if unit.kind == KIND_INFANTRY {
             if a.mobility != MOBILITY_FLY {
                 return true;
             }
             let leg = &mut self.agents[ui].motion.jet_leg;
             let (tx, ty) = FlightLeg::spot(leg.to_spot);
-            let (step, arrived) = leg.advance_route(profile, dx + tx, dy + ty, height);
+            let (dx, dy, _) =
+                turn.remaining((turn.destination.0 - unit.x, turn.destination.1 - unit.y));
+            let (step, mut arrived) = leg.advance_route(profile, dx + tx, dy + ty, height);
+            if let Some(spot) = turn.next_spot.take() {
+                turn.destination = (x, y);
+                leg.to_spot = spot;
+                // Steering has committed this displacement. Brake for the
+                // newly admitted hover point on the next motion step.
+                let (tx, ty) = FlightLeg::spot(spot);
+                let dx = (x - unit.x) * CELL + tx - i32::from(turn.offset.0) - step.0;
+                let dy = (y - unit.y) * CELL + ty - i32::from(turn.offset.1) - step.1;
+                if height >= profile.height {
+                    leg.update_air_demand(
+                        dx,
+                        dy,
+                        crate::battle::airfield::separation(dx, dy),
+                        profile.turn_rate,
+                    );
+                }
+                arrived = false;
+            }
             let speed = leg.velocity;
-            let yaw = DriveTurn::yaw_from_raw(leg.station.raw_heading());
+            // Target tracking belongs to hover. On finishing a climb
+            // the pilot can face the contact before starting the forward
+            // leg. During that leg steering belongs to the waypoint.
+            let hovering = turn.takeoff == Takeoff::Hovering;
+            if hovering {
+                turn.takeoff = Takeoff::Travelling;
+            }
+            if profile.turn_to_fire && (hovering || arrived) {
+                let a = &self.agents[ui];
+                let contact = match a.order {
+                    Order::Guard { target } | Order::Attack { target } => Some(target),
+                    _ => a.scan.flight.target(),
+                };
+                let offset = (
+                    (i32::from(turn.offset.0) + step.0) as i16,
+                    (i32::from(turn.offset.1) + step.1) as i16,
+                );
+                if let Some(ti) = contact.and_then(|id| self.index_of(id))
+                    && self.units[ti].hp > 0
+                    && let Some(raw) = self.target_bearing_from(ui, ti, offset)
+                {
+                    self.agents[ui].motion.jet_leg.station.track(raw);
+                }
+            }
+            let yaw = DriveTurn::yaw_from_raw(self.agents[ui].motion.jet_leg.station.raw_heading());
             self.set_rolling_heading(ui, yaw);
             self.advance_infantry_action(ui, profile);
             return self.apply_air_step(ui, turn, step, speed, arrived);
         }
+        let (dx, dy, distance) = turn.remaining((x - unit.x, y - unit.y));
         // Takeoff and a turn in progress finish their steering visit before
         // a new destination takes over. Level flight can redirect immediately.
         let (tx, ty) = if turn.heading.aligned() && a.motion.jet_leg.velocity != 0 {
@@ -357,7 +565,10 @@ impl Battle {
             (0, 0) if turn.heading.aligned() => (dx.signum(), dy.signum()),
             step => step,
         };
-        if leg.remaining != 0 {
+        // Test the actual residual vector. Truncating the stride length
+        // before subtracting speed can miss the edge on a diagonal, or
+        // snap too early while the aircraft is still banking.
+        if !inside_arrival_radius(dx - step.0, dy - step.1) {
             return self.apply_air_step(ui, turn, step, speed, false);
         }
         // Position snaps on the last visit. Facing still samples the
@@ -424,6 +635,9 @@ impl Battle {
                 self.agents[ui].motion.jet_leg = FlightLeg::default();
                 self.agents[ui].motion.guard_station = None;
             }
+            if self.hover_patrol(ui) {
+                self.agents[ui].firing_goal = None;
+            }
             if moving {
                 // Revalidate from the settled subcell. A lost attack has no
                 // chase destination and the saved Move has already arrived.
@@ -455,3 +669,10 @@ mod script_flights;
 
 #[cfg(test)]
 mod hover_tests;
+
+#[test]
+fn arrival_uses_post_turn_displacement_on_both_axes() {
+    assert!(inside_arrival_radius(19, -6));
+    assert!(!inside_arrival_radius(19, -7));
+    assert!(!inside_arrival_radius(-12, 16));
+}

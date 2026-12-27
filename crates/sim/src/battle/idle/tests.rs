@@ -216,3 +216,16 @@ fn a_turn_without_permission_to_scatter_never_draws_a_walking_spot() {
         assert_eq!(b.scenario_rng, at_cursor(1296));
     }
 }
+
+#[test]
+fn area_watch_runs_grounded_idle_before_visit_jitter() {
+    let mut b = foot_guard();
+    b.tick = 40;
+    b.area_guard_ticks = 35;
+    b.begin_area_watch(0, b.tick);
+    b.scenario_rng = at_cursor(221);
+    b.visit_ground_guard(0);
+    assert_eq!(b.sentry_idle(1), Some((1, 0)));
+    assert_eq!(b.agents[0].scan.visit, 79);
+    assert_eq!(b.scenario_rng, at_cursor(226));
+}

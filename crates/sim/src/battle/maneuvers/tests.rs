@@ -595,7 +595,7 @@ fn worker_advance_does_not_steal_gather_move() {
 }
 
 #[test]
-fn attack_move_and_scatter_leave_stance_guard_keeps_it() {
+fn attack_move_and_guard_keep_deployment_while_scatter_retracts_it() {
     // Secondary + brace so leave_stance / is_deployed are meaningful once stance lands.
     let mut b = Battle::new(
         9,
@@ -642,7 +642,8 @@ fn attack_move_and_scatter_leave_stance_guard_keeps_it() {
     assert!(b.is_deployed(1), "guard must not undeploy");
 
     b.attack_move(&[2], 7, 1);
-    assert!(!b.is_deployed(2), "attack-move undeploys");
+    assert!(b.is_deployed(2), "a ground advance cannot retract a post");
+    assert_eq!(b.agents[1].order, Order::Idle);
 
     b.scatter(&[3]);
     assert!(!b.is_deployed(3), "scatter undeploys");

@@ -839,6 +839,24 @@ pub(crate) fn resolve_weapon(
     let guided = projectile_rot_nonzero(lookup, &name);
     let omni = parse_bool(lookup.value(&name, "OmniFire").unwrap_or(""), false);
     let mut ballistics = parse_ballistics(lookup, &name, &warhead, burst_delays);
+    if ballistics.drop_ceiling.is_some() {
+        // Only turning projectiles keep the explicitly authored Speed.
+        ballistics.speed_256 = if guided {
+            let percent = lookup
+                .value(&name, "Speed")
+                .and_then(parse_i32_floor)
+                .unwrap_or_default();
+            (percent.clamp(0, 100) * 256 / 100).min(255) as u16
+        } else {
+            let gravity = lookup
+                .value("AudioVisual", "Gravity")
+                .and_then(parse_u16_clamped)
+                .unwrap_or(6);
+            let proj = lookup.value(&name, "Projectile").unwrap_or("").trim();
+            let floater = parse_bool(lookup.value(proj, "Floater").unwrap_or(""), false);
+            Ballistics::drop_speed(range_256, gravity, floater)
+        };
+    }
     ballistics.minimum_256 =
         missiles::minimum_range_256(lookup.value(&name, "MinimumRange").unwrap_or(""));
     let mut weapon = Weapon {
@@ -939,7 +957,9 @@ fn laser_table(lookup: &SectionIndex<'_>) -> Vec<rera21_sim::battle::LaserProfil
                     ),
                 })
             })();
+            let disk = parse_bool(lookup.value(name, "DiskLaser").unwrap_or(""), false);
             LaserProfile {
+                disk,
                 color: super::general::parse_rgb_triplet(
                     lookup.value(name, "LaserInnerColor").unwrap_or(""),
                     [255, 0, 0],
@@ -947,7 +967,7 @@ fn laser_table(lookup: &SectionIndex<'_>) -> Vec<rera21_sim::battle::LaserProfil
                 duration: lookup
                     .value(name, "LaserDuration")
                     .and_then(parse_u16_clamped)
-                    .unwrap_or(0),
+                    .unwrap_or(if disk { 10 } else { 0 }),
                 house_color: parse_bool(lookup.value(name, "IsHouseColor").unwrap_or(""), false),
                 split,
             }
@@ -1136,7 +1156,24 @@ pub(crate) fn parse_ballistics(
                 ballistics.gravity = ballistics.gravity.div_ceil(2);
             }
         }
-        if arcing {
+        if !inviso
+            && enabled("Vertical")
+            && !parse_bool(lookup.value(warhead, "NukeMaker").unwrap_or(""), false)
+        {
+            // An ordinary drop uses the projectile's own acceleration. Its
+            // altitude limit is measured in world space, not above the target.
+            ballistics.drop_ceiling = Some(
+                lookup
+                    .value(proj, "DetonationAltitude")
+                    .and_then(parse_i32_floor)
+                    .unwrap_or_default(),
+            );
+            ballistics.gravity = lookup
+                .value(proj, "Acceleration")
+                .and_then(parse_i32_floor)
+                .unwrap_or(3)
+                .clamp(0, 255) as u16;
+        } else if arcing {
             ballistics.style = 1;
         } else {
             let rot = parse_number(lookup.value(proj, "ROT").unwrap_or("")).unwrap_or(0.0);

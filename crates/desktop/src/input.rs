@@ -714,6 +714,14 @@ impl Input {
             if let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
             }
+            // A timed stance has no manual pack command. Hovering the owner
+            // shows the unavailable deploy action, distinct from blocked ground.
+            if ids == [t.id]
+                && t.kind == KIND_INFANTRY
+                && session.infantry_stance(t.id).is_some_and(|s| s.deployed)
+            {
+                return TargetAction::Blocked(crate::cursor::Icon::NoDeploy);
+            }
             // An engineer can see the bomb attached to himself but cannot
             // issue a shot at his own body.
             if ids == [t.id]
@@ -803,7 +811,7 @@ impl Input {
                 return TargetAction::Blocked(crate::cursor::Icon::Blocked);
             }
             if let [id] = ids {
-                if t.kind != KIND_BASE
+                if (t.kind != KIND_BASE || session.infantry_stance(*id).is_some_and(|s| s.deployed))
                     && self.is_hostile(t.side)
                     && session.group_pointer(ids, t.id)
                         == Some(rera21_match::battle::MemberAction::NoFire)

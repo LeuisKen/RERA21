@@ -94,6 +94,9 @@ pub fn accept_effects(
     art.expire_vehicle_fire(snap.tick, snap.units);
     art.expire_recoil(snap.tick);
     for shot in snap.shots.iter().filter(|s| s.from != 0) {
+        if shot.laser.is_some_and(|laser| laser.segment.is_some()) {
+            continue;
+        }
         let source = unit_by_id(snap.units, shot.from);
         if let Some(unit) = source.filter(|u| u.kind == KIND_BASE && u.hp > 0) {
             art.note_recoil(lib, unit.id, unit_type_id_ref(unit), shot.tick);

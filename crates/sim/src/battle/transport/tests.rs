@@ -23,7 +23,7 @@ fn step_approach(b: &mut Battle) {
     b.tick();
 }
 
-fn walking_boarder(x: i32) -> Battle {
+fn walking_party(x: i32) -> Battle {
     let mut b = Battle::new(
         8,
         3,
@@ -58,8 +58,34 @@ fn walking_boarder(x: i32) -> Battle {
     assert!(b.configure_motion(1, 100));
     b.seed_infantry_spots(&[(1, 1)]);
     assert_eq!(b.unit_sub_cell(1), Some(0));
+    b
+}
+
+fn walking_boarder(x: i32) -> Battle {
+    let mut b = walking_party(x);
     assert!(b.board(&[(1, 1)], 3, 1, 1));
     b
+}
+
+#[test]
+fn team_enter_uses_the_same_walk_as_a_player_order() {
+    for x in [2, 6] {
+        let mut player = walking_boarder(x);
+        let mut team = walking_party(x);
+        assert!(team.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 1, 1));
+        assert!(team.scenario_pending(1));
+        assert!(!team.boarding_into(1, 3));
+        for _ in 0..200 {
+            player.tick();
+            team.tick();
+            assert_eq!(team.is_carried(1), player.is_carried(1));
+            if team.is_carried(1) {
+                break;
+            }
+            assert_eq!(team.stride_ticks(1), player.stride_ticks(1));
+        }
+        assert!(team.is_carried(1));
+    }
 }
 
 #[test]
@@ -147,21 +173,24 @@ fn depot_slots_hide_workers_from_ordinary_unload_and_preserve_identity() {
 
 #[test]
 fn cancelling_a_walking_boarder_preserves_both_units_and_releases_the_seat() {
-    let mut b = walking_boarder(2);
-    b.tick();
-    // One centered cell. There is no initial diagonal to a free street spot.
-    assert_eq!(b.unit_sub_cell(1), Some(0));
-    assert_eq!(b.stride_ticks(1), 25);
-    let i = b.index_of(1).unwrap();
-    assert_eq!(b.surface_position_at(i).0[..2], [2 * 256, 256]);
-    b.cancel_boarding(&[1]);
-    assert_eq!(b.transport_occupied_size(3), 0);
-    assert!(!b.is_carried(1));
-    assert_eq!(b.stride_ticks(1), 0);
-    for (id, x) in [(1, 2), (3, 1)] {
-        let i = b.index_of(id).unwrap();
-        assert_eq!((b.units[i].x, b.units[i].y), (x, 1));
-        assert_eq!(b.occ[b.cell_index(x, 1).unwrap()], i as u32 + 1);
+    let mut team = walking_party(2);
+    assert!(team.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 1, 1));
+    for mut b in [walking_boarder(2), team] {
+        b.tick();
+        // One centered cell. There is no initial diagonal to a free street spot.
+        assert_eq!(b.unit_sub_cell(1), Some(0));
+        assert_eq!(b.stride_ticks(1), 25);
+        let i = b.index_of(1).unwrap();
+        assert_eq!(b.surface_position_at(i).0[..2], [2 * 256, 256]);
+        b.cancel_boarding(&[1]);
+        assert_eq!(b.transport_occupied_size(3), 0);
+        assert!(!b.is_carried(1));
+        assert_eq!(b.stride_ticks(1), 0);
+        for (id, x) in [(1, 2), (3, 1)] {
+            let i = b.index_of(id).unwrap();
+            assert_eq!((b.units[i].x, b.units[i].y), (x, 1));
+            assert_eq!(b.occ[b.cell_index(x, 1).unwrap()], i as u32 + 1);
+        }
     }
 }
 
@@ -1619,6 +1648,108 @@ fn gunner_promotion_keeps_mount_yaw_and_fires_both_ranked_slots() {
         assert_eq!(b.gunner_mode(3), Some(0));
         assert_eq!(b.agents[b.index_of(3).unwrap()].spec.unwrap().damage, 18);
     }
+}
+
+fn bind_test_carrier(b: &mut Battle, id: u32) {
+    let modes = [gun_mode(10, 5, 8), gun_mode(25, 4, 6), gun_mode(40, 6, 10)];
+    assert!(b.configure_lift(id, 1, 1, 3));
+    assert!(b.configure(
+        id,
+        UnitSpec {
+            max_hp: 300,
+            targets: super::super::TARGETS_ALL,
+            range_256: 5 * 256,
+            damage: 10,
+            rof: 8,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: Some(modes[0].1),
+        },
+    ));
+    assert!(b.configure_gunner(id, &modes));
+}
+
+#[test]
+fn preloading_is_not_a_gunner_order_even_after_binding_and_reboarding_is() {
+    use super::super::MOBILITY_LAND;
+
+    for manifest in [true, false] {
+        let rider = u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1);
+        let host = u(2, SIDE_PLAYER, KIND_TANK, 1, 2);
+        let units = if manifest { vec![] } else { vec![rider, host] };
+        let mut b = Battle::new(6, 4, units, open_map(6, 4));
+        b.set_campaign(true);
+        let bind = |b: &mut Battle, i: usize| {
+            if i == 0 {
+                assert!(b.configure_lift(1, 0, 1, 1));
+                assert!(b.configure_rider(1, 1, -1, true, true));
+            } else {
+                bind_test_carrier(b, 2);
+            }
+        };
+        if manifest {
+            let members = [(rider, MOBILITY_LAND), (host, MOBILITY_LAND)];
+            assert!(b.reinforce_loaded_team(&members, Some(1), bind));
+        } else {
+            bind(&mut b, 0);
+            bind(&mut b, 1);
+            assert!(b.script_load(SIDE_PLAYER, &[1, 2], true));
+        }
+        assert!(b.is_carried(1));
+        assert_eq!(b.gunner_mode(2), Some(0));
+        // Rebinding the rider and carrier after roster sync cannot synthesize
+        // an Enter order. The actual passenger profile still has to survive.
+        assert!(b.configure_rider(1, 2, -1, true, true));
+        bind_test_carrier(&mut b, 2);
+        assert_eq!(b.gunner_mode(2), Some(0));
+        assert_eq!(
+            b.agents[b.index_of(2).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .damage,
+            10
+        );
+        assert!(b.unload_all(2));
+        assert!(!b.is_carried(1));
+        assert_eq!(b.gunner_mode(2), Some(0));
+        assert!(b.board(&[(1, 1)], 2, 1, 1));
+        assert_eq!(b.gunner_mode(2), Some(2));
+        assert_eq!(
+            b.agents[b.index_of(2).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .damage,
+            40
+        );
+        assert!(b.unload_all(2));
+        assert_eq!(b.gunner_mode(2), Some(0));
+        assert!(b.script_load(SIDE_PLAYER, &[1, 2], false));
+        assert_eq!(b.gunner_mode(2), Some(2));
+    }
+}
+
+#[test]
+fn a_trained_computer_team_boards_normally_and_activates_the_rider_weapon() {
+    let mut b = Battle::new(
+        6,
+        4,
+        vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 2),
+            u(3, SIDE_PLAYER, KIND_TANK, 5, 3),
+        ],
+        open_map(6, 4),
+    );
+    assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, true)]));
+    bind_test_carrier(&mut b, 2);
+    assert!(b.configure_lift(1, 0, 1, 1));
+    assert!(b.configure_rider(1, 1, -1, true, true));
+    assert!(b.ai_team_cargo(SIDE_ENEMY, &[1, 2], false));
+    assert!(b.is_carried(1));
+    assert_eq!(b.gunner_mode(2), Some(1));
 }
 
 #[test]

@@ -169,6 +169,9 @@ impl Shell {
     ) -> Option<super::ImpactCollision> {
         let before = self.position;
         self.step[2] = self.step[2].saturating_sub(self.step[3]);
+        if let Some(terminal) = self.lead.and_then(|travel| travel.vertical_speed) {
+            self.step[2] = self.step[2].max(-i32::from(terminal.get()));
+        }
         for (p, v) in self.position.iter_mut().zip(self.step) {
             *p = p.saturating_add(v);
         }
@@ -348,7 +351,12 @@ pub(super) fn solve_sampled(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4]
 }
 
 pub(super) fn muzzle_speed(distance: i64, gravity: i64) -> i64 {
-    (6 * distance * gravity / 5).isqrt()
+    scaled_muzzle_speed(distance, gravity, false)
+}
+
+pub(super) fn scaled_muzzle_speed(distance: i64, gravity: i64, floater: bool) -> i64 {
+    let factor = if floater { 3 } else { 6 };
+    (factor * distance * gravity / 5).isqrt()
 }
 
 pub(super) fn trajectory(

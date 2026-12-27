@@ -208,10 +208,12 @@ impl Battle {
                 // No seat for this passenger — try the next; excess is skipped.
                 continue;
             }
-            if ids.iter().any(|&id| self.scenario_pending(id)) {
+            // The team had no pending entries on arrival. Only the
+            // passenger just admitted can have begun an approach.
+            if self.scenario_pending(pid) {
                 return false;
             }
-            // Adjacent embark finished this foot; more eligible → wait next tick.
+            // Adjacent transfer finished. Check for another passenger.
             return !self.lift_has_boardable(side, ids, &carriers);
         }
         !waiting_for_approach

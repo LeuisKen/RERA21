@@ -141,6 +141,9 @@ pub struct AbilityProfile {
     pub primary_weapon: String,
     /// Active area weapons use their own slot. Radiation has a persistent deploy state.
     pub area_deploy: Option<u8>,
+    /// Optional infantry stance duration in simulation ticks, independent of reload.
+    pub area_undeploy_delay: Option<u32>,
+    pub area_pack_frames: u16,
     /// Secondary weapon section name (FireInTransport rider flags).
     pub secondary_weapon: String,
     pub radar_invisible: bool,
@@ -356,6 +359,8 @@ impl Default for AbilityProfile {
             elite_occupant: None,
             primary_weapon: String::new(),
             area_deploy: None,
+            area_undeploy_delay: None,
+            area_pack_frames: 0,
             secondary_weapon: String::new(),
             radar_invisible: false,
             organic: false,
@@ -637,6 +642,11 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         } else {
             None
         },
+        area_undeploy_delay: lookup
+            .value(section, "UndeployDelay")
+            .and_then(parse_i32_floor)
+            .and_then(|n| u32::try_from(n).ok()),
+        area_pack_frames: 0,
         secondary_weapon: clamp_name(lookup.value(section, "Secondary").unwrap_or("").trim()),
         radar_invisible: parse_bool(lookup.value(section, "RadarInvisible").unwrap_or(""), false),
         organic: kind == 0 || parse_bool(lookup.value(section, "Organic").unwrap_or(""), false),

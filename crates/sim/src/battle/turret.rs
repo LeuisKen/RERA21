@@ -854,7 +854,12 @@ impl Battle {
         self.vehicle_bearing(ui, x, y)
     }
 
-    fn target_bearing_from(&self, ui: usize, ti: usize, offset: (i16, i16)) -> Option<u16> {
+    pub(super) fn target_bearing_from(
+        &self,
+        ui: usize,
+        ti: usize,
+        offset: (i16, i16),
+    ) -> Option<u16> {
         let from = self.units[ui];
         let to = self.units[ti];
         let (ox, oy) = if to.kind == KIND_BASE {
@@ -1296,6 +1301,19 @@ impl Battle {
         let a = &self.agents[ui];
         if a.turret.is_some() || a.body.is_none() {
             return true;
+        }
+        if self.units[ui].kind == super::KIND_INFANTRY
+            && a.motion.jet != 0
+            && a.motion.air_height != 0
+            && !a.body.is_some_and(|body| body.scripted)
+        {
+            // A flying infantryman's firing sequence faces its contact
+            // independently of its course. The locomotor gates movement.
+            let profile = self.jet_profile(ui);
+            return !profile.turn_to_fire
+                || (a.motion.air_height >= profile.height
+                    && !self.infantry_flight_leg(ui)
+                    && a.move_cooldown == 0);
         }
         let slot = self.tracked_weapon(ui, ti).map_or(0, |(slot, _)| slot);
         self.hull_permits_fire(ui, slot, Some(ti), self.units[ti].x, self.units[ti].y)

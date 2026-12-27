@@ -114,6 +114,10 @@ impl Approach {
         (self.delta.0 + x as i16, self.delta.1 + y as i16)
     }
 
+    pub(super) fn track(&mut self, bearing: u16) {
+        self.heading = JetHeading::new(bearing);
+    }
+
     pub(super) fn raw_heading(self) -> u16 {
         self.heading.raw()
     }
@@ -276,7 +280,8 @@ impl FlightLeg {
             if distance < 20 {
                 self.station.heading.advance(x, y, profile.turn_rate);
                 self.station.demand = 0;
-                self.velocity = 0;
+                // The firing check still observes this step's travel speed.
+                // The next stationary locomotor visit clears it.
                 return ((dx, dy), true);
             }
             self.update_air_demand(x, y, distance, profile.turn_rate);
@@ -284,7 +289,7 @@ impl FlightLeg {
         (step, false)
     }
 
-    fn update_air_demand(&mut self, dx: i32, dy: i32, distance: i32, rate: u16) {
+    pub(super) fn update_air_demand(&mut self, dx: i32, dy: i32, distance: i32, rate: u16) {
         let speed = i32::from(self.cruise);
         let slow = (speed * 50).checked_div(i32::from(rate));
         let turn = self.station.heading.error(dx, dy, rate);

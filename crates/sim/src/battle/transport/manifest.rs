@@ -1,8 +1,8 @@
 //! A preloaded team places only its carriers on the map. Its passengers
 //! own IDs, orders and ability state, but no cells or birth events.
 use super::{
-    Battle, CargoEntry, KIND_BASE, KIND_TANK, MOBILITY_FLY, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER,
-    Unit,
+    Admission, Battle, CargoEntry, KIND_BASE, KIND_TANK, MOBILITY_FLY, SIDE_ALLY, SIDE_ENEMY,
+    SIDE_PLAYER, Unit,
 };
 use crate::battle::{MOBILITY_AMPHIBIOUS, idle_agent, rings::Rings};
 use alloc::vec::Vec;
@@ -107,7 +107,7 @@ impl Battle {
             self.note_spawned_id(unit.id);
             pending.push(CargoEntry {
                 carrier_id: host.id,
-                depot: false,
+                admission: Admission::Preloaded,
                 size: agent.lift[2],
                 unit,
                 agent,

@@ -1835,6 +1835,14 @@ impl Game {
             return Icon::SmallArrow;
         };
         let icon = match request {
+            Request::Move { ref ids, x, y } | Request::AttackMove { ref ids, x, y }
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.deployment_blocks_pointer(ids, x, y)) =>
+            {
+                Icon::Blocked
+            }
             Request::Move { .. } => Icon::Move,
             Request::Gather { .. } => Icon::Gather,
             Request::Support { .. } => match &self.state {
@@ -2066,7 +2074,17 @@ impl Game {
         self.dispatch_at(request, None);
     }
 
-    fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
+    fn dispatch_at(&mut self, mut request: Request, input_at: Option<Instant>) {
+        // Filter before queuing, recording a replay, drawing paths or playing
+        // acknowledgements. Keep the actual selection intact for the next D.
+        if let Request::Move { ids, .. } | Request::AttackMove { ids, .. } = &mut request
+            && let Some(session) = self.session.as_ref()
+        {
+            session.retain_ground_movers(ids);
+            if ids.is_empty() {
+                return;
+            }
+        }
         let tick = self.tick();
         let request = if self.plan.active && !matches!(request, Request::Step { .. }) {
             let revision = self.plan.revision();
@@ -2462,7 +2480,19 @@ impl Game {
                     });
                 return Icon::Sell(sellable || wall);
             }
-            crate::input::Mode::AttackMove => return Icon::AttackMove,
+            crate::input::Mode::AttackMove => {
+                if target.is_none()
+                    && let Some(session) = self.session.as_ref()
+                {
+                    let (wx, wy) = screen_to_world(cam, x, y);
+                    if land.pick_surface(wx, wy, session).is_some_and(|(cx, cy)| {
+                        session.deployment_blocks_pointer(&self.input.selected, cx, cy)
+                    }) {
+                        return Icon::Blocked;
+                    }
+                }
+                return Icon::AttackMove;
+            }
             Mode::ChronoTarget { .. } => return Icon::Chrono,
             Mode::Support(key) => {
                 let Some(BattleResponse::State {
@@ -2499,6 +2529,12 @@ impl Game {
                     .filter(|&(cx, cy)| land.in_playable(cx, cy))
             };
             if let Some(action) = self.input.pointer_override(target, session, units, cell()) {
+                use crate::input::PointerOverride::{Advance, Move};
+                if let Move(cx, cy) | Advance(cx, cy) = action
+                    && session.deployment_blocks_pointer(&self.input.selected, cx, cy)
+                {
+                    return Icon::Blocked;
+                }
                 return action.icon();
             }
         }
@@ -2557,6 +2593,8 @@ impl Game {
                     action.icon()
                 } else if session.gather_pointer(&self.input.selected, cx, cy) {
                     Icon::Gather
+                } else if session.deployment_blocks_pointer(&self.input.selected, cx, cy) {
+                    Icon::Blocked
                 } else {
                     Icon::Move
                 }

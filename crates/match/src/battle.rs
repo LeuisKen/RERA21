@@ -288,6 +288,9 @@ pub struct MinerView {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct LaserDto {
+    /// Physical endpoints of an emitted segment, in map leptons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment: Option<[[i32; 3]; 2]>,
     pub duration: u16,
     pub house: Option<u8>,
     pub width: u8,
@@ -899,6 +902,11 @@ impl RoundBatch<'_> {
         &self.session.chute_cues
     }
 
+    /// First visible rim pulses, anchored in world leptons at emission.
+    pub fn disk_charge_cues(&self) -> &[(u32, [i32; 3])] {
+        &self.session.disk_charge_cues
+    }
+
     /// Only a shot on the current step can share the actor's live action.
     pub fn infantry_release(&self, shot: &ShotDto) -> Option<(u16, u8, bool)> {
         if shot.tick != self.session.battle.as_ref()?.tick_count() {
@@ -972,6 +980,7 @@ pub struct BattleSession {
     rider_shots: Vec<(u32, u32, u16, Option<bool>)>,
     weapon_cues: Vec<WeaponCue>,
     chute_cues: Vec<(u32, [i32; 3])>,
+    disk_charge_cues: Vec<(u32, [i32; 3])>,
     wake_samples: Vec<WakeSample>,
     fragment_effects: Vec<FragmentEffect>,
     ground_marks: GroundMarks,
@@ -1063,6 +1072,7 @@ impl Default for BattleSession {
             rider_shots: Vec::new(),
             weapon_cues: Vec::new(),
             chute_cues: Vec::new(),
+            disk_charge_cues: Vec::new(),
             wake_samples: Vec::new(),
             fragment_effects: Vec::new(),
             ground_marks: GroundMarks::default(),
@@ -2400,6 +2410,24 @@ impl BattleSession {
         })
     }
 
+    /// Unexplored cells use the generic move pointer. On revealed ground a
+    /// single member supplies the cursor, but each member decides whether to walk.
+    pub fn deployment_blocks_pointer(&self, ids: &[u32], x: i32, y: i32) -> bool {
+        self.explored_cell(x, y)
+            && self.battle.as_ref().is_some_and(|battle| {
+                battle
+                    .cell_pointer_member(ids, x, y)
+                    .is_some_and(|id| battle.infantry_holds_ground(id))
+            })
+    }
+
+    /// Keep selection order for formation ties and voice feedback.
+    pub fn retain_ground_movers(&self, ids: &mut Vec<u32>) {
+        if let Some(battle) = &self.battle {
+            ids.retain(|&id| !battle.infantry_holds_ground(id));
+        }
+    }
+
     pub fn boarding_approach(&self, ids: &[u32], target: u32) -> bool {
         self.battle
             .as_ref()
@@ -2962,7 +2990,7 @@ impl BattleSession {
         match request {
             Request::Start(req) => self.start(*req, None),
             Request::Step { ticks, selected } => self.step(ticks, &selected),
-            Request::Move { ids, x, y } => self.move_units(&ids, x, y),
+            Request::Move { ids, x, y } => self.move_units(ids, x, y, OrderKind::Move),
             Request::Gather { ids, x, y } => self.gather_units(&ids, x, y),
             Request::Dock { ids, target } => self.dock_miners(&ids, target),
             Request::Attack { ids, target } => self.attack_units(&ids, target, false),
@@ -2977,7 +3005,7 @@ impl BattleSession {
             Request::Cancel {} => self.cancel_produce(),
             Request::Repair { id } => self.repair_unit(id),
             Request::Stop { ids } => self.stop_units(&ids),
-            Request::AttackMove { ids, x, y } => self.attack_move_units(&ids, x, y),
+            Request::AttackMove { ids, x, y } => self.move_units(ids, x, y, OrderKind::AttackMove),
             Request::Guard { ids } => self.guard_units(&ids),
             Request::Scatter { ids } => self.scatter_units(&ids),
             Request::State {} => self.state(),
@@ -3778,6 +3806,7 @@ impl BattleSession {
         self.rider_shots.clear();
         self.weapon_cues.clear();
         self.chute_cues.clear();
+        self.disk_charge_cues.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
         self.damage_fire_types = damage_fire_types;
@@ -3965,6 +3994,7 @@ impl BattleSession {
         self.rider_shots.clear();
         self.weapon_cues.clear();
         self.chute_cues.clear();
+        self.disk_charge_cues.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
         let mut shots = Vec::new();
@@ -4850,6 +4880,30 @@ impl BattleSession {
                 }
             }
         }
+        // Ring segments carry precise event-time coordinates. Discard
+        // hidden endpoints instead of attaching them to a scrubbed id.
+        for (event, endpoints) in battle.disk_segments() {
+            let mut dto = shot_dto(event, rules);
+            if let Some(view) = vision {
+                let Some(filtered) = shroud_shot(dto, battle, view) else {
+                    continue;
+                };
+                if filtered.from != event.from || filtered.to != event.to {
+                    continue;
+                }
+                dto = filtered;
+            }
+            if let Some(laser) = &mut dto.laser {
+                laser.segment = Some(*endpoints);
+            }
+            if event.effect.laser.is_some_and(|laser| laser.starts_charge) {
+                self.disk_charge_cues.push((dto.from, endpoints[0]));
+            }
+            if let Some(cue) = WeaponCue::released(event, &dto) {
+                self.weapon_cues.push(cue);
+            }
+            shots.push(dto);
+        }
         append_visible_fx(
             impacts,
             battle.impacts(),
@@ -5068,43 +5122,45 @@ impl BattleSession {
         }
     }
 
-    fn move_units(&mut self, ids: &[u32], x: i32, y: i32) -> BattleResponse {
-        if let [id] = ids
+    fn move_units(&mut self, mut ids: Vec<u32>, x: i32, y: i32, kind: OrderKind) -> BattleResponse {
+        if kind == OrderKind::Move
+            && let [id] = ids.as_slice()
             && let Some(b) = self.battle.as_ref()
             && unit_by_sorted_id(b.units(), *id).is_some_and(|unit| unit.kind == KIND_BASE)
             && (self.building_ground(*id).is_none() || !b.cell_playable(x, y))
         {
             return BattleResponse::error("invalid_request");
         }
-        if !valid_ids_len(ids) {
+        if !valid_ids_len(&ids) {
             return BattleResponse::error("invalid_request");
         }
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+        if !orders::in_map(x, y, self.width, self.height) || !player_owned(battle, &ids) {
             return BattleResponse::error("invalid_request");
         }
-        let tick = battle.tick_count();
-        let spec = OrderSpec::immediate(OrderKind::Move, OrderFocus::Cell { x, y });
-        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
-        if let Some(code) = result.err() {
-            return BattleResponse::error(code);
+        // Validate the full request first. A rejected recipient must not lose
+        // its script, boarding reservation, or current order to a mixed move.
+        ids.retain(|&id| !battle.infantry_holds_ground(id));
+        if ids.is_empty() {
+            return self.snapshot_shots(Vec::new(), Vec::new());
         }
-        battle.note_player_move_flash();
+        let ids = ids.as_slice();
+        let tick = battle.tick_count();
+        let focus = OrderFocus::Cell { x, y };
+        if battle.issue_player_orders(ids, OrderSpec::immediate(kind, focus)) == 0 {
+            return BattleResponse::error("invalid_request");
+        }
+        if kind == OrderKind::Move {
+            battle.note_player_move_flash();
+        }
         battle.cancel_boarding(ids);
         self.harvest.interrupt(ids, tick);
         if let Some(mission) = self.mission.as_mut() {
             mission.detach_orders(ids);
         }
-        let unit = ids.first().copied().unwrap_or(0);
-        self.feedback.record_order(
-            OrderKind::Move,
-            tick,
-            unit,
-            OrderFocus::Cell { x, y },
-            false,
-        );
+        self.feedback.record_order(kind, tick, ids[0], focus, false);
         self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -5277,39 +5333,6 @@ impl BattleSession {
         stopped.sort_unstable();
         stopped.dedup();
         self.drain_session_order_effects(&stopped);
-        self.snapshot_shots(Vec::new(), Vec::new())
-    }
-
-    fn attack_move_units(&mut self, ids: &[u32], x: i32, y: i32) -> BattleResponse {
-        if !valid_ids_len(ids) {
-            return BattleResponse::error("invalid_request");
-        }
-        let Some(battle) = self.battle.as_mut() else {
-            return BattleResponse::error("no_session");
-        };
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
-            return BattleResponse::error("invalid_request");
-        }
-        let tick = battle.tick_count();
-        let spec = OrderSpec::immediate(OrderKind::AttackMove, OrderFocus::Cell { x, y });
-        let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
-        if let Some(code) = result.err() {
-            return BattleResponse::error(code);
-        }
-        battle.cancel_boarding(ids);
-        self.harvest.interrupt(ids, tick);
-        if let Some(mission) = self.mission.as_mut() {
-            mission.detach_orders(ids);
-        }
-        let unit = ids.first().copied().unwrap_or(0);
-        self.feedback.record_order(
-            OrderKind::AttackMove,
-            tick,
-            unit,
-            OrderFocus::Cell { x, y },
-            false,
-        );
-        self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -7922,6 +7945,9 @@ fn append_visible_fx(
     mut accepted: impl FnMut(&Shot, &ShotDto),
 ) {
     out.extend(events.iter().filter_map(|event| {
+        if event.effect.laser.is_some_and(|ray| ray.charging) {
+            return None;
+        }
         let redirected = match event.effect.contact {
             rera21_sim::battle::ShotContact::Redirected {
                 intended_x,
@@ -7969,6 +7995,7 @@ fn shot_dto(shot: &Shot, rules: Option<&Rules>) -> ShotDto {
         gunner_mode: shot.effect.gunner_mode,
         elite: shot.effect.elite,
         laser: shot.effect.laser.map(|s| LaserDto {
+            segment: None,
             duration: s.duration,
             house: s.house,
             width: s.width,

@@ -362,3 +362,30 @@ fn redraw_same_tick_does_not_duplicate_without_dedupe_scan() {
         "steady redraw keeps capacity"
     );
 }
+
+#[test]
+fn disk_segment_projects_its_own_world_endpoints_and_expires() {
+    let terrain = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
+    let mut shot = shot_beam(20, 1, [196, 0, 180]);
+    let start = [256, 256, 104];
+    shot.laser = Some(LaserDto {
+        width: 2,
+        duration: 4,
+        segment: Some([start, [512, 256, 104]]),
+        ..Default::default()
+    });
+    let mut bag = BeamBag::default();
+    push_beam(&mut bag, &shot, 0, 0, 0);
+    let mut canvas = Canvas::new();
+    canvas.clear([0, 0, 0, 255]);
+    let camera = (0, 0);
+    draw_one(&mut canvas, &terrain, camera, &bag.entries[0], 20);
+    let red = |world| {
+        let (x, y) = world_to_screen(camera, world);
+        canvas.pixels[(y as usize * canvas.w as usize + x as usize) * 4]
+    };
+    assert!(red(beam_world3_to_iso(256.0, 104.0, 256.0)) > 0);
+    assert_eq!(red(beam_world3_to_iso(256.0, 0.0, 256.0)), 0);
+    expire(&mut bag, 24);
+    assert!(bag.entries.is_empty());
+}

@@ -12,10 +12,16 @@ pub struct LaserTrace {
     pub support_height: Option<u16>,
     /// The ray starts at the previous impact, without a second muzzle offset.
     pub reflected: bool,
+    /// A discharge has consumed ammunition, but the emitter is still charging.
+    pub charging: bool,
+    /// Only the leading segment carries the positional charge sound.
+    pub starts_charge: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaserProfile {
+    /// Two pulses follow a circular emitter before discharging.
+    pub disk: bool,
     pub duration: u16,
     pub house_color: bool,
     pub color: [u8; 3],

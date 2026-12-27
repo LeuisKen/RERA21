@@ -274,6 +274,7 @@ impl BattleSession {
         if !battle.player_controls(id)
             || unit.hp <= 0
             || unit.kind == KIND_BASE
+            || battle.infantry_holds_ground(id)
             || battle.aircraft_offset_256(id).is_some()
             || battle.sortie_home(id).is_some()
         {
@@ -369,7 +370,13 @@ impl BattleSession {
                     return false;
                 }
                 match (step.action, step.focus) {
+                    (Action::Order(OrderKind::Move | OrderKind::AttackMove), _) => {
+                        !battle.infantry_holds_ground(id)
+                    }
                     (Action::Patrol, _) => self.can_patrol(id),
+                    (Action::Order(OrderKind::Attack), OrderFocus::Unit { id: target }) => {
+                        !battle.infantry_holds_ground(id) || battle.can_player_attack(&[id], target)
+                    }
                     (Action::Order(OrderKind::ForceAttack), OrderFocus::Unit { id: target }) => {
                         battle.can_force_attack(&[id], target)
                     }
@@ -377,7 +384,10 @@ impl BattleSession {
                         battle.ground_attack_reach(&[id], x, y).is_some()
                     }
                     (Action::Group, OrderFocus::Unit { id: target }) => {
-                        battle.group_pointer(&[id], target).is_some()
+                        battle.group_pointer(&[id], target).is_some_and(|action| {
+                            !matches!(action, MemberAction::NoFire | MemberAction::Approach)
+                                || !battle.infantry_holds_ground(id)
+                        })
                     }
                     _ => true,
                 }

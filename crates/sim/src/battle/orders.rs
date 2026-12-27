@@ -221,7 +221,15 @@ impl Battle {
                 .copied()
                 .filter(|&id| self.player_recipient(id, during_descent) && !self.is_berserk(id)),
         );
-        if spec.kind == OrderKind::Stop {
+        if matches!(
+            spec.kind,
+            OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove
+        ) && spec.focus.cell().is_some()
+        {
+            // Recheck every recipient before replacing waypoints, even when
+            // the pointer represented a different member of the selection.
+            selected.retain(|&id| !self.infantry_holds_ground(id));
+        } else if spec.kind == OrderKind::Stop {
             // Reject before cancellation so queued waypoints survive the crossing.
             selected.retain(|&id| {
                 self.index_of(id)
@@ -231,15 +239,14 @@ impl Battle {
             && let OrderFocus::Cell { x, y } = spec.focus
         {
             selected.retain(|&id| self.ground_attack_reach(&[id], x, y).is_some());
-        } else if self.has_berth_tracks()
-            && (spec.kind == OrderKind::ForceAttack
-                || (spec.kind == OrderKind::Attack && spec.queued))
+        } else if (spec.kind == OrderKind::ForceAttack
+            || (spec.kind == OrderKind::Attack && spec.queued))
             && let Some(ti) = spec.focus.unit().and_then(|target| self.index_of(target))
         {
             // Filter before queue cancellation. Other members may still drive into range.
             selected.retain(|&id| {
                 self.index_of(id)
-                    .is_some_and(|ui| self.berth_allows_attack(ui, ti))
+                    .is_some_and(|ui| self.position_allows_attack(ui, ti))
             });
         }
         if !(spec.queued && spec.kind == OrderKind::Move) {
@@ -966,7 +973,10 @@ impl Battle {
                     OrderKind::Move | OrderKind::AttackMove | OrderKind::Scatter
                 ) {
                     ids.clear();
-                    ids.extend(group.iter().map(|&(id, _)| id));
+                    ids.extend(group.iter().filter_map(|&(id, _)| {
+                        (kind == OrderKind::Scatter || !self.infantry_holds_ground(id))
+                            .then_some(id)
+                    }));
                     self.execute_group_orders(&ids, spec, &ids);
                 } else {
                     for &(id, _) in group {
@@ -1063,7 +1073,7 @@ impl Battle {
         if x == i32::MIN || y == i32::MIN || x == i32::MAX || y == i32::MAX {
             return false;
         }
-        if !self.in_bounds(x, y) {
+        if !self.in_bounds(x, y) || self.infantry_holds_ground(id) {
             return false;
         }
         // Factory / pad Move: change rally point instead of pathing (baseline MoveOrder).
@@ -1153,19 +1163,15 @@ impl Battle {
         if self.units[ti].hp <= 0 || target == id {
             return false;
         }
-        // A queued target may have left the installed gun's reach.
-        if self.has_berth_tracks()
-            && !self
-                .index_of(id)
-                .is_some_and(|ui| self.berth_allows_attack(ui, ti))
-        {
+        // A queued target may have left the gun's reach.
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        if !self.position_allows_attack(ui, ti) {
             return false;
         }
         if !force {
             // Ordinary attack: must be hostile under overlay-aware check.
-            let Some(ui) = self.index_of(id) else {
-                return false;
-            };
             if !self.hostile_contact(ui, ti) {
                 return false;
             }

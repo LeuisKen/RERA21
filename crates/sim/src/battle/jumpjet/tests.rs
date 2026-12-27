@@ -21,6 +21,7 @@ pub(super) fn craft() -> JumpjetProfile {
         walk_rate: 1,
         idle_rate: 0,
         hover_attack: true,
+        turn_to_fire: false,
     }
 }
 
@@ -1489,6 +1490,129 @@ fn ground_sentry_decides_before_guard_jitter_and_drawing_is_passive() {
     assert_eq!(b.sentry_idle(1), None);
 }
 
+fn flying_sentry(distance: i32) -> Battle {
+    let mut b = runway(KIND_INFANTRY);
+    b.seed_scenario(3);
+    b.set_passive_search(27, None);
+    b.set_infantry_guard_ticks(27, 36, 27, 36);
+    assert!(b.configure_body_turn(1, craft().turn_rate * 45));
+    assert!(b.reinforce_exact(unit(2, KIND_TANK, 1 + distance), MOBILITY_LAND));
+    b.scenario_sleep(&[2]);
+    assert!(b.configure(
+        1,
+        UnitSpec {
+            max_hp: 400,
+            targets: crate::battle::TARGETS_GROUND,
+            range_256: 5 * 256,
+            damage: 8,
+            rof: 30,
+            speed: 9,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    assert!(b.configure_jumpjet(
+        1,
+        JumpjetProfile {
+            climb: 20,
+            balloon_hover: true,
+            ..craft()
+        }
+    ));
+    b.scenario_jumpjet_guard(1);
+    b
+}
+
+#[test]
+fn area_order_replaces_parked_poll_without_resetting_search_or_extending_reach() {
+    let mut b = flying_sentry(7);
+    assert!(b.agents[0].motion.parked_guard);
+    for _ in 0..55 {
+        b.tick();
+    }
+    assert_eq!(b.order_guard(&[1], false), 1);
+    assert!(!b.agents[0].motion.parked_guard);
+    assert!(b.is_area_watch(0));
+    // The last passive scan is still cooling down. Accepting a post
+    // must not buy a second search on the first mission visit.
+    b.tick();
+    assert_eq!(b.agents[0].order, Order::Idle);
+    let revisit = b.agents[0].scan.visit;
+    assert!(revisit > b.tick);
+    while b.tick + 1 < revisit {
+        b.tick();
+        assert_eq!(b.air_height(1), 0);
+        assert_eq!(b.agents[0].order, Order::Idle);
+    }
+    for _ in 0..200 {
+        b.tick();
+        if b.units[1].hp < 400 {
+            break;
+        }
+    }
+    assert!(b.air_height(1) > 0);
+    assert!(b.units[0].x > 1);
+    assert!(b.units[1].hp < 400);
+    assert_eq!(b.order_guard(&[1], false), 1);
+    assert!(b.is_area_watch(0));
+    assert_eq!(b.order_move(&[1], 0, 0, false), 1);
+    assert!(!b.is_area_watch(0));
+}
+
+#[test]
+fn stop_redirects_an_airborne_sentry_without_losing_the_post_or_snapping_to_a_subcell() {
+    let mut b = flying_sentry(8);
+    assert_eq!(b.order_guard(&[1], false), 1);
+    for _ in 0..180 {
+        b.tick();
+        if b.infantry_flight_leg(0) && b.agents[0].motion.jet_leg.velocity >= 12 {
+            break;
+        }
+    }
+    assert!(b.infantry_flight_leg(0));
+    assert!(b.agents[0].motion.jet_leg.velocity >= 12);
+    let deadline = b.agents[0].scan.visit;
+    let initial = position(&b);
+    b.order_stop(&[1]);
+    assert!(b.is_area_watch(0));
+    assert!(b.order_idle(1));
+    assert_eq!(deadline, b.agents[0].scan.visit);
+    b.tick();
+    let next = position(&b);
+    let speed = u32::from(b.jet_profile(0).speed);
+    assert!(next.0.abs_diff(initial.0).max(next.1.abs_diff(initial.1)) <= speed);
+    assert_ne!(initial, next);
+    for _ in 0..300 {
+        b.tick();
+        if b.units[1].hp < 400 {
+            break;
+        }
+    }
+    assert!(b.units[1].hp < 400);
+    assert_eq!(b.order_move(&[1], 0, 0, false), 1);
+    assert!(!b.is_area_watch(0));
+}
+
+#[test]
+fn jumpjet_post_uses_configured_radius_and_does_not_admit_airfield_flights() {
+    let mut b = flying_sentry(7);
+    b.agents[0].guard_range_256 = 3 * 256;
+    b.scenario_area_guard(1);
+    assert!(b.is_area_watch(0));
+    for _ in 0..180 {
+        b.tick();
+    }
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.air_height(1), 0);
+    assert_eq!(b.units[1].hp, 400);
+
+    let mut plane = runway(KIND_TANK);
+    assert!(plane.set_mobility(1, MOBILITY_FLY));
+    plane.scenario_area_guard(1);
+    assert!(!plane.is_area_watch(0));
+}
+
 #[test]
 fn parked_sentry_polls_independently_of_fire_and_direct_attack() {
     for direct in [false, true] {
@@ -1585,8 +1709,20 @@ fn hover_fire_uses_subcells_and_the_building_centre() {
     assert!(b.set_mobility(1, MOBILITY_FLY));
     b.agents[0].motion.air_height = 500;
     b.agents[0].motion.jet_leg.to_spot = 4;
-    let (distance, allowance) = b.jet_range(0, 1);
+    let (distance, allowance) = b.jet_range(0, 1, false);
     assert_eq!((distance.isqrt(), allowance), (1357, 128));
+    let actual = b.surface_position_at(0);
+    let cell = 1280_u64.pow(2) + 256_u64.pow(2);
+    assert_eq!(b.jet_range(0, 1, true), (cell, 128));
+    b.agents[0].ballistics[0].cell_rangefinding = true;
+    b.agents[0].ballistics[0].minimum_256 = 1306;
+    assert!(b.below_weapon_minimum(0, 1, 5));
+    assert!(!b.in_attack_range(0, 1, 5));
+    b.agents[0].ballistics[0].minimum_256 = 1305;
+    assert!(b.in_attack_range(0, 1, 5));
+    assert_eq!(b.surface_position_at(0), actual);
+    b.agents[0].ballistics[0].cell_rangefinding = false;
+    b.agents[0].ballistics[0].minimum_256 = 0;
     assert!(b.in_attack_range(0, 1, 5));
     b.agents[0].ballistics[0].style = 1;
     assert!(!b.in_attack_range(0, 1, 5));
@@ -1598,9 +1734,9 @@ fn hover_fire_uses_subcells_and_the_building_centre() {
 
     assert!(b.reserve_structure(2, 3, 2));
     let square = 1088_u64.pow(2) + 320_u64.pow(2);
-    assert_eq!(b.jet_range(0, 1), (square, 320));
+    assert_eq!(b.jet_range(0, 1, false), (square, 320));
     b.agents[0].motion.air_height = 96;
-    assert_eq!(b.jet_range(0, 1), (square + 96 * 96, 320));
+    assert_eq!(b.jet_range(0, 1, false), (square + 96 * 96, 320));
 }
 
 #[test]
@@ -2129,4 +2265,97 @@ fn balloon_guard_over_water_launches_from_rest_and_climbs_at_the_roof_edge() {
         }
     }
     assert_eq!((position(&b), b.air_height(1)), ((0, 2560), 750));
+}
+
+#[test]
+fn flight_clearance_counts_a_ground_stack_but_excludes_the_craft_itself() {
+    let mut b = flying_sentry(7);
+    b.ensure_occupancy();
+    assert_eq!(b.flight_surface(0, 1, 0), Some((0, 0)));
+    assert_eq!(b.flight_surface(0, 8, 0), Some((0, 85)));
+    assert!(b.configure_jumpjet(1, craft()));
+    assert_eq!(b.flight_surface(0, 8, 0), Some((0, 85)));
+    assert!(b.set_mobility(2, MOBILITY_FLY));
+    b.ensure_occupancy();
+    assert_eq!(b.flight_surface(0, 8, 0), Some((0, 0)));
+}
+
+#[test]
+fn flight_clearance_follows_the_retiring_infantry_visit() {
+    for (body_visit, final_height) in [(10, 0), (30, 85)] {
+        let mut b = Battle::new(
+            10,
+            1,
+            vec![unit(1, KIND_TANK, 1), unit(2, KIND_INFANTRY, 5)],
+            vec![false; 10],
+        );
+        b.set_campaign(true);
+        b.sync_binding_rows();
+        b.agents[0].activation = 20;
+        b.agents[1].activation = body_visit;
+        b.abilities.rows[1].type_key = 4;
+        b.set_infantry_end_frames(4, [2, 6, 0, 0]);
+        b.units[1].hp = 0;
+        b.combat_fell(1, 2);
+        b.cull_dead();
+        b.ensure_occupancy();
+        b.combat_visuals.clear();
+        assert_eq!(b.units().len(), 1);
+        assert_eq!(b.layer_mark(5, MOBILITY_LAND), 0);
+        for step in 1..=7 {
+            b.tick += 1;
+            b.advance_infantry_ends();
+            let height = match step {
+                1..=5 => 85,
+                6 => final_height,
+                _ => 0,
+            };
+            assert_eq!(b.retiring_infantry().count(), usize::from(step < 6));
+            assert_eq!(b.flight_surface(0, 5, 0), Some((0, height)));
+        }
+    }
+}
+
+#[test]
+fn flight_clearance_tracks_the_contact_cell_and_excludes_upper_decks() {
+    let mut b = runway(KIND_TANK);
+    assert!(b.reinforce_exact(unit(2, KIND_INFANTRY, 8), MOBILITY_LAND));
+    b.sync_binding_rows();
+    b.abilities.rows[1].type_key = 2;
+    b.set_infantry_end_frames(2, [3, 7, 0, 0]);
+    b.start_infantry_end(1, 1, [4 * 256, 0, 0], true);
+    assert_eq!(b.flight_surface(0, 4, 0), Some((0, 0)));
+    b.start_infantry_end(1, 2, [6 * 256, 0, 0], false);
+    assert_eq!(b.flight_surface(0, 6, 0), Some((0, 85)));
+    b.tick += 4;
+    b.advance_infantry_ends();
+    assert_eq!(b.flight_surface(0, 6, 0), Some((0, 85)));
+    b.tick += 4;
+    b.advance_infantry_ends();
+    b.tick += 1;
+    b.advance_infantry_ends();
+    assert_eq!(b.flight_surface(0, 6, 0), Some((0, 0)));
+}
+
+#[test]
+fn tracking_steers_back_to_the_contact_without_changing_the_reserved_spot() {
+    let mut b = flying_sentry(7);
+    let mut profile = b.jet_profile(0);
+    profile.turn_to_fire = true;
+    assert!(b.configure_jumpjet(1, profile));
+    b.scenario_jumpjet_guard(1);
+    assert_eq!(b.order_guard(&[1], false), 1);
+    let mut moving = false;
+    for _ in 0..300 {
+        b.tick();
+        if b.air_height(1) >= profile.height && b.infantry_flight_leg(0) {
+            moving = true;
+        }
+        if b.units[1].hp < 400 {
+            assert!(moving);
+            assert!(b.is_area_watch(0));
+            return;
+        }
+    }
+    panic!("steering must not bypass the firing station");
 }

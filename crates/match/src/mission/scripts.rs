@@ -1719,7 +1719,9 @@ impl Teams {
                 let empty = battle.script_unload(side, &members);
                 self.scratch_members = members;
                 if empty {
-                    self.apply_unload_policy(group_id, policy);
+                    // Riders remaining on the team must begin the outward
+                    // stride before another line can issue Guard or Enter.
+                    let retains_riders = self.apply_unload_policy(group_id, policy);
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.index = index.saturating_add(1);
                         g.phase = Phase::Ready;
@@ -1728,7 +1730,7 @@ impl Teams {
                             return false;
                         }
                     }
-                    return true;
+                    return !retains_riders;
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.phase = Phase::Unloading {
@@ -3091,16 +3093,17 @@ impl Teams {
 
     /// Detach snapshotted members per unload policy bits (0 keep all, 1 passengers,
     /// 2 transports, 3 both). Detach only — units stay on the map.
-    fn apply_unload_policy(&mut self, group_id: u32, policy: u8) {
+    fn apply_unload_policy(&mut self, group_id: u32, policy: u8) -> bool {
         let (carriers, passengers) = {
             let Some(g) = self.groups.get_mut(&group_id) else {
-                return;
+                return false;
             };
             (
                 std::mem::take(&mut g.snap_carriers),
                 std::mem::take(&mut g.snap_passengers),
             )
         };
+        let retains_riders = policy & 1 == 0 && !passengers.is_empty();
         self.scratch_members.clear();
         if policy & 1 != 0 {
             for &id in &passengers {
@@ -3128,6 +3131,7 @@ impl Teams {
             g.snap_passengers = passengers;
             g.snap_passengers.clear();
         }
+        retains_riders
     }
 
     /// Resolve leader house name for FireSale (30).

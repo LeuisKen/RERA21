@@ -43,6 +43,8 @@ pub struct JumpjetProfile {
     pub walk_rate: u32,
     pub idle_rate: u32,
     pub hover_attack: bool,
+    /// Require hovering or standing for an infantry shot (JumpJetTurn).
+    pub turn_to_fire: bool,
 }
 
 /// Both object and cell attacks keep a hover mission alive. The cell
@@ -329,7 +331,25 @@ impl Battle {
         })
     }
 
-    fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
+    /// A hover patrol keeps its combat target while flying to a separate
+    /// firing position. Its route follows the same steering as a move order.
+    pub(super) fn hover_patrol(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        a.motion.jet != 0
+            && matches!(self.units[ui].kind, KIND_INFANTRY | super::KIND_TANK)
+            && self.is_area_watch(ui)
+            && a.body.is_some_and(|b| !b.scripted)
+            && self.jet_profile(ui).balloon_hover
+    }
+
+    /// The current physical cell can differ from the reserved one during a turn.
+    fn patrol_stop_cell(&self, i: usize) -> Option<(u16, u16)> {
+        let (x, y) = self.hover_cell_at(i, self.jumpjet_samples(i)?[0]);
+        self.cell_index(x, y)?;
+        Some((x.try_into().ok()?, y.try_into().ok()?))
+    }
+
+    pub(super) fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
         let unit = self.units[ui];
         self.hover_neighbor(
             (unit.x, unit.y),
@@ -832,7 +852,7 @@ impl Battle {
             .unwrap_or(0)
     }
 
-    fn flight_surface(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+    fn flight_surface(&self, ui: usize, x: i32, y: i32) -> Option<(i32, i32)> {
         let cell = self.cell_index(x, y)?;
         let (ground, deck) = match self.terrain_grid().and_then(|grid| grid.cells().get(cell)) {
             Some(tile) => (
@@ -845,7 +865,23 @@ impl Battle {
                 (floor, floor)
             }
         };
-        Some((ground, deck + self.flight_roof_at(cell) as i32))
+        let mut clearance = self.flight_roof_at(cell) as i32;
+        // Clear a ground stack once, regardless of its size.
+        // A building uses the art-defined roof instead. The upper bridge
+        // layer and passing aircraft are not ground occupants.
+        if clearance == 0 {
+            let mark = self.layer_mark(cell, MOBILITY_LAND);
+            let occupied = mark != 0
+                && mark as usize != ui + 1
+                && self
+                    .units
+                    .get(mark as usize - 1)
+                    .is_some_and(|u| u.hp > 0 && u.kind != KIND_BASE);
+            if occupied || (self.campaign && self.clears_infantry_body(ui, cell)) {
+                clearance = 85;
+            }
+        }
+        Some((ground, deck + clearance))
     }
 
     /// Flight is measured above the physical cell. Sample the leading edge
@@ -859,16 +895,19 @@ impl Battle {
         } else {
             (u.x, u.y)
         };
-        let Some((floor, top)) = self.flight_surface(x, y) else {
+        let Some((floor, top)) = self.flight_surface(ui, x, y) else {
             return 0;
         };
-        let Some(turn) = leg.turn.filter(|_| steering) else {
+        let Some(turn) = leg
+            .turn
+            .filter(|turn| steering && (leg.velocity > 0 || turn.hold))
+        else {
             return top - floor;
         };
         let heading = leg.station_heading().unwrap_or(turn.heading);
         let octant = usize::from(heading.raw().wrapping_add(4096) >> 13);
         let (dx, dy) = super::infantry_scatter::scatter_delta(octant, 0);
-        let Some((_, ahead)) = self.flight_surface(x + dx, y + dy) else {
+        let Some((_, ahead)) = self.flight_surface(ui, x + dx, y + dy) else {
             return top - floor;
         };
         ahead.max((top + ahead) / 2) - floor
@@ -939,10 +978,21 @@ impl Battle {
             && !profile.balloon_hover
             && (!agent.hunting || self.rotor_hunt_ticks.is_some());
         if !moving && height == 0 {
+            // Acquisition only changes the target. Navigation belongs to
+            // the mission visit that assigns the firing position.
+            if matches!(agent.order, Order::Guard { .. })
+                && agent.firing_goal.is_none()
+                && self.hover_patrol(ui)
+            {
+                return true;
+            }
             if !attacking
                 && (agent.sleeping
                     || agent.motion.parked_guard
-                    || (profile.balloon_hover && agent.ground_guard.is_some() && !agent.hunting)
+                    || (profile.balloon_hover
+                        && agent.ground_guard.is_some()
+                        && !agent.hunting
+                        && !(self.hover_patrol(ui) && agent.firing_goal.is_some()))
                     || (rotor && profile.deploy_to_land))
             {
                 self.agents[ui].motion.jet_leg.departure = None;
@@ -987,7 +1037,15 @@ impl Battle {
                 self.agents[ui].motion.jet_leg.departure = None;
                 return true;
             }
-            if hover_move && starting {
+            if hover_move
+                && (self.agents[ui]
+                    .motion
+                    .jet_leg
+                    .turn
+                    .as_mut()
+                    .is_some_and(|turn| turn.admit_lift())
+                    || starting)
+            {
                 // Navigation takes ownership before the first vertical step.
                 return true;
             }
@@ -1172,13 +1230,15 @@ impl Battle {
             && !profile.deploy_to_land
             && matches!(self.agents[ui].order, Order::Move { x, y } if (x, y) == (unit.x, unit.y))
             && self.loco_can_land(ui);
-        let obstacle = if descend || level_off || landing_column {
+        let parked = !profile.balloon_hover && !steering && !moving && !attacking;
+        let obstacle = if descend || level_off || landing_column || parked {
             0
         } else {
             self.flight_obstacle(ui, steering)
         };
         let m = &mut self.agents[ui].motion;
         if let Some(turn) = &mut m.jet_leg.turn {
+            turn.visit_height(height, profile.height);
             // The previous clearance controls translation. Do not carry
             // horizontal momentum through the vertical leg of a climb.
             turn.hold = obstacle > 0 && height < (obstacle as u32).saturating_add(target / 2);
@@ -1243,31 +1303,18 @@ impl Battle {
         Some([offset(m.jet_leg.remaining), offset(next.remaining)])
     }
 
-    /// Cells are reserved at the start of a stride. Firing at that cell
-    /// boundary would let a moving aircraft shoot an entire stride early.
-    /// Return squared distance to the target centre and the foundation
-    /// allowance for direct fire. Only the range check flattens high flight.
-    pub(super) fn jet_range(&self, ui: usize, ti: usize) -> (u64, u64) {
-        let high = self.air_target(ui);
-        let position = |i: usize| {
-            let ([x, y, floor], _) = self.surface_position_at(i);
-            let z = if high {
-                0
-            } else {
-                i64::from(floor) + i64::from(self.agents[i].motion.air_height)
-            };
-            (i64::from(x), i64::from(y), z)
-        };
-        // A fixed-wing release belongs to the mount sampled before the
-        // aircraft moved. Its approach and projectile use that same sample.
-        let (x, y, z) = if high
-            && let Some(([x, y, _], _, _)) = self.airfield.previous_launch(self.units[ui].id)
-        {
-            (i64::from(x), i64::from(y), 0)
+    /// Measure from the physical firing position, never from the cell
+    /// reserved by navigation. Cell rangefinding snaps only the shooter.
+    /// High flight ignores vertical separation without moving the muzzle.
+    pub(super) fn jet_range(&self, ui: usize, ti: usize, cell_rangefinding: bool) -> (u64, u64) {
+        let [x, y, z] = self.weapon_origin(ui, cell_rangefinding).map(i64::from);
+        let ([tx, ty, floor], _) = self.surface_position_at(ti);
+        let (mut tx, mut ty) = (i64::from(tx), i64::from(ty));
+        let tz = if self.air_target(ui) {
+            z
         } else {
-            position(ui)
+            i64::from(floor) + i64::from(self.agents[ti].motion.air_height)
         };
-        let (mut tx, mut ty, tz) = position(ti);
         let mut allowance = 0;
         if self.units[ti].kind == KIND_BASE {
             let (w, h) = self

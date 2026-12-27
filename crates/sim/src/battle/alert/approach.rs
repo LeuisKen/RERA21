@@ -96,7 +96,7 @@ impl Battle {
         next.map(|(x, y)| (i32::from(x), i32::from(y)))
     }
 
-    fn firing_approach(
+    pub(in crate::battle) fn firing_approach(
         &mut self,
         ai: usize,
         ti: usize,
@@ -153,8 +153,12 @@ impl Battle {
     }
 
     fn hunt_surface(&self, ai: usize, (x, y): Cell) -> Option<([i32; 3], bool)> {
-        let (cell, deck) =
-            self.move_surface(x, y, self.agents[ai].mobility, Some(self.units[ai].id))?;
+        let mode = if self.hover_patrol(ai) {
+            crate::battle::MOBILITY_FLY
+        } else {
+            self.agents[ai].mobility
+        };
+        let (cell, deck) = self.move_surface(x, y, mode, Some(self.units[ai].id))?;
         let z = self
             .terrain_grid()
             .map_or(0, |grid| grid.cells()[cell].surface_z(deck, 0, 0));
@@ -166,6 +170,10 @@ impl Battle {
     /// the regular edge search and rechecks occupancy when committing a step.
     fn hunt_cell_open(&mut self, ai: usize, (x, y): Cell) -> bool {
         let a = self.units[ai];
+        if self.hover_patrol(ai) {
+            return self.cell_playable(x, y)
+                && self.spawn_cell_open_ready(x, y, crate::battle::MOBILITY_FLY);
+        }
         let Some((cell, deck)) = self.move_surface(x, y, self.agents[ai].mobility, Some(a.id))
         else {
             return false;
@@ -224,14 +232,20 @@ impl Battle {
         let direction = steering::bearing(ax - cx, ay - cy).wrapping_add(128) & !255;
         let mut fallback = cell_at(cx, cy);
         // Subtract 1.1 cells on foot or 0.7 cells in a vehicle before
-        // truncation. A positive sub-cell approach starts at one cell.
-        let inset = if self.is_walking_infantry(ai) {
+        // truncation. A short-range flyer can occupy the air column
+        // directly above its victim. Ground movement needs a free cell.
+        let inset = if self.units[ai].kind == crate::battle::KIND_INFANTRY {
             282
         } else {
             180
         };
         let mut radius = if radius >= inset {
-            (radius - inset).max(256)
+            let inner = radius - inset;
+            if self.hover_patrol(ai) {
+                inner
+            } else {
+                inner.max(256)
+            }
         } else {
             0
         };

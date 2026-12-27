@@ -1000,6 +1000,7 @@ fn flight_guard_scans_before_tower_even_if_tower_has_lower_id() {
             deploy_frames: 0,
             deploy_frame_ticks: 0,
             hover_attack: true,
+            turn_to_fire: false,
             walk_rate: 1,
             idle_rate: 0,
         }
