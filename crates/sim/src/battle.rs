@@ -339,6 +339,24 @@ pub struct Unit {
     pub kind: u8,
 }
 
+impl Unit {
+    /// Locate a unit in an id-sorted slice. Consecutive ids at the front
+    /// directly address their slot. Verify it on every lookup so casualties
+    /// and reinforcements never require an auxiliary index or invalidation.
+    #[inline]
+    pub fn index_in_sorted(units: &[Self], id: u32) -> Option<usize> {
+        let slot = id.checked_sub(units.first()?.id)? as usize;
+        if units.get(slot).is_some_and(|u| u.id == id)
+            && (slot == 0 || units[slot - 1].id != id)
+            && units.get(slot + 1).is_none_or(|u| u.id != id)
+        {
+            return Some(slot);
+        }
+        // Preserve binary search's choice even on duplicate ids.
+        units.binary_search_by_key(&id, |u| u.id).ok()
+    }
+}
+
 /// Secondary / alternate weapon profile (AA, naval special, …).
 /// `verses` are millipercent (1000 = 100%) vs armor indices:
 /// none, flak, plate, light, medium, heavy, wood, steel, concrete, special_1, special_2.
@@ -5057,7 +5075,7 @@ impl Battle {
     }
 
     fn index_of(&self, id: u32) -> Option<usize> {
-        self.units.binary_search_by_key(&id, |u| u.id).ok()
+        Unit::index_in_sorted(&self.units, id)
     }
 
     fn in_bounds(&self, x: i32, y: i32) -> bool {

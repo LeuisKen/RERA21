@@ -16,6 +16,29 @@ fn open_map(w: i32, h: i32) -> Vec<bool> {
 }
 
 #[test]
+fn indexed_roster_matches_binary_search_across_gaps_and_removals() {
+    let row = |id| u(id, SIDE_PLAYER, KIND_TANK, 0, 0);
+    let check = |units: &[Unit]| {
+        for id in (0..=130).chain([u32::MAX - 2, u32::MAX - 1, u32::MAX]) {
+            assert_eq!(
+                Unit::index_in_sorted(units, id),
+                units.binary_search_by_key(&id, |unit| unit.id).ok(),
+                "id {id}"
+            );
+        }
+    };
+    check(&[]);
+    let mut units: Vec<_> = (2..=127).map(row).collect();
+    check(&units);
+    units.remove(0);
+    units.remove(17);
+    units.push(row(u32::MAX));
+    check(&units);
+    check(&[row(0), row(1), row(1), row(3), row(6), row(6)]);
+    check(&[row(u32::MAX - 1), row(u32::MAX)]);
+}
+
+#[test]
 fn default_hp_by_kind() {
     assert_eq!(default_hp(KIND_INFANTRY), 100);
     assert_eq!(default_hp(KIND_TANK), 240);

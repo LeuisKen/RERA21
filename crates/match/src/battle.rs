@@ -1788,21 +1788,11 @@ impl BattleSession {
 
     /// Current and upcoming ground offsets for one visible drive track.
     pub fn drive_offsets_256(&self, id: u32) -> Option<[(i16, i16); 2]> {
-        let battle = self.battle.as_ref()?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        if !unit_visible(unit, self.vision.as_ref(), battle) {
-            return None;
-        }
-        battle.drive_offsets_256(id)
+        self.visible_body(id)?.drive_offsets_256(id)
     }
 
     pub fn drive_samples(&self, id: u32) -> Option<DriveSamples> {
-        let battle = self.battle.as_ref()?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        if !unit_visible(unit, self.vision.as_ref(), battle) {
-            return None;
-        }
-        battle.drive_samples(id)
+        self.visible_body(id)?.drive_samples(id)
     }
 
     /// Falling actors have left the deck but never occupy the aircraft layer.
@@ -1870,28 +1860,23 @@ impl BattleSession {
     }
 
     pub fn surface_position(&self, id: u32) -> Option<([i32; 3], bool)> {
-        let battle = self.battle.as_ref()?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        if !unit_visible(unit, self.vision.as_ref(), battle) {
-            return None;
-        }
-        battle.surface_position(id)
+        self.visible_body(id)?.surface_position(id)
     }
 
     /// Visible flight action and frame. Repeated drawing and picking are read-only.
     pub fn flight_infantry_pose(&self, id: u32) -> Option<(bool, u32)> {
         let battle = self.battle.as_ref()?;
         let pose = battle.flight_infantry_pose(id)?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        unit_visible(unit, self.vision.as_ref(), battle).then_some(pose)
+        self.visible_body(id)?;
+        Some(pose)
     }
 
     /// Body direction overriding a walking or idle infantry sprite.
     pub fn infantry_body_yaw32(&self, id: u32) -> Option<u16> {
         let battle = self.battle.as_ref()?;
         let yaw = battle.infantry_body_yaw32(id)?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        unit_visible(unit, self.vision.as_ref(), battle).then_some(yaw)
+        self.visible_body(id)?;
+        Some(yaw)
     }
 
     /// Absolute vehicle hull angle, including turns before the next movement step.
@@ -1993,8 +1978,9 @@ impl BattleSession {
 
     fn visible_body(&self, id: u32) -> Option<&Battle> {
         let battle = self.battle.as_ref()?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        unit_visible(unit, self.vision.as_ref(), battle).then_some(battle)
+        let units = battle.units();
+        let i = Unit::index_in_sorted(units, id)?;
+        unit_visible_at(&units[i], i, self.vision.as_ref(), battle).then_some(battle)
     }
 
     pub fn locomotion_active(&self, id: u32) -> bool {
@@ -2007,12 +1993,7 @@ impl BattleSession {
     /// Same visibility gate as [`BattleSession::turret_yaw32`]: hidden / fogged
     /// units never leak yaw. Forwards to [`Battle::scripted_body_yaw32`].
     pub fn scripted_body_yaw32(&self, id: u32) -> Option<u16> {
-        let battle = self.battle.as_ref()?;
-        let unit = unit_by_sorted_id(battle.units(), id)?;
-        if !unit_visible(unit, self.vision.as_ref(), battle) {
-            return None;
-        }
-        battle.scripted_body_yaw32(id)
+        self.visible_body(id)?.scripted_body_yaw32(id)
     }
 
     /// A reverse build and a sale release the active structure channel.
@@ -7701,7 +7682,7 @@ fn sight_contributor(battle: &Battle, side: u8) -> bool {
 }
 
 fn unit_visible(unit: &Unit, vision: Option<&VisionState>, battle: &Battle) -> bool {
-    let Ok(index) = battle.units().binary_search_by_key(&unit.id, |u| u.id) else {
+    let Some(index) = Unit::index_in_sorted(battle.units(), unit.id) else {
         return false;
     };
     unit_visible_at(unit, index, vision, battle)
@@ -7754,10 +7735,7 @@ fn shroud_projectiles(
 }
 
 pub(in crate::battle) fn unit_by_sorted_id(units: &[Unit], id: u32) -> Option<&Unit> {
-    units
-        .binary_search_by_key(&id, |unit| unit.id)
-        .ok()
-        .map(|idx| &units[idx])
+    Unit::index_in_sorted(units, id).map(|idx| &units[idx])
 }
 
 /// Fog unit ids are not visible; missing/dead ids keep their wire value.
