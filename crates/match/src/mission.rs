@@ -409,8 +409,6 @@ struct TriggerInst {
     owner_house: Option<usize>,
     /// Tick at which the relative timer (event 13) started or last re-armed.
     timer_origin: u32,
-    /// Edge latch so timer / always events do not re-fire every tick until reset.
-    fired_edge: bool,
     /// Blocks ForceTrigger / candidate re-entry from running the same id twice in one tick.
     last_executed_tick: Option<u32>,
     execution_count: u32,
@@ -655,7 +653,6 @@ impl Mission {
                     owner_name: owner_raw.to_string(),
                     owner_house,
                     timer_origin: 0,
-                    fired_edge: false,
                     last_executed_tick: None,
                     execution_count: 0,
                     difficulty_bits,
@@ -1605,29 +1602,18 @@ impl Mission {
         }
 
         self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
-        self.triggers[idx].fired_edge = true;
         self.triggers[idx].last_executed_tick = Some(tick);
         // Attached-trigger chains may inherit the parent's tag repeat mode.
         let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
         self.run_trigger_actions(idx, tick, arrivals, apply);
 
-        match repeat {
-            RepeatMode::Repeat => {
-                // Re-arm relative timers and world pulse events. Level checks /
-                // AnyEvent / scenario-time stay latched so they cannot spam.
-                self.triggers[idx].timer_origin = tick;
-                let rearm = self.triggers[idx].events.iter().any(|event| {
-                    matches!(
-                        event.kind,
-                        13 | 51 | 1 | 2 | 6 | 7 | 19 | 25 | 26 | 29 | 31 | 38
-                            ..=44 | 48 | 49 | 50 | 53 | 54 | 59
-                    )
-                });
-                self.triggers[idx].fired_edge = !rearm;
-            }
-            RepeatMode::OnceAny | RepeatMode::OnceAll => {
-                self.triggers[idx].finished = true;
-            }
+        if repeat == RepeatMode::Repeat {
+            // Poll states again on the next step. Discrete pulses are retired
+            // after delivery and the per-tick guard still prevents recursion.
+            self.triggers[idx].timer_origin = tick;
+        } else {
+            self.triggers[idx].finished = true;
+            self.world.finish_tag(idx, tick);
         }
     }
 
@@ -1670,7 +1656,11 @@ impl Mission {
                 continue;
             }
             let t = &mut self.triggers[child];
-            if t.destroyed || t.last_executed_tick == Some(tick) {
+            if t.destroyed
+                || t.finished
+                || self.world.tag_expired(child, tick)
+                || t.last_executed_tick == Some(tick)
+            {
                 continue;
             }
             t.last_executed_tick = Some(tick);

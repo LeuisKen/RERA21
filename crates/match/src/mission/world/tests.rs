@@ -1219,7 +1219,7 @@ fn once_all_same_col_vertical_debits_only_entered_cell() {
 }
 
 #[test]
-fn restart_once_all_restores_cells_and_dead_unit_targets() {
+fn once_all_debits_cells_and_dead_units_without_reopening() {
     let secs = sections(&[
         ("Tags", &[("mix", "1,Mix,trig")]),
         ("Triggers", &[("trig", "Greece,<none>,Mix,0,1,1,1,0")]),
@@ -1270,14 +1270,9 @@ fn restart_once_all_restores_cells_and_dead_unit_targets() {
     assert!(world.consume(0, &[ev(29)]));
     assert!(world.once_all.get(&0).expect("once_all").is_empty());
 
-    world.restart_once_all(0);
-    let left = world.once_all.get(&0).expect("once_all");
-    assert!(left.contains(&TargetId::Cell(5005)));
-    assert!(left.contains(&TargetId::Cell(6006)));
-    assert!(
-        left.contains(&TargetId::Unit(10)) && left.contains(&TargetId::Unit(11)),
-        "dead units must remain in the restarted init set"
-    );
+    world.finish_tag(0, 10);
+    assert!(!world.tag_expired(0, 10));
+    assert!(world.tag_expired(0, 11));
 }
 
 #[test]

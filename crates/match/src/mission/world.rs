@@ -74,6 +74,10 @@ struct TileEnter {
 pub(super) struct TagBind {
     /// Authored trigger slot of a team instance; absent on map bindings.
     prototype: Option<usize>,
+    /// All attached triggers refer to one instance. Team copies get their own head.
+    head: usize,
+    /// Only read on the head. Other ready listeners still run in the same step.
+    finished_at: Option<u32>,
     pub(super) tag: String,
     pub(super) repeat: RepeatMode,
 }
@@ -194,6 +198,8 @@ impl WorldEvents {
             while idx < binds.len() && binds[idx].is_none() {
                 binds[idx] = Some(TagBind {
                     prototype: None,
+                    head: start,
+                    finished_at: None,
                     tag: tag.clone(),
                     repeat: info.repeat,
                 });
@@ -872,16 +878,13 @@ impl WorldEvents {
     }
 
     pub(super) fn consume(&mut self, idx: usize, events: &[TriggerEvent]) -> bool {
-        let (tag, once_all) = match self.bind(idx) {
-            Some(bind) => (bind.tag.clone(), bind.repeat == RepeatMode::OnceAll),
-            None => return true,
+        let Some(bind) = self.bind(idx) else {
+            return true;
         };
-        if !once_all {
+        if bind.repeat != RepeatMode::OnceAll || !self.once_all.contains_key(&idx) {
             return true;
         }
-        if !self.once_all.contains_key(&idx) {
-            return true;
-        }
+        let tag = bind.tag.clone();
         let mut debit: Vec<TargetId> = Vec::new();
         for ev in events {
             match ev.kind {
@@ -1017,29 +1020,19 @@ impl WorldEvents {
         self.bind(idx).map(|b| b.repeat)
     }
 
-    /// Rebuild the full OnceAll target set for `idx` from the init binding
-    /// (CellTags + configured object tags). Dead units stay in `object_tags`,
-    /// so a finished→Enable restart does not drop them. No-op for non-OnceAll.
-    pub(super) fn restart_once_all(&mut self, idx: usize) {
-        let Some(bind) = self.bind(idx) else {
-            return;
-        };
-        if bind.repeat != RepeatMode::OnceAll {
-            return;
+    pub(super) fn finish_tag(&mut self, idx: usize, tick: u32) {
+        if let Some(head) = self.bind(idx).map(|b| b.head)
+            && let Some(bind) = &mut self.binds[head]
+        {
+            bind.finished_at = Some(tick);
         }
-        let tag = bind.tag.clone();
-        let mut set = HashSet::new();
-        for (&cell, t) in &self.cell_to_tag {
-            if t == &tag {
-                set.insert(TargetId::Cell(cell));
-            }
-        }
-        for (&unit, t) in &self.object_tags {
-            if t == &tag {
-                set.insert(TargetId::Unit(unit));
-            }
-        }
-        self.once_all.insert(idx, set);
+    }
+
+    pub(super) fn tag_expired(&self, idx: usize, tick: u32) -> bool {
+        self.bind(idx)
+            .and_then(|b| self.bind(b.head))
+            .and_then(|head| head.finished_at)
+            .is_some_and(|at| at < tick)
     }
 
     pub(super) fn clear(&mut self) {

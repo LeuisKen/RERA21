@@ -115,7 +115,6 @@ impl WorldEvents {
                 t.disabled = listener.initially_disabled;
                 t.destroyed = false;
                 t.finished = false;
-                t.fired_edge = false;
                 t.last_executed_tick = None;
                 t.execution_count = 0;
                 let repeat = self.binds[source].as_ref().unwrap().repeat;
@@ -123,6 +122,8 @@ impl WorldEvents {
                     tag: key.clone(),
                     repeat,
                     prototype: Some(source),
+                    head: slots[0],
+                    finished_at: None,
                 });
                 // Keep discrete delivery before state polls, and preserve the
                 // authored order among attached triggers and their instances.

@@ -2802,8 +2802,7 @@ fn destroy_tag_70_and_destroy_trigger_12_are_permanent() {
     );
     assert!(mission.triggers[other].finished);
 
-    // Tick 31: Enable+Force cannot revive destroyed; OnceAny other stays finished
-    // unless Enable clears finished — other was not destroyed, so Enable reopens it.
+    // Tick 31: neither deleted nor already spent listeners can be reopened.
     let got = mission.advance(31);
     assert!(
         mission.triggers[parent].destroyed && mission.triggers[parent].finished,
@@ -2817,20 +2816,12 @@ fn destroy_tag_70_and_destroy_trigger_12_are_permanent() {
         mission.triggers[soft].destroyed && mission.triggers[soft].finished,
         "DestroyTrigger stays permanent under Enable/Force"
     );
-    assert!(
-        !mission.triggers[other].destroyed && !mission.triggers[other].finished,
-        "Enable may reopen ordinary finished (non-destroyed) triggers"
-    );
-    assert_eq!(
-        got.len(),
-        1,
-        "only reopened ordinary other may Force-reinforce"
-    );
-    assert_eq!(got[0].type_id, "E1");
+    assert!(!mission.triggers[other].destroyed && mission.triggers[other].finished);
+    assert!(got.is_empty());
     assert_eq!(mission.triggers[parent].execution_count, 1);
     assert_eq!(mission.triggers[child].execution_count, 1);
     assert_eq!(mission.triggers[soft].execution_count, 1);
-    assert!(mission.triggers[other].execution_count >= 2);
+    assert_eq!(mission.triggers[other].execution_count, 1);
 }
 
 #[test]
@@ -2962,7 +2953,7 @@ fn move_unit(id: u32, x: i32, y: i32) -> Unit {
 }
 
 #[test]
-fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
+fn enable_53_cannot_reopen_completed_once_all() {
     let (mut mission, body) = once_all_cell_mission();
     mission.register_owner(1, "Greece");
     // Only the 2s Enable helper should run after finish.
@@ -2986,18 +2977,18 @@ fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
     assert!(mission.triggers[body].finished);
     assert_eq!(mission.triggers[body].execution_count, 1);
 
-    // Enable at scenario 2s; rebuilds OnceAll, keeps execution_count.
+    // Enable after the last debit must leave the trigger spent.
     let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog.clone());
     mission.observe_world(&b, |_| Some(("E1", false)));
     assert!(mission.advance(31).is_empty());
-    assert!(!mission.triggers[body].finished);
+    assert!(mission.triggers[body].finished);
     assert!(!mission.triggers[body].disabled);
     assert_eq!(
         mission.triggers[body].execution_count, 1,
         "Enable must not reset cumulative diagnostics"
     );
 
-    // Re-enter both cells for a second fire.
+    // Re-enter both cells to verify there is no second fire.
     let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
     mission.observe_world(&b, |_| Some(("E1", false)));
     assert!(mission.advance(32).is_empty());
@@ -3007,8 +2998,8 @@ fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
     let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog);
     mission.observe_world(&b, |_| Some(("E1", false)));
     let got = mission.advance(34);
-    assert_eq!(got.len(), 1, "finished OnceAll must re-arm fully");
-    assert_eq!(mission.triggers[body].execution_count, 2);
+    assert!(got.is_empty());
+    assert_eq!(mission.triggers[body].execution_count, 1);
 }
 
 #[test]
@@ -3907,5 +3898,70 @@ fn ambient_edge_uses_live_field_sample() {
     assert!(
         mission.triggers[1].execution_count >= 1,
         "ambient-below edge must fire after field reaches 50%"
+    );
+}
+
+#[test]
+fn repeating_state_runs_each_tick_and_rechecks_after_a_gap() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("loop", "2,Loop,start")]),
+        (
+            "Triggers",
+            &[
+                ("start", "A,child,Start,0,1,1,1,0"),
+                ("child", "A,<none>,Child,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("start", "1,36,0,1"), ("child", "1,36,0,2")]),
+        ("Actions", &[("child", &action_line(57, "2", "A"))]),
+        ("VariableNames", &[("1", "hold,1"), ("2", "pulse,1")]),
+    ]));
+    for tick in [1, 1, 2, 3] {
+        m.advance(tick);
+    }
+    assert_eq!(m.triggers[0].execution_count, 3);
+    assert_eq!(m.triggers[1].execution_count, 1);
+    m.locals.insert(2, true);
+    m.advance(4);
+    assert_eq!(m.triggers[1].execution_count, 2);
+    assert!(!m.locals[&2]);
+}
+
+#[test]
+fn once_tag_completes_after_simultaneous_peers_and_stays_closed() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("one", "0,One,first")]),
+        (
+            "Triggers",
+            &[
+                ("first", "A,second,First,0,1,1,1,0"),
+                ("second", "A,late,Second,0,1,1,1,0"),
+                ("late", "A,<none>,Late,0,1,1,1,0"),
+                ("reopen", "A,<none>,Reopen,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("first", "1,47,0,1"),
+                ("second", "1,47,0,1"),
+                ("late", "1,47,0,2"),
+                ("reopen", "1,47,0,3"),
+            ],
+        ),
+        (
+            "Actions",
+            &[("reopen", "2,53,0,first,0,0,0,0,A,53,0,late,0,0,0,0,A")],
+        ),
+    ]));
+    for tick in [0, 15, 30, 45, 60] {
+        m.advance(tick);
+    }
+    assert_eq!(
+        m.triggers
+            .iter()
+            .map(|t| t.execution_count)
+            .collect::<Vec<_>>(),
+        [1, 1, 0, 1]
     );
 }

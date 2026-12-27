@@ -366,20 +366,15 @@ impl Mission {
                         self.triggers[slot].disabled = true;
                         continue;
                     }
-                    if !self.difficulty_allows(slot) || self.triggers[slot].destroyed {
+                    if !self.difficulty_allows(slot)
+                        || self.triggers[slot].finished
+                        || self.world.tag_expired(slot, tick)
+                    {
                         continue;
                     }
                     let t = &mut self.triggers[slot];
                     t.timer_origin = tick;
-                    let was_finished = t.finished;
-                    if t.disabled || was_finished {
-                        t.disabled = false;
-                        t.fired_edge = false;
-                        t.finished = false;
-                    }
-                    if was_finished {
-                        self.world.restart_once_all(slot);
-                    }
+                    t.disabled = false;
                 }
             }
             70 => {

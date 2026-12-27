@@ -74,24 +74,13 @@ impl Mission {
         {
             return false;
         }
-        if t.events.is_empty() {
-            return false;
-        }
-        let mut any_known = false;
-        for (event_index, ev) in t.events.iter().enumerate() {
-            if !self.condition_holds(idx, event_index, ev, tick) {
-                return false;
-            }
-            any_known = true;
-        }
-        if !any_known {
-            return false;
-        }
-        // Edge latch: after a successful fire until reset, timers/AnyEvent stay held off.
-        if t.fired_edge {
-            return false;
-        }
-        true
+        t.last_executed_tick != Some(tick)
+            && !t.events.is_empty()
+            && !self.world.tag_expired(idx, tick)
+            && t.events
+                .iter()
+                .enumerate()
+                .all(|(event_index, ev)| self.condition_holds(idx, event_index, ev, tick))
     }
 
     /// Evaluate one authored event. Unknown / factory-invalid kinds block the trigger.
