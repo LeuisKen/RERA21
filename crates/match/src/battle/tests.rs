@@ -11553,6 +11553,68 @@ fn campaign_house_discovery_uses_visible_untagged_owners_and_country_indices() {
 }
 
 #[test]
+fn a_reveal_crate_keeps_the_discoveries_of_the_step_before() {
+    // Two tanks of East wait for event 4. A new building opens the cell of one
+    // tank just before the crate shows the rest of the map.
+    let start = || {
+        let mut body = start_body();
+        body["campaign"] = json!(true);
+        body["shroud"] = json!(true);
+        body["width"] = json!(32);
+        body["height"] = json!(32);
+        body["rules"] = rules_sections();
+        body["units"][1]["x"] = json!(25);
+        body["units"][1]["y"] = json!(25);
+        body["units"].as_array_mut().unwrap().push(json!(
+            {"id": 4, "side": 1, "kind": 1, "x": 25, "y": 5, "hp": 240}
+        ));
+        body["types"] = json!({"1":"E1", "2":"HTK", "3":"GACNST", "4":"HTK"});
+        body["owners"] = json!({"1":"West","2":"East","3":"West","4":"East"});
+        body["objectTags"] = json!({"2":"near", "4":"far"});
+        body["scenario"] = json!({
+            "Basic":[["Player","West"]],
+            "Houses":[["0","West"],["1","East"]],
+            "Tags":[["near","0,Near,near"],["far","0,Far,far"]],
+            "Triggers":[["near","East,<none>,Near,0,1,1,1,0"],["far","East,<none>,Far,0,1,1,1,0"]],
+            "Events":[["near","1,4,0,0"],["far","1,4,0,0"]],
+            "Actions":[["near","1,11,0,NEAR,0,0,0,0,A"],["far","1,11,0,FAR,0,0,0,0,A"]]
+        });
+        let mut s = BattleSession::new();
+        let started = handle(&mut s, &body);
+        assert!(
+            matches!(started, BattleResponse::State { tick: 0, .. }),
+            "{started:?}"
+        );
+        let battle = s.battle.as_mut().unwrap();
+        assert!(battle.field_seed_crate(2, 1, Some(PowerupKind::Reveal), false, None));
+        s.dispatch(Request::Move {
+            ids: vec![1],
+            x: 2,
+            y: 1,
+        });
+        s
+    };
+    let picked = |s: &BattleSession| s.battle.as_ref().unwrap().field_peek_crate(2, 1).is_none();
+    let mut trial = start();
+    let steps = (1..60)
+        .find(|_| {
+            trial.step(1, &[]);
+            picked(&trial)
+        })
+        .expect("the soldier takes the crate");
+    let mut s = start();
+    for _ in 1..steps {
+        s.step(1, &[]);
+    }
+    assert!(!picked(&s) && !s.explored_cell(25, 5));
+    s.reveal_building_to(SIDE_PLAYER, 25, 24, 3);
+    s.step(1, &[]);
+    assert!(picked(&s) && s.explored_cell(25, 5));
+    s.step(3, &[]);
+    assert_eq!(s.mission.as_ref().unwrap().status().texts, ["NEAR"]);
+}
+
+#[test]
 fn campaign_crate_pickup_delivers_tag_now_and_global_next_step() {
     for profile in ["ra2", "yuri"] {
         let mut body = start_body();

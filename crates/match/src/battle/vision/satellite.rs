@@ -2,7 +2,7 @@
 //! exploration is shared on alliance changes. Radar availability is independent.
 use super::{ExploredPlane, ScreenSight, SightSource, VisionState};
 use crate::battle::{Battle, BattleSession, KIND_BASE, SIDE_PLAYER, facilities};
-use crate::mission::SightEffect;
+use crate::mission::{SightEffect, Survey};
 
 #[derive(Default)]
 pub(in crate::battle) struct SatelliteSight {
@@ -41,7 +41,7 @@ impl BattleSession {
         };
         let fed = self.satellite.sync(battle, world, screen);
         if fed == Some(true) {
-            self.pass_over_visible_objects();
+            self.survey_objects(Survey::Feed);
         }
         if fed == Some(false) {
             // Do not let a later alliance merge restore pre-loss exploration.

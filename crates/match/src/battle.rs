@@ -4945,13 +4945,8 @@ impl BattleSession {
         pass.advance(mission, &mut changes);
         let sight = mission.drain_sight();
         self.apply_map_view();
-        if changes.arrivals
-            && let (Some(screen), Some(battle), Some(mission)) =
-                (&self.screen_sight, &self.battle, &mut self.mission)
-        {
-            mission.discover(battle, Survey::Placed, |i, entered| {
-                screen.glimpse(battle, i, entered)
-            });
+        if changes.arrivals {
+            self.survey_objects(Survey::Placed);
         }
         self.finish_mission_actions(changes);
         // After advance + spawn: run team scripts once; stop once the campaign ended.
@@ -6435,22 +6430,21 @@ impl BattleSession {
 
     /// Open the whole map for the local player without discovering anything.
     fn feed_whole_map(&mut self) {
+        self.survey_objects(Survey::BeforeFeed);
         if let Some(vision) = self.vision.as_mut() {
             vision.apply_effect(SightEffect::RevealAll);
             if let Some(screen) = &mut self.screen_sight {
                 screen.plane.apply_effect(SightEffect::RevealAll);
             }
-            self.pass_over_visible_objects();
         }
+        self.survey_objects(Survey::Feed);
     }
 
-    /// The map has opened without notices. What is in sight now is known, and
-    /// no trigger hears of it.
-    fn pass_over_visible_objects(&mut self) {
+    fn survey_objects(&mut self, survey: Survey) {
         if let (Some(screen), Some(battle), Some(mission)) =
             (&self.screen_sight, &self.battle, &mut self.mission)
         {
-            mission.discover(battle, Survey::Feed, |i, entered| {
+            mission.discover(battle, survey, |i, entered| {
                 screen.glimpse(battle, i, entered)
             });
         }

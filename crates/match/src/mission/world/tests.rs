@@ -877,6 +877,26 @@ fn a_feed_makes_visible_objects_known_without_any_event() {
 }
 
 #[test]
+fn a_survey_before_a_feed_reports_in_the_same_step() {
+    let mut m = scouting(&[1, 2]);
+    let at = |x| {
+        battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, x, 2),
+            unit(2, SIDE_ENEMY, KIND_TANK, 15, 3),
+        ])
+    };
+    step(&mut m, &at(6), 5);
+    // The first tank drives into sight. Then the whole map opens.
+    let b = at(4);
+    m.discover(&b, Survey::BeforeFeed, left_of(&b, 5));
+    m.discover(&b, Survey::Feed, left_of(&b, 20));
+    for reports in [&[TargetId::Unit(1)][..], &[]] {
+        step(&mut m, &b, 20);
+        assert!(found(&m) == reports);
+    }
+}
+
+#[test]
 fn an_arrival_in_sight_shows_its_house_but_not_its_tag() {
     let mut m = scouting(&[1, 2, 3]);
     for id in 1..=3 {

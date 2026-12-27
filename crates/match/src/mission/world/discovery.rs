@@ -15,6 +15,9 @@ pub(crate) enum Survey {
     Opening,
     /// Once per step, against the sight of the previous step.
     Step,
+    /// Right before a feed, which comes earlier in the step than its survey.
+    /// It finds what the last sight has opened and what has moved since.
+    BeforeFeed,
     /// Objects that a trigger of this step has placed.
     Placed,
     /// An action has opened a part of the map.
@@ -39,6 +42,8 @@ pub(super) struct Discovery {
     known: HashSet<u32>,
     /// Objects whose arrival has already been surveyed in the step before.
     placed: Vec<u32>,
+    /// Reports from before a feed. The tags hear them in the survey of the step.
+    early: Vec<u32>,
 }
 
 impl WorldEvents {
@@ -72,6 +77,9 @@ impl Mission {
         }
         let player = self.basic_player_idx;
         if survey == Survey::Step {
+            for id in std::mem::take(&mut self.world.discovery.early) {
+                self.world.report(id);
+            }
             // The player loses track of a foreign object that leaves the map.
             for (_, rider) in battle.passengers() {
                 if self.owner_by_unit.get(&rider.id) != player.as_ref() {
@@ -88,10 +96,17 @@ impl Mission {
             let world = &mut self.world;
             let (mut arrived, mut moved) = (false, false);
             match survey {
-                Survey::Step => match world.next_pos.get(&id) {
-                    Some(&cell) => moved = cell != (unit.x, unit.y),
-                    None => arrived = !world.discovery.placed.contains(&id),
-                },
+                Survey::Step | Survey::BeforeFeed => {
+                    // The positions of the step before. The step moves them on.
+                    let before = match survey {
+                        Survey::Step => &world.next_pos,
+                        _ => &world.prev_pos,
+                    };
+                    match before.get(&id) {
+                        Some(&cell) => moved = cell != (unit.x, unit.y),
+                        None => arrived = !world.discovery.placed.contains(&id),
+                    }
+                }
                 Survey::Placed if world.prev_pos.contains_key(&id) => continue,
                 Survey::Placed => {
                     arrived = true;
@@ -114,8 +129,12 @@ impl Mission {
             {
                 self.discover_house(slot);
             }
-            if !arrived && seen == Glimpse::Reported && survey != Survey::Opening {
-                self.world.report(id);
+            if !arrived && seen == Glimpse::Reported {
+                match survey {
+                    Survey::Opening => {}
+                    Survey::BeforeFeed => self.world.discovery.early.push(id),
+                    _ => self.world.report(id),
+                }
             }
         }
         if survey == Survey::Step {
