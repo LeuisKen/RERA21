@@ -819,6 +819,9 @@ struct Agent {
     outside_source: MoveSource,
     /// A reinforcement must enter the playfield before it can depart.
     entered_playfield: bool,
+    /// Eligible for a search after entering the current map area. A team
+    /// tracking a departure has a separate lifetime from this contact.
+    search_entered: bool,
     /// Producer id while this unit is mid war-factory delivery (`None` = normal).
     factory_producer: Option<u32>,
 }
@@ -909,6 +912,7 @@ fn idle_agent() -> Agent {
         path_outside: false,
         outside_source: MoveSource::Automatic,
         entered_playfield: false,
+        search_entered: false,
         factory_producer: None,
     }
 }
@@ -2032,7 +2036,7 @@ impl Battle {
         }
         for (ui, (u, a)) in self.units.iter().zip(&self.agents).enumerate() {
             mix(u.id);
-            mix((u32::from(u.side) << 8) | u32::from(u.kind));
+            mix((u32::from(a.search_entered) << 16) | (u32::from(u.side) << 8) | u32::from(u.kind));
             mix(u.x as u32);
             mix(u.y as u32);
             mix(u.hp as u32);
@@ -2602,6 +2606,9 @@ impl Battle {
     }
 
     fn tick_agent_clock(&mut self, ui: usize) {
+        if !self.agents[ui].search_entered && self.has_playable_mask() {
+            self.agents[ui].search_entered = self.reached_search_area(ui);
+        }
         if self.units[ui].kind == KIND_BASE {
             self.observe_building_fire(ui);
         }

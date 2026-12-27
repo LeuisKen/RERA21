@@ -196,3 +196,38 @@ fn a_search_needs_two_percent_and_an_order_needs_any_damage() {
     assert!(b.configure(1, spec));
     assert!(found(&mut b));
 }
+
+#[test]
+fn team_search_respects_closed_areas_but_explicit_orders_still_name_objects() {
+    let mut b = pair(SIDE_ENEMY, SIDE_PLAYER, KIND_BASE);
+    b.set_campaign(true);
+    let locate =
+        |b: &Battle| b.script_quarry_target(SIDE_ENEMY, &[1], &[], |u, _| u.kind == KIND_BASE);
+    assert_eq!(locate(&b), Some(2));
+    let closed: alloc::vec::Vec<bool> = (0..144).map(|i| i % 24 < 4).collect();
+    assert!(b.set_playable(closed.clone()));
+    assert!(!found(&mut b));
+    assert_eq!(locate(&b), None);
+    assert!(b.script_can_attack(SIDE_ENEMY, &[1], 2));
+    assert!(b.reopen_playable(vec![true; 144]));
+    assert_eq!(locate(&b), Some(2));
+    assert!(b.reopen_playable(closed));
+    assert_eq!(locate(&b), None);
+}
+
+#[test]
+fn a_contact_must_enter_once_before_it_can_be_followed_beyond_the_edge() {
+    let mut b = pair(SIDE_ENEMY, SIDE_PLAYER, KIND_TANK);
+    let mask: alloc::vec::Vec<bool> = (0..144).map(|i| i % 24 < 4).collect();
+    assert!(b.set_playable(mask.clone()));
+    assert!(!b.acquisition_candidate(0, 1));
+    b.units[1].x = 3;
+    assert!(b.acquisition_candidate(0, 1));
+    b.tick_agent_clock(1);
+    b.units[1].x = 4;
+    assert!(b.acquisition_candidate(0, 1));
+    let stamp = b.sync_stamp();
+    assert!(b.reopen_playable(mask));
+    assert_ne!(stamp, b.sync_stamp());
+    assert!(!b.acquisition_candidate(0, 1));
+}

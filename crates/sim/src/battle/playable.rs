@@ -24,8 +24,27 @@ impl Battle {
             return false;
         }
         self.playable = cells;
+        // A map change establishes a new boundary even for stationary objects.
+        for ui in 0..self.units.len() {
+            self.agents[ui].search_entered = self.reached_search_area(ui);
+        }
         self.invalidate_path_caches();
         true
+    }
+
+    /// Check the actual occupied cell, not a reservation for the next stride.
+    pub(super) fn reached_search_area(&self, ui: usize) -> bool {
+        let u = &self.units[ui];
+        if u.hp <= 0 {
+            return false;
+        }
+        let a = &self.agents[ui];
+        if a.motion.stride > 0 && a.move_cooldown > 0 {
+            return self
+                .sight_origin(ui)
+                .is_some_and(|[x, y, _]| self.cell_playable(x, y));
+        }
+        self.cell_playable(u.x, u.y)
     }
 
     /// Whether a playable mask is bound (non-empty).
