@@ -5,15 +5,46 @@ use super::{
 };
 use crate::battle::live::LiveBattle;
 use crate::battle::{SkirmishSeat, opponent::difficulty_row};
+use crate::mission::Mission;
 use rera21_sim::battle::{KIND_INFANTRY, MOBILITY_LAND};
 
 type Cell = (i32, i32);
 type Index<'a> = HashMap<String, &'a [(String, String)]>;
 type Ranks = [i32; 3];
 
+/// Mission actions address a named house. Read its orders directly rather
+/// than letting the last house on the same side decide everyone's target.
+#[derive(Clone, Copy)]
+struct Aim {
+    owner: PowerOwner,
+    preferred: Option<Cell>,
+    quarry: i32,
+    enemy: Option<u8>,
+    enemy_house: Option<u32>,
+    rally: Option<Cell>,
+}
+
+impl Aim {
+    fn seat(b: &Battle, side: u8, enemy: Option<u8>, rally: Option<Cell>) -> Self {
+        Self {
+            owner: side.into(),
+            preferred: b.preferred_target_cell(side),
+            quarry: b.preferred_target(side),
+            enemy,
+            enemy_house: None,
+            rally,
+        }
+    }
+}
+
+struct TargetValue {
+    scores: Ranks,
+    quarries: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Strategy {
-    scores: HashMap<String, Ranks>,
+    values: HashMap<String, TargetValue>,
     yards: std::collections::HashSet<String>,
     chance: Ranks,
     lifetime: u32,
@@ -129,7 +160,37 @@ impl Strategy {
                     "aircrafttypes" => [1; 3],
                     _ => [2; 3],
                 };
-                result.scores.insert(id, score);
+                let mut mask = 0u32;
+                let mut admit = |category, enabled: bool| {
+                    if enabled {
+                        mask |= 1u32 << category;
+                    }
+                };
+                match group {
+                    "buildingtypes" => {
+                        admit(2, true);
+                        admit(6, !field("Factory").is_empty());
+                        admit(7, yes("IsBaseDefense"));
+                        admit(9, positive("Power"));
+                        admit(10, positive("MaxNumberOccupants"));
+                    }
+                    "vehicletypes" => {
+                        admit(3, yes("Harvester"));
+                        admit(5, true);
+                    }
+                    "infantrytypes" => {
+                        admit(4, true);
+                        admit(11, yes("Engineer"));
+                    }
+                    _ => {}
+                }
+                result.values.insert(
+                    id,
+                    TargetValue {
+                        scores: score,
+                        quarries: mask,
+                    },
+                );
             }
         }
         result
@@ -183,23 +244,37 @@ impl Strategy {
         &mut self,
         b: &mut Battle,
         meta: &HashMap<u32, UnitMeta>,
-        owner: PowerOwner,
-        enemy: u8,
+        aim: Aim,
         level: usize,
     ) -> Option<Cell> {
-        let side = owner.side;
-        if let Some(cell) = b.preferred_target_cell(side) {
+        let side = aim.owner.side;
+        let enemy = aim.enemy?;
+        if let Some(cell) = aim.preferred {
             return Some(cell);
         }
-        if b.preferred_target(side) != 1 {
+        if aim.owner.house.is_none() && aim.quarry != 1 {
             return b.support_quarry(side, b.base_center_cell(side)?);
         }
         let mut scratch = [0; GRANT_KEY_CAP];
         let mut best = 0;
         self.candidates.clear();
+        let requested = 1u32.checked_shl(aim.quarry as u32).unwrap_or(0);
         for ui in 0..b.units().len() {
             let u = &b.units()[ui];
-            let eligible = u.side == enemy && owner.house.is_none_or(|h| b.mission_enemy_at(h, ui));
+            let belongs = u.side == enemy
+                && aim
+                    .enemy_house
+                    .is_none_or(|h| b.mission_house(u.id) == Some(h));
+            let value = if belongs {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .and_then(|id| lookup_type(&self.values, id, &mut scratch))
+            } else {
+                None
+            };
+            let eligible = belongs
+                && (matches!(aim.quarry, 0 | 1)
+                    || value.is_some_and(|v| v.quarries & requested != 0));
             let at = b.support_location(ui);
             let score = if b.is_cloaked(u.id) {
                 b.next_ai_choice(0..=best + 10)
@@ -207,10 +282,7 @@ impl Strategy {
                 && eligible
                 && b.cell_playable(x, y)
             {
-                meta.get(&u.id)
-                    .and_then(|m| m.type_id.as_deref())
-                    .and_then(|id| lookup_type(&self.scores, id, &mut scratch))
-                    .map_or(1, |r| r[level].max(0) as u32)
+                value.map_or(1, |v| v.scores[level].max(0) as u32)
             } else {
                 0
             };
@@ -234,11 +306,12 @@ impl Strategy {
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         effects: &powers::Powers,
-        owner: PowerOwner,
+        aim: Aim,
         mutate: bool,
     ) -> Option<Cell> {
+        let owner = aim.owner;
         let side = owner.side;
-        if b.preferred_target_cell(side).is_some() {
+        if aim.preferred.is_some() {
             return None;
         }
         let eligible = |kind| {
@@ -295,11 +368,11 @@ impl Strategy {
         cell.filter(|&(x, y)| b.cell_playable(x, y))
     }
 
-    fn rally(&mut self, b: &mut Battle, side: u8, seed: Option<Cell>) -> Option<Cell> {
-        if let Some(cell) = b.preferred_target_cell(side) {
+    fn rally(&mut self, b: &mut Battle, aim: Aim) -> Option<Cell> {
+        if let Some(cell) = aim.preferred {
             return Some(cell);
         }
-        let (sx, sy) = seed?;
+        let (sx, sy) = aim.rally?;
         let width = b.map_width();
         let height = b.map_height();
         if !(0..width).contains(&sx) || !(0..height).contains(&sy) {
@@ -364,12 +437,14 @@ impl Support {
                 && !live.battle.skirmish_eliminated(s)
                 && !live.battle.orders_allied(side, s)
         });
-        self.fire_ready(live, side.into(), level, enemy, rally, powered);
+        let aim = Aim::seat(live.battle, side, enemy, rally);
+        self.fire_ready(live, aim, level, powered);
     }
 
     pub(in crate::battle) fn fire_campaign_strategy(
         &mut self,
         live: &mut LiveBattle<'_>,
+        mission: &Mission,
         side: u8,
         house: u32,
         level: usize,
@@ -397,9 +472,8 @@ impl Support {
         // A mission has no skirmish base record. Use the chosen enemy's
         // first surviving base as a landing seed, or a mobile contact.
         let b = &*live.battle;
-        let preferred = b
-            .campaign_anger(side)
-            .unwrap_or(rera21_sim::battle::SIDE_PLAYER);
+        let name = mission.recruit_house_for_slot(house).unwrap_or_default();
+        let designated = mission.designated_enemy(name);
         let target = b
             .units()
             .iter()
@@ -409,25 +483,34 @@ impl Support {
                     return None;
                 }
                 let cell = b.support_location(i)?;
-                Some(((u.side != preferred, u.kind != KIND_BASE), u.side, cell))
+                let target_house = b.mission_house(u.id)?;
+                let rank = (
+                    Some(target_house) != designated,
+                    u.side != rera21_sim::battle::SIDE_PLAYER,
+                    u.kind != KIND_BASE,
+                );
+                Some((rank, u.side, target_house, cell))
             })
             .min_by_key(|t| t.0);
-        let Some((_, enemy, seed)) = target else {
+        let Some((_, enemy, target_house, seed)) = target else {
             return;
         };
-        self.fire_ready(live, owner, level, Some(enemy), Some(seed), true);
+        let aim = Aim {
+            owner,
+            preferred: mission
+                .preferred_target_cell(name)
+                .map(Mission::preferred_cell_xy),
+            quarry: mission.preferred_target_type(name),
+            enemy: Some(enemy),
+            enemy_house: Some(target_house),
+            rally: Some(seed),
+        };
+        self.fire_ready(live, aim, level, true);
     }
 
-    fn fire_ready(
-        &mut self,
-        live: &mut LiveBattle<'_>,
-        owner: PowerOwner,
-        level: usize,
-        enemy: Option<u8>,
-        rally: Option<Cell>,
-        powered: bool,
-    ) {
+    fn fire_ready(&mut self, live: &mut LiveBattle<'_>, aim: Aim, level: usize, powered: bool) {
         use PowerKind::*;
+        let owner = aim.owner;
         let rules = live.rules;
         let side = owner.side;
         for idx in 0..self.catalog.len() {
@@ -449,20 +532,19 @@ impl Support {
             }
             let cell = match kind {
                 LightningStorm if self.powers.storm_owner().is_some() => None,
-                MultiMissile | LightningStorm => enemy.and_then(|e| {
-                    self.strategy
-                        .strike(live.battle, live.meta, owner, e, level)
-                }),
-                ParaDrop | AmerParaDrop | SpyPlane | PsychicReveal => {
-                    self.strategy.rally(live.battle, side, rally)
+                MultiMissile | LightningStorm => {
+                    self.strategy.strike(live.battle, live.meta, aim, level)
                 }
-                PsychicDominator if enemy.is_none() || self.powers.dominator_busy() => None,
+                ParaDrop | AmerParaDrop | SpyPlane | PsychicReveal => {
+                    self.strategy.rally(live.battle, aim)
+                }
+                PsychicDominator if aim.enemy.is_none() || self.powers.dominator_busy() => None,
                 GeneticConverter | PsychicDominator => self.strategy.crowded(
                     live.battle,
                     rules,
                     live.meta,
                     &self.powers,
-                    owner,
+                    aim,
                     kind == GeneticConverter,
                 ),
                 ForceShield => self.strategy.protection(side, live.battle.tick_count()),

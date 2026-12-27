@@ -11274,3 +11274,54 @@ fn support_shaped_power_wounds_clear_on_next_step() {
         battle.combat_wounds()
     );
 }
+
+#[test]
+fn campaign_strike_uses_the_granting_houses_own_waypoint() {
+    let mut body = para_support_start("0.1");
+    body["campaign"] = json!(true);
+    body["width"] = json!(40);
+    body["height"] = json!(40);
+    body["scenario"] = json!({
+        "Basic":[["Player","Blue"]],
+        "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+        "Blue":[["Country","North"]],
+        "Amber":[["Country","South"],["IQ","4"]],
+        "Gold":[["Country","East"],["IQ","0"]],
+        "Waypoints":[["2","12015"],["3","17021"]],
+        "Tags":[["a","0,n,first"],["b","0,n,last"]],
+        "Triggers":[["first","Amber,<none>,n,0,1,1,1,0"],["last","Gold,<none>,n,0,1,1,1,0"]],
+        "Events":[["first","1,13,0,1"],["last","1,13,0,1"]],
+        "Actions":[["first","2,135,0,2,0,0,0,0,C,38,0,0,0,0,0,0,A"],["last","1,135,0,3,0,0,0,0,D"]]
+    });
+    body["rules"]["Countries"] = json!([["0", "North"], ["1", "South"], ["2", "East"]]);
+    body["rules"]["North"] = json!([["Side", "GDI"]]);
+    body["rules"]["South"] = json!([["Side", "Nod"]]);
+    body["rules"]["East"] = json!([["Side", "Nod"]]);
+    body["rules"]["IQ"] = json!([["SuperWeapons", "4"], ["MaxIQLevels", "5"]]);
+    body["rules"]["ParaDrop"][0][1] = json!("LightningStorm");
+    body["rules"]["General"] = json!([
+        ["LightningDeferment", "100"],
+        ["LightningStormDuration", "50"]
+    ]);
+    body["types"] = json!({"1":"GACNST","2":"GAPAD","3":"GACNST"});
+    body["owners"] = json!({"1":"Blue","2":"Amber","3":"Gold"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":5,"y":5,"hp":800},
+        {"id":2,"side":1,"kind":2,"x":30,"y":25,"hp":800},
+        {"id":3,"side":1,"kind":2,"x":30,"y":30,"hp":800}
+    ]);
+    let mut session = BattleSession::new();
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { .. }
+    ));
+    for _ in 0..128 {
+        handle(&mut session, &json!({"op":"step","ticks":1}));
+        if let Some(views) = session.support.effect_views() {
+            let e = &views[0];
+            assert_eq!((e.kind, e.x, e.y), ("storm", 15, 12));
+            return;
+        }
+    }
+    panic!("No strike launched");
+}
