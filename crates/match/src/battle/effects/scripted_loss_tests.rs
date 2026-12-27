@@ -91,3 +91,104 @@ fn trigger_losses_reach_the_battle_and_the_presentation_batch() {
         assert!(impacts[0].animation_id > 0 && impacts[0].animation_id < wreck.explosion_id);
     }
 }
+
+fn trigger_session(actions: &str, check: &str, at_start: bool) -> BattleSession {
+    let request = json!({
+        "op": "start", "profileId": "ra2", "campaign": true,
+        "width": 16, "height": 8, "blocked": [],
+        "units": [
+            {"id": 1, "side": 1, "kind": 2, "hp": 800, "x": 3, "y": 3},
+            {"id": 2, "side": 0, "kind": 1, "hp": 200, "x": 12, "y": 3}
+        ],
+        "types": {"1": "Generator", "2": "Truck"},
+        "owners": {"1": "Red", "2": "Blue"},
+        "objectTags": {"1": "marked"},
+        "rules": {
+            "BuildingTypes": [["0", "Generator"]], "Generator": [["Strength", "800"], ["Cost", "500"]],
+            "VehicleTypes": [["0", "Truck"]], "Truck": [["Strength", "200"], ["Speed", "4"]],
+            "InfantryTypes": [["0", "Scout"]], "Scout": [["Strength", "90"], ["Speed", "4"]]
+        },
+        "scenario": {
+            "Basic": [["Player", "Blue"]],
+            "Houses": [["0", "Blue"], ["1", "Red"]],
+            "Blue": [["Country", "Greeks"]], "Red": [["Country", "Russians"]],
+            "Waypoints": [["0", "2008"]],
+            "TeamTypes": [["0", "Team"]],
+            "Team": [["House", "Red"], ["TaskForce", "Force"], ["Waypoint", "A"]],
+            "TaskForces": [["0", "Force"]], "Force": [["0", "1,Scout"]],
+            "Tags": [["marked", "0,Marked,root"], ["watch", "0,Watch,check"]],
+            "Triggers": [["root", "Red,loss,Root,0,1,1,1,0"], ["loss", "Red,gone,Loss,0,1,1,1,0"],
+                ["gone", "Red,<none>,Gone,0,1,1,1,0"], ["check", "Blue,<none>,Check,1,1,1,1,0"]],
+            "Events": [["root", if at_start { "1,8,0,0" } else { "1,13,0,1" }], ["loss", "1,29,0,0"],
+                ["gone", "1,48,0,0"], ["check", check]],
+            "Actions": [["root", actions], ["check", "1,28,0,0,0,0,0,0,A"],
+                ["loss", "1,28,0,1,0,0,0,0,A"], ["gone", "1,28,0,2,0,0,0,0,A"]]
+        }
+    });
+    let mut session = BattleSession::new();
+    let state = session.handle(&serde_json::to_vec(&request).unwrap());
+    assert!(
+        matches!(state, BattleResponse::State { tick: 0, .. }),
+        "{state:?}"
+    );
+    if !at_start {
+        session.step(8, &[]);
+        assert!(matches!(
+            session.step(7, &[]),
+            BattleResponse::State { tick: 15, .. }
+        ));
+    }
+    session
+}
+
+#[test]
+fn enabled_conditions_see_committed_arrivals_and_transfers() {
+    for at_start in [false, true] {
+        for (action, check, expected) in [
+            ("80,1,Team,0,0,0,0,A", "1,61,2,0,Scout", 0),
+            ("7,0,Team,0,0,0,0,A", "1,60,2,1,Scout", 1),
+            ("80,1,Missing,0,0,0,0,A", "1,61,2,0,Scout", 1),
+            ("14,0,0,0,0,0,0,A", "1,57,0,0", 0),
+            ("36,0,0,0,0,0,0,A", "1,32,0,0", 1),
+            ("14,0,1,0,0,0,0,A", "1,57,0,0", 1),
+        ] {
+            let actions = format!("2,{action},53,0,check,0,0,0,0,A");
+            let mut session = trigger_session(&actions, check, at_start);
+            assert_eq!(
+                session.mission.as_ref().unwrap().globals(),
+                expected,
+                "{action}"
+            );
+            session.step(1, &[]);
+            assert_eq!(
+                session.mission.as_ref().unwrap().globals(),
+                expected,
+                "{action}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scripted_loss_notifications_do_not_reenter_the_executing_tag() {
+    for (action, expected) in [
+        ("14,0,0", 0),
+        ("36,0,0", 0),
+        ("32,0,0", 0),
+        ("60,0,0", 6),
+        ("119,0,1", 6),
+    ] {
+        let mut session = trigger_session(&format!("1,{action},0,0,0,0,A"), "1,8,0,0", false);
+        let events = session.battle.as_ref().unwrap().campaign_events();
+        assert!(!events.is_empty(), "{action}");
+        if action.starts_with("32,") {
+            assert_eq!(events, &[CampaignEvent::Destroyed { id: 1, attacker: 0 }]);
+        }
+        session.step(2, &[]);
+        assert_eq!(
+            session.mission.as_ref().unwrap().globals(),
+            expected,
+            "{action}"
+        );
+    }
+}

@@ -9,7 +9,7 @@ use super::field;
 use super::live::{LiveBattle, MissionHouses};
 use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
-use crate::mission::{Mission, WorldEffect};
+use crate::mission::{Arrival, Mission, WorldEffect};
 use crate::rules::WarheadProfile;
 use rera21_sim::battle::CampaignEvent;
 use rera21_sim::combat::debris::Blast;
@@ -48,6 +48,105 @@ fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Opti
     (blast, Some(warhead.prone_damage_1000))
 }
 
+/// Disjoint live state borrowed for the duration of one trigger walk.
+pub(super) struct ActionPass<'a> {
+    pub battle: &'a mut Battle,
+    pub rules: Option<&'a mut Rules>,
+    pub meta: &'a mut HashMap<u32, UnitMeta>,
+    pub next_id: &'a mut u32,
+    pub registered: &'a mut HashSet<u32>,
+    pub support: &'a mut Support,
+    pub bindings: &'a mut super::bindings::SessionBindings,
+    pub factory: &'a mut super::Factory,
+}
+
+#[derive(Default)]
+pub(super) struct Changes {
+    pub reveal: Vec<u32>,
+    pub arrivals: bool,
+}
+
+impl ActionPass<'_> {
+    pub fn advance(&mut self, mission: &mut Mission, changes: &mut Changes) {
+        let tick = self.battle.tick_count();
+        mission.advance_with(tick, &mut |m, arrivals| self.commit(m, arrivals, changes));
+        // House construction and recruit production advance once per step,
+        // independently of the number of actions or nested reveals.
+        construction::update(
+            self.battle,
+            self.rules.as_deref(),
+            self.meta,
+            self.next_id,
+            mission,
+            self.registered,
+        );
+    }
+
+    pub fn discover(&mut self, mission: &mut Mission, changes: &mut Changes) -> bool {
+        mission.deliver_discovery(self.battle.tick_count(), &mut |m, arrivals| {
+            self.commit(m, arrivals, changes)
+        })
+    }
+
+    fn commit(
+        &mut self,
+        mission: &mut Mission,
+        arrivals: &mut Vec<Arrival>,
+        changes: &mut Changes,
+    ) {
+        let prior_events = self.battle.campaign_events().len();
+        let refresh = !arrivals.is_empty() || mission.roster_effect_pending();
+        let tech_changed = apply(
+            self.battle,
+            self.rules.as_deref_mut(),
+            self.meta,
+            self.next_id,
+            mission,
+            self.registered,
+            self.support,
+        );
+        if tech_changed && let Some(rules) = self.rules.as_deref() {
+            self.factory
+                .refresh_after_tech_change(self.battle, rules, self.meta);
+        }
+        changes.reveal.extend(
+            self.battle.campaign_events()[prior_events..]
+                .iter()
+                .filter_map(|e| match *e {
+                    CampaignEvent::OwnerChanged { id } => Some(id),
+                    _ => None,
+                }),
+        );
+        if !arrivals.is_empty() {
+            let max_before = self.battle.units().last().map_or(0, |u| u.id);
+            let mut bare = None;
+            let known = self
+                .rules
+                .as_deref()
+                .unwrap_or_else(|| &*bare.insert(Rules::default()));
+            super::spawn_bound_arrivals(
+                &mut LiveBattle::new(self.battle, known, self.meta, self.next_id),
+                Some(MissionHouses {
+                    mission,
+                    registered: self.registered,
+                }),
+                self.support,
+                self.bindings,
+                std::mem::take(arrivals),
+            );
+            let units = self.battle.units();
+            let first = units.partition_point(|u| u.id <= max_before);
+            changes.reveal.extend(units[first..].iter().map(|u| u.id));
+            changes.arrivals = true;
+        }
+        if refresh {
+            mission.refresh_roster(self.battle, self.registered, self.rules.as_deref(), |id| {
+                self.meta.get(&id)?.type_id.as_deref()
+            });
+        }
+    }
+}
+
 /// Drain and apply queued mission effects in order.
 /// Returns true when at least one action-106 tech level actually changed.
 pub(super) fn apply(
@@ -70,7 +169,9 @@ pub(super) fn apply(
                         .is_some_and(|unit| !unit.in_parasite_limbo())
                 });
                 let death = c4_warhead(rules.as_deref()).map_or(1, |wh| wh.infantry_death);
+                let start = battle.campaign_events().len();
                 battle.scenario_destroy_with(&ids, death);
+                mission.note_attached_destruction(battle, start, &ids);
             }
             WorldEffect::Transfer { ids, owner, side } => {
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
@@ -221,7 +322,6 @@ pub(super) fn apply(
             }
         }
     }
-    construction::update(battle, rules.as_deref(), meta, next_id, mission, registered);
     tech_changed
 }
 
@@ -423,6 +523,7 @@ fn finish_transfer(
     owner: &str,
     side: u8,
 ) {
+    let start = battle.campaign_events().len();
     let transferred = battle.scenario_transfer(ids, side);
     if !owner.is_empty() {
         for &id in &transferred {
@@ -434,6 +535,7 @@ fn finish_transfer(
             registered.insert(id);
         }
     }
+    mission.note_scripted_transfer(battle, start);
     mission.detach_orders(&transferred);
 }
 

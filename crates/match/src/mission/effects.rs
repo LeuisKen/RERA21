@@ -140,6 +140,25 @@ pub(crate) enum WorldEffect {
 }
 
 impl Mission {
+    pub(crate) fn roster_effect_pending(&self) -> bool {
+        self.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                WorldEffect::Destroy(_)
+                    | WorldEffect::Transfer { .. }
+                    | WorldEffect::TransferHouse { .. }
+                    | WorldEffect::Purge { .. }
+                    | WorldEffect::Damage { .. }
+                    | WorldEffect::Create { .. }
+                    | WorldEffect::Restore { .. }
+                    | WorldEffect::Sell(_)
+                    | WorldEffect::FireSale { .. }
+                    | WorldEffect::DetonateWarhead { .. }
+                    | WorldEffect::Strike { .. }
+            )
+        })
+    }
+
     /// Decode world mutations in authored action order.
     pub(super) fn queue_effect(&mut self, idx: usize, action: &TriggerAction) {
         match action.kind {

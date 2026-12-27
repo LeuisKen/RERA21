@@ -137,7 +137,10 @@ pub(super) struct WorldEvents {
     attacks: HashMap<String, Vec<AttackPulse>>,
     /// Event 7: sourced combat `Destroyed` only.
     destroy_sourced: HashMap<String, Vec<u32>>,
-    /// Events 29 / 48: `Destroyed`, permanent `OwnerChanged`, `Sold`.
+    /// Events 29 / 48: destruction, capture and sale.
+    /// Scripted transfers and synchronous deaths on the executing tag stay
+    /// visible to other consumers but must not be replayed as a loss pulse.
+    silent_losses: Vec<usize>,
     removed: HashMap<String, Vec<u32>>,
     /// Event 48 only: `Consumed` (not ordinary combat / capture loss for 29).
     consumed: HashMap<String, Vec<u32>>,
@@ -283,6 +286,7 @@ impl WorldEvents {
             move_by_x: HashMap::new(),
             attacks: HashMap::new(),
             destroy_sourced: HashMap::new(),
+            silent_losses: Vec::new(),
             removed: HashMap::new(),
             consumed: HashMap::new(),
             health_combat: [HashMap::new(), HashMap::new(), HashMap::new()],
@@ -377,6 +381,40 @@ impl WorldEvents {
         }
     }
 
+    pub(super) fn note_transfers(&mut self, battle: &Battle, start: usize) {
+        self.silent_losses.extend(
+            battle
+                .campaign_events()
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter_map(|(index, event)| {
+                    matches!(event, CampaignEvent::OwnerChanged { .. }).then_some(index)
+                }),
+        );
+    }
+
+    fn count_building(&mut self, id: u32, type_id: &str, house: Option<usize>) {
+        let key;
+        let type_id = if type_id.as_bytes().iter().any(u8::is_ascii_lowercase) {
+            key = normalize(type_id);
+            &key
+        } else {
+            type_id.trim()
+        };
+        if let Some(&bidx) = self.building_index.get(type_id) {
+            self.building_ordinals.insert(id, bidx);
+            if let Some(house) = house {
+                *self
+                    .building_counts
+                    .entry(house)
+                    .or_default()
+                    .entry(bidx)
+                    .or_default() += 1;
+            }
+        }
+    }
+
     pub(super) fn observe<'a>(
         &mut self,
         battle: &Battle,
@@ -424,22 +462,12 @@ impl WorldEvents {
             }
             self.next_alive.insert(unit.id);
             self.next_pos.insert(unit.id, (unit.x, unit.y));
-            if let Some((type_id, _)) = resolve(unit.id)
-                && unit.kind == KIND_BASE
+            if unit.kind == KIND_BASE
+                && let Some((type_id, _)) = resolve(unit.id)
             {
-                let key = normalize(type_id);
-                if let Some(&bidx) = self.building_index.get(&key) {
-                    // Ordinals cover every live registered building; house is optional.
-                    self.building_ordinals.insert(unit.id, bidx);
+                self.count_building(unit.id, type_id, owner_by_unit.get(&unit.id).copied());
+                if self.building_ordinals.contains_key(&unit.id) {
                     self.next_buildings.insert(unit.id);
-                    if let Some(&house) = owner_by_unit.get(&unit.id) {
-                        *self
-                            .building_counts
-                            .entry(house)
-                            .or_default()
-                            .entry(bidx)
-                            .or_insert(0) += 1;
-                    }
                 }
             }
         }
@@ -458,6 +486,7 @@ impl WorldEvents {
             mem::swap(&mut self.prev_pos, &mut self.next_pos);
             mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
             self.seeded = true;
+            self.silent_losses.clear();
             return;
         }
 
@@ -584,7 +613,13 @@ impl WorldEvents {
         // Object enter / loss pulses from the campaign event chain (real order).
         // Absence alone never raises 7 / 29 / 48; Deleted is silent; cargo hide is not death.
         // Mission fires immediate EnteredBy before evaluating linked 29 / 48.
-        for event in battle.campaign_events() {
+        // Indices belong to this exact event window. Suppress only the
+        // matching notifications, never other deaths of the same frame.
+        let mut silent = self.silent_losses.iter().copied().peekable();
+        for (index, event) in battle.campaign_events().iter().enumerate() {
+            if silent.next_if_eq(&index).is_some() {
+                continue;
+            }
             match *event {
                 CampaignEvent::Touchdown { id, x, y } => {
                     if self.enter_watch {
@@ -640,6 +675,7 @@ impl WorldEvents {
             }
         }
 
+        self.silent_losses.clear();
         mem::swap(&mut self.prev_alive, &mut self.next_alive);
         mem::swap(&mut self.prev_pos, &mut self.next_pos);
         mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
@@ -1303,6 +1339,65 @@ impl WorldEvents {
 }
 
 impl Mission {
+    pub(crate) fn note_scripted_transfer(&mut self, battle: &Battle, start: usize) {
+        self.world.note_transfers(battle, start);
+    }
+
+    /// Only the active tag's own destruction is re-entrant. A death weapon
+    /// can still kill an object carrying a different tag in the same call.
+    pub(crate) fn note_attached_destruction(&mut self, battle: &Battle, start: usize, ids: &[u32]) {
+        self.world.silent_losses.extend(
+            battle
+                .campaign_events()
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter_map(|(index, event)| match *event {
+                    CampaignEvent::Destroyed { id, .. } if ids.binary_search(&id).is_ok() => {
+                        Some(index)
+                    }
+                    _ => None,
+                }),
+        );
+    }
+
+    /// Refresh level conditions without advancing entry, build, loss or
+    /// movement histories a second time within the same simulation step.
+    pub(crate) fn refresh_roster<'a>(
+        &mut self,
+        battle: &Battle,
+        registered: &HashSet<u32>,
+        rules: Option<&crate::rules::Rules>,
+        resolve: impl Fn(u32) -> Option<&'a str>,
+    ) {
+        let live = || {
+            battle
+                .units()
+                .iter()
+                .chain(battle.passengers().map(|(_, u)| u))
+                .filter(|u| u.hp > 0)
+        };
+        self.observe_population_iter(
+            live().filter(|u| {
+                battle.sortie_home(u.id).is_none()
+                    && (registered.contains(&u.id) || !battle.is_controlled(u.id))
+            }),
+            battle.credits(),
+        );
+        self.observe_types(rules, live().filter_map(|u| resolve(u.id)));
+        self.world.building_counts.clear();
+        self.world.building_ordinals.clear();
+        for u in battle.units() {
+            if u.kind == KIND_BASE
+                && u.hp > 0
+                && let Some(name) = resolve(u.id)
+            {
+                self.world
+                    .count_building(u.id, name, self.owner_by_unit.get(&u.id).copied());
+            }
+        }
+    }
+
     pub(crate) fn bind_campaign_profile(&mut self, module: &rera21_profiles::classic::ClassicRts) {
         self.recruits
             .set_require_both_defense_teams(module.require_both_defense_teams);
@@ -1336,7 +1431,11 @@ impl Mission {
     /// Notes each delivered (trigger, target) so that instance's OnceAll consume
     /// does not re-debit; same-tag compound peers still see the enter.
     /// Returns reinforce arrivals produced.
-    pub(crate) fn deliver_immediate_entries(&mut self, tick: u32) -> Vec<super::Arrival> {
+    pub(super) fn deliver_immediate_entries(
+        &mut self,
+        tick: u32,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<super::Arrival>),
+    ) -> Vec<super::Arrival> {
         let mut arrivals = Vec::new();
         // Snapshot runnable indices so EnableTrigger cannot enlarge this set.
         let mut candidates: Vec<usize> = Vec::new();
@@ -1393,7 +1492,7 @@ impl Mission {
             if !ready {
                 continue;
             }
-            self.fire_trigger(idx, tick, &mut arrivals);
+            self.fire_trigger(idx, tick, &mut arrivals, apply);
         }
         arrivals
     }
