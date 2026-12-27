@@ -214,15 +214,15 @@ impl super::Teams {
         let (x, y) = match house.enemy(battle, owner, &book.order) {
             Some(slot) => {
                 let rival = book.houses.get(slot)?;
-                let enemy = rival.alternate.or(rival.centre)?;
+                let enemy = rival.alternate.or(rival.centre);
                 if near_enemy {
                     Battle::project_base_rally(
-                        enemy,
+                        enemy?,
                         home.unwrap_or((leader.x, leader.y)),
                         book.distance,
                     )
                 } else {
-                    Battle::project_base_rally(home?, enemy, book.distance)
+                    Battle::project_house_direction(home?, enemy, book.distance)
                 }
             }
             None if near_enemy => return None,
@@ -249,6 +249,17 @@ mod tests {
         assert_eq!(Battle::project_base_rally((0, 0), (39, 15), 30), (28, 10));
         assert_eq!(Battle::project_base_rally((6, 7), (6, 2), 5), (6, 2));
         assert_eq!(Battle::project_base_rally((10, 10), (11, 18), 20), (13, 30));
+    }
+
+    #[test]
+    fn absent_rival_centre_still_supplies_a_heading_for_home_staging() {
+        // A two-axis bearing distinguishes the world origin from cell zero.
+        assert_eq!(Battle::project_house_direction((0, 0), None, 10), (-7, -7));
+        assert_eq!(
+            Battle::project_house_direction((0, 0), Some((0, 0)), 10),
+            (0, 0)
+        );
+        assert_eq!(Battle::project_house_direction((6, 2), None, 0), (6, 2));
     }
 
     #[test]

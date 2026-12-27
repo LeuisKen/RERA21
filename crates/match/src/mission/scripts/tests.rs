@@ -1014,6 +1014,49 @@ fn group_alive_survives_sibling_detach_same_team_type() {
 }
 
 #[test]
+fn waypoint_radius_is_inclusive_per_member_and_respects_playable_edges() {
+    for (dx, dy, radius, edge, moves) in [
+        (1, 0, 2, false, false),
+        (2, 0, 2, false, false),
+        (3, 0, 2, false, true),
+        (2, 0, 1, false, true),
+        (2, 1, 2, false, true),
+        (2, 0, 2, true, true),
+    ] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "5005")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "3,0"), ("1", "39,2")]),
+            ("TeamTypes", &[("0", "group")]),
+            ("group", &[("Script", "route")]),
+        ]));
+        teams.stray = radius * 256;
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 5, 6),
+            unit(2, SIDE_ENEMY, KIND_TANK, 5 + dx, 5 + dy),
+        ]);
+        if edge {
+            assert!(b.set_playable((0..1600).map(|i| i % 40 <= 6).collect()));
+        }
+        let group = teams.start_arrival("group", SIDE_ENEMY);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+        teams.tick(&mut b, &mut locals);
+        b.tick();
+        teams.tick(&mut b, &mut locals);
+        assert!(locals.is_empty());
+        assert_eq!(!b.order_idle(2), moves, "{dx} {dy} {radius} {edge}");
+        if !edge {
+            assert!(b.order_idle(1));
+        }
+        b.tick();
+        teams.tick(&mut b, &mut locals);
+        assert_eq!(locals.contains_key(&2), !moves);
+    }
+}
+
+#[test]
 fn arrival_waypoint_success_and_local_use_separate_visits() {
     let mut teams = Teams::new(&sections(&[
         ("Waypoints", &[("0", "3004")]),

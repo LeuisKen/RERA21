@@ -1472,57 +1472,57 @@ impl Teams {
                 if issued && !g.suspended_movers.is_empty() {
                     return false;
                 }
-                let members = std::mem::take(&mut self.scratch_members);
                 let waypoint = self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT;
-                if !issued
-                    && waypoint
-                    && !in_transit
-                    && members.iter().all(|&id| {
-                        battle.is_carried(id)
-                            || (battle.script_move_settled(id)
-                                && !battle.script_move_suspended(id)
-                                && first_living_cell(battle, &[id]) == Some((x, y)))
-                    })
-                {
-                    self.scratch_members = members;
-                    g.phase = Phase::JumpPending {
-                        index: index.saturating_add(1),
-                    };
-                    return false;
-                }
+                let members = &self.scratch_members;
                 if !issued {
-                    battle.script_move(side, &members, x, y);
-                    self.scratch_members = members;
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.phase = Phase::Moving {
+                    // A resting squad can already be within the waypoint's
+                    // arrival radius. Only send the outlying members. Entry,
+                    // exit and interrupted moves still need their navigation.
+                    let on_map = |(x, y)| {
+                        (0..battle.map_width()).contains(&x)
+                            && (0..battle.map_height()).contains(&y)
+                            && battle.cell_playable(x, y)
+                    };
+                    let resting = waypoint
+                        && !in_transit
+                        && g.suspended_movers.is_empty()
+                        && on_map((x, y))
+                        && members.iter().all(|&id| {
+                            battle.is_carried(id)
+                                || (battle.script_move_settled(id)
+                                    && first_living_cell(battle, &[id]).is_some_and(on_map))
+                        });
+                    let moving = if resting {
+                        battle.script_gather(side, members, (x, y), self.stray, false, true)
+                    } else {
+                        battle.script_move(side, members, x, y);
+                        true
+                    };
+                    g.phase = if moving {
+                        Phase::Moving {
                             x,
                             y,
                             waited: 0,
                             issued: true,
-                        };
-                    }
+                        }
+                    } else {
+                        Phase::JumpPending { index: index + 1 }
+                    };
                     return false;
                 }
-                if (!in_transit && team_all_idle(battle, &members)) || waited >= MOVE_TIMEOUT_TICKS
-                {
-                    self.scratch_members = members;
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.index = index.saturating_add(1);
-                        g.phase = Phase::Ready;
-                    }
+                if (!in_transit && team_all_idle(battle, members)) || waited >= MOVE_TIMEOUT_TICKS {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
                     // Completing a waypoint consumes this visit. Fetch the
                     // successor on the next visit, even for a passive action.
                     return !waypoint;
                 }
-                self.scratch_members = members;
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Moving {
-                        x,
-                        y,
-                        waited: waited.saturating_add(1),
-                        issued: true,
-                    };
-                }
+                g.phase = Phase::Moving {
+                    x,
+                    y,
+                    waited: waited.saturating_add(1),
+                    issued: true,
+                };
                 return false;
             }
             Phase::Guarding { end_tick } => {

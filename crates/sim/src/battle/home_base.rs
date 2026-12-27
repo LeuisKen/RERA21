@@ -101,12 +101,24 @@ impl Battle {
     /// Measure in cells from the centre of the source tile. Quantize the
     /// bearing before the offset, so longer approaches keep the same heading.
     pub fn project_base_rally(from: (i32, i32), to: (i32, i32), distance: u32) -> (i32, i32) {
+        Self::project_house_direction(from, Some(to), distance)
+    }
+
+    /// A known rival without an established base has a zero world position.
+    /// That point is half a cell northwest of the centre of the first tile.
+    pub fn project_house_direction(
+        from: (i32, i32),
+        rival: Option<(i32, i32)>,
+        distance: u32,
+    ) -> (i32, i32) {
         use super::projectiles::guidance::{SCALE, bearing, wave};
-        if from == to || distance == 0 {
+        if Some(from) == rival || distance == 0 {
             return from;
         }
-        let x = i64::from(to.0) - i64::from(from.0);
-        let y = i64::from(to.1) - i64::from(from.1);
+        let centre = |(x, y): (i32, i32)| (2 * i64::from(x) + 1, 2 * i64::from(y) + 1);
+        let (ox, oy) = centre(from);
+        let (tx, ty) = rival.map_or((0, 0), centre);
+        let (x, y) = (tx - ox, ty - oy);
         // Map rows grow south, whereas bearings use positive north.
         let (sin, cos) = wave(bearing(-y, x));
         let offset = |a: i32, unit: i64| {
