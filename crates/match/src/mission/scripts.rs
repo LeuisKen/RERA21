@@ -353,6 +353,8 @@ pub(super) struct Teams {
     iron_frames: u32,
     /// FireSale (30) house names queued for Mission → WorldEffect.
     pending_fire_sales: Vec<String>,
+    /// Ordered writes that changed the value, including two flips within one tick.
+    pub(super) local_changes: Vec<u32>,
     /// TeamType outcomes (Success latch / natural end / DestroyTeam) for AITrigger weights.
     pending_outcomes: Vec<(String, bool)>,
 }
@@ -457,6 +459,7 @@ impl Teams {
             chrono_gates: HashMap::new(),
             iron_frames: 750,
             pending_fire_sales: Vec::new(),
+            local_changes: Vec::new(),
             pending_outcomes: Vec::new(),
         }
     }
@@ -488,6 +491,10 @@ impl Teams {
     /// Never re-seed per member or per script line.
     pub(super) fn set_script_seed(&mut self, seed: u32) {
         self.rng = super::script_rng::ScriptRng::new(seed);
+    }
+
+    pub(super) fn draw(&mut self, upper: u32) -> u32 {
+        self.rng.pick(upper)
     }
 
     /// Allocate a group for `team_id`. Returns `0` when the team has no usable script
@@ -976,6 +983,7 @@ impl Teams {
         ordinals: &HashMap<u32, usize>,
         fx: &mut ScriptFx<'_>,
     ) {
+        self.local_changes.clear();
         self.prune_members(battle);
         self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
@@ -1780,7 +1788,10 @@ impl Teams {
             }
             ACT_SET_LOCAL | ACT_CLEAR_LOCAL => {
                 let id = action.param.max(0) as u32;
-                locals.insert(id, action.kind == ACT_SET_LOCAL);
+                let value = action.kind == ACT_SET_LOCAL;
+                if locals.insert(id, value).unwrap_or(false) != value {
+                    self.local_changes.push(id);
+                }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;

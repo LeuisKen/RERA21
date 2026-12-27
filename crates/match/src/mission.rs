@@ -406,8 +406,9 @@ struct TriggerInst {
     owner_name: String,
     /// Population slot for `[Triggers]` house (field 0); used by events 32 / 57 / 19..=22 / 34.
     owner_house: Option<usize>,
-    /// Tick at which the relative timer (event 13) started or last re-armed.
+    /// Tick at which the relative timer (event 13 or 51) last started.
     timer_origin: u32,
+    random_ticks: u64,
     /// Blocks ForceTrigger / candidate re-entry from running the same id twice in one tick.
     last_executed_tick: Option<u32>,
     execution_count: u32,
@@ -652,6 +653,7 @@ impl Mission {
                     owner_name: owner_raw.to_string(),
                     owner_house,
                     timer_origin: 0,
+                    random_ticks: 0,
                     last_executed_tick: None,
                     execution_count: 0,
                     difficulty_bits,
@@ -721,6 +723,7 @@ impl Mission {
             .any(|t| t.actions.iter().any(|a| a.kind == 130));
 
         Self {
+            delays: delays::Delays::new(&triggers),
             triggers,
             by_id,
             run_order,
@@ -766,7 +769,6 @@ impl Mission {
             bases_captured: !needs_base_backup,
             grid: grid::Grid::default(),
             losses: losses::Losses::default(),
-            delays: delays::Delays::default(),
             input_locked: false,
             chrono_screen: None,
             radar_offline_until: None,
@@ -1321,6 +1323,12 @@ impl Mission {
             recruits.record_team_outcome(team, *ok);
         }
         team_outcome_scratch.clear();
+        let mut changes = mem::take(&mut scripted.local_changes);
+        for id in changes.drain(..) {
+            self.variable_changed(delays::Variable::Local(id), tick);
+        }
+        self.scripted.local_changes = changes;
+        self.roll_delays(battle);
     }
 
     /// Bind a battle unit id to a map House name for DestroyedAll* conditions.
@@ -1533,7 +1541,13 @@ impl Mission {
     }
 
     pub fn advance(&mut self, tick: u32) -> Vec<Arrival> {
-        self.advance_with(tick, &mut |_, _| {})
+        // A standalone mission has no battle stream. It uses the seeded script
+        // source for its ordered draws; the live host uses the scenario stream.
+        self.advance_with(tick, &mut |mission, _| {
+            mission
+                .delays
+                .roll(&mut mission.triggers, |n| mission.scripted.draw(n));
+        })
     }
 
     /// The live host commits actions in their authored order. A later trigger
@@ -1556,7 +1570,7 @@ impl Mission {
 
         // EnterObject-only triggers fire immediately after observe (capture path:
         // Enter → actions → OwnerChanged) before the ordinary candidate walk.
-        if !self.effects.is_empty() {
+        if !self.effects.is_empty() || self.delays.needs_draw() {
             apply(self, &mut Vec::new());
         }
         let mut arrivals = self.deliver_immediate_entries(tick, apply);
@@ -1611,13 +1625,16 @@ impl Mission {
         self.triggers[idx].last_executed_tick = Some(tick);
         // Attached-trigger chains may inherit the parent's tag repeat mode.
         let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
-        self.run_trigger_actions(idx, tick, arrivals, apply);
-
         if repeat == RepeatMode::Repeat {
             // Poll states again on the next step. Discrete pulses are retired
             // after delivery and the per-tick guard still prevents recursion.
-            self.triggers[idx].timer_origin = tick;
-        } else {
+            self.restart_timer(idx, tick);
+            if self.delays.needs_draw() {
+                apply(self, arrivals);
+            }
+        }
+        self.run_trigger_actions(idx, tick, arrivals, apply);
+        if repeat != RepeatMode::Repeat {
             self.triggers[idx].finished = true;
             self.world.finish_tag(idx, tick);
         }
@@ -1648,7 +1665,7 @@ impl Mission {
             next += 1;
             if action.kind != 22 {
                 self.run_action(idx, action, tick, arrivals);
-                if !self.effects.is_empty() || !arrivals.is_empty() {
+                if !self.effects.is_empty() || !arrivals.is_empty() || self.delays.needs_draw() {
                     apply(self, arrivals);
                 }
                 continue;

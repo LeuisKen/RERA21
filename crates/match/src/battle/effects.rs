@@ -94,6 +94,7 @@ impl ActionPass<'_> {
         arrivals: &mut Vec<Arrival>,
         changes: &mut Changes,
     ) {
+        mission.roll_delays(self.battle);
         let prior_events = self.battle.campaign_events().len();
         let refresh = !arrivals.is_empty() || mission.roster_effect_pending();
         let tech_changed = apply(

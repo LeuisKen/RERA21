@@ -372,9 +372,8 @@ impl Mission {
                     {
                         continue;
                     }
-                    let t = &mut self.triggers[slot];
-                    t.timer_origin = tick;
-                    t.disabled = false;
+                    self.triggers[slot].disabled = false;
+                    self.restart_timer(slot, tick);
                 }
             }
             70 => {
@@ -398,24 +397,19 @@ impl Mission {
                 }
                 self.recruits.queue(action.kind, &action.params[1]);
             }
-            28 => {
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.globals.insert(id, true);
-                }
-            }
-            29 => {
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.globals.insert(id, false);
-                }
-            }
-            56 => {
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.locals.insert(id, true);
-                }
-            }
-            57 => {
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.locals.insert(id, false);
+            28 | 29 | 56 | 57 => {
+                use super::delays::Variable;
+                let Some(id) = parse_variable_index(&action.params[1]) else {
+                    return;
+                };
+                let value = matches!(action.kind, 28 | 56);
+                let (vars, key) = if matches!(action.kind, 28 | 29) {
+                    (&mut self.globals, Variable::Global(id))
+                } else {
+                    (&mut self.locals, Variable::Local(id))
+                };
+                if vars.insert(id, value).unwrap_or(false) != value {
+                    self.variable_changed(key, tick);
                 }
             }
             16 => {

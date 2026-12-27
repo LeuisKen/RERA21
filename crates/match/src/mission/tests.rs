@@ -1,6 +1,6 @@
 use super::*;
 
-fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
+pub(super) fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
     let mut map = Sections::new();
     for (name, entries) in rows {
         map.insert(
@@ -3974,4 +3974,79 @@ fn once_tag_completes_after_simultaneous_peers_and_stays_closed() {
             .collect::<Vec<_>>(),
         [1, 1, 0, 1]
     );
+}
+
+#[test]
+fn only_a_changed_watched_variable_restarts_relative_time() {
+    for (event, set, clear) in [(36, 56, 57), (37, 57, 56), (27, 28, 29), (28, 29, 28)] {
+        let mut m = Mission::new(&sections(&[
+            (
+                "Triggers",
+                &[
+                    ("init", "A,<none>,Init,0,1,1,1,0"),
+                    ("set", "A,<none>,Set,0,1,1,1,0"),
+                    ("same", "A,<none>,Same,0,1,1,1,0"),
+                    ("wait", "A,<none>,Wait,0,1,1,1,0"),
+                    ("clock", "A,<none>,Clock,0,1,1,1,0"),
+                    ("other", "A,<none>,Other,0,1,1,1,0"),
+                    ("absolute", "A,<none>,Absolute,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("init", "1,47,0,0"),
+                    ("set", "1,47,0,15"),
+                    ("same", "1,47,0,19"),
+                    ("wait", &format!("2,{event},0,3,13,0,10")),
+                    ("clock", "1,13,0,10"),
+                    ("other", "2,13,0,30,37,0,4"),
+                    ("absolute", &format!("2,{event},0,3,47,0,10")),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("init", &action_line(clear, "3", "A")),
+                    ("set", &action_line(set, "3", "A")),
+                    ("same", &action_line(set, "3", "A")),
+                ],
+            ),
+        ]));
+        for tick in [0, 150, 225, 285, 374] {
+            m.advance(tick);
+        }
+        assert_eq!(m.triggers[3].timer_origin, 225);
+        assert_eq!(m.triggers[3].execution_count, 0);
+        assert_eq!(m.triggers[4].last_executed_tick, Some(150));
+        assert_eq!(m.triggers[5].timer_origin, 0);
+        assert_eq!(m.triggers[6].last_executed_tick, Some(225));
+        m.advance(375);
+        assert_eq!(m.triggers[3].last_executed_tick, Some(375));
+    }
+}
+
+#[test]
+fn script_local_set_and_clear_rearm_only_on_changes() {
+    let mut m = Mission::new(&sections(&[
+        ("Triggers", &[("wait", "A,<none>,Wait,0,1,1,1,0")]),
+        ("Events", &[("wait", "2,13,0,1,37,0,3")]),
+        ("TeamTypes", &[("0", "team")]),
+        ("team", &[("Script", "signal")]),
+        ("ScriptTypes", &[("0", "signal")]),
+        ("signal", &[("0", "39,3"), ("1", "39,3"), ("2", "40,3")]),
+    ]));
+    let mut b = rera21_sim::battle::Battle::new(10, 10, vec![move_unit(1, 1, 1)], vec![false; 100]);
+    b.set_campaign(true);
+    let group = m.scripted.start("team", 0);
+    m.bind_arrival(group, 1);
+    for origin in [1, 1, 3] {
+        b.tick();
+        m.tick_teams(&mut b);
+        assert_eq!(m.triggers[0].timer_origin, origin);
+    }
+    m.advance(17);
+    assert_eq!(m.triggers[0].execution_count, 0);
+    m.advance(18);
+    assert_eq!(m.triggers[0].execution_count, 1);
 }

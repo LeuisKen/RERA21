@@ -83,7 +83,7 @@ impl WorldEvents {
         group: u32,
         id: u32,
         tag: &str,
-        tick: u32,
+        (tick, delays): (u32, &mut crate::mission::delays::Delays),
         triggers: &mut Vec<TriggerInst>,
         run_order: &mut Vec<usize>,
     ) {
@@ -110,6 +110,7 @@ impl WorldEvents {
                 slots.push(slot);
                 let mut t = triggers[source].clone();
                 t.timer_origin = tick;
+                delays.arm_random(slot, &t);
                 // Enable, disable and removal belong to existing instances.
                 // A later reinforcement starts from the map definition.
                 t.disabled = listener.initially_disabled;
@@ -272,7 +273,7 @@ impl Mission {
                     group,
                     id,
                     tag,
-                    tick,
+                    (tick, &mut self.delays),
                     &mut self.triggers,
                     &mut self.run_order,
                 );

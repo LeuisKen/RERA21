@@ -79,18 +79,11 @@ impl Mission {
             && !self.world.tag_expired(idx, tick)
             && t.events
                 .iter()
-                .enumerate()
-                .all(|(event_index, ev)| self.condition_holds(idx, event_index, ev, tick))
+                .all(|ev| self.condition_holds(idx, ev, tick))
     }
 
     /// Evaluate one authored event. Unknown / factory-invalid kinds block the trigger.
-    fn condition_holds(
-        &self,
-        idx: usize,
-        event_index: usize,
-        ev: &TriggerEvent,
-        tick: u32,
-    ) -> bool {
+    fn condition_holds(&self, idx: usize, ev: &TriggerEvent, tick: u32) -> bool {
         let t = &self.triggers[idx];
         match ev.kind {
             0 => {
@@ -103,9 +96,7 @@ impl Mission {
                 let elapsed = tick.saturating_sub(t.timer_origin) as u64;
                 elapsed >= threshold
             }
-            51 => self
-                .delays
-                .ready(idx, event_index, tick, t.timer_origin, ev.param),
+            51 => u64::from(tick.saturating_sub(t.timer_origin)) >= t.random_ticks,
             17 | 30 | 58 => self.grid_matches(idx, ev.kind, ev.param),
             15 | 16 | 55 | 56 => self.loss_matches(idx, ev.kind, ev.param),
             47 => {
