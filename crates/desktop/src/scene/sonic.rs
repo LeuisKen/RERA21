@@ -1,5 +1,5 @@
 //! Screen-space refraction inside a travelling band projected from the world.
-//! Draw before solid decks and hulls. Alpha, the red channel and fog are
+//! Alpha, the red channel and fog are
 //! independent of the blue-green gain applied to the refracted sample.
 use super::waves::{Band, Point, Rings, neighbour};
 use super::{Canvas, Fog, world_to_screen};
@@ -70,7 +70,7 @@ fn refract(c: &mut Canvas, cam: Point, fog: &Fog, span: SonicSpan) {
         centre: start,
         rings: &RINGS,
         phase: 100 - i32::from(span.age),
-        step: neighbour(start, project(cam, b)),
+        step: neighbour(project(cam, b), start),
     };
     band.draw(
         c,
@@ -89,6 +89,36 @@ mod tests {
     use super::super::{VIEW_H, VIEW_W};
     use super::*;
     use crate::canvas::as_pixels;
+
+    #[test]
+    fn both_directions_take_the_displaced_sample_from_the_emitter_side() {
+        let mut canvas = Canvas::new();
+        for sign in [-1, 1] {
+            // The red channel encodes the undistorted column, independent of tint.
+            for (i, pixel) in canvas.pixels.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[(i % canvas.w) as u8, 48, 64, 255]);
+            }
+            let pulse = SonicSpan {
+                origin: [0, 0, 0],
+                target: [768 * sign, -768 * sign, 0],
+                front: 11,
+                tail: 9,
+                age: 11,
+            };
+            refract(&mut canvas, (0, 0), &Fog::default(), pulse);
+            let mut shifted = 0;
+            for (i, px) in as_pixels(&canvas.pixels).iter().enumerate() {
+                let column = (i % canvas.w) as u8;
+                let offset = column.wrapping_sub(px[0]) as i8;
+                if offset != 0 {
+                    assert!((1..=3).contains(&(i32::from(offset) * sign)));
+                    assert!(px[1] > 48 && px[2] > 64);
+                    shifted += 1;
+                }
+            }
+            assert!(shifted > 0);
+        }
+    }
 
     #[test]
     fn wave_refracts_only_its_moving_band_and_never_the_sidebar() {

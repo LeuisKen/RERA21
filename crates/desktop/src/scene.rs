@@ -283,9 +283,6 @@ pub(crate) fn draw(
         BattleResponse::Error { .. } => &[],
     };
     if let Some(session) = session {
-        // A submerged emitter can fire without revealing its hull. The final
-        // shroud pass masks the wave itself, independently of unit visibility.
-        sonic::draw(c, cam, fog, session.sonic_waves());
         // Designation lines need both visible poses.
         for (from, to) in session.designated_targets() {
             let Some(source) = poses.iter().find(|p| p.id == from) else {
@@ -312,6 +309,9 @@ pub(crate) fn draw(
     // Alpha sprites composite after the objects that receive their light.
     decor.draw_alpha_layer(c, view);
     if let Some(session) = session {
+        // Refract the composed world, including decks and hulls. The final
+        // shroud pass masks the pulse independently of emitter visibility.
+        sonic::draw(c, cam, fog, session.sonic_waves());
         art.paint_refinery_smoke(c, lib, land, cam, session);
         art.paint_gas(c, lib, cam, session);
         art.paint_nuclear(c, lib, cam, session);
