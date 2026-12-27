@@ -1,6 +1,7 @@
 //! Asset-independent setup and storage pages. The host supplies paths, text,
 //! pointer or touch events. The game owns drawing and all state transitions.
 mod discovery;
+mod manager;
 mod scan;
 mod skin;
 mod store;
@@ -22,6 +23,7 @@ enum Tab {
     Local,
     Web,
     Storage,
+    Mods,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,7 @@ enum Action {
     UseFound,
     Back,
     Tab(Tab),
+    Mod(manager::Command),
     Profile(ProfileId),
     Folder,
     File,
@@ -64,9 +67,20 @@ pub(crate) enum Outcome {
     Return,
     Quit,
     Start(ProfileId, PathBuf, Box<Library>),
+    PlayMod(
+        ProfileId,
+        Vec<PathBuf>,
+        Option<Box<crate::mods::Entry>>,
+        Box<Library>,
+    ),
+}
+
+pub(crate) fn storage_location() -> Option<PathBuf> {
+    store::location()
 }
 
 pub(crate) struct Page {
+    mods: manager::Manager,
     backdrop: skin::Backdrop,
     base: Option<PathBuf>,
     profile: ProfileId,
@@ -120,6 +134,7 @@ impl Page {
             })
             .unwrap_or(0);
         Self {
+            mods: manager::Manager::new(profile),
             backdrop: skin::Backdrop::default(),
             base,
             profile,
@@ -168,10 +183,19 @@ impl Page {
     }
 
     pub(crate) fn text_area(&self) -> Option<Rect> {
+        if self.tab == Tab::Mods {
+            return self.mods.text_area();
+        }
         self.editing.then_some(view::FIELD)
     }
 
     pub(crate) fn input(&mut self, text: &str) {
+        if self.tab == Tab::Mods {
+            if self.mods.input(text) {
+                self.status = None;
+            }
+            return;
+        }
         if !self.editing || self.job.is_some() {
             return;
         }
@@ -192,6 +216,7 @@ impl Page {
     pub(crate) fn paste(&mut self) {
         if !self.interactive
             || self.tab == Tab::Storage
+            || (self.tab == Tab::Mods && self.mods.text_area().is_none())
             || self.job.is_some()
             || self.discovery.active()
         {
@@ -199,7 +224,7 @@ impl Page {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            self.editing = true;
+            self.editing = self.tab != Tab::Mods;
             self.input(text.trim());
             return;
         }
@@ -210,7 +235,15 @@ impl Page {
     }
 
     pub(crate) fn choose(&mut self, path: &Path) {
-        if self.job.is_some() || self.confirm || !self.interactive || self.discovery.active() {
+        if self.job.is_some()
+            || self.confirm
+            || self.discovery.active()
+            || !(self.interactive || self.tab == Tab::Mods && self.mods.scripted)
+        {
+            return;
+        }
+        if self.tab == Tab::Mods {
+            self.mods.queue_drop(path);
             return;
         }
         self.tab = Tab::Local;
@@ -289,6 +322,10 @@ impl Page {
             self.scan_key(key);
             return;
         }
+        if self.tab == Tab::Mods {
+            self.mod_key(key);
+            return;
+        }
         if self.job.is_some() || self.confirm {
             if key == "Escape" {
                 self.activate(Action::Cancel);
@@ -316,7 +353,8 @@ impl Page {
             "Tab" => self.activate(Action::Tab(match self.tab {
                 Tab::Local => Tab::Web,
                 Tab::Web => Tab::Storage,
-                Tab::Storage => Tab::Local,
+                Tab::Storage => Tab::Mods,
+                Tab::Mods => unreachable!(),
             })),
             _ => {}
         }
@@ -340,6 +378,8 @@ impl Page {
             Action::AskScan if self.interactive => self.discovery = Discovery::Prompt(None),
             Action::AskScan | Action::AllowScan | Action::UseFound => {}
             Action::Back => self.leave = true,
+            Action::Mod(command) => self.mod_action(command),
+            Action::Tab(Tab::Mods) => self.show_mods(),
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.editing = tab == Tab::Web;
@@ -394,6 +434,7 @@ impl Page {
             return;
         }
         let (profile, request) = match self.tab {
+            Tab::Mods => return,
             Tab::Storage => {
                 let Some(entry) = self.entries.get(self.index) else {
                     return;
@@ -479,6 +520,11 @@ impl Page {
             } else {
                 Outcome::Return
             });
+        }
+        if self.tab == Tab::Mods
+            && let Some(outcome) = self.poll_mods()
+        {
+            return Some(outcome);
         }
         self.poll_scan();
         if let Some(job) = &self.job {

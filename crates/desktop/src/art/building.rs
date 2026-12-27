@@ -205,7 +205,7 @@ struct LayerCel<'a> {
 
 impl LayerCel<'_> {
     /// Raster the picture at its authored place on the structure.
-    fn blit(self, art: &mut Art, lib: &Library, team: super::Paint) -> Option<LayerBlit> {
+    fn blit(self, art: &mut Art, lib: &Library, team: LayerPaint) -> Option<LayerBlit> {
         let Self {
             layer,
             variant,
@@ -220,7 +220,7 @@ impl LayerCel<'_> {
     }
 
     /// The same picture, sorted with the other animations of the structure.
-    fn attach(self, art: &mut Art, lib: &Library, team: super::Paint) -> Option<LayerBlit> {
+    fn attach(self, art: &mut Art, lib: &Library, team: LayerPaint) -> Option<LayerBlit> {
         self.blit(art, lib, team)
             .map(|blit| blit.animation(self.layer, self.variant))
     }
@@ -450,10 +450,39 @@ impl Scheme {
     }
 }
 
+/// Palette selection is a property of the type, while owner colour can
+/// change on capture. An unmarked custom palette uses all its own indices.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BodyPalette {
+    Unit,
+    Fixed,
+    Remappable,
+}
+
+impl BodyPalette {
+    pub(super) fn resolve(scheme: Option<&Scheme>, art: &Ini, image: &str) -> Self {
+        if !scheme.is_some_and(|s| s.matches(art, image)) {
+            Self::Unit
+        } else if flag_yes(art.get(image, "Remapable")) {
+            Self::Remappable
+        } else {
+            Self::Fixed
+        }
+    }
+
+    pub(super) fn paint(self, team: super::Paint) -> LayerPaint {
+        match self {
+            Self::Unit => LayerPaint::Owner(team),
+            Self::Fixed => LayerPaint::Custom(None),
+            Self::Remappable => LayerPaint::Custom(Some(team)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum LayerPaint {
     Owner(super::Paint),
-    Custom,
+    Custom(Option<super::Paint>),
 }
 
 impl From<super::Paint> for LayerPaint {
@@ -462,19 +491,9 @@ impl From<super::Paint> for LayerPaint {
     }
 }
 
-impl LayerPaint {
-    pub(super) fn body(team: super::Paint, custom: bool) -> Self {
-        if custom {
-            Self::Custom
-        } else {
-            Self::Owner(team)
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct BuildingPlan {
-    custom: bool,
+    palette: BodyPalette,
     depth: depth::Profile,
     body_shp: String,
     body_shadow: usize,
@@ -813,6 +832,11 @@ impl Art {
         let frame = bib_frame(damaged, bib.body_frames);
         let owner = owner.into();
         let mut key = bib_cache_key(&bib.shp, owner.side, damaged, frame, bib.shadow_start);
+        match plan.palette {
+            BodyPalette::Unit => {}
+            BodyPalette::Fixed => key.push_str("|custom"),
+            BodyPalette::Remappable => key.push_str("|remap"),
+        }
         owner.tag_building(&mut key);
         if !self.cache.contains_key(&key) {
             let team = owner.paint(self);
@@ -821,7 +845,7 @@ impl Art {
                 &bib.shp,
                 frame,
                 bib.shadow_start,
-                team,
+                plan.palette.paint(team),
                 ShpAnchor::Building,
             )?;
             self.insert_cache(key.clone(), rendered);
@@ -859,8 +883,8 @@ impl Art {
         let at = clock.into();
         let owner = owner.into();
         let side = owner.side;
-        let team = owner.paint(self);
         let plan = self.building_plan(lib, tid)?;
+        let team = plan.palette.paint(owner.paint(self));
         let doors = plan.doors(door)?;
 
         let clock = DoorClock {
@@ -1034,7 +1058,7 @@ fn render_building(
     let &StructurePose {
         damaged, occupied, ..
     } = pose;
-    let body_paint = LayerPaint::body(team, plan.custom);
+    let body_paint = plan.palette.paint(team);
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = pose.buildup {
         if let Some(b) = plan.buildup.as_ref() {
@@ -1068,7 +1092,7 @@ fn render_building(
     let mut prod_pending = prod_frame.and_then(|frame| {
         let layer = plan.production.as_ref()?;
         let variant = overlay_draw_variant(layer, damaged, occupied);
-        layer.cel(variant, frame).attach(art, lib, team)
+        layer.cel(variant, frame).attach(art, lib, body_paint)
     });
 
     for layer in &plan.overlays {
@@ -1084,14 +1108,14 @@ fn render_building(
             continue;
         };
         // Missing optional overlay: skip (keep body / other layers).
-        parts.extend(layer.cel(variant, frame).attach(art, lib, team));
+        parts.extend(layer.cel(variant, frame).attach(art, lib, body_paint));
     }
     // No IdleAnim slot: still draw production above body when delivering.
     if let Some(blit) = prod_pending {
         parts.insert(1.min(parts.len()), blit);
     }
     if let Some(berth) = moving.berth {
-        parts.extend(berth.rear.and_then(|cel| cel.attach(art, lib, team)));
+        parts.extend(berth.rear.and_then(|cel| cel.attach(art, lib, body_paint)));
         if let Some(vehicle) = berth.vehicle
             && let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, berth.pose)
         {
@@ -1105,7 +1129,11 @@ fn render_building(
             });
         }
     }
-    parts.extend(moving.special.and_then(|cel| cel.attach(art, lib, team)));
+    parts.extend(
+        moving
+            .special
+            .and_then(|cel| cel.attach(art, lib, body_paint)),
+    );
     parts.extend(
         moving
             .turret
@@ -1244,7 +1272,10 @@ fn cached_layer_blit(
     let paint = paint.into();
     let key = match paint {
         LayerPaint::Owner(team) => layer_raster_key(shp_name, body, shadow_start, team.0),
-        LayerPaint::Custom => format!("L|{shp_name}|{body}|{shadow_start}|custom"),
+        LayerPaint::Custom(None) => format!("L|{shp_name}|{body}|{shadow_start}|custom"),
+        LayerPaint::Custom(Some(team)) => {
+            format!("L|{shp_name}|{body}|{shadow_start}|custom|{}", team.0)
+        }
     };
     let blit = |sprite: &CachedSprite| LayerBlit {
         animation: None,
@@ -1538,7 +1569,7 @@ fn load_building_plan(
 
     let (w, h, _) = super::resolve_building_shape(rules, art_ini, raw);
     Some(BuildingPlan {
-        custom: scheme.is_some_and(|s| s.matches(art_ini, &rules_name)),
+        palette: BodyPalette::resolve(scheme, art_ini, &rules_name),
         depth: depth::Profile::read(section, (w, h)),
         body_shp,
         body_shadow,
@@ -1976,7 +2007,7 @@ fn render_factory_door_front(
     art: &mut Art,
     lib: &Library,
     plan: &BuildingPlan,
-    team: super::Paint,
+    team: LayerPaint,
     door: DoorPose,
     clock: DoorClock,
 ) -> Option<CachedSprite> {

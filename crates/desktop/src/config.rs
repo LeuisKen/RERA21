@@ -323,6 +323,8 @@ impl Difficulty {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub roots: Vec<PathBuf>,
+    pub manage_mods: bool,
+    pub mod_id: Option<String>,
     pub profile: String,
     pub map: String,
     pub campaign: bool,
@@ -349,7 +351,11 @@ impl Config {
     /// Parse process arguments and asset roots (`--assets` / `RERA21_ASSETS` / defaults).
     pub fn parse() -> Result<Self, String> {
         parse_with_profile(
-            env::args().skip(1),
+            env::args().skip(1).chain(
+                env::var_os("RERA21_MANAGE_MODS")
+                    .is_some_and(|v| v == "1")
+                    .then(|| "--manage-mods".to_owned()),
+            ),
             env::var_os("RERA21_ASSETS"),
             env::var("RERA21_PROFILE").ok().as_deref().or_else(|| {
                 env::current_exe()
@@ -410,6 +416,9 @@ fn parse_with_profile(
     let mut setup = Setup::default();
     let mut assets = Vec::new();
     let mut manage = false;
+    let mut manage_mods = false;
+    let mut vanilla = false;
+    let mut selected_mod = None;
 
     let args: Vec<String> = args.into_iter().collect();
     let mut i = 0;
@@ -423,6 +432,16 @@ fn parse_with_profile(
             "--campaign" => campaign = true,
             "--direct" => direct = true,
             "--manage-assets" => manage = true,
+            "--manage-mods" => manage_mods = true,
+            "--vanilla" => vanilla = true,
+            "--mod" => {
+                i += 1;
+                let value = args.get(i).ok_or("missing --mod digest")?;
+                if !crate::mod_session::valid_id(value) || selected_mod.is_some() {
+                    return Err("expected one installed MOD digest".into());
+                }
+                selected_mod = Some(value.to_ascii_lowercase());
+            }
             "--assets" => {
                 i += 1;
                 let dir = args
@@ -533,7 +552,17 @@ fn parse_with_profile(
     if manage && direct {
         return Err("--manage-assets cannot be used with --direct".into());
     }
-    let requested = profile.as_deref().or(profile_env);
+    if manage_mods && (direct || manage) || (manage || vanilla) && selected_mod.is_some() {
+        return Err("conflicting game content options".into());
+    }
+    let interactive = !direct && !offscreen && frames.is_none() && script.is_none();
+    let last = (interactive || manage_mods)
+        .then(crate::mod_session::last)
+        .flatten();
+    let requested = profile
+        .as_deref()
+        .or(profile_env)
+        .or_else(|| last.as_ref().map(|s| s.profile.name()));
     let saved = if assets.is_empty() && assets_env.is_none() {
         crate::asset_setup::saved(requested)
     } else {
@@ -544,7 +573,10 @@ fn parse_with_profile(
             .or_else(|| saved.as_ref().map(|(id, _)| id.name()))
             .unwrap_or(DEFAULT_PROFILE),
     )?;
-    let interactive = !direct && !offscreen && frames.is_none() && script.is_none();
+    let mod_id = selected_mod.or_else(|| {
+        last.filter(|s| !vanilla && !manage && s.profile.name() == profile)
+            .and_then(|s| s.digest)
+    });
     let roots = if manage {
         Vec::new()
     } else if let Some((_, path)) = saved {
@@ -555,7 +587,10 @@ fn parse_with_profile(
     } else {
         resolve_roots(&assets, assets_env)?
     };
-    if roots.is_empty() && !manage && (direct || offscreen || frames.is_some() || script.is_some())
+    if roots.is_empty()
+        && !manage
+        && !manage_mods
+        && (direct || offscreen || frames.is_some() || script.is_some())
     {
         return Err("no asset roots: pass --assets DIR or set RERA21_ASSETS".into());
     }
@@ -572,6 +607,8 @@ fn parse_with_profile(
     setup.seed = seed;
     Ok(Config {
         roots,
+        manage_mods,
+        mod_id,
         profile,
         map,
         campaign,
@@ -722,6 +759,9 @@ rera21-desktop — native Red Alert 2 / Yuri's Revenge shell
 
 Options:
   --assets DIR          Asset root (repeatable). Overrides RERA21_ASSETS.
+  --manage-mods         Open the installed MOD library (or RERA21_MANAGE_MODS=1)
+  --mod SHA256          Use an installed MOD with this content digest
+  --vanilla             Ignore the remembered MOD for this launch
   --manage-assets       Open in-game data setup instead of loading saved data
   --profile yuri|ra2    Rules pack (overrides RERA21_PROFILE, default yuri)
   --map NAME            Map file (default: {yuri_map} for yuri, {ra2_map} for ra2)

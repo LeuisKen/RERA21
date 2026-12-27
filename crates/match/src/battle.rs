@@ -8271,11 +8271,21 @@ fn prepare_battle(
                     type_id.as_deref().unwrap_or(""),
                     unit.kind,
                 );
-                claim_anchor_cell(
+                // A scenario can author an occupied building on a cliff or
+                // other impassable terrain. Its anchor still needs a real tile
+                // and cannot overlap another anchor. Construction is separate.
+                let excluded =
+                    if native && req.campaign && techno.is_some_and(|t| t.kind == unit.kind) {
+                        voids.as_deref()
+                    } else {
+                        Some(blocked.as_slice())
+                    };
+                claim_footprint(
                     (unit.x, unit.y),
+                    (1, 1),
                     (width, height),
                     cells,
-                    &blocked,
+                    excluded,
                     &mut occupied,
                 )?;
                 footprints.insert(unit.id, (w, h));

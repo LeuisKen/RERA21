@@ -71,6 +71,8 @@ fn open_yuri_lib(root: &Path) -> Library {
 
 fn base_cfg(root: &Path) -> Config {
     Config {
+        manage_mods: false,
+        mod_id: None,
         roots: vec![root.to_path_buf()],
         profile: "yuri".into(),
         map: "xmp29u2.map".into(),

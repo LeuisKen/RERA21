@@ -226,7 +226,7 @@ enum TypeKind {
         sheet: vehicle_sheet::Sheet,
     },
     Building {
-        custom: bool,
+        palette: building::BodyPalette,
         shp: String,
         shadow_start: usize,
     },
@@ -955,7 +955,7 @@ impl Art {
             TypeKind::Building {
                 shp,
                 shadow_start,
-                custom,
+                palette,
             } => {
                 let body = 0usize;
                 self.raster_shp(
@@ -963,7 +963,7 @@ impl Art {
                     &shp,
                     body,
                     shadow_start,
-                    building::LayerPaint::body(team, custom),
+                    palette.paint(team),
                     ShpAnchor::Building,
                 )
             }
@@ -1101,10 +1101,11 @@ impl Art {
                 kind: TypeKind::Building {
                     shp,
                     shadow_start,
-                    custom: self
-                        .building_scheme
-                        .as_ref()
-                        .is_some_and(|s| s.matches(&self.art_ini, &rules_name)),
+                    palette: building::BodyPalette::resolve(
+                        self.building_scheme.as_deref(),
+                        &self.art_ini,
+                        &rules_name,
+                    ),
                 },
             });
         }
@@ -1146,9 +1147,17 @@ impl Art {
         paint: impl Into<building::LayerPaint>,
         anchor: ShpAnchor,
     ) -> Option<CachedSprite> {
+        let mut remapped;
         let pal = match paint.into() {
             building::LayerPaint::Owner(team) => self.house_palettes.get(team.0)?,
-            building::LayerPaint::Custom => &self.building_scheme.as_ref()?.colors,
+            building::LayerPaint::Custom(None) => &self.building_scheme.as_ref()?.colors,
+            building::LayerPaint::Custom(Some(team)) => {
+                // Only construct the combined table on a raster cache miss.
+                let house = self.house_palettes.get(team.0)?;
+                remapped = self.building_scheme.as_ref()?.colors.clone();
+                remapped.colors[16..32].copy_from_slice(&house.colors[16..32]);
+                &remapped
+            }
         };
         let bytes = lib.read(shp_name).ok()?;
         let shp = Shp::parse(&bytes).ok()?;

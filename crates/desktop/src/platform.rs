@@ -237,6 +237,7 @@ enum ScriptKind {
     },
     Key(String),
     Text(String),
+    DropFile(PathBuf),
     HeldKey(String, bool),
     Wheel(bool),
     Resize(PhysicalSize<u32>),
@@ -468,6 +469,11 @@ impl App {
                     }
                 }
                 ScriptKind::Wheel(up) => self.game.wheel(up),
+                ScriptKind::DropFile(path) => {
+                    if self.offscreen.is_some() {
+                        self.game.dropped_file(&path);
+                    }
+                }
                 ScriptKind::Text(value) => {
                     self.game.input_text(&value);
                 }
@@ -1159,9 +1165,7 @@ impl ApplicationHandler for App {
                 self.on_wheel(delta);
             }
             WindowEvent::DroppedFile(path) if self.live_input() => {
-                if let Some(page) = &mut self.game.asset_page {
-                    page.choose(&path);
-                }
+                self.game.dropped_file(&path);
             }
             WindowEvent::Touch(touch) if self.live_input() && self.game.asset_page.is_some() => {
                 use winit::event::TouchPhase;
@@ -1470,6 +1474,23 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
     let action = parts.next().ok_or_else(|| "missing action".to_string())?;
 
     match action {
+        "drop-file" => {
+            let path = line
+                .trim_start()
+                .strip_prefix(frame_tok)
+                .unwrap()
+                .trim_start()
+                .strip_prefix(action)
+                .unwrap()
+                .trim();
+            if path.is_empty() {
+                return Err("missing dropped file".into());
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::DropFile(PathBuf::from(path)),
+            })
+        }
         "realtime" => {
             if frame != 0 || parts.next().is_some() {
                 return Err("realtime is a frame-zero directive without arguments".into());

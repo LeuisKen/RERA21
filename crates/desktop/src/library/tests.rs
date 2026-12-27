@@ -116,8 +116,8 @@ fn open_yuri_prefers_loose_over_mix_and_lists_catalog_maps() {
     assert!(lib.has("buried.map"));
     assert!(lib.has("inside.ini"));
     assert_eq!(lib.read("inside.ini").unwrap(), b"LOOSE");
-    assert!(lib.mounted.contains("expandmd01.mix"));
-    assert!(lib.mounted.contains("cachemd.mix"));
+    assert!(lib.base.mounted.contains("expandmd01.mix"));
+    assert!(lib.base.mounted.contains("cachemd.mix"));
 
     let maps = lib.maps();
     assert!(maps.iter().any(|m| m == "xmp29u2.map"), "{maps:?}");
@@ -156,7 +156,7 @@ fn open_ra2_skips_md_packs_and_requires_base() {
 
     let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open ra2");
     assert!(lib.has("xmp01tbr.map"));
-    assert!(!lib.mounted.contains("ra2md.mix"));
+    assert!(!lib.base.mounted.contains("ra2md.mix"));
     let maps = lib.maps();
     assert!(maps.iter().any(|m| m == "xmp01tbr.map"), "{maps:?}");
 
@@ -183,7 +183,7 @@ fn empty_mix_placeholders_are_skipped_and_do_not_hide_later_roots() {
     write_bytes(&second.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
     let lib = Library::open(&[first.clone(), second.clone()], "ra2").expect("open ra2");
     assert!(lib.has("m.ini"));
-    assert!(!lib.mounted.contains("maps01.mix"));
+    assert!(!lib.base.mounted.contains("maps01.mix"));
 
     // Nonempty damaged packs are still reported.
     write_bytes(&second.join("maps02.mix"), b"\x01");
@@ -513,24 +513,24 @@ fn select_side_switches_chrome_and_reuses_mounts() {
     write_ra2_base(&root);
 
     let mut lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open ra2");
-    assert!(lib.mounted.contains("sidec01.mix"));
+    assert!(lib.base.mounted.contains("sidec01.mix"));
     assert_eq!(lib.read("radar.shp").unwrap(), b"ALLIED-RADAR");
 
     lib.select_side(1).expect("soviet");
-    assert!(lib.mounted.contains("sidec02.mix"));
+    assert!(lib.base.mounted.contains("sidec02.mix"));
     assert_eq!(lib.read("radar.shp").unwrap(), b"SOVIET-RADAR");
 
     // Remount path must reuse the index (still mounted, no error).
-    let before = lib.mounted.len();
+    let before = lib.base.mounted.len();
     lib.select_side(1).expect("soviet again");
-    assert_eq!(lib.mounted.len(), before);
+    assert_eq!(lib.base.mounted.len(), before);
     assert_eq!(lib.read("radar.shp").unwrap(), b"SOVIET-RADAR");
 
     lib.select_side(0).expect("allied again");
     assert_eq!(lib.read("radar.shp").unwrap(), b"ALLIED-RADAR");
     // Both side packs stay mounted after switching.
-    assert!(lib.mounted.contains("sidec01.mix"));
-    assert!(lib.mounted.contains("sidec02.mix"));
+    assert!(lib.base.mounted.contains("sidec01.mix"));
+    assert!(lib.base.mounted.contains("sidec02.mix"));
 
     assert!(lib.select_side(9).unwrap_err().contains("unknown faction"));
 
@@ -543,12 +543,12 @@ fn select_side_yuri_reads_radary_from_sidec02md() {
     write_yuri_base(&root);
 
     let mut lib = Library::open(std::slice::from_ref(&root), "yuri").expect("open yuri");
-    assert!(lib.mounted.contains("sidec01.mix"));
+    assert!(lib.base.mounted.contains("sidec01.mix"));
     assert_eq!(lib.read("radar.shp").unwrap(), b"ALLIED-RADAR");
 
     lib.select_side(2).expect("yuri side");
-    assert!(lib.mounted.contains("sidec02.mix"));
-    assert!(lib.mounted.contains("sidec02md.mix"));
+    assert!(lib.base.mounted.contains("sidec02.mix"));
+    assert!(lib.base.mounted.contains("sidec02md.mix"));
     assert_eq!(lib.read("radary.shp").unwrap(), b"YURI-RADAR-SHP");
     assert_eq!(lib.read("radaryuri.pal").unwrap(), b"YURI-RADAR-PAL");
     // sidec02md is promoted ahead of sidec02 for overlapping names.
@@ -591,9 +591,221 @@ fn select_side_missing_packs_and_loose_priority() {
     lib.select_side(0).expect("missing allied");
     lib.select_side(1).expect("missing soviet");
     lib.select_side(2).expect("missing yuri");
-    assert!(!lib.mounted.contains("sidec01.mix"));
-    assert!(!lib.mounted.contains("sidec02.mix"));
+    assert!(!lib.base.mounted.contains("sidec01.mix"));
+    assert!(!lib.base.mounted.contains("sidec02.mix"));
     assert_eq!(lib.read("radar.shp").unwrap(), b"LOOSE-RADAR");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mod_mounts_are_independent_and_use_one_data_source_for_all_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let addon = root.path().join("mod");
+    write_yuri_base(&base);
+    write_bytes(&base.join("rulesmd.ini"), b"base rules");
+    write_bytes(&base.join("ra2md.ini"), b"player");
+    write_bytes(&base.join("keyboardmd.ini"), b"bindings");
+    write_bytes(&base.join("unit.shp"), b"original picture");
+    write_bytes(&base.join("shot.wav"), b"original sample");
+    let package = addon.join("Expansion/ExpandMD01.MIX");
+    write_bytes(
+        &package,
+        &td_mix(&[
+            ("rulesmd.ini", b"mod rules"),
+            ("ra2md.ini", b"ignored settings"),
+            ("keyboardmd.ini", b"ignored bindings"),
+            ("unit.shp", b"MODFRAMEpayload"),
+            ("shot.wav", b"mod sample"),
+            ("other.wav", b"sample"),
+            ("cameomd.mix", &td_mix(&[("icon.shp", b"mod icon")])),
+            ("isotemmd.mix", &td_mix(&[("clear01.tem", b"mod tile")])),
+        ]),
+    );
+    write_bytes(&addon.join("ra2md.ini"), b"ignored");
+    write_bytes(&addon.join("Ra2mD.Csf"), b"strings");
+    write_bytes(&addon.join("Art/radar.shp"), b"loose mod chrome");
+    let roots = std::slice::from_ref(&base);
+    let lib = Library::open_with_mod(roots, "yuri", &addon).unwrap();
+    assert_eq!(lib.read("RULESMD.INI").unwrap(), b"mod rules");
+    assert_eq!(lib.read("exp.ini").unwrap(), b"EXPAND");
+    assert_eq!(lib.read("ra2md.csf").unwrap(), b"strings");
+    assert_eq!(lib.read("icon.shp").unwrap(), b"mod icon");
+    assert_eq!(lib.read("CLEAR01.TEM").unwrap(), b"mod tile");
+    assert_eq!(lib.read("radar.shp").unwrap(), b"loose mod chrome");
+    assert_eq!(lib.read("ra2md.ini").unwrap(), b"player");
+    assert_eq!(lib.read("KEYBOARDMD.INI").unwrap(), b"bindings");
+    assert_eq!(lib.sprite_header("unit.shp"), Some((*b"MODFRAME", 15)));
+    assert_eq!(lib.read("unit.shp").unwrap(), b"MODFRAMEpayload");
+    assert!(lib.loose_sample("other.wav"));
+    let (src, offset, len) = lib.audio_region("shot.wav").unwrap();
+    assert_eq!(src, package);
+    assert_eq!(read_file_range(&src, offset, len).unwrap(), b"mod sample");
+    // A failed high-priority read must not fall through to a good base file.
+    fs::remove_file(&package).unwrap();
+    assert!(lib.read("unit.shp").is_err());
+    let stock = Library::open(roots, "yuri").unwrap();
+    assert_eq!(stock.read("rulesmd.ini").unwrap(), b"base rules");
+    assert_eq!(stock.read("unit.shp").unwrap(), b"original picture");
+    assert!(!stock.has("icon.shp"));
+}
+
+#[test]
+fn mod_expansion_slots_precede_cache_then_local_with_loose_files_first() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let addon = root.path().join("mod");
+    write_yuri_base(&base);
+    for (name, value) in [
+        ("expandmd00.mix", b"slot 00".as_slice()),
+        ("expandmd02.mix", b"slot 02"),
+        ("eXpaNdMd99.Mix", b"slot 99"),
+    ] {
+        write_bytes(
+            &addon.join(name),
+            &td_mix(&[("rulesmd.ini", value), ("artmd.ini", value)]),
+        );
+    }
+    write_bytes(
+        &addon.join("ECACHEmd40.MIX"),
+        &td_mix(&[("rulesmd.ini", b"cache"), ("voxel.vxl", b"cache")]),
+    );
+    write_bytes(
+        &addon.join("elocal01.mix"),
+        &td_mix(&[("voxel.vxl", b"local"), ("ui.shp", b"local")]),
+    );
+    write_bytes(&addon.join("ARTMD.ini"), b"loose");
+    let lib = Library::open_with_mod(&[base], "yuri", &addon).unwrap();
+    assert_eq!(lib.read("rulesmd.ini").unwrap(), b"slot 99");
+    assert_eq!(lib.read("artmd.ini").unwrap(), b"loose");
+    assert_eq!(lib.read("voxel.vxl").unwrap(), b"cache");
+    assert_eq!(lib.read("ui.shp").unwrap(), b"local");
+}
+
+#[test]
+fn alternate_profiles_and_mod_sides_do_not_leak_inactive_chrome() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let addon = root.path().join("mod");
+    write_yuri_base(&base);
+    write_bytes(
+        &addon.join("expandmd99.mix"),
+        &td_mix(&[
+            ("unique.shp", b"expansion only"),
+            ("sidec01md.mix", &td_mix(&[("radar.shp", b"allied mod")])),
+        ]),
+    );
+    write_bytes(
+        &addon.join("expand01.mix"),
+        &td_mix(&[("rules.ini", b"slot 01")]),
+    );
+    write_bytes(
+        &addon.join("expand09.mix"),
+        &td_mix(&[("rules.ini", b"slot 09")]),
+    );
+    let roots = std::slice::from_ref(&base);
+    let classic = Library::open_with_mod(roots, "ra2", &addon).unwrap();
+    assert_eq!(classic.read("rules.ini").unwrap(), b"slot 09");
+    assert!(!classic.has("unique.shp"));
+    let mut expansion = Library::open_with_mod(roots, "yuri", &addon).unwrap();
+    assert!(expansion.has("unique.shp"));
+    assert_eq!(expansion.read("radar.shp").unwrap(), b"allied mod");
+    expansion.select_side(1).unwrap();
+    assert_eq!(expansion.read("radar.shp").unwrap(), b"SOVIET-RADAR");
+    expansion.select_side(2).unwrap();
+    assert_eq!(expansion.read("radar.shp").unwrap(), b"YURI-MD-RADAR");
+    expansion.select_side(0).unwrap();
+    assert_eq!(expansion.read("radar.shp").unwrap(), b"allied mod");
+}
+
+#[test]
+fn mod_maps_preserve_qualified_names_and_campaign_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let addon = root.path().join("mod");
+    write_yuri_base(&base);
+    write_bytes(&addon.join("campaign/Test.map"), b"campaign");
+    write_bytes(&addon.join("test.map"), b"multiplayer");
+    write_bytes(&addon.join("Maps/another.yrm"), b"loose");
+    write_bytes(&addon.join("other/another.yrm"), b"second");
+    write_bytes(
+        &addon.join("expandmd88.mix"),
+        &td_mix(&[
+            ("missionsmd.pkt", b"[MultiMaps]\n1=BURIED\n"),
+            ("buried.yrm", b"catalog"),
+            ("battlemd.ini", b"[Mission]\nScenario=Story.map\n"),
+            ("campaign\\story.map", b"archive"),
+        ]),
+    );
+    let lib = Library::open_with_mod(&[base], "yuri", &addon).unwrap();
+    assert_eq!(lib.read("Campaign\\TEST.map").unwrap(), b"campaign");
+    assert_eq!(lib.read("test.map").unwrap(), b"multiplayer");
+    assert_eq!(lib.read("another.yrm").unwrap(), b"loose");
+    assert_eq!(lib.read("other/another.yrm").unwrap(), b"second");
+    assert_eq!(lib.read("campaign/story.map").unwrap(), b"archive");
+    assert!(!lib.has("campaign/another.yrm"));
+    let maps = lib.maps();
+    for map in [
+        "campaign/test.map",
+        "test.map",
+        "maps/another.yrm",
+        "buried.yrm",
+    ] {
+        assert!(maps.iter().any(|n| n == map), "{maps:?}");
+    }
+}
+
+#[test]
+fn digest_tracks_content_and_profile_not_directory_or_player_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let first = root.path().join("mod-a");
+    let second = root.path().join("mod-b");
+    write_yuri_base(&base);
+    write_bytes(&first.join("maps/PARK.map"), b"map one");
+    write_bytes(&first.join("rules.ini"), b"first");
+    write_bytes(&second.join("Rules.INI"), b"first");
+    write_bytes(&second.join("MAPS/park.MAP"), b"map one");
+    let roots = std::slice::from_ref(&base);
+    let digest = |profile, path: &Path| {
+        Library::open_with_mod(roots, profile, path)
+            .unwrap()
+            .content_digest()
+            .unwrap()
+    };
+    let original = digest("ra2", &first);
+    write_bytes(&base.join("ra2.ini"), b"new player settings");
+    write_bytes(&second.join("personal.ini"), b"user");
+    assert_eq!(original, digest("ra2", &second));
+    assert_ne!(original, digest("yuri", &first));
+    write_bytes(&second.join("MAPS/park.MAP"), b"map two");
+    assert_ne!(original, digest("ra2", &second));
+    write_bytes(&second.join("MAPS/park.MAP"), b"map one");
+    write_bytes(&second.join("Rules.INI"), b"other");
+    assert_ne!(original, digest("ra2", &second));
+    assert_eq!(original, digest("ra2", &first));
+    let stock = Library::open(roots, "ra2").unwrap();
+    assert_ne!(original, stock.content_digest().unwrap());
+}
+
+#[test]
+fn mod_directories_must_be_separate_and_cannot_supply_a_missing_base() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let addon = root.path().join("mod");
+    write_ra2_base(&base);
+    write_ra2_base(&addon);
+    write_bytes(&base.join("child/rules.ini"), b"nested");
+    let roots = std::slice::from_ref(&base);
+    for invalid in [root.path(), &base, &base.join("child")] {
+        let err = Library::open_with_mod(roots, "ra2", invalid).unwrap_err();
+        assert!(err.contains("separate"), "{err}");
+    }
+    fs::remove_file(base.join("ra2.mix")).unwrap();
+    assert!(
+        Library::open_with_mod(roots, "ra2", &addon)
+            .unwrap_err()
+            .contains("missing required")
+    );
 }

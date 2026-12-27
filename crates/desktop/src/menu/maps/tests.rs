@@ -42,6 +42,8 @@ fn count_color(pixels: &[u8], want: [u8; 4]) -> usize {
 
 fn test_cfg() -> Config {
     Config {
+        manage_mods: false,
+        mod_id: None,
         roots: Vec::new(),
         profile: "yuri".into(),
         map: String::new(),

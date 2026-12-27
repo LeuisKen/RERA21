@@ -23,6 +23,8 @@ cpal = { version = "0.17.3", default-features = false }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 base64 = "0.22"
 crc32fast = "1.5"
+sha2 = "0.10"
+zip = { version = "6.0", default-features = false, features = ["deflate-flate2"] }
 swash = "=0.2.10"
 tempfile = "3.27"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }

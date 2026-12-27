@@ -77,6 +77,8 @@ fn accents_split_allied_soviet_yuri() {
 
 fn skirmish_config() -> Config {
     Config {
+        manage_mods: false,
+        mod_id: None,
         roots: vec![],
         profile: "yuri".into(),
         map: "load.map".into(),
