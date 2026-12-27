@@ -3275,8 +3275,9 @@ impl Battle {
                 // Unreachable / blocked: settle near the order cell; keep far Move
                 // and all Attack/Guard for retry. Temporary far blocks must not drop orders.
                 let on_open = self.with_path_playable_gate(restrict, |b| {
-                    b.nearest_open_toward(gx, gy, uid)
-                        .is_some_and(|(ox, oy)| ox == ux && oy == uy)
+                    b.sealed_water_order(ui, gx, gy)
+                        || b.nearest_open_toward(gx, gy, uid)
+                            .is_some_and(|(ox, oy)| ox == ux && oy == uy)
                 });
                 let dist = chebyshev(ux, uy, gx, gy);
                 let driving = self.is_ground_drive(ui);
